@@ -368,11 +368,14 @@ export function gitSettingsCover(home: string, settings: string | null, all = ke
   return folder && join(folder, 'config');
 }
 
+/** And where a Git looks for them that is started without `XDG_CONFIG_HOME`. */
+const gitSettingsPlaces = (home: string): readonly string[] => [...new Set([...gitSettingsFiles(home), join(home, '.config', 'git', 'config')])];
+
 /** The places of the person's own settings, which are closed to commands: by their names, and where links there lead. */
-export function closedGitSettings(home: string): ReadonlySet<string> {
-  return new Set(gitSettingsFiles(home).flatMap((file) => {
+export function closedGitSettings(home: string, realPathOf = resolveRealOrParent): ReadonlySet<string> {
+  return new Set(gitSettingsPlaces(home).flatMap((file) => {
     try {
-      return [file, resolveRealOrParent(file)];
+      return [file, realPathOf(file)];
     } catch {
       return [file]; // A link that leads to itself
     }
@@ -399,7 +402,7 @@ export function openGitSettings(home: string, shown: readonly string[], readable
     return isPlain && settings.every((setting) => !('file' in setting)
       || ((setting.condition === null || canApply(setting.condition, shown)) && isReadable(setting.file) && isOpen(setting.file, [...above, file])));
   };
-  return new Set(gitSettingsFiles(home).flatMap((file) => {
+  return new Set(gitSettingsPlaces(home).flatMap((file) => {
     try {
       return isOpen(file, []) ? [file, resolveRealOrParent(file)] : [];
     } catch {
@@ -642,6 +645,8 @@ const usualList = (kind: ListKind, home: string): string => join(process.env['XD
 
 /** A folder with a copy of this list in its folder `git`. Null when there is nothing in it, or it is where no command can read it. */
 function keptList(kind: ListKind, named: string, home: string): string | null {
+  // Few people have one, and to fail at it takes longer.
+  if (!existsSync(named)) return null;
   let fd: number | undefined;
   try {
     const path = resolveRealOrParent(named);

@@ -42,7 +42,7 @@ import {
   type RunningProgram,
 } from '@goodvibes/fleet';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
-import { isAcpAgentAllowed, type ExposureTracker, type ManagedPolicy, type PolicyGate } from '@goodvibes/policy';
+import { isAcpAgentAllowed, notInManagedPolicy, type ExposureTracker,type ManagedPolicy, type PolicyGate } from '@goodvibes/policy';
 import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
@@ -831,9 +831,7 @@ export function createDaemonDrivers(deps: {
     };
     const assertBareAcpAllowed = (acpAgentId: string | undefined): void => {
       if (!acpAgentId && !isBareAcpAllowed()) {
-        throw new Error(
-          'Managed policy restricts allowedAcpAgents; bare "acp" sessions must specify an allowed acpAgentId.',
-        );
+        throw new Error(`${notInManagedPolicy(managedPolicy, 'every agent that speaks ACP')} Choose one of those it allows.`);
       }
     };
     claudeDriver = new ClaudeCodeAgentDriver({

@@ -171,6 +171,52 @@ kill "$in" 2>/dev/null
 exit "$code"
 `;
 
+/** So many shells stand between the one with `heard` in it and the program. */
+export const SHELLS_AROUND_HEARD = 2;
+/**
+ * For a shell: runs `program`, hands on to the place `into` all it says, and becomes its exit code, which goes through the file `code`.
+ * Without it, the program was killed together with the shells around it. What says something gets a pipe that has no path, unlike a file
+ * or a pipe with a name: in every sandbox a program can open what has none as `/dev/stdout` or `/dev/stderr`. What it leaves running may
+ * go on writing into that, for days. So the shell writes a mark behind the program and nobody waits for more, but somebody has to read
+ * it, or the next thing it says would end it. Whoever reads isn't below the shell, and any signal is for the program: what that says
+ * last is still heard.
+ */
+export function heard(program: string, { into, code }: { readonly into: string; readonly code: string }): string {
+  const endMark = randomUUID();
+  return `$({
+trap : HUP INT QUIT TERM
+{
+trap : HUP INT QUIT TERM
+${program} </dev/null 2>&1
+echo "$?" > ${code}
+echo ${endMark}
+} | (
+exec 3<&0
+{
+trap '' HUP INT QUIT TERM
+LC_ALL=C sed -n -e '/${endMark}$/{' -e 's///' -e '/./p' -e q -e '}' -e p <&3 ${into} 2>/dev/null
+cat ${code} 2>/dev/null
+cd /
+exec cat <&3 3<&- >/dev/null 2>&1
+} &
+)
+})`;
+}
+
+/**
+ * Runs a filter with pipes that have no path for what goes in and out, in place of those with a name, see `heard`. And a program
+ * that opens `/dev/stdin` would wait for ever at a pipe with a name into which all is written already. The two that hand it on end by
+ * themselves, once nobody writes or reads any more, and nobody waits for them.
+ */
+const RUN_FILTER = `exec 3<&0 4>&1
+    gv_code=$({
+      (cat <&3 3<&- 4>&- 5>&- &) | {
+        /bin/sh "$gv_file" "$@" 3<&- 4>&- 5>&-
+        echo "$?" >&5
+      } | (exec 6<&0; cat <&6 >&4 3<&- 4>&- 5>&- 6<&- &)
+    } 5>&1)
+    exit "\${gv_code:-137}"`;
+
 /**
  * What a shell is that stands around Git. Git hands its outputs on to filters, hooks and programs that join files, and those to what they
  * leave running, such as a server: it can keep them open for days after the end of Git. So once all is said, the shell writes a mark behind
@@ -316,7 +362,8 @@ gv_run() (
         ;;
       hook | filter) gv_hide ;;
     esac
-    exec /bin/sh "$gv_file" "$@"
+    case $gv_kind in outside | filter) ;; *) exec /bin/sh "$gv_file" "$@" ;; esac
+    ${RUN_FILTER}
   )
   gv_code=$?
   # If Git has been killed, nobody reads this. The shell that Git runs in goes on for a hook only after it.

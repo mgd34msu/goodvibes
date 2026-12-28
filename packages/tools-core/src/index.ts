@@ -38,14 +38,17 @@ import {
   startExpendable,
   startIn,
   startMarked,
+  startWithOutputs,
   temporaryPath,
   watchMemory,
   whenWhole,
   wrapContainedCommand,
   type DnsLookupFn,
   type GitPush,
+  type OutputEnd,
   type ProgramMark,
   type RestOfStream,
+  type WithOutputs,
 } from '@goodvibes/sandbox';
 import { zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
@@ -137,12 +140,8 @@ export * from './code-index/store.ts';
 export * from './code-index/multi-root.ts';
 export * from './code-index/entry-vectors.ts';
 export { wordsInText } from './code-index/text-pieces.ts';
-import {
-  assertNoUnconsumedSecretRefs,
-  createRequestUserSecretTool,
-  type OneUseSecretRefStore,
-} from './secret-ref-store.ts';
-export * from './secret-ref-store.ts';
+import { createRequestUserSecretTool, type SecretPrompts } from './secret-prompts.ts';
+export * from './secret-prompts.ts';
 export { paceProgress } from './mcp/progress.ts';
 export * from './mcp/protocol.ts';
 export * from './mcp/oauth-discovery.ts';
@@ -446,7 +445,7 @@ interface BackgroundProcessRecord {
   readonly command: string;
   readonly cwd: string;
   readonly startedAt: number;
-  readonly proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
+  readonly proc: Bun.Subprocess<'ignore', OutputEnd, OutputEnd>;
   readonly streamAbort: AbortController;
   readonly output: JoinedOutput;
   readonly exitCode: null;
@@ -635,7 +634,7 @@ export function createBuiltinCoreTools(options?: {
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
   readonly readAttachment?: ((sessionId: string, idAndName: string, signal: AbortSignal | undefined) => Promise<AttachedFile | undefined>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
-  readonly secretRefStore?: OneUseSecretRefStore | undefined;
+  readonly secretPrompts?: SecretPrompts | undefined;
   /** Whether somebody wants to hear of a command that starts now, once it has ended. */
   readonly whoWatches?: (() => ((command: EndedCommand) => void) | undefined) | undefined;
   /** All the tools that the agent of a session has. */
@@ -646,7 +645,7 @@ export function createBuiltinCoreTools(options?: {
   const fetchImpl = options?.fetchImpl ?? fetch;
   const dnsLookupFn = options?.dnsLookupFn;
   const runContainedFn = options?.runContainedImpl ?? runContained;
-  const unresolvedSecretRefRe = /^(?:(?:Bearer|Basic|Token)\s+)?(?:(?:op|secret|goodvibes):\/\/|secret-ref:)/i;
+  const unresolvedSecretRefRe = /^(?:(?:Bearer|Basic|Token)\s+)?(?:op|secret|goodvibes):\/\//i;
   const sanitizeSecretCandidate = (raw: string | undefined): string | undefined => {
     if (typeof raw !== 'string') return undefined;
     const trimmed = raw.trim();
@@ -1020,7 +1019,6 @@ export function createBuiltinCoreTools(options?: {
       };
     },
     async execute(input, ctx) {
-      assertNoUnconsumedSecretRefs(input, 'exec tool input');
       const wsRoots = resolveWorkspaceRoots(ctx);
       const cwd = input.cwd
         ? assertWithinAnyWorkspace(wsRoots.allRoots, input.cwd).resolvedPath
@@ -1166,7 +1164,6 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Fetching ${input.url}`, detail: input.url };
     },
     async execute(input, ctx) {
-      assertNoUnconsumedSecretRefs(input, 'fetch tool input');
       const limit = input.timeoutMs === undefined ? undefined : AbortSignal.timeout(input.timeoutMs);
       const signal = limit ? AbortSignal.any([ctx.signal, limit]) : ctx.signal;
       const progress = ctx.onProgress && paceProgress(ctx.onProgress);
@@ -1211,7 +1208,6 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Searching web: ${firstChars(input.query, 64)}`, detail: input.query };
     },
     async execute(input, ctx) {
-      assertNoUnconsumedSecretRefs(input, 'web_search tool input');
       const limit = input.maxResults ?? 6;
       const { kind, service } = searchServiceFor(lookupSecret, input.query, limit);
       const cacheKey = `${kind}::${input.query.toLowerCase()}::${limit}`;
@@ -1417,7 +1413,6 @@ export function createBuiltinCoreTools(options?: {
       }
       const cmd = input.command?.trim();
       if (!cmd) return { ok: false, output: '', error: 'command is required when action="start"' };
-      assertNoUnconsumedSecretRefs(input, 'bg_exec tool input');
       const containment = resolveToolContainment(ctx, {
         requireSandbox: input.requireSandbox,
         isolateNetwork: input.isolateNetwork,
@@ -1451,7 +1446,7 @@ export function createBuiltinCoreTools(options?: {
       let wrapped: ReturnType<typeof wrapContainedCommand>;
       let hasRunOut: ReturnType<typeof watchMemory>;
       let mark: ProgramMark;
-      let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
+      let started: WithOutputs<BackgroundProcessRecord['proc']>;
       try {
         wrapped = await afterAskingGit(() => wrapContainedCommand(resolveShellCommandArgv(cmd), {
           cwd: safeCwd,
@@ -1479,12 +1474,12 @@ export function createBuiltinCoreTools(options?: {
         servers?.addTo(commandEnv, wrapped);
         hasRunOut = watchMemory();
         mark = markForCommand(wrapped);
-        proc = startIn(safeCwd, () => startExpendable(() => startMarked(mark, (descriptors) => Bun.spawn([...wrapped.cmd], {
+        started = startWithOutputs((stdout, stderr) => startIn(safeCwd, () => startExpendable(() => startMarked(mark, (descriptors) => Bun.spawn([...wrapped.cmd], {
           cwd: safeCwd,
           env: { ...commandEnv, ...mark },
-          stdio: ['ignore', 'pipe', 'pipe', ...descriptors],
+          stdio: ['ignore', stdout, stderr, ...descriptors],
           detached: true,
-        }))));
+        })))));
       } catch (err) {
         release?.();
         void hearPushes?.();
@@ -1499,6 +1494,7 @@ export function createBuiltinCoreTools(options?: {
         }
         throw err;
       }
+      const { proc } = started;
       const streamAbort = new AbortController();
       const place = privateTmpDir === undefined ? undefined : { folder: privateTmpDir, shownAs: wrapped.sandboxedWithBwrap ? '/tmp' : privateTmpDir };
       const output = new JoinedOutput(MAX_BACKGROUND_OUTPUT_BYTES, place);
@@ -1527,7 +1523,7 @@ export function createBuiltinCoreTools(options?: {
         await output.endOf(index);
         return left;
       };
-      const drainPromise = Promise.all([proc.stdout, proc.stderr].map(pump));
+      const drainPromise = Promise.all([started.stdout, started.stderr].map(pump));
       void proc.exited.then(async (code) => {
         hasFinished(mark);
         servers?.end();
@@ -1699,8 +1695,8 @@ export function createBuiltinCoreTools(options?: {
     delegateTool as CoreToolDefinition,
     delegateWaitTool as CoreToolDefinition,
   ];
-  if (options?.secretRefStore) {
-    coreTools.push(createRequestUserSecretTool(options.secretRefStore) as CoreToolDefinition);
+  if (options?.secretPrompts) {
+    coreTools.push(createRequestUserSecretTool(options.secretPrompts) as CoreToolDefinition);
   }
   return coreTools;
 }

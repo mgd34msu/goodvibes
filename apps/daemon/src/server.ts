@@ -13,10 +13,12 @@ import {
   MAY_ONLY,
   notAllowed,
   PLUGIN_LOGGED,
+  PLUGIN_STATUS,
   PROGRAM_NAMES,
   SCHEDULES_AND_WATCHERS,
   unrefTimer,
   type DriverId,
+  type PluginStep,
   type ProjectRecord,
   type SessionRecord,
 } from '@goodvibes/contracts';
@@ -45,6 +47,7 @@ import {
   isDriverAllowedByManagedPolicy,
   loadAllActiveCalibrationRecords,
   loadManagedPolicy,
+  notInManagedPolicy,
   parseManagedPolicyObject,
   PolicyGate,
   stripCalibratedBands,
@@ -277,9 +280,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         : loadManagedPolicy();
   const allowThirdPartyPlugins = managedPolicy?.limits?.allowThirdPartyPlugins !== false;
   if (managedPolicy?.limits?.allowRemoteAccess === false && !isLoopbackHostName(host)) {
-    throw new Error(
-      `Managed policy (${managedPolicy.organization}) prohibits remote access; refusing non-loopback bind host "${host}".`,
-    );
+    throw new Error(`${notInManagedPolicy(managedPolicy, 'remote access')} GoodVibes can't listen on "${host}" here, only on an address of the computer itself, such as 127.0.0.1.`);
   }
   const hasOsContainment = (): boolean | Promise<boolean> => untilSandboxIsKnown()?.then(hasOsContainmentBackend) ?? hasOsContainmentBackend();
   const assertDriverAllowedByManagedPolicy = (driverId: DriverId): void => {
@@ -287,7 +288,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       const nameOf = (id: DriverId): string => (id === 'native' ? "GoodVibes' own agent" : PROGRAM_NAMES[id]);
       const allowed = managedPolicy?.limits?.allowedDrivers?.map(nameOf) ?? [];
       throw new Error(
-        `The managed policy of this computer (${managedPolicy!.organization}) does not allow ${nameOf(driverId)}. It allows ${allowed.length > 0 ? new Intl.ListFormat('en').format(allowed) : 'no agent at all'}.`,
+        `${notInManagedPolicy(managedPolicy, nameOf(driverId))} It allows ${allowed.length > 0 ? new Intl.ListFormat('en').format(allowed) : 'no agent at all'}.`,
       );
     }
   };
@@ -510,6 +511,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const openVault = (wait?: KeychainWait): Promise<EncryptedSecretsStore> => EncryptedSecretsStore.open(dataDir, {
       keychainRunner: createContainedKeychainRunner(),
       needsKeyAtEveryStart: true,
+      writesAside: true,
       ...(options.keyStorage !== undefined ? { keyStorage: options.keyStorage } : {}),
       ...(wait ? { wait } : {}),
     });
@@ -735,7 +737,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const registry = new ModuleRegistry(sink, {
       toolBridge: {
         hasTool: (name) => tools.get(name) !== undefined,
-        registerTool: (tool) => tools.registerModuleTool(tool),
+        registerTool: (tool) => tools.registerModuleTool({ ...tool, execute: (input, ctx) => secrets.following(() => tool.execute(input, ctx)) }),
         unregisterTool: (name) => { tools.unregister(name); },
       },
       outboxBridge: {
@@ -762,6 +764,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         },
         unregisterRoute: (method, path) => { registeredModuleHttpRoutes.delete(`${method} ${path}`); },
       },
+      untilKept: (run) => secrets.following(run),
       onListChanged: (list) => {
         if (live.daemonStopped) return;
         if (list === 'watchers') copiedHome.changed();
@@ -1093,13 +1096,16 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         });
       },
       onPluginSettled: (pluginId) => {
-        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'loaded', pluginId, timestamp: clockNow() });
+        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'loaded' satisfies PluginStep, pluginId, timestamp: clockNow() });
       },
       onPluginWaits: (pluginId) => {
-        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'loading', pluginId, timestamp: clockNow() });
+        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'loading' satisfies PluginStep, pluginId, timestamp: clockNow() });
       },
       onPluginEnded: (pluginId) => {
-        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'ended', pluginId, timestamp: clockNow() });
+        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'ended' satisfies PluginStep, pluginId, timestamp: clockNow() });
+      },
+      onPluginStatus: (plugin) => {
+        auth.broadcastCustomEvent({ type: PLUGIN_STATUS, plugin, timestamp: clockNow() }, { adminOnly: true });
       },
       onNewLogLine: (pluginId) => {
         auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId, timestamp: clockNow() }, { adminOnly: true });
@@ -1556,7 +1562,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     if (!options.checkStartOnly) await carryHomeAssistantAddress(sink.db, secrets);
     const github = new GitHubForgeService({
       secretResolver: (k) => secrets.resolveRef(k),
-      savedKeys: { get: (k) => secrets.resolveRef(k, {}), isSaved: (k) => secrets.has(k) },
+      savedKeys: { get: (k) => secrets.resolveRef(k, {}), isSaved: (k) => secrets.has(k), outsideKey: (k) => secrets.outsideKey(k, {}) },
       forgeAddresses: () => forgeAddresses(secrets),
       requireOsContainment: () => policy.requiresOsContainment(),
     });
@@ -2193,11 +2199,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           logProblem('The packages of earlier versions are removed after the next start', err, dataDir);
         }
         // Until now the version before could have come back, and it still needed these.
-        try {
-          formerKeys.removeOthers();
-        } catch (err) {
+        formerKeys.removeOthers().catch((err: unknown) => {
           logProblem('The keys that are no longer used are removed after the next start', err, dataDir);
-        }
+        });
         try {
           new DecisionModel(sink, secrets).dropFormerKeys();
         } catch (err) {

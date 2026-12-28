@@ -4,6 +4,7 @@ import { Smartphone } from 'lucide-react';
 import {
   aboutRemovingDevice, removeDevice, renameDevice, rightsLine, type GoodVibesClient, type PairedDevice, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
+import { letMakePasskey, PASSKEY_WORDS } from '@goodvibes/client-runtime/own-keys';
 import { usePlaceState } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -89,7 +90,10 @@ export function PairedDevices({ client, call, list, onNotify }: {
               . {rightsLine(device.scopes)}
             </span>
           </span>
-          <span className="gv-row" style={{ flexShrink: 0 }}>
+          <span className="gv-row-wrap" style={{ justifyContent: 'flex-end' }}>
+            {!isOnlyOwn && (
+              <button type="button" className="gv-btn" disabled={isBusy} onClick={() => void act(() => letMakePasskey(call, device))}>{PASSKEY_WORDS.letMake}</button>
+            )}
             <button type="button" className="gv-btn" disabled={isBusy} onClick={() => setNaming({ id: device.id, name: device.name })}>Rename</button>
             <button type="button" className="gv-btn" disabled={isBusy} onClick={() => setRemoving(device)}>Remove</button>
           </span>

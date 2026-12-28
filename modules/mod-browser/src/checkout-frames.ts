@@ -2,7 +2,7 @@
 import { firstChars } from '@goodvibes/contracts';
 import { KEPT_TEXT_CHARS } from './controller-actions.ts';
 import type { BrowserControllerHost, PlacedFrame } from './controller-host.ts';
-import { isCardFrame, isFrameSeen, readOtherFrames, readPageScript } from './frames.ts';
+import { isCardFrame, isFrameSeen, readOtherFrames } from './frames.ts';
 import { checkoutAsks, hasField, type CheckoutAsk } from './order-submission.ts';
 import { isCardFieldControl } from './snapshot.ts';
 
@@ -35,7 +35,7 @@ export async function readCheckoutFrames(host: BrowserControllerHost, pageId: st
   const { page, cdp } = host.requireCdp(pageId);
   const mark = host.cardMarks.get(pageId);
   const known = [...host.controlFrames.get(pageId) ?? []].map(([ref, placed]) => ({ ref, key: keyOf(placed) }));
-  const read = await readOtherFrames(host, cdp, pageId, readPageScript());
+  const read = await readOtherFrames(host, cdp, pageId, { forPurchase: true });
   const holdsCard = async ({ address }: PlacedFrame): Promise<boolean> => {
     if (mark === undefined) return false;
     const { evalRes } = await host.evaluateInIsolatedWorld(cdp, isCardFrame(mark), address);

@@ -60,14 +60,43 @@ export function isRelativePath(path: string): boolean {
     && !/^file:\/\//i.test(trimmed);
 }
 
+/**
+ * The sign that keeps a path out of an allow rule. `[`, `$` and a backtick are part of a name where something of exactly that
+ * name is there, as with `src/app/[slug]`; anywhere else the path may be meant as a pattern or a variable.
+ */
+export function signInTheWay(rawPrefix: string, ruleWorkspaceRoot: string | undefined, homeDir: string): string | undefined {
+  const trimmed = rawPrefix.trim();
+  const [wildcard] = /[*?]/.exec(trimmed) ?? [];
+  if (wildcard !== undefined) return wildcard;
+  // The home folder by its variable
+  if (/^\$(?:HOME|\{HOME\})(?:\/|$)/.test(trimmed)) return '$';
+  // The home folder of another account
+  if (/^~[^/\\]/.test(trimmed)) return '~';
+  if (!/[[$`]/.test(trimmed)) return undefined;
+  const path = normalizeCandidatePath(trimmed, ruleWorkspaceRoot ?? '/', homeDir) ?? trimmed;
+  const last = Math.max(path.lastIndexOf('['), path.lastIndexOf('$'), path.lastIndexOf('`'));
+  const end = path.slice(last).search(/[\\/]/);
+  return isThere(end < 0 ? path : path.slice(0, last + end)) ? undefined : path[last];
+}
+
+function isThere(path: string): boolean {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/** With `isSaved` it was looked at when it was saved, and what is there by now doesn't matter. */
 export function validateAllowPathPrefix(
   rawPrefix: string,
   ruleWorkspaceRoot: string | undefined,
   scope: ApprovalScope,
   homeDir: string,
+  isSaved = false,
 ): { readonly ok: true; readonly lexPrefix: string; readonly realPrefix: string } | { readonly ok: false } {
   const trimmed = rawPrefix.trim();
-  if (!trimmed || /[*?[$`]/.test(trimmed)) return { ok: false };
+  if (!trimmed || (isSaved ? /[*?]|^\$/.test(trimmed) : signInTheWay(trimmed, ruleWorkspaceRoot, homeDir) !== undefined)) return { ok: false };
   // Fail closed on Windows drive/system roots and UNC/device paths across all host platforms.
   if (matchesForbiddenSystemPath(trimmed, true)) return { ok: false };
   const isRelative = isRelativePath(trimmed);
@@ -738,7 +767,7 @@ export function matchRulesFromList<
     }
     if (rule.pathPrefix) {
       if (rule.action === 'allow') {
-        const validated = validateAllowPathPrefix(prefixThere(rule, req, homeDir), rule.workspaceRoot, rule.scope, homeDir);
+        const validated = validateAllowPathPrefix(prefixThere(rule, req, homeDir), rule.workspaceRoot, rule.scope, homeDir, true);
         if (!validated.ok) continue;
         const { lexPrefix, realPrefix: normPrefix } = validated;
         // An answer the user kept is for the file with that real path, by whatever name: not for the one a link in its place

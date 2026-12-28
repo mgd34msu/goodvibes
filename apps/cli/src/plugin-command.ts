@@ -3,9 +3,9 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, s
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { StoppedCallError, whyNotDone } from '@goodvibes/client-runtime';
-import { panelWithRows, pluginStateLabel, pluginStateSentence, type PanelRowsAnswer, type PanelTablePart } from '@goodvibes/contracts';
+import { newerOnesDownLine, panelWithRows, pluginStateLabel, pluginStateSentence, type PanelRowsAnswer, type PanelTablePart } from '@goodvibes/contracts';
 import { acquireHomeSingleWriterLock } from '@goodvibes/kernel';
-import { loadManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
+import { loadManagedPolicy, notInManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import type { DnsLookupFn, pinnedHttpRequestAnyAddress } from '@goodvibes/sandbox';
 import {
   type BundleKind,
@@ -38,6 +38,7 @@ import {
   type PluginPanelMetric,
   type PluginPanelProgress,
   type PluginPanelTab,
+  type VerifiedBundle,
 } from '@goodvibes/tools-core';
 import {
   buildPluginPackage,
@@ -369,6 +370,8 @@ export interface PluginReloadSummary {
   readonly activeCount?: number | undefined;
   readonly failedCount: number;
   readonly quarantinedCount: number;
+  /** Says how many of them run in their older versions. */
+  readonly newerDown?: string | undefined;
   readonly detail?: string | undefined;
 }
 
@@ -396,6 +399,7 @@ export function summarizePluginsReloadResponse(res: Record<string, unknown>): Pl
       activeCount,
       failedCount,
       quarantinedCount,
+      newerDown: newerOnesDownLine(plugins),
       ...(detail ? { detail } : {}),
     };
   }
@@ -415,10 +419,11 @@ export function summarizePluginsReloadResponse(res: Record<string, unknown>): Pl
 }
 
 /** What became of the plugins when they were loaded again. */
-export function reloadedPluginsLine({ count, failedCount, quarantinedCount, detail }: PluginReloadSummary): string {
+export function reloadedPluginsLine({ count, failedCount, quarantinedCount, newerDown, detail }: PluginReloadSummary): string {
   const running = count === undefined ? 'The plugins were loaded again.' : count === 1 ? '1 plugin runs again.' : `${count} plugins run again.`;
   return [
     running,
+    newerDown,
     failedCount > 0 ? `${failedCount} didn't start.` : undefined,
     quarantinedCount > 0 ? `${quarantinedCount} held back.` : undefined,
     detail,
@@ -545,11 +550,11 @@ export async function handlePluginSubcommand(input: {
 
   const enforceThirdPartyPluginsAllowed = (pluginId?: string): number | null => {
     if (managedPolicy?.limits?.allowThirdPartyPlugins === false) {
-      return emitError(`The managed policy of this computer (${managedPolicy.organization}) allows no plugins.`, 1, 'managed_policy_refusal');
+      return emitError(notInManagedPolicy(managedPolicy, 'any plugins'), 1, 'managed_policy_refusal');
     }
     if (pluginId && managedPolicy?.lockedSettings && (Object.hasOwn(managedPolicy.lockedSettings, 'plugins.allowed') || Object.hasOwn(managedPolicy.lockedSettings, 'plugins.allowlist'))) {
       const rawAllowlist = managedPolicy.lockedSettings['plugins.allowed'] ?? managedPolicy.lockedSettings['plugins.allowlist'];
-      const denyAllowlist = () => emitError(`The managed policy of this computer (${managedPolicy.organization}) does not allow the plugin "${pluginId}".`, 1, 'managed_policy_refusal');
+      const denyAllowlist = () => emitError(notInManagedPolicy(managedPolicy, `the plugin "${pluginId}"`), 1, 'managed_policy_refusal');
       if (!Array.isArray(rawAllowlist) || !rawAllowlist.every((entry): entry is string => typeof entry === 'string')) return denyAllowlist();
       const allowSet = new Set(rawAllowlist.map((entry) => entry.trim().toLowerCase()).filter((s) => s.length > 0));
       const { kind, bareId } = splitQualifiedTrustId(pluginId);
@@ -911,9 +916,11 @@ export async function handlePluginSubcommand(input: {
           ? { kind: 'url', location: refLoc, sha256 }
           : { kind: 'file', location: resolve(cwd, refLoc), sha256 };
 
+      let arrived: VerifiedBundle | undefined;
       try {
-        const verified = await stoppable('the plugin', (stop) => fetchAndVerifyBundle(source, { stop, dnsLookupFn: input.dnsLookupFn }));
-        const unpacked = unpackBundleArchive(verified.bytes);
+        const verified = await stoppable('the plugin', (stop) => fetchAndVerifyBundle(source, { ecosystemDir, stop, dnsLookupFn: input.dnsLookupFn }));
+        arrived = verified;
+        const unpacked = unpackBundleArchive(verified);
         const qualifiedBundleId = `${unpacked.manifest.kind}:${unpacked.manifest.id}`;
         const allowlistRefusal = enforceThirdPartyPluginsAllowed(qualifiedBundleId);
         if (allowlistRefusal !== null) return allowlistRefusal;
@@ -947,6 +954,8 @@ export async function handlePluginSubcommand(input: {
       } catch (err) {
         const isPin = err instanceof BundlePinRefusal;
         return emitNotDone('Nothing was installed', err, isPin ? 'pin_refusal' : 'install_failed', isPin ? 2 : 1);
+      } finally {
+        arrived?.close();
       }
     }
 

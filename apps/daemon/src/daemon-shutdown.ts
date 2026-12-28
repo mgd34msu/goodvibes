@@ -381,6 +381,7 @@ export function createDaemonStopper(deps: {
       try { decisionLog[Symbol.dispose](); } catch { /* ignore */ }
       cleanupRefs.decisionLog = null;
       await pluginsSaved();
+      await secrets.allWritten();
       try { await sink.closeAsync(); } catch { /* ignore */ }
       cleanupRefs.projectPlaces?.stop();
       try { secrets.dispose(); } catch { /* ignore */ }
@@ -552,6 +553,7 @@ export async function cleanupFailedStartup(deps: {
   try { await cleanupRefs.registry?.disposeAll(); } catch { /* ignore */ }
   try { cleanupRefs.decisionLog?.[Symbol.dispose](); } catch { /* ignore */ }
   await pluginsSaved?.();
+  await cleanupRefs.secrets?.allWritten();
   try { cleanupRefs.sink?.close(); } catch { /* ignore */ }
   cleanupRefs.projectPlaces?.stop();
   try { cleanupRefs.secrets?.dispose(); } catch { /* ignore */ }

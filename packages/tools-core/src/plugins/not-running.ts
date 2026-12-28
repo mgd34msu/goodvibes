@@ -1,9 +1,11 @@
 /** Why an installed plugin, skill, hook pack or policy pack does not run. Every screen shows these sentences as they are. */
 import type { ResolvedPluginTrust } from './trust.ts';
 
+const asSentence = (text: string): string => (/[.!?]$/.test(text) ? text : `${text}.`);
+
 export const UNLOADED = 'It was stopped. It runs again when you load it, load all plugins again or start the service again.';
 export const SAVING = 'It was stopped, and is still saving what it wants to keep.';
-export const ALL_REFUSED_BY_POLICY = 'The managed policy of this computer allows no plugins.';
+export const ALL_REFUSED_BY_POLICY = 'The managed policy of this computer does not allow any plugins.';
 export const REFUSED_BY_POLICY = 'The managed policy of this computer does not allow it.';
 export const FOLDER_ELSEWHERE = 'Its folder is not in the folder for installed plugins. Install it again.';
 
@@ -22,11 +24,9 @@ export const OLDER_SAVES = 'It begins when the version before it has saved what 
 export const SAVES_FIRST = 'It goes on running when it has saved what it wants to keep.';
 export const STOPPED_STARTING = 'It was stopped while it was starting.';
 export const WAITS_FOR_ANSWER = 'It asks you something before it begins, and waits for your answer.';
-export const oldOneRuns = (why: string): string => `The new version did not start, so the one before it goes on running: ${why}`;
+export const oldOneRuns = (why: string): string => `The new version did not start, so the one before it goes on running: ${asSentence(why)}`;
 export const noneRuns = (why: string, whyNotOlder: string): string =>
   `The new version did not start: ${asSentence(why)} The one before it did not start again: ${asSentence(whyNotOlder)}`;
-
-const asSentence = (text: string): string => (/[.!?]$/.test(text) ? text : `${text}.`);
 
 /** For one that may not run at all with the trust it has. */
 export function notTrusted({ unappliedTier }: Pick<ResolvedPluginTrust, 'unappliedTier'>): string {

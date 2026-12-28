@@ -1,4 +1,4 @@
-import { closeSync, constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, type BigIntStats, type Dirent } from 'node:fs';
+import { closeSync, constants, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, type BigIntStats, type Dirent, type Stats } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { isGitDir } from './git-dir.ts';
@@ -14,6 +14,8 @@ export interface GitFolder {
   readonly writable: boolean;
   /** Hooks, settings and what leads to them: not even writable if the folder is. */
   readonly fixed: readonly string[];
+  /** Those of them that are links. Nothing takes their place, but what they lead to outside of the folder is as open as it would be without them. */
+  readonly links: readonly string[];
   /** Would lead Git to other hooks and settings, so nothing of this name is there any more once the command has ended. */
   readonly missing: readonly string[];
   /** Folders on the way to a fixed file: they must not be moved away either. */
@@ -45,19 +47,22 @@ export interface Submodule extends GitFolder {
   readonly folders: readonly string[];
   readonly files: readonly string[];
   readonly mode: number;
-  /** Another one as soon as something is made, renamed or deleted directly in it, or its permissions change. */
-  readonly stamp: string;
+  /** What was known about the folder itself, see `isUnchanged`. */
+  readonly then: Stats;
 }
 
-/** What is closed in a writable Git folder with Bubblewrap, whether it is there or not. What is `missing` goes when the command has ended. */
+/**
+ * What is closed in a writable Git folder with Bubblewrap, whether it is there or not. What is `missing` goes when the command has
+ * ended. Nothing can be mounted on the links, so there the helper sees to it that they stay.
+ */
 export const closedByMounts = (git: GitFolder): readonly string[] => [...git.fixed, ...(git.rebase ? [git.rebase] : [])];
 
-/** The same with Landlock and on macOS. What is `missing` can't be made there. */
+/** The same with Landlock and on macOS, besides the links. What is `missing` can't be made there. */
 export const closedIn = (git: GitFolder): readonly string[] => [...closedByMounts(git), ...git.missing];
 
 /** The names directly in a Git folder that a command must not make or change there. */
 export const closedNamesIn = (git: GitFolder): readonly string[] =>
-  [...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path));
+  [...git.fixed, ...git.links, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path));
 
 /** The folder with the worktrees of a repository. Each one has a folder of its own in there. */
 export const worktreesOf = (git: Pick<GitFolder, 'path'>): string => join(git.path, 'worktrees');
@@ -75,7 +80,7 @@ export const settingsFileOf = (git: GitFolder): string => join(git.path, 'config
  */
 export function gitFolderView(git: GitFolder): { readonly mounts: readonly Mount[]; readonly watched: readonly WatchedFolder[] } {
   const never = new Map<string, Set<string>>([[git.path, new Set(['worktrees', ...(git.rebase ? [basename(git.rebase)] : [])])]]);
-  for (const path of git.fixed) never.set(dirname(path), (never.get(dirname(path)) ?? new Set()).add(basename(path)));
+  for (const path of [...git.fixed, ...git.links]) never.set(dirname(path), (never.get(dirname(path)) ?? new Set()).add(basename(path)));
   const bind = (path: string): Mount => ({ kind: 'bind', source: path, path, folder: true });
   const mounts: Mount[] = [];
   for (const [folder, names] of never) {
@@ -103,18 +108,27 @@ export const closedInOther = (folder: string): readonly string[] => CLOSED_IN_OT
  * of its own. What isn't there can't be. So the helper sees to it that nothing gets such a name, and deletes at once what the
  * command makes there all the same: `missing`, all of it for worktrees that the command can't change. `others` are their folders.
  */
-export function freeGitFolder(git: GitFolder, others: readonly string[]): FreeGitFolder {
+export function freeGitFolder(git: GitFolder | Submodule, others: readonly string[]): FreeGitFolder {
+  const known = others.length === 0 ? knownFree.get(git) : undefined;
+  if (known) return known;
   const closed = [...closedByMounts(git), ...others.flatMap(closedInOther)];
   const isThere = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
-  return {
+  const never = [...closed, ...git.links];
+  const folders = [...new Set(never.map((path) => dirname(path)))];
+  const free: FreeGitFolder = {
     path: git.path,
-    watched: [...new Set(closed.map((path) => dirname(path)))].map((folder) => (
-      { seenAt: folder, target: folder, isFree: true, never: closed.flatMap((path) => (dirname(path) === folder ? [basename(path)] : [])) }
+    watched: folders.map((folder) => (
+      { seenAt: folder, target: folder, isFree: true, never: never.flatMap((path) => (dirname(path) === folder ? [basename(path)] : [])) }
     )),
     fixed: closed.filter(isThere),
     missing: closed.filter((path) => !isThere(path)),
   };
+  // A submodule is described anew when something has come or gone directly in it.
+  if ('then' in git && others.length === 0 && folders.every((folder) => folder === git.path)) knownFree.set(git, free);
+  return free;
 }
+
+const knownFree = new WeakMap<GitFolder, FreeGitFolder>();
 
 export interface FreeGitFolder {
   readonly path: string;
@@ -342,11 +356,17 @@ export function repositoryAround(folder: string): Repository & { readonly top: s
 /** What has only just been written can change once more without its times telling. */
 const TIMES_APART_MS = 2000;
 const stampOf = (st: BigIntStats): string => `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
-const isSettled = (st: BigIntStats): boolean => Number(st.ctimeNs / 1_000_000n) + TIMES_APART_MS < Date.now();
-/** Another one as soon as something is made, renamed or deleted directly in this folder. Undefined where that can't be told. */
-export function settledStamp(folder: string): string | undefined {
-  const st = lstatSync(folder, { bigint: true, throwIfNoEntry: false });
-  return st && isSettled(st) ? stampOf(st) : undefined;
+const isSettled = (st: BigIntStats | Stats): boolean => Number(st.ctimeMs) + TIMES_APART_MS < Date.now();
+/**
+ * Not any more as soon as something is made, renamed or deleted directly in a folder, a file is written, or its permissions change.
+ * This is asked about thousands at a time, and whole numbers of any size would take half as long again.
+ */
+export const isUnchanged = (now: Stats, then: Stats): boolean =>
+  now.ctimeMs === then.ctimeMs && now.mtimeMs === then.mtimeMs && now.ino === then.ino && now.size === then.size && now.dev === then.dev;
+/** For `isUnchanged` later on. Undefined where that couldn't be told. */
+export function settledStats(path: string): Stats | undefined {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  return st && isSettled(st) ? st : undefined;
 }
 const knownFiles = new Map<string, { readonly stamp: string; readonly files: string | null }>();
 
@@ -369,12 +389,15 @@ function namedFilesOf(own: string): string | null | undefined {
   return files;
 }
 
-/** The Git folder of a submodule, if a command may write to it: its files lie where the command may write as well. */
+/**
+ * The Git folder of a submodule, if a command may write to it: its files lie where the command may write as well. If their folder is
+ * gone, Git makes it again.
+ */
 function submodule(own: string, files: string | null, isWritable: (files: string) => boolean): GitFolder | null {
   if (files === null || !isWritable(files)) return null;
-  const top = realpathSync(files);
-  const fixed = isWritable(top) && isGitFolder(own) ? fixedParts(own, own) : null;
-  return fixed && { path: own, top, writable: true, fixed, missing: [join(own, 'commondir')], onTheWay: [], isInFixed: true };
+  const top = resolveRealOrParent(files);
+  const closed = isWritable(top) && isGitFolder(own) ? fixedParts(own, own) : null;
+  return closed && { path: own, top, writable: true, ...closed, missing: [join(own, 'commondir')], onTheWay: [], isInFixed: true };
 }
 
 /** The Git folder of the submodule that a real path belongs to, in the Git folder of a repository. */
@@ -406,35 +429,39 @@ function submoduleAt(project: string, path: string, isWritable: (files: string) 
 
 /** What is known about the Git folder of a submodule, for as long as neither its settings nor the folder itself changes. */
 interface KnownSubmodule {
-  readonly stamp: string;
+  readonly settings: Stats;
+  readonly folder: Stats;
+  /** Where its files should be, and the folder that this lies in. */
   readonly files: string | null;
-  /** That of the folder, and its permissions. */
-  readonly own: string;
-  readonly mode: number;
-  /** Once a command could write there. `above` is the real path of the folder that its files lie in. */
-  found?: { readonly above: string; readonly git: Submodule | null } | undefined;
+  readonly filesIn: string;
+  /**
+   * Once a command could write there. `above` is the real path of the folder that its files lie in, and `then` what was known about
+   * that one: as long as that is unchanged, no link has taken their place.
+   */
+  found?: { readonly above: string; readonly git: Submodule; readonly then: Stats | undefined } | undefined;
 }
 
 const knownSubmodules = new Map<string, KnownSubmodule>();
 
 /** Undefined for a folder without settings. */
 function knownSubmodule(own: string): KnownSubmodule | undefined {
-  const settings = lstatSync(join(own, 'config'), { bigint: true, throwIfNoEntry: false });
-  if (!settings?.isFile()) return undefined;
-  const folder = lstatSync(own, { bigint: true });
-  const stamp = `${stampOf(settings)} ${stampOf(folder)}`;
+  const settings = lstatSync(`${own}/config`, { throwIfNoEntry: false });
+  if (!settings) return undefined;
+  const folder = lstatSync(own);
   const last = knownSubmodules.get(own);
-  if (last?.stamp === stamp) return last;
-  const known: KnownSubmodule = { stamp, files: filesBySettings(own), own: stampOf(folder), mode: Number(folder.mode & 0o7777n) };
+  if (last && isUnchanged(settings, last.settings) && isUnchanged(folder, last.folder)) return last;
+  if (!settings.isFile()) return undefined;
+  const files = filesBySettings(own);
+  const known: KnownSubmodule = { settings, folder, files, filesIn: files === null ? '' : dirname(files) };
   if (isSettled(settings) && isSettled(folder) && !hasSeparateSettings(own)) knownSubmodules.set(own, known);
   else knownSubmodules.delete(own);
   return known;
 }
 
 /** Everything about it that doesn't depend on the command. */
-function describeSubmodule(project: string, path: string, top: string, { own, mode }: KnownSubmodule): Submodule | null {
-  const fixed = isGitFolder(path) ? fixedParts(path, path) : null;
-  if (!fixed) return null;
+function describeSubmodule(project: string, path: string, top: string, then: Stats): Submodule | null {
+  const closed = isGitFolder(path) ? fixedParts(path, path) : null;
+  if (!closed) return null;
   const [folders, files]: [string[], string[]] = [[], []];
   for (const entry of readdirSync(path, { withFileTypes: true })) {
     // Some file systems don't say in the list what an entry is.
@@ -442,37 +469,64 @@ function describeSubmodule(project: string, path: string, top: string, { own, mo
     if (kind?.isDirectory()) folders.push(entry.name);
     else if (kind?.isFile()) files.push(entry.name);
   }
-  return { project, path, top, writable: true, fixed, missing: [join(path, 'commondir')], onTheWay: [], isInFixed: true, folders, files, mode, stamp: own };
+  return { project, path, top, writable: true, ...closed, missing: [join(path, 'commondir')], onTheWay: [], isInFixed: true, folders, files, mode: then.mode & 0o7777, then };
 }
 
 /** What `hasChanged` goes by. */
-export type SubmoduleThen = Pick<Submodule, 'path' | 'stamp'>;
+export type SubmoduleThen = Pick<Submodule, 'path' | 'then'>;
 
 /** The submodule with this Git folder, as it is now. */
-export const submoduleNow = (path: string): SubmoduleThen => ({ path, stamp: stampOf(lstatSync(path, { bigint: true })) });
+export const submoduleNow = (path: string): SubmoduleThen => ({ path, then: lstatSync(path) });
 
 /** Whether anything was made, renamed or deleted directly in it since the command was prepared, or its permissions have changed. */
-export function hasChanged({ path, stamp }: SubmoduleThen): boolean {
+export function hasChanged({ path, then }: SubmoduleThen): boolean {
   try {
-    return stampOf(lstatSync(path, { bigint: true })) !== stamp;
+    return !isUnchanged(lstatSync(path), then);
   } catch {
     return true;
   }
 }
 
-/** The Git folders of the submodules, and of theirs, that a command may write to. */
-function submodulesOf(project: string, isWritable: (files: string) => boolean): readonly Submodule[] {
+/** Works something out about a list of submodules, and only once for as long as `submodulesOf` finds the same ones. */
+export function oncePerList<T>(work: (submodules: readonly Submodule[]) => T): (submodules: readonly Submodule[]) => T {
+  const known = new WeakMap<readonly Submodule[], { readonly result: T }>();
+  return (submodules) => {
+    let found = known.get(submodules);
+    if (!found) known.set(submodules, found = { result: work(submodules) });
+    return found.result;
+  };
+}
+
+/** Those of them that lie in a repository, or have a Git folder, of which this is so: the same list if that is all. */
+export function thoseIn(submodules: readonly Submodule[], isOpen: (path: string) => boolean): readonly Submodule[] {
+  const some = submodules.filter(({ project, path }) => isOpen(project) || isOpen(path));
+  return some.length === submodules.length ? submodules : some;
+}
+
+/** The last lists, the newest first. Two sessions can be at work in different folders. */
+let lastLists: readonly (readonly Submodule[])[] = [];
+
+/**
+ * The Git folders of the submodules, and of theirs, that a command may write to. As long as nothing has changed about any, it is the
+ * same list as before. `areAllWritable`: whether the command may write to everything in a folder.
+ */
+function submodulesOf(project: string, isWritable: (files: string) => boolean, areAllWritable: (folder: string) => boolean): readonly Submodule[] {
   const found: Submodule[] = [];
-  const realPath = remembered((folder: string): string => realpathSync(folder));
+  const folderNow = remembered((folder: string) => {
+    const above = resolveRealOrParent(folder);
+    return { above, now: settledStats(above) };
+  });
   /** Null if the command can't write to its files, or it can't be let in. */
   const ofCommand = (own: string, files: string, known: KnownSubmodule): Submodule | null => {
-    const [above, isFolder] = [realPath(dirname(files)), lstatSync(files).isDirectory()];
-    if (!isFolder || known.found?.above !== above) {
-      known.found = { above, git: describeSubmodule(project, own, realpathSync(files), known) };
+    const { above, now } = folderNow(known.filesIn);
+    const last = known.found?.above === above ? known.found : undefined;
+    let git = last?.git ?? null;
+    if (!last?.then || !now || !isUnchanged(now, last.then)) {
+      const isLink = lstatSync(files, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+      if (!git || isLink) git = describeSubmodule(project, own, isLink ? resolveRealOrParent(files) : join(above, basename(files)), known.folder);
+      // A link can lead somewhere else the next time, and what was missing may be there then.
+      known.found = isLink || !git ? undefined : { above, git, then: now };
     }
-    const { git } = known.found;
-    // A link can lead somewhere else the next time, and what was missing may be there then.
-    if (!isFolder || !git) known.found = undefined;
     return git && (git.top === files || isWritable(git.top)) ? git : null;
   };
   const look = (folder: string): void => {
@@ -484,7 +538,7 @@ function submodulesOf(project: string, isWritable: (files: string) => boolean): 
     }
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
-      const own = join(folder, entry.name);
+      const own = `${folder}/${entry.name}`;
       let mayHoldOthers = true;
       try {
         const known = knownSubmodule(own);
@@ -495,7 +549,7 @@ function submodulesOf(project: string, isWritable: (files: string) => boolean): 
         }
         if (known.files !== null) {
           // Its own submodules are among its files.
-          if (!isWritable(known.files)) continue;
+          if (!areAllWritable(known.filesIn) && !isWritable(known.files)) continue;
           const git = ofCommand(own, known.files, known);
           if (git) {
             found.push(git);
@@ -509,30 +563,55 @@ function submodulesOf(project: string, isWritable: (files: string) => boolean): 
     }
   };
   look(join(project, 'modules'));
-  return found;
+  if (found.length === 0) return found;
+  const same = lastLists.find((last) => last.length === found.length && last.every((git, i) => git === found[i])) ?? found;
+  lastLists = [same, ...lastLists.filter((last) => last !== same)].slice(0, 8);
+  return same;
 }
 
 /** What Git runs or follows, or null if it can't be made sure that it stays as it is. */
-function fixedParts(project: string, own: string): readonly string[] | null {
+function fixedParts(project: string, own: string): Pick<GitFolder, 'fixed' | 'links'> | null {
   try {
     const hooks = join(project, 'hooks');
     const config = join(project, 'config');
     const fixed = [hooks, config, ...(own === project ? [] : [join(own, 'commondir'), join(own, 'gitdir')])];
+    const isLink = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() === true;
     // What is missing is made empty: a command could put its own there. One of another session may be at work there now.
-    if (!existsSync(hooks)) changeIn(project, (folder) => folder.folder('hooks', 'make').close());
+    if (!existsSync(hooks) && !isLink(hooks)) changeIn(project, (folder) => folder.folder('hooks', 'make').close());
     const separateSettings = hasSeparateSettings(project);
     for (const each of new Set([project, own])) {
       const file = join(each, 'config.worktree');
       if (separateSettings && !existsSync(file)) changeIn(each, (folder) => closeSync(folder.open('config.worktree', constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666)));
-      if (existsSync(file)) fixed.push(file);
+      // As long as Git doesn't go by it, a link is as good as none: the command could make that one as well.
+      if (existsSync(file) && (separateSettings || !lstatSync(file).isSymbolicLink())) fixed.push(file);
     }
     // The submodules have hooks and settings of their own in there.
     if (existsSync(join(project, 'modules'))) fixed.push(join(project, 'modules'));
-    // A link could be replaced by something else.
-    return fixed.some((file) => lstatSync(file).isSymbolicLink()) ? null : fixed;
+    const linked = fixed.filter(isLink);
+    if (linked.length === 0) return { fixed, links: [] };
+    // People keep their hooks and settings elsewhere, but not what says which repository this is.
+    if (!linked.every((path) => path === hooks || path === config)) return null;
+    const all = [...new Set([...fixed, ...linked.flatMap((link) => leadsThrough(link, project))])];
+    return { fixed: all.filter((path) => !isLink(path)), links: all.filter(isLink) };
   } catch {
     return null;
   }
+}
+
+/** The entries of a Git folder that a link in there leads through. With another one in the place of any, it would lead elsewhere. */
+function leadsThrough(link: string, project: string): readonly string[] {
+  const found: string[] = [];
+  let path = link;
+  // Nobody follows more links than that.
+  for (let hops = 0; hops < 40; hops += 1) {
+    if (isPathStrictlyInside(path, project)) found.push(join(project, path.slice(project.length + 1).split('/')[0] ?? ''));
+    const names = path.split('/');
+    const upTo = (i: number): string => names.slice(0, i + 1).join('/');
+    const at = names.findIndex((_, i) => i > 0 && lstatSync(upTo(i), { throwIfNoEntry: false })?.isSymbolicLink());
+    if (at < 0) break;
+    path = resolve(dirname(upTo(at)), readlinkSync(upTo(at)), ...names.slice(at + 1));
+  }
+  return found.filter((entry) => lstatSync(entry, { throwIfNoEntry: false }));
 }
 
 /** Whether the Git folder lies among the files at `top`, or says itself that it belongs to them. Else only the `.git` there says so. */
@@ -551,7 +630,8 @@ export function gitFoldersToShow(
   isTold = true,
 ): { readonly folders: readonly string[]; readonly fixed: readonly string[] } {
   if (isTold && isGitFolderOf(top, commonDir)) return { folders: [], fixed: [] };
-  return { folders: [...new Set([commonDir, gitDir])], fixed: fixedParts(commonDir, gitDir) ?? [] };
+  const found = fixedParts(commonDir, gitDir);
+  return { folders: [...new Set([commonDir, gitDir])], fixed: found?.links.length === 0 ? found.fixed : [] };
 }
 
 /** Whether Git keeps any of some files. It counts as long as the index has this stamp, and only for a moment when a change might not tell. */
@@ -652,9 +732,10 @@ export function gitAccessFor(options: {
   const roots = [...real(options.writable), ...readOnlyRoots];
   const isShown = (path: string): boolean => roots.some((root) => isPathAtOrInside(path, root));
   const folders = new Map<string, GitFolder>();
-  const submodules = new Map<string, Submodule>();
+  const listsOfSubmodules: (readonly Submodule[])[] = [];
   const around = new Set<string>();
   const isWritable = (path: string): boolean => isShown(path) && !readOnlyRoots.some((other) => isPathAtOrInside(path, other));
+  const areAllWritable = remembered((folder) => isWritable(folder) && !readOnlyRoots.some((other) => isPathStrictlyInside(other, folder)));
   for (const root of roots) {
     const mayFollow = (own: string): boolean =>
       options.mayShow !== undefined && ((options.open ?? []).some((folder) => isPathAtOrInside(own, folder)) || isTrustedByPerson(root));
@@ -672,24 +753,26 @@ export function gitAccessFor(options: {
       around.add(top);
     }
     if (isShown(git.project) || folders.get(git.project)?.writable) continue;
-    const fixed = isWritable(root) ? fixedParts(git.project, git.own) : null;
+    const closed = isWritable(root) ? fixedParts(git.project, git.own) : null;
     // A worktree has the Git folders of its submodules in its own one, which is open already.
     const { project } = git;
-    const hasSubmodules = git.own === project && fixed?.includes(join(project, 'modules'));
+    const hasSubmodules = git.own === project && closed?.fixed.includes(join(project, 'modules'));
     const isAsked = hasSubmodules && options.asksAboutSubmodules?.();
     folders.set(git.project, {
       path: git.project,
       top,
-      writable: fixed !== null,
-      fixed: fixed ?? [],
+      writable: closed !== null,
+      ...(closed ?? { fixed: [], links: [] }),
       missing: [join(git.project, 'commondir')],
       onTheWay: git.own === git.project ? [] : [dirname(git.own), git.own],
       rebase: git.own === git.project ? undefined : join(git.project, 'rebase-merge'),
       pointer: git.pointer,
       submoduleAt: isAsked ? (path) => submoduleAt(project, path, isWritable) : undefined,
     });
-    if (hasSubmodules && !isAsked) for (const each of submodulesOf(project, isWritable)) submodules.set(each.path, each);
+    if (hasSubmodules && !isAsked) listsOfSubmodules.push(submodulesOf(project, isWritable, areAllWritable));
   }
+  const [first = [], ...others] = listsOfSubmodules.filter((list) => list.length > 0);
+  const submodules = others.length === 0 ? first : [...new Map([first, ...others].flat().map((each) => [each.path, each])).values()];
   // One that a command works in is a repository of its own as well.
-  return { folders: [...folders.values()].filter(({ path }) => !submodules.has(path)), submodules: [...submodules.values()], around: [...around] };
+  return { folders: [...folders.values()].filter(({ path }) => !submodules.some((each) => each.path === path)), submodules, around: [...around] };
 }

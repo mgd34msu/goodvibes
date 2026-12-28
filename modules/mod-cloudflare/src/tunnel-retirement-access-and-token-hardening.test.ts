@@ -450,7 +450,7 @@ describe('Cloudflare tunnel retirement, post-commit isolation, Access app/policy
           domain: 'old.example.com',
         },
       }),
-    ).rejects.toThrow(/does not match target domain/i);
+    ).rejects.toMatchObject({ code: 'CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH' });
 
     // 4. D3-24: validateAccessPolicyInput rejects identity rules in exclude/require for non_identity AND bad precedence
     expect(() =>
@@ -541,7 +541,7 @@ describe('Cloudflare tunnel retirement, post-commit isolation, Access app/policy
           madeNames: new Set(['Prior 1', 'Prior 2', 'Unwanted New']),
         },
       ),
-    ).rejects.toThrow(/Failed to fully restore/i);
+    ).rejects.toMatchObject({ code: 'CLOUDFLARE_ACCESS_RESTORE_FAILED' });
 
     // pol_2 was STILL restored, pol_new was STILL deleted, and prior pol_1 was NOT mistakenly deleted!
     // The user's own policies, also one made in the meantime, were not touched.

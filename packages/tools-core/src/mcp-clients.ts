@@ -22,7 +22,7 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   readJsonLine,
-  removeIfPossible,
+  removeTemporary,
   resolvePathThroughSymlinks,
   resolveSafeServiceDestination,
   signalCommand,
@@ -98,7 +98,6 @@ import {
 import { readToolList, type RawMcpTool, type ToolList } from './mcp/listed-tools.ts';
 import { readMcpResource, readMcpToolResult, type McpToolResult } from './mcp/tool-result.ts';
 import { describeMcpProgress, paceProgress, type CallProgress } from './mcp/progress.ts';
-import { assertNoUnconsumedSecretRefs } from './secret-ref-store.ts';
 
 export {
   buildMcpToolInfos,
@@ -840,14 +839,11 @@ function buildCoreTools(
       ...(uiResourceUri !== undefined ? { uiResourceUri } : {}),
       ...(isForPagesOnly ? { isForPagesOnly } : {}),
       describeActivity: () => ({ label: `MCP ${serverId}:${t.name}`, detail: t.name }),
-      execute: async (input, ctx) => {
-        assertNoUnconsumedSecretRefs(input, `MCP tool "${serverId}:${t.name}" arguments`);
-        return askServer(serverId, ctx, async () => {
-          const answer = await callTool(t.name, input, ctx);
-          ctx.passMcpResult?.(answer);
-          return readMcpToolResult(t.name, answer, ctx);
-        });
-      },
+      execute: async (input, ctx) => askServer(serverId, ctx, async () => {
+        const answer = await callTool(t.name, input, ctx);
+        ctx.passMcpResult?.(answer);
+        return readMcpToolResult(t.name, answer, ctx);
+      }),
     };
   });
 }
@@ -890,10 +886,7 @@ function buildResourceReader(
     description: `Read a file or another resource of the MCP server "${serverId}" by its address, such as one that a tool of this server links to.`,
     inputSchema: addressInput,
     describeActivity: ({ address }) => ({ label: `Reading ${address} from MCP server ${serverId}`, detail: address }),
-    execute: async ({ address }, ctx) => {
-      assertNoUnconsumedSecretRefs(address, `the address for MCP server "${serverId}"`);
-      return askServer(serverId, ctx, async () => readMcpResource(address, await read(address, ctx), ctx));
-    },
+    execute: async ({ address }, ctx) => askServer(serverId, ctx, async () => readMcpResource(address, await read(address, ctx), ctx)),
   };
   return reader as CoreToolDefinition;
 }
@@ -1068,9 +1061,10 @@ export class McpStdioPluginClient extends McpClientBase {
     const { sessionFolder } = this.config;
     const makeTmpDir = (): string => mkdtempSync(join(tmpdir(), 'gv-mcp-'));
     let mcpTmpDir = sessionFolder ? undefined : makeTmpDir();
-    const removeTmpDir = (): void => {
-      if (mcpTmpDir) removeIfPossible(mcpTmpDir);
+    const removeTmpDir = async (): Promise<void> => {
+      const folder = mcpTmpDir;
       mcpTmpDir = undefined;
+      if (folder) await removeTemporary(folder);
     };
     let release: (() => readonly string[]) | undefined;
     let proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>;
@@ -1090,7 +1084,7 @@ export class McpStdioPluginClient extends McpClientBase {
       release = wrapped.release;
       const { sandboxedWithBwrap, processesAbove } = wrapped;
       // With Bubblewrap it has a `/tmp` of its own and doesn't see the one of the computer.
-      if (sandboxedWithBwrap) removeTmpDir();
+      if (sandboxedWithBwrap) void removeTmpDir();
       else if (wrapped.containmentStatus !== 'active') mcpTmpDir ??= makeTmpDir();
       const tmp = sandboxedWithBwrap ? '/tmp' : mcpTmpDir ?? (sessionFolder && temporaryPath(sessionFolder));
       const env = { ...buildSanitizedEnv(process.env, { ...(this.config.env ?? {}), TMPDIR: tmp, TEMP: tmp, TMP: tmp }), ...mark };
@@ -1105,14 +1099,14 @@ export class McpStdioPluginClient extends McpClientBase {
       }))));
       const { pid, exited } = proc;
       /** Only when nothing is left that uses these: what was killed does nothing any more. */
-      const tidyUp = (notes: readonly string[] = []): void => {
+      const tidyUp = (notes: readonly string[] = []): Promise<void> => {
         for (const note of notes) console.warn(`[goodvibes:sandbox] ${note}`);
-        removeTmpDir();
+        return removeTmpDir();
       };
       const closeInput = (): void => { try { inputOf(proc.stdin).end?.(); } catch { /* ignore */ } };
       this.endProgram = async () => {
         // When GoodVibes itself ends, it has as long as it goes on working.
-        const told = letFinish({ proc, sandboxedWithBwrap, processesAbove, mark, onEnd: () => tidyUp(release?.()) });
+        const told = letFinish({ proc, sandboxedWithBwrap, processesAbove, mark, onEnd: () => void tidyUp(release?.()) });
         if (told) return told.then(closeInput);
         closeInput();
         const left = await endWholeProgram(
@@ -1123,11 +1117,11 @@ export class McpStdioPluginClient extends McpClientBase {
           STOP_GRACE_MS,
         );
         if (left) this.config.onLeft?.(left);
-        tidyUp(await wrapped.releaseInSteps?.());
+        await tidyUp(await wrapped.releaseInSteps?.());
       };
     } catch (err) {
       release?.();
-      removeTmpDir();
+      await removeTmpDir();
       const notFound = whyNotFound(this.config);
       throw notFound ? new Error(notFound) : err;
     }

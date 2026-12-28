@@ -41,7 +41,10 @@ export const CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY = 'GOODVIBES_CLOUDFLARE_ACCESS_
 export const CLOUDFLARE_WORKER_CLIENT_TOKEN_KEY = 'GOODVIBES_CLOUDFLARE_WORKER_TOKEN';
 export const CLOUDFLARE_WORKER_OPERATOR_TOKEN_KEY = 'GOODVIBES_CLOUDFLARE_OPERATOR_TOKEN';
 
-/** All secret keys written by `mod-cloudflare` to `secretStore` (`daemon-needed`). */
+/** With Cloudflare's number for the key behind it: a former key of GoodVibes that could not be deleted at Cloudflare yet. */
+export const CLOUDFLARE_EARLIER_KEY_PREFIX = 'GOODVIBES_CLOUDFLARE_EARLIER_KEY_';
+
+/** The secret keys with a fixed name that `mod-cloudflare` writes to `secretStore` (`daemon-needed`). */
 export const CLOUDFLARE_VAULT_SECRET_KEYS = [
   CLOUDFLARE_API_TOKEN_KEY,
   CLOUDFLARE_OPERATIONAL_TOKEN_KEY,

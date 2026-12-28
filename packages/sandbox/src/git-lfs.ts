@@ -24,7 +24,7 @@ import { isPathAtOrInside } from './paths.ts';
 import type { PrivateFolder } from './private-folder.ts';
 import { outOfSight, temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
-import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
+import { wrapContainedCommand } from './wrap.ts';
 
 export interface LfsPlaces {
   /** The folder with the files. */
@@ -268,7 +268,6 @@ export class LfsSandbox {
   private answer: number | undefined;
   private isOver = false;
   private pid: number | undefined;
-  private wrapped: WrappedCommand | undefined;
   private boxed: BoxedGit | undefined;
   private servers: GitServers | undefined;
   private readonly stopListening: () => void;
@@ -339,7 +338,7 @@ export class LfsSandbox {
     const ownReads = [folder, common, ...settings.folders, ...(asks ? [relay.folder] : [])];
     const pipes = asks ? [relay.pipes] : [];
     const shown = [...programs.flatMap((program) => program.shown), ...folders];
-    let cmd: readonly string[];
+    let started: { readonly before: string; readonly command: string };
     if (storage === undefined && this.fitsInBox(programs, folders, filesAt, goesAlone)) {
       const temp = place.makeShared('lfs-temporary');
       const boxed = this.boxed = boxGit(argvWith(temp), worktree, {
@@ -349,10 +348,10 @@ export class LfsSandbox {
       });
       servers.addTo(env, { sandboxedWithBwrap: false, containmentStatus: 'active' });
       Object.assign(env, { GIT_CONFIG_GLOBAL: file, ...boxed.env });
-      cmd = boxed.cmd;
+      started = { before: '', command: boxed.cmd.map(quote).join(' ') };
     } else {
       const sessionFolder = place.makeSessionFolder();
-      const wrapped = this.wrapped = wrapContainedCommand(
+      const wrapped = wrapContainedCommand(
         argvWith(detectBubblewrapPath() ? '/tmp' : temporaryPath(sessionFolder)),
         {
           cwd: worktree,
@@ -362,18 +361,19 @@ export class LfsSandbox {
           extraRoBinds: outOfSight(shown),
           privateTmpDir: join(sessionFolder, 'tmp'),
           sessionFolder,
+          thoseLeft: place.forThoseLeft(),
           serversFolder: servers.folder,
           forGit: { settings: file, reads: ownReads, writes: [], pipes },
         },
       );
+      started = place.start(wrapped);
       if (this.pid !== undefined) wrapped.keepFor?.(this.pid);
       servers.addTo(env, wrapped);
-      cmd = wrapped.cmd;
     }
     Object.assign(env, { GIT_DIR: gitDir, GIT_COMMON_DIR: common, GIT_WORK_TREE: worktree, ...(asks ? { [RELAY_FOLDER]: relay.folder } : {}) });
     const gone = new Set([...NOT_HANDED_DOWN.split(' '), ...Object.keys(before).filter((name) => isName(name) && !(name in env))]);
     const given = Object.entries(env).filter(([name, value]) => isName(name) && name !== 'PATH' && (gone.has(name) || before[name] !== value));
-    return `unset ${[...gone].join(' ')}\nexport ${given.map(([name, value]) => `${name}=${quote(value)}`).join(' ')}\nexec ${cmd.map(quote).join(' ')} "$@"\n`;
+    return `unset ${[...gone].join(' ')}\nexport ${given.map(([name, value]) => `${name}=${quote(value)}`).join(' ')}\n${started.before}exec ${started.command} "$@"\n`;
   }
 
   /**
@@ -394,7 +394,6 @@ export class LfsSandbox {
 
   begun(pid: number): void {
     this.pid = pid;
-    this.wrapped?.keepFor?.(pid);
   }
 
   /** Why GoodVibes could not reach a server for it, and what helps. */
@@ -410,6 +409,5 @@ export class LfsSandbox {
     this.letGo();
     this.servers?.end();
     this.boxed?.ended();
-    for (const note of this.wrapped?.release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
   }
 }

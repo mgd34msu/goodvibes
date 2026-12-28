@@ -388,7 +388,8 @@ describe('mod-remote-access', () => {
       const bigReq = client.request({ method: 'GET', path: '/big' });
       const bigReqErr = captureRejection(bigReq);
       await fragReqStarted.promise;
-      expect((await bigReqErr).message).toMatch(/send-failed|closed/i);
+      // It ends with the message about the pipe or with its own receipt that can't be sent any more, whichever comes first
+      expect((await bigReqErr).message).toMatch(/send-failed|closed|not open/i);
       expect(reg.getStatus().activePipes).toBe(0);
       expect(daemonPipeCloseReasons).toContain('send-failed');
     }

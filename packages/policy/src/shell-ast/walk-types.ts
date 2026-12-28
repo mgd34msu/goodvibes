@@ -1,4 +1,5 @@
 import type { ShellNode, ShellRedirect } from './parser.ts';
+import { SharedMap, SharedSet } from './shared-copies.ts';
 import type { KnownFolders } from './temporary-folder.ts';
 import { stripRedirectFdPrefix, type ShellWord } from './tokenizer.ts';
 
@@ -218,19 +219,19 @@ export interface WalkState {
   /** Monotonic counter incremented whenever `cd`/`pushd`/`popd`/`dirs`/`unset` function bindings change (defeats net-zero `cd() { :; } && false && unset -f cd;`). */
   cwdFnMutations: number;
   /** Monotonic per-function mutation counter (defeats net-zero create+unset on arbitrary functions `f`). */
-  fnMutationSeq: Map<string, number>;
-  functions: Map<string, StoredFunction>;
+  readonly fnMutationSeq: SharedMap<string, number>;
+  readonly functions: SharedMap<string, StoredFunction>;
   /** Alternative function definitions merged from conditional branches so conditional bodies are inspected on call. */
-  functionAlternatives: Map<string, StoredFunction[]>;
+  readonly functionAlternatives: SharedMap<string, readonly StoredFunction[]>;
   /** Functions defined/modified inside conditional branches; calling any marks `cwd` & `cwdBuiltins` opaque. */
-  opaqueFunctions: Set<string>;
+  readonly opaqueFunctions: SharedSet<string>;
   /** Functions mutated on the RHS of `&&` (possibly nested inside `{ ... }` / `g()` / `eval` / `source`); flushed into `opaqueFunctions` at `;`/`\n`/`||`. */
-  pendingConditionalFns: Set<string>;
-  aliases: Map<string, string>;
+  readonly pendingConditionalFns: SharedSet<string>;
+  readonly aliases: SharedMap<string, string>;
   /** Alternative alias bodies merged from conditional branches so all branch alias expansions are inspected. */
-  aliasAlternatives: Map<string, Set<string>>;
+  readonly aliasAlternatives: SharedMap<string, readonly string[]>;
   /** Aliases defined/modified conditionally or dynamically. */
-  opaqueAliases: Set<string>;
+  readonly opaqueAliases: SharedSet<string>;
   /** True if bare `exec < ...` / `exec <<< ...` redirected stdin for the rest of the current shell. */
   stdinRedirected: boolean;
   /** What the program before the pipe prints, when the command shows it. */
@@ -248,19 +249,19 @@ export interface WalkState {
   /** True while `set -x` / `set -o xtrace` / `bash -x` is active so `PS4` expansions are evaluated. */
   xtraceEnabled: boolean;
   /** Variables declared with the integer attribute (`declare -i` / `typeset -i` / `local -i`) whose assignment RHS is arithmetic-evaluated. */
-  integers: Set<string>;
+  readonly integers: SharedSet<string>;
   /** Variables declared as namerefs (`declare -n` / `typeset -n` / `local -n`). */
-  namerefs: Set<string>;
+  readonly namerefs: SharedSet<string>;
   /** Case-conversion attributes declared via `declare`/`typeset`/`local` (`-l`, `-u`, `-c`). */
-  varCaseAttrs: Map<string, 'lower' | 'upper' | 'cap'>;
+  readonly varCaseAttrs: SharedMap<string, 'lower' | 'upper' | 'cap'>;
   /** Tracked concrete variable assignments (bounded) so bash arithmetic variable indirection (`x='a[$(cmd)]'; (( x ))`) is resolved. */
-  varValues: Map<string, string>;
+  readonly varValues: SharedMap<string, string>;
   /** Variable names whose runtime value is unknown/truncated (`read`, `printf -v`, `mapfile`, `getopts`, >4096 chars). */
-  opaqueVars: Set<string>;
+  readonly opaqueVars: SharedSet<string>;
   /** True once `varValues` exceeded `MAX_TRACKED_VARS`, so untracked variables referenced in arithmetic must fail closed. */
   varTrackingOverflowed: boolean;
   /** Variable names explicitly exported (`export x`, `declare -x x`, `set -a`, `env x=...`, prefix assignments) so child processes inherit their tracked values. */
-  exportedVars: Set<string>;
+  readonly exportedVars: SharedSet<string>;
   /** True while `set -a` / `set -o allexport` is active so every subsequent variable assignment is marked exported. */
   allexport: boolean;
   /** Canonical/lexical paths written earlier in this command so `inspectScriptFile` never trusts stale disk content. */
@@ -380,14 +381,14 @@ export const cloneWalkState = (state: WalkState): WalkState => ({
   moves: state.moves,
   envRevision: state.envRevision,
   cwdFnMutations: state.cwdFnMutations,
-  fnMutationSeq: new Map(state.fnMutationSeq),
-  functions: new Map(state.functions),
-  functionAlternatives: new Map(Array.from(state.functionAlternatives.entries(), ([k, v]) => [k, [...v]])),
-  opaqueFunctions: new Set(state.opaqueFunctions),
-  pendingConditionalFns: new Set(state.pendingConditionalFns),
-  aliases: new Map(state.aliases),
-  aliasAlternatives: new Map(Array.from(state.aliasAlternatives.entries(), ([k, v]) => [k, new Set(v)])),
-  opaqueAliases: new Set(state.opaqueAliases),
+  fnMutationSeq: state.fnMutationSeq.copy(),
+  functions: state.functions.copy(),
+  functionAlternatives: state.functionAlternatives.copy(),
+  opaqueFunctions: state.opaqueFunctions.copy(),
+  pendingConditionalFns: state.pendingConditionalFns.copy(),
+  aliases: state.aliases.copy(),
+  aliasAlternatives: state.aliasAlternatives.copy(),
+  opaqueAliases: state.opaqueAliases.copy(),
   stdinRedirected: state.stdinRedirected,
   stdinText: state.stdinText,
   outputTaken: state.outputTaken,
@@ -396,13 +397,13 @@ export const cloneWalkState = (state: WalkState): WalkState => ({
   bashEnvWords: [...state.bashEnvWords],
   zdotdirWords: [...state.zdotdirWords],
   xtraceEnabled: state.xtraceEnabled,
-  integers: new Set(state.integers),
-  namerefs: new Set(state.namerefs),
-  varCaseAttrs: new Map(state.varCaseAttrs),
-  varValues: new Map(state.varValues),
-  opaqueVars: new Set(state.opaqueVars),
+  integers: state.integers.copy(),
+  namerefs: state.namerefs.copy(),
+  varCaseAttrs: state.varCaseAttrs.copy(),
+  varValues: state.varValues.copy(),
+  opaqueVars: state.opaqueVars.copy(),
   varTrackingOverflowed: state.varTrackingOverflowed,
-  exportedVars: new Set(state.exportedVars),
+  exportedVars: state.exportedVars.copy(),
   allexport: state.allexport,
   writtenPaths: state.writtenPaths.copy(),
   opaqueWrite: state.opaqueWrite,
@@ -416,8 +417,8 @@ export const cloneWalkState = (state: WalkState): WalkState => ({
  * (`export -f f`) can execute `cd` inside child bash processes even though `functions` is cleared.
  */
 export const cloneChildProcessState = (state: WalkState): WalkState => {
-  const inheritedVars = new Map<string, string>();
-  const inheritedOpaque = new Set<string>();
+  const inheritedVars = new SharedMap<string, string>();
+  const inheritedOpaque = new SharedSet<string>();
   for (const name of state.exportedVars) {
     const val = state.varValues.get(name);
     if (val !== undefined) inheritedVars.set(name, val);
@@ -437,14 +438,14 @@ export const cloneChildProcessState = (state: WalkState): WalkState => {
     moves: state.moves,
     envRevision: state.envRevision,
     cwdFnMutations: state.cwdFnMutations,
-    fnMutationSeq: new Map(),
-    functions: new Map(),
-    functionAlternatives: new Map(),
-    opaqueFunctions: new Set(),
-    pendingConditionalFns: new Set(),
-    aliases: new Map(),
-    aliasAlternatives: new Map(),
-    opaqueAliases: new Set(),
+    fnMutationSeq: new SharedMap(),
+    functions: new SharedMap(),
+    functionAlternatives: new SharedMap(),
+    opaqueFunctions: new SharedSet(),
+    pendingConditionalFns: new SharedSet(),
+    aliases: new SharedMap(),
+    aliasAlternatives: new SharedMap(),
+    opaqueAliases: new SharedSet(),
     stdinRedirected: state.stdinRedirected,
     stdinText: state.stdinText,
     outputTaken: state.outputTaken,
@@ -453,13 +454,13 @@ lastpipeEnabled: false,
     bashEnvWords: [...state.bashEnvWords],
     zdotdirWords: [...state.zdotdirWords],
     xtraceEnabled: false,
-    integers: new Set(),
-    namerefs: new Set(),
-    varCaseAttrs: new Map(),
+    integers: new SharedSet(),
+    namerefs: new SharedSet(),
+    varCaseAttrs: new SharedMap(),
     varValues: inheritedVars,
     opaqueVars: inheritedOpaque,
     varTrackingOverflowed: state.varTrackingOverflowed,
-    exportedVars: new Set(state.exportedVars),
+    exportedVars: state.exportedVars.copy(),
     allexport: false,
     writtenPaths: state.writtenPaths.copy(),
     opaqueWrite: state.opaqueWrite,
@@ -535,40 +536,33 @@ const keepFormerFunction = (before: WalkState, target: WalkState, fnName: string
   }
 };
 
-export const taintChangedFunctions = (before: WalkState, after: WalkState, target: WalkState): void => {
-  const seen = new Set<string>([
+/** The functions that were defined, replaced or removed in between. */
+function changedFunctions(before: WalkState, after: WalkState): readonly string[] {
+  if (before.functions.isSameAs(after.functions) && before.fnMutationSeq.isSameAs(after.fnMutationSeq)) return [];
+  const names = new Set<string>([
     ...before.fnMutationSeq.keys(),
     ...after.fnMutationSeq.keys(),
     ...before.functions.keys(),
     ...after.functions.keys(),
   ]);
-  for (const fnName of seen) {
-    const bSeq = before.fnMutationSeq.get(fnName) ?? 0;
-    const aSeq = after.fnMutationSeq.get(fnName) ?? 0;
-    if (bSeq !== aSeq || before.functions.get(fnName) !== after.functions.get(fnName)) {
-      keepFormerFunction(before, target, fnName);
-      target.opaqueFunctions.add(fnName);
-      if (CWD_BUILTIN_FN_NAMES.has(fnName)) {
-        target.cwdBuiltinsOpaque = true;
-      }
+  return [...names].filter((name) =>
+    (before.fnMutationSeq.get(name) ?? 0) !== (after.fnMutationSeq.get(name) ?? 0) || before.functions.get(name) !== after.functions.get(name));
+}
+
+export const taintChangedFunctions = (before: WalkState, after: WalkState, target: WalkState): void => {
+  for (const fnName of changedFunctions(before, after)) {
+    keepFormerFunction(before, target, fnName);
+    target.opaqueFunctions.add(fnName);
+    if (CWD_BUILTIN_FN_NAMES.has(fnName)) {
+      target.cwdBuiltinsOpaque = true;
     }
   }
 };
 
 export const recordPendingConditionalFns = (before: WalkState, after: WalkState, target: WalkState): void => {
-  const seen = new Set<string>([
-    ...before.fnMutationSeq.keys(),
-    ...after.fnMutationSeq.keys(),
-    ...before.functions.keys(),
-    ...after.functions.keys(),
-  ]);
-  for (const fnName of seen) {
-    const bSeq = before.fnMutationSeq.get(fnName) ?? 0;
-    const aSeq = after.fnMutationSeq.get(fnName) ?? 0;
-    if (bSeq !== aSeq || before.functions.get(fnName) !== after.functions.get(fnName)) {
-      keepFormerFunction(before, target, fnName);
-      target.pendingConditionalFns.add(fnName);
-    }
+  for (const fnName of changedFunctions(before, after)) {
+    keepFormerFunction(before, target, fnName);
+    target.pendingConditionalFns.add(fnName);
   }
 };
 
@@ -582,6 +576,9 @@ export const flushPendingConditionalFns = (state: WalkState): void => {
   }
   state.pendingConditionalFns.clear();
 };
+
+/** All of what a branch has, or nothing while it is what the parent has too. */
+const whatDiffers = <K, V>(branch: SharedMap<K, V>, parent: SharedMap<K, V>): Iterable<[K, V]> => (branch.isSameAs(parent) ? [] : branch);
 
 export const mergeConservativeBranchFlags = (parent: WalkState, branch: WalkState): void => {
   if (branch.exportedFunctions) parent.exportedFunctions = true;
@@ -601,26 +598,26 @@ export const mergeConservativeBranchFlags = (parent: WalkState, branch: WalkStat
     }
   }
   if (branch.xtraceEnabled) parent.xtraceEnabled = true;
-  for (const f of branch.opaqueFunctions) parent.opaqueFunctions.add(f);
-  for (const f of branch.pendingConditionalFns) parent.pendingConditionalFns.add(f);
+  parent.opaqueFunctions.addAll(branch.opaqueFunctions);
+  parent.pendingConditionalFns.addAll(branch.pendingConditionalFns);
   taintChangedFunctions(parent, branch, parent);
-  for (const [fnName, fnDef] of branch.functions) {
+  for (const [fnName, fnDef] of whatDiffers(branch.functions, parent.functions)) {
     if (parent.functions.get(fnName) !== fnDef) addFunctionAlternative(parent, fnName, fnDef);
   }
-  for (const [fnName, branchAlts] of branch.functionAlternatives) {
+  for (const [fnName, branchAlts] of whatDiffers(branch.functionAlternatives, parent.functionAlternatives)) {
     for (const fnDef of branchAlts) addFunctionAlternative(parent, fnName, fnDef);
   }
-  for (const [fnName, seq] of branch.fnMutationSeq) {
+  for (const [fnName, seq] of whatDiffers(branch.fnMutationSeq, parent.fnMutationSeq)) {
     const cur = parent.fnMutationSeq.get(fnName) ?? 0;
     if (seq > cur) parent.fnMutationSeq.set(fnName, seq);
   }
-  for (const iv of branch.integers) parent.integers.add(iv);
-  for (const nr of branch.namerefs) parent.namerefs.add(nr);
-  for (const ev of branch.exportedVars) parent.exportedVars.add(ev);
+  parent.integers.addAll(branch.integers);
+  parent.namerefs.addAll(branch.namerefs);
+  parent.exportedVars.addAll(branch.exportedVars);
   if (branch.allexport) parent.allexport = true;
-  for (const ov of branch.opaqueVars) parent.opaqueVars.add(ov);
+  parent.opaqueVars.addAll(branch.opaqueVars);
   if (branch.varTrackingOverflowed) parent.varTrackingOverflowed = true;
-  for (const [k, v] of branch.varValues) {
+  for (const [k, v] of whatDiffers(branch.varValues, parent.varValues)) {
     const existing = parent.varValues.get(k);
     if (existing === undefined) {
       parent.opaqueVars.add(k);
@@ -635,34 +632,24 @@ export const mergeConservativeBranchFlags = (parent: WalkState, branch: WalkStat
       parent.varValues.set(k, combined.slice(0, MAX_TRACKED_VAR_VALUE_CHARS));
     }
   }
-  for (const [aliasName, aliasBody] of branch.aliases) {
+  const addAliasAlternatives = (name: string, bodies: readonly string[]): void => {
+    const known = parent.aliasAlternatives.get(name) ?? [];
+    parent.aliasAlternatives.set(name, [...new Set([...known, ...bodies])].slice(0, 8));
+    parent.opaqueAliases.add(name);
+  };
+  for (const [aliasName, aliasBody] of whatDiffers(branch.aliases, parent.aliases)) {
     const existing = parent.aliases.get(aliasName);
     if (existing === undefined) {
       parent.aliases.set(aliasName, aliasBody);
       parent.opaqueAliases.add(aliasName);
     } else if (existing !== aliasBody) {
-      let alts = parent.aliasAlternatives.get(aliasName);
-      if (!alts) {
-        alts = new Set<string>();
-        parent.aliasAlternatives.set(aliasName, alts);
-      }
-      if (alts.size < 8) alts.add(existing);
-      if (alts.size < 8) alts.add(aliasBody);
-      parent.opaqueAliases.add(aliasName);
+      addAliasAlternatives(aliasName, [existing, aliasBody]);
     }
   }
-  for (const [aliasName, branchAlts] of branch.aliasAlternatives) {
-    let alts = parent.aliasAlternatives.get(aliasName);
-    if (!alts) {
-      alts = new Set<string>();
-      parent.aliasAlternatives.set(aliasName, alts);
-    }
-    for (const alt of branchAlts) {
-      if (alts.size < 8) alts.add(alt);
-    }
-    parent.opaqueAliases.add(aliasName);
+  for (const [aliasName, branchAlts] of whatDiffers(branch.aliasAlternatives, parent.aliasAlternatives)) {
+    addAliasAlternatives(aliasName, branchAlts);
   }
-  for (const oa of branch.opaqueAliases) parent.opaqueAliases.add(oa);
+  parent.opaqueAliases.addAll(branch.opaqueAliases);
   if (branch.envRevision > parent.envRevision) parent.envRevision = branch.envRevision;
   mergeFilesystemWrites(parent, branch);
 };

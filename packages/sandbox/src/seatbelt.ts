@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
 import { HEADLESS_PROFILES } from './browser-home.ts';
+import { ancestorChain } from './fs-safety.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
 import { sandboxNameOf } from './mac-families.ts';
@@ -27,12 +28,12 @@ import {
   pathsOfProfile,
   pathEntryLstat,
   remembered,
-  resolveRealOrParent,
+  realPlaceOf,
   SEATBELT_ALLOWED_HOME_TOOLCHAINS,
 } from './paths.ts';
 import { serviceName } from './process-start.ts';
 import type { KnownWorktree } from './worktree-check.ts';
-import { closedNamesIn, type Submodule } from './worktree-git.ts';
+import { closedNamesIn, oncePerList, type Submodule, thoseIn } from './worktree-git.ts';
 
 export function escapeSbplString(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
@@ -200,19 +201,32 @@ const tmpRules = (closed: ReadonlySet<string>): readonly string[] => [
 ];
 
 /**
+ * By the folder that the Git folders of submodules lie in, the shortest first: their names there, and which of them have something
+ * closed by which name.
+ */
+const submodulesByFolder = oncePerList((submodules) => {
+  const byFolder = new Map<string, { readonly names: Set<string>; readonly closed: Map<string, string[]> }>();
+  for (const git of submodules) {
+    const [folder, own] = [dirname(git.path), basename(git.path)];
+    let all = byFolder.get(folder);
+    if (!all) byFolder.set(folder, all = { names: new Set(), closed: new Map() });
+    all.names.add(own);
+    for (const name of closedNamesIn(git)) {
+      const having = all.closed.get(name);
+      if (having) having.push(own);
+      else all.closed.set(name, [own]);
+    }
+  }
+  return [...byFolder].sort(([a], [b]) => a.length - b.length);
+});
+
+/**
  * Opens what is in the Git folders of submodules, except for what is closed there. The folders themselves stay as they are. There
  * can be thousands of them, and macOS reads each rule before each command, so it is a few for all that lie in the same folder.
  */
 function submoduleRules(submodules: readonly Submodule[], known: Map<string, string>): readonly string[] {
-  const byFolder = new Map<string, Submodule[]>();
-  for (const git of submodules) {
-    const beside = byFolder.get(dirname(git.path));
-    if (beside) beside.push(git);
-    else byFolder.set(dirname(git.path), [git]);
-  }
   // The later rule counts, and one that is further down is about a submodule in one of the others.
-  return [...byFolder].sort(([a], [b]) => a.length - b.length).flatMap(([folder, all]) => {
-    const names = new Set(all.map(({ path }) => basename(path)));
+  return submodulesByFolder(submodules).flatMap(([folder, { names, closed }]) => {
     let others: readonly string[] | null = null;
     try {
       others = readdirSync(folder, { withFileTypes: true }).flatMap((entry) => (entry.isFile() || names.has(entry.name) ? [] : [entry.name]));
@@ -220,14 +234,6 @@ function submoduleRules(submodules: readonly Submodule[], known: Map<string, str
       // It can't be listed, but what is in it can be opened.
     }
     const isShort = others !== null && others.length <= names.size;
-    const closed = new Map<string, string[]>();
-    for (const git of all) {
-      for (const name of closedNamesIn(git)) {
-        const having = closed.get(name);
-        if (having) having.push(basename(git.path));
-        else closed.set(name, [basename(git.path)]);
-      }
-    }
     const inAll = [...closed].filter(([, having]) => having.length === names.size).map(([name]) => name);
     const inSome = [...closed].filter(([, having]) => having.length < names.size);
     return [...new Set([folder, onDisk(folder, known)].flatMap(macPathVariants))].flatMap((path) => {
@@ -267,6 +273,8 @@ export function buildSeatbeltRules(
   privateTmpDir?: string | undefined,
   extra?: {
     readonly extraRoBinds?: readonly string[] | undefined;
+    /** Links in real folders that stay as they are, whatever is done with what they lead to. */
+    readonly closedLinks?: readonly string[] | undefined;
     readonly extraRwBinds?: readonly string[] | undefined;
     /** Their Git folders are open to the command, except for what is closed in them, although they lie in one of `extraRoBinds`. */
     readonly submodules?: readonly Submodule[] | undefined;
@@ -311,7 +319,7 @@ export function buildSeatbeltRules(
   const cwdVariants = [...new Set([...macPathVariants(lexicalCwd), ...macPathVariants(realCwd)])];
   const lexicalHome = homeDir ? resolve(homeDir) : '';
   // The same places come up again and again below.
-  const realOf = remembering(new Map(), (path) => resolveRealOrParent(path));
+  const realOf = remembering(new Map(), (path) => realPlaceOf(path));
   const knownOnDisk = new Map<string, string>();
   const realHome = homeDir ? realOf(homeDir) : '';
   const homeRoots = [...new Set([lexicalHome, realHome].filter(Boolean))];
@@ -618,7 +626,7 @@ export function buildSeatbeltRules(
   // Explicitly deny writes to every read-only bind (and to cwd when cwdIsReadOnly) AFTER
   // `(allow file-write* ...)` so nested read-only roots inside writable roots are never writable
   // under Apple SBPL's last-matching-rule-wins semantics.
-  const roWriteDenyTargets = new Set<string>(extraRoVariants);
+  const roWriteDenyTargets = new Set<string>([...extraRoVariants, ...(extra?.closedLinks ?? []).flatMap((link) => macPathVariants(link))]);
   // In a folder that the command sees anyway, something closed may lie in one of them. The rest of it has to stay read-only all
   // the same.
   const closedToRead = expandSeatbeltTargets(deniedHomeTargets);
@@ -660,7 +668,7 @@ export function buildSeatbeltRules(
   if (!cwdIsReadOnly) {
     // What can be written to as a whole has nothing in it that is closed for another reason.
     const isOpen = remembered((path: string): boolean => filterExtraBind(path, false).length > 0);
-    extraRoDenyWriteRules.push(...submoduleRules((extra?.submodules ?? []).filter(({ project, path }) => isOpen(project) || isOpen(path)), knownOnDisk));
+    extraRoDenyWriteRules.push(...submoduleRules(thoseIn(extra?.submodules ?? [], isOpen), knownOnDisk));
   }
 
   // Prevent parent-directory rename bypasses (e.g. `mv ~/.config ~/.config.moved` or `mv ~/Library ~/Library.moved`):
@@ -727,6 +735,8 @@ export function buildSeatbeltRules(
   /** Programs look at every folder above one to find its real path. */
   const wayTo = (escaped: string): string =>
     `(allow file-read-metadata ${[1, 2, 3, 4].map((up) => `(literal "${resolve(escaped, '../'.repeat(up))}")`).join(' ')})`;
+  /** Bun lists every folder above the one it is in, and runs no script when it may not. That tells the names in them and nothing else. */
+  const above = [...new Set([...cwdVariants, ...ownFolderVariants].flatMap((folder) => ancestorChain(dirname(folder))))].map(escapeSbplString);
 
   const rules = [
     '(version 1)',
@@ -749,7 +759,9 @@ export function buildSeatbeltRules(
     '(allow pseudo-tty)',
     '(allow system-fsctl)',
     '(allow system-sched)',
-    '(allow signal (target same-sandbox))',
+    // Each command has a sandbox of its own, and there is no rule for those of a session. A later one has to end what an earlier one has
+    // left running, such as a server that holds a port.
+    '(allow signal)',
     '(allow file-ioctl)',
     '(allow file-map-executable)',
     '(allow user-preference-read)',
@@ -759,6 +771,7 @@ export function buildSeatbeltRules(
     '(allow file-read-metadata)',
     `(allow file-read* ${readAllowExpr})`,
     ...productHomeDenyReadRules,
+    `(allow file-read-metadata file-read-data ${above.map((p) => `(literal "${p}")`).join(' ')})`,
     ...worktreeReadCarveOut,
     // Git takes a worktree for left over when it can't see that its files are there, and deletes what it keeps for it. This
     // file only says where that is.

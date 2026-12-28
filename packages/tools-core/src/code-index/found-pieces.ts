@@ -46,10 +46,10 @@ export async function inDecidedOrder<T extends FoundText>(
   const wanted = firstChars(query, MAX_EMBED_QUERY_CHARS);
   const answers = new Map<string, Promise<number>>();
   const howWellFits = async ({ piece: { path, symbol }, text = `${path}:${symbol}` }: T): Promise<number> => {
-    // Of a long function the part with the words, no longer than what the index makes one vector of.
+    // Of a long line the part with the words, no longer than what the index makes one vector of.
     const snippet = firstChars(text.slice(whereFound(text, query, MAX_CHUNK_EMBED_CHARS)), MAX_CHUNK_EMBED_CHARS);
     const state = { query: wanted, path, ...(symbol ? { symbol } : {}), snippet };
-    // The pieces of one long function all show the same place.
+    // The pieces of one long line all show the same place.
     const question = JSON.stringify(state);
     const answer = answers.get(question) ?? withCallLimit(port, CALL_LIMIT_MS, signal, async (limited) => {
       const { readings } = await codeSearchRerankBattery.run(port, state, { site: 'tools-core.code-index.rerank', signal: limited });

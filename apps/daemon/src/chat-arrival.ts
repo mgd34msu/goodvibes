@@ -374,10 +374,18 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
       // From here to the limits of each session nothing else runs in between.
       call?.goesThrough();
       sink.importSessions({
-        sessions: sessions.map((session) => ({ session: session.record(now, attachedTo(session)), isAgent: session.sent.isAgent })),
+        sessions: sessions.map((session) => {
+          const { isAgent, checkpointNumber } = session.sent;
+          return {
+            session: session.record(now, attachedTo(session)),
+            isAgent,
+            checkpointNumber: checkpointNumber ?? highestNumber(head.folders?.sessions[session.sent.session.id]?.checkpoints ?? []),
+          };
+        }),
         events: [
           ...sessions.flatMap(({ id, queued }) => queued.map((event) => ({ sessionId: id, event }))),
-          ...checkpoints.map(({ checkpoint }) => ({ sessionId: checkpoint.sessionId, event: { type: 'checkpoint.created' as const, checkpoint } })),
+          // They came with the newest first.
+          ...checkpoints.toReversed().map(({ checkpoint }) => ({ sessionId: checkpoint.sessionId, event: { type: 'checkpoint.created' as const, checkpoint } })),
         ],
       }, () => {
         const before = sink.getSetting<readonly Arrived[]>(ARRIVED_KEY, []);
@@ -636,6 +644,10 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
     },
   };
 }
+
+/** The highest number in the names of checkpoints. Version 4.4.0 sends no other, and calls them "Turn 3 (2 files changed)". */
+const highestNumber = (checkpoints: readonly { readonly label: string }[]): number =>
+  Math.max(0, ...checkpoints.map(({ label }) => Number(/^(?:Checkpoint|Turn) (\d{1,9})(?: \(\d+ files? changed\))?$/.exec(label)?.[1] ?? 0)));
 
 /** About how much of the memory it takes until it is stored. */
 function sizeOf({ message: { content, thinking = '', tools = [], attachments = [] } }: Extract<ChatEntry, { kind: 'message' }>): number {

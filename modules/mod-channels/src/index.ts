@@ -1,7 +1,10 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { actingChat, type ActingChat, defineModule, type GoodVibesModule, homeAssistantSignIn, RefusedError, unrefTimer } from '@goodvibes/contracts';
+import {
+  actingChat, type ActingChat, defineModule, type GoodVibesModule, homeAssistantSignIn, type OutsideKey, RefusedError, unrefTimer, whyNotRead,
+} from '@goodvibes/contracts';
+import { sentUnreadable } from '@goodvibes/contracts/no-answer';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
@@ -652,6 +655,8 @@ export class ChannelManager implements MessageTaker {
        * Vault-only async secret resolver that MUST NEVER read `process.env`: what is saved comes before what is set there.
        */
       readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+      /** What is known of a key that another password manager keeps, without waiting for that one. */
+      readonly outsideKey?: ((key: string) => OutsideKey | undefined) | undefined;
       readonly secretStore?: ChannelSecretStorePort | undefined;
       readonly fetchImpl?: typeof fetch | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -721,17 +726,24 @@ export class ChannelManager implements MessageTaker {
         return resolvedRef;
       }
     }
-    throw notReadFromManager(key);
+    throw this.notGiven(key);
+  }
+
+  /** What is entered under this name only says where it is kept, and it can't be read there. */
+  private notGiven(key: string): Error {
+    const kept = this.options?.outsideKey?.(key);
+    return kept && kept.value === undefined ? new Error(whyNotRead(key, kept)) : notReadFromManager(key);
   }
 
   private async lookupVaultSecretAsync(key: string): Promise<string | undefined> {
-    if (this.options?.vaultSecretResolverAsync) {
-      const resolved = (await this.options.vaultSecretResolverAsync(key))?.trim();
+    const { vaultSecretResolverAsync, secretStore } = this.options ?? {};
+    if (vaultSecretResolverAsync) {
+      const resolved = (await vaultSecretResolverAsync(key))?.trim();
       if (resolved) {
         return this.resolveExternalRefOrThrow(key, resolved);
       }
       // What was entered last would be passed over without a word, and something older used instead.
-      if (resolved === undefined && this.options.secretStore?.has?.(key)) throw notReadFromManager(key);
+      if (resolved === undefined && secretStore?.has?.(key)) throw this.notGiven(key);
     }
     const syncVal = this.lookupVaultSecret(key);
     if (!syncVal) return undefined;
@@ -747,8 +759,9 @@ export class ChannelManager implements MessageTaker {
   async lookupSecretAsync(key: string): Promise<string | undefined> {
     const vaultVal = await this.lookupVaultSecretAsync(key);
     if (vaultVal) return vaultVal;
-    if (this.options?.secretResolverAsync) {
-      const resolved = (await this.options.secretResolverAsync(key))?.trim();
+    const { secretResolverAsync } = this.options ?? {};
+    if (secretResolverAsync) {
+      const resolved = (await secretResolverAsync(key))?.trim();
       if (resolved) {
         return this.resolveExternalRefOrThrow(key, resolved);
       }
@@ -760,7 +773,7 @@ export class ChannelManager implements MessageTaker {
     if (!this.options?.vaultSecretResolverAsync && !this.options?.secretResolverAsync) {
       const syncVal = this.lookupSecret(key);
       if (syncVal && isUnresolvedSecretRef(syncVal, URL_SECRET_KEYS.has(key))) {
-        throw notReadFromManager(key);
+        throw this.notGiven(key);
       }
       return syncVal;
     }
@@ -2767,7 +2780,7 @@ export class ChannelManager implements MessageTaker {
       || this.lookupSecret('WHATSAPP_APP_SECRET')
       || this.lookupSecret('whatsapp.appSecret');
     if (!appSecret) throw noAppSecret();
-    if (isUnresolvedSecretRef(appSecret)) throw notReadFromManager('WHATSAPP_APP_SECRET');
+    if (isUnresolvedSecretRef(appSecret)) throw this.notGiven('WHATSAPP_APP_SECRET');
     const out: ChannelInboundMessage[] = [];
     for (const { id, sender, content, files, sessionId: boundTo } of this.readWhatsAppPayload(profile, appSecret, rawBody, signatureHeader, sessionId)) {
       try {
@@ -2812,7 +2825,7 @@ export class ChannelManager implements MessageTaker {
       }
     }
     if (!appSecret) throw noAppSecret();
-    if (isUnresolvedSecretRef(appSecret)) throw notReadFromManager('WHATSAPP_APP_SECRET');
+    if (isUnresolvedSecretRef(appSecret)) throw this.notGiven('WHATSAPP_APP_SECRET');
     const out: ChannelInboundMessage[] = [];
     for (const message of this.readWhatsAppPayload(profile, appSecret, rawBody, signatureHeader, sessionId)) {
       try {
@@ -3315,9 +3328,9 @@ export class ChannelManager implements MessageTaker {
   /** Later, a message of GoodVibes that is not known here is one of another run of it. */
   private noteSent({ id: channelId, kind, target }: ChannelProfile, messageId: string): void {
     const place = placeOf(kind, target, this.telegramBotId);
-    // When GoodVibes is ending, no channel is listened to any more.
-    if (this.disposed) this.dedup.claim(`${channelId}:${messageId}`);
-    else if (place !== undefined) this.noteTaken({ place, id: messageId });
+    // Also of a channel that isn't listened to, as none is when GoodVibes is ending: a message whose answer got lost is looked for among them.
+    if (place !== undefined || this.disposed) this.dedup.claim(`${channelId}:${messageId}`);
+    if (place !== undefined && !this.disposed) this.noteTaken({ place, id: messageId });
   }
 
   private async sendText(channelId: string, text: string, opts: SendOptions): Promise<Delivery> {
@@ -3400,8 +3413,15 @@ export class ChannelManager implements MessageTaker {
       text: message,
       since,
       onFound: (found) => this.noteSent(profile, messageId(found)),
-      isAnother: (found) => this.isTaken({ place: `${profile.kind}:${profile.target.trim()}`, id: messageId(found) }),
+      isAnother: (found) => this.dedup.has(`${profile.id}:${messageId(found)}`) || this.isTaken({ place: `${profile.kind}:${profile.target.trim()}`, id: messageId(found) }),
     });
+    /**
+     * The service has taken a message, and its number got lost with the rest of the answer. It is looked for, or the next
+     * message with the same words could be taken for this one.
+     */
+    const withoutNumber = async (lookUp: () => Promise<boolean | undefined>): Promise<Sent> => (
+      await lookUp().catch(() => false) === false ? { noAnswer: sentUnreadable(service, 'only a part of it came'), isEndUnknown: true } : {}
+    );
 
     let route: Route;
     try {
@@ -3449,8 +3469,9 @@ export class ChannelManager implements MessageTaker {
               return sentOf(resp, TELEGRAM_STATUSES);
             }
             const number = TelegramSentSchema.safeParse(await resp.json().catch(() => undefined)).data?.result.message_id;
+            if (number === undefined) return withoutNumber(() => telegram.isThere(message, id, from));
             // It has arrived, whatever comes of the rest.
-            if (number !== undefined) await telegram.arrived(message, id, number, from, stop).catch(() => {});
+            await telegram.arrived(message, id, number, from, stop).catch(() => {});
             return {};
           },
           isThere: (message, id, since) => telegram.isThere(message, id, since),
@@ -3498,6 +3519,7 @@ export class ChannelManager implements MessageTaker {
           limit: DISCORD_CHARS,
           onceForMs: DISCORD_ONCE_FOR_MS,
           send: async (message, id, stop) => {
+            const from = Date.now();
             const resp = await post(
               `https://discord.com/api/v10/channels/${safeChan}/messages`,
               { 'content-type': 'application/json', authorization: `Bot ${token}` },
@@ -3506,7 +3528,8 @@ export class ChannelManager implements MessageTaker {
             );
             if (!resp.ok) return sentOf(resp);
             const said = await readBoundedJsonStrict(resp, 1024 * 1024, 'Discord').catch(() => undefined) as { readonly id?: unknown } | null | undefined;
-            if (typeof said?.id === 'string') this.noteSent(profile, discordMessageId(said.id));
+            if (typeof said?.id !== 'string') return withoutNumber(() => hasArrivedInDiscord(asked(discordMessageId, message, id, from), token, safeChan));
+            this.noteSent(profile, discordMessageId(said.id));
             return {};
           },
           isThere: (message, id, since) => hasArrivedInDiscord(asked(discordMessageId, message, id, since), token, safeChan),
@@ -3542,7 +3565,8 @@ export class ChannelManager implements MessageTaker {
           limit: NTFY_BYTES,
           sizeOf: utf8Bytes,
           send: async (message, id, stop) => {
-            const { id: ntfyId, ...sent } = await publishNtfy({
+            const from = Date.now();
+            const { id: ntfyId, isCut, ...sent } = await publishNtfy({
               topicUrl: profile.target,
               message,
               ...(accessToken ? { accessToken } : {}),
@@ -3552,6 +3576,7 @@ export class ChannelManager implements MessageTaker {
               stop,
             });
             if (ntfyId !== undefined) this.noteSent(profile, ntfyMessageId(ntfyId));
+            if (isCut) return withoutNumber(() => hasArrivedOnNtfy(asked(ntfyMessageId, message, id, from), accessToken, profile.target));
             return sent;
           },
           isThere: (message, id, since) => hasArrivedOnNtfy(asked(ntfyMessageId, message, id, since), accessToken, profile.target),
@@ -3766,6 +3791,7 @@ export function createChannelsModule(
     readonly secretResolver?: ((key: string) => string | undefined) | undefined;
     readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
     readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+    readonly outsideKey?: ((key: string) => OutsideKey | undefined) | undefined;
     readonly secretStore?: (ChannelSecretStorePort & ExtendedChannelSecretStorePort) | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;

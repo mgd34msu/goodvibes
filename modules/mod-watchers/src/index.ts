@@ -1,4 +1,5 @@
 import type { Database } from 'bun:sqlite';
+import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import {
   defineModule,
@@ -160,7 +161,7 @@ export function createWatchersModule(
         inputSchema: z.object({
           projectId: z.string().trim().min(1).max(128).optional(),
           from: StartedFromSchema.optional(),
-          workspaceRoot: z.string().min(1),
+          workspaceRoot: z.string().refine(isAbsolute, 'The folder of the project must be a full path'),
           path: z.string().min(1),
           label: z.string().optional(),
           kind: z.enum(['file', 'directory', 'glob']).optional(),

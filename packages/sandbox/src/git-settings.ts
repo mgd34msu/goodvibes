@@ -2,6 +2,7 @@ import {
   closeSync,
   constants,
   fstatSync,
+  ftruncateSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -12,6 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
   type BigIntStats,
+  type Stats,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
@@ -25,6 +27,8 @@ import { openFolder, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from
 import { ASIDE } from './mount-helper.ts';
 import type { Mount } from './mounts.ts';
 import { FolderRights, giveBackMode, openForOwner, OWNER, removeIfPossible } from './rights.ts';
+import { whileUnopened } from './while-unopened.ts';
+import { isUnchanged, settledStats, type Submodule } from './worktree-git.ts';
 
 /**
  * Git's settings of a repository, for a command that may use it but not set it up: the one of its worktree, for example.
@@ -38,6 +42,8 @@ const FILE_NAME = 'config';
 /** The settings are held several times while they are compared. A command can make its copy as large as it wants. */
 export const MEMORY_SHARE = 16;
 const NAMED_SETTINGS = 20;
+/** Found open so often in a row, the copy is changed all the same. */
+const TIMES_OPEN = 10;
 
 /** The values of each setting. Null is a setting without a value. */
 export type Settings = Map<string, readonly (string | null)[]>;
@@ -324,12 +330,16 @@ export class GitSettingsCopy {
   /** What the command has set at some moment is neither in the copy nor saved (see `settingsBeside`). */
   private isOneLost = false;
   private isShown = false;
+  /** For those of a submodule: what was known about the files and the folder when the copy was last found right. */
+  private then: { readonly submodule: Submodule; readonly real: Stats; readonly folder: Stats; readonly copy: Stats } | undefined;
   /** The permissions of the real file before the command. */
   private mode: number | undefined;
   /** The same of the folders on the way to it. */
   private rights = new FolderRights();
   /** Those of the two files for which a lock of this process is there. */
   private readonly locked = new Set<string>();
+  /** How often in a row another program had the copy open when something was to be put into it. */
+  private timesOpen = 0;
   /** The folder that the command sees. What it doesn't see lies beside it, under the same name with an ending. */
   readonly folder: string;
   /** The file in there that stands for the real one. */
@@ -358,26 +368,64 @@ export class GitSettingsCopy {
         left.remove();
         return [];
       }
-      left.isShown = true;
+      left.isShown = !left.isBehindLink();
       return [left];
     });
   }
 
-  /** Makes the copy for the next command, or leaves the one of the last command if it is still right. `rights` can be for several. */
-  prepare(rights = new FolderRights()): boolean {
+  /**
+   * Makes the copy for the next command, or leaves the one of the last command if it is still right. `rights` can be for several.
+   * `submodule`: that of these settings. It is described anew as soon as anybody has changed them.
+   */
+  prepare(rights = new FolderRights(), submodule?: Submodule): boolean {
     this.isShown = false;
+    this.timesOpen = 0;
+    this.rights = rights;
+    if (submodule && this.then?.submodule === submodule && this.isUntouched()) return this.isShown = true;
+    this.then = undefined;
     try {
       this.mode = lstatSync(this.file).mode & 0o7777;
-      this.rights = rights;
       this.rights.note(dirname(this.file));
       if (!this.isRight()) this.write();
+      const [real, folder, copy] = submodule ? [this.file, this.folder, this.copy].map(settledStats) : [];
+      if (submodule && real && folder && copy) this.then = { submodule, real, folder, copy };
     } catch {
       this.remove();
       return false;
     }
-    this.isShown = true;
-    return true;
+    return this.isShown = true;
   }
+
+  /** Whether nobody has changed the copy of a submodule's settings since `then`. There can be thousands, so this looks at as little as it can. */
+  private isUntouched(): boolean {
+    if (!this.then || this.refused.length > 0 || this.locked.size > 0) return false;
+    try {
+      return isUnchanged(lstatSync(this.folder), this.then.folder) && isUnchanged(lstatSync(this.copy), this.then.copy);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The same for a folder that a Git is told in place of the real one. Where the real settings are behind a link, they are as open to
+   * the command as without it, so that is what such a Git finds, and there is nothing to save.
+   */
+  prepareForGit(): boolean {
+    if (!this.isBehindLink()) return this.prepare();
+    [this.isShown, this.real] = [false, undefined];
+    this.remove();
+    try {
+      mkdirSync(this.folder, { mode: 0o700 });
+      symlinkSync(realpathSync(this.file), this.copy);
+      writeFileSync(`${this.folder}.of`, this.file, { mode: 0o600 });
+      return true;
+    } catch {
+      this.remove();
+      return false;
+    }
+  }
+
+  private readonly isBehindLink = (): boolean => lstatSync(this.file, { throwIfNoEntry: false })?.isSymbolicLink() === true;
 
   /** What shows it to a command, once it is prepared. */
   mounts(): readonly Mount[] {
@@ -432,6 +480,7 @@ export class GitSettingsCopy {
   look(): boolean {
     if (!this.isShown) return true;
     try {
+      if (this.isUntouched() && this.then && isUnchanged(lstatSync(this.file), this.then.real)) return true;
       for (const file of this.locked) this.unlock(file);
       this.save();
       this.refresh();
@@ -479,7 +528,8 @@ export class GitSettingsCopy {
       Buffer.alloc(Math.max(longer.length - kept.length, others.length > 0 ? 1 : 0), '\n'),
       Buffer.from(others.flatMap((key) => (now.get(key) ?? []).map((value) => lineFor(key, value))).join('')),
     ]);
-    this.unseen = this.refused;
+    // One that the command has taken out itself is no loss. Git does that to `core.worktree` of a submodule, and sets it again.
+    this.unseen = this.refused.filter((key) => now.has(key) || !known.has(key));
     const stamp = isAsKnown ? this.putInCopy(text, copy.stamp) : null;
     if (stamp === null) {
       if (!isAsKnown) this.givenAside.push(real.text);
@@ -505,6 +555,8 @@ export class GitSettingsCopy {
     // Before the lock: a Git of the command that finds it gives up.
     const beside = openFolder(dirname(next));
     try {
+      const written = this.writeUnseen(text, stamp, (folder) => beside.rename(basename(next), FILE_NAME, folder));
+      if (written !== undefined) return written;
       this.whileLocked(this.copy, (folder, hasLock) => {
         if (stampOf(this.copy) !== stamp || !hasLock()) return;
         beside.rename(basename(next), FILE_NAME, folder);
@@ -518,9 +570,47 @@ export class GitSettingsCopy {
     return isDone ? nextStamp : null;
   }
 
+  /**
+   * The same without a lock, which a Git of the command could find just then and give up. One that makes its own meanwhile waits
+   * as it opens the settings. Undefined where this can't be. `putNew` puts a new file in the place of the copy.
+   */
+  private writeUnseen(text: Buffer, stamp: string | null, putNew: (folder: HeldFolder) => void): string | null | undefined {
+    let folder: HeldFolder | undefined;
+    let fd: number | undefined;
+    try {
+      const opened = folder = openFolder(this.folder);
+      const isLocked = (): boolean => opened.has(`${FILE_NAME}.lock`);
+      if (isLocked()) return null;
+      const copy = fd = folder.open(FILE_NAME, constants.O_WRONLY | constants.O_NONBLOCK);
+      const written = whileUnopened(copy, () => {
+        const st = fstatSync(copy, { bigint: true });
+        if (isLocked() || stampFrom(st) !== stamp || stampOf(this.copy) !== stamp) return null;
+        // A second name can be one of another file.
+        if (st.nlink !== 1n) return undefined;
+        try {
+          // In one step, so that it isn't half there when GoodVibes is ended just then.
+          writeAllSync(copy, Buffer.concat([text, Buffer.alloc(Math.max(Number(st.size) - text.length, 0), '\n')]));
+          ftruncateSync(copy, text.length);
+          return stampFrom(fstatSync(copy, { bigint: true }));
+        } catch {
+          putNew(opened); // The disk is full.
+          return stampOf(this.copy);
+        }
+      });
+      // A Git that has it open may be about to lock it, so this is tried again a little later. A program can also keep it open.
+      this.timesOpen = written === 'open' ? this.timesOpen + 1 : 0;
+      return written !== 'open' ? written : this.timesOpen < TIMES_OPEN ? null : undefined;
+    } catch {
+      return undefined; // The command has closed it.
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+      folder?.close();
+    }
+  }
+
   /** Saves the rest once the command has ended. Returns what was not saved. */
   finish(): readonly string[] {
-    if (!this.isShown) return [];
+    if (!this.isShown || this.isUntouched()) return [];
     const notes: string[] = [];
     try {
       // The command can have closed them to itself.
@@ -528,6 +618,7 @@ export class GitSettingsCopy {
       openForOwner(this.folder, OWNER);
       openForOwner(this.copy, 0o600);
       for (const file of this.locked) this.unlock(file);
+      this.timesOpen = TIMES_OPEN; // Not tried again after this.
       this.save();
     } catch (err) {
       const isLocked = err instanceof Error && 'code' in err && err.code === 'EEXIST';
@@ -551,7 +642,9 @@ export class GitSettingsCopy {
 
   /** Throws while the command has closed them, or a folder on the way: then Git doesn't find anything there. */
   checkIsOpen(): void {
-    this.inRealFolder((folder) => closeSync(folder.open(basename(this.file), TO_READ)));
+    this.inRealFolder((folder) => {
+      if (!this.isBehindLink()) closeSync(folder.open(basename(this.file), TO_READ));
+    });
   }
 
   /**

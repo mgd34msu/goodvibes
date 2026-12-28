@@ -278,7 +278,8 @@ function openForEdit(content: string, { find, replace, isInBytes }: EditTexts, {
     // An edit that would change nothing else is about the line breaks.
     return areBreaksMeant && updated === content ? file.with(texts, { isAsGiven: true, hasParts: false }) : updated;
   };
-  return { file, find: hasOtherBreaks ? withPlainBreaks(find) : find, put };
+  const plain = hasOtherBreaks ? withPlainBreaks(find) : find;
+  return { file, find: file.hasReturns && mode !== 'regex' && !areBreaksMeant ? plain.replaceAll('\r', '\n') : plain, put };
 }
 
 const isIndentation = (char: string | undefined): boolean => char === ' ' || char === '\t';

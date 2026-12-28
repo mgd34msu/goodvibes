@@ -8,7 +8,6 @@ import {
   ContainmentUnavailableError,
   hasOsContainmentBackend,
   LEAVING_BUN_ARGS,
-  LONGEST_ARGUMENT_BYTES,
   OUT_OF_MEMORY,
   OWN_BUN_ARGS,
   runContained,
@@ -17,7 +16,6 @@ import {
 import { MAX_EXEC_OUTPUT_BYTES, resolveToolContainment, type CoreToolDefinition } from '../index.ts';
 import { resolveContainedWorkspaceBinds, resolveWorkspaceRoots } from '../multi-workspace.ts';
 import { askScriptThread, QUICK_CHARS } from '../script-thread.ts';
-import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { prepareCode, type PreparedCode, type ReplAnswer, type ReplCode } from './prepare.ts';
 import { PYTHON_PRINTING } from './python-printing.ts';
 
@@ -167,14 +165,11 @@ function buildPythonReplScript(source: string, bindings: Record<string, unknown>
   ].join('\n');
 }
 
-/** Runs the Python script that is its input. */
-const PYTHON_FROM_INPUT = 'import sys; exec(compile(sys.stdin.buffer.read(), "<string>", "exec"))';
+/** Runs the Python script in the file at `path` as that of `-c`. */
+const pythonFromFile = (path: string): string => `exec(compile(open(${JSON.stringify(path)}, "rb").read(), "<string>", "exec"))`;
 
-/**
- * Runs the script that is its input as Bun runs the one of `-e`: as a file in the folder. `bun -` is something else. It works like
- * `bun run`, with another PATH, and it fails where the folders above can't be listed, as in the sandbox of macOS.
- */
-const BUN_FROM_INPUT = `const contents = require('node:fs').readFileSync(0, 'utf8');
+/** Runs the script in the file at `path` as Bun runs the one of `-e`: as a file in the folder. */
+const bunFromFile = (path: string): string => `const contents = require('node:fs').readFileSync(${JSON.stringify(path)}, 'utf8');
 const path = require('node:path').join(process.cwd(), '[repl]');
 Bun.plugin({ name: 'repl', setup: (build) => build.module(path, () => ({ contents, loader: 'tsx' })) });
 Bun.main = path;
@@ -316,11 +311,9 @@ export async function runReplEval(req: ReplEvalRequest): Promise<ReplAnswer> {
       callOff?.();
     }
   }
-  // A longer one is its input.
-  const input = Buffer.byteLength(script, 'utf8') > LONGEST_ARGUMENT_BYTES ? Buffer.from(script) : undefined;
   const cmd = runtime === 'python'
-    ? ['python3', '-I', '-c', input ? PYTHON_FROM_INPUT : script]
-    : ['bun', ...(runtime === 'sql' ? LEAVING_BUN_ARGS : OWN_BUN_ARGS), '-e', input ? BUN_FROM_INPUT : script];
+    ? ['python3', '-I', '-c', script]
+    : ['bun', ...(runtime === 'sql' ? LEAVING_BUN_ARGS : OWN_BUN_ARGS), '-e', script];
 
   const needsOsContainment = Boolean(req.requireSandbox || req.isolateNetwork);
   const hasBackend = req.hasOsContainment
@@ -341,7 +334,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<ReplAnswer> {
       ...(req.extraRoBinds && req.extraRoBinds.length > 0 ? { extraRoBinds: req.extraRoBinds } : {}),
       ...(req.readOnlyCwd ? { readOnlyCwd: true } : {}),
       ...(req.sessionFolder ? { sessionFolder: req.sessionFolder } : {}),
-      ...(input ? { input } : {}),
+      runFromFile: runtime === 'python' ? pythonFromFile : bunFromFile,
       isOwnBun: runtime !== 'python',
       useBubblewrap: true,
       ...(req.requireSandbox ? { boundary: 'required' as const } : {}),
@@ -429,7 +422,6 @@ export function createReplTool(
       if (!input.expression || input.expression.trim().length === 0) {
         return { ok: false, output: '', error: 'expression is required when mode="eval".' };
       }
-      assertNoUnconsumedSecretRefs({ expression: input.expression, bindings: input.bindings }, 'repl tool input');
       if (input.bindings !== undefined && (typeof input.bindings !== 'object' || input.bindings === null || Array.isArray(input.bindings))) {
         return { ok: false, output: '', error: 'bindings must be a plain JSON object.' };
       }

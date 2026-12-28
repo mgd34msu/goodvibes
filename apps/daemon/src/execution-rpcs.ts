@@ -24,7 +24,7 @@ import { discoverAcpPresets, resolveHarnessBinary } from '@goodvibes/driver-core
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { redactExportInSteps } from '@goodvibes/redaction';
 import { assertWithinWorkspace, doInSteps } from '@goodvibes/sandbox';
-import { assertNoUnconsumedSecretRefs, validateMcpResourceUri } from '@goodvibes/tools-core';
+import { validateMcpResourceUri } from '@goodvibes/tools-core';
 import {
   assertPrincipalCanAccessSession,
   authorizePrincipalSessionScope,
@@ -613,7 +613,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const removedFromRegistry = execution.acpRegistry.removeAgent(p.id);
       const removedFromDb = sink.removeAcpAgent(p.id.trim().toLowerCase());
       daemon.drivers.get('acp')?.forgetAccount?.({ acpAgentId: p.id.trim().toLowerCase() });
-      daemon.programAccounts.forgetAgent(p.id.trim().toLowerCase());
+      await daemon.programAccounts.forgetAgent(p.id.trim().toLowerCase());
       daemon.driverStatuses.readInBackground();
       return { ok: true, removed: removedFromRegistry || removedFromDb };
     },
@@ -723,7 +723,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           throw new Error(`This page may not load that: ${decision.reason}`);
         }
       }
-      assertNoUnconsumedSecretRefs({ uri: effectiveUri }, `MCP App readResource "${p.serverName}"`);
       const caller = requestPrincipalStorage.getStore();
       const redactionCtx = isRestrictedDevicePrincipal(caller)
         ? getPrincipalRedactionContext(caller, buildExportRedactionContext())
@@ -892,7 +891,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         isolateNetwork = decision.isolateNetwork === true;
       }
 
-      assertNoUnconsumedSecretRefs(effectiveArgs, `MCP App tool "${p.serverName}/${p.toolName}"`);
       const parsedArgs = tool.inputSchema.parse(effectiveArgs);
       let result: unknown;
       const out = await tool.execute(parsedArgs, {
@@ -974,7 +972,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     handler: async (p) => {
       assertOwnerOnly();
       const execution = requireExecution();
-      const resolved = execution.secretRefStore.resolveSecretPrompt(p.promptId, p.value);
+      const resolved = execution.secretPrompts.resolveSecretPrompt(p.promptId, p.value);
       if (!resolved.ok) {
         throw new Error(resolved.error);
       }
@@ -1009,7 +1007,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     handler: async (p) => {
       assertOwnerOnly();
       const execution = requireExecution();
-      const cancelled = execution.secretRefStore.cancelSecretPrompt(
+      const cancelled = execution.secretPrompts.cancelSecretPrompt(
         p.promptId,
         p.reason === 'expired' ? 'expired' : 'cancelled',
       );

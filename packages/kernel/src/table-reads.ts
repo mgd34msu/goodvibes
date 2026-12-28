@@ -1,7 +1,7 @@
 /** Reading from a table that grows for as long as GoodVibes is used, without everything else waiting for it. */
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
 import { Pace } from '@goodvibes/sandbox';
-import { holdsWord, matchOfWord, queriesForWord, wordsOf, type IndexedTexts } from './word-index.ts';
+import { holderOf, matchOfWord, queriesForWord, wordsOf, type IndexedTexts } from './word-index.ts';
 
 /** What is read of a table. */
 export interface TableQuery {
@@ -89,7 +89,8 @@ export function paramsOf(db: Database, { params, match }: TableQuery): readonly 
 /** The rows whose `text` holds a word, without the text; all of them when there is no word. */
 export function rowsHolding<Row>(rows: readonly (Row & { readonly text?: string })[], word: string | undefined): readonly Row[] {
   if (word === undefined) return rows;
-  return rows.filter((row) => holdsWord(row.text ?? '', word)).map((row) => ({ ...row, text: undefined }));
+  const isIn = holderOf(word);
+  return rows.filter((row) => isIn(row.text ?? '')).map((row) => ({ ...row, text: undefined }));
 }
 
 /** Rows as one text, which a thread hands over without a copy, in lines that can be read back one at a time. */

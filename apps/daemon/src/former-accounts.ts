@@ -134,6 +134,8 @@ export async function letGoOfFormerAccounts(
       if (records) await usageHistory.readLast(records);
       if (sink.isClosed()) return;
     }
+    await secrets.allWritten();
+    if (sink.isClosed()) return;
     sink.db.query('DELETE FROM daemon_former_accounts WHERE driver_id = ? AND acp_agent_id = ? AND account_id = ?')
       .run(row.driver_id, row.acp_agent_id, id);
   }

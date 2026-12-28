@@ -3,13 +3,12 @@ import {
   unlinkSync, writeFileSync, writeSync, type BigIntStats,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { runBackendSyncProbe } from './backends.ts';
 import forArm64 from './git-steps-arm64.so' with { type: 'file' };
 import forX64 from './git-steps-x64.so' with { type: 'file' };
 import { openPlace } from './held-folder.ts';
 import { bytesOf, DONE, errorNumber, isSame, lettersOf, listenIn, NO, PLACE, statOf, textOf, umaskHere } from './library-questions.ts';
 import { isPathAtOrInside } from './paths.ts';
-import { isPreloaded, libraryFor } from './preloaded.ts';
+import { canWatch, isPreloaded, libraryFor } from './preloaded.ts';
 
 /**
  * Landlock alone knows folders and no names. Where something in a folder is closed, such as `.git` in the top folder of a
@@ -160,23 +159,6 @@ function canBeHelped(program: string): boolean {
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
-}
-
-/** Whether the library, started as a program (`git-steps-watch.h`), may see the calls of a Git that doesn't load it. By its path. */
-const watching = new Map<string, boolean>();
-
-function canWatch(library: string): boolean {
-  let answer = watching.get(library);
-  if (answer === undefined) {
-    try {
-      // Without a Git, that is all it says.
-      answer = runBackendSyncProbe([library], { stdout: 'ignore', stderr: 'ignore' }).exitCode === 0;
-    } catch {
-      answer = false;
-    }
-    watching.set(library, answer);
-  }
-  return answer;
 }
 
 /** Whether the calls of this process are seen by the library. */

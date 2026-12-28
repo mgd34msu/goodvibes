@@ -417,7 +417,7 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.drafts.save',
         riskClass: 'admin',
-        description: 'Create or update a local email draft (and sync to IMAP \\Drafts when an IMAP accountId is configured, where it replaces its earlier copy; earlierCopyStaysBecause says when that one is still there, and it is tried again with the next syncs). draftSavedAt and draftFiles are the time and the files of the draft as the writer read it. When it is gone since then, or says something else (draftStays), this one is stored as another draft; filesGone names the files that are nowhere any more',
+        description: 'Create or update a local email draft (and sync to IMAP \\Drafts when an IMAP accountId is configured, where it replaces its earlier copy; earlierCopyStaysBecause says when that one is still there, and it is tried again with the next syncs). notInMailboxBecause says why the draft is saved here only: email.drafts.sync puts it into the mailbox. draftSavedAt and draftFiles are the time and the files of the draft as the writer read it. When it is gone since then, or says something else (draftStays), this one is stored as another draft; filesGone names the files that are nowhere any more',
         inputSchema: z.object({
           ...OF_EMAIL_TO_KEEP,
           fromAddr: z.string().optional(),

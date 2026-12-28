@@ -1,3 +1,4 @@
+import type { Interval } from './spans.ts';
 import type { TextScan } from './text-scan.ts';
 
 /**
@@ -41,6 +42,9 @@ interface WrittenLines {
   readonly end: number;
   /** `<<'EOF'`: no `$(...)` runs in them. */
   readonly isPlain: boolean;
+  /** Where something runs in them, and the last of these places that was asked about. */
+  code?: readonly Interval[] | undefined;
+  lastCode: number;
 }
 
 export class ShellCode {
@@ -72,7 +76,12 @@ export class ShellCode {
     while (this.lastWritten < written.length && written[this.lastWritten]!.end <= start) this.lastWritten += 1;
     const lines = written[this.lastWritten];
     if (lines === undefined || start < lines.start) return undefined;
-    return lines.isPlain ? end : this.firstCode(start, end);
+    if (lines.isPlain) return end;
+    // `$(...)` in the lines is a command like any other.
+    const code = (lines.code ??= readCodeIn(this.scan.text, lines.start, lines.end));
+    if (start < (code[lines.lastCode]?.start ?? 0)) lines.lastCode = 0;
+    while (lines.lastCode < code.length && code[lines.lastCode]!.end <= start) lines.lastCode += 1;
+    return start >= (code[lines.lastCode]?.start ?? Infinity) ? undefined : this.firstCode(start, end);
   }
 
   /** The end of a value from `start` to `end` that isn't a word of the command (`<password>...</password>`), or the first code in it. */
@@ -194,10 +203,33 @@ function readWrittenLines(text: string): readonly WrittenLines[] {
     if (mark !== null) {
       const [, dash = '', quote = '', word = ''] = mark;
       next = endOfWrittenLines(text, lineEnd, word, dash !== '');
-      found.push({ start: lineEnd + 1, end: next, isPlain: quote !== '' });
+      found.push({ start: lineEnd + 1, end: next, isPlain: quote !== '', lastCode: 0 });
     }
     at = text.indexOf('<<', next);
   }
+  return found;
+}
+
+/** `$(...)` and what stands in backticks from `start` to `end`. */
+function readCodeIn(text: string, start: number, end: number): readonly Interval[] {
+  const found: Interval[] = [];
+  const signs = /[()`]/g;
+  signs.lastIndex = start;
+  let from = -1;
+  let open = 0;
+  for (let sign = signs.exec(text); sign !== null && sign.index < end; sign = signs.exec(text)) {
+    const { index } = sign;
+    if (from === -1) {
+      if (sign[0] === '`' || (sign[0] === '(' && text[index - 1] === '$')) [from, open] = [index, sign[0] === '`' ? 0 : 1];
+      continue;
+    }
+    if (open === 0 ? sign[0] !== '`' : sign[0] === '`') continue;
+    if (open > 0) open += sign[0] === '(' ? 1 : -1;
+    if (open > 0) continue;
+    found.push({ start: from, end: index + 1 });
+    from = -1;
+  }
+  if (from !== -1) found.push({ start: from, end });
   return found;
 }
 

@@ -23,12 +23,14 @@ import {
 } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { MostAtOnce } from './at-once.ts';
 import { BESIDE, BesideClosed, STORE, type HelpBeside, type RightsBeside } from './beside-closed.ts';
 import { giveLinkTimes, setWholeMode } from './carry-over.ts';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand } from './git-command.ts';
-import { LaterGitFolders } from './git-later.ts';
+import { EmptyGitFolders, LaterGitFolders } from './git-later.ts';
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy, SHOWN_AT, type AfterLook } from './git-settings.ts';
+import { PROGRAMS } from './git-in-submodules.ts';
 import { finishSave, isNoteOfSave } from './git-settings-file.ts';
 import { GitSteps, STEPS } from './git-steps.ts';
 import { GIVES_GROUP, openOrMakeFolder } from './held-folder.ts';
@@ -332,6 +334,9 @@ function isFolder(path: string): boolean | undefined {
   }
 }
 
+const isSameMount = (one: Mount, other: Mount | undefined): boolean =>
+  one.path === other?.path && one.source === other.source && one.kind === other.kind && one.folder === other.folder;
+
 export class StandInFolders {
   private readonly carried = new Map<string, CarriedOver>();
   private readonly lastLook = new Map<string, { readonly mtimeMs: number; readonly at: number }>();
@@ -353,6 +358,8 @@ export class StandInFolders {
   /** Those of the folders above these ones, which a command can reach where nothing is mounted. */
   private rights = new FolderRights();
   private gitSettings: GitSettingsCopy[] = [];
+  /** The numbers of those that have a folder in `SETTINGS_PLACES` already. */
+  private readonly places = new Set<number>();
   private gitFolders: GitFolderCopy[] = [];
   private gitReports: GitReports | undefined;
   private gitSteps: GitSteps | undefined;
@@ -368,9 +375,16 @@ export class StandInFolders {
   private timer: ReturnType<typeof setInterval> | undefined;
   private isLeftToHelper = false;
   private folders: StandInFolder[];
+  /** What `arrange` was last given, what it had to look up for that, and what it returned. Only while the folders are still like that. */
+  private last: {
+    readonly mounts: readonly Mount[]; readonly protectedPaths: readonly string[];
+    readonly isFolder: ReadonlyMap<string, boolean | undefined>; readonly left: readonly Mount[];
+  } | undefined;
 
   /** `key` says for which places the folders are. Without it they are what another process has left behind. */
-  private constructor(private readonly dir: string, private readonly key: string | null, folders: readonly StandInFolder[] = []) {
+  private constructor(
+    private readonly dir: string, private readonly key: string | null, folders: readonly StandInFolder[] = [], private readonly emptyGitFolders = new EmptyGitFolders(dir),
+  ) {
     this.folders = [...folders];
   }
 
@@ -398,11 +412,13 @@ export class StandInFolders {
     const [again] = index < 0 ? [] : unused.splice(index, 1);
     if (again?.canBeUsedAgain()) return again;
     again?.remove();
-    nextNumber += 1;
-    const dir = join(root, `${service}-${nextNumber}`);
+    const ready = ahead.get(key);
+    if (ready?.isReady) ahead.delete(key);
+    const empty = ready?.isReady && lstatOrNull(ready.dir) ? ready : new EmptyGitFolders(join(root, `${service}-${nextNumber += 1}`));
+    const { dir } = empty;
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const made = new StandInFolders(dir, key);
+      const made = new StandInFolders(dir, key, [], empty);
       made.rights.note(dir);
       for (const place of places) made.addFolder(place);
       return made;
@@ -473,11 +489,18 @@ export class StandInFolders {
    * with these copies. `mayBeMore`: also for others while it runs. Nobody can make a folder for them in its sandbox then, so it
    * sees one on disk where they are to be.
    */
-  showGitSettings(gitFolders: readonly string[], mayBeMore: boolean): { readonly mounts: readonly Mount[]; readonly folders: ReadonlyMap<string, string> } {
-    const folders = this.copyGitSettings(gitFolders);
+  showGitSettings(
+    gitFolders: readonly GitFolder[], submodules: readonly Submodule[], mayBeMore: boolean,
+  ): { readonly mounts: readonly Mount[]; readonly folders: ReadonlyMap<string, string> } {
+    const folders = this.copyGitSettings(gitFolders, submodules);
     const copies = this.gitSettings.filter(({ file }) => folders.has(dirname(file)));
     const places = join(this.dir, SETTINGS_PLACES);
-    if (mayBeMore) for (const name of ['', ...copies.map(({ index }) => String(index))]) mkdirSync(join(places, name), { recursive: true });
+    for (const { index } of mayBeMore ? copies : []) {
+      if (this.places.has(index)) continue;
+      mkdirSync(join(places, String(index)), { recursive: true });
+      this.places.add(index);
+    }
+    if (mayBeMore && copies.length === 0) mkdirSync(places, { recursive: true });
     return {
       mounts: [
         ...(mayBeMore ? [{ kind: 'ro-bind', source: places, path: SHOWN_AT, folder: true } as const] : []),
@@ -535,8 +558,9 @@ export class StandInFolders {
     return copy;
   }
 
-  private setGitSettings(files: readonly string[]): void {
+  private setGitSettings(gitFolders: readonly string[]): void {
     const before = this.gitSettings;
+    const files = gitFolders.map((folder) => `${folder}/config`);
     for (const [i, copy] of before.entries()) if (copy.file !== files[i]) copy.remove();
     this.gitSettings = files.map((file, i) => {
       const last = before[i];
@@ -545,10 +569,19 @@ export class StandInFolders {
   }
 
   /** For each of these Git folders, the folder with the copy of its settings that the helper uses instead. */
-  copyGitSettings(gitFolders: readonly string[]): ReadonlyMap<string, string> {
-    this.setGitSettings(gitFolders.map((folder) => join(folder, 'config')));
+  copyGitSettings(gitFolders: readonly GitFolder[], submodules: readonly Submodule[] = []): ReadonlyMap<string, string> {
+    const all: readonly (GitFolder | Submodule)[] = [...gitFolders, ...submodules];
+    this.setGitSettings(all.map(({ path }) => path));
     const rights = new FolderRights();
-    return new Map(this.gitSettings.flatMap((copy) => (copy.prepare(rights) ? [[dirname(copy.file), copy.folder] as const] : [])));
+    return new Map(this.gitSettings.flatMap((copy, i) => {
+      const git = all[i];
+      const submodule = git && 'then' in git ? git : undefined;
+      if (submodule) {
+        rights.noteAs(submodule.path, submodule.mode);
+        rights.note(dirname(submodule.path));
+      }
+      return copy.prepare(rights, submodule) ? [[dirname(copy.file), copy.folder] as const] : [];
+    }));
   }
 
   /**
@@ -578,6 +611,8 @@ export class StandInFolders {
       }
     };
     [this.gitFolders, this.gitSettings] = [[], []];
+    // There can be more repositories than for the last command.
+    this.emptyGitFolders.removeAtOnce(repositories.length);
     copyAll(repositories, 0);
     if (this.gitFolders.length === 0 && submodules.length === 0) return null;
     const steps = isAlone ? new GitSteps(this.dir, repositories) : null;
@@ -595,7 +630,7 @@ export class StandInFolders {
     // A new worktree of a submodule needs a folder that only a Git with the library can change if it comes later.
     const needed = steps ? ['logs', ...(steps.canHelp(Bun.which('git')) ? [] : ['worktrees'])] : null;
     const later = gate.isGated && submodules.length > 0
-      ? new LaterGitFolders(this.dir, submodules, repositories.length, needed, (copy, git) => {
+      ? new LaterGitFolders(this.dir, submodules, repositories.length, needed, this.emptyGitFolders, (copy, git) => {
           this.gitFolders.push(copy);
           this.gitSettings.push(copy.settings);
           if (!needed) return;
@@ -608,7 +643,10 @@ export class StandInFolders {
       if (text !== undefined) this.write(IN_SUBMODULES_NAME, text);
       later.begin();
       reports.later = later;
-    } else copyAll(submodules.map((git) => ({ real: git.path, never: closedNamesIn(git), top: git.top })), repositories.length);
+    } else {
+      this.emptyGitFolders.removeAtOnce();
+      copyAll(submodules.map((git) => ({ real: git.path, never: closedNamesIn(git), top: git.top })), repositories.length);
+    }
     this.laterGitFolders = later;
     this.gitReports = reports;
     this.gitSteps = steps ?? undefined;
@@ -671,6 +709,36 @@ export class StandInFolders {
    * while the command runs: two of them would get in each other's way. Returns the mounts that are left to make.
    */
   begin(mounts: readonly Mount[], protectedPaths: readonly string[], isLeftToHelper = false): readonly Mount[] {
+    const left = this.asLastTime(mounts, protectedPaths) ?? this.arrange(mounts, protectedPaths);
+    this.closedAt.clear();
+    for (const [path, mode] of this.modes) {
+      if ((mode & OWNER) === OWNER) continue;
+      setWholeMode(path, mode);
+      this.closedAt.set(path, lstatSync(path).ctimeMs);
+    }
+    running.add(this);
+    most.note(running.size);
+    this.worktrees?.begin();
+    this.isLeftToHelper = isLeftToHelper;
+    if (!isLeftToHelper || this.gitSettings.length > 0 || this.worktrees) this.lookOften();
+    return left;
+  }
+
+  /** The mounts that `arrange` has returned, if it would do the same again. That is so for most commands. */
+  private asLastTime(mounts: readonly Mount[], protectedPaths: readonly string[]): readonly Mount[] | undefined {
+    const { last } = this;
+    if (
+      !last || last.mounts.length !== mounts.length || last.protectedPaths.length !== protectedPaths.length
+      || !last.mounts.every((one, i) => isSameMount(one, mounts[i])) || !last.protectedPaths.every((path, i) => path === protectedPaths[i])
+      || ![...last.isFolder].every(([path, was]) => isFolder(path) === was)
+    ) return undefined;
+    for (const folder of this.folders) this.carryLinks(folder);
+    return last.left;
+  }
+
+  /** Notes what is mounted into each folder, and puts something there to mount it on. Returns the mounts that are left to make. */
+  private arrange(mounts: readonly Mount[], protectedPaths: readonly string[]): readonly Mount[] {
+    this.last = undefined;
     const linked = new Set<Mount>();
     const wanted = new Map(this.folders.map((f) => [this.seenAt.get(f.path) ?? f.target, {
       bound: new Set<string>(),
@@ -680,7 +748,11 @@ export class StandInFolders {
     }]));
     // Hundreds of mounts are in a few folders, so what is above each of these is only gone through once.
     const seen = new Set<string>();
-    const isKnownFolder = remembered(isFolder);
+    const known = new Map<string, boolean | undefined>();
+    const isKnownFolder = (path: string): boolean | undefined => {
+      if (!known.has(path)) known.set(path, isFolder(path));
+      return known.get(path);
+    };
     for (const mount of mounts) {
       const { path, kind, source } = mount;
       const cut = path.lastIndexOf('/');
@@ -727,17 +799,9 @@ export class StandInFolders {
     // Written before the command starts, so that a crash leaves nothing whose place isn't known. While mount points are made there is
     // no list: a crash can leave one that doesn't have its time yet.
     this.write(LIST_NAME, JSON.stringify(this.folders));
-    this.closedAt.clear();
-    for (const [path, mode] of this.modes) {
-      if ((mode & OWNER) === OWNER) continue;
-      setWholeMode(path, mode);
-      this.closedAt.set(path, lstatSync(path).ctimeMs);
-    }
-    running.add(this);
-    this.worktrees?.begin();
-    this.isLeftToHelper = isLeftToHelper;
-    if (!isLeftToHelper || this.gitSettings.length > 0 || this.worktrees) this.lookOften();
-    return mounts.filter((mount) => !linked.has(mount));
+    const left = mounts.filter((mount) => !linked.has(mount));
+    this.last = { mounts, protectedPaths, isFolder: known, left };
+    return left;
   }
 
   private lookOften(): void {
@@ -789,12 +853,13 @@ export class StandInFolders {
       makeMountPoint(join(folder.path, name), isFolder);
       points.set(name, isFolder);
     }
-    for (const [name, to] of Object.entries(folder.links)) {
-      const path = join(folder.path, name);
-      if (!isKept(name)) symlinkSync(to, path);
-      // What the command does with a link, it does with the real one.
-      this.carried.set(path, { kind: 'link', to });
-    }
+    for (const [name, to] of Object.entries(folder.links)) if (!isKept(name)) symlinkSync(to, join(folder.path, name));
+    this.carryLinks(folder);
+  }
+
+  /** What the command does with a link, it does with the real one, unless that is protected. */
+  private carryLinks({ path, links, hidden }: StandInFolder): void {
+    for (const [name, to] of Object.entries(links)) if (!hidden.includes(name)) this.carried.set(join(path, name), { kind: 'link', to });
   }
 
   /** Keeps the helper's list beside the folders, until they are used again. */
@@ -808,7 +873,7 @@ export class StandInFolders {
   /** For a command that goes on when GoodVibes is killed: its folders stay as long as this process runs. */
   keepFor(pid: number): void {
     const name = processName(pid);
-    if (name !== null) writeFileSync(join(this.dir, USER_NAME), name, { mode: 0o600 });
+    if (name !== null) this.write(USER_NAME, name);
   }
 
   /** For every command on macOS, where none ends when GoodVibes is killed: the next start finds it by its sandbox and looks after it. */
@@ -850,10 +915,11 @@ export class StandInFolders {
   }
 
   /** Brings the real folders up to date with what the command has made, renamed and deleted so far. */
-  look(): void {
+  look(isEnding = false): void {
     this.gitReports?.look();
     for (const settings of this.gitSettings) settings.look();
-    this.worktrees?.look();
+    // At the end, `finish` looks at all of them.
+    if (!isEnding) this.worktrees?.look();
     if (this.isLeftToHelper) return;
     for (const folder of this.folders) {
       try {
@@ -980,8 +1046,8 @@ export class StandInFolders {
     this.timer = undefined;
     this.isLeftToHelper = false;
     const opened = this.openAgain();
-    removeIfPossible(join(this.dir, USER_NAME));
-    if (running.delete(this)) this.look();
+    if (this.key === null || this.written.has(USER_NAME)) this.forget(USER_NAME);
+    if (running.delete(this)) this.look(true);
     // The worktrees first: a command that has closed a Git folder has closed it to the others as well.
     const finishAll = (all: readonly ({ readonly finish: () => Iterable<string> } | undefined)[]): readonly string[] => all.flatMap((each) => {
       try {
@@ -1008,6 +1074,7 @@ export class StandInFolders {
     this.worktrees = undefined;
     for (const [i, folder] of this.folders.entries()) {
       if (this.isUntouched(folder)) continue;
+      this.last = undefined;
       if (!lstatOrNull(folder.path)) {
         isAsBefore = false;
         continue;
@@ -1015,7 +1082,12 @@ export class StandInFolders {
       this.removePart(folder);
       removeIfPossible(join(folder.path, HELPER_NAME));
       const kept = new Set([...folder.covered, HELPER_NAME]);
+      const isOwnEntry = (name: string): boolean => {
+        const path = join(folder.path, name);
+        return isMountPoint(path) || (Object.hasOwn(folder.links, name) && linkTargetOrNull(path) === folder.links[name]);
+      };
       for (const rel of folder.hidden) {
+        if (Object.hasOwn(folder.links, rel) && isOwnEntry(rel)) continue;
         try {
           if (removeProtected(folder.path, rel)) notes.push(`${join(folder.target, rel)} is protected and was not saved.`);
         } catch (err) {
@@ -1025,10 +1097,6 @@ export class StandInFolders {
         }
       }
       if (this.key === null) this.clearMountPoints(folder);
-      const isOwnEntry = (name: string): boolean => {
-        const path = join(folder.path, name);
-        return isMountPoint(path) || (Object.hasOwn(folder.links, name) && linkTargetOrNull(path) === folder.links[name]);
-      };
       const names = namesIn(folder.path).filter((name) => !kept.has(name) && !isOwnEntry(name));
       if (names.length > 0) {
         const note = (part?: string): void => {
@@ -1074,14 +1142,38 @@ export class StandInFolders {
     this.lastLook.clear();
     this.changedAt.clear();
     if (isAsBefore) {
-      if (!removesAtExit) process.once('exit', StandInFolders.removeUnused);
-      removesAtExit = true;
+      StandInFolders.removeAtExit();
       unused.push(this);
-      if (unused.length > MAX_UNUSED) unused.shift()?.remove();
+      if (unused.length > Math.max(LEAST_UNUSED, most.lately)) unused.shift()?.remove();
     } else {
       this.remove();
+      const numbers = this.laterGitFolders?.numbers ?? [];
+      if (this.key !== null && numbers.length > 0) StandInFolders.makeAhead(this.key, dirname(this.dir), numbers);
     }
     return notes;
+  }
+
+  private static removeAtExit(): void {
+    if (!removesAtExit) process.once('exit', StandInFolders.removeUnused);
+    removesAtExit = true;
+  }
+
+  /** Makes the empty folders that the next command for the same places needs. */
+  private static makeAhead(key: string, root: string, numbers: readonly number[]): void {
+    if (ahead.has(key)) return;
+    StandInFolders.removeAtExit();
+    const next = new EmptyGitFolders(join(root, `${ownName}-${nextNumber += 1}`));
+    ahead.set(key, next);
+    const remove = (one: EmptyGitFolders): void => new StandInFolders(one.dir, null, [], one).remove();
+    void next.makeAhead(numbers).then(() => {
+      const oldest = ahead.size > LEAST_UNUSED ? [...ahead].find(([, one]) => one.isReady) : undefined;
+      if (!oldest) return;
+      ahead.delete(oldest[0]);
+      remove(oldest[1]);
+    }, () => {
+      ahead.delete(key);
+      remove(next);
+    });
   }
 
   /**
@@ -1092,11 +1184,11 @@ export class StandInFolders {
     const given = new Map<string, number>();
     const others: string[] = [];
     try {
-      this.rights.use(this.dir, () => readdirSync(this.dir));
+      this.rights.use(this.dir, () => accessSync(this.dir, constants.R_OK | constants.X_OK));
       for (const { path, target } of this.folders) {
         const st = lstatOrNull(path);
         if (!st) continue;
-        openForOwner(path, OWNER);
+        if ((st.mode & OWNER) !== OWNER) openForOwner(path, OWNER);
         const mode = st.mode & 0o7777;
         const before = this.modes.get(path);
         if (before === undefined) continue;
@@ -1170,10 +1262,9 @@ export class StandInFolders {
   private remove(): void {
     const kept = new Set(this.gitFolders.flatMap((copy) => (copy.isSaved ? [] : [copy.settings])));
     for (const settings of this.gitSettings) if (!kept.has(settings)) settings.remove();
-    this.laterGitFolders?.remove();
     // What the command has left running still asks there. Once that has ended, the rest is removed.
     const isAsked = this.besideClosed?.isOver === false;
-    for (const name of [GIT_COMMAND_FOLDER, STEPS, SETTINGS_PLACES, ...(isAsked ? [] : [BESIDE])]) removeIfPossible(join(this.dir, name));
+    for (const name of [GIT_COMMAND_FOLDER, PROGRAMS, STEPS, SETTINGS_PLACES, ...(isAsked ? [] : [BESIDE])]) removeIfPossible(join(this.dir, name));
     HelperQuestions.remove(this.dir);
     for (const folder of this.folders) {
       this.clearMountPoints(folder);
@@ -1183,11 +1274,19 @@ export class StandInFolders {
         // Something is still in it.
       }
     }
-    if (isAsked) return;
     const store = join(this.dir, STORE);
-    if (!lstatOrNull(store)) return this.removeItself();
-    // There is much in it, for which nobody has to wait.
-    void rm(store, { recursive: true, force: true }).then(() => this.removeItself(), () => {});
+    const slow = [
+      ...(!isAsked && lstatOrNull(store) ? [rm(store, { recursive: true, force: true })] : []),
+      ...(this.emptyGitFolders.isEmpty ? [] : [this.emptyGitFolders.remove()]),
+    ];
+    if (slow.length === 0) return this.removeItself();
+    // There is much of that, for which nobody has to wait.
+    StandInFolders.removeAtExit();
+    leaving.add(this);
+    void Promise.allSettled(slow).then(() => {
+      leaving.delete(this);
+      this.removeItself();
+    });
   }
 
   private removeItself(): void {
@@ -1204,6 +1303,12 @@ export class StandInFolders {
   /** Removes the empty folders that wait for the next command. */
   static removeUnused(): void {
     for (const folders of unused.splice(0)) folders.remove();
+    for (const one of ahead.values()) leaving.add(new StandInFolders(one.dir, null, [], one));
+    ahead.clear();
+    for (const folders of leaving) {
+      folders.emptyGitFolders.removeAtOnce();
+      folders.removeItself();
+    }
   }
 
   /** Removes the empty mount points and the copied links. What is no longer empty or the same is the command's. */
@@ -1373,7 +1478,13 @@ let ownName: string | null | undefined;
 const running = new Set<StandInFolders>();
 /** Folders of ended commands with nothing but mount points in them, for the next command that needs the same ones. */
 const unused: StandInFolders[] = [];
-const MAX_UNUSED = 4;
+/** So many of them stay in any case, for the projects somebody works in by turns. */
+const LEAST_UNUSED = 4;
+const most = new MostAtOnce();
+/** What is ready for the next command with the same places where the last one can't leave its own (see `EmptyGitFolders`). */
+const ahead = new Map<string, EmptyGitFolders>();
+/** Those that are being removed at this moment. */
+const leaving = new Set<StandInFolders>();
 let removesAtExit = false;
 const checkedForAbandoned = new Set<string>();
 

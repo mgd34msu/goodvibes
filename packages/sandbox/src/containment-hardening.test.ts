@@ -140,15 +140,13 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     }
   });
 
-  test('buildSeatbeltProfile scopes signals and process-info to same-sandbox and denies sudoers/root paths', () => {
+  test('buildSeatbeltProfile scopes process-info to same-sandbox and denies sudoers/root paths', () => {
     const profile = buildSeatbeltProfile('/tmp/work', true, '/Users/alice', '/tmp/gv-sb-test');
     expect(profile).toContain('(deny default)');
     expect(profile).toContain('(allow process-exec)');
     expect(profile).toContain('(allow process-fork)');
     expect(profile).toContain('(allow process-info* (target same-sandbox))');
-    expect(profile).toContain('(allow signal (target same-sandbox))');
     expect(profile).not.toContain('(allow process*)');
-    expect(profile).not.toMatch(/^\(allow signal\)$/m);
     expect(profile).toContain('(literal "/etc/sudoers")');
     expect(profile).toContain('(subpath "/var/root")');
     expect(profile).toContain('(deny network*)');

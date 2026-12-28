@@ -1500,6 +1500,7 @@ export function closePageImpl(
     host.internalControlSelectors.delete(pageId);
     host.controlFrames.delete(pageId);
     host.controlRefs.delete(pageId);
+    host.fieldKinds.delete(pageId);
     host.cardMarks.delete(pageId);
     host.pageTrails.delete(pageId);
     host.pageTexts.delete(pageId);
@@ -1630,6 +1631,7 @@ export async function clearPagesImpl(
     host.internalControlSelectors.clear();
     host.controlFrames.clear();
     host.controlRefs.clear();
+    host.fieldKinds.clear();
     host.cardMarks.clear();
     host.pageTrails.clear();
     host.pageTexts.clear();

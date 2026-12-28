@@ -38,8 +38,10 @@ import {
   gateRegistry,
   givenNote,
   isRelativePath,
+  notInManagedPolicy,
   platformDecisionRegistry,
   remarkOnRule,
+  signInTheWay,
   type NeverRunPattern,
   type RememberedRule,
 } from '@goodvibes/policy';
@@ -70,6 +72,7 @@ import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, valida
 import { DECISION_KEYS_SETTING } from './decision-model.ts';
 import { requestForDevice } from './device-requests.ts';
 import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
+import { isStepUpScope, resolveEffectiveStepUpScope } from './http/shared.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
 import { LentDeviceSchema } from './lent-devices.ts';
 import { lateAnswerLine, OTHER_DEVICE_ASKED } from './phone-command-store.ts';
@@ -266,6 +269,12 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     createContainedOptInModule,
   } = daemon;
   const projectFiles = new ProjectFiles({ requireOsContainment: () => policy.requiresOsContainment() });
+
+  /** What the user switches off stays off: the Cloudflare tunnel is not opened again with the module. */
+  const switchOff = async (moduleId: string): Promise<void> => {
+    if (moduleId === 'mod-cloudflare') live.cloudflareService?.manager.forgetTunnel();
+    await registry.unregister(moduleId);
+  };
 
   /** Settings and permission rules as a device with limited rights gets them. */
   const withoutSecretsAndIdentity = <T>(value: T): T => {
@@ -529,7 +538,12 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           : {}),
       });
       if (!isKept) {
-        throw new Error('This can\'t be allowed: it covers the whole project, your home folder or the system, or has a * or ? in it. Name one folder, such as src/.');
+        const sign = signInTheWay(p.pathPrefix ?? '', workspaceRoot, process.env['HOME']?.trim() || homedir());
+        throw new Error(sign === undefined
+          ? 'This can\'t be allowed: it covers the whole project, your home folder or the system. Name one folder, such as src/.'
+          : sign === '*' || sign === '?'
+            ? `This can't be allowed: there is a ${sign} in it. Name one folder, such as src/. Everything in it is allowed then.`
+            : `This can't be allowed: there is a ${sign} in it, and no folder or file has exactly this name. Name one that is there.`);
       }
       const savedId = policy.listRules().at(-1)?.id;
       const rules = await rulesWithRemarks();
@@ -1021,7 +1035,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
                 throw new Error('Daemon is shutting down');
               }
               if (registry.has(modId)) {
-                await registry.unregister(modId);
+                await switchOff(modId);
                 failedBootModules.delete(modId);
                 if (modId === 'mod-remote-access') remoteAccessDisabled = true;
               }
@@ -1140,7 +1154,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
                 }
                 failedBootModules.delete(modId);
               } else {
-                await registry.unregister(modId);
+                await switchOff(modId);
                 failedBootModules.delete(modId);
               }
               if (modId === 'mod-remote-access') remoteAccessToggled = true;
@@ -1352,9 +1366,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           throw new Error('remote.relayEnabled must be a boolean');
         }
         if (p.value === true && managedPolicy?.limits?.allowRemoteAccess === false) {
-          throw new Error(
-            `Managed policy (${managedPolicy.organization}) prohibits remote access; cannot enable remote relay.`,
-          );
+          throw new Error(notInManagedPolicy(managedPolicy, 'remote access'));
         }
       }
       if (p.key === 'remote.relayLabel' && p.value !== null && typeof p.value !== 'string') {
@@ -1375,14 +1387,22 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         if (typeof p.value !== 'boolean') {
           throw new Error('remote.requireStepUpForMutations must be a boolean');
         }
-        if (p.value === true) {
-          if (!live.remoteAccessService) {
-            throw new Error('The module “Remote Access”, which checks passkeys, is switched off. Switch it on first.');
-          }
-          const admission = live.remoteAccessService.stepUp.admitStepUpRequirement(true);
-          if (!admission.admitted) {
-            throw new Error(admission.reason);
-          }
+      }
+      if (p.key === 'remote.stepUpScope' && p.value !== null && !isStepUpScope(p.value)) {
+        throw new Error('remote.stepUpScope must be one of off, relay, all-remote');
+      }
+      const asksForPasskey = p.key === 'remote.requireStepUpForMutations'
+        ? p.value === true
+        : p.key === 'remote.stepUpScope' && resolveEffectiveStepUpScope({
+          getSetting: <T>(key: string, fallback: T): T => (key === p.key ? p.value as T : sink.getSetting(key, fallback)),
+        }) !== 'off';
+      if (asksForPasskey) {
+        if (!live.remoteAccessService) {
+          throw new Error('The module “Remote Access”, which checks passkeys, is switched off. Switch it on first.');
+        }
+        const admission = live.remoteAccessService.stepUp.admitStepUpRequirement(true);
+        if (!admission.admitted) {
+          throw new Error(admission.reason);
         }
       }
       if (p.key === ALLOWED_ORIGINS_SETTING) {
@@ -1402,7 +1422,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         }
         valueToStore = p.value?.trim() ? parseTunnelHostname(p.value) : null;
         if (valueToStore !== null && managedPolicy?.limits?.allowRemoteAccess === false) {
-          throw new Error(`Managed policy (${managedPolicy.organization}) prohibits remote access; cannot open GoodVibes to a tunnel.`);
+          throw new Error(notInManagedPolicy(managedPolicy, 'remote access'));
         }
       }
       if (p.key === 'safety.sandbox' && typeof p.value !== 'boolean') {
@@ -1533,7 +1553,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             await reconcileRelayReachability();
           }
         } else {
-          await registry.unregister(p.moduleId);
+          await switchOff(p.moduleId);
           if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
             throw new Error('Daemon is shutting down');
           }

@@ -4,8 +4,9 @@ import { exchangePaths } from './exchange-paths.ts';
 import { GitFiles, isGitAtWork, OpenedFolder, type GitPlaces, type GitUse } from './git-files.ts';
 import { FIND_COMMAND, findSettings, FORGET_COPY, hooksFindGit, type HooksThatFindGit, lfsThatFindsGit, putFirst, TAKE_BACK, TELL, WITH_HOOKS, withHooks } from './git-finds-settings.ts';
 import { lineFor } from './git-identity.ts';
+import { calledByGit, filesForSubmodules, PROGRAMS, worksInSubmodules } from './git-in-submodules.ts';
 import type { LaterGitFolders } from './git-later.ts';
-import { ASKS, BY_NAME, calledAs, type Gate, REPORTS, type GitPush, type GitReports, type GitWatcher } from './git-reports.ts';
+import { ASKS, BY_NAME, BY_NAME_AS_IT_IS, calledAs, type Gate, REPORTS, type GitPush, type GitReports, type GitWatcher } from './git-reports.ts';
 import { askGit, askGitIn, GitSettingsCopy, readFileAt } from './git-settings.ts';
 import { BY_VARIABLE, STEPS_VARIABLE, type GitSteps, type LandlockRights } from './git-steps.ts';
 import { openFolder, type HeldFolder } from './held-folder.ts';
@@ -173,7 +174,7 @@ export class GitFolderCopy {
 
   /** `isAlone`: nothing can be made in the real folder itself, so what isn't a folder there is a copy here. */
   begin(isAlone: boolean): boolean {
-    if (!this.settings.prepare()) return false;
+    if (!this.settings.prepareForGit()) return false;
     writeFileSync(`${this.folder}.never`, this.never.join('\n'), { mode: 0o600 });
     const real = openFolder(this.real);
     let names: readonly string[];
@@ -312,7 +313,10 @@ export class GitFolderCopy {
   gv_settings=${quoted(settings)}
 ${steps}${this.files ? `  gv_files=${quoted(folderOfGitFolder(this.real) ?? '')}
   gv_bare=${/^(?:true|yes|on|1)$/i.test(coreSetting(this.real, 'bare') ?? '') ? '1' : ''}
-  gv_is_change "$@" || ${AS_CALLED}
+  gv_is_change "$@" || {
+    export GIT_TRACE2_PARENT_NAME=${BY_NAME_AS_IT_IS}
+    ${AS_CALLED}
+  }
 ` : ''}${this.told.map(([key, value]) => `  gv_tell ${quoted(key)} ${quoted(value)}\n`).join('')}${this.hooksPath === null ? '' : `  # Not where the command or another worktree says that they are elsewhere.
   ! gv_says ${[this.real, join(this.real, 'config'), this.hooksPath, hasSeparateSettings(this.real) ? '1' : ''].map(quoted).join(' ')} || gv_tell core.hooksPath ${quoted(this.hooks)}
 `}fi`;
@@ -744,25 +748,26 @@ fi
  * The `git` that stands before the real one. It starts no other program, except for one more process where it has to know
  * the real path of the folder it is in. `person` are the settings of the person, and `settings` the ones for each repository.
  * `find` are the lines for a Git without the variables of the command, and `hooks` are for what it starts. With `steps`,
- * Landlock is alone. `later` are the submodules that get their second folder while the command runs.
+ * Landlock is alone. `later` are the submodules that get their second folder while the command runs, and `programs` are for the
+ * Gits that work in them.
  */
 function gitScript(
   own: string, dir: string, copies: readonly GitFolderCopy[], person: string, settings: readonly string[], vars: Readonly<Record<string, string>>, steps: GitSteps | null, find: string,
-  hooks: HooksThatFindGit | undefined, later: LaterGitFolders | undefined,
+  hooks: HooksThatFindGit | undefined, later: LaterGitFolders | undefined, programs: { readonly folder: string; readonly isDeep: boolean } | null,
 ): string {
   const isAlone = steps !== null;
   return `#!/bin/sh
 # Git, for a command of GoodVibes: the settings of its repositories are protected, and which remote branch belongs to a
 # branch is saved by way of a copy. Everything else about Git is as always.
-case \${GIT_CONFIG_GLOBAL-} in
+${isAlone ? `# A Git without this starts this one again (see "starting.h").
+export GV_STARTED=1
+` : ''}${programs === null ? '' : calledByGit(own, dir, programs.folder)}case \${GIT_CONFIG_GLOBAL-} in
   ${quoted(`${own}/`)}*) export GIT_CONFIG_GLOBAL=${quoted(person)} ;;
 esac
 ${find}${isAlone ? `. ${quoted(join(own, OUTSIDE))}\n` : TAKE_BACK}gv_rest=$PATH:
 gv_git=\${GV_GIT-}
 unset GV_GIT
-${isAlone ? `# A Git without this starts this one again (see "beside-closed.c").
-export GV_STARTED=1
-` : ''}while [ -z "$gv_git" ] && [ -n "$gv_rest" ]; do
+while [ -z "$gv_git" ] && [ -n "$gv_rest" ]; do
   gv_git=\${gv_rest%%:*}/git
   gv_rest=\${gv_rest#*:}
   [ "$gv_git" != ${quoted(join(own, 'git'))} ] && [ -f "$gv_git" ] && [ -x "$gv_git" ] && break
@@ -776,7 +781,7 @@ ${FIND_COMMAND}${TELL}${hooks?.lines ?? ''}case \${GIT_COMMON_DIR-} in
   ${quoted(`${dir}/git-`)}*) unset GIT_COMMON_DIR ;;
   ?*) exec "$gv_git" "$@" ;;
 esac
-gv_how=
+${programs === null ? '' : worksInSubmodules(own, programs.folder, programs.isDeep)}gv_how=
 ${BY_VARIABLE}=
 ${isAlone ? `${USES_ALONE}
 case $gv_how in
@@ -804,6 +809,16 @@ if [ -n "$gv_dir" ]; then
     /*) gv_own=$gv_dir ;;
     *) gv_own=$gv_at/$gv_dir ;;
   esac
+  # A Git that works in the submodules calls others there like that.
+  if [ -f "$gv_own" ]; then
+    gv_file=$gv_own
+    IFS= read -r gv_own < "$gv_file"
+    gv_own=\${gv_own#gitdir: }
+    case $gv_own in
+      /*) ;;
+      *) gv_own=\${gv_file%/*}/$gv_own ;;
+    esac
+  fi
 else
   gv_top=$(CDPATH= cd -P -- "$gv_at" 2>/dev/null && pwd -P) || exec "$gv_git" "$@"
   while :; do
@@ -926,7 +941,15 @@ export function writeGitCommand(
     writeFileSync(join(folder, path), content, { mode });
   }
   hooks?.date();
-  writeFileSync(join(folder, 'git'), gitScript(folder, dir, copies, gitSettings, settings, env, steps, find, hooks, later), { mode: 0o700 });
+  const programs = later ? {
+    folder: join(dir, PROGRAMS),
+    isDeep: [gitSettings, ...copies.map(({ real }) => join(real, 'config'))].some((file) => existsSync(file) && /recurse|\[include/i.test(readFileSync(file, 'utf8'))),
+  } : null;
+  if (programs) {
+    mkdirSync(programs.folder, { mode: 0o700 });
+    for (const [name, text] of filesForSubmodules(folder, programs.folder)) writeFileSync(join(folder, name), text, { mode: 0o600 });
+  }
+  writeFileSync(join(folder, 'git'), gitScript(folder, dir, copies, gitSettings, settings, env, steps, find, hooks, later, programs), { mode: 0o700 });
   writeFileSync(join(folder, 'alone'), '[branch]\n\tautoSetupMerge = false\n', { mode: 0o600 });
   writeFileSync(join(folder, SETTINGS), [
     `[include]\n\tpath = ${settingText(gitSettings)}\n`,
@@ -935,7 +958,7 @@ export function writeGitCommand(
   return {
     folder,
     readable: [folder, ...copies.map(({ hooks }) => hooks).filter((hooks) => existsSync(hooks)), ...(steps?.library ? [steps.library] : [])],
-    writable: [...copies.map((copy) => copy.folder), ...writable, ...(steps ? [steps.folder] : [])],
+    writable: [...copies.map((copy) => copy.folder), ...writable, ...(steps ? [steps.folder] : []), ...(programs ? [programs.folder] : [])],
     later: later && { dir, names: later.names },
     env: { ...env, GIT_CONFIG_GLOBAL: join(folder, SETTINGS) },
     socket,

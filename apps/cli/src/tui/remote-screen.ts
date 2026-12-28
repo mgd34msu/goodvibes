@@ -45,8 +45,10 @@ import {
   aboutRemovingPasskey,
   ACCESS_KEY_WORDS,
   endAccessKey,
+  letMakePasskey,
   makeAccessKey,
   PASSKEY_WORDS,
+  passkeyLine,
   readAccessKeys,
   readPasskeys,
   removePasskey,
@@ -397,7 +399,7 @@ class RemoteScreen extends PagesScreen<Page> {
       rows: (this.passkeys ?? []).map((passkey) => ({
         id: `passkey:${passkey.credentialId}`,
         label: `Remove "${passkey.label}"`,
-        detail: passkey.createdAt === undefined ? undefined : sinceDay(passkey.createdAt),
+        detail: passkeyLine(passkey) || undefined,
         isDanger: true,
         run: () => this.open({ at: 'removePasskey', passkey }),
       })),
@@ -645,6 +647,9 @@ class RemoteScreen extends PagesScreen<Page> {
           }),
         },
         ...(isOn ? [{ id: 'relay', label: 'Connect it through the relay…', run: () => this.connectThroughRelay(relayUrl, device) }] : []),
+        ...(this.isOnlyOwn ? [] : [{
+          id: 'passkey', label: PASSKEY_WORDS.letMake, run: () => this.change('Letting it', () => letMakePasskey(this.call, device)),
+        }]),
         { id: 'remove', label: 'Remove it', isDanger: true, run: () => this.open({ at: 'remove', device }) },
       ],
     };

@@ -9,6 +9,7 @@ import {
   PUBLIC_AGENTS_URL,
   RefusedError,
   shownMessage,
+  whoWrote,
   whyNotIdle,
   type MessageRecord,
   type ModuleContext,
@@ -78,10 +79,9 @@ function buildAutoBranchSummary(messages: readonly MessageRecord[]): string {
   if (messages.length === 0) return 'There are no messages in it.';
   const recent = messages.slice(-6);
   const lines = recent.map((message) => {
-    const { role } = message;
     const oneLine = shownMessage(message).replace(/\s+/g, ' ').trim();
     const start = oneLine.length > 140 ? `${firstChars(oneLine, 140)}…` : oneLine;
-    return `${role === 'user' ? 'You' : role === 'assistant' ? 'GoodVibes' : 'Note'}: ${start || '(no text)'}`;
+    return `${whoWrote(message)}: ${start || '(no text)'}`;
   });
   const count = messages.length === 1 ? 'One message' : `${messages.length} messages`;
   return [`${count}${recent.length < messages.length ? `, the last ${recent.length} begin like this` : ''}:`, ...lines].join('\n');

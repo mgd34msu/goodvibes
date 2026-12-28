@@ -2,15 +2,14 @@ import { memo, useMemo } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { computeLineDiff, whyNotDone } from '@goodvibes/client-runtime';
 import type { MessageRecord } from '@goodvibes/contracts';
-import { shownMessage } from '@goodvibes/contracts/message-files';
+import { shownMessage, whoWrote } from '@goodvibes/contracts/message-files';
 import type { ClientStore } from '../lib/client-store.ts';
 import { useWholeChat } from '../lib/whole-chat.ts';
 import { DiffRows } from './DiffRows.tsx';
 
-const SPEAKERS = { user: 'You', assistant: 'Agent', system: 'System' };
 const ROW_KINDS = { same: ['', '  '], add: ['add', '+ '], del: ['del', '- '] } as const;
 
-const textOf = (messages: readonly MessageRecord[]): string => messages.map((m) => `${SPEAKERS[m.role]}: ${shownMessage(m)}`).join('\n\n');
+const textOf = (messages: readonly MessageRecord[]): string => messages.map((m) => `${whoWrote(m)}: ${shownMessage(m)}`).join('\n\n');
 
 /** The open chat and one of its branches, line by line and whole. What is written in either of them meanwhile comes in too. */
 export const ComparedChats = memo(function ComparedChats({ store, chatId, otherId }: {

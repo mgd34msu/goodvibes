@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { GitBranch } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import { whyNotIdle, type BranchSummaryRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
-import { shownMessage } from '@goodvibes/contracts/message-files';
+import { shownMessage, whoWrote } from '@goodvibes/contracts/message-files';
 import { isUpToDate, useReadings } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -12,7 +12,7 @@ import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 
-type TreeMessage = Pick<MessageRecord, 'id' | 'role' | 'content' | 'isSummary' | 'createdAt'>;
+type TreeMessage = Pick<MessageRecord, 'id' | 'role' | 'content' | 'ownTurn' | 'isSummary' | 'createdAt'>;
 
 interface TreeNode {
   readonly message: TreeMessage;
@@ -41,8 +41,6 @@ const EARLIER_AT_ONCE = 30;
 const SMALL = { fontSize: 12 } as const;
 
 const at = (time: number): string => new Date(time).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
-
-export const whoWrote = (role: MessageRecord['role']): string => (role === 'user' ? 'You' : role === 'assistant' ? 'GoodVibes' : 'Note');
 
 /** Another number once the messages may be others: a chat without branches names no last message. */
 export const messagesAsOf = ({ status, updatedAt }: SessionRecord): number => (status === 'idle' ? updatedAt : 0);
@@ -139,7 +137,7 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
             <div key={end.id} data-row={end.id} style={SMALL}>
               <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
                 <div style={{ minWidth: 0, flex: '1 1 200px' }}>
-                  <div>{whoWrote(begin.role)}: {begin.content || '(no text)'}</div>
+                  <div>{whoWrote(begin)}: {begin.content || '(no text)'}</div>
                   <span className="gv-muted">{messages === 1 ? '1 message' : `${messages} messages`}, the last one {at(end.createdAt)}</span>
                 </div>
                 <span className="gv-row">
@@ -165,7 +163,7 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
             {past.slice(0, earlier).map((message) => (
               <div key={message.id} className="gv-row-between" data-row={message.id} style={SMALL}>
                 <span style={{ minWidth: 0 }}>
-                  <span className="gv-muted">{whoWrote(message.role)}, {at(message.createdAt)}:</span> {message.content || '(no text)'}
+                  <span className="gv-muted">{whoWrote(message)}, {at(message.createdAt)}:</span> {message.content || '(no text)'}
                 </span>
                 <button
                   type="button"

@@ -832,7 +832,7 @@ export function getSessionTreeInDb(db: Database, sessionId: string, previewChars
       'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC',
     ).all(sessionId)
     : db.query<RawMessageRowWithTree & { readonly has_more: number }, [number, string]>(`
-      SELECT id, session_id, parent_id, branch_id, role, substr(content, 1, ?) AS content, delivery_state, is_summary, created_at, updated_at,
+      SELECT id, session_id, parent_id, branch_id, role, substr(content, 1, ?) AS content, delivery_state, own_turn_json, is_summary, created_at, updated_at,
         role = 'user' AND (instr(content, '<file path="') > 0 OR substr(content, 1, 14) = '<shell_context') AS has_more
       FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC
     `).all(previewChars, sessionId).map((row) => (row.has_more

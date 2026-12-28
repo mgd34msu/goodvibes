@@ -3,13 +3,13 @@ import { useEffect, useState } from 'react';
 import { Layers } from 'lucide-react';
 import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { whyNotIdle, type SessionRecord } from '@goodvibes/contracts';
-import { isInConversation } from '@goodvibes/contracts/message-files';
+import { isInConversation, whoWrote } from '@goodvibes/contracts/message-files';
 import { usePlaceState } from '../lib/page-place.ts';
 import { isUpToDate, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
-import { branchesOf, messagesAsOf, whoWrote, type ChatTree } from './ChatBranches.tsx';
+import { branchesOf, messagesAsOf, type ChatTree } from './ChatBranches.tsx';
 import { Fold } from './Fold.tsx';
 import { Field } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
@@ -145,7 +145,7 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
   });
   const nameOf = ({ targetMessageId, targetIndex }: Edit): string => {
     const message = targetMessageId === undefined ? messages[targetIndex ?? -1] : messages.find(({ id }) => id === targetMessageId);
-    return message ? `${whoWrote(message.role)}: ${message.content || '(no text)'}` : 'A message that this branch doesn’t show';
+    return message ? `${whoWrote(message)}: ${message.content || '(no text)'}` : 'A message that this branch doesn’t show';
   };
 
   const newestFirst = [...edits].reverse();
@@ -179,7 +179,7 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
           <Field label="Message">
             <select className="gv-select" value={target} onChange={(event) => setChosen(event.target.value)}>
               <option value="">{messages.length === 0 ? 'No messages yet' : 'Choose one, the newest is first'}</option>
-              {[...messages].reverse().map(({ id, role, content }) => <option key={id} value={id}>{whoWrote(role)}: {content || '(no text)'}</option>)}
+              {[...messages].reverse().map((message) => <option key={message.id} value={message.id}>{whoWrote(message)}: {message.content || '(no text)'}</option>)}
             </select>
           </Field>
           <Field label="What happens with it">

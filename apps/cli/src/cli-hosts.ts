@@ -26,7 +26,7 @@ import {
   withOwnName,
   type HostAccess,
 } from '@goodvibes/client-runtime/hosts';
-import { compareNames, firstChars, type EventEnvelope, type ShellSnapshot } from '@goodvibes/contracts';
+import { compareNames, firstChars, ownNames, type EventEnvelope, type ShellSnapshot } from '@goodvibes/contracts';
 import { createHostClient, readHostAccess, type OpenHost } from './host-connection.ts';
 import { deleteHostKey, readHostKey } from './host-keys.ts';
 import { readPrivateJson, replacePrivateJson, whyNotReadable } from './private-state-file.ts';
@@ -298,7 +298,9 @@ export function loadSavedHostProfiles(dataDir: string): SavedHostProfile[] {
       // Skip invalid or tampered entries fail-closed
     }
   }
-  return out;
+  // Each has a name of its own, also in a list where two were saved under the same one
+  const names = ownNames(out.map(({ label }) => label));
+  return out.map((host, index) => ({ ...host, label: names[index]! }));
 }
 
 /** Atomically persist saved host profiles to `<dataDir>/hosts.json` with strict `0600` permissions. */

@@ -200,7 +200,7 @@ def _gv_boot():
             except ValueError:
                 # The end of an answer that another copy no longer waited for
                 return
-            wanted_by = "script" if message.get("method") == "eval" else message.get("id")
+            wanted_by = "script" if "method" in message else message.get("id")
             with self.guard:
                 wake = self.waiting.get(wanted_by)
                 if wake is not None:
@@ -321,6 +321,22 @@ def _gv_boot():
 
     call_tool_fn, tools_proxy = _make_tool_bridge(tool_prefix, _to_jsonable, host)
     user_ns = {"__builtins__": __builtins__, "__name__": "__main__", "call_tool": call_tool_fn, "tools": tools_proxy}
+    start = (dict(os.environ), sys.path[:])
+    passing = None
+
+    def _pass(params):
+        # Variables go to the other program of the chat or come from it. The code for that is only here once it is needed.
+        nonlocal passing
+        try:
+            if passing is None:
+                module = type(sys)("_gv_passing")
+                vars(module).update(user_ns=user_ns, known={"call_tool": call_tool_fn, "tools": tools_proxy, "globals": user_ns}, start=start)
+                sys.modules[module.__name__] = module
+                exec(compile(params["source"], "<python-ptc-passing>", "exec"), vars(module))
+                passing = module
+            return getattr(passing, params["do"])(**params["about"])
+        except BaseException as exc:
+            return {"error": "".join(traceback.format_exception_only(type(exc), exc)).strip()}
 
     def _run(code):
         tree = ast.parse(code, filename="<python-ptc>", mode="exec")
@@ -362,6 +378,8 @@ def _gv_boot():
             _stop()
         code = params.get("code", "")
         bindings = params.get("bindings")
+        if passing is not None:
+            passing.begin(code, bindings or (), params.get("number"))
         host.start_clock()
         if isinstance(bindings, dict):
             for k, v in bindings.items():
@@ -381,7 +399,8 @@ def _gv_boot():
         script = host.ask("script", eval_prefix + json.dumps({"jsonrpc": "2.0", **says}, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
         if script is None:
             break
-        says = {"id": script.get("id"), "result": _handle_eval(script.get("params") or {})}
+        does = _pass if script.get("method") == "variables" else _handle_eval
+        says = {"id": script.get("id"), "result": does(script.get("params") or {})}
 
 _gv_boot()
 `.trim();

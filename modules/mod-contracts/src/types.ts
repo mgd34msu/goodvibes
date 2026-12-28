@@ -106,6 +106,8 @@ export interface ContractWorktreeVerification {
 }
 
 export interface ContractWorktreeProvisioner {
+  /** What a person has to do first before attempts can work in this project; undefined when it is ready. */
+  readonly whatIsNeeded?: ((projectPath: string) => Promise<string | undefined>) | undefined;
   readonly createWorktree: (input: {
     readonly projectId: string;
     readonly projectPath: string;

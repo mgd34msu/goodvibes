@@ -2,6 +2,7 @@
 import { DamagedDocument, LONGEST_PART, type Archive } from './archive.ts';
 import type { ParagraphSettings, ParagraphStart, Starts } from './blocks.ts';
 import { listNumber } from './list-numbers.ts';
+import { AutoNumbers, LISTS_OF_WORD, numberField, USUAL_LIST } from './number-fields.ts';
 import { targetsOf, type Relation } from './parts.ts';
 import { attribute, isOn, XmlReader, type XmlHandler } from './xml.ts';
 
@@ -50,6 +51,8 @@ interface List {
   style?: string | undefined;
   /** The style that stands for the list with the levels of this one. */
   sameAs?: string | undefined;
+  /** What fields call it, in small letters. */
+  name?: string | undefined;
 }
 
 /** What paragraphs refer to: a list, for which some of the levels can be different. */
@@ -57,6 +60,27 @@ interface Numbering {
   list?: string | undefined;
   readonly levels: Array<Level | undefined>;
   readonly starts: Array<number | undefined>;
+}
+
+/** A list as something refers to it. */
+interface NamedList {
+  /** Tells it apart from others that refer to the same list. */
+  readonly id: string;
+  readonly numbering: Numbering;
+  readonly list: List;
+}
+
+/** Where a number stands in its list. */
+interface Numbered extends NamedList {
+  readonly level: number;
+}
+
+/** What a paragraph is, and its number when it has one. */
+interface Begun {
+  readonly start: ParagraphStart;
+  /** From 1 on, or 0 for ordinary text. */
+  readonly heading: number;
+  readonly number?: Numbered | undefined;
 }
 
 const numberOf = (tag: string): number => Number.parseInt(attribute(tag, 'val') ?? '', 10);
@@ -141,6 +165,7 @@ class NumberingReader implements XmlHandler {
       case 'abstractNumId': if (numbering) numbering.list = attribute(tag, 'val'); return;
       case 'styleLink': if (list) list.style = attribute(tag, 'val'); return;
       case 'numStyleLink': if (list) list.sameAs = attribute(tag, 'val'); return;
+      case 'name': if (list) list.name = attribute(tag, 'val')?.toLowerCase(); return;
       case 'lvlOverride': this.at = levelIn(attribute(tag, 'ilvl')); return;
       case 'startOverride': if (numbering && this.at !== undefined) numbering.starts[this.at] = startOf(tag); return;
       case 'lvl': {
@@ -231,9 +256,21 @@ export class WordStyles {
   private readonly kinds = new Map<string, Kind>();
   private readonly listsOf = new Map<Numbering, List | undefined>();
   private readonly listOfStyle = new Map<string, List>();
+  /** Those that fields name. */
+  private readonly named = new Map<string, NamedList>();
 
   private constructor(private readonly styles: StylesReader, private readonly numbers: NumberingReader) {
+    for (const [name, looks] of LISTS_OF_WORD) {
+      const list = { levels: looks.map((look): Level => ({ start: 1, digits: 1, isBullet: false, isInDigits: false, ...look })), levelOf: new Map<string, number>() };
+      this.named.set(name, { id: name, numbering: { levels: [], starts: [] }, list });
+    }
     for (const list of numbers.lists.values()) if (list.style !== undefined) this.listOfStyle.set(list.style, list);
+    for (const [id, one] of numbers.lists) {
+      if (!one.name) continue;
+      const numbering: Numbering = { list: id, levels: [], starts: [] };
+      const list = this.listOf(numbering);
+      if (list && list.levels.length > 0) this.named.set(one.name, { id: one.name, numbering, list });
+    }
   }
 
   /** Reads what the text refers to. */
@@ -268,25 +305,56 @@ export class WordStyles {
   /** Counts for one text, such as the main one or one footnote. */
   readonly starts = (): Starts => {
     const counted = new Map<List, Counted>();
-    return (settings) => this.startOf(settings, counted);
+    const auto = new AutoNumbers();
+    let heading = 0;
+    /** The last number, of a paragraph or a field. */
+    let last: Numbered | undefined;
+    /** In this paragraph, the last number before its words, and the last one among them. */
+    let before: Numbered | undefined;
+    let among: Numbered | undefined;
+    return {
+      next: (settings) => {
+        const begun = this.startOf(settings, counted);
+        ({ heading, number: before } = begun);
+        among = undefined;
+        last = before ?? last;
+        return begun.start;
+      },
+      inText: (code, isFirst) => {
+        const field = numberField(code);
+        if (!field) return undefined;
+        if (field.kind !== 'LISTNUM') return auto.next(field, heading, this.styles.language);
+        const named = field.list === undefined ? undefined : this.named.get(field.list);
+        const goesOn = !isFirst && among && (!named || among.list === named.list) ? among : undefined;
+        // Among the words it is one level below the number of the paragraph, and so are several numbers that begin it.
+        const level = field.level ?? goesOn?.level ?? (before ? Math.min(LEVELS - 1, before.level + 1) : named ? 0 : last?.level ?? 0);
+        const asked = named ?? goesOn ?? before ?? last;
+        const found = asked && this.levelOf(asked.numbering, asked.list, level) ? asked : this.named.get(USUAL_LIST);
+        if (!found) return '';
+        last = { id: found.id, numbering: found.numbering, list: found.list, level };
+        if (isFirst) before = last;
+        else among = last;
+        return this.count(last, counted, { startsAt: field.startsAt });
+      },
+    };
   };
 
-  private startOf(settings: ParagraphSettings, counted: Map<List, Counted>): ParagraphStart {
-    const id = settings.style ?? this.styles.usual;
-    const kind = id === undefined ? NO_STYLE : this.kindOf(id);
-    const heading = Math.min(6, settings.outline === undefined ? kind.heading : headingAt(settings.outline)) || undefined;
-    const numId = settings.numId ?? kind.numId;
+  private startOf(settings: ParagraphSettings, counted: Map<List, Counted>): Begun {
+    const styleId = settings.style ?? this.styles.usual;
+    const kind = styleId === undefined ? NO_STYLE : this.kindOf(styleId);
+    const heading = settings.outline === undefined ? kind.heading : headingAt(settings.outline);
+    const start = { heading: Math.min(6, heading) || undefined };
+    const id = settings.numId ?? kind.numId;
     // Its number is that of the paragraph it is a part of now.
-    if (settings.isJoined || numId === '0' || (numId === undefined && settings.level === undefined)) return { heading };
-    const listLevel = settings.level ?? (numId === kind.numId ? kind.ownLevel : undefined) ?? kind.level ?? 0;
-    const numbering = numId === undefined ? undefined : this.numbers.numberings.get(numId);
+    if (settings.isJoined || id === '0' || (id === undefined && settings.level === undefined)) return { start, heading };
+    const level = settings.level ?? (id === kind.numId ? kind.ownLevel : undefined) ?? kind.level ?? 0;
+    const numbering = id === undefined ? undefined : this.numbers.numberings.get(id);
     const list = numbering && this.listOf(numbering);
-    if (!list || !this.levelOf(numbering, list, listLevel)) return { heading, listLevel };
-    let now = counted.get(list);
-    if (!now) counted.set(list, now = { numbers: [], isUsed: [], begun: new Set() });
-    const label = this.count(numbering, list, listLevel, now, `${numId} ${listLevel}`);
-    if (label === '') return { heading };
-    return { heading, listLevel, number: label === BULLET ? undefined : label };
+    if (id === undefined || !list || !this.levelOf(numbering, list, level)) return { start: { ...start, listLevel: level }, heading };
+    const number = { id, numbering, list, level };
+    const label = this.count(number, counted);
+    if (label === '') return { start, heading };
+    return label === BULLET ? { start: { ...start, listLevel: level }, heading } : { start: { ...start, listLevel: level, number: label }, heading, number };
   }
 
   /** What a style is. The styles it is based on are looked at once, however many are based on them. */
@@ -343,13 +411,22 @@ export class WordStyles {
   }
 
   /**
-   * Counts one paragraph as Word does, and says what stands before it. All that refer to the same list count together. A
+   * Counts one paragraph or field as Word does, and says what stands there. All that refer to the same list count together. A
    * numbering that begins somewhere else does so where it is used first. A level begins again behind each level above it.
+   * `field` is what a field says for itself.
    */
-  private count(numbering: Numbering, list: List, level: number, now: Counted, place: string): string {
+  private count({ id, numbering, list, level }: Numbered, counted: Map<List, Counted>, field?: { readonly startsAt: number | undefined }): string {
+    let now = counted.get(list);
+    if (!now) counted.set(list, now = { numbers: [], isUsed: [], begun: new Set() });
     const { numbers, isUsed, begun } = now;
+    const place = `${id} ${level}`;
     const firstOf = (at: number): number => this.levelOf(numbering, list, at)?.start ?? 0;
-    const begins = begun.has(place) ? undefined : numbering.starts[level];
+    const begins = field?.startsAt ?? (begun.has(place) ? undefined : numbering.starts[level]);
+    // The levels above a field count as begun, although nothing may stand there.
+    for (let above = 0; field && above < level; above += 1) {
+      numbers[above] ??= firstOf(above);
+      isUsed[above] = true;
+    }
     begun.add(place);
     if (begins !== undefined) numbers[level] = begins;
     else if (isUsed[level]) numbers[level] = (numbers[level] ?? 0) + 1;

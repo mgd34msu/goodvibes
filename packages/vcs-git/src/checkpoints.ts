@@ -574,6 +574,8 @@ export interface PruneHiddenCheckpointsOptions extends VcsContainmentOptions {
   readonly maxTotalRefs?: number | undefined;
   readonly maxAgeMs?: number | undefined;
   readonly nowMs?: number | undefined;
+  /** When these were made, as far as that is known, the newest first. Git only tells the second. */
+  readonly whenMade?: ((refNames: readonly string[]) => readonly { readonly refName: string; readonly createdAt: number }[]) | undefined;
 }
 
 export interface PruneHiddenCheckpointsResult {
@@ -622,16 +624,22 @@ export async function pruneHiddenCheckpoints(
   const lost = gitFolder === undefined ? new Set<string>() : await clearEmptyFiles(gitFolder);
   const brokenRefs: string[] = lost.size > 0 && !mended.has(gitFolder) ? [...await deleteBrokenRefs(safeRepoRoot, lost, c)] : [];
   mended.add(gitFolder);
-  const entries = [...await listed().catch(async (err: unknown) => {
+  const refs = await listed().catch(async (err: unknown) => {
     // Git tells the time of none when the commit of one is missing.
     const broken = await deleteBrokenRefs(safeRepoRoot, lost, c);
     if (broken.length === 0) throw err;
     brokenRefs.push(...broken);
     return listed();
-  })].map(({ refName, said }) => {
+  });
+  const made = opts?.whenMade?.(refs.map(({ refName }) => refName)) ?? [];
+  const known = new Map(made.map(({ refName, createdAt }, place) => [refName, { createdAt, place }] as const));
+  const entries = refs.map(({ refName, said }) => {
     const [sessionKey = '', name] = refName.slice(CHECKPOINT_REFS.length + 1).split('/');
-    return { refName, sessionKey: name === undefined ? '__default__' : sessionKey, committerMs: (Number.parseInt(said, 10) || 0) * 1000 };
-  }).sort((a, b) => (b.committerMs - a.committerMs) || b.refName.localeCompare(a.refName));
+    const committerMs = (Number.parseInt(said, 10) || 0) * 1000;
+    // One that nothing is known of may just have been made, so it counts as the newest of its second.
+    const { createdAt, place } = known.get(refName) ?? { createdAt: committerMs + 999, place: -1 };
+    return { refName, sessionKey: name === undefined ? '__default__' : sessionKey, committerMs, createdAt, place };
+  }).sort((a, b) => (b.createdAt - a.createdAt) || (a.place - b.place) || b.refName.localeCompare(a.refName));
 
   const old: string[] = [];
   const keptPerSession = new Map<string, number>();

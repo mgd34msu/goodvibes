@@ -1,5 +1,6 @@
 /** Has a thread read what a long script says before it runs, so that nobody else waits for it. */
-import { endThread, freeMemory, startThread } from '@goodvibes/sandbox';
+import { endThread, freeMemory } from '@goodvibes/sandbox';
+import { giveBackThread, takeThread } from './waiting-threads.ts';
 
 /** What the thread answers, or why the script can't run. */
 export type FromScriptThread<Answer> = { readonly answer: Answer } | { readonly problem: string };
@@ -8,16 +9,22 @@ export type FromScriptThread<Answer> = { readonly answer: Answer } | { readonly 
 export const QUICK_CHARS = 32 * 1024;
 const LOOK_AT_MEMORY_EVERY_MS = 50;
 
-/** `file`: the entry of the thread, which gets the script as its one message. */
+/** `file`: the entry of the thread, which gets one script after the other and answers each with one message. */
 export async function askScriptThread<Answer>(file: string | URL, script: unknown, signal: AbortSignal): Promise<Answer> {
   signal.throwIfAborted();
-  const worker = startThread(file);
+  const worker = takeThread(file);
   const { promise, resolve, reject } = Promise.withResolvers<Answer>();
+  let isThreadDone = false;
   const stop = (): void => reject(signal.reason);
+  const closed = (): void => reject(new Error('This script could not be read.'));
   signal.addEventListener('abort', stop, { once: true });
-  worker.onmessage = ({ data }: MessageEvent<FromScriptThread<Answer>>) => ('problem' in data ? reject(new Error(data.problem)) : resolve(data.answer));
+  worker.onmessage = ({ data }: MessageEvent<FromScriptThread<Answer>>) => {
+    isThreadDone = true;
+    if ('problem' in data) reject(new Error(data.problem));
+    else resolve(data.answer);
+  };
   worker.onerror = ({ message }) => reject(new Error(message || 'This script could not be read.'));
-  worker.addEventListener('close', () => reject(new Error('This script could not be read.')), { once: true });
+  worker.addEventListener('close', closed, { once: true });
   // A short query can ask for so many comparisons that they would take up all the memory there is, and GoodVibes with it.
   const before = process.memoryUsage.rss();
   const most = freeMemory() / 2;
@@ -30,6 +37,8 @@ export async function askScriptThread<Answer>(file: string | URL, script: unknow
   } finally {
     clearInterval(looks);
     signal.removeEventListener('abort', stop);
-    void endThread(worker);
+    worker.removeEventListener('close', closed);
+    if (isThreadDone) giveBackThread(worker);
+    else void endThread(worker);
   }
 }

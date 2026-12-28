@@ -63,7 +63,7 @@ function whyNot(said: string, files: ReadonlyMap<string, string>, notes: readonl
     .replace(/^\((missing|corrupt)\) (.+) \([0-9a-f]{64}\)$/, (_all, how: string, name: string) => `"${name}" is ${how === 'missing' ? 'not' : 'damaged'} on this computer`)
     .replace(/^\[([0-9a-f]{64})\] /, (all, file: string) => (files.has(file) ? `"${files.get(file)}": ` : all))
     // The server says it, and Git LFS says it again behind that.
-    .replace(/^(.*?)([^:]+): (\[\d+\] )\2$/, '$1$2')
+    .replace(/^(.*?)(\S.*): \[\d+\] \2$/, '$1$2')
     .replace(/[.\s]+$/, ''));
   const why = firstChars([...new Set(lines)].slice(0, 6).join('; '), 800) || (notes.length > 0 ? '' : 'it did not say why');
   return [...(why === '' ? [] : [`${why}.`]), ...notes].join(' ');

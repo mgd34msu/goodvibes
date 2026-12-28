@@ -72,6 +72,8 @@ export class CommandAccess {
   readonly signal = this.over.signal;
   /** By the name that the command has for it. */
   readonly files = new Map<string, FilesPlace>();
+  /** The repositories of which files of Git LFS are on a server where GoodVibes doesn't go, with the server. */
+  readonly refusals = new Set<string>();
   private readonly moved: ServerRepository[] = [];
   private readonly otherServers = new Set<string>();
   private submodules: readonly ServerRepository[] | undefined;

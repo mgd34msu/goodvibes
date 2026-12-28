@@ -150,6 +150,16 @@ class ProxyAsks extends Error {
   }
 }
 
+/** GoodVibes doesn't go there, and won't when it is asked again. */
+class NotHereError extends Error {
+  constructor() {
+    super('it is on this computer, and there GoodVibes only asks for the repositories that this project or the command names');
+  }
+}
+
+/** By the repository, and the server that its files of Git LFS are to go to or come from. */
+const refusalOf = (repository: ServerRepository, origin: string): string => `${addressOf(repository)} ${origin}`;
+
 /** Opens connections to one server, which end with the command. */
 class Way {
   private readonly folder: string;
@@ -266,7 +276,7 @@ class Way {
       const isHere = remoteAddress === localAddress || /^(?:::ffff:)?127\.|^::1$/.test(remoteAddress);
       if (isHere && !this.mayBeHere) {
         opened.socket.destroy();
-        throw new Error('it is on this computer, and there GoodVibes only asks for the repositories that this project or the command names');
+        throw new NotHereError();
       }
       if (!isSecure) return opened;
       opened.answers.letGo();
@@ -336,18 +346,30 @@ export function standInFor(access: CommandAccess, href: string, header: unknown,
   return `https://${FILES_HOST}/${id}`;
 }
 
-/** What a server says about the files of Git LFS, with addresses that only the command can use, and only while it runs. */
+/**
+ * What a server says about the files of Git LFS, with addresses that only the command can use, and only while it runs. Git LFS asks for a
+ * file up to eight times, for half a minute, whatever the answer is. But before each time it asks here, and takes a no for an answer.
+ */
 function withoutSignIns(access: CommandAccess, text: string, { repository, mayWrite }: Plan): string {
   const answer = readRecord(text);
   if (!repository || !Array.isArray(answer?.['objects'])) return text;
   for (const object of answer['objects']) {
-    const actions: unknown = isRecord(object) ? object['actions'] ?? object['_links'] : undefined;
+    if (!isRecord(object)) continue;
+    const key = object['actions'] ? 'actions' : '_links';
+    const actions = object[key];
     if (!isRecord(actions)) continue;
     for (const [what, action] of Object.entries(actions)) {
       if (!isRecord(action) || typeof action['href'] !== 'string' || !/^https?:\/\//i.test(action['href']) || !URL.canParse(action['href'])) continue;
       if (what !== 'download' && !mayWrite) {
         delete actions[what];
         continue;
+      }
+      const { origin } = new URL(action['href']);
+      if (access.refusals.has(refusalOf(repository, origin))) {
+        delete object[key];
+        // Git LFS says it twice for each file. The reason comes with the end of the command.
+        object['error'] = { code: 403, message: `GoodVibes doesn't go to ${origin}` };
+        break;
       }
       action['href'] = standInFor(access, action['href'], action['header'], { isService: false, mayWrite, repository });
       // Git LFS sends the file as this says.
@@ -430,7 +452,9 @@ class Asking {
     } catch (err) {
       if (this.hasBegun || this.client.destroyed || this.access.signal.aborted || err instanceof BadRequest) throw err;
       const why = this.access.hide(`GoodVibes could not reach ${plan.url.origin} for this command: ${err instanceof Error ? err.message : String(err)}`);
-      return this.answerHere(inWords(502, this.access.tell(why), plan.isAboutFiles), method, false);
+      const isRefused = err instanceof NotHereError;
+      if (isRefused && plan.repository) this.access.refusals.add(refusalOf(plan.repository, plan.url.origin));
+      return this.answerHere(inWords(isRefused ? 403 : 502, this.access.tell(why), plan.isAboutFiles), method, false);
     }
   }
 

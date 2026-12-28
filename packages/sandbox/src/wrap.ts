@@ -1711,6 +1711,7 @@ function wrapCommand(
     }
     if (landlock) {
       const notToChange: FoldersNotToChange[] = [];
+      const gitPaths = new Set([...gitFolders, ...submodules].map((git) => git.path));
       const cmd = buildLandlockWrappedCommand(command, {
         launcherPath: landlock.launcherPath,
         abiVersion: landlock.abiVersion,
@@ -1729,7 +1730,7 @@ function wrapCommand(
         helper: landlockHelper,
         beside: isAlone && !options.noOtherPrograms
           ? (rights) => gitCopies?.helpBesideClosed(
-              rawHome, rights, new Set([...gitFolders, ...submodules].map((git) => git.path)), namedGit === undefined ? [] : [...new Set([namedGit, ...(otherGit ? [otherGit.folder] : [])])],
+              rawHome, rights, gitPaths, namedGit === undefined ? [] : [...new Set([namedGit, ...(otherGit ? [otherGit.folder] : [])])],
             ) ?? null
           : undefined,
         // What a Git can't change in its own folder is told by `git-steps.ts`.
@@ -1743,6 +1744,7 @@ function wrapCommand(
         gitSettings,
         questions: questions === undefined ? undefined : new Map(withSubmodules.map((git) => [git.path, questions] as const)),
         shared,
+        repositories: gitPaths,
         extraRwBinds: options.extraRwBinds,
         ownFolders,
         ownHome,

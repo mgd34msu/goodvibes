@@ -250,8 +250,15 @@ call("prctl", 15, "to " + command, 0, 0, 0);
 
 // Makes what is missing in a store. Each thing in it has a name that is never used again.
 const empty = (path) => {
-  for (const name of namesIn(path)) if (/^[fdprt]\d/.test(name)) drop(path + "/" + name);
+  for (const name of namesIn(path)) if (/^(?:[fdprt]\d|\.gitignore$)/.test(name)) drop(path + "/" + name);
   call("rmdir", path);
+};
+const isLeft = (path) => {
+  const lock = call("open", path, 0x90000);
+  if (lock < 0) return true;
+  const isFree = does("flock", lock, 6);
+  call("close", lock);
+  return isFree;
 };
 const drop = (path) => { if (!does("rmdir", path)) call("unlink", path); };
 const isOver = (pid) => call("kill", Number(pid), 0) < 0 && error === 3;
@@ -262,16 +269,16 @@ const fill = (pool) => {
   // Files, folders, pipes, and what is not to be used right now. All that is there when the command starts. And what has been
   // deleted and is not to be used yet.
   Object.assign(pool, { f: [], d: [], p: [], r: [], all: new Set(), aside: new Map() });
-  call("mkdir", path, 0o700);
+  const isNew = does("mkdir", path, 0o700);
   const s = lstat(path);
-  // Anybody can make one in /tmp.
-  if (!s?.isFolder || s.owner !== process.geteuid() || s.permissions & 0o77) return;
+  // Anybody can make one in /tmp. On some disks, everything can be read by others.
+  if (!s?.isFolder || s.owner !== process.geteuid() || s.permissions & 0o22) { if (isNew) call("rmdir", path); return; }
   let time = Math.floor(Date.now() / 1000);
   if (pool.isBrief) {
     // One for this command alone, beside those of others that still run.
     for (const name of namesIn(path)) {
       const [, pid] = /^(\d+)-\d+$/.exec(name) ?? [];
-      if (pid && isOver(pid)) empty(path + "/" + name);
+      if (pid && isOver(pid) && isLeft(path + "/" + name)) empty(path + "/" + name);
     }
     pool.above = path;
     pool.path = path + "/" + process.pid + "-" + time;
@@ -284,6 +291,12 @@ const fill = (pool) => {
   // other one makes.
   const lock = call("open", path, 0x90000);
   call("flock", lock, 2);
+  if (pool.isBrief) {
+    // The disk can be the one of a project.
+    const ignored = call("open", path + "/.gitignore", 0x80241, 0o600);
+    call("write", ignored, "*\n", 2);
+    call("close", ignored);
+  }
   const age = new Map();
   for (const name of namesIn(path)) {
     const [, by, kind, at, number] = /^(?:r(\d+)-)?([fdp])(\d+)-(\d+)/.exec(name) ?? [];
@@ -303,7 +316,8 @@ const fill = (pool) => {
       pool[kind].push(name);
     }
   }
-  call("close", lock);
+  // The one of this command stays locked, because the disk can be shared with a container, where processes have other numbers.
+  if (!pool.isBrief) call("close", lock);
   pool.all = new Set(namesOf(pool).map((name) => name.replace(/^r\d+-/, "")));
 };
 
@@ -1040,16 +1054,19 @@ const startProgram = (folder, at, flags) => {
   call("fcntl", open, 1024, 2);
   const disk = stat(dir)?.disk;
   for (const pool of pools) {
-    while (pool.disk === disk && (pool.f.length || lookAgain(pool, "f") || takeBack(pool))) {
+    while (pool.disk === disk && !f.other?.has(pool) && (pool.f.length || lookAgain(pool, "f") || takeBack(pool))) {
       const was = pool.f.shift();
       const next = pool.path + "/t" + process.pid;
       // Another command of the session may have taken it.
       if (!does("rename", pool.path + "/" + was, next)) continue;
       const id = idOf(next)?.id;
-      if (!copy(open, next, about) && claim(f, name, id) && !renameWith(next, dir + "/" + name, 0)) {
+      const result = copy(open, next, about) || (claim(f, name, id) ? renameWith(next, dir + "/" + name, 0) : 5);
+      if (!result) {
         given.set(id, [pool, was, f, name]);
         return;
       }
+      // Another disk after all.
+      if (result === 18) (f.other ??= new Set()).add(pool);
       call("unlink", next);
       break;
     }

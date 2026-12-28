@@ -38,8 +38,8 @@ import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
  * later, from this command or another one, has none, so the second process opens it for the command. For what is quicker or
  * only possible with a right, there is a store (`pool`) of empty folders, pipes and files that the command has the rights to
  * already. A folder and a pipe get their name when the command makes one, and a new program gets a file from there when it is
- * started. That goes only on one disk, so there is another store in `/tmp`, for as long as the command runs (`brief`):
- * nothing deletes it there with the session.
+ * started. That goes only on one disk, so there is another store in `/tmp`, and one on the disk of the project
+ * (`other-disks.ts`), for as long as the command runs (`brief`): nothing deletes them there with the session.
  *
  * Arguments: the numbers of the system calls, the filter, how many parts the list has, these parts, and the command. The
  * list has one line for each thing: its kind, a space, and a path. Without a filter, nobody is asked, and no process stays above
@@ -132,8 +132,9 @@ open STDOUT, '>', '/dev/null';
 open STDERR, '>', '/dev/null';
 syswrite $tell_done, pack 'l', $command;
 my ($listener, $calls, $asker, $request, $elsewhere, $folder_name, $has_worktrees, %untold, %known, %folder_at, %above, %given, %written, @terminals, @opened) = (-1);
-# Told when somebody opens a file that is just being cleared.
-$SIG{IO} = 'IGNORE';
+# Told when somebody opens a file that is just being cleared. And when the first process can't be told any more that the
+# command has ended, because it was killed with GoodVibes: then there is still something to take away.
+$SIG{$_} = 'IGNORE' for 'IO', 'PIPE';
 # Meanwhile the command is given its rights.
 note_there();
 {
@@ -393,14 +394,14 @@ sub fill {
   my ($path, $made) = ($pool->{path}, 0);
   # Files, folders, pipes, and what is not to be used right now. All that is there when the command starts.
   @$pool{'f', 'd', 'p', 'r', 'all'} = ([], [], [], [], {});
-  mkdir $path, 0700;
+  my $is_new = mkdir $path, 0700;
   my @s = lstat $path;
-  # Anybody can make one in /tmp.
-  return unless @s && -d _ && $s[4] == $> && !($s[2] & 077);
+  # Anybody can make one in /tmp. On some disks, everything can be read by others.
+  unless (@s && -d _ && $s[4] == $> && !($s[2] & 022)) { rmdir $path if $is_new; return }
   if ($pool->{brief}) {
     # One for this command alone, beside those of others that still run.
     opendir my $others, $path or return;
-    for (readdir $others) { empty("$path/$_") if /\A(\d+)-\d+\z/ && is_over($1) }
+    for (readdir $others) { empty("$path/$_") if /\A(\d+)-\d+\z/ && is_over($1) && is_left("$path/$_") }
     $pool->{brief} = $path;
     $pool->{path} = "$path/$$-" . time;
     # The last one of them may just be taking the folder away.
@@ -412,6 +413,12 @@ sub fill {
   # other one makes.
   open my $lock, '<', $path or return;
   flock $lock, 2;
+  if ($pool->{brief}) {
+    # This one stays locked, because the disk can be shared with a container, where processes have other numbers.
+    $pool->{lock} = $lock;
+    # The disk can be the one of a project.
+    if (open my $ignored, '>', "$path/.gitignore") { print $ignored "*\n" }
+  }
   opendir my $all, $path or return;
   my ($new, %age) = (time);
   for (readdir $all) {
@@ -442,10 +449,11 @@ sub fill {
 sub empty {
   my ($path) = @_;
   opendir my $all, $path or return;
-  for (readdir $all) { rmdir "$path/$_" or unlink "$path/$_" if /\A[fdprt]\d/ }
+  for (readdir $all) { rmdir "$path/$_" or unlink "$path/$_" if /\A(?:[fdprt]\d|\.gitignore\z)/ }
   rmdir $path;
 }
 sub is_over { return !kill(0, $_[0]) && $! == 3 }
+sub is_left { my $lock; return !open($lock, '<', $_[0]) || flock $lock, 6 }
 
 # The number of a thing and when it was made, so that nothing made later is taken for it. For a path or something open.
 sub id_of {
@@ -1212,17 +1220,20 @@ sub start_program {
   return if syscall($n{fcntl}, $open, 1024, 0) != 0 && $! == 11;
   syscall($n{fcntl}, $open, 1024, 2);
   my $disk = (stat $dir)[0];
-  for my $pool (grep { defined $_->{disk} && $_->{disk} == $disk } @pools) {
+  for my $pool (grep { defined $_->{disk} && $_->{disk} == $disk && !$f->{other}{$_->{path}} } @pools) {
     while (@{$pool->{f}} || look_again($pool, 'f') || take_back($pool)) {
       my $was = shift @{$pool->{f}};
       my $next = "$pool->{path}/t$$";
       # Another command of the session may have taken it.
       rename "$pool->{path}/$was", $next or next;
       my ($id) = id_of($next);
-      if (!copy($open, $next, $about) && claim($f, $name, $id) && !rename_with($next, "$dir/$name", 0)) {
+      my $error = copy($open, $next, $about) || (claim($f, $name, $id) ? rename_with($next, "$dir/$name", 0) : 5);
+      if (!$error) {
         $given{$id} = [$pool, $was, $f, $name];
         return;
       }
+      # Another disk after all.
+      $f->{other}{$pool->{path}} = 1 if $error == 18;
       unlink $next;
       last;
     }
@@ -1558,7 +1569,11 @@ export function landlockArgs({ before, reading, alone }: LandlockHelper, list: r
   const parts: string[] = [];
   let part = '';
   let size = 0;
+  const isAsked = list.some(([kind]) => kind === 'held' || kind === 'shared');
+  const isSearch = isAsked && onlySearches(argv);
   for (const entry of list) {
+    // It makes nothing.
+    if (isSearch && entry[0] === 'brief') continue;
     const line = lineOf(entry);
     const length = Buffer.byteLength(line);
     if (size + length > PART_BYTES) {
@@ -1569,8 +1584,7 @@ export function landlockArgs({ before, reading, alone }: LandlockHelper, list: r
     size += length;
   }
   if (part) parts.push(part);
-  const isAsked = list.some(([kind]) => kind === 'held' || kind === 'shared');
-  return [...(!isAsked ? alone : onlySearches(argv) ? reading : before), String(parts.length), ...parts, ...argv];
+  return [...(!isAsked ? alone : isSearch ? reading : before), String(parts.length), ...parts, ...argv];
 }
 
 /** How many processes of a helper stand above a command, one below the other. When nothing is asked, it becomes the command. */

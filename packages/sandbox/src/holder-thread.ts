@@ -46,11 +46,15 @@ async function areUsers(connections: readonly AskedConnection[]): Promise<boolea
     const found = answers.map((answer) => answer.found[index]!);
     const { sockets } = found[0]!;
     // Closed in the meantime.
-    if (found.some((one) => one.sockets !== sockets)) return false;
-    if (found.some(({ holder }) => holder === 'users') && !found.some(({ holder }) => holder === 'others')) return true;
-    if (refused.size >= MOST_REFUSED) refused.clear();
-    if (sockets) refused.add(sockets);
-    return false;
+    if (found.some((one) => one.sockets !== sockets) || refused.has(sockets)) return false;
+    if (found.some(({ holder }) => holder === 'others')) {
+      if (refused.size >= MOST_REFUSED) refused.clear();
+      if (sockets) refused.add(sockets);
+      return false;
+    }
+    if (found.some(({ holder }) => holder === 'users')) return true;
+    // Nobody shows that it has this connection of the user's open. Then only something the service has started may keep it from them.
+    return /[1-9]/.test(sockets) && (answers.some(({ hidden }) => hidden.isSshThere) || !answers.some(({ hidden }) => hidden.isOwnThere));
   });
 }
 
@@ -69,7 +73,7 @@ async function answerWaiting(): Promise<void> {
 
 /**
  * Whether only programs of the user hold the other end of a connection from this computer: not the service, nothing it has started,
- * nothing that came in over SSH, and nothing of another account. When that can't be found out, the answer is no.
+ * and nothing of another account. A browser that comes in through an SSH tunnel is the user's.
  */
 export function isUsersConnection(connection: AskedConnection): Promise<boolean> {
   const { promise, resolve } = Promise.withResolvers<boolean>();

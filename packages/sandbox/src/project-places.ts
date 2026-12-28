@@ -1,8 +1,8 @@
 /**
  * Commands may write in the folder around a project, so they could put a link in the place of the project's folder.
  * GoodVibes itself is in no sandbox: it would read and write wherever that link leads. So of every folder the user has
- * added it is known where it led then, and it is only used where it leads there still, or to a place that is open to
- * commands anyway.
+ * added it is known where it led then. A project that was moved goes on wherever it is now, unless that is a place no
+ * command can read.
  */
 import { homedir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
@@ -99,7 +99,7 @@ function addedFolder({ led, worktrees }: ProjectPlaces, folder: string): { reado
 }
 
 /**
- * Why nothing may be done in a folder of the user's: it leads somewhere else than when it was added. `real`: where it leads.
+ * Why nothing may be done in a folder of the user's: it leads to a closed place, and didn't when it was added. `real`: where it leads.
  * `isContained`: whether what is done in it is done for a program in a sandbox; without it, as GoodVibes' own agent is.
  */
 export function whyNotThere(folder: string, real: string, isContained?: boolean): Error | undefined {
@@ -115,8 +115,8 @@ export function whyNotThere(folder: string, real: string, isContained?: boolean)
     // A link inside the project, and not the project itself, leads there. Asked from where the project was, so that it can't
     // be exchanged in between.
     if (added !== undefined && inside && isPathEqual(resolveRealOrParent(join(then, inside)), real)) continue;
-    const isOpen = !real.split('/').includes('.git') && canCommandsWriteTo(real);
-    if (isOpen || !(isContained ?? places.isAgentContained())) continue;
+    const isClosed = real.split('/').includes('.git') || placesClosedToCommands().some((closed) => isPathAtOrInside(real, closed));
+    if (!isClosed || !(isContained ?? places.isAgentContained())) continue;
     if (added === undefined) {
       return new Error(`"${resolve(folder)}" is in a worktree that GoodVibes has made, but a link in it leads to "${real}" now. A command may have put it there, so nothing is read, changed or started there. Delete the link, or go on in a new chat.`);
     }

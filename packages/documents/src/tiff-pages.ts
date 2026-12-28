@@ -45,7 +45,7 @@ import {
   type Part,
 } from './tiff-entries.ts';
 import { readJpeg } from './tiff-jpegs.ts';
-import { FLOAT, isNumberKnown, kindRead, numbersOf, type Differences, type NumberKind, type Numbers } from './tiff-numbers.ts';
+import { FLOAT, isNumberKnown, kindRead, numbersOf, type Differences, type NumberKind, type Numbers, type PictureSamples } from './tiff-numbers.ts';
 import { isPhotoPart, OLD_JPEG, pictureReaderOf, PICTURES, wholeOlderJpeg } from './tiff-pictures.ts';
 import { OF_BYTES, PLAIN, PREDICTABLE, unpackerOf, type Utif } from './tiff-unpack.ts';
 
@@ -283,7 +283,7 @@ async function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page, m
     const smallWidth = canBeSmaller ? Math.ceil(partWidth / across) : partWidth;
     const smallLines = canBeSmaller ? Math.ceil(lines / down) : lines;
     if (isPicture) {
-      const picture = whole ?? await pictureOf(part, smallWidth, smallLines, isApart ? plane : undefined);
+      const picture: PictureSamples = whole ?? await pictureOf(part, smallWidth, smallLines, isApart ? plane : undefined);
       const isSmaller = canBeSmaller && (picture.width < partWidth || picture.height < lines);
       const share = isSmaller ? { across, down } : { across: 1, down: 1 };
       if (picture.width < Math.ceil(columns / share.across) || picture.height < Math.ceil(shownLines / share.down)) throw damaged();

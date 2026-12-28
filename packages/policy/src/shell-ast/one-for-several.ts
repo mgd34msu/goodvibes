@@ -13,7 +13,7 @@ interface Outside {
 }
 
 /** In a longer list the words aren't kept each at its place. */
-const MOST_ITEMS_APART = 256;
+export const MOST_ITEMS_APART = 256;
 /** What all else is looked up from stays as it is. */
 const EXACT = new Set(['PWD', 'OLDPWD', 'HOME', 'IFS']);
 
@@ -23,8 +23,8 @@ const isAnyLength = (words: readonly string[]): boolean => words.length === 1 &&
 
 export function isSameVariable(one: Variable | undefined, other: Variable | undefined): boolean {
   if (one === other) return true;
-  return one !== undefined && other !== undefined && one.isExported === other.isExported && one.letters === other.letters && Boolean(one.isReference) === Boolean(other.isReference)
-    && one.items.size === other.items.size && [...one.items].every(([place, text]) => other.items.get(place) === text);
+  return one !== undefined && other !== undefined && one.isExported === other.isExported && one.letters === other.letters && one.standsFor === other.standsFor
+    && one.kind === other.kind && one.items.size === other.items.size && [...one.items].every(([place, text]) => other.items.get(place) === text);
 }
 
 /** Whether a part begins the same: with the same arguments, the same input, and these variables. */
@@ -155,16 +155,18 @@ export class OneForSeveral {
   private variable(name: string, worlds: readonly World[]): Variable | undefined {
     const each = worlds.map((world) => ({ world, variable: world.variables.peek(name) }));
     if (each.every(({ variable }) => variable === undefined)) return undefined;
-    const isReference = each.some(({ variable }) => variable?.isReference) || undefined;
-    const items = each.map(({ world, variable }) => {
+    // One that only stands for others adds no value.
+    const items = each.filter(({ variable }) => variable?.standsFor === undefined || variable.items.size > 0).map(({ world, variable }) => {
       const given = variable?.items ?? new Map([['0', this.around.outside(world, name) ?? UNSET]]);
       return new Map([...given].map(([place, text]) => [place, this.texts.under(text, world.ways)]));
     });
     return {
-      items: this.items(items, isReference || EXACT.has(name) ? 'everything' : 'worst'),
+      items: this.items(items, EXACT.has(name) ? 'everything' : 'worst'),
       isExported: each.some(({ world, variable }) => (variable ? variable.isExported : this.around.outside(world, name) !== undefined)),
       letters: each.find(({ variable }) => variable?.letters !== undefined)?.variable?.letters,
-      isReference,
+      standsFor: each.every(({ variable }) => variable?.standsFor === undefined) ? undefined
+        : this.texts.eachOf(each.flatMap(({ world, variable }) => (variable ? [this.texts.under(variable.standsFor ?? UNSET, world.ways)] : []))),
+      kind: each.every(({ variable }) => variable?.kind === undefined) ? undefined : this.texts.eachOf(each.map(({ world, variable }) => this.texts.under(variable?.kind ?? '', world.ways))),
     };
   }
 

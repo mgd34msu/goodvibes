@@ -341,15 +341,21 @@ export class GitSettingsCopy {
   static leftIn(dir: string): readonly GitSettingsCopy[] {
     return readdirSync(dir).flatMap((name) => {
       const [, index] = /^git-(\d+)$/.exec(name) ?? [];
+      if (!index) return [];
+      let file = '';
       try {
-        const left = index ? [new GitSettingsCopy(dir, Number(index), readFileSync(join(dir, `${name}.of`), 'utf8'))] : [];
-        for (const copy of left) copy.isShown = true;
-        return left;
+        file = readFileSync(join(dir, `${name}.of`), 'utf8');
       } catch (err) {
-        // The command never started.
-        if (err instanceof Error && 'code' in err && err.code === 'ENOENT') removeIfPossible(join(dir, name));
+        if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) return [];
+      }
+      const left = new GitSettingsCopy(dir, Number(index), file);
+      if (file === '') {
+        // GoodVibes was ended before it had written there whose settings these are, so the command never started.
+        left.remove();
         return [];
       }
+      left.isShown = true;
+      return [left];
     });
   }
 

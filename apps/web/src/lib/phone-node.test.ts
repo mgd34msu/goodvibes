@@ -228,57 +228,32 @@ describe('push-client VAPID rotation, startup reconciliation, and test push', ()
     expect(subRes.endpoint).toBe('https://push.example/rotated');
     expect(storage.getItem(PUSH_DEVICE_ID_KEY)).toBe('dev_1');
     expect(storage.getItem(PUSH_ENDPOINT_KEY)).toBe('https://push.example/rotated');
-    // VAPID rotation unregisters stale previous endpoint after registering new one
-    expect(
-      calls.some(
-        (c) =>
-          c.method === 'remote.unregisterPush' &&
-          c.params['deviceId'] === 'dev_1' &&
-          c.params['endpoint'] === 'https://push.example/old',
-      ),
-    ).toBe(true);
+    // The new address takes the place of the former one
+    const isReplaced = (former: string, by: string): boolean => calls.some(({ method, params }) => (
+      method === 'remote.registerPush' && params['deviceId'] === 'dev_1' && params['endpoint'] === by
+      && Array.isArray(params['replaces']) && params['replaces'].includes(former)
+    ));
+    expect(isReplaced('https://push.example/old', 'https://push.example/rotated')).toBe(true);
 
     // Reconcile when nothing changed -> noop
     const callCountBeforeNoop = calls.length;
     expect(await reconcilePushSubscriptionOnOpen(fakeClient)).toBe('noop');
-    expect(calls.slice(callCountBeforeNoop).some((c) => c.method === 'remote.unregisterPush')).toBe(false);
+    expect(calls.slice(callCountBeforeNoop).some((c) => c.method === 'remote.registerPush')).toBe(false);
 
-    // Simulate endpoint change while app was closed -> reconciles with daemon and unregisters stale endpoint
+    // Simulate endpoint change while app was closed -> the healed address takes the place of the one the daemon knows
     currentSub!.endpoint = 'https://push.example/healed';
     expect(await reconcilePushSubscriptionOnOpen(fakeClient)).toBe('reconciled');
     expect(storage.getItem(PUSH_ENDPOINT_KEY)).toBe('https://push.example/healed');
-    expect(
-      calls.some(
-        (c) =>
-          c.method === 'remote.unregisterPush' &&
-          c.params['deviceId'] === 'dev_1' &&
-          c.params['endpoint'] === 'https://push.example/rotated',
-      ),
-    ).toBe(true);
+    expect(isReplaced('https://push.example/rotated', 'https://push.example/healed')).toBe(true);
 
-    // Simulate SW pushsubscriptionchange rotation -> registers new endpoint and unregisters healed endpoint
+    // Simulate SW pushsubscriptionchange rotation -> the new endpoint takes the place of the healed one
     const synced = await syncPushSubscriptionChange(fakeClient, {
       endpoint: 'https://push.example/sw-rotated',
       keys: { p256dh: 'sw_p256dh_12345678', auth: 'sw_auth_1' },
     });
     expect(synced).toBe(true);
     expect(storage.getItem(PUSH_ENDPOINT_KEY)).toBe('https://push.example/sw-rotated');
-    expect(
-      calls.some(
-        (c) =>
-          c.method === 'remote.registerPush' &&
-          c.params['deviceId'] === 'dev_1' &&
-          c.params['endpoint'] === 'https://push.example/sw-rotated',
-      ),
-    ).toBe(true);
-    expect(
-      calls.some(
-        (c) =>
-          c.method === 'remote.unregisterPush' &&
-          c.params['deviceId'] === 'dev_1' &&
-          c.params['endpoint'] === 'https://push.example/healed',
-      ),
-    ).toBe(true);
+    expect(isReplaced('https://push.example/healed', 'https://push.example/sw-rotated')).toBe(true);
 
     // Update browser subscription to match the SW rotated endpoint before explicit unsubscribe
     currentSub!.endpoint = 'https://push.example/sw-rotated';

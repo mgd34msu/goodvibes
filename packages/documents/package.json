@@ -51,6 +51,7 @@
     "@hyzyla/pdfium": "3.0.1",
     "@jsquash/avif": "2.1.1",
     "entities": "^9.0.0",
+    "jxl-oxide-wasm": "0.12.6",
     "libheif-js": "1.23.7",
     "utif2": "4.1.0"
   }

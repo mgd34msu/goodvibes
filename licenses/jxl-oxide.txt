@@ -1,0 +1,29 @@
+What the reader of JPEG XL pictures holds
+=========================================
+
+jxl-oxide-wasm 0.12.6, https://github.com/tirr-c/jxl-oxide/tree/0.12.6
+  Copyright (c) Wonwoo Choi
+  MIT.txt
+
+It is WebAssembly built from Rust. These crates are in it, each at https://crates.io/crates/ and its name, all
+used here under MIT.txt unless another license is named:
+
+  adler2 2.0.1                         Copyright (c) Jonas Schievink
+  alloc-no-stdlib 2.0.4, alloc-stdlib 0.2.2
+                                       Copyright (c) 2016 Dropbox, Inc. BSD-3-Clause.txt
+  bitflags 2.11.1                      Copyright (c) 2014 The Rust Project Developers
+  brotli-decompressor 5.0.0            Copyright (c) 2016 Dropbox, Inc., The Brotli Authors
+  cfg-if 1.0.4, flate2 1.1.9, js-sys 0.3.99, wasm-bindgen 0.2.122, web-sys 0.3.99
+                                       Copyright (c) 2014-2026 Alex Crichton
+  crc32fast 1.5.0                      Copyright (c) 2018 Sam Rijs, Alex Crichton and contributors
+  fdeflate 0.3.7                       Copyright (c) The image-rs Developers
+  jxl-oxide 0.12.6 and its parts (bitstream, coding, color, frame, grid, image, jbr, modular, oxide-common,
+  render, threadpool, vardct)          Copyright (c) Wonwoo Choi
+  miniz_oxide 0.8.9                    Copyright 2013-2014 RAD Game Tools and Valve Software,
+                                       Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC,
+                                       Copyright (c) 2017 Frommi, Copyright (c) 2017-2024 oyvindln
+  once_cell 1.21.4                     Copyright (c) Aleksey Kladov
+  pin-project-lite 0.2.17              Copyright (c) Taiki Endo
+  png 0.18.1                           Copyright (c) 2015 nwin
+  simd-adler32 0.3.9                   Copyright (c) 2021 Marvin Countryman
+  tracing 0.1.44, tracing-core 0.1.36  Copyright (c) 2019 Tokio Contributors

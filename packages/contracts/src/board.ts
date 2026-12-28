@@ -1,4 +1,5 @@
 /** The board of a project and what comes onto it, and the skills that were proposed, as every app shows them. Loads without zod. */
+import { DATE_LANGUAGE } from './date-language.ts';
 
 export const BOARD_COLUMNS = ['backlog', 'triage', 'ready', 'in_progress', 'review', 'done', 'blocked'] as const;
 export type BoardColumn = (typeof BOARD_COLUMNS)[number];
@@ -63,7 +64,7 @@ export const TAKEN_BY_USER = 'You';
 /** Who has a card now, or nothing when it is free. */
 export function cardTakenLine({ hasActiveLease, leaseOwner, leaseExpiresAt }: BoardCard): string | undefined {
   if (!hasActiveLease || !leaseOwner) return undefined;
-  const until = leaseExpiresAt === null ? '' : ` until ${new Date(leaseExpiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+  const until = leaseExpiresAt === null ? '' : ` until ${new Date(leaseExpiresAt).toLocaleTimeString(DATE_LANGUAGE,{ hour: '2-digit', minute: '2-digit' })}`;
   return `Taken by ${leaseOwner === TAKEN_BY_USER ? 'you' : leaseOwner}${until}`;
 }
 

@@ -41,6 +41,7 @@ import {
   type DeletedKey,
   deletedKeyNote,
   DRIVER_IDS,
+  DATE_LANGUAGE,
   eachListPage,
   hookTimeoutOf,
   isAtWork,
@@ -707,6 +708,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           sessionId: ctx.sessionId,
           ...(title ? { title } : {}),
         });
+        await ctx.client.loadSessionDetail(forked.id).catch(() => {});
         ctx.setSessionId(forked.id);
         ctx.refreshStatus?.();
         ctx.write(`You are in the new chat "${sanitizeDisplayText(forked.title)}" (${sanitizeDisplayText(forked.id)}).\n`);
@@ -1371,7 +1373,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         ctx.write(`This chat has read from outside (${exposures.length}):\n`);
         for (const e of exposures) {
-          ctx.write(`  - [${sanitizeDisplayText(e.surface)}] ${sanitizeDisplayText(e.origin)} (${new Date(e.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })})\n`);
+          ctx.write(`  - [${sanitizeDisplayText(e.surface)}] ${sanitizeDisplayText(e.origin)} (${new Date(e.at).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' })})\n`);
         }
         ctx.write('`/exposure clear` empties the list.\n');
       },

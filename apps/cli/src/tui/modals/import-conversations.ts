@@ -8,6 +8,7 @@ import {
   type ConversationListView,
   type ConversationRow,
 } from '@goodvibes/client-runtime';
+import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
 import { sanitizeDisplayText } from '../ansi-sanitize.ts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
@@ -183,7 +184,7 @@ export function buildImportModal(input: {
       ? [
           { text: sanitizeDisplayText(conversationTitle(focused)), style: { fg: tokens.text, bold: true } },
           { text: sanitizeDisplayText(focused.from), style: { fg: tokens.brand } },
-          ...(focused.lastUsedAt === undefined ? [] : [{ text: `Last used ${new Date(focused.lastUsedAt).toLocaleString()}`, style: { fg: tokens.textMuted } }]),
+          ...(focused.lastUsedAt === undefined ? [] : [{ text: `Last used ${new Date(focused.lastUsedAt).toLocaleString(DATE_LANGUAGE)}`, style: { fg: tokens.textMuted } }]),
           ...[focused.cwd, ...(focused.additionalFolders ?? [])].flatMap((folder, idx) => [
             ...(idx === 1 ? [{ text: 'Also works in', style: { fg: tokens.textFaint } }] : []),
             { text: folderText(folder, p.r - p.l + 1), style: { fg: tokens.textMuted } },

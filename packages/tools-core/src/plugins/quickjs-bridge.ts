@@ -15,6 +15,7 @@ import {
   readQuickJsValue,
   toQuickJsValue,
   type QuickJsIntrinsics,
+  type QuickJsReadOptions,
 } from '../quickjs-values.ts';
 import { textOfThrown, textOfValue } from '../script-texts.ts';
 import { UnderWay } from './host-calls.ts';
@@ -30,8 +31,7 @@ import {
   type LoadLimitedPluginOptions,
 } from './validators.ts';
 
-interface SafeDumpVmOptions {
-  readonly intrinsics?: QuickJsIntrinsics | undefined;
+interface SafeDumpVmOptions extends Pick<QuickJsReadOptions, 'intrinsics' | 'maxStringChars' | 'maxTotalChars' | 'onShortened'> {
   readonly checkInterrupted?: (() => boolean) | undefined;
 }
 
@@ -46,7 +46,7 @@ function safeDumpVm(ctx: QuickJSContext, handle: QuickJSHandle, opts?: SafeDumpV
   };
   checkRunning();
   try {
-    const dumped = readQuickJsValue(ctx, handle, { intrinsics: opts?.intrinsics, checkRunning });
+    const dumped = readQuickJsValue(ctx, handle, { ...opts, checkRunning });
     checkRunning();
     return dumped;
   } catch (err) {
@@ -83,6 +83,10 @@ export interface QuickJsVmSession {
   readonly markHostOom: () => void;
   /** Copy of a value to look at. What doesn't fit is only marked. */
   readonly dumpVm: (handle: QuickJSHandle) => unknown;
+  /** The same for the log. Of a very long text only the beginning comes, and `onShortened` is told how much is left out. */
+  readonly dumpForLog: (handle: QuickJSHandle, onShortened: (leftOut: number) => void) => unknown;
+  /** The same for what is printed or shown, with whole texts. */
+  readonly dumpShown: (handle: QuickJSHandle) => unknown;
   /** Copy of a value to save or pass on. Throws when it isn't complete. */
   readonly takeVm: (handle: QuickJSHandle) => unknown;
   /** The same for one of any size. */
@@ -259,10 +263,14 @@ export async function createQuickJsVmSession(
   const refusalRegistry = new Map<string, PluginTierRefusalError>();
   let refusalSeq = 0;
 
-  const dumpVm = (handle: QuickJSHandle): unknown => {
-    const value = safeDumpVm(ctx, handle, { intrinsics, checkInterrupted: isInterrupted });
+  const dump = (handle: QuickJSHandle, options: SafeDumpVmOptions): unknown => {
+    const value = safeDumpVm(ctx, handle, { ...options, intrinsics, checkInterrupted: isInterrupted });
     return isLongNumber(value) ? value.rawJSON : value;
   };
+  const dumpVm = (handle: QuickJSHandle): unknown => dump(handle, {});
+  const dumpForLog = (handle: QuickJSHandle, onShortened: (leftOut: number) => void): unknown => dump(handle, { onShortened });
+  const { maxStringChars, maxTotalChars } = WHOLE_PLUGIN_VALUE;
+  const dumpShown = (handle: QuickJSHandle): unknown => dump(handle, { maxStringChars, maxTotalChars });
 
   const checkRunning = (): void => {
     if (isInterrupted()) throw new Error('Plugin execution timed out');
@@ -304,7 +312,7 @@ export async function createQuickJsVmSession(
     return text;
   };
   const textOfError = (handle: QuickJSHandle): string => textOfThrown(ctx, handle, (part) => (
-    ctx.typeof(part) === 'string' ? takeText(part, 'The error of the plugin') : dumpVm(part)
+    ctx.typeof(part) === 'string' ? takeText(part, 'The error of the plugin') : dumpShown(part)
   ));
 
   // Tamper-resistant bootstrap: lock Promise intrinsics and capture genuine Array.isArray / Promise.prototype.then before guest runs
@@ -1117,7 +1125,7 @@ export async function createQuickJsVmSession(
       // Expose a safe print callback inside a lightweight object via VM wrapper
       const printFn = assertQuickJsAllocated(ctx, newSafeFunction('print', (lineH) => {
         if (isOver) return;
-        const line = !lineH ? '' : ctx.typeof(lineH) === 'string' ? takeText(lineH, PRINTED) : textOfValue(dumpVm(lineH));
+        const line = !lineH ? '' : ctx.typeof(lineH) === 'string' ? takeText(lineH, PRINTED) : textOfValue(dumpShown(lineH));
         const bytes = Buffer.byteLength(line) + LINE_BYTES;
         if (!underWay.take(bytes)) throw tooLargeForPlugin(PRINTED);
         printedBytes += bytes;
@@ -1341,6 +1349,8 @@ export async function createQuickJsVmSession(
       hostOom = true;
     },
     dumpVm,
+    dumpForLog,
+    dumpShown,
     takeVm,
     takeWhole,
     takeSent,

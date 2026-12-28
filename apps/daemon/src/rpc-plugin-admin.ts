@@ -378,7 +378,8 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
             ...(trust.record?.codeVerified !== undefined ? { codeVerified: trust.record.codeVerified } : {}),
             ...(runtime !== undefined
               ? {
-                  runtimeState: runtime.state,
+                  // The one that is installed. An older one can run in its place.
+                  runtimeState: runtime.olderRuns ? 'error' as const : runtime.state,
                   ...(runtime.reason !== undefined ? { runtimeReason: runtime.reason } : {}),
                 }
               : {}),

@@ -613,9 +613,11 @@ function handlePluginListKey(
         const summary = summarizePluginsReloadResponse(res);
         await actions.refreshPluginCommands?.();
         if (tui.activeWorkspaceModal !== wm) return;
-        wm.statusNotice = summary.failedCount > 0
-          ? failedNotice(summary.failedCount === 1 ? 'One plugin could not be loaded. It says why.' : `${summary.failedCount} plugins could not be loaded. Each says why.`)
-          : doneNotice('Loaded the plugins again');
+        const failed = [
+          summary.failedCount === 1 ? 'One plugin could not be loaded. It says why.' : summary.failedCount > 0 ? `${summary.failedCount} plugins could not be loaded. Each says why.` : '',
+          summary.newerDown,
+        ].filter(Boolean).join(' ');
+        wm.statusNotice = failed ? failedNotice(failed) : doneNotice('Loaded the plugins again');
         const problem = await refreshActivePluginModal(tui, actions);
         if (!problem || tui.closed || tui.activeWorkspaceModal !== wm) return;
         wm.statusNotice = problem;
@@ -630,7 +632,7 @@ function handlePluginListKey(
   }
   if (ev.ctrl && ev.name === 'd') {
     const plugin = focused?.entryKind === 'plugin' ? focused.plugin : undefined;
-    const action = plugin && pluginLoadAction(plugin);
+    const action = plugin && pluginLoadAction(plugin.state);
     if (!plugin) {
       wm.statusNotice = 'Select a plugin first. A bundle by itself does not run.';
     } else if (action === 'load') {

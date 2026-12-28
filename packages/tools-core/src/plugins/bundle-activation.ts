@@ -655,7 +655,7 @@ export interface BundleRuntimeStatusEntry {
   readonly trustTier: PluginTrustTier;
   readonly state: 'active' | 'quarantined' | 'error' | 'disabled';
   readonly reason?: string | undefined;
-  /** This version did not start, and the one before goes on running. */
+  /** The version that is installed did not start, and this one, which ran before, goes on running. */
   readonly olderRuns?: boolean | undefined;
   readonly hooks: readonly string[];
 }
@@ -1514,7 +1514,7 @@ export class BundleActivationLoader {
         if (this.disposed) break;
         const running = this.activeBundles.get(key);
         this.statuses.set(key, running
-          ? { ...rowOf(running), state: 'error', reason: oldOneRuns(why), olderRuns: true }
+          ? { ...rowOf(running), reason: oldOneRuns(why), olderRuns: true }
           : {
               id, name: id, displayName: manifest.name, kind, version: manifest.version, trustTier: effectiveTier,
               state: 'error', reason: whyNotOlder === undefined ? why : noneRuns(why, whyNotOlder), hooks: [],

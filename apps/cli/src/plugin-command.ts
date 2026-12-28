@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, s
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { StoppedCallError, whyNotDone } from '@goodvibes/client-runtime';
-import { panelWithRows, pluginStateLabel, pluginStateSentence, type PanelRowsAnswer, type PanelTablePart } from '@goodvibes/contracts';
+import { newerOnesDownLine, panelWithRows, pluginStateLabel, pluginStateSentence, type PanelRowsAnswer, type PanelTablePart } from '@goodvibes/contracts';
 import { acquireHomeSingleWriterLock } from '@goodvibes/kernel';
 import { loadManagedPolicy, notInManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import type { DnsLookupFn, pinnedHttpRequestAnyAddress } from '@goodvibes/sandbox';
@@ -369,6 +369,8 @@ export interface PluginReloadSummary {
   readonly activeCount?: number | undefined;
   readonly failedCount: number;
   readonly quarantinedCount: number;
+  /** Says how many of them run in their older versions. */
+  readonly newerDown?: string | undefined;
   readonly detail?: string | undefined;
 }
 
@@ -396,6 +398,7 @@ export function summarizePluginsReloadResponse(res: Record<string, unknown>): Pl
       activeCount,
       failedCount,
       quarantinedCount,
+      newerDown: newerOnesDownLine(plugins),
       ...(detail ? { detail } : {}),
     };
   }
@@ -415,10 +418,11 @@ export function summarizePluginsReloadResponse(res: Record<string, unknown>): Pl
 }
 
 /** What became of the plugins when they were loaded again. */
-export function reloadedPluginsLine({ count, failedCount, quarantinedCount, detail }: PluginReloadSummary): string {
+export function reloadedPluginsLine({ count, failedCount, quarantinedCount, newerDown, detail }: PluginReloadSummary): string {
   const running = count === undefined ? 'The plugins were loaded again.' : count === 1 ? '1 plugin runs again.' : `${count} plugins run again.`;
   return [
     running,
+    newerDown,
     failedCount > 0 ? `${failedCount} didn't start.` : undefined,
     quarantinedCount > 0 ? `${quarantinedCount} held back.` : undefined,
     detail,

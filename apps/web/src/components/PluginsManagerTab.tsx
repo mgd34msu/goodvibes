@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Download, RefreshCw, ScrollText, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { pluginLoadAction, pluginStateLabel, pluginStateSentence } from '@goodvibes/contracts/plugin-states';
+import { NEWER_ONE_DOWN, newerOnesDownLine, pluginLoadAction, pluginStateLabel, pluginStateSentence } from '@goodvibes/contracts/plugin-states';
 import { usePlaceState } from '../lib/page-place.ts';
 import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { isRead, useReadings } from '../lib/readings.ts';
@@ -439,9 +439,14 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     void runMutating('reload', async (reqClient, reqHostGen) => {
       const res = await invokeAdminRpc<PluginStatusResponse | undefined>('plugins.reload', {});
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      const running = (res?.plugins ?? []).filter(({ state }) => state === 'active').length;
-      const others = (res?.plugins ?? []).length - running;
-      onNotify(`${running === 1 ? '1 plugin runs' : `${running} plugins run`} again.${others > 0 ? ` ${others} not; the list says why.` : ''}`, 'success');
+      const all = res?.plugins ?? [];
+      const running = all.filter(({ state }) => state === 'active').length;
+      const others = all.length - running;
+      onNotify([
+        `${running === 1 ? '1 plugin runs' : `${running} plugins run`} again.`,
+        newerOnesDownLine(all),
+        others > 0 ? `${others} not; the list says why.` : undefined,
+      ].filter(Boolean).join(' '), 'success');
     });
   };
 
@@ -747,7 +752,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
               const key = pluginKeyOf(p);
               const verification = verifyResults[key];
               const isLogOpen = openLogs.has(key);
-              const loadAction = pluginLoadAction(p);
+              const loadAction = pluginLoadAction(p.state);
               return (
                 <div
                   key={key}
@@ -766,10 +771,11 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                     <div className="gv-row" style={{ gap: 6, flexWrap: 'wrap' }}>
                       <strong>{p.displayName || p.name || p.id}</strong>
                       {p.kind && p.kind !== 'plugin' && <span className="gv-pill">{KIND_NAMES[p.kind] ?? p.kind}</span>}
-                      {p.version &&<span className="gv-pill">v{p.version}</span>}
+                      {p.version && <span className="gv-pill">v{p.version}</span>}
                       <span className={`gv-pill ${p.state === 'active' ? 'gv-pill-ok' : 'gv-pill-warn'}`}>
                         {pluginStateLabel(p.state)}
                       </span>
+                      {p.olderRuns && <span className="gv-pill gv-pill-warn">{NEWER_ONE_DOWN}</span>}
                       <span className="gv-pill">{TRUST_NAMES[p.trustTier ?? 'untrusted'] ?? p.trustTier}</span>
                     </div>
                     <div className="gv-row" style={{ gap: 6 }}>

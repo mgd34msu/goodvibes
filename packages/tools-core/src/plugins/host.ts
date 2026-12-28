@@ -486,8 +486,9 @@ export class PluginRuntimeHost {
       ...this.statuses.values(),
       ...this.bundleLoader.getStatuses().map(mapBundleStatusToPluginStatus),
     ].map((status) => {
-      const reason = status.state === 'active' ? troubles.get(`${status.kind}:${status.id}`) : undefined;
-      return reason === undefined ? status : { ...status, reason };
+      const hookTrouble = status.state === 'active' ? troubles.get(`${status.kind}:${status.id}`) : undefined;
+      if (hookTrouble === undefined) return status;
+      return { ...status, reason: [status.reason, hookTrouble].filter((why) => why !== undefined).join(' '), hookTrouble };
     });
     return combined.sort((a, b) => a.name.localeCompare(b.name));
   }

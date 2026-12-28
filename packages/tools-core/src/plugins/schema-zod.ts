@@ -426,9 +426,11 @@ export interface PluginRuntimeStatus {
   readonly version: string;
   readonly trustTier: PluginTrustTier;
   readonly state: PluginRuntimeState;
-  /** Why it is not active. Of an active one, what of its hooks doesn't work. */
+  /** Why it is not active. Of an active one, why the newer version isn't it, and what of its hooks doesn't work. */
   readonly reason?: string | undefined;
-  /** This version did not start, and the one before goes on running. */
+  /** What of the hooks of an active one doesn't work. */
+  readonly hookTrouble?: string | undefined;
+  /** The version that is installed did not start, and this one, which ran before, goes on running. */
   readonly olderRuns?: boolean | undefined;
   readonly tools: readonly string[];
   readonly commands: readonly string[];

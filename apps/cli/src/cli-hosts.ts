@@ -450,7 +450,8 @@ function resolvePowerAndStatus(entry: ClusterRouteEntry): {
   if (entry.draining === true) {
     return { powerState: 'online', status: 'draining' };
   }
-  return { powerState: 'online', status: 'online' };
+  // Of a linked computer the service only knows the address
+  return { powerState: entry.online === undefined && entry.awake === undefined && rawPower === undefined ? 'unknown' : 'online', status: 'online' };
 }
 
 export function buildClientRouteFromClusterEntry(entry: ClusterRouteEntry): ClientRoute | null {
@@ -473,7 +474,7 @@ export function formatClusterPowerSummary(power: ClusterRoutesSnapshot['power'])
 
 export function formatCliHostList(result: CliHostsListResult): string {
   const lines = result.hosts.map((h) => {
-    const state = h.active ? h.connection : h.powerState === 'unknown' ? 'not called yet' : h.status === 'draining' ? 'takes no new work' : h.status;
+    const state = h.active ? h.connection : h.powerState === 'unknown' ? 'not connected' : h.status === 'draining' ? 'takes no new work' : h.status;
     return `  ${h.active ? '▸' : ' '} ${sanitizeDisplayText(h.id).padEnd(18)} ${sanitizeDisplayText(h.label).padEnd(18)} ${sanitizeDisplayText(h.url)}  (${formatRouteTierBadge(h.routeTier)}, ${sanitizeDisplayText(state)})`;
   });
   if (result.powerSummary) lines.push(result.powerSummary);

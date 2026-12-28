@@ -74,16 +74,15 @@ export function filterHostModalEntries(
       || h.url.toLowerCase().includes(q)
       || tier.includes(q)
       || h.routeTier.toLowerCase().includes(q)
-      || h.powerState.toLowerCase().includes(q)
-      || h.status.toLowerCase().includes(q)
+      || (h.powerState === 'unknown' ? stateOf(h) : `${h.powerState} ${h.status}`).includes(q)
       || (h.relayUrl?.toLowerCase().includes(q) ?? false)
     );
   });
 }
 
-/** A host of the user's that wasn't called yet has no state to show. */
+/** Of a host the user saved and of a linked computer nobody knows whether it is on until it is called. */
 const stateOf = ({ powerState, status }: HostModalEntry): string =>
-  powerState === 'unknown' ? 'not called yet' : status === powerState ? powerState : `${powerState}, ${status === 'draining' ? 'takes no new work' : status}`;
+  powerState === 'unknown' ? 'not connected' : status === powerState ? powerState : `${powerState}, ${status === 'draining' ? 'takes no new work' : status}`;
 
 const pairingLine = ({ tokenRef }: HostModalEntry): string => (tokenRef?.startsWith('env:')
   ? `Its key comes from the variable ${sanitizeModalInput(tokenRef.slice('env:'.length))}.`

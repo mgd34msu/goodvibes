@@ -911,6 +911,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       browserSessionTtlMs: options.browserSessionTtlMs ?? (12 * 60 * 60 * 1000),
       sink,
       policy,
+      policyOf: (method) => registry.policyOf(method),
       getHub: () => live.hub,
       getRemoteAccessService: () => live.remoteAccessService,
       getCloudflareService: () => live.cloudflareService,

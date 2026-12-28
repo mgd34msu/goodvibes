@@ -15,6 +15,7 @@ import type {
   ModuleToolRegistration,
   OutboxReplayClass,
   RiskClass,
+  RpcAuthPolicy,
   RpcCall,
   RpcMethodRegistration,
   RpcOutcome,
@@ -798,6 +799,11 @@ export class ModuleRegistry {
 
   onlyReads(method: string): boolean {
     return this.rpcMethods.get(method)?.riskClass === 'read';
+  }
+
+  /** Who may call a method, where it was registered with that. */
+  policyOf(method: string): RpcAuthPolicy | undefined {
+    return this.rpcMethods.get(method)?.authPolicy;
   }
 
   listMethods(): Array<{ readonly method: string; readonly riskClass: string; readonly description: string }> {

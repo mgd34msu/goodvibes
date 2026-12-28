@@ -15,6 +15,7 @@ import {
   type GoodVibesModule,
   type PermissionMode,
   type RiskClass,
+  type RpcAuthPolicy,
   type RpcCall,
   type RpcMethodRegistration,
   unrefTimer,
@@ -1277,6 +1278,8 @@ export interface DaemonAuthDeps {
   readonly browserSessionTtlMs: number;
   readonly sink: EventSink;
   readonly policy: PolicyGate;
+  /** Who may call a method that a module registered with that. */
+  readonly policyOf?: ((method: string) => RpcAuthPolicy | undefined) | undefined;
   readonly getHub: () => KernelWsHub | null;
   readonly getRemoteAccessService: () => RemoteAccessService | null;
   readonly getCloudflareService?: (() => CloudflareService | null) | undefined;
@@ -1418,7 +1421,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     const decision = authorizePrincipalRpc(
       principal,
       method,
-      undefined,
+      { authPolicy: deps.policyOf?.(method) },
       (deviceId) => deps.getRemoteAccessService()?.stepUp.hasValidRegistrationOffer(deviceId) === true,
     );
     return decision.ok ? null : decision.message;

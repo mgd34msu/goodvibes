@@ -12,6 +12,7 @@ let isStopped = false;
 /** The command knows that, or is about to: a call has failed with it. */
 let isTold = false;
 let isAtTheEnd = false;
+/** A script has put the command in the background, where Ctrl+C is not meant for it. */
 let isDeaf: boolean | undefined;
 
 /** Ctrl+C would end the command without telling GoodVibes, which would go on with the work. */

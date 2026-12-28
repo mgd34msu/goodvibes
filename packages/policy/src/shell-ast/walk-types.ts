@@ -207,10 +207,12 @@ export interface WalkState {
   cwdBuiltinsOpaque: boolean;
   /** True if `export -f` / `declare -fx` exported shell functions to child bash processes. */
   exportedFunctions: boolean;
-  /** True after `return`/`break`/`continue`/`exit` inside a block so unreachable trailing `cd` cannot clear opacity. */
+  /** After a `return`, `break` or `continue`, which can leave out what follows in the function, the script or the loop. After an `exit` nothing follows. */
   exitedEarly: boolean;
   /** Monotonic counter incremented on EVERY state mutation (defeats net-zero `cd a && false && cd b` tricks). */
   mutations: number;
+  /** Raised at everything that can lead to another folder, so that `cd a && false && cd b` isn't taken for none. */
+  moves: number;
   /** Monotonic counter incremented whenever exported/tracked env vars or BASH_ENV change (invalidates `visitedScripts` cache without poisoning `didStateChange`). */
   envRevision: number;
   /** Monotonic counter incremented whenever `cd`/`pushd`/`popd`/`dirs`/`unset` function bindings change (defeats net-zero `cd() { :; } && false && unset -f cd;`). */
@@ -375,6 +377,7 @@ export const cloneWalkState = (state: WalkState): WalkState => ({
   exportedFunctions: state.exportedFunctions,
   exitedEarly: state.exitedEarly,
   mutations: state.mutations,
+  moves: state.moves,
   envRevision: state.envRevision,
   cwdFnMutations: state.cwdFnMutations,
   fnMutationSeq: new Map(state.fnMutationSeq),
@@ -431,6 +434,7 @@ export const cloneChildProcessState = (state: WalkState): WalkState => {
     exportedFunctions: state.exportedFunctions,
     exitedEarly: false,
     mutations: state.mutations,
+    moves: state.moves,
     envRevision: state.envRevision,
     cwdFnMutations: state.cwdFnMutations,
     fnMutationSeq: new Map(),
@@ -482,14 +486,27 @@ export const applyShellCaseAttr = (
 export const markOpaqueControlFlow = (state: WalkState): void => {
   state.cwdOpaque = true;
   state.dirStack = [];
+  state.moves += 1;
 };
 
-/** Monotonic fail-closed taint when a dynamic variable name (`export "$X"`, `read "$V"`, `declare -n`, `(( $V = 1 ))`) is mutated. */
+/** Walks a function or a script that runs in this shell. Where it can be left before its end and goes to another folder, nobody can tell where it ends up. */
+export const untilLeft = (state: WalkState, walk: () => void): void => {
+  const { exitedEarly, moves } = state;
+  state.exitedEarly = false;
+  walk();
+  if (state.exitedEarly && state.moves !== moves) markOpaqueControlFlow(state);
+  state.exitedEarly = exitedEarly;
+};
+
+/**
+ * A variable was set whose name is only known when it runs (`export "$X"`, `read "$V"`, `declare -n`, `(( $V = 1 ))`). It can be any
+ * of those that `cd` and `popd` go by. The folder it is in stays the same.
+ */
 export const markDynamicVarMutation = (targetState: WalkState): void => {
   targetState.cdpathSet = true;
   targetState.homeMutated = true;
   targetState.pathMutated = true;
-  markOpaqueControlFlow(targetState);
+  targetState.dirStack = [];
   targetState.mutations += 1;
 };
 
@@ -506,6 +523,18 @@ export const bumpFnMutation = (state: WalkState, fnName: string): void => {
   if (CWD_BUILTIN_FN_NAMES.has(fnName)) state.cwdFnMutations += 1;
 };
 
+const addFunctionAlternative = (state: WalkState, fnName: string, fnDef: StoredFunction): void => {
+  const alts = state.functionAlternatives.get(fnName) ?? [];
+  if (alts.length < 8 && !alts.includes(fnDef)) state.functionAlternatives.set(fnName, [...alts, fnDef]);
+};
+
+/** What was perhaps not replaced, since the line that does it may not have run. */
+const keepFormerFunction = (before: WalkState, target: WalkState, fnName: string): void => {
+  for (const former of [before.functions.get(fnName), ...before.functionAlternatives.get(fnName) ?? []]) {
+    if (former && former !== target.functions.get(fnName)) addFunctionAlternative(target, fnName, former);
+  }
+};
+
 export const taintChangedFunctions = (before: WalkState, after: WalkState, target: WalkState): void => {
   const seen = new Set<string>([
     ...before.fnMutationSeq.keys(),
@@ -517,6 +546,7 @@ export const taintChangedFunctions = (before: WalkState, after: WalkState, targe
     const bSeq = before.fnMutationSeq.get(fnName) ?? 0;
     const aSeq = after.fnMutationSeq.get(fnName) ?? 0;
     if (bSeq !== aSeq || before.functions.get(fnName) !== after.functions.get(fnName)) {
+      keepFormerFunction(before, target, fnName);
       target.opaqueFunctions.add(fnName);
       if (CWD_BUILTIN_FN_NAMES.has(fnName)) {
         target.cwdBuiltinsOpaque = true;
@@ -536,6 +566,7 @@ export const recordPendingConditionalFns = (before: WalkState, after: WalkState,
     const bSeq = before.fnMutationSeq.get(fnName) ?? 0;
     const aSeq = after.fnMutationSeq.get(fnName) ?? 0;
     if (bSeq !== aSeq || before.functions.get(fnName) !== after.functions.get(fnName)) {
+      keepFormerFunction(before, target, fnName);
       target.pendingConditionalFns.add(fnName);
     }
   }
@@ -573,25 +604,11 @@ export const mergeConservativeBranchFlags = (parent: WalkState, branch: WalkStat
   for (const f of branch.opaqueFunctions) parent.opaqueFunctions.add(f);
   for (const f of branch.pendingConditionalFns) parent.pendingConditionalFns.add(f);
   taintChangedFunctions(parent, branch, parent);
-  const addFnAlt = (fnName: string, fnDef: StoredFunction): void => {
-    let alts = parent.functionAlternatives.get(fnName);
-    if (!alts) {
-      alts = [];
-      parent.functionAlternatives.set(fnName, alts);
-    }
-    if (alts.length < 8 && !alts.includes(fnDef)) {
-      alts.push(fnDef);
-    }
-  };
   for (const [fnName, fnDef] of branch.functions) {
-    if (parent.functions.get(fnName) !== fnDef) {
-      addFnAlt(fnName, fnDef);
-    }
+    if (parent.functions.get(fnName) !== fnDef) addFunctionAlternative(parent, fnName, fnDef);
   }
   for (const [fnName, branchAlts] of branch.functionAlternatives) {
-    for (const fnDef of branchAlts) {
-      addFnAlt(fnName, fnDef);
-    }
+    for (const fnDef of branchAlts) addFunctionAlternative(parent, fnName, fnDef);
   }
   for (const [fnName, seq] of branch.fnMutationSeq) {
     const cur = parent.fnMutationSeq.get(fnName) ?? 0;
@@ -663,7 +680,11 @@ export const didStateChange = (before: WalkState, after: WalkState): boolean =>
     return !a || a.cwd !== e.cwd || a.opaque !== e.opaque;
   });
 
-export const didCwdBuiltinFunctionChange = (before: WalkState, after: WalkState): boolean =>
+/** Whether it can be in another folder now. A function, an alias or a `PATH` that came in between leaves it where it is. */
+export const didFolderChange = (before: WalkState, after: WalkState): boolean =>
+  before.moves !== after.moves || before.cwd !== after.cwd || before.cwdOpaque !== after.cwdOpaque;
+
+export const didCwdBuiltinFunctionChange =(before: WalkState, after: WalkState): boolean =>
   before.cwdBuiltinsOpaque !== after.cwdBuiltinsOpaque ||
   before.cwdFnMutations !== after.cwdFnMutations ||
   (['cd', 'pushd', 'popd', 'dirs', 'unset'] as const).some((fn) => before.functions.get(fn) !== after.functions.get(fn));

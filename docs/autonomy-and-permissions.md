@@ -134,7 +134,7 @@ Before any shell command is evaluated or executed, `walkShellCommand` parses it 
 
 ### Owner & Built-In `never-run` Rail
 
-Catastrophic command patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw block-device `dd`/redirection, `chmod -R 777 /`) and custom owner patterns registered via `/permissions` (`permissions.neverRun.add`) are **unconditionally denied across every autonomy level — including `yolo`**. The built-in patterns are also looked for in what a command comes to: when the name or the text stands in a variable, comes from `read`, `printf -v`, a function or printed text, goes to another shell, a container or a computer over SSH, or stands in front of a line that can't be read. What only becomes known while the command runs can't be recognized.
+Catastrophic command patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw block-device `dd`/redirection, `chmod -R 777 /`) and custom owner patterns registered via `/permissions` (`permissions.neverRun.add`) are **unconditionally denied across every autonomy level — including `yolo`**. The built-in patterns are also looked for in what a command comes to: when the name or the text stands in a variable, comes from `read`, `printf -v`, a function or printed text, goes to another shell, a container or a computer over SSH, or stands in front of a line that can't be read. A text that is only shown, counted, searched for, compared, sent, or written to a file that the command doesn't run is no such command. What only becomes known while the command runs can't be recognized.
 
 ### Managed Policy & Remembered Permission Rules
 

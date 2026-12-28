@@ -120,7 +120,7 @@ describe('driver-opencode', () => {
     // 1. A server that cannot start is an error
     const missingDriver = new OpenCodeAgentDriver({ binaryPath: '/nonexistent/opencode-r8-missing' });
     await expect(missingDriver.startSession({ sessionId: 's-no-server', cwd: mkdtempSync(join(tmpdir(), 'gv-opencode-')) }))
-      .rejects.toThrow(/opencode-r8-missing/);
+      .rejects.toThrow(/OpenCode is not installed/);
 
     // 2. parseOpenCodeSseStream guards non-string delta/tool/permission fields without throwing TypeError
     const encoder = new TextEncoder();

@@ -40,6 +40,7 @@ import {
   tooLargeText,
   PROGRAM_STOP_GRACE_MS,
   ProgramNotInstalledError,
+  programToStart,
   SteerNotPossibleError,
   usableChoice,
   watchReply,
@@ -464,7 +465,8 @@ export class MuseAgentDriver implements AgentDriver {
 
   async startSession(sessionOpts: DriverSessionOptions): Promise<DriverSession> {
     assertDriverModelCompatible('muse', sessionOpts.model);
-    const bin = this.options.binaryPath ?? resolveHarnessBinary('muse', { env: this.options.env }) ?? 'muse';
+    const { spawnImpl, spawnContainedImpl } = this.options;
+    const bin = programToStart('muse', 'muse', { ...this.options, isStandIn: Boolean(spawnImpl ?? spawnContainedImpl) });
     const sourceEnv = this.options.env ?? process.env;
     const effectiveParty = resolveEffectiveTurnInputParty(sessionOpts.turnInputParty, sourceEnv);
     const partyEnv = buildNonOwnerPartyEnv(effectiveParty, sourceEnv);

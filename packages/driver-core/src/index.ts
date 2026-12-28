@@ -146,6 +146,7 @@ export {
   getKnownBinarySearchDirs,
   harnessSearchPath,
   KNOWN_ACP_CANDIDATES,
+  programToStart,
   resolveHarnessBinary,
   type DiscoveredAcpPreset,
   type DiscoveredHarness,

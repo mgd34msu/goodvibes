@@ -1,7 +1,8 @@
 import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
-import type { DriverId } from '@goodvibes/contracts';
+import { PROGRAM_NAMES, type DriverId } from '@goodvibes/contracts';
+import { ProgramNotInstalledError } from './stored-conversations.ts';
 
 /**
  * Read-only binary discovery across `$PATH` + 16 known toolchain/install directories
@@ -141,6 +142,32 @@ export function resolveHarnessBinary(
     }
   }
   return null;
+}
+
+/** How to get a program: with the installer in the apps, or from its maker. */
+const HOW_TO_INSTALL: Partial<Record<DriverId, string>> = {
+  'claude-code': 'Install it under Programs, in the settings of the web app or in the menu of the terminal app',
+  codex: 'Install it from https://github.com/openai/codex',
+  opencode: 'Install it from https://opencode.ai',
+};
+
+/** The program to start. A stand-in is started by whatever name it has. */
+export function programToStart(
+  id: DriverId,
+  name: string,
+  { binaryPath, env, isStandIn }: {
+    readonly binaryPath?: string | undefined;
+    readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+    readonly isStandIn: boolean;
+  },
+): string {
+  const found = resolveHarnessBinary(binaryPath ?? name, { env });
+  if (!found && !isStandIn) {
+    throw new ProgramNotInstalledError(
+      `${PROGRAM_NAMES[id]} is not installed on the computer of GoodVibes. ${HOW_TO_INSTALL[id] ?? 'Install it there'}, or choose another program.`,
+    );
+  }
+  return binaryPath ?? found ?? name;
 }
 
 export interface DiscoveredHarness {

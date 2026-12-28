@@ -11,6 +11,7 @@ import {
   orAborted,
   partitionWorkspaceBinds,
   ProgramNotInstalledError,
+  programToStart,
   ProgramSignInNeededError,
   resolveEffectiveTurnInputParty,
   resolveHarnessBinary,
@@ -110,11 +111,12 @@ export class CodexAgentDriver implements AgentDriver {
       readonly workingCopies: string | undefined;
     },
   ): Promise<CodexSubprocessLike> {
-    const { home } = this.options;
+    const { home, spawnImpl, spawnContainedImpl } = this.options;
+    const program = programToStart('codex', 'codex', { ...this.options, isStandIn: Boolean(spawnImpl ?? spawnContainedImpl) });
     // Codex does not start with a folder that is not there.
     if (home !== undefined) await mkdir(home, { recursive: true, mode: 0o700 });
     const command = [
-      this.options.binaryPath ?? resolveHarnessBinary('codex', { env: this.options.env }) ?? 'codex',
+      program,
       'app-server',
       ...(this.options.arguments ?? []),
     ];

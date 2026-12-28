@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DriverId } from '@goodvibes/contracts';
-import { isInHarnessProfile, sessionFolder, spawnContainedProcess, type ContainedProcessHandle } from '@goodvibes/sandbox';
+import { isInHarnessProfile, resolvePathThroughSymlinks, sessionFolder, spawnContainedProcess, type ContainedProcessHandle } from '@goodvibes/sandbox';
 import { resolveHarnessSandboxBinds } from './env.ts';
 import { recordProgram } from './program-ledger.ts';
 import { endRemains, programLaunch, type ProgramIdentity } from './program-remains.ts';
@@ -35,7 +35,8 @@ export interface ExternalProgramOptions {
 function madeFolders(folders: readonly string[]): readonly string[] {
   return folders.filter((folder) => {
     try {
-      mkdirSync(folder, { recursive: true, mode: 0o700 });
+      // A link can lead to one that isn't there.
+      mkdirSync(resolvePathThroughSymlinks(folder), { recursive: true, mode: 0o700 });
       return true;
     } catch {
       return false;

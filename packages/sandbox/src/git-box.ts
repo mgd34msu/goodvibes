@@ -60,6 +60,9 @@ export interface BoxedGit {
 
 const LINUX_FOLDERS = ['/usr', '/lib', '/lib64', '/bin', '/sbin', '/etc', '/opt', '/nix/store', '/gnu/store', '/dev/urandom', '/dev/random', '/dev/zero'];
 
+/** Whether every sandbox on Linux shows it, with the links in it. */
+export const isInSystemFolder = (path: string): boolean => LINUX_FOLDERS.some((folder) => isPathAtOrInside(path, folder));
+
 /** The rights of Landlock as `setpriv` names them, one bit for each, and since which version of Landlock there is one. */
 const RIGHTS: ReadonlyArray<readonly [name: string, since: number]> = [
   ['execute', 1], ['write-file', 1], ['read-file', 1], ['read-dir', 1], ['remove-dir', 1], ['remove-file', 1], ['make-char', 1], ['make-dir', 1],
@@ -123,7 +126,7 @@ const bySetpriv = (setpriv: string, known: readonly string[], rules: readonly Ru
 /** Those that are not there in a sandbox without being made, each to be made. The folders of the computer have their own. */
 export function missingLinks(links: readonly string[], isShown: (path: string) => boolean): readonly Mount[] {
   return links.flatMap((path) => {
-    if (isShown(path) || LINUX_FOLDERS.some((folder) => isPathAtOrInside(path, folder))) return [];
+    if (isShown(path) || isInSystemFolder(path)) return [];
     try {
       return [{ kind: 'symlink' as const, source: realpathSync(path), path }];
     } catch {

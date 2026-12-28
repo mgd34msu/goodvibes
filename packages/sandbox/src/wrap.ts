@@ -16,7 +16,7 @@ import {
 import { browserHome } from './browser-home.ts';
 import { libraryForCalledGit, withFirst } from './called-git.ts';
 import { databaseMounts } from './database-sockets.ts';
-import { missingLinks, type ForGit } from './git-box.ts';
+import { isInSystemFolder, missingLinks, type ForGit } from './git-box.ts';
 import { globalSettings } from './global-settings.ts';
 import { closedAmongFiles, gitForClosedFiles } from './git-closed-files.ts';
 import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-finds-settings.ts';
@@ -31,6 +31,7 @@ import {
   behindShell, detectMountHelper, type EarlyStart, helperList, helperStart, mountArgs, mountsOf, type Mount, submoduleText,
   variableArgs,
 } from './mounts.ts';
+import { namedLinks } from './named-links.ts';
 import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 import { IS_COMPILED, throughOwnBun } from './own-bun.ts';
 import { linksInOwnHome } from './own-home.ts';
@@ -704,6 +705,8 @@ function wrapCommand(
         return true;
       };
       const safeExtraRoPaths: string[] = [];
+      /** The paths by which the caller knows them, where links are on the way. */
+      const namedByLinks: string[] = [];
       for (const rawRo of options.extraRoBinds ?? []) {
         if (!rawRo || !rawRo.trim()) continue;
         const absRo = resolve(rawRo);
@@ -718,6 +721,7 @@ function wrapCommand(
           && !(realHome && isPathAtOrInside(realHome, path))
           && !expandedDeniedTargets.some((denied) => isPathAtOrInside(path, denied));
         if (![absRo, realRo].every((path) => isSafeExtraBind(path, false, allowV4WorktreeRo) || isInShownFolder(path))) continue;
+        if (absRo !== realRo) namedByLinks.push(absRo);
         safeExtraRoPaths.push(realRo);
         if (!existsSync(rawRo) || seenRoBinds.has(realRo) || isPathEqual(realRo, realCwd)) continue;
         seenRoBinds.add(realRo);
@@ -737,9 +741,11 @@ function wrapCommand(
         if (!rawRw || !existsSync(rawRw)) continue;
         const absRw = resolve(rawRw);
         const realRw = resolveRealOrParent(rawRw);
+        const isSafe = (): boolean => isSafeExtraBind(absRw, true) && isSafeExtraBind(realRw, true);
+        if (absRw !== realRw && isSafe()) namedByLinks.push(absRw);
         // In a folder that is open anyway, a Git folder is mounted for what stays closed in it.
         const isOpenGitFolder = gitFolders.some((git) => git.path === realRw) && isInOpenFolder(realRw);
-        if (seenRwBinds.has(realRw) || (!isOpenGitFolder && !(isSafeExtraBind(absRw, true) && isSafeExtraBind(realRw, true)))) continue;
+        if (seenRwBinds.has(realRw) || (!isOpenGitFolder && !isSafe())) continue;
         // Read-only roots always dominate read-write binds (including read-only cwd).
         if (
           safeExtraRoPaths.some((ro) => isPathAtOrInside(realRw, ro))
@@ -1453,8 +1459,10 @@ function wrapCommand(
           ...databases,
           ...(ownHome ? [{ kind: 'bind' as const, source: ownHome, path: ownHome, folder: true }] : []),
           ...shownLinks,
-        ].map((mount) => ({ mount, depth: depthOf(mount.path) })).sort((a, b) => a.depth - b.depth).map(({ mount }) => mount);
+        ];
       }
+      if (namedByLinks.length > 0) mounts = [...mounts, ...namedLinks(namedByLinks, mounts, (path) => isShown(path) || isInSystemFolder(path))];
+      if (sessionFolder || helper) mounts = mounts.map((mount) => ({ mount, depth: depthOf(mount.path) })).sort((a, b) => a.depth - b.depth).map(({ mount }) => mount);
       if (sessionFolder) {
         closedFolders.push('/dev', '/', ...covers.filter(({ kind }) => kind === 'tmpfs').map(({ path }) => path));
         const chosenTmp = options.temporaryFolder ?? join(sessionFolder, 'tmp');

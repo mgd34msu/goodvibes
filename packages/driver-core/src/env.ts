@@ -667,14 +667,20 @@ export function resolveHarnessSandboxBinds(
 } {
   const effectiveEnv = options?.env ?? process.env;
   const home = options?.homeDir?.trim() || getEnvValueCaseInsensitive(effectiveEnv, 'HOME') || homedir();
+  /** By which path the program knows a folder that a link leads to. */
+  const names = new Map<string, string>();
   const expandHomePath = (raw: string): string => {
     const rawCandidate = expandTildeRaw(raw, home);
+    const named = resolve(rawCandidate);
     try {
-      return resolvePathPreservingSymlinksBeforeDotDot(rawCandidate);
+      const real = resolvePathPreservingSymlinksBeforeDotDot(rawCandidate);
+      if (!rawCandidate.split(/[\\/]/).includes('..')) names.set(real, named);
+      return real;
     } catch {
-      return resolve(rawCandidate);
+      return named;
     }
   };
+  const byName = (path: string): string => names.get(path) ?? path;
   const rwCandidates: string[] = [];
   const roCandidates: string[] = [];
   if (home) {
@@ -754,8 +760,8 @@ export function resolveHarnessSandboxBinds(
   }
   return {
     extraRoBinds: roCandidates.filter((p) => existsSync(p)),
-    extraRwBinds: rwCandidates.filter((p) => existsSync(p)),
-    missingFolders: driverId === 'acp' ? [] : rwCandidates.filter((p) => !p.endsWith('.json') && !existsSync(p)),
+    extraRwBinds: rwCandidates.filter((p) => existsSync(p)).map(byName),
+    missingFolders: driverId === 'acp' ? [] : rwCandidates.filter((p) => !p.endsWith('.json') && !existsSync(p)).map(byName),
   };
 }
 

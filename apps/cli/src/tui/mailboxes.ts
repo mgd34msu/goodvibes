@@ -21,13 +21,15 @@ import {
   REMOVING_MAILBOX,
   SMTP_SERVER_HELP,
   waitForMail,
+  whyNotDone,
+  whyNotLoaded,
   type AwaitedMail,
   type AwaitedMailDraft,
   type MailAccount,
   type MailAccountDraft,
   type MailAccounts,
 } from '@goodvibes/client-runtime';
-import { failedNotice, failure } from './modals/notice.ts';
+import { failedNotice } from './modals/notice.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { tokenRows } from './token-rows.ts';
 import type { TuiSessionState } from './tui-state.ts';
@@ -49,6 +51,7 @@ const startOf = (again: MailAccount | undefined): MailAccountDraft => (again ? m
 class MailboxesScreen extends PagesScreen<Page> {
   readonly name = 'Mail';
   private mailboxes: MailAccounts | undefined;
+  private problem: string | undefined;
   private draft: MailAccountDraft = EMPTY_MAIL_ACCOUNT;
   private awaited: readonly AwaitedMail[] = [];
   /** What was filled in for a mail to wait for. It is kept until it is waited for. */
@@ -77,9 +80,10 @@ class MailboxesScreen extends PagesScreen<Page> {
       this.keepingRows(() => {
         this.mailboxes = mailboxes;
         this.awaited = awaited;
+        this.problem = undefined;
       });
     } catch (err) {
-      this.say(failure(err));
+      this.keepingRows(() => { this.problem = whyNotLoaded(err); });
     }
   }
 
@@ -163,10 +167,13 @@ class MailboxesScreen extends PagesScreen<Page> {
   }
 
   private listView(): View {
-    const { accounts = [], configuredSender } = this.mailboxes ?? {};
+    const { mailboxes, problem } = this;
+    const { accounts = [], configuredSender } = mailboxes ?? {};
     return {
       title: 'Mailboxes',
-      lines: this.mailboxes ? [] : [{ text: 'Loading…' }],
+      lines: problem === undefined
+        ? mailboxes ? [] : [{ text: 'Loading…' }]
+        : [{ text: whyNotDone('The mailboxes could not be loaded', problem), isWarning: true }],
       rows: [
         { id: 'new', label: 'Connect a mailbox', run: () => this.openForm() },
         ...(configuredSender

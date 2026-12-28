@@ -6,7 +6,7 @@ import { buffer } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
-import { assertWithinWorkspace, doInSteps, ensurePrivateDir, writeFileAside } from '@goodvibes/sandbox';
+import { assertWithinOwnFolder, doInSteps, ensurePrivateDir, writeFileAside } from '@goodvibes/sandbox';
 import { storedEvent } from './stored-events.ts';
 
 export const DEFAULT_EVENT_RETENTION_MAX_EVENTS = 25_000;
@@ -58,7 +58,7 @@ export function resolveContainedArchiveDir(dataDir: string, requestedArchiveDir?
   if (requestedArchiveDir === undefined || requestedArchiveDir.trim() === '') {
     return archivesRoot;
   }
-  return assertWithinWorkspace(archivesRoot, requestedArchiveDir.trim());
+  return assertWithinOwnFolder(archivesRoot, requestedArchiveDir.trim());
 }
 
 export function normalizeEventRetentionPolicy(
@@ -261,7 +261,7 @@ async function writeArchive(db: Database, seqs: readonly number[], policy: Event
   const gzip = createGzip();
   const [packed] = await Promise.all([buffer(gzip), pipeline(parts, gzip)]);
   const filename = `events-${seqs[0]}-${seqs.at(-1)}-${nowMs}-${randomUUID().slice(0, 8)}.jsonl.gz`;
-  const file = assertWithinWorkspace(targetDir, join(targetDir, filename));
+  const file = assertWithinOwnFolder(targetDir, join(targetDir, filename));
   await writeFileAside(file, packed);
   return file;
 }

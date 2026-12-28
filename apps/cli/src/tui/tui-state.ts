@@ -101,7 +101,7 @@ import { failedReplyRows } from './failure-card.ts';
 import { bringNear, farReply, FarReply, hasProblem, placeReplies, SCREENS_AROUND, type FarLook } from './far-replies.ts';
 import type { FoundInMessages } from './found-chats.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
-import { KeybindingsManager } from './keybindings.ts';
+import { ALT_KEY, KeybindingsManager } from './keybindings.ts';
 import { forgetKept, keptOfChats, openKeptChats, type KeptChats } from './kept-chats.ts';
 import type { EnteredMessage, UnsentText } from './live-draft.ts';
 import type { EditedMcpServer, McpForm } from './mcp-form.ts';
@@ -2404,7 +2404,7 @@ function drawReplyEnd(s: TuiSessionState, { endOf, end: { usage, state, error } 
       isOfProgram: programOf(getActiveSession(s)) !== undefined,
       canRetry: asked !== undefined && !asked.ownTurn,
       isLimited: s.client.getState().rights !== undefined,
-      key: keyOfAction(s.keybindings, 'work-tree.focus', 'Alt+Up'),
+      key: keyOfAction(s.keybindings, 'work-tree.focus', `${ALT_KEY}+Up`),
     }, theme, s.deps.noColor, s.getSize().cols);
   };
   const cost = usage && costText(usage);

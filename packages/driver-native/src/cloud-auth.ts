@@ -1134,7 +1134,7 @@ export class OpenAiCodexAuthManager {
     }
 
     if (!active.refreshToken) {
-      return { status: 'session-dead', reason: 'The sign-in at ChatGPT has run out (HTTP 401). Sign in again under Settings → Providers.' };
+      return { status: 'session-dead', reason: 'The sign-in at ChatGPT has run out (HTTP 401). Sign in again under Providers.' };
     }
     // Preserve ALL prior originKeys so a post-refresh 401 never forgets the original env sourceKey
     // and never reverts to an already-spent rotating refresh token!

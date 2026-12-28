@@ -73,7 +73,7 @@ function valuesIn(value: unknown, depth = 0): string {
 
 /** Nothing was entered yet for the provider of a model that is to answer. */
 export const noKeyYet = (who: string, model: string, isSignIn: boolean): string =>
-  `There is no ${isSignIn ? 'sign-in' : 'API key'} for ${who} yet, so ${model} can't answer. ${isSignIn ? 'Sign in' : 'Enter it'} under Settings → Providers.`;
+  `There is no ${isSignIn ? 'sign-in' : 'API key'} for ${who} yet, so ${model} can't answer. ${isSignIn ? 'Sign in' : 'Enter it'} under Providers.`;
 
 /** Whether a text is that sentence, for where only the text of an error arrives. */
 export const saysNoKeyYet = (text: string): boolean => /^There is no (?:sign-in|API key) for .{1,300} yet, so /.test(text);
@@ -87,7 +87,7 @@ export const saysKeyNotGiven = (text: string): boolean => /^.{1,60} did not give
 
 /** Nothing is set up for what stands before the slash in the name of a model. */
 export const noProviderFor = (model: string): string =>
-  `${model} belongs to a provider that is not set up here. Choose another model, or add the provider under Settings → Providers.`;
+  `${model} belongs to a provider that is not set up here. Choose another model, or set this one up under Providers.`;
 
 export const saysNoProvider = (text: string): boolean => / belongs to a provider that is not set up here\. /.test(text);
 
@@ -153,7 +153,7 @@ export const leadsElsewhere = (who: string, status: number, to?: string): string
 
 /** The same where a sign-in was refused, and no key. */
 export const signInRefusal = (who: string, status: number, said?: string): string =>
-  `${who} refused the sign-in${said ? `: ${said.replace(/\.$/, '')}` : ''} (HTTP ${status}). Sign in again under Settings → Providers.`;
+  `${who} refused the sign-in${said ? `: ${said.replace(/\.$/, '')}` : ''} (HTTP ${status}). Sign in again under Providers.`;
 
 /** What an error answer says, wherever a proxy puts it: in one of several fields, in an HTML page or as plain text. */
 export function readableErrorBody(body: string): string | undefined {

@@ -49,8 +49,16 @@ export interface ParagraphStart {
   readonly number?: string | undefined;
 }
 
-/** Says of the paragraphs of one text, each in its turn, how they begin. */
-export type Starts = (paragraph: ParagraphSettings) => ParagraphStart;
+/** Counts what is numbered in one text, each in its turn. */
+export interface Starts {
+  /** How the next paragraph begins. */
+  next(paragraph: ParagraphSettings): ParagraphStart;
+  /**
+   * What a field shows in the last paragraph, when it is one that numbers something there. `isFirst`: only numbers stand
+   * before it.
+   */
+  inText(code: string, isFirst: boolean): string | undefined;
+}
 
 export interface BlockOptions {
   /** For Word: begins to count the lists in a text of its own. */
@@ -82,6 +90,8 @@ interface Linked {
   readonly by: string;
   code: string;
   link: Link | undefined;
+  /** How much was said when the text began that is stored for it. */
+  saidBefore?: number | undefined;
 }
 
 interface Paragraph {
@@ -91,8 +101,11 @@ interface Paragraph {
   link?: { readonly to: Link; readonly words: string } | undefined;
   /** The last thing in its text is an address. */
   endsInAddress?: boolean | undefined;
-  /** What Word says of it. */
+  /** What Word says of it, and how it begins, once that is asked. */
   readonly settings: ParagraphSettings;
+  start?: ParagraphStart | undefined;
+  /** Where the numbers end that begin its text. */
+  numbersTo?: number | undefined;
   /** Its level in PowerPoint, and how it begins there. */
   level: number;
   mark?: SlideMark | undefined;
@@ -173,6 +186,8 @@ const MOST_CELL_COLUMNS = 63;
 const LONGEST_CODE = 100_000;
 
 const LETTER = /^[\p{L}\p{N}]/u;
+/** The beginning of the fields that number something in a paragraph. */
+const NUMBERS = /^\s*(?:LISTNUM|AUTONUM)/i;
 
 /** Lists have nine levels, from 0 on. */
 const levelIn = (tag: string, name: string): number => Math.min(8, Math.max(0, Math.trunc(Number(attribute(tag, name))) || 0));
@@ -320,13 +335,18 @@ export class BlockReader implements XmlHandler {
       }
 
       case 'hyperlink': return this.beginLinked(name, this.targetOf(tag, attribute(tag, 'anchor')));
-      case 'fldSimple': return this.beginLinked(name, targetOfField(attribute(tag, 'instr') ?? ''));
+      case 'fldSimple': {
+        const code = attribute(tag, 'instr') ?? '';
+        return this.beginLinked(name, targetOfField(code), code);
+      }
       case 'fldChar': {
         const type = attribute(tag, 'fldCharType');
         if (type === 'begin') return this.beginLinked(name, undefined);
-        if (type === 'end') return this.endLinked(name);
+        if (type === 'end') return this.endField(name);
         const linked = this.linked.findLast(({ by }) => by === name);
-        if (linked) linked.link = linkTo(targetOfField(linked.code));
+        if (!linked) return;
+        linked.link = linkTo(targetOfField(linked.code));
+        linked.saidBefore = this.said;
         return;
       }
       case 'instrText': this.coded = this.linked.findLast(({ by }) => by === 'fldChar'); return;
@@ -401,8 +421,10 @@ export class BlockReader implements XmlHandler {
       this.coded = undefined;
     } else if (name === 'docPr' || name === 'cNvPr') {
       this.isOfShape = false;
-    } else if (name === 'hyperlink' || name === 'fldSimple') {
+    } else if (name === 'hyperlink') {
       this.endLinked(name);
+    } else if (name === 'fldSimple') {
+      this.endField(name);
     } else if (this.field && (name === 'checkBox' || name === 'ddList')) {
       const { isTicked, choices, chosen = 0 } = this.field;
       this.field = undefined;
@@ -475,10 +497,27 @@ export class BlockReader implements XmlHandler {
     return target === undefined ? undefined : shownTarget(target, place);
   }
 
-  private beginLinked(by: string, address: string | undefined): void {
-    this.linked.push({ by, code: '', link: linkTo(address) });
+  private beginLinked(by: string, address: string | undefined, code = ''): void {
+    this.linked.push({ by, code, link: linkTo(address), ...(by === 'fldSimple' ? { saidBefore: this.said } : {}) });
     // Those of a damaged file may never end.
     if (this.linked.length > DEEPEST) this.linked.shift();
+  }
+
+  private endField(by: string): void {
+    const at = this.linked.findLastIndex((linked) => linked.by === by);
+    const field = this.linked[at];
+    const holder = this.frames.at(-1)?.holder;
+    const starts = this.starts.at(-1);
+    this.endLinked(by);
+    // Word shows no number inside of another field.
+    if (!field || !starts || !NUMBERS.test(field.code) || holder?.kind !== 'paragraph' || this.linked.some((other, i) => i < at && other.by !== 'hyperlink')) return;
+    holder.start ??= starts.next(holder.settings);
+    const isFirst = holder.text.slice(holder.numbersTo).trim() === '' && (holder.link?.words ?? '').trim() === '';
+    const number = starts.inText(field.code, isFirst);
+    // Word stores none for it, but other programs do.
+    if (number === undefined || (field.saidBefore !== undefined && this.said > field.saidBefore)) return;
+    this.write(number);
+    if (isFirst && !holder.link) holder.numbersTo = holder.text.length;
   }
 
   private endLinked(by: string): void {
@@ -535,7 +574,7 @@ export class BlockReader implements XmlHandler {
   private putParagraph(paragraph: Paragraph): void {
     const text = paragraph.text.trim();
     const onSlide = this.slideNumbers?.next(paragraph.level, paragraph.mark, text === '');
-    const { heading, listLevel, number }: ParagraphStart = this.starts.at(-1)?.(paragraph.settings) ?? (onSlide === undefined ? {} : { listLevel: paragraph.level, number: onSlide });
+    const { heading, listLevel, number }: ParagraphStart = paragraph.start ?? this.starts.at(-1)?.next(paragraph.settings) ?? (onSlide === undefined ? {} : { listLevel: paragraph.level, number: onSlide });
     // It counts even when it says nothing.
     if (text === '') return;
     if (this.frames.length > 0) this.hold(number?.length ?? 0);

@@ -1,11 +1,12 @@
 import { firstChars } from '@goodvibes/contracts';
-import { CALL_LIMIT_MS, withCallLimit } from '@goodvibes/judgment';
+import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import {
+  askWhatFieldsAreFor,
   browserActionSafetyBattery,
-  browserControlIdentityBattery,
   browserFailureRemediationBattery,
   pageContentBattery,
   pageSummaryBattery,
+  type AskedField,
 } from './batteries.ts';
 import type { BrowserControllerHost, FrameAddress, KnownName, PlacedFrame } from './controller-host.ts';
 import { ANSWER_LIMIT_MS } from './cdp-client.ts';
@@ -17,6 +18,7 @@ import {
   ORDER_SUBMIT_REFUSAL_FIX,
   placesOrder,
 } from './order-submission.ts';
+import { pasteAt, typeRichText } from './rich-text.ts';
 import {
   buildControlSnapshot,
   FIND_ELEMENT_DEEP_HELPER,
@@ -44,8 +46,11 @@ import {
 
 /** The beginning of a page's text, which is kept with the page. */
 export const KEPT_TEXT_CHARS = 32 * 1024;
-/** So many fields that don't say what they are for the decision model is asked about, for one snapshot. */
-const FIELDS_ASKED_ABOUT = 6;
+/** The types of a field that say what goes in, so that the decision model is not asked about it. */
+const SAYS_WHAT_IT_TAKES: ReadonlySet<string> = new Set([
+  'button', 'checkbox', 'color', 'date', 'datetime-local', 'email', 'file', 'hidden', 'image', 'password',
+  'radio', 'range', 'reset', 'search', 'submit', 'time', 'url', 'week',
+]);
 
 interface FoundControl {
   readonly control: RawDomControl;
@@ -105,6 +110,42 @@ export function noteNewName(host: BrowserControllerHost, page: BrowserPageSessio
   return `Nothing was done: the page has changed. ${ref} was ${called(oldName!)} and is ${called(newName!)} now. Use ${ref} again if that is the one you want, or take a new snapshot (browser_snapshot).`;
 }
 
+/**
+ * Asks the decision model what the text fields are for that don't say it themselves. Gives back what adds the answer to a field.
+ * A field that reads the same as one before is not asked about again, so most snapshots of a page ask nothing.
+ */
+async function fieldKinds(
+  host: BrowserControllerHost,
+  port: JudgmentPort,
+  page: BrowserPageSession,
+  controls: readonly RawDomControl[],
+  stop: AbortSignal | undefined,
+): Promise<(ctrl: RawDomControl) => RawDomControl> {
+  const fields = new Map<RawDomControl, string>();
+  const asked = new Map<string, AskedField>();
+  for (const ctrl of controls) {
+    const { tag, autocomplete, name, inputType = 'text' } = ctrl;
+    if (tag !== 'input' || autocomplete || !name || SAYS_WHAT_IT_TAKES.has(inputType)) continue;
+    const field = { name: host.scrubForPage(name, page.pageId, page.sessionId), inputType };
+    const key = JSON.stringify(field);
+    fields.set(ctrl, key);
+    asked.set(key, field);
+  }
+  const before = host.fieldKinds.get(page.pageId);
+  const open = [...asked].filter(([key]) => !before?.has(key));
+  const answers = await askWhatFieldsAreFor(port, open.map(([, field]) => field), { site: 'mod-browser.control-identity', stop });
+  const kinds = new Map([...before ?? []].filter(([key]) => asked.has(key)));
+  answers.forEach((kind, i) => {
+    // Without an answer, what the page itself says of the field counts this time, and the next snapshot asks again.
+    if (kind) kinds.set(open[i]![0], kind.outcome === 'act' ? kind.choice : 'normal');
+  });
+  if (host.pages.has(page.pageId)) host.fieldKinds.set(page.pageId, kinds);
+  return (ctrl) => {
+    const kind = kinds.get(fields.get(ctrl) ?? '') ?? 'normal';
+    return kind === 'normal' ? ctrl : { ...ctrl, autocomplete: kind };
+  };
+}
+
 /** `shownText` picks what of the page the reader gets to see. Without it that is the beginning and all controls. */
 export async function snapshotControlsInternalImpl(
   host: BrowserControllerHost,
@@ -149,7 +190,11 @@ export async function snapshotControlsInternalImpl(
       return secretContained && !allowInternalContainedText ? redactedSnap : rawSnap;
     }
 
-    const script = readPageScript();
+    // A purchase reads the page here and the frames in it by themselves (checkout-frames.ts), so that it knows what comes from
+    // whom. On a page that holds a card the frames are read for their fields, so that the CVV can still go into one of them:
+    // what is typed into them and their text stay hidden.
+    const readFrames = !allowInternalContainedText;
+    const script = readPageScript(readFrames);
     const { evalRes: res, frameUrl: authoritativeSnapUrl } = await host.evaluateInIsolatedWorld(cdp, script, { reading: { stop } });
     if (!host.pages.has(pageId) || host.cdpClients.get(pageId) !== cdp) {
       throw new Error(`Browser page "${pageId}" was closed while capturing control snapshot.`);
@@ -157,11 +202,7 @@ export async function snapshotControlsInternalImpl(
     const rawStr = ((res['result'] as { value?: unknown } | undefined)?.value ?? '{}') as string;
     const parsed = JSON.parse(rawStr) as CollectedPage;
     const controls = Array.isArray(parsed.controls) ? parsed.controls : [];
-    // A purchase reads the page here and the frames in it by themselves (checkout-frames.ts), so that it knows what comes from
-    // whom. On a page that holds a card the frames are read for their fields, so that the CVV can still go into one of them:
-    // what is typed into them and their text stay hidden.
-    const readFrames = !allowInternalContainedText;
-    const otherFrames = readFrames ? await readOtherFrames(host, cdp, pageId, script, stop) : { frames: [], missing: [] };
+    const otherFrames = readFrames ? await readOtherFrames(host, cdp, pageId, { stop }) : { frames: [], missing: [] };
     stop?.throwIfAborted();
 
     // Optionally run System One `browserControlIdentityBattery` on ambiguous unnamed text inputs.
@@ -172,28 +213,10 @@ export async function snapshotControlsInternalImpl(
       || host.hasActiveSecretContainment(pageId)
       || host.secretContainmentEpochByPage.get(pageId) !== startEpoch;
     const port = isContainedOrEpochChanged() ? undefined : host.judgmentPort?.();
-    const kinds = new Map<RawDomControl, string>();
-    if (port) {
-      const unclear = controls.filter(({ tag, autocomplete, inputType, name }) => tag === 'input' && !autocomplete && inputType !== 'password' && name);
-      // None of them depends on another, so the snapshot waits only as long as for one.
-      await Promise.all(unclear.slice(0, FIELDS_ASKED_ABOUT).map(async (ctrl) => {
-        try {
-          const name = host.scrubForPage(ctrl.name, pageId, page.sessionId);
-          const { readings: { field_kind: kind } } = await withCallLimit(port, CALL_LIMIT_MS, undefined, (signal) => browserControlIdentityBattery.run(
-            port,
-            { tag: ctrl.tag, name, inputType: ctrl.inputType ?? 'text', autocomplete: ctrl.autocomplete ?? '' },
-            { site: 'mod-browser.control-identity', signal },
-          ));
-          if (kind.outcome === 'act' && kind.choice !== 'normal') kinds.set(ctrl, kind.choice);
-        } catch {
-          // What the page itself says of the field counts then.
-        }
-      }));
-    }
-    const enrichedControls = controls.map((ctrl): RawDomControl => {
-      const kind = kinds.get(ctrl);
-      return kind === undefined ? ctrl : { ...ctrl, autocomplete: kind };
-    });
+    const withKind = port
+      ? await fieldKinds(host, port, page, [...controls, ...otherFrames.frames.flatMap((frame) => frame.controls)], stop)
+      : (ctrl: RawDomControl) => ctrl;
+    stop?.throwIfAborted();
 
     if (!host.pages.has(pageId) || host.cdpClients.get(pageId) !== cdp) {
       throw new Error(`Browser page "${pageId}" was closed while capturing control snapshot.`);
@@ -215,8 +238,8 @@ export async function snapshotControlsInternalImpl(
     const snapUrl = resolvedLive ? resolvedLive.markedUrl : storedPageUrl;
     const shownFrames = otherFrames.frames;
     const found: FoundControl[] = [
-      ...enrichedControls.map((control) => ({ control })),
-      ...shownFrames.flatMap((frame) => frame.controls.map((control) => ({ control: { ...control, frame: frame.host }, frame: frame.placed }))),
+      ...controls.map((control) => ({ control: withKind(control) })),
+      ...shownFrames.flatMap((frame) => frame.controls.map((control) => ({ control: { ...withKind(control), frame: frame.host }, frame: frame.placed }))),
     ];
     const refs = giveRefs(host, pageId, found, readFrames);
     const pageText = [
@@ -762,11 +785,16 @@ export async function actRefInternalImpl(
         if (rawPressVal === 'focused') {
           // A key event made by a script is ignored by the browser itself: only a real one sends a form or moves on.
           const event = keyPressEvent(key);
-          /** Which page this is, and how many key presses it has had. Another answer than before says that the key has arrived. */
+          /** Which page or frame the control is in, and how many key presses that has had. Another answer than before says that the key has arrived. */
           const heard = async (): Promise<string | undefined> => {
             const { evalRes } = await host.evaluateInIsolatedWorld(
               cdp,
-              `performance.eventCounts ? performance.timeOrigin + ':' + performance.eventCounts.get('keydown') : undefined`,
+              `(() => {
+                ${FIND_ELEMENT_DEEP_HELPER}
+                const el = findEl(${JSON.stringify(rawTargetSelector)});
+                const { performance: its } = (el && el.ownerDocument.defaultView) || window;
+                return its.eventCounts ? [Boolean(el), its.timeOrigin, its.eventCounts.get('keydown')].join(':') : undefined;
+              })()`,
               { ...frame, isHeard: true },
             );
             const count = (evalRes['result'] as { value?: unknown } | undefined)?.value;
@@ -1118,8 +1146,8 @@ export async function clickInternalImpl(
   }
 
 /**
- * Fills a field anew. With `isPasted` the page hears of it as of a paste: it can take the text itself, such as a code of which
- * each digit has a field of its own. In rich text what is pasted goes in where the cursor is.
+ * Fills a field anew, also one for rich text. With `isPasted` the page hears of it as of a paste: it can take the text itself,
+ * such as a code of which each digit has a field of its own. In rich text what is pasted goes in where the cursor is.
  */
 export async function typeImpl(
   host: BrowserControllerHost,
@@ -1145,15 +1173,13 @@ export async function typeImpl(
       const isEditableTextInput = tag === 'input'
         && EDITABLE_INPUT_TYPES.has(attrType)
         && (idlType === '' || EDITABLE_INPUT_TYPES.has(idlType));
-      const isRich = ${isPasted} && el.isContentEditable === true;
+      const isRich = tag !== 'textarea' && !isEditableTextInput && el.isContentEditable === true;
       if (tag !== 'textarea' && !isEditableTextInput && !isRich) return 'non_editable';
+      ${isPasted ? '' : 'if (isRich) return \'rich\';'}
       const text = ${JSON.stringify(text)};
       el.focus();
       ${isPasted ? `if (!isRich) el.select();
-      const clipboardData = new DataTransfer();
-      clipboardData.setData('text/plain', text);
-      const goesOn = el.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true, composed: true }));
-      if (!goesOn || el.ownerDocument.execCommand('insertText', false, text)) return 'ok';
+      if (${pasteAt('el', 'text')}) return 'ok';
       if (isRich) return 'rejected';` : ''}
       el.value = text;
       el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1161,11 +1187,13 @@ export async function typeImpl(
       return 'ok';
     })()`;
     const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, action: true });
-    const status = String((res['result'] as { value?: unknown } | undefined)?.value ?? 'missing');
+    const found = String((res['result'] as { value?: unknown } | undefined)?.value ?? 'missing');
+    const status = found === 'rich' ? await typeRichText(host, cdp, selector, text, frame) : found;
     const safeSelector = host.scrubForPage(selector, pageId, page.sessionId);
     if (status === 'hidden') throw new Error(`Refused typing into hidden input "${safeSelector}"`);
     if (status === 'non_editable') throw new Error(`Refused typing into non-editable control "${safeSelector}"`);
-    if (status === 'rejected') throw new Error(`Nothing was pasted: "${safeSelector}" takes no text now.`);
+    if (status === 'rejected') throw new Error(`Nothing was ${isPasted ? 'pasted' : 'typed'}: "${safeSelector}" takes no text now.`);
+    if (status === 'unshown') throw new Error(`"${safeSelector}" got the text and shows nothing new. Look at the page with browser_snapshot before you type it again.`);
     if (status !== 'ok') throw new Error(`Input not found for selector "${safeSelector}"`);
     return { ok: true, selector: safeSelector };
   }

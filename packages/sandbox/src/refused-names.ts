@@ -257,6 +257,11 @@ const OF_CHANGE = /\b(?:copy|creat|delet|link|mkdir|mov|remov|renam|replac|rmdir
 /** What stands before a name when nothing else can belong to it: the program that says it, and the line of a script. */
 const OF_PROGRAM_ONLY = /^(?:[^\s:]+: )?(?:(?:[^\s:./]+ )?\d+: )?(?:cannot (?:create|open) )?$/;
 const VERBS = /^(?:cannot create|open|create|createtemp|mkdir|mkdirtemp|rename|link|symlink|remove|unlink|unlinkat) /;
+/**
+ * Go names both: `rename a b: permission denied`. When one has a space in it, that can only be told if both are whole paths. The
+ * first one of a symbolic link is only what the link says.
+ */
+const OF_GO_WITH_TWO = /^(rename|link|symlink) (?:(\S+) (\S+)|(\/.+?) (\/.+))$/;
 /** Ruby says the method before that and the name behind it: `a.rb:1:in 'File.delete': Permission denied @ apply2files - a (Errno::EACCES)`. */
 const OF_RUBY = /^(?: @ \w+)? - (.+) \(Errno::E(?:ACCES|PERM)\)$/;
 const RUBY_STARTS = /(?:chdir|exec|popen|spawn|system|`)'$/;
@@ -287,7 +292,8 @@ function namesInSentence(sentence: string): readonly string[] {
 
 /** The line that says what was refused, where another one has only the refusal: with unzip and Cargo above it, with zip below. */
 export function wholeRefusal(lines: readonly string[], index: number): string {
-  const line = lines[index] ?? '';
+  // The log of Go puts the time before it.
+  const line = (lines[index] ?? '').replace(/^\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d(?:\.\d+)? /, '');
   const ofZip = 'zip I/O error: ';
   const alone = line.slice(line.startsWith(ofZip) ? ofZip.length : 0).trim();
   const words = alone.length > 200 ? undefined : wordsOfRefusal().find((each) => alone.toLowerCase().startsWith(each));
@@ -348,6 +354,13 @@ export function refusedIn(line: string, wordsOf?: () => CommandWords): Refused |
     if (quoted.names.length > 0) return refused(quoted.names, quoted.sentence, quoted.isClear);
   }
   const last = said === undefined ? '' : said.slice(said.lastIndexOf(': ') + 1).trimStart();
+  const two = OF_GO_WITH_TWO.exec(last);
+  if (said !== undefined && two) {
+    const [first = '', second = ''] = [two[2] ?? two[4], two[3] ?? two[5]];
+    const names = two[1] === 'symlink' ? [second] : [first, second];
+    const isClear = names.every((each) => each.startsWith('/')) || OF_PROGRAM_ONLY.test(said.slice(0, said.length - last.length));
+    return refused(names.map((each) => [each]), said.slice(0, said.length - first.length - second.length - 1), isClear);
+  }
   const name = last.replace(VERBS, '');
   // Several words are a sentence, unless they are a path. And a line begins with the program that says it: `docker: permission denied`.
   const isPath = IS_PATH.test(name);

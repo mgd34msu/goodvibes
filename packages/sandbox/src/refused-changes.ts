@@ -1,5 +1,6 @@
 import { accessSync, constants, lstatSync, type Stats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { isSeenToIn, placesSeenTo } from './beside-closed.ts';
 import type { ClosedNames } from './git-steps.ts';
 import { realPath, remembered } from './paths.ts';
 import { commandWords, isChangeInPython, LONGEST_PATH, OF_SHELL, programOf, refusedIn, wholeRefusal, wordsOfShell, type CommandWords } from './refused-names.ts';
@@ -11,6 +12,8 @@ export interface FoldersNotToChange {
   readonly canList: (folder: string) => boolean;
   /** Programs that load a library can do it all the same (see `beside-closed.ts`). */
   readonly isHelped: boolean;
+  /** And whether the others can, too, when they start in one of the `placesSeenTo`. */
+  readonly seesCalls: () => boolean;
   /** Where the command starts. */
   readonly cwd: string;
   /** The home folder, as `~` stands for it. */
@@ -200,6 +203,9 @@ export function explainRefusedChanges(folders: FoldersNotToChange, command: read
   let goneTo: readonly string[] | undefined;
   let elsewhere: ReturnType<typeof partsElsewhere> | undefined;
   const realOf = realPaths();
+  // No program that starts there is refused anything because of what else is in a folder.
+  let places: readonly string[] | undefined;
+  const isSeenTo = (cwd: string): boolean => folders.isHelped && isSeenToIn(cwd, places ??= placesSeenTo(folders.held.keys(), folders)) && folders.seesCalls();
   const lines = said.split('\n');
   for (const index of lines.keys()) {
     const line = wholeRefusal(lines, index);
@@ -230,7 +236,8 @@ export function explainRefusedChanges(folders: FoldersNotToChange, command: read
       const given = ways.length > 1 ? ways.filter((way) => wordsOf().all.has(way)) : ways;
       const folderFrom = (cwd: string): string | null | undefined => {
         const all = new Set((given.length > 0 ? given : ways).map((way) => folderFor(way, line, isChange, { ...folders, cwd }, realOf)));
-        return all.size > 1 ? null : [...all][0];
+        const folder = all.size > 1 ? null : [...all][0];
+        return folder !== undefined && isSeenTo(cwd) ? undefined : folder;
       };
       const folder = folderFrom(folders.cwd);
       if (folder && isKnown) found.add(folder);
@@ -243,9 +250,13 @@ export function explainRefusedChanges(folders: FoldersNotToChange, command: read
   }
   // Who can't do it, where a library does it for the others.
   const without = "programs that don't use the C library of the system, such as those written in Go,";
+  // Of the folders that are left here.
+  const canFromThere = folders.isHelped && (found.size > 0 || isUnsure) && folders.seesCalls();
   if (found.size === 0 && isUnsure) {
     return [folders.isHelped
-      ? `This can come from the sandbox: directly in a folder that has something closed in it, ${without} can't make, rename or delete anything. In the other folders in it, they can.`
+      ? `This can come from the sandbox: directly in a folder that has something closed in it, ${without} ${canFromThere
+        ? 'can make, rename or delete something only if they are started in that folder. In the other folders in it, they always can.'
+        : "can't make, rename or delete anything. In the other folders in it, they can."}`
       : "This can come from the sandbox: directly in a folder that has something closed in it, commands can't make, rename or delete anything, "
         + "and mostly can't list what is there. In the other folders in it, they can.",
     ];
@@ -258,6 +269,10 @@ export function explainRefusedChanges(folders: FoldersNotToChange, command: read
     const places = closed.length === 1
       ? `${closed[0]} in it is closed to them`
       : `places in it are closed to them, such as ${closed.slice(0, NAMES - 1).join(', ')} and ${closed[Math.min(closed.length, NAMES) - 1]}`;
+    if (canFromThere) {
+      return `In this sandbox, ${without} can ${folders.canList(folder) ? '' : 'list what is in, or '}make, rename or delete something directly in ${folder} only if they are started in that folder, because ${places}. `
+        + 'In the other folders in it, they always can.';
+    }
     return `In this sandbox, ${folders.isHelped ? without : 'commands'} can't ${folders.canList(folder) ? '' : 'list what is in, or '}make, rename or delete anything directly in ${folder}, because ${places}. `
       + 'In the other folders in it, they can.';
   });

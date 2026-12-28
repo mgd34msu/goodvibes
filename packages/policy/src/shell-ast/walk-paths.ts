@@ -289,7 +289,15 @@ export function readScriptAsRun(filePath: string, maxBytes: number): string | un
       if (beginning.includes(0) && hasNativeBinaryMagic(beginning, beginning.length)) return undefined;
       const bytes = buffer.length > beginning.length ? buffer.subarray(0, readSync(file, buffer, 0, buffer.length, 0)) : beginning;
       if (!bytes.includes(0)) return bytes.toString();
-      return hasNativeBinaryMagic(bytes, bytes.length) ? undefined : Buffer.from(bytes.filter((byte) => byte !== 0)).toString();
+      if (hasNativeBinaryMagic(bytes, bytes.length)) return undefined;
+      let length = 0;
+      for (let i = 0; i < bytes.length; i += 1) {
+        const byte = bytes[i]!;
+        if (byte === 0) continue;
+        bytes[length] = byte;
+        length += 1;
+      }
+      return bytes.toString('utf8', 0, length);
     } finally {
       closeSync(file);
     }

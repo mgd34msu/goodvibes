@@ -12,6 +12,11 @@ static int is_made_startable(const char *path) {
   return 0;
 }
 
+static int is_to_be_seen(const char *path) {
+  (void)path;
+  return 0;
+}
+
 __attribute__((constructor)) static void begin(int unused, char **arguments, char **given) {
   (void)unused;
   char **variables = environ ? environ : given;

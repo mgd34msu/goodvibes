@@ -47,7 +47,7 @@ export class Aside {
    */
   async run<T>(work: () => T | Promise<T>): Promise<T> {
     for (;;) {
-      if (this.pace.isDue()) await this.pace.rest();
+      await this.pause();
       try {
         return await this.hurry(work);
       } catch (err) {
@@ -55,6 +55,11 @@ export class Aside {
         await this.walk(err);
       }
     }
+  }
+
+  /** Lets everything else go on when the work took some time already. */
+  async pause(): Promise<void> {
+    if (this.pace.isDue()) await this.pace.rest();
   }
 
   /** The same without beginning again: `LongWalk` comes out of it instead. */

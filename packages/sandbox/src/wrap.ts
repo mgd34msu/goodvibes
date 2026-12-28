@@ -59,8 +59,8 @@ import {
   pathsOfProfile,
   remembered,
   rememberedEntries,
+  realPlaceOf,
   rememberedRealPaths,
-  resolveRealOrParent as readRealPath,
 } from './paths.ts';
 import { doAtOnce, doInSteps, type Steps } from './pace.ts';
 import { withNamedGits } from './git-command.ts';
@@ -335,7 +335,7 @@ function wrapCommand(
   // Where there is a sandbox, this comes later.
   if (wantSandbox && !bwrap && !seatbelt && !landlock) assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
   const landlockHelper = landlock ? detectLandlockHelper(landlock.abiVersion) : null;
-  const ownProgram = options.isOwnBun && IS_COMPILED ? readRealPath(process.execPath) : undefined;
+  const ownProgram = options.isOwnBun && IS_COMPILED ? realPlaceOf(process.execPath) : undefined;
   const onHost = options.isOwnBun ? throughOwnBun(argv, process.execPath) : [...argv];
 
   if (needsBoundary && !bwrap && !seatbelt && !landlock) {
@@ -359,7 +359,7 @@ function wrapCommand(
     carryOverNewFiles();
     // The same paths are asked for again and again while one command is prepared.
     const pathEntryLstat = rememberedEntries();
-    const resolveRealOrParent = seatbelt ? remembered(readRealPath) : rememberedRealPaths(pathEntryLstat);
+    const resolveRealOrParent = seatbelt ? remembered(realPlaceOf) : rememberedRealPaths(pathEntryLstat);
     const realCwd = assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
     if (options.isCheckedCwd && realCwd !== options.cwd) throw leadsElsewhere(options.cwd);
     assertLeadsWhereAdded(options.cwd, realCwd, true);
@@ -1712,6 +1712,7 @@ function wrapCommand(
     }
     if (landlock) {
       const notToChange: FoldersNotToChange[] = [];
+      const gitPaths = new Set([...gitFolders, ...submodules].map((git) => git.path));
       const cmd = buildLandlockWrappedCommand(command, {
         launcherPath: landlock.launcherPath,
         abiVersion: landlock.abiVersion,
@@ -1730,7 +1731,7 @@ function wrapCommand(
         helper: landlockHelper,
         beside: isAlone && !options.noOtherPrograms
           ? (rights) => gitCopies?.helpBesideClosed(
-              rawHome, rights, new Set([...gitFolders, ...submodules].map((git) => git.path)), namedGit === undefined ? [] : [...new Set([namedGit, ...(otherGit ? [otherGit.folder] : [])])],
+              rawHome, rights, gitPaths, namedGit === undefined ? [] : [...new Set([namedGit, ...(otherGit ? [otherGit.folder] : [])])],
             ) ?? null
           : undefined,
         // What a Git can't change in its own folder is told by `git-steps.ts`.
@@ -1744,6 +1745,7 @@ function wrapCommand(
         gitSettings,
         questions: questions === undefined ? undefined : new Map(withSubmodules.map((git) => [git.path, questions] as const)),
         shared,
+        repositories: gitPaths,
         extraRwBinds: options.extraRwBinds,
         ownFolders,
         ownHome,

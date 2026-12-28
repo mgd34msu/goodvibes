@@ -654,26 +654,32 @@ export class OtlpExporter {
     const { endpoint } = this.config;
     const { metrics, traces } = this.lanes;
     const [ofMetrics, ofTraces] = await Promise.all([this.send(metrics), this.send(traces)]);
-    // What the one before answered says nothing about another receiver.
-    if (!this.disposed && this.config.endpoint === endpoint) {
-      this.learnFrom(ofMetrics, metrics, ofTraces, traces);
-      this.learnFrom(ofTraces, traces, ofMetrics, metrics);
-    }
+    await this.learnFrom(endpoint, ofMetrics, metrics, ofTraces, traces);
+    await this.learnFrom(endpoint, ofTraces, traces, ofMetrics, metrics);
     return { exported: ofMetrics.exported + ofTraces.exported, failed: ofMetrics.failed + ofTraces.failed };
   }
 
   /**
-   * Nothing is kept of a kind that the receiver doesn't take. That is known only when the other kind got through at the
-   * same time: while a receiver is away, the program in front of it answers both like this. What is measured later is
-   * tried all the same, for the receiver may take it by then.
+   * Nothing is kept of a kind that the receiver doesn't take. That is known only when it takes the other kind at the same
+   * time: while a receiver is away, the program in front of it answers both like this. What is measured later is tried
+   * all the same, for the receiver may take it by then.
    */
-  private learnFrom(sent: SentOfLane, lane: Lane, ofOther: SentOfLane, { signal: other }: Lane): void {
-    if (sent.exported > 0 && this.takesOnly === other) this.takesOnly = undefined;
-    if (!sent.isMissing) return;
-    if (ofOther.exported > 0) this.takesOnly = other;
-    if (this.takesOnly !== other) return;
+  private async learnFrom(endpoint: string, sent: SentOfLane, lane: Lane, ofOther: SentOfLane, other: Lane): Promise<void> {
+    const isKnown = this.takesOnly === other.signal;
+    if (sent.exported > 0 && isKnown) this.takesOnly = undefined;
+    if (!sent.isMissing || !(isKnown || await this.takes(other, ofOther))) return;
+    // What the one before answered says nothing about another receiver.
+    if (this.disposed || this.config.endpoint !== endpoint) return;
+    this.takesOnly = other.signal;
     lane.waiting.removeAll();
     lane.problem = undefined;
+  }
+
+  /** Whether the receiver takes this kind now. When there was nothing of it to send, it is asked with an empty request. */
+  private async takes({ signal, waiting }: Lane, { exported, isMissing }: SentOfLane): Promise<boolean> {
+    if (exported > 0) return true;
+    if (isMissing || waiting.count > 0 || !this.stopController) return false;
+    return (await this.post(signal, together(signal, []), this.stopController.signal)).ok;
   }
 
   /** Whoever asks while it is being sent already gets what comes of that. */

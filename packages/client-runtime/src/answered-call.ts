@@ -1,6 +1,7 @@
 import { RPC_RESEND_WITHIN_MS, STOPPED_CODE, type CallFate, type RpcOutcome } from '@goodvibes/contracts/rpc-parts';
 import type { LargerMessages } from '@goodvibes/relay-protocol';
-import { LostAnswerError, NotReachedError, StoppedWaitingError } from './not-reached.ts';
+import { LostAnswerError, NotReachedError, StoppedLoadingError, StoppedWaitingError } from './not-reached.ts';
+import { onlyReads } from './reading-methods.ts';
 import { GoodVibesRpcError, newIdempotencyKey, type GoodVibesRpcCallOptions } from './rpc-error.ts';
 import { begunCallId, canGoOn, sendingTimeMs } from './rpc-post.ts';
 
@@ -186,7 +187,7 @@ export async function callUntilAnswered(
       return undefined;
     }
     const goesOn = !isStopping && work === 'goes on' && line.connection() !== null;
-    const reason = new StoppedWaitingError(
+    const reason = onlyReads(method) ? new StoppedLoadingError() : new StoppedWaitingError(
       isStopping ? 'It is not known yet whether the work has stopped.' : goesOn ? 'The work goes on.' : 'It is not known whether this was done.',
     );
     // The service isn't told: by now it might be able to stop it, and the control said that it goes on.

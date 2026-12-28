@@ -158,8 +158,25 @@ function fileWords(req: PolicyRequest, paths: readonly string[]): string {
   return more > 0 ? `${shown.join(', ')} and ${more} more` : shown.join(', ');
 }
 
-/** Exactly what this request does, as something a later request can be compared with. */
-export function sameThing(req: PolicyRequest, deletes: readonly string[]): KeptAnswer {
+/** A value as JSON, the same in whatever order its fields were written. */
+function inOneOrder(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(inOneOrder);
+  if (!isRecord(value) || isLongNumber(value)) return value;
+  return Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)).map(([field, raw]) => [field, inOneOrder(raw)]);
+}
+
+/** The call with everything it is given. */
+function wholeCall(req: PolicyRequest): KeptAnswer {
+  const given = Object.entries(req.rawInput ?? {}).map(([field, value]) => `${field} ${typeof value === 'string' ? value : JSON.stringify(value)}`);
+  return { matchKey: matchKeyOf('whole', inOneOrder(req.rawInput)), covers: shorten(`exactly ${req.toolName} with ${given.join(', ')}`) };
+}
+
+/**
+ * Exactly what this request does, as something a later request can be compared with. `needsUser`: only the user can
+ * confirm it, so what it says and how it is carried out belong to it.
+ */
+export function sameThing(req: PolicyRequest, deletes: readonly string[], needsUser = false): KeptAnswer {
+  if (needsUser && !isKeptAsWhole(req)) return wholeCall(req);
   if (req.rawCommandUnverifiable || hasMalformedRawInputCommands(req)) {
     return {
       matchKey: matchKeyOf('call', [req.command ?? null, req.rawInput ?? null, req.summary]),
@@ -252,13 +269,13 @@ function isSentSomewhere(req: PolicyRequest): boolean {
  */
 export function keptAnswerFor(
   req: PolicyRequest,
-  cause: { readonly fixedRule: boolean; readonly deletes: readonly string[] },
+  cause: { readonly fixedRule: boolean; readonly deletes: readonly string[]; readonly needsUser?: boolean | undefined },
   host?: CallHost,
 ): KeptAnswer {
   const answer = keptAnywhere(req, cause);
   const { covers, listedAs } = answer;
   if (!host) {
-    if (!isSentSomewhere(req)) return answer;
+    if (cause.needsUser || !isSentSomewhere(req)) return answer;
     const what = answer.commandPrefix !== undefined || commandsOf(req).length > 1 ? 'them' : 'it';
     return { ...answer, covers: `${covers}, wherever a call sends ${what}` };
   }
@@ -267,8 +284,8 @@ export function keptAnswerFor(
 }
 
 function keptAnywhere(req: PolicyRequest, cause: Parameters<typeof keptAnswerFor>[1]): KeptAnswer {
-  const same = sameThing(req, cause.deletes);
-  if (cause.fixedRule || cause.deletes.length > 0) return same;
+  const same = sameThing(req, cause.deletes, cause.needsUser);
+  if (cause.fixedRule || cause.needsUser || cause.deletes.length > 0) return same;
   const wider = byWordsOrPath(req);
   if (!wider) return same;
   const isFoundAgain = (['always', 'workspace'] as const).every((scope) => matchRulesFromList(

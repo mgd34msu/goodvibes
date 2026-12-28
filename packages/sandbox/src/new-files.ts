@@ -23,6 +23,7 @@ import {
 } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { MostAtOnce } from './at-once.ts';
 import { BESIDE, BesideClosed, STORE, type HelpBeside, type RightsBeside } from './beside-closed.ts';
 import { giveLinkTimes, setWholeMode } from './carry-over.ts';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand } from './git-command.ts';
@@ -44,7 +45,7 @@ import { isProcessRunning, processName } from './process-start.ts';
 import { FolderRights, giveBackMode, modeOf, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode, whileOpen } from './rights.ts';
 import { MADE, removeMadeFolders, RULES } from './seatbelt-start.ts';
 import { hasUnfinishedName } from './unfinished-files.ts';
-import { openWorktrees, rightsOfWorktrees, WorktreeCheck } from './worktree-check.ts';
+import { openWorktrees, rightsOfWorktrees, withoutPointer, WorktreeCheck } from './worktree-check.ts';
 import { closedNamesIn, type GitFolder, settingsFileOf, type Submodule, worktreesOf } from './worktree-git.ts';
 
 /**
@@ -93,9 +94,10 @@ const LIST_NAME = 'folders.json';
 const KEPT_NAME = 'mounts';
 /** What the worktrees of a repository were like when the command started. */
 const WORKTREES_NAME = 'worktrees.json';
-/** The links that were in its Git folder then. */
 /** The permissions in worktrees, where a helper decides about everything else. */
 const WORKTREE_RIGHTS_NAME = 'worktree-rights.json';
+/** What goes from its Git folder when the command has ended. */
+const POINTERS_NAME = 'pointers.json';
 /** The empty folders that were made for the command in the Git folders of submodules. */
 const IN_SUBMODULES_NAME = 'in-submodules.json';
 /** Names the process that goes on with the folders when GoodVibes is killed. */
@@ -331,6 +333,9 @@ function isFolder(path: string): boolean | undefined {
   }
 }
 
+const isSameMount = (one: Mount, other: Mount | undefined): boolean =>
+  one.path === other?.path && one.source === other.source && one.kind === other.kind && one.folder === other.folder;
+
 export class StandInFolders {
   private readonly carried = new Map<string, CarriedOver>();
   private readonly lastLook = new Map<string, { readonly mtimeMs: number; readonly at: number }>();
@@ -359,12 +364,19 @@ export class StandInFolders {
   /** Those of submodules, which come to the others as soon as a Git needs them. */
   private laterGitFolders: LaterGitFolders | undefined;
   private worktrees: WorktreeCheck | undefined;
+  /** See `takeAwayAtEnd`. */
+  private pointers: readonly string[] = [];
   private questions: HelperQuestions | undefined;
   /** For the submodules that were asked about: the permissions of their worktrees at that moment, by the folder with those. */
   private readonly rightsLater = new Map<string, FolderRights>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private isLeftToHelper = false;
   private folders: StandInFolder[];
+  /** What `arrange` was last given, what it had to look up for that, and what it returned. Only while the folders are still like that. */
+  private last: {
+    readonly mounts: readonly Mount[]; readonly protectedPaths: readonly string[];
+    readonly isFolder: ReadonlyMap<string, boolean | undefined>; readonly left: readonly Mount[];
+  } | undefined;
 
   /** `key` says for which places the folders are. Without it they are what another process has left behind. */
   private constructor(private readonly dir: string, private readonly key: string | null, folders: readonly StandInFolder[] = []) {
@@ -504,6 +516,7 @@ export class StandInFolders {
       for (const { submoduleAt } of withSubmodules) {
         const submodule = submoduleAt?.(path);
         if (!submodule) continue;
+        this.takeAwayAtEnd([...this.pointers, ...submodule.missing]);
         const trees = worktreesOf(submodule);
         if (!this.rightsLater.has(trees)) this.rightsLater.set(trees, rightsOfWorktrees([trees]));
         return tell(submodule, isOfSession ? this.settingsLater(settingsFileOf(submodule)) : undefined);
@@ -617,6 +630,12 @@ export class StandInFolders {
     this.write(WORKTREES_NAME, check.toText());
   }
 
+  /** What would lead Git to another repository, and goes when the command has ended. After a crash, the next start does that. */
+  takeAwayAtEnd(pointers: readonly string[]): void {
+    this.pointers = [...new Set(pointers)];
+    if (this.pointers.length > 0) this.write(POINTERS_NAME, JSON.stringify(this.pointers));
+  }
+
   /**
    * Notes the permissions in these folders with worktrees, where a helper lets the command change them. `openWorktrees` gives
    * them back when it has ended, or the next start does if GoodVibes is killed before.
@@ -661,6 +680,36 @@ export class StandInFolders {
    * while the command runs: two of them would get in each other's way. Returns the mounts that are left to make.
    */
   begin(mounts: readonly Mount[], protectedPaths: readonly string[], isLeftToHelper = false): readonly Mount[] {
+    const left = this.asLastTime(mounts, protectedPaths) ?? this.arrange(mounts, protectedPaths);
+    this.closedAt.clear();
+    for (const [path, mode] of this.modes) {
+      if ((mode & OWNER) === OWNER) continue;
+      setWholeMode(path, mode);
+      this.closedAt.set(path, lstatSync(path).ctimeMs);
+    }
+    running.add(this);
+    most.note(running.size);
+    this.worktrees?.begin();
+    this.isLeftToHelper = isLeftToHelper;
+    if (!isLeftToHelper || this.gitSettings.length > 0 || this.worktrees) this.lookOften();
+    return left;
+  }
+
+  /** The mounts that `arrange` has returned, if it would do the same again. That is so for most commands. */
+  private asLastTime(mounts: readonly Mount[], protectedPaths: readonly string[]): readonly Mount[] | undefined {
+    const { last } = this;
+    if (
+      !last || last.mounts.length !== mounts.length || last.protectedPaths.length !== protectedPaths.length
+      || !last.mounts.every((one, i) => isSameMount(one, mounts[i])) || !last.protectedPaths.every((path, i) => path === protectedPaths[i])
+      || ![...last.isFolder].every(([path, was]) => isFolder(path) === was)
+    ) return undefined;
+    for (const folder of this.folders) for (const [name, to] of Object.entries(folder.links)) this.carried.set(join(folder.path, name), { kind: 'link', to });
+    return last.left;
+  }
+
+  /** Notes what is mounted into each folder, and puts something there to mount it on. Returns the mounts that are left to make. */
+  private arrange(mounts: readonly Mount[], protectedPaths: readonly string[]): readonly Mount[] {
+    this.last = undefined;
     const linked = new Set<Mount>();
     const wanted = new Map(this.folders.map((f) => [this.seenAt.get(f.path) ?? f.target, {
       bound: new Set<string>(),
@@ -670,7 +719,11 @@ export class StandInFolders {
     }]));
     // Hundreds of mounts are in a few folders, so what is above each of these is only gone through once.
     const seen = new Set<string>();
-    const isKnownFolder = remembered(isFolder);
+    const known = new Map<string, boolean | undefined>();
+    const isKnownFolder = (path: string): boolean | undefined => {
+      if (!known.has(path)) known.set(path, isFolder(path));
+      return known.get(path);
+    };
     for (const mount of mounts) {
       const { path, kind, source } = mount;
       const cut = path.lastIndexOf('/');
@@ -717,17 +770,9 @@ export class StandInFolders {
     // Written before the command starts, so that a crash leaves nothing whose place isn't known. While mount points are made there is
     // no list: a crash can leave one that doesn't have its time yet.
     this.write(LIST_NAME, JSON.stringify(this.folders));
-    this.closedAt.clear();
-    for (const [path, mode] of this.modes) {
-      if ((mode & OWNER) === OWNER) continue;
-      setWholeMode(path, mode);
-      this.closedAt.set(path, lstatSync(path).ctimeMs);
-    }
-    running.add(this);
-    this.worktrees?.begin();
-    this.isLeftToHelper = isLeftToHelper;
-    if (!isLeftToHelper || this.gitSettings.length > 0 || this.worktrees) this.lookOften();
-    return mounts.filter((mount) => !linked.has(mount));
+    const left = mounts.filter((mount) => !linked.has(mount));
+    this.last = { mounts, protectedPaths, isFolder: known, left };
+    return left;
   }
 
   private lookOften(): void {
@@ -798,7 +843,7 @@ export class StandInFolders {
   /** For a command that goes on when GoodVibes is killed: its folders stay as long as this process runs. */
   keepFor(pid: number): void {
     const name = processName(pid);
-    if (name !== null) writeFileSync(join(this.dir, USER_NAME), name, { mode: 0o600 });
+    if (name !== null) this.write(USER_NAME, name);
   }
 
   /** For every command on macOS, where none ends when GoodVibes is killed: the next start finds it by its sandbox and looks after it. */
@@ -969,18 +1014,24 @@ export class StandInFolders {
     this.timer = undefined;
     this.isLeftToHelper = false;
     const opened = this.openAgain();
-    removeIfPossible(join(this.dir, USER_NAME));
+    if (this.key === null || this.written.has(USER_NAME)) this.forget(USER_NAME);
     if (running.delete(this)) this.look();
     // The worktrees first: a command that has closed a Git folder has closed it to the others as well.
-    const finishAll = (all: readonly ({ readonly finish: () => readonly string[] } | undefined)[]): readonly string[] => all.flatMap((each) => {
+    const finishAll = (all: readonly ({ readonly finish: () => Iterable<string> } | undefined)[]): readonly string[] => all.flatMap((each) => {
       try {
-        return each?.finish() ?? [];
+        return [...(each?.finish() ?? [])];
       } catch (err) {
         return [`Not all that this command has done with Git could be saved (${messageOf(err)}).`];
       }
     });
     this.besideClosed?.finish(() => this.remove());
-    const notes: string[] = [...opened.notes, ...finishAll([this.worktrees, this.gitReports, this.gitSteps])];
+    // It can be in a folder of the command's own as well, from where it would come back.
+    const pointers = this.pointers.map((pointer) => ({
+      finish: () => new Set([...this.folders.filter(({ target }) => target === dirname(pointer)).map(({ path }) => join(path, basename(pointer))), pointer].flatMap((path) => withoutPointer(path, pointer))),
+    }));
+    const notes: string[] = [...opened.notes, ...finishAll([...pointers, this.worktrees, this.gitReports, this.gitSteps])];
+    if (this.pointers.length > 0) this.forget(POINTERS_NAME);
+    this.pointers = [];
     // The reports can have been about a submodule that had no second folder yet.
     notes.push(...finishAll([...this.gitFolders, ...this.gitSettings, this.laterGitFolders]));
     this.gitReports = this.gitSteps = undefined;
@@ -991,6 +1042,7 @@ export class StandInFolders {
     this.worktrees = undefined;
     for (const [i, folder] of this.folders.entries()) {
       if (this.isUntouched(folder)) continue;
+      this.last = undefined;
       if (!lstatOrNull(folder.path)) {
         isAsBefore = false;
         continue;
@@ -1060,7 +1112,7 @@ export class StandInFolders {
       if (!removesAtExit) process.once('exit', StandInFolders.removeUnused);
       removesAtExit = true;
       unused.push(this);
-      if (unused.length > MAX_UNUSED) unused.shift()?.remove();
+      if (unused.length > Math.max(LEAST_UNUSED, most.lately)) unused.shift()?.remove();
     } else {
       this.remove();
     }
@@ -1075,11 +1127,11 @@ export class StandInFolders {
     const given = new Map<string, number>();
     const others: string[] = [];
     try {
-      this.rights.use(this.dir, () => readdirSync(this.dir));
+      this.rights.use(this.dir, () => accessSync(this.dir, constants.R_OK | constants.X_OK));
       for (const { path, target } of this.folders) {
         const st = lstatOrNull(path);
         if (!st) continue;
-        openForOwner(path, OWNER);
+        if ((st.mode & OWNER) !== OWNER) openForOwner(path, OWNER);
         const mode = st.mode & 0o7777;
         const before = this.modes.get(path);
         if (before === undefined) continue;
@@ -1284,12 +1336,24 @@ export class StandInFolders {
     left.worktrees = WorktreeCheck.abandoned(join(dir, WORKTREES_NAME), goesOn);
     if (!left.worktrees) removeIfPossible(join(dir, WORKTREES_NAME));
     removeIfPossible(join(dir, WORKTREE_RIGHTS_NAME));
+    left.pointers = pointersIn(join(dir, POINTERS_NAME));
+    if (left.pointers.length === 0) removeIfPossible(join(dir, POINTERS_NAME));
     left.laterGitFolders = LaterGitFolders.abandoned(join(dir, IN_SUBMODULES_NAME));
     if (!left.laterGitFolders) removeIfPossible(join(dir, IN_SUBMODULES_NAME));
     left.gitSettings = gitSettings;
     left.gitFolders = [...gitFolders];
     left.gitReports = new GitReports(dir, left.gitSettings);
     return left;
+  }
+}
+
+/** Only what `takeAwayAtEnd` can have noted: a command can't write there, but a crash can leave half of it. */
+function pointersIn(file: string): readonly string[] {
+  try {
+    const noted: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    return Array.isArray(noted) ? noted.filter((path): path is string => typeof path === 'string' && basename(path) === 'commondir') : [];
+  } catch {
+    return [];
   }
 }
 
@@ -1344,7 +1408,9 @@ let ownName: string | null | undefined;
 const running = new Set<StandInFolders>();
 /** Folders of ended commands with nothing but mount points in them, for the next command that needs the same ones. */
 const unused: StandInFolders[] = [];
-const MAX_UNUSED = 4;
+/** So many of them stay in any case, for the projects somebody works in by turns. */
+const LEAST_UNUSED = 4;
+const most = new MostAtOnce();
 let removesAtExit = false;
 const checkedForAbandoned = new Set<string>();
 

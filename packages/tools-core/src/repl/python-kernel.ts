@@ -1,11 +1,13 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { z } from 'zod';
 import { firstChars, unrefTimer, type PermissionMode } from '@goodvibes/contracts';
 import type { PolicyDecision, PolicyGate, PolicyRequest } from '@goodvibes/policy';
 import {
+  afterAwake,
   askGitBeforehand,
   carryOverNewFiles,
-  ContainmentUnavailableError,
   freeMemory,
   IncomingMessage,
   memoryBelow,
@@ -13,6 +15,7 @@ import {
   sessionFolder,
   spawnContainedProcess,
   stopChildGracefully,
+  temporaryPath,
   type ContainedProcessHandle,
   type ContainedProcessOptions,
   type TooLargeMessage,
@@ -31,7 +34,6 @@ import { LongAnswer } from '../long-answer.ts';
 import { resolveWorkspaceRoots } from '../multi-workspace.ts';
 import { ScriptCalls, type CardTurn, type ScriptCall } from '../script-calls.ts';
 import { ScriptClock } from '../script-clock.ts';
-import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { keepScriptFiles } from '../tool-files.ts';
 import { parseToolInput } from '../tool-input.ts';
 import {
@@ -41,7 +43,8 @@ import {
   type PythonPtcSecurityPosture,
 } from './python-kernel-helpers.ts';
 import { PTC_FRAME_PREFIX, PYTHON_PTC_KERNEL_BOOTSTRAP } from './python-kernel-script.ts';
-import { PythonVariables, type PythonProgram, type WhyGone } from './python-variables.ts';
+import { PYTHON_PASSING } from './python-passing.ts';
+import { notPassedOn, partlyGone, partlyGoneNow, PythonVariables, ranWithoutNetwork, type PythonProgram, type WhyGone } from './python-variables.ts';
 
 // ---------------------------------------------------------------------------
 // Persistent Python PTC Kernel
@@ -59,6 +62,8 @@ const PASSES_ON_WITHIN_MS = 250;
 const ABORTED = 'Python PTC execution aborted.';
 /** While no script runs, other programs of the computer can need the memory. */
 const LOOKS_AT_MEMORY_MS = 60_000;
+/** As long as the longest script may take. What a script has made can run code of its own when it is passed on, and that may never end. */
+const VARIABLES_GO_WITHIN_MS = 300_000;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -186,16 +191,23 @@ interface LocalKernelSession {
   toolCallCount: number;
   alive: boolean;
   nextReqId: number;
-  /** A script has begun in it. */
-  hasVariables: boolean;
   /** Which of all scripts was the last one in it. */
   lastScript: number;
-  /** The scripts that run in it or wait for it. */
-  users: number;
+  /** It has variables of the scripts that the other program of the chat has not taken over since. */
+  hasNewest: boolean;
+  /**
+   * The program it has the variables from, which keeps what they were then, and how many scripts have run in this one since.
+   * Without a number, it had some of its own as well.
+   */
+  took: { readonly from: LocalKernelSession; scripts: number | undefined } | undefined;
+  /** The program that had taken its variables over is gone, and it does not know that yet. */
+  mustTakeBack: boolean;
+  knowsPassing: boolean;
+  /** Variables that go to the other program or come from it. */
+  asked?: { readonly id: number; readonly answer: (given: unknown) => void } | undefined;
   /** The memory it took up after its last script. */
   heldBytes: number;
   activeEval?: PendingEvalWaiter | undefined;
-  tail: Promise<void>;
   readonly readyPromise: Promise<void>;
   resolveReady: () => void;
   rejectReady: (err: Error) => void;
@@ -224,13 +236,60 @@ interface HowEnded {
   readonly error?: string | undefined;
 }
 
+interface ChatWithPrograms {
+  /** The scripts of a chat run one after the other, whichever program they run in: each finds what the ones before it have left. */
+  tail: Promise<void>;
+  /** The scripts that run or wait. */
+  scripts: number;
+  /** How often a program has ended with variables in it. */
+  losses: number;
+  /** For the next script. */
+  notes: string[];
+}
+
 const PROGRAMS: readonly PythonProgram[] = ['online', 'offline'];
 const keyOf = (sessionId: string, program: PythonProgram): string => `${program}:${sessionId}`;
 
-const OTHER_PROGRAM: Readonly<Record<PythonProgram, string>> = {
-  online: '[This script may use the network, unlike the one before it. Scripts that may and scripts that may not have variables of their own.]',
-  offline: '[This script has no access to the network, unlike the one before it. Scripts with and without it have variables of their own.]',
-};
+type Started = { readonly session: KernelSession } | { readonly error: string };
+
+/** What a program needs to know about a script to pass on its variables. */
+interface ScriptToPassTo {
+  readonly code: string;
+  /** Variables that the script gets from its caller. */
+  readonly bound: readonly string[];
+}
+
+interface HowToPass {
+  /** The script can run where the variables are, when it can't have them elsewhere. */
+  readonly mayStay: boolean;
+  readonly mayGo: boolean;
+  /** The program goes by its own variables all the same, as nothing can come back to it. */
+  readonly keeps: boolean;
+  /** The last script has run there: its folder, environment and the like go along. */
+  readonly moves: boolean;
+}
+
+type PlaceForScript = { readonly session: KernelSession; readonly notes: readonly string[] } | { readonly error: string };
+
+type Passed =
+  /** Where the script runs, and what it needs but does not have there. Undefined: all of it. */
+  | { readonly session: KernelSession; readonly needed: readonly string[] | undefined }
+  /** It runs where the variables are, because of these. None: a thread is still working on them. */
+  | { readonly stays: readonly string[] | undefined }
+  | { readonly error: string };
+
+/** What the functions of `PYTHON_PASSING` answer. */
+const passingAnswer = z.object({
+  missing: z.array(z.string()),
+  has: z.record(z.number()),
+  file: z.boolean(),
+  names: z.array(z.string()),
+  needed: z.array(z.string()),
+  left: z.boolean(),
+  stays: z.array(z.string()),
+  failed: z.array(z.string()),
+  error: z.string(),
+}).partial();
 
 // ---------------------------------------------------------------------------
 // Manager Implementation
@@ -239,10 +298,15 @@ const OTHER_PROGRAM: Readonly<Record<PythonProgram, string>> = {
 /**
  * The Python programs that run the scripts of the chats. One stays as long as its chat, so that a script finds the variables
  * of the ones before it, unless the memory of the computer runs out. When they are gone, the next script is told.
+ *
+ * A chat has a second one when some of its scripts may use the network and some may not. The variables go from one to the
+ * other with the scripts, see `PYTHON_PASSING`. A script that needs something that can't go runs where it is, if that is the
+ * program without the network.
  */
 export class PythonPtcKernelManager {
   /** The one that was used last is at the end. */
   private readonly sessions = new Map<string, KernelSession>();
+  private readonly chats = new Map<string, ChatWithPrograms>();
   private readonly variables: PythonVariables;
   private readonly freeMemory: () => number;
   private readonly memoryBelow: (pid: number) => Promise<number>;
@@ -306,9 +370,52 @@ export class PythonPtcKernelManager {
     return true;
   }
 
+  private chatOf(sessionId: string): ChatWithPrograms {
+    const known = this.chats.get(sessionId);
+    if (known) return known;
+    const chat: ChatWithPrograms = { tail: Promise.resolve(), scripts: 0, losses: 0, notes: [] };
+    this.chats.set(sessionId, chat);
+    return chat;
+  }
+
+  private forgetIfUnused(sessionId: string): void {
+    if (this.chats.get(sessionId)?.scripts === 0 && this.programsOf(sessionId).length === 0) this.chats.delete(sessionId);
+  }
+
+  /**
+   * Notes what is gone with a program, for the next script. With 'said' it gives a sentence instead, for the script that ran in
+   * the program.
+   */
+  private lose(session: KernelSession, how: WhyGone | 'said' | undefined): string {
+    if (!session.hasNewest) return '';
+    session.hasNewest = false;
+    const { sessionId, took } = session;
+    const chat = this.chatOf(sessionId);
+    // With other folders or rights, a script that waits gets a new program.
+    if (how !== 'folders' && how !== 'rights') chat.losses += 1;
+    if (took?.from.alive) {
+      took.from.hasNewest = true;
+      took.from.mustTakeBack = true;
+    }
+    const isAllGone = !this.programsOf(sessionId).some((other) => other !== session && other.hasNewest);
+    if (isAllGone) chat.notes = [];
+    if (how === undefined) return '';
+    if (isAllGone) {
+      if (how === 'said') this.variables.goneAsSaid(sessionId);
+      else this.variables.gone(sessionId, how);
+      return 'The variables of this Python session are gone.';
+    }
+    const scripts = took?.from.alive ? took.scripts : undefined;
+    if (scripts === 0) return '';
+    if (how !== 'said') chat.notes.push(partlyGone(how, scripts));
+    return partlyGoneNow(scripts);
+  }
+
   private async endProgram(session: KernelSession, { why, error }: HowEnded = {}): Promise<void> {
     if (!this.leave(session)) return session.stopping;
-    if (why && session.hasVariables) this.variables.gone(session.sessionId, session.program, why);
+    this.lose(session, why);
+    session.asked?.answer(undefined);
+    this.forgetIfUnused(session.sessionId);
 
     if (session.activeEval) {
       const active = session.activeEval;
@@ -342,14 +449,14 @@ export class PythonPtcKernelManager {
   }
 
   /**
-   * The programs that wait for a next script take up no more memory between them than there is still free. The one that has
-   * waited longest ends first, and the one that was used last stays.
+   * The programs that wait for a next script take up no more memory between them than there is still free. One whose variables
+   * the other program of its chat has as well ends first, then the one that has waited longest. The one that was used last stays.
    */
   private makeRoom(): void {
-    const waiting = [...this.sessions.values()].filter(({ users }) => users === 0);
+    const waiting = [...this.sessions.values()].filter(({ sessionId }) => this.chatOf(sessionId).scripts === 0);
     let held = waiting.reduce((sum, { heldBytes }) => sum + heldBytes, 0);
     let free = waiting.length > 1 ? this.freeMemory() : Infinity;
-    for (const session of waiting.slice(0, -1)) {
+    for (const session of waiting.slice(0, -1).sort((a, b) => Number(a.hasNewest) - Number(b.hasNewest))) {
       if (held <= free) return;
       held -= session.heldBytes;
       free += session.heldBytes;
@@ -358,58 +465,165 @@ export class PythonPtcKernelManager {
   }
 
   async eval(input: PythonPtcEvalInput, ctx: ToolExecutionContext): Promise<PythonPtcEvalResult> {
-    assertNoUnconsumedSecretRefs({ code: input.code, bindings: input.bindings }, 'python_ptc input');
+    if (ctx.signal.aborted) return notRun(ABORTED, true);
 
-    for (let attempt = 0; attempt < 4; attempt += 1) {
+    const chat = this.chatOf(ctx.sessionId);
+    const { tail, losses } = chat;
+    const turn = Promise.withResolvers<void>();
+    chat.tail = turn.promise;
+    chat.scripts += 1;
+
+    let found: Promise<PlaceForScript> | undefined;
+    const stopped = Promise.withResolvers<undefined>();
+    const onAbort = (): void => stopped.resolve(undefined);
+    try {
+      await tail;
       if (ctx.signal.aborted) return notRun(ABORTED, true);
-
-      const session = await this.getOrCreateSession(ctx, input);
-      if (!session.ok) return notRun(session.error, ctx.signal.aborted);
-
-      const kernel = session.session;
-
-      // Serialize evaluations per session so persistent Python state never races
-      let releaseQueue!: () => void;
-      const prev = kernel.tail;
-      kernel.tail = new Promise<void>((resolve) => {
-        releaseQueue = resolve;
-      });
-
-      await prev;
-      try {
-        if (ctx.signal.aborted) return notRun(ABORTED, true);
-
-        const { containment, desiredPosture } = resolveDesiredPythonPtcPosture(
-          this.withLiveContainment(ctx),
-          input,
-        );
-        if (containment.blockedError) return await this.refuse(ctx, containment.blockedError);
-        const why = whyNewProgram(kernel.posture, desiredPosture);
-        if (why) {
-          await this.endProgram(kernel, { why });
-        } else if (kernel.posture.isolateNetwork === desiredPosture.isolateNetwork) {
-          if (!kernel.alive) return notRun('This script was not run: the Python program it waited for has ended, and the variables in it are gone.');
-          return await this.evalInLocalKernel(kernel, input, ctx);
-        }
-      } finally {
-        kernel.users -= 1;
-        if (kernel.alive) {
-          this.touchSession(kernel);
-          if (kernel.users === 0) void this.noteMemory(kernel);
-        }
-        releaseQueue();
-      }
+      if (chat.losses !== losses) return notRun('This script was not run: the Python program it waited for has ended, and the variables in it are gone.');
+      ctx.signal.addEventListener('abort', onAbort, { once: true });
+      found = this.placeFor(input, ctx);
+      const place = await Promise.race([found, stopped.promise]);
+      if (!place) return notRun(ABORTED, true);
+      if ('error' in place) return notRun(place.error, ctx.signal.aborted);
+      const { session, notes } = place;
+      const result = await this.evalInLocalKernel(session, input, ctx, notes);
+      if (session.alive) this.touchSession(session);
+      return result;
+    } finally {
+      ctx.signal.removeEventListener('abort', onAbort);
+      const end = (): void => {
+        chat.scripts -= 1;
+        if (chat.scripts === 0) for (const session of this.programsOf(ctx.sessionId)) void this.noteMemory(session);
+        this.forgetIfUnused(ctx.sessionId);
+        turn.resolve();
+      };
+      // Variables that are on their way to another program get there, also when their script was stopped meanwhile.
+      if (found) void found.then(end, end);
+      else end();
     }
-
-    return notRun('Python PTC kernel security posture changed repeatedly before evaluation could start.');
   }
 
-  /** The script can't run with what it or the chat asks for. When it is the chat, its programs don't stay either. */
-  private async refuse(ctx: ToolExecutionContext, error: string): Promise<PythonPtcEvalResult> {
-    if (resolveToolContainment(this.withLiveContainment(ctx)).blockedError) {
-      await this.teardownSession(ctx.sessionId, { why: 'rights', error });
+  /** The program that the script runs in, with the variables of the scripts before it. */
+  private async placeFor(input: PythonPtcEvalInput, ctx: ToolExecutionContext): Promise<PlaceForScript> {
+    const { containment: { blockedError }, desiredPosture: wanted } = resolveDesiredPythonPtcPosture(this.withLiveContainment(ctx), input);
+    if (blockedError) {
+      // When it is not only this script that asks for what isn't there, the programs of the chat don't stay either.
+      if (resolveToolContainment(this.withLiveContainment(ctx)).blockedError) await this.teardownSession(ctx.sessionId, { why: 'rights', error: blockedError });
+      return { error: blockedError };
     }
-    return notRun(error);
+    const [own, other]: [PythonProgram, PythonProgram] = wanted.isolateNetwork ? ['offline', 'online'] : ['online', 'offline'];
+    for (const session of this.programsOf(ctx.sessionId)) {
+      // The one for the other scripts differs in the network, and in the sandbox when only scripts without the network need it.
+      const why = whyNewProgram(session.posture, session.program === own ? wanted : { ...wanted, useSandbox: session.posture.useSandbox });
+      if (why) await this.endProgram(session, { why });
+    }
+    let here = this.sessions.get(keyOf(ctx.sessionId, own));
+    for (const session of this.programsOf(ctx.sessionId)) {
+      if (!session.mustTakeBack) continue;
+      session.mustTakeBack = false;
+      await this.ask(session, 'back', { names: null });
+    }
+    const start = async (): Promise<Started> => {
+      if (here) return { session: here };
+      const started = await this.startProgram(ctx, input);
+      if ('session' in started) here = started.session;
+      return started;
+    };
+
+    const there = this.sessions.get(keyOf(ctx.sessionId, other));
+    if (!there?.hasNewest) {
+      const started = await start();
+      return 'error' in started ? started : { ...started, notes: [] };
+    }
+    const script: ScriptToPassTo = { code: input.code, bound: Object.keys(input.bindings ?? {}) };
+    const passed = await this.passOn(there, here, start, script, {
+      moves: there.lastScript > (here?.lastScript ?? 0),
+      mayStay: own === 'online' && whyNewProgram(there.posture, wanted) === undefined,
+      // Nothing that was made in the sandbox comes out of it.
+      mayGo: wanted.useSandbox || !there.posture.useSandbox,
+      keeps: wanted.useSandbox && !there.posture.useSandbox,
+    });
+    if ('error' in passed) return passed;
+    if ('session' in passed) return { session: passed.session, notes: notPassedOn(passed.needed, other) };
+
+    const notes = [ranWithoutNetwork(passed.stays)];
+    if (here?.hasNewest) {
+      const added = await this.passOn(here, there, async () => ({ session: there }), script, { moves: here.lastScript > there.lastScript, mayStay: false, mayGo: true, keeps: false });
+      if ('error' in added) return added;
+      if ('session' in added) notes.push(...notPassedOn(added.needed, own));
+    }
+    return { session: there, notes };
+  }
+
+  /**
+   * Passes the variables of one program on to the other when the script needs them. `start` gives the other one, which `to` is
+   * if it runs already.
+   */
+  private async passOn(from: KernelSession, to: KernelSession | undefined, start: () => Promise<Started>, script: ScriptToPassTo, { moves, mayStay, mayGo, keeps }: HowToPass): Promise<Passed> {
+    const seen = to?.hasNewest ? await this.ask(to, 'look', { ...script }) : undefined;
+    const folder = this.folderOf(from.sessionId);
+    const file = `gv-variables-${randomUUID()}`;
+    const path = join(folder === undefined ? '/tmp' : temporaryPath(folder), file);
+    const pathIn = ({ handle }: KernelSession): string => (handle.sandboxedWithBwrap ? join('/tmp', file) : path);
+    // For a while, there are two of everything.
+    const hasRoom = from.heldBytes <= this.freeMemory();
+    const without: string[] = [];
+    try {
+      for (;;) {
+        const given = await this.ask(from, 'give', {
+          ...script, also: seen?.missing ?? [], has: seen?.has ?? {}, without, may_stay: mayStay, may_go: mayGo && hasRoom, keeps, moves, path: pathIn(from),
+        });
+        const hasFailed = given?.error !== undefined;
+        if (mayStay && (hasFailed || given?.stays)) return { stays: given.stays };
+        const names = given?.names ?? [];
+        const needed = hasFailed ? undefined : given?.needed ?? [];
+        const started = await start();
+        if ('error' in started) {
+          if (names.length > 0) await this.ask(from, 'back', { names });
+          return started;
+        }
+        const { session } = started;
+        if (!given?.file) return { session, needed };
+
+        const taken = await this.ask(session, 'take', { path: pathIn(session), names: given.names ?? null, needed });
+        if (taken && names.length === 0) return { session, needed };
+        if (taken && taken.error === undefined && !taken.failed?.length) {
+          session.took = { from, scripts: session.hasNewest ? undefined : 0 };
+          session.hasNewest = true;
+          from.took = undefined;
+          from.hasNewest = given.left === true;
+          return { session, needed };
+        }
+        if (names.length > 0) await this.ask(from, 'back', { names });
+        if (!taken) {
+          const hasBegun = await session.readyPromise.then(() => true, () => false);
+          // Why it could not begin is said when the script is to run in it.
+          return hasBegun ? { error: 'This script was not run: its Python program ended while it took over the variables of the scripts before it. They are still there.' } : { session, needed };
+        }
+        without.push(...(taken.failed ?? names));
+      }
+    } finally {
+      // One that has taken it has deleted it.
+      void rm(path, { force: true }).catch(() => {});
+    }
+  }
+
+  /** Calls a function of `PYTHON_PASSING` in the program. Undefined when that has ended meanwhile. */
+  private async ask(session: KernelSession, does: 'look' | 'give' | 'take' | 'back', about: Readonly<Record<string, unknown>>): Promise<z.infer<typeof passingAnswer> | undefined> {
+    if (!session.alive) return undefined;
+    const id = session.nextReqId;
+    session.nextReqId += 1;
+    const answer = Promise.withResolvers<unknown>();
+    session.asked = { id, answer: answer.resolve };
+    const callOff = afterAwake(VARIABLES_GO_WITHIN_MS, () => void this.endProgram(session, { why: 'ended' }));
+    this.writeLocalFrame(session, { jsonrpc: '2.0', id, method: 'variables', params: { do: does, about, ...(session.knowsPassing ? {} : { source: PYTHON_PASSING }) } });
+    session.knowsPassing = true;
+    const given = await answer.promise;
+    callOff();
+    session.asked = undefined;
+    if (given === undefined) return undefined;
+    const parsed = passingAnswer.safeParse(given);
+    return parsed.success ? parsed.data : { error: 'The answer of the Python program could not be read.' };
   }
 
   private touchSession(session: KernelSession): void {
@@ -429,41 +643,15 @@ export class PythonPtcKernelManager {
       : ctx;
   }
 
-  /** Counts the script among the users of the program. */
-  private async getOrCreateSession(
-    ctx: ToolExecutionContext,
-    input: PythonPtcEvalInput,
-  ): Promise<{ readonly ok: true; readonly session: KernelSession } | { readonly ok: false; readonly error: string }> {
+  private async startProgram(ctx: ToolExecutionContext, input: PythonPtcEvalInput): Promise<Started> {
     let resolved = resolveDesiredPythonPtcPosture(this.withLiveContainment(ctx), input);
-    let hasAskedGit = false;
-    for (;;) {
-      const { containment: { blockedError }, desiredPosture: wanted } = resolved;
-      if (blockedError) {
-        await this.refuse(ctx, blockedError);
-        return { ok: false, error: blockedError };
-      }
-      const existing = this.sessions.get(keyOf(ctx.sessionId, wanted.isolateNetwork ? 'offline' : 'online'));
-      if (!existing) {
-        if (hasAskedGit || !resolved.containment.useSandbox) break;
-        hasAskedGit = true;
-        await askGitBeforehand({ cwd: resolved.safeWorkspace, ...resolved.binds, sessionFolder: this.folderOf(ctx.sessionId) }, ctx.signal);
-        if (ctx.signal.aborted) return { ok: false, error: ABORTED };
-        resolved = resolveDesiredPythonPtcPosture(this.withLiveContainment(ctx), input);
-        continue;
-      }
-      const why = whyNewProgram(existing.posture, wanted);
-      // While other scripts use it, this one waits for its turn and then looks again.
-      if (!why || existing.users > 0) {
-        existing.users += 1;
-        this.touchSession(existing);
-        return { ok: true, session: existing };
-      }
-      await this.endProgram(existing, { why });
+    if (resolved.containment.useSandbox) {
+      await askGitBeforehand({ cwd: resolved.safeWorkspace, ...resolved.binds, sessionFolder: this.folderOf(ctx.sessionId) }, ctx.signal);
+      if (ctx.signal.aborted) return { error: ABORTED };
       resolved = resolveDesiredPythonPtcPosture(this.withLiveContainment(ctx), input);
     }
-
-    // From here on until the program is among the others, nothing else runs, so that two scripts don't start two of them.
     const { safeWorkspace, containment, binds, desiredPosture } = resolved;
+    if (containment.blockedError) return { error: containment.blockedError };
     const program: PythonProgram = desiredPosture.isolateNetwork ? 'offline' : 'online';
     const evalFramePrefix = `${PTC_FRAME_PREFIX}E:${randomBytes(16).toString('hex')}:`;
     const toolFramePrefix = `${PTC_FRAME_PREFIX}T:${randomBytes(16).toString('hex')}:`;
@@ -484,10 +672,7 @@ export class PythonPtcKernelManager {
         stderr: 'pipe',
       });
     } catch (err) {
-      if (err instanceof ContainmentUnavailableError) {
-        return { ok: false, error: err.message };
-      }
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      return { error: err instanceof Error ? err.message : String(err) };
     }
 
     // Unlike what people print, it begins with a sign that no text has.
@@ -519,11 +704,12 @@ export class PythonPtcKernelManager {
       toolCallCount: 0,
       alive: true,
       nextReqId: 1,
-      hasVariables: false,
       lastScript: 0,
-      users: 1,
+      hasNewest: false,
+      took: undefined,
+      mustTakeBack: false,
+      knowsPassing: false,
       heldBytes: 0,
-      tail: Promise.resolve(),
       readyPromise,
       resolveReady,
       rejectReady,
@@ -540,14 +726,13 @@ export class PythonPtcKernelManager {
     }
     this.attachLocalStreams(session);
     this.makeRoom();
-    // Nobody waits for it here: a script that comes now would else be in front of this one.
     try {
       const written = handle.stdin?.write(`${JSON.stringify({ evalPrefix: evalFramePrefix, toolPrefix: toolFramePrefix, printedMark })}\n`);
       void Promise.resolve(written).catch(rejectReady);
     } catch (err) {
       rejectReady(err instanceof Error ? err : new Error(String(err)));
     }
-    return { ok: true, session };
+    return { session };
   }
 
   private attachLocalStreams(session: LocalKernelSession): void {
@@ -570,17 +755,16 @@ export class PythonPtcKernelManager {
     }
 
     void session.handle.exited.catch(() => undefined).then((code) => {
-      if (this.leave(session) && session.hasVariables) {
-        if (session.activeEval) this.variables.goneAsSaid(session.sessionId, session.program);
-        else this.variables.gone(session.sessionId, session.program, 'ended');
-      }
+      const lost = this.leave(session) ? this.lose(session, session.activeEval ? 'said' : 'ended') : '';
+      this.forgetIfUnused(session.sessionId);
+      session.asked?.answer(undefined);
       const how = `Python PTC kernel exited unexpectedly${code === undefined ? '' : ` with code ${code}`}`;
       session.rejectReady(new Error(`${how}.`));
       if (session.activeEval) {
         const active = session.activeEval;
         session.activeEval = undefined;
         active.cleanup();
-        active.reject(new Error(`${how}. The variables of this Python session are gone.`));
+        active.reject(new Error(`${how}. ${lost}`));
       }
     });
   }
@@ -749,6 +933,10 @@ export class PythonPtcKernelManager {
     }
 
     if (channel !== 'eval') return;
+    if (session.asked && msg['id'] === session.asked.id) {
+      session.asked.answer(msg['result']);
+      return;
+    }
 
     // Response to `eval` request (authenticated by evalFramePrefix)
     const active = session.activeEval;
@@ -785,6 +973,7 @@ export class PythonPtcKernelManager {
     session: LocalKernelSession,
     input: PythonPtcEvalInput,
     ctx: ToolExecutionContext,
+    more: readonly string[],
   ): Promise<PythonPtcEvalResult> {
     const { printed } = session;
 
@@ -809,7 +998,7 @@ export class PythonPtcKernelManager {
       session.onAllPrinted = resolve;
     });
     session.allPrinted = allPrinted;
-    const notes = this.scriptBegins(session);
+    const notes = [...this.scriptBegins(session), ...more];
     const end = await this.runScript(session, input, ctx);
     if (session.alive) await Promise.race([allPrinted, session.handle.exited]);
     if (!session.alive) await this.printedByStopped(session);
@@ -821,13 +1010,17 @@ export class PythonPtcKernelManager {
 
   /** What is said to a script that does not find the variables of the ones before it. */
   private scriptBegins(session: LocalKernelSession): string[] {
-    const { sessionId, program } = session;
-    const others = this.programsOf(sessionId).filter(({ hasVariables }) => hasVariables);
-    const notes = this.variables.scriptBegins(sessionId, program, new Set(others.map((one) => one.program)));
-    if (others.some((one) => one.lastScript > session.lastScript)) notes.push(OTHER_PROGRAM[program]);
+    const { sessionId, took } = session;
+    const programs = this.programsOf(sessionId);
+    const notes = [
+      ...this.variables.scriptBegins(sessionId, programs.some(({ hasNewest }) => hasNewest)),
+      ...this.chatOf(sessionId).notes.splice(0),
+    ];
     this.scripts += 1;
     session.lastScript = this.scripts;
-    session.hasVariables = true;
+    session.hasNewest = true;
+    if (took?.scripts !== undefined) session.took = { from: took.from, scripts: took.scripts + 1 };
+    for (const other of programs) if (other.took?.from === session) other.took = { from: session, scripts: undefined };
     return notes;
   }
 
@@ -874,7 +1067,6 @@ export class PythonPtcKernelManager {
         stopped.abort(new Error(error));
         const toolCalls = session.activeEval?.id === reqId ? session.activeEval.hostToolCalls : 0;
         finish({ ok: false, error, toolCalls, ...why });
-        if ('timedOut' in why) this.variables.goneAsSaid(session.sessionId, session.program);
         void this.endProgram(session, 'timedOut' in why ? {} : { why: 'stopped' });
       };
 
@@ -887,7 +1079,7 @@ export class PythonPtcKernelManager {
       ctx.signal.addEventListener('abort', onAbort, { once: true });
 
       limit = new ScriptClock(timeoutMs, () => {
-        stop(`Python PTC evaluation timed out after ${timeoutMs}ms and was stopped. The variables of this Python session are gone.`, { timedOut: true });
+        stop(`Python PTC evaluation timed out after ${timeoutMs}ms and was stopped. ${this.lose(session, 'said')}`, { timedOut: true });
       });
 
       const signal = AbortSignal.any([ctx.signal, stopped.signal]);
@@ -910,6 +1102,7 @@ export class PythonPtcKernelManager {
         params: {
           code: input.code,
           ...(input.bindings !== undefined ? { bindings: input.bindings } : {}),
+          number: session.lastScript,
         },
       });
     });
@@ -1055,7 +1248,7 @@ export function createPythonPtcTool(
       bindings: z.record(z.unknown()).optional().describe('Optional JSON bindings injected into the kernel namespace'),
       timeout_ms: z.number().int().positive().max(300_000).optional().describe('Evaluation timeout in ms, not counting the time while a tool it called works or waits for approval'),
       requireSandbox: z.boolean().optional().describe('Fail closed if no OS sandbox backend is available'),
-      isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox. Scripts with and without network access have variables of their own'),
+      isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox'),
     }),
     describeActivity(input) {
       const firstLine = firstChars(input.code.trim().split('\n', 1)[0] ?? 'script', 60);

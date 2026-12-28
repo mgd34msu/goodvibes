@@ -1309,13 +1309,19 @@ export class AcpAgentDriver implements AgentDriver {
     /** The rows of the running turn that say a step still runs. */
     const openRows = new Set<string>();
 
-    const showHelper = ({ callId, title, isWorking, report }: AcpHelper): void => {
+    /** When the last turn was over. */
+    let turnEndedAt = Date.now();
+    /** What a helper runs isn't reported by itself. */
+    const noteHelper =({ callId, readRan }: AcpHelper): void => {
+      shell.note(callId, { readRan }, activeToolCalls.get(callId)?.startedAt);
+    };
+    const showHelper = (helper: AcpHelper): void => {
       if (!activeCallbacks) return;
+      const { callId, title, isWorking, report } = helper;
       const call = activeToolCalls.get(callId);
       const label = call?.label ?? firstChars(title, 200);
-      // What a helper runs isn't reported by itself.
-      if (isWorking) shell.note(callId, {}, call?.startedAt);
-      else shell.end(callId, true, () => report);
+      noteHelper(helper);
+      if (!isWorking) shell.end(callId, true, () => report);
       if (isWorking) {
         openRows.add(callId);
         activeCallbacks.onToolCall({ callId, toolName: call?.kind ?? 'tool', label, status: 'running', startedAt: call?.startedAt ?? Date.now() });
@@ -1889,9 +1895,13 @@ export class AcpAgentDriver implements AgentDriver {
         endedHelpers: async () => {
           const before = new Set(helpersAtWork.map(({ callId }) => callId));
           if (!longWork || before.size === 0) return [];
-          return (await longWork.helpers(acpSessionId, before))
-            .filter(({ callId, isWorking }) => !isWorking && before.has(callId))
-            .map(endedHelper);
+          const ended = (await longWork.helpers(acpSessionId, before)).filter(({ callId, isWorking }) => !isWorking && before.has(callId));
+          for (const { callId, report, readRan } of ended) {
+            // Until then it was told of with the turn.
+            shell.note(callId, { readRan }, turnEndedAt);
+            shell.end(callId, true, () => report);
+          }
+          return ended.map(endedHelper);
         },
         isAtWork: () => (version2 ? isAtWork : undefined),
       });
@@ -2117,6 +2127,7 @@ export class AcpAgentDriver implements AgentDriver {
               isAsking: () => isAsking() || isAtWork,
               heardAt: () => heardAt,
               hasEarlierCommand: () => leftCommands.size > 0,
+              noteHelper,
               showHelper,
               leaveCommand: (callId, isExpected) => {
                 const call = activeToolCalls.get(callId);
@@ -2296,6 +2307,7 @@ export class AcpAgentDriver implements AgentDriver {
           if (abortHandled && !isReplaced) ownReplies?.stopped();
           openRows.clear();
           shell.endAll({ exceptLeft: true });
+          turnEndedAt = Date.now();
           if (cancelFallbackTimer) {
             clearTimeout(cancelFallbackTimer);
             cancelFallbackTimer = null;

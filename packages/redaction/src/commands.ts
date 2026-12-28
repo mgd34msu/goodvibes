@@ -1,4 +1,8 @@
 import { isSecretContent, nameStrength } from './credential-names.ts';
+import {
+  activeBehind, givenPasswords, isNoPassword, looksLikeOption, namingProgramBefore, OPTIONS_BY_PROGRAM, PASSWORD_OPTIONS, standsForValue, strengthOfOption, type PasswordOptions,
+} from './password-options.ts';
+import { mayBePassword, placedPasswords, placingProgramsIn } from './placed-passwords.ts';
 import { isEmptyContent, isReference } from './references.ts';
 import { startsSentence } from './sentences.ts';
 import { QUOTE_IN_QUOTES, type ShellCode } from './shell-code.ts';
@@ -10,69 +14,26 @@ import { isLetter, type TextScan } from './text-scan.ts';
  * `tool --password secret`. The command may stand in a text, in JSON, or as a list of its words (`["sshpass","-p","secret"]`).
  */
 
-interface PasswordOptions {
-  readonly programs: string;
-  /** The password is the next word, or stands right behind the option. */
-  readonly given?: readonly string[];
-  /** The password only ever stands right behind the option; the next word is something else. */
-  readonly attached?: readonly string[];
-  /** Behind the option stands a name and then the password. */
-  readonly login?: readonly string[];
-  /** What stands between the two. */
-  readonly between?: string;
-  /** Only from this word on: `docker login -p`, but not `docker run -p`. */
-  readonly after?: string;
-}
-
-const PASSWORD_OPTIONS: readonly PasswordOptions[] = [
-  { programs: 'mysql mysqldump mysqladmin mysqlimport mysqlshow mysqlcheck mysqlslap mysqlbinlog mysqlsh mysqlpump mariadb mariadb-dump mariadb-admin mariadb-import mariadb-check mycli', attached: ['-p'] },
-  { programs: 'curl', login: ['-u', '-U', '--user', '--proxy-user'], between: ':' },
-  { programs: 'http https ab', login: ['-a', '-A', '--auth'], between: ':' },
-  { programs: 'sshpass mongo mongosh mongodump mongorestore mongoimport mongoexport useradd usermod rdesktop', given: ['-p'] },
-  { programs: 'docker podman nerdctl buildah skopeo crane helm oc az', given: ['-p'], after: 'login' },
-  { programs: 'redis-cli', given: ['-a'] },
-  { programs: 'ldapsearch ldapmodify ldapadd ldapdelete ldapwhoami ldappasswd ldapcompare ldapmodrdn', given: ['-w'] },
-  { programs: 'zip unzip zipcloak sqlcmd bcp mosquitto_pub mosquitto_sub mosquitto_rr ipmitool', given: ['-P'] },
-  { programs: '7z 7za 7zr 7zz', attached: ['-p'] },
-  { programs: 'rar unrar', attached: ['-hp', '-p'] },
-  { programs: 'ssh-keygen', given: ['-N', '-P'] },
-  { programs: 'plink pscp psftp putty', given: ['-pw'] },
-  { programs: 'keytool jarsigner', given: ['-storepass', '-keypass', '-srcstorepass', '-srckeypass', '-deststorepass', '-destkeypass', '-new'] },
-  { programs: 'openssl', given: ['-k'] },
-  { programs: 'openssl', login: ['-pass', '-passin', '-passout'], between: 'pass:' },
-  { programs: 'smbclient rpcclient smbget', login: ['-U', '--user'], between: '%' },
-  { programs: 'lftp', login: ['-u', '--user'], between: ',' },
-  { programs: 'nmcli', given: ['password', 'wifi-sec.psk', '802-11-wireless-security.psk'] },
-];
-
-const OPTIONS_BY_PROGRAM: ReadonlyMap<string, readonly PasswordOptions[]> = (() => {
-  const byProgram = new Map<string, PasswordOptions[]>();
-  for (const options of PASSWORD_OPTIONS) {
-    for (const program of options.programs.split(' ')) byProgram.set(program, [...(byProgram.get(program) ?? []), options]);
-  }
-  return byProgram;
-})();
-
-/** Every option above. It is looked for first, because most texts have none. */
-const OPTION_RE = /[\s"'](?:-[a-zA-Z]|--(?:user|proxy-user|auth)|password[\s"'\\]|(?:wifi-sec|802-11-wireless-security)\.psk)/g;
+/** Every one of `PASSWORD_OPTIONS`. They are looked for first, because most texts have none. */
+const OPTION_RE = /[\s"'](?:-[a-zA-Z]|--(?:user|proxy-user|auth|cookie|body)|\/p:|password[\s"'\\]|(?:wifi-sec|802-11-wireless-security)\.psk)/g;
 /** A word that may be the name of a program. */
 const PROGRAM_RE = /\b[a-z7][\w-]{1,18}(?=[ \t"'\\.])/g;
 /** So far behind the program its first option stands at most. */
 const MAX_OPTION_CHARS = 8_000;
 
 /** `--password`, `--db-password`, `-Password`: the name as it ends, with what may stand between it and its value. */
-const NAMED_OPTION_RE = /(?:key|pass|pwd|secret|token|cookie|credential)[\w-]{0,40}(?=[ \t]+[^\s-]|[ \t]*\\\r?\n|\\?["'][ \t\r\n]*,)/gi;
+const NAMED_OPTION_RE = /(?:key|pass|pwd|secret|token|cookie|credential)[\w-]{0,40}(?=[ \t]+(?:[^\s-]|-\w{6})|[ \t]*\\\r?\n|\\?["'][ \t\r\n]*,|\\*["']?[ \t]*(?:\r?\n|\\n)[ \t]*-[ \t])/gi;
 const MAX_NAME_CHARS = 64;
 /** No path is longer. */
 const MAX_PATH_CHARS = 4_096;
 
-/** In a description of a program this stands for the value: `--password string`, `--token TOKEN`. */
-const STANDS_FOR_VALUE_RE = /^(?:string|strings|str|text|value|word|name|path|file|filename|stdin|type|option|options|flag|flags|argument|parameter|switch|instead|[A-Z][A-Z_]*(?:PASSWORD|TOKEN|KEY|SECRET)|PASS|PASSWORD|TOKEN|SECRET|KEY|VALUE|STRING)$/;
-
 const BLANK_RE = /(?:[ \t]|\\\r?\n|\\\\\\n)*/y;
 const PLAIN_END_RE = /[\s"'\\]/g;
 const COMMAND_END_RE = /[|;]|&(?=[&\s]|$)/y;
-const LIST_STEP_RE = /[ \t\r\n]*,[ \t\r\n]*/y;
+/** `"curl","-u"`, or `"command":"curl","args":["-u"` */
+const LIST_STEP_RE = /[ \t\r\n]*,[ \t\r\n]*(?:\\*"(?:args|arguments)\\*"[ \t\r\n]*:[ \t\r\n]*\[[ \t\r\n]*)?/y;
+/** An option at the end of its line in a list, and the entry on the next one: `- --password`, `- secret`. */
+const LISTED_LINES_RE = /\\*["']?[ \t]*(?:\r?\n|\\n)[ \t]*-[ \t]+/y;
 function matchEnd(re: RegExp, text: string, at: number): number {
   re.lastIndex = at;
   return re.test(text) ? re.lastIndex : -1;
@@ -166,7 +127,9 @@ class CommandWords {
       if (!/["'\\/]/.test(text[start - 1] ?? '')) return false;
       const nearby = text.slice(Math.max(0, start - MAX_PATH_CHARS), start);
       const at = nearby.lastIndexOf(quote);
-      return at !== -1 && /^(?:[^"'\n]*[\\/])?$/.test(nearby.slice(at + quote.length));
+      if (at === -1 || !/^(?:[^"'\n]*[\\/])?$/.test(nearby.slice(at + quote.length))) return false;
+      // `'docker login' -p secret`, but not `rg "docker login" src`
+      return text.startsWith(quote, from) || /(?:^|[;|&(\n"'`])$/.test(nearby.slice(Math.max(0, at - 20), at).trimEnd());
     });
   }
 
@@ -307,44 +270,31 @@ function withoutQuotes(content: string): string {
   return content.slice(start, Math.max(start, end));
 }
 
-/** The value of `option`: behind it in the same word, or `next` for the word after it. */
-function valueOf(word: string, option: string): number | 'next' | undefined {
-  if (word === option) return 'next';
-  if (option.startsWith('--')) return word.startsWith(`${option}=`) ? option.length + 1 : undefined;
-  if (option.startsWith('-') && word.startsWith(option)) return option.length;
-  return undefined;
-}
-
 /** Hides the passwords in the command of the program whose name stands from `start` to `end`. */
 function readCommand(before: ReadBefore, all: readonly PasswordOptions[], start: number, end: number, outSpans: RedactionSpan[]): void {
   const { text } = before.scan;
   const words = new CommandWords(before, start, text.startsWith('.exe', end) ? end + 4 : end);
   const kind = all.map((options) => PASSWORD_OPTIONS.indexOf(options)).join(' ');
   let active: readonly PasswordOptions[] = all.filter((options) => options.after === undefined);
-  while (!words.isKnown(`${kind} ${active.length}`)) {
+  while (!words.isKnown(`${kind} ${active.map((options) => all.indexOf(options)).join(' ')}`)) {
     const word = words.next();
     if (word === undefined) return;
     const written = text.slice(word.start, Math.min(word.end, word.start + 80));
     // Another program is looked at on its own
     if (OPTIONS_BY_PROGRAM.has(written)) return;
-    if (all.some((options) => options.after === written)) active = all;
-    if (!written.startsWith('-') && !active.some(({ given }) => given?.includes(written))) continue;
+    active = activeBehind(written, active, all);
+    if (!/^[-/]/.test(written) && !active.some(({ given }) => given?.includes(written))) continue;
     let following: Word | undefined;
-    for (const { given = [], attached = [], login = [], between = ':' } of active) {
-      for (const option of [...given, ...attached, ...login]) {
-        // `curl -sSu name:secret`
-        const isLast = login.includes(option) && option.length === 2 && /^-[A-Za-z]{2,8}$/.test(written) && written.endsWith(option[1]!);
-        const value = isLast ? 'next' : valueOf(written, option);
-        if (value === undefined || (value === 'next' && attached.includes(option))) continue;
-        if (value === 'next') following ??= words.next();
-        const held = value === 'next' ? following : { ...word, start: word.start + value };
-        if (held === undefined) continue;
-        if (!login.includes(option)) hide(before, held.start, held, outSpans);
-        else {
-          const at = before.next(between, held.start, 'between', () => true);
-          if (at + between.length <= held.end) hide(before, at + between.length, held, outSpans);
-        }
+    for (const { from, between } of givenPasswords(written, active)) {
+      if (from === 'next') following ??= words.next();
+      const held = from === 'next' ? following : { ...word, start: word.start + from };
+      if (held === undefined) continue;
+      if (between === undefined) {
+        hide(before, held.start, held, outSpans);
+        continue;
       }
+      const at = before.next(between, held.start, 'between', () => true);
+      if (at + between.length <= held.end) hide(before, at + between.length, held, outSpans);
     }
     if (following !== undefined && OPTIONS_BY_PROGRAM.has(text.slice(following.start, Math.min(following.end, following.start + 80)))) return;
   }
@@ -373,6 +323,23 @@ function collectProgramSpans(before: ReadBefore, outSpans: RedactionSpan[]): voi
   }
 }
 
+/** `npm config set TOKEN secret`, `vault login secret` */
+function collectPlacedSpans(before: ReadBefore, outSpans: RedactionSpan[]): void {
+  const { text } = before.scan;
+  for (const { start, end } of placingProgramsIn(text)) {
+    const reader = new CommandWords(before, start, text.startsWith('.exe', end) ? end + 4 : end);
+    const words: Word[] = [];
+    while (!reader.isKnown('placed')) {
+      const word = reader.next();
+      if (word === undefined) break;
+      words.push(word);
+    }
+    const written = [text.slice(start, end), ...words.map((word) => text.slice(word.start, word.end))];
+    const mayBe = (at: number): boolean => /["']/.test(text[words[at - 1]!.start - 1] ?? '') || mayBePassword(written, at);
+    for (const { at, from } of placedPasswords(written, mayBe)) hide(before, words[at - 1]!.start + from, words[at - 1]!, outSpans);
+  }
+}
+
 function collectNamedOptionSpans(before: ReadBefore, outSpans: RedactionSpan[]): void {
   const { scan } = before;
   const { text } = scan;
@@ -385,16 +352,17 @@ function collectNamedOptionSpans(before: ReadBefore, outSpans: RedactionSpan[]):
     const dashes = /^--?(?=[A-Za-z])/.exec(text.slice(start, start + 3))?.[0].length;
     if (dashes === undefined) continue;
     const name = text.slice(start + dashes, nameEnd);
-    const strength = nameStrength(name);
+    const strength = strengthOfOption(name);
     if (strength === undefined) continue;
-    const word = new CommandWords(before, start, nameEnd).next();
+    const nextLine = /(?:^|\n|\\n)[ \t]*-[ \t]+\\*["']?$/.test(text.slice(Math.max(0, start - 200), start)) ? matchEnd(LISTED_LINES_RE, text, nameEnd) : -1;
+    const word = (nextLine === -1 ? new CommandWords(before, start, nameEnd) : new CommandWords(before, nextLine, nextLine)).next();
     if (word === undefined || word.end <= word.start) continue;
     const content = text.slice(word.start, word.end);
     // `unknown options "--password", "--host"`
-    if (/^--?[A-Za-z]/.test(content)) continue;
+    if (looksLikeOption(content) || isNoPassword(() => namingProgramBefore(text, start), name, content)) continue;
     const isQuoted = /["']/.test(text[word.start - 1] ?? '');
     if (!isQuoted) {
-      if (/^[-<>([{|]/.test(content) || STANDS_FOR_VALUE_RE.test(content) || startsSentence(text, word.start)) continue;
+      if (/^(?:[<>([{|]|-(?![A-Za-z]))/.test(content) || standsForValue(content) || startsSentence(text, word.start)) continue;
       // `--password   Password of the account`
       if (word.isApart && /^[A-Za-z]+$/.test(content) && /^[ \t][A-Za-z]/.test(text.slice(word.end, word.end + 2))) continue;
       // `docker build --secret id=name,src=file`
@@ -429,6 +397,7 @@ function collectInnerQuotedSpans(scan: TextScan, outSpans: RedactionSpan[]): voi
 export function collectCommandSpans(scan: TextScan, outSpans: RedactionSpan[], code?: ShellCode): void {
   const before = new ReadBefore(scan, code);
   collectProgramSpans(before, outSpans);
+  collectPlacedSpans(before, outSpans);
   collectNamedOptionSpans(before, outSpans);
   collectInnerQuotedSpans(scan, outSpans);
 }

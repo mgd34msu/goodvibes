@@ -806,7 +806,10 @@ export function isV4GoodVibesWorktreePath(
  * v3 `~/.goodvibes/worktrees/*` remains strictly refused.
  */
 export function assertNotGoodVibesProductHome(resolvedPath: string, label = 'path'): void {
-  const realPath = resolveRealOrParent(resolvedPath);
+  assertNotInProductHome(resolvedPath, resolveRealOrParent(resolvedPath), label);
+}
+
+function assertNotInProductHome(resolvedPath: string, realPath: string, label: string): void {
   const candidates = [...new Set<string>([stripTrailingSeparators(resolvedPath), stripTrailingSeparators(realPath)])];
   const homes = listGoodVibesProductHomes().map(stripTrailingSeparators);
   // Almost every path is somewhere else, and this is asked many times for each reply.
@@ -908,9 +911,8 @@ export function assertSafeNewWorkspaceDir(rawPath: string, label = 'workspace pa
   const abs = resolve(rawPath);
   const absNorm = stripTrailingSeparators(abs);
   const realNorm = assertNotForbiddenSystemCwd(rawPath, label);
-  for (const candidate of new Set([absNorm, realNorm])) {
-    assertNotGoodVibesProductHome(candidate, label);
-  }
+  assertNotInProductHome(realNorm, realNorm, label);
+  if (absNorm !== realNorm) assertNotGoodVibesProductHome(absNorm, label);
   return realNorm;
 }
 

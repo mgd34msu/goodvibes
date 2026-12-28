@@ -1,13 +1,22 @@
 /** Which folders in `/home` are the home of an account, and which are another place for a person's files, such as a drive. */
-import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { CLOSED_HOME_SUBPATHS, isPathAtOrInside, isPathEqual } from './paths.ts';
 import { LINUXBREW_FOLDER } from './program-folders.ts';
 
+const ACCOUNTS = '/etc/passwd';
+/** The homes in it, and what tells whether it is still the same list: every command asks for them. */
+let accounts: { readonly state: string; readonly homes: readonly string[] } | undefined;
+
 /** The list of accounts. One that comes from a server isn't in it, nor is a person's on a Mac. */
 function homesOfAccounts(): readonly string[] {
   try {
-    return readFileSync('/etc/passwd', 'utf8').split('\n').flatMap((line) => line.split(':')[5] ?? []).filter((home) => home.startsWith('/'));
+    const { ino, size, mtimeMs, ctimeMs } = statSync(ACCOUNTS);
+    const state = `${ino} ${size} ${mtimeMs} ${ctimeMs}`;
+    if (accounts?.state !== state) {
+      accounts = { state, homes: readFileSync(ACCOUNTS, 'utf8').split('\n').flatMap((line) => line.split(':')[5] ?? []).filter((home) => home.startsWith('/')) };
+    }
+    return accounts.homes;
   } catch {
     return [];
   }

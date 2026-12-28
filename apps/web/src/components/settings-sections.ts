@@ -1,3 +1,4 @@
+import type { SavedRule } from '@goodvibes/client-runtime';
 import type { KeyPlace } from '@goodvibes/contracts';
 import type { KeyHold } from '@goodvibes/contracts/key-hold';
 import type { ProviderAccess, ProviderSetting } from '@goodvibes/contracts/provider-settings';
@@ -117,21 +118,17 @@ export interface ProviderEntry {
   readonly isConnection?: boolean | undefined;
 }
 
-export interface PolicyRuleEntry {
+export interface PolicyRuleEntry extends SavedRule {
   readonly id: string;
-  readonly scope: string;
   readonly toolName: string;
   readonly action: string;
-  readonly commandPrefix?: string | undefined;
-  readonly pathPrefix?: string | undefined;
-  readonly covers?: string | undefined;
-  readonly host?: string | undefined;
 }
 
 export interface NeverRunEntry {
   readonly id: string;
   readonly pattern: string;
-  readonly label?: string | undefined;
+  /** What the person wrote beside it. */
+  readonly note?: string | undefined;
   readonly builtIn?: boolean | undefined;
 }
 

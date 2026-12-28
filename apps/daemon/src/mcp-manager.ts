@@ -14,7 +14,6 @@ import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeServiceBaseUrl, ensurePrivateSafeTmpCwd, isRestrictedHost, resolveSafeServiceDestination, sessionFolder } from '@goodvibes/sandbox';
 import { isUnresolvedSecretRefValue, type EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
-  containsOneUseSecretRef,
   containsSecretReference,
   createMcpAutonomousElicitationHandler,
   discoverProtectedResourceMetadata,
@@ -115,9 +114,6 @@ const PLAIN_HTTP_URL_RE = /^https?:\/\//i;
 export function valueContainsMcpSecretRef(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed) return false;
-  if (containsOneUseSecretRef(trimmed)) {
-    return true;
-  }
   if (containsSecretReference(trimmed)) {
     return true;
   }
@@ -795,8 +791,6 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   const mcpElicitationHandler = createMcpAutonomousElicitationHandler({
     getPermissionMode: () => resolveEffectivePermissionMode(activeMcpToolCallStorage.getStore()?.sessionId),
     getActiveToolArgs: () => activeMcpToolCallStorage.getStore()?.args,
-    secretRefStore: daemon.execution?.secretRefStore,
-    getSessionId: () => activeMcpToolCallStorage.getStore()?.sessionId,
     personSurface: {
       collectsFields: false,
       prompt: async (req) => {

@@ -1,5 +1,5 @@
 import {
-  closeSync, constants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, renameSync, rmdirSync, symlinkSync, unlinkSync,
+  closeSync, constants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, symlinkSync, unlinkSync,
   type BigIntStats,
 } from 'node:fs';
 import { copyFile } from 'node:fs/promises';
@@ -14,7 +14,8 @@ import { exchangePaths, renameIfFree } from './exchange-paths.ts';
 import type { ClosedNames, LandlockRights } from './git-steps.ts';
 import { GIVES_GROUP, makePipe, openPlace } from './held-folder.ts';
 import { bytesOf, DONE, errorNumber, isSame, lettersOf, listenIn, NO, PLACE, PLACE_OF_FILE, statOf, textOf, umaskHere } from './library-questions.ts';
-import { isInOneOf, isStrictlyInOneOf } from './paths.ts';
+import { type Lock, makeStore, storesOnOtherDisks } from './other-disks.ts';
+import { isInOneOf, isPathAtOrInside, isStrictlyInOneOf } from './paths.ts';
 import { keptLibrary, libraryFor } from './preloaded.ts';
 import { readProcesses, stillRunning, type SeenProcess } from './processes.ts';
 
@@ -31,7 +32,10 @@ import { readProcesses, stillRunning, type SeenProcess } from './processes.ts';
  *
  * A new file, folder or pipe comes from a store that the launcher fills before the command begins: these have rights already, and
  * keep them under any name. So the command does the rest without asking, and programs that load no library can use them too. When
- * the store is empty, or on another disk, it is made as it is anywhere, and opened here each time.
+ * the store is empty, it is made as it is anywhere, and opened here each time. A project on another disk gets a store there
+ * (`other-disks.ts`).
+ *
+ * For programs that load no library, a second process asks, but only where they are likely to need it (`placesSeenTo`).
  */
 
 /** What the command may do. */
@@ -40,7 +44,27 @@ export interface RightsBeside extends LandlockRights {
   readonly seen: ReadonlyMap<string, ClosedNames>;
   /** Folders above its own ones, such as `/`. It may only see what lies in them. */
   readonly above: ReadonlySet<string>;
+  /** Where it starts. */
+  readonly cwd: string;
+  readonly home: string;
 }
+
+/**
+ * Where programs that load no library are seen to when they start (`beside-watch.h`), from the folders with something closed in
+ * them: in such a folder itself (`=`), and in the whole project (`+`) if it has one or lies in one. Not everywhere, because it
+ * makes them slower.
+ */
+export function placesSeenTo(held: Iterable<string>, { cwd, home }: { readonly cwd: string; readonly home: string }): readonly string[] {
+  const isAboveHome = (folder: string): boolean => isPathAtOrInside(home, folder);
+  return [...new Set([...held].map((folder) => {
+    if (!isAboveHome(folder) && isPathAtOrInside(cwd, folder)) return `+${folder}`;
+    return !isAboveHome(cwd) && isPathAtOrInside(folder, cwd) ? `+${cwd}` : `=${folder}`;
+  }))].sort();
+}
+
+/** Whether a program that starts in this folder is one of them. */
+export const isSeenToIn = (folder: string, places: readonly string[]): boolean =>
+  places.some((place) => (place.startsWith('+') ? isPathAtOrInside(folder, place.slice(1)) : folder === place.slice(1)));
 
 /** What the command needs to be able to ask. */
 export interface HelpBeside {
@@ -49,8 +73,8 @@ export interface HelpBeside {
   readonly text: string;
   readonly readable: readonly string[];
   readonly writable: readonly string[];
-  /** What the launcher has to put into the store: it is quicker there, and nobody else waits for it. */
-  readonly store: { readonly at: string; readonly files: number; readonly folders: number; readonly pipes: number } | null;
+  /** What the launcher has to put into each store: it is quicker there, and nobody else waits for it. */
+  readonly stores: readonly { readonly at: string; readonly files: number; readonly folders: number; readonly pipes: number }[];
 }
 
 /** What the two folders of a command for this are called: for the questions, and with the store. */
@@ -74,7 +98,11 @@ const ALWAYS = (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0) | 0o20000
 /** That has been seen to. */
 const SEEN_TO = constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
 
-const failed = (name: 'EEXIST' | 'ENOENT' | 'EXDEV', errno: number): Error => Object.assign(new Error(name), { errno });
+const FOLDER_TO_READ = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0) | ALWAYS;
+/** What is moved from one folder to another before others get their turn. */
+const MOVED_AT_ONCE = 100;
+
+const failed = (name: 'EEXIST' | 'ENOENT' | 'ENOTDIR' | 'ENOTEMPTY' | 'EXDEV', errno: number): Error => Object.assign(new Error(name), { errno });
 const isTaken = (): Error => failed('EEXIST', 17);
 
 const withEnd = (letters: string): Buffer => bytesOf(`${letters}\0`);
@@ -84,6 +112,7 @@ interface Calls {
   readonly send: (socket: number, answer: number, opened: number | undefined) => void;
   /** Whether a program has this file open to write to it. */
   readonly isWrittenTo: (fd: number) => boolean;
+  readonly lock: Lock;
 }
 
 function callsOf(library: string): Calls {
@@ -92,6 +121,7 @@ function callsOf(library: string): Calls {
     socket: { args: [i32, i32, i32], returns: i32 },
     sendmsg: { args: [i32, pointer, i32], returns: i64 },
     fcntl: { args: [i32, i32, i32], returns: i32 },
+    flock: { args: [i32, i32], returns: i32 },
   });
   // A local one that sends each answer as a whole, isn't given on, and never waits.
   const from = symbols.socket(1, 2 | 0o2000000 | 0o4000, 0);
@@ -123,6 +153,7 @@ function callsOf(library: string): Calls {
       if (isFree) symbols.fcntl(fd, setLease, none);
       return !isFree;
     },
+    lock: (fd, how) => symbols.flock(fd, how) === 0,
   };
 }
 
@@ -187,11 +218,36 @@ async function lookAtEnded(): Promise<void> {
   const seen = await readProcesses().catch(() => []);
   for (const [questions, one] of unsure) {
     one.running = seen.filter(({ variables }) => variables.includes(questions.asked));
-    if (one.running.length > 0) continue;
-    ended.delete(questions);
+    if (one.running.length > 0 || !ended.delete(questions)) continue;
     questions.close();
     one.whenOver();
   }
+}
+
+/** Files, folders and pipes that have their rights and wait for a name, all on one disk. */
+interface Store {
+  readonly at: string;
+  readonly fd: number;
+  readonly disk: string;
+  readonly left: Record<Kind, string[]>;
+  /** Takes it away, if nobody else does. */
+  readonly end?: (() => void) | undefined;
+}
+/** One of them. */
+interface Next {
+  readonly store: Store;
+  readonly own: string;
+  readonly path: string;
+  readonly id: string;
+}
+
+/** The same disk can be mounted twice, and nothing can be moved from one mount to the other. */
+const diskOf = (fd: number): string => `${fstatSync(fd).dev} ${/^mnt_id:.*/m.exec(readFileSync(`/proc/self/fdinfo/${fd}`, 'utf8'))?.[0]}`;
+
+function openStore(at: string, end?: () => void): Store {
+  const names = (kind: Kind, count: number): string[] => Array.from({ length: count }, (_, i) => `${kind}${i}`);
+  const fd = openSync(at, PLACE);
+  return { at, fd, disk: diskOf(fd), left: { f: names('f', IN_STORE.files), d: names('d', IN_STORE.folders), p: names('p', IN_STORE.pipes) }, end };
 }
 
 /** The questions of the programs of one command. */
@@ -200,9 +256,7 @@ export class BesideClosed {
   readonly asked: string;
   isOver = false;
   private here: number | undefined;
-  private store: number | undefined;
-  private readonly storeDisk: bigint | undefined;
-  private readonly left: Record<Kind, string[]>;
+  private readonly stores: readonly Store[];
   /** The folders that are about names. */
   private readonly known: ReadonlySet<string>;
   /** Those of them that have been opened. */
@@ -227,13 +281,16 @@ export class BesideClosed {
     for (const name of [BESIDE, STORE]) mkdirSync(join(dir, name), { mode: 0o700 });
     this.stop = listenIn(join(dir, BESIDE), (name, question) => void this.answer(name, question));
     this.here = openSync(join(dir, BESIDE), PLACE);
-    this.store = openSync(join(dir, STORE), PLACE);
-    const { dev } = fstatSync(this.store, { bigint: true });
-    if (tops.some((top) => statOf(lettersOf(top))?.dev === dev)) {
-      this.storeDisk = dev;
-      const names = (kind: Kind, count: number): string[] => Array.from({ length: count }, (_, i) => `${kind}${i}`);
-      this.left = { f: names('f', IN_STORE.files), d: names('d', IN_STORE.folders), p: names('p', IN_STORE.pipes) };
-    } else this.left = { f: [], d: [], p: [] };
+    const { dev } = lstatSync(join(dir, STORE));
+    const isUsed = tops.some((top) => Number(statOf(lettersOf(top))?.dev) === dev);
+    const others = storesOnOtherDisks([...rights.held.keys()].filter((folder) => known.has(folder)), [dir]);
+    this.stores = [
+      ...(isUsed ? [openStore(join(dir, STORE))] : []),
+      ...others.flatMap((place) => {
+        const made = makeStore(place, calls.lock);
+        return made ? [openStore(made.at, made.end)] : [];
+      }),
+    ];
   }
 
   /**
@@ -249,9 +306,10 @@ export class BesideClosed {
     const library = keptLibrary(home, 'beside-closed', libraryFor(forX64, forArm64));
     const calls = library === null ? null : loadCalls();
     if (library === null || calls === null) return null;
-    let text = `${library}\n${join(dir, BESIDE)}\n${gits.join(':')}`;
+    let text = `${library}\n${gits.join(':')}\n${join(dir, BESIDE)}`;
     const above = [...rights.above].filter((folder) => !known.has(folder) && !folder.includes('\n')).map((folder) => (folder === '/' ? folder : `${folder}/`));
-    for (const top of [...tops, ...above]) if (Buffer.byteLength(text) + Buffer.byteLength(top) < LONGEST_TEXT) text += `\n${top}`;
+    const places = placesSeenTo([...rights.held.keys()].filter((folder) => known.has(folder)), rights).filter((place) => !place.includes('\n'));
+    for (const top of [...tops, ...above, ...places]) if (Buffer.byteLength(text) + Buffer.byteLength(top) < LONGEST_TEXT) text += `\n${top}`;
     const questions = new BesideClosed(dir, rights, repositories, known, tops, calls);
     return {
       questions,
@@ -260,7 +318,7 @@ export class BesideClosed {
         text,
         readable: [dirname(library)],
         writable: [join(dir, BESIDE)],
-        store: questions.storeDisk === undefined ? null : { at: join(dir, STORE), ...IN_STORE },
+        stores: questions.stores.map(({ at }) => ({ at, ...IN_STORE })),
       },
     };
   }
@@ -331,7 +389,14 @@ export class BesideClosed {
         case 'rename': {
           const to = at(second);
           if (!to || to.closed) return null;
-          if (what === 'rename') return this.rename(place, to, flags);
+          if (what === 'rename') {
+            const from = statOf(place.at);
+            if (!from) throw failed('ENOENT', 2);
+            // What the command may do in such a folder comes from the one it lies in, and would stay behind there.
+            const isMoved = from.isDirectory() && place.folder.rights === 'given' && to.folder.rights !== 'given' && (flags & ~ONLY_IF_FREE) === 0;
+            if (isMoved) return (later = this.moveFolder(place, from, to, flags));
+            return this.rename(place, from, to, flags);
+          }
           linkSync(bytesOf(place.at), bytesOf(to.at));
           return true;
         }
@@ -475,31 +540,36 @@ export class BesideClosed {
     }
   }
 
-  /** What comes next in the store. None once it is empty, or if the launcher could not fill it. */
-  private next(kind: Kind, isProgram = false): { readonly own: string; readonly path: string; readonly id: string } | undefined {
-    const [own] = this.left[kind];
-    if (this.store === undefined || own === undefined || (kind === 'f' && !isProgram && this.left.f.length <= FOR_PROGRAMS)) return undefined;
-    const path = `/proc/self/fd/${this.store}/${own}`;
+  /** What comes next in the store on this disk. None once it is empty, or if the launcher could not fill it. */
+  private next(kind: Kind, disk: string, isProgram = false): Next | undefined {
+    const store = this.stores.find((one) => one.disk === disk);
+    const [own] = store?.left[kind] ?? [];
+    if (this.isOver || store === undefined || own === undefined || (kind === 'f' && !isProgram && store.left.f.length <= FOR_PROGRAMS)) return undefined;
+    const path = `/proc/self/fd/${store.fd}/${own}`;
     const st = statOf(path);
-    if (st) return { own, path, id: idOf(st) };
-    this.left[kind].length = 0;
+    if (st) return { store, own, path, id: idOf(st) };
+    store.left[kind].length = 0;
     return undefined;
+  }
+
+  /** The same for something that is made in this folder. */
+  private nextIn(folder: Entered, kind: Kind, mode: number): Next | undefined {
+    return folder.rights === 'given' || this.stores.length === 0 ? undefined : this.next(kind, diskOf(folder.fd), isStartable(mode));
   }
 
   /**
    * Gives something from the store a name, with these permissions. False where there is nothing left of it, or it can't go
    * there. What is new in some folders gets a group or rights from them, and where Landlock knows the folder, it has all it needs.
    */
-  private take(kind: Kind, { folder, name, at }: Place, mode: number): boolean {
-    const next = folder.rights === 'given' ? undefined : this.next(kind, isStartable(mode));
-    if (!next || this.store === undefined) return false;
-    const { own, path, id } = next;
+  private take(kind: Kind, { folder, name, at }: Place, mode: number, next = this.nextIn(folder, kind, mode)): boolean {
+    if (!next) return false;
+    const { store, own, path, id } = next;
     const above = onlyRights(`/proc/self/fd/${folder.fd}/.`);
-    if (!above || (above.mode & GIVES_GROUP) !== 0 || BigInt(above.dev) !== this.storeDisk) return false;
+    if (!above || (above.mode & GIVES_GROUP) !== 0) return false;
     setWholeMode(path, mode);
     touch(path);
-    if (renameIfFree(this.store, withEnd(own), folder.fd, withEnd(name))) {
-      this.left[kind].shift();
+    if (renameIfFree(store.fd, withEnd(own), folder.fd, withEnd(name))) {
+      store.left[kind].shift();
       this.keeping.add(id);
       return true;
     }
@@ -511,11 +581,11 @@ export class BesideClosed {
   private makeFile(place: Place, flags: number, mode: number, umask: number): number {
     const how = (flags & ~(SEEN_TO | constants.O_TRUNC)) | ALWAYS;
     const rights = mode & ~umask & 0o777;
-    const next = place.folder.rights === 'given' ? undefined : this.next('f', isStartable(rights));
+    const next = this.nextIn(place.folder, 'f', rights);
     const own = next && openSync(next.path, how);
     try {
       // It is open already, because these permissions need not let its owner write to it.
-      if (own !== undefined && this.take('f', place, rights)) return own;
+      if (own !== undefined && this.take('f', place, rights, next)) return own;
     } catch (err) {
       if (own !== undefined) closeSync(own);
       throw err;
@@ -564,14 +634,56 @@ export class BesideClosed {
     return true;
   }
 
-  private rename(from: Place, to: Place, flags: number): true | null {
-    const what = statOf(from.at);
-    if (!what) throw failed('ENOENT', 2);
-    // What the command may do in such a folder comes from the one it lies in, and stays behind there. Told that it is another
-    // drive, programs copy it.
-    if (what.isDirectory() && from.folder.rights === 'given' && to.folder.rights !== 'given') throw failed('EXDEV', 18);
+  /**
+   * A folder from the store takes the name, or an empty one there that has rights, and gets all that is in the other one. Where
+   * that can't be, everything in it is asked for, as in a new one when there is nothing left in the store.
+   */
+  private async moveFolder(from: Place, what: BigIntStats, to: Place, flags: number): Promise<true | null> {
+    const old = statOf(to.at);
+    if (old && flags === ONLY_IF_FREE) throw isTaken();
+    if (old && !old.isDirectory()) throw failed('ENOTDIR', 20);
+    if (old && readdirSync(bytesOf(to.at)).length > 0) throw failed('ENOTEMPTY', 39);
+    if ((what.mode & 0o700n) !== 0o700n) return this.rename(from, what, to, flags);
+    const source = openSync(bytesOf(from.at), FOLDER_TO_READ);
+    let made: number | undefined;
+    try {
+      if (diskOf(source) !== diskOf(to.folder.fd)) throw failed('EXDEV', 18);
+      if (!(old ? this.hasRights(to, old) : this.take('d', to, 0o700))) return this.rename(from, what, to, flags);
+      made = openSync(bytesOf(to.at), FOLDER_TO_READ);
+      const moved: Buffer[] = [];
+      try {
+        carryWhole(source, made, what);
+        while (!isRemoved(from.at)) {
+          for (const name of readdirSync(`/proc/self/fd/${source}`, 'latin1')) {
+            const text = withEnd(name);
+            if (renameIfFree(source, text, made, text)) moved.push(text);
+            else if (statOf(`/proc/self/fd/${source}/${name}`)) throw failed('EXDEV', 18);
+            if (moved.length % MOVED_AT_ONCE === 0) await new Promise((resolve) => { setImmediate(resolve); });
+          }
+        }
+      } catch {
+        // One of the folders in it that is closed to its owner can't go to another folder.
+        for (const text of moved) renameIfFree(made, text, source, text);
+        if (!old && isRemoved(to.at)) this.forget(fstatSync(made, { bigint: true }));
+        return this.rename(from, what, to, flags);
+      }
+      // Its content has just changed, which is not what a program finds that has moved it.
+      carryWhole(source, made, what);
+      return true;
+    } finally {
+      closeSync(source);
+      if (made !== undefined) closeSync(made);
+    }
+  }
+
+  /** Whether the command can do everything in this folder, which lies in one that has something closed in it. */
+  private hasRights({ folder, name }: Place, what: BigIntStats): boolean {
     const id = idOf(what);
-    if (from.folder.rights === 'held' && this.rights.writable.has(join(from.folder.path, textOf(from.name))) && !this.made.has(id)) this.keeping.add(id);
+    return this.keeping.has(id) || (folder.rights === 'held' && this.rights.writable.has(join(folder.path, textOf(name))) && !this.made.has(id));
+  }
+
+  private rename(from: Place, what: BigIntStats, to: Place, flags: number): true | null {
+    if (this.hasRights(from, what)) this.keeping.add(idOf(what));
     if (flags === 0) {
       const old = statOf(to.at);
       renameSync(bytesOf(from.at), bytesOf(to.at));
@@ -608,10 +720,10 @@ export class BesideClosed {
       const st = fstatSync(from, { bigint: true });
       // It has had its rights just now, for another program.
       if (this.keeping.has(idOf(st))) return true;
-      if (!st.isFile() || (st.mode & 0o111n) === 0n || st.nlink !== 1n || st.dev !== this.storeDisk || this.calls.isWrittenTo(from)) return null;
-      const next = this.next('f', true);
+      if (!st.isFile() || (st.mode & 0o111n) === 0n || st.nlink !== 1n || this.calls.isWrittenTo(from)) return null;
+      const next = this.next('f', diskOf(from), true);
       if (!next) return null;
-      this.left.f.shift();
+      next.store.left.f.shift();
       unused = next.path;
       await copyFile(`/proc/self/fd/${from}`, next.path, constants.COPYFILE_FICLONE);
       const to = openSync(next.path, constants.O_RDWR | ALWAYS);
@@ -621,7 +733,7 @@ export class BesideClosed {
         closeSync(to);
       }
       // The command can have ended meanwhile, or another program has changed the file or replaced it.
-      if (this.store === undefined) return null;
+      if (this.isOver) return null;
       const [now, there] = [fstatSync(from, { bigint: true }), statOf(place.at)];
       if (there && !isSame(there, st)) return this.keeping.has(idOf(there)) || null;
       if (!there || now.mtimeNs !== st.mtimeNs || now.size !== st.size || this.calls.isWrittenTo(from)) return null;
@@ -631,22 +743,25 @@ export class BesideClosed {
       return true;
     } finally {
       closeSync(from);
-      if (unused !== undefined && this.store !== undefined) unlinkSync(unused);
+      if (unused !== undefined && !this.isOver) unlinkSync(unused);
     }
   }
 
   /** Once the command has ended. `whenOver` comes later, when nothing runs any more that could ask. */
   finish(whenOver: () => void): void {
     ended.set(this, { whenOver, running: [] });
+    // One can lie in a project, where it is seen.
+    if (this.stores.some(({ end }) => end)) void lookAtEnded();
     lookLater();
   }
 
   close(): void {
     this.isOver = true;
     this.stop();
-    for (const fd of [...this.opened.values(), this.here, this.store]) if (fd !== undefined) closeSync(fd);
+    for (const fd of [...this.opened.values(), this.here, ...this.stores.map((store) => store.fd)]) if (fd !== undefined) closeSync(fd);
+    for (const { end } of this.stores) end?.();
     this.opened.clear();
-    this.here = this.store = undefined;
+    this.here = undefined;
   }
 }
 
@@ -661,6 +776,17 @@ const isName = (name: string): boolean => name !== '' && name !== '.' && name !=
 const plain = (name: string): string => name.normalize('NFKD').toLowerCase();
 
 const idOf = ({ dev, ino }: BigIntStats): string => `${dev}:${ino}`;
+
+/** Removes a folder. False if there is something in it. */
+function isRemoved(letters: string): boolean {
+  try {
+    rmdirSync(bytesOf(letters));
+    return true;
+  } catch (err) {
+    if (errorNumber(err) === 39) return false;
+    throw err;
+  }
+}
 
 function openHere(path: string): number {
   if (!lstatSync(path, { throwIfNoEntry: false })) throw failed('ENOENT', 2);

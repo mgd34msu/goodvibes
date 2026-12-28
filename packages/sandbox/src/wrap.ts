@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readlinkSync, statSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
 import {
   ContainmentUnavailableError,
@@ -14,17 +14,18 @@ import {
   type SandboxBackend,
 } from './backends.ts';
 import { browserHome } from './browser-home.ts';
+import { libraryForCalledGit, withFirst } from './called-git.ts';
 import { databaseMounts } from './database-sockets.ts';
 import { missingLinks, type ForGit } from './git-box.ts';
 import { globalSettings } from './global-settings.ts';
-import { closedAmongFiles, gitForClosedFiles, withFirst } from './git-closed-files.ts';
+import { closedAmongFiles, gitForClosedFiles } from './git-closed-files.ts';
 import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-finds-settings.ts';
 import { closedGitSettings, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
 import { buildLandlockWrappedCommand, submoduleLines } from './landlock.ts';
 import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
 import { setUpLfsHooks } from './lfs-hooks.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
-import { CommandFile } from './long-command.ts';
+import { CommandFile, type RunFromFile } from './long-command.ts';
 import { withCheckedMounts } from './mount-check.ts';
 import {
   behindShell, detectMountHelper, type EarlyStart, helperList, helperStart, mountArgs, mountsOf, type Mount, submoduleText,
@@ -79,7 +80,7 @@ import {
 } from './resource-limits.ts';
 import { foldersOfPerson, linksToFolders, noteOnTaken, sessionMounts, sharedTmp } from './session-folder.ts';
 import { sshSettingsMounts } from './ssh-settings.ts';
-import { closedIn, closedInOther, closedNamesIn, freeGitFolder, gitAccessFor, gitFolderView, type GitFolder, ownWorktreeIn, settingsFileOf, type Submodule, worktreesOf } from './worktree-git.ts';
+import { closedByMounts, closedIn, closedInOther, closedNamesIn, freeGitFolder, gitAccessFor, gitFolderView, type GitFolder, ownWorktreeIn, settingsFileOf, type Submodule, worktreesOf } from './worktree-git.ts';
 import { openWorktrees, rightsOfWorktrees, WorktreeCheck, type Worktrees } from './worktree-check.ts';
 
 /** Where bubblewrap shows the program of `isOwnBun`. */
@@ -88,6 +89,8 @@ const OWN_PROGRAM_AT = '/run/goodvibes-program';
 const GIT_SETTINGS_AT = '/run/goodvibes-git';
 /** The same for the folder of `gitForClosedFiles`. */
 const CLOSED_GIT_AT = '/run/goodvibes-closed-files';
+/** The same for the folder of `libraryForCalledGit`. */
+const CALLED_GIT_AT = '/run/goodvibes-called-git';
 /** The same for `serversFolder`. */
 export const GIT_SERVERS_AT = '/run/goodvibes-servers';
 /** The same for the file of `CommandFile`, for a command without a session. */
@@ -228,7 +231,7 @@ function onlyOnce(finish: () => Steps<readonly string[]>): Required<Pick<Wrapped
  */
 export function wrapContainedCommand(argv: Parameters<typeof wrapCommand>[0], options: Parameters<typeof wrapCommand>[1]): WrappedCommand {
   const { settingsFolder } = options;
-  const text = new CommandFile();
+  const text = new CommandFile(options.runFromFile);
   try {
     const { prepared, end } = withKeptFolders(() => wrapCommand(argv, options, text), settingsFolder === undefined ? [] : [settingsFolder]);
     const { finish, ...command } = prepared;
@@ -288,6 +291,8 @@ function wrapCommand(
      * compiled program, its file is shown, also from a folder that is closed. Other commands get the Bun of the computer.
      */
     readonly isOwnBun?: boolean | undefined;
+    /** The last word of `argv` is a script. One that is too long for Linux goes into a file, and this is what runs it from there. */
+    readonly runFromFile?: RunFromFile | undefined;
     /**
      * For the agent's own commands: the folder of `sessionFolder`, which holds what is `/tmp` for them. Unless `cwd` is
      * read-only, they also see and write the home folder and the person's other folders as they are, except for what is
@@ -324,12 +329,11 @@ function wrapCommand(
   const wantSandbox = Boolean(options.useBubblewrap || needsBoundary);
   const { forGit } = options;
   assertIsFolder(options.cwd);
-  if (wantSandbox) {
-    assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
-  }
   const bwrap = wantSandbox ? detectBubblewrapPath() : null;
   const seatbelt = !bwrap && wantSandbox ? detectSeatbeltPath() : null;
   const landlock = !bwrap && !seatbelt && wantSandbox ? detectLandlockBackend() : null;
+  // Where there is a sandbox, this comes later.
+  if (wantSandbox && !bwrap && !seatbelt && !landlock) assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
   const landlockHelper = landlock ? detectLandlockHelper(landlock.abiVersion) : null;
   const ownProgram = options.isOwnBun && IS_COMPILED ? realPlaceOf(process.execPath) : undefined;
   const onHost = options.isOwnBun ? throughOwnBun(argv, process.execPath) : [...argv];
@@ -1100,7 +1104,7 @@ function wrapCommand(
       }
       // Before Linux 5.9, nobody can make a file for the command in a Git folder that is read-only for it. So wherever something
       // is closed in one, the command has a folder of its own in its place there, too.
-      const foldersWithClosed = (git: GitFolder): readonly string[] => [...new Set(closedIn(git).map((path) => dirname(path)))].filter((folder) => pathEntryLstat(folder));
+      const foldersWithClosed = (git: GitFolder): readonly string[] => [...new Set(closedByMounts(git).map((path) => dirname(path)))].filter((folder) => pathEntryLstat(folder));
       const replacedGits = helperForGit?.canMove && !helperForGit.canMake && StandInFolders.areUsable(rawHome)
         ? boundGitFolders.filter((git) => StandInFolders.canLinkTo(rawHome, git.path) && foldersWithClosed(git).every(isOpenFolder)) : [];
       const isGitBound = boundGitFolders.length > 0 || boundSubmodules.length > 0;
@@ -1110,7 +1114,7 @@ function wrapCommand(
       const othersInGit = new Set(replacedGits.flatMap(othersIn).filter(isOpenFolder));
       const foldersInGit = new Set([...replacedGits.flatMap(foldersWithClosed), ...othersInGit]);
       for (const folder of foldersInGit) overlayDirs.set(folder, folder);
-      const closedInGit = [...replacedGits.flatMap(closedIn), ...[...othersInGit].flatMap(closedInOther)];
+      const closedInGit = [...replacedGits.flatMap(closedByMounts), ...[...othersInGit].flatMap(closedInOther)];
       const mountedInGit = new Set([...closedInGit, ...foldersInGit, ...replacedGits.flatMap((git) => [...git.onTheWay, ...othersIn(git)]), ...[...othersInGit].flatMap(closedInWorktree)]);
       const sortedParentOverlays = shallowFirst(overlayDirs.keys(), itself);
       const isDirectChildOfOverlay = (targetPath: string): boolean => overlayDirs.has(dirname(targetPath));
@@ -1369,11 +1373,12 @@ function wrapCommand(
       const gitIdentity = forGit?.settings ? null : gitIdentityFolder(
         realHome, [realCwd, ...addedRwBinds, ...inOpenFolders, ...safeExtraRoPaths, ...around], { asSystemFile: !settingsAreCovered, at: GIT_SETTINGS_AT },
       );
-      const closedGit = gitForClosedFiles(realHome, closedFiles, 'real');
+      const callsGit = closedFiles.size > 0 ? libraryForCalledGit(realHome) : null;
+      const closedGit = gitForClosedFiles(realHome, closedFiles, null, callsGit === null ? null : {});
       const ownSettings = sessionFolder && settingsAreCovered && !forGit?.settings ? globalSettings(gitIdentity, sessionFolder) : null;
       const settingsForGit = forGit?.settings ?? (gitIdentity || ownSettings ? join(GIT_SETTINGS_AT, '0') : null);
       const settingsCover = settingsAreCovered && realHome !== '' ? gitSettingsCover(realHome, settingsForGit) : null;
-      const closedSettings = settingsCover === null ? new Set<string>() : closedGitSettings(realHome);
+      const closedSettings = settingsCover === null ? new Set<string>() : closedGitSettings(realHome, resolveRealOrParent);
       const covers = mountsOf([...postRwRoBinds, ...sensitiveCovers]).map((mount) => {
         if (mount.source !== '/dev/null') return mount;
         const source = closedSettings.has(mount.path) ? settingsCover : null;
@@ -1387,6 +1392,7 @@ function wrapCommand(
         ...(ownSettings ? [{ kind: 'bind', source: ownSettings.folder, path: GIT_SETTINGS_AT, folder: true } as const]
           : gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: GIT_SETTINGS_AT } as const] : []),
         ...(closedGit ? [{ kind: 'ro-bind', source: closedGit, path: CLOSED_GIT_AT } as const] : []),
+        ...(closedGit && callsGit ? [{ kind: 'ro-bind', source: dirname(callsGit), path: CALLED_GIT_AT } as const] : []),
         ...(options.settingsFolder ? [{ kind: 'ro-bind', source: options.settingsFolder, path: '/run/goodvibes-settings' } as const] : []),
         ...(options.serversFolder ? [{ kind: 'ro-bind', source: options.serversFolder, path: GIT_SERVERS_AT } as const] : []),
         ...sshSettingsMounts(realHome),
@@ -1405,7 +1411,7 @@ function wrapCommand(
           return [source, ...[...others, ...byNamedHome].filter((at) => isInOneOf(at, seenCovers) || !hasUncoveredSymlinkAncestor(at))]
             .map((at) => ({ kind, source, path: at }));
         }));
-      const variables: Record<string, string> = ownHome ? {} : { ...browserHome('/tmp') };
+      const variables: Record<string, string> = ownHome ? {} : { ...browserHome('/tmp', rawHome, sessionFolder && join(sessionFolder, 'tmp')) };
 
       const withSubmodules = new Set(boundGitFolders.flatMap((git) => (git.submoduleAt ? [git.path] : [])));
       // Before Linux 5.9, all there is to know about a submodule is in the list, so the helper asks for nothing but to save settings.
@@ -1453,12 +1459,11 @@ function wrapCommand(
       else if (settingsForGit) variables['GIT_CONFIG_SYSTEM'] = settingsForGit;
       if (isOnTwoDisks) variables['GIT_DISCOVERY_ACROSS_FILESYSTEM'] = '1';
       if (options.settingsFolder) for (const name of ['HOME', 'XDG_CONFIG_HOME']) variables[name] = '/run/goodvibes-settings';
-      // A `config.worktree` that isn't there can't be closed, and what is mounted couldn't be deleted along with a worktree.
-      const check = areChecked
-        ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother, texts }) => ((isOwn || isOfAnother) && typeof texts['config.worktree'] === 'string' ? 'all' : 'nothing'), true)
-        : null;
+      const check = areChecked ? new WorktreeCheck(worktrees, () => 'nothing', true) : null;
       if (check) standIns?.watchWorktrees(check);
       else if (worktrees && !options.noOtherPrograms) standIns?.noteWorktreeRights(worktrees.folders, worktrees.rights);
+      // The check does it as well, but not in a folder of the command's own.
+      if (!options.noOtherPrograms) standIns?.takeAwayAtEnd((check ? replacedGits : boundGitFolders).flatMap((git) => git.missing));
       mounts = standIns?.begin(mounts, protectedPaths, helper?.canMove) ?? mounts;
       const networkAndGroup = [
         '--unshare-pid',
@@ -1487,14 +1492,14 @@ function wrapCommand(
               .flatMap(({ kind, source, path }) => withRoot({ path, isReadable: kind === 'ro-bind' && source !== '/dev/null' && source !== settingsCover })),
             // Until the command ends it can only read a new one: which folders are in it and what has to be closed isn't known.
             ...(helper.canMake ? boundGitFolders.flatMap(({ path }) => withRoot({ path, isReadable: true })) : []),
-            ...replacedGits.flatMap((git) => closedIn(git).flatMap((path) => withRoot({ path, isReadable: true }, git.path))),
+            ...replacedGits.flatMap((git) => closedByMounts(git).flatMap((path) => withRoot({ path, isReadable: true }, git.path))),
             ...freeGits.flatMap(({ path, fixed }) => [{ path, isReadable: true, isFree: true }, ...fixed.map((one) => ({ path: one, isReadable: true }))].flatMap((one) => withRoot(one, path))),
           ].filter(({ path }) => pathEntryLstat(path))
         : [];
       const missing = freeGits.flatMap((git) => git.missing.flatMap((path) => withRoot({ path }, git.path)));
       const list = helperList(helper ? mounts : [], closedFolders, watched, sharedCovers, helper?.canMove ? missing : [], helper?.canMake);
       const hasShell = Boolean(options.hasOwnTerminal || (helper?.language === 'bun' && standIns));
-      const command = [...(closedGit ? withFirst(CLOSED_GIT_AT) : []), ...before, ...startOfCommand];
+      const command = [...(closedGit ? withFirst(CLOSED_GIT_AT, callsGit && join(CALLED_GIT_AT, basename(callsGit))) : []), ...before, ...startOfCommand];
       const inSandbox = hasShell ? behindShell(command, Boolean(options.hasOwnTerminal)) : command;
       const start = helper && standIns
         ? helperStart(helper, { before: [bwrap, ...networkAndGroup], variables, file: standIns.keep(list.text), list, watched, cwd: realCwd }, inSandbox)
@@ -1570,7 +1575,7 @@ function wrapCommand(
     const gitCopies = (isAlone && !options.noOtherPrograms) || writableGitFolders.length > 0 || (hasSecondFolders && together.length > 0) || withSubmodules.length > 0 || (worktrees && !options.noOtherPrograms)
       ? StandInFolders.open(rawHome, []) : null;
     const check = worktrees && !options.noOtherPrograms
-      ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother }) => (isOfAnother || (seatbelt && isOwn) ? 'all' : seatbelt ? 'settings' : 'nothing'), Boolean(seatbelt))
+      ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother }) => (isOfAnother || (seatbelt && isOwn) ? 'all' : 'nothing'), Boolean(seatbelt))
       : null;
     if (check) gitCopies?.watchWorktrees(check);
     const decided = hasHelper && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable).map(worktreesOf) : [];
@@ -1594,10 +1599,14 @@ function wrapCommand(
     })), hasSecondFolders ? together : [], gitSettingsFile, openSettings, isAlone);
     const script = ownGit || !needsSettings ? null : gitThatFindsSettings(rawHome, gitSettingsFile, { real: join(realCwd, '.git'), top: realCwd }, openSettings, ownSettings?.beside);
     const otherGit = ownGit ?? (script === null ? undefined : { folder: script, readable: [script], writable: [], env: {}, pushes: [] });
-    const closedGit = gitForClosedFiles(rawHome, closedFiles, !otherGit ? 'real' : ownGit && isAlone ? 'alone' : 'own', isAlone);
+    const effectivePrivateTmpDir = options.privateTmpDir?.trim() || ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+    const callsGit = hasHelper && closedFiles.size > 0 ? libraryForCalledGit(rawHome) : null;
+    const closedGit = gitForClosedFiles(
+      rawHome, closedFiles, otherGit ? { folder: otherGit.folder, isAlone: Boolean(ownGit) && isAlone } : null, isAlone || callsGit ? { tmp: effectivePrivateTmpDir } : null,
+    );
     const firstGit = closedGit === null
       ? otherGit
-      : { folder: closedGit, writable: [], env: {}, pushes: [], ...otherGit, readable: [...(otherGit?.readable ?? []), closedGit] };
+      : { folder: closedGit, writable: [], env: {}, pushes: [], ...otherGit, readable: [...(otherGit?.readable ?? []), closedGit, ...(callsGit ? [dirname(callsGit)] : [])] };
     const gitCommand = firstGit && {
       ...firstGit,
       env: forGit ? { ...firstGit.env, [GIT_FOLDER_VARIABLE]: firstGit.folder } : firstGit.env,
@@ -1607,9 +1616,8 @@ function wrapCommand(
     const settingsCover = hasHelper && realHome !== '' ? gitSettingsCover(realHome, gitSettingsFile === '/dev/null' ? null : gitSettingsFile, ownSettings?.beside) : null;
     const named = ownProgram ? throughOwnBun(argv, ownProgram) : argv;
     const namedGit = closedGit ?? ownGit?.folder;
-    const effectivePrivateTmpDir = options.privateTmpDir?.trim() || ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
     const command = text.startOf(namedGit === undefined ? named : withNamedGits(named, { folder: namedGit }), { folder: effectivePrivateTmpDir });
-    const start = closedGit ? [...withFirst(closedGit), ...before] : before;
+    const start = closedGit ? [...withFirst(closedGit, callsGit), ...before] : before;
     gitCopies?.begin([], [], true);
     const shared = hasHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
     const release = {
@@ -1682,7 +1690,7 @@ function wrapCommand(
             ...args,
             '--',
             ...seatbeltStart(options.isCheckedCwd ? realCwd : undefined, {
-              GIT_CONFIG_GLOBAL: gitSettingsFile, ...(ownHome ? {} : browserHome(effectivePrivateTmpDir)), ...gitCommand?.env, ...inTmp?.env,
+              GIT_CONFIG_GLOBAL: gitSettingsFile, ...(ownHome ? {} : browserHome(effectivePrivateTmpDir, rawHome, effectivePrivateTmpDir)), ...gitCommand?.env, ...inTmp?.env,
             }, gitCommand?.folder, seatbeltRoFiles),
             ...start,
             ...command,
@@ -1704,6 +1712,7 @@ function wrapCommand(
     }
     if (landlock) {
       const notToChange: FoldersNotToChange[] = [];
+      const gitPaths = new Set([...gitFolders, ...submodules].map((git) => git.path));
       const cmd = buildLandlockWrappedCommand(command, {
         launcherPath: landlock.launcherPath,
         abiVersion: landlock.abiVersion,
@@ -1722,7 +1731,7 @@ function wrapCommand(
         helper: landlockHelper,
         beside: isAlone && !options.noOtherPrograms
           ? (rights) => gitCopies?.helpBesideClosed(
-              rawHome, rights, new Set([...gitFolders, ...submodules].map((git) => git.path)), namedGit === undefined ? [] : [...new Set([namedGit, ...(otherGit ? [otherGit.folder] : [])])],
+              rawHome, rights, gitPaths, namedGit === undefined ? [] : [...new Set([namedGit, ...(otherGit ? [otherGit.folder] : [])])],
             ) ?? null
           : undefined,
         // What a Git can't change in its own folder is told by `git-steps.ts`.
@@ -1736,6 +1745,7 @@ function wrapCommand(
         gitSettings,
         questions: questions === undefined ? undefined : new Map(withSubmodules.map((git) => [git.path, questions] as const)),
         shared,
+        repositories: gitPaths,
         extraRwBinds: options.extraRwBinds,
         ownFolders,
         ownHome,

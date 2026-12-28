@@ -118,7 +118,9 @@ export const DESCRIBE_DOM_ACTIVATION_HELPER = `
     }
     const parentLabel = el.closest && el.closest('label');
     if (parentLabel && parentLabel.textContent) pushPart(parentLabel.textContent);
-    const visText = (el.innerText || el.textContent || '');
+    // What is written in a field for rich text is not what the field does.
+    const isRichField = el.isContentEditable === true && !(el.parentElement && el.parentElement.isContentEditable);
+    const visText = isRichField ? '' : (el.innerText || el.textContent || '');
     if (visText) pushPart(visText);
     const valAttr = el.getAttribute && el.getAttribute('value');
     if (valAttr) pushPart(valAttr);
@@ -777,7 +779,7 @@ export function buildPageNetworkGuardScript(params: { readonly blockWebSockets: 
 
 /**
  * Evaluate a CDP `Fetch.requestPaused` URL against the browser SSRF/metadata network guard.
- * Allows `about:blank`, `data:`, and `blob:` browser-internal loads; blocks all other non-HTTP(S)
+ * Allows `about:blank`, `about:srcdoc`, `data:`, and `blob:` browser-internal loads; blocks all other non-HTTP(S)
  * schemes (`file:`, `ftp:`, etc.) and validates every HTTP(S)/WS(S) URL against `resolveUrl`.
  */
 export async function evaluateCdpInterceptedRequest(
@@ -785,7 +787,7 @@ export async function evaluateCdpInterceptedRequest(
   resolveUrl: (url: string) => Promise<URL>,
 ): Promise<{ readonly allowed: boolean; readonly reason?: string | undefined }> {
   const trimmed = rawUrl.trim();
-  if (trimmed === 'about:blank' || trimmed.startsWith('data:')) {
+  if (trimmed === 'about:blank' || trimmed === 'about:srcdoc' || trimmed.startsWith('data:')) {
     return { allowed: true };
   }
   if (trimmed.startsWith('blob:')) {
@@ -854,7 +856,6 @@ export interface BrowserFailureRemediationResult {
 }
 
 export const MAX_REDIRECTS = 5;
-export const MAX_OPEN_PAGES = 50;
 
 export interface BrowserTaintLedgerPort {
   recordRead(sessionId: string, surface: string, origin: string, text: string): unknown;

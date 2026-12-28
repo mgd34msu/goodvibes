@@ -39,7 +39,7 @@ const BRIGHTNESS_APART = 33_003;
 const WITH_LOSSES = 33_004;
 const JPEG_2000: ReadonlySet<number> = new Set([34_712, BRIGHTNESS_APART, WITH_LOSSES, 33_005]);
 /** The second is that of cameras. */
-const JPEG_XL: ReadonlySet<number> = new Set([50_002, 52_546]);
+export const JPEG_XL: ReadonlySet<number> = new Set([50_002, 52_546]);
 const WEBP: ReadonlySet<number> = new Set([50_001, 34_927]);
 const LERC = 34_887;
 /** How a part in LERC is compressed once more. */

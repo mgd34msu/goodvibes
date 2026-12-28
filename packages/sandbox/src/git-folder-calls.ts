@@ -1,0 +1,251 @@
+/**
+ * What a command does in a Git folder besides making, moving and deleting files and folders. The kernel takes all of that folder for
+ * read-only there, so the helper of `mount-helper.ts` answers these calls too: the permissions, owner, times, length and attributes
+ * of a file, by its path or through one that is only open to be read, pipes and sockets, files without a name (O_TMPFILE), and
+ * whether something can be written to. A program that has made a file itself has it open from the helper, and needs none of this.
+ */
+
+/** The calls, all of which are the helper's in such a folder. `utimensat` without a path belongs to them. */
+export const REST_IN_GIT: readonly string[] = [
+  'fchmod', 'fchown', 'fsetxattr', 'fremovexattr', 'chown', 'lchown', 'fchownat', 'truncate', 'utime', 'utimes', 'futimesat', 'setxattr', 'lsetxattr',
+  'removexattr', 'lremovexattr', 'mknod', 'mknodat', 'bind',
+];
+/** Those that ask whether a file may be written to, and which argument says what is asked. */
+export const MAY_WRITE: Readonly<Record<string, number>> = { access: 1, faccessat: 2, faccessat2: 2 };
+
+const NAMES = [...REST_IN_GIT, ...Object.keys(MAY_WRITE)].join(' ');
+
+/** It is read when one of these is first called. What else is needed is in `mount-helper.ts` and `tree-answers.ts`. */
+export const PERL_REST_IN_GIT = String.raw`
+sub act_on_rest {
+  my ($number, @given) = @_;
+  my ($call) = grep { ($n{$_} // -1) == $number } qw(${NAMES}) or return;
+  my $here = 0xffffff9c;
+  my $is_link = $call =~ s/\Al//;
+  my ($folder, $at, @more) = $call =~ /at2?\z/ ? @given : ($here, @given);
+  my $open = $call =~ /\Af(?:ch(?:mod|own)|\w+xattr)\z/ ? $at : undef;
+  if (defined $open) { $at = path_of_open($open) // return }
+  my $what = $call =~ s/\Af|at2?\z//gr;
+  return name_socket_there(@given) if $what eq 'bind';
+  return make_other($folder, $at, @more) if $what eq 'mknod';
+  return is_writable($folder, $at, $more[0]) if $what eq 'access';
+  $is_link ||= $call eq 'fchownat' && $more[2] & 0x100;
+  if ($what eq 'chmod') { my $mode = $more[0] & 07777; return change($folder, $at, sub { chmod $mode, $_[0] }, 0, $open) }
+  if ($what eq 'chown') { return change($folder, $at, sub { syscall($n{fchownat}, -100, $_[0], @more[0, 1], $_[1] ? 0x100 : 0) == 0 }, $is_link, $open) }
+  if ($what eq 'truncate') { return change($folder, $at, sub { syscall($n{truncate}, $_[0], $more[0]) == 0 }) }
+  if ($what =~ /\Autime/) {
+    my $times = 0;
+    if ($more[0]) {
+      my @moments = unpack 'q4', memory($more[0], $what eq 'utime' ? 16 : 32) // return 14;
+      $times = $what eq 'utime' ? pack 'q4', $moments[0], 0, $moments[1], 0 : pack 'q4', $moments[0], $moments[1] * 1000, $moments[2], $moments[3] * 1000;
+    }
+    return change($folder, $at, sub { syscall($n{utimensat}, -100, $_[0], $times, 0) == 0 });
+  }
+  my $name = text_at($more[0]) // return 14;
+  return change($folder, $at, sub { syscall($n{$_[1] ? "l$what" : $what}, $_[0], $name) == 0 }, $is_link, $open) if $what eq 'removexattr';
+  # 7: too long.
+  return 7 if $more[2] > 65536;
+  my $value = $more[2] ? memory(@more[1, 2]) // return 14 : '';
+  return change($folder, $at, sub { syscall($n{$_[1] ? "l$what" : $what}, $_[0], $name, $value, $more[2] + 0, $more[3] + 0) == 0 }, $is_link, $open);
+}
+# The path of something that the program has open, for "text_at".
+sub path_of_open {
+  my $path = readlink("/proc/$asker/fd/" . ($_[0] & 0xffffffff)) // return;
+  return ord $path == 47 ? \$path : undef;
+}
+sub is_same_file { my ($one, $other) = @_; my @s = stat $one; my @t = stat $other; return @s && @t && $s[0] == $t[0] && $s[1] == $t[1] }
+sub may_make { my ($f, $is_closed) = @_; return $f->{git} && !$is_closed && !defined $f->{trees} && !($f->{in_trees} && is_shut($f)) }
+# A pipe, a socket or an empty file.
+sub make_other {
+  my ($folder, $at, $mode, $device) = @_;
+  my ($f, $name, $is_closed) = place_of($folder, $at) or return;
+  return if !may_make($f, $is_closed) || is_only_its_own($f, $name);
+  my $was = umask umask_of();
+  my $error = syscall($n{mknodat}, -100, "$f->{real}/$name", $mode + 0, $device + 0) == 0 ? 0 : $! + 0;
+  umask $was;
+  return $error;
+}
+sub name_socket_there {
+  my ($number, $at, $length) = @_;
+  $length &= 0xffffffff;
+  return if $length < 4 || $length > 110;
+  my $address = memory($at, $length) // return;
+  # A name that isn't in any folder begins with a zero.
+  return unless unpack('S', $address) == 1 && ord substr $address, 2;
+  my $path = unpack 'Z*', substr $address, 2;
+  my ($f, $name, $is_closed) = place_of(0xffffff9c, \$path) or return;
+  return unless may_make($f, $is_closed);
+  $address = pack 'S Z*', 1, "$f->{real}/$name";
+  return if length $address > 110;
+  # The same socket as the command has it.
+  my $process = syscall($n{pidfd_open}, $asker, 0x80);
+  if ($process < 0) {
+    open my $status, '<', "/proc/$asker/status" or return;
+    my ($whole) = map { /^Tgid:\s*(\d+)/ } <$status>;
+    $process = syscall($n{pidfd_open}, $whole + 0, 0);
+    return if $process < 0;
+  }
+  push @opened, $process;
+  my $socket = syscall($n{pidfd_getfd}, $process, ($number & 0xffffffff) + 0, 0);
+  return if $socket < 0;
+  push @opened, $socket;
+  my $was = umask umask_of();
+  my $error = syscall($n{bind}, $socket, $address, length $address) == 0 ? 0 : $! + 0;
+  umask $was;
+  return $error;
+}
+# A Git folder by its own path, and not by that of something in it.
+sub git_at {
+  my ($folder, $at) = @_;
+  my $path = text_at($at) // return;
+  $folder &= 0xffffffff;
+  my $start = ord $path == 47 ? '' : readlink("/proc/$asker/" . ($folder == 0xffffff9c ? 'cwd' : "fd/$folder")) // return;
+  my $open = open_in($view, "$start/$path") // return;
+  my @s = stat "/proc/self/fd/$open";
+  my $f = $known{$s[1]};
+  return $f && $f->{git} && !$f->{free} && !$f->{is_copy} && $f->{disk} == $s[0] && may_make($f) && is_at_home() ? $f : undef;
+}
+sub is_writable {
+  my ($folder, $at, $mode) = @_;
+  my $path;
+  if (my $git = git_at($folder, $at)) { $path = $git->{real} }
+  else {
+    my ($f, $name, $is_closed) = place_of($folder, $at) or return;
+    return unless may_make($f, $is_closed);
+    $path = "$f->{real}/$name";
+  }
+  return syscall($n{faccessat}, -100, $path, $mode & 7) == 0 ? 0 : $! + 0;
+}
+# A file without a name in a folder, which "name_nameless" can give one.
+sub make_nameless {
+  my ($id, $folder, $at, $flags, $mode) = @_;
+  my $f = git_at($folder, $at) or return;
+  my $was = umask umask_of();
+  my $open = syscall($n{openat}, -100, $f->{real}, $flags & ~$n{nofollow} | 0x80000, ($mode || 0) + 0);
+  my $error = $! + 0;
+  umask $was;
+  return $error if $open < 0;
+  my $value = hand_over($id, $open, $flags);
+  return defined $value ? (0, $value) : ();
+}
+# Returns nothing if this is no file without a name.
+sub name_nameless {
+  my ($folder, $at, $to_folder, $to_at, $flags) = @_;
+  my $open;
+  if ($flags & 0x1000 && (text_at($at) // '/') eq '') { $open = $folder & 0xffffffff }
+  elsif ($flags & 0x400 && (text_at($at) // '') =~ $OPEN_BY_PATH) { $open = $1 }
+  else { return }
+  my ($f, $name, $is_closed) = place_of($to_folder, $to_at) or return;
+  return if !may_make($f, $is_closed) || is_only_its_own($f, $name);
+  return syscall($n{linkat}, -100, "/proc/$asker/fd/$open", -100, "$f->{real}/$name", 0x400) == 0 ? 0 : $! + 0;
+}
+`;
+
+/** The same for a helper in JavaScript, sub by sub. */
+export const BUN_REST_IN_GIT = String.raw`
+const restInGit = new Map(${JSON.stringify(NAMES.split(' '))}.flatMap((name) => (n[name] === undefined ? [] : [[n[name], name]])));
+const actOnRest = (number, given) => {
+  const name = restInGit.get(number);
+  if (name === undefined) return;
+  let isLink = name.startsWith("l");
+  const own = isLink ? name.slice(1) : name;
+  let [folder, at, ...more] = /at2?$/.test(own) ? given : [0xffffff9cn, ...given];
+  const low = (i) => Number(more[i] & 0xffffffffn);
+  const open = /^f(?:chmod|chown|\w+xattr)$/.test(own) ? at : undefined;
+  if (open !== undefined) { at = pathOfOpen(open); if (at === undefined) return; }
+  const what = own.replace(/^f/, "").replace(/at2?$/, "");
+  if (what === "bind") return nameSocketThere(given[0], given[1], Number(given[2] & 0xffffffffn));
+  if (what === "mknod") return makeOther(folder, at, low(0), low(1));
+  if (what === "access") return isWritable(folder, at, low(0));
+  if (own === "fchownat" && low(2) & 0x100) isLink = true;
+  if (what === "chmod") return change(folder, at, (path) => does("chmod", path, low(0) & 0o7777), false, open);
+  if (what === "chown") return change(folder, at, (path, isOne) => does("fchownat", -100, path, low(0), low(1), isOne ? 0x100 : 0), isLink, open);
+  if (what === "truncate") return change(folder, at, (path) => does("truncate", path, Number(BigInt.asIntN(64, more[0]))));
+  if (what.startsWith("utime")) {
+    let times = 0;
+    if (more[0]) {
+      const text = memory(more[0], what === "utime" ? 16 : 32);
+      if (!text) return 14;
+      const moment = (i) => text.readBigInt64LE(8 * i);
+      times = new BigInt64Array(what === "utime" ? [moment(0), 0n, moment(1), 0n] : [moment(0), moment(1) * 1000n, moment(2), moment(3) * 1000n]);
+    }
+    return change(folder, at, (path) => does("utimensat", -100, path, times, 0));
+  }
+  const attribute = textAt(more[0]);
+  if (attribute === null) return 14;
+  if (what === "removexattr") return change(folder, at, (path, isOne) => does(isOne ? "lremovexattr" : what, path, attribute), isLink, open);
+  const size = Number(more[2]);
+  // 7: too long.
+  if (size > 65536) return 7;
+  const value = size ? memory(more[1], size) : Buffer.alloc(1);
+  return value ? change(folder, at, (path, isOne) => does(isOne ? "lsetxattr" : what, path, attribute, value, size, low(3)), isLink, open) : 14;
+};
+// The path of something that the program has open, for textAt.
+const pathOfOpen = (open) => { const path = readlink("/proc/" + asker + "/fd/" + (open & 0xffffffffn)); return path?.startsWith("/") ? path : undefined; };
+const isSameFile = (one, other) => { const [s, t] = [stat(one), stat(other)]; return Boolean(s && t && isSame(s, t)); };
+const mayMake = (f, isClosed) => Boolean(f.isGit) && !isClosed && f.trees === undefined && !(f.inTrees && isShut(f));
+// A pipe, a socket or an empty file.
+const makeOther = (folder, at, mode, device) => {
+  const found = placeOf(folder, at);
+  if (!found || !mayMake(found[0], found[2]) || isOnlyItsOwn(found[0], found[1])) return;
+  return withItsUmask(() => (does("mknodat", -100, found[0].real + "/" + found[1], mode, device) ? 0 : error));
+};
+const withItsUmask = (act) => {
+  const was = call("umask", umaskOf());
+  const result = act();
+  call("umask", was);
+  return result;
+};
+const nameSocketThere = (number, at, length) => {
+  const address = length < 4 || length > 110 ? null : memory(at, length);
+  // A name that isn't in any folder begins with a zero.
+  if (address?.readUInt16LE(0) !== 1 || !address[2]) return;
+  const end = address.indexOf(0, 2);
+  const found = placeOf(0xffffff9cn, address.toString("latin1", 2, end < 0 ? length : end));
+  if (!found || !mayMake(found[0], found[2])) return;
+  const text = Buffer.from("\x01\0" + found[0].real + "/" + found[1] + "\0", "latin1");
+  if (text.length > 110) return;
+  // The same socket as the command has it.
+  let whose = call("pidfd_open", asker, 0x80);
+  if (whose < 0) whose = call("pidfd_open", Number(/^Tgid:\s*(\d+)/m.exec(readText("/proc/" + asker + "/status") ?? "")?.[1] ?? 0), 0);
+  if (whose < 0) return;
+  opened.push(whose);
+  const socket = call("pidfd_getfd", whose, Number(number & 0xffffffffn), 0);
+  if (socket < 0) return;
+  opened.push(socket);
+  return withItsUmask(() => (does("bind", socket, text, text.length) ? 0 : error));
+};
+// A Git folder by its own path, and not by that of something in it.
+const gitAt = (given, at) => {
+  const path = textAt(at);
+  if (path === null) return;
+  const folder = Number(BigInt.asIntN(32, given));
+  const start = path.startsWith("/") ? "" : readlink("/proc/" + asker + (folder === -100 ? "/cwd" : "/fd/" + folder));
+  const open = start === null ? -1 : openIn(view, start + "/" + path);
+  const s = open < 0 ? null : stat("/proc/self/fd/" + open);
+  const f = s ? known.get(folderKey(s)) : undefined;
+  return f?.isGit && !f.isFree && !f.isCopy && mayMake(f, false) && isAtHome() ? f : undefined;
+};
+const isWritable = (folder, at, mode) => {
+  const git = gitAt(folder, at);
+  const found = git ? undefined : placeOf(folder, at);
+  if (!git && !(found && mayMake(found[0], found[2]))) return;
+  return does("faccessat", -100, git ? git.real : found[0].real + "/" + found[1], mode & 7) ? 0 : error;
+};
+// A file without a name in a folder, which nameNameless can give one.
+const makeNameless = (id, folder, at, flags, mode) => {
+  const f = gitAt(folder, at);
+  if (!f) return;
+  const open = withItsUmask(() => call("openat", -100, f.real, (flags & ~n.nofollow) | 0x80000, mode));
+  return open < 0 ? error : handOver(id, open, flags);
+};
+// Returns nothing if this is no file without a name.
+const nameNameless = (folder, at, toFolder, toAt, flags) => {
+  const path = flags & 0x1400 ? textAt(at) : null;
+  const open = path === null ? undefined : path === "" ? (flags & 0x1000 ? folder & 0xffffffffn : undefined) : flags & 0x400 ? OPEN_BY_PATH.exec(path)?.[1] : undefined;
+  if (open === undefined) return;
+  const found = placeOf(toFolder, toAt);
+  if (!found || !mayMake(found[0], found[2]) || isOnlyItsOwn(found[0], found[1])) return;
+  return does("linkat", -100, "/proc/" + asker + "/fd/" + open, -100, found[0].real + "/" + found[1], 0x400) ? 0 : error;
+};
+`;

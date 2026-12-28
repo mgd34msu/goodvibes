@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
 import { HEADLESS_PROFILES } from './browser-home.ts';
+import { ancestorChain } from './fs-safety.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
 import { sandboxNameOf } from './mac-families.ts';
@@ -166,7 +167,7 @@ const socketRules = (what: 'allow' | 'deny', folders: readonly string[]): readon
  * What can be closed of the worktrees of a repository, apart from the command's own one, before it is known what the command
  * does with them (see `worktree-check.ts` for the rest). Of one whose files the command can't change, only what Git writes
  * there from another worktree is open: when a branch gets another name, old history is cleared, or it is locked. `HEAD` can't
- * be closed for that, so `KeptWorktree` looks after what is in it. Of the others, the settings stay as they are, but can be
+ * be closed for that, so `KeptWorktree` looks after what is in it. Of the others, `commondir` stays as it is, but can be
  * deleted together with the worktree.
  */
 function worktreeRules(worktrees: readonly KnownWorktree[]): readonly string[] {
@@ -178,8 +179,8 @@ function worktreeRules(worktrees: readonly KnownWorktree[]): readonly string[] {
           `(allow file-write* (literal "${path}/HEAD") (literal "${path}/HEAD.lock") (literal "${path}/locked") (subpath "${path}/logs") (subpath "${path}/refs"))`,
           `(deny file-write-unlink (literal "${path}/logs") (literal "${path}/refs"))`,
         ]
-      : ['create', 'data'].map((what) => `(deny file-write-${what} (literal "${path}/commondir") (literal "${path}/config.worktree"))`)))),
-    ...denyInAnySpelling(others.flatMap(({ folder, isOfAnother }) => (isOfAnother ? [] : ['commondir', 'config.worktree'].map((name) => join(folder, name)))), 'file-write-create'),
+      : ['create', 'data'].map((what) => `(deny file-write-${what} (literal "${path}/commondir"))`)))),
+    ...denyInAnySpelling(others.flatMap(({ folder, isOfAnother }) => (isOfAnother ? [] : [join(folder, 'commondir')])), 'file-write-create'),
   ];
 }
 
@@ -727,6 +728,8 @@ export function buildSeatbeltRules(
   /** Programs look at every folder above one to find its real path. */
   const wayTo = (escaped: string): string =>
     `(allow file-read-metadata ${[1, 2, 3, 4].map((up) => `(literal "${resolve(escaped, '../'.repeat(up))}")`).join(' ')})`;
+  /** Bun lists every folder above the one it is in, and runs no script when it may not. That tells the names in them and nothing else. */
+  const above = [...new Set([...cwdVariants, ...ownFolderVariants].flatMap((folder) => ancestorChain(dirname(folder))))].map(escapeSbplString);
 
   const rules = [
     '(version 1)',
@@ -749,7 +752,9 @@ export function buildSeatbeltRules(
     '(allow pseudo-tty)',
     '(allow system-fsctl)',
     '(allow system-sched)',
-    '(allow signal (target same-sandbox))',
+    // Each command has a sandbox of its own, and there is no rule for those of a session. A later one has to end what an earlier one has
+    // left running, such as a server that holds a port.
+    '(allow signal)',
     '(allow file-ioctl)',
     '(allow file-map-executable)',
     '(allow user-preference-read)',
@@ -759,6 +764,7 @@ export function buildSeatbeltRules(
     '(allow file-read-metadata)',
     `(allow file-read* ${readAllowExpr})`,
     ...productHomeDenyReadRules,
+    `(allow file-read-metadata file-read-data ${above.map((p) => `(literal "${p}")`).join(' ')})`,
     ...worktreeReadCarveOut,
     // Git takes a worktree for left over when it can't see that its files are there, and deletes what it keeps for it. This
     // file only says where that is.

@@ -1,5 +1,6 @@
 import { constants, existsSync, readlinkSync, realpathSync } from 'node:fs';
 import { runBackendSyncProbe } from './backends.ts';
+import { MAY_WRITE, REST_IN_GIT } from './git-folder-calls.ts';
 import { BUN_HELPER, BUN_START, HELPER, PERL_HELPER, PERL_WATCHER } from './mount-helper.ts';
 
 /** One thing a command sees in its sandbox. */
@@ -112,9 +113,10 @@ const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
   x64: {
     arch: 0xc000003e,
     numbers: {
-      read: 0, write: 1, open: 2, close: 3, lseek: 8, rt_sigaction: 13, rt_sigprocmask: 14, ioctl: 16, socket: 41, sendmsg: 46, recvmsg: 47, bind: 49, socketpair: 53, clone: 56, execve: 59, wait4: 61,
-      kill: 62, fcntl: 72, flock: 73, truncate: 76, ftruncate: 77, chdir: 80, fchdir: 81, rename: 82, mkdir: 83, rmdir: 84, creat: 85, link: 86, unlink: 87, symlink: 88, chmod: 90, fchmod: 91, fchown: 93, umask: 95, setpgid: 109, getppid: 110, getpgid: 121,
-      capset: 126, rt_sigqueueinfo: 129, mknod: 133, prctl: 157, mount: 165, umount2: 166, fsetxattr: 190, fgetxattr: 193, llistxattr: 195, flistxattr: 196, fremovexattr: 199, getdents64: 217, clock_gettime: 228, exit_group: 231, inotify_add_watch: 254, openat: 257, mkdirat: 258, mknodat: 259, newfstatat: 262, unlinkat: 263,
+      read: 0, write: 1, open: 2, close: 3, lseek: 8, rt_sigaction: 13, rt_sigprocmask: 14, ioctl: 16, access: 21, socket: 41, sendmsg: 46, recvmsg: 47, bind: 49, socketpair: 53, clone: 56, execve: 59, wait4: 61,
+      kill: 62, fcntl: 72, flock: 73, truncate: 76, ftruncate: 77, chdir: 80, fchdir: 81, rename: 82, mkdir: 83, rmdir: 84, creat: 85, link: 86, unlink: 87, symlink: 88, chmod: 90, fchmod: 91, chown: 92, fchown: 93, lchown: 94, umask: 95, setpgid: 109, getppid: 110, getpgid: 121,
+      capset: 126, rt_sigqueueinfo: 129, utime: 132, mknod: 133, prctl: 157, mount: 165, umount2: 166, setxattr: 188, lsetxattr: 189, fsetxattr: 190, fgetxattr: 193, llistxattr: 195, flistxattr: 196, removexattr: 197, lremovexattr: 198, fremovexattr: 199,
+      getdents64: 217, clock_gettime: 228, exit_group: 231, utimes: 235, inotify_add_watch: 254, openat: 257, mkdirat: 258, mknodat: 259, fchownat: 260, futimesat: 261, newfstatat: 262, unlinkat: 263,
       renameat: 264, linkat: 265, symlinkat: 266, readlinkat: 267, fchmodat: 268, faccessat: 269, ppoll: 271, unshare: 272, utimensat: 280, signalfd4: 289, eventfd2: 290, dup3: 292, pipe2: 293,
       inotify_init1: 294, prlimit64: 302, setns: 308, process_vm_readv: 310, renameat2: 316, seccomp: 317, memfd_create: 319, execveat: 322, copy_file_range: 326, statx: 332,
     },
@@ -122,8 +124,8 @@ const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
   arm64: {
     arch: 0xc00000b7,
     numbers: {
-      fsetxattr: 7, fgetxattr: 10, llistxattr: 12, flistxattr: 13, fremovexattr: 16, eventfd2: 19, dup3: 24, fcntl: 25, inotify_init1: 26, inotify_add_watch: 27, ioctl: 29, flock: 32, mknodat: 33, mkdirat: 34, unlinkat: 35, symlinkat: 36, linkat: 37, renameat: 38, umount2: 39, mount: 40,
-      truncate: 45, ftruncate: 46, faccessat: 48, chdir: 49, fchdir: 50, fchmod: 52, fchmodat: 53, fchown: 55, openat: 56, close: 57, pipe2: 59, getdents64: 61, lseek: 62, read: 63, write: 64, ppoll: 73, signalfd4: 74, readlinkat: 78, newfstatat: 79, utimensat: 88,
+      setxattr: 5, lsetxattr: 6, fsetxattr: 7, fgetxattr: 10, llistxattr: 12, flistxattr: 13, removexattr: 14, lremovexattr: 15, fremovexattr: 16, eventfd2: 19, dup3: 24, fcntl: 25, inotify_init1: 26, inotify_add_watch: 27, ioctl: 29, flock: 32, mknodat: 33, mkdirat: 34, unlinkat: 35, symlinkat: 36, linkat: 37, renameat: 38, umount2: 39, mount: 40,
+      truncate: 45, ftruncate: 46, faccessat: 48, chdir: 49, fchdir: 50, fchmod: 52, fchmodat: 53, fchownat: 54, fchown: 55, openat: 56, close: 57, pipe2: 59, getdents64: 61, lseek: 62, read: 63, write: 64, ppoll: 73, signalfd4: 74, readlinkat: 78, newfstatat: 79, utimensat: 88,
       capset: 91, exit_group: 94, unshare: 97, clock_gettime: 113, kill: 129, rt_sigaction: 134, rt_sigprocmask: 135, rt_sigqueueinfo: 138, setpgid: 154, getpgid: 155, umask: 166, prctl: 167, getppid: 173, socket: 198, socketpair: 199, bind: 200,
       sendmsg: 211, recvmsg: 212, clone: 220, execve: 221, wait4: 260, prlimit64: 261, setns: 268, process_vm_readv: 270, renameat2: 276, seccomp: 277, memfd_create: 279, execveat: 281, copy_file_range: 285, statx: 291,
     },
@@ -131,7 +133,7 @@ const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
 };
 /** The same on every kind of processor. */
 const NEW_CALLS: Readonly<Record<string, number>> = {
-  pidfd_send_signal: 424, open_tree: 428, move_mount: 429, pidfd_open: 434, close_range: 436, openat2: 437, pidfd_getfd: 438, mount_setattr: 442, landlock_create_ruleset: 444, landlock_add_rule: 445,
+  pidfd_send_signal: 424, open_tree: 428, move_mount: 429, pidfd_open: 434, close_range: 436, openat2: 437, pidfd_getfd: 438, faccessat2: 439, mount_setattr: 442, landlock_create_ruleset: 444, landlock_add_rule: 445,
   landlock_restrict_self: 446, fchmodat2: 452,
 };
 
@@ -145,13 +147,17 @@ const MAKE_FOLDER = ['mkdir', 'mkdirat'];
 /** For a folder that is read-only for the command. Of the calls that open a file, only the ones that may make it. */
 const MAKE = [...MAKE_FOLDER, 'creat', 'openat2'];
 const CHANGE_MODE = ['chmod', 'fchmodat', 'fchmodat2'];
-/** Says when a file was changed. Without a path it is for one that is open, and the kernel lets the command do that itself. */
+/** Says when a file was changed. */
 const CHANGE_TIMES = 'utimensat';
 /** For another process. Programs send one to a thread of their own all the time, with other calls. */
 const SEND_SIGNAL = ['kill', 'rt_sigqueueinfo', 'pidfd_send_signal'];
 const OPEN: Readonly<Record<string, number>> = { open: 1, openat: 2 };
 /** Opens a path only to refer to it. */
 const O_PATH = 0o10000000;
+/** Makes a file, one without a name as well. */
+const MAKES = constants.O_CREAT | 0o20000000;
+/** What is asked with the calls of `MAY_WRITE`. */
+const TO_WRITE = 2;
 
 const [LOAD, IF_EQUAL, IF_SET, RETURN] = [0x20, 0x15, 0x45, 0x06];
 const [ALLOW, ASK] = [0x7fff0000, 0x7fc00000];
@@ -165,11 +171,10 @@ function filterFor({ arch, numbers }: Calls, names: readonly string[], openFlags
   const steps: number[][] = [[LOAD, 0, 0, 4], [IF_EQUAL, 1, 0, arch], [RETURN, 0, 0, ALLOW], [LOAD, 0, 0, 0]];
   for (const name of names) {
     const number = all[name];
-    if (number !== undefined && name !== CHANGE_TIMES) steps.push([IF_EQUAL, 0, 1, number], [RETURN, 0, 0, ASK]);
-  }
-  if (names.includes(CHANGE_TIMES)) {
-    // The second argument leads to the path, and has two halves.
-    steps.push([IF_EQUAL, 0, 6, all[CHANGE_TIMES] ?? -1], [LOAD, 0, 0, 24], [IF_EQUAL, 0, 2, 0], [LOAD, 0, 0, 28], [IF_EQUAL, 1, 0, 0], [RETURN, 0, 0, ASK], [RETURN, 0, 0, ALLOW]);
+    if (number === undefined) continue;
+    const mode = MAY_WRITE[name];
+    if (mode === undefined) steps.push([IF_EQUAL, 0, 1, number], [RETURN, 0, 0, ASK]);
+    else steps.push([IF_EQUAL, 0, 4, number], [LOAD, 0, 0, 16 + 8 * mode], [IF_SET, 0, 1, TO_WRITE], [RETURN, 0, 0, ASK], [RETURN, 0, 0, ALLOW]);
   }
   for (const [name, flags] of openFlags ? Object.entries(OPEN) : []) {
     const number = all[name];
@@ -233,15 +238,15 @@ const firstMounts = (): readonly string[] =>
 /** What stays the same for every command: the arguments before `list`, and the ones after `cwd` for each filter. */
 interface Fixed {
   readonly before: readonly string[];
-  readonly after: Readonly<Record<'linking' | 'making' | 'moving' | 'opening' | 'placing' | 'writing', readonly string[]>>;
+  readonly after: Readonly<Record<'making' | 'moving' | 'placing' | 'writing',readonly string[]>>;
 }
 
 function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
   const rights = ['CAP_SYS_ADMIN', 'CAP_SETPCAP', 'CAP_SYS_CHROOT', 'CAP_SYS_PTRACE'].flatMap((right) => ['--cap-add', right]);
   const numbers = numbersOf(calls);
   const program = language === 'perl' ? PERL_WATCHER : BUN_HELPER;
-  const making = [...LEAVE_OR_MOVE, ...MAKE, ...MAKE_POINTER, ...CHANGE_MODE, CHANGE_TIMES];
-  const writes = constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR;
+  const making = [...LEAVE_OR_MOVE, ...MAKE, ...LINK, ...MAKE_POINTER, ...CHANGE_MODE, CHANGE_TIMES, ...REST_IN_GIT, ...Object.keys(MAY_WRITE)];
+  const writes = MAKES | constants.O_WRONLY | constants.O_RDWR;
   return {
     before: [
       ...firstMounts(),
@@ -256,16 +261,14 @@ function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
       ...(language === 'perl' ? [PERL, '-e', PERL_HELPER, '--'] : [BUN_AT, '-e', BUN_START, '--']),
     ],
     after: {
-      linking: [numbers, filterFor(calls, [...making, ...LINK], constants.O_CREAT), program],
-      making: [numbers, filterFor(calls, making, constants.O_CREAT), program],
+      making: [numbers, filterFor(calls, making, MAKES), program],
       moving: [numbers, filterFor(calls, [...LEAVE_OR_MOVE, ...LINK], 0), program],
-      // The new settings of a repository are beside the copy of the old ones, and a program can open them more than once.
-      opening: [numbers, filterFor(calls, making, writes), program],
       // For a folder of the project, or a Git folder, where files can't be made for a command: at least folders are made right
       // there, or refused.
       placing: [numbers, filterFor(calls, [...LEAVE_OR_MOVE, ...LINK, ...MAKE_FOLDER], 0), program],
-      // Whatever changes something in the Git folder of a submodule can be what it is first used for.
-      writing: [numbers, filterFor(calls, [...making, ...LINK], writes), program],
+      // The new settings of a repository are beside the copy of the old ones, and a program can open them more than once. And
+      // whatever changes something in the Git folder of a submodule can be what it is first used for.
+      writing: [numbers, filterFor(calls, making, writes), program],
     },
   };
 }
@@ -354,7 +357,33 @@ export function helperList(
   missing: ReadonlyArray<Pick<SharedCover, 'path' | 'root'>> = [],
   canMake = true,
 ): HelperList {
-  const toClose = new Set(closed);
+  const standIns = watched.flatMap(({ seenAt, target, standIn }) => (standIn ? [{ seenAt, target, path: standIn.path }] : []));
+  const given = [...standIns.flatMap(({ seenAt, target, path }) => [seenAt, target, path]), ...closed];
+  let made = madeOf.get(mounts);
+  if (!made || made.given.length !== given.length || !made.given.every((path, i) => path === given[i])) {
+    made = { given, ...stepsFor(mounts, new Set(closed), standIns) };
+    madeOf.set(mounts, made);
+  }
+  const system = ['/opt', '/etc'].flatMap((path) => {
+    const source = realPathOf(path);
+    return source === null ? [] : ['ro', real(source), path];
+  });
+  const first = listText([
+    ...watchedParts(watched, canMake),
+    ...shared.flatMap(({ path, root, isReadable, isFree }) => [isFree ? 'first' : isReadable ? 'fixed' : 'hidden', root, path]),
+    ...missing.flatMap(({ path, root }) => ['missing', root, path]),
+  ]);
+  return { text: `${first}${listText(['devices', '', '', ...system])}${made.steps}${made.last}`, watching: Buffer.byteLength(first) };
+}
+
+/** The parts of the list that only depend on this. `StandInFolders` returns the same mounts again when nothing has changed. */
+const madeOf = new WeakMap<readonly Mount[], { readonly given: readonly string[]; readonly steps: string; readonly last: string }>();
+
+function stepsFor(
+  mounts: readonly Mount[],
+  toClose: Set<string>,
+  watched: ReadonlyArray<{ readonly seenAt: string; readonly target: string; readonly path: string }>,
+): { readonly steps: string; readonly last: string } {
   const aboveOthers = new Set<string>();
   for (const { path } of mounts) {
     for (let cut = path.lastIndexOf('/'); cut > 0; cut = path.lastIndexOf('/', cut - 1)) {
@@ -365,8 +394,8 @@ export function helperList(
   }
   // What goes into a folder of the command's own is told by name, and all of it together: the helper opens that folder and the real
   // one only once. The mounts come by depth, so the folder itself is there by then. Not among them are others of these folders.
-  const own = new Map(watched.flatMap(({ seenAt, target, standIn }) => (standIn ? [[seenAt, { target, entries: [] as string[] }] as const] : [])));
-  const standIns = new Set(watched.flatMap(({ standIn }) => standIn?.path ?? []));
+  const own = new Map(watched.map(({ seenAt, target }) => [seenAt, { target, entries: [] as string[] }] as const));
+  const standIns = new Set(watched.map(({ path }) => path));
   const steps: (string | readonly string[])[] = [];
   for (const { kind, source, path } of mounts) {
     if (kind === 'symlink') {
@@ -388,17 +417,7 @@ export function helperList(
     if (entries.length === 0) steps.push(`in\0${real(target)}\0${above}\0`, entries);
     entries.push(`${how}\0${source === `${target}/${name}` ? '' : from}\0${name}\0`);
   }
-  const system = ['/opt', '/etc'].flatMap((path) => {
-    const source = realPathOf(path);
-    return source === null ? [] : ['ro', real(source), path];
-  });
-  const first = listText([
-    ...watchedParts(watched, canMake),
-    ...shared.flatMap(({ path, root, isReadable, isFree }) => [isFree ? 'first' : isReadable ? 'fixed' : 'hidden', root, path]),
-    ...missing.flatMap(({ path, root }) => ['missing', root, path]),
-  ]);
-  const last = listText([...toClose].flatMap((path) => ['closed', '', path]));
-  return { text: `${first}${listText(['devices', '', '', ...system])}${steps.flat().join('')}${last}`, watching: Buffer.byteLength(first) };
+  return { steps: steps.flat().join(''), last: listText([...toClose].flatMap((path) => ['closed', '', path])) };
 }
 
 /**
@@ -433,10 +452,15 @@ export const variableArgs = (variables: Readonly<Record<string, string>>): reado
 export interface EarlyStart {
   /** What starts it. */
   readonly cmd: readonly string[];
+  /** The file with the list of this command's mounts, which the next command for the same places has again. */
+  readonly list: string;
   /** What to write to its input then: what this command has had, for the next one to find the same ready. */
   readonly begin: Uint8Array;
-  /** The same once there is a command, which gets these variables. The command itself has no input. */
-  readonly tell: (env: Readonly<Record<string, string>>) => Uint8Array;
+  /**
+   * The same once there is a command, which gets these variables. The command itself has no input. When nothing in the sandbox runs
+   * any more, `lastWord` stands behind all that was written to both outputs, and behind that the exit code in three digits.
+   */
+  readonly tell: (env: Readonly<Record<string, string>>, lastWord: string) => Uint8Array;
 }
 
 /** What the helper in Perl reads from its input: how long it is, and then all of it. */
@@ -460,20 +484,19 @@ export function helperStart(
   argv: readonly string[],
 ): { readonly cmd: string[]; readonly early: EarlyStart | undefined } {
   const isMaking = watched.some(({ standIn, isInProject, isInGit }) => !standIn || isInProject || isInGit);
-  const isLinking = watched.some(({ standIn }) => standIn);
-  const [isAsked, isOpening] = [watched.some(({ questions }) => questions !== undefined), watched.some(({ settings }) => settings !== undefined)];
-  const kind = !canMake ? (isMaking ? 'placing' : 'moving')
-    : isAsked || (isOpening && isLinking) ? 'writing' : !isMaking ? 'moving' : isLinking ? 'linking' : isOpening ? 'opening' : 'making';
+  const isWriting = watched.some(({ questions, settings }) => questions !== undefined || settings !== undefined);
+  const kind = !canMake ? (isMaking ? 'placing' : 'moving') : isWriting ? 'writing' : isMaking ? 'making' : 'moving';
   const [numbers = '', filter = '', program = ''] = args.after[kind];
   const [listed, watching] = [real(file), String(list.watching)];
   return {
     cmd: [...before, ...variableArgs(variables), ...args.before, listed, watching, HOST_FOLDER, cwd, numbers, filter, program, ...argv],
     early: language === 'bun' ? undefined : {
       cmd: [...before, ...args.before, '', '0', HOST_FOLDER, '/', numbers, '', program],
+      list: listed,
       begin: told([listed]),
-      tell: (env) => {
+      tell: (env, lastWord) => {
         const all = Object.entries({ ...env, ...variables });
-        return told([listed, watching, cwd, filter, String(all.length), ...all.flat(), ...argv]);
+        return told([listed, watching, cwd, lastWord, filter,String(all.length), ...all.flat(), ...argv]);
       },
     },
   };

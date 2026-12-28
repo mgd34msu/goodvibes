@@ -1311,8 +1311,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             ? 'checkpoint'
             : kind === 'sessions'
               ? 'search'
-              : kind === 'permissions' && opts?.initialTab === 'exposure'
-                ? 'exposure'
+              : kind === 'permissions' && (opts?.initialTab === 'exposure' || opts?.initialTab === 'rules')
+                ? opts.initialTab
                 : kind;
         const cmd = slashMap.get(cmdName);
         if (cmd) {

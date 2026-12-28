@@ -1161,6 +1161,20 @@ async function placeBesideRepository(cwd: string, branchName: string, containmen
   return join(dirname(outer), `wt-${name}`);
 }
 
+/** For whoever wants an agent to have a worktree of its own before then. */
+export const NEEDS_FIRST_COMMIT =
+  'This project needs its first commit, because an agent gets a copy of what is committed. Commit the files, then try again.';
+
+/**
+ * Whether anything is committed on the branch that is checked out. Before that, a new worktree has none of the files, and
+ * what is made in it can't be merged.
+ */
+export async function hasFirstCommit(cwd: string, containment?: VcsContainmentOptions): Promise<boolean> {
+  const { exitCode } = await git(cwd, ['rev-parse', '--verify', '-q', 'HEAD'], pickContainment(containment));
+  // Any other number says that Git could not tell.
+  return exitCode !== 1;
+}
+
 export async function createWorktree(input: {
   readonly repoRoot: string;
   readonly branchName: string;

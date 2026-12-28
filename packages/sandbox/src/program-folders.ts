@@ -32,7 +32,8 @@ const MANAGERS: ReadonlyArray<{ readonly env: string; readonly folder: string; r
 
 const real = (path: string): string | null => {
   try {
-    return realpathSync(path);
+    // Most of what is asked for isn't there, and to fail takes longer.
+    return existsSync(path) ? realpathSync(path) : null;
   } catch {
     return null;
   }

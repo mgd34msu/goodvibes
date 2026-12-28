@@ -26,7 +26,7 @@ import {
   REFUSED_BY_POLICY,
   UNLOADED,
 } from './not-running.ts';
-import { nearForms, pathFits, someFits, type FitSteps } from './rule-paths.ts';
+import { nearForms, pathFits, slashesOfCall, someFits, type FitSteps } from './rule-paths.ts';
 import { isBundleAllowedByPolicy, normalizeAllowedPluginsSet } from './status-mappers.ts';
 import {
   capturePluginDirectorySnapshot,
@@ -247,9 +247,15 @@ function parseRegexLiteral(pattern: string, explicitRegexContext?: boolean): Saf
 /** Comparing so many characters takes less than a millisecond. */
 const COMPARISONS_PER_STEP = 65_536;
 
-function* matchGlobPattern(pattern: string, value: string): FitSteps {
-  const normPat = pattern.replaceAll('\\', '/');
-  const normVal = value.replaceAll('\\', '/');
+/** With `isPath`, a backslash in the value is part of a name, except in a path of Windows. A rule can be written with either. */
+function* matchGlobPattern(pattern: string, value: string, isPath = false): FitSteps {
+  const inSlashes = pattern.replaceAll('\\', '/');
+  if (!isPath) return yield* globFits(inSlashes, value.replaceAll('\\', '/'));
+  const path = slashesOfCall(value);
+  return (yield* globFits(inSlashes, path)) || (inSlashes !== pattern && (yield* globFits(pattern, path)));
+}
+
+function* globFits(normPat: string, normVal: string): FitSteps {
   if (normPat === '*' || normPat === '**') return true;
   if (!normPat.includes('*') && !normPat.includes('?')) {
     return normPat === normVal;
@@ -291,6 +297,8 @@ function* matchGlobPattern(pattern: string, value: string): FitSteps {
 interface MatchSingleValueOptions {
   readonly allowRegexLiteral?: boolean | undefined;
   readonly explicitRegexContext?: boolean | undefined;
+  /** The value is the path of a call. */
+  readonly isPath?: boolean | undefined;
 }
 
 function* matchSingleValue(actual: unknown, expected: unknown, opts?: MatchSingleValueOptions): FitSteps {
@@ -309,7 +317,7 @@ function* matchSingleValue(actual: unknown, expected: unknown, opts?: MatchSingl
       if (regexLit) return yield* regexLit.testSteps(actualStr);
     }
     if (expected.includes('*') || expected.includes('?')) {
-      return yield* matchGlobPattern(expected, actualStr);
+      return yield* matchGlobPattern(expected, actualStr, opts?.isPath);
     }
     return actualStr === expected;
   }
@@ -324,7 +332,7 @@ function* matchSingleValue(actual: unknown, expected: unknown, opts?: MatchSingl
       return re !== null && typeof actual === 'string' && (yield* re.testSteps(actual));
     }
     if (typeof expObj['glob'] === 'string') {
-      return typeof actual === 'string' && (yield* matchGlobPattern(expObj['glob'], actual));
+      return typeof actual === 'string' && (yield* matchGlobPattern(expObj['glob'], actual, opts?.isPath));
     }
     if (typeof expObj['includes'] === 'string') {
       return typeof actual === 'string' && actual.includes(expObj['includes']);
@@ -451,7 +459,7 @@ function* predicateSteps(
     return (knownFolders ??= typeof own === 'string' && own.trim() ? [own.trim(), ...(attachedFolders?.() ?? [])] : []);
   };
   const fitsPath = (path: string, expected: unknown): FitSteps =>
-    pathFits(path, expected, folders(), (value, wanted) => matchSingleValue(value, wanted, { allowRegexLiteral: false }));
+    pathFits(path, expected, folders(), (value, wanted) => matchSingleValue(value, wanted, { allowRegexLiteral: false, isPath: true }));
 
   for (const [key, expected] of entries) {
     if (key === 'stage' || key === 'stages') {

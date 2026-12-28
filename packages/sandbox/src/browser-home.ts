@@ -1,15 +1,20 @@
 import { join } from 'node:path';
+import { listOwnProfiles } from './mozilla-profiles.ts';
+
+const FIREFOX = ['.config', 'mozilla', 'firefox'];
 
 /**
  * Where a browser keeps its data when a command starts it: with the command's temporary files. The folder of the person is closed,
  * or their own browser is using it. Without a folder, Firefox and what is made from it doesn't start at all, and one made from
  * Chromium doesn't when it can't write reports about crashes there, not even with a profile of its own. A profile that is named
- * on the command line comes before these.
+ * on the command line comes before these. What is made from Firefox and isn't closed, such as Thunderbird, is led to its own
+ * profiles in `ofPerson`, the home folder. `at` is `tmp` as GoodVibes sees it, when it can write there.
  */
-export function browserHome(tmp: string): Readonly<Record<string, string>> {
+export function browserHome(tmp: string, ofPerson: string, at: string | undefined): Readonly<Record<string, string>> {
+  if (at !== undefined) listOwnProfiles(ofPerson, at, FIREFOX);
   const home = join(tmp, '.config');
   return {
-    MOZ_APP_DATA: join(home, 'mozilla/firefox'),
+    MOZ_APP_DATA: join(tmp, ...FIREFOX),
     MOZ_LOCAL_APP_DATA: join(tmp, '.cache/mozilla/firefox'),
     ...(process.platform === 'darwin'
       // Those made from Chromium know nothing there but this, for the reports (see `HEADLESS_PROFILES` for the rest).

@@ -127,6 +127,30 @@ static inline int is_on(const char *all, const char *name, char *to, const char 
   return 0;
 }
 
+#if defined(__x86_64__)
+enum { THIS_KIND = 62 };
+#else
+enum { THIS_KIND = 183 };
+#endif
+enum { A_PROGRAM = 1, OF_OTHER_KIND = 2, WITHOUT_LIBRARIES = 4 };
+
+/* 0 for a script, and for what can't be read. */
+static inline int kind_of_program(const char *path) {
+  enum { ITS_LOADER = 3 };
+  unsigned long words[128];
+  const unsigned char *head = (const unsigned char *)words;
+  long fd = call(OPENAT, HERE, (long)path, NO_WAIT | NOT_FOR_OTHERS, 0, 0);
+  if (fd < 0) return 0;
+  long length = call(READ, fd, (long)words, sizeof words, 0, 0);
+  call(CLOSE, fd, 0, 0, 0, 0);
+  if (length < 64 || head[0] != 0x7f || head[1] != 'E' || head[2] != 'L' || head[3] != 'F') return 0;
+  /* For Linux, with 64 bits. */
+  if (head[4] != 2 || head[18] != THIS_KIND || head[19] != 0) return A_PROGRAM | OF_OTHER_KIND;
+  size at = words[4], each = head[54], count = head[56];
+  for (; count; count--, at += each) if (at + 4 > (size)length || *(const unsigned *)(head + at) == ITS_LOADER) return A_PROGRAM;
+  return A_PROGRAM | WITHOUT_LIBRARIES;
+}
+
 /* The path of this library, from the environment. */
 static const char *own;
 

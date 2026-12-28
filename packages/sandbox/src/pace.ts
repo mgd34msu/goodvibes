@@ -12,7 +12,8 @@ function goOn(): void {
 export function rest(): Promise<void> {
   return new Promise((resolve) => {
     resting.push(resolve);
-    if (resting.length === 1) setImmediate(goOn);
+    // What answers a request or a timer is still ahead of everything else at the first one, and behind it at the second.
+    if (resting.length === 1) setImmediate(() => setImmediate(goOn));
   });
 }
 

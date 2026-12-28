@@ -61,6 +61,7 @@ import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { useDevServers } from '../lib/use-dev-servers.ts';
 import { useNearPreview } from '../lib/use-near-preview.ts';
+import { useTypedFor } from '../lib/typed-for.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
 import type { WayIn } from '../lib/work-deeplink.ts';
@@ -196,12 +197,14 @@ export function InspectorPanels(props: {
   const steeringNodeIdsRef = useRef<Set<string>>(new Set());
   const [fleetControlBusyById, setFleetControlBusyById] = useState<Record<string, 'pause' | 'resume'>>({});
   const fleetControlBusyRef = useRef<Set<string>>(new Set());
-  const [delegateTitle, setDelegateTitle] = useState('');
-  const [delegatePrompt, setDelegatePrompt] = useState('');
+  // The agent works in the open project, so what is begun for it is only there
+  const agentIn = activeProjectId ?? '';
+  const [delegateTitle, setDelegateTitle] = useTypedFor('typed.fleet.title', agentIn, '');
+  const [delegatePrompt, setDelegatePrompt] = useTypedFor('typed.fleet.task', agentIn, '');
   const [delegateDriver, setDelegateDriver] = usePlaceState<DriverId>('typed.fleet.program', 'native');
-  const [delegateTargetNodeId, setDelegateTargetNodeId] = usePlaceState('typed.fleet.computer', '');
-  const [delegateRequiredCaps, setDelegateRequiredCaps] = useState('');
-  const [delegateFallbackLocal, setDelegateFallbackLocal] = usePlaceState('typed.fleet.mayRunHere', true);
+  const [delegateTargetNodeId, setDelegateTargetNodeId] = useTypedFor('typed.fleet.computer', agentIn, '');
+  const [delegateRequiredCaps, setDelegateRequiredCaps] = useTypedFor('typed.fleet.needs', agentIn, '');
+  const [delegateFallbackLocal, setDelegateFallbackLocal] = useTypedFor('typed.fleet.mayRunHere', agentIn, true);
   const otherMachines = useOtherMachines(client, state.connection === 'connected', state.listChanges?.machines, activeTab === 'fleet');
   const newAgent: NewAgent = {
     title: delegateTitle, task: delegatePrompt, driverId: delegateDriver,
@@ -234,8 +237,8 @@ export function InspectorPanels(props: {
   const savingCheckpointRef = useRef(false);
   const [creatingWorktree, setCreatingWorktree] = useState(false);
   const creatingWorktreeRef = useRef(false);
-  const [newBranch, setNewBranch] = useState('');
-  const [commitMessage, setCommitMessage] = useState('');
+  const [newBranch, setNewBranch] = useTypedFor('typed.git.branch', activeCwd, '');
+  const [commitMessage, setCommitMessage] = useTypedFor('typed.git.message', activeCwd, '');
   const [stageAllOnCommit, setStageAllOnCommit] = usePlaceState('typed.git.all', true);
   const [branchCompareOpen, setBranchCompareOpen] = usePlaceState('git.compare', false);
 

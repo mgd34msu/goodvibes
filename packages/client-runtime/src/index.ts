@@ -41,6 +41,7 @@ export * from './conversation-list.ts';
 export * from './chat-search.ts';
 export * from './chat-place.ts';
 export * from './chat-wait.ts';
+export * from './delete-chat.ts';
 export * from './deleted-chats.ts';
 export { DeviceRemovedError } from './device-removed.ts';
 export * from './approval-choices.ts';

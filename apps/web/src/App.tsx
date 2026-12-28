@@ -1,5 +1,5 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { chooseReasoningEffort, isRefused, newIdempotencyKey, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { chooseReasoningEffort, deleteChatText, isRefused, newIdempotencyKey, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningChoice, SessionRecord } from '@goodvibes/contracts';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
 import { NOTHING_SHOWN, PLUGIN_QUESTION_IS_OVER } from '@goodvibes/contracts/plugin-screen';
@@ -1796,7 +1796,7 @@ export function App() {
           <ConfirmDialog
             open
             title="Delete This Chat?"
-            message="The chat and its checkpoints are deleted for good. Its worktree stays when it has uncommitted files or commits that aren't merged."
+            message={deleteChatText(sessions.find(({ id }) => id === confirmDeleteId)?.title ?? 'This chat')}
             confirmLabel="Delete"
             danger
             onCancel={() => setConfirmDeleteId(null)}

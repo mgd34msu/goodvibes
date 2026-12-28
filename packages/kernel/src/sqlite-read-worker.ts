@@ -290,7 +290,7 @@ function resolveReadWorkerSpecifier(): string | URL {
 
 /**
  * A thread that reads a WAL database, one request after the other. It is only for a database in a file, and it starts with
- * the first request. How long one takes depends on the size of the database and on the disk, so there is no limit. A
+ * the first request, unless `start` was called before. How long one takes depends on the size of the database and on the disk, so there is no limit. A
  * search ends with the signal of its caller.
  */
 export class SqliteReadWorkerClient {
@@ -310,6 +310,15 @@ export class SqliteReadWorkerClient {
 
   isClosed(): boolean {
     return this.closed;
+  }
+
+  /** Starts the thread before the first request, which then doesn't wait until its files are loaded. */
+  start(): void {
+    try {
+      this.ensureWorker();
+    } catch {
+      // Whoever asks it for something hears why
+    }
   }
 
   private ensureWorker(): Worker {

@@ -546,6 +546,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     keptDatabases?.follow(sink.db, bootRollback.dbBackupOfThisUpdate());
     // Recover any sessions/outbox rows left stuck from an unclean prior crash
     const { cutOffTurns } = sink.recoverInterruptedWork();
+    // It loads beside the rest of the start.
+    if (!options.checkStartOnly) sink.startReading();
     const sharedCardRedactor = new CardMaterialRedactor();
     const secretValuesProvider = (): readonly string[] => [
       ...secrets.allSecretValuesForRedaction(),

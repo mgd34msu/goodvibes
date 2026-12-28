@@ -8,6 +8,7 @@ import {
   ContainmentUnavailableError,
   hasOsContainmentBackend,
   LEAVING_BUN_ARGS,
+  LONGEST_ARGUMENT_BYTES,
   OUT_OF_MEMORY,
   OWN_BUN_ARGS,
   runContained,
@@ -31,8 +32,6 @@ export { assertSafeInMemorySqlStatements, splitSqlStatements } from './prepare.t
  */
 
 export type ReplRuntime = 'javascript' | 'typescript' | 'python' | 'sql' | 'graphql';
-/** Linux takes 128 KB as one argument of a program. A longer script is its input. */
-const LONGEST_ARGUMENT_BYTES = 120_000;
 export const REPL_HISTORY_LIMIT = 200;
 export const REPL_HISTORY_PAGE = 20;
 export const MAX_REPL_SESSIONS = 128;
@@ -317,6 +316,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<ReplAnswer> {
       callOff?.();
     }
   }
+  // A longer one is its input.
   const input = Buffer.byteLength(script, 'utf8') > LONGEST_ARGUMENT_BYTES ? Buffer.from(script) : undefined;
   const cmd = runtime === 'python'
     ? ['python3', '-I', '-c', input ? PYTHON_FROM_INPUT : script]

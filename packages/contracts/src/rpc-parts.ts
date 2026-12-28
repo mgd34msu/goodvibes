@@ -64,6 +64,7 @@ export type RefusalCode =
   | 'NO_NAME_AT_CLOUDFLARE'
   | 'NO_PROJECT'
   | 'NO_TAILSCALE'
+  | 'NOT_ASKED_NOW'
   | 'NOT_ON_THIS_SERVER'
   | 'ONLY_LASTING'
   | 'PORT_NOT_POSSIBLE'
@@ -98,6 +99,10 @@ export const noSuchChat = (): RefusedError => new RefusedError('SESSION_NOT_FOUN
 
 /** For a message that left its chat after an app had shown it, and for an ID that no message has. */
 export const noSuchMessage = (): RefusedError => new RefusedError('MESSAGE_NOT_FOUND', 'This message is no longer in the chat. Choose another one.');
+
+/** For the answer to a question that an app still showed. */
+export const notAskedNow = (): RefusedError =>
+  new RefusedError('NOT_ASKED_NOW', 'This question is no longer open. It was already answered, or the work that asked it has ended.');
 
 export const CHAT_IS_CLOSED = 'This chat is closed.';
 export const CHECKPOINT_IS_GONE = 'Git no longer has this checkpoint. Your files stay as they are.';

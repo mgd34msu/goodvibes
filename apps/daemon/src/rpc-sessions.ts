@@ -21,6 +21,7 @@ import {
   noSuchChat,
   noSuchMessage,
   notAllowed,
+  notAskedNow,
   PDF_QUESTION,
   PermissionModeSchema,
   holdsEveryTerm,
@@ -1503,18 +1504,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         if (!approval || approval.sessionId !== caller.sessionId) throw notAllowed(whyNot(caller));
         if (isBeyondTheChat) throw notAllowed(ONLY_FOR_THE_CHAT);
       }
-      if (!approval) {
-        throw new Error(`Approval not found: ${p.approvalId}`);
-      }
+      if (!approval) throw notAskedNow();
       if (caller?.kind === 'user' && caller.workspaceIds !== undefined) {
         const approvalSess = sink.getSession(approval.sessionId);
         if (!approvalSess || !isPrincipalAllowedSession(caller, approvalSess)) throw notAllowed(whyNotThat(caller));
         if (isBeyondTheChat) throw notAllowed(ONLY_FOR_THE_CHAT);
       }
       if (p.sessionId !== undefined && p.sessionId.trim() !== approval.sessionId) throw notAllowed('This question belongs to another chat.');
-      if (approval.status !== 'pending') {
-        throw new Error(`Approval "${p.approvalId}" is not pending (status: ${approval.status})`);
-      }
+      if (approval.status !== 'pending') throw notAskedNow();
       for (const { text } of p.answers ?? []) noteForBank(approval.sessionId, text);
       const resolved = engine.resolveApproval(p.approvalId, p.approved, {
         ...(p.allowNetworkOnce ? { scope: 'once' as const, allowNetworkOnce: true } : p.scope !== undefined ? { scope: p.scope } : {}),
@@ -1522,9 +1519,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.answers !== undefined ? { answers: p.answers } : {}),
         inAdvance: p.inAdvance,
       });
-      if (!resolved) {
-        throw new Error(`Approval "${p.approvalId}" could not be resolved (not pending)`);
-      }
+      if (!resolved) throw notAskedNow();
       return { ok: true, scope: resolved.scope };
     },
   });

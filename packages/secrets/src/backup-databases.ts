@@ -12,8 +12,10 @@ export const NOT_TAKEN_OVER_TABLE = 'goodvibes_not_taken_over';
 
 const OUTBOX_EXPORT_QUARANTINE_ERROR = 'It was under way when the backup was made, so it is not known whether it went through.';
 const OUTBOX_IMPORT_QUARANTINE_ERROR = 'It was under way when the backup was taken back, so it is not known whether it went through.';
+/** All of a database is read, and with the usual 2 MB of memory a large part of it several times. */
+const READS_ALL_OF_IT = 'PRAGMA cache_size = -64000;';
 /** For a copy that is only there until it is in the backup, or that is brought to safety together with everything else that comes in. */
-const NOBODY_HAS_IT_YET = 'PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF;';
+const NOBODY_HAS_IT_YET = `PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF; ${READS_ALL_OF_IT}`;
 const VEC0_TABLE_NAME_RE = /_vec0(?:_.*)?$/i;
 
 /** A setting that an imported home has until its first start: the sessions whose work the backup cut off. */
@@ -378,7 +380,7 @@ export function snapshotDatabase({ source, target, isMain, isInUse, now }: Snaps
   const from = new Database(source);
   try {
     from.exec('PRAGMA busy_timeout = 5000;');
-    from.exec('PRAGMA trusted_schema = OFF;');
+    from.exec(`PRAGMA trusted_schema = OFF; ${READS_ALL_OF_IT}`);
     from.exec(`VACUUM INTO '${target.replace(/'/g, "''")}';`);
   } finally {
     from.close();

@@ -537,7 +537,7 @@ export function handleSessionsModalKey(
   }
   if (nav === 'move-right') {
     const row = listed[wm.selectedIndex];
-    if (row && typeof row !== 'string') openChatScreen(tui, actions, wm, row, () => chooseListRow(tui, actions, row));
+    if (row && typeof row !== 'string') openChatScreen(tui, actions, wm, row, (chat) => goToListedChat(tui, actions, chat));
     return;
   }
   if (ev.ctrl && (ev.name === 'p' || ev.name === 'a')) {

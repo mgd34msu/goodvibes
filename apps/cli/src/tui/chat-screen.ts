@@ -1,23 +1,30 @@
-/** What can be done with one chat of the list, as pages of the terminal app: open, rename, pin, archive and delete it, and let it go on. */
+/** What can be done with one chat of the list, as pages of the terminal app: open, rename, pin, archive and delete it, compare it with its branches, and let it go on. */
 import {
+  collectBranchLineage,
   deleteChatText,
   goOnNow,
   nameOfProgram,
   placeChat,
   stateWords,
   waitText,
+  whyNotDone,
   type ChatPlace,
   type LeftWorktree,
 } from '@goodvibes/client-runtime';
-import type { SessionRecord } from '@goodvibes/contracts';
+import { shortTitle, type SessionRecord } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
+import { ChatComparison } from './chat-comparison.ts';
 import { showListAgain, type SessionsModal } from './found-chats.ts';
+import type { SessionModalEntry } from './modals.ts';
 import { askFirst } from './page-parts.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
+type ListedChat = Pick<SessionModalEntry, 'id' | 'title' | 'driverId'>;
 type Page =
-  | { readonly at: 'chat' | 'delete' }
+  | { readonly at: 'chat' | 'delete' | 'branches' }
+  /** The chat beside one it was forked from or that was forked from it. */
+  | { readonly at: 'compared'; readonly other: SessionRecord; readonly comparison: ChatComparison }
   /** The chat is deleted, and these are still there. */
   | { readonly at: 'worktrees'; readonly left: readonly LeftWorktree[] };
 type Row = PagesRow<unknown>;
@@ -29,6 +36,9 @@ interface Deleted {
   readonly preservedWorktrees?: readonly LeftWorktree[] | undefined;
 }
 
+const NAME_CHARS = 60;
+const nameOf = ({ title }: Pick<SessionRecord, 'title'>): string => shortTitle(sanitizeDisplayText(title), NAME_CHARS);
+
 class ChatScreen extends PagesScreen<Page> {
   readonly name = 'Chat';
 
@@ -37,8 +47,8 @@ class ChatScreen extends PagesScreen<Page> {
     private readonly actions: Actions,
     private readonly list: SessionsModal,
     /** As it is in the list. */
-    private readonly listed: Pick<SessionRecord, 'id' | 'title'>,
-    private readonly openIt: () => void,
+    private readonly listed: ListedChat,
+    private readonly goTo: (chat: ListedChat) => void,
   ) {
     super(tui, actions.renderNow, { at: 'chat' });
   }
@@ -69,7 +79,59 @@ class ChatScreen extends PagesScreen<Page> {
     if (page.at === 'worktrees') return this.worktreesView(page.left);
     const { chat } = this;
     if (!chat) return { title: this.title, lines: [{ text: 'This chat is deleted.' }], rows: [] };
-    return page.at === 'delete' ? this.deleteView() : this.chatView(chat);
+    switch (page.at) {
+      case 'chat': return this.chatView(chat);
+      case 'delete': return this.deleteView();
+      case 'branches': return {
+        title: 'Compare It With',
+        lines: [],
+        rows: this.branchesOf(chat).map((other) => ({ id: other.id, label: nameOf(other), run: () => this.compare(other) })),
+      };
+      case 'compared': return this.comparedView(chat, this.branchesOf(chat).find(({ id }) => id === page.other.id), page.comparison);
+    }
+  }
+
+  private branches: { readonly of: readonly SessionRecord[]; readonly others: readonly SessionRecord[] } | undefined;
+
+  /** The other chats that were forked from it or from the same one. */
+  private branchesOf(chat: SessionRecord): readonly SessionRecord[] {
+    const { sessions } = this.client.getState();
+    if (this.branches?.of !== sessions) this.branches = { of: sessions, others: collectBranchLineage(chat, sessions).filter(({ id }) => id !== chat.id) };
+    return this.branches.others;
+  }
+
+  private compare(other: SessionRecord): void {
+    const page: Page = {
+      at: 'compared',
+      other,
+      comparison: new ChatComparison(this.client, [this.listed.id, other.id], () => !this.isOver() && this.page === page, this.renderNow),
+    };
+    this.open(page);
+    page.comparison.begin();
+  }
+
+  private comparedView(chat: SessionRecord, other: SessionRecord | undefined, { compared, problem, loadAgain }: ChatComparison): View {
+    const title = 'Compared Chats';
+    if (!other) return { title, lines: [{ text: 'The other chat is deleted.' }], rows: [] };
+    const { additions = 0, deletions = 0 } = compared ?? {};
+    const only = (sign: string, lines: number, of: SessionRecord): { readonly text: string }[] => (
+      lines === 0 ? [] : [{ text: `${sign} ${lines.toLocaleString()} ${lines === 1 ? 'line' : 'lines'} only in "${nameOf(of)}"` }]
+    );
+    return {
+      title,
+      lines: [
+        ...(problem === undefined ? [] : [{ text: whyNotDone('The chats could not be loaded whole', problem), isWarning: true }]),
+        ...(!compared
+          ? problem === undefined ? [{ text: 'Loading both chats…' }] : []
+          : additions + deletions === 0 ? [{ text: `This chat and "${nameOf(other)}" say the same.` }] : [...only('-', deletions, chat), ...only('+', additions, other)]),
+      ],
+      rows: [
+        ...(problem === undefined ? [] : [{ id: 'again', label: 'Try again', run: loadAgain }]),
+        { id: 'other', label: `Open "${nameOf(other)}"`, right: other.id === this.tui.activeSessionId ? 'open now' : undefined, run: () => this.goTo(other) },
+      ],
+      diff: compared && compared.lines.length > 0 ? compared.lines : undefined,
+      startAt: compared?.firstChange,
+    };
   }
 
   private chatView(chat: SessionRecord): View {
@@ -87,7 +149,7 @@ class ChatScreen extends PagesScreen<Page> {
         ...(isWaiting ? [{ text: waitText(this.wait ?? {}) }] : []),
       ],
       rows: [
-        { id: 'open', label: 'Open it', right: chat.id === this.tui.activeSessionId ? 'open now' : undefined, run: this.openIt },
+        { id: 'open', label: 'Open it', right: chat.id === this.tui.activeSessionId ? 'open now' : undefined, run: () => this.goTo(this.listed) },
         ...(isWaiting ? [{
           id: 'go-on', label: 'Go on now', decides: true, run: () => this.work('Letting it go on', () => goOnNow(this.call, chat.id, this.wait)),
         }] : []),
@@ -101,6 +163,7 @@ class ChatScreen extends PagesScreen<Page> {
             save: (_, text) => this.rename(chat.id, text.trim()),
           }),
         },
+        ...this.compareRows(this.branchesOf(chat)),
         chat.pinned
           ? place('Unpin it', { pinned: false }, 'It stands among the others again.')
           : place('Pin it above the others', { pinned: true }, 'It stands above the others now.'),
@@ -110,6 +173,14 @@ class ChatScreen extends PagesScreen<Page> {
         { id: 'delete', label: 'Delete it…', isDanger: true, run: () => this.open({ at: 'delete' }) },
       ],
     };
+  }
+
+  private compareRows(branches: readonly SessionRecord[]): readonly Row[] {
+    const [first] = branches;
+    if (!first) return [];
+    return [branches.length === 1
+      ? { id: 'compare', label: `Compare it with "${nameOf(first)}"`, run: () => this.compare(first) }
+      : { id: 'compare', label: 'Compare it with…', right: `${branches.length} branches`, run: () => this.open({ at: 'branches' }) }];
   }
 
   private rename(sessionId: string, title: string): void {
@@ -188,7 +259,7 @@ class ChatScreen extends PagesScreen<Page> {
 }
 
 export function openChatScreen(
-  tui: TuiSessionState, actions: Actions, list: SessionsModal, chat: Pick<SessionRecord, 'id' | 'title'>, openIt: () => void,
+  tui: TuiSessionState, actions: Actions, list: SessionsModal, chat: ListedChat, goTo: (chat: ListedChat) => void,
 ): void {
-  new ChatScreen(tui, actions, list, chat, openIt).begin();
+  new ChatScreen(tui, actions, list, chat, goTo).begin();
 }

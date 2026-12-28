@@ -3,19 +3,34 @@ import { firstChars } from '@goodvibes/contracts';
 import { namedPages } from '@goodvibes/documents/pages';
 import type { PdfPage } from '@goodvibes/documents/pdf';
 import type { EncodedPicture } from '@goodvibes/documents/pictures';
+import { doAtOnce } from '@goodvibes/sandbox';
 
 /** What a picture takes in a conversation. */
 export const PICTURE_TOKENS = 1_600;
 
-const CHINESE_JAPANESE_KOREAN = /[\u1100-\u11ff\u2e80-\ud7ff\uf900-\ufaff\uff00-\uffef]/g;
-const NOT_LATIN = /[^\u0000-\u024f]/g;
+const isChineseJapaneseOrKorean = (code: number): boolean => (code >= 0x2e80 && code <= 0xd7ff)
+  || (code >= 0x1100 && code <= 0x11ff) || (code >= 0xf900 && code <= 0xfaff) || (code >= 0xff00 && code <= 0xffef);
 
-/** About how much of a model's window a text takes. */
-export function tokensOfText(text: string): number {
-  const wide = text.match(CHINESE_JAPANESE_KOREAN)?.length ?? 0;
-  const other = (text.match(NOT_LATIN)?.length ?? 0) - wide;
+/** So many letters are counted in one go, which takes less than a millisecond. */
+const LETTERS_AT_ONCE = 256 * 1024;
+
+/** About how much of a model's window a text takes, as work in small steps. */
+export function* countTokens(text: string): Generator<void, number> {
+  let wide = 0;
+  let other = 0;
+  for (let at = 0; at < text.length;) {
+    for (const end = Math.min(at + LETTERS_AT_ONCE, text.length); at < end; at += 1) {
+      const code = text.charCodeAt(at);
+      if (code <= 0x24f) continue;
+      if (isChineseJapaneseOrKorean(code)) wide += 1;
+      else other += 1;
+    }
+    yield;
+  }
   return Math.ceil(wide + other / 2.5 + (text.length - wide - other) / 4);
 }
+
+export const tokensOfText = (text: string): number => doAtOnce(countTokens(text));
 
 /** What a page takes: its text with "Page 1:" before it, and its picture. */
 export const tokensOfPage = (page: PdfPage, hasPicture: boolean): number =>

@@ -62,6 +62,7 @@ import {
   type RuleWarning,
   type TurnInputParty,
 } from '@goodvibes/policy';
+import { rest } from '@goodvibes/sandbox';
 import { readTurnContinuation, type CommitEntry, type CutOffTurn, type EventSink, type OutboxLine, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
 import { branchLeftOf } from './lost-parents.ts';
 import { copyContextEdits, copyTurns, keysOfTurns, withNewName, type Renamed } from './model-conversation.ts';
@@ -69,6 +70,7 @@ import { hasSameLevels, ownLevelsIn } from './own-level.ts';
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 import { GO_ON_AFTER_PAUSE, PausedTurns } from './paused-turns.ts';
 import { withNothingHidden, withUnseenNamed } from './shown-question.ts';
+import { VERY_LONG_CHARS } from './stored-events.ts';
 import { copyToolMemory } from './tool-memory.ts';
 
 /**
@@ -974,14 +976,13 @@ export class SessionEngine {
 
     // If a turn is running, suspended, or none may begin now, atomically enqueue — visible to EVERY client immediately.
     if (session.status === 'running' || session.status === 'waiting_approval' || session.status === 'suspended' || !this.mayTurnBegin(sessionId)) {
-      const existingQueue = this.sink.listQueued(sessionId);
       const item: QueuedMessageRecord = {
         id: options?.messageId ?? randomUUID(),
         sessionId,
         content: trimmed,
         ...(options?.attachments && options.attachments.length > 0 ? { attachments: [...options.attachments] } : {}),
         ...writtenWith(session),
-        position: existingQueue.length > 0 ? existingQueue.at(-1)!.position + 1 : 0,
+        position: this.sink.endOfQueue(sessionId),
         createdAt: Date.now(),
       };
       this.sink.enqueueQueuedMessage(item, options?.attachments, after === undefined ? [] : [this.sink.rewindEntry(sessionId, after)]);
@@ -1349,7 +1350,8 @@ export class SessionEngine {
           turnId,
           userMessageId,
           assistantMessageId,
-          prompt: content,
+          // A very long one is read from its message
+          ...(content.length > VERY_LONG_CHARS ? {} : { prompt: content }),
           explicitOwnerTurn,
           ...(beganByItself ? { beganByItself } : {}),
           ...(resolvedAttachments && resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
@@ -2892,7 +2894,10 @@ export class SessionEngine {
     const turnId = String(row.payload['turnId'] ?? '');
     const userMessageId = String(row.payload['userMessageId'] ?? '');
     const assistantMessageId = String(row.payload['assistantMessageId'] ?? '');
-    const prompt = String(row.payload['prompt'] ?? '');
+    // What stored a very long message has taken its time, so the rest of its turn comes after everything else.
+    if (row.payload['prompt'] === undefined) await rest();
+    if (this.disposed || this.sink.isClosed()) return;
+    const prompt = String(row.payload['prompt'] ?? this.sink.getMessage(userMessageId)?.content ?? '');
     const explicitOwnerTurn = row.payload['explicitOwnerTurn'] === true;
     const rawAtts = row.payload['attachments'];
     const attachments = Array.isArray(rawAtts) ? (rawAtts as AttachmentRecord[]) : undefined;

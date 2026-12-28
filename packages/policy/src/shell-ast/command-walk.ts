@@ -46,6 +46,7 @@ import {
   cloneWalkState,
   CWD_BUILTIN_FN_NAMES,
   didCwdBuiltinFunctionChange,
+  didFolderChange,
   didStateChange,
   findAssignmentEquals,
   flushPendingConditionalFns,
@@ -65,6 +66,7 @@ import {
   SAFE_SHELL_BUILTINS_FOR_PATH,
   stripArraySubscript,
   taintChangedFunctions,
+  untilLeft,
   WrittenPaths,
   type CommandWalkOptions,
   type CommandWalkSummary,
@@ -243,12 +245,24 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
 
   const openFunctions = new Map<StoredFunction, number>();
   /** Goes into a function. One that calls itself was read by the third time, unless that has to count as too deep. */
-  const walkFunction = (fn: StoredFunction, state: WalkState, depth: number, pipedStdin: boolean): void => {
+  const walkFunction = (fn: StoredFunction, args: readonly ShellWord[], state: WalkState, depth: number, pipedStdin: boolean): void => {
     const times = openFunctions.get(fn) ?? 0;
     if (options.isToItsEnd && times === 2) return;
     openFunctions.set(fn, times + 1);
-    for (const child of fn.body) walkNode(child, state, depth + 1, pipedStdin);
+    const given = calledWith;
+    calledWith = args.flatMap(passedOn);
+    untilLeft(state, () => {
+      for (const child of fn.body) walkNode(child, state, depth + 1, pipedStdin);
+    });
+    calledWith = given;
     openFunctions.set(fn, times);
+  };
+  let calledWith: readonly ShellWord[] = [];
+  /** What the function was called with, where a word of it stands for that: `"$1"`, `$@`, `"${*}"`. */
+  const passedOn = (word: ShellWord): readonly ShellWord[] => {
+    const name = word.built ? /^"?\$\{?([@*1-9])\}?"?$/.exec(word.raw)?.[1] : undefined;
+    if (name === undefined) return [word];
+    return name === '@' || name === '*' ? calledWith : calledWith.slice(Number(name) - 1, Number(name));
   };
 
   const noteUnread = (reason: string): void => {
@@ -364,7 +378,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       mergeConservativeBranchFlags(state, own);
       mergeFilesystemWrites(state, own);
       if (!didStateChange(state, own)) continue;
-      markOpaqueControlFlow(state);
+      if (didFolderChange(state, own)) markOpaqueControlFlow(state);
       state.mutations += 1;
       if (didCwdBuiltinFunctionChange(state, own)) state.cwdBuiltinsOpaque = true;
     }
@@ -389,6 +403,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     const chainBefore = cloneWalkState(state);
     let entered: WalkState | undefined;
     let chainMutated = false;
+    let chainMoved = false;
     for (let i = 0; i < chain.length; i += 1) {
       const item = chain[i]!;
       const prevOp = i > 0 ? chain[i - 1]!.operator : undefined;
@@ -405,12 +420,15 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           taintChangedFunctions(chainBefore, state, state);
         }
         const branchState = cloneWalkState(state);
-        if (chainMutated) markOpaqueControlFlow(branchState);
+        if (chainMoved) markOpaqueControlFlow(branchState);
         walkNode(item.node, branchState, depth, pipedStdin);
         if (branchState.exitedEarly) state.exitedEarly = true;
         mergeConservativeBranchFlags(state, branchState);
         if (didStateChange(state, branchState)) {
-          markOpaqueControlFlow(state);
+          if (didFolderChange(state, branchState)) {
+            markOpaqueControlFlow(state);
+            chainMoved = true;
+          }
           state.mutations += Math.max(1, branchState.mutations - state.mutations);
           if (didCwdBuiltinFunctionChange(state, branchState)) state.cwdBuiltinsOpaque = true;
           chainMutated = true;
@@ -425,10 +443,11 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           entered = cloneWalkState(state);
         } else if (didStateChange(before, state)) {
           chainMutated = true;
+          chainMoved ||= didFolderChange(before, state);
         }
       }
     }
-    return entered !== undefined && !didStateChange(entered, state);
+    return entered !== undefined && !didFolderChange(entered, state);
   };
 
   const emitRedirectOnlyProgram = (redirects: readonly ShellRedirect[], state: WalkState): void => {
@@ -498,8 +517,8 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           // subsequent statements with an opaque `cwd` (and any conditional function change taints `opaqueFunctions`).
           if (idx < node.items.length && (terminator === ';' || terminator === '\n')) {
             flushPendingConditionalFns(state);
-            if (!isFolderCertain && didStateChange(before, state)) {
-              markOpaqueControlFlow(state);
+            if (didStateChange(before, state)) {
+              if (!isFolderCertain && didFolderChange(before, state)) markOpaqueControlFlow(state);
               if (chain.length > 1) {
                 taintChangedFunctions(before, state, state);
                 if (didCwdBuiltinFunctionChange(before, state)) {
@@ -520,7 +539,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           if (pipeState.exitedEarly) state.exitedEarly = true;
           mergeConservativeBranchFlags(state, pipeState);
           if (didStateChange(state, pipeState)) {
-            markOpaqueControlFlow(state);
+            if (didFolderChange(state, pipeState)) markOpaqueControlFlow(state);
             state.mutations += Math.max(1, pipeState.mutations - state.mutations);
             if (didCwdBuiltinFunctionChange(state, pipeState)) state.cwdBuiltinsOpaque = true;
           }
@@ -544,7 +563,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
             if (pipeState.exitedEarly) state.exitedEarly = true;
             mergeConservativeBranchFlags(state, pipeState);
             if (didStateChange(state, pipeState)) {
-              markOpaqueControlFlow(state);
+              if (didFolderChange(state, pipeState)) markOpaqueControlFlow(state);
               state.mutations += Math.max(1, pipeState.mutations - state.mutations);
             }
           }
@@ -779,16 +798,18 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
         recordWriteRedirects(node.redirects, state);
         emitRedirectOnlyProgram(node.redirects, state);
         let anyMutated = false;
+        let anyMoved = false;
         let cwdBuiltinsChanged = false;
         let anyExitedEarly = false;
         for (const child of node.body) {
           const branchState = cloneWalkState(state);
-          if (anyMutated) markOpaqueControlFlow(branchState);
+          if (anyMoved) markOpaqueControlFlow(branchState);
           walkNode(child, branchState, depth + 1, compoundPiped);
           if (branchState.exitedEarly) anyExitedEarly = true;
           mergeConservativeBranchFlags(state, branchState);
           if (didStateChange(state, branchState)) {
             anyMutated = true;
+            anyMoved ||= didFolderChange(state, branchState);
             if (didCwdBuiltinFunctionChange(state, branchState)) {
               cwdBuiltinsChanged = true;
             }
@@ -801,14 +822,19 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           // For loops (`for`/`select`/`while`/`until`), iteration 2+ runs the condition and earlier body
           // statements in the mutated directory from iteration 1: re-walk with `cwdOpaque = true`.
           if (node.keyword === 'for' || node.keyword === 'select' || node.keyword === 'while' || node.keyword === 'until') {
-            for (const child of node.body) {
-              const iterState = cloneWalkState(state);
-              markOpaqueControlFlow(iterState);
-              walkNode(child, iterState, depth + 1, compoundPiped);
-              mergeFilesystemWrites(state, iterState);
+            // What iteration 1 left behind, such as a function, can lead to another folder only now. Then once more.
+            for (let isUnread = true; isUnread;) {
+              isUnread = false;
+              for (const child of node.body) {
+                const iterState = cloneWalkState(state);
+                if (anyMoved) markOpaqueControlFlow(iterState);
+                walkNode(child, iterState, depth + 1, compoundPiped);
+                mergeFilesystemWrites(state, iterState);
+                if (!anyMoved && didFolderChange(state, iterState)) anyMoved = isUnread = true;
+              }
             }
           }
-          markOpaqueControlFlow(state);
+          if (anyMoved) markOpaqueControlFlow(state);
           state.mutations += 1;
           if (cwdBuiltinsChanged) state.cwdBuiltinsOpaque = true;
         }
@@ -1341,11 +1367,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     // Check conditionally-defined/redefined functions BEFORE `definedFnBody` so a stale pre-branch
     // body cannot short-circuit opacity (`f() { :; }; if true; then f() { cd /var; }; fi; f`).
     const isOpaqueFn = !bypassFunctions && !head.built && state.opaqueFunctions.has(rawProgram);
-    if (isOpaqueFn) {
-      markOpaqueControlFlow(state);
-      state.cwdBuiltinsOpaque = true;
-      state.mutations += 1;
-    }
+    if (isOpaqueFn) state.mutations += 1;
 
     // Check defined shell functions FIRST (before builtin side-effect handlers like `unset`/`export`/`cd`)
     // so overriding `unset() { :; }` or `cd() { :; }` behaves identically to bash/POSIX shells!
@@ -1373,13 +1395,11 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       programs.push(walkedFn);
       reconstructedCommands.push(commandText);
       visitor?.onProgram?.(walkedFn);
-      const prevExited = state.exitedEarly;
       const prePrefixCdpath = state.cdpathSet;
       const prePrefixHome = state.homeMutated;
       const prePrefixPath = state.pathMutated;
       const prePrefixBashEnvLen = state.bashEnvWords.length;
       const prePrefixZdotdirLen = state.zdotdirWords.length;
-      state.exitedEarly = false;
       let prefixTouchedCdpath = false;
       let prefixTouchedHome = false;
       let prefixTouchedPath = false;
@@ -1429,8 +1449,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
         optionsWalk?.pipedStdin === true
         || hasInputRedirect(redirects)
         || hasInputRedirect(definedFn.redirects);
-      walkFunction(definedFn, state, depth, fnPipedStdin);
-      state.exitedEarly = prevExited;
+      walkFunction(definedFn, rest, state, depth, fnPipedStdin);
       // Only roll back a prefix-scoped override if the prefix actually touched it
       // (never erase mutations made by the function body itself under an unrelated prefix like `FOO=1 f`!).
       if (prefixTouchedCdpath && !prePrefixCdpath) {
@@ -1467,7 +1486,10 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
         }
       }
       if (candidateBodies.length === 0 || (altFns && altFns.length >= 8)) {
+        // Not all it can stand for is known.
         state.varTrackingOverflowed = true;
+        state.cwdBuiltinsOpaque = true;
+        markOpaqueControlFlow(state);
         markDynamicVarMutation(state);
         noteUnread(doesOnlyWhenRun(rawProgram));
       }
@@ -1479,7 +1501,6 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           return;
         }
         const fnBranchState = cloneWalkState(state);
-        fnBranchState.exitedEarly = false;
         if (optionsWalk?.prefixAssignments?.length) {
           applyEnvAssignments(optionsWalk.prefixAssignments, fnBranchState, depth, true);
         }
@@ -1492,11 +1513,10 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           optionsWalk?.pipedStdin === true
           || hasInputRedirect(redirects)
           || hasInputRedirect(fnDef.redirects);
-        walkFunction(fnDef, fnBranchState, depth, fnPipedStdin);
-        if (fnBranchState.exitedEarly) state.exitedEarly = true;
+        walkFunction(fnDef, rest, fnBranchState, depth, fnPipedStdin);
         mergeConservativeBranchFlags(state, fnBranchState);
         if (didStateChange(state, fnBranchState)) {
-          markOpaqueControlFlow(state);
+          if (didFolderChange(state, fnBranchState)) markOpaqueControlFlow(state);
           state.mutations += Math.max(1, fnBranchState.mutations - state.mutations);
           if (didCwdBuiltinFunctionChange(state, fnBranchState)) state.cwdBuiltinsOpaque = true;
         }
@@ -1577,6 +1597,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
 
     handleVarAndOptionBuiltins(ctx, call);
     handleDirectoryBuiltins(ctx, call);
+    if (prog === 'shift') calledWith = calledWith.slice(Number(rest[0]?.value ?? 1));
 
     // Track `alias name='cmd...'` definitions and expand alias invocations
     if (prog === 'alias') {
@@ -1649,7 +1670,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
         if (aliasState.exitedEarly) state.exitedEarly = true;
         mergeConservativeBranchFlags(state, aliasState);
         if (didStateChange(state, aliasState)) {
-          markOpaqueControlFlow(state);
+          if (didFolderChange(state, aliasState)) markOpaqueControlFlow(state);
           state.mutations += Math.max(1, aliasState.mutations - state.mutations);
         }
       }
@@ -1676,6 +1697,8 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     // If the program word itself is built dynamically (e.g. `"$CMD"` or `/${X}/sh`) or globbed (`r?`, `/bin/r[m]`), ALWAYS mark unread BEFORE early returns!
     if (head.built) {
       noteUnread(onlyWhenRun(rawProgram));
+      const meant = effectiveWords.flatMap(passedOn);
+      if (/^(?:cd|pushd|popd)$/.test(meant[0]?.value ?? '')) walkProgramWords(meant, redirects, state, depth + 1, optionsWalk);
     } else if (head.hasUnquotedGlob) {
       noteUnread(onlyWhenRun(rawProgram));
     }
@@ -1689,7 +1712,9 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
         if (evalWords.some((w) => w.built)) {
           noteUnread(onlyWhenRun(joined, 'eval'));
         }
-        walkText(joined, state, depth + 1, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
+        const meant = evalWords.flatMap(passedOn).map((w) => w.value).join(' ');
+        const text = /\b(?:cd|pushd|popd)\b/.test(meant) ? meant : joined;
+        walkText(text, state, depth + 1, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
       } else if (optionsWalk?.pipedStdin || state.stdinRedirected || hasInputRedirect(redirects)) {
         noteUnread(runsFromElsewhere('eval'));
       }
@@ -1871,6 +1896,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       exportedFunctions: false,
       exitedEarly: false,
       mutations: 0,
+      moves: 0,
       envRevision: 0,
       cwdFnMutations: 0,
       fnMutationSeq: new Map(),

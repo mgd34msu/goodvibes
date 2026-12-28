@@ -370,10 +370,10 @@ const given = new Set<string>();
  * how it is named for the copy; undefined when there is nothing.
  */
 export async function copyWorkingCopies(dataDir: string, from: string, to: string, signal?: AbortSignal): Promise<{ readonly from: string; readonly to: string } | undefined> {
-  const original = heldCopies(dataDir, from);
-  if (!original) return undefined;
+  let original: HeldFolder | undefined;
   try {
-    if ((await original.entries()).length === 0) return undefined;
+    original = heldCopies(dataDir, from);
+    if (!original || (await original.entries()).length === 0) return undefined;
     given.add(to);
     await inFolder(wayOf(dataDir, to), (copies) => fill(copies, copies, original, signal, isUnfinished));
     return { from: `/${wayOf(dataDir, from).join('/')}`, to: `/${wayOf(dataDir, to).join('/')}` };
@@ -384,7 +384,7 @@ export async function copyWorkingCopies(dataDir: string, from: string, to: strin
     console.error(`[goodvibes-daemon] The files that commands had in session ${from} could not be copied for ${to}: ${err instanceof Error ? err.message : String(err)}`);
     return undefined;
   } finally {
-    original.close();
+    original?.close();
   }
 }
 

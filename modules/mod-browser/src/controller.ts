@@ -1079,9 +1079,9 @@ export class BrowserController {
     return screenshotImpl(this.getHost(), pageId, readerSessionId);
   }
 
-  async evaluate(pageId: string, expression: string, readerSessionId?: string): Promise<{ readonly value: unknown }> {
+  async evaluate(pageId: string, expression: string, readerSessionId?: string, stop?: AbortSignal): Promise<{ readonly value: unknown }> {
     this.assertNotAtBank(pageId);
-    return evaluateImpl(this.getHost(), pageId, expression, readerSessionId);
+    return evaluateImpl(this.getHost(), pageId, expression, readerSessionId, stop);
   }
 
   async cookies(pageId: string, readerSessionId?: string): Promise<{ readonly cookies: Array<{ readonly name: string; readonly domain: string; readonly path: string; readonly secure: boolean }> }> {

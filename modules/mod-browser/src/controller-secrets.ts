@@ -394,7 +394,7 @@ export async function screenshotImpl(
 
 export async function evaluateImpl(
   host: BrowserControllerHost,
-  pageId: string, expression: string, readerSessionId?: string): Promise<{ readonly value: string }> {
+  pageId: string, expression: string, readerSessionId?: string, stop?: AbortSignal): Promise<{ readonly value: string }> {
     if (readerSessionId !== undefined) {
       host.assertPageOwnedBySession(pageId, readerSessionId);
     }
@@ -404,16 +404,28 @@ export async function evaluateImpl(
     }
     const { cdp } = host.requireCdp(pageId);
     const startEpoch = host.getOrInitSecretContainmentEpoch(pageId);
-    const res = await cdp.send('Runtime.evaluate', { expression, returnByValue: true });
+    // A script that promises its answer may work for as long as it needs.
+    const res = await cdp.sendToFrame('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, undefined, { stop });
     host.assertPageLiveAndUncontained(pageId, cdp, startEpoch, secretErrorMsg);
-    const val = (res['result'] as { value?: unknown } | undefined)?.value;
-    const raw = typeof val === 'string' ? val : JSON.stringify(val ?? null);
+    const { value: val, unserializableValue } = (res['result'] ?? {}) as { readonly value?: unknown; readonly unserializableValue?: string };
+    const thrown = thrownIn(res);
+    // Numbers that JSON doesn't know, such as NaN and 5n, come as the text that stands for them.
+    const raw = thrown ?? (typeof val === 'string' ? val : unserializableValue ?? JSON.stringify(val ?? null));
     await host.getLivePageUrl(pageId);
     const currentPage = host.assertPageLiveAndUncontained(pageId, cdp, startEpoch, secretErrorMsg);
     const scrubbed = host.scrubForPage(raw, pageId, currentPage.sessionId);
     host.recordUntrustedRead(currentPage, readerSessionId, currentPage.url, scrubbed);
+    if (thrown !== undefined) throw new Error(`The script failed in the page: ${scrubbed}`);
     return { value: scrubbed };
   }
+
+/** What a script threw, or a promise it gave was rejected with. */
+function thrownIn(res: Record<string, unknown>): string | undefined {
+  const details = res['exceptionDetails'] as { readonly text?: string; readonly exception?: { readonly description?: string; readonly value?: unknown } } | undefined;
+  if (!details) return undefined;
+  const { description, value } = details.exception ?? {};
+  return description ?? (value === undefined ? details.text ?? 'it threw nothing' : typeof value === 'string' ? value : JSON.stringify(value));
+}
 
 export async function cookiesImpl(
   host: BrowserControllerHost,

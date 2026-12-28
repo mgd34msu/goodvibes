@@ -260,11 +260,11 @@ export function createBrowserModule(
         riskClass: 'admin',
         description: 'Evaluate JavaScript in a CDP browser page and return the result',
         inputSchema: z.object({ pageId: z.string().min(1), expression: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const ctrl = assertActive();
           const sid = chats.ofCall(p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
-          return ctrl.evaluate(p.pageId, p.expression, sid);
+          return ctrl.evaluate(p.pageId, p.expression, sid, call?.signal);
         },
       });
       ctx.registerRpc({

@@ -6,7 +6,7 @@ import {
   type ApprovalScope,
   type EventEnvelope,
 } from '@goodvibes/contracts';
-import { approvalChoices, approvedText, limitedLine, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, goOnNow, limitedLine, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
 import { programOf, setSessionModel } from '../program-models.ts';
 import { otherMessagesText } from '../tree-and-checkpoints.ts';
@@ -177,6 +177,15 @@ function openFullTable(tui: TuiSessionState, actions: TuiSessionActions, table: 
 function takeWay(tui: TuiSessionState, actions: TuiSessionActions, { way, replyId }: OfferedWay): void {
   tui.workTreeFocus.leaveFocus();
   tui.onePress.spend();
+  if (way === 'go-on') {
+    const { activeSessionId: sessionId, client } = tui;
+    tui.endedWait = replyId;
+    void goOnNow((method, params) => client.call(method, params), sessionId, client.getState().suspendedBySession?.[sessionId]).catch((err: unknown) => {
+      if (tui.endedWait === replyId) tui.endedWait = undefined;
+      if (!tui.closed) actions.setTransientStatus(whyNotDone('The chat still waits', err));
+    });
+    return;
+  }
   if (way === 'retry') {
     // The rows go at once, so that nothing is tried twice.
     tui.retriedReply = replyId;

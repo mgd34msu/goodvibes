@@ -5,6 +5,7 @@ import type { SecretPromptRow, TerminalEvent } from './compositor.ts';
 import {
   appendTextToTranscript,
   showNote,
+  tellOfWait,
   type TuiSessionActions,
   type TuiSessionState,
 } from './tui-state.ts';
@@ -273,12 +274,7 @@ export function handleTuiSessionControlEvent(
 
   if (event.type === 'turn.suspended') {
     if (event.sessionId === tui.activeSessionId) {
-      const { reason, signalName, wakeAt } = event;
-      const goesOn = [
-        ...(signalName ? [` It goes on with the signal "${sanitizeDisplayText(signalName)}".`] : []),
-        ...(wakeAt ? [` It goes on by itself at ${new Date(wakeAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}.`] : []),
-      ].join('');
-      showNote(tui, `This chat waits: ${sanitizeDisplayText(reason).replace(/\.$/, '')}.${goesOn}`, false, noteId);
+      tellOfWait(tui, { ...event, suspendedAt: event.at ?? Date.now() });
       actions.syncSpinner();
       actions.renderNow();
     }

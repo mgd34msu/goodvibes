@@ -40,6 +40,7 @@ import {
   isRelativePath,
   platformDecisionRegistry,
   remarkOnRule,
+  signInTheWay,
   type NeverRunPattern,
   type RememberedRule,
 } from '@goodvibes/policy';
@@ -529,7 +530,12 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           : {}),
       });
       if (!isKept) {
-        throw new Error('This can\'t be allowed: it covers the whole project, your home folder or the system, or has a * or ? in it. Name one folder, such as src/.');
+        const sign = signInTheWay(p.pathPrefix ?? '', workspaceRoot, process.env['HOME']?.trim() || homedir());
+        throw new Error(sign === undefined
+          ? 'This can\'t be allowed: it covers the whole project, your home folder or the system. Name one folder, such as src/.'
+          : sign === '*' || sign === '?'
+            ? `This can't be allowed: there is a ${sign} in it. Name one folder, such as src/. Everything in it is allowed then.`
+            : `This can't be allowed: there is a ${sign} in it, and no folder or file has exactly this name. Name one that is there.`);
       }
       const savedId = policy.listRules().at(-1)?.id;
       const rules = await rulesWithRemarks();

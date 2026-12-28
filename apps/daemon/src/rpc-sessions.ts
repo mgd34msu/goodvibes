@@ -1184,7 +1184,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     session: SessionRecord,
     message: { readonly content: string; readonly attachments?: readonly AttachmentRecord[] | undefined },
   ) => {
-    if (!message.content.trim()) throw new Error('Message content cannot be empty');
+    if (!/\S/.test(message.content)) throw new Error('Message content cannot be empty');
     await assertSessionTurnDriverAllowed(session, message.content);
     const files = await filesOf({ sessionId: session.id, attachments: message.attachments });
     reclampSessionCeilingForLiveGlobal(sink, engine, policy, session.id);

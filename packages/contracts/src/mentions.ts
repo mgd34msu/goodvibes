@@ -66,7 +66,7 @@ function namesIn(plain: string): readonly string[] {
   return [...new Set(names)].filter(Boolean);
 }
 
-interface Mention {
+export interface Mention {
   /** The names it could have, the likeliest first. */
   readonly names: readonly string[];
   /** Where its `@` stands. */
@@ -75,8 +75,8 @@ interface Mention {
   readonly quotedEnd?: number;
 }
 
-/** Each file that is named in a text. No path is longer than 4,096 characters. */
-function* eachMention(text: string): Generator<Mention, void> {
+/** Each file that is named in a text, so that a very long one can be gone through in steps. No path is longer than 4,096 characters. */
+export function* eachMention(text: string): Generator<Mention, void> {
   const next = /(?:^|[\s(["'])@(?=(\S{1,4096}))/g;
   for (let found = next.exec(text); found; found = next.exec(text)) {
     const [, plain = ''] = found;

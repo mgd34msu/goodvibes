@@ -17,8 +17,8 @@ import { removeUnfinished, unfinishedPath, writeWhole } from '@goodvibes/documen
 import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type DriverSessionOptions } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
-import { freeMemory, removeTree } from '@goodvibes/sandbox';
-import { ATTACHMENT_PATH, countLines, readTextPart, tokensOfText, type AttachedFile, type FileOfConversation } from '@goodvibes/tools-core';
+import { doInSteps, freeMemory, removeTree } from '@goodvibes/sandbox';
+import { ATTACHMENT_PATH, countLines, countTokens, readTextPart, type AttachedFile, type FileOfConversation } from '@goodvibes/tools-core';
 import { heldFilePath } from './seen-files.ts';
 import { asFileText, CHARS_PER_TOKEN, partShown, roomForTexts, withinRoom, type FileText } from './texts-in-window.ts';
 import { workingCopy } from './working-copies.ts';
@@ -357,7 +357,7 @@ export async function withAttachedTexts<M extends MessageWithFiles>(
   };
 
   // The message can hold the texts of files it names, which leave at least half of the room.
-  const room = Math.max(roomForTexts(window) / 2, roomForTexts(window) - tokensOfText(message.content));
+  const room = files.length === 0 ? 0 : Math.max(roomForTexts(window) / 2, roomForTexts(window) - await doInSteps(countTokens(message.content)));
   const texts = await Promise.all(files.map((file) => textOf(dataDir, sessionId, file, room * CHARS_PER_TOKEN, signal)));
   const blocks = await Promise.all(withinRoom(texts, room).map(async (given, i) => {
     const file = files[i]!;

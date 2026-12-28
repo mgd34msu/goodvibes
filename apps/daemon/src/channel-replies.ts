@@ -289,7 +289,7 @@ export class ChannelReplies {
     }
     const chat = this.chatOf(sessionId, LATER);
     if (!chat) return;
-    if (this.sink.getMessage(messageId)?.ownTurn) {
+    if (this.sink.aboutMessage(messageId)?.ownTurn) {
       this.turns.set(turnId, { chat });
       return;
     }

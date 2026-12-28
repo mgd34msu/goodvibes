@@ -1263,17 +1263,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const enrichedItem: QueuedMessageRecord = effectiveAttachments
       ? { ...item, attachments: effectiveAttachments }
       : item;
-    return this.commitRaw(
-      [...before, { event: { type: 'queue.enqueued', item: enrichedItem }, sessionId: item.sessionId }],
-      [],
-      undefined,
-      effectiveAttachments
-        ? () => {
-            this.db.query('UPDATE queued_messages SET attachments_json = ? WHERE id = ? AND session_id = ?')
-              .run(JSON.stringify(effectiveAttachments), item.id, item.sessionId);
-          }
-        : undefined,
-    );
+    return this.commitRaw([...before, { event: { type: 'queue.enqueued', item: enrichedItem }, sessionId: item.sessionId }], []);
   }
 
   private runTransaction(tx: () => void): void {
@@ -1609,11 +1599,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         break;
       }
       case 'queue.edited':
-        this.db.query('UPDATE queued_messages SET content = ? WHERE id = ? AND session_id = ?')
-          .run(event.content, event.itemId, event.sessionId);
         if (event.attachments) {
-          this.db.query('UPDATE queued_messages SET attachments_json = ? WHERE id = ? AND session_id = ?')
-            .run(event.attachments.length > 0 ? JSON.stringify(event.attachments) : null, event.itemId, event.sessionId);
+          this.db.query('UPDATE queued_messages SET content = ?, attachments_json = ? WHERE id = ? AND session_id = ?')
+            .run(event.content, event.attachments.length > 0 ? JSON.stringify(event.attachments) : null, event.itemId, event.sessionId);
+        } else {
+          this.db.query('UPDATE queued_messages SET content = ? WHERE id = ? AND session_id = ?')
+            .run(event.content, event.itemId, event.sessionId);
         }
         break;
       case 'queue.deleted':
@@ -2652,6 +2643,19 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return row && !isAside(row.session_id) ? treeDurable.rowToMessageWithTree(row) : undefined;
   }
 
+  /** What there is to know of a message without its text and its files, which can be many megabytes. */
+  aboutMessage(messageId: string): Pick<MessageRecord, 'sessionId' | 'parentId' | 'ownTurn'> | undefined {
+    const row = this.db.query<{ session_id: string; parent_id: string | null; own_turn_json: string | null }, [string]>(
+      'SELECT session_id, parent_id, own_turn_json FROM messages WHERE id = ?',
+    ).get(messageId);
+    if (!row || isAside(row.session_id)) return undefined;
+    return {
+      sessionId: row.session_id,
+      ...(row.parent_id ? { parentId: row.parent_id } : {}),
+      ...(row.own_turn_json ? { ownTurn: JSON.parse(row.own_turn_json) as MessageRecord['ownTurn'] } : {}),
+    };
+  }
+
   /** A reply as far as it is written, also what is not stored yet. Unlike `getMessage` it stores nothing, so a piece on its way can ask for what came before it. */
   replySoFar(messageId: string): MessageRecord | undefined {
     const row = this.db.query<treeDurable.RawMessageRowWithTree, [string]>('SELECT * FROM messages WHERE id = ?').get(messageId);
@@ -2778,6 +2782,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       'SELECT written_with_json FROM queued_messages WHERE id = ?',
     ).get(itemId);
     return row?.written_with_json ? JSON.parse(row.written_with_json) as QueuedMessageRecord['writtenWith'] : undefined;
+  }
+
+  /** Where the next message of a session's queue stands. */
+  endOfQueue(sessionId: string): number {
+    return this.db.query<{ end: number }, [string]>('SELECT COALESCE(MAX(position) + 1, 0) AS "end" FROM queued_messages WHERE session_id = ?').get(sessionId)!.end;
   }
 
   listQueued(sessionId: string): QueuedMessageWithAttachments[] {

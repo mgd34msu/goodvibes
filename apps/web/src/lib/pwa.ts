@@ -79,11 +79,18 @@ async function loadStartPage(basePath: string): Promise<string> {
   return response.text();
 }
 
-/** The Service Worker keeps the start page for times without a connection, and gives it out when the network is slow. */
-async function forgetStoredStartPage(): Promise<void> {
+/**
+ * The Service Worker keeps the start page for times without a connection, and gives it out when the network is slow. The
+ * page that panels are shown in is kept there too. It stays, since only a panel opened over a direct connection would
+ * bring it back, and it is renewed each time it is used.
+ */
+async function forgetStoredStartPage(basePath: string): Promise<void> {
   if (typeof caches === 'undefined') return;
-  const names = await caches.keys();
-  await Promise.all(names.filter((name) => /^goodvibes-.*shell/.test(name)).map((name) => caches.delete(name)));
+  const names = (await caches.keys()).filter((name) => /^goodvibes-.*shell/.test(name));
+  await Promise.all(names.map(async (name) => {
+    const cache = await caches.open(name);
+    await Promise.all([cache.delete(`${basePath}/`), cache.delete(`${basePath}/index.html`)]);
+  }));
 }
 
 export function detectIosSafari(userAgent: string): boolean {
@@ -345,7 +352,7 @@ export function createPwaController(env?: PwaEnvironment): PwaController {
     },
     applyUpdate: async (say) => {
       if (isDesktop()) return restartDesktopApp(say);
-      await forgetStoredStartPage().catch(() => undefined);
+      await forgetStoredStartPage(getBasePath()).catch(() => undefined);
       doReload();
     },
   };

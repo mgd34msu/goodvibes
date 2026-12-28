@@ -2107,13 +2107,13 @@ sub tell_written {
   syscall($n{close}, $mark);
 }
 # The other way round, before Linux 5.9: the command has written to a file that it has made itself in its own folder. Who
-# watches the real one hears of it when that gets the time of its last change once more.
+# watches the real one hears of it when that gets the owner that it has: the command can change everything else at this moment, such
+# as its date. With one of these permissions, which go when the owner is set, nobody hears of it.
 sub tell_carried {
   my ($f, $name) = @_;
-  my ($path, $now) = ("$f->{real}/$name", "\0" x 256);
-  return unless $f->{carried}{$name} && syscall($n{newfstatat}, -100, $path, $now, 0x100) == 0;
-  my $times = pack 'q4', 0, 0x3ffffffe, unpack 'x88 q2', $now;
-  syscall($n{utimensat}, -100, $path, $times, 0x100);
+  my $path = "$f->{real}/$name";
+  my @s = $f->{carried}{$name} ? lstat $path : () or return;
+  syscall($n{fchownat}, -100, $path, $s[4] + 0, -1, 0x100) unless $s[2] & 06000;
 }
 
 sub renew_all {
@@ -3959,10 +3959,11 @@ const tellWritten = (f, name) => {
   call("close", mark);
 };
 // The other way round, before Linux 5.9: the command has written to a file that it has made itself in its own folder. Who
-// watches the real one hears of it when that gets the time of its last change once more.
+// watches the real one hears of it when that gets the owner that it has: the command can change everything else at this moment, such
+// as its date. With one of these permissions, which go when the owner is set, nobody hears of it.
 const tellCarried = (f, name) => {
   const s = f.carried.has(name) ? lstat(f.real + "/" + name) : null;
-  if (s) call("utimensat", -100, f.real + "/" + name, new BigInt64Array([0n, 0x3ffffffen, s.times.readBigInt64LE(16), s.times.readBigInt64LE(24)]), 0x100);
+  if (s && !(s.permissions & 0o6000)) call("fchownat", -100, f.real + "/" + name, s.owner, -1, 0x100);
 };
 
 const renewAll = (f) => {

@@ -840,7 +840,9 @@ export class PtyManager {
     this.sessions.set(ptyId, entry);
     if (!program) this.onListChanged?.();
     const onProcessExited = async (code: number): Promise<void> => {
-      for (const note of wrapped.release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
+      const released = (async () => {
+        for (const note of (await wrapped.releaseInSteps?.()) ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
+      })().catch(() => {});
       // Immediately mark exited and non-running before awaiting pipe drain so concurrent write()/resize()
       // cannot write to a dead pipe during the drain window.
       entry.exited = true;
@@ -889,6 +891,8 @@ export class PtyManager {
           } catch { /* ignore */ }
         }
       } finally {
+        // Whoever hears of the end finds the files in their places.
+        await released;
         entry.info = { ...entry.info, running: false, exitCode: code };
         try { entry.terminal?.close(); } catch { /* already closed */ }
         if (!entry.killed) {

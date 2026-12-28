@@ -25,6 +25,7 @@ import { buildLandlockWrappedCommand, submoduleLines } from './landlock.ts';
 import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
 import { setUpLfsHooks } from './lfs-hooks.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
+import { CommandFile } from './long-command.ts';
 import { withCheckedMounts } from './mount-check.ts';
 import {
   behindShell, detectMountHelper, type EarlyStart, helperList, helperStart, mountArgs, mountsOf, type Mount, submoduleText,
@@ -61,6 +62,7 @@ import {
   rememberedRealPaths,
   resolveRealOrParent as readRealPath,
 } from './paths.ts';
+import { doAtOnce, doInSteps, type Steps } from './pace.ts';
 import { withNamedGits } from './git-command.ts';
 import type { GitPush } from './git-reports.ts';
 import type { GitSettingsCopy } from './git-settings.ts';
@@ -77,7 +79,8 @@ import {
   normalizeContainmentResourceLimits,
 } from './resource-limits.ts';
 import { foldersOfPerson, linksToFolders, noteOnTaken, sessionMounts, sharedTmp } from './session-folder.ts';
-import { closedIn, closedInOther, closedNamesIn, freeGitFolder, gitAccessFor, gitFolderView, type GitFolder, ownWorktreeIn, settingsFileOf, type Submodule, worktreesOf } from './worktree-git.ts';
+import { sshSettingsMounts } from './ssh-settings.ts';
+import { closedByMounts, closedIn, closedInOther, closedNamesIn, freeGitFolder, gitAccessFor, gitFolderView, type GitFolder, ownWorktreeIn, settingsFileOf, type Submodule, worktreesOf } from './worktree-git.ts';
 import { openWorktrees, rightsOfWorktrees, WorktreeCheck, type Worktrees } from './worktree-check.ts';
 
 /** Where bubblewrap shows the program of `isOwnBun`. */
@@ -90,6 +93,8 @@ const CLOSED_GIT_AT = '/run/goodvibes-closed-files';
 const CALLED_GIT_AT = '/run/goodvibes-called-git';
 /** The same for `serversFolder`. */
 export const GIT_SERVERS_AT = '/run/goodvibes-servers';
+/** The same for the file of `CommandFile`, for a command without a session. */
+const COMMAND_AT = '/run/goodvibes-command';
 
 const isOpenFolder = (path: string): boolean => {
   const st = lstatSync(path, { throwIfNoEntry: false });
@@ -127,6 +132,11 @@ export interface WrappedCommand {
    * home folder in their place for good, and returns what is worth telling about them.
    */
   readonly release?: (() => readonly string[]) | undefined;
+  /**
+   * The same with everything else going on meanwhile, for whoever can wait: a large file can go to another disk. What is short is done
+   * before this returns its promise. Whichever of the two is called first does it, and the other one nothing.
+   */
+  readonly releaseInSteps?: (() => Promise<readonly string[]>) | undefined;
   /** What is worth telling about what the command has said, such as an error that comes from what is closed to it. */
   readonly explain?: ((said: string) => readonly string[]) | undefined;
   /** For a command that goes on when GoodVibes is killed: the process that has to end before its folders are cleared. */
@@ -137,10 +147,15 @@ export interface WrappedCommand {
   readonly id?: string | undefined;
 }
 
+/** The same with what is to be done in the end written as work in steps. */
+interface PreparedCommand extends Omit<WrappedCommand, 'release' | 'releaseInSteps'> {
+  readonly finish?: (() => Steps<readonly string[]>) | undefined;
+}
+
 function applyPostWrapResourceLimits(
-  given: Omit<WrappedCommand, 'resourceLimitsApplied' | 'processesAbove'> & { readonly processesAbove?: number },
+  given: Omit<PreparedCommand, 'resourceLimitsApplied' | 'processesAbove'> & { readonly processesAbove?: number },
   resourceLimits?: ContainmentResourceLimits,
-): WrappedCommand {
+): PreparedCommand {
   const result = { processesAbove: 0, ...given };
   if (!resourceLimits || !hasActiveResourceLimits(resourceLimits)) {
     return result;
@@ -189,12 +204,22 @@ const inOwnSession = (argv: readonly string[]): readonly string[] => {
 };
 
 /** What a command leaves to do is done once: its folders may be another command's afterwards. */
-function onlyOnce(finish: () => readonly string[]): () => readonly string[] {
-  let isDone = false;
-  return () => {
-    if (isDone) return [];
-    isDone = true;
+function onlyOnce(finish: () => Steps<readonly string[]>): Required<Pick<WrappedCommand, 'release' | 'releaseInSteps'>> {
+  let isBegun = false;
+  const begin = (): Steps<readonly string[]> | null => {
+    if (isBegun) return null;
+    isBegun = true;
     return finish();
+  };
+  return {
+    release: () => {
+      const work = begin();
+      return work ? doAtOnce(work) : [];
+    },
+    releaseInSteps: async () => {
+      const work = begin();
+      return work ? doInSteps(work) : [];
+    },
   };
 }
 
@@ -204,23 +229,32 @@ function onlyOnce(finish: () => readonly string[]): () => readonly string[] {
  * resource limits (Linux cgroup v2 `systemd-run --user --scope`).
  * Shared by `runContained` and long-running background commands.
  */
-export function wrapContainedCommand(...given: Parameters<typeof wrapCommand>): WrappedCommand {
-  const [, { settingsFolder }] = given;
-  const { prepared, end } = withKeptFolders(() => wrapCommand(...given), settingsFolder === undefined ? [] : [settingsFolder]);
-  if (prepared.containmentStatus !== 'active') {
-    end();
-    return prepared;
+export function wrapContainedCommand(argv: Parameters<typeof wrapCommand>[0], options: Parameters<typeof wrapCommand>[1]): WrappedCommand {
+  const { settingsFolder } = options;
+  const text = new CommandFile();
+  try {
+    const { prepared, end } = withKeptFolders(() => wrapCommand(argv, options, text), settingsFolder === undefined ? [] : [settingsFolder]);
+    const { finish, ...command } = prepared;
+    const isActive = prepared.containmentStatus === 'active';
+    if (!isActive) {
+      end();
+      if (text.path === undefined) return command;
+    }
+    return {
+      ...command,
+      ...onlyOnce(function* () {
+        text.end();
+        try {
+          return finish ? yield* finish() : [];
+        } finally {
+          if (isActive) end();
+        }
+      }),
+    };
+  } catch (err) {
+    text.end();
+    throw err;
   }
-  return {
-    ...prepared,
-    release: onlyOnce(() => {
-      try {
-        return prepared.release?.() ?? [];
-      } finally {
-        end();
-      }
-    }),
-  };
 }
 
 function wrapCommand(
@@ -287,7 +321,8 @@ function wrapCommand(
     /** For `askGitBeforehand`: goes only as far as it may have to ask Git something, and wraps nothing. */
     readonly isOnlyToAsk?: boolean | undefined;
   },
-): WrappedCommand {
+  text: CommandFile,
+): PreparedCommand {
   const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
   const wantSandbox = Boolean(options.useBubblewrap || needsBoundary);
   const { forGit } = options;
@@ -1068,7 +1103,7 @@ function wrapCommand(
       }
       // Before Linux 5.9, nobody can make a file for the command in a Git folder that is read-only for it. So wherever something
       // is closed in one, the command has a folder of its own in its place there, too.
-      const foldersWithClosed = (git: GitFolder): readonly string[] => [...new Set(closedIn(git).map((path) => dirname(path)))].filter((folder) => pathEntryLstat(folder));
+      const foldersWithClosed = (git: GitFolder): readonly string[] => [...new Set(closedByMounts(git).map((path) => dirname(path)))].filter((folder) => pathEntryLstat(folder));
       const replacedGits = helperForGit?.canMove && !helperForGit.canMake && StandInFolders.areUsable(rawHome)
         ? boundGitFolders.filter((git) => StandInFolders.canLinkTo(rawHome, git.path) && foldersWithClosed(git).every(isOpenFolder)) : [];
       const isGitBound = boundGitFolders.length > 0 || boundSubmodules.length > 0;
@@ -1078,7 +1113,7 @@ function wrapCommand(
       const othersInGit = new Set(replacedGits.flatMap(othersIn).filter(isOpenFolder));
       const foldersInGit = new Set([...replacedGits.flatMap(foldersWithClosed), ...othersInGit]);
       for (const folder of foldersInGit) overlayDirs.set(folder, folder);
-      const closedInGit = [...replacedGits.flatMap(closedIn), ...[...othersInGit].flatMap(closedInOther)];
+      const closedInGit = [...replacedGits.flatMap(closedByMounts), ...[...othersInGit].flatMap(closedInOther)];
       const mountedInGit = new Set([...closedInGit, ...foldersInGit, ...replacedGits.flatMap((git) => [...git.onTheWay, ...othersIn(git)]), ...[...othersInGit].flatMap(closedInWorktree)]);
       const sortedParentOverlays = shallowFirst(overlayDirs.keys(), itself);
       const isDirectChildOfOverlay = (targetPath: string): boolean => overlayDirs.has(dirname(targetPath));
@@ -1348,13 +1383,18 @@ function wrapCommand(
         const source = closedSettings.has(mount.path) ? settingsCover : null;
         return source === null ? mount : { ...mount, source };
       });
+      const startOfCommand = text.startOf(closedGit ? withNamedGits(effectiveArgv, { folder: CLOSED_GIT_AT }) : effectiveArgv, sessionFolder
+        ? { folder: join(sessionFolder, 'tmp'), shownAs: (name) => `/tmp/${name}` }
+        : { shownAs: () => COMMAND_AT });
       const settingsMounts: readonly Mount[] = [
+        ...(text.path !== undefined && !sessionFolder ? [{ kind: 'ro-bind', source: text.path, path: COMMAND_AT } as const] : []),
         ...(ownSettings ? [{ kind: 'bind', source: ownSettings.folder, path: GIT_SETTINGS_AT, folder: true } as const]
           : gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: GIT_SETTINGS_AT } as const] : []),
         ...(closedGit ? [{ kind: 'ro-bind', source: closedGit, path: CLOSED_GIT_AT } as const] : []),
         ...(closedGit && callsGit ? [{ kind: 'ro-bind', source: dirname(callsGit), path: CALLED_GIT_AT } as const] : []),
         ...(options.settingsFolder ? [{ kind: 'ro-bind', source: options.settingsFolder, path: '/run/goodvibes-settings' } as const] : []),
         ...(options.serversFolder ? [{ kind: 'ro-bind', source: options.serversFolder, path: GIT_SERVERS_AT } as const] : []),
+        ...sshSettingsMounts(realHome),
         ...(forGit?.reads ?? []).map((path) => ({ kind: 'ro-bind', source: path, path }) as const),
         ...(forGit?.writes ?? []).map((path) => ({ kind: 'bind', source: path, path, folder: true }) as const),
         ...missingLinks(forGit?.links ?? [], isShown),
@@ -1370,7 +1410,7 @@ function wrapCommand(
           return [source, ...[...others, ...byNamedHome].filter((at) => isInOneOf(at, seenCovers) || !hasUncoveredSymlinkAncestor(at))]
             .map((at) => ({ kind, source, path: at }));
         }));
-      const variables: Record<string, string> = ownHome ? {} : { ...browserHome('/tmp') };
+      const variables: Record<string, string> = ownHome ? {} : { ...browserHome('/tmp', rawHome, sessionFolder && join(sessionFolder, 'tmp')) };
 
       const withSubmodules = new Set(boundGitFolders.flatMap((git) => (git.submoduleAt ? [git.path] : [])));
       // Before Linux 5.9, all there is to know about a submodule is in the list, so the helper asks for nothing but to save settings.
@@ -1418,12 +1458,11 @@ function wrapCommand(
       else if (settingsForGit) variables['GIT_CONFIG_SYSTEM'] = settingsForGit;
       if (isOnTwoDisks) variables['GIT_DISCOVERY_ACROSS_FILESYSTEM'] = '1';
       if (options.settingsFolder) for (const name of ['HOME', 'XDG_CONFIG_HOME']) variables[name] = '/run/goodvibes-settings';
-      // A `config.worktree` that isn't there can't be closed, and what is mounted couldn't be deleted along with a worktree.
-      const check = areChecked
-        ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother, texts }) => ((isOwn || isOfAnother) && typeof texts['config.worktree'] === 'string' ? 'all' : 'nothing'), true)
-        : null;
+      const check = areChecked ? new WorktreeCheck(worktrees, () => 'nothing', true) : null;
       if (check) standIns?.watchWorktrees(check);
       else if (worktrees && !options.noOtherPrograms) standIns?.noteWorktreeRights(worktrees.folders, worktrees.rights);
+      // The check does it as well, but not in a folder of the command's own.
+      if (!options.noOtherPrograms) standIns?.takeAwayAtEnd((check ? replacedGits : boundGitFolders).flatMap((git) => git.missing));
       mounts = standIns?.begin(mounts, protectedPaths, helper?.canMove) ?? mounts;
       const networkAndGroup = [
         '--unshare-pid',
@@ -1452,16 +1491,14 @@ function wrapCommand(
               .flatMap(({ kind, source, path }) => withRoot({ path, isReadable: kind === 'ro-bind' && source !== '/dev/null' && source !== settingsCover })),
             // Until the command ends it can only read a new one: which folders are in it and what has to be closed isn't known.
             ...(helper.canMake ? boundGitFolders.flatMap(({ path }) => withRoot({ path, isReadable: true })) : []),
-            ...replacedGits.flatMap((git) => closedIn(git).flatMap((path) => withRoot({ path, isReadable: true }, git.path))),
+            ...replacedGits.flatMap((git) => closedByMounts(git).flatMap((path) => withRoot({ path, isReadable: true }, git.path))),
             ...freeGits.flatMap(({ path, fixed }) => [{ path, isReadable: true, isFree: true }, ...fixed.map((one) => ({ path: one, isReadable: true }))].flatMap((one) => withRoot(one, path))),
           ].filter(({ path }) => pathEntryLstat(path))
         : [];
       const missing = freeGits.flatMap((git) => git.missing.flatMap((path) => withRoot({ path }, git.path)));
       const list = helperList(helper ? mounts : [], closedFolders, watched, sharedCovers, helper?.canMove ? missing : [], helper?.canMake);
       const hasShell = Boolean(options.hasOwnTerminal || (helper?.language === 'bun' && standIns));
-      const command = closedGit
-        ? [...withFirst(CLOSED_GIT_AT, callsGit && join(CALLED_GIT_AT, basename(callsGit))), ...before, ...withNamedGits(effectiveArgv, { folder: CLOSED_GIT_AT })]
-        : [...before, ...effectiveArgv];
+      const command = [...(closedGit ? withFirst(CLOSED_GIT_AT, callsGit && join(CALLED_GIT_AT, basename(callsGit))) : []), ...before, ...startOfCommand];
       const inSandbox = hasShell ? behindShell(command, Boolean(options.hasOwnTerminal)) : command;
       const start = helper && standIns
         ? helperStart(helper, { before: [bwrap, ...networkAndGroup], variables, file: standIns.keep(list.text), list, watched, cwd: realCwd }, inSandbox)
@@ -1471,10 +1508,10 @@ function wrapCommand(
         {
           ...(standIns || check || lfsHooks || ownSettings
             ? {
-                release: onlyOnce(() => {
+                finish: function* () {
                   if (worktrees && !check && !options.noOtherPrograms) openWorktrees(worktrees.folders, worktrees.rights);
-                  return [...(standIns ? [standIns] : [check]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(ownSettings?.release() ?? [])];
-                }),
+                  return [...(standIns ? yield* standIns.finishInSteps() : check?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(ownSettings?.release() ?? [])];
+                },
                 keepFor: (pid: number) => standIns?.keepFor(pid),
               }
             : {}),
@@ -1537,7 +1574,7 @@ function wrapCommand(
     const gitCopies = (isAlone && !options.noOtherPrograms) || writableGitFolders.length > 0 || (hasSecondFolders && together.length > 0) || withSubmodules.length > 0 || (worktrees && !options.noOtherPrograms)
       ? StandInFolders.open(rawHome, []) : null;
     const check = worktrees && !options.noOtherPrograms
-      ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother }) => (isOfAnother || (seatbelt && isOwn) ? 'all' : seatbelt ? 'settings' : 'nothing'), Boolean(seatbelt))
+      ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother }) => (isOfAnother || (seatbelt && isOwn) ? 'all' : 'nothing'), Boolean(seatbelt))
       : null;
     if (check) gitCopies?.watchWorktrees(check);
     const decided = hasHelper && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable).map(worktreesOf) : [];
@@ -1578,17 +1615,17 @@ function wrapCommand(
     const settingsCover = hasHelper && realHome !== '' ? gitSettingsCover(realHome, gitSettingsFile === '/dev/null' ? null : gitSettingsFile, ownSettings?.beside) : null;
     const named = ownProgram ? throughOwnBun(argv, ownProgram) : argv;
     const namedGit = closedGit ?? ownGit?.folder;
-    const command = namedGit === undefined ? named : withNamedGits(named, { folder: namedGit });
+    const command = text.startOf(namedGit === undefined ? named : withNamedGits(named, { folder: namedGit }), { folder: effectivePrivateTmpDir });
     const start = closedGit ? [...withFirst(closedGit, callsGit), ...before] : before;
     gitCopies?.begin([], [], true);
     const shared = hasHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
     const release = {
       ...(gitCopies || shared || check || lfsHooks || ownSettings || decided.length > 0
         ? {
-            release: onlyOnce(() => {
+            finish: function* (): Steps<readonly string[]> {
               openWorktrees(decided, rightsBefore);
-              return [...(gitCopies ? [gitCopies] : [check]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(ownSettings?.release() ?? []), ...(shared ? noteOnTaken(shared) : [])];
-            }),
+              return [...(gitCopies ? yield* gitCopies.finishInSteps() : check?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(ownSettings?.release() ?? []), ...(shared ? noteOnTaken(shared) : [])];
+            },
           }
         : {}),
       ...(gitCopies ? { keepFor: (pid: number) => gitCopies.keepFor(pid) } : {}),
@@ -1652,17 +1689,17 @@ function wrapCommand(
             ...args,
             '--',
             ...seatbeltStart(options.isCheckedCwd ? realCwd : undefined, {
-              GIT_CONFIG_GLOBAL: gitSettingsFile, ...(ownHome ? {} : browserHome(effectivePrivateTmpDir)), ...gitCommand?.env, ...inTmp?.env,
+              GIT_CONFIG_GLOBAL: gitSettingsFile, ...(ownHome ? {} : browserHome(effectivePrivateTmpDir, rawHome, effectivePrivateTmpDir)), ...gitCommand?.env, ...inTmp?.env,
             }, gitCommand?.folder, seatbeltRoFiles),
             ...start,
             ...command,
           ],
           ...release,
-          release: onlyOnce(() => {
+          finish: function* () {
             end();
             endInTmp?.();
-            return release.release?.() ?? [];
-          }),
+            return release.finish ? yield* release.finish() : [];
+          },
           ...(inTmp ? { explain: (said: string) => [...(release.explain?.(said) ?? []), ...inTmp.explain(said)] } : {}),
           id,
           sandboxedWithBwrap: false,
@@ -1741,7 +1778,7 @@ function wrapCommand(
   if (wantSandbox) {
     return applyPostWrapResourceLimits(
       {
-        cmd: onHost,
+        cmd: [...text.startOf(onHost)],
         sandboxedWithBwrap: false,
         sandboxBackend: 'none',
         containmentStatus: 'unavailable',
@@ -1751,7 +1788,7 @@ function wrapCommand(
     );
   }
   return applyPostWrapResourceLimits(
-    { cmd: onHost, sandboxedWithBwrap: false, sandboxBackend: 'none', containmentStatus: 'host' },
+    { cmd: [...text.startOf(onHost)], sandboxedWithBwrap: false, sandboxBackend: 'none', containmentStatus: 'host' },
     options.resourceLimits,
   );
 }

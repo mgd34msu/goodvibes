@@ -77,7 +77,7 @@ export class ChatComparison {
     if (this.loading.has(id)) return;
     this.loading.add(id);
     // When nothing came the chat was changed meanwhile, so its end is another one now.
-    const loaded = isHere(this.client.getState(), id)
+    const loaded: Promise<unknown> = isHere(this.client.getState(), id)
       ? this.client.loadOlderMessages(id).then((came) => (came ? undefined : this.client.loadBeside(id)))
       : this.client.loadBeside(id);
     void loaded.then(() => undefined, whyNotLoaded).then((problem) => {

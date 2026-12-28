@@ -1333,7 +1333,7 @@ function shownCommand(s: TuiSessionState, { command, startedAt, stop }: RunningC
   const hasWaiting = s.lines.hasWaiting(s.activeSessionId);
   // All of the line fits in 80 columns.
   const most = hasWaiting ? 24 : 50;
-  const name = whole.length > most ? `${whole.slice(0, most)}…` : whole;
+  const name = whole.length > most ? `${firstChars(whole, most)}…` : whole;
   const files = shownFilesOnTheWay(s);
   // In an agent's session Esc goes back, and Ctrl+C stops the reply first.
   const key = files ? undefined : s.openedFrom.length === 0 ? 'esc' : isTurnRunning(s) ? undefined : 'ctrl+c';

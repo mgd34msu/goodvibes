@@ -7,6 +7,8 @@ import {
   isAtHome,
   isCloudMetadataHost,
   isRestrictedHost,
+  jsonOfAnswer,
+  jsonOfNeededAnswer,
   openlyOnInternet,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
@@ -14,6 +16,7 @@ import {
   requestUntilSilent,
   resolveSafeServiceDestination,
   SILENCE_MS,
+  UnreadableAnswerError,
   wasConnectionLost,
   wasNeverSent,
   type DnsLookupFn,
@@ -403,9 +406,8 @@ const roomListSchema = z.array(z.tuple([z.string(), z.array(z.string())]));
 /** All of it, however long it is: a home with many devices has megabytes of states and actions. */
 const answerIn = (resp: Response): Promise<string> => readFittingText(resp, 'The answer of Home Assistant');
 
-async function readAnswer(resp: Response): Promise<unknown> {
-  const text = await answerIn(resp);
-  return text.trim() ? JSON.parse(text) as unknown : {};
+async function readAnswer(resp: Response, mayBeEmpty = false): Promise<unknown> {
+  return (mayBeEmpty ? jsonOfAnswer : jsonOfNeededAnswer)(await answerIn(resp), 'Home Assistant');
 }
 
 function roomsIn(answer: string): z.infer<typeof roomListSchema> {
@@ -933,9 +935,11 @@ export class HomeAssistantClient {
           throw new Error(`${name} failed in Home Assistant: ${why}`);
         }
         try {
-          return await readAnswer(resp);
+          return await readAnswer(resp, true);
         } catch (err) {
-          throw new OpenEndError(`${name} is done, but what Home Assistant answered could not be read: ${messageOf(err).replace(/\.$/, '')}.`);
+          throw new OpenEndError(err instanceof UnreadableAnswerError
+            ? `${name} is done, but ${err.what}`
+            : `${name} is done, but what Home Assistant answered could not be read: ${messageOf(err).replace(/\.$/, '')}.`);
         }
       } catch (err) {
         if (err instanceof StoppedError) throw err;

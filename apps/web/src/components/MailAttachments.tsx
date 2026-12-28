@@ -4,7 +4,6 @@ import { MailFileOpening, readMailFile, type GoodVibesClient } from '@goodvibes/
 import { fileSizeText, fileText, mailPieces } from '@goodvibes/contracts';
 import { pictureTypeOf } from '@goodvibes/documents/picture-types';
 import { askingInTurn } from '../lib/asking-in-turn.ts';
-import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { detectDocumentKind } from '../lib/document-kind.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
@@ -17,6 +16,7 @@ import { PictureFromService, readPage, useIsConnected, type ServicePicture } fro
 import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { textBlocks } from './TextInBlocks.tsx';
+import { WebLink } from './WebLink.tsx';
 
 const DocumentArtifactViewer = lazy(() =>
   import('./DocumentArtifactViewer.tsx').then((m) => ({ default: m.DocumentArtifactViewer })),
@@ -290,21 +290,9 @@ function PictureInMail({ client, file, pictures: { byId, opening, load } }: {
 /** A file that is kept online: the mail only has a link to it. */
 function LinkToFile({ file, link }: { readonly file: MailAttachment; readonly link: string }) {
   return (
-    <a
-      className="gv-btn"
-      style={{ flexShrink: 0 }}
-      href={link}
-      target="_blank"
-      rel="noopener noreferrer"
-      aria-label={`Open ${file.filename}`}
-      title={link}
-      onClick={(e) => {
-        e.preventDefault();
-        void openExternalUrl(link);
-      }}
-    >
+    <WebLink className="gv-btn" style={{ flexShrink: 0 }} href={link} aria-label={`Open ${file.filename}`} title={link}>
       <ExternalLink size={12} />
-    </a>
+    </WebLink>
   );
 }
 

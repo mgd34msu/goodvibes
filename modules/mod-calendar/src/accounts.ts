@@ -623,25 +623,20 @@ export class CalendarAccountRegistry {
     if (CalendarAccountRegistry.DISALLOWED_INTERNAL_OR_LOCAL_REF_RE.test(trimmed)) {
       return undefined;
     }
-    if (CalendarAccountRegistry.ALLOWED_OP_REF_RE.test(trimmed)) {
-      if (!this.secretResolverAsync) return undefined;
-      const resolved = (await this.secretResolverAsync(trimmed))?.trim();
-      if (!resolved || /[\r\n\0]/.test(resolved) || CalendarAccountRegistry.isUnresolvedSecretRef(resolved, allowHttpUrl)) {
-        return undefined;
-      }
-      return resolved;
-    }
+    if (CalendarAccountRegistry.ALLOWED_OP_REF_RE.test(trimmed)) return this.fetchOutside(trimmed, allowHttpUrl);
     const authPrefixed = CalendarAccountRegistry.AUTH_PREFIXED_OP_REF_RE.exec(trimmed);
     if (authPrefixed) {
-      if (!this.secretResolverAsync) return undefined;
-      const resolved = (await this.secretResolverAsync(authPrefixed[2]!))?.trim();
-      if (!resolved || /[\r\n\0]/.test(resolved) || CalendarAccountRegistry.isUnresolvedSecretRef(resolved, allowHttpUrl)) {
-        return undefined;
-      }
-      return `${authPrefixed[1]!}${resolved}`;
+      const resolved = await this.fetchOutside(authPrefixed[2]!, allowHttpUrl);
+      return resolved && `${authPrefixed[1]!}${resolved}`;
     }
     if (CalendarAccountRegistry.isUnresolvedSecretRef(trimmed, allowHttpUrl)) return undefined;
     return trimmed;
+  }
+
+  /** What another password manager gives for `ref`, or nothing: `keysOutside` knows why it refused. */
+  private async fetchOutside(ref: string, allowHttpUrl: boolean): Promise<string | undefined> {
+    const resolved = (await this.secretResolverAsync?.(ref).catch(() => undefined))?.trim();
+    return resolved && !/[\r\n\0]/.test(resolved) && !CalendarAccountRegistry.isUnresolvedSecretRef(resolved, allowHttpUrl) ? resolved : undefined;
   }
 
   readCredentials(id: string): CalendarAccountCredentials | null {

@@ -559,21 +559,20 @@ export class EmailAccountRegistry {
     if (EmailAccountRegistry.DISALLOWED_INTERNAL_OR_LOCAL_REF_RE.test(trimmed)) {
       return undefined;
     }
-    if (EmailAccountRegistry.ALLOWED_OP_REF_RE.test(trimmed)) {
-      if (!this.secretResolverAsync) return undefined;
-      const resolved = (await this.secretResolverAsync(trimmed))?.trim();
-      if (!resolved || /[\r\n\0]/.test(resolved) || EmailAccountRegistry.isUnresolvedSecretRef(resolved)) return undefined;
-      return resolved;
-    }
+    if (EmailAccountRegistry.ALLOWED_OP_REF_RE.test(trimmed)) return this.fetchOutside(trimmed);
     const authPrefixed = EmailAccountRegistry.AUTH_PREFIXED_OP_REF_RE.exec(trimmed);
     if (authPrefixed) {
-      if (!this.secretResolverAsync) return undefined;
-      const resolved = (await this.secretResolverAsync(authPrefixed[2]!))?.trim();
-      if (!resolved || /[\r\n\0]/.test(resolved) || EmailAccountRegistry.isUnresolvedSecretRef(resolved)) return undefined;
-      return `${authPrefixed[1]!}${resolved}`;
+      const resolved = await this.fetchOutside(authPrefixed[2]!);
+      return resolved && `${authPrefixed[1]!}${resolved}`;
     }
     if (EmailAccountRegistry.isUnresolvedSecretRef(trimmed)) return undefined;
     return trimmed;
+  }
+
+  /** What another password manager gives for `ref`, or nothing: `keysOutside` knows why it refused. */
+  private async fetchOutside(ref: string): Promise<string | undefined> {
+    const resolved = (await this.secretResolverAsync?.(ref).catch(() => undefined))?.trim();
+    return resolved && !/[\r\n\0]/.test(resolved) && !EmailAccountRegistry.isUnresolvedSecretRef(resolved) ? resolved : undefined;
   }
 
   private async readRawCredentialsAsync(id: string): Promise<EmailAccountCredentials | null> {
@@ -649,8 +648,11 @@ export class EmailAccountRegistry {
     };
   }
 
+  /** The sign-in with user name and password of a mailbox. Throws when one of the two is kept where it can't be read from. */
   async readCredentialsAsync(id: string): Promise<EmailAccountCredentials | null> {
-    const { credentials } = await this.readCredentialsStrictAsync(id);
+    const { credentials, unresolvedFields } = await this.readCredentialsStrictAsync(id);
+    const notRead = unresolvedFields.filter((part) => part === 'username' || part === 'password');
+    if (notRead.length > 0) throw new Error(partsNotRead(`the mailbox "${this.getAccount(id)?.label ?? ''}"`, notRead, this.keysOutside(id)));
     return credentials;
   }
 

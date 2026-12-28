@@ -38,14 +38,17 @@ import {
   startExpendable,
   startIn,
   startMarked,
+  startWithOutputs,
   temporaryPath,
   watchMemory,
   whenWhole,
   wrapContainedCommand,
   type DnsLookupFn,
   type GitPush,
+  type OutputEnd,
   type ProgramMark,
   type RestOfStream,
+  type WithOutputs,
 } from '@goodvibes/sandbox';
 import { zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
@@ -446,7 +449,7 @@ interface BackgroundProcessRecord {
   readonly command: string;
   readonly cwd: string;
   readonly startedAt: number;
-  readonly proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
+  readonly proc: Bun.Subprocess<'ignore', OutputEnd, OutputEnd>;
   readonly streamAbort: AbortController;
   readonly output: JoinedOutput;
   readonly exitCode: null;
@@ -1447,7 +1450,7 @@ export function createBuiltinCoreTools(options?: {
       let wrapped: ReturnType<typeof wrapContainedCommand>;
       let hasRunOut: ReturnType<typeof watchMemory>;
       let mark: ProgramMark;
-      let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
+      let started: WithOutputs<BackgroundProcessRecord['proc']>;
       try {
         wrapped = await afterAskingGit(() => wrapContainedCommand(resolveShellCommandArgv(cmd), {
           cwd: safeCwd,
@@ -1475,12 +1478,13 @@ export function createBuiltinCoreTools(options?: {
         servers?.addTo(commandEnv, wrapped);
         hasRunOut = watchMemory();
         mark = markForCommand(wrapped);
-        proc = startIn(safeCwd, () => startExpendable(() => startMarked(mark, (descriptors) => Bun.spawn([...wrapped.cmd], {
+        const isInSandbox = wrapped.containmentStatus === 'active';
+        started = startWithOutputs((stdout, stderr) => startIn(safeCwd, () => startExpendable(() => startMarked(mark, isInSandbox, (descriptors) => Bun.spawn([...wrapped.cmd], {
           cwd: safeCwd,
           env: { ...commandEnv, ...mark },
-          stdio: ['ignore', 'pipe', 'pipe', ...descriptors],
+          stdio: ['ignore', stdout, stderr, ...descriptors],
           detached: true,
-        }))));
+        })))));
       } catch (err) {
         release?.();
         void hearPushes?.();
@@ -1495,6 +1499,7 @@ export function createBuiltinCoreTools(options?: {
         }
         throw err;
       }
+      const { proc } = started;
       const streamAbort = new AbortController();
       const place = privateTmpDir === undefined ? undefined : { folder: privateTmpDir, shownAs: wrapped.sandboxedWithBwrap ? '/tmp' : privateTmpDir };
       const output = new JoinedOutput(MAX_BACKGROUND_OUTPUT_BYTES, place);
@@ -1523,7 +1528,7 @@ export function createBuiltinCoreTools(options?: {
         await output.endOf(index);
         return left;
       };
-      const drainPromise = Promise.all([proc.stdout, proc.stderr].map(pump));
+      const drainPromise = Promise.all([started.stdout, started.stderr].map(pump));
       void proc.exited.then(async (code) => {
         hasFinished(mark);
         servers?.end();

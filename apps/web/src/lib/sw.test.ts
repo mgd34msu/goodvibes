@@ -731,7 +731,7 @@ describe('apps/web/public/sw.js service line & push parity', () => {
     });
     await sw.dispatchPushSubscriptionChange('https://push.example/v2/rotated', 'https://push.example/v1/old');
 
-    expect(rpcCalls).toHaveLength(2);
+    expect(rpcCalls).toHaveLength(1);
     expect(rpcCalls[0]!.url).toBe('https://gv.example/api/rpc');
     expect(rpcCalls[0]!.method).toBe('POST');
     expect(rpcCalls[0]!.authHeader).toBeNull();
@@ -742,13 +742,7 @@ describe('apps/web/public/sw.js service line & push parity', () => {
         endpoint: 'https://push.example/v2/rotated',
         p256dh: 'p256dh_new_key_123456',
         auth: 'auth_new_12',
-      },
-    });
-    expect(rpcCalls[1]!.body).toEqual({
-      method: 'remote.unregisterPush',
-      params: {
-        deviceId: 'dev-phone-1',
-        endpoint: 'https://push.example/v1/old',
+        replaces: ['https://push.example/v1/old'],
       },
     });
 

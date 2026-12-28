@@ -209,6 +209,9 @@ export const PASSKEY_OFFER_RPC_METHODS = new Set([
   'stepup.registration.complete',
 ]);
 
+/** These give a paired device its own passkeys only, whatever it was paired for. */
+const OWN_PASSKEY_RPC_METHODS: ReadonlySet<string> = new Set(['stepup.credentials.list', 'stepup.credentials.remove']);
+
 export type RpcAuthDenialCode =
   | 'FORBIDDEN_UNCLASSIFIED_RPC'
   | 'FORBIDDEN_OWNER_ONLY'
@@ -566,6 +569,7 @@ export function authorizePrincipalRpc(
       ? { ok: true }
       : deny('FORBIDDEN_MISSING_SCOPE', MAY_ONLY.noPasskeyOffer);
   }
+  if (OWN_PASSKEY_RPC_METHODS.has(method) && principal.peerCeiling === undefined) return { ok: true };
   const scopes = new Set(principal.scopes);
   if (scopes.has('admin')) return { ok: true };
   // Of a linked computer only what it may use comes this far, and its own scopes decide about that

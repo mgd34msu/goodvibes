@@ -105,20 +105,26 @@ export function invitedLines({ attendees = [] }: CalendarEvent): string[] {
   return attendees.map(({ name, email, status }) => `${name && name !== email ? `${name} (${email})` : email}: ${ANSWER_TEXTS[status]}`);
 }
 
-/** The address an invitation is answered with: one of the person's own, before all others one that is invited. */
-export function answeringAddress(ev: CalendarEvent, accounts: ReadonlyArray<Pick<CalendarAccount, 'id' | 'emailOrUser'>>, ownerEmail = ''): string {
+/** Said when GoodVibes knows no address of the person's own to answer an invitation with. */
+export const OWN_ADDRESS = {
+  wanted: 'Enter your own address, the one you were invited with. Saved under About You, it is used for every invitation.',
+  first: 'Enter your own address first, so that the answer is yours.',
+} as const;
+
+/** The address an invitation is answered with: one of the person's own, before all others one that is invited. Undefined when none is known. */
+export function answeringAddress(ev: CalendarEvent, accounts: ReadonlyArray<Pick<CalendarAccount, 'id' | 'emailOrUser'>>, ownerEmail = ''): string | undefined {
   const own = [
     ...accounts.filter(({ id }) => id === ev.accountId),
     ...accounts.filter(({ id }) => id !== ev.accountId),
     { emailOrUser: ownerEmail },
   ].map(({ emailOrUser }) => emailOrUser.trim()).filter(Boolean);
   const invited = ev.attendees?.map(({ email }) => email.trim()) ?? [];
-  return own.find((address) => invited.some((email) => email.toLowerCase() === address.toLowerCase())) ?? own[0] ?? invited[0] ?? '';
+  return own.find((address) => invited.some((email) => email.toLowerCase() === address.toLowerCase())) ?? own[0];
 }
 
-/** What someone has answered to an invitation. */
-export function answerOf({ attendees }: CalendarEvent, address: string): EventAnswer | 'NEEDS-ACTION' | undefined {
-  return attendees?.find(({ email }) => email.toLowerCase() === address.toLowerCase())?.status;
+/** What an address has answered to an invitation. */
+export function answerOf({ attendees }: CalendarEvent, address: string | undefined): EventAnswer | 'NEEDS-ACTION' | undefined {
+  return attendees?.find(({ email }) => email.toLowerCase() === address?.toLowerCase())?.status;
 }
 
 export async function answerInvitation(client: Caller, { id }: CalendarEvent, address: string, status: EventAnswer): Promise<void> {
@@ -226,12 +232,14 @@ export function changingCalendar(client: Caller, fromIso: string, toIso: string,
   };
 }
 
+const dateAndTime = (ms: number): string => new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+
 /** How it stands with the events of another calendar, or of all calendars of an account, in words. */
 export function calendarSyncText({ lastSyncedAt, problem, calendars = [] }: CalendarSyncState): string {
   if (problem === undefined && calendars.length > 0 && !calendars.some(({ isOn }) => isOn)) return 'None of its calendars is switched on';
   if (lastSyncedAt === undefined) return problem ?? 'Not all of its events are here yet';
   if (problem === undefined) return 'Kept up to date';
-  return `${problem} · Last up to date ${new Date(lastSyncedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`;
+  return `${problem} · Last up to date ${dateAndTime(lastSyncedAt)}`;
 }
 
 /** What there is to say of one calendar beside what the line of its account says. */
@@ -312,10 +320,12 @@ export async function syncFeed(client: Caller, { id }: CalendarFeed): Promise<nu
 export const syncedText = (label: string, events: number | undefined): string =>
   (events === undefined ? `Nothing new in ${label}` : `${events} event${events === 1 ? '' : 's'} from ${label}`);
 
-/** A connected calendar that could not give what it has in a stretch of time, and why. */
+/** A connected calendar or a feed that could not give what it has in a stretch of time, and why. */
 export interface CalendarNotRead {
   readonly calendar: string;
   readonly problem: string;
+  /** What it had in that time until then is shown. */
+  readonly since?: number | undefined;
 }
 
 export interface CalendarStretch {
@@ -326,7 +336,10 @@ export interface CalendarStretch {
 }
 
 /** What a stretch of time lacks, for the reader. */
-export const notReadText = ({ calendar, problem }: CalendarNotRead): string => whyNotDone(`The events of ${calendar} in this time could not be loaded`, problem);
+export const notReadText = ({ calendar, problem, since }: CalendarNotRead): string => whyNotDone(
+  since === undefined ? `The events of ${calendar} in this time could not be loaded` : `What has changed in ${calendar} since ${dateAndTime(since)} could not be loaded`,
+  problem,
+);
 
 /**
  * The events in a stretch of time, in the order of their starts: those that are here, which comes at once. Where that is

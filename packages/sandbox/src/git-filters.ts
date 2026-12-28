@@ -10,7 +10,7 @@ import {
 import { becomePerson, secretsOf, type AsPerson } from './git-as-person.ts';
 import { prepareContents, type ContentsFetch, type ContentsSource } from './git-contents.ts';
 import { isLfsFilter } from './command-filters.ts';
-import { explainHookName, inBytes, UNKNOWN_TO_GIT, type GitSettings } from './git-identity.ts';
+import { explainHookName, gitSettingsFiles, inBytes, UNKNOWN_TO_GIT, type GitSettings } from './git-identity.ts';
 import { lfsScript, LfsSandbox, type LfsPlaces } from './git-lfs.ts';
 import { JOINING, mergeScript } from './git-merges.ts';
 import { questionsAbout } from './git-questions.ts';
@@ -22,7 +22,7 @@ import { outOfSight, temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
 import { untilSandboxIsKnown } from './spawn.ts';
 import { withinLimit } from './within-limit.ts';
-import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
+import { wrapContainedCommand } from './wrap.ts';
 
 /**
  * Filters are the programs Git passes files through on their way in and out of a repository: git-crypt, Git LFS and
@@ -78,9 +78,8 @@ export interface GitFilterInput {
 }
 
 /** For Git LFS, when it is a filter of the person or of the computer: see `LfsSandbox`. */
-export interface ForLfs {
+export interface ForLfs extends Pick<LfsPlaces, 'shared' | 'addresses' | 'headCommit' | 'closed'> {
   readonly settings: Pick<GitSettings, 'lfsFilters' | 'withoutPrograms' | 'folders' | 'lfsStorage'>;
-  readonly shared: LfsPlaces['shared'];
 }
 
 export interface GitFilterPlan {
@@ -93,16 +92,17 @@ export interface GitFilterPlan {
   readonly programs: readonly string[];
   /** Whether Git as a whole has to run without network because of the filters. */
   readonly closeNetwork: boolean;
-  /** When Git as a whole runs in the sandbox: what the filters need there, see `wrapContainedCommand`. */
+  /** When Git as a whole runs in the sandbox: what the filters need there, see `wrapContainedCommand`, and what it lies in. */
   readonly sessionFolder?: string | undefined;
+  readonly ownFolder?: PrivateFolder | undefined;
   /** What starts the filters and the hooks, if there are any and the sandbox of Git isn't theirs. Its `env` is in `env`. */
   readonly relay?: GitRelay | undefined;
   /** What gets the contents that are missing. Its `flags` are in `flags`. */
   readonly contents?: ContentsFetch | undefined;
   /** What signs Git in. Its `flags` are in `flags`. */
   readonly signIn?: GitSignIn | undefined;
-  /** To be told once Git runs. */
-  readonly begun: (pid: number) => void;
+  /** To be told once Git runs. `id` is what all that it starts is known by. */
+  readonly begun: (pid: number, id?: string) => void;
   /** Call it once Git has ended, and also when it could not be started: it clears up after the sandboxes of the filters. */
   readonly finish: () => void;
   /** What Git said, in plain words when it was a filter that failed. */
@@ -171,8 +171,10 @@ async function askForFilters({ cwd, env, signal }: Pick<GitFilterInput, 'cwd' | 
   const found = await find(...scope, '--show-scope');
   if (found) return found;
   // Git before 2.26 doesn't say whose it is. What neither the computer nor the person has set like that counts as the repository's.
-  const [all = [], ofComputer = [], ofPerson = []] = await Promise.all([find(...scope), find('--system'), find('--global')]);
-  return all.flatMap((entry) => [ofComputer.includes(entry) ? 'system' : ofPerson.includes(entry) ? 'global' : 'local', entry]);
+  // Asked for the person's settings, it reads only one of their two files.
+  const files = gitSettingsFiles(env['HOME'] || homedir()).filter((file) => existsSync(file));
+  const [all = [], ofComputer = [], ...ofPerson] = await Promise.all([find(...scope), find('--system'), ...files.map((file) => find('--file', file))]);
+  return all.flatMap((entry) => [ofComputer.includes(entry) ? 'system' : ofPerson.some((entries) => entries?.includes(entry)) ? 'global' : 'local', entry]);
 }
 
 /** Git LFS packages of several systems put their filter into the settings of the computer, so those count too. */
@@ -241,6 +243,8 @@ interface FilterProgram {
   /** The command with the place of its program written out, for the sandbox shows the program only there. */
   readonly command: string;
   readonly shown: readonly string[];
+  /** Where the program was found, which can be a link to it. */
+  readonly found?: string | undefined;
   /** The program was named and is nowhere on this computer. */
   readonly missing?: string | undefined;
 }
@@ -266,31 +270,32 @@ function locateProgram(command: string, path: string | undefined): FilterProgram
   if (word.includes('/') && !isAbsolute(word)) return { command, shown: [] };
   const program = isAbsolute(word) ? (existsSync(word) ? word : null) : find(word);
   if (!program) return { command, shown: [], missing: word };
-  if (/^\/(?:usr|bin|sbin|opt|nix\/store)\//.test(program)) return { command, shown: [] };
+  if (/^\/(?:usr|bin|sbin|opt|nix\/store)\//.test(program)) return { command, shown: [], found: program };
   const real = realpathSync(program);
-  if (!isProgramFile(real)) return { command, shown: [] };
+  if (!isProgramFile(real)) return { command, shown: [], found: program };
   for (const candidate of [program, real]) {
     const environment = pythonEnvironment(candidate);
-    if (environment) return { command: `${quote(candidate)}${rest}`, shown: [environment] };
+    if (environment) return { command: `${quote(candidate)}${rest}`, shown: [environment], found: program };
   }
-  return { command: `${quote(real)}${rest}`, shown: [real] };
+  return { command: `${quote(real)}${rest}`, shown: [real], found: program };
 }
 
 /** A script that starts the filter in the sandbox. */
 function sandboxedScript(
+  place: PrivateFolder,
   key: 'clean' | 'smudge' | 'process',
   program: FilterProgram,
   worktree: string,
   commonDir: string,
   isolateNetwork: boolean,
   sessionFolder: string,
-): Pick<WrappedCommand, 'release' | 'keepFor'> & { readonly script: string } {
+): string {
   const temp = detectBubblewrapPath() ? '/tmp' : temporaryPath(sessionFolder);
   // Git puts the quoted name of the file where %f stands. Here it goes in as the first argument of the shell.
   const command = key === 'process'
     ? program.command
     : program.command.replace(/%([%f])/g, (_all, c: string) => (c === 'f' ? '"$1"' : '%'));
-  const wrapped = wrapContainedCommand(['/bin/sh', '-c', `export TMPDIR=${quote(temp)}; ${command}`, 'sh'], {
+  const { before, command: start } = place.start(wrapContainedCommand(['/bin/sh', '-c', `export TMPDIR=${quote(temp)}; ${command}`, 'sh'], {
     cwd: worktree,
     boundary: 'required',
     isolateNetwork,
@@ -299,9 +304,9 @@ function sandboxedScript(
     extraRoBinds: outOfSight(program.shown),
     privateTmpDir: join(sessionFolder, 'tmp'),
     sessionFolder,
-  });
-  const script = `exec ${wrapped.cmd.map(quote).join(' ')} "$@"\n`;
-  return { script, release: wrapped.release, keepFor: wrapped.keepFor };
+    thoseLeft: place.forThoseLeft(),
+  }));
+  return `${before}exec ${start} "$@"\n`;
 }
 
 function explainFailure(stderr: string, reasons: ReadonlyMap<string, string>): string {
@@ -345,11 +350,9 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
   const isForRelay = relay !== undefined && (folder !== undefined || own !== undefined || relay.hooks !== undefined || mergePrograms.length > 0);
   if (!source && !signsIn && !isForRelay) return plan;
   let place = folder;
-  let merges: ReturnType<typeof mergeScript> | undefined;
   let lfs: LfsSandbox | undefined;
   const finish = (): void => {
     try {
-      for (const note of merges?.release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
       lfs?.finish();
     } finally {
       if (place !== folder) place?.remove();
@@ -369,8 +372,8 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
       gitDir: input.worktree === undefined ? gitDir : commonDir,
     }, plan.flags, input.env);
     if (made?.joins && worktree !== undefined) {
-      merges = mergeScript(mergePrograms, { ...made.joins, worktree, sessionFolder: plan.sessionFolder ?? place.makeSessionFolder() });
-      writeFileSync(join(path, 'join'), Buffer.from(merges.script, 'latin1'), { flag: 'wx', mode: 0o600 });
+      const script = mergeScript(place, mergePrograms, { ...made.joins, worktree, sessionFolder: plan.sessionFolder ?? place.makeSessionFolder() });
+      writeFileSync(join(path, 'join'), Buffer.from(script, 'latin1'), { flag: 'wx', mode: 0o600 });
     }
     const forLfs = relay?.forLfs;
     const lfsFilters = own === undefined || !forLfs ? new Map<string, string>() : forLfs.settings.lfsFilters;
@@ -379,15 +382,14 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
       lfs = new LfsSandbox(place, {
         worktree: worktree ?? commonDir, gitDir: input.worktree === undefined ? gitDir : commonDir, commonDir, common, settings: forLfs.settings, before: input.env,
         relay: { folder: made.folder, pipes: join(made.folder, 'pipes') },
-        programs: () => [...lfsFilters.values(), ...lfsOfSystem].flatMap((program) => locateProgram(program, input.env['PATH']).shown),
-        shared: forLfs.shared,
+        programs: () => [...new Set([...lfsFilters.values(), ...lfsOfSystem])].map((text) => ({ ...locateProgram(text, input.env['PATH']), text })),
+        shared: forLfs.shared, addresses: forLfs.addresses, headCommit: forLfs.headCommit, closed: forLfs.closed,
       });
     }
-    const begun = (pid: number): void => {
-      place?.begun(pid);
-      merges?.keepFor?.(pid);
+    const begun = (pid: number, id?: string): void => {
+      place?.begun(pid, id);
       lfs?.begun(pid);
-      plan.begun(pid);
+      if (place !== folder) plan.begun(pid, id);
     };
     const explain = (stderr: string): string => plan.explain(own === undefined ? stderr : withOwnPrograms(stderr, own));
     return {
@@ -431,8 +433,6 @@ async function planFilters(input: GitFilterInput): Promise<PlannedFilters> {
 
   let flags: string[] = [...input.safetyFlags];
   const programs = new Set<string>();
-  const releases: NonNullable<WrappedCommand['release']>[] = [];
-  const keeps: NonNullable<WrappedCommand['keepFor']>[] = [];
   const reasons = new Map<string, string>();
   const set = (name: string, key: FilterKey, value: string): void => {
     flags.push('-c', `filter.${name}.${key}=${value}`);
@@ -470,7 +470,7 @@ async function planFilters(input: GitFilterInput): Promise<PlannedFilters> {
     ownFolder ??= await PrivateFolder.make('git-filters');
     // As with the relay.
     return (before ??= `${becomePerson(one, env, ownFolder.path)}
-export GIT_CONFIG_PARAMETERS=${quote(settingsForPerson(input.safetyFlags, ''))} GIT_NO_LAZY_FETCH=1
+export GIT_CONFIG_PARAMETERS=${quote(settingsForPerson(input.safetyFlags, '', one))} GIT_NO_LAZY_FETCH=1
 export GIT_DIR=${quote(input.worktree === undefined ? gitDir : commonDir)} GIT_COMMON_DIR=${quote(makeCommonFolder(ownFolder, commonDir, input.settingsOutside?.() ?? []))}
 export GIT_WORK_TREE=${quote(worktree)}
 `);
@@ -523,10 +523,7 @@ export GIT_WORK_TREE=${quote(worktree)}
             for (const shown of outOfSight(program.shown)) programs.add(shown);
             started = detectBubblewrapPath() ? `export TMPDIR=/tmp; ${program.command}` : program.command;
           } else {
-            const { script, release, keepFor } = sandboxedScript(key, program, worktree, commonDir, isolateNetwork, sessionFolder);
-            if (release) releases.push(release);
-            if (keepFor) keeps.push(keepFor);
-            started = await inFile(key, script);
+            started = await inFile(key, sandboxedScript(ownFolder, key, program, worktree, commonDir, isolateNetwork, sessionFolder));
           }
         } catch (err) {
           reasons.set(def.name, err instanceof ContainmentUnavailableError
@@ -546,17 +543,9 @@ export GIT_WORK_TREE=${quote(worktree)}
     programs: [...programs],
     closeNetwork: contained && isolateNetwork,
     sessionFolder,
-    begun: (pid) => {
-      ownFolder?.begun(pid);
-      for (const keepFor of keeps) keepFor(pid);
-    },
-    finish: () => {
-      try {
-        for (const note of releases.splice(0).flatMap((release) => release())) console.warn(`[goodvibes:sandbox] ${note}`);
-      } finally {
-        ownFolder?.remove();
-      }
-    },
+    ownFolder,
+    begun: (pid, id) => ownFolder?.begun(pid, id, contained),
+    finish: () => ownFolder?.remove(),
     explain: (stderr) => explainFailure(none.explain(stderr), reasons),
   };
   return { plan, folder: ownFolder, isAnyOutside, lfs };

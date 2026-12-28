@@ -271,16 +271,24 @@ export class StepUpService {
     this.registrationChallenges.clear();
   }
 
+  /** Whether there is one that counts for every device. One made on a paired device counts only there. */
+  hasOwnerPasskey(): boolean {
+    return this.listCredentials(false).some((c) => isOwnerPasskey(c));
+  }
+
   /**
    * Lockout guard: NEVER allow turning `requireStepUpForMutations` ON when zero active passkeys exist.
    */
   admitStepUpRequirement(enable: boolean): { readonly admitted: boolean; readonly activeCredentials: number; readonly reason: string } {
-    const activeOwnerCreds = this.listCredentials(false).filter((c) => isOwnerPasskey(c)).length;
+    const passkeys = this.listCredentials(false);
+    const activeOwnerCreds = passkeys.filter((c) => isOwnerPasskey(c)).length;
     if (enable && activeOwnerCreds === 0) {
       return {
         admitted: false,
         activeCredentials: 0,
-        reason: 'Add a passkey first. Without one, nothing could be changed from your other devices any more.',
+        reason: passkeys.length === 0
+          ? 'Add a passkey first. Without one, nothing could be changed from your other devices any more.'
+          : 'First add a passkey on the computer GoodVibes runs on. One made on a paired device only confirms what is changed from that device, so nothing could be changed from your other ones any more.',
       };
     }
     return {

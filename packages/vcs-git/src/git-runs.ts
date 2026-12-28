@@ -4,27 +4,29 @@
  * So Git itself has a sandbox, unless the computer has none. A run that changes nothing in the project gets a small one that
  * takes hardly any time. Any other gets the one of the commands, so it can do no more than they can.
  */
+import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import {
   afterAskingGit, assertSafeWorkspaceDir, boxGit, buildSanitizedEnv, canGitWriteInSandbox, endGit, forgetGitSettings, gitFoldersToShow, gitSettings, hasGitBox, hasOsContainmentBackend,
   isGitDir, isInWorkFolder, isOwnPlace, isPathAtOrInside, isSystemGitSettingsBroken, isV4GoodVibesWorktreePath, JOINING, keepGitSettings, leadsElsewhere, makeWorkFolder, matchesForbiddenSystemPath,
-  openGitServers, planGitFilters, PrivateFolder, readStreamBounded, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit,
+  openFolder, openGitServers, planGitFilters, PrivateFolder, readStreamBounded, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit, type ForLfs,
   type GitFilterPlan, type GitServers, type GitSettings, untilSandboxIsKnown, usesFilters,
 } from '@goodvibes/sandbox';
 import { closedPlaces, isClosed, isOpenToChanges } from './closed-places.ts';
 import { look, takeIndex, textName, type TakenIndex } from './file-names.ts';
 import {
-  buildHardenedGitArgs, buildHardenedGitEnv, commandIn, follow, GitHardeningError, leavesSubmodules, valuesFor, waysOfPerson, withoutOwnSignIns, withOwnSignIns,
+  buildHardenedGitArgs, buildHardenedGitEnv, commandIn, follow, GitHardeningError, leavesSubmodules, readHashSize, valuesFor, waysOfPerson, withoutOwnSignIns, withOwnSignIns,
   type DiscoveredRepoLayout, type PartialRepository, type RepositoryFilters,
 } from './hardening.ts';
 import { unquoteGitName } from './hunk-patch.ts';
 import type { GitExecOptions, VcsContainmentOptions } from './index.ts';
 import { clearLeftovers, clearUnfinishedContents } from './leftovers.ts';
 import { contentsFor, explainMissing, handOn, lacksContents, needsContents, whyNotFetched, type HandedOn } from './missing-contents.ts';
-import { settingsOutside } from './settings-outside.ts';
+import { addressesForLfs, settingsOutside } from './settings-outside.ts';
 import { explainFilters, explainSignIn, explainSsh, isOverSsh, personFor, signInFor } from './sign-in.ts';
+import { readHead } from './submodule-commits.ts';
 
 export interface GitExecResult {
   readonly ok: boolean;
@@ -154,6 +156,16 @@ export function closedNamesIn(top: string): readonly string[] {
   // Without a sandbox commands can read everything.
   if (!hasOsContainmentBackend()) return [];
   return outermost(closedPlaces().filter((place) => place !== top && isPathAtOrInside(place, top) && look(place)))
+    .map((place) => textName(relative(top, place)));
+}
+
+/**
+ * Closed files that this project does not have. Where other programs run with Git in the sandbox of commands, something
+ * stands in their place so that none of them makes one, and Git takes that for a new file.
+ */
+export function missingClosedNamesIn(top: string, options: VcsContainmentOptions): readonly string[] {
+  if (!isGitContained(options)) return [];
+  return closedPlaces().filter((place) => place !== top && isPathAtOrInside(place, top) && !look(place))
     .map((place) => textName(relative(top, place)));
 }
 
@@ -288,6 +300,14 @@ function sharedWith({ gitDir, commonDir = gitDir }: DiscoveredRepoLayout, elsewh
   return { folders: [...elsewhere.map(({ real }) => real), ...realPathsThere(others).filter((path) => !isClosed(path))], links: [...links] };
 }
 
+const forLfs = (layout: DiscoveredRepoLayout, settings: GitSettings, elsewhere: readonly Elsewhere[]): ForLfs => ({
+  settings,
+  shared: () => sharedWith(layout, elsewhere),
+  addresses: () => addressesForLfs(layout),
+  headCommit: () => (layout.gitDir === undefined ? undefined : readHead(layout.gitDir, readHashSize(layout.gitDir, layout.commonDir))),
+  closed: closedPlaces,
+});
+
 /** What Git writes to for nearly every change. */
 const FOR_CHANGES = ['objects', 'refs', 'reftable', 'logs'];
 
@@ -362,6 +382,8 @@ function environmentFor({ env, exactFiles, objects, allowHttps, allowHttp, allow
 
 /** What one run of Git is started with: safe arguments, and the filters its files have to pass through. */
 interface Run {
+  /** What Git and all that it starts is known by. */
+  readonly id: string;
   readonly hardenedArgs: readonly string[];
   readonly hardenedEnv: Readonly<Record<string, string>>;
   readonly filters: GitFilterPlan;
@@ -444,7 +466,7 @@ async function runGitOnce(
       relay: {
         own: settings.filters ?? undefined, hooks: hookRun?.folder, mergePrograms: settings.mergePrograms,
         // No command works in a folder of the system, so none has put a link there, and there is no sandbox for it either.
-        ...(matchesForbiddenSystemPath(repository.layout.worktreeRoot ?? safeCwd) ? {} : { forLfs: { settings, shared: () => sharedWith(repository.layout, elsewhere) } }),
+        ...(matchesForbiddenSystemPath(repository.layout.worktreeRoot ?? safeCwd) ? {} : { forLfs: forLfs(repository.layout, settings, elsewhere) }),
       },
     } : {}),
     settingsOutside: () => settingsOutside(repository.layout, (settings ?? gitSettings()).lfsStorage),
@@ -458,14 +480,15 @@ async function runGitOnce(
     servers?.end();
     throw err;
   });
+  const id = randomUUID();
   const run: Run = {
-    safeCwd, allowed, options: handed ? { ...options, onOutput: handed.take } : options, repository, elsewhere, links, filters,
+    id, safeCwd, allowed, options: handed ? { ...options, onOutput: handed.take } : options, repository, elsewhere, links, filters,
     hardenedArgs: [...filters.flags, ...flags, ...args],
     hardenedEnv: { ...env, ...filters.env },
     begun: (pid) => {
       options.onStart?.(pid);
-      hookRun?.begun(pid, filters.relay);
-      filters.begun(pid);
+      hookRun?.begun(pid, filters.relay, id);
+      filters.begun(pid, id);
     },
   };
   let res: GitExecResult | undefined;
@@ -474,7 +497,7 @@ async function runGitOnce(
   try {
     res = await (!settings ? runAsItIs(run, args, needs)
       : keeper === 'box' || keeper === 'project' ? runInBox(run, settings, keeper === 'box' ? needs ?? READS : undefined)
-      : runInSandbox(run, settings, keeper === 'policy'));
+      : runInSandbox(run, settings, keeper === 'policy', commandIn(args)[0], needs));
     if (!res.ok) {
       said = filters.contents?.failure();
       res = { ...res, stderr: signInTo ? explainSignIn(safeCwd, res.stderr, filters.signIn, repository.ways) : explainFilters(safeCwd, res.stderr, repository, filters.reasons?.()) };
@@ -511,7 +534,7 @@ function contentsOf(
   }
 }
 
-async function runHere(argv: readonly string[], { safeCwd, options, allowed, filters, begun }: Run, more: Partial<Parameters<typeof runContained>[1]>): Promise<GitExecResult> {
+async function runHere(argv: readonly string[], { id, safeCwd, options, allowed, filters, begun }: Run, more: Partial<Parameters<typeof runContained>[1]>): Promise<GitExecResult> {
   const res = await runContained(argv, {
     cwd: safeCwd,
     ...(isInWorkFolder(safeCwd) ? { isWorkFolder: true } : { workspaceRoot: safeCwd }),
@@ -524,6 +547,7 @@ async function runHere(argv: readonly string[], { safeCwd, options, allowed, fil
     onOutput: options.onOutput,
     input: options.input,
     onStart: begun,
+    id,
     ...more,
   });
   return {
@@ -607,7 +631,42 @@ const hasSharedIndex = (gitDir: string): boolean => readdirSync(gitDir).some((na
 const besides = (sandboxCwd: string, paths: readonly (string | undefined)[]): string[] =>
   outermost(realPathsThere(paths).filter((path) => !isPathAtOrInside(path, sandboxCwd)));
 
-async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean): Promise<GitExecResult> {
+/** Makes a folder in another one. False if there is something with this name already, or it can't be made: Git says why then. */
+function makeEmpty(path: string, name: string): boolean {
+  try {
+    const folder = openFolder(path);
+    try {
+      if (folder.has(name)) return false;
+      folder.folder(name, 'make').close();
+      return true;
+    } finally {
+      folder.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** Takes it away again when nothing came into it. */
+function removeEmpty(path: string, name: string): void {
+  try {
+    const folder = openFolder(path);
+    try {
+      folder.removeEmpty(name);
+    } finally {
+      folder.close();
+    }
+  } catch {
+    // It is in use.
+  }
+}
+
+/** These only change the index and the commits, as long as nothing else runs with them. */
+const LEAVES_FILES: ReadonlySet<string> = new Set(['add', 'commit']);
+/** These look for new files. */
+const LISTS_FILES: ReadonlySet<string> = new Set(['add', 'ls-files', 'status']);
+
+async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean, command: string, needs: Needs | undefined): Promise<GitExecResult> {
   const { safeCwd, options, allowed, hardenedArgs, hardenedEnv, filters, elsewhere, links, repository: { layout, files } } = run;
   const { filesWorktree, hookRun, input, signal } = options;
   const { gitDir, commonDir = gitDir, worktreeRoot } = layout;
@@ -618,20 +677,29 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
   for (const path of [safeCwd, worktreeRoot, filesWorktree, gitDir, commonDir]) if (path !== undefined && existsSync(path) && realpathSync(path) !== path) throw leadsElsewhere(path);
   const { reads, writes, ownReads, ownWrites } = placesOf(options, settings, filters, isPolicy ? 'policy' : 'commands');
   const top = worktreeRoot ?? gitDir;
+  const makesNoFiles = needs !== undefined || LEAVES_FILES.has(command);
+  // With Landlock alone, Git lists and changes what lies right beside something closed only with the help that commands get.
+  const isBesideClosed = isPolicy && (!makesNoFiles || LISTS_FILES.has(command)) && !canGitWriteInSandbox()
+    && closedPlaces().some((place) => isPathAtOrInside(place, filesWorktree ?? top ?? safeCwd));
+  // With something closed in it, a folder is only shown to a program that starts in it. For a new worktree, Git needs no more of it than `.git`.
+  const isOutOfSight = (folder: string | undefined): folder is string =>
+    folder !== undefined && !isPathAtOrInside(folder, sandboxCwd) && closedPlaces().some((place) => isPathAtOrInside(place, folder));
   const git = isPolicy || top === undefined || gitDir === undefined
     ? { folders: [commonDir, gitDir], fixed: [] }
-    : gitFoldersToShow(top, gitDir, commonDir, top === sandboxCwd || !isV4GoodVibesWorktreePath(top));
+    : gitFoldersToShow(top, gitDir, commonDir, top === sandboxCwd || !(isV4GoodVibesWorktreePath(top) || isOutOfSight(top)));
+  // What is new in a Git folder can lie elsewhere until the run is over. A filter that runs outside has to find the new worktree before that.
+  const isFirstWorktree = !isPolicy && filesWorktree !== undefined && commonDir !== undefined && makeEmpty(commonDir, 'worktrees');
   // Where only a link leads there and commands can't change it, Git can't either.
   const isShut = (path: string | undefined): boolean => path !== undefined && elsewhere.some(({ real, open }) => open === undefined && isPathAtOrInside(path, real));
   const extraRwBinds = besides(sandboxCwd, [
-    safeCwd, worktreeRoot, filesWorktree, ...git.folders.filter((path) => !isShut(path)), ...elsewhere.map(({ open }) => open), ...writes,
+    ...[safeCwd, worktreeRoot, filesWorktree].filter((path) => !isOutOfSight(path)), ...git.folders.filter((path) => !isShut(path)), ...elsewhere.map(({ open }) => open), ...writes,
   ]);
   // What the settings of the repository name is for Git alone, not for a filter or a hook that runs in there with it.
   const ofSettings = isPolicy && (filters.active || hookRun) ? [] : files.filter((path) => !isOwnPlace(path) && !isClosed(path));
   const ofGit = commonDir === undefined ? [] : [...alternatesOf(join(commonDir, 'objects'), links), findIgnoreList(join(commonDir, 'info', 'exclude'))];
   const ways = options.allowHttps || options.allowSsh ? waysOfPerson(safeCwd) : undefined;
   const extraRoBinds = [
-    ...besides(sandboxCwd, [...reads, ...filters.programs, ...(isPolicy ? hookRun?.readable ?? [] : []), ...ofSettings, ...ofGit, ...(ways?.files.filter((file) => !isClosed(file)) ?? []), ...git.folders.filter(isShut), ...elsewhere.map(({ real }) => real)]
+    ...besides(sandboxCwd, [...(isOutOfSight(worktreeRoot) ? [join(worktreeRoot, '.git')] : []), ...reads, ...filters.programs, ...(isPolicy ? hookRun?.readable ?? [] : []), ...ofSettings, ...ofGit, ...(ways?.files.filter((file) => !isClosed(file)) ?? []), ...git.folders.filter(isShut), ...elsewhere.map(({ real }) => real)]
       .filter((path) => path === undefined || !extraRwBinds.some((folder) => isPathAtOrInside(path, folder)))),
     ...git.fixed,
   ];
@@ -649,8 +717,11 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
       writes: ownWrites,
       pipes: filters.relay?.pipes,
       links: [...links],
+      makesNoFiles,
     };
     const sessionFolder = isPolicy ? hookRun?.sessionFolder ?? filters.sessionFolder ?? programs?.makeSessionFolder() : undefined;
+    // Here what Git starts runs in the same sandbox, and so does what that leaves running.
+    const thoseLeft = isPolicy ? hookRun?.ownFolder ?? filters.ownFolder ?? programs : undefined;
     const { start, endMark } = filters.relay ?? thatStays();
     const handle = await afterAskingGit(() => spawnContainedProcess(['git', ...(sandboxCwd !== safeCwd ? ['-C', safeCwd] : []), ...hardenedArgs], {
       cwd: sandboxCwd,
@@ -660,18 +731,22 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
       stdin: input ? 'pipe' : 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
+      hasOutputsByName: true,
       sandboxPolicy: 'contain',
       boundary: isContainmentRequired(options) ? 'required' : 'host-allowed',
-      noOtherPrograms: !isPolicy || !(filters.active || hookRun || programs),
+      noOtherPrograms: !isPolicy || !(filters.active || hookRun || programs || isBesideClosed),
       sessionFolder,
       forGit,
       around: start,
+      thoseLeft,
+      id: run.id,
       ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
       ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
       ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
     }), signal);
     run.begun(handle.pid);
-    for (const folder of [programs, place]) folder?.begun(handle.pid);
+    programs?.begun(handle.pid, run.id, true);
+    place?.begun(handle.pid);
 
     const maxBytes = options.maxOutputBytes ?? 256 * 1024;
     const readerKillController = new AbortController();
@@ -710,5 +785,6 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
     }
   } finally {
     for (const folder of [programs, place]) folder?.remove();
+    if (isFirstWorktree) removeEmpty(commonDir, 'worktrees');
   }
 }

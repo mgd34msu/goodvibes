@@ -637,12 +637,14 @@ function valueFor({ isOnAnotherMachine, knownFolders }: WithValues, name: string
   return knownFolders && /^(?:TMPDIR|TEMP|TMP)$/.test(name) ? knownFolders()?.[name] : process.env[name];
 }
 
-function scriptFor({ readsScripts }: WithValues, path: string): string | undefined {
-  const text = readsScripts ? readScriptAsRun(path, LONGEST_SCRIPT) : undefined;
-  return text !== undefined && detectScriptLanguage(path, text) === 'shell' ? text : undefined;
+function scriptFor({ readsScripts }: WithValues, path: string): Buffer | undefined {
+  const script = readsScripts ? readScriptAsRun(path, LONGEST_SCRIPT) : undefined;
+  if (script === undefined) return undefined;
+  const end = script.indexOf('\n');
+  return detectScriptLanguage(path, script.toString('utf8', 0, end < 0 ? script.length : end)) === 'shell' ? script : undefined;
 }
 
-const asShortText = (script: string | undefined): string | undefined =>
+const asShortText = (script: Buffer | undefined): string | undefined =>
   (script === undefined ? undefined : createHash('sha256').update(script).digest('hex'));
 
 /** With `seen` it is written down there what was asked for. */
@@ -661,7 +663,8 @@ function readWithValues(
     script: (path) => {
       const script = scriptFor(command, path);
       seen?.scripts.set(path, asShortText(script));
-      return script;
+      onWork?.((script?.length ?? 0) / BYTES_READ_A_STEP);
+      return script?.toString();
     },
     isHarmless: namesNothingBig,
     onWork,
@@ -684,6 +687,8 @@ const MOST_STEPS_HERE = 2_500;
 const MOST_MS_HERE = 35;
 /** To check what was found takes about as long for so many characters as one step does. */
 const CHARS_CHECKED_A_STEP = 1;
+/** And so does it to make a text of so many bytes when they are no text, as in the image that a computer starts from. */
+const BYTES_READ_A_STEP = 1_000;
 
 class TakesLong extends Error {}
 

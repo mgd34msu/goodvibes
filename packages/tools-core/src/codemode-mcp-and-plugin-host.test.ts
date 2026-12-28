@@ -682,7 +682,7 @@ describe('Section 10: deterministic QuickJS codemode, MCP schema declarability, 
           expect(s2[0]!.version).toBe('2.0.0');
           expect(await tools.get('versioned_op')!.execute({})).toEqual({ ver: 2 });
 
-          // Deploy a broken v3 (throws during activate) -> v2 goes on running, and why v3 doesn't stands beside it
+          // Deploy a broken v3 (throws during activate) -> reload preserves working v2 and says why v3 did not start
           const r3 = installTestPluginBundle({
             ecosystemDir,
             id: 'hot-plugin',
@@ -697,7 +697,7 @@ describe('Section 10: deterministic QuickJS codemode, MCP schema declarability, 
           trustStore.setTrust('hot-plugin', 'limited', { pluginDir: r3.installDir, mainFile: 'index.js' });
 
           const s3 = await host.reload();
-          expect(s3[0]!).toMatchObject({ version: '2.0.0', state: 'active', olderRuns: true });
+          expect(s3[0]).toMatchObject({ version: '2.0.0', state: 'active', olderRuns: true });
           expect(s3[0]!.reason).toContain('broken v3 activation');
           expect(s3[0]!.tools).toEqual(['versioned_op']);
           // Prior v2 instance is STILL preserved and working!

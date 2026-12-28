@@ -195,9 +195,9 @@ describe('mod-cloudflare', () => {
       await expect(verifier.verifyJwt(algHs256, { teamDomain, expectedAud })).rejects.toThrow(/unsupported.*algorithm/i);
 
       // Non-cloudflareaccess.com team domains rejected
-      await expect(verifier.verifyJwt(valid, { teamDomain: 'evil.example.com', expectedAud })).rejects.toThrow(/must end with "\.cloudflareaccess\.com"/i);
-      await expect(verifier.verifyJwt(valid, { teamDomain: 'http://goodvibes-team.cloudflareaccess.com', expectedAud })).rejects.toThrow(/must use https:\/\//i);
-      expect(() => assertValidAccessTeamDomain('a.b.cloudflareaccess.com')).toThrow(/Invalid Cloudflare Access team subdomain/i);
+      await expect(verifier.verifyJwt(valid, { teamDomain: 'evil.example.com', expectedAud })).rejects.toMatchObject({ code: 'CLOUDFLARE_ACCESS_TEAM_DOMAIN_INVALID' });
+      await expect(verifier.verifyJwt(valid, { teamDomain: 'http://goodvibes-team.cloudflareaccess.com', expectedAud })).rejects.toMatchObject({ code: 'CLOUDFLARE_ACCESS_TEAM_DOMAIN_INVALID' });
+      expect(() => assertValidAccessTeamDomain('a.b.cloudflareaccess.com')).toThrow(/not the address of a team/);
       expect(() => assertValidAccessTeamDomain('127.0.0.1')).toThrow(/can't lead to/);
 
       // JWKS 3xx redirect blocked & body cancelled
@@ -214,7 +214,7 @@ describe('mod-cloudflare', () => {
             { status: 302, headers: { location: 'https://evil.example.com/certs' } },
           ),
       });
-      await expect(redirectVerifier.verifyJwt(valid, { teamDomain, expectedAud })).rejects.toThrow(/refused HTTP 302 redirect/i);
+      await expect(redirectVerifier.verifyJwt(valid, { teamDomain, expectedAud })).rejects.toMatchObject({ code: 'CLOUDFLARE_ACCESS_JWKS_REDIRECT' });
       expect(redirectBodyCancelled).toBe(true);
 
       // DNS rebinding to private IP blocked fail-closed
@@ -284,7 +284,7 @@ describe('mod-cloudflare', () => {
             { status: 301, headers: { location: 'https://attacker.example/steal' } },
           ),
       });
-      await expect(redirectClient.listAccounts()).rejects.toThrow(/refused unexpected HTTP 301 redirect/i);
+      await expect(redirectClient.listAccounts()).rejects.toMatchObject({ code: 'CLOUDFLARE_REDIRECT_BLOCKED' });
       expect(cancelled).toBe(true);
 
       const rebindClient = new CloudflareApiClient(dummyToken, {
@@ -310,7 +310,7 @@ describe('mod-cloudflare', () => {
           decision: 'allow',
           include: [{ email: { email: 'not-an-email' } }],
         }),
-      ).toThrow(/Invalid Access policy email/i);
+      ).toThrow(/is not an email address/);
     });
 
     test('executes full tunnel + ingress + DNS CNAME + Access app/policy provisioning, stores secrets ONLY in vault (never SQLite), and tears down cleanly', async () => {

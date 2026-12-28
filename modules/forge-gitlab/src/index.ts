@@ -5,6 +5,7 @@ import {
   cantBeRead,
   chatsOf,
   defineModule,
+  type EnteredKeys,
   firstChars,
   type GoodVibesModule,
   hasLineBreak,
@@ -160,6 +161,7 @@ export interface GitLabForgeServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
+  readonly outsideKey?: EnteredKeys['outsideKey'];
   readonly stop?: AbortSignal | undefined;
 }
 
@@ -201,6 +203,7 @@ export class GitLabForgeService {
       env: this.env,
       saved: this.options?.vaultSecretResolver,
       isSaved: this.options?.hasVaultKey,
+      outsideKey: this.options?.outsideKey,
     });
   }
 

@@ -10,6 +10,7 @@ import {
   TEXT_NOT_CHECKED, type BoardCard, type BoardColumn, type BoardSource, type IncomingItem,
 } from '@goodvibes/contracts/board';
 import { usePlaceState } from '../lib/page-place.ts';
+import { useProjectOfForm } from '../lib/project-of-form.ts';
 import { isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct, type Act } from '../lib/use-act.ts';
@@ -44,7 +45,13 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
   const [cards, setCards] = useState<readonly BoardCard[]>();
   const [problem, setProblem] = useState<string>();
   const [isOff, setOff] = useState(false);
-  const [chosenProject, setChosenProject] = usePlaceState<string | undefined>('board.project', undefined);
+  /** What is typed for the board stays with its project, so the board stays there too until it is sent. */
+  const [isCardBegun, setCardBegun] = usePlaceState('typed.board.cardBegun', false);
+  const [isItemBegun, setItemBegun] = usePlaceState('typed.board.itemBegun', false);
+  const isBegun = isCardBegun || isItemBegun;
+  const [shownProject = '', setShownProject] = useProjectOfForm('board.shown', activeProjectId, isBegun);
+  /** Where new cards go while all projects are shown. */
+  const [openProject] = useProjectOfForm('typed.board.project', activeProjectId, isBegun);
   /** By card. They stay when a card goes to another column meanwhile. */
   const [rewordings, setRewordings] = usePlaceState<Readonly<Record<string, Rewording | undefined>>>('typed.board.rewordings', {});
   const [leaving, setLeaving] = useState<BoardCard>();
@@ -89,7 +96,6 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
   // Checking an item takes as long as the decision model does. The cards don't wait for it.
   const { act: actOnItem, isBusy: isCheckingItem } = useAct(client, onNotify);
 
-  const shownProject = chosenProject ?? activeProjectId ?? '';
   const projectNames = useMemo(() => {
     const names = new Map(state.projects.map(({ id, name: called }) => [id, called]));
     for (const id of [shownProject, ...(cards ?? []).map(({ projectId }) => projectId)]) {
@@ -97,7 +103,8 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
     }
     return names;
   }, [cards, state.projects, shownProject]);
-  const newIn = shownProject || activeProjectId || BOARD_WITHOUT_PROJECT;
+  const newIn = shownProject || openProject || BOARD_WITHOUT_PROJECT;
+  const goesTo = shownProject || state.projects.length < 2 ? undefined : projectNames.get(newIn);
   const shown = (cards ?? []).filter(({ projectId }) => !shownProject || projectId === shownProject);
   const setRewording = (id: string, to: Rewording | undefined): void => setRewordings((now) => ({ ...now, [id]: to }));
 
@@ -114,12 +121,12 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
       <div className="gv-card">
         <div className="gv-row-wrap" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
           <strong>Board{cards ? ` (${shown.length})` : ''}</strong>
-          <select aria-label="Project of the board" className="gv-select" value={shownProject} onChange={(event) => setChosenProject(event.target.value)}>
+          <select aria-label="Project of the board" className="gv-select" value={shownProject} onChange={(event) => setShownProject(event.target.value)}>
             <option value="">All projects</option>
             {[...projectNames].map(([id, called]) => <option key={id} value={id}>{called}</option>)}
           </select>
         </div>
-        <NewCard isBusy={isBusy} onAdd={(card) => act(async () => {
+        <NewCard isBusy={isBusy} goesTo={goesTo} onBegun={setCardBegun} onAdd={(card) => act(async () => {
           const { status } = await addBoardCard(call, { ...card, projectId: newIn });
           return `The card is under "${BOARD_COLUMN_NAMES[status]}".`;
         })} />
@@ -174,6 +181,8 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
       <Incoming
         isBusy={isCheckingItem}
         isChecking={isCheckingItem && client !== null}
+        goesTo={goesTo}
+        onBegun={setItemBegun}
         onPut={(item) => actOnItem(() => putOnBoard(call, { ...item, projectId: newIn }, activeSessionId)).finally(read)}
       />
       {leaving && (
@@ -283,13 +292,25 @@ function Column(props: {
   );
 }
 
-function NewCard({ isBusy, onAdd }: {
+/** What the two forms of the board tell it, and it them. */
+interface FormOnBoard {
+  /** The project it is for, when the board doesn't say that itself because it shows all of them. */
+  readonly goesTo: string | undefined;
+  /** Whether something is typed there. */
+  readonly onBegun: (isBegun: boolean) => void;
+}
+
+const GoesTo = ({ project }: { readonly project: string | undefined }) => (project === undefined ? null : <span className="gv-muted" style={{ fontSize: 12 }}>It goes to {project}.</span>);
+
+function NewCard({ isBusy, goesTo, onBegun, onAdd }: FormOnBoard & {
   readonly isBusy: boolean;
   readonly onAdd: (card: { readonly title: string; readonly description: string; readonly status: BoardColumn }) => Promise<boolean>;
 }) {
-  const [title, setTitle] = useState('');
-  const [description, setDescription] = useState('');
+  const [title, setTitle] = usePlaceState('typed.board.title', '');
+  const [description, setDescription] = usePlaceState('typed.board.description', '');
   const [status, setStatus] = usePlaceState<BoardColumn>('typed.board.column', 'ready');
+  const isBegun = title !== '';
+  useEffect(() => onBegun(isBegun), [isBegun]);
   return (
     <div className="gv-dest-stack" style={{ gap: 6, marginBottom: 12 }}>
       <div className="gv-row-wrap">
@@ -314,18 +335,21 @@ function NewCard({ isBusy, onAdd }: {
       {title && (
         <textarea className="gv-input" rows={2} aria-label="Description of the new card" placeholder="Description (if you like)" value={description} onChange={(event) => setDescription(event.target.value)} />
       )}
+      {title && <GoesTo project={goesTo} />}
     </div>
   );
 }
 
-function Incoming({ isBusy, isChecking, onPut }: {
+function Incoming({ isBusy, isChecking, goesTo, onBegun, onPut }: FormOnBoard & {
   readonly isBusy: boolean;
   readonly isChecking: boolean;
   readonly onPut: (item: Omit<IncomingItem, 'projectId'>) => Promise<boolean>;
 }) {
   const [forge, setForge] = usePlaceState<BoardSource>('typed.board.from', 'github');
   const [kind, setKind] = usePlaceState<IncomingItem['kind']>('typed.board.kind', 'pr');
-  const [typed, setTyped] = useState(NO_ITEM);
+  const [typed, setTyped] = usePlaceState('typed.board.item', NO_ITEM);
+  const isBegun = Object.values(typed).some((text) => text !== '');
+  useEffect(() => onBegun(isBegun), [isBegun]);
   const field = (key: keyof typeof NO_ITEM, label: string, width: number | undefined, example?: string) => (
     <div style={width ? { width } : { flex: 1, minWidth: 160 }}>
       <Field label={label}>
@@ -359,6 +383,7 @@ function Incoming({ isBusy, isChecking, onPut }: {
         {field('author', 'Who wrote it', 160)}
       </div>
       <textarea className="gv-input" rows={2} aria-label="Text" placeholder="Text" value={typed.body} onChange={(event) => setTyped((now) => ({ ...now, body: event.target.value }))} />
+      {isBegun && <GoesTo project={goesTo} />}
       <span>
         <button
           type="button"

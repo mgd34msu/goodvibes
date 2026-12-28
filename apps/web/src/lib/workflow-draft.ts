@@ -63,6 +63,8 @@ export interface WorkflowDraft {
   readonly name: string;
   readonly atOnce: string;
   readonly steps: readonly DraftStep[];
+  /** Where a new one belongs: the project that was open when it was begun, or the one chosen for it. */
+  readonly projectId?: string | undefined;
   /** The saved workflow it is a change of. */
   readonly saved?: SavedWorkflow | undefined;
 }

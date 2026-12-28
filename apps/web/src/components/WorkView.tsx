@@ -13,6 +13,7 @@ import { emptiedSince } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { useOtherMachines } from '../lib/machines.ts';
 import { usePlaceState } from '../lib/page-place.ts';
+import { projectPlaces, useProjectOfForm } from '../lib/project-of-form.ts';
 import { mayDoEverything, pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { saveFile } from '../lib/save-file.ts';
@@ -37,6 +38,7 @@ import { DeletedPaths } from './DeletedPaths.tsx';
 import { ListParts } from './ListParts.tsx';
 import { OutboxList } from './OutboxList.tsx';
 import { ProgramChoice } from './ProgramChoice.tsx';
+import { ProjectSelect } from './ProjectSelect.tsx';
 import { Tab } from './Tab.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
@@ -124,6 +126,7 @@ export function WorkView(props: {
   const [newTitle, setNewTitle] = usePlaceState('typed.work.title', '');
   const [newGoal, setNewGoal] = usePlaceState('typed.work.goal', '');
   const [newCriteria, setNewCriteria] = usePlaceState('typed.work.criteria', '');
+  const [newProject, setNewProject, onContractSent] = useProjectOfForm('typed.work.project', activeProjectId, `${newTitle}${newGoal}${newCriteria}` !== '');
   const [newTaskTitle, setNewTaskTitle] = usePlaceState('typed.work.task', '');
   const [newTaskDep, setNewTaskDep] = usePlaceState('typed.work.taskAfter', '');
   const [bestOfCount, setBestOfCount] = usePlaceState<number>('typed.work.bestOf', 2);
@@ -522,6 +525,7 @@ export function WorkView(props: {
                 value={newCriteria}
                 onChange={(e) => setNewCriteria(e.target.value)}
               />
+              <ProjectSelect label="Project of the contract" places={projectPlaces(state.projects)} value={newProject ?? ''} onChange={setNewProject} />
               <button
                 type="button"
                 className="gv-btn gv-btn-accent"
@@ -535,7 +539,7 @@ export function WorkView(props: {
                   const emptied = emptiedSince();
                   try {
                     const created = await callWithStepUp<ContractRow>('contracts.create', {
-                      projectId,
+                      projectId: newProject ?? projectId,
                       title: newTitle.trim(),
                       goal: newGoal.trim(),
                       criteria: parseContractCriteria(newGoal, newCriteria),
@@ -544,6 +548,7 @@ export function WorkView(props: {
                     setNewTitle(emptied(newTitle));
                     setNewGoal(emptied(newGoal));
                     setNewCriteria(emptied(newCriteria));
+                    onContractSent();
                     setSelectedContractId(created.id);
                     await loadContracts();
                     if (isCurrentHost(reqClient, reqHostGen)) onNotify('The contract was created.', 'success');

@@ -1046,6 +1046,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       whoWatches: () => (live.ciWatchService ? watchPushes : undefined),
       toolsOf: (sessionId) => tools.list(sessionId),
       readAttachment: (sessionId, idAndName, signal) => readAttachment(sink, dataDir, sessionId, idAndName, signal),
+      titleOfAgent: (sessionId) => (sink.isAgentSession(sessionId) ? sink.getSession(sessionId)?.title : undefined),
       onDelegate: async (req) => spawnDelegatedSession(req),
       onDelegateWait: async (req) => {
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
@@ -1068,7 +1069,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         }
         /** The answer the waiting agent gets. One whose machine was lost may still finish. */
         const answerOf = (status: string, content: string): string => (
-          status === 'timeout' || status === 'cancelled' ? content
+          status === 'timeout' || status === 'cancelled' || status === 'deleted' ? content
             : daemon.clusterBridges?.answerFor(req.parentSessionId, child.id, content) ?? content
         );
         const readLastAssistant = (): { readonly content: string; readonly status: 'completed' | 'failed' | 'cancelled' } => {
@@ -1151,7 +1152,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               // Stopped for an instruction, it goes on with that; paused, it goes on when it is resumed.
               if (!env.event.isSteered && !env.event.isPaused) finish({ sessionId: child.id, status: 'cancelled', content: env.event.partialContent });
             } else if (env.event.type === 'session.deleted') {
-              finish({ sessionId: child.id, status: 'cancelled', content: 'Delegated session deleted' });
+              finish({ sessionId: child.id, status: 'deleted', content: '' });
             } else if (
               env.event.type === 'session.updated'
               && env.event.session.id === child.id
@@ -1181,7 +1182,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           }
           const latestChild = sink.isClosed() ? undefined : sink.getSession(child.id);
           if (!latestChild) {
-            finish({ sessionId: child.id, status: 'cancelled', content: 'Delegated session deleted' });
+            finish({ sessionId: child.id, status: 'deleted', content: '' });
           } else if (
             (latestChild.status === 'idle' || latestChild.status === 'closed') && !latestChild.activeTurnId && !engine.isCutOffByPause(child.id)
           ) {

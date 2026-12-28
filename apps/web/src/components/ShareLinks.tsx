@@ -15,6 +15,7 @@ import { useLinkAddress } from '../lib/use-link-address.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
+import { WebLink } from './WebLink.tsx';
 
 interface ShareLink {
   readonly id: string;
@@ -147,7 +148,7 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
           <div className="gv-row-wrap" data-testid="share-link-url-row">
             <input className="gv-input gv-mono" style={{ flex: '1 1 180px', minWidth: 0 }} readOnly aria-label="The new link" value={madeUrl} onFocus={(event) => event.target.select()} />
             <button type="button" className="gv-btn" onClick={() => void copy(madeUrl)}>Copy it</button>
-            <a className="gv-btn" href={madeUrl} target="_blank" rel="noreferrer">Open it</a>
+            <WebLink className="gv-btn" href={madeUrl}>Open it</WebLink>
           </div>
           <div className="gv-muted" style={SMALL}>It is shown only now. Opening it counts.</div>
         </>

@@ -55,7 +55,7 @@ import {
   type PreviewTunnelState,
 } from '../lib/preview-tunnel-client.ts';
 import { useOtherMachines } from '../lib/machines.ts';
-import { usePlaceState } from '../lib/page-place.ts';
+import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
 import { hasInspectorTab, mayDoEverything } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
@@ -66,7 +66,7 @@ import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
 import type { WayIn } from '../lib/work-deeplink.ts';
 import { CommitBox } from './CommitBox.tsx';
-import { DiffFileCard } from './DiffFileCard.tsx';
+import { DiffFileCard, type BegunComment } from './DiffFileCard.tsx';
 import { ForgeCards } from './ForgeCards.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { MachineChoice, MachinesLine } from './MachineChoice.tsx';
@@ -227,6 +227,7 @@ export function InspectorPanels(props: {
   const [confirmRevertHunk, setConfirmRevertHunk] = useState<{ readonly filePath: string; readonly hunk: ParsedDiffHunk; readonly cwd: string } | null>(null);
   /** How many of the changed files have a comment being written. */
   const [commentsOpen, setCommentsOpen] = useState(0);
+  const hunkComments = useTypedRef<Record<string, BegunComment>>('git.comments');
   const [confirmRemoveWorktree, setConfirmRemoveWorktree] = useState<WorktreeToRemove | null>(null);
   const [confirmRestoreCheckpoint, setConfirmRestoreCheckpoint] = useState<{
     readonly checkpoint: ClientRuntimeState['checkpointsBySession'][string][number];
@@ -1169,6 +1170,8 @@ export function InspectorPanels(props: {
                       isCut={file.isCut}
                       onLoadLines={handleLoadDiffFile}
                       onCommenting={setCommentsOpen}
+                      comments={hunkComments}
+                      commentKey={`${activeCwd}\n${file.path}`}
                       hasSendToChat={Boolean(onSendToChat)}
                       workspaceRoot={activeCwd}
                       onNotify={onNotify}

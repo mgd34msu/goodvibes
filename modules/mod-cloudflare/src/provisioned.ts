@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import { type BegunThing, BegunThings, describeBegun } from './begun.ts';
+import { type BegunThing, BegunThings, describeBegun, isEarlierKey } from './begun.ts';
 import { DEFAULT_CLOUDFLARE_CONFIG } from './constants.ts';
 import { shownHostname } from './hostnames.ts';
 import { ensureCloudflareStateSchema } from './schema.ts';
@@ -408,8 +408,10 @@ export function describeDeployedResources(
 ): readonly CloudflareDeployedThing[] {
   const out: CloudflareDeployedThing[] = begun.map((thing) => ({
     kind: thing.kind,
-    id: thing.name,
-    message: `${describeBegun(thing)}${where}${thing.isUnclear ? ': it is not known yet whether it is there' : ', not finished'}`,
+    id: thing.earlierId ?? thing.name,
+    message: `${describeBegun(thing)}${where}${isEarlierKey(thing)
+      ? ', which could not be deleted'
+      : thing.isUnclear ? ': it is not known yet whether it is there' : ', not finished'}`,
   }));
   if (!record) return out;
   const add = (kind: string, id: string | undefined, name: string, isAdopted?: boolean): void => {

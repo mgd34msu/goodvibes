@@ -1,5 +1,5 @@
 import { redactLocalText } from '@goodvibes/redaction';
-import { type BegunKind, describeBegun, removeBegun } from './begun.ts';
+import { type BegunKind, describeBegun, isEarlierKey, removeBegun } from './begun.ts';
 import { withCatchAllRule, type CloudflareApiClient } from './client.ts';
 import {
   ACCESS_APP_NAME,
@@ -13,6 +13,7 @@ import {
   DEFAULT_CLOUDFLARE_CONFIG,
   WORKER_OPERATOR_TOKEN_SECRET,
 } from './constants.ts';
+import { deleteEarlierKey, earlierKeys, isStillThere, valueNameOf } from './earlier-keys.ts';
 import { cleanString, normalizeHostname, shownHostname } from './hostnames.ts';
 import {
   buildTokenResolverContext,
@@ -161,7 +162,7 @@ export async function disableOperation(
   const kinds = askedFor(input);
   const thingsIn = (accountId: string): readonly CloudflareDeployedThing[] => describeDeployedResources(
     records.get(accountId) ?? null,
-    ctx.state.readBegun().filter((thing) => thing.accountId === accountId),
+    ctx.state.readBegun().filter((thing) => thing.accountId === accountId && !isEarlierKey(thing)),
   ).filter(({ kind }) => kinds.has(kind));
   const elsewhere = askedAccount ? [] : withThings.filter((id) => id !== inUse && thingsIn(id).length > 0);
   for (const accountId of [inUse, ...elsewhere]) {
@@ -200,6 +201,8 @@ export async function disableOperation(
           revClient = await clientIn(opRecord.accountId);
         }
         const revRes = await deleteOrMiss(() => revClient.revokeUserToken(opRecord.tokenId));
+        const value = revRes === 'deleted' ? null : await ctx.operationalTokens.readSecret();
+        if (value && await isStillThere(ctx, value)) throw new CloudflareControlPlaneError('It belongs to another login there', 'CLOUDFLARE_REFUSED', 403);
         ctx.operationalTokens.clearRecord();
         await ctx.operationalTokens.deleteSecret(CLOUDFLARE_OPERATIONAL_TOKEN_KEY);
         opTokenRevoked = true;
@@ -223,6 +226,23 @@ export async function disableOperation(
     }
   }
 
+  if (kinds.has('key')) {
+    const bootstrapToken = cleanString(input.bootstrapToken);
+    for (const key of earlierKeys(ctx).filter(({ accountId }) => !askedAccount || accountId === askedAccount)) {
+      try {
+        const client = bootstrapToken ? (await createClientForToken(ctx, bootstrapToken)).client : await clientIn(key.accountId);
+        const { status, message } = await deleteEarlierKey(ctx, key, { client, errorText: formatDisableErr });
+        steps.push({ name: 'delete-earlier-key', status, message });
+      } catch (err) {
+        steps.push({
+          name: 'delete-earlier-key',
+          status: 'warning',
+          message: `The earlier key of GoodVibes "${key.name}" could not be deleted at Cloudflare: ${await formatDisableErr(err)}`,
+        });
+      }
+    }
+  }
+
   const clearedVaultKeys = new Set<string>();
   if (input.clearVaultSecrets) {
     if (!ctx.secretStore?.delete) {
@@ -232,7 +252,7 @@ export async function disableOperation(
         message: 'The saved keys for Cloudflare could not be deleted here.',
       });
     } else {
-      const keysToClear = new Set<string>(CLOUDFLARE_VAULT_SECRET_KEYS);
+      const keysToClear = new Set<string>([...CLOUDFLARE_VAULT_SECRET_KEYS, ...earlierKeys(ctx).map(({ earlierId }) => valueNameOf(earlierId))]);
       for (const ref of [
         config.apiTokenRef,
         config.tunnelTokenRef,
@@ -255,6 +275,9 @@ export async function disableOperation(
       const preserveOpRecordForRetry =
         Boolean(input.revokeOperationalToken) && !opTokenRevoked && ctx.operationalTokens.readRecord() !== null;
       if (clearedVaultKeys.has(CLOUDFLARE_OPERATIONAL_TOKEN_KEY) && !preserveOpRecordForRetry) {
+        // Its value is gone here, and the key is still there.
+        const left = ctx.operationalTokens.readRecord();
+        if (left) ctx.state.begunIn(left.accountId).addEarlierKey(left.tokenId, left.tokenName);
         ctx.operationalTokens.clearRecord();
       }
       steps.push({

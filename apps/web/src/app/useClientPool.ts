@@ -54,6 +54,7 @@ import {
   PAGE_ADDRESS,
   serviceAt,
   THIS_COMPUTER,
+  useNameChanges,
   type Machine,
 } from '../lib/pooled-machines.ts';
 import {
@@ -288,7 +289,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   const connection = useConnectionState(clientStore);
   const lastError = useLastError(clientStore);
   const [poolEnvironments, setPoolEnvironments] = useState<readonly EnvironmentPoolRecord[]>([]);
-  const machines = useMemo(() => listMachines(poolEnvironments, activeEnvId), [poolEnvironments, activeEnvId]);
+  const nameChanges = useNameChanges();
+  const machines = useMemo(() => listMachines(poolEnvironments, activeEnvId), [poolEnvironments, activeEnvId, nameChanges]);
   const [signedOut, setSignedOut] = useState(false);
   const [phoneNodeVersion, setPhoneNodeVersion] = useState(0);
   const [activePhoneExecutor, setActivePhoneExecutor] = useState<PhoneNodeExecutor | undefined>(undefined);

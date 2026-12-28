@@ -2,8 +2,9 @@
  * The machines this browser knows, each of them once. Two ways can lead to the same one: over a relay, and by the address
  * the page came from. And that address need not be one of GoodVibes at all: the page can lie elsewhere.
  */
+import { useSyncExternalStore } from 'react';
 import type { EnvironmentPoolRecord } from '@goodvibes/client-runtime';
-import { isCalledAfter, ownNames } from '@goodvibes/contracts';
+import { compareNames, isCalledAfter, ownNameBeside, ownNames } from '@goodvibes/contracts';
 import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
 
 export const THIS_COMPUTER = 'This computer';
@@ -16,6 +17,8 @@ export interface Machine extends EnvironmentPoolRecord {
   readonly machineId: string;
   /** What else it was or is called: its connections. */
   readonly connections: readonly string[];
+  /** The person can name it here: no other list has a name for it. */
+  readonly isNamedHere: boolean;
 }
 
 const SERVICES_KEY = 'gv_services';
@@ -24,6 +27,8 @@ const SERVICES_KEY = 'gv_services';
 interface Answer extends Pick<EnvironmentPoolRecord, 'serviceId' | 'computerName'> {
   /** What its computer is called here when another one had that name already: with a number, which stays. */
   readonly numbered?: string | undefined;
+  /** What the person calls it here. */
+  readonly given?: string | undefined;
 }
 
 /** By connection, which service has answered over it. */
@@ -31,8 +36,8 @@ let answered: Record<string, Answer> | undefined;
 
 const textOf = (value: unknown): string | undefined => (typeof value === 'string' && value ? value : undefined);
 function answerIn(said: unknown): Answer {
-  const { serviceId, computerName, numbered } = Object(said) as Readonly<Record<keyof Answer, unknown>>;
-  return { serviceId: textOf(serviceId), computerName: textOf(computerName), numbered: textOf(numbered) };
+  const { serviceId, computerName, numbered, given } = Object(said) as Readonly<Record<keyof Answer, unknown>>;
+  return { serviceId: textOf(serviceId), computerName: textOf(computerName), numbered: textOf(numbered), given: textOf(given) };
 }
 
 function readAnswered(): Record<string, Answer> {
@@ -46,6 +51,31 @@ function readAnswered(): Record<string, Answer> {
 }
 
 const answerOf = (environmentId: string): Answer | undefined => (answered ??= readAnswered())[environmentId];
+
+/** Counts up when a computer was named here, or something about one was noted in another window of this browser. */
+let changes = 0;
+const listeners = new Set<() => void>();
+function tellChanged(): void {
+  changes += 1;
+  for (const listener of listeners) listener();
+}
+
+function hearChanges(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+const changesNow = (): number => changes;
+/** Holds another number whenever the machines may have other names. */
+export const useNameChanges = (): number => useSyncExternalStore(hearChanges, changesNow, changesNow);
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', ({ key }) => {
+    if (key !== SERVICES_KEY) return;
+    answered = undefined;
+    tellChanged();
+  });
+}
 
 /** What a computer is called is noted for every connection that leads to it. */
 function keepAnswer(environmentId: string, now: Answer): void {
@@ -63,7 +93,7 @@ function noteAnswer(environmentId: string, { serviceId, computerName }: Answer):
   const before = known?.serviceId === service ? known : Object.values(answered ?? {}).find((one) => one.serviceId === service);
   const name = computerName ?? before?.computerName;
   if (known && known === before && name === known.computerName) return false;
-  keepAnswer(environmentId, { serviceId: service, computerName: name, numbered: before?.numbered });
+  keepAnswer(environmentId, { serviceId: service, computerName: name, numbered: before?.numbered, given: before?.given ?? known?.given });
   return true;
 }
 
@@ -89,6 +119,14 @@ const FORMER_NAME = 'Relay Daemon';
 
 /** Made with the text of a pairing. That can hold a former name, and doesn't say which computer it is: only its answer does. */
 const isOfText = (environmentId: string): boolean => environmentId.startsWith('relay:');
+
+/** The machines of a group are named there, and the hosts of the desktop app in its settings. No computer may be where the page is from. */
+const hasNameElsewhere = ({ environmentId, label }: EnvironmentPoolRecord): boolean =>
+  label === THIS_COMPUTER || !(environmentId === PAGE_ADDRESS ? hasAnswered(environmentId) : isOfText(environmentId) || environmentId.startsWith('direct:'));
+
+/** The name the person has given it here. */
+const givenHere = (all: readonly EnvironmentPoolRecord[]): string | undefined =>
+  (all.some(hasNameElsewhere) ? undefined : all.map(({ environmentId }) => answerOf(environmentId)?.given).find((name) => name !== undefined));
 
 /** By machine, the connections that lead to it. One that has never answered counts as a machine of its own. */
 type Ways = ReadonlyMap<string, readonly EnvironmentPoolRecord[]>;
@@ -118,7 +156,8 @@ function nameOf(all: readonly EnvironmentPoolRecord[], said: ReadonlySet<string 
   const given = (some: readonly EnvironmentPoolRecord[]): readonly string[] =>
     some.flatMap(({ label }) => (label && label !== ANOTHER_COMPUTER && label !== FORMER_NAME ? [label] : []));
   const own = saidBy(all);
-  return given(all).find((label) => label === THIS_COMPUTER)
+  return givenHere(all)
+    ?? given(all).find((label) => label === THIS_COMPUTER)
     ?? given(all.filter((one) => isRelay(one) && !isOfText(one.environmentId)))[0]
     ?? (own && hasNumber(own) && !said.has(own.numbered) ? own.numbered : own?.computerName)
     ?? given(all)[0]
@@ -134,8 +173,12 @@ const isKnown = (all: readonly EnvironmentPoolRecord[]): boolean =>
  */
 function namesIn(ways: Ways, newest?: string): ReadonlyMap<string, string> {
   const said = new Set([...ways.values()].map((all) => saidBy(all)?.computerName));
-  /** Always the same order, so that the numbers of equal names stay where they are. One that hasn't answered yet comes last. */
-  const rank = (machineId: string, all: readonly EnvironmentPoolRecord[]): number => (machineId === newest ? 1 : isKnown(all) ? 0 : 2);
+  /**
+   * Always the same order, so that the numbers of equal names stay where they are. A name that a person has given stays as it
+   * is, and one that hasn't answered yet comes last.
+   */
+  const rank = (machineId: string, all: readonly EnvironmentPoolRecord[]): number =>
+    (givenHere(all) !== undefined ? 0 : machineId === newest ? 2 : isKnown(all) ? 1 : 3);
   const sorted = [...ways].sort(([one, itsWays], [other, otherWays]) => rank(one, itsWays) - rank(other, otherWays) || (one < other ? -1 : 1));
   const names = ownNames(sorted.map(([, all]) => nameOf(all, said)));
   return new Map(sorted.map(([machineId], index) => [machineId, names[index]!]));
@@ -147,7 +190,7 @@ function namesIn(ways: Ways, newest?: string): ReadonlyMap<string, string> {
  */
 function numberName(environmentId: string, records: readonly EnvironmentPoolRecord[]): void {
   const now = answerOf(environmentId);
-  if (!now?.computerName || hasNumber(now)) return;
+  if (!now?.computerName || hasNumber(now) || now.given !== undefined) return;
   const machineId = now.serviceId ?? environmentId;
   const ways = waysIn(records);
   if (!ways.get(machineId)?.some((one) => isOfText(one.environmentId))) return;
@@ -155,7 +198,10 @@ function numberName(environmentId: string, records: readonly EnvironmentPoolReco
   if (name !== now.computerName) keepAnswer(environmentId, { ...now, numbered: name });
 }
 
-/** @param isPageOfService the page came from the service itself, as in the desktop app */
+/**
+ * This computer comes first, the others by name.
+ * @param isPageOfService the page came from the service itself, as in the desktop app
+ */
 export function machinesOf(records: readonly EnvironmentPoolRecord[], activeEnvId: string, isPageOfService: boolean): readonly Machine[] {
   const ways = waysIn(records.filter(({ environmentId, connected }) => isPageOfService || environmentId !== PAGE_ADDRESS
     || environmentId === activeEnvId || records.length === 1 || connected || hasAnswered(environmentId)));
@@ -164,8 +210,27 @@ export function machinesOf(records: readonly EnvironmentPoolRecord[], activeEnvI
     const shown = all.find(({ environmentId }) => environmentId === activeEnvId) ?? all.find(({ connected }) => connected)
       // From anywhere
       ?? all.find(isRelay) ?? all[0]!;
-    return { ...shown, label: names.get(machineId)!, machineId, connections: all.map(({ environmentId }) => environmentId) };
-  });
+    return {
+      ...shown,
+      label: names.get(machineId)!,
+      machineId,
+      connections: all.map(({ environmentId }) => environmentId),
+      isNamedHere: !all.some(hasNameElsewhere),
+    };
+  }).sort((one, other) => Number(other.label === THIS_COMPUTER) - Number(one.label === THIS_COMPUTER) || compareNames(one.label, other.label));
+}
+
+/**
+ * Gives a machine another name in this browser or app. Without one it is called after its computer again.
+ * @param others what the other machines are called
+ * @returns the name it was given, with a number when another one is called that
+ */
+export function nameMachine({ environmentId }: Machine, typed: string, others: readonly string[]): string | undefined {
+  const name = typed.trim();
+  const given = name ? ownNameBeside(name, others) : undefined;
+  keepAnswer(environmentId, { ...answerOf(environmentId), given });
+  tellChanged();
+  return given;
 }
 
 /** Keeps the list as it was when nothing that is shown of it has changed: every piece of an answer brings a new one. */

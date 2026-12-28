@@ -16,6 +16,22 @@ export function Field(props: { readonly label: string; readonly help?: string | 
   );
 }
 
+/** Enter in one of its fields does what its button does. */
+export function Form({ onSubmit, children }: { readonly onSubmit: () => void; readonly children: ReactNode }) {
+  return (
+    <form
+      className="gv-dest-stack"
+      style={{ gap: 8 }}
+      onSubmit={(event) => {
+        event.preventDefault();
+        onSubmit();
+      }}
+    >
+      {children}
+    </form>
+  );
+}
+
 export function KeyField(props: {
   readonly typed: string;
   readonly isRemoved: boolean;

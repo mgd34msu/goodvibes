@@ -101,7 +101,7 @@ The **desktop app** has a list of its own under **Hosts** in its settings, where
 - Maintains a **6-tier route selector** per host (`MultiRouteSelector`) dynamically updated from cluster membership and reachability probes across direct loopback, LAN, Tailscale, Cloudflare Zero Trust, SSH, and E2EE relay endpoints.
 - Tracks host power states (`online`, `sleeping`, `offline`, `unknown`) and automatically skips sleeping or offline machines during connect and wake/resume cycles.
 - Binds credentials strictly to each host's canonical endpoint identities so tokens and relay keys are never leaked across environments.
-- Calls a computer that is reached over a relay by its own name, unless you saved it under another one.
+- Calls a computer that is reached over a relay by its own name, unless you saved it under another one. **Rename…** beside it under **Places → Machines** gives a computer that the browser is paired with a name of yours, which this browser then shows. Leave the name empty to take it away again. The machines of a group and the hosts of the desktop app are named in their own lists.
 
 ---
 

@@ -12,13 +12,14 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { defineModule, firstChars, type GoodVibesModule, ledFromChannel, shortTitle } from '@goodvibes/contracts';
+import { defineModule, fileSizeText, firstChars, type GoodVibesModule, ledFromChannel, shortTitle } from '@goodvibes/contracts';
 import { textsInHead } from '@goodvibes/contracts/file-head';
 import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 import { MOD_SKILLS_OWNED_TABLES, publishSkillsCatalogEvent } from './events.ts';
 import { readSkillFile, readSkillText, type CopiedFolder } from './skill-files.ts';
 import { projectOfSkillsFolder } from './skill-project.ts';
+import { isStillThere, NoSkillError, skillFileOf, whyLeftOut, type LeftOutSkill } from './left-out.ts';
 import { wireSkillAutoCurator } from './auto-curator.ts';
 export * from './auto-curator.ts';
 import { classifyCredentialScope } from '@goodvibes/policy';
@@ -78,7 +79,7 @@ export interface SkillBundleRecord {
   readonly installedAt: number;
 }
 
-const MAX_SKILL_BYTES = 512 * 1024;
+const MAX_SKILL_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_SKILL_READ_MAX_BYTES = 32 * 1024;
 export const MAX_SKILL_READ_CAP_BYTES = 128 * 1024;
 
@@ -86,17 +87,6 @@ const DEFAULT_INDEX_MAX_CHARS = 4_096;
 const DEFAULT_INDEX_MAX_DESCRIPTION_CHARS = 160;
 const DEFAULT_INDEX_MAX_TRIGGER_HINTS = 5;
 const SAFE_REGEX_CACHE_LIMIT = 512;
-
-const IGNORED_FLAT_MARKDOWN_FILES = new Set([
-  'readme.md',
-  'agents.md',
-  'claude.md',
-  'contributing.md',
-  'changelog.md',
-  'code_of_conduct.md',
-  'security.md',
-  'license.md',
-]);
 
 export interface DiscoverRootsOptions {
   readonly projectRoot?: string | undefined;
@@ -1077,30 +1067,29 @@ function isForbiddenSkillSystemPath(rawPath: string): boolean {
   return false;
 }
 
-function hasExistingSymlinkSegmentFrom(baseDir: string, targetPath: string): boolean {
+/** The first link on the way from a folder to something in it, the folder itself included. */
+function firstLinkOn(baseDir: string, targetPath: string): string | undefined {
   const baseNorm = normalizeSkillDirPath(baseDir);
-  const targetNorm = normalizeSkillDirPath(targetPath);
-  const rel = relative(baseNorm, targetNorm);
-  if (escapesSkillRelativePath(rel)) return false;
-  try {
-    if (lstatSync(baseNorm).isSymbolicLink()) return true;
-  } catch {
-    // Base directory may not exist yet
-  }
-  if (!rel) return false;
-  const segments = rel.split(sep).filter(Boolean);
+  const rel = relative(baseNorm, normalizeSkillDirPath(targetPath));
+  if (escapesSkillRelativePath(rel)) return undefined;
   let cursor = baseNorm;
-  for (const seg of segments) {
+  if (lstatSync(cursor, { throwIfNoEntry: false })?.isSymbolicLink()) return cursor;
+  for (const seg of rel.split(sep).filter(Boolean)) {
     cursor = join(cursor, seg);
-    try {
-      const st = lstatSync(cursor);
-      if (st.isSymbolicLink()) return true;
-    } catch {
-      // Remaining segments do not exist yet
-      break;
-    }
+    const st = lstatSync(cursor, { throwIfNoEntry: false });
+    if (st?.isSymbolicLink()) return cursor;
+    // The rest isn't there yet
+    if (!st) break;
   }
-  return false;
+  return undefined;
+}
+
+function hasExistingSymlinkSegmentFrom(baseDir: string, targetPath: string): boolean {
+  try {
+    return firstLinkOn(baseDir, targetPath) !== undefined;
+  } catch {
+    return false;
+  }
 }
 
 function isSafeTrustedUserDataDir(
@@ -1200,12 +1189,9 @@ function readRegularFileNoFollowBounded(filePath: string, maxBytes: number): str
   const fd = openInPlace(filePath);
   try {
     const st = fstatSync(fd);
-    if (!st.isFile()) {
-      throw new Error(`Target "${filePath}" is not a regular file`);
-    }
-    if (st.size > maxBytes) {
-      throw new Error(`File "${filePath}" exceeds maximum size (${maxBytes} bytes)`);
-    }
+    const tooLarge = (): Error => new NoSkillError(`It is larger than ${fileSizeText(maxBytes)}, the most the text of a skill can have.`);
+    if (!st.isFile()) throw new NoSkillError('It is not a regular file.');
+    if (st.size > maxBytes) throw tooLarge();
     const chunks: Buffer[] = [];
     let total = 0;
     const chunkSize = Math.min(64 * 1024, Math.max(1024, maxBytes + 1));
@@ -1216,9 +1202,7 @@ function readRegularFileNoFollowBounded(filePath: string, maxBytes: number): str
       const bytesRead = readSync(fd, buf, 0, toRead, null);
       if (bytesRead <= 0) break;
       total += bytesRead;
-      if (total > maxBytes) {
-        throw new Error(`File "${filePath}" exceeds maximum size (${maxBytes} bytes)`);
-      }
+      if (total > maxBytes) throw tooLarge();
       chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
     }
     return Buffer.concat(chunks, total).toString('utf8');
@@ -1227,28 +1211,21 @@ function readRegularFileNoFollowBounded(filePath: string, maxBytes: number): str
   }
 }
 
-function assertWithinTrustedUserSkillsRoot(canonicalRoot: string, targetPath: string): string {
-  const rootNorm = normalizeSkillDirPath(canonicalRoot);
-  const lexicalFull = isAbsolute(targetPath) ? resolve(targetPath) : resolve(rootNorm, targetPath);
-  const lexRel = relative(rootNorm, lexicalFull);
-  if (!lexRel || escapesSkillRelativePath(lexRel)) {
-    throw new Error(`Path "${targetPath}" escapes trusted user skills root "${rootNorm}"`);
+/**
+ * Where something in the folder for the person's own skills really is. They can have put links there, to a folder of skills
+ * they keep elsewhere for example. The places of the system and those of version 3 stay closed.
+ */
+function followedPath(canonicalRoot: string, targetPath: string): string {
+  const path = normalizeSkillDirPath(resolve(canonicalRoot, targetPath));
+  const rel = relative(canonicalRoot, path);
+  if (!rel || escapesSkillRelativePath(rel)) {
+    throw new Error(`Path "${targetPath}" escapes trusted user skills root "${canonicalRoot}"`);
   }
-  const segments = lexRel.split(sep).filter(Boolean);
-  let cursor = rootNorm;
-  for (const seg of segments) {
-    cursor = join(cursor, seg);
-    const st = lstatSync(cursor);
-    if (st.isSymbolicLink()) {
-      throw new Error(`Refused symlink "${targetPath}" inside trusted user skills root "${rootNorm}"`);
-    }
+  const real = normalizeSkillDirPath(realpathSync(path));
+  if (real !== path && (isForbiddenSkillSystemPath(real) || isDisallowedV3SkillsDataDir(real))) {
+    throw new NoSkillError(`It leads to ${real}. Skills in folders of the system or of GoodVibes 3 are not used.`);
   }
-  const realFull = normalizeSkillDirPath(realpathSync(lexicalFull));
-  const realRel = relative(rootNorm, realFull);
-  if (!realRel || escapesSkillRelativePath(realRel) || realFull !== normalizeSkillDirPath(lexicalFull)) {
-    throw new Error(`Path "${targetPath}" escapes trusted user skills root "${rootNorm}" via symlink`);
-  }
-  return realFull;
+  return real;
 }
 
 function inferWorkspaceProjectRoot(rootDir: string, explicitProjectRoot?: string | undefined): string {
@@ -1287,7 +1264,9 @@ function skillKey(id: string, project = ''): string {
   return project ? `${project}\n${id}` : id;
 }
 
-/** False for a skill that came from a file which is gone. */
+const noSuchSkill = (id: string): Error => new Error(`There is no skill "${id}".`);
+
+/** False for a skill that came from a file which is gone, or over a link that is gone or leads nowhere now. */
 function hasItsFile(skill: DiscoveredSkill): boolean {
   return skill.path.startsWith('db://') || !skill.rootDir || existsSync(skill.path);
 }
@@ -1295,6 +1274,8 @@ function hasItsFile(skill: DiscoveredSkill): boolean {
 export class SkillRegistry {
   private readonly skills = new Map<string, DiscoveredSkill>();
   private readonly diskBodies = new Map<string, string>();
+  /** What the last look into each folder for skills left out. */
+  private readonly leftOut = new Map<string, { readonly project: string | undefined; readonly entries: readonly LeftOutSkill[] }>();
   /** The folders of skills that came with a plugin, by their ID. They are told at every start. */
   private readonly pluginFolders = new Map<string, string>();
   private readonly trustedUserDataDirs = new Set<string>();
@@ -1430,15 +1411,20 @@ export class SkillRegistry {
 
   private loadFromDb(): void {
     if (!this.db) return;
+    // Without the texts: this runs at every look at the list, and together they can be large
     const rows = this.db.query<
       {
-        project: string; id: string; name: string; description: string; body: string; source_path: string | null;
+        project: string; id: string; name: string; description: string; source_path: string | null;
         root_dir: string | null; source_tier: string | null;
         enabled: number | null; review_state: string | null; triggers_json: string | null;
         tags_json: string | null; requires_env_json: string | null; requires_cmds_json: string | null;
       },
       []
-    >('SELECT * FROM mod_skills ORDER BY name ASC').all();
+    >(`SELECT project, id, name, description, source_path, root_dir, source_tier, enabled, review_state,
+         triggers_json, tags_json, requires_env_json, requires_cmds_json
+       FROM mod_skills ORDER BY name ASC`).all();
+    const oneBody = this.db.query<{ body: string }, [string, string]>('SELECT body FROM mod_skills WHERE project = ? AND id = ?');
+    const bodyOf = (row: { readonly project: string; readonly id: string }): string => oneBody.get(row.project, row.id)?.body ?? '';
     const parseArr = (raw: string | null): string[] => {
       if (!raw) return [];
       try {
@@ -1452,7 +1438,7 @@ export class SkillRegistry {
       const key = skillKey(r.id, r.project);
       const isDiskBacked = Boolean(r.root_dir && r.source_path && !r.source_path.startsWith('db://'));
       if (isDiskBacked && !this.diskBodies.has(key)) {
-        this.diskBodies.set(key, r.body);
+        this.diskBodies.set(key, bodyOf(r));
       }
       if (this.skills.has(key)) continue;
       const tier = (r.source_tier as DiscoveredSkill['sourceTier'] | null) ?? (isDiskBacked ? 'workspace' : 'db');
@@ -1463,7 +1449,7 @@ export class SkillRegistry {
         description: r.description,
         path: r.source_path ?? `db://mod_skills/${r.id}`,
         rootDir: isDiskBacked ? r.root_dir! : '',
-        ...(isDiskBacked ? {} : { inlineContent: r.body }),
+        ...(isDiskBacked ? {} : { inlineContent: bodyOf(r) }),
         enabled: r.enabled !== 0,
         reviewState: (r.review_state as SkillReviewState | null) ?? (isDiskBacked ? 'approved' : 'draft'),
         triggers: parseArr(r.triggers_json),
@@ -1532,7 +1518,7 @@ export class SkillRegistry {
     if (sourceTier === 'user') {
       const canonicalRoot = normalizeSkillDirPath(realpathSync(resolvedRoot));
       if (lstatSync(canonicalRoot).isDirectory() && this.isTrustedUserSkillsRoot(resolvedRoot, canonicalRoot)) {
-        return assertWithinTrustedUserSkillsRoot(canonicalRoot, targetPath);
+        return followedPath(canonicalRoot, targetPath);
       }
     }
     const canonicalRoot = normalizeSkillDirPath(assertSafeWorkspaceDir(resolvedRoot, 'skill root'));
@@ -1569,113 +1555,122 @@ export class SkillRegistry {
     },
   ): DiscoveredSkill[] {
     this.loadFromDb();
-    if (!existsSync(rootDir)) return [];
-    const resolvedRootDir = normalizeSkillDirPath(rootDir);
-    let canonicalRoot: string;
-    try {
-      if (options?.projectRoot) {
-        const resolvedProjectRoot = normalizeSkillDirPath(options.projectRoot);
-        const canonicalProjectRoot = normalizeSkillDirPath(
-          assertSafeWorkspaceDir(resolvedProjectRoot, 'skill project root'),
-        );
-        assertNoSymlinkSegments(resolvedProjectRoot, resolvedRootDir, 'workspace skill root');
-        const rootSt = lstatSync(resolvedRootDir);
-        if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) return [];
-        canonicalRoot = normalizeSkillDirPath(realpathSync(resolvedRootDir));
-        const relToProject = relative(canonicalProjectRoot, canonicalRoot);
-        if (relToProject !== '' && escapesSkillRelativePath(relToProject)) {
-          return [];
-        }
-        if (!lstatSync(canonicalRoot).isDirectory()) return [];
-      } else {
-        const rootSt = lstatSync(resolvedRootDir);
-        if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) return [];
-        canonicalRoot = normalizeSkillDirPath(realpathSync(resolvedRootDir));
-        if (!lstatSync(canonicalRoot).isDirectory()) return [];
-      }
-    } catch {
-      return [];
-    }
-    const useTrustedUserRoot = sourceTier === 'user' && this.isTrustedUserSkillsRoot(resolvedRootDir, canonicalRoot);
-    if (!useTrustedUserRoot) {
-      try {
-        if (options?.dataDir) {
-          const resolvedDataDir = normalizeSkillDirPath(options.dataDir);
-          const dataDirSt = lstatSync(resolvedDataDir);
-          if (dataDirSt.isSymbolicLink() || !dataDirSt.isDirectory()) return [];
-          assertSafeWorkspaceDir(resolvedDataDir, 'skill data directory');
-          assertNoSymlinkSegments(resolvedDataDir, resolvedRootDir, 'user skill root');
-        }
-        assertSafeWorkspaceDir(canonicalRoot, 'skill discovery root');
-      } catch {
-        return [];
-      }
-    }
-    let entries: string[];
-    try {
-      entries = readdirSync(canonicalRoot).sort();
-    } catch {
-      return [];
-    }
-
+    const folder = normalizeSkillDirPath(rootDir);
     let project: string | undefined;
     if (sourceTier === 'workspace') {
       project = options?.projectRoot
         ? normalizeSkillDirPath(options.projectRoot)
-        : projectOfSkillsFolder(canonicalRoot, this.getProjectRoots());
+        : projectOfSkillsFolder(normalizeSkillDirPath(resolvePathThroughSymlinks(folder) || folder), this.getProjectRoots());
     }
+    const entries: LeftOutSkill[] = [];
+    let found: DiscoveredSkill[] = [];
+    try {
+      found = this.lookInRoot(folder, sourceTier, project, entries, seenIds, options);
+    } catch (err) {
+      entries.push({ path: folder, why: whyLeftOut(err) });
+    }
+    const before = this.leftOut.get(folder)?.entries ?? [];
+    if (entries.length > 0) this.leftOut.set(folder, { project, entries });
+    else this.leftOut.delete(folder);
+    if (JSON.stringify(before) !== JSON.stringify(entries)) this.onListChanged?.();
+    return found;
+  }
+
+  /** What lies in the folders for skills and is not used, of the project (an empty one for none) and of the folders for every project. */
+  listLeftOut(project?: string): LeftOutSkill[] {
+    return [...this.leftOut.values()]
+      .filter((of) => project === undefined || of.project === undefined || of.project === project)
+      .flatMap(({ entries }) => entries)
+      .filter(isStillThere);
+  }
+
+  /** The real path of a folder for skills. Undefined when there is none. */
+  private realRootOf(
+    folder: string,
+    sourceTier: DiscoveredSkill['sourceTier'],
+    options: { readonly projectRoot?: string | undefined; readonly dataDir?: string | undefined } | undefined,
+  ): string | undefined {
+    const rootSt = lstatSync(folder, { throwIfNoEntry: false });
+    if (!rootSt) return undefined;
+    const behindLink = 'No skills are looked for in this folder, because a link leads to it.';
+    if (rootSt.isSymbolicLink()) {
+      throw new NoSkillError(sourceTier === 'user' ? `${behindLink} Make it a folder of its own; links in it are followed.` : behindLink);
+    }
+    if (!rootSt.isDirectory()) throw new NoSkillError('This is not a folder.');
+    const real = normalizeSkillDirPath(realpathSync(folder));
+    if (options?.projectRoot) {
+      const projectRoot = normalizeSkillDirPath(options.projectRoot);
+      // The project itself can be a link
+      const within = relative(projectRoot, folder).split(sep)[0]!;
+      if (firstLinkOn(join(projectRoot, within), folder)) throw new NoSkillError(behindLink);
+      if (escapesSkillRelativePath(relative(normalizeSkillDirPath(assertSafeWorkspaceDir(projectRoot, 'skill project root')), real))) {
+        throw new NoSkillError('This folder lies outside the project.');
+      }
+    }
+    if (sourceTier === 'user' && this.isTrustedUserSkillsRoot(folder, real)) return real;
+    if (options?.dataDir) {
+      const dataDir = normalizeSkillDirPath(options.dataDir);
+      assertSafeWorkspaceDir(dataDir, 'skill data directory');
+      if (firstLinkOn(dataDir, folder)) throw new NoSkillError(behindLink);
+    }
+    assertSafeWorkspaceDir(real, 'skill discovery root');
+    return real;
+  }
+
+  private lookInRoot(
+    folder: string,
+    sourceTier: DiscoveredSkill['sourceTier'],
+    project: string | undefined,
+    leftOut: LeftOutSkill[],
+    seenIds: Set<string> | undefined,
+    options: { readonly projectRoot?: string | undefined; readonly dataDir?: string | undefined } | undefined,
+  ): DiscoveredSkill[] {
+    const canonicalRoot = this.realRootOf(folder, sourceTier, options);
+    if (canonicalRoot === undefined) return [];
+    const followsLinks = sourceTier === 'user' && this.isTrustedUserSkillsRoot(folder, canonicalRoot);
     const found: DiscoveredSkill[] = [];
-    for (const entry of entries) {
-      const sub = join(canonicalRoot, entry);
-      let subStat: ReturnType<typeof lstatSync>;
-      try { subStat = lstatSync(sub); } catch { continue; }
-
-      let relSkillPath: string;
-      let fallbackName: string;
-      if (subStat.isDirectory()) {
-        relSkillPath = join(entry, 'SKILL.md');
-        fallbackName = basename(sub);
-      } else if (subStat.isFile() && entry.endsWith('.md') && !IGNORED_FLAT_MARKDOWN_FILES.has(entry.toLowerCase())) {
-        relSkillPath = entry;
-        fallbackName = entry.replace(/\.md$/i, '');
-      } else {
-        continue;
-      }
-
-      const expectedRawSkillPath = normalizeSkillDirPath(join(canonicalRoot, relSkillPath));
+    for (const entry of readdirSync(canonicalRoot).sort()) {
+      const leaveOut = (why: string, path = join(folder, entry)): void => { leftOut.push({ path, why }); };
       let safePath: string;
-      try {
-        safePath = useTrustedUserRoot
-          ? assertWithinTrustedUserSkillsRoot(canonicalRoot, relSkillPath)
-          : normalizeSkillDirPath(assertWithinWorkspace(canonicalRoot, relSkillPath));
-        assertNoSymlinkSegments(canonicalRoot, expectedRawSkillPath, 'skill file');
-        if (safePath !== expectedRawSkillPath) continue;
-      } catch {
-        continue;
-      }
-
       let raw: string;
-      try {
-        raw = readRegularFileNoFollowBounded(safePath, MAX_SKILL_BYTES);
-      } catch {
-        continue;
-      }
       let fm: ReturnType<typeof parseSkillFrontmatter>;
+      let fallbackName: string;
       try {
+        const place = skillFileOf(canonicalRoot, entry);
+        if (!place) continue;
+        fallbackName = place.name;
+        safePath = normalizeSkillDirPath(join(canonicalRoot, place.file));
+        const link = followsLinks ? undefined : firstLinkOn(canonicalRoot, safePath);
+        if (link) {
+          leaveOut('It is a link. Links are followed only in the folder for your own skills.', join(folder, relative(canonicalRoot, link)));
+          continue;
+        }
+        // Its folder belongs to the skill with all that lies in it
+        if (followsLinks) followedPath(canonicalRoot, entry);
+        const real = followsLinks ? followedPath(canonicalRoot, place.file) : normalizeSkillDirPath(assertWithinWorkspace(canonicalRoot, place.file));
+        raw = readRegularFileNoFollowBounded(real, MAX_SKILL_BYTES);
         fm = parseSkillFrontmatter(raw);
-      } catch {
+      } catch (err) {
+        leaveOut(whyLeftOut(err));
         continue;
       }
       const id = sanitizeSkillId(fm.name ?? fallbackName, fallbackName);
-      if (!id) continue;
+      if (!id) {
+        leaveOut('Its name has neither a letter from A to Z nor a digit.');
+        continue;
+      }
       // Higher-precedence roots win within a multi-root discovery pass while allowing subsequent refreshes and re-discovery after delete
       const key = skillKey(id, project);
-      if (seenIds?.has(key)) continue;
-
       const existing = this.skills.get(key);
+      if (seenIds?.has(key)) {
+        leaveOut(`"${id}" is also the name of ${existing?.path ?? 'another one'}, which is used.`);
+        continue;
+      }
+
       // Never allow disk discovery to clobber, demote, or re-tier an existing owner DB-backed skill
       // (or plugin-managed DB skill bundle), which would permanently lock out DB rollback/upsert/delete.
       if (existing && existing.sourceTier === 'db') {
+        leaveOut(`"${id}" is also the name of a skill that is kept in GoodVibes or comes from a plugin, which is used.`);
         continue;
       }
       // Never allow a lower-precedence disk root (e.g. 'user') from a subsequent discovery pass
@@ -1687,6 +1682,7 @@ export class SkillRegistry {
         && !existing.path.startsWith('db://')
         && existsSync(existing.path)
       ) {
+        leaveOut(`"${id}" is also the name of ${existing.path}, which is used.`);
         continue;
       }
       // Mark it as seen only after passing all skip guards so a skipped lower-precedence entry
@@ -1731,6 +1727,9 @@ export class SkillRegistry {
       };
       this.skills.set(key, skill);
       this.diskBodies.set(key, raw);
+      found.push(skill);
+      // The folders are looked through often, and what is saved already holds the whole text
+      if (existing && !bodyChanged && JSON.stringify(existing) === JSON.stringify(skill)) continue;
       this.db?.query(
         `INSERT INTO mod_skills
          (project, id, name, description, body, source_path, root_dir, source_tier, updated_at, enabled, review_state, triggers_json, tags_json, requires_env_json, requires_cmds_json)
@@ -1786,7 +1785,6 @@ export class SkillRegistry {
         });
       }
       if (!existing || bodyChanged || existing.reviewState !== skill.reviewState) this.onListChanged?.();
-      found.push(skill);
     }
     return found;
   }
@@ -2106,7 +2104,7 @@ export class SkillRegistry {
   ): DiscoveredSkill {
     this.loadFromDb();
     const existing = this.find(id, project);
-    if (!existing) throw new Error(`Unknown skill: ${id}`);
+    if (!existing) throw noSuchSkill(id);
     const updated: DiscoveredSkill = {
       ...existing,
       enabled: patch.enabled ?? existing.enabled,
@@ -2123,7 +2121,10 @@ export class SkillRegistry {
     this.loadFromDb();
     const existing = this.find(id, project);
     if (existing && existing.sourceTier !== 'db' && hasItsFile(existing)) {
-      throw new SkillNotRewritableError(`Skill "${id}" is the file ${existing.path}. Delete that file to remove it.`);
+      const link = firstLinkOn(existing.rootDir, existing.path);
+      throw new SkillNotRewritableError(link
+        ? `Skill "${id}" is here because of the link ${link}. Delete that link to remove it.`
+        : `Skill "${id}" is the file ${existing.path}. Delete that file to remove it.`);
     }
     const key = skillKey(id, existing?.project);
     const prevBody = existing?.inlineContent ?? this.diskBodies.get(key) ?? null;
@@ -2293,7 +2294,7 @@ export class SkillRegistry {
   ): SkillReadinessReport {
     this.loadFromDb();
     const skill = this.find(id, project);
-    if (!skill) throw new Error(`Unknown skill: ${id}`);
+    if (!skill) throw noSuchSkill(id);
     if (!skill.enabled || skill.reviewState !== 'approved') {
       return {
         id: skill.id,
@@ -2382,7 +2383,7 @@ export class SkillRegistry {
       ? this.list({ onlyEnabled: true, project }).find((s) => s.id === id)
       : undefined;
     const skill = this.find(id, offered ? offered.project ?? '' : project);
-    if (!skill) throw new Error(`Unknown skill: ${id}`);
+    if (!skill) throw noSuchSkill(id);
     if (!hasItsFile(skill)) throw new Error(`The file of skill "${id}" is gone: ${skill.path}`);
     // Enforce governance on read so disabled, draft, or rejected skills cannot be bypassed by ID
     if (!options?.allowUnapproved && (!skill.enabled || skill.reviewState !== 'approved')) {
@@ -2393,12 +2394,11 @@ export class SkillRegistry {
     if (skill.inlineContent !== undefined && !skill.rootDir) {
       return { skill: this.stripInlineContent(skill), content: skill.inlineContent };
     }
-    const safePath = this.resolveConfinedSkillPath(skill.rootDir, skill.path, skill.sourceTier);
     let content: string;
     try {
-      content = readRegularFileNoFollowBounded(safePath, MAX_SKILL_BYTES);
-    } catch {
-      throw new Error(`Skill file "${id}" is not a readable regular file within size limit`);
+      content = readRegularFileNoFollowBounded(this.resolveConfinedSkillPath(skill.rootDir, skill.path, skill.sourceTier), MAX_SKILL_BYTES);
+    } catch (err) {
+      throw new Error(`Skill "${id}" can't be used now. Its file is ${skill.path}. ${whyLeftOut(err)}`);
     }
     const key = skillKey(id, skill.project);
     if (this.diskBodies.get(key) !== content) {
@@ -2415,14 +2415,15 @@ export class SkillRegistry {
       const folder = this.pluginFolders.get(skill.id);
       return folder !== undefined && existsSync(folder) ? realpathSync(folder) : undefined;
     }
-    if (basename(skill.path) !== 'SKILL.md') return undefined;
-    const folder = dirname(this.resolveConfinedSkillPath(skill.rootDir, skill.path, skill.sourceTier));
-    return folder === normalizeSkillDirPath(realpathSync(skill.rootDir)) ? undefined : folder;
+    const folder = dirname(skill.path);
+    if (basename(skill.path) !== 'SKILL.md' || folder === normalizeSkillDirPath(skill.rootDir)) return undefined;
+    return this.resolveConfinedSkillPath(skill.rootDir, folder, skill.sourceTier);
   }
 
   clear(): void {
     this.skills.clear();
     this.diskBodies.clear();
+    this.leftOut.clear();
     this.pluginFolders.clear();
   }
 }
@@ -2556,7 +2557,7 @@ export function createSkillsModule(
       ctx.registerRpc({
         method: 'skills.list',
         riskClass: 'admin',
-        description: 'List discovered skills',
+        description: 'List the skills, and what lies in the folders for skills and is left out, with the reason',
         inputSchema: z.object({
           onlyEnabled: z.boolean().optional(),
           project: SkillProjectSchema.describe('Only the skills of the project in this folder and those for every project'),
@@ -2566,6 +2567,7 @@ export function createSkillsModule(
             const problem = triggerProblem(skill);
             return problem === undefined ? skill : { ...skill, problem };
           }),
+          leftOut: reg.listLeftOut(projectFor(p?.project)),
         }),
       });
       ctx.registerRpc({

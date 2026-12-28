@@ -804,7 +804,7 @@ export function handleInspectorModalKey(
       });
     return;
   }
-  if (wm.resourceKind === 'skills' && focused && ev.ctrl && (ev.name === 't' || ev.name === 'a' || ev.name === 'x')) {
+  if (wm.resourceKind === 'skills' && focused && !focused.isNote && ev.ctrl && (ev.name === 't' || ev.name === 'a' || ev.name === 'x')) {
     clearModalConfirm(wm);
     const opKey = `insp:skill-gov:${focused.project}:${focused.id}:${ev.name}`;
     if (isModalInFlight(wm, opKey)) return;
@@ -875,7 +875,7 @@ export function handleInspectorModalKey(
       openTemplate(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'workflows') {
       openWorkflow(tui, actions, wm, focused);
-    } else if (wm.resourceKind === 'skills') {
+    } else if (wm.resourceKind === 'skills' && !focused.isNote) {
       void callAutoEnableRpc<{ content: string }>(tui, 'mod-skills', 'skills.read', { id: focused.id, project: focused.project, allowUnapproved: true })
         .then((res) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {

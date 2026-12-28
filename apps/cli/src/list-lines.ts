@@ -73,13 +73,19 @@ export interface ListedSkill extends InProject {
   readonly problem?: string | undefined;
 }
 
+export interface SkillList {
+  readonly skills: readonly ListedSkill[];
+  /** What lies in the folders for skills and is not used. Missing from a service up to 4.4.0. */
+  readonly leftOut?: ReadonlyArray<{ readonly path: string; readonly why: string }> | undefined;
+}
+
 /** `find`: the command that looks for new ones. */
-export const skillLines = (skills: readonly ListedSkill[], find: string): string =>
+export const skillLines = ({ skills, leftOut = [] }: SkillList, find: string): string =>
   linesOf(skills, `There are no skills yet. \`${find}\` looks for them.`, (skill) => [
     `${skill.id} [${skill.reviewState ?? 'approved'}, ${skill.enabled === false ? 'off' : 'on'}]`,
     `${skill.name}: ${skill.description} (${skill.project ? 'this project' : 'all projects'})`,
     skill.problem ?? '',
-  ]);
+  ]) + (leftOut.length === 0 ? '' : `Not used:\n${linesOf(leftOut, '', ({ path, why }) => [path, why])}`);
 
 export const foundSkillsLine = (skills: readonly unknown[]): string => `Found ${skills.length} ${skills.length === 1 ? 'skill' : 'skills'}.\n`;
 

@@ -117,10 +117,10 @@ import {
   type ListedMachine,
   type ListedMemory,
   type ListedRun,
-  type ListedSkill,
   type ListedSshHost,
   type ListedWorkflow,
   type OpenPage,
+  type SkillList,
   type TailscaleDevice,
 } from './list-lines.ts';
 import { mcpImportText, mcpRemovalText, mcpServerListText, type ListedMcpServer, type McpImport, type McpRemoval } from './mcp-server-lines.ts';
@@ -1864,8 +1864,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write('Usage: /skills [list|discover|read <id>|approve <id>|reject <id>|enable <id>|disable <id>]\n');
           return;
         }
-        const { skills } = await callWithAutoEnable<{ skills: ListedSkill[] }>(ctx, 'mod-skills', 'skills.list', { project });
-        ctx.write(skillLines(skills, '/skills discover'));
+        ctx.write(skillLines(await callWithAutoEnable<SkillList>(ctx, 'mod-skills', 'skills.list', { project }), '/skills discover'));
       },
     }),
     defineCommand({

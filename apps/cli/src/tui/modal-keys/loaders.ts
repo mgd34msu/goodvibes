@@ -1,4 +1,4 @@
-import { relative, resolve } from 'node:path';
+import { basename, dirname, relative, resolve } from 'node:path';
 import { channelKindName, channelListener, contractRounds, isUnknownMethod, listeningText, listTemplates, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
   firstChars,
@@ -451,13 +451,22 @@ async function readResourceInspector(
           reviewState?: 'draft' | 'approved' | 'rejected';
           problem?: string;
         }>;
+        leftOut?: ReadonlyArray<{ path: string; why: string }>;
       }>(tui, 'mod-skills', 'skills.list', { project: projectFolder(tui) }).catch(otherwise({ skills: [] }));
       const list = Array.isArray(res?.skills) ? res.skills : [];
+      const notUsed = (res?.leftOut ?? []).map(({ path, why }): ResourceInspectorItem => ({
+        id: `not-used:${path}`,
+        isNote: true,
+        label: basename(path) === 'SKILL.md' ? `${basename(dirname(path))}/SKILL.md` : basename(path),
+        right: 'not used',
+        status: 'warn',
+        detailLines: [path, '', why],
+      }));
       return {
         title: 'Skills',
         emptyMessage: 'There are no skills yet. A skill is a folder with a SKILL.md file. Press Ctrl+R to look for them.',
         primaryHint: 'read',
-        items: list.map((s) => {
+        items: [...list.map((s) => {
           const reviewState = s.reviewState ?? 'approved';
           const enabled = s.enabled !== false;
           const itemStatus: 'ok' | 'off' | 'warn' = !enabled
@@ -482,7 +491,7 @@ async function readResourceInspector(
               'Enter: read · Ctrl+T: turn on or off · Ctrl+A: approve · Ctrl+X: reject',
             ],
           };
-        }),
+        }), ...notUsed],
       };
     }
     case 'hooks': {

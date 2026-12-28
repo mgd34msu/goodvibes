@@ -981,7 +981,7 @@ export function ConnectionGate(props: {
             : waiting
               ? ''
             : isRemoved
-              ? <> — what was kept here of your chats there is deleted. To connect again, pair this device again</>
+              ? <> — what you typed there is kept. To connect again, pair this device again</>
             : isPairingRefused
               ? <> — pair it again to connect over the relay</>
             : isShareOver

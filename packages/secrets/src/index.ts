@@ -1149,6 +1149,11 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   private readonly outsideAnswers = new Map<string, OutsideAnswer>();
   /** Hears when `outsideKey` would say something else of a key than it did, and whether that is because the key was given. */
   onOutsideKey: ((isGiven: boolean) => void) | undefined;
+  /**
+   * Saves what was changed in another place too, for a store with `writesAside`. `isFollowed`: whoever changed it waits
+   * for that and is told when it fails, as everyone who enters a key.
+   */
+  alsoSave: ((changes: SecretChanges, isFollowed: boolean) => Promise<void> | undefined) | undefined;
   /** Hears that somebody waits for a password manager (`by`), and gives what is called once that one has answered. */
   onAwaiting: ((by: string) => (() => void) | undefined) | undefined;
   /** Hears when a name comes to those that are stored or goes from them. Another value under the same name changes nothing in the list. */
@@ -1199,7 +1204,9 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     if (options?.writesAside) {
       this.changes = new ChangesOnTheWay(() => this.writeNext(), (err) => {
         console.warn(`[goodvibes-daemon] ${err instanceof Error ? err.message : String(err)}`);
-      });
+      }, (entries, isFollowed) => (
+        this.alsoSave?.(Object.fromEntries([...entries].map(([name, entry]) => [name, entry?.value ?? null])), isFollowed)
+      ));
     }
     this.load();
   }

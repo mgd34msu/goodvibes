@@ -16,7 +16,7 @@ import {
   type TerminalCapabilities,
 } from './cell-grid.ts';
 import { ComposerBuffer } from './composer.ts';
-import type { KeybindingsManager } from './keybindings.ts';
+import { ALT_KEY, type KeybindingsManager } from './keybindings.ts';
 import { buildTuiShortcutsHelpLines, type MainKeys } from './modal-key-contexts.ts';
 import { buildCommandPaletteModal, buildShortcutsHelpModal, buildSurfaceModalLayer } from './modals.ts';
 import type { PlaceOnScreen } from './one-press.ts';
@@ -1460,7 +1460,7 @@ export function buildScreenFrame(
     const denyAndDetails = [
       ...(question ? [] : [{ key: 'n', label: 'deny', color: tokens.error }]),
       // A typed answer may begin with any letter, so its card names a key that types nothing.
-      { key: question?.allowText ? 'Alt+D' : 'd', label: 'details', color: tokens.textMuted },
+      { key: question?.allowText ? `${ALT_KEY}+D` : 'd', label: 'details', color: tokens.textMuted },
     ];
     const allActions = [...onceAction, ...lastingActions, ...denyAndDetails];
     const styledActions = (actions: typeof allActions): string =>
@@ -2142,7 +2142,7 @@ export function buildScreenFrame(
         - trimmedBottomCount
         - trimmedTopCount;
       const plainApprovalRow = stripAnsi(footerPreRows[rowOffset] ?? '');
-      for (const [key, label] of [['y', 'once'], ['a', 'this chat'], ['w', 'this project'], ['A', 'always'], ['n', 'deny'], ['Alt+D', 'details'], ['d', 'details']] as const) {
+      for (const [key, label] of [['y', 'once'], ['a', 'this chat'], ['w', 'this project'], ['A', 'always'], ['n', 'deny'], [`${ALT_KEY}+D`, 'details'], ['d', 'details']] as const) {
         const needle = `${key}  ${label}`;
         const altNeedle = `[${key}] ${label}`;
         const matchNeedle = plainApprovalRow.indexOf(needle) >= 0 ? needle : altNeedle;

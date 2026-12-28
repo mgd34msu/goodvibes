@@ -114,6 +114,8 @@ The other keys inside a screen stay as they are.
 
 ### Everywhere & Message Box
 
+On a Mac, `Alt` is the `Option` key, and the app names it so there. Terminal types signs such as `´` with it until you turn on **Use Option as Meta key** in its settings, under Profiles and Keyboard; in iTerm, set the Option key to **Esc+** in the keys of the profile. Over SSH, the app often can't tell which keyboard you have and says `Alt`.
+
 | Key | Action |
 | --- | --- |
 | `Ctrl+K` or `Ctrl+P` | Open the menu |

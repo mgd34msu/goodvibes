@@ -50,8 +50,10 @@ import {
 } from './shell-ast/option-flag-specs.ts';
 import { braceValues, hasBraces, namesFor } from './shell-ast/brace-values.ts';
 import { isOnlyWildcards } from './shell-ast/braces-and-globs.ts';
+import { parseCommandASTBounded } from './shell-ast/parser.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
-import { resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
+import { inPlainForm, resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
+import { takenNames } from './shell-ast/where-output-goes.ts';
 import { WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
 
@@ -311,17 +313,26 @@ export function resolveCandidateWorkingDirs(
   return { dirs: [...dirs], hasExplicitWorkingDir };
 }
 
+/** Of which scripts in a command something else takes the output. Of all, when their own words can mean something else there. */
+function takenIn(command: string): (script: string) => boolean {
+  const parsed = parseCommandASTBounded(command);
+  if (!parsed.ok || !parsed.ast || /\bexport\s+-\w*f|\b(?:declare|typeset)\s+-|\b(?:BASH_ENV|ENV|PATH)=/.test(command)) return () => true;
+  return takenNames(parsed.ast, command);
+}
+
 /** Extract inner commands from POSIX Shell AST walk, shell wrappers, subshells, command substitutions, find -exec, and local scripts on disk. */
 export function expandShellCommandCandidates(
   command: string,
   workspaceRoot?: string,
   rawInput?: Readonly<Record<string, unknown>>,
+  scriptsInPlainForm = false,
 ): string[] {
   const candidates = new Set<string>();
   const inspectedScripts = new Set<string>();
   const queue: string[] = [command.trim()];
   const { dirs: candidateCwds, hasExplicitWorkingDir } = resolveCandidateWorkingDirs(workspaceRoot, rawInput);
   const readScripts = Boolean(workspaceRoot) || hasExplicitWorkingDir;
+  let isTaken: ((name: string) => boolean) | undefined;
 
   // 1. Run POSIX Shell AST walker across every candidate working directory (`workspaceRoot` + `rawInput` workingDirs)
   //    so quoted/escaped executables (`g''it`, `$'rm'`, `r\m`), all wrappers (`timeout`, `env -S`, `flock -c`,
@@ -333,6 +344,7 @@ export function expandShellCommandCandidates(
       {
         cwd,
         readScripts,
+        scriptsInPlainForm,
       },
       {
         onProgram: (prog) => {
@@ -397,7 +409,9 @@ export function expandShellCommandCandidates(
             if (inspectedScripts.has(safeAbs)) continue;
             inspectedScripts.add(safeAbs);
             if (existsSync(safeAbs) && statSync(safeAbs).isFile() && statSync(safeAbs).size <= 32 * 1024) {
-              const scriptBody = readFileSync(safeAbs, 'utf8');
+              const asWritten = readFileSync(safeAbs, 'utf8');
+              const isRead = /(?:^|[\s;&|])(?:source|\.)\s/.test(m[0]);
+              const scriptBody = scriptsInPlainForm && !isRead && !(isTaken ??= takenIn(command))(scriptRel) ? inPlainForm(asWritten, baseDir) : asWritten;
               // Add full script body directly as a candidate so large scripts with >50 harmless lines cannot truncate later lines
               const cleanedLines = scriptBody
                 .split(/\r?\n/)

@@ -89,6 +89,8 @@ export interface CommandWalkOptions {
   readonly readScripts?: boolean | undefined;
   /** What the scripts find in TMPDIR, TEMP and TMP. In the command itself they are written out already. */
   readonly knownFolders?: KnownFolders | undefined;
+  /** A script is read in the plain form in which a typed command is judged: with known values filled in, and `x` for what is only text. */
+  readonly scriptsInPlainForm?: boolean | undefined;
   readonly maxDepth?: number | undefined;
   readonly maxScriptBytes?: number | undefined;
   /**
@@ -231,6 +233,8 @@ export interface WalkState {
   stdinRedirected: boolean;
   /** What the program before the pipe prints, when the command shows it. */
   stdinText: string | undefined;
+  /** Something takes what is printed here and could carry it out: a shell behind a pipe, a `$( )`, a file. */
+  outputTaken: boolean;
   /** True if `shopt -s lastpipe` (or dynamic `shopt`) ran in this shell so final pipeline stage may mutate parent state. */
   lastpipeEnabled: boolean;
   /** True if `PATH` was modified in this shell or prefix env (monotonic fail-closed for bare commands / `source`). */
@@ -383,6 +387,7 @@ export const cloneWalkState = (state: WalkState): WalkState => ({
   opaqueAliases: new Set(state.opaqueAliases),
   stdinRedirected: state.stdinRedirected,
   stdinText: state.stdinText,
+  outputTaken: state.outputTaken,
   lastpipeEnabled: state.lastpipeEnabled,
   pathMutated: state.pathMutated,
   bashEnvWords: [...state.bashEnvWords],
@@ -438,7 +443,8 @@ export const cloneChildProcessState = (state: WalkState): WalkState => {
     opaqueAliases: new Set(),
     stdinRedirected: state.stdinRedirected,
     stdinText: state.stdinText,
-    lastpipeEnabled: false,
+    outputTaken: state.outputTaken,
+lastpipeEnabled: false,
     pathMutated: state.pathMutated,
     bashEnvWords: [...state.bashEnvWords],
     zdotdirWords: [...state.zdotdirWords],

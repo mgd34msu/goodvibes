@@ -612,9 +612,9 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
   const { filesWorktree, hookRun, input, signal } = options;
   const { gitDir, commonDir = gitDir, worktreeRoot } = layout;
   // A worktree in the folder of GoodVibes is only open to a program that starts in it, so Git starts there and goes on from
-  // where it belongs with `-C`. The same for a folder in such a worktree.
+  // where it belongs with `-C`. The same for a folder in such a worktree, and for one in a repository with something closed in it.
   const own = [filesWorktree, worktreeRoot].find((path) => path !== undefined && isV4GoodVibesWorktreePath(path) && existsSync(path));
-  const sandboxCwd = assertSafeWorkspaceDir(own ?? (isPolicy ? safeCwd : worktreeRoot ?? safeCwd), 'git sandbox working directory');
+  const sandboxCwd = assertSafeWorkspaceDir(own ?? worktreeRoot ?? safeCwd, 'git sandbox working directory');
   for (const path of [safeCwd, worktreeRoot, filesWorktree, gitDir, commonDir]) if (path !== undefined && existsSync(path) && realpathSync(path) !== path) throw leadsElsewhere(path);
   const { reads, writes, ownReads, ownWrites } = placesOf(options, settings, filters, isPolicy ? 'policy' : 'commands');
   const top = worktreeRoot ?? gitDir;

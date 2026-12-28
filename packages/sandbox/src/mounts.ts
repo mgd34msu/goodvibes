@@ -238,14 +238,14 @@ const firstMounts = (): readonly string[] =>
 /** What stays the same for every command: the arguments before `list`, and the ones after `cwd` for each filter. */
 interface Fixed {
   readonly before: readonly string[];
-  readonly after: Readonly<Record<'linking' | 'making' | 'moving' | 'opening' | 'placing' | 'writing', readonly string[]>>;
+  readonly after: Readonly<Record<'making' | 'moving' | 'placing' | 'writing',readonly string[]>>;
 }
 
 function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
   const rights = ['CAP_SYS_ADMIN', 'CAP_SETPCAP', 'CAP_SYS_CHROOT', 'CAP_SYS_PTRACE'].flatMap((right) => ['--cap-add', right]);
   const numbers = numbersOf(calls);
   const program = language === 'perl' ? PERL_WATCHER : BUN_HELPER;
-  const making = [...LEAVE_OR_MOVE, ...MAKE, ...MAKE_POINTER, ...CHANGE_MODE, CHANGE_TIMES, ...REST_IN_GIT, ...Object.keys(MAY_WRITE)];
+  const making = [...LEAVE_OR_MOVE, ...MAKE, ...LINK, ...MAKE_POINTER, ...CHANGE_MODE, CHANGE_TIMES, ...REST_IN_GIT, ...Object.keys(MAY_WRITE)];
   const writes = MAKES | constants.O_WRONLY | constants.O_RDWR;
   return {
     before: [
@@ -261,16 +261,14 @@ function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
       ...(language === 'perl' ? [PERL, '-e', PERL_HELPER, '--'] : [BUN_AT, '-e', BUN_START, '--']),
     ],
     after: {
-      linking: [numbers, filterFor(calls, [...making, ...LINK], MAKES), program],
       making: [numbers, filterFor(calls, making, MAKES), program],
       moving: [numbers, filterFor(calls, [...LEAVE_OR_MOVE, ...LINK], 0), program],
-      // The new settings of a repository are beside the copy of the old ones, and a program can open them more than once.
-      opening: [numbers, filterFor(calls, making, writes), program],
       // For a folder of the project, or a Git folder, where files can't be made for a command: at least folders are made right
       // there, or refused.
       placing: [numbers, filterFor(calls, [...LEAVE_OR_MOVE, ...LINK, ...MAKE_FOLDER], 0), program],
-      // Whatever changes something in the Git folder of a submodule can be what it is first used for.
-      writing: [numbers, filterFor(calls, [...making, ...LINK], writes), program],
+      // The new settings of a repository are beside the copy of the old ones, and a program can open them more than once. And
+      // whatever changes something in the Git folder of a submodule can be what it is first used for.
+      writing: [numbers, filterFor(calls, making, writes), program],
     },
   };
 }
@@ -465,10 +463,8 @@ export function helperStart(
   argv: readonly string[],
 ): { readonly cmd: string[]; readonly early: EarlyStart | undefined } {
   const isMaking = watched.some(({ standIn, isInProject, isInGit }) => !standIn || isInProject || isInGit);
-  const isLinking = watched.some(({ standIn }) => standIn);
-  const [isAsked, isOpening] = [watched.some(({ questions }) => questions !== undefined), watched.some(({ settings }) => settings !== undefined)];
-  const kind = !canMake ? (isMaking ? 'placing' : 'moving')
-    : isAsked || (isOpening && isLinking) ? 'writing' : !isMaking ? 'moving' : isLinking ? 'linking' : isOpening ? 'opening' : 'making';
+  const isWriting = watched.some(({ questions, settings }) => questions !== undefined || settings !== undefined);
+  const kind = !canMake ? (isMaking ? 'placing' : 'moving') : isWriting ? 'writing' : isMaking ? 'making' : 'moving';
   const [numbers = '', filter = '', program = ''] = args.after[kind];
   const [listed, watching] = [real(file), String(list.watching)];
   return {

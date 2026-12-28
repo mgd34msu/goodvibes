@@ -46,6 +46,15 @@ import { matchRulesFromList, validateAllowPathPrefix, workspaceRootsMatch } from
 import { checkNeverRunAside, checkNeverRunWithPatterns, evaluatePolicyRequest } from './policy-gate-eval.ts';
 import { remembering } from './shell-ast/remembered.ts';
 
+const YOUR_NEVER_RUN = 'your never-run rule';
+
+/** What the person wrote beside a command that never runs. Without a note it is stored under a name made of the command. */
+export function givenNote({ pattern, label }: Pick<NeverRunPattern, 'pattern'> & { readonly label?: string | undefined }): string | undefined {
+  const note = label?.trim();
+  // Those of 4.4.0 and before have the second of these names.
+  return note && ![YOUR_NEVER_RUN, 'owner never-run rule'].some((name) => note === `${name} "${pattern}"`) ? note : undefined;
+}
+
 export class PolicyGate {
   private readonly remembered: RememberedRule[] = [];
   private readonly customNeverRun: CompiledNeverRunPattern[] = [];
@@ -347,15 +356,12 @@ export class PolicyGate {
     const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const re = new RegExp(escaped, 'i');
     const id = input.id?.trim() || `nr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-    const given = input.label?.trim();
-    // Rules without a name of their own are stored under this one since 4.0.
-    const isNamed = given && given !== `owner never-run rule "${trimmed}"`;
-    const label = isNamed ? given : `${defaultLabelPrefix} "${trimmed}"`;
+    const label = givenNote({ pattern: trimmed, label: input.label }) ?? `${defaultLabelPrefix} "${trimmed}"`;
     return { id, pattern: trimmed, re, label };
   }
 
   addNeverRunPattern(input: { readonly id?: string | undefined; readonly pattern: string; readonly label?: string | undefined }): NeverRunPattern {
-    const compiled = this.compileNeverRunPattern(input, 'your never-run rule');
+    const compiled = this.compileNeverRunPattern(input, YOUR_NEVER_RUN);
     this.customNeverRun.push(compiled);
     this.semanticAllowCache.clear();
     return { id: compiled.id, pattern: compiled.pattern, label: compiled.label };

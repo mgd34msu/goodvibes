@@ -62,6 +62,7 @@ import {
   MAX_TRACKED_VARS,
   mergeFilesystemWrites,
   stripArraySubscript,
+  untilLeft,
   type WalkContext,
   type WalkState,
 } from './walk-types.ts';
@@ -2013,9 +2014,8 @@ export function createPathWalkHelpers(ctx: WalkContext) {
     physical = true,
   ): void => {
     state.mutations += 1;
-    if (state.exitedEarly || state.cwdBuiltinsOpaque) {
-      // Unreachable/conditional `cd` after `return`/`break`/`continue`/`exit` or uncertain `cd()` override
-      // must NEVER overwrite `state.cwd` or clear `state.cwdOpaque`.
+    if (state.cwdBuiltinsOpaque) {
+      // An uncertain `cd()` override must NEVER overwrite `state.cwd` or clear `state.cwdOpaque`.
       state.cwdOpaque = true;
       return;
     }
@@ -2224,16 +2224,15 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       ctx.noteWork(readRes.content.length / CHARS_A_STEP);
       activeScripts.add(resolved);
       try {
-        const prevExited = state.exitedEarly;
-        const scriptChild = propagateCwd ? state : cloneChildProcessState(state);
         const script = knownFolders && withTemporaryFolders(readRes.content, knownFolders);
         ctx.knownFolders = script?.known;
         const text = script?.text ?? readRes.content;
-        walkText(isInPlainForm ? plainForm(text, state.cwdOpaque ? undefined : state.cwd) : text, scriptChild, depth + 1, pipedStdin);
-        if (!propagateCwd) {
-          mergeFilesystemWrites(state, scriptChild);
+        if (propagateCwd) {
+          untilLeft(state, () => walkText(text, state, depth + 1, pipedStdin));
         } else {
-          state.exitedEarly = prevExited;
+          const scriptChild = cloneChildProcessState(state);
+          walkText(isInPlainForm ? plainForm(text, state.cwdOpaque ? undefined : state.cwd) : text, scriptChild, depth + 1, pipedStdin);
+          mergeFilesystemWrites(state, scriptChild);
         }
       } finally {
         activeScripts.delete(resolved);

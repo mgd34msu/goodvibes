@@ -10,10 +10,10 @@ import {
 import { becomePerson, secretsOf, type AsPerson } from './git-as-person.ts';
 import { prepareContents, type ContentsFetch, type ContentsSource } from './git-contents.ts';
 import { isLfsFilter } from './command-filters.ts';
-import { explainHookName, inBytes, type GitSettings } from './git-identity.ts';
+import { explainHookName, inBytes, UNKNOWN_TO_GIT, type GitSettings } from './git-identity.ts';
 import { lfsScript, LfsSandbox, type LfsPlaces } from './git-lfs.ts';
 import { JOINING, mergeScript } from './git-merges.ts';
-import { questionsAbout, UNKNOWN_TO_GIT } from './git-questions.ts';
+import { questionsAbout } from './git-questions.ts';
 import { makeRelay, relayed, relayProgram, settingsForPerson, withOwnPrograms, type GitRelay, type RelayPlaces } from './git-relay.ts';
 import { prepareSignIn, type GitSignIn, type SignInSource } from './git-sign-in.ts';
 import { isPathAtOrInside } from './paths.ts';

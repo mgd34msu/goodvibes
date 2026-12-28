@@ -382,6 +382,12 @@ __attribute__((noreturn, used)) static void run(char **given) {
   int is_seen = is_watched(variables);
   if (count < 2) leave(!is_seen);
   if (is_seen) take_out_of(variables, "GV_STEPS=", &asks);
+  /* What `starting.h` does for a Git that loads it, so that one that this Git starts is not taken for this one. */
+  if (kind_of_program(arguments[0]) & WITHOUT_LIBRARIES) {
+    char **to = variables;
+    for (char **from = variables; *from; from++) if (!after(*from, "GV_STARTED=")) *to++ = *from;
+    *to = 0;
+  }
   long result = call(EXECVE, (long)arguments[0], (long)arguments, (long)variables, 0, 0);
   char text[MOST];
   size length = add(text, add(text, 0, arguments[0]), ": this Git could not be started\n");

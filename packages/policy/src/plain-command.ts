@@ -17,8 +17,8 @@ import { braceValues } from './shell-ast/brace-values.ts';
 import { findDollarParenClose } from './shell-ast/delimiters.ts';
 import { parseCommandASTBounded, type CommandNode, type ShellNode } from './shell-ast/parser.ts';
 import { withTemporaryFolders, type KnownFolders, type TemporaryFolders } from './shell-ast/temporary-folder.ts';
-import { makesPlainForm } from './shell-ast/walk-paths.ts';
-import { ITSELF, NAMES_ITSELF_RE, takenNames, wordsIn } from './shell-ast/where-output-goes.ts';
+import { makesPlainForm, realPathOf } from './shell-ast/walk-paths.ts';
+import { functionsIn, ITSELF, NAMES_ITSELF_RE, onlyShows, takenNames, wordsIn } from './shell-ast/where-output-goes.ts';
 import { otherReadings, parseShellWord, type Comment, type ShellWord } from './shell-ast/word-parser.ts';
 
 interface Reading {
@@ -35,12 +35,15 @@ interface Reading {
   /** Variables of a loop, which stand for a name and never for a program. */
   readonly loopNames: Set<string>;
   cwd: string | undefined;
+  /** Where it is by now, as far as each `cd` names the folder. */
+  folder: string | undefined;
   /** The command changes what its own words mean, so nothing in it is replaced. */
   asWritten: boolean;
   /** How many characters of values can still be put in, for this text and those in it together. */
   readonly room: { left: number };
   /** Whether something takes what the function of this name prints. */
   readonly isTaken: (name: string) => boolean;
+  readonly functions: ReadonlySet<string>;
 }
 
 /** Variables that hold each other several times would come to a text without an end. One that comes to more is read as it is written. */
@@ -50,7 +53,7 @@ const MAX_PUT_IN_CHARS = 200_000;
 const PLAIN_VALUE_RE = /^[\w@%+=:,./-]+$/;
 const REDEFINES: ReadonlySet<string> = new Set(['alias', 'enable', 'eval', 'exec']);
 /** Without a variable, a here-document, a comment or one of these programs nothing in a command is replaced, so it isn't parsed for it. */
-const REPLACEABLE_RE = /\$|<<|(?<![^\s;&|()])#|\b(?:git|gh|glab|pytest|vitest|jest|mocha|bun\s+test|[ef]?grep|rg|ag|echo|printf|xargs)\b/;
+const REPLACEABLE_RE = /\$|<<|(?<![^\s;&|()])[#[]|\b(?:git|gh|glab|pytest|vitest|jest|mocha|bun\s+test|[ef]?grep|rg|ag|echo|printf|xargs|test|case|curl|wget|jq|notify-send|logger|(?:ba|da|z)?sh)\b/;
 
 export function plainCommand(command: string, cwd: string | undefined): string {
   const home = process.env['HOME']?.trim() || homedir();
@@ -167,9 +170,11 @@ function readParsed(
     values: new Map([...values].filter(([name]) => timesNamed(name, words) === 0)),
     loopNames: new Set(),
     cwd: timesNamed('PWD', words) === 0 ? cwd : undefined,
+    folder: cwd,
     asWritten: false,
     room,
     isTaken: (name) => (isTaken ??= takenNames(ast, text))(name),
+    functions: new Set(functionsIn(ast)),
   };
   if (NAMES_ITSELF_RE.test(text) && r.isTaken(ITSELF)) return asWritten;
   readNode(ast, r, false);
@@ -234,7 +239,7 @@ function readNode(node: ShellNode, r: Reading, piped: boolean): void {
     r.values = certain;
   } else if (node.kind === 'pipeline') {
     node.commands.forEach((part, i) => scoped(r, () => {
-      const goesOn = piped || i < node.commands.length - 1;
+      const goesOn = piped || !node.commands.slice(i + 1).every((next) => next.kind === 'command' && leavesItText(next, r));
       const names = i > 0 && listsProjectFiles(node.commands.slice(0, i), r);
       if (names && part.kind === 'command' && part.words[0]?.raw === 'xargs') return readXargs(part, r, goesOn);
       if (names && part.kind === 'compound' && part.keyword === 'while') readNamesInto(part.body[0], r);
@@ -244,6 +249,7 @@ function readNode(node: ShellNode, r: Reading, piped: boolean): void {
     const { name } = node;
     if (node.keyword === 'function' && (name === undefined || READ_BY_NAME_RE.test(name))) r.asWritten = true;
     if (/\b(?:cd|pushd|popd)\b/.test(r.text)) r.cwd = undefined;
+    if (node.keyword === '[[' || node.keyword === 'case') setSentencesAside(node.headerWords ?? [], r);
     const goesOn = piped || node.redirects.length > 0 || (node.keyword === 'function' && r.isTaken(name ?? ''));
     scoped(r, () => {
       if (node.keyword === 'for') readLoopHeader(node.headerWords ?? [], r);
@@ -262,7 +268,11 @@ function readCommand(node: CommandNode, r: Reading, piped: boolean): void {
   const program = node.words[0] ? now(node.words[0], r) : undefined;
   if (program !== undefined && REDEFINES.has(program)) r.asWritten = true;
   if (program === 'source' || program === '.') r.values.clear();
-  if (program === 'cd' || program === 'pushd' || program === 'popd') r.cwd = undefined;
+  if (program === 'cd' || program === 'pushd' || program === 'popd') {
+    const to = parseShellWord(node.words[1] ? now(node.words[1], r) : '').value;
+    r.folder = r.folder !== undefined && program !== 'popd' && /^[\w./]/.test(to) && PLAIN_VALUE_RE.test(to) ? resolve(r.folder, to) : undefined;
+    r.cwd = undefined;
+  }
   if (program === undefined || program === 'export' || program === 'env') {
     for (const word of [...node.assignments, ...node.words.slice(1)]) learn(word, program !== 'env', r);
   } else {
@@ -367,6 +377,8 @@ const GIT_NAMES_RE = /^(?:commit|tag|merge|push|pull|fetch|checkout|switch|branc
 const NOT_A_NAME_RE = /^(?:-[xoF]|--(?:receive-pack|upload-pack|exec|output|template|file|body-file|git-dir|work-tree|ext-diff))(?:=|$)/;
 const HOSTED_TEXT_RE = /^(?:--(?:title|body|notes|search|description|message)|-[tbnSdm])$/;
 const TEST_NAME_RE = /^(?:-k|-t|-g|--grep|--testNamePattern|--test-name-pattern)$/;
+/** What is sent to another computer. A value that begins with an `@` names a file. */
+const SENT_TEXT_RE = /^(?:-[dHA]|--(?:data(?:-ascii|-binary|-raw|-urlencode)?|json|header|user-agent|post-data|body-data))$/;
 
 function readArguments(node: CommandNode, words: readonly ShellWord[], r: Reading, piped: boolean): void {
   const raw = (i: number): string => (words[i] ? now(words[i]!, r) : '');
@@ -376,8 +388,10 @@ function readArguments(node: CommandNode, words: readonly ShellWord[], r: Readin
     let sub = 1;
     while (raw(sub).startsWith('-')) sub += /^-[cC]$/.test(raw(sub)) ? 2 : 1;
     const message = GIT_MESSAGE_RE.test(raw(sub));
+    const looksFor = /^(?:log|diff|show|rev-list)$/.test(raw(sub));
     setTextAside(words, sub + 1, r, (option) =>
-      GIT_TEXT_RE.test(option) || (message && (option === '--message' || /^-[a-ln-z]*m$/.test(option))));
+      GIT_TEXT_RE.test(option) || (message && (option === '--message' || /^-[a-ln-z]*m$/.test(option))) || (looksFor && /^-[SG]$/.test(option)));
+    if (raw(sub) === 'grep') setPatternAside(words.slice(sub), SEARCH_VALUES['grep']!, r);
     if (GIT_NAMES_RE.test(raw(sub))) fillNames(words, sub + 1, r);
   } else if ((program === 'gh' || program === 'glab') && /^(?:pr|mr|issue|release|run)$/.test(raw(1))) {
     setTextAside(words, 2, r, (option) => HOSTED_TEXT_RE.test(option));
@@ -387,13 +401,54 @@ function readArguments(node: CommandNode, words: readonly ShellWord[], r: Readin
     setTextAside(words, at + 1, r, (option) => TEST_NAME_RE.test(option));
   } else if (Object.hasOwn(SEARCH_VALUES, program)) {
     setPatternAside(words, SEARCH_VALUES[program]!, r);
+  } else if (program !== undefined && !r.functions.has(program)) {
+    readOthersArguments(program, words, r);
   }
   if (piped || !printsOnlyText(node, r)) return;
+  if (/^(?:ba|da|z)?sh$/.test(program) && !r.functions.has(program) && words.length === 3 && /^-[a-z]*c$/.test(raw(1))) {
+    readInnerShell(words[2]!, r);
+  }
   if (program === 'echo' || (program === 'printf' && raw(1) !== '-v')) {
     for (const word of words.slice(1)) put(word, parseShellWord(now(word, r)).built ? withoutText(now(word, r)) : 'x', r);
   }
   setBodyAside(node, words, r);
 }
+
+/** What these programs are given and never run: something to compare, to send, to show or to look for. */
+function readOthersArguments(program: string, words: readonly ShellWord[], r: Reading): void {
+  if (program === '[' || program === 'test' || program === 'notify-send' || program === 'logger') {
+    setSentencesAside(words.slice(1), r);
+  } else if (program === 'curl' || program === 'wget') {
+    setTextAside(words, 1, r,
+      (option) => SENT_TEXT_RE.test(option) && (program === 'curl' || option.startsWith('--')),
+      (value) => /^["']?[\w.-]*@/.test(value));
+  } else if (program === 'jq') {
+    words.forEach((word, i) => {
+      if (/^--arg(?:json)?$/.test(now(word, r)) && words[i + 2]) setAside(words[i + 2]!, r);
+    });
+  }
+}
+
+/** Put `x` for each quoted word of several words. Behind an option such as `-f` it names a file. */
+function setSentencesAside(words: readonly ShellWord[], r: Reading): void {
+  words.forEach((word, i) => {
+    if (word.at !== undefined && /\s/.test(word.value) && !/^-\w$/.test(words[i - 1]?.raw ?? '')) setAside(word, r);
+  });
+}
+
+/** `bash -c '…'`: the command in it is read like this one. It knows no variables of this shell. */
+function readInnerShell(word: ShellWord, r: Reading): void {
+  if (!/^'[^']*'$/.test(word.raw)) return;
+  const inner = readText(word.value, r.folder, new Map(), 1, r.room);
+  if (inner !== word.value) put(word, `'${inner.replaceAll("'", "'\\''")}'`, r);
+}
+
+/** Whether a program only shows what a pipe brings it, or writes it to a file nothing else in the command names. */
+const leavesItText = (node: CommandNode, r: Reading): boolean =>
+  onlyShows(node, (name) => r.functions.has(name)) && printsOnlyText(node, r)
+  && (node.words[0]?.raw !== 'tee' || node.words.slice(1).every(({ raw }) => raw.startsWith('-') || isNamedOnce(raw, r)));
+
+const isNamedOnce = (file: string, r: Reading): boolean => file.startsWith('/dev/') || r.text.split(basename(file)).length === 2;
 
 /** A text in double quotes with its variables and commands, and `x` for all else in it. */
 function withoutText(raw: string): string {
@@ -424,17 +479,19 @@ function withoutText(raw: string): string {
   return `${out.trimEnd()}"`;
 }
 
-/** Put `x` for the value of each option that `takes` accepts: `-m text`, `--message=text`. */
-function setTextAside(words: readonly ShellWord[], from: number, r: Reading, takes: (option: string) => boolean): void {
+/** Put `x` for the value of each option that `takes` accepts: `-m text`, `--message=text`. One that is a file stays. */
+function setTextAside(
+  words: readonly ShellWord[], from: number, r: Reading, takes: (option: string) => boolean, isFile: (value: string) => boolean = () => false,
+): void {
   for (let i = from; i < words.length; i += 1) {
     const text = now(words[i]!, r);
     if (text === '--') return;
     const joined = /^(--[\w-]+)=/.exec(text)?.[1];
     if (joined !== undefined) {
-      if (takes(joined)) setAside(words[i]!, r, `${joined}=`);
+      if (takes(joined) && !isFile(text.slice(joined.length + 1))) setAside(words[i]!, r, `${joined}=`);
     } else if (takes(text) && words[i + 1]) {
       i += 1;
-      setAside(words[i]!, r);
+      if (!isFile(now(words[i]!, r))) setAside(words[i]!, r);
     }
   }
 }
@@ -504,16 +561,15 @@ function printsOnlyText(node: CommandNode, r: Reading): boolean {
   });
 }
 
-/** Put `x` for a here-document or a `<<<` text that is a message, or that `cat` only shows or writes to a file. */
+/** Put `x` for a here-document or a `<<<` text that is a message, or that a program such as `cat` or `wc` only shows or writes to a file. */
 function setBodyAside(node: CommandNode, words: readonly ShellWord[], r: Reading): void {
   const { operator, target } = node.redirects.find((redirect) => redirect.operator.includes('<<')) ?? {};
   const isWord = operator?.endsWith('<<<');
   const body = target?.quotedHeredocBodies?.[0] ?? target?.heredocBodies?.[0];
   if (!target || (!isWord && (target.at === undefined || body === undefined || (!target.quotedHeredocBodies && /\$\(|`/.test(body))))) return;
   const texts = words.map((word) => now(word, r));
-  const takesText = texts[0] === 'cat'
-    ? texts.length === 1
-    : /^(?:git|gh|glab)$/.test(texts[0] ?? '')
+  const takesText = texts.join(' ') === 'cat' || (words === node.words && leavesItText(node, r))
+    || /^(?:git|gh|glab)$/.test(texts[0] ?? '')
       && texts.some((text, i) => /^(?:-F|--(?:file|body-file|notes-file)=)-$/.test(text)
         || (/^(?:-F|--(?:file|body-file|notes-file))$/.test(text) && texts[i + 1] === '-'));
   if (!takesText) return;
@@ -574,7 +630,33 @@ function standsFor(name: string, value: string, r: Reading): void {
   r.loopNames.add(name);
 }
 
-/** `for name in words`: the variable stands for the first of the words, when all of them are ordinary names here. */
+/** What stands around a variable in the paths that a command makes of it: `['keys/', '']` for `"keys/$f"`. */
+function pathsWith(name: string, text: string): readonly (readonly [before: string, after: string])[] {
+  const found = new Map<string, readonly [string, string]>();
+  const isPart = (char: string | undefined): boolean => char !== undefined && /[\w@%+,.~/"'-]/.test(char);
+  for (const { index, 0: use } of text.matchAll(new RegExp(`\\$(?:\\{${name}\\}|${name}\\b)`, 'g'))) {
+    let from = index;
+    while (isPart(text[from - 1])) from -= 1;
+    let to = index + use.length;
+    while (isPart(text[to])) to += 1;
+    // Before or behind it stands something that isn't known either.
+    if (/[$})`]/.test(text[from - 1] ?? '') || text[to] === '$') continue;
+    const [before, after] = [text.slice(from, index), text.slice(index + use.length, to)].map((part) => part.replace(/["']/g, ''));
+    found.set(`${before}\0${after}`, [before!, after!]);
+  }
+  return [...found.values()];
+}
+
+/** What the rules look for in a path, the one first that counts for every program. */
+const LOOKED_FOR: readonly ((path: string) => boolean)[] = [
+  (path) => /\/\.goodvibes(?:\/|$)/.test(path) || pathMatchesSensitivePattern(path),
+  (path) => pathRunsByItself(path),
+];
+
+/**
+ * `for name in words`: the variable stands for one of the words, when all of them are ordinary names here. It is the first, or the
+ * first with which it becomes a path that a rule looks for.
+ */
 function readLoopHeader(header: readonly ShellWord[], r: Reading): void {
   const [name, keyword, ...words] = header;
   const first = words[0];
@@ -592,5 +674,16 @@ function readLoopHeader(header: readonly ShellWord[], r: Reading): void {
     return !word.built && /^[\w@%+*?{][\w@%+=:,./*?[\]{}-]*$/.test(value) && !/(?:^|[/{,])\.|\.\.\/|[{,]\//.test(value)
       && !braceValues(value).isUnclear && !pathMatchesSensitivePattern(value) && !pathRunsByItself(value);
   };
-  if (words.every(ordinary)) standsFor(name.raw, first.value.replace(/\{[^{}]*\}|\[[^\]]*\]|[*?]+/g, 'x'), r);
+  if (!words.every(ordinary)) return;
+  const { folder } = r;
+  const uses = folder === undefined ? [] : pathsWith(name.raw, r.text);
+  const home = r.values.get('HOME') ?? homedir();
+  const values = words.flatMap(({ value }) => braceValues(value).values).filter((value) => !/[*?[]/.test(value));
+  /** With each word the paths that it stands in, and where they lead. */
+  const paths = values.map((value) => uses.flatMap(([before, after]) => {
+    const path = resolve(folder!, `${before}${value}${after}`.replace(/^~(?=\/)/, home));
+    return [...new Set([path, realPathOf(path)])];
+  }));
+  const lookedFor = LOOKED_FOR.map((rule) => values[paths.findIndex((each) => each.some(rule))]).find((value) => value !== undefined);
+  standsFor(name.raw, lookedFor ?? first.value.replace(/\{[^{}]*\}|\[[^\]]*\]|[*?]+/g, 'x'), r);
 }

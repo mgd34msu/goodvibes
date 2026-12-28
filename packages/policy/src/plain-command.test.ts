@@ -51,6 +51,7 @@ test('text that only mentions a dangerous command or path is not taken for one, 
     'git push --force origin "$(git branch --show-current)"',
     'find ~/.goodvibes -type f | xargs cat',
     'for f in notes.md .env; do cat "$f"; done',
+    'for f in notes config; do cat ".git/$f"; done',
     'rm -rf build\nls /',
   ]) {
     expect(await decideAtMedium(command)).toBe(`ask: ${command}`);

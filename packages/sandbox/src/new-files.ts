@@ -39,11 +39,13 @@ import { runningIn } from './mac-families.ts';
 import { MOUNT_POINT_TIME } from './mount-helper.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { freeNameBeside, moveBeside, moveToFreeName, nameBeside, savedBeside } from './move-entry.ts';
+import { doAtOnce, type Steps } from './pace.ts';
 import { isPathAtOrInside, isStandInContentPath, listStandInRoots, remembered } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
 import { FolderRights, giveBackMode, modeOf, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode, whileOpen } from './rights.ts';
 import { MADE, removeMadeFolders, RULES } from './seatbelt-start.ts';
-import { openWorktrees, rightsOfWorktrees, WorktreeCheck } from './worktree-check.ts';
+import { hasUnfinishedName } from './unfinished-files.ts';
+import { openWorktrees, rightsOfWorktrees, withoutPointer, WorktreeCheck } from './worktree-check.ts';
 import { closedNamesIn, type GitFolder, settingsFileOf, type Submodule, worktreesOf } from './worktree-git.ts';
 
 /**
@@ -92,9 +94,10 @@ const LIST_NAME = 'folders.json';
 const KEPT_NAME = 'mounts';
 /** What the worktrees of a repository were like when the command started. */
 const WORKTREES_NAME = 'worktrees.json';
-/** The links that were in its Git folder then. */
 /** The permissions in worktrees, where a helper decides about everything else. */
 const WORKTREE_RIGHTS_NAME = 'worktree-rights.json';
+/** What goes from its Git folder when the command has ended. */
+const POINTERS_NAME = 'pointers.json';
 /** The empty folders that were made for the command in the Git folders of submodules. */
 const IN_SUBMODULES_NAME = 'in-submodules.json';
 /** Names the process that goes on with the folders when GoodVibes is killed. */
@@ -197,13 +200,29 @@ function withFolder<T>(path: string, use: (at: string) => T): T {
   }
 }
 
-/** The same for a folder known by its real path. It is made if it doesn't exist, and refused if it is no longer there. */
-function withRealFolder<T>(path: string, use: (at: string) => T): T {
+/** The same for work in steps. The folder stays open until it is done. */
+function* workInFolder(path: string, work: (at: string) => Steps<void>): Steps<void> {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    yield* work(`/proc/self/fd/${fd}`);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Makes a folder known by its real path if it doesn't exist. What this returns refuses one that is no longer there. */
+function realFolder(path: string): (at: string) => string {
   if (!lstatOrNull(path)) openOrMakeFolder(path).close();
-  return withFolder(path, (at) => {
+  return (at) => {
     if (readlinkSync(at) !== path) throw new Error(`${path} is not the same folder any more`);
-    return use(at);
-  });
+    return at;
+  };
+}
+
+/** The same as `withFolder` for a folder known by its real path. */
+function withRealFolder<T>(path: string, use: (at: string) => T): T {
+  const checked = realFolder(path);
+  return withFolder(path, (at) => use(checked(at)));
 }
 
 /** A file takes the place of another one in two steps. After a crash between the two, it still has the name that it had for that. */
@@ -230,24 +249,31 @@ function removeSecondNames({ path, target }: StandInFolder): void {
   }
 }
 
-/** Carries one entry over for good. Nothing of the person's is replaced: with a name taken twice, both are kept. */
-function settle(from: OpenFolder, to: OpenFolder, name: string, notes: string[]): void {
+/**
+ * Carries one entry over for good. Nothing of the person's is replaced: with a name taken twice, both are kept. `note`: see
+ * `moveToFreeName`.
+ */
+function* settle(from: OpenFolder, to: OpenFolder, name: string, notes: string[], note: (part?: string) => void): Steps<void> {
   const source = join(from.at, name);
   const target = join(to.at, name);
   const st = lstatOrNull(source);
   if (!st) return;
-  if (!lstatOrNull(target) && moveToFreeName(source, to.at, name, st)) return;
+  const move = (as: string): Steps<boolean> => moveToFreeName(source, to.at, as, st, note);
+  if (!lstatOrNull(target) && (yield* move(name))) return;
   const there = lstatOrNull(target);
   if (st.isDirectory()) {
     if (there?.isSymbolicLink() && linkTargetOrNull(target) === join(from.name, name)) {
       unlinkSync(target);
-      if (moveToFreeName(source, to.at, name, st)) return;
+      if (yield* move(name)) return;
     }
     if (there?.isDirectory()) {
       openForOwner(source, OWNER);
-      withFolder(source, (sourceAt) => withFolder(target, (targetAt) => {
+      yield* workInFolder(source, (sourceAt) => workInFolder(target, function* (targetAt) {
         const inner = { at: sourceAt, name: join(from.name, name) };
-        for (const child of readdirSync(sourceAt)) settle(inner, { at: targetAt, name: join(to.name, name) }, child, notes);
+        for (const child of readdirSync(sourceAt)) {
+          yield* settle(inner, { at: targetAt, name: join(to.name, name) }, child, notes, note);
+          yield;
+        }
       }));
       rmdirSync(source);
       return;
@@ -263,7 +289,7 @@ function settle(from: OpenFolder, to: OpenFolder, name: string, notes: string[])
     unlinkSync(source);
     return;
   }
-  const beside = moveBeside(name, (as) => moveToFreeName(source, to.at, as, st));
+  const beside = yield* moveBeside(name, move);
   notes.push(savedBeside(join(to.name, name), beside));
 }
 
@@ -338,6 +364,8 @@ export class StandInFolders {
   /** Those of submodules, which come to the others as soon as a Git needs them. */
   private laterGitFolders: LaterGitFolders | undefined;
   private worktrees: WorktreeCheck | undefined;
+  /** See `takeAwayAtEnd`. */
+  private pointers: readonly string[] = [];
   private questions: HelperQuestions | undefined;
   /** For the submodules that were asked about: the permissions of their worktrees at that moment, by the folder with those. */
   private readonly rightsLater = new Map<string, FolderRights>();
@@ -488,6 +516,7 @@ export class StandInFolders {
       for (const { submoduleAt } of withSubmodules) {
         const submodule = submoduleAt?.(path);
         if (!submodule) continue;
+        this.takeAwayAtEnd([...this.pointers, ...submodule.missing]);
         const trees = worktreesOf(submodule);
         if (!this.rightsLater.has(trees)) this.rightsLater.set(trees, rightsOfWorktrees([trees]));
         return tell(submodule, isOfSession ? this.settingsLater(settingsFileOf(submodule)) : undefined);
@@ -599,6 +628,12 @@ export class StandInFolders {
   watchWorktrees(check: WorktreeCheck): void {
     this.worktrees = check;
     this.write(WORKTREES_NAME, check.toText());
+  }
+
+  /** What would lead Git to another repository, and goes when the command has ended. After a crash, the next start does that. */
+  takeAwayAtEnd(pointers: readonly string[]): void {
+    this.pointers = [...new Set(pointers)];
+    if (this.pointers.length > 0) this.write(POINTERS_NAME, JSON.stringify(this.pointers));
   }
 
   /**
@@ -965,6 +1000,11 @@ export class StandInFolders {
    * Returns what the person or the model should know, such as a name that was taken twice.
    */
   finish(): readonly string[] {
+    return doAtOnce(this.finishInSteps());
+  }
+
+  /** The same as work in steps: what goes to another disk can be large. */
+  *finishInSteps(): Steps<readonly string[]> {
     for (const name of [WORKTREE_RIGHTS_NAME, SANDBOX_NAME]) if (this.written.has(name)) this.forget(name);
     this.questions?.finish();
     this.questions = undefined;
@@ -977,15 +1017,21 @@ export class StandInFolders {
     if (this.key === null || this.written.has(USER_NAME)) this.forget(USER_NAME);
     if (running.delete(this)) this.look();
     // The worktrees first: a command that has closed a Git folder has closed it to the others as well.
-    const finishAll = (all: readonly ({ readonly finish: () => readonly string[] } | undefined)[]): readonly string[] => all.flatMap((each) => {
+    const finishAll = (all: readonly ({ readonly finish: () => Iterable<string> } | undefined)[]): readonly string[] => all.flatMap((each) => {
       try {
-        return each?.finish() ?? [];
+        return [...(each?.finish() ?? [])];
       } catch (err) {
         return [`Not all that this command has done with Git could be saved (${messageOf(err)}).`];
       }
     });
     this.besideClosed?.finish(() => this.remove());
-    const notes: string[] = [...opened.notes, ...finishAll([this.worktrees, this.gitReports, this.gitSteps])];
+    // It can be in a folder of the command's own as well, from where it would come back.
+    const pointers = this.pointers.map((pointer) => ({
+      finish: () => new Set([...this.folders.filter(({ target }) => target === dirname(pointer)).map(({ path }) => join(path, basename(pointer))), pointer].flatMap((path) => withoutPointer(path, pointer))),
+    }));
+    const notes: string[] = [...opened.notes, ...finishAll([...pointers, this.worktrees, this.gitReports, this.gitSteps])];
+    if (this.pointers.length > 0) this.forget(POINTERS_NAME);
+    this.pointers = [];
     // The reports can have been about a submodule that had no second folder yet.
     notes.push(...finishAll([...this.gitFolders, ...this.gitSettings, this.laterGitFolders]));
     this.gitReports = this.gitSteps = undefined;
@@ -1020,14 +1066,21 @@ export class StandInFolders {
       };
       const names = namesIn(folder.path).filter((name) => !kept.has(name) && !isOwnEntry(name));
       if (names.length > 0) {
+        const note = (part?: string): void => {
+          if (part === undefined) removeIfPossible(`${folder.path}.part`);
+          else writeFileSync(`${folder.path}.part`, part, { mode: 0o600 });
+        };
         try {
-          withRealFolder(folder.target, (real) => {
+          const checked = realFolder(folder.target);
+          yield* workInFolder(folder.target, function* (at) {
+            const real = checked(at);
             for (const name of names) {
               try {
-                settle({ at: folder.path, name: folder.path }, { at: real, name: folder.target }, name, notes);
+                yield* settle({ at: folder.path, name: folder.path }, { at: real, name: folder.target }, name, notes, note);
               } catch (err) {
                 notes.push(`${join(folder.target, name)} could not be written (${messageOf(err)}). It is kept in ${join(folder.path, name)}.`);
               }
+              yield;
             }
           });
         } catch (err) {
@@ -1131,13 +1184,16 @@ export class StandInFolders {
     }
   }
 
-  /** Where the folder lies on another disk, the helper copies a file that replaces one. Takes away what a crash left of it. */
+  /**
+   * Where the folder lies on another disk, the helper copies what the command moves out of it, and GoodVibes what is left in it when
+   * the command has ended. Takes away what a crash left of such a copy.
+   */
   private removePart(folder: StandInFolder): void {
     const note = `${folder.path}.part`;
     try {
       const part = readFileSync(note, 'utf8');
-      if (/^\..*\.from-command$/.test(basename(part)) && lstatOrNull(part)) {
-        withRealFolder(dirname(part), (real) => rmSync(join(real, basename(part)), { force: true }));
+      if ((/^\..*\.from-command$/.test(basename(part)) || hasUnfinishedName(part)) && lstatOrNull(part)) {
+        withRealFolder(dirname(part), (real) => removeAllSync(join(real, basename(part))));
       }
       unlinkSync(note);
     } catch {
@@ -1280,12 +1336,24 @@ export class StandInFolders {
     left.worktrees = WorktreeCheck.abandoned(join(dir, WORKTREES_NAME), goesOn);
     if (!left.worktrees) removeIfPossible(join(dir, WORKTREES_NAME));
     removeIfPossible(join(dir, WORKTREE_RIGHTS_NAME));
+    left.pointers = pointersIn(join(dir, POINTERS_NAME));
+    if (left.pointers.length === 0) removeIfPossible(join(dir, POINTERS_NAME));
     left.laterGitFolders = LaterGitFolders.abandoned(join(dir, IN_SUBMODULES_NAME));
     if (!left.laterGitFolders) removeIfPossible(join(dir, IN_SUBMODULES_NAME));
     left.gitSettings = gitSettings;
     left.gitFolders = [...gitFolders];
     left.gitReports = new GitReports(dir, left.gitSettings);
     return left;
+  }
+}
+
+/** Only what `takeAwayAtEnd` can have noted: a command can't write there, but a crash can leave half of it. */
+function pointersIn(file: string): readonly string[] {
+  try {
+    const noted: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    return Array.isArray(noted) ? noted.filter((path): path is string => typeof path === 'string' && basename(path) === 'commondir') : [];
+  } catch {
+    return [];
   }
 }
 

@@ -249,7 +249,7 @@ export class BesideClosed {
     const library = keptLibrary(home, 'beside-closed', libraryFor(forX64, forArm64));
     const calls = library === null ? null : loadCalls();
     if (library === null || calls === null) return null;
-    let text = `${library}\n${join(dir, BESIDE)}\n${gits.join(':')}`;
+    let text = `${library}\n${gits.join(':')}\n${join(dir, BESIDE)}`;
     const above = [...rights.above].filter((folder) => !known.has(folder) && !folder.includes('\n')).map((folder) => (folder === '/' ? folder : `${folder}/`));
     for (const top of [...tops, ...above]) if (Buffer.byteLength(text) + Buffer.byteLength(top) < LONGEST_TEXT) text += `\n${top}`;
     const questions = new BesideClosed(dir, rights, repositories, known, tops, calls);

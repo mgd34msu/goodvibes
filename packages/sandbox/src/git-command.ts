@@ -5,11 +5,12 @@ import { GitFiles, isGitAtWork, OpenedFolder, type GitPlaces, type GitUse } from
 import { FIND_COMMAND, findSettings, FORGET_COPY, hooksFindGit, type HooksThatFindGit, lfsThatFindsGit, putFirst, TAKE_BACK, TELL, WITH_HOOKS, withHooks } from './git-finds-settings.ts';
 import { lineFor } from './git-identity.ts';
 import type { LaterGitFolders } from './git-later.ts';
-import { ASKS, BY_NAME, calledAs, type Gate, REPORTS, type GitPush, type GitReports, type GitWatcher } from './git-reports.ts';
+import { ASKS, BY_NAME, BY_NAME_AS_IT_IS, calledAs, type Gate, REPORTS, type GitPush, type GitReports, type GitWatcher } from './git-reports.ts';
 import { askGit, askGitIn, GitSettingsCopy, readFileAt } from './git-settings.ts';
 import { BY_VARIABLE, STEPS_VARIABLE, type GitSteps, type LandlockRights } from './git-steps.ts';
 import { openFolder, type HeldFolder } from './held-folder.ts';
 import { moveBeside, moveBetween, savedBeside } from './move-entry.ts';
+import { doAtOnce, type Steps } from './pace.ts';
 import { isPathEqual } from './paths.ts';
 import { openForOwner, OWNER } from './rights.ts';
 import { coreSetting, folderOfGitFolder, hasSeparateSettings, hooksPathOf } from './worktree-git.ts';
@@ -101,8 +102,8 @@ const LINKED = '.linked';
 const TREES = '.trees';
 /** The same: the names of the folders that were missing in the real one, for the next start if GoodVibes ends before the command. */
 const MADE_IN_REAL = '.made';
-/** In the folder of a linked worktree: where it belongs, and its own settings. */
-const CLOSED_IN_LINKED: ReadonlySet<string> = new Set(['commondir', 'gitdir', 'config.worktree', 'locked']);
+/** In the folder of a linked worktree: where it belongs. */
+const CLOSED_IN_LINKED: ReadonlySet<string> = new Set(['commondir', 'gitdir', 'locked']);
 
 const quoted = (text: string): string => `'${text.replaceAll("'", `'\\''`)}'`;
 
@@ -309,7 +310,10 @@ export class GitFolderCopy {
   gv_settings=${quoted(settings)}
 ${steps}${this.files ? `  gv_files=${quoted(folderOfGitFolder(this.real) ?? '')}
   gv_bare=${/^(?:true|yes|on|1)$/i.test(coreSetting(this.real, 'bare') ?? '') ? '1' : ''}
-  gv_is_change "$@" || ${AS_CALLED}
+  gv_is_change "$@" || {
+    export GIT_TRACE2_PARENT_NAME=${BY_NAME_AS_IT_IS}
+    ${AS_CALLED}
+  }
 ` : ''}${this.told.map(([key, value]) => `  gv_tell ${quoted(key)} ${quoted(value)}\n`).join('')}${this.hooksPath === null ? '' : `  # Not where the command or another worktree says that they are elsewhere.
   ! gv_says ${[this.real, join(this.real, 'config'), this.hooksPath, hasSeparateSettings(this.real) ? '1' : ''].map(quoted).join(' ')} || gv_tell core.hooksPath ${quoted(this.hooks)}
 `}fi`;
@@ -420,9 +424,9 @@ exec ${quoted(hook)} "$@"
         }
         try {
           const [source, target] = [from, to ??= openFolder(shown)];
-          const moveAs = (as: string): boolean => moveBetween(source, name, target, st, as);
-          if (moveAs(name) || (isLate && target.has(name))) continue;
-          notes.push(savedBeside(join(shown, name), moveBeside(name, moveAs)));
+          const moveAs = (as: string): Steps<boolean> => moveBetween(source, name, target, st, as);
+          if (doAtOnce(moveAs(name)) || (isLate && target.has(name))) continue;
+          notes.push(savedBeside(join(shown, name), doAtOnce(moveBeside(name, moveAs))));
         } catch (err) {
           this.isSaved = false;
           notes.push(`${join(shown, name)} could not be written (${err instanceof Error ? err.message : String(err)}). It is kept in ${this.folder}, and moved at the next start of GoodVibes.`);
@@ -752,7 +756,7 @@ esac
 ${find}${isAlone ? `. ${quoted(join(own, OUTSIDE))}\n` : TAKE_BACK}gv_rest=$PATH:
 gv_git=\${GV_GIT-}
 unset GV_GIT
-${isAlone ? `# A Git without this starts this one again (see "beside-closed.c").
+${isAlone ? `# A Git without this starts this one again (see "starting.h").
 export GV_STARTED=1
 ` : ''}while [ -z "$gv_git" ] && [ -n "$gv_rest" ]; do
   gv_git=\${gv_rest%%:*}/git

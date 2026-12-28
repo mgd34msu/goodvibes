@@ -34,6 +34,7 @@ import { listenForPushes } from './git-pushes.ts';
 import type { GitPush } from './git-reports.ts';
 import { openGitServers, type GitServers, type GitServersFor } from './git-servers.ts';
 import { ReadsAfterEnd, readOn, type RestOfStream } from './left-running.ts';
+import { isEnding as isGoodVibesEnding } from './let-finish.ts';
 import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
 import { LongOutput, type OutputPlace, type WholeOutput } from './long-output.ts';
 import { startExpendable, watchMemory } from './memory-shortage.ts';
@@ -41,7 +42,7 @@ import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace
 import { Progress, STUCK_AFTER_MS } from './progress.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { removeIfPossible } from './rights.ts';
-import { temporaryPath } from './session-folder.ts';
+import { removeWithContents, temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
 import { hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
 import { QuestionToGit, withAnswers } from './worktree-git.ts';
@@ -375,6 +376,13 @@ export async function readStreamBounded(
   return { text: new TextDecoder().decode(combined), truncated, rest };
 }
 
+/** Deletes the temporary folder of a program that has ended, which can have left thousands of files in it: everything else goes on. */
+export async function removeTemporary(folder: string): Promise<void> {
+  // Then nothing else has to go on, and nothing would finish it any more.
+  if (isGoodVibesEnding()) removeIfPossible(folder);
+  else await removeWithContents(folder).catch(() => {});
+}
+
 const startEarlySandbox = (cmd: readonly string[]): EarlyProcess =>
   startExpendable(() => Bun.spawn([...cmd], { cwd: '/', env: {}, stdio: ['pipe', 'pipe', 'pipe'], detached: true }));
 
@@ -575,7 +583,7 @@ export async function runContained(
       ended,
     ]);
     const said = `${stdoutRes.text}\n${stderrRes.text}`;
-    const newFileNotes = [...(release?.() ?? []), ...(wrapped.explain?.(said) ?? []), ...(servers?.notes(said) ?? [])];
+    const newFileNotes = [...((await wrapped.releaseInSteps?.()) ?? []), ...(wrapped.explain?.(said) ?? []), ...(servers?.notes(said) ?? [])];
     const rests = [stdoutRes.rest, stderrRes.rest].filter((rest) => rest !== undefined);
     if (rests.length > 0) {
       const words = readOn(rests, isEnding ? undefined : placeIn(laterOutput?.folder));
@@ -607,7 +615,7 @@ export async function runContained(
     servers?.end();
     callOffLimit?.();
     if (onAbort) options.signal?.removeEventListener('abort', onAbort);
-    if (madeTmpDir) removeIfPossible(madeTmpDir);
+    if (madeTmpDir) await removeTemporary(madeTmpDir);
   }
 }
 
@@ -889,12 +897,12 @@ export function spawnContainedProcess(
     let procExited = false;
     const isProcExited = (): boolean => procExited || proc.exitCode !== null || proc.signalCode !== null;
     let handle!: ContainedProcessHandle;
-    const exited = proc.exited.finally(() => {
+    const exited = proc.exited.finally(async () => {
       procExited = true;
       exitedContainedProcesses.add(handle);
       hasFinished(mark);
-      for (const note of release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
-      if (madeTmpDir) removeIfPossible(madeTmpDir);
+      for (const note of (await wrapped.releaseInSteps?.()) ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
+      if (madeTmpDir) await removeTemporary(madeTmpDir);
     });
 
     handle = {

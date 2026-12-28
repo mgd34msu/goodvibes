@@ -79,7 +79,7 @@ export interface RawCheckpointRowWithGroup {
 }
 
 /** The checkpoints of a chat that can be gone back to, the newest first. */
-export const CHECKPOINTS_OF_CHAT_SQL = 'SELECT * FROM checkpoints WHERE session_id = ? AND gone IS NULL ORDER BY created_at DESC';
+export const CHECKPOINTS_OF_CHAT_SQL = 'SELECT * FROM checkpoints WHERE session_id = ? AND gone IS NULL ORDER BY created_at DESC, rowid DESC';
 
 /** Why a reply failed also stands at the end of its text. Up to 4.4.0 both had the answer of the provider as it came. */
 function whyItFailed({ content, error }: RawMessageRowWithTree): Pick<MessageRecord, 'content' | 'error'> {

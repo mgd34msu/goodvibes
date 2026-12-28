@@ -4,6 +4,7 @@
  * without answering is ended by its own record of the conversation.
  */
 import { unrefTimer } from '@goodvibes/contracts';
+import type { RanCommand } from '@goodvibes/driver-core';
 import { messageChunkText } from './protocol.ts';
 import { acpFinalStatus, type AcpToolCallState } from './tool-display.ts';
 
@@ -32,6 +33,8 @@ export interface AcpHelper {
   readonly isWorking: boolean;
   /** What it told the agent last. */
   readonly report?: string | undefined;
+  /** Gives the commands it has run and wasn't asked for yet, when the agent keeps a record of them. */
+  readonly readRan?: (() => Promise<readonly RanCommand[]>) | undefined;
 }
 
 /** What the agent does beside its reply, and where it says so. */
@@ -86,6 +89,8 @@ export interface OpenTurnHost {
   readonly hasEarlierCommand: () => boolean;
   /** The agent ends each reply with a `usage_update`. Of any other, a text may be the end. */
   readonly tellsReplyEnd: boolean;
+  /** A helper that a call of this turn has started is at work. */
+  readonly noteHelper: (helper: AcpHelper) => void;
   readonly showHelper: (helper: AcpHelper) => void;
   /** The turn ends without this command. `isExpected`: the agent still waits for it. */
   readonly leaveCommand: (callId: string, isExpected: boolean) => void;
@@ -447,8 +452,10 @@ export class OpenTurn {
         const helper = byCall.get(callId);
         const call = this.host.calls.get(callId);
         if (wasSeen === undefined || (call && !acpFinalStatus(call.status))) continue;
-        if (helper?.isWorking) this.helpers.set(callId, true);
-        else if (wasSeen || isReplyOver) {
+        if (helper?.isWorking) {
+          this.helpers.set(callId, true);
+          this.host.noteHelper(helper);
+        } else if (wasSeen || isReplyOver) {
           this.helpers.delete(callId);
           this.host.showHelper(helper ?? { callId, title: call?.label ?? '', isWorking: false });
         }

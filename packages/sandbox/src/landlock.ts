@@ -809,7 +809,7 @@ export function buildLandlockWrappedCommand(
   /** Only a helper that is asked can write down for the command who it is in a user namespace. */
   const forBrowsers = (): Readonly<Record<string, string>> => (options.ownHome
     ? {}
-    : { ...browserHome(tmpTarget), ...(options.helper && (held.size > 0 || options.shared) ? {} : WITHOUT_NAMESPACES) });
+    : { ...browserHome(tmpTarget, rawHome, tmpTarget), ...(options.helper && (held.size > 0 || options.shared) ? {} : WITHOUT_NAMESPACES) });
   const later = options.gitCommand?.later;
   // What can be written to as a whole has nothing in it that is closed for another reason.
   const isOpen = remembered((path) => isSafeLandlockExtra(path, true));

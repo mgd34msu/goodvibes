@@ -38,7 +38,9 @@ import {
 } from './file-names.ts';
 import { readProjectRemotes, type ForgeAddresses } from './forge-repositories.ts';
 import { HeldFiles } from './held-files.ts';
-import { HunkFinder, placeAlone, readPickedHunk, writePatchName, writePlace, type FoundHunk, type PatchName } from './hunk-patch.ts';
+import {
+  findLines, HunkFinder, linesNeeded, placeAlone, readPickedHunk, WholeFile, writePatchName, writePlace, type FoundHunk, type PatchName, type PickedHunk,
+} from './hunk-patch.ts';
 import { createFolderLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { failedCommit, failedGit } from './not-committed.ts';
 import { restoreHiddenCheckpoint } from './restore.ts';
@@ -1159,6 +1161,20 @@ async function placeBesideRepository(cwd: string, branchName: string, containmen
   return join(dirname(outer), `wt-${name}`);
 }
 
+/** For whoever wants an agent to have a worktree of its own before then. */
+export const NEEDS_FIRST_COMMIT =
+  'This project needs its first commit, because an agent gets a copy of what is committed. Commit the files, then try again.';
+
+/**
+ * Whether anything is committed on the branch that is checked out. Before that, a new worktree has none of the files, and
+ * what is made in it can't be merged.
+ */
+export async function hasFirstCommit(cwd: string, containment?: VcsContainmentOptions): Promise<boolean> {
+  const { exitCode } = await git(cwd, ['rev-parse', '--verify', '-q', 'HEAD'], pickContainment(containment));
+  // Any other number says that Git could not tell.
+  return exitCode !== 1;
+}
+
 export async function createWorktree(input: {
   readonly repoRoot: string;
   readonly branchName: string;
@@ -1928,6 +1944,45 @@ interface HunkAction {
   readonly by: 'oldStart' | 'newStart';
 }
 
+/** The text of a file as Git compares it: the staged one, or the one in the folder. Without lines when there is none. */
+async function readWholeFile(cwd: string, name: PatchName, isStaged: boolean, c: VcsContainmentOptions): Promise<Buffer> {
+  const compared = [...(isStaged ? ['--cached'] : []), '--text', await nameNoFiles(cwd, c), ...(isDamagedName(name.path) ? [] : ['--', name.path])];
+  const { result: file } = await compareReadable(cwd, c, async (opts) => {
+    const reading = new WholeFile(name);
+    const res = await git(cwd, [...DIFF_ARGS, ...compared], { ...opts, onOutput: (piece) => reading.take(piece) });
+    if (!res.ok) throw failedGit(cwd, 'Reading the file', res);
+    return reading;
+  });
+  return file.end();
+}
+
+/**
+ * Where a change is made that is not among the changes any more as it was picked, because somebody went on writing beside it since.
+ * What counts then is the file that it is made in. Its lines have to stand there where it was picked, or at only one place.
+ * `elsewhere` is where the same change is found now.
+ */
+async function findBeside(
+  { shown, isCut, place }: PickedHunk,
+  elsewhere: readonly FoundHunk[],
+  { isBack, isStaged, readFile }: { readonly isBack: boolean; readonly isStaged: boolean; readonly readFile: (isStaged: boolean) => Promise<Buffer> },
+): Promise<FoundHunk | undefined> {
+  // Lines were added or removed in front of it, and what it was made from is the same as before.
+  const moved = isBack ? elsewhere.find((one) => one.place.oldStart === place.oldStart) : undefined;
+  if (moved) return moved;
+  const only = elsewhere.length === 1 ? elsewhere[0] : undefined;
+  // What was cut off or damaged on its way can't be looked for.
+  if (isCut || shown.includes('\ufffd')) return only;
+  const file = await readFile(isStaged);
+  const lines = await linesNeeded(shown, isBack);
+  const start = isBack ? place.newStart : place.oldStart;
+  const at = lines.length > 0 ? await findLines(file, lines, start) : file.length === 0 ? start : undefined;
+  if (at !== undefined) return { place: isBack ? { ...place, newStart: at } : { ...place, oldStart: at }, pieces: [Buffer.from(`${shown}\n`, 'utf8')] };
+  if (!only || isBack) return lines.length > 0 ? undefined : only;
+  // The lines it was made from stand in the staged file more than once. In the folder it is made already, and there it can be the only one.
+  const made = await linesNeeded(shown, true);
+  return made.length === 0 || await findLines(await readFile(false), made, 0) === only.place.newStart ? only : undefined;
+}
+
 async function applyValidatedSingleHunk(cwd: string, patch: string, action: HunkAction, containment?: VcsContainmentOptions): Promise<void> {
   const { label: actionLabel, applyArgs, modes, by } = action;
   const c = pickContainment(containment);
@@ -1970,7 +2025,11 @@ async function applyValidatedSingleHunk(cwd: string, patch: string, action: Hunk
       if (found) break;
       for (const one of finder.elsewhere) elsewhere.set(one.place[by], one);
     }
-    if (!found && elsewhere.size === 1) [found] = elsewhere.values();
+    found ??= await findBeside(picked, [...elsewhere.values()], {
+      isBack: applyArgs.includes('--reverse'),
+      readFile: (isStaged) => readWholeFile(safeCwd, name, isStaged, c),
+      isStaged: applyArgs.includes('--cached'),
+    });
     if (!found) throw new Error(`${actionLabel} failed: this change is not there any more. Refresh and pick it again.`);
   }
   const tmpDir = makeWorkFolder();

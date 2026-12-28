@@ -1,4 +1,4 @@
-import type { GitPush } from '@goodvibes/sandbox';
+import { Pace, type GitPush } from '@goodvibes/sandbox';
 import { findNotedPushes, type ForgeAddresses, isPushNoted, listRemotes, type NotedPush, type VcsContainmentOptions } from '@goodvibes/vcs-git';
 import { fillInPush, findPushedRepository, readCommand, readPushArguments, type DetectedCiPush, type PushedRepository } from './auto-watch.ts';
 import { readPrintedPushes, type PrintedPush } from './push-output.ts';
@@ -20,7 +20,11 @@ export interface RunCommand {
   readonly session?: string | undefined;
   /** The folders of its conversation. A script can push from another one than it was started in. */
   readonly otherFolders?: readonly string[] | undefined;
+  /** For a helper: the commands it has run, as far as they are known. */
+  readonly ran?: readonly HelpersCommand[] | undefined;
 }
+
+export type HelpersCommand = Required<Pick<RunCommand, 'folder' | 'startedAt' | 'isDone'>> & { readonly text: string };
 
 /** Where a push can have been noted, and since when. */
 interface Place {
@@ -34,6 +38,31 @@ const MAX_SEEN = 10_000;
 
 /** A part of a command goes on by itself, as in `./release.sh &`. In `a && b`, `2>&1` and `&> log` none does. */
 const LEAVES_RUNNING = /(?<![&<>|])&(?![&>])/;
+
+/** What the commands of a helper show: the folders they can have pushed from, each since the first of them, and the pushes that went well. */
+async function readHelpers(ran: readonly HelpersCommand[], setUp: ForgeAddresses): Promise<{
+  readonly since: ReadonlyMap<string, number>;
+  readonly pushes: readonly DetectedCiPush[];
+  readonly isToPush: boolean;
+}> {
+  const since = new Map<string, number>();
+  const pushes = new Map<string, DetectedCiPush>();
+  let isToPush = false;
+  const pace = new Pace();
+  for (const { text, folder, startedAt, isDone } of ran) {
+    const shown = readCommand(text, folder, setUp);
+    if (shown.canPush) {
+      isToPush ||= shown.isToPush;
+      for (const place of [folder, ...shown.folders]) since.set(place, Math.min(startedAt, since.get(place) ?? startedAt));
+      for (const push of isDone ? shown.pushes : []) {
+        const { kind, dir = folder, remote, remoteUrl, branch } = push;
+        pushes.set(JSON.stringify([kind, dir, remote, remoteUrl, branch]), { ...push, dir });
+      }
+    }
+    if (pace.isDue()) await pace.rest();
+  }
+  return { since, pushes: [...pushes.values()], isToPush };
+}
 
 /**
  * Finds out what a command has pushed, so that the checks of it are watched. Git notes every branch it has pushed, see
@@ -54,7 +83,7 @@ export class PushWatch<Options extends VcsContainmentOptions> {
   ) {}
 
   async after(
-    { text, output, folder, startedAt, isDone, isBackground, pushes, session, otherFolders = [] }: RunCommand,
+    { text, output, folder, startedAt, isDone, isBackground, pushes, session, otherFolders = [], ran = [] }: RunCommand,
     options: Options,
   ): Promise<void> {
     const setUp = this.forgeAddresses();
@@ -73,18 +102,22 @@ export class PushWatch<Options extends VcsContainmentOptions> {
     }
     const shown = readCommand(text ?? '', folder, setUp);
     const printed = text === undefined && output !== undefined ? readPrintedPushes(output) : [];
+    const helpers = await readHelpers(ran, setUp);
     // Meanwhile the person can have pushed something. So a server in the background that was stopped after hours doesn't count.
-    if (!shown.canPush || (isBackground && !isDone && !shown.isToPush && printed.length === 0)) return;
+    if (!shown.canPush || (isBackground && !isDone && !shown.isToPush && !helpers.isToPush && printed.length === 0)) return;
     const ofSession = new Set([folder, ...otherFolders]);
+    const elsewhere = new Map(helpers.since);
+    for (const place of shown.folders) elsewhere.set(place, startedAt);
+    for (const place of ofSession) elsewhere.delete(place);
     const places: readonly Place[] = [
       ...[...ofSession].map((place) => ({ folder: place, since: startedAt, alsoSubmodules: true })),
-      ...[...shown.folders].filter((place) => !ofSession.has(place)).map((place) => ({ folder: place, since: startedAt })),
+      ...[...elsewhere].map(([place, since]) => ({ folder: place, since })),
     ];
-    if (session !== undefined && text !== undefined && LEAVES_RUNNING.test(text)) {
+    if (session !== undefined && [text, ...ran.map((command) => command.text)].some((said) => said !== undefined && LEAVES_RUNNING.test(said))) {
       this.later.set(session, [...this.later.get(session) ?? [], () => this.look(places, [], folder, options)]);
     }
-    const noted = await this.look(places, isDone ? shown.pushes : [], folder, options);
-    if (printed.length > 0) await this.lookAtPrinted(printed, noted, ofSession, folder, options);
+    const noted = await this.look(places, [...(isDone ? shown.pushes : []), ...helpers.pushes], folder, options);
+    if (printed.length > 0) await this.lookAtPrinted(printed, noted, [...ofSession, ...elsewhere.keys()], folder, options);
   }
 
   /** The reply of a conversation has ended. */

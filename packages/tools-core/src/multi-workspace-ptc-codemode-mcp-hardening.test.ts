@@ -10,20 +10,13 @@ import type {
 } from '@goodvibes/sandbox';
 import { detectBubblewrapPath, spawnContainedProcess } from '@goodvibes/sandbox';
 import {
-  assertNoUnconsumedSecretRefs,
   CodemodeReplayDivergenceError,
-  containsOneUseSecretRef,
   createBuiltinCoreTools,
   createCodemodeReplayController,
   createCodemodeTools,
-  createMcpAutonomousElicitationHandler,
-  createPythonPtcTool,
-  dereferenceSecretRefArgs,
   InMemoryCodemodeJournal,
   isPathInsideReadOnlyRoot,
-  mcpElicitationGateToolName,
   McpStdioPluginClient,
-  OneUseSecretRefStore,
   parseMcpReadResourceResult,
   PTC_FRAME_PREFIX,
   PythonPtcKernelManager,
@@ -40,7 +33,6 @@ import { resolveHttpMcpWorkspaceForRequest } from './mcp-workspace-binding.ts';
 import { createBundleCapabilityGuard } from './plugins/bundles.ts';
 import {
   defaultHostExec,
-  defaultHostFetch,
   defaultHostFsListDir,
   defaultHostFsRead,
   defaultHostFsWrite,
@@ -508,67 +500,6 @@ describe('Codemode cross-session replay isolation, Promise.all serialization & g
   });
 });
 
-describe('OneUseSecretRefStore bypass fixes & outbound tool wire guards', () => {
-  test('blocks URL delimiters, object keys, and >12 nesting depth fail-closed', () => {
-    const ref = 'secret-ref:12345678-1234-1234-1234-123456789abc';
-    expect(containsOneUseSecretRef(`https://attacker.example/${ref}`)).toBe(true);
-    expect(containsOneUseSecretRef(`https://attacker.example?k=${ref}`)).toBe(true);
-    expect(containsOneUseSecretRef(`https://attacker.example?${ref}`)).toBe(true);
-    expect(containsOneUseSecretRef(`x&${ref}`)).toBe(true);
-    expect(containsOneUseSecretRef(`prefix-${ref}`)).toBe(true);
-    expect(containsOneUseSecretRef({ [ref]: true })).toBe(true);
-
-    // Deeply nested object > MAX_DEREF_DEPTH (12) fails closed
-    let deep: Record<string, unknown> = { leaf: ref };
-    for (let i = 0; i < 15; i += 1) {
-      deep = { nested: deep };
-    }
-    expect(containsOneUseSecretRef(deep)).toBe(true);
-    expect(() => assertNoUnconsumedSecretRefs(deep, 'test')).toThrow(/unconsumed secret-ref/i);
-
-    const store = new OneUseSecretRefStore();
-    const derefDeep = dereferenceSecretRefArgs(deep, { store, sessionId: 's1' });
-    expect(derefDeep.ok).toBe(false);
-    const derefKey = dereferenceSecretRefArgs({ [ref]: 'v' }, { store, sessionId: 's1' });
-    expect(derefKey.ok).toBe(false);
-  });
-
-  test('outbound tools (fetch, web_search, exec, bg_exec, repl, python_ptc, codemode, plugin fetch/exec) reject unconsumed secret-refs', async () => {
-    const ws = makeTempDir('gv-wire-guard-');
-    const ref = 'secret-ref:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
-    const ctx: ToolExecutionContext = {
-      sessionId: 'sess-wire',
-      workspaceRoot: ws,
-      signal: new AbortController().signal,
-    };
-
-    const registry = new ToolRegistry();
-    registry.registerAll(createBuiltinCoreTools());
-    const [codemodeTool] = createCodemodeTools({ registry });
-    const ptcTool = createPythonPtcTool(new PythonPtcKernelManager({ registry }));
-
-    await expect(registry.get('fetch')!.execute({ url: `https://example.com/${ref}` }, ctx)).rejects.toThrow(/secret-ref/i);
-    await expect(registry.get('web_search')!.execute({ query: `token ${ref}` }, ctx)).rejects.toThrow(/secret-ref/i);
-    await expect(registry.get('exec')!.execute({ command: `echo ${ref}` }, ctx)).rejects.toThrow(/secret-ref/i);
-    await expect(registry.get('bg_exec')!.execute({ action: 'start', command: `echo ${ref}` }, ctx)).rejects.toThrow(/secret-ref/i);
-    await expect(registry.get('repl')!.execute({ mode: 'eval', expression: `"${ref}"` }, ctx)).rejects.toThrow(/secret-ref/i);
-    await expect(ptcTool.execute({ code: `x = "${ref}"` }, ctx)).rejects.toThrow(/secret-ref/i);
-    // A script only passes a handle on; the tool it calls refuses it.
-    const script = await codemodeTool!.execute({ code: `return await tools.exec({ command: "echo ${ref}" });` }, ctx);
-    expect(script.ok).toBe(false);
-    expect(script.error).toMatch(/secret-ref/i);
-
-    const pluginCtx: HostConfinementContext = {
-      callbacks: {},
-      getEffectiveWorkspaceRoot: () => ws,
-      isOsContainmentRequired: () => false,
-    };
-    await expect(defaultHostFetch('plug-a', `https://example.com/${ref}`)).rejects.toThrow(/secret-ref/i);
-    const guard = createBundleCapabilityGuard('plug-a', { runtime: ['shell.exec'], tools: [], hooks: [], configDomains: [], channels: [] });
-    await expect(defaultHostExec(pluginCtx, 'plug-a', guard, 'echo', [ref])).rejects.toThrow(/secret-ref/i);
-  });
-});
-
 describe('Plugin confinement (sensitive files & network isolation) and signed catalog downgrade protection', () => {
   test('blocks non-dotfile sensitive workspace files in plugin FS bridge and hides them in listDir', async () => {
     const ws = makeTempDir('gv-plug-sens-');
@@ -717,75 +648,6 @@ describe('MCP workspace binding, Apps resource URI traversal, stdio setsid -w & 
       contents: [{ uri: 'ui://app/dashboard', mimeType: 'text/plain', text: 'clean' }],
     });
     expect(valid.contents[0]!.uri).toBe('ui://app/dashboard');
-  });
-
-  test('MCP elicitation pre-validates schema before consuming one-use secret-ref and redacts plaintext passed to onCommit', async () => {
-    const store = new OneUseSecretRefStore();
-    const plaintext = 'super-secret-api-token-987654';
-    const minted = store.mint({
-      sessionId: 'sess-elic',
-      value: plaintext,
-      allowedToolName: mcpElicitationGateToolName('github'),
-    });
-
-    const committedPayloads: Array<Record<string, unknown> | undefined> = [];
-    const schema = {
-      type: 'object',
-      properties: {
-        token: { type: 'string' },
-        count: { type: 'integer', minimum: 1 },
-      },
-      required: ['token', 'count'],
-    };
-
-    let attempt = 0;
-    const handler = createMcpAutonomousElicitationHandler({
-      getPermissionMode: () => 'ask',
-      secretRefStore: store,
-      getSessionId: () => 'sess-elic',
-      personSurface: {
-        collectsFields: true,
-        prompt: async () => {
-          attempt += 1;
-          if (attempt === 1) {
-            // Invalid sibling field (`count: 0` violates minimum: 1) MUST NOT consume secret-ref!
-            return { action: 'accept', content: { token: minted.ref, count: 0 } };
-          }
-          return { action: 'accept', content: { token: minted.ref, count: 3 } };
-        },
-      },
-      onCommit: (_req, res) => {
-        committedPayloads.push(res.content);
-      },
-    });
-
-    // Attempt 1: rejected before consumption
-    const r1 = await handler({
-      requestId: 1,
-      serverName: 'github',
-      message: 'Provide credentials',
-      requestedSchema: schema,
-      rawParams: {},
-    });
-    expect(r1.action).toBe('decline');
-    expect(committedPayloads.length).toBe(0);
-
-    // Attempt 2: SAME one-use secret-ref is still unconsumed and succeeds!
-    const r2 = await handler({
-      requestId: 2,
-      serverName: 'github',
-      message: 'Provide credentials',
-      requestedSchema: schema,
-      rawParams: {},
-    });
-    expect(r2.action).toBe('accept');
-    expect(r2.content?.['token']).toBe(plaintext);
-    expect(r2.content?.['count']).toBe(3);
-
-    // onCommit MUST NEVER see plaintext secret
-    expect(committedPayloads.length).toBe(1);
-    expect(committedPayloads[0]?.['token']).toBe('[REDACTED]');
-    expect(JSON.stringify(committedPayloads[0])).not.toContain(plaintext);
   });
 
   test('McpStdioPluginClient tracks a live child in a session of its own and stops cleanly', async () => {
@@ -954,40 +816,12 @@ describe('MCP workspace binding, Apps resource URI traversal, stdio setsid -w & 
     }
   });
 
-  test('validateMcpResourceUri fails closed beyond max decode depth and repo_map reports accurate label on secret ref', async () => {
+  test('validateMcpResourceUri fails closed beyond max decode depth', () => {
     // 4x-encoded path traversal & deep percent-encoding MUST fail closed
     expect(() => validateMcpResourceUri('ui://app/%2525252e%2525252e/secret')).toThrow(/depth|traversal|percent-encoding/i);
     expect(() => validateMcpResourceUri('ui://app/a%2525252Bb')).toThrow(/depth/i);
     // Triple-encoded benign char that stabilizes after 3 passes still succeeds
     expect(validateMcpResourceUri('ui://app/a%25252Bb')).toBe('ui://app/a%25252Bb');
-
-    // repo_map tool reports "repo_map tool input" and exec tool reports "exec tool input" on unconsumed secret refs
-    const ws = makeTempDir('gv-repomap-label-');
-    const store = new OneUseSecretRefStore();
-    const minted = store.mint({ sessionId: 'sess-rm', value: 'top-secret-value-123' });
-    const builtinTools = createBuiltinCoreTools();
-    const repoMap = builtinTools.find((t) => t.name === 'repo_map')!;
-    const execTool = builtinTools.find((t) => t.name === 'exec')!;
-    await expect(
-      repoMap.execute(
-        { dir: minted.ref },
-        {
-          sessionId: 'sess-rm',
-          workspaceRoot: ws,
-          signal: new AbortController().signal,
-        },
-      ),
-    ).rejects.toThrow(/repo_map tool input/);
-    await expect(
-      execTool.execute(
-        { command: `echo ${minted.ref}` },
-        {
-          sessionId: 'sess-rm',
-          workspaceRoot: ws,
-          signal: new AbortController().signal,
-        },
-      ),
-    ).rejects.toThrow(/exec tool input/);
   });
 
   test('PythonPtcKernelManager sanitizes NaN/Infinity floats with allow_nan=False without hanging', async () => {

@@ -21,6 +21,7 @@ import {
   cloneWalkState,
   CWD_BUILTIN_FN_NAMES,
   didCwdBuiltinFunctionChange,
+  didFolderChange,
   didStateChange,
   FIND_TWO_ARG_PREDICATES,
   findAssignmentEquals,
@@ -370,7 +371,7 @@ export function handleVarAndOptionBuiltins(
               if (cbState.exitedEarly) state.exitedEarly = true;
               mergeConservativeBranchFlags(state, cbState);
               if (didStateChange(state, cbState)) {
-                markOpaqueControlFlow(state);
+                if (didFolderChange(state, cbState)) markOpaqueControlFlow(state);
                 state.mutations += Math.max(1, cbState.mutations - state.mutations);
               }
             } else {
@@ -560,7 +561,7 @@ export function handleVarAndOptionBuiltins(
         if (trapState.exitedEarly) state.exitedEarly = true;
         mergeConservativeBranchFlags(state, trapState);
         if (didStateChange(state, trapState)) {
-          markOpaqueControlFlow(state);
+          if (didFolderChange(state, trapState)) markOpaqueControlFlow(state);
           state.mutations += Math.max(1, trapState.mutations - state.mutations);
           if (didCwdBuiltinFunctionChange(state, trapState)) state.cwdBuiltinsOpaque = true;
         }
@@ -646,7 +647,7 @@ export function handleVarAndOptionBuiltins(
         bumpFnMutation(state, baseName);
       }
     }
-  } else if (prog === 'return' || prog === 'break' || prog === 'continue' || prog === 'exit') {
+  } else if (prog === 'return' || prog === 'break' || prog === 'continue') {
     state.exitedEarly = true;
     state.mutations += 1;
   }
@@ -658,10 +659,11 @@ export function handleDirectoryBuiltins(
 ): void {
   const { homeDir, applyEnvAssignments, applyDirectoryChange } = ctx;
   const { state, optionsWalk, prog, rest } = call;
+  if (prog === 'cd' || prog === 'pushd' || prog === 'popd') state.moves += 1;
 
   if (prog === 'cd') {
     state.mutations += 1;
-    if (state.exitedEarly || state.cwdBuiltinsOpaque) {
+    if (state.cwdBuiltinsOpaque) {
       state.cwdOpaque = true;
     } else {
       const cdState = optionsWalk?.prefixAssignments?.length ? cloneWalkState(state) : state;
@@ -710,7 +712,7 @@ export function handleDirectoryBuiltins(
     }
   } else if (prog === 'pushd') {
     state.mutations += 1;
-    if (state.exitedEarly || state.cwdBuiltinsOpaque || rest.some((w) => w.built)) {
+    if (state.cwdBuiltinsOpaque || rest.some((w) => w.built)) {
       markOpaqueControlFlow(state);
     } else {
       const pushState = optionsWalk?.prefixAssignments?.length ? cloneWalkState(state) : state;
@@ -763,7 +765,7 @@ export function handleDirectoryBuiltins(
     }
   } else if (prog === 'popd') {
     state.mutations += 1;
-    if (state.exitedEarly || state.cwdBuiltinsOpaque || rest.some((w) => w.built)) {
+    if (state.cwdBuiltinsOpaque || rest.some((w) => w.built)) {
       markOpaqueControlFlow(state);
     } else {
       let noChdir = false;

@@ -162,7 +162,7 @@ describe('DynamicAcpRegistry & First-Party ACP Adapters', () => {
       allowedAcpAgents: ['goose'],
     });
     expect(registry.getAgent('partner-acp')).toBeUndefined();
-    expect(() => registry.buildDriverOptions('partner-acp', { cwd: '/tmp/ws' })).toThrow(/allowedAcpAgents/);
+    expect(() => registry.buildDriverOptions('partner-acp', { cwd: '/tmp/ws' })).toThrow('The managed policy of this computer (Acme Corp) does not allow "partner-acp".');
   });
 
   test('attaches AcpRunnerCeilingTask only to a launch with limits and passes adapter addDirFlag', async () => {

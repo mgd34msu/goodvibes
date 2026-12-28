@@ -1,6 +1,6 @@
-import { defineBattery, JUDGMENT_FAILURE_REASONS, JudgmentError, oneOf, STAKES_BANDS, yesNo } from '@goodvibes/judgment';
+import { defineBattery, isTooLongToRead, JUDGMENT_FAILURE_REASONS, JudgmentError, oneOf, STAKES_BANDS, yesNo } from '@goodvibes/judgment';
 import { registerDecisionBatteries } from '@goodvibes/policy';
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { firstChars } from '@goodvibes/contracts';
 
 /**
  * What the decision model is asked about tools and their results.
@@ -325,43 +325,17 @@ export const toolsDecisionBatteries = [
 
 registerDecisionBatteries(toolsDecisionBatteries);
 
+/** How likely a "yes" is of which the decision model says neither that it is one nor that it isn't. */
+export const UNSURE = 0.5;
+
+/** The decision model answered, but says neither yes nor no to this question, or can't read so much. Others it may well answer. */
+export const isAboutOneQuestion = (err: unknown): boolean =>
+  isTooLongToRead(err) || (err instanceof JudgmentError && (err.reason === 'abstained' || err.reason === 'malformed-response'));
+
 const MAX_REASON_CHARS = 300;
 
 /** Why the decision model gave no answer, as the end of a sentence that says what it was asked about. */
 export function whyNoAnswer(err: unknown): string {
   if (err instanceof JudgmentError && err.reason) return `. ${JUDGMENT_FAILURE_REASONS[err.reason]}`;
   return `: ${firstChars(err instanceof Error ? err.message : String(err), MAX_REASON_CHARS).replace(/\.$/, '')}.`;
-}
-
-export const DEFAULT_TOOLS_BATTERY_TIMEOUT_MS = 15_000;
-
-/**
- * Create a bounded owning `AbortSignal` for System One `Battery.run(...)` calls,
- * linking an optional caller `AbortSignal` with a timeout `AbortController` and
- * cleaning up timers and listeners in `finally`.
- */
-export async function withBatteryAbortSignal<T>(
-  callerSignal: AbortSignal | undefined,
-  timeoutMs: number,
-  fn: (signal: AbortSignal) => Promise<T>,
-): Promise<T> {
-  const controller = new AbortController();
-  if (callerSignal?.aborted) {
-    controller.abort(callerSignal.reason);
-  }
-  const onCallerAbort = (): void => {
-    controller.abort(callerSignal?.reason);
-  };
-  callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
-  const safeTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : DEFAULT_TOOLS_BATTERY_TIMEOUT_MS;
-  const timer = setTimeout(() => {
-    controller.abort(new DOMException(`Battery call timed out after ${safeTimeoutMs}ms`, 'TimeoutError'));
-  }, safeTimeoutMs);
-  unrefTimer(timer);
-  try {
-    return await fn(controller.signal);
-  } finally {
-    clearTimeout(timer);
-    callerSignal?.removeEventListener('abort', onCallerAbort);
-  }
 }

@@ -55,7 +55,7 @@ import {
 import { JobsHere } from './cluster-jobs-here.ts';
 import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
 import { startedFrom, stepReadTexts, stepStartedFrom, type StartedFrom } from './cluster-started-from.ts';
-import { callNameOf, postToWorker, stopThere } from './cluster-worker-http.ts';
+import { callNameOf, isThere, postToWorker, stopThere } from './cluster-worker-http.ts';
 import { machineName } from './mesh-asker.ts';
 import type { CutOffWork, JobSessions } from './cut-off-work.ts';
 import type {
@@ -580,6 +580,15 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     if (!canReach(nodeId) && svc.group.listMembers().some((m) => m.nodeId === nodeId && !m.revoked)) await orAborted(svc.lookForPeer(nodeId), signal);
   };
 
+  /** Asks machines that have not been heard of for a while whether they are there. Those with an access token say nothing by themselves. */
+  const lookForSilent = async (svc: ClusterService, isMeant: (nodeId: string) => boolean, signal?: AbortSignal): Promise<void> => {
+    const silent = svc.coordinator.listNodes().filter(({ id, online, draining, endpoint }) => !online && !draining && endpoint && isMeant(id));
+    await Promise.all(silent.map(async ({ id }) => {
+      const find = (): ClusterNodeRecord | undefined => svc.coordinator.listNodes().find((node) => node.id === id);
+      if (await isThere(find, signal)) svc.coordinator.heartbeat(id);
+    }));
+  };
+
   /** The machines that can take a job now, the one to take first at the front. */
   const nodesForJob = (
     svc: ClusterService,
@@ -1050,9 +1059,16 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       if (namedId === svc.group.nodeId) return null;
       if (namedId && excludeNodeIds.includes(namedId)) return null;
       if (namedId) await untilLinked(svc, namedId, canReach, signal);
+      const isByHand = (nodeId: string): boolean => workerTokenOf(clusterRt, nodeId) !== null;
+      if (namedId) await lookForSilent(svc, (id) => id === namedId && isByHand(id), signal);
       const whyNone = namedId && whyNotFree(svc, namedId, canReach);
       if (whyNone) return { whyNone };
-      const nodeIds = namedId ? [namedId] : nodesForJob(svc, canReach, placement.requiredCapabilities, excludeNodeIds);
+      const free = (): readonly string[] => nodesForJob(svc, canReach, placement.requiredCapabilities, excludeNodeIds);
+      let nodeIds = namedId ? [namedId] : free();
+      if (nodeIds.length === 0) {
+        await lookForSilent(svc, isByHand, signal);
+        nodeIds = free();
+      }
       const projects = getDaemon().sink.listProjects();
       const project = context?.projectId ? projects.find((p) => p.id === context.projectId) : projects.length === 1 ? projects[0] : undefined;
       if (!project) return null;

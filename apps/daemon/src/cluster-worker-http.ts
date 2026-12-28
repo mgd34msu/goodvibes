@@ -14,6 +14,9 @@ import {
 
 type SendRequest = ReturnType<typeof requestsToOther>;
 
+/** How long a machine may take to say that it is there, before the step goes elsewhere. */
+const THERE_WITHIN_MS = 5_000;
+
 /** Asked before every request: its address can be corrected, and it can be removed, while a call to it is under way. */
 type FindNode = () => ClusterNodeRecord | undefined;
 
@@ -50,6 +53,18 @@ function lineTo(find: FindNode): SendRequest {
       throw err;
     }
   };
+}
+
+/** Whether that machine is there. One that was entered by hand doesn't say so by itself. */
+export async function isThere(find: FindNode, signal: AbortSignal | undefined): Promise<boolean> {
+  const limit = AbortSignal.timeout(THERE_WITHIN_MS);
+  try {
+    const { ok, body } = await lineTo(find)('/health', { signal: signal ? AbortSignal.any([signal, limit]) : limit });
+    await body?.cancel();
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 /**

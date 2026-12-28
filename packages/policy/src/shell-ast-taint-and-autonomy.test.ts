@@ -5114,9 +5114,12 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         [{ args: ['--password', word, 'shop'] }, { args: ['--password', '[REDACTED]', 'shop'] }],
         [{ command: 'curl', args: ['-u', `dan:${word}`] }, { command: 'curl', args: ['-u', 'dan:[REDACTED]'] }],
         [{ headers: [['Accept', 'text/html'], ['Authorization', word]] }, { headers: [['Accept', 'text/html'], ['Authorization', '[REDACTED]']] }],
+        [{ command: `echo ${word} | sudo -S ./run.sh` }, { command: 'echo [REDACTED] | sudo -S ./run.sh' }],
+        [{ edits: [{ target: 'a', replace_base64: Buffer.from(`const password = '${word}'\n`).toString('base64') }] }, { edits: [{ target: 'a', replace_base64: Buffer.from("const password = '[REDACTED]'\n").toString('base64') }] }],
         // What a shell runs stays in its sight
         [{ command: `mysql --password "${word}$(./run.sh)"` }, { command: 'mysql --password "[REDACTED]$(./run.sh)"' }],
         [{ command: `bash -c "mysql -p${word}\\$(./run.sh);./stop.sh"` }, { command: 'bash -c "mysql -p[REDACTED]\\$(./run.sh);./stop.sh"' }],
+        [{ args: ['bash', '-c', `mysql -p"${word}";./run.sh`] }, { args: ['bash', '-c', 'mysql -p[REDACTED];./run.sh'] }],
       ]) {
         const shown = inputForModel(JSON.stringify(raw), []);
         expect(shown?.holdsSecret()).toBe(false);

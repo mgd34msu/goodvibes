@@ -352,7 +352,33 @@ export function helperList(
   missing: ReadonlyArray<Pick<SharedCover, 'path' | 'root'>> = [],
   canMake = true,
 ): HelperList {
-  const toClose = new Set(closed);
+  const standIns = watched.flatMap(({ seenAt, target, standIn }) => (standIn ? [{ seenAt, target, path: standIn.path }] : []));
+  const given = [...standIns.flatMap(({ seenAt, target, path }) => [seenAt, target, path]), ...closed];
+  let made = madeOf.get(mounts);
+  if (!made || made.given.length !== given.length || !made.given.every((path, i) => path === given[i])) {
+    made = { given, ...stepsFor(mounts, new Set(closed), standIns) };
+    madeOf.set(mounts, made);
+  }
+  const system = ['/opt', '/etc'].flatMap((path) => {
+    const source = realPathOf(path);
+    return source === null ? [] : ['ro', real(source), path];
+  });
+  const first = listText([
+    ...watchedParts(watched, canMake),
+    ...shared.flatMap(({ path, root, isReadable, isFree }) => [isFree ? 'first' : isReadable ? 'fixed' : 'hidden', root, path]),
+    ...missing.flatMap(({ path, root }) => ['missing', root, path]),
+  ]);
+  return { text: `${first}${listText(['devices', '', '', ...system])}${made.steps}${made.last}`, watching: Buffer.byteLength(first) };
+}
+
+/** The parts of the list that only depend on this. `StandInFolders` returns the same mounts again when nothing has changed. */
+const madeOf = new WeakMap<readonly Mount[], { readonly given: readonly string[]; readonly steps: string; readonly last: string }>();
+
+function stepsFor(
+  mounts: readonly Mount[],
+  toClose: Set<string>,
+  watched: ReadonlyArray<{ readonly seenAt: string; readonly target: string; readonly path: string }>,
+): { readonly steps: string; readonly last: string } {
   const aboveOthers = new Set<string>();
   for (const { path } of mounts) {
     for (let cut = path.lastIndexOf('/'); cut > 0; cut = path.lastIndexOf('/', cut - 1)) {
@@ -363,8 +389,8 @@ export function helperList(
   }
   // What goes into a folder of the command's own is told by name, and all of it together: the helper opens that folder and the real
   // one only once. The mounts come by depth, so the folder itself is there by then. Not among them are others of these folders.
-  const own = new Map(watched.flatMap(({ seenAt, target, standIn }) => (standIn ? [[seenAt, { target, entries: [] as string[] }] as const] : [])));
-  const standIns = new Set(watched.flatMap(({ standIn }) => standIn?.path ?? []));
+  const own = new Map(watched.map(({ seenAt, target }) => [seenAt, { target, entries: [] as string[] }] as const));
+  const standIns = new Set(watched.map(({ path }) => path));
   const steps: (string | readonly string[])[] = [];
   for (const { kind, source, path } of mounts) {
     if (kind === 'symlink') {
@@ -386,17 +412,7 @@ export function helperList(
     if (entries.length === 0) steps.push(`in\0${real(target)}\0${above}\0`, entries);
     entries.push(`${how}\0${source === `${target}/${name}` ? '' : from}\0${name}\0`);
   }
-  const system = ['/opt', '/etc'].flatMap((path) => {
-    const source = realPathOf(path);
-    return source === null ? [] : ['ro', real(source), path];
-  });
-  const first = listText([
-    ...watchedParts(watched, canMake),
-    ...shared.flatMap(({ path, root, isReadable, isFree }) => [isFree ? 'first' : isReadable ? 'fixed' : 'hidden', root, path]),
-    ...missing.flatMap(({ path, root }) => ['missing', root, path]),
-  ]);
-  const last = listText([...toClose].flatMap((path) => ['closed', '', path]));
-  return { text: `${first}${listText(['devices', '', '', ...system])}${steps.flat().join('')}${last}`, watching: Buffer.byteLength(first) };
+  return { steps: steps.flat().join(''), last: listText([...toClose].flatMap((path) => ['closed', '', path])) };
 }
 
 /**
@@ -431,10 +447,15 @@ export const variableArgs = (variables: Readonly<Record<string, string>>): reado
 export interface EarlyStart {
   /** What starts it. */
   readonly cmd: readonly string[];
+  /** The file with the list of this command's mounts, which the next command for the same places has again. */
+  readonly list: string;
   /** What to write to its input then: what this command has had, for the next one to find the same ready. */
   readonly begin: Uint8Array;
-  /** The same once there is a command, which gets these variables. The command itself has no input. */
-  readonly tell: (env: Readonly<Record<string, string>>) => Uint8Array;
+  /**
+   * The same once there is a command, which gets these variables. The command itself has no input. When nothing in the sandbox runs
+   * any more, `lastWord` stands behind all that was written to both outputs, and behind that the exit code in three digits.
+   */
+  readonly tell: (env: Readonly<Record<string, string>>, lastWord: string) => Uint8Array;
 }
 
 /** What the helper in Perl reads from its input: how long it is, and then all of it. */
@@ -466,10 +487,11 @@ export function helperStart(
     cmd: [...before, ...variableArgs(variables), ...args.before, listed, watching, HOST_FOLDER, cwd, numbers, filter, program, ...argv],
     early: language === 'bun' ? undefined : {
       cmd: [...before, ...args.before, '', '0', HOST_FOLDER, '/', numbers, '', program],
+      list: listed,
       begin: told([listed]),
-      tell: (env) => {
+      tell: (env, lastWord) => {
         const all = Object.entries({ ...env, ...variables });
-        return told([listed, watching, cwd, filter, String(all.length), ...all.flat(), ...argv]);
+        return told([listed, watching, cwd, lastWord, filter,String(all.length), ...all.flat(), ...argv]);
       },
     },
   };

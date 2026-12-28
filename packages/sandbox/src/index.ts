@@ -278,7 +278,7 @@ export {
 } from './messages.ts';
 export { amountText, JoinedOutput, LongOutput, newLinesIn, shownOutput, shownParts, startSizeOf, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
 export { readOn, type RestOfStream } from './left-running.ts';
-export { overSsh } from './long-command.ts';
+export { LONGEST_ARGUMENT_BYTES, overSsh } from './long-command.ts';
 export { listenForPushes } from './git-pushes.ts';
 export type { GitPush } from './git-reports.ts';
 export { endCommand } from './ending-commands.ts';

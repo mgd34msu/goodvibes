@@ -105,7 +105,10 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
     this.attemptHere(async () => {
       const { defaultTimeZone } = await this.client.call<ScheduleList>('schedules.list', {});
       this.defaultTimeZone = defaultTimeZone;
-      if (!this.draft.timeZone && defaultTimeZone) this.change({ timeZone: defaultTimeZone });
+      if (this.draft.timeZone || !defaultTimeZone) return;
+      // Without `change`, which would close the field that is typed in by now.
+      this.draft = { ...this.draft, timeZone: defaultTimeZone };
+      this.renderNow();
     });
   }
 

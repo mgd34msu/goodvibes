@@ -137,7 +137,6 @@ import {
   localThread,
   mailSaysInSteps,
   referenceTo,
-  whatMailSays,
   type MailThread,
 } from './answered-mail.ts';
 import {
@@ -1672,7 +1671,7 @@ export class EmailService {
     for (;;) {
       const now = this.headOf(id ?? repliesTo ?? '');
       if (now && (id === undefined || now.folder === 'drafts')) return {};
-      const folder = this.folderOfSame(typed, had);
+      const folder = await this.folderOfSame(typed, had);
       if (folder) return folder === 'sent' ? { isSent: true } : { isSaved: true };
       const isConnected = this.accounts.getAccount(typed.accountId ?? '') !== null;
       try {
@@ -1687,19 +1686,24 @@ export class EmailService {
   }
 
   /** Where there is a mail that was sent or saved later than the draft and says the same, with the same files. */
-  private folderOfSame(
+  private async folderOfSame(
     { toAddr, subject, body, draftSavedAt = 0, takenOff = [] }: TypedMail, had: readonly NamedFile[],
-  ): string | undefined {
+  ): Promise<string | undefined> {
     const fileIds = had.map((file) => file.id).filter((id) => !takenOff.includes(id) && this.fileOrCopy(id) !== null);
-    return this.db.query<{ folder: string; to: string; body: string }, [string, number, string]>(
-      `SELECT folder, to_addr AS "to", ${WHOLE_TEXT} AS body FROM mod_emails m
+    const mails = this.db.query<StoredText & { readonly folder: string; readonly to: string }, [string, number, string]>(
+      `SELECT folder, to_addr AS "to", body, text_rest FROM mod_emails m
        WHERE folder IN ('drafts', 'sent') AND subject = ? AND received_at >= ? AND NOT EXISTS (
          SELECT 1 FROM json_each(?) wanted WHERE NOT EXISTS (
            SELECT 1 FROM mod_email_attachments a WHERE a.email_id = m.id AND wanted.value IN (a.id, a.copy_of)
          )
        ) ORDER BY folder DESC`,
-    ).all(subject.trim(), draftSavedAt, JSON.stringify(fileIds))
-      .find((mail) => (mail.folder === 'sent' || mail.to === toAddr.trim()) && whatMailSays(mail.to, mail.body) === whatMailSays(toAddr, body))?.folder;
+    ).all(subject.trim(), draftSavedAt, JSON.stringify(fileIds)).filter(({ folder, to }) => folder === 'sent' || to === toAddr.trim());
+    if (mails.length === 0) return undefined;
+    const typed = await doInSteps(mailSaysInSteps(toAddr, body));
+    for (const { folder, to, ...text } of mails) {
+      if (await doInSteps(mailSaysInSteps(to, await this.longTexts.read(text))) === typed) return folder;
+    }
+    return undefined;
   }
 
   private async addressOf(accountId: string | undefined): Promise<string | undefined> {

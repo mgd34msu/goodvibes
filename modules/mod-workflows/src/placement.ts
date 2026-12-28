@@ -116,9 +116,14 @@ export function isRemoteWorkerDisconnectError(err: unknown): boolean {
   return rec.code === 'WORKER_DISCONNECTED' || rec.name === 'RemoteWorkerDisconnectedError';
 }
 
-/** The step had begun where it was lost, so it may be done in part or in full. It is not tried again. */
-export function isStepLostError(err: unknown): boolean {
-  return err instanceof Error && (('code' in err && err.code === 'REMOTE_STEP_LOST') || err.message === MAY_HAVE_BEEN_DONE);
+/**
+ * Whether a step fails although it has tries left: it had begun where it was lost, so it may be done in part or in full, or
+ * GoodVibes ended each time it was at work on it.
+ */
+export function isNotTriedAgain(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const code = 'code' in err ? err.code : undefined;
+  return code === 'REMOTE_STEP_LOST' || code === 'STEP_GIVEN_UP' || err.message === MAY_HAVE_BEEN_DONE;
 }
 
 export interface ExecutedPlacedStepOutcome {

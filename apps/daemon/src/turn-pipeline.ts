@@ -91,7 +91,7 @@ import {
   stepCallStorage,
   writeSessionCeiling,
 } from './auth-principals.ts';
-import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
+import { GO_ON_AFTER_RESTART, lastReplyText, leftOff, StepGivenUpError } from './after-restart.ts';
 import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
 import { isReadOnlySession } from './command-folder.ts';
 import type { CallsOfTurn } from './calls-to-servers.ts';
@@ -3087,8 +3087,15 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       }
       if (stillToCome) return;
       try {
-        const cutOffCall = lastReply && daemon.workflowCalls.tellCutOff(sess.id);
-        engine.sendMessage(sess.id, lastReply ? [GO_ON_AFTER_RESTART, cutOffCall].filter(Boolean).join('\n\n') : fullPrompt, { explicitOwnerTurn: false });
+        if (!lastReply) {
+          engine.sendMessage(sess.id, fullPrompt, { explicitOwnerTurn: false });
+          return;
+        }
+        const refusal = cutOffWork.takeUp(sess.id, (continuation) => {
+          const cutOffCall = daemon.workflowCalls.tellCutOff(sess.id);
+          engine.sendMessage(sess.id, [GO_ON_AFTER_RESTART, cutOffCall].filter(Boolean).join('\n\n'), { explicitOwnerTurn: false, continuation });
+        });
+        if (refusal !== undefined) throw new StepGivenUpError(refusal);
       } catch (err) {
         if (!settled) {
           settled = true;

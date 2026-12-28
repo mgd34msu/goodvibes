@@ -48,7 +48,7 @@ export function RemoteAccess({ client, call, isConnected, changes, addressChange
         <>
           <PairDevice client={client} call={call} onNotify={onNotify} />
           <PairedDevices client={client} call={call} list={list} onNotify={onNotify} />
-          <Passkeys {...shared} devices={devices.map(({ id }) => id).join()} />
+          <Passkeys {...shared} isPaired={list.isOnlyOwn} devices={devices.map(({ id }) => id).join()} />
           <RelayAccess {...shared} devices={devices} />
         </>
       )}

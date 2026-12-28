@@ -1,7 +1,7 @@
 /** Drafts in a mailbox on an IMAP server: they are put there, looked for and deleted over one connection. */
 import { parseHeaderBlock, refusedByServer, type ImapMailbox } from './imap.ts';
 import { parseImapSelectMetadata, parseListedMailboxes, parseSearchedUids, parseSpecialUseMailboxes, quoteImapString } from './imap-protocol.ts';
-import { linesOf, signIn, type ImapAnswer, type ImapSession } from './imap-session.ts';
+import { createFolder, DRAFTS, findFolder, linesOf, signIn, type ImapAnswer, type ImapSession } from './imap-session.ts';
 import type { ComposedMail } from './mime.ts';
 
 /** What a server calls a mail in one of its folders. */
@@ -41,9 +41,15 @@ export class DraftsOnServer {
     return this.list ??= this.tell('LIST "" "*"');
   }
 
-  /** The name of the folder for drafts. */
+  /** The name of the folder for drafts, which is made when there is none yet. */
   async folder(): Promise<string> {
-    return parseSpecialUseMailboxes(linesOf(await this.listed())).drafts ?? 'Drafts';
+    const listed = await this.listed();
+    // Without the list nothing says that it is missing.
+    if (!listed.isOk) return DRAFTS.madeAs;
+    const found = await findFolder(this.session, listed, DRAFTS);
+    if (found !== undefined) return found;
+    this.list = undefined;
+    return createFolder(this.session, DRAFTS);
   }
 
   /** Puts a draft into a folder, and says its number there. */

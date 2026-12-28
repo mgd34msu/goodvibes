@@ -25,6 +25,8 @@ export const EVER: Stretch = { fromMs: -8_640_000_000_000_000, toMs: 8_640_000_0
 export interface NotRead {
   readonly calendar: string;
   readonly problem: string;
+  /** What it had in that time until then is here. */
+  readonly since?: number | undefined;
 }
 
 /** A calendar stores an all-day event by its date, which begins up to a day off the time the other side counts with. */

@@ -8,7 +8,7 @@ import { openFolder, openInPlace, writeAllSync, type HeldFolder } from './held-f
 import { KeptWorktree } from './kept-worktree.ts';
 import { isInOneOf, isPathAtOrInside, isStandInContentPath } from './paths.ts';
 import { FolderRights, giveBackMode, isRefused, openForOwner, OWNER, setMode } from './rights.ts';
-import { hasChanged, submoduleNow, worktreesOf, type GitFolder, type Submodule, type SubmoduleThen } from './worktree-git.ts';
+import { hasChanged, oncePerList, submoduleNow, worktreesOf, type GitFolder, type Submodule, type SubmoduleThen } from './worktree-git.ts';
 
 /**
  * The worktrees of a repository, where nobody can decide for each call of a command what it may do with them: on macOS, on
@@ -287,6 +287,13 @@ interface Noted {
   readonly leftWrong: readonly string[] | null;
 }
 
+/** The submodules that have no worktrees, with the folders above them, and the others. */
+const inSubmodules = oncePerList((submodules) => {
+  const isWithout = ({ folders, mode }: Submodule): boolean => !folders.includes('worktrees') && (mode & OWNER) === OWNER;
+  const without = submodules.filter(isWithout);
+  return { without, others: submodules.filter((git) => !isWithout(git)), above: new Set(without.map(({ path }) => dirname(path))) };
+});
+
 export class WorktreeCheck {
   /** Those of the commands that run, and of others after which something could not be put right yet. */
   private static readonly open = new Set<WorktreeCheck>();
@@ -342,11 +349,16 @@ export class WorktreeCheck {
     }
   }
 
+  /** Whether something has changed in this submodule when it was last looked at. */
+  hasSeenChange(git: Submodule): boolean {
+    return !this.submodules.has(git);
+  }
+
   /** The worktrees of these repositories. `own` are the ones the command works in, and `reach` says what else it can change. */
   static worktreesIn(repositories: readonly GitFolder[], submodules: readonly Submodule[], own: ReadonlySet<string>, reach: Reach): Worktrees {
     const mayWrite = mayWriteTo(reach);
-    const isWithout = ({ folders, mode }: Submodule): boolean => !folders.includes('worktrees') && (mode & OWNER) === OWNER;
-    const folders = [...repositories, ...submodules.filter((git) => !isWithout(git))].map(worktreesOf);
+    const { without, others: withWorktrees, above } = inSubmodules(submodules);
+    const folders = [...repositories, ...withWorktrees].map(worktreesOf);
     const isHere = new Set(WorktreeCheck.open.size === 0 ? [] : [...repositories, ...submodules].map(({ path }) => path));
     const others = [...WorktreeCheck.open].filter((check) => check.folders.some((folder) => isHere.has(dirname(folder))) || [...check.submodules].some(({ path }) => isHere.has(path)));
     for (const check of others) {
@@ -355,11 +367,8 @@ export class WorktreeCheck {
       else check.findChanged();
     }
     const rights = new FolderRights(others.map((check) => check.worktrees.rights));
-    const without = submodules.filter(isWithout);
-    for (const { path, mode } of without) {
-      rights.noteAs(path, mode);
-      rights.note(dirname(path));
-    }
+    for (const { path, mode } of without) rights.noteAs(path, mode);
+    for (const path of above) rights.note(path);
     const all = folders.flatMap((parent) => {
       rights.note(parent);
       return (orNull(() => rights.use(parent, () => readdirSync(parent), true)) ?? []).flatMap((id): readonly KnownWorktree[] => {

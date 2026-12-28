@@ -44,6 +44,7 @@ export {
   removeTreeSync,
   syncDirectoryBestEffort,
   verifyHomeCustody,
+  writeFileAside,
   writeFileAtomic,
 } from './fs-safety.ts';
 export { carryOver, carryWhole } from './carry-over.ts';

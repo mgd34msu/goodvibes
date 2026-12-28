@@ -475,6 +475,61 @@ describe('mod-payments governed agent tools', () => {
     }
   });
 
+  test('the limits count another currency at the rate of the day, and without a rate only what the user confirms is bought, also at YOLO', async () => {
+    const db = new Database(':memory:');
+    const user = makeHost({ yolo: 'yolo' }, 1);
+    const day = (daysAgo: number): string => new Date(Date.now() - daysAgo * 24 * 60 * 60_000).toISOString().slice(0, 10);
+    let from = day(1);
+    let asked = 0;
+    let handle: PaymentsRuntimeHandle | null = null;
+    const mod = createPaymentsModule(db, {
+      purchaseHost: user.host,
+      cardSecrets: memorySecrets(),
+      resolveEntryTransport: () => 'local-webui',
+      isKnownSession: (sid) => sid === 'yolo',
+      onReady: (h) => { handle = h; },
+      readExchangeRates: async () => {
+        asked += 1;
+        return `<Cube><Cube time='${from}'><Cube currency='USD' rate='1.25'/><Cube currency='GBP' rate='0.8'/></Cube></Cube>`;
+      },
+    });
+    const harness = makeHarness();
+
+    try {
+      await mod.setup(harness.ctx);
+      const { store } = handle! as PaymentsRuntimeHandle;
+      const card = store.registerProfile({ label: 'Card', brand: 'Visa', last4: '3333', expMonth: 11, expYear: 2099, spendLimitUsd: 100 });
+      const buy = (summary: string, totalMinor: number, currency: string) => harness.callTool('payments_window_open', {
+        profileId: card.id, merchantName: 'Acme', merchantDomain: 'shop.acme.test', summary, totalMinor, currency,
+      }, 'yolo');
+
+      // One pound is 1.5625 dollars
+      const lamp = buy('Lamp', 4_000, 'GBP');
+      expect((await user.nextQuestion()).text).toContain('Total £40.00 (about $62.50), card •••• 3333. If you don\'t answer by 10:10, the agent buys it by itself.');
+      expect(JSON.parse((await lamp).output)).toMatchObject({ state: 'approved', amountUsd: 62.5 });
+      expect(await buy('Desk', 4_000, 'EUR')).toEqual({ output: expect.stringContaining('With $62.50 for open purchases, another $50.00 would go over the limit'), isError: true });
+
+      const vase = buy('Vase', 900_000, 'TWD');
+      const withoutRate = await user.nextQuestion();
+      expect(withoutRate.text).toContain('Total TWD 9000.00, card •••• 3333. There is no exchange rate for TWD, so your limits don\'t count this purchase. It is only bought if you confirm it by 10:10.');
+      user.answer(withoutRate.windowId, 'confirmed');
+      expect(JSON.parse((await vase).output)).toMatchObject({ state: 'approved', amountUsd: 0 });
+      expect(asked).toBe(1);
+
+      // Those of a week ago no longer count
+      from = day(8);
+      db.exec('UPDATE mod_payment_exchange_rates SET read_at = 0');
+      const cup = buy('Cup', 500, 'EUR');
+      const outdated = await user.nextQuestion();
+      expect(outdated.text).toContain('There is no exchange rate for EUR');
+      user.answer(outdated.windowId, 'declined');
+      expect((await cup).isError).toBe(true);
+    } finally {
+      await mod.dispose?.();
+      db.close();
+    }
+  });
+
   test('a limit for a shop that is changed or deleted counts for a purchase that waits already', async () => {
     const db = new Database(':memory:');
     const user = makeHost({ yolo: 'yolo' }, 600_000);

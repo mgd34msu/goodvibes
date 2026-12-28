@@ -3,9 +3,10 @@
  * What GoodVibes doesn't know in the file stays as it was written.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type { ConnectionFormat } from '@goodvibes/contracts/connections';
-import { assertSafeServiceBaseUrl, CloudAddressError, isCloudMetadataHost, writeFileAtomic } from '@goodvibes/sandbox';
+import { assertSafeServiceBaseUrl, CloudAddressError, isCloudMetadataHost, writeFileAside } from '@goodvibes/sandbox';
 import { BUILTIN_PROVIDER_MAP, type BuiltinProviderSpec } from './provider-catalog.ts';
 import { asRecord } from './wire-shared.ts';
 
@@ -220,10 +221,31 @@ export interface ConnectionChange {
   readonly unchecked?: UncheckedAddress | undefined;
 }
 
-/** Puts a connection into the file and returns its id. `isTaken` knows the names that are in use elsewhere. */
-export function writeConnection(path: string, change: ConnectionChange, isTaken: (id: string) => boolean): string {
-  const read = readFile(path);
-  const list = read?.list ?? [];
+export interface WrittenConnection {
+  readonly id: string;
+  /** Puts it back as it was, for when its key can't be stored. */
+  readonly undo: () => Promise<void>;
+}
+
+/** Puts a connection into the file. `isTaken` knows the names that are in use elsewhere. */
+export async function writeConnection(path: string, change: ConnectionChange, isTaken: (id: string) => boolean): Promise<WrittenConnection> {
+  const { id, before } = await changeFile(path, (read) => connectionAdded(read?.list ?? [], change, isTaken));
+  return {
+    id,
+    undo: () => changeFile(path, (read) => {
+      const list = read?.list ?? [];
+      const at = readEntries(list).findIndex((entry) => entry.id === id);
+      if (at < 0) return { result: undefined };
+      return { list: before === undefined ? list.filter((_, index) => index !== at) : list.map((item, index) => (index === at ? before : item)), result: undefined };
+    }),
+  };
+}
+
+function connectionAdded(
+  list: readonly unknown[],
+  change: ConnectionChange,
+  isTaken: (id: string) => boolean,
+): ChangedList<{ readonly id: string; readonly before: unknown }> {
   const entries = readEntries(list);
   const index = change.id === undefined ? -1 : entries.findIndex(({ id }) => id === change.id);
   if (change.id !== undefined && index < 0) throw new Error('This connection is no longer there.');
@@ -250,53 +272,59 @@ export function writeConnection(path: string, change: ConnectionChange, isTaken:
     ...models,
     ...(change.unchecked ? { unchecked: change.unchecked } : {}),
   };
-  save(path, read, index < 0 ? [...list, next] : list.map((item, at) => (at === index ? next : item)));
-  return id;
-}
-
-/** Names the stored key of a connection in the file, when there is one. Up to 4.4 it is only found by that name. */
-export function nameStoredKey(path: string, id: string, isStored: (keyName: string) => boolean): void {
-  const read = readFile(path);
-  const entries = read ? readEntries(read.list) : [];
-  const index = entries.findIndex((entry) => entry.id === id);
-  const raw = asRecord(read?.list[index]);
-  if (!read || !raw) return;
-  const keyName = connectionKeyName(id);
-  if (text(raw['apiKeyEnv']) === keyName || !isStored(keyName)) return;
-  save(path, read, read.list.map((item, at) => (at === index ? { ...raw, apiKeyEnv: keyName } : item)));
-}
-
-/** Takes a connection out of the file. Returns what was there. */
-export function removeConnection(path: string, id: string): ConnectionEntry | undefined {
-  const read = readFile(path);
-  if (!read) return undefined;
-  const entries = readEntries(read.list);
-  const index = entries.findIndex((entry) => entry.id === id);
-  if (index < 0) return undefined;
-  save(path, read, read.list.filter((_, at) => at !== index));
-  return entries[index];
-}
-
-/** Puts the file back as it is now, for when the key of a connection can't be stored. */
-export function connectionsAsNow(path: string): () => void {
-  const read = readFile(path);
-  return () => {
-    if (read) put(path, read, read.text);
-    else rmSync(path, { force: true });
+  return {
+    list: index < 0 ? [...list, next] : list.map((item, at) => (at === index ? next : item)),
+    result: { id, before: list[index] },
   };
 }
 
-function save(path: string, read: ReadFile | undefined, list: readonly unknown[]): void {
-  const root = Array.isArray(read?.root) ? list : { ...asRecord(read?.root), providers: list };
-  const indent = /^([\t ]+)\S/m.exec(read?.text ?? '')?.[1] ?? '  ';
-  put(path, read, `${JSON.stringify(root, null, indent)}\n`);
+/** Names the stored key of a connection in the file, when there is one. Up to 4.4 it is only found by that name. */
+export function nameStoredKey(path: string, id: string, isStored: (keyName: string) => boolean): Promise<void> {
+  return changeFile(path, (read) => {
+    const entries = read ? readEntries(read.list) : [];
+    const index = entries.findIndex((entry) => entry.id === id);
+    const raw = asRecord(read?.list[index]);
+    const keyName = connectionKeyName(id);
+    if (!read || !raw || text(raw['apiKeyEnv']) === keyName || !isStored(keyName)) return { result: undefined };
+    return { list: read.list.map((item, at) => (at === index ? { ...raw, apiKeyEnv: keyName } : item)), result: undefined };
+  });
 }
 
-function put(path: string, read: ReadFile | undefined, written: string): void {
-  // A file that is linked to from elsewhere stays linked.
-  const target = read ? realpathSync(path) : path;
-  writeFileAtomic(target, written, {
-    mode: read ? statSync(target).mode & 0o777 : 0o600,
-    ensurePrivateParent: false,
+/** Takes a connection out of the file. Returns what was there. */
+export function removeConnection(path: string, id: string): Promise<ConnectionEntry | undefined> {
+  return changeFile(path, (read) => {
+    const entries = read ? readEntries(read.list) : [];
+    const index = entries.findIndex((entry) => entry.id === id);
+    if (!read || index < 0) return { result: undefined };
+    return { list: read.list.filter((_, at) => at !== index), result: entries[index] };
   });
+}
+
+interface ChangedList<T> {
+  /** Missing when the file stays as it is. */
+  readonly list?: readonly unknown[] | undefined;
+  readonly result: T;
+}
+
+/** Changes the list in the file. When somebody else changed the file before the new one was in its place, it is done anew. */
+async function changeFile<T>(path: string, change: (read: ReadFile | undefined) => ChangedList<T>): Promise<T> {
+  while (true) {
+    const read = readFile(path);
+    const { list, result } = change(read);
+    if (!list) return result;
+    const root = Array.isArray(read?.root) ? list : { ...asRecord(read?.root), providers: list };
+    const indent = /^([\t ]+)\S/m.exec(read?.text ?? '')?.[1] ?? '  ';
+    // A file that is linked to from elsewhere stays linked.
+    const target = read ? realpathSync(path) : path;
+    mkdirSync(dirname(target), { recursive: true });
+    let isPut = false;
+    await writeFileAside(target, `${JSON.stringify(root, null, indent)}\n`, {
+      mode: read ? statSync(target).mode & 0o777 : 0o600,
+      place: (put) => {
+        isPut = (existsSync(path) ? readFileSync(path, 'utf8') : undefined) === read?.text;
+        if (isPut) put();
+      },
+    });
+    if (isPut) return result;
+  }
 }

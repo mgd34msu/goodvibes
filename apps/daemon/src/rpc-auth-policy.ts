@@ -778,6 +778,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'stepup.credentials.remove': ADMIN_FORBIDDEN,
   'stepup.registration.begin': ADMIN_FORBIDDEN,
   'stepup.registration.complete': ADMIN_FORBIDDEN,
+  'stepup.registration.offer': OWNER_ONLY_FORBIDDEN,
   'stepup.requirement.admit': ADMIN_FORBIDDEN,
   'support.bundle': SCOPED_READ_FORBIDDEN,
   'tailscale.peers': SCOPED_READ_FORBIDDEN,

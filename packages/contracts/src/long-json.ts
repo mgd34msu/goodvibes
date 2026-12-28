@@ -144,14 +144,22 @@ export class JsonReader {
   /** What `JSON.parse` gives for all of it. */
   end(): unknown {
     const json = this.rest();
-    const whole = this.filled(JSON.parse(json));
+    const whole = this.filled(JSON.parse(json), this.texts.map((parts) => parts.join('')));
     return whole ? whole.value : JSON.parse(this.withoutMarks(json));
   }
 
-  /** The same, for a rest that is long too: `read` reads it in steps. */
-  async endInSteps(read: (json: string) => Promise<unknown>): Promise<unknown> {
+  /** The same, for a rest that is long too: `read` reads it in steps, and `pause` lets everything else go on. */
+  async endInSteps(read: (json: string) => Promise<unknown>, pause: () => Promise<void>): Promise<unknown> {
     const json = this.rest();
-    const whole = this.filled(await read(json));
+    const rest = await read(json);
+    // A text of many megabytes takes some milliseconds to put together, and as many again when it is first looked into
+    const texts: string[] = [];
+    for (const parts of this.texts) {
+      await pause();
+      texts.push(parts.join(''));
+    }
+    if (texts.length > 0) await pause();
+    const whole = this.filled(rest, texts);
     return whole ? whole.value : read(this.withoutMarks(json));
   }
 
@@ -166,9 +174,8 @@ export class JsonReader {
   }
 
   /** What was read of the rest, with the long texts in their places. Undefined when one of them is a name instead of a value. */
-  private filled(rest: unknown): { readonly value: unknown } | undefined {
-    if (this.texts.length === 0) return { value: rest };
-    const texts = this.texts.map((parts) => parts.join(''));
+  private filled(rest: unknown, texts: readonly string[]): { readonly value: unknown } | undefined {
+    if (texts.length === 0) return { value: rest };
     let left = texts.length;
     const withTexts = (value: string): string => {
       let at = value.indexOf(this.mark);

@@ -659,4 +659,6 @@ export interface CloudflareClientOptions {
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   /** Ends every request, also those under way. */
   readonly stop?: AbortSignal | undefined;
+  /** Told what each thing that is read or made is called. */
+  readonly onName?: ((id: string, name: string) => void) | undefined;
 }

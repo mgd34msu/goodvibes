@@ -8,6 +8,10 @@ export interface Purchase {
   readonly summary: string;
   readonly totalMinor: number;
   readonly currency: string;
+  /** What it counts toward the limits, in dollars. */
+  readonly amountUsd?: number | undefined;
+  /** Missing for dollars, and when there was no exchange rate. */
+  readonly fxRateToUsd?: number | undefined;
   readonly state: string;
   readonly createdAt: number;
   readonly expiresAt: number;
@@ -116,9 +120,13 @@ const clockTime = (at: number): string => new Date(at).toLocaleTimeString([], { 
 
 export const waitsForUser = ({ state }: Pick<Purchase, 'state'>): boolean => state === 'pending_approval';
 
-export function purchaseAmount({ totalMinor, currency }: Pick<Purchase, 'totalMinor' | 'currency'>): string {
+const DOLLARS = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+
+/** The total, and in dollars as well when the shop takes another currency. */
+export function purchaseAmount({ totalMinor, currency, amountUsd, fxRateToUsd }: Pick<Purchase, 'totalMinor' | 'currency' | 'amountUsd' | 'fxRateToUsd'>): string {
   const format = new Intl.NumberFormat('en-US', { style: 'currency', currency });
-  return format.format(totalMinor / 10 ** (format.resolvedOptions().maximumFractionDigits ?? 2));
+  const total = format.format(totalMinor / 10 ** (format.resolvedOptions().maximumFractionDigits ?? 2));
+  return currency !== 'USD' && fxRateToUsd !== undefined && amountUsd !== undefined ? `${total} (about ${DOLLARS.format(amountUsd)})` : total;
 }
 
 export function purchaseStateText({ state, unconfirmedPurchaseId }: Purchase): string {

@@ -1,6 +1,6 @@
 /** JSON that can be a whole conversation, many megabytes in one piece. It is read in steps, so that the thread is free in between. */
 import { JsonReader } from '@goodvibes/contracts/long-json';
-import { Pace } from './pace.ts';
+import { Pace, rest } from './pace.ts';
 
 /** Read at once, this takes a millisecond or two. */
 export const JSON_AT_ONCE_CHARS = 256 * 1024;
@@ -62,7 +62,7 @@ async function readJsonPieces(pieces: Iterable<string>, readRest: (json: string)
     reader.add(piece);
     if (pace.isDue()) await pace.rest();
   }
-  return reader.endInSteps(readRest);
+  return reader.endInSteps(readRest, rest);
 }
 
 /** For `JsonReader.endInSteps`: long lists and objects are taken apart, and `read` reads what is in them. */

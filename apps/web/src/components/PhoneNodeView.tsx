@@ -1,5 +1,6 @@
 /** The phone or other device this page is open on: GoodVibes as an app there, notifications, what the agent may do on it, and pairing another. */
 import { useEffect, useState } from 'react';
+import { mayCall } from '@goodvibes/contracts';
 import { getSharedPhoneNodeExecutor, type PhoneNodeExecutor } from '../lib/phone-node.ts';
 import { getSavedPushDeviceId, savePushDeviceId } from '../lib/push-client.ts';
 import { isRead } from '../lib/readings.ts';
@@ -9,6 +10,7 @@ import { AgentOnDevice } from './AgentOnDevice.tsx';
 import { DeviceNotifications } from './DeviceNotifications.tsx';
 import { PairDevice } from './PairDevice.tsx';
 import { PairedDevices, usePairedDevices, type PairedDeviceList } from './PairedDevices.tsx';
+import { Passkeys } from './Passkeys.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 import { ThisDevice } from './ThisDevice.tsx';
 
@@ -23,7 +25,8 @@ export function PhoneNodeView({ client, call, isConnected, changes, executor, is
   readonly executor?: PhoneNodeExecutor | undefined;
   readonly isPrimaryHost: boolean;
 }) {
-  const isEverythingHere = mayDoEverything(useRights());
+  const rights = useRights();
+  const isEverythingHere = mayDoEverything(rights);
   const list = usePairedDevices(client, isConnected && isEverythingHere, changes);
   const [savedId, setSavedId] = useState(() => getSavedPushDeviceId(client));
   useEffect(() => setSavedId(getSavedPushDeviceId(client)), [client]);
@@ -77,6 +80,10 @@ export function PhoneNodeView({ client, call, isConnected, changes, executor, is
           <div className="gv-dest-grid">
             <DeviceNotifications client={client} deviceId={deviceId} choice={list.isOnlyOwn ? [] : devices} onDevice={choose} onNotify={onNotify} />
             {mayPair && <PairDevice client={client} call={call} onNotify={onNotify} />}
+            {/* With full rights they are under Remote Access */}
+            {!isEverythingHere && mayCall(rights, 'stepup.credentials.list') && (
+              <Passkeys client={client} call={call} isConnected={isConnected} isPaired mayChoose={false} devices="" onNotify={onNotify} />
+            )}
           </div>
           {agent}
           {mayPair && <PairedDevices client={client} call={call} list={list} onNotify={onNotify} />}

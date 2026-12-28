@@ -1,11 +1,20 @@
 /** The person's own passkeys, and the keys other programs reach this computer's GoodVibes with, as both apps show and end them. */
 import type { ProgramRpcCall } from './program-models.ts';
+import type { PairedDevice } from './remote-access.ts';
 
 export interface Passkey {
   readonly credentialId: string;
   readonly label: string;
+  /** The paired device, or the program with a key of its own, that it was made on. It only counts there. */
+  readonly deviceId?: string | undefined;
   readonly createdAt?: number | undefined;
   readonly revokedAt?: number | undefined;
+}
+
+export interface PasskeyList {
+  readonly credentials: readonly Passkey[];
+  /** Whether there is one that counts for every device, also when this app gets only its own. A computer with an older GoodVibes doesn't say it. */
+  readonly hasOwnerPasskey?: boolean | undefined;
 }
 
 export interface AccessKey {
@@ -17,6 +26,9 @@ export interface AccessKey {
 
 export const PASSKEY_WORDS = {
   about: 'With one, a device can only change something here after you have confirmed it with your finger, your face or the PIN of that device.',
+  letMake: 'Let it make a passkey',
+  needsOne: 'Make a passkey first, then choose when it is asked for.',
+  needsOneThere: 'First make a passkey on the computer GoodVibes runs on, then choose when it is asked for. One made on a paired device only confirms what is changed from that device.',
 } as const;
 
 export const ACCESS_KEY_WORDS = {
@@ -33,10 +45,21 @@ export const sinceDay = (at: number): string => `since ${new Date(at).toLocaleDa
 export const aboutRemovingPasskey = ({ label }: Passkey): string => `"${label}" no longer confirms anything here. The browser it was made in may still offer it.`;
 export const aboutEndingAccessKey = ({ surface }: AccessKey, isReplaced: boolean): string => `${surface} is signed out at once${isReplaced ? ', until it is given the new key' : ''}.`;
 
-export const passkeysOf = ({ credentials }: { readonly credentials: readonly Passkey[] }): readonly Passkey[] => credentials.filter(({ revokedAt }) => !revokedAt);
+export const passkeysOf = ({ credentials }: PasskeyList): readonly Passkey[] => credentials.filter(({ revokedAt }) => !revokedAt);
+
+/** What stands behind its name. */
+export const passkeyLine = ({ createdAt, deviceId }: Passkey): string =>
+  [...(createdAt === undefined ? [] : [sinceDay(createdAt)]), ...(deviceId === undefined ? [] : ['made on a paired device'])].join(', ');
 
 export async function readPasskeys(call: ProgramRpcCall): Promise<readonly Passkey[]> {
-  return passkeysOf(await call('stepup.credentials.list', {}) as { readonly credentials: readonly Passkey[] });
+  return passkeysOf(await call('stepup.credentials.list', {}) as PasskeyList);
+}
+
+/** A paired device can make one only once it is let, or within half an hour after it was paired by the owner. */
+export async function letMakePasskey(call: ProgramRpcCall, { id, name, scopes }: Pick<PairedDevice, 'id' | 'name' | 'scopes'>): Promise<string> {
+  await call('stepup.registration.offer', { deviceId: id });
+  // One without full rights has no page for the other devices
+  return `"${name}" can make a passkey within the next half hour. Open GoodVibes on it, and there Places, ${scopes.includes('admin') ? 'Remote Access' : 'Phone'}.`;
 }
 
 export async function removePasskey(call: ProgramRpcCall, { credentialId, label }: Passkey): Promise<string> {

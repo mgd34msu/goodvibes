@@ -16,7 +16,13 @@ export interface BegunThing {
   readonly others?: readonly string[] | undefined;
   /** Cloudflare gave no clear answer, so it can be there, or come up yet. */
   readonly isUnclear?: boolean | undefined;
+  /** Of a key that GoodVibes used until it got another one, and that could not be deleted then. Two of these can have the same name. */
+  readonly earlierId?: string | undefined;
 }
+
+export type EarlierKey = BegunThing & { readonly earlierId: string };
+
+export const isEarlierKey = (thing: BegunThing): thing is EarlierKey => thing.earlierId !== undefined;
 
 /**
  * What GoodVibes began to make in an account and has in none of its records yet. It is noted before Cloudflare is asked for
@@ -32,7 +38,21 @@ export class BegunThings {
   ) {}
 
   all(kind: BegunKind): readonly BegunThing[] {
-    return this.store.readBegun().filter((thing) => thing.accountId === this.accountId && thing.kind === kind);
+    return this.store.readBegun().filter((thing) => thing.accountId === this.accountId && thing.kind === kind && !isEarlierKey(thing));
+  }
+
+  /** Keys of an earlier time that are still at Cloudflare. */
+  earlierKeys(): readonly EarlierKey[] {
+    return this.store.readBegun().filter(isEarlierKey).filter(({ accountId }) => accountId === this.accountId);
+  }
+
+  addEarlierKey(earlierId: string, name: string): void {
+    if (this.earlierKeys().some((key) => key.earlierId === earlierId)) return;
+    this.store.writeBegun([...this.store.readBegun(), { accountId: this.accountId, kind: 'key', name, earlierId }]);
+  }
+
+  dropEarlierKey(earlierId: string): void {
+    this.store.writeBegun(this.store.readBegun().filter((thing) => thing.earlierId !== earlierId));
   }
 
   unclear(kind: BegunKind): readonly BegunThing[] {
@@ -55,9 +75,13 @@ export class BegunThings {
     return true;
   }
 
+  private isIt(kind: BegunKind, name: string): (thing: BegunThing) => boolean {
+    return (thing) => thing.accountId === this.accountId && thing.kind === kind && thing.name === name && !isEarlierKey(thing);
+  }
+
   private mark(kind: BegunKind, name: string, isUnclear: boolean): void {
     const things = this.store.readBegun();
-    const isIt = (thing: BegunThing): boolean => thing.accountId === this.accountId && thing.kind === kind && thing.name === name;
+    const isIt = this.isIt(kind, name);
     if (!things.some((thing) => isIt(thing) && Boolean(thing.isUnclear) !== isUnclear)) return;
     this.store.writeBegun(things.map((thing) => {
       if (!isIt(thing)) return thing;
@@ -85,7 +109,8 @@ export class BegunThings {
   drop(kind: BegunKind, name: string, others: readonly string[] = []): void {
     if (others.some((id) => this.isLost(kind, { id, name }))) return;
     const things = this.store.readBegun();
-    const left = things.filter((thing) => !(thing.accountId === this.accountId && thing.kind === kind && thing.name === name));
+    const isIt = this.isIt(kind, name);
+    const left = things.filter((thing) => !isIt(thing));
     if (left.length < things.length) this.store.writeBegun(left);
   }
 
@@ -132,7 +157,8 @@ export async function cameUpSince<T extends { readonly id: string; readonly name
 }
 
 /** For a person. */
-export function describeBegun({ kind, name }: BegunThing): string {
+export function describeBegun({ kind, name, earlierId }: BegunThing): string {
+  if (earlierId !== undefined) return `An earlier key of GoodVibes, ${name}`;
   switch (kind) {
     case 'dns-record': return `The DNS record ${shownHostname(name)}`;
     case 'tunnel': return `The tunnel ${name}`;

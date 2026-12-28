@@ -572,6 +572,13 @@ export function computeModalFrameLayout(
   };
 }
 
+const escWidth = ({ escKey }: Pick<ModalOptions, 'escKey'>): number => (escKey === false ? 0 : keycapWidth('esc') + 2);
+
+/** How long the title of a window can be. A longer one is cut. */
+export const titleRoom = ({ l, r }: Pick<ModalFrameLayout, 'l' | 'r'>, options: Pick<ModalOptions, 'escKey'> = {}): number => (
+  Math.max(1, r - escWidth(options) - l - 2)
+);
+
 export function beginModal(screenW: number, screenH: number, options: ModalOptions): ModalFrame {
   const t = resolveKitTokens(options.tokens, options.isLight);
   const layout = computeModalFrameLayout(screenW, screenH, options);
@@ -589,11 +596,10 @@ export function beginModal(screenW: number, screenH: number, options: ModalOptio
     canvas.lines[h + 1]![q] = { ...createEmptyCell(), char: '▀', fg: t.backgroundPanel, bg: '', chrome: true };
   }
 
-  const escW = options.escKey === false ? 0 : keycapWidth('esc') + 2;
+  const escW = escWidth(options);
   let tx = l;
   tx = canvas.gradFg(tx, titleRow, '✦', capFrom, capTo);
-  const titleRoom = Math.max(1, r - escW - tx - 1);
-  tx = canvas.put(tx + 1, titleRow, clipText(options.title, titleRoom), { fg: t.text, bold: true });
+  tx = canvas.put(tx + 1, titleRow, clipText(options.title, titleRoom(layout, options)), { fg: t.text, bold: true });
   for (const crumb of options.crumbs ?? []) {
     if (tx + 4 > r - escW) break;
     canvas.put(tx + 1, titleRow, '›', { fg: t.textFaint });

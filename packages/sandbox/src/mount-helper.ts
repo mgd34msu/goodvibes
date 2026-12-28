@@ -425,7 +425,7 @@ sub make_devices {
 my %sources;
 sub attach_in {
   my ($of, $in, $kind, $source, $name) = @_;
-  my $tree = $source eq '' ? syscall($n{open_tree}, $of, $name, 0x88101) : syscall($n{open_tree}, $sources{$source} //= open_exactly($source), $itself, 0x89001);
+  my $tree = $kind eq 'link' ? syscall($n{open_tree}, -100, $source, 0x80101) : $source eq '' ? syscall($n{open_tree}, $of, $name, 0x88101) : syscall($n{open_tree}, $sources{$source} //= open_exactly($source), $itself, 0x89001);
   return 0 if $tree < 0;
   my $closed = pack 'Q4', 1, 0, 0, 0;
   my $is_done = ($kind !~ /^ro/ || syscall($n{mount_setattr}, $tree, $itself, 0x9000, $closed, 32) == 0) && syscall($n{move_mount}, $tree, $itself, $in, $name, 4) == 0;
@@ -438,6 +438,9 @@ sub attach_in {
 # they are on has changed since before they were made. Even a file that was replaced changes the folder it is in.
 # What the list begins with is in the top folder and the same for every command of a session, such as "/etc", and its "/tmp". That is
 # in its place already.
+#
+# A "tree" is a folder with all that goes into it, up to its "end": the modules of a repository, in which there can be thousands of
+# Git folders with something closed in each. It is made ready as a whole, and put in its place at once.
 my (@first, @ready, %ready);
 sub get_ready {
   my ($list) = @_;
@@ -450,7 +453,7 @@ sub get_ready {
   my $text = <$in>;
   chop $text;
   my @all = split /\0/, $text, -1;
-  my (%own, %is_own, @groups, $of_own, $is_first);
+  my (%own, %is_own, @groups, $of_own, $is_first, @wholes, $tree);
   my $on = sub { my ($path) = @_; $path =~ s{/[^/]*\z}{} until $mounts{$path} || $path eq ''; return $path };
   # What is on a disk of its own waits for the command: here it would keep that disk busy after the person has unmounted it.
   # The top one stays, and GoodVibes itself keeps the one that its folders are on.
@@ -461,7 +464,12 @@ sub get_ready {
   };
   while (@all) {
     my ($kind, $first, $second) = splice @all, 0, 3;
-    if ($kind eq 'own') { ($own{$second}, $is_own{$first}) = ($first, 1); $of_own //= $on->($first) }
+    if ($tree) {
+      $tree->{said} .= "\0$kind\0$first\0$second";
+      if ($kind eq 'end') { undef $tree } else { push @{$tree->{all}}, [$kind, $first, $second] }
+    }
+    elsif ($kind eq 'tree') { push @wholes, $tree = { of => $first, seen => $second, said => "\0tree\0$first\0$second", all => [] } }
+    elsif ($kind eq 'own') { ($own{$second}, $is_own{$first}) = ($first, 1); $of_own //= $on->($first) }
     elsif ($kind eq 'devices') { $is_first = 1 }
     elsif ($is_first &&= $kind =~ /\A(?:bind|ro)\z/ && $second =~ m{\A/[^/]+\z} && !$is_own{$first} && $stays->($first)) {
       mount_all("$kind-try", $first, $second);
@@ -481,17 +489,20 @@ sub get_ready {
   for (@groups) { $of_change{syscall($n{inotify_add_watch}, $changes, $_->{of}, 0x83000fc0)} = $_ }
   open my $now, '>', "$host/now";
   my @now = split / /, last_change("$host/now");
-  for my $group (grep { @{$_->{all}} } @groups) {
+  # The clock of the kernel goes on in steps. In the same one, a later change could look like the last.
+  # The real folder may be missing, and then it has to be missing still.
+  my $is_settled = sub {
+    my ($group, @paths) = @_;
+    @$group{'paths', 'changes'} = (\@paths, [map { known_of($_) } @paths]);
+    return !grep { my @last = unpack 'Q2 q4', $_; @last && ($last[4] > $now[4] || $last[4] == $now[4] && $last[5] >= $now[5]) } @{$group->{changes}};
+  };
+  for my $group (grep { defined $_->{own} && @{$_->{all}} } @groups) {
     my %from = map { $_->[1] => 1 } @{$group->{all}};
-    my @paths = (@$group{'own', 'of'}, grep { $_ ne '' && $_ ne "$host/null" && $_ ne "$host/empty" } keys %from);
-    my @changes = map { last_change($_) } @paths;
-    # The clock of the kernel goes on in steps. In the same one, a later change could look like the last.
-    # The real folder may be missing, and then it has to be missing still.
-    next if grep { my @last = split / /; @last && ($last[4] > $now[4] || $last[4] == $now[4] && $last[5] >= $now[5]) } @changes;
+    $is_settled->($group, @$group{'own', 'of'}, grep { $_ ne '' && $_ ne "$host/null" && $_ ne "$host/empty" } keys %from) or next;
     my $at = "$host/ready-" . @ready;
     mkdir $at, 0755;
     next if attach('bind', $group->{own}, $at) != 0;
-    @$group{'at', 'paths', 'changes'} = ($at, \@paths, \@changes);
+    $group->{at} = $at;
     my ($of, $to) = (open_exactly($group->{of}), open_exactly($at));
     # Before Linux 5.12, what is to be read-only is closed once it is there, and that goes by its path.
     my $is_there = sub {
@@ -502,6 +513,25 @@ sub get_ready {
     };
     if (grep { !$is_there->(@$_) } @{$group->{all}}) { drop_ready($group) } else { push @ready, $group }
     for ($of, $to) { syscall($n{close}, $_) if $_ >= 0 }
+  }
+  for my $group (grep { $stays->($_->{of}) } @wholes) {
+    # There can be too many of these folders to look at each again when the command comes. But it is told here when one changes.
+    my %folders = ($group->{of} => 1);
+    for (grep { ord $_->[2] == 47 } @{$group->{all}}) {
+      for (my $at = $group->{of} . substr $_->[2], length $group->{seen}; !$folders{$at}++;) { ($at) = cut($at) }
+    }
+    # Before Linux 5.11, a person can have 8,192 of these for everything, and the commands need them more.
+    next if keys %folders > 2000;
+    my $is_told = 1;
+    for (keys %folders) {
+      my $added = syscall($n{inotify_add_watch}, $changes, $_, 0x83000fc0);
+      if ($added >= 0) { $of_change{$added} = $group }
+      # What isn't there, or is a file: the folder above says so. Otherwise there are too many already.
+      else { $is_told &&= $! == 2 || $! == 20 }
+    }
+    next if !$is_told;
+    my %from = map { $_->[0] eq 'in' || index("$_->[1]/", "$group->{of}/") == 0 ? () : ($_->[1] => 1) } @{$group->{all}};
+    $is_settled->($group, grep { $_ ne '' && $_ ne "$host/null" && $_ ne "$host/empty" } keys %from) && make_whole($group) and push @ready, $group;
   }
   syscall($n{close}, $_) for grep { $_ >= 0 } values %sources;
   %sources = ();
@@ -517,12 +547,38 @@ sub get_ready {
       for (my $at = 0; $at < $got;) {
         my ($number, undef, undef, $length) = unpack 'l L3', substr $events, $at, 16;
         $at += 16 + $length;
-        drop_ready($of_change{$number}) if $of_change{$number};
+        # Below 0, some of them are lost.
+        drop_ready($_) for my @its = $number < 0 ? @ready : $of_change{$number} // ();
       }
     }
-    last if vec $which, 0, 1;
+    # Not before all that has changed until now is known.
+    last if vec($which, 0, 1) && !vec $which, $changes, 1;
   }
   syscall($n{close}, $changes);
+}
+sub make_whole {
+  my ($group) = @_;
+  my ($at, $of, $in, $of_path, $in_path) = ("$host/tree-" . @ready, -1, -1);
+  mkdir $at, 0755;
+  my $is_done = attach('ro', $group->{of}, $at) == 0;
+  $group->{at} = $at if $is_done;
+  for (@{$group->{all}}) {
+    last if !$is_done;
+    my ($kind, $source, $path) = @$_;
+    if ($path !~ s{\A\Q$group->{seen}\E/}{$at/}) {
+      next if attach_in($of, $in, $kind, $source, $path);
+      ($source, $path) = ($source eq '' ? "$of_path/$path" : $source, "$in_path/$path");
+    } elsif ($kind eq 'in') {
+      for ($of, $in) { syscall($n{close}, $_) if $_ >= 0 }
+      ($of_path, $in_path) = ($source, $path);
+      ($of, $in) = (open_exactly($of_path), open_exactly($in_path));
+      next;
+    } elsif ($kind eq 'bind') { push @{$group->{open}}, $_->[2] }
+    $is_done = $kind =~ /\A(?:bind|ro)\z/ && attach($kind, $source, $path) == 0;
+  }
+  for ($of, $in) { syscall($n{close}, $_) if $_ >= 0 }
+  drop_ready($group) if !$is_done;
+  return $is_done;
 }
 sub drop_ready {
   my ($group) = @_;
@@ -539,10 +595,11 @@ sub take_away {
 # Whatever is mounted keeps its number for as long.
 sub which_one { return join ' ', (split / /, last_change($_[0]))[0, 1] }
 # Which file or folder it is, and when it was changed, in itself or in what is known of it. Nobody can set the last of these.
-sub last_change {
+sub last_change { return join ' ', unpack 'Q2 q4', known_of($_[0]) }
+sub known_of {
   my ($path) = @_;
   my $all = "\0" x 256;
-  return syscall($n{newfstatat}, -100, $path, $all, 0x100) == 0 ? join ' ', unpack 'Q2 x72 q4', $all : '';
+  return syscall($n{newfstatat}, -100, $path, $all, 0x100) == 0 ? substr($all, 0, 16) . substr $all, 88, 32 : '';
 }
 # Takes out of the list what is ready for it.
 sub use_ready {
@@ -555,18 +612,27 @@ sub use_ready {
   }
   take_away($_) for @others;
   my ($from, %now) = (0);
-  for my $group (@ready) {
+  my $is_as_before = sub {
+    my @paths = @{$_[0]{paths}};
+    return !grep { ($now{$paths[$_]} //= known_of($paths[$_])) ne $_[0]{changes}[$_] } 0 .. $#paths;
+  };
+  for my $group (grep { defined $_->{own} } @ready) {
     # They are in the same order. Two commands at once have different folders of their own for the same real one.
     my $begin = index $text, $group->{said}, $from;
     next if $begin < 0 || index($text, "\0bind\0$group->{own}\0$group->{seen}\0") < 0;
     # More may go into the folder now.
     pos($text) = $begin + length $group->{said};
     next if $text !~ m{\G\0(?:\z|[^\0]*\0[^\0]*\0/)};
-    my @paths = @{$group->{paths}};
-    next if grep { ($now{$paths[$_]} //= last_change($paths[$_])) ne $group->{changes}[$_] } 0 .. $#paths;
+    $is_as_before->($group) or next;
     substr($text, $begin, length $group->{said}) = '';
     $from = $begin;
     $ready{$group->{own}} = $group;
+  }
+  for my $group (grep { !defined $_->{own} } @ready) {
+    my $begin = index $text, "$group->{said}\0";
+    next if $begin < 0 || !$is_as_before->($group);
+    substr($text, $begin, length $group->{said}) = "\0ready\0$group->{of}\0$group->{seen}";
+    $ready{$group->{of}} = $group;
   }
   return $text;
 }
@@ -619,6 +685,14 @@ sub mount_all {
       next;
     }
     if ($kind eq 'closed') { close_mount($path); next }
+    next if $kind eq 'end';
+    $kind = 'ro' if $kind eq 'tree';
+    if ($kind eq 'ready') {
+      my $group = delete $ready{$source};
+      if (put_ready($group, $path)) { ($shown_as{$path}, @shown_as{@{$group->{open}}}) = ('ro', ('bind') x @{$group->{open}}) }
+      else { unshift @mounts, split /\0/, substr($group->{said}, 1), -1 }
+      next;
+    }
     if ($kind eq 'devices') { make_devices() unless $is_early; $shown_as{'/dev'} = $kind; next }
     if ($kind eq 'bind' && $ready{$source}) {
       $shown_as{$path} = $kind;
@@ -883,8 +957,7 @@ sub watch {
   # In a folder that is free, the settings are fixed themselves.
   my %links = map { ("$_->{seen}/config", "$_->{copy}{path}.link") } grep { $_->{free} && $_->{copy} } @folders;
   $_->{link} = $links{$_->{path}} for @covers;
-  my %first;
-  cover_again($_, 0, \%first) for @covers;
+  cover_again($_) for @covers;
   cover_settings(@folders);
   return 1;
 }
@@ -911,14 +984,14 @@ sub note_folder {
 sub know {
   my ($f) = @_;
   $f->{at} = $f->{real} if $f->{git};
-  my @s = stat $f->{at} or return;
+  my @s = $f->{git} ? split / /, $f->{number} : stat $f->{at} or return;
   $f->{disk} = $s[0];
   $known{$s[1]} = $f;
   $apart_from{$f->{path}} = $f unless $f->{git};
   my $copy = $f->{copy} or return;
   return delete $f->{copy} unless hold($copy);
   # Git follows the link to the copy, and makes and renames its files right there.
-  my @its = stat $copy->{real};
+  my @its = split / /, $copy->{number};
   @$copy{'at', 'disk'} = ($copy->{real}, $its[0]);
   $known{$its[1]} //= $copy;
 }
@@ -937,8 +1010,7 @@ sub keep_open {
     syscall($n{dup3}, $open, $f->{open}, 0x80000);
     syscall($n{close}, $open);
   } else { @$f{'open', 'real'} = ($open, "/proc/self/fd/$open") }
-  my @s = stat $f->{real};
-  $f->{number} = "$s[0] $s[1]";
+  $f->{number} = join ' ', which_at($f->{open}, '', 0x1000);
   # A Git folder stays out of reach under another name, as it may get its old one back. It is held, so that nothing else has
   # its number.
   syscall($n{openat}, -100, $f->{real}, 0x280000, 0) if $f->{locks} && !$closed{$f->{number}}++;
@@ -958,23 +1030,33 @@ sub follow {
   renew_all($f);
 }
 
-# Every folder on the way is watched, because one of them may be replaced as well. Before the command begins, all of them come one
-# after the other, and thousands can have the same folders on the way: $first has the number of each one that is watched by then.
+# The disk and the number of what is at a path in an open folder, or with 0x1000 of that folder itself. Perl's own "stat" would have to
+# go through /proc, which takes three times as long.
+sub which_at {
+  my ($in, $path, $how) = @_;
+  my $all = "\0" x 256;
+  return syscall($n{newfstatat}, $in, $path, $all, $how) == 0 ? unpack 'Q2', $all : ();
+}
+# Every folder on the way is watched, because one of them may be replaced as well. There can be thousands of covers in the same few
+# folders: at the start each is watched once, and which covers a change is about is only looked for when there is one.
+our (%on_the_way, %was_open, @all_covers);
 sub cover_again {
-  my ($c, $is_again, $first) = @_;
+  my ($c, $is_again) = @_;
   my ($path, $open, $at, %way) = ($c->{path}, -1);
+  push @all_covers, $c if !$c->{is_known}++;
   for (0 .. ($is_again ? 1000 : 0)) {
     my $is_closed;
     $at = "$host/real$c->{root}";
     for (split m{/}, substr $path, 1 + length $c->{root}) {
-      # As well as what is watched for there already.
-      my $added = $first && $first->{$at} // syscall($n{inotify_add_watch}, $changes, $at, 0x210003c0);
-      if ($added >= 0) { $guarded{$added}{$_}{$path} = $c; $c->{was_open}{$at} = 1 }
-      elsif ($! == 13 && $c->{was_open}{$at}) { $is_closed = 1 }
-      $first->{$at} = $added if $first;
+      if (!$on_the_way{"$at/$_"}++ || $is_again) {
+        # As well as what is watched for there already.
+        my $added = syscall($n{inotify_add_watch}, $changes, $at, 0x210003c0);
+        if ($added >= 0) { $guarded{$added}{$at} = $was_open{$at} = 1 }
+        elsif ($! == 13 && $was_open{$at}) { $is_closed = 1 }
+      }
       $at .= "/$_";
     }
-    return if $first && is_as_listed($c, $at);
+    return if !$is_again && is_covered($c);
     $open = open_exactly($at);
     last unless ($is_closed || $open < 0 && $! == 13) && $is_again && open_way($c, \%way);
     syscall($n{close}, $open) if $open >= 0;
@@ -987,10 +1069,9 @@ sub cover_again {
     $open = -1;
   }
   if ($open < 0) { close_way(\%way) if %way; return }
-  my @s = stat "/proc/self/fd/$open";
-  my $is_folder = -d _;
-  my $seen = "$view$path";
-  my @shown = stat $seen;
+  my @s = which_at($open, '', 0x1000);
+  my $seen = substr $path, 1;
+  my @shown = which_at($view_open, $seen, 0);
   my $is_same = @shown && $shown[0] == $s[0] && $shown[1] == $s[1];
   # The first one of these stays as it is.
   $c->{number} //= "$s[0] $s[1]" if $c->{is_free};
@@ -1001,7 +1082,8 @@ sub cover_again {
   # With a new Git folder comes everything else in it as well.
   follow($is_apart) if $is_apart && $is_apart->{locks};
   # 30: read-only.
-  my $is_covered = !@shown || $is_first || ($is_apart ? $is_same : $c->{link} ? -l $seen : $c->{fixed} ? syscall($n{faccessat}, -100, $seen, 2) != 0 && $! == 30 : !$is_same);
+  my $is_covered = !@shown || $is_first || ($is_apart ? $is_same : $c->{link} ? -l "$view$path" : $c->{fixed} ? syscall($n{faccessat}, $view_open, $seen, 2) != 0 && $! == 30 : !$is_same);
+  my $is_folder = $is_covered || -d "/proc/self/fd/$open";
   my $source = $c->{fixed} ? $open : $is_folder ? "$host/empty" : "$host/real/dev/null";
   # Nobody can write to a link. Before Linux 6.5, one mark is exchanged for another.
   $is_covered || $c->{link} && show($c->{link}, $path) || show($source, $path, 1, $is_apart) || $is_apart && put_new($is_apart, $name, $source, $is_folder, 0, 1);
@@ -1009,18 +1091,18 @@ sub cover_again {
   syscall($n{close}, $open) unless $is_apart && !$closed{"$s[0] $s[1]"}++;
   close_way(\%way) if %way;
 }
-# Nearly always, nobody has changed anything since the list was made: the command sees what is there, and that is closed.
-sub is_as_listed {
-  my ($c, $at) = @_;
-  my ($above) = cut($c->{path});
-  return 0 if !$c->{fixed} || $c->{link} || $apart_from{"$host/real$above"};
-  my @s = lstat $at or return 0;
-  my $seen = "$view$c->{path}";
-  my @shown = stat $seen or return 0;
-  return 0 if $s[0] != $shown[0] || $s[1] != $shown[1];
-  return $c->{number} = "$s[0] $s[1]" if $c->{is_free};
-  # 30: read-only.
-  return syscall($n{faccessat}, -100, $seen, 2) != 0 && $! == 30;
+# Whether something is as it should be, with as few steps as that takes. If it says no, "cover_again" looks closer.
+sub is_covered {
+  my ($c) = @_;
+  my ($path, $seen) = ($c->{path}, substr $c->{path}, 1);
+  return 0 if !$c->{fixed} || $apart_from{"$host/real" . (cut($path))[0]};
+  return !lstat("$view$path") || -l _ if $c->{link};
+  # 30: read-only. 2: it isn't there.
+  return syscall($n{faccessat}, $view_open, $seen, 2) != 0 && ($! == 30 || $! == 2) if !$c->{is_free};
+  my ($real, $shown) = (join(' ', which_at(-100, "$host/real$path", 0x100)), join ' ', which_at($view_open, $seen, 0));
+  return 0 if $real eq '' || $real ne $shown;
+  $c->{number} = $real;
+  return 1;
 }
 
 ${PERL_ANSWERS}
@@ -1095,6 +1177,8 @@ sub place_of {
   # The command itself does what it wants there, except that it gives nothing one of these names.
   my $is_for_copy = $found && $found->{copy} && $is_target && $name eq 'config';
   $is_refused = $found->{never}{$name} if $found && ($found->{free} || $found->{locks}) && !$is_for_copy;
+  # Nothing is mounted on a link, so only this keeps it there.
+  $is_refused = 2 if $is_refused && -l "$dir/$name";
   return if $found && $found->{free} && !$is_for_copy;
   if (!$found && @with_trees && @s) {
     my $seen = (ord $path == 47 ? '' : readlink($start) // '') . $above;
@@ -1142,7 +1226,7 @@ sub trees_around {
 }
 sub remove {
   my ($folder, $at, $flags) = @_;
-  my ($f, $name) = place_of($folder, $at) or return;
+  my ($f, $name) = place_of($folder, $at) or return +($is_refused || 0) == 2 ? 30 : undef;
   return remove_there($f, $name, $flags);
 }
 sub make_file {
@@ -1197,7 +1281,7 @@ sub open_way {
     my $open = open_exactly($at);
     last if $open < 0;
     my $mode = (stat "/proc/self/fd/$open")[2] & 07777;
-    my $more = ($c->{was_open}{$at} ? 0500 : 0100) & ~$mode;
+    my $more = ($was_open{$at} ? 0500 : 0100) & ~$mode;
     if ($more && chmod $mode | $more, "/proc/self/fd/$open") { $way->{$at} = [$mode, $mode | $more]; $done += 1 }
     syscall($n{close}, $open);
     $at .= "/$_";
@@ -1515,6 +1599,7 @@ sub move {
   my ($folder, $at, $to_folder, $to_at, $flags) = @_;
   @asked = ();
   my ($f, $from, $is_closed) = place_of($folder, $at);
+  return 30 if ($is_refused || 0) == 2;
   return unless $f || $has_own || $has_free || @with_trees;
   my ($g, $to, $is_closed_to) = place_of($to_folder, $to_at, !$flags);
   # 30: as if the folder was read-only, which it is on newer kernels.
@@ -2177,20 +2262,22 @@ sub note_changes {
     if ($what & 0x4000) {
       # Too many at once.
       look();
-      %covers = (%covers, map { %$_ } map { values %$_ } values %guarded);
+      $covers{$_->{path}} = $_ for @all_covers;
     } elsif ($what & 4) { $again{$number} = 1 unless $length }
     elsif ($length) {
       my $name = unpack 'Z*', substr $events, $at + 16, $length;
       push @done, [$number, $name] unless $which{$number}{$name}++;
       $written{$number}{$name} = 1 if $what & 8;
-      if ($guarded && $guarded->{$name}) {
-        %covers = (%covers, %{$guarded->{$name}});
-        # Only what was made there, as nobody but the command does. Another program puts a finished file in its place.
-        if ($what & 0x100) { $_->{is_made} = 1 for grep { $_->{is_missing} && $_->{path} =~ m{/\Q$name\E\z} } values %{$guarded->{$name}} }
+      for my $here (grep { $on_the_way{"$_/$name"} } keys %{$guarded // {}}) {
+        for (grep { index("$host/real$_->{path}/", "$here/$name/") == 0 && length "$host/real$_->{root}" <= length $here } @all_covers) {
+          $covers{$_->{path}} = $_;
+          # Only what was made there, as nobody but the command does. Another program puts a finished file in its place.
+          $_->{is_made} = 1 if $what & 0x100 && $_->{is_missing} && "$host/real$_->{path}" eq "$here/$name";
+        }
       }
       # Whoever changes the settings renames this file to them. With the link on it by then, the command never sees what it holds.
       if ($guarded && $what & 0x100 && $name eq 'config.lock') {
-        for (grep { $_->{link} } values %{$guarded->{config} // {}}) { show($_->{link}, "$_->{path}.lock") unless -l "$view$_->{path}.lock" }
+        for (grep { $_->{link} && $guarded->{"$host/real" . (cut($_->{path}))[0]} } @all_covers) { show($_->{link}, "$_->{path}.lock") unless -l "$view$_->{path}.lock" }
       }
     }
     $at += 16 + $length;
@@ -2694,8 +2781,8 @@ const makeDevices = () => {
 // Mounts something in an open folder, from there in another one or from a source: one call for what, and one for where.
 const sources = new Map();
 const attachIn = (from, folder, kind, source, name) => {
-  if (source && !sources.has(source)) sources.set(source, openExactly(source));
-  const tree = source ? call("open_tree", sources.get(source), "", 0x89001) : call("open_tree", from, name, 0x88101);
+  if (source && kind !== "link" && !sources.has(source)) sources.set(source, openExactly(source));
+  const tree = kind === "link" ? call("open_tree", -100, source, 0x80101) : source ? call("open_tree", sources.get(source), "", 0x89001) : call("open_tree", from, name, 0x88101);
   if (tree < 0) return false;
   const isDone = (!kind.startsWith("ro") || does("mount_setattr", tree, "", 0x9000, CLOSED(), 32)) && does("move_mount", tree, "", folder, name, 4);
   call("close", tree);
@@ -2713,6 +2800,9 @@ const makeMounts = (mounts) => {
   const shownAs = new Map();
   for (let i = 0; i + 2 < mounts.length; i += 3) {
     let [kind, source, path] = mounts.slice(i, i + 3);
+    // Only of use to the helper in Perl.
+    if (kind === "end") continue;
+    if (kind === "tree") kind = "ro";
     if (kind === "in") {
       for (const open of [from, folder]) if (open >= 0) call("close", open);
       [fromPath, folderPath] = [source, path];
@@ -3102,9 +3192,9 @@ const isAtHome = () => {
   return Boolean(its && itsTop && its.number === own.number && isSame(itsTop, top) && call("ioctl", listener, 0x80082102, Buffer.from(request.subarray(0, 8))) >= 0);
 };
 // With isTarget, something is to be renamed to that: also to new settings for Git. isRefused is about the last one asked for.
-let isRefused = false;
+let [isRefused, isLinkRefused] = [false, false];
 const placeOf = (given, at, isTarget = false) => {
-  isRefused = false;
+  isRefused = isLinkRefused = false;
   const path = textAt(at)?.replace(/\/+$/, "");
   if (path === undefined) return null;
   const cut = path.lastIndexOf("/");
@@ -3130,6 +3220,8 @@ const placeOf = (given, at, isTarget = false) => {
   // The command itself does what it wants there, except that it gives nothing one of these names.
   const isForCopy = Boolean(f?.copy) && isTarget && name === "config";
   isRefused = Boolean(f?.isFree || f?.hasLocks) && f.never.has(name) && !isForCopy;
+  // Nothing is mounted on a link, so only this keeps it there.
+  isLinkRefused = isRefused && Boolean(lstat(dir + "/" + name)?.isLink);
   if (f?.isFree && !isForCopy) return null;
   if (!f && s && withTrees.length) {
     const seen = (isWhole ? "" : readlink(start) ?? "") + above;
@@ -3356,7 +3448,7 @@ const dropOther = (real, own) => {
 
 const remove = (folder, at, flags) => {
   const found = placeOf(folder, at);
-  if (!found) return;
+  if (!found) return isLinkRefused ? 30 : undefined;
   const [f, name] = found;
   if (f.inTrees) { const answer = removeInTree(f, name, Boolean(flags & 0x200)); if (answer !== undefined) return answer; }
   const [path, here] = [f.real + "/" + name, f.at + "/" + name];
@@ -3395,6 +3487,7 @@ const allStays = (f, isReal) => {
 const move = (folder, at, toFolder, toAt, flags) => {
   asked = [];
   const found = placeOf(folder, at);
+  if (isLinkRefused) return 30;
   if (!found && !hasOwn && !hasFree && !withTrees.length) return;
   const foundTo = placeOf(toFolder, toAt, !flags);
   // 30: as if the folder was read-only, which it is on newer kernels.

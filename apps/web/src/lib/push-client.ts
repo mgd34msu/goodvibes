@@ -116,18 +116,22 @@ export async function syncPushMetadataToServiceWorker(
   }
 }
 
-async function unregisterStalePushEndpoints(
+/** Tells the computer this browser's address. The addresses it had before end with that, and what waits for them goes to the new one. */
+function registerPush(
   client: GoodVibesClient,
   deviceId: string,
-  newEndpoint: string,
-  candidates: readonly (string | null | undefined)[],
-): Promise<void> {
-  const seen = new Set<string>();
-  for (const candidate of candidates) {
-    if (!candidate || candidate === newEndpoint || seen.has(candidate)) continue;
-    seen.add(candidate);
-    await client.call('remote.unregisterPush', { deviceId, endpoint: candidate }).catch(() => {});
-  }
+  { p256dh, auth }: { readonly p256dh?: string; readonly auth?: string } = {},
+  endpoint: string,
+  former: readonly (string | null | undefined)[],
+): Promise<{ readonly isNew?: boolean } | undefined> {
+  const replaces = [...new Set(former)].filter((each) => each && each !== endpoint);
+  return client.call<{ readonly isNew?: boolean } | undefined>('remote.registerPush', {
+    deviceId,
+    endpoint,
+    ...(p256dh && p256dh.length >= 16 ? { p256dh } : {}),
+    ...(auth && auth.length >= 8 ? { auth } : {}),
+    ...(replaces.length > 0 ? { replaces } : {}),
+  });
 }
 
 /** Byte-for-byte comparison between an existing PushSubscription applicationServerKey and a VAPID key. */
@@ -260,15 +264,12 @@ export async function subscribeDevicePush(
       throw err;
     }
   };
-  const register = (of: PushSubscription): Promise<{ readonly isNew?: boolean } | undefined> => {
-    const { p256dh, auth } = of.toJSON().keys ?? {};
-    return client.call<{ readonly isNew?: boolean } | undefined>('remote.registerPush', {
-      deviceId,
-      endpoint: of.endpoint,
-      ...(p256dh && p256dh.length >= 16 ? { p256dh } : {}),
-      ...(auth && auth.length >= 8 ? { auth } : {}),
-    });
-  };
+  const register = (of: PushSubscription): Promise<{ readonly isNew?: boolean } | undefined> => (
+    registerPush(client, deviceId, of.toJSON().keys, of.endpoint, [
+      priorSubEndpoint,
+      !savedDeviceId || savedDeviceId === deviceId ? savedEndpoint : null,
+    ])
+  );
   sub ??= await subscribe();
 
   try {
@@ -297,10 +298,6 @@ export async function subscribeDevicePush(
     safeSetLocalStorage(PUSH_OWNER_SCOPE_KEY, scope);
   }
   await syncPushMetadataToServiceWorker({ deviceId, endpoint: sub.endpoint, hostScope: scope });
-  await unregisterStalePushEndpoints(client, deviceId, sub.endpoint, [
-    priorSubEndpoint,
-    !savedDeviceId || savedDeviceId === deviceId ? savedEndpoint : null,
-  ]);
   return { endpoint: sub.endpoint, rotated };
 }
 
@@ -425,21 +422,9 @@ export async function reconcilePushSubscriptionOnOpen(
       return 'noop';
     }
 
-    const json = sub.toJSON();
-    const p256dh = json.keys?.['p256dh'];
-    const auth = json.keys?.['auth'];
-    await client.call('remote.registerPush', {
-      deviceId,
-      endpoint: sub.endpoint,
-      ...(p256dh && p256dh.length >= 16 ? { p256dh } : {}),
-      ...(auth && auth.length >= 8 ? { auth } : {}),
-    });
+    await registerPush(client, deviceId, sub.toJSON().keys, sub.endpoint, [lastEndpoint, priorSubEndpoint]);
     safeSetLocalStorage(endpointKey, sub.endpoint);
     await syncPushMetadataToServiceWorker({ deviceId, endpoint: sub.endpoint, hostScope: scope });
-    await unregisterStalePushEndpoints(client, deviceId, sub.endpoint, [
-      lastEndpoint,
-      priorSubEndpoint,
-    ]);
     return rotated ? 'rotated' : 'reconciled';
   } catch (err) {
     if (isStepUpRequiredError(err)) throw err;
@@ -448,9 +433,8 @@ export async function reconcilePushSubscriptionOnOpen(
 }
 
 /**
- * Reconciles a live Service Worker `pushsubscriptionchange` rotation: registers the new endpoint,
- * persists it, and removes the prior stale endpoint from the owning daemon. Like the one above, it
- * never asks for the passkey.
+ * Reconciles a live Service Worker `pushsubscriptionchange` rotation: registers the new endpoint in place of the prior
+ * one, and persists it. Like the one above, it never asks for the passkey.
  */
 export async function syncPushSubscriptionChange(
   askingClient: GoodVibesClient,
@@ -482,20 +466,12 @@ export async function syncPushSubscriptionChange(
   const endpointKey = pushEndpointStorageKey(scope);
   const previousEndpoint = safeGetLocalStorage(endpointKey)
     ?? (allowLegacyMigration ? safeGetLocalStorage(PUSH_ENDPOINT_KEY) : null);
-  const p256dh = subscription.keys?.p256dh;
-  const auth = subscription.keys?.auth;
-  await client.call('remote.registerPush', {
-    deviceId,
-    endpoint: newEndpoint,
-    ...(p256dh && p256dh.length >= 16 ? { p256dh } : {}),
-    ...(auth && auth.length >= 8 ? { auth } : {}),
-  });
+  await registerPush(client, deviceId, subscription.keys, newEndpoint, [previousEndpoint]);
   if (scope) {
     safeSetLocalStorage(pushDeviceIdStorageKey(scope), deviceId);
     safeSetLocalStorage(PUSH_OWNER_SCOPE_KEY, scope);
   }
   safeSetLocalStorage(endpointKey, newEndpoint);
   await syncPushMetadataToServiceWorker({ deviceId, endpoint: newEndpoint, hostScope: scope });
-  await unregisterStalePushEndpoints(client, deviceId, newEndpoint, [previousEndpoint]);
   return true;
 }

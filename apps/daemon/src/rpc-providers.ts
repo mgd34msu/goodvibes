@@ -653,11 +653,9 @@ export function registerProviderRpcs(
     const keys = [`mcp.${id}.headers`, `mcp.${id}.env`, mcpOAuthSecretKey(id)];
     const hadKeys = keys.some((key) => secrets.has(key));
     let wasSaved = false;
-    saveWithKeys(
-      sink.db,
-      () => { wasSaved = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(id).changes > 0; },
-      () => secrets.setAll(Object.fromEntries(keys.map((key) => [key, null]))),
-    );
+    await saveWithKeys(sink.db, secrets, Object.fromEntries(keys.map((key) => [key, null])), () => {
+      wasSaved = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(id).changes > 0;
+    });
     daemon.mcpServersChanged();
     if (entry) {
       const { transport, command, url } = entry.client.config;

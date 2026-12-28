@@ -15,6 +15,8 @@
 enum { MISSING = 2, IS_THERE = 17, IS_FOLDER = 21, NOT_VALID = 22, NOT_POSSIBLE = 95, NAME_IN_USE = 98 };
 enum { WAYS = 3, CUT = 01000, AT_END = 02000, WITHOUT_NAME = 020000000, THROUGH_LINK = 0x400 };
 enum { SET_FLAGS = 4, LOWEST = 0, LOWEST_NOT_FOR_OTHERS = 1030 };
+/* Of what is open, not of a path. */
+enum { ITSELF_OPEN = 0x1000, LINKS_AND_NUMBER = 0x104 };
 /* Of a socket. */
 enum { LOCAL = 1, IN_PARTS = 2, NOT_WAITING = 0x40, NOT_ON_START = 0x40000000, OF_SOCKETS = 1, OPENED = 1 };
 /* No answer, or that GoodVibes doesn't do it. No error of the system is so low. */
@@ -229,13 +231,27 @@ static long ask(const char *what, int flags, unsigned mode, const char *first, c
   return answer;
 }
 
-/* The real path of what a path leads to. MOST if there is nothing. */
+/* The number of something open that has no name any more, or 0. */
+static unsigned long number_of_lost(long fd) {
+  struct { unsigned mask, size; unsigned long attributes; unsigned links, user, group, mode; unsigned long number, more[27]; } all;
+  return call(STATX, fd, (long)"", ITSELF_OPEN, LINKS_AND_NUMBER, (long)&all) < 0 || all.links ? 0 : all.number;
+}
+
+/*
+ * The real path of what a path leads to. MOST if there is nothing. Another program can have put a file in the place of this one
+ * just now, so the path is looked up again as often as that has happened.
+ */
 static size add_target(char *to, int from, const char *path, int flags) {
-  long fd = call(OPENAT, from, (long)path, ONLY_PLACE | NOT_FOR_OTHERS | flags, 0, 0);
-  if (fd < 0) return MOST;
-  size at = add_real(to, 0, fd);
-  call(CLOSE, fd, 0, 0, 0, 0);
-  return at;
+  for (unsigned long before = 0;;) {
+    long fd = call(OPENAT, from, (long)path, ONLY_PLACE | NOT_FOR_OTHERS | flags, 0, 0);
+    if (fd < 0) return MOST;
+    size at = add_real(to, 0, fd);
+    unsigned long lost = at < MOST && contains(to, " (deleted)") ? number_of_lost(fd) : 0;
+    call(CLOSE, fd, 0, 0, 0, 0);
+    /* A path can lead to a deleted file that is still open. */
+    if (!lost || lost == before) return at;
+    before = lost;
+  }
 }
 
 /* The path of a file that isn't there yet: where a link leads to nothing, the system makes the file that it names. */

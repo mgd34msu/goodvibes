@@ -95,6 +95,10 @@
   margin: 12px auto 0;
 }
 
+/* The way into "Import conversations", and what is said in a chat that came from there */
+.gv-import-button { flex-shrink: 0; white-space: nowrap; }
+.gv-chat-import-note { margin: 0 auto; max-width: var(--reading-width); font-size: var(--text-sm); text-align: center; }
+
 .gv-suggestion-chip {
   display: inline-flex;
   align-items: center;

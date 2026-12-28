@@ -218,7 +218,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   };
 
   /** How much a model of GoodVibes' own agent takes, in tokens. */
-  const windowOf =(model: string | undefined): number | undefined => nativeDriver?.contextWindows.resolve(model ?? 'default').tokens;
+  const windowOf = (model: string | undefined): number | undefined => nativeDriver?.contextWindows.resolve(model ?? 'default').tokens;
 
   /** What the user writes, with the files that it names with an `@`. Those who don't have the folder themselves get nothing out of it. */
   const withFilesNamed = async (session: SessionRecord, content: string, attachments: readonly AttachmentRecord[] = []): Promise<MessageToSend> => {

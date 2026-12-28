@@ -630,7 +630,7 @@ export function createDefaultOptInCatalog(deps: {
     return undefined;
   };
   /** The tokens of the forges and the trackers. */
-  const savedTokens = { vaultSecretResolver, hasVaultKey };
+  const savedTokens = { vaultSecretResolver, hasVaultKey, outsideKey };
   const resolvedSecretPort = deps.secretPort
     ? {
         get: vaultSecretResolver,

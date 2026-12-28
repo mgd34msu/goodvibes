@@ -187,8 +187,9 @@ export interface ContainedRunOptions {
   /** The same for what it writes as errors, and `stderr`. */
   readonly onErrorOutput?: ((piece: Uint8Array) => Promise<void> | void) | undefined;
   /**
-   * The result doesn't wait for what the command leaves running. What that writes later goes into a file in this folder, and
-   * `newFileNotes` says so. Without this it is that of `longOutput`, and without both nothing is said and nothing kept.
+   * The result doesn't wait for what the command leaves running with the same outputs. What that writes later goes into a file in
+   * this folder, and `newFileNotes` says so. It is that of `longOutput` where there is one. Without both, for a program that
+   * GoodVibes reads itself, everything is waited for.
    */
   readonly laterOutput?: { readonly folder?: string | undefined } | undefined;
   /** What the command reads. Nothing without it. */
@@ -528,7 +529,7 @@ export async function runContained(
     options.onStart?.(proc.pid);
 
     const { longOutput, laterOutput = longOutput } = options;
-    const endedByItself = proc.exited.then(() => (isEnding ? new Promise<void>(() => {}) : undefined));
+    const endedByItself = laterOutput && proc.exited.then(() => (isEnding ? new Promise<void>(() => {}) : undefined));
     const placeIn = (folder: string | undefined): OutputPlace | undefined => (folder === undefined ? undefined : { folder, shownAs: sandboxedWithBwrap ? '/tmp' : folder });
     const readOutput = async (
       stream: ReadableStream<Uint8Array>,
@@ -550,7 +551,7 @@ export async function runContained(
     const rests = [stdoutRes.rest, stderrRes.rest].filter((rest) => rest !== undefined);
     if (rests.length > 0) {
       const words = readOn(rests, isEnding ? undefined : placeIn(laterOutput?.folder));
-      if (laterOutput && !isEnding) newFileNotes.push(await words);
+      if (!isEnding) newFileNotes.push(await words);
     }
     const pushes = hearPushes?.();
     hearPushes = undefined;

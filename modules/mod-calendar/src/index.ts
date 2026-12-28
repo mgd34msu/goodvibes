@@ -29,6 +29,7 @@ import {
   type CalendarAccountProvider,
   type CalendarAccountRecord,
   type CalendarSecretStorePort,
+  type CalendarSubscriptionRecord,
   type SignedRequest,
 } from './accounts.ts';
 import { CalendarKeeper, hasPassed, SYNC_EVERY_MS, type SyncSource } from './calendar-keeper.ts';
@@ -1016,8 +1017,7 @@ export class CalendarStore {
     return [
       ...this.accounts.listAccounts().filter(({ id }) => !this.accountsBeingRemoved.has(id)).flatMap(({ id, provider }) => sourcesOf(id, provider)),
       ...(await this.calendarsWithoutAccount()).flatMap((provider) => sourcesOf(FROM_ENVIRONMENT[provider], provider)),
-      ...this.accounts.listSubscriptions().filter(({ id }) => !this.feedsBeingRemoved.has(id))
-        .map(({ id, lastSyncedAt }) => ({ id, lastSyncedAt, sync: () => this.syncFeedOnce(id) })),
+      ...this.followedFeeds().map(({ id, lastSyncedAt }) => ({ id, lastSyncedAt, sync: () => this.syncFeedOnce(id) })),
     ];
   }
 
@@ -1284,18 +1284,15 @@ export class CalendarStore {
 
   /** The accounts, and what is set up through secrets instead of one. */
   private async connected(): Promise<ConnectedAccount[]> {
+    const withoutAccount = await this.calendarsWithoutAccount();
     return [
-      ...this.accounts.listAccounts().map(({ id, provider, label }) => ({ source: id, provider, label })),
-      ...(await this.calendarsWithoutAccount()).map((provider) => ({ source: FROM_ENVIRONMENT[provider], provider, label: WITHOUT_ACCOUNT[provider] })),
+      ...this.accounts.listAccounts().filter(({ id }) => !this.accountsBeingRemoved.has(id)).map(({ id, provider, label }) => ({ source: id, provider, label })),
+      ...withoutAccount.map((provider) => ({ source: FROM_ENVIRONMENT[provider], provider, label: WITHOUT_ACCOUNT[provider] })),
     ];
   }
 
-  /**
-   * The accounts at Google and Microsoft. Only the time around today of their calendars is kept up to date; every other
-   * kind of calendar gives all of its events.
-   */
-  private async accountsByTime(): Promise<ConnectedAccount[]> {
-    return (await this.connected()).filter(({ provider }) => provider !== 'caldav');
+  private followedFeeds(): CalendarSubscriptionRecord[] {
+    return this.accounts.listSubscriptions().filter(({ id }) => !this.feedsBeingRemoved.has(id));
   }
 
   /** Which calendars an account has is only known once its list was read. */
@@ -1306,14 +1303,23 @@ export class CalendarStore {
     }).catch(() => {});
   }
 
-  /** Names those of these calendars that had a problem, or their account when all of them had the same. */
-  private namesOfUnread({ source, label }: ConnectedAccount, asked: readonly AccountCalendar[], problems: ReadonlyArray<string | undefined>): NotRead[] {
+  /** Names those of these calendars that had a problem, or their account when all of them had the same. `hereUntil`: see `since`. */
+  private namesOfUnread(
+    { source, label }: ConnectedAccount, asked: readonly AccountCalendar[], problems: ReadonlyArray<string | undefined>,
+    hereUntil?: (calendar: AccountCalendar) => number | undefined,
+  ): NotRead[] {
     if (accountOf(source) !== undefined && !this.accounts.getAccount(source)) return [];
     const isSame = problems.every((problem) => problem === problems[0]);
     return asked.flatMap((calendar, at) => {
       const problem = problems[at];
       if (problem === undefined || (isSame && at > 0)) return [];
-      return [{ calendar: isSame || isFirstCalendar(calendar) ? label : `${label} (${nameOf(calendar)})`, problem }];
+      const named = isSame ? asked : [calendar];
+      const until = named.flatMap((one) => hereUntil?.(one) ?? []);
+      return [{
+        calendar: isSame || isFirstCalendar(calendar) ? label : `${label} (${nameOf(calendar)})`,
+        problem,
+        ...(until.length === named.length ? { since: Math.min(...until) } : {}),
+      }];
     });
   }
 
@@ -1322,29 +1328,40 @@ export class CalendarStore {
     return partsWithout(wanted, [...(this.marks.get(calendar)?.kept ?? []), ...this.lookedAt.of(syncKey(calendar))]);
   }
 
-  /** Whether a connected calendar can have events in this time that are not here. `readTime` gets them. */
+  /**
+   * Whether a connected calendar or a feed can have events in this time that are not here, also because it could not be read
+   * when it was last asked. `readTime` gets them, or says why not.
+   */
   async isTimeMissing(wanted: Stretch): Promise<boolean> {
-    return (await this.accountsByTime()).some(({ source, provider }) => this.isListAwaited(source)
-      || this.keptOf(source, provider).some((calendar) => this.missingOf(calendar, wanted).length > 0));
+    return (await this.connected()).some(({ source, provider }) => this.isListAwaited(source)
+      || this.keptOf(source, provider).some((calendar) => this.keeper.problemOf(syncKey(calendar)) !== undefined || this.missingOf(calendar, wanted).length > 0))
+      || this.followedFeeds().some(({ id, lastSyncedAt }) => lastSyncedAt === undefined || this.keeper.problemOf(id) !== undefined);
   }
 
   /**
-   * Gets from the connected calendars what they have in this time and did not give yet, or as much of it as holds the first
-   * `limit` events. Says which of them could not give it. One that has a problem already is not asked, nor one whose key
-   * another password manager has not given yet: that is tried again by itself.
+   * Gets from the connected calendars and the feeds what they have in this time and did not give yet, or as much of it as
+   * holds the first `limit` events. Says which of them could not give it, and what may be older than what they have now. One
+   * that has a problem already is not asked, nor one whose key another password manager has not given yet: that is tried again
+   * by itself.
    */
   async readTime(wanted: Stretch, limit: number): Promise<NotRead[]> {
-    const notRead = await Promise.all((await this.accountsByTime()).map(async (account) => {
+    const ofAccounts = (await this.connected()).map(async (account) => {
       const { source, provider } = account;
       const awaited = this.heldKeys.awaited(source);
       if (awaited === undefined) await this.awaitList(source, provider);
-      const asked = this.keptOf(source, provider).filter((calendar) => this.missingOf(calendar, wanted).length > 0);
-      const problems = await Promise.all(asked.map((calendar) => awaited
-        ?? this.keeper.problemOf(syncKey(calendar))
-        ?? problemOf(this.lookAt(calendar, provider, { wanted, limit }))));
-      return this.namesOfUnread(account, asked, problems);
-    }));
-    return notRead.flat();
+      const asked = this.keptOf(source, provider);
+      const problems = await Promise.all(asked.map((calendar) => {
+        const known = this.keeper.problemOf(syncKey(calendar));
+        return this.missingOf(calendar, wanted).length === 0 ? known : awaited ?? known ?? problemOf(this.lookAt(calendar, provider, { wanted, limit }));
+      }));
+      return this.namesOfUnread(account, asked, problems, (calendar) => (
+        this.missingOf(calendar, wanted).length === 0 ? this.marks.get(calendar)?.syncedAt ?? undefined : undefined));
+    });
+    const ofFeeds = this.followedFeeds().map(async ({ id, label, lastSyncedAt: since }): Promise<NotRead[]> => {
+      const problem = this.keeper.problemOf(id) ?? (since === undefined ? await problemOf(this.syncSubscription(id)) : undefined);
+      return problem !== undefined && this.accounts.hasSubscription(id) ? [{ calendar: label, problem, ...(since === undefined ? {} : { since }) }] : [];
+    });
+    return (await Promise.all([...ofAccounts, ...ofFeeds])).flat();
   }
 
   /** Reads a time of a calendar once nothing else is under way with it. */
@@ -1382,6 +1399,8 @@ export class CalendarStore {
     if (!this.isKept(calendar, provider)) return;
     const assertWanted = this.assertWantedSince(calendar);
     if (!this.marks.get(calendar)?.kept.length) await this.keepCalendar(calendar, provider);
+    // Only Google and Microsoft are asked for one time after the other. A CalDAV calendar gives all of its events at once.
+    if (provider === 'caldav') return;
     // An all-day event can stand a day before or after where its calendar counts it.
     const isEnough = (untilMs: number): boolean => this.countEvents({ fromMs: wanted.fromMs, toMs: untilMs - DAY_MS }, limit) >= limit;
     for (const part of this.missingOf(calendar, wanted)) {
@@ -2277,7 +2296,7 @@ export class CalendarStore {
       }));
       return { whole, notRead: this.namesOfUnread(account, asked, problems) };
     });
-    const ofFeeds = this.accounts.listSubscriptions().filter(isAsked).map(async ({ id, label, lastSyncedAt }): Promise<NotRead[]> => {
+    const ofFeeds = this.followedFeeds().filter(isAsked).map(async ({ id, label, lastSyncedAt }): Promise<NotRead[]> => {
       const problem = isInStep(id, lastSyncedAt) ? undefined : await problemOf(this.syncSubscription(id));
       return problem !== undefined && this.accounts.hasSubscription(id) ? [{ calendar: label, problem }] : [];
     });
@@ -3556,7 +3575,7 @@ export function createCalendarModule(
       ctx.registerRpc({
         method: 'calendar.range',
         riskClass: 'admin',
-        description: 'Query calendar events overlapping a time range (DST-aware RRULE expansion + read-time exposure tainting). `isPartial` says that a connected calendar has not given what it has in that time yet. Asked again with `isWhole`, the answer comes when that is here, and `notRead` names the calendars that could not give it',
+        description: 'Query calendar events overlapping a time range (DST-aware RRULE expansion + read-time exposure tainting). `isPartial` says that a connected calendar or a feed has not given what it has in that time now. Asked again with `isWhole`, the answer comes when that is here, and `notRead` names those that could not give it; what one of them had until `since` is among the events',
         inputSchema: z.object({
           fromIso: z.string().min(1),
           toIso: z.string().min(1),
@@ -3816,7 +3835,9 @@ export function createCalendarModule(
           const notRead = await active.readTime(CalendarStore.stretchOf(p.fromIso, p.toIso), MAX_AGENT_EVENTS);
           const evs = active.range(p.fromIso, p.toIso, undefined, MAX_AGENT_EVENTS, from.sessionId);
           const cutOff = evs.length === MAX_AGENT_EVENTS ? `\nOnly the first ${MAX_AGENT_EVENTS} events are listed. The next ones: fromIso ${evs.at(-1)!.startIso}.` : '';
-          const gaps = notRead.map(({ calendar, problem }) => `\nEvents of "${calendar}" can be missing, for it could not be read: ${problem}`).join('');
+          const gaps = notRead.map(({ calendar, problem, since }) => (since === undefined
+            ? `\nEvents of "${calendar}" can be missing, for it could not be read: ${problem}`
+            : `\nWhat has changed in "${calendar}" since ${new Date(since).toISOString()} is missing, for it could not be read again: ${problem}`)).join('');
           return {
             output: `${evs.length === 0 ? '(no events)' : `${active.listForAgent(evs)}${cutOff}`}${gaps}`,
             detail: `${evs.length} events`,

@@ -1,17 +1,31 @@
 import { useEffect, useId, useMemo, useReducer, useRef, useState } from 'react';
 import { Calendar, CreditCard, Gift, Heart, Home, Mail, Trash2, User } from 'lucide-react';
 import {
+  ABOUT_CARD_NUMBERS,
+  ABOUT_CVV,
+  addCard,
   ADDRESS_FIELDS,
   addressText,
+  cardName,
+  cardNumberProblem,
+  checkCardLimit,
   deleteAddress,
+  deleteCard,
+  deleteCardNumber,
   deleteLimit,
   DELETING_LIMIT,
+  formatExpiry,
+  isAmount,
+  isCurrentExpiry,
   limitText,
+  listCards,
   loadCalendars,
   loadOwnerDetails,
   loadOwnerNotes,
   NEW_ADDRESS,
   NEW_LIMIT,
+  newCardProblem,
+  NO_EXPIRY,
   otherClockText,
   OWNER_DETAILS_TOLD,
   OWNER_MODULE,
@@ -23,6 +37,8 @@ import {
   saveAddress,
   saveLimit,
   saveOwnerDetails,
+  storeCardNumber,
+  storeCvv,
   waitsForUser,
   type AddressDraft,
   type Calendars,
@@ -32,6 +48,7 @@ import {
   type LimitDraft,
   type OwnerDetails,
   type OwnerNote,
+  type PaymentCard,
   type PurchaseAnswer,
   type PurchasePage,
   type ShippingAddress,
@@ -50,7 +67,7 @@ import { CalendarEvents } from './CalendarEvents.tsx';
 import { CalendarSources, withoutSecrets, type TypedCalendarSource } from './CalendarSources.tsx';
 import { CardBudget } from './CardBudget.tsx';
 import { CardCvvField } from './CardCvvField.tsx';
-import { CardExpiryFields, formatExpiry, isCurrentExpiry, NO_EXPIRY } from './CardExpiryFields.tsx';
+import { CardExpiryFields } from './CardExpiryFields.tsx';
 import { CheckInsPage } from './CheckInsPage.tsx';
 import { DatesPage, type TypedDates } from './DatesPage.tsx';
 import type { Edited } from './EntryRow.tsx';
@@ -89,10 +106,10 @@ interface Listed {
 }
 
 /** A list with something new in it, which a reading in between may have brought already. */
-const withFirst = <T extends Listed>(one: T) => (all: T[]): T[] => [one, ...all.filter(({ id }) => id !== one.id)];
+const withFirst = <T extends Listed>(one: T) => (all: readonly T[]): T[] => [one, ...all.filter(({ id }) => id !== one.id)];
 const withLast = <T extends Listed>(one: T) => (all: T[]): T[] => [...all.filter(({ id }) => id !== one.id), one];
 const withChanged = <T extends Listed>(one: T) => (all: T[]): T[] => all.map((known) => (known.id === one.id ? one : known));
-const without = (gone: string | null | undefined) => <T extends Listed>(all: T[]): T[] => all.filter(({ id }) => id !== gone);
+const without = (gone: string | null | undefined) => <T extends Listed>(all: readonly T[]): T[] => all.filter(({ id }) => id !== gone);
 
 /** For what is typed on a tab, which stays while another one is shown. */
 const useTyped = (name: string, initial: string) => usePlaceState(`typed.personal.${name}`, initial);
@@ -116,7 +133,7 @@ export function PersonalView(props: {
   const [calendars, setCalendars] = useState(NO_CALENDARS);
   const unsavedSourceRef = useTypedRef<TypedCalendarSource>('calendar.source', withoutSecrets);
   const unsavedDatesRef = useTypedRef<TypedDates>('dates');
-  const [cards, setCards] = useState<Array<{ id: string; label: string; last4: string; expMonth: number; expYear: number; spendLimitUsd: number; hasStoredCard: boolean; hasSecurityCode: boolean }>>([]);
+  const [cards, setCards] = useState<readonly PaymentCard[]>([]);
   // What stands on a card is never written down, also not while the page is loaded again
   const [payExpiry, setPayExpiry] = useState(NO_EXPIRY);
   const [cardVaultExpiry, setCardVaultExpiry] = useState(NO_EXPIRY);
@@ -270,13 +287,12 @@ export function PersonalView(props: {
       return () => setCalendars(loaded);
     }
     if (targetTab === 'payments') {
-      const [profRes, addrRes, ruleRes, waitRes] = await Promise.all([
-        from.call<{ profiles: typeof cards }>('payments.listProfiles', {}),
+      const [profiles, addrRes, ruleRes, waitRes] = await Promise.all([
+        listCards(from),
         from.call<{ addresses: ShippingAddress[] }>('payments.addresses.list', {}).catch(insteadOf({ addresses: [] })),
         from.call<{ rules: ShopLimit[] }>('payments.standing.list', {}).catch(insteadOf({ rules: [] })),
         from.call<{ value?: unknown }>('settings.get', { key: PURCHASE_WAIT.key }).catch(insteadOf(null)),
       ]);
-      const profiles = profRes.profiles ?? [];
       return () => {
         setCards(profiles);
         setAddresses(addrRes.addresses ?? []);
@@ -353,7 +369,7 @@ export function PersonalView(props: {
     if (tab === 'payments' && state.purchaseChanges !== undefined) void loadPurchases({ isChanged: true });
   }, [state.purchaseChanges]);
 
-  const changeCard = (id: string, change: Partial<(typeof cards)[number]>): void => {
+  const changeCard = (id: string, change: Partial<PaymentCard>): void => {
     setCards((all) => all.map((card) => (card.id === id ? { ...card, ...change } : card)));
   };
 
@@ -399,10 +415,8 @@ export function PersonalView(props: {
     );
   };
 
-  const parsedPayLimit = payLimit.trim() ? Number(payLimit) : NaN;
-  const payLimitValid = Number.isFinite(parsedPayLimit) && parsedPayLimit > 0;
-  const parsedPayCheckAmt = payCheckAmt.trim() ? Number(payCheckAmt) : NaN;
-  const payCheckAmtValid = Number.isFinite(parsedPayCheckAmt) && parsedPayCheckAmt > 0;
+  const newCard = { label: payLabel, brand: payBrand, last4: payLast4, limit: payLimit, ...payExpiry };
+  const payCheckAmtValid = isAmount(payCheckAmt);
   const isTabOff = isOwnPage ? pageOff === tab : readings[tab]?.isOff === true;
   const shown = client && isTabOff ? undefined : tab;
   // One line for both, and first for the details
@@ -465,20 +479,10 @@ export function PersonalView(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={!payLabel.trim() || payLast4.length !== 4 || !isCurrentExpiry(payExpiry) || !payLimitValid}
+                  disabled={newCardProblem(newCard) !== undefined}
                   onClick={() => {
-                    if (!payLimitValid) {
-                      onNotify('The spending limit has to be more than 0', 'error');
-                      return;
-                    }
                     void runGuardedMutation(
-                      (c) => own.change(() => c.call<(typeof cards)[number]>('payments.registerProfile', {
-                        label: payLabel.trim(),
-                        brand: payBrand.trim() || 'Card',
-                        last4: payLast4,
-                        ...payExpiry,
-                        spendLimitUsd: parsedPayLimit,
-                      }), () => ({ payments: 1 })),
+                      (c) => own.change(() => addCard(c, newCard), () => ({ payments: 1 })),
                       (added, emptied) => {
                         setPayLabel(emptied(payLabel));
                         setPayLast4(emptied(payLast4));
@@ -495,7 +499,7 @@ export function PersonalView(props: {
                 {cards.length > 0 && (
                   <>
                     <div className="gv-section-label">Card Number and CVV</div>
-                    <p className="gv-muted" style={{ fontSize: 12 }}>Both are stored encrypted and go only into the payment page of a shop the agent buys from. The agent never sees them. Enter them on this machine: a paired phone or the relay isn't accepted.</p>
+                    <p className="gv-muted" style={{ fontSize: 12 }}>{ABOUT_CARD_NUMBERS}</p>
                     <select
                       className="gv-input"
                       aria-label="The card to store"
@@ -510,7 +514,7 @@ export function PersonalView(props: {
                     >
                       <option value="">Choose the card…</option>
                       {cards.map((c) => (
-                        <option key={c.id} value={c.id}>{c.label} (•••• {c.last4})</option>
+                        <option key={c.id} value={c.id}>{cardName(c)}</option>
                       ))}
                     </select>
                     <input className="gv-input" data-secret placeholder="Name on the card" value={cardVaultHolder} onChange={(e) => setCardVaultHolder(e.target.value)} />
@@ -520,7 +524,7 @@ export function PersonalView(props: {
                       <SecretInput className="gv-input" style={{ flex: '1 1 80px', minWidth: 0 }} autoComplete="off" placeholder="CVV" maxLength={4} value={cardVaultCvv} onText={(text) => setCardVaultCvv(text.replace(/\D/g, '').slice(0, 4))} />
                       <input className="gv-input" style={{ flex: '1 1 190px', minWidth: 0 }} data-secret placeholder="Postal code (optional)" value={cardVaultPostal} onChange={(e) => setCardVaultPostal(e.target.value)} />
                     </div>
-                    <div className="gv-muted" style={{ fontSize: 12 }}>Most shops ask for the CVV. A card can be stored without it, and it can be added later.</div>
+                    <div className="gv-muted" style={{ fontSize: 12 }}>{ABOUT_CVV}</div>
                     <div className="gv-row-wrap">
                       <button
                         type="button"
@@ -531,15 +535,14 @@ export function PersonalView(props: {
                           if (!targetCard) return;
                           const num = cardVaultNumber;
                           const cvv = cardVaultCvv;
+                          const typed = { holder: cardVaultHolder, number: num, cvv, postalCode: cardVaultPostal, ...cardVaultExpiry };
+                          const problem = cardNumberProblem(typed, targetCard);
+                          if (problem !== undefined) {
+                            onNotify(problem, 'error');
+                            return;
+                          }
                           void runGuardedMutation(
-                            (c) => own.change(() => c.call<{ hasStoredCard: boolean; hasSecurityCode: boolean }>('payments.card.set', {
-                              profileId: targetCard.id,
-                              number: num,
-                              cardholderName: cardVaultHolder.trim(),
-                              ...cardVaultExpiry,
-                              ...(cardVaultPostal.trim() ? { postalCode: cardVaultPostal.trim() } : {}),
-                              ...(cvv.trim() ? { securityCode: cvv.trim() } : {}),
-                            }), () => ({ payments: 1 })),
+                            (c) => own.change(() => storeCardNumber(c, targetCard, typed), () => ({ payments: 1 })),
                             ({ hasStoredCard, hasSecurityCode }, emptied) => {
                               setCardVaultNumber(emptied(num));
                               setCardVaultCvv(emptied(cvv));
@@ -575,7 +578,7 @@ export function PersonalView(props: {
                         disabled={!cardVaultProfileId}
                         onClick={() => void runGuardedMutation(
                           (c) => own.change(
-                            () => c.call<{ deleted?: boolean }>('payments.card.delete', { profileId: cardVaultProfileId }),
+                            () => deleteCardNumber(c, { id: cardVaultProfileId }),
                             ({ deleted }) => (deleted ? { payments: 1 } : {}),
                           ),
                           () => {
@@ -663,12 +666,9 @@ export function PersonalView(props: {
                           const reqHostGen = hostGenRef.current;
                           const reqGen = ++payCheckGenRef.current;
                           try {
-                            const res = await reqClient.call<{ allowed: boolean; reason: string }>('payments.checkSpendCap', {
-                              profileId: c.id,
-                              amountUsd: parsedPayCheckAmt,
-                            });
+                            const { said } = await checkCardLimit(reqClient, c, Number(payCheckAmt));
                             if (reqGen === payCheckGenRef.current && activeTabRef.current === 'payments' && isCurrentHost(reqClient, reqHostGen)) {
-                              setPayCheckResult(`${c.label}: ${res.allowed ? 'allowed' : 'not allowed'}. ${res.reason}`);
+                              setPayCheckResult(said);
                             }
                           } catch (err) {
                             if (reqGen === payCheckGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
@@ -695,7 +695,7 @@ export function PersonalView(props: {
                           danger: true,
                           run: () => runGuardedMutation(
                             (reqClient) => own.change(
-                              () => reqClient.call<PurchaseAnswer & { deleted?: boolean }>('payments.deleteProfile', { id: c.id }),
+                              () => deleteCard(reqClient, c),
                               ({ deleted, purchases = [] }) => ({ ...(deleted ? { payments: 1 } : {}), ...(purchases.length > 0 ? { purchases: purchases.length } : {}) }),
                             ),
                             (changed) => {
@@ -716,11 +716,11 @@ export function PersonalView(props: {
                     </div>
                     {c.hasStoredCard && (
                       <CardCvvField
-                        cardName={`${c.label} (•••• ${c.last4})`}
+                        cardName={cardName(c)}
                         stored={c.hasSecurityCode}
                         onEnter={(securityCode, done) => void runGuardedMutation(
                           (reqClient) => own.change(
-                            () => reqClient.call<{ hasSecurityCode: boolean }>('payments.card.setSecurityCode', { profileId: c.id, securityCode }),
+                            () => storeCvv(reqClient, c, securityCode),
                             () => ({ payments: 1 }),
                           ),
                           ({ hasSecurityCode }) => {

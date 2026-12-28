@@ -339,10 +339,10 @@ describe('mod-payments', () => {
     });
     const mgr = new PurchaseWindowManager(db, cardStore);
 
-    expect(() => assertAllowedCardEntryTransport('agent-tool')).toThrow(/untrusted transport/i);
-    expect(() => assertAllowedCardEntryTransport('remote-unpaired')).toThrow(/untrusted transport/i);
+    expect(() => assertAllowedCardEntryTransport('agent-tool')).toThrow('not taken from the agent');
+    expect(() => assertAllowedCardEntryTransport('remote-unpaired')).toThrow('not taken from another computer');
     // P0-1: paired-channel can APPROVE purchases, NEVER enter raw card/CVV material
-    expect(() => assertAllowedCardEntryTransport('paired-channel')).toThrow(/untrusted transport/i);
+    expect(() => assertAllowedCardEntryTransport('paired-channel')).toThrow('not taken from a paired device');
     expect(() => assertAllowedApprovalTransport('paired-channel')).not.toThrow();
 
     const w1 = mgr.openWindow({

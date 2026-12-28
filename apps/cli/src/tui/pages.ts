@@ -458,6 +458,8 @@ export interface Field {
   readonly isSecret?: boolean | undefined;
   /** It may have several lines. */
   readonly isLong?: boolean | undefined;
+  /** What is wrong with a text, which is not taken then. */
+  readonly problemOf?: ((text: string) => string | undefined) | undefined;
 }
 
 /** What such a screen has in common with the others: only its pages and where it leads back to are its own. */
@@ -489,10 +491,11 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   }
 
   /** The row for something that is filled in. */
-  field({ id, label, value, help, whenEmpty = 'missing', isSecret = false, isLong = false }: Field, save: (text: string) => void): Row<unknown> {
+  field({ id, label, value, help, whenEmpty = 'missing', isSecret = false, isLong = false, problemOf }: Field, save: (text: string) => void): Row<unknown> {
     const editor = {
       label,
       help,
+      problemOf,
       isHidden: isSecret,
       before: value,
       save: (_: unknown, text: string): void => {

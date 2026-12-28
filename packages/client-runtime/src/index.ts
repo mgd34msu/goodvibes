@@ -25,6 +25,7 @@ export * from './linked-computers.ts';
 export * from './remote-access.ts';
 export * from './purchases.ts';
 export * from './shops.ts';
+export * from './cards.ts';
 export * from './plugin-log.ts';
 export * from './plugin-rows.ts';
 export * from './running-hooks.ts';

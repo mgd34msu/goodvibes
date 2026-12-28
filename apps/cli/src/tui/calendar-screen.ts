@@ -57,7 +57,7 @@ import {
 import { DATE_LANGUAGE, momentOfText } from '@goodvibes/contracts';
 import { SAID_ELSEWHERE_MS, sayBelowChat } from './below-chat.ts';
 import { withModule } from './modal-keys/loaders.ts';
-import { doneNotice, failedNotice, failure, markFor } from './modals/notice.ts';
+import { doneNotice, failedNotice, markFor } from './modals/notice.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { saveToDownloads } from './received-files.ts';
 import { collapseHome } from './splash.ts';
@@ -149,6 +149,8 @@ class CalendarScreen extends PagesScreen<Page> {
   readonly name = 'Calendar';
   private month: Month = { first: thisMonth(), days: [] };
   private calendars: Calendars | undefined;
+  /** Why they could not be loaded. */
+  private calendarsProblem: string | undefined;
   private owner: { readonly email?: string | undefined; readonly problem?: string | undefined } = {};
   /** What is filled in for an event, and the event it belongs to. */
   private draft: EventDraft = eventDraft();
@@ -256,9 +258,12 @@ class CalendarScreen extends PagesScreen<Page> {
   private async loadCalendars(): Promise<void> {
     try {
       const calendars = await withModule(this.tui, MODULE, () => loadCalendars(this.client));
-      this.keepingRows(() => { this.calendars = calendars; });
+      this.keepingRows(() => {
+        this.calendars = calendars;
+        this.calendarsProblem = undefined;
+      });
     } catch (err) {
-      if (this.page.at === 'calendars') this.say(failure(err));
+      this.keepingRows(() => { this.calendarsProblem = whyNotLoaded(err); });
     }
   }
 
@@ -571,7 +576,7 @@ class CalendarScreen extends PagesScreen<Page> {
   }
 
   private calendarsView(): View {
-    const { calendars } = this;
+    const { calendars, calendarsProblem: problem } = this;
     const connected: Row[] = [
       ...(calendars?.accounts ?? []).map((account): Row => ({
         id: account.id, label: account.label, ...standing(account), right: CALENDAR_PROVIDERS[account.provider], run: () => this.open({ at: 'account', account }),
@@ -583,8 +588,11 @@ class CalendarScreen extends PagesScreen<Page> {
     const feeds = (calendars?.feeds ?? []).map((feed): Row => ({ id: feed.id, label: feed.label, ...standing(feed), run: () => this.open({ at: 'feed', feed }) }));
     return {
       title: 'Other calendars and feeds',
-      lines: calendars ? [] : [{ text: 'Loading…' }],
+      lines: problem !== undefined
+        ? [{ text: whyNotDone('These calendars could not be loaded', problem), isWarning: true }]
+        : calendars ? [] : [{ text: 'Loading…' }],
       rows: [
+        ...(problem === undefined ? [] : [{ id: 'again', label: 'Try again', run: () => void this.loadCalendars() }]),
         {
           id: 'new-account',
           label: 'Connect a calendar',

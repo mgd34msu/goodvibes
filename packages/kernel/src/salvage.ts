@@ -10,7 +10,6 @@ import {
   lstatSync,
   openSync,
   readSync,
-  realpathSync,
   renameSync,
   rmSync,
   type Stats,
@@ -20,6 +19,7 @@ import {
   chmodPrivateFile,
   ensurePrivateDir,
   giveMessageIndexUp,
+  realPath,
   renewMessageIndex,
   runStatements,
   syncDirectoryBestEffort,
@@ -846,7 +846,7 @@ export async function salvageGoodVibesHomeDatabase(
     if (postCustody !== null) {
       throw new Error(postCustody);
     }
-    const canonicalDir = realpathSync(resolvedDir);
+    const canonicalDir = realPath(resolvedDir);
     const dbPath = join(canonicalDir, dbName);
 
     // Strictly reject symlinked / non-regular target DB and sidecars BEFORE touching anything

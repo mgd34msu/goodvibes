@@ -1,5 +1,4 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import {
   acpSelection,
@@ -72,7 +71,7 @@ import {
   type EndedCommand,
 } from '@goodvibes/tools-core';
 import {
-  askGitBeforehand, assertLeadsWhereAdded, escapesRelative, notesOnChanges, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
+  askGitBeforehand, assertLeadsWhereAdded, escapesRelative, notesOnChanges, realPath, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
   untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import {
@@ -544,9 +543,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (req.worktree === true) throw new Error(NEEDS_FIRST_COMMIT);
         } else if (resolvedRepoRoot) {
           let canonProjectPath = resolve(project.path);
-          try { canonProjectPath = realpathSync(canonProjectPath); } catch { /* ignore */ }
+          try { canonProjectPath = realPath(canonProjectPath); } catch { /* ignore */ }
           let canonRepoRoot = resolve(resolvedRepoRoot);
-          try { canonRepoRoot = realpathSync(canonRepoRoot); } catch { /* ignore */ }
+          try { canonRepoRoot = realPath(canonRepoRoot); } catch { /* ignore */ }
           const relSubdir = relative(canonRepoRoot, canonProjectPath);
           const hasSubdir =
             relSubdir.length > 0

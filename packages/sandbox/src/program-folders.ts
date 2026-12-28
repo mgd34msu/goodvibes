@@ -1,6 +1,6 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { isPathAtOrInside, isPathStrictlyInside } from './paths.ts';
+import { isPathAtOrInside, isPathStrictlyInside, realPath } from './paths.ts';
 
 /** A file or folder to show read-only: `source` is the real place, `at` where programs look for it. */
 export interface ProgramPlace {
@@ -33,7 +33,7 @@ const MANAGERS: ReadonlyArray<{ readonly env: string; readonly folder: string; r
 const real = (path: string): string | null => {
   try {
     // Most of what is asked for isn't there, and to fail takes longer.
-    return existsSync(path) ? realpathSync(path) : null;
+    return existsSync(path) ? realPath(path) : null;
   } catch {
     return null;
   }
@@ -72,7 +72,7 @@ const holdsNoSecret = (file: string): boolean => {
 const linkedProgram = (entry: string): string | null => {
   try {
     if (!lstatSync(entry).isSymbolicLink()) return null;
-    const program = realpathSync(entry);
+    const program = realPath(entry);
     return !isSystemPath(program) && statSync(program).isFile() ? program : null;
   } catch {
     return null;

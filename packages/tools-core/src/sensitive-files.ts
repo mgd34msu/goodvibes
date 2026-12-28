@@ -1,6 +1,6 @@
-import { realpathSync, type Stats } from 'node:fs';
+import type { Stats } from 'node:fs';
 import { relative } from 'node:path';
-import { foldCase, otherNamesOf } from '@goodvibes/sandbox';
+import { foldCase, otherNamesOf, realPath } from '@goodvibes/sandbox';
 
 /** Which files hold passwords and keys, by their names in small letters. A program on another computer goes by the same. */
 export const SENSITIVE_NAMES = {
@@ -76,6 +76,6 @@ export async function isSensitiveByOtherName(
   if (file.nlink < 2) return false;
   const names = await otherNamesOf(path, file, root, askedAt);
   if (names.length === 0) return false;
-  const top = realpathSync(root);
+  const top = realPath(root);
   return names.some((name) => isSensitive(relative(top, name)));
 }

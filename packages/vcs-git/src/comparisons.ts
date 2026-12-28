@@ -1,6 +1,6 @@
-import { accessSync, constants, realpathSync } from 'node:fs';
+import { accessSync, constants } from 'node:fs';
 import { join } from 'node:path';
-import { makeWorkFolder, removeTreeSync } from '@goodvibes/sandbox';
+import { makeWorkFolder, realPath, removeTreeSync } from '@goodvibes/sandbox';
 import { isClosed } from './closed-places.ts';
 import { copyIndex, joinNames, listAllGit, listGit, look, nameText, placeOf } from './file-names.ts';
 import { discoverRepoLayout } from './hardening.ts';
@@ -139,7 +139,7 @@ async function listUnreadable(cwd: string, options: GitExecOptions): Promise<str
   return changed.filter((name) => {
     const path = placeOf(cwd, name);
     if (!look(path)?.isFile()) return false;
-    if (isGitContained(options) && isClosed(join(realpathSync(cwd), nameText(name)))) return true;
+    if (isGitContained(options) && isClosed(join(realPath(cwd), nameText(name)))) return true;
     try {
       accessSync(path, constants.R_OK);
       return false;

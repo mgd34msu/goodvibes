@@ -1,8 +1,8 @@
 /** Files that tools read: where a path leads, and the file there, held open so that it stays the one that was found. */
-import { closeSync, fstatSync, realpathSync, type Stats } from 'node:fs';
+import { closeSync, fstatSync, type Stats } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { FoundFile, OpenedFile } from '@goodvibes/contracts';
-import { detectBubblewrapPath, fileAsItWas, isPathAtOrInside, openInPlace, temporaryPath, whenWhole } from '@goodvibes/sandbox';
+import { detectBubblewrapPath, fileAsItWas, isPathAtOrInside, openInPlace, realPath, temporaryPath, whenWhole } from '@goodvibes/sandbox';
 import { inspectWorkspacePath } from './behind-links.ts';
 import { isNoAccessError } from './file-search.ts';
 import { ATTACHMENT_PATH, resolveToolContainment, type ToolExecutionContext } from './index.ts';
@@ -46,7 +46,7 @@ export function inspectReadPath(ctx: ReadingContext, path: string, sessionFolder
     if (name !== undefined) {
       const below = path.slice(name.length + 1);
       const found = inspectSessionFile(tmp, below, path);
-      return found.ok || found.reason !== 'directory' ? found : { ...found, folder: join(realpathSync(tmp), below) };
+      return found.ok || found.reason !== 'directory' ? found : { ...found, folder: join(realPath(tmp), below) };
     }
   }
   return inspectWorkspacePath(ctx, path, { requireExisting: true, actionLabel: 'read' });

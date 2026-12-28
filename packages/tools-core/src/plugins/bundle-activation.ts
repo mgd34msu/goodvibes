@@ -1,9 +1,9 @@
-import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { shortTitle } from '@goodvibes/contracts';
 import { textsInHead } from '@goodvibes/contracts/file-head';
 import { PLUGIN_HOOK_STAGES, type PluginHookStage } from '@goodvibes/plugin-sdk';
-import { doInSteps, safeRegexOrWhy, type SafeRegex } from '@goodvibes/sandbox';
+import { doInSteps, realPath, safeRegexOrWhy, type SafeRegex } from '@goodvibes/sandbox';
 import {
   createBundleCapabilityGuard,
   listInstalledBundles,
@@ -715,7 +715,7 @@ function resolveConfinedInstallDir(ecosystemDir: string, rawInstallDir: string):
   try {
     const rootStat = lstatSync(bundlesRoot);
     if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return undefined;
-    bundlesRootReal = realpathSync(bundlesRoot);
+    bundlesRootReal = realPath(bundlesRoot);
   } catch {
     return undefined;
   }
@@ -725,7 +725,7 @@ function resolveConfinedInstallDir(ecosystemDir: string, rawInstallDir: string):
   try {
     const st = lstatSync(candidate);
     if (st.isSymbolicLink() || !st.isDirectory()) return undefined;
-    const candidateReal = realpathSync(candidate);
+    const candidateReal = realPath(candidate);
     if (escapesDir(bundlesRootReal, candidateReal)) return undefined;
     return candidateReal;
   } catch {
@@ -769,7 +769,7 @@ function readConfinedTextFile(rootReal: string, relPath: string): string {
   if (finalStat.size > MAX_BUNDLE_DOC_BYTES) {
     throw new Error(`Bundle file "${relPath}" exceeds ${MAX_BUNDLE_DOC_BYTES} byte limit.`);
   }
-  const real = realpathSync(cur);
+  const real = realPath(cur);
   if (escapesDir(rootReal, real)) {
     throw new Error(`Bundle file "${relPath}" escapes bundle directory.`);
   }
@@ -883,7 +883,7 @@ export function parseSkillBundleFromDir(
   rawBundleManifest: Readonly<Record<string, unknown>>,
   verifiedSnapshot?: CapturedPluginDirectorySnapshot,
 ): readonly ActivatedSkillEntry[] {
-  const rootReal = verifiedSnapshot ? verifiedSnapshot.rootRealpath : realpathSync(resolve(installDir));
+  const rootReal = verifiedSnapshot ? verifiedSnapshot.rootRealpath : realPath(resolve(installDir));
   const readDoc = (relPath: string): string =>
     verifiedSnapshot ? readVerifiedSnapshotText(verifiedSnapshot, relPath) : readConfinedTextFile(rootReal, relPath);
   const hasDoc = (relPath: string): boolean =>
@@ -992,7 +992,7 @@ export function parseHookPackBundleFromDir(
   trustTier?: PluginTrustTier,
   verifiedSnapshot?: CapturedPluginDirectorySnapshot,
 ): readonly ActivatedHookPackEntry[] {
-  const rootReal = verifiedSnapshot ? verifiedSnapshot.rootRealpath : realpathSync(resolve(installDir));
+  const rootReal = verifiedSnapshot ? verifiedSnapshot.rootRealpath : realPath(resolve(installDir));
   const readDoc = (relPath: string): string =>
     verifiedSnapshot ? readVerifiedSnapshotText(verifiedSnapshot, relPath) : readConfinedTextFile(rootReal, relPath);
   const hasDoc = (relPath: string): boolean =>
@@ -1124,7 +1124,7 @@ export function parsePolicyPackBundleFromDir(
   readonly policy: Readonly<Record<string, unknown>>;
   readonly rules: readonly Readonly<Record<string, unknown>>[];
 } {
-  const rootReal = verifiedSnapshot ? verifiedSnapshot.rootRealpath : realpathSync(resolve(installDir));
+  const rootReal = verifiedSnapshot ? verifiedSnapshot.rootRealpath : realPath(resolve(installDir));
   const readDoc = (relPath: string): string =>
     verifiedSnapshot ? readVerifiedSnapshotText(verifiedSnapshot, relPath) : readConfinedTextFile(rootReal, relPath);
   const hasDoc = (relPath: string): boolean =>

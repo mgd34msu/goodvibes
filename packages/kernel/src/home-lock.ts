@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
-import { chmodSync, closeSync, constants, existsSync, lstatSync, openSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, lstatSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join, posix, resolve } from 'node:path';
-import { asTyped, ensurePrivateDir, finishHomeReplacement, isDiskFull, lockHolder, stopCommand, verifyHomeCustody, waitsForRoom, whyDiskFull, whyNoRoom, writeFileAtomic } from '@goodvibes/sandbox';
+import { asTyped, ensurePrivateDir, finishHomeReplacement, isDiskFull, lockHolder, realPath, stopCommand, verifyHomeCustody, waitsForRoom, whyDiskFull, whyNoRoom, writeFileAtomic } from '@goodvibes/sandbox';
 
 // ---------------------------------------------------------------------------
 // OS Filesystem Detection (Pure-Node `/proc/self/mountinfo` Inspector)
@@ -17,7 +17,7 @@ export interface DetectFilesystemOptions {
   readonly mountInfoContent?: string | undefined;
   /** Override platform check (defaults to `process.platform`). */
   readonly platform?: NodeJS.Platform | undefined;
-  /** Skip `realpathSync` resolution when matching synthetic paths against synthetic mountinfo. */
+  /** Skip `realPath` resolution when matching synthetic paths against synthetic mountinfo. */
   readonly skipRealpath?: boolean | undefined;
 }
 
@@ -87,7 +87,7 @@ function resolveDeepestExistingPath(targetPath: string): string {
   let canonicalBase = cur;
   if (existsSync(cur)) {
     try {
-      canonicalBase = realpathSync(cur);
+      canonicalBase = realPath(cur);
     } catch {
       canonicalBase = cur;
     }
@@ -323,7 +323,7 @@ export function acquireHomeSingleWriterLock(dataDir: string, options?: AcquireHo
     throw new HomeLockUnavailableError(resolvedDir, postCreateCustodyRefusal, postCreateCustodyRefusal);
   }
   const canonicalDir = (() => {
-    try { return realpathSync(resolvedDir); } catch { return resolvedDir; }
+    try { return realPath(resolvedDir); } catch { return resolvedDir; }
   })();
   const lockPath = join(canonicalDir, 'owner.writer.sqlite');
   const claimPath = join(canonicalDir, 'owner.json');

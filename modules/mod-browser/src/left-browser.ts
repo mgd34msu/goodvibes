@@ -2,9 +2,9 @@
  * A GoodVibes that is killed leaves its browser running, and that one keeps the profile with your sign-ins to itself.
  * The next GoodVibes ends it. A browser whose GoodVibes still runs stays, and so does every browser of your own.
  */
-import { readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { ensurePrivateSafeTmpCwd, runContained, stopChildGracefully } from '@goodvibes/sandbox';
+import { ensurePrivateSafeTmpCwd, realPath, runContained, stopChildGracefully } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
 import { CdpSessionClient } from './cdp-client.ts';
 
@@ -32,7 +32,7 @@ export function starterArgument(): string {
 export async function endLeftBrowsers(profilesRoot: string): Promise<void> {
   let profiles: string[];
   try {
-    const root = realpathSync(profilesRoot);
+    const root = realPath(profilesRoot);
     profiles = readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map(({ name }) => join(root, name));
   } catch {
     // There has been no browser yet.

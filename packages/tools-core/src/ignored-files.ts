@@ -2,10 +2,10 @@
  * What a search leaves out because a list such as `.gitignore` says so, by the rules of Git, which ripgrep follows as well.
  * The program for another computer does the same in Python (`apps/cli/src/ssh-ignored.ts`).
  */
-import { closeSync, fstatSync, lstatSync, readFileSync, realpathSync, type Dirent } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, readFileSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
-import { freeMemory, gitIgnoreFolder, isPathAtOrInside, openFolder, openInPlace, TO_READ, type HeldFolder } from '@goodvibes/sandbox';
+import { freeMemory, gitIgnoreFolder, isPathAtOrInside, openFolder, openInPlace, realPath, TO_READ, type HeldFolder } from '@goodvibes/sandbox';
 import { NameParts, NamePattern } from './name-pattern.ts';
 import type { SearchPace } from './search-in-file.ts';
 
@@ -234,9 +234,9 @@ function textFrom(open: () => number): string | undefined {
 function listOfRepository(folder: HeldFolder): string | undefined {
   const pointer = textFrom(() => folder.open('.git', TO_READ));
   try {
-    let own = realpathSync(resolve(folder.path, pointer === undefined ? '.git' : Buffer.from(pointer, 'latin1').toString().replace(/^gitdir: |\r?\n$/g, '')));
+    let own = realPath(resolve(folder.path, pointer === undefined ? '.git' : Buffer.from(pointer, 'latin1').toString().replace(/^gitdir: |\r?\n$/g, '')));
     const common = textFrom(() => openInPlace(join(own, 'commondir')));
-    if (common !== undefined) own = realpathSync(resolve(own, Buffer.from(common, 'latin1').toString().trim()));
+    if (common !== undefined) own = realPath(resolve(own, Buffer.from(common, 'latin1').toString().trim()));
     return textFrom(() => openInPlace(join(own, 'info', 'exclude')));
   } catch {
     return undefined;
@@ -279,7 +279,7 @@ const hasRepository = (folder: string): boolean => {
 export function repositoryAbove(folder: string): { readonly top: string; readonly isOfHome: boolean } | undefined {
   let home = process.env['HOME']?.trim() || homedir();
   try {
-    home = realpathSync(home);
+    home = realPath(home);
   } catch {
     // There is none.
   }

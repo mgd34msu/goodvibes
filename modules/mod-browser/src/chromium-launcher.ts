@@ -7,7 +7,6 @@ import {
   mkdirSync,
   openSync,
   readSync,
-  realpathSync,
   rmSync,
   statSync,
 } from 'node:fs';
@@ -21,6 +20,7 @@ import {
   buildSanitizedEnv,
   ensurePrivateSafeTmpCwd,
   readBoundedJsonStrict,
+  realPath,
   resolveSafePublicDestination,
   runContained,
   spawnContainedProcess,
@@ -115,8 +115,8 @@ function ensureSafeProfileDirectory(profilesRoot: string, profileName: string): 
   if (profileLstat.isSymbolicLink() || !profileLstat.isDirectory()) {
     throw new Error(`Refused managed Chromium launch: profileDir "${profileName}" must be a real non-symlink directory.`);
   }
-  const realRoot = realpathSync(resolvedRoot);
-  const realProfile = realpathSync(profileDir);
+  const realRoot = realPath(resolvedRoot);
+  const realProfile = realPath(profileDir);
   const realRel = relative(realRoot, realProfile);
   if (
     !realRel
@@ -146,7 +146,7 @@ function assertSafeActivePortFilePath(activePortFile: string, profileDir: string
     if (!st.isFile()) {
       throw new Error('Refused managed Chromium launch: DevToolsActivePort must be a regular file.');
     }
-    const realFile = realpathSync(activePortFile);
+    const realFile = realPath(activePortFile);
     const rel = relative(profileDir, realFile);
     if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
       throw new Error('Refused managed Chromium launch: DevToolsActivePort escaped profileDir.');

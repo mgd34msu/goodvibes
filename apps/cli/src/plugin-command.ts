@@ -1,12 +1,12 @@
 import { Database } from 'bun:sqlite';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { StoppedCallError, whyNotDone } from '@goodvibes/client-runtime';
 import { newerOnesDownLine, panelWithRows, pluginStateLabel, pluginStateSentence, type PanelRowsAnswer, type PanelTablePart } from '@goodvibes/contracts';
 import { acquireHomeSingleWriterLock } from '@goodvibes/kernel';
 import { loadManagedPolicy, notInManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
-import type { DnsLookupFn, pinnedHttpRequestAnyAddress } from '@goodvibes/sandbox';
+import { realPath, type DnsLookupFn, type pinnedHttpRequestAnyAddress } from '@goodvibes/sandbox';
 import {
   type BundleKind,
   type BundleManifestV1,
@@ -110,7 +110,7 @@ function shownArgument(value: string): string {
   return /^[\w./:@%+=,-]+$/.test(shown) ? shown : posixSingleQuote(shown);
 }
 
-const readCatalogAt = (path: string): unknown => readCatalogFile(existsSync(path) ? realpathSync(path) : path);
+const readCatalogAt = (path: string): unknown => readCatalogFile(existsSync(path) ? realPath(path) : path);
 
 function readFlag(args: readonly string[], name: string, valueFlags: ReadonlySet<string> = VALUE_FLAGS): string | undefined {
   for (let i = 0; i < args.length; i += 1) {

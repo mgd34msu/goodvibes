@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { lstatSync, realpathSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { domainToASCII } from 'node:url';
@@ -13,6 +13,7 @@ import {
   assertNotGoodVibesProductHome,
   isCloudMetadataHost,
   lookUpName,
+  realPath,
   sessionFolder,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
@@ -152,7 +153,7 @@ function validateIdentityFile(raw: string, homeDir?: string): string {
   const rawHome = resolve(homeDir ?? (process.env['HOME']?.trim() || homedir()));
   let realHome = rawHome;
   try {
-    realHome = realpathSync(rawHome);
+    realHome = realPath(rawHome);
   } catch {
     // Keep lexical home if it does not exist yet
   }
@@ -182,10 +183,10 @@ function validateIdentityFile(raw: string, homeDir?: string): string {
     if (found(() => lstatSync(at)).isSymbolicLink()) throw new Error(`${path} is a link or leads over one. The key file itself has to be in ~/.ssh.`);
   }
   if (!found(() => lstatSync(lexicalPath)).isFile()) throw new Error(`${path} is not a file.`);
-  const realPath = found(() => realpathSync(lexicalPath));
-  assertNotGoodVibesProductHome(realPath, 'the key file');
-  if (escapesDir(relative(found(() => realpathSync(sshDir)), realPath))) throw outside();
-  return realPath;
+  const file = found(() => realPath(lexicalPath));
+  assertNotGoodVibesProductHome(file, 'the key file');
+  if (escapesDir(relative(found(() => realPath(sshDir)), file))) throw outside();
+  return file;
 }
 
 export class SshService {

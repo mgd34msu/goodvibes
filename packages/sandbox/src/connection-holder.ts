@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { lockLimitsOf, NO_LIMIT, setLockLimits } from './lock-limit.ts';
 import { darwinProcess, type LoopbackTcpSocketRecord } from './loopback-peer.ts';
+import { realPath } from './paths.ts';
 
 /**
  * Tells the user's own programs from everything the service has started: commands, outside programs, extensions, the agent's
@@ -41,7 +42,7 @@ export function markWhatIsStarted(dataDir: string): void {
   const limits = lockLimitsOf(process.pid);
   if (!limits) return;
   const around = limits.highest === NO_LIMIT ? null : limits.highest;
-  const place = existsSync(dataDir) ? realpathSync(dataDir) : resolve(dataDir);
+  const place = existsSync(dataDir) ? realPath(dataDir) : resolve(dataDir);
   const folder = BigInt(createHash('sha256').update(place).digest().readUInt32LE());
   if (around !== null && around % FOLDERS === folder) {
     // The service before started this one, as after an update.

@@ -13,7 +13,7 @@ import { isLfsFilter } from './command-filters.ts';
 import { explainHookName, inBytes, type GitSettings } from './git-identity.ts';
 import { lfsScript, LfsSandbox, type LfsPlaces } from './git-lfs.ts';
 import { JOINING, mergeScript } from './git-merges.ts';
-import { questionsAbout, UNKNOWN_TO_GIT } from './git-questions.ts';
+import { isUnreadable, questionsAbout, UNKNOWN_TO_GIT } from './git-questions.ts';
 import { makeRelay, relayed, relayProgram, settingsForPerson, withOwnPrograms, type GitRelay, type RelayPlaces } from './git-relay.ts';
 import { prepareSignIn, type GitSignIn, type SignInSource } from './git-sign-in.ts';
 import { isPathAtOrInside } from './paths.ts';
@@ -159,19 +159,28 @@ const FILTER_KEYS = ['clean', 'smudge', 'process', 'required'] as const;
 type FilterKey = (typeof FILTER_KEYS)[number];
 type FilterDefinition = { -readonly [K in FilterKey]?: string } & { name: string; scopes: Set<string> };
 
+/** Git can't read the settings of the computer. GoodVibes' own Git works without those. */
+class NoSystemSettings extends Error {}
+const orNothing = <T>(instead: T) => (err: unknown): T => {
+  if (err instanceof NoSystemSettings) return instead;
+  throw err;
+};
+
 /** All that is set for filters: by turns whose setting it is and what it says. */
 async function askForFilters({ cwd, env, signal }: Pick<GitFilterInput, 'cwd' | 'env' | 'signal'>, scope: readonly string[]): Promise<readonly string[]> {
   const ask = questionsAbout(cwd, env, signal);
   const find = async (...options: readonly string[]): Promise<readonly string[] | undefined> => {
-    const { exitCode, fields, why } = await ask('config', ...options, '--includes', '--null', '--get-regexp', '^filter\\.');
+    const answer = await ask('config', ...options, '--includes', '--null', '--get-regexp', '^filter\\.');
+    const { exitCode, fields, why } = answer;
     if (exitCode === UNKNOWN_TO_GIT && options.includes('--show-scope')) return undefined;
+    if (isUnreadable(answer) && options.includes('--system')) throw new NoSystemSettings(why);
     if (exitCode > 1) throw new Error(`The filters of this repository could not be found: ${why}`);
     return fields;
   };
   const found = await find(...scope, '--show-scope');
   if (found) return found;
   // Git before 2.26 doesn't say whose it is. What neither the computer nor the person has set like that counts as the repository's.
-  const [all = [], ofComputer = [], ofPerson = []] = await Promise.all([find(...scope), find('--system'), find('--global')]);
+  const [all = [], ofComputer = [], ofPerson = []] = await Promise.all([find(...scope), find('--system').catch(orNothing([])), find('--global')]);
   return all.flatMap((entry) => [ofComputer.includes(entry) ? 'system' : ofPerson.includes(entry) ? 'global' : 'local', entry]);
 }
 
@@ -207,7 +216,7 @@ function hasSystemFilters({ env, signal }: Pick<GitFilterInput, 'env' | 'signal'
     systemFilters = asked;
     asked.any.catch(() => { if (systemFilters === asked) systemFilters = undefined; });
   }
-  return withinLimit(systemFilters.any, signal);
+  return withinLimit(systemFilters.any, signal).catch(orNothing(false));
 }
 
 const isTrue = (value: string | undefined): boolean => value !== undefined && /^(?:true|yes|on|[1-9]\d*)$/i.test(value.trim());

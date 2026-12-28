@@ -10,7 +10,7 @@ import {
 import { becomePerson, secretsOf, type AsPerson } from './git-as-person.ts';
 import { prepareContents, type ContentsFetch, type ContentsSource } from './git-contents.ts';
 import { isLfsFilter } from './command-filters.ts';
-import { explainHookName, inBytes, UNKNOWN_TO_GIT, type GitSettings } from './git-identity.ts';
+import { explainHookName, gitSettingsFiles, inBytes, UNKNOWN_TO_GIT, type GitSettings } from './git-identity.ts';
 import { lfsScript, LfsSandbox, type LfsPlaces } from './git-lfs.ts';
 import { JOINING, mergeScript } from './git-merges.ts';
 import { questionsAbout } from './git-questions.ts';
@@ -170,8 +170,10 @@ async function askForFilters({ cwd, env, signal }: Pick<GitFilterInput, 'cwd' | 
   const found = await find(...scope, '--show-scope');
   if (found) return found;
   // Git before 2.26 doesn't say whose it is. What neither the computer nor the person has set like that counts as the repository's.
-  const [all = [], ofComputer = [], ofPerson = []] = await Promise.all([find(...scope), find('--system'), find('--global')]);
-  return all.flatMap((entry) => [ofComputer.includes(entry) ? 'system' : ofPerson.includes(entry) ? 'global' : 'local', entry]);
+  // Asked for the person's settings, it reads only one of their two files.
+  const files = gitSettingsFiles(env['HOME'] || homedir()).filter((file) => existsSync(file));
+  const [all = [], ofComputer = [], ...ofPerson] = await Promise.all([find(...scope), find('--system'), ...files.map((file) => find('--file', file))]);
+  return all.flatMap((entry) => [ofComputer.includes(entry) ? 'system' : ofPerson.some((entries) => entries?.includes(entry)) ? 'global' : 'local', entry]);
 }
 
 /** Git LFS packages of several systems put their filter into the settings of the computer, so those count too. */

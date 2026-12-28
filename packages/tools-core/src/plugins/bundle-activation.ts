@@ -21,11 +21,13 @@ import {
   FOLDER_ELSEWHERE,
   isNamed,
   isSomethingElse,
+  noneRuns,
   notTrusted,
   oldOneRuns,
   REFUSED_BY_POLICY,
   UNLOADED,
 } from './not-running.ts';
+import { forgetRan, keptVersion, noteRuns, type PluginPlaces } from './ran-last.ts';
 import { nearForms, pathFits, slashesOfCall, someFits, type FitSteps } from './rule-paths.ts';
 import { isBundleAllowedByPolicy, normalizeAllowedPluginsSet } from './status-mappers.ts';
 import {
@@ -1173,7 +1175,7 @@ function bundleMapKey(kind: NonPluginBundleKind, id: string): string {
   return `${kind}:${id}`;
 }
 
-function unloaded({ reason: _, ...status }: Omit<BundleRuntimeStatusEntry, 'state' | 'hooks'>): BundleRuntimeStatusEntry {
+function unloaded({ reason: _, olderRuns: _older, ...status }: Omit<BundleRuntimeStatusEntry, 'state' | 'hooks'>): BundleRuntimeStatusEntry {
   return { ...status, state: 'disabled', reason: UNLOADED, hooks: [] };
 }
 
@@ -1199,13 +1201,69 @@ function readBundleManifestFromSnapshot(
   }
 }
 
+const MAIN_FILES: Readonly<Record<NonPluginBundleKind, string>> = { skill: 'SKILL.md', 'hook-pack': 'hooks.json', 'policy-pack': 'policy.json' };
+
+/** Which files of a pack are read. Of the others only the digest is taken. */
+const isReadOf = (kind: NonPluginBundleKind) => (relPosix: string, size: number): boolean => {
+  if (relPosix === 'goodvibes-bundle.json') return size <= MAX_MANIFEST_BYTES;
+  if (size > MAX_BUNDLE_DOC_BYTES) return false;
+  if (kind === 'skill') {
+    return relPosix === 'SKILL.md' || relPosix === 'skills.json' || relPosix === 'skill.json'
+      || (relPosix.startsWith('skills/') && extname(relPosix).toLowerCase() === '.md');
+  }
+  return kind === 'hook-pack' ? relPosix === 'hooks.json' : relPosix === 'policy.json' || relPosix === 'rules.json';
+};
+
+interface GivenToPack {
+  /** Where it is installed. The files of one that was kept lie in another folder. */
+  readonly root: string;
+  readonly tier: PluginTrustTier;
+  readonly granted: BundleCapabilities;
+}
+
+function fingerprintOf(kind: NonPluginBundleKind, { version }: BundleManifestV1, snapshot: CapturedPluginDirectorySnapshot, { root, tier, granted }: GivenToPack): string {
+  return JSON.stringify({ kind, root, digest: snapshot.aggregateDigest, version, tier, caps: granted });
+}
+
+/** Throws when it can't be used as it is. */
+function parsePack(
+  kind: NonPluginBundleKind,
+  { manifest, raw }: { readonly manifest: BundleManifestV1; readonly raw: Record<string, unknown> },
+  snapshot: CapturedPluginDirectorySnapshot,
+  given: GivenToPack,
+): ActiveBundleRecord {
+  const { id, name: displayName, version } = manifest;
+  const { tier: trustTier, granted: grantedCapabilities } = given;
+  const installDir = snapshot.rootRealpath;
+  const record = { id, displayName, version, trustTier, fingerprint: fingerprintOf(kind, manifest, snapshot, given) };
+  const bundle = { id, manifest, trustTier, installDir, grantedCapabilities };
+  if (kind === 'skill') {
+    return { ...record, kind, bundle: { ...bundle, skills: parseSkillBundleFromDir(installDir, manifest, raw, snapshot) } };
+  }
+  if (kind === 'hook-pack') {
+    const guard = createBundleCapabilityGuard(id, grantedCapabilities);
+    return { ...record, kind, bundle: { ...bundle, hooks: parseHookPackBundleFromDir(installDir, manifest, raw, guard, trustTier, snapshot) } };
+  }
+  return { ...record, kind, bundle: { ...bundle, ...parsePolicyPackBundleFromDir(installDir, manifest, raw, snapshot) } };
+}
+
+/** The row of one that runs. */
+function rowOf(pack: ActiveBundleRecord): BundleRuntimeStatusEntry {
+  const { id, displayName, kind, version, trustTier } = pack;
+  return {
+    id, name: id, displayName, kind, version, trustTier, state: 'active',
+    hooks: pack.kind === 'hook-pack' ? pack.bundle.hooks.map((hook) => hook.pattern) : [],
+  };
+}
+
+const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
 /**
  * Trust-verified loader and lifecycle manager for non-`plugin` bundle kinds
  * (`skill`, `hook-pack`, and `policy-pack`), composed inside `PluginRuntimeHost`.
  */
 export class BundleActivationLoader {
-  private readonly ecosystemDir: string;
-  private readonly trustStorePath: string;
+  private readonly places: PluginPlaces;
   private readonly allowThirdPartyPlugins: boolean;
   private readonly allowUnverifiedTrusted: boolean;
   private readonly allowedPluginsSet: ReadonlySet<string> | undefined;
@@ -1214,13 +1272,14 @@ export class BundleActivationLoader {
   private readonly callbacks: BundleActivationCallbacks;
 
   private readonly activeBundles = new Map<string, ActiveBundleRecord>();
+  /** Of the packs that don't run, the version that ran last, when it ended only because other files took its place. */
+  private readonly ranLast = new Map<string, ActiveBundleRecord>();
   private readonly statuses = new Map<string, BundleRuntimeStatusEntry>();
   private pendingOp: Promise<void> = Promise.resolve();
   private disposed = false;
 
   constructor(options: BundleActivationLoaderOptions) {
-    this.ecosystemDir = options.ecosystemDir;
-    this.trustStorePath = options.trustStorePath;
+    this.places = { ecosystemDir: options.ecosystemDir, trustStorePath: options.trustStorePath };
     this.allowThirdPartyPlugins = options.allowThirdPartyPlugins !== false;
     this.allowUnverifiedTrusted = options.allowUnverifiedTrusted === true;
     this.allowedPluginsSet = normalizeAllowedPluginsSet(options.allowedPlugins);
@@ -1277,9 +1336,17 @@ export class BundleActivationLoader {
       if (this.disposed) return found;
     }
     for (const [key, status] of this.statuses) {
-      if (isNamed(key, bundleId) && status.state !== 'quarantined') this.statuses.set(key, unloaded(status));
+      if (!isNamed(key, bundleId)) continue;
+      this.forget(status.kind, status.id);
+      if (status.state !== 'quarantined') this.statuses.set(key, unloaded(status));
     }
     return found;
+  }
+
+  /** The version that ran last isn't to run again. */
+  forget(kind: BundleKind, id: string): void {
+    this.ranLast.delete(`${kind}:${id}`);
+    forgetRan(this.places, kind, id);
   }
 
   /** `isMeant` gets `kind:id`: of the installed ones, only these are loaded. */
@@ -1292,15 +1359,15 @@ export class BundleActivationLoader {
       throw new Error('BundleActivationLoader has been disposed.');
     }
 
-    const installed = listInstalledBundles(this.ecosystemDir).filter(
+    const installed = listInstalledBundles(this.places.ecosystemDir).filter(
       (receipt): receipt is InstalledBundleReceipt & { readonly kind: NonPluginBundleKind } =>
         receipt.kind === 'skill' || receipt.kind === 'hook-pack' || receipt.kind === 'policy-pack',
     );
     const installedKeys = new Set(installed.map((r) => bundleMapKey(r.kind, r.id)));
 
     if (!this.allowThirdPartyPlugins) {
-      for (const [key, rec] of [...this.activeBundles.entries()]) {
-        await this.deactivateRecord(key, rec);
+      for (const { kind, id } of [...this.activeBundles.values()]) {
+        await this.stop(kind, id, false);
         if (this.disposed) return this.getStatuses();
       }
       if (this.disposed) return this.getStatuses();
@@ -1331,10 +1398,11 @@ export class BundleActivationLoader {
     for (const key of [...this.statuses.keys()]) {
       if (!installedKeys.has(key)) {
         this.statuses.delete(key);
+        this.ranLast.delete(key);
       }
     }
 
-    const trustStore = new PluginTrustStore(this.trustStorePath);
+    const trustStore = new PluginTrustStore(this.places.trustStorePath);
 
     for (const receipt of installed) {
       if (this.disposed) break;
@@ -1350,118 +1418,54 @@ export class BundleActivationLoader {
         continue;
       }
 
-      const setQuarantined = (reason: string): void => {
-        this.statuses.set(key, {
-          id: receipt.id, name: receipt.id, displayName: receipt.name, kind: receipt.kind,
-          version: receipt.version, trustTier: 'untrusted', state: 'quarantined', reason, hooks: [],
-        });
+      const { kind, id } = receipt;
+      /** Ends the one that runs, and says in its row why this one can't. */
+      const turnAway = async (
+        reason: string,
+        { name: displayName, version }: Pick<BundleManifestV1, 'name' | 'version'>,
+        { keepsRights = true, trustTier = 'untrusted' }: { readonly keepsRights?: boolean; readonly trustTier?: PluginTrustTier } = {},
+      ): Promise<void> => {
+        await this.stop(kind, id, keepsRights);
+        if (this.disposed) return;
+        this.statuses.set(key, { id, name: id, displayName, kind, version, trustTier, state: 'quarantined', reason, hooks: [] });
       };
 
-      if (!isBundleAllowedByPolicy(receipt.id, receipt.kind, this.allowedPluginsSet)) {
-        await this.deactivateKeyIfActive(key);
-        if (this.disposed) break;
-        setQuarantined(REFUSED_BY_POLICY);
+      if (!isBundleAllowedByPolicy(id, kind, this.allowedPluginsSet)) {
+        await turnAway(REFUSED_BY_POLICY, receipt, { keepsRights: false });
         continue;
       }
 
-      const installDir = resolveConfinedInstallDir(this.ecosystemDir, receipt.installDir);
+      const installDir = resolveConfinedInstallDir(this.places.ecosystemDir, receipt.installDir);
       if (!installDir) {
-        await this.deactivateKeyIfActive(key);
-        if (this.disposed) break;
-        setQuarantined(FOLDER_ELSEWHERE);
+        await turnAway(FOLDER_ELSEWHERE, receipt);
         continue;
       }
 
-      const snapshotMain = receipt.kind === 'skill'
-        ? 'SKILL.md'
-        : receipt.kind === 'hook-pack'
-          ? 'hooks.json'
-          : 'policy.json';
-      const shouldCaptureControlFile = (relPosix: string, size: number): boolean => {
-        if (relPosix === 'goodvibes-bundle.json') {
-          return size <= MAX_MANIFEST_BYTES;
-        }
-        if (size > MAX_BUNDLE_DOC_BYTES) return false;
-        if (receipt.kind === 'skill') {
-          return (
-            relPosix === 'SKILL.md'
-            || relPosix === 'skills.json'
-            || relPosix === 'skill.json'
-            || (relPosix.startsWith('skills/') && extname(relPosix).toLowerCase() === '.md')
-          );
-        }
-        if (receipt.kind === 'hook-pack') {
-          return relPosix === 'hooks.json';
-        }
-        return relPosix === 'policy.json' || relPosix === 'rules.json';
-      };
       let snapshot: CapturedPluginDirectorySnapshot;
       try {
-        snapshot = capturePluginDirectorySnapshot(installDir, snapshotMain, {
-          maxFileBytes: MAX_MANIFEST_BYTES,
-          shouldCapture: shouldCaptureControlFile,
-        });
+        snapshot = capturePluginDirectorySnapshot(installDir, MAIN_FILES[kind], { maxFileBytes: MAX_MANIFEST_BYTES, shouldCapture: isReadOf(kind) });
       } catch (err) {
-        await this.deactivateKeyIfActive(key);
-        if (this.disposed) break;
-        setQuarantined(filesNotRead(err));
+        await turnAway(filesNotRead(err), receipt);
         continue;
       }
 
       const manifestRead = readBundleManifestFromSnapshot(snapshot);
-      if (!manifestRead.ok || manifestRead.manifest.id !== receipt.id || manifestRead.manifest.kind !== receipt.kind) {
-        await this.deactivateKeyIfActive(key);
-        if (this.disposed) break;
-        this.statuses.set(key, {
-          id: receipt.id,
-          name: receipt.id,
-          displayName: receipt.name,
-          kind: receipt.kind,
-          version: receipt.version,
-          trustTier: 'untrusted',
-          state: 'quarantined',
-          reason: manifestRead.ok
-            ? isSomethingElse(manifestRead.manifest)
-            : manifestRead.reason,
-          hooks: [],
-        });
+      if (!manifestRead.ok || manifestRead.manifest.id !== id || manifestRead.manifest.kind !== kind) {
+        await turnAway(manifestRead.ok ? isSomethingElse(manifestRead.manifest) : manifestRead.reason, receipt);
         continue;
       }
       const manifest = manifestRead.manifest;
 
       const runtimeCheck = checkMinRuntimeVersion(this.runtimeVersion, manifest.minRuntimeVersion);
       if (!runtimeCheck.ok) {
-        await this.deactivateKeyIfActive(key);
-        if (this.disposed) break;
-        this.statuses.set(key, {
-          id: manifest.id,
-          name: manifest.id,
-          displayName: manifest.name,
-          kind: receipt.kind,
-          version: manifest.version,
-          trustTier: 'untrusted',
-          state: 'quarantined',
-          reason: runtimeCheck.reason,
-          hooks: [],
-        });
+        await turnAway(runtimeCheck.reason, manifest);
         continue;
       }
 
-      const resolvedTrust = trustStore.tierForSnapshot(manifest.id, snapshot, receipt.kind);
+      const resolvedTrust = trustStore.tierForSnapshot(id, snapshot, kind);
       if (resolvedTrust.effectiveTier === 'untrusted') {
-        await this.deactivateKeyIfActive(key);
-        if (this.disposed) break;
-        this.statuses.set(key, {
-          id: manifest.id,
-          name: manifest.id,
-          displayName: manifest.name,
-          kind: receipt.kind,
-          version: manifest.version,
-          trustTier: 'untrusted',
-          state: 'quarantined',
-          reason: notTrusted(resolvedTrust),
-          hooks: [],
-        });
+        // When only the files on the disk are others, the one that runs is still the one that was trusted.
+        await turnAway(notTrusted(resolvedTrust), manifest, { keepsRights: resolvedTrust.unappliedTier !== undefined });
         continue;
       }
 
@@ -1471,211 +1475,110 @@ export class BundleActivationLoader {
       );
 
       const plan = planBundleActivation(manifest, { trustTier: effectiveTier });
-      if (plan.quarantine.required) {
-        await this.deactivateKeyIfActive(key);
-        if (this.disposed) break;
-        this.statuses.set(key, {
-          id: manifest.id,
-          name: manifest.id,
-          displayName: manifest.name,
-          kind: receipt.kind,
-          version: manifest.version,
-          trustTier: effectiveTier,
-          state: 'quarantined',
-          reason: plan.quarantine.reason,
-          hooks: [],
-        });
-        continue;
-      }
-
-      const fingerprint = JSON.stringify({
-        kind: receipt.kind,
-        root: snapshot.rootRealpath,
-        digest: snapshot.aggregateDigest,
-        version: manifest.version,
-        tier: effectiveTier,
-        caps: plan.activeCapabilities,
-      });
-
+      const root = snapshot.rootRealpath;
       const prior = this.activeBundles.get(key);
-      if (prior && prior.fingerprint === fingerprint) {
-        this.statuses.set(key, {
-          id: manifest.id,
-          name: manifest.id,
-          displayName: manifest.name,
-          kind: receipt.kind,
-          version: manifest.version,
-          trustTier: effectiveTier,
-          state: 'active',
-          hooks: prior.kind === 'hook-pack' ? prior.bundle.hooks.map((h) => h.pattern) : [],
-        });
+      const kept = this.ranBefore(kind, id, root);
+      // Since another one was installed over it, its files lie in the folder of the kept one.
+      const last = kept && kept.bundle.installDir !== prior?.bundle.installDir ? kept : prior ?? this.ranLast.get(key);
+      if (plan.quarantine.required) {
+        await turnAway(plan.quarantine.reason, manifest, { keepsRights: last?.trustTier === effectiveTier, trustTier: effectiveTier });
         continue;
       }
 
-      const downgraded = prior !== undefined
-        && isBundlePrivilegeDowngraded(
-          prior.trustTier,
-          prior.bundle.grantedCapabilities,
-          effectiveTier,
-          plan.activeCapabilities,
-        );
-      if (downgraded && prior) {
-        await this.deactivateRecord(key, prior);
+      const given = { root, tier: effectiveTier, granted: plan.activeCapabilities };
+      const fingerprint = fingerprintOf(kind, manifest, snapshot, given);
+      if (prior && prior.fingerprint === fingerprint && prior.bundle.installDir === root) {
+        this.statuses.set(key, rowOf(prior));
+        noteRuns(this.places, kind, id, effectiveTier, snapshot.aggregateDigest);
+        continue;
+      }
+
+      const downgraded = last !== undefined
+        && isBundlePrivilegeDowngraded(last.trustTier, last.bundle.grantedCapabilities, effectiveTier, plan.activeCapabilities);
+      if (downgraded) {
+        await this.stop(kind, id, false);
         if (this.disposed) break;
       }
 
-      const guard = createBundleCapabilityGuard(manifest.id, plan.activeCapabilities);
-      let activationEntered = false;
       try {
-        let nextRecord: ActiveBundleRecord;
-        if (receipt.kind === 'skill') {
-          const skills = parseSkillBundleFromDir(installDir, manifest, manifestRead.raw, snapshot);
-          const bundle: ActivatedSkillBundle = {
-            id: manifest.id,
-            manifest,
-            trustTier: effectiveTier,
-            installDir,
-            skills,
-            grantedCapabilities: plan.activeCapabilities,
-          };
-          if (prior && this.activeBundles.has(key)) {
-            await this.deactivateRecord(key, prior);
-            if (this.disposed) break;
-          }
-          activationEntered = true;
-          await this.callbacks.onActivateSkillBundle?.(bundle);
-          if (this.disposed) {
-            try { await this.callbacks.onDeactivateSkillBundle?.(bundle.id); } catch { /* ignore */ }
-            break;
-          }
-          nextRecord = {
-            kind: 'skill',
-            id: manifest.id,
-            displayName: manifest.name,
-            version: manifest.version,
-            trustTier: effectiveTier,
-            fingerprint,
-            bundle,
-          };
-        } else if (receipt.kind === 'hook-pack') {
-          const hooks = parseHookPackBundleFromDir(installDir, manifest, manifestRead.raw, guard, effectiveTier, snapshot);
-          const bundle: ActivatedHookPackBundle = {
-            id: manifest.id,
-            manifest,
-            trustTier: effectiveTier,
-            installDir,
-            hooks,
-            grantedCapabilities: plan.activeCapabilities,
-          };
-          if (prior && this.activeBundles.has(key)) {
-            await this.deactivateRecord(key, prior);
-            if (this.disposed) break;
-          }
-          activationEntered = true;
-          await this.callbacks.onActivateHookPackBundle?.(bundle);
-          if (this.disposed) {
-            try { await this.callbacks.onDeactivateHookPackBundle?.(bundle.id); } catch { /* ignore */ }
-            break;
-          }
-          nextRecord = {
-            kind: 'hook-pack',
-            id: manifest.id,
-            displayName: manifest.name,
-            version: manifest.version,
-            trustTier: effectiveTier,
-            fingerprint,
-            bundle,
-          };
-        } else {
-          const { policy, rules } = parsePolicyPackBundleFromDir(installDir, manifest, manifestRead.raw, snapshot);
-          const bundle: ActivatedPolicyPackBundle = {
-            id: manifest.id,
-            manifest,
-            trustTier: effectiveTier,
-            installDir,
-            policy,
-            rules,
-            grantedCapabilities: plan.activeCapabilities,
-          };
-          if (prior && this.activeBundles.has(key)) {
-            await this.deactivateRecord(key, prior);
-            if (this.disposed) break;
-          }
-          activationEntered = true;
-          await this.callbacks.onActivatePolicyPackBundle?.(bundle);
-          if (this.disposed) {
-            try { await this.callbacks.onDeactivatePolicyPackBundle?.(bundle.id); } catch { /* ignore */ }
-            break;
-          }
-          nextRecord = {
-            kind: 'policy-pack',
-            id: manifest.id,
-            displayName: manifest.name,
-            version: manifest.version,
-            trustTier: effectiveTier,
-            fingerprint,
-            bundle,
-          };
-        }
-
+        const next = parsePack(kind, manifestRead, snapshot, given);
+        await this.stop(kind, id);
         if (this.disposed) break;
-        this.activeBundles.set(key, nextRecord);
-        this.statuses.set(key, {
-          id: manifest.id,
-          name: manifest.id,
-          displayName: manifest.name,
-          kind: receipt.kind,
-          version: manifest.version,
-          trustTier: effectiveTier,
-          state: 'active',
-          hooks: nextRecord.kind === 'hook-pack' ? nextRecord.bundle.hooks.map((h) => h.pattern) : [],
-        });
+        await this.activate(key, next);
+        if (this.disposed) break;
+        this.statuses.set(key, rowOf(next));
+        noteRuns(this.places, kind, id, effectiveTier, snapshot.aggregateDigest);
       } catch (err) {
-        if (activationEntered) {
-          try {
-            if (receipt.kind === 'skill') {
-              await this.callbacks.onDeactivateSkillBundle?.(manifest.id);
-            } else if (receipt.kind === 'hook-pack') {
-              await this.callbacks.onDeactivateHookPackBundle?.(manifest.id);
-            } else {
-              await this.callbacks.onDeactivatePolicyPackBundle?.(manifest.id);
-            }
-          } catch {
-            // best-effort rollback on partial activation failure
-          }
-        }
+        const why = messageOf(err);
+        const whyNotOlder = last && !downgraded && last.fingerprint !== fingerprint && !this.disposed ? await this.goBackTo(key, last) : undefined;
         if (this.disposed) break;
-        const errMsg = err instanceof Error ? err.message : String(err);
-        if (prior && !downgraded && this.activeBundles.has(key)) {
-          this.statuses.set(key, {
-            id: prior.id,
-            name: prior.id,
-            displayName: prior.displayName,
-            kind: prior.kind,
-            version: prior.version,
-            trustTier: prior.trustTier,
-            state: 'error',
-            reason: oldOneRuns(errMsg),
-            olderRuns: true,
-            hooks: prior.kind === 'hook-pack' ? prior.bundle.hooks.map((h) => h.pattern) : [],
-          });
-        } else {
-          this.statuses.set(key, {
-            id: manifest.id,
-            name: manifest.id,
-            displayName: manifest.name,
-            kind: receipt.kind,
-            version: manifest.version,
-            trustTier: effectiveTier,
-            state: 'error',
-            reason: errMsg,
-            hooks: [],
-          });
-        }
+        const running = this.activeBundles.get(key);
+        this.statuses.set(key, running
+          ? { ...rowOf(running), state: 'error', reason: oldOneRuns(why), olderRuns: true }
+          : {
+              id, name: id, displayName: manifest.name, kind, version: manifest.version, trustTier: effectiveTier,
+              state: 'error', reason: whyNotOlder === undefined ? why : noneRuns(why, whyNotOlder), hooks: [],
+            });
       }
     }
 
     return this.getStatuses();
+  }
+
+  /** The version that ran before GoodVibes started, when another one was installed over it since then and hasn't started yet. */
+  private ranBefore(kind: NonPluginBundleKind, id: string, root: string): ActiveBundleRecord | undefined {
+    const kept = keptVersion(this.places, kind, id, MAIN_FILES[kind], isReadOf(kind));
+    if (!kept) return undefined;
+    const read = readBundleManifestFromSnapshot(kept.snapshot);
+    if (!read.ok || !checkMinRuntimeVersion(this.runtimeVersion, read.manifest.minRuntimeVersion).ok) return undefined;
+    const { quarantine, activeCapabilities: granted } = planBundleActivation(read.manifest, { trustTier: kept.tier });
+    if (quarantine.required) return undefined;
+    try {
+      return parsePack(kind, read, kept.snapshot, { root, tier: kept.tier, granted });
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The one that ran last goes on, or runs again. Gives why it can't. */
+  private async goBackTo(key: string, older: ActiveBundleRecord): Promise<string | undefined> {
+    const active = this.activeBundles.get(key);
+    if (active?.fingerprint === older.fingerprint && active.bundle.installDir === older.bundle.installDir) return undefined;
+    await this.stop(older.kind, older.id);
+    if (this.disposed) return undefined;
+    try {
+      await this.activate(key, older);
+      return undefined;
+    } catch (err) {
+      return messageOf(err);
+    }
+  }
+
+  private async activate(key: string, pack: ActiveBundleRecord): Promise<void> {
+    try {
+      if (pack.kind === 'skill') await this.callbacks.onActivateSkillBundle?.(pack.bundle);
+      else if (pack.kind === 'hook-pack') await this.callbacks.onActivateHookPackBundle?.(pack.bundle);
+      else await this.callbacks.onActivatePolicyPackBundle?.(pack.bundle);
+    } catch (err) {
+      // What it had put in place until then goes again.
+      await this.deactivateRecord(key, pack);
+      throw err;
+    }
+    if (this.disposed) {
+      await this.deactivateRecord(key, pack);
+      return;
+    }
+    this.activeBundles.set(key, pack);
+    this.ranLast.delete(key);
+  }
+
+  /** Ends the one that runs. Unless its rights were taken away, it stays the one that ran last. */
+  private async stop(kind: NonPluginBundleKind, id: string, keepsRights = true): Promise<void> {
+    const key = bundleMapKey(kind, id);
+    const active = this.activeBundles.get(key);
+    if (!keepsRights) this.forget(kind, id);
+    else if (active) this.ranLast.set(key, active);
+    if (active) await this.deactivateRecord(key, active);
   }
 
   dispose(): void {
@@ -1696,12 +1599,6 @@ export class BundleActivationLoader {
       }
     }
     this.statuses.clear();
-  }
-
-  private async deactivateKeyIfActive(key: string): Promise<void> {
-    const active = this.activeBundles.get(key);
-    if (!active) return;
-    await this.deactivateRecord(key, active);
   }
 
   private async deactivateRecord(key: string, rec: ActiveBundleRecord): Promise<void> {

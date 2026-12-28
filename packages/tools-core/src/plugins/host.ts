@@ -27,7 +27,7 @@ import {
   type PluginHostLifecycleContext,
 } from './host-lifecycle.ts';
 import { finishSwaps } from './bundle-swap.ts';
-import { listInstalledBundles, validateBundleManifest, type InstalledBundleReceipt } from './bundles.ts';
+import { listInstalledBundles, validateBundleManifest, type BundleKind, type InstalledBundleReceipt } from './bundles.ts';
 import { resolveConfinedInstallDir } from './confinement.ts';
 import { DevPluginHotReloadWatcher } from './dev-hot-reload.ts';
 import { whyHookCommandsDoNotRun } from './hook-commands.ts';
@@ -365,15 +365,16 @@ export class PluginRuntimeHost {
   /** One of them, or all, is to run no more: its loading ends, also before it has begun. Gives which ones, as `kind:id`. */
   private unwant(id?: string): readonly string[] {
     if (this.disposed) return [];
-    const states = new Map<string, PluginRuntimeState | undefined>();
-    for (const { kind, id: own } of listInstalledBundles(this.ecosystemDir)) states.set(`${kind}:${own}`, undefined);
-    for (const { kind = 'plugin', id: own, state } of this.getStatus()) states.set(`${kind}:${own}`, state);
+    const states = new Map<string, { readonly kind: BundleKind; readonly own: string; readonly state?: PluginRuntimeState }>();
+    for (const { kind, id: own } of listInstalledBundles(this.ecosystemDir)) states.set(`${kind}:${own}`, { kind, own });
+    for (const { kind = 'plugin', id: own, state } of this.getStatus()) states.set(`${kind}:${own}`, { kind, own, state });
     const ended: string[] = [];
-    for (const [key, state] of states) {
+    for (const [key, { kind, own, state }] of states) {
       if (id !== undefined && !isNamed(key, id)) continue;
       for (const again of this.comingBack) again.delete(key);
       const pluginId = pluginIdOf(key);
       if (pluginId !== undefined) forgetPlugin(this.internalCtx, pluginId);
+      else this.bundleLoader.forget(kind, own);
       // One that is blocked doesn't run, and says why.
       if (state === 'quarantined' || state === 'disabled') continue;
       this.unwanted.add(key);

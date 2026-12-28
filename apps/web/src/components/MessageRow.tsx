@@ -183,7 +183,7 @@ function NamedFiles({ files }: { readonly files: readonly FileInMessage[] }) {
       {files.some(isAlong) && (
         <div className="gv-row-wrap">
           {files.filter(isAlong).map(({ name, isCut }, i) => (
-            <span key={i} className="gv-pill" style={{ whiteSpace: 'normal' }}>
+            <span key={i} className="gv-pill" style={{ whiteSpace: 'pre-wrap' }}>
               <Paperclip size={11} style={{ flex: 'none' }} /> {name}{isCut && ' (only its beginning)'}
             </span>
           ))}
@@ -281,6 +281,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     () => (m.role === 'user' ? sentParts(content) : { text: content, files: [], outputs: [] }),
     [m.role, content],
   );
+  const fileNames = useMemo(() => new Set(namedFiles.map(({ name }) => name)), [namedFiles]);
   const isStreaming = m.deliveryState === 'streaming';
   /** The outside program that wrote it. */
   const program = !m.driverId || m.driverId === 'native' ? undefined : m.driverId === 'acp' ? 'ACP agent' : PROGRAM_NAMES[m.driverId];
@@ -486,7 +487,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         </div>
       ) : m.role === 'user' ? (
         <div className="gv-markdown">
-          <MarkdownMessage content={displayContent} />
+          <MarkdownMessage content={displayContent} names={fileNames} />
           <NamedFiles files={namedFiles} />
           {outputs.map((output, i) => <CommandOutput key={i} name={`${m.id} ${i}`} of={output} />)}
         </div>

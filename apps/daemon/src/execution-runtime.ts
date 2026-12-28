@@ -404,7 +404,10 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     if (gitRepos.length === 0) return [];
     const turnNumber = daemon.sink.nextCheckpointNumber(sessionId);
     const clearUp = async (folder: string): Promise<void> => {
-      const { brokenRefs } = await pruneHiddenCheckpoints(folder, { requireOsContainment: requireOs });
+      const { brokenRefs } = await pruneHiddenCheckpoints(folder, {
+        requireOsContainment: requireOs,
+        whenMade: (refNames) => (daemon.sink.isClosed() ? [] : daemon.sink.checkpointsNamed(refNames)),
+      });
       if (brokenRefs.length > 0 && !daemon.live.daemonStopped && !daemon.sink.isClosed()) daemon.sink.noteBrokenCheckpoints(brokenRefs);
     };
 

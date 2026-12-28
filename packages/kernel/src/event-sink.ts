@@ -2850,6 +2850,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       .all(sessionId).map((row) => ({ checkpoint: treeDurable.rowToCheckpointWithGroup(row), gone: row.gone ?? undefined }));
   }
 
+  /** Those with these names in Git, of all chats, the newest first. */
+  checkpointsNamed(refNames: readonly string[]): readonly { readonly refName: string; readonly createdAt: number }[] {
+    return this.db.query<{ readonly refName: string; readonly createdAt: number }, [string]>(`
+      SELECT ref_name AS refName, created_at AS createdAt FROM checkpoints
+      WHERE ref_name IN (SELECT value FROM json_each(?)) ORDER BY created_at DESC, rowid DESC
+    `).all(JSON.stringify(refNames));
+  }
+
   /** The number that the next checkpoint of a chat gets in its name. */
   nextCheckpointNumber(sessionId: string): number {
     const made = this.db.query<{ readonly count: number }, [string]>(`

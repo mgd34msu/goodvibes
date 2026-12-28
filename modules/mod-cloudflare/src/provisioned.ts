@@ -10,6 +10,7 @@ const STATE_KEY_PROVISIONED = 'provisioned_resources';
 const STATE_KEY_BEGUN = 'begun_things';
 const STATE_KEY_ELSEWHERE = 'provisioned_elsewhere';
 const STATE_KEY_ACCOUNT_NAMES = 'account_names';
+const STATE_KEY_NAMES = 'thing_names';
 
 export interface StoredTunnelRow {
   readonly id: string;
@@ -35,6 +36,7 @@ export class CloudflareStateStore {
   private memProvisioned: CloudflareProvisionedResources | null = null;
   private memNotes: ReadonlyMap<string, unknown> = new Map();
   private readonly memTunnels = new Map<string, StoredTunnelRow>();
+  private readonly seenNames = new Map<string, string>();
 
   constructor(private readonly db?: Database) {}
 
@@ -221,6 +223,40 @@ export class CloudflareStateStore {
     return names !== null && typeof names === 'object' ? names as Record<string, string> : {};
   }
 
+  /** Something at Cloudflare was read or made. */
+  seeName(id: string, name: string): void {
+    this.seenNames.set(id, name);
+  }
+
+  private names(): ReadonlyMap<string, string> {
+    const kept = this.readNote(STATE_KEY_NAMES);
+    const names = new Map([...(kept !== null && typeof kept === 'object' ? Object.entries(kept as Record<string, string>) : []), ...this.seenNames]);
+    for (const { tunnel, kv, secretsStore } of this.readAllProvisioned()) {
+      for (const [id, name] of [[tunnel?.id, tunnel?.name], [kv?.namespaceId, kv?.title], [secretsStore?.storeId, secretsStore?.storeName]]) {
+        if (id && name && !names.has(id)) names.set(id, name);
+      }
+    }
+    return names;
+  }
+
+  isNamed(id: string): boolean {
+    return this.names().has(id);
+  }
+
+  /** Keeps the names of what stands in the records, for messages of a later time, when it may be gone or out of reach. */
+  keepNames(): void {
+    const recorded = JSON.stringify([this.readConfig(), this.readAllProvisioned()]);
+    const names = Object.fromEntries([...this.names()].filter(([id]) => recorded.includes(JSON.stringify(id))));
+    if (JSON.stringify(this.readNote(STATE_KEY_NAMES) ?? {}) !== JSON.stringify(names)) this.writeNote(STATE_KEY_NAMES, Object.keys(names).length > 0 ? names : undefined);
+  }
+
+  /** A text for a person, with the names of things at Cloudflare in place of their numbers. */
+  named(text: string): string {
+    const names = this.names();
+    // As a part of the address of a tunnel, a number stays.
+    return names.size > 0 ? text.replace(/(?<![\w.-])[\w-]+(?![\w-]|\.\w)/g, (word) => names.get(word) ?? word) : text;
+  }
+
   /** For a person. */
   placeOf(accountId: string, isInUse: boolean): string {
     const name = this.accountNames()[accountId];
@@ -237,7 +273,7 @@ export class CloudflareStateStore {
       records.find((record) => record.accountId === id) ?? null,
       begun.filter((thing) => thing.accountId === id),
       id === inUse ? '' : `, ${this.placeOf(id, false)}`,
-    ));
+    )).map((thing) => ({ ...thing, message: this.named(thing.message) }));
   }
 
   private readNote(key: string): unknown {
@@ -399,7 +435,7 @@ export function describeDeployedResources(
   for (const { id, name, target, preview, adopted } of record.dns ?? []) {
     const shown = shownHostname(name);
     if (preview) add('preview-name', id ?? name, `The name ${shown}, for the preview of a dev server`);
-    else add('dns-record', id ?? name, adopted ? `The DNS record ${shown}` : `The DNS record ${shown}, which leads to ${target}`, adopted);
+    else add('dns-record', id ?? name, adopted ? `The DNS record ${shown}` : `The DNS record ${shown}, which leads to ${target.replace(/^(.+)\.cfargotunnel\.com$/, 'the tunnel $1')}`, adopted);
   }
   if (kv) add('kv-namespace', kv.namespaceId, `The KV namespace ${kv.title}`, kv.adopted);
   if (r2) add('r2-bucket', r2.bucketName, `The R2 bucket ${r2.bucketName}`, r2.adopted);

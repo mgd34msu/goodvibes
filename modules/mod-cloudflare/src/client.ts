@@ -458,6 +458,9 @@ interface CloudflareEnvelope {
   };
 }
 
+/** What GoodVibes can make at Cloudflare and tells a person about by its name. */
+const NAMED_THINGS = /^\/(?:user\/tokens|accounts\/[^/]+\/(?:cfd_tunnel|access\/apps|access\/service_tokens|storage\/kv\/namespaces|queues|secrets_store\/stores)(?:\/[^/]+)?)$/;
+
 /** Adds the rows of a page that weren't there yet, and says whether there were any. */
 function addNewRows<T>(collected: Map<string, T>, rows: readonly T[]): boolean {
   const before = collected.size;
@@ -489,6 +492,7 @@ export class CloudflareApiClient {
   private readonly dnsLookupFn: DnsLookupFn | undefined;
   private readonly getExtraSecrets: (() => readonly string[]) | undefined;
   private readonly stop: AbortSignal | undefined;
+  private readonly onName: CloudflareClientOptions['onName'];
 
   constructor(
     private readonly token: string,
@@ -504,6 +508,7 @@ export class CloudflareApiClient {
     this.dnsLookupFn = options?.dnsLookupFn;
     this.getExtraSecrets = options?.getExtraSecrets;
     this.stop = options?.stop;
+    this.onName = options?.onName;
   }
 
   private secretList(extra: readonly string[] = []): readonly string[] {
@@ -601,6 +606,7 @@ export class CloudflareApiClient {
       }
 
       const rawResult = envelope.result ?? {};
+      if (this.onName && NAMED_THINGS.test(path)) this.tellNames(rawResult, secrets);
       const finalResult = init?.preserveSecretsInResult
         ? (rawResult as T)
         : (redactValue(rawResult, 'local', { secretValues: secrets }) as T);
@@ -624,6 +630,19 @@ export class CloudflareApiClient {
         throw new CloudflareUnansweredError(redactLocalText(whyServiceFailed(err, true), secrets), safeMsg);
       }
       throw new CloudflareControlPlaneError(safeMsg, 'CLOUDFLARE_REQUEST_FAILED', 502);
+    }
+  }
+
+  private tellNames(result: unknown, secrets: readonly string[]): void {
+    for (const row of Array.isArray(result) ? result : [result]) {
+      if (!row || typeof row !== 'object') continue;
+      const { id, queue_id: queueId, queue_name: queueName, title, name, domain } = row as Readonly<Record<string, unknown>>;
+      const number = id ?? queueId;
+      // A sign-in is told by the address that it stands in front of, as all of GoodVibes have the same name.
+      const called = domain ?? queueName ?? title ?? name;
+      if (typeof number === 'string' && typeof called === 'string' && number && called) {
+        this.onName?.(number, redactLocalText(domain ? shownHostname(called) : called, secrets));
+      }
     }
   }
 

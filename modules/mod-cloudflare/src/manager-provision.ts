@@ -177,7 +177,7 @@ export async function provisionOperation(
     && explicitAccessAppId === configuredPrevAccessAppId
   ) {
     throw new CloudflareControlPlaneError(
-      `The Access application "${explicitAccessAppId}" guards ${prevDaemonHostname} and is not changed over to ${daemonHostname}. Leave its ID empty for a new one, or enter one that is for ${daemonHostname}.`,
+      `The chosen sign-in is for ${prevDaemonHostname} and is not changed over to ${daemonHostname}. Leave the ID of the Access application empty for a new one, or enter one that is for ${daemonHostname}.`,
       'CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH',
       409,
     );
@@ -609,7 +609,7 @@ export async function provisionOperation(
           steps.push({
             name: 'zero-trust-access-app-revert',
             status: 'warning',
-            message: `The new sign-in for ${daemonHostname} (Access application ${createdApp.appId}) stays, because the tunnel could not be set back. It is deleted when you switch this off and delete everything.`,
+            message: `The new sign-in for ${daemonHostname} (Access application) stays, because the tunnel could not be set back. It is deleted when you switch this off and delete everything.`,
             resourceId: createdApp.appId,
           });
         } else {
@@ -620,7 +620,7 @@ export async function provisionOperation(
             steps.push({
               name: 'zero-trust-access-app-revert',
               status: 'ok',
-              message: `Deleted replacement Access application ${createdApp.appId} for ${daemonHostname} because provisioning was blocked.`,
+              message: `Deleted the replacement Access application for ${daemonHostname} because provisioning was blocked.`,
               resourceId: createdApp.appId,
             });
           } catch (delErr) {
@@ -630,7 +630,7 @@ export async function provisionOperation(
               steps.push({
                 name: 'zero-trust-access-app-revert',
                 status: 'ok',
-                message: `Replacement Access application ${createdApp.appId} for ${daemonHostname} was already removed (404).`,
+                message: `The replacement Access application for ${daemonHostname} was already removed (404).`,
                 resourceId: createdApp.appId,
               });
             } else {
@@ -799,7 +799,7 @@ export async function provisionOperation(
         steps.push({
           name: 'zero-trust-tunnel-token-ref-cleared',
           status: 'warning',
-          message: `The key of the earlier tunnel ${prevTunnelId} is no longer used. For the tunnel ${tunnelOutcome!.id} none is saved yet.`,
+          message: `The key of the earlier tunnel ${prevTunnelId} is no longer used. For the tunnel ${tunnelOutcome!.id}, which is used now, none is saved yet.`,
           resourceId: tunnelOutcome!.id,
         });
       }
@@ -876,7 +876,7 @@ export async function provisionOperation(
       steps.push({
         name: 'zero-trust-access-service-token-ref-cleared',
         status: 'warning',
-        message: `The earlier service token ${priorConfiguredServiceTokenId} is no longer used. For ${effectiveServiceTokenId} no key is saved yet.`,
+        message: `The earlier service token ${priorConfiguredServiceTokenId} is no longer used. For the one that is used now no key is saved yet.`,
         resourceId: effectiveServiceTokenId,
       });
     }
@@ -1014,7 +1014,7 @@ export async function provisionOperation(
         steps.push({
           name: 'zero-trust-access-service-token-previous-retired',
           status: 'warning',
-          message: `The service token ${replacedOwnedPrevServiceTokenId} was replaced by ${effectiveServiceTokenId}. The old one is deleted when you switch this off and delete everything.`,
+          message: `The service token ${replacedOwnedPrevServiceTokenId} was replaced by another one. The old one is deleted when you switch this off and delete everything.`,
           resourceId: replacedOwnedPrevServiceTokenId,
         });
       }
@@ -1407,7 +1407,7 @@ export async function provisionOperation(
         steps.push({
           name: 'zero-trust-access-previous-app-retired',
           status: 'warning',
-          message: `The sign-in for ${prevDaemonHostname} (Access application ${prevAccessAppId}) stays, as GoodVibes did not make it.`,
+          message: `The sign-in for ${prevDaemonHostname} (Access application) stays, as GoodVibes did not make it.`,
           resourceId: prevAccessAppId,
         });
       } else if (!prevDnsRetirementConfirmed) {
@@ -1415,22 +1415,22 @@ export async function provisionOperation(
           name: 'zero-trust-access-previous-app-retired',
           status: 'warning',
           message: !components.dns || prevHostnameDnsRecords.length === 0
-            ? `The sign-in for ${prevDaemonHostname} (Access application ${prevAccessAppId}) stays, because GoodVibes did not make the DNS record for that name. Delete the record at Cloudflare first.`
-            : `The sign-in for ${prevDaemonHostname} (Access application ${prevAccessAppId}) stays, because that name still leads to GoodVibes.`,
+            ? `The sign-in for ${prevDaemonHostname} (Access application) stays, because GoodVibes did not make the DNS record for that name. Delete the record at Cloudflare first.`
+            : `The sign-in for ${prevDaemonHostname} (Access application) stays, because that name still leads to GoodVibes.`,
           resourceId: prevAccessAppId,
         });
       } else if (!prevTunnelIngressRetirementConfirmed) {
         steps.push({
           name: 'zero-trust-access-previous-app-retired',
           status: 'warning',
-          message: `The sign-in for ${prevDaemonHostname} (Access application ${prevAccessAppId}) stays, because it is not sure that the name was taken out of the tunnel.`,
+          message: `The sign-in for ${prevDaemonHostname} (Access application) stays, because it is not sure that the name was taken out of the tunnel.`,
           resourceId: prevAccessAppId,
         });
       } else if (stayingPreviewNames.length > 0) {
         steps.push({
           name: 'zero-trust-access-previous-app-retired',
           status: 'warning',
-          message: `The sign-in for ${prevDaemonHostname} (Access application ${prevAccessAppId}) stays, because it also stands in front of names for previews that could not be taken away.`,
+          message: `The sign-in for ${prevDaemonHostname} (Access application) stays, because it also stands in front of names for previews that could not be taken away.`,
           resourceId: prevAccessAppId,
         });
       } else {
@@ -1440,7 +1440,7 @@ export async function provisionOperation(
           steps.push({
             name: 'zero-trust-access-previous-app-retired',
             status: 'ok',
-            message: `Deleted previous Access application ${prevAccessAppId} after rotating from ${prevDaemonHostname} to ${daemonHostname}.`,
+            message: `Deleted the previous Access application after rotating from ${prevDaemonHostname} to ${daemonHostname}.`,
             resourceId: prevAccessAppId,
           });
         } catch (delErr) {
@@ -1527,7 +1527,7 @@ export async function provisionOperation(
         await ctx.connector.stop().catch(() => {});
       }
       const rollbackSteps = await rollbackProvisionedResources(client, rollbackTracker, ctx.secretStore);
-      const stayed = rollbackSteps.filter(({ status }) => status !== 'ok').map(({ name, message }) => message ?? name);
+      const stayed = rollbackSteps.filter(({ status }) => status !== 'ok').map(({ name, message = name }) => (message.endsWith('.') ? message : `${message}.`));
       if (ctx.isDisposed()) {
         const { message, code, status } = cloudflareIsOver();
         const left = isUnclear || stayed.length > 0 ? ' What was made for it by then stays at Cloudflare. GoodVibes finds it the next time.' : '';

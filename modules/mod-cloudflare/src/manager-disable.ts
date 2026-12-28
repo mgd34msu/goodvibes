@@ -75,6 +75,22 @@ async function deleteOrMiss(op: () => Promise<unknown>): Promise<'deleted' | 'al
   }
 }
 
+/** Looks up what things are called of which only the number is recorded. */
+async function learnNames(
+  { state }: CloudflareManagerRuntimeContext,
+  client: CloudflareApiClient | undefined,
+  record: CloudflareProvisionedResources | undefined,
+): Promise<void> {
+  if (!client || !record) return;
+  const { accountId, tunnel, access } = record;
+  const lacksName = (ids: readonly (string | undefined)[]): boolean => ids.some((id) => id && !state.isNamed(id));
+  await Promise.all([
+    ...(lacksName([tunnel?.id, ...tunnel?.retiredTunnelIds ?? []]) ? [client.listTunnels(accountId, { isDeleted: false })] : []),
+    ...(lacksName([access?.appId, ...access?.retiredAppIds ?? []]) ? [client.listAccessApplications(accountId)] : []),
+    ...(lacksName([access?.serviceTokenId, ...access?.retiredServiceTokenIds ?? []]) ? [client.listAccessServiceTokens(accountId)] : []),
+  ].map((reading: Promise<unknown>) => reading.catch(() => undefined)));
+}
+
 /**
  * Clean deprovisioning & teardown: stops connector, optionally removes Access/DNS/Tunnel/Operational Token & vault secrets.
  * Without an account it goes through all that GoodVibes has something in.
@@ -162,6 +178,7 @@ export async function disableOperation(
       });
       continue;
     }
+    if (things.length > 0) await learnNames(ctx, await clientIn(accountId).catch(() => undefined), records.get(accountId));
     const { provisioned, steps: done } = await disableInAccount(work, accountId, records.get(accountId) ?? null, reach === 'works');
     if (provisioned) records.set(accountId, provisioned);
     else records.delete(accountId);
@@ -191,15 +208,15 @@ export async function disableOperation(
           status: 'ok',
           message:
             revRes === 'deleted'
-              ? `Revoked operational token ${opRecord.tokenId}.`
-              : `Operational token ${opRecord.tokenId} was already revoked (404).`,
+              ? `GoodVibes' own key "${opRecord.tokenName}" is deleted at Cloudflare.`
+              : `GoodVibes' own key "${opRecord.tokenName}" was no longer at Cloudflare.`,
           resourceId: opRecord.tokenId,
         });
       } catch (err) {
         steps.push({
           name: 'revoke-operational-token',
           status: 'warning',
-          message: `GoodVibes' own key (${opRecord.tokenId}) could not be deleted at Cloudflare: ${await formatDisableErr(err)}`,
+          message: `GoodVibes' own key "${opRecord.tokenName}" could not be deleted at Cloudflare: ${await formatDisableErr(err)}`,
           resourceId: opRecord.tokenId,
         });
       }

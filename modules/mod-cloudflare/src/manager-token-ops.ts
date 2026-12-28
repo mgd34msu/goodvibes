@@ -105,6 +105,7 @@ export async function createClientForToken(
     dnsLookupFn: ctx.dnsLookupFn,
     baseUrl: ctx.baseUrl,
     stop: ctx.stop,
+    onName: (id, name) => ctx.state.seeName(id, name),
     getExtraSecrets: () => [
       token,
       ...baseSecrets,
@@ -497,7 +498,7 @@ export async function createOperationalTokenOperation(
         err instanceof Error ? err.message : String(err),
         currentOpSecrets(),
       );
-      warnings.push(`Could not revoke previous operational token ${existingRecord.tokenId}: ${safeErr}`);
+      warnings.push(`The earlier key of GoodVibes "${existingRecord.tokenName}" could not be deleted at Cloudflare: ${safeErr}`);
     }
   }
 

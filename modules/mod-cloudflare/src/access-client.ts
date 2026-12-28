@@ -523,7 +523,7 @@ export class CloudflareAccessManager {
       const existingDomain = normalizeHostname(existingApp.domain);
       if (!existingDomain || existingDomain !== domain) {
         throw new CloudflareControlPlaneError(
-          `Refusing to mutate Cloudflare Access application "${existingApp.id}" in place because its current domain "${existingApp.domain || 'unknown'}" does not match target domain "${shown}".`,
+          signInIsForAnother(existingApp.domain, shown),
           'CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH',
           409,
         );
@@ -553,7 +553,7 @@ export class CloudflareAccessManager {
         const matchDomain = normalizeHostname(match.domain);
         if (!matchDomain || matchDomain !== domain) {
           throw new CloudflareControlPlaneError(
-            `Refusing to mutate Cloudflare Access application "${match.id}" in place because its current domain "${match.domain || 'unknown'}" does not match target domain "${shown}".`,
+            signInIsForAnother(match.domain, shown),
             'CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH',
             409,
           );
@@ -653,6 +653,9 @@ export class CloudflareAccessManager {
   }
 }
 
+export const signInIsForAnother = (domain: string | undefined, wanted: string): string =>
+  `The sign-in at Cloudflare is for ${shownHostname(domain) || 'another name'} and is not changed over to ${wanted}. Choose one that is for ${wanted}, or leave its ID empty for a new one.`;
+
 /** The policies of an Access app before GoodVibes changed some of them, and which ones those are. */
 export interface CloudflareAccessPoliciesBefore {
   readonly policies: readonly CloudflareAccessPolicyRecord[];
@@ -689,7 +692,7 @@ export async function restoreAccessApplicationState(
         ...(previousApp.otherSettings ? { otherSettings: previousApp.otherSettings } : {}),
       });
     } catch (err) {
-      errors.push(`restore app "${previousApp.id}": ${err instanceof Error ? err.message : String(err)}`);
+      errors.push(`its settings: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -702,7 +705,7 @@ export async function restoreAccessApplicationState(
     } catch (delErr) {
       if (!(delErr instanceof CloudflareControlPlaneError && delErr.status === 404)) {
         errors.push(
-          `delete unwanted policy "${current.name || current.id}" (${current.id}): ${delErr instanceof Error ? delErr.message : String(delErr)}`,
+          `the new rule "${current.name}" is still there: ${delErr instanceof Error ? delErr.message : String(delErr)}`,
         );
       }
     }
@@ -721,13 +724,13 @@ export async function restoreAccessApplicationState(
         await makeAccessPolicy(client, accountId, previousApp.id, policyInputOf(prev), currentPolicies);
       }
     } catch (err) {
-      errors.push(`${current ? 'restore' : 'recreate'} policy "${prev.name}" (${prev.id}): ${err instanceof Error ? err.message : String(err)}`);
+      errors.push(`the rule "${prev.name}" ${current ? 'is still changed' : 'is missing'}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
   if (errors.length > 0) {
     throw new CloudflareControlPlaneError(
-      `Failed to fully restore Cloudflare Access application "${previousApp.id}": ${errors.join('; ')}`,
+      `The sign-in for ${shownHostname(previousApp.domain)} is not wholly as it was: ${errors.map((error) => error.replace(/\.$/, '')).join('; ')}.`,
       'CLOUDFLARE_ACCESS_RESTORE_FAILED',
       502,
     );

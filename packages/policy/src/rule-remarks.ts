@@ -89,7 +89,8 @@ async function findOut(rule: RememberedRule, riskClass: RiskClass | undefined): 
     };
   });
   const gate = new PolicyGate({ jev: { evaluate: () => Promise.resolve({ verdict: 'ask', reason: '' }) } });
-  gate.remember({ scope: rule.scope, toolName, action: 'allow', commandPrefix, pathPrefix, sessionId: 'rule', ...(workspaceRoot === undefined ? {} : { workspaceRoot }) });
+  // A folder such as `src/[slug]` can be gone since the rule was saved.
+  if (!gate.remember({ scope: rule.scope, toolName, action: 'allow', commandPrefix, pathPrefix, sessionId: 'rule', ...(workspaceRoot === undefined ? {} : { workspaceRoot }) })) return undefined;
   const check = async (level: Partial<PolicyRequest>): Promise<PolicyDecision[]> => {
     await rest();
     return Promise.all(requests.map((request) => gate.evaluate({ ...request, ...level })));

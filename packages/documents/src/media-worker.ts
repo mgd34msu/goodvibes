@@ -3,7 +3,7 @@
  * to end goes on with such a loop: only a process can be ended.
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { OWN_BUN_ARGS, Pace, startExpendable } from '@goodvibes/sandbox';
+import { freeMemory, memoryBelow, OWN_BUN_ARGS, Pace, startExpendable } from '@goodvibes/sandbox';
 import type { MediaAnswer, MediaTask, MediaTasks } from './media-worker-entry.ts';
 import { isPacked } from './packed-files.ts';
 import type { UnsafePage } from './page-cleaner.ts';
@@ -20,6 +20,12 @@ const KEPT_MS = 5_000;
 const BUNDLED_READER = 'root/packages/documents/src/media-worker-entry.js';
 /** A web page goes there and back in pieces of this length: GoodVibes would stand still while a long one goes over at once. */
 const PIECE_CHARS = 1024 * 1024;
+/**
+ * A page that is nothing but small elements takes a hundred times its length while it is made safe. It may have so much of
+ * the free memory, and the rest is for other programs. The web app makes a page safe itself that wasn't made so here.
+ */
+const SHARE_FOR_PAGE = 3 / 4;
+const LOOK_AT_MEMORY_EVERY_MS = 100;
 
 /**
  * What the process runs. It reads every file in a new thread, so that nothing of one file is there for the next, and so that
@@ -189,6 +195,7 @@ class ReadingProcess {
     this.process.ref();
     this.files += 1;
     this.onAnswer = onAnswer;
+    if (task === 'page') void this.keepToFreeMemory(onAnswer);
     if ('html' in given && given.html.length > PIECE_CHARS) {
       void this.readLong(given, onAnswer);
       return;
@@ -198,6 +205,22 @@ class ReadingProcess {
     } catch (err) {
       // It has just ended, and `onExit` tells of it in a moment.
       if (this.files === 1) throw err;
+    }
+  }
+
+  /** Ends the reading of a page before it takes the memory that other programs need. */
+  private async keepToFreeMemory(onAnswer: OnAnswer): Promise<void> {
+    const { pid } = this.process;
+    const free = freeMemory() * SHARE_FOR_PAGE;
+    const used = (): Promise<number> => memoryBelow(pid).catch(() => 0);
+    const most = free + await used();
+    while (this.onAnswer === onAnswer) {
+      if (await used() > most && this.onAnswer === onAnswer) {
+        this.end();
+        onAnswer({ error: 'There is not enough free memory to make it safe.' });
+        return;
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, LOOK_AT_MEMORY_EVERY_MS).unref());
     }
   }
 

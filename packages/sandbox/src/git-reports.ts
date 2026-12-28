@@ -102,6 +102,8 @@ interface Report {
   readonly isRefused: boolean;
   /** Whether the `git` before it has given it a copy of the settings that it can write. */
   readonly isServed: boolean;
+  /** The command that this `git` has started without one, or that has started this Git. */
+  readonly calledAs: string | undefined;
   /** In seconds, like the times in Git's own history. */
   readonly began: number;
 }
@@ -176,12 +178,15 @@ export function readReport(name: string, text: string): Report | undefined {
     isDone: /^exit elapsed:\S+ code:0$/m.test(rest),
     isRefused: /^error .*config/m.test(rest),
     isServed: way.startsWith(`${BY_NAME}/`),
+    calledAs: new RegExp(`^${BY_NAME_AS_IT_IS}/([^/]+)`).exec(way)?.[1],
     began: Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second)) / 1000 || 0,
   };
 }
 
 /** What the `git` of `git-command.ts` calls itself in the reports of the Gits it starts (`GIT_TRACE2_PARENT_NAME`). */
 export const BY_NAME = 'goodvibes';
+/** The same for one that has to work in the real folder. */
+export const BY_NAME_AS_IT_IS = 'goodvibes-as-it-is';
 
 /** The options of a command. The short ones can be run together, and the long ones cut short. */
 function optionsOf(args: readonly string[], withValue: string, long: readonly string[]): { readonly options: ReadonlyMap<string, string>; readonly rest: readonly string[] } {
@@ -883,7 +888,9 @@ export class GitReports {
         report = readReport(name, text);
         if (report?.command === 'worktree' && report.args[0] === 'add') for (const repository of this.repositories) repository.correctWorktrees();
         if (this.watcher && report && !report.isServed && /^error .*\.lock'.*Permission denied/m.test(text)) {
-          this.notes.add(`Git can't change anything in the repository of ${report.worktree} when it is called by its full path. Call it as \`git\`.`);
+          this.notes.add(report.calledAs
+            ? `git ${report.calledAs} could not do all of its work in the repository of ${report.worktree}: in this sandbox, this Git can't make or delete files there.`
+            : `Git can't change anything in the repository of ${report.worktree} when it is called by its full path. Call it as \`git\`.`);
         }
         if (report && !report.isServed) this.save(report);
       } catch (err) {

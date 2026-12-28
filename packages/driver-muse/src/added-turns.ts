@@ -104,7 +104,7 @@ const newestTurnIn = (path: string): Promise<string | undefined> => newestIn(pat
 });
 
 /** Muse files a record by the day the conversation began. By another time zone that can be the day before or after. */
-async function recordOf(homes: readonly string[], conversationId: string): Promise<string | undefined> {
+export async function recordOf(homes: readonly string[], conversationId: string): Promise<string | undefined> {
   const beganAt = timeOfId(conversationId);
   if (beganAt === undefined) return undefined;
   for (const home of homes) {

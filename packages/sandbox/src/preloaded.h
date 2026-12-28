@@ -9,8 +9,8 @@
  *     -Wl,--build-id=none -Wl,-Bsymbolic -Wl,-z,noexecstack -Wl,-s -o git-steps-x64.so git-steps.c
  *
  * where `-Bsymbolic` keeps a library that calls its own `open` from calling the one of a program instead. And the same with
- * `--target=aarch64-linux-gnu -mno-outline-atomics` and `-o git-steps-arm64.so`. The two of `git-steps.c`, which are programs as
- * well, need `-Wl,-e,start` before the `-o`.
+ * `--target=aarch64-linux-gnu -mno-outline-atomics` and `-o git-steps-arm64.so`. Those of `git-steps.c` and `beside-closed.c`,
+ * which are programs as well (`watching.h`), need `-Wl,-e,start_program` before the `-o`.
  */
 typedef unsigned long size;
 
@@ -23,7 +23,7 @@ enum { ONLY_WRITE = 1, BOTH = 2, MAKE = 0100, IF_NEW = 0200, NO_WAIT = 04000, NO
 enum {
   READ = 0, WRITE = 1, CLOSE = 3, GETPID = 39, EXECVE = 59, UMASK = 95, OPENAT = 257, MKDIRAT = 258, MKNODAT = 259, UNLINKAT = 263, RENAMEAT = 264,
   SYMLINKAT = 266, READLINKAT = 267, FACCESSAT = 269, PPOLL = 271, SOCKET = 41, RECVMSG = 47, BIND = 49, FCNTL = 72, TRUNCATE = 76, FTRUNCATE = 77,
-  LINKAT = 265, DUP3 = 292, RENAMEAT2 = 316, GETRANDOM = 318,
+  LINKAT = 265, DUP3 = 292, RENAMEAT2 = 316, GETRANDOM = 318, STATX = 332, OWN_NAME = 51, NAME_OF_OTHER = 52,
 };
 /* That it has to be a folder, and that it is no link, for `open`. */
 enum { ONLY_FOLDER = 0200000, NO_LINK = 0400000 };
@@ -38,7 +38,7 @@ static long call(long n, long a, long b, long c, long d, long e) {
 enum {
   READ = 63, WRITE = 64, CLOSE = 57, GETPID = 172, EXECVE = 221, UMASK = 166, OPENAT = 56, MKDIRAT = 34, MKNODAT = 33, UNLINKAT = 35, RENAMEAT = 38,
   SYMLINKAT = 36, READLINKAT = 78, FACCESSAT = 48, PPOLL = 73, SOCKET = 198, RECVMSG = 212, BIND = 200, FCNTL = 25, TRUNCATE = 45, FTRUNCATE = 46,
-  LINKAT = 37, DUP3 = 24, RENAMEAT2 = 276, GETRANDOM = 278,
+  LINKAT = 37, DUP3 = 24, RENAMEAT2 = 276, GETRANDOM = 278, STATX = 291, OWN_NAME = 204, NAME_OF_OTHER = 205,
 };
 enum { ONLY_FOLDER = 040000, NO_LINK = 0100000 };
 static long call(long n, long a, long b, long c, long d, long e) {
@@ -64,7 +64,7 @@ static long call(long n, long a, long b, long c, long d, long e) {
 extern int *__errno_location(void);
 extern char **environ;
 
-static int finish(long result) {
+static inline int finish(long result) {
   if (result >= 0) return (int)result;
   *__errno_location() = (int)-result;
   return -1;
@@ -125,6 +125,30 @@ static inline int is_on(const char *all, const char *name, char *to, const char 
     if (call(FACCESSAT, HERE, (long)to, 1, 0, 0) == 0) return 1;
   }
   return 0;
+}
+
+#if defined(__x86_64__)
+enum { THIS_KIND = 62 };
+#else
+enum { THIS_KIND = 183 };
+#endif
+enum { A_PROGRAM = 1, OF_OTHER_KIND = 2, WITHOUT_LIBRARIES = 4 };
+
+/* 0 for a script, and for what can't be read. */
+static inline int kind_of_program(const char *path) {
+  enum { ITS_LOADER = 3 };
+  unsigned long words[128];
+  const unsigned char *head = (const unsigned char *)words;
+  long fd = call(OPENAT, HERE, (long)path, NO_WAIT | NOT_FOR_OTHERS, 0, 0);
+  if (fd < 0) return 0;
+  long length = call(READ, fd, (long)words, sizeof words, 0, 0);
+  call(CLOSE, fd, 0, 0, 0, 0);
+  if (length < 64 || head[0] != 0x7f || head[1] != 'E' || head[2] != 'L' || head[3] != 'F') return 0;
+  /* For Linux, with 64 bits. */
+  if (head[4] != 2 || head[18] != THIS_KIND || head[19] != 0) return A_PROGRAM | OF_OTHER_KIND;
+  size at = words[4], each = head[54], count = head[56];
+  for (; count; count--, at += each) if (at + 4 > (size)length || *(const unsigned *)(head + at) == ITS_LOADER) return A_PROGRAM;
+  return A_PROGRAM | WITHOUT_LIBRARIES;
 }
 
 /* The path of this library, from the environment. */

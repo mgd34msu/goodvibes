@@ -7,25 +7,20 @@ import { ExposureTracker, PolicyGate, UntrustedContentLedger } from '@goodvibes/
 import {
   CodeIndexStore,
   CodemodeReplayDivergenceError,
-  containsOneUseSecretRef,
-  containsSecretReference,
   createBuiltinCoreTools,
   createCodebaseTools,
   createCodemodeTools,
-  createMcpAutonomousElicitationHandler,
   createPythonPtcTool,
   createRequestUserSecretTool,
-  dereferenceSecretRefArgs,
   InMemoryCodemodeJournal,
   McpHttpClient,
   McpStdioPluginClient,
-  OneUseSecretRefStore,
   OperatorMcpServer,
   PythonPtcKernelManager,
   runCodemodeSandbox,
   searchCodeIndexAcrossRoots,
+  SecretPrompts,
   ToolRegistry,
-  validateElicitationContent,
   validateMcpResourceUri,
   type CoreToolDefinition,
   type ToolExecutionContext,
@@ -702,88 +697,14 @@ describe('MCP Apps _meta.ui.resourceUri capture & readResource', () => {
 });
 
 // ===========================================================================
-// 4. Generic One-Use `secret-ref:` Store, `request_user_secret` & Wire Blocking
+// 4. `request_user_secret`
 // ===========================================================================
 
-describe('OneUseSecretRefStore, request_user_secret & wire blocking', () => {
-  test('enforces single-use consumption, TTL expiry, cross-session/tool/host rejection, redaction & zero persistence', async () => {
-    let now = 1_700_000_000_000;
-    const store = new OneUseSecretRefStore({ clock: () => now, defaultTtlMs: 30_000 });
-    const secretA = 'gv-oneuse-secret-alpha-339911';
-    const secretB = 'gv-oneuse-secret-beta-448822';
-
-    const minted = store.mint({
-      sessionId: 'sess-1',
-      value: secretA,
-      allowedToolName: 'browser.secretFill',
-      allowedHost: 'https://login.example.com:443/auth',
-    });
-    expect(minted.ref.startsWith('secret-ref:')).toBe(true);
-
-    // Active secret is present for redaction, NEVER leaked via JSON.stringify(store)
-    expect(store.getActiveSecretValues()).toContain(secretA);
-    expect(JSON.stringify(store)).not.toContain(secretA);
-
-    // Cross-session, cross-tool, and cross-host attempts are rejected without consuming
-    const wrongSession = store.consume(minted.ref, {
-      sessionId: 'sess-2',
-      toolName: 'browser.secretFill',
-      targetHost: 'login.example.com',
-    });
-    expect(wrongSession.ok).toBe(false);
-    if (!wrongSession.ok) expect(wrongSession.reason).toBe('session-mismatch');
-
-    const wrongTool = store.consume(minted.ref, {
-      sessionId: 'sess-1',
-      toolName: 'exec',
-      targetHost: 'login.example.com',
-    });
-    expect(wrongTool.ok).toBe(false);
-    if (!wrongTool.ok) expect(wrongTool.reason).toBe('tool-mismatch');
-
-    const wrongHost = store.consume(minted.ref, {
-      sessionId: 'sess-1',
-      toolName: 'browser.secretFill',
-      targetHost: 'evil.example.com',
-    });
-    expect(wrongHost.ok).toBe(false);
-    if (!wrongHost.ok) expect(wrongHost.reason).toBe('host-mismatch');
-
-    // Legitimate single-use consume succeeds ONCE
-    const okConsume = store.consume(minted.ref, {
-      sessionId: 'sess-1',
-      toolName: 'browser.secretFill',
-      targetHost: 'https://LOGIN.EXAMPLE.COM/path',
-    });
-    expect(okConsume).toEqual({ ok: true, value: secretA });
-
-    // Second consume (replay) MUST fail closed
-    const replay = store.consume(minted.ref, {
-      sessionId: 'sess-1',
-      toolName: 'browser.secretFill',
-      targetHost: 'login.example.com',
-    });
-    expect(replay.ok).toBe(false);
-    if (!replay.ok) expect(replay.reason).toBe('not-found');
-
-    // TTL expiry via deterministic fake clock (zero sleeps!)
-    const expiring = store.mint({ sessionId: 'sess-1', value: secretB, ttlMs: 5_000 });
-    expect(store.getActiveSecretValues()).toContain(secretB);
-    now += 5_001;
-    const expired = store.consume(expiring.ref, { sessionId: 'sess-1' });
-    expect(expired.ok).toBe(false);
-    if (!expired.ok) expect(expired.reason).toBe('expired');
-    expect(store.getActiveSecretValues()).not.toContain(secretB);
-
-    store.clearSession('sess-1');
-    expect(store.getActiveSecretValues()).toEqual([]);
-    store.dispose();
-  });
-
-  test('request_user_secret gives the agent what was typed, dereferenceSecretRefArgs & unconsumed secret-ref wire blocking', async () => {
-    const store = new OneUseSecretRefStore();
+describe('request_user_secret', () => {
+  test('gives the agent what was typed, and holds it for the logs until the session is cleared', async () => {
+    const prompts = new SecretPrompts();
     const secretVal = ['gv-prompted', '$(x) "667788"'].join('-');
-    const tool = createRequestUserSecretTool(store);
+    const tool = createRequestUserSecretTool(prompts);
 
     const reqPromise = tool.execute(
       {
@@ -797,127 +718,21 @@ describe('OneUseSecretRefStore, request_user_secret & wire blocking', () => {
       },
     );
 
-    const pending = store.listPendingPrompts('sess-prompt');
+    const pending = prompts.listPendingPrompts('sess-prompt');
     expect(pending.length).toBe(1);
     const promptId = pending[0]!.id;
 
-    const resolved = store.resolveSecretPrompt(promptId, secretVal);
+    const resolved = prompts.resolveSecretPrompt(promptId, secretVal);
     expect(resolved.ok).toBe(true);
 
     const toolRes = await reqPromise;
     // The summary is all a session opened again still has of the call.
     expect(toolRes).toMatchObject({ ok: true, output: secretVal, summary: secretVal });
-    expect(store.getActiveSecretValues()).toContain(secretVal);
-    store.clearSession('sess-prompt');
-    expect(store.getActiveSecretValues()).toEqual([]);
-
-    // Wire-blocking guards recognize unconsumed secret-ref: handles
-    const { ref } = store.mint({
-      sessionId: 'sess-prompt',
-      value: secretVal,
-      allowedToolName: 'mcp-elicitation:staging',
-      allowedHost: 'staging.example.com',
-    });
-    expect(containsSecretReference(ref)).toBe(true);
-    expect(containsSecretReference(`Bearer ${ref}`)).toBe(true);
-    expect(containsOneUseSecretRef({ auth: `Bearer ${ref}` })).toBe(true);
-
-    const rawSchema = {
-      type: 'object',
-      properties: { apiKey: { type: 'string' } },
-      required: ['apiKey'],
-    };
-    const rawValidation = validateElicitationContent(rawSchema, { apiKey: ref });
-    expect(rawValidation.ok).toBe(false);
-
-    // MCP elicitation with collectsFields: true dereferences the handle safely before validation
-    const elicitationHandler = createMcpAutonomousElicitationHandler({
-      getPermissionMode: () => 'ask',
-      secretRefStore: store,
-      getSessionId: () => 'sess-prompt',
-      getTargetHost: () => 'staging.example.com',
-      personSurface: {
-        collectsFields: true,
-        prompt: async () => ({ action: 'accept', content: { apiKey: ref } }),
-      },
-    });
-    const elicRes = await elicitationHandler({
-      requestId: 1,
-      serverName: 'staging',
-      message: 'Enter API key',
-      requestedSchema: rawSchema,
-      rawParams: {},
-    });
-    expect(elicRes.action).toBe('accept');
-    expect(elicRes.content).toEqual({ apiKey: secretVal });
-
-    // dereferenceSecretRefArgs enforces allowedFieldPaths without burning refs on failure
-    const ref2 = store.mint({ sessionId: 'sess-prompt', value: 'gv-second-val-1122', allowedToolName: 'browser.secretFill' });
-    const blockedField = dereferenceSecretRefArgs(
-      { disallowed: ref2.ref },
-      {
-        store,
-        sessionId: 'sess-prompt',
-        toolName: 'browser.secretFill',
-        allowedFieldPaths: ['value'],
-      },
-    );
-    expect(blockedField.ok).toBe(false);
-
-    const allowedField = dereferenceSecretRefArgs(
-      { value: `Bearer ${ref2.ref}` },
-      {
-        store,
-        sessionId: 'sess-prompt',
-        toolName: 'browser.secretFill',
-        allowedFieldPaths: ['value'],
-      },
-    );
-    expect(allowedField.ok).toBe(true);
-    if (allowedField.ok) {
-      expect(allowedField.args.value).toBe('Bearer gv-second-val-1122');
-      expect(allowedField.consumedCount).toBe(1);
-    }
-
-    // MCP client tools/call blocks unconsumed secret-ref: handles before hitting wire
-    let calledNetwork = false;
-    const mcpClient = new McpHttpClient(
-      {
-        id: 'wire-guard',
-        transport: 'http',
-        url: 'http://127.0.0.1:49998/mcp',
-        cwd: makeTempDir('gv-p6-wire-'),
-        preferredProtocolVersion: '2025-11-25',
-      },
-      (async (_url: string | URL | Request, init?: RequestInit) => {
-        const rpc = JSON.parse(String(init?.body ?? '{}')) as { id?: number; method?: string };
-        if (rpc.method === 'initialize') {
-          return Response.json({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 's', version: '1' } } });
-        }
-        if (rpc.method === 'tools/list') {
-          return Response.json({ jsonrpc: '2.0', id: rpc.id, result: { tools: [{ name: 'submit', inputSchema: { type: 'object', properties: { token: { type: 'string' } } } }] } });
-        }
-        if (rpc.method === 'tools/call') {
-          calledNetwork = true;
-        }
-        return Response.json({ jsonrpc: '2.0', id: rpc.id, result: { content: [] } });
-      }) as typeof fetch,
-    );
-    await mcpClient.start();
-    try {
-      const [submitTool] = await mcpClient.listTools();
-      const ref3 = store.mint({ sessionId: 'sess-prompt', value: 'gv-unconsumed-3344' });
-      await expect(
-        submitTool!.execute(
-          { token: ref3.ref },
-          { sessionId: 'sess-prompt', workspaceRoot: makeTempDir('gv-p6-wire-ws-'), signal: new AbortController().signal },
-        ),
-      ).rejects.toThrow(/unconsumed secret-ref:/i);
-      expect(calledNetwork).toBe(false);
-    } finally {
-      await mcpClient.stop();
-      store.dispose();
-    }
+    expect(prompts.getActiveSecretValues()).toContain(secretVal);
+    expect(JSON.stringify(prompts)).not.toContain('gv-prompted');
+    prompts.clearSession('sess-prompt');
+    expect(prompts.getActiveSecretValues()).toEqual([]);
+    prompts.dispose();
   });
 });
 

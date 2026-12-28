@@ -158,6 +158,59 @@ export function resolveRealOrParent(p: string, hops = 0): string {
   }
 }
 
+/** The system follows no more links than that for one path. */
+const MOST_LINKS = 40;
+
+/**
+ * `resolveRealOrParent`, but a link that leads to itself, or in a circle with others, is a place like a name where nothing is yet:
+ * nobody can open it, and it can be replaced.
+ */
+export function realPlaceOf(path: string): string {
+  try {
+    return resolveRealOrParent(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ELOOP') throw err;
+  }
+  const { root, segments } = splitPathForWalk(isAbsolute(path) ? path : joinRawPath(process.cwd(), path));
+  let at = root;
+  let left = [...segments];
+  /** The links it is within, and how many names come after each. */
+  let following: { readonly link: string; readonly after: number }[] = [];
+  for (let links = 0; left.length > 0;) {
+    following = following.filter(({ after }) => left.length > after);
+    const [name = '', ...rest] = left;
+    left = rest;
+    if (name === '' || name === '.') continue;
+    if (name === '..') {
+      at = dirname(at);
+      continue;
+    }
+    const next = join(at, name);
+    const target = linkTargetOf(next);
+    if (target === undefined) {
+      at = next;
+      continue;
+    }
+    if (links === MOST_LINKS || following.some(({ link }) => link === next)) {
+      return join(next, ...left.slice(left.length - (following[0]?.after ?? left.length)));
+    }
+    links += 1;
+    following.push({ link: next, after: left.length });
+    const onward = isAbsolute(target) ? splitPathForWalk(target) : undefined;
+    if (onward) at = onward.root;
+    left = [...(onward?.segments ?? withSlashes(target).split('/')), ...left];
+  }
+  return at;
+}
+
+function linkTargetOf(path: string): string | undefined {
+  try {
+    return readlinkSync(path);
+  } catch {
+    return undefined; // It is no link.
+  }
+}
+
 export function isCaseInsensitivePlatform(): boolean {
   return process.platform === 'darwin' || process.platform === 'win32';
 }
@@ -261,16 +314,16 @@ export function rememberedEntries(): typeof pathEntryLstat {
 }
 
 /**
- * `resolveRealOrParent` for as many. Not for macOS: of an entry that is no link, only the folder it lies in can have another
+ * `realPlaceOf` for as many. Not for macOS: of an entry that is no link, only the folder it lies in can have another
  * real path, but there also its case.
  */
 export function rememberedRealPaths(lstat = rememberedEntries()): (path: string) => string {
   const realOf = remembered((path): string => {
     const name = path.slice(path.lastIndexOf('/') + 1);
-    if (!isAbsolute(path) || name === '' || name === '.' || name === '..') return resolveRealOrParent(path);
+    if (!isAbsolute(path) || name === '' || name === '.' || name === '..') return realPlaceOf(path);
     const folder = aboveIt(path);
     const real = folder === '/' ? folder : realOf(folder);
-    if (lstat(path)?.isSymbolicLink()) return resolveRealOrParent(path);
+    if (lstat(path)?.isSymbolicLink()) return realPlaceOf(path);
     return real === '/' ? `/${name}` : `${real}/${name}`;
   });
   return realOf;
@@ -573,18 +626,18 @@ export function macPathVariants(pathStr: string): string[] {
   return [...variants];
 }
 
-/** `resolveRealOrParent` for an entry of a folder that is resolved already. It takes one look, also when the entry is missing. */
+/** `realPlaceOf` for an entry of a folder that is resolved already. It takes one look, also when the entry is missing. */
 function resolveEntry(realFolder: string, name: string): string {
   const path = join(realFolder, name);
-  if (isCaseInsensitivePlatform()) return resolveRealOrParent(path);
+  if (isCaseInsensitivePlatform()) return realPlaceOf(path);
   try {
-    return lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() ? resolveRealOrParent(path) : path;
+    return lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() ? realPlaceOf(path) : path;
   } catch {
-    return resolveRealOrParent(path);
+    return realPlaceOf(path);
   }
 }
 
-/** `resolveRealOrParent` for many paths, most of which are in the same few folders: each folder is looked at once. */
+/** `realPlaceOf` for many paths, most of which are in the same few folders: each folder is looked at once. */
 export function realPathsOf(paths: readonly string[]): readonly string[] {
   const known = new Map<string, string>();
   const isMissing = new Map<string, boolean>();
@@ -753,7 +806,10 @@ export function isV4GoodVibesWorktreePath(
  * v3 `~/.goodvibes/worktrees/*` remains strictly refused.
  */
 export function assertNotGoodVibesProductHome(resolvedPath: string, label = 'path'): void {
-  const realPath = resolveRealOrParent(resolvedPath);
+  assertNotInProductHome(resolvedPath, resolveRealOrParent(resolvedPath), label);
+}
+
+function assertNotInProductHome(resolvedPath: string, realPath: string, label: string): void {
   const candidates = [...new Set<string>([stripTrailingSeparators(resolvedPath), stripTrailingSeparators(realPath)])];
   const homes = listGoodVibesProductHomes().map(stripTrailingSeparators);
   // Almost every path is somewhere else, and this is asked many times for each reply.
@@ -855,9 +911,8 @@ export function assertSafeNewWorkspaceDir(rawPath: string, label = 'workspace pa
   const abs = resolve(rawPath);
   const absNorm = stripTrailingSeparators(abs);
   const realNorm = assertNotForbiddenSystemCwd(rawPath, label);
-  for (const candidate of new Set([absNorm, realNorm])) {
-    assertNotGoodVibesProductHome(candidate, label);
-  }
+  assertNotInProductHome(realNorm, realNorm, label);
+  if (absNorm !== realNorm) assertNotGoodVibesProductHome(absNorm, label);
   return realNorm;
 }
 
@@ -1190,7 +1245,7 @@ export function movedProfiles(home: string): readonly MovedProfile[] {
       try {
         return [{ link: join(folder, name), path: resolveEntry(folder, name) }];
       } catch {
-        // A link that leads to itself.
+        // GoodVibes may not look into the folder that it leads to.
         return [];
       }
     });
@@ -1204,9 +1259,9 @@ export function movedProfiles(home: string): readonly MovedProfile[] {
 /** Every path that leads to something in `HARNESS_PROFILES` by the links of the person, the real one first. */
 export function pathsOfProfile(path: string, home: string): readonly string[] {
   const usual = join(home, HARNESS_PROFILES);
-  const paths = [resolveRealOrParent(path)];
+  const paths = [realPlaceOf(path)];
   // From the inside out: what lies behind one link can be reached through another one above that.
-  for (const { link, path: folder } of [...movedProfiles(home), { link: usual, path: resolveRealOrParent(usual) }]) {
+  for (const { link, path: folder } of [...movedProfiles(home), { link: usual, path: realPlaceOf(usual) }]) {
     paths.push(...paths.filter((one) => isPathAtOrInside(one, folder)).map((one) => join(link, relative(folder, one))));
   }
   return [...new Set(paths)];

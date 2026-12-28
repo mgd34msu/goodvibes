@@ -1,8 +1,8 @@
 /** What the agent's tools for changing files make of the bytes of one, wherever it is. */
 import { diffOutput, diffText, MAX_ATTACHMENT_BYTES, type ToolOutput } from '@goodvibes/contracts';
-import { parseJsonExactly } from '@goodvibes/redaction';
 import { computeSingleEdit, exactPlaces, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence, type EditSite, type SiteDecision } from './edit-match.ts';
 import { decodeFileText, encodeFileText, encodingName, shownFileText, type FileEncoding, type FileText } from './file-text.ts';
+import { notebookIn, type Notebook, type NotebookCell } from './notebook-cells.ts';
 import { commonEnds, commonEndsOfTexts, keptChange, takeBack, type ChangeToTakeBack, type KeptChange, type PlaceOfChange } from './undo-change.ts';
 
 export interface WriteInput {
@@ -122,35 +122,6 @@ function editOften({ path, edits }: MultiEditInput, { text: before, encoding }: 
   return { text, encoding, output: () => `Applied ${edits.length} edits to ${path}`, summary: `${path} (${edits.length} edits)` };
 }
 
-interface Cell {
-  source?: string | string[];
-}
-
-interface Notebook {
-  readonly cells: Cell[];
-}
-
-const sourceOf = ({ source = '' }: Cell): string => (Array.isArray(source) ? source.join('') : source);
-const linesOf = (source: string): string[] => source.split(/(?<=\n)/);
-
-/** Undefined for a file that is none, or is damaged. Such a one is changed as a text. */
-function notebookIn(path: string, text: string): Notebook | undefined {
-  if (!path.toLowerCase().endsWith('.ipynb')) return undefined;
-  try {
-    const parsed = parseJsonExactly(text);
-    return parsed && typeof parsed === 'object' && Array.isArray(Reflect.get(parsed, 'cells')) ? parsed as Notebook : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/** The notebook as it is saved: indented as the file was, with the same line breaks and the same end. */
-function notebookText(notebook: Notebook, before: string): string {
-  const [, lineBreak = '\n', indentation] = /^\s*\{(\r?\n)([ \t]*)/.exec(before) ?? [];
-  // Within the texts of a notebook every line break is written as `\n`, so these are only the ones between its lines.
-  return JSON.stringify(notebook, null, indentation).replaceAll('\n', lineBreak) + before.slice(before.trimEnd().length);
-}
-
 /** Those of the places that are meant, or why that can't be told. */
 function chosen<T>(places: readonly T[], { occurrence, replaceAll }: EditInput): readonly T[] | string {
   const wanted = occurrence ?? (replaceAll ? 'all' : undefined);
@@ -164,8 +135,15 @@ function chosen<T>(places: readonly T[], { occurrence, replaceAll }: EditInput):
   return places.length > 1 ? `Ambiguous notebook edit: target matched ${places.length} times. Pass cellIndex, occurrence, or replaceAll: true.` : places;
 }
 
-/** Changes the cells, and says what was done or why nothing was. */
-function editCells({ cells }: Notebook, input: EditInput): { readonly output: string; readonly summary: string } | string {
+interface EditedCells {
+  /** What the changed cells say now. */
+  readonly sources: ReadonlyMap<NotebookCell, string>;
+  readonly output: string;
+  readonly summary: string;
+}
+
+/** Changes the cells, or says why nothing was done. */
+function editCells({ cells }: Notebook, input: EditInput): EditedCells | string {
   const { path, cellIndex, target, find_base64 } = input;
   const cell = cellIndex === undefined ? undefined : cells[cellIndex];
   if (cellIndex !== undefined && !cell) return `Notebook cell ${cellIndex} out of range (0..${cells.length - 1})`;
@@ -173,25 +151,24 @@ function editCells({ cells }: Notebook, input: EditInput): { readonly output: st
   if (!cell && !target && !find_base64) return 'target, find_base64, or cellIndex is required for notebook edits';
   const texts = textsOf(isWholeCell ? { ...input, target: 'all of it' } : input);
   if (!texts.ok) return texts.error;
-  if (isWholeCell) {
-    cell.source = linesOf(texts.replace);
-    return { output: `Updated notebook ${path} cell ${cellIndex}`, summary: `${path}[${cellIndex}]` };
-  }
+  const inCell = { output: `Updated notebook ${path} cell ${cellIndex}`, summary: `${path}[${cellIndex}]` };
+  if (isWholeCell) return { sources: new Map([[cell, texts.replace]]), ...inCell };
   const all = (cell ? [cell] : cells).flatMap((one) => {
-    const { places, put } = exactPlaces(sourceOf(one), texts);
+    const { places, put } = exactPlaces(one.source, texts);
     return places.map((place) => ({ cell: one, place, put }));
   });
   if (all.length === 0) return cell ? `Target not found in notebook cell ${cellIndex}` : `Target not found in notebook ${path} cells.`;
   const places = chosen(all, input);
   if (typeof places === 'string') return places;
+  const sources = new Map<NotebookCell, string>();
   for (const [one, put] of new Map(places.map((found) => [found.cell, found.put]))) {
     const done = put(places.filter((found) => found.cell === one).map(({ place }) => place));
     if ('error' in done) return `Cell ${cells.indexOf(one)} of notebook ${path}: ${done.error}`;
-    one.source = linesOf(done.text);
+    sources.set(one, done.text);
   }
-  if (cell) return { output: `Updated notebook ${path} cell ${cellIndex}`, summary: `${path}[${cellIndex}]` };
+  if (cell) return { sources, ...inCell };
   const count = `${places.length} replacement${places.length === 1 ? '' : 's'}`;
-  return { output: `Updated notebook ${path} (cell ${places[0] ? cells.indexOf(places[0].cell) : 0}, ${count})`, summary: path };
+  return { sources, output: `Updated notebook ${path} (cell ${places[0] ? cells.indexOf(places[0].cell) : 0}, ${count})`, summary: path };
 }
 
 async function edit(input: EditInput, { text, encoding }: FileText, isIntended: IsIntended): Promise<ChangedText | string> {
@@ -199,7 +176,7 @@ async function edit(input: EditInput, { text, encoding }: FileText, isIntended: 
   const notebook = notebookIn(path, text);
   if (notebook) {
     const done = editCells(notebook, input);
-    return typeof done === 'string' ? done : { text: notebookText(notebook, text), encoding, output: () => done.output, summary: done.summary };
+    return typeof done === 'string' ? done : { text: notebook.with(done.sources), encoding, output: () => done.output, summary: done.summary };
   }
   if (!input.target && !input.find_base64) return 'target or find_base64 is required for non-notebook edits';
   const { status, updatedContent, error, replacements, warnings } = await computeSingleEdit(text, {

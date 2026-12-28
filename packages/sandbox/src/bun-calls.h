@@ -14,8 +14,7 @@
 #if defined(__x86_64__)
 
 enum {
-  OLD_OPEN = 2, OLD_RENAME = 82, OLD_MKDIR = 83, OLD_RMDIR = 84, OLD_CREAT = 85, OLD_LINK = 86, OLD_UNLINK = 87, OLD_SYMLINK = 88, OLD_MKNOD = 133,
-  PROTECT = 10, SET_ACTION = 13, SET_HELD_BACK = 14, SET_STACK = 131, CONTROL = 157, CLONE = 56, FORK = 57, VFORK = 58, CLONE_BY_LIST = 435,
+  PROTECT = 10, SET_ACTION = 13, SET_HELD_BACK = SIGNAL_MASK, SET_STACK = 131, CONTROL = PRCTL, FORK = 57, VFORK = 58, CLONE_BY_LIST = 435,
 };
 /* `PR_SET_SYSCALL_USER_DISPATCH`, and that it is on. */
 enum { HAND_OVER = 59, IS_ON = 1 };
@@ -40,22 +39,22 @@ static long call_with_six(long n, long a, long b, long c, long d, long e, long f
 
 static __attribute__((noinline)) long do_instead(long n, long a, long b, long c, long d, long e, long f) {
   switch (n) {
-    case OLD_OPEN: return open_at(HERE, (const char *)a, (int)b, (unsigned)c);
+    case OPEN: return open_at(HERE, (const char *)a, (int)b, (unsigned)c);
     case OPENAT: return open_at((int)a, (const char *)b, (int)c, (unsigned)d);
-    case OLD_CREAT: return open_at(HERE, (const char *)a, MAKE | ONLY_WRITE | CUT, (unsigned)b);
-    case OLD_UNLINK: return remove_at(HERE, (const char *)a, 0);
-    case OLD_RMDIR: return remove_at(HERE, (const char *)a, A_FOLDER);
+    case CREAT: return open_at(HERE, (const char *)a, MAKE | ONLY_WRITE | CUT, (unsigned)b);
+    case UNLINK: return remove_at(HERE, (const char *)a, 0);
+    case RMDIR: return remove_at(HERE, (const char *)a, A_FOLDER);
     case UNLINKAT: return remove_at((int)a, (const char *)b, (int)c);
-    case OLD_MKDIR: return make_folder(HERE, (const char *)a, (unsigned)b);
+    case MKDIR: return make_folder(HERE, (const char *)a, (unsigned)b);
     case MKDIRAT: return make_folder((int)a, (const char *)b, (unsigned)c);
-    case OLD_SYMLINK: return make_symlink((const char *)a, HERE, (const char *)b);
+    case SYMLINK: return make_symlink((const char *)a, HERE, (const char *)b);
     case SYMLINKAT: return make_symlink((const char *)a, (int)b, (const char *)c);
-    case OLD_LINK: return make_link(HERE, (const char *)a, HERE, (const char *)b, 0);
+    case LINK: return make_link(HERE, (const char *)a, HERE, (const char *)b, 0);
     case LINKAT: return make_link((int)a, (const char *)b, (int)c, (const char *)d, (int)e);
-    case OLD_RENAME: return move(HERE, (const char *)a, HERE, (const char *)b, 0);
+    case RENAME: return move(HERE, (const char *)a, HERE, (const char *)b, 0);
     case RENAMEAT: return move((int)a, (const char *)b, (int)c, (const char *)d, 0);
     case RENAMEAT2: return move((int)a, (const char *)b, (int)c, (const char *)d, (unsigned)e);
-    case OLD_MKNOD: return make_node(HERE, (const char *)a, (unsigned)b, (unsigned long)c);
+    case MKNOD: return make_node(HERE, (const char *)a, (unsigned)b, (unsigned long)c);
     case MKNODAT: return make_node((int)a, (const char *)b, (unsigned)c, (unsigned long)d);
     case TRUNCATE: return cut_at((const char *)a, b);
     default: return call_with_six(n, a, b, c, d, e, f);

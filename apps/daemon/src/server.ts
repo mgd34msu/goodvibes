@@ -45,6 +45,7 @@ import {
   isDriverAllowedByManagedPolicy,
   loadAllActiveCalibrationRecords,
   loadManagedPolicy,
+  notInManagedPolicy,
   parseManagedPolicyObject,
   PolicyGate,
   stripCalibratedBands,
@@ -277,9 +278,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         : loadManagedPolicy();
   const allowThirdPartyPlugins = managedPolicy?.limits?.allowThirdPartyPlugins !== false;
   if (managedPolicy?.limits?.allowRemoteAccess === false && !isLoopbackHostName(host)) {
-    throw new Error(
-      `Managed policy (${managedPolicy.organization}) prohibits remote access; refusing non-loopback bind host "${host}".`,
-    );
+    throw new Error(`${notInManagedPolicy(managedPolicy, 'remote access')} GoodVibes can't listen on "${host}" here, only on an address of the computer itself, such as 127.0.0.1.`);
   }
   const hasOsContainment = (): boolean | Promise<boolean> => untilSandboxIsKnown()?.then(hasOsContainmentBackend) ?? hasOsContainmentBackend();
   const assertDriverAllowedByManagedPolicy = (driverId: DriverId): void => {
@@ -287,7 +286,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       const nameOf = (id: DriverId): string => (id === 'native' ? "GoodVibes' own agent" : PROGRAM_NAMES[id]);
       const allowed = managedPolicy?.limits?.allowedDrivers?.map(nameOf) ?? [];
       throw new Error(
-        `The managed policy of this computer (${managedPolicy!.organization}) does not allow ${nameOf(driverId)}. It allows ${allowed.length > 0 ? new Intl.ListFormat('en').format(allowed) : 'no agent at all'}.`,
+        `${notInManagedPolicy(managedPolicy, nameOf(driverId))} It allows ${allowed.length > 0 ? new Intl.ListFormat('en').format(allowed) : 'no agent at all'}.`,
       );
     }
   };

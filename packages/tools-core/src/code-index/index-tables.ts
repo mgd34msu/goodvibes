@@ -9,8 +9,9 @@ import { CODE_VECTOR_DIMS, loadSqliteVecOrFallback, type VectorBackend } from '.
  * 6: every file by its name, also without text, and the words of the pieces. An earlier version leaves both out when it
  * works on the same index, and sets its own number, so that they are made again.
  * 7: the comments above functions and at the top of files, see `chunkedRevision`.
+ * 8: each piece of a long function has its own lines instead of those of the whole.
  */
-export const CODE_INDEX_SCHEMA_VERSION = 7;
+export const CODE_INDEX_SCHEMA_VERSION = 8;
 
 /** So many pieces are deleted in one step. */
 export const PIECES_AT_ONCE = 32;
@@ -306,6 +307,15 @@ export class IndexTables {
       .query<{ n: number; same: number }, [string, string]>('SELECT count(*) AS n, count(*) FILTER (WHERE file_revision = ?) AS same FROM code_chunks WHERE path = ?')
       .get(revision ?? '', path) ?? { n: 0, same: 0 };
     return revision === undefined || n === same ? n : 0;
+  }
+
+  /** Whether all these pieces are there, with the same lines. */
+  holds(pieces: readonly Piece[]): boolean {
+    const find = this.db.query<{ start_line: number; end_line: number }, [string]>('SELECT start_line, end_line FROM code_chunks WHERE chunk_id = ?');
+    return pieces.every(({ chunkId, startLine, endLine }) => {
+      const kept = find.get(chunkId);
+      return kept?.start_line === startLine && kept.end_line === endLine;
+    });
   }
 
   /** Whether a file is cut into pieces of so many lines each, because no functions or classes were found in it. */

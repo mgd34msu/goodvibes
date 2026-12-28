@@ -21,6 +21,7 @@ import type { ContractWorktreeProvisioner } from '@goodvibes/mod-contracts';
 import type { CardMaterialRedactor } from '@goodvibes/redaction';
 import type { RelayReachabilityController, RemoteAccessService } from '@goodvibes/mod-remote-access';
 import {
+  notInManagedPolicy,
   stripCalibratedBands,
   type ExposureTracker,
   type ManagedPolicy,
@@ -38,9 +39,11 @@ import {
   execHardenedGit,
   folderInRepository,
   getGitStatus,
+  hasFirstCommit,
   isMarkedProductWorktree,
   listWorktrees,
   mergeWorktreeBranch,
+  NEEDS_FIRST_COMMIT,
   removeManagedWorktree,
   resolveCheckpointFolders,
   resolveSessionGitFolders,
@@ -128,26 +131,16 @@ export function assertManagedPolicyAllowsOptInModule(
   thirdPartyOptInIds: ReadonlySet<string>,
 ): void {
   if (moduleId === 'mod-browser' && managedPolicy?.limits?.allowLocalBrowser === false) {
-    throw new Error(
-      `Managed policy (${managedPolicy.organization}) prohibits local browser automation; cannot enable "${moduleId}".`,
-    );
+    throw new Error(notInManagedPolicy(managedPolicy, 'the agent to use a browser on it'));
   }
   if (REMOTE_ACCESS_OPT_IN_MODULES.has(moduleId) && managedPolicy?.limits?.allowRemoteAccess === false) {
-    throw new Error(
-      `Managed policy (${managedPolicy.organization}) prohibits remote access; cannot enable "${moduleId}".`,
-    );
+    throw new Error(notInManagedPolicy(managedPolicy, 'remote access'));
   }
   if (thirdPartyOptInIds.has(moduleId)) {
-    if (!allowThirdPartyPlugins) {
-      throw new Error(
-        `Managed policy (${managedPolicy!.organization}) prohibits third-party plugins; cannot enable "${moduleId}".`,
-      );
-    }
+    if (!allowThirdPartyPlugins) throw new Error(notInManagedPolicy(managedPolicy, 'any plugins'));
     const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
     if (!isPluginAllowedByAllowlist(moduleId, allowedPlugins)) {
-      throw new Error(
-        `Managed policy (${managedPolicy!.organization}) plugins.allowed allowlist prohibits "${moduleId}".`,
-      );
+      throw new Error(notInManagedPolicy(managedPolicy, `the plugin "${moduleId}"`));
     }
   }
 }
@@ -214,6 +207,9 @@ export function createContractWorktreeTools(deps: {
 
   const contractWorktreeProvisioner: ContractWorktreeProvisioner = {
     findProjectFolder,
+    // When Git can't be asked, making the worktree says why.
+    whatIsNeeded: async (projectPath) =>
+      (await hasFirstCommit(projectPath, { requireOsContainment: requireGitOsContainment }).catch(() => true) ? undefined : NEEDS_FIRST_COMMIT),
     createWorktree: async (input) => {
       const projectFolder = await findProjectFolder(input.projectPath);
       const safeContractSlug = input.contractId.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 32);

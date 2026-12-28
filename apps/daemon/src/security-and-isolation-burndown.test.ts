@@ -583,7 +583,7 @@ describe('Daemon Security, Multi-User Isolation & Cross-Domain Wiring', () => {
           cwd: repo,
           permissionMode: 'plan',
         }),
-      ).rejects.toThrow(/allowedAcpAgents/i);
+      ).rejects.toThrow('Choose one of those it allows.');
     } finally {
       await daemon.stop();
       rmSync(tmp, { recursive: true, force: true });

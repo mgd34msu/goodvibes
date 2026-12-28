@@ -145,7 +145,7 @@ afterEach(async () => {
   }
 });
 
-describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secret-ref & External Protocols', () => {
+describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps, Prompts for Secrets & External Protocols', () => {
   test('E1: session.workspace.{attach,detach}, host-path sanitization, atomic multi-repo checkpoint rewind & HTTP /mcp multi-repo pinning', async () => {
     const root = makeTmpDir('gv-p6-e1-');
     const dataDir = join(root, 'data');
@@ -651,7 +651,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     await acpSteerDone;
   }, 15_000);
 
-  test('E4: Upstream MCP Gateway (/mcp/up/:name), Origin/Cookie 403, secret-rotation 401 revocation, MCP Apps opaque CSP + exposure & OneUseSecretRefStore + idempotency exclusion', async () => {
+  test('E4: Upstream MCP Gateway (/mcp/up/:name), Origin/Cookie 403, secret-rotation 401 revocation, MCP Apps opaque CSP + exposure, prompts for secrets + idempotency exclusion', async () => {
     const root = makeTmpDir('gv-p6-e4-');
     const dataDir = join(root, 'data');
     const wsDir = join(root, 'ws');

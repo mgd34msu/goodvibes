@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,7 +18,7 @@ import {
   type Tried,
 } from './backends.ts';
 import { afterAwake } from './computing-time.ts';
-import { type EarlyProcess, prepareEarlySandbox, useEarlySandbox } from './early-sandbox.ts';
+import { countCommand, type EarlyProcess, prepareEarlySandbox, useEarlySandbox } from './early-sandbox.ts';
 import {
   buildSanitizedEnv,
   isDangerousEnvKey,
@@ -35,6 +36,7 @@ import { openGitServers, type GitServers, type GitServersFor } from './git-serve
 import { ReadsAfterEnd, readOn, type RestOfStream } from './left-running.ts';
 import { isEnding as isGoodVibesEnding } from './let-finish.ts';
 import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
+import type { RunFromFile } from './long-command.ts';
 import { LongOutput, type OutputPlace, type WholeOutput } from './long-output.ts';
 import { startExpendable, watchMemory } from './memory-shortage.ts';
 import { markerFor, startWithOutputs, type OutputEnd } from './output-pipes.ts';
@@ -154,6 +156,8 @@ export interface ContainedRunOptions {
   readonly ownFolderOnly?: boolean | undefined;
   /** `argv` begins with `bun` and is a program of GoodVibes: see `wrapContainedCommand`. */
   readonly isOwnBun?: boolean | undefined;
+  /** For a script as the last word of `argv`: see `wrapContainedCommand`. */
+  readonly runFromFile?: RunFromFile | undefined;
   /** For the agent's own commands: see `wrapContainedCommand`. */
   readonly sessionFolder?: string | undefined;
   /** For programs of others: a folder to use as their home folder, see `wrapContainedCommand`. */
@@ -251,13 +255,24 @@ function definedEnv(env: Readonly<Record<string, string | undefined>> | undefine
   return out;
 }
 
+/** What an early sandbox says when nothing runs in it any more, see `EarlyStart`: `text`, and behind it the exit code. */
+interface ToldEnd {
+  readonly text: string;
+  readonly onCode: (exitCode: number) => void;
+}
+
+const CODE_LENGTH = 3;
+
 /**
- * What stands before `endMark`, and `behind` it. Until it has come, that is undefined, and what could be the beginning of the mark is
- * `held`.
+ * What stands before `endMark`, and `behind` it. Until it has come and `more` bytes behind it, that is undefined, and what could be the
+ * beginning of the mark is `held`.
  */
-function splitAtMark(bytes: Buffer, endMark: Buffer): { readonly before: Buffer; readonly held: Buffer; readonly behind?: Buffer | undefined } {
+function splitAtMark(bytes: Buffer, endMark: Buffer, more: number): { readonly before: Buffer; readonly held: Buffer; readonly behind?: Buffer | undefined } {
   const at = bytes.indexOf(endMark);
-  if (at >= 0) return { before: bytes.subarray(0, at), held: Buffer.alloc(0), behind: bytes.subarray(at + endMark.byteLength) };
+  if (at >= 0) {
+    const [before, behind] = [bytes.subarray(0, at), bytes.subarray(at + endMark.byteLength)];
+    return behind.byteLength < more ? { before, held: bytes.subarray(at) } : { before, held: Buffer.alloc(0), behind };
+  }
   let length = Math.min(endMark.byteLength - 1, bytes.byteLength);
   while (length > 0 && !bytes.subarray(-length).equals(endMark.subarray(0, length))) length -= 1;
   const cut = bytes.byteLength - length;
@@ -282,7 +297,7 @@ export async function readPieces(
   stream: ReadableStream<Uint8Array>,
   take: (piece: Uint8Array) => Promise<void> | void,
   killSignal?: AbortSignal,
-  endMark?: string,
+  endMark?: string | ToldEnd,
   ended?: Promise<unknown>,
 ): Promise<RestOfStream | undefined> {
   const reader = stream.getReader();
@@ -291,7 +306,8 @@ export async function readPieces(
   };
   if (killSignal?.aborted) onKill();
   killSignal?.addEventListener('abort', onKill, { once: true });
-  const givenMark = endMark === undefined ? undefined : Buffer.from(endMark);
+  const toldEnd = typeof endMark === 'object' ? endMark : undefined;
+  const givenMark = endMark === undefined ? undefined : Buffer.from(typeof endMark === 'object' ? endMark.text : endMark);
   let held = Buffer.alloc(0);
   let isOver = false;
   const reads = ended && new ReadsAfterEnd(ended, givenMark ? undefined : markerFor(stream));
@@ -320,10 +336,11 @@ export async function readPieces(
         continue;
       }
       const piece = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-      const { before, held: kept, behind } = splitAtMark(held.byteLength > 0 ? Buffer.concat([held, piece]) : piece, mark);
+      const { before, held: kept, behind } = splitAtMark(held.byteLength > 0 ? Buffer.concat([held, piece]) : piece, mark, toldEnd ? CODE_LENGTH : 0);
       isOver = behind !== undefined;
       held = Buffer.from(kept);
       if (before.byteLength > 0) await take(before);
+      if (behind) toldEnd?.onCode(Number(behind.toString('latin1', 0, CODE_LENGTH)));
       if (behind && !givenMark) rest = readRest(() => reader.read(), behind);
     }
     if (held.byteLength > 0) await take(held);
@@ -345,7 +362,7 @@ export async function readStreamBounded(
   /** Gets the pieces instead, all of them. */
   onPiece?: (piece: Uint8Array) => Promise<void> | void,
   /** Both as for `readPieces`, which gives the `rest`. */
-  endMark?: string,
+  endMark?: string | ToldEnd,
   ended?: Promise<unknown>,
 ): Promise<{ text: string; truncated: boolean; rest?: RestOfStream | undefined }> {
   if (!stream) return { text: '', truncated: false };
@@ -427,14 +444,15 @@ export async function runContained(
 ): Promise<ContainedRunResult> {
   if (argv.length === 0) throw new Error('runContained requires a non-empty argv');
   const { workspaceRoot, additionalWorkspaceRoots = [] } = options;
-  if (workspaceRoot) assertSafeWorkspaceDir(workspaceRoot, 'workspace root');
+  const root = workspaceRoot ? assertSafeWorkspaceDir(workspaceRoot, 'workspace root') : undefined;
   const cwd = options.isWorkFolder
     ? options.cwd
-    : !workspaceRoot
+    : !workspaceRoot || root === undefined
       ? assertSafeWorkspaceDir(options.cwd, 'command working directory')
       : additionalWorkspaceRoots.length > 0
         ? assertWithinAnyWorkspace([workspaceRoot, ...additionalWorkspaceRoots], options.cwd).resolvedPath
-        : assertWithinWorkspace(workspaceRoot, options.cwd);
+        // Most commands run there.
+        : options.cwd === workspaceRoot ? root : assertWithinWorkspace(workspaceRoot, options.cwd);
   const maxBytes = options.maxOutputBytes ?? 256 * 1024;
   const startedAt = Date.now();
 
@@ -485,6 +503,7 @@ export async function runContained(
       readOnlyCwd: options.readOnlyCwd,
       ownFolderOnly: options.ownFolderOnly,
       isOwnBun: options.isOwnBun,
+      runFromFile: options.runFromFile,
       sessionFolder: options.sessionFolder,
       homeFolder: options.homeFolder,
       settingsFolder: options.settingsFolder,
@@ -503,7 +522,6 @@ export async function runContained(
     let timedOut = false;
     let aborted = false;
 
-    const hasRunOut = watchMemory();
     const mark = options.exactEnv ? {} : markForCommand({ ...wrapped, id: wrapped.id ?? options.id });
     const keys = options.exactEnv || options.replaceEnv ? {} : sshAgentFor(containmentStatus);
     const start = (out: OutputEnd, err: OutputEnd) => startMarked(mark, (descriptors) => Bun.spawn(cmd, {
@@ -513,15 +531,24 @@ export async function runContained(
       detached: true,
     }));
     // Only the agent's commands come one after the other.
-    const early = options.sessionFolder && !options.input && !options.typedByUser ? wrapped.early : undefined;
-    const { proc, stdout, stderr } = (early && useEarlySandbox(early, cwd, { ...keys, ...env, ...mark }))
+    const early = options.sessionFolder && !options.input && !options.typedByUser && options.endMark === undefined ? wrapped.early : undefined;
+    const lastWord = randomUUID();
+    const ready = early && useEarlySandbox(early, cwd, { ...keys, ...env, ...mark }, lastWord);
+    const { proc, stdout, stderr } = ready
       ?? startWithOutputs((out, err) => startIn(cwd, () => (options.typedByUser ? start(out, err) : startExpendable(() => start(out, err)))));
+    // From here on it runs beside what is done here.
+    const hasRunOut = watchMemory();
+    if (early) countCommand();
+    const told = Promise.withResolvers<number>();
+    // When nothing of the command runs any more. The process of the sandbox ends when the kernel has taken down its mounts as well.
+    const ended = ready ? Promise.race([told.promise, proc.exited]) : proc.exited;
+    const endMarks = ready ? [lastWord, { text: lastWord, onCode: told.resolve }] as const : [options.endMark, options.endMark] as const;
     void proc.exited.finally(() => {
       hasFinished(mark);
       servers?.end();
-      // After one that was stopped, GoodVibes itself may be about to end.
-      if (early && !aborted) prepareEarlySandbox(early, startEarlySandbox);
     });
+    // After one that was stopped, GoodVibes itself may be about to end.
+    if (early) void ended.finally(() => { prepareEarlySandbox(early, aborted ? undefined : startEarlySandbox); });
 
     const readerKillController = new AbortController();
     let isEnding = false;
@@ -554,17 +581,18 @@ export async function runContained(
     const readOutput = async (
       stream: ReadableStream<Uint8Array>,
       onPiece: ((piece: Uint8Array) => Promise<void> | void) | undefined,
+      endMark: string | ToldEnd | undefined,
     ): Promise<{ text: string; truncated: boolean; whole?: WholeOutput | undefined; rest?: RestOfStream | undefined }> => {
-      if (!longOutput || onPiece) return readStreamBounded(stream, maxBytes, readerKillController.signal, onPiece, options.endMark, endedByItself);
+      if (!longOutput || onPiece) return readStreamBounded(stream, maxBytes, readerKillController.signal, onPiece, endMark, endedByItself);
       const output = new LongOutput(longOutput.shown, placeIn(longOutput.folder));
-      const rest = await readPieces(stream, (piece) => output.add(piece), readerKillController.signal, options.endMark, endedByItself);
+      const rest = await readPieces(stream, (piece) => output.add(piece), readerKillController.signal, endMark, endedByItself);
       await output.finish();
       return { text: output.text(), truncated: output.whole !== undefined, whole: output.whole, rest };
     };
     const [stdoutRes, stderrRes, exitCode] = await Promise.all([
-      readOutput(stdout, options.onOutput),
-      readOutput(stderr, options.onErrorOutput),
-      proc.exited,
+      readOutput(stdout, options.onOutput, endMarks[0]),
+      readOutput(stderr, options.onErrorOutput, endMarks[1]),
+      ended,
     ]);
     const said = `${stdoutRes.text}\n${stderrRes.text}`;
     const newFileNotes = [...((await wrapped.releaseInSteps?.()) ?? []), ...(wrapped.explain?.(said) ?? []), ...(servers?.notes(said) ?? [])];

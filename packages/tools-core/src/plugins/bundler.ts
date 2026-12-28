@@ -242,7 +242,20 @@ function normalizeMacroCheckExt(ext: string, displayPath: string): SupportedMacr
   }
 }
 
-function loaderForExt(ext: string): 'js' | 'jsx' | 'ts' | 'tsx' {
+type ScriptLoader = 'js' | 'jsx' | 'ts' | 'tsx';
+
+const transpilers = new Map<ScriptLoader, Bun.Transpiler>();
+
+/** Always the same one: Bun 1.3 doesn't give back all the memory of one that is no longer used. */
+export function transpilerFor(loader: ScriptLoader): Bun.Transpiler {
+  const known = transpilers.get(loader);
+  if (known) return known;
+  const made = new Bun.Transpiler({ loader, target: 'browser', macro: {} });
+  transpilers.set(loader, made);
+  return made;
+}
+
+function loaderForExt(ext: string): ScriptLoader {
   switch (ext.toLowerCase()) {
     case '.tsx':
       return 'tsx';
@@ -509,12 +522,7 @@ export function assertNoPluginImportMacros(
   // Layer 2: Bun's native non-executing lexer (`scanImports` never executes macros)
   let bunImports: ReturnType<InstanceType<typeof Bun.Transpiler>['scanImports']>;
   try {
-    const transpiler = new Bun.Transpiler({
-      loader,
-      target: 'browser',
-      macro: {},
-    });
-    bunImports = transpiler.scanImports(source);
+    bunImports = transpilerFor(loader).scanImports(source);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(
@@ -1286,12 +1294,7 @@ export async function bundleLimitedPluginSource(
       relPosixList.push(relPosix);
       if (!isScript) continue;
 
-      const transpiler = new Bun.Transpiler({
-        loader: loaderForExt(ext),
-        target: 'browser',
-        macro: {},
-      });
-      const imports = transpiler.scanImports(source);
+      const imports = transpilerFor(loaderForExt(ext)).scanImports(source);
       for (const imp of imports) {
         if (imp.path === VIRTUAL_PLUGIN_SDK_SPECIFIER) continue;
         const targetRel = resolveSnapshotRelativeImport(snapshot, relPosix, imp.path);
@@ -1320,12 +1323,7 @@ export async function bundleLimitedPluginSource(
       relPosixList.push(relPosix);
       if (!isScript) continue;
 
-      const transpiler = new Bun.Transpiler({
-        loader: loaderForExt(ext),
-        target: 'browser',
-        macro: {},
-      });
-      const imports = transpiler.scanImports(source);
+      const imports = transpilerFor(loaderForExt(ext)).scanImports(source);
       for (const imp of imports) {
         if (imp.path === VIRTUAL_PLUGIN_SDK_SPECIFIER) continue;
         const target = resolveDiskImport(file, imp.path);

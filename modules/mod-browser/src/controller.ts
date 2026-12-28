@@ -5,6 +5,7 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker } from '@goodvibes/policy';
 import {
   assertSafeServiceBaseUrl,
+  freeMemory,
   pinnedHttpRequestAnyAddress,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
@@ -71,14 +72,19 @@ import type {
 } from './url-guard.ts';
 import {
   assertSafeBrowserUrl,
-  MAX_OPEN_PAGES,
   parsePinnedHttpsOrigin,
 } from './url-guard.ts';
+
+/** So many pages stay open however little memory is free. */
+const PAGES_ALWAYS_OPEN = 50;
+/** What a page can take in the browser. With less than that free, a page more closes the one that was not used for the longest time. */
+const PAGE_MEMORY_BYTES = 512 * 1024 * 1024;
 
 export class BrowserController {
   private static readonly MAX_EPOCH_TOMBSTONES = 2_048;
   private readonly controllerGuardTag = `__gv_net_guard_${randomUUID().replace(/-/g, '')}`;
   private readonly pages = new Map<string, BrowserPageSession>();
+  private readonly closedForMemory = new Map<string, Pick<BrowserPageSession, 'sessionId' | 'url'>>();
   private readonly cdpClients = new Map<string, CdpSessionClient>();
   private readonly cdpTargetIds = new Map<string, CdpTargetEntry>();
   private readonly ownPrimaryTargetIds = new Set<string>();
@@ -90,6 +96,7 @@ export class BrowserController {
   private readonly internalControlSelectors = new Map<string, Map<string, string>>();
   private readonly controlFrames: BrowserControllerHost['controlFrames'] = new Map();
   private readonly controlRefs: BrowserControllerHost['controlRefs'] = new Map();
+  private readonly fieldKinds: BrowserControllerHost['fieldKinds'] = new Map();
   private readonly cardMarks = new Map<string, string>();
   private readonly pageTrails = new Map<string, PageTrail>();
   private readonly pageTexts = new Map<string, string>();
@@ -673,6 +680,7 @@ export class BrowserController {
       internalControlSelectors: this.internalControlSelectors,
       controlFrames: this.controlFrames,
       controlRefs: this.controlRefs,
+      fieldKinds: this.fieldKinds,
       cardMarks: this.cardMarks,
       pageTrails: this.pageTrails,
       pageTexts: this.pageTexts,
@@ -739,10 +747,16 @@ export class BrowserController {
   }
 
   private storePage(page: BrowserPageSession): void {
-    if (this.pages.size >= MAX_OPEN_PAGES) {
+    if (this.pages.size >= PAGES_ALWAYS_OPEN && freeMemory() < PAGE_MEMORY_BYTES) {
       const kept = new Set([...this.bankChecks.values()].flatMap(({ pages }) => pages));
-      const oldest = [...this.pages.keys()].find((pageId) => !kept.has(pageId));
-      if (oldest) this.close(oldest);
+      const [longestUnused] = [...this.pages.values()]
+        .filter(({ pageId }) => !kept.has(pageId) && !this.hasActiveSecretContainment(pageId))
+        .sort((a, b) => a.updatedAt - b.updatedAt);
+      if (longestUnused) {
+        const { pageId, sessionId, url } = longestUnused;
+        this.close(pageId);
+        this.closedForMemory.set(pageId, { sessionId, url });
+      }
     }
     this.getOrInitSecretContainmentEpoch(page.pageId);
     this.pages.set(page.pageId, page);
@@ -776,7 +790,12 @@ export class BrowserController {
 
   assertPageOwnedBySession(pageId: string, callerSessionId?: string): void {
     const page = this.pages.get(pageId);
-    if (!page) throw new Error(`Unknown browser page: ${pageId}`);
+    if (!page) {
+      const closed = this.closedForMemory.get(pageId);
+      throw new Error(closed && closed.sessionId === callerSessionId
+        ? `The page ${pageId} was closed because this computer was short of memory. Open it again: ${closed.url}`
+        : `Unknown browser page: ${pageId}`);
+    }
     if (callerSessionId !== undefined && page.sessionId !== callerSessionId && !this.checksAt(pageId).some(({ chat }) => chat === callerSessionId)) {
       throw new Error(
         page.sessionId
@@ -1079,9 +1098,9 @@ export class BrowserController {
     return screenshotImpl(this.getHost(), pageId, readerSessionId);
   }
 
-  async evaluate(pageId: string, expression: string, readerSessionId?: string): Promise<{ readonly value: unknown }> {
+  async evaluate(pageId: string, expression: string, readerSessionId?: string, stop?: AbortSignal): Promise<{ readonly value: unknown }> {
     this.assertNotAtBank(pageId);
-    return evaluateImpl(this.getHost(), pageId, expression, readerSessionId);
+    return evaluateImpl(this.getHost(), pageId, expression, readerSessionId, stop);
   }
 
   async cookies(pageId: string, readerSessionId?: string): Promise<{ readonly cookies: Array<{ readonly name: string; readonly domain: string; readonly path: string; readonly secure: boolean }> }> {
@@ -1126,10 +1145,12 @@ export class BrowserController {
   }
 
   closePagesForSession(sessionId: string): number {
+    for (const [pageId, page] of this.closedForMemory) if (page.sessionId === sessionId) this.closedForMemory.delete(pageId);
     return closePagesForSessionImpl(this.getHost(), sessionId);
   }
 
   async clear(): Promise<void> {
+    this.closedForMemory.clear();
     return clearPagesImpl(this.getHost());
   }
 }

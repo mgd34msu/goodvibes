@@ -1854,7 +1854,7 @@ describe('mod-payments', () => {
       expect(mgr.getWindow(wAbortRace.id)?.state).toBe('filling');
       onSecurityReplyAsk = undefined;
 
-      // P2 #3: PaymentVaultStore.shopRule subdomain-scoped rules NEVER match sibling subdomains!
+      // A limit counts for its own shop and what is below it, never for a shop beside it on the same platform.
       const vault = new PaymentVaultStore(db);
       const profExact = vault.registerProfile({
         label: 'Shopify Exact',
@@ -1889,11 +1889,20 @@ describe('mod-payments', () => {
       });
 
       expect(vault.shopRule('trusted.myshopify.com', profExact.id)?.id).toBe(rExact.id);
-      expect(vault.shopRule('pay.trusted.myshopify.com', profExact.id)).toBeNull();
+      expect(vault.shopRule('pay.trusted.myshopify.com', profExact.id)?.id).toBe(rExact.id);
       expect(vault.shopRule('attacker.myshopify.com', profExact.id)).toBeNull();
       expect(vault.shopRule('myshopify.com', profExact.id)).toBeNull();
       expect(vault.shopRule('amazon.com', profExact.id)?.id).toBe(rApex.id);
-      expect(vault.shopRule('www.amazon.com', profExact.id)).toBeNull();
+      expect(vault.shopRule('www.amazon.com', profExact.id)?.id).toBe(rApex.id);
+
+      // The lower of a limit for an address and of one above it counts, so a higher one never reaches past its own shop.
+      const rHigher = vault.addStandingRule({ merchantPattern: 'fresh.amazon.com', maxAmountUsd: 300, profileId: profExact.id });
+      const rLower = vault.addStandingRule({ merchantPattern: 'www.pay.amazon.com', maxAmountUsd: 20, profileId: profExact.id });
+      expect(vault.shopRule('fresh.amazon.com', profExact.id)?.id).toBe(rApex.id);
+      expect(vault.shopRule('pay.amazon.com', profExact.id)?.id).toBe(rLower.id);
+      expect(vault.deleteStandingRule(rApex.id)).toBe(true);
+      expect(vault.shopRule('fresh.amazon.com', profExact.id)?.id).toBe(rHigher.id);
+      expect(vault.shopRule('amazon.com', profExact.id)).toBeNull();
 
       expect(vault.shopRule('trusted.myshopify.com', profWild.id)?.id).toBe(rWild.id);
       expect(vault.shopRule('pay.trusted.myshopify.com', profWild.id)?.id).toBe(rWild.id);
@@ -5033,11 +5042,10 @@ describe('mod-payments', () => {
         profileId: profWild.id,
       });
 
-      // Exact pattern matches ONLY exact host — never subdomains!
       expect(vault.shopRule('shop.example.com', profExact.id)?.id).toBe(exactRule.id);
       expect(vault.shopRule('https://shop.example.com/checkout', profExact.id)?.id).toBe(exactRule.id);
-      expect(vault.shopRule('evil.shop.example.com', profExact.id)).toBeNull();
-      expect(vault.shopRule('sub.shop.example.com', profExact.id)).toBeNull();
+      expect(vault.shopRule('sub.shop.example.com', profExact.id)?.id).toBe(exactRule.id);
+      expect(vault.shopRule('evilshop.example.com', profExact.id)).toBeNull();
       expect(vault.shopRule('example.com', profExact.id)).toBeNull();
 
       // Explicit *. wildcard matches subdomains (and suffix), never unrelated/sibling hosts

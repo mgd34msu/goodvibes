@@ -94,7 +94,7 @@ export const limitText = ({ maxAmountUsd }: Pick<ShopLimit, 'maxAmountUsd'>): st
 
 export const cardName = ({ label, last4 }: { readonly label: string; readonly last4: string }): string => `${label} (•••• ${last4})`;
 
-export const ABOUT_LIMITS = 'At Max and YOLO, a purchase above the amount at one of these shops is bought only if you confirm it. For other shops only the card\'s limit counts. *.example.com stands for all addresses of a shop.';
+export const ABOUT_LIMITS = 'At Max and YOLO, a purchase above the amount at one of these shops is bought only if you confirm it. For other shops only the card\'s limit counts. A limit for example.com counts with and without www., and at the addresses below it unless a lower one is set there. *.example.com stands for all addresses of a shop, and a limit of its own for one of them counts there instead.';
 
 /** Without an id it is a new one. The answer has the purchases that wait and that it changed something for. */
 export function saveLimit(from: Caller, { shop, most, cardId }: LimitDraft, id?: string): Promise<ShopLimit & PurchaseAnswer> {

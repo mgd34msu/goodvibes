@@ -13,15 +13,36 @@ export const MAX_CHUNK_EMBED_CHARS = 8_000;
 /** So much text goes into one piece beside its header. */
 export const roomBeside = (header: string): number => Math.max(256, MAX_CHUNK_EMBED_CHARS - header.length - 1);
 
-/** A text in pieces that are short enough, each with the header before it. */
-export function splitChunkBody(header: string, body: string): readonly Pick<CodeChunkDraft, 'text' | 'embedText'>[] {
+interface SomeLines extends Pick<CodeChunkDraft, 'text' | 'embedText'> {
+  /** Which of the given lines are in it, both counted from 0. */
+  readonly first: number;
+  readonly last: number;
+}
+
+/** Lines in pieces that are short enough, each with the header before it. Only a line that is too long by itself is in several. */
+export function splitLines(header: string, lines: readonly string[]): readonly SomeLines[] {
   const room = roomBeside(header);
-  const pieces: Pick<CodeChunkDraft, 'text' | 'embedText'>[] = [];
-  for (let offset = 0; offset < body.length;) {
-    const text = firstChars(body.slice(offset), room);
-    if (text.trim().length > 0) pieces.push({ text, embedText: `${header}\n${text}` });
-    offset += text.length;
+  const pieces: SomeLines[] = [];
+  const add = (text: string, first: number, last: number): void => {
+    if (text.trim().length > 0) pieces.push({ text, embedText: `${header}\n${text}`, first, last });
+  };
+  let [begin, chars] = [0, 0];
+  const endBefore = (line: number): void => {
+    if (line > begin) add(lines.slice(begin, line).join('\n'), begin, line - 1);
+    [begin, chars] = [line, 0];
+  };
+  for (const [i, line] of lines.entries()) {
+    if (chars + line.length > room) endBefore(i);
+    chars += line.length + 1;
+    if (line.length <= room) continue;
+    for (let offset = 0; offset < line.length;) {
+      const text = firstChars(line.slice(offset), room);
+      add(text, i, i);
+      offset += text.length;
+    }
+    [begin, chars] = [i + 1, 0];
   }
+  endBefore(lines.length);
   return pieces;
 }
 
@@ -326,10 +347,9 @@ export async function chunkCodeFile(
 
   const chunks: CodeChunkDraft[] = [];
   const add = (range: LineRange, kind: string, symbol: string, header: string): void => {
-    const slice = lines.slice(range.startLine - 1, range.endLine).join('\n');
-    if (slice.trim().length === 0) return;
-    for (const piece of splitChunkBody(header, slice)) {
-      chunks.push({ chunkId: `${relPath}#${chunks.length}`, path: relPath, lang, symbol, kind, ...range, ...piece });
+    for (const { first, last, ...piece } of splitLines(header, lines.slice(range.startLine - 1, range.endLine))) {
+      const [startLine, endLine] = [range.startLine + first, range.startLine + last];
+      chunks.push({ chunkId: `${relPath}#${chunks.length}`, path: relPath, lang, symbol, kind, startLine, endLine, ...piece });
     }
   };
 

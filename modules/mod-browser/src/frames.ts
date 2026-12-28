@@ -29,8 +29,14 @@ const FRAMES_SILENT_MS = 2_000;
 /** How often each character of a page is in memory while the page is read, in the browser and here. */
 const COPIES_OF_A_PAGE = 16;
 
-/** What reads a page or a frame, as much of it as the free memory has room for. */
-export const readPageScript = (): string => collectPageScript(Math.floor(freeMemory() / COPIES_OF_A_PAGE));
+/**
+ * What reads a page or a frame, as much of it as the free memory has room for. A purchase reads it without the frames that have
+ * no address: whom they come from isn't known, and advertisements are often in such frames.
+ */
+export const readPageScript = (withUnaddressed = true): string => collectPageScript(Math.floor(freeMemory() / COPIES_OF_A_PAGE), withUnaddressed);
+
+/** A frame with its content in the page itself, such as a mail that the mail service walls off from its page. */
+const isUnaddressed = (url: string): boolean => /^(?:about:srcdoc|blob:|data:)/.test(url);
 
 function originOf(url: unknown): string | undefined {
   if (typeof url !== 'string') return undefined;
@@ -65,16 +71,20 @@ function siteOf(url = ''): string | undefined {
   return url === '' || url === ':' || url === 'about:blank' ? '' : undefined;
 }
 
-/** The frames that a script in the frame around them can't look into. Frames of the same origin are read by that script. */
+/**
+ * The frames that a script in the frame around them can't look into. Frames of the same origin are read by that script, and
+ * those without an address, except for a `data:` one, which has no rights in the page around it.
+ */
 function framesOfOtherOrigins(node: FrameTreeNode | undefined, around?: FrameAddress): FrameToRead[] {
   if (!node) return [];
   const own = originOf(node.frame?.url);
   return (node.childFrames ?? []).flatMap((child) => {
-    const id = child.frame?.id;
-    const origin = originOf(child.frame?.url);
+    const { id, url } = child.frame ?? {};
+    const origin = originOf(url);
     const inside = framesOfOtherOrigins(child, around);
-    return typeof id === 'string' && origin !== undefined && origin !== own
-      ? [{ address: { ...around, frameId: id }, site: siteOf(origin) }, ...inside]
+    const isOther = origin !== undefined ? origin !== own : typeof url === 'string' && url.startsWith('data:');
+    return typeof id === 'string' && isOther
+      ? [{ address: { ...around, frameId: id }, site: siteOf(origin ?? 'data:') }, ...inside]
       : inside;
   });
 }
@@ -112,7 +122,7 @@ function framesAround(known: ReadonlyMap<string, KnownFrame>, frameId: string | 
 }
 
 interface FrameRead {
-  readonly content?: Omit<FrameContent, 'placed'> & {
+  readonly content?: Pick<FrameContent, 'text' | 'controls' | 'leftOut'> & {
     readonly address: FrameAddress;
     readonly frameId?: string | undefined;
     readonly frameUrl: string;
@@ -167,7 +177,8 @@ async function readFrames(
       const result = await Promise.race([read, silence]);
       const raw = (result?.evalRes['result'] as { value?: unknown } | undefined)?.value;
       if (!result || typeof raw !== 'string') throw new Error('no answer');
-      const url = assertSafeBrowserUrl(result.frameUrl ?? '');
+      const { frameUrl = '' } = result;
+      if (!isUnaddressed(frameUrl)) assertSafeBrowserUrl(frameUrl);
       const parsed = JSON.parse(raw) as CollectedPage;
       const text = [parsed.text ?? '', ...(parsed.frameTexts ?? [])].map((t) => t.trim()).filter(Boolean).join('\n');
       const controls = Array.isArray(parsed.controls) ? parsed.controls : [];
@@ -175,16 +186,14 @@ async function readFrames(
         content: {
           address,
           frameId: result.frameId,
-          frameUrl: result.frameUrl ?? '',
-          url: url.toString(),
-          host: url.hostname,
+          frameUrl,
           text,
           controls,
           leftOut: leftOutOf(parsed),
         },
         tree: result.tree,
         // Only its beginning has arrived, and nothing can be seen of it yet.
-        missing: [...(parsed.waitingFrames ?? []), ...(parsed.loading && !text && controls.length === 0 ? [url.hostname] : [])],
+        missing: [...(parsed.waitingFrames ?? []), ...(parsed.loading && !text && controls.length === 0 && !isUnaddressed(frameUrl) ? [new URL(frameUrl).hostname] : [])],
       };
     } catch {
       return { missing: site !== undefined ? [site] : [] }; // Gone, blocked or not loaded yet.
@@ -206,14 +215,16 @@ async function readFrames(
  * Reads the frames of a page that come from other origins: those in the page's own process by frame ID, and those that
  * Chromium keeps in a process of their own through the session attached to them. `missing` are the sites of those that could not be read.
  * To be called when the page itself was read: a frame that was empty then is told by the page, and one that has come since is found here.
+ * What is in a frame without an address counts as from the site around it. A purchase does without those.
  */
 export async function readOtherFrames(
   host: BrowserControllerHost,
   cdp: CdpSessionClient,
   pageId: string,
-  script: string,
-  stop?: AbortSignal,
+  options: { readonly stop?: AbortSignal | undefined; readonly forPurchase?: boolean | undefined } = {},
 ): Promise<{ readonly frames: readonly FrameContent[]; readonly missing: readonly string[] }> {
+  const { stop, forPurchase = false } = options;
+  const script = readPageScript(!forPurchase);
   const { frameTree: pageTree } = await host.getAuthoritativeFrameInfo(cdp);
   const children = [...(host.cdpTargetIds.get(pageId)?.childSessions ?? [])].filter(([, child]) => child.type === 'iframe');
   const attached = children
@@ -226,11 +237,19 @@ export async function readOtherFrames(
   const known = new Map<string, KnownFrame>();
   noteFrames(known, pageTree);
   for (const { content, tree } of first) noteFrames(known, tree, content?.address.cdpSessionId);
-  const frames = await Promise.all(all.flatMap(({ content }) => (content ? [content] : [])).map(async ({ address, frameId, frameUrl, ...shown }): Promise<FrameContent> => {
+  const wanted = all.flatMap(({ content }) => (content && !(forPurchase && isUnaddressed(content.frameUrl)) ? [content] : []));
+  const frames = await Promise.all(wanted.map(async ({ address, frameId, frameUrl, ...shown }): Promise<FrameContent> => {
     const placed = { address, url: frameUrl, around: framesAround(known, frameId, pageTree?.frame?.id) };
+    const url = isUnaddressed(frameUrl) ? placed.around?.find((each) => each.url)?.url ?? String(pageTree?.frame?.url) : frameUrl;
     // The card goes only into a field that is seen. A frame itself doesn't know whether the page shows it.
     const isUnseen = shown.controls.some(isCardFieldControl) && !await isFrameSeen(cdp, placed).catch(() => false);
-    return { ...shown, placed, ...(isUnseen ? { controls: shown.controls.map((each) => ({ ...each, unseen: true })) } : {}) };
+    return {
+      ...shown,
+      placed,
+      url,
+      host: siteOf(url) ?? '',
+      ...(isUnseen ? { controls: shown.controls.map((each) => ({ ...each, unseen: true })) } : {}),
+    };
   }));
   return { frames, missing: [...begun, ...all.flatMap(({ missing }) => missing)] };
 }
@@ -261,6 +280,6 @@ export const isCardFrame = (mark: string | undefined): string => `(globalThis.__
 /** The frames of a page that have a field for a card in them which a person can see. */
 export async function framesWithCardFields(host: BrowserControllerHost, pageId: string): Promise<readonly PlacedFrame[]> {
   const { cdp } = host.requireCdp(pageId);
-  const { frames } = await readOtherFrames(host, cdp, pageId, readPageScript());
+  const { frames } = await readOtherFrames(host, cdp, pageId, { forPurchase: true });
   return frames.filter(({ controls }) => controls.some((each) => !each.unseen && isCardFieldControl(each))).map(({ placed }) => placed);
 }

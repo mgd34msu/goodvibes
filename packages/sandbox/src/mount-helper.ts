@@ -63,7 +63,7 @@ sub leads_elsewhere { print STDERR "goodvibes: \"$_[0]\" leads somewhere else by
  * start in, the numbers of the system calls, the filter, the part of the program that watches, and the command. The list
  * is made of three texts each, with a zero byte after every text:
  *
- * - `own`, `of`, `project`, `git`, `free`, `never`: the folders to watch over. `fixed`, `hidden`, `first`, `missing`: what is protected in other folders.
+ * - `own`, `of`, `held`, `project`, `git`, `free`, `never`: the folders to watch over. `fixed`, `hidden`, `first`, `missing`: what is protected in other folders.
  * - What to mount. `in`: a folder of the command's own is next, with the entries of a real one. What goes into it is there with
  *   its name only, and without what it comes from if that is the entry of this name.
  *
@@ -84,7 +84,9 @@ sub leads_elsewhere { print STDERR "goodvibes: \"$_[0]\" leads somewhere else by
  * Two things need a newer kernel. Before Linux 5.9, nothing can be handed over, so no file is made for the command. It makes
  * them itself in a folder of its own, also where something is closed in a Git folder, and there they get their second name
  * right away (`carry`). Such a Git folder is saved to by `save`, which sees to it that no change of another Git is lost.
- * On another disk than the command's own folders, a file can't have two names, so:
+ * A file can only have two names on one disk. So where the project is on another disk than GoodVibes' data, the command's own
+ * folders for it are on that one (`folders-on-disk.ts`). Commands of other sessions may get there, so each is opened once and
+ * only used through that handle (`held`). Where there can be none, as on a network drive, or no Git folder that can be replaced:
  *
  * - In a folder of the project, only what is there is protected.
  * - The command writes to the Git folder itself: `free`. New settings for Git go to the copy that the command has of the old
@@ -453,7 +455,7 @@ sub get_ready {
   my $text = <$in>;
   chop $text;
   my @all = split /\0/, $text, -1;
-  my (%own, %is_own, @groups, $of_own, $is_first, @wholes, $tree);
+  my (%own, %is_own, $last_own, @groups, $of_own, $is_first, @wholes, $tree);
   my $on = sub { my ($path) = @_; $path =~ s{/[^/]*\z}{} until $mounts{$path} || $path eq ''; return $path };
   # What is on a disk of its own waits for the command: here it would keep that disk busy after the person has unmounted it.
   # The top one stays, and GoodVibes itself keeps the one that its folders are on.
@@ -469,8 +471,10 @@ sub get_ready {
       if ($kind eq 'end') { undef $tree } else { push @{$tree->{all}}, [$kind, $first, $second] }
     }
     elsif ($kind eq 'tree') { push @wholes, $tree = { of => $first, seen => $second, said => "\0tree\0$first\0$second", all => [] } }
-    elsif ($kind eq 'own') { ($own{$second}, $is_own{$first}) = ($first, 1); $of_own //= $on->($first) }
-    elsif ($kind eq 'devices') { $is_first = 1 }
+    elsif ($kind eq 'own') { ($own{$second}, $is_own{$first}, $last_own) = ($first, 1, $second) }
+    # On a disk of its own. It is gone when its command has ended.
+    elsif ($kind eq 'held') { delete $own{$last_own} }
+    elsif ($kind eq 'devices') { ($is_first, $of_own) = (1, map { $on->($_) } (values %own)[0] // ()) }
     elsif ($is_first &&= $kind =~ /\A(?:bind|ro)\z/ && $second =~ m{\A/[^/]+\z} && !$is_own{$first} && $stays->($first)) {
       mount_all("$kind-try", $first, $second);
       my $which = which_one($second);
@@ -947,7 +951,7 @@ sub watch {
   open $own_space, '<', '/proc/self/ns/mnt' or return 0;
   for (grep { !$_->{git} } @folders) {
     # Where the folders of all running commands are.
-    ($_->{commands} = substr $_->{at}, length "$host/real") =~ s{[^/]+/[^/]+\z}{};
+    ($_->{commands} = called($_, '')) =~ s{[^/]+/[^/]+/\z}{};
     my $added = syscall($n{inotify_add_watch}, $changes, $_->{at}, $_->{carries} ? 0x10003cc : 0x10003c4);
     $made_in{$added} = $_ if $added >= 0;
     $must_look = 1 if $added < 0;
@@ -975,6 +979,7 @@ sub note_folder {
   elsif ($kind eq 'settings') { $all->[-1]{copy} = { git => 1, is_copy => 1, path => $first, seen => $all->[-1]{seen}, never => {}, inside => $all->[-1] } }
   elsif ($kind eq 'project') { @{$all->[-1]}{'project', 'carries', 'locks', 'all_stays'} = (1, $first ne '', $first eq 'git', $second ne '') }
   elsif ($kind eq 'of') { @{$all->[-1]}{'path', 'since'} = ($first, $second); $has_own = 1 }
+  elsif ($kind eq 'held') { @{$all->[-1]}{'held', 'note'} = ($first, $second) }
   else {
     push @$all, { git => $kind ne 'own', free => $kind eq 'free', at => $first, path => $first, seen => $second, never => {} };
     $has_free = 1 if $kind eq 'free';
@@ -984,6 +989,7 @@ sub note_folder {
 sub know {
   my ($f) = @_;
   $f->{at} = $f->{real} if $f->{git};
+  hold_own($f) if defined $f->{held};
   my @s = $f->{git} ? split / /, $f->{number} : stat $f->{at} or return;
   $f->{disk} = $s[0];
   $known{$s[1]} = $f;
@@ -1002,6 +1008,18 @@ sub hold {
   $f->{real} //= '/proc/self/fd/none';
   return keep_open($f, open_exactly($f->{path}));
 }
+# The same for a folder of the command's own that others can get to. "called" is where they find it.
+sub hold_own {
+  my ($f) = @_;
+  my $open = open_exactly($f->{at});
+  if ($open < 0 || (which_at($open, '', 0x1000))[1] ne $f->{held}) {
+    $! = 40 if $open >= 0;
+    failed($f->{at});
+  }
+  @$f{'called', 'at'} = ($f->{at}, "/proc/self/fd/$open");
+}
+# What everybody else calls something in a folder of the command's own.
+sub called { my ($f, $name) = @_; return substr(($f->{called} // $f->{at}) . "/$name", length "$host/real") }
 # Another folder gets the number of the one before, so that paths which begin with it lead to the new one.
 sub keep_open {
   my ($f, $open) = @_;
@@ -1521,7 +1539,7 @@ sub carry {
   my ($real, $here) = ("$f->{real}/$name", "$f->{at}/$name");
   my $is_mark = mark($here);
   my $was = $f->{carried}{$name};
-  my @own = defined $is_mark && !$is_mark ? identity($here) : ();
+  my @own = defined $is_mark && !$is_mark ? identity($f, $name) : ();
   # When it was made, see "is_behind". Later on, the command may have read it.
   if ($f->{locks}) { @own ? $f->{born}{$name} //= moment_of($here) : delete $f->{born}{$name} }
   return if $was && @own && $own[0] == $was->[0] && $own[1] == $was->[1];
@@ -1548,9 +1566,9 @@ sub uncarry {
   my ($f, $name) = @_;
   delete $f->{carried}{$name};
   delete $f->{born}{$name};
-  drop_other("$f->{real}/$name", identity("$f->{at}/$name"));
+  drop_other("$f->{real}/$name", identity($f, $name));
 }
-sub identity { my ($path) = @_; my @s = lstat $path; return ($s[0], $s[1], -l _ ? readlink $path : -d _ ? substr($path, length "$host/real") : undef) }
+sub identity { my ($f, $name) = @_; my $path = "$f->{at}/$name"; my @s = lstat $path; return ($s[0], $s[1], -l _ ? readlink $path : -d _ ? called($f, $name) : undef) }
 sub drop_other {
   my ($real, $disk, $number, $link) = @_;
   my @s = lstat $real or return;
@@ -1654,7 +1672,7 @@ sub move {
     return 0;
   }
   return if $flags & 2;
-  my @own = identity($here);
+  my @own = identity($f, $from);
   if (-d $here && !-l $here) {
     if ($is_real_to) {
       rmdir $real_to or $! == 2 or return $! + 0;
@@ -1926,7 +1944,8 @@ sub replace {
   return 0 if $! != 18;
   # Another disk. What to take away after a crash is noted first. No other command uses this name, and it is short, as the
   # file's own can be as long as a name can be.
-  my ($command, $number) = $f->{at} =~ m{([^/]+)/([^/]+)\z};
+  my ($command, $number) = called($f, '') =~ m{([^/]+)/([^/]+)/\z};
+  my $noted = $f->{note} // "$f->{at}.part";
   my $part = ".goodvibes-$command-$number.from-command";
   my ($at) = cut($to);
   return do { $! = 18; 0 } if lstat "$at/$part";
@@ -1936,13 +1955,13 @@ sub replace {
     my $all;
     return do { $! = 39; 0 } if opendir($all, $to) && grep { !/\A\.\.?\z/ } readdir $all;
   }
-  open my $note, '>', "$f->{at}.part" or return 0;
+  open my $note, '>', $noted or return 0;
   syswrite $note, substr(readlink($at) // $f->{path}, length "$host/real") . "/$part";
   close $note;
   my $done = copy_entry($from, "$at/$part", "$at/$part", {}) && rename("$at/$part", $to);
   my $error = $! + 0;
   delete_whole($done ? $from : "$at/$part");
-  unlink "$f->{at}.part";
+  unlink $noted;
   $! = $error;
   return $done;
 }
@@ -2178,11 +2197,12 @@ sub renew {
   my @s = lstat $source;
   my $link = -l _ ? readlink $source : undef;
   @s = () if @s && $closed{"$s[0] $s[1]"};
-  return if defined $link && $link eq substr $here, length "$host/real";
+  return if defined $link && $link eq called($f, $name);
   if (defined $link && $link =~ m{\A\Q$f->{commands}\E\d+-\d+-\d+/\d+/\Q$name\E\z}) {
-    # A folder that another command has just made. Any command can make such a link, so its text has to be exactly that.
-    $source = "$host/real$link";
-    @s = lstat $source;
+    # A folder that another command has just made. Any command can make such a link, so its text has to be exactly that. On
+    # another disk than GoodVibes' data, one can also change the folders on the way, so none of them may be a link.
+    push @opened, $source = open_exactly("$host/real$link");
+    @s = $source >= 0 ? stat "/proc/self/fd/$source" : ();
     $link = undef;
   }
   if (!@s || defined $link || !(-d _ || -f _ || -S _ || -p _)) {
@@ -2228,7 +2248,7 @@ sub put_instead {
 sub tell_written {
   my ($f, $name) = @_;
   return if $f->{never}{$name};
-  my $mark = open_exactly("$f->{at}/$name");
+  my $mark = defined $f->{called} ? open_exactly_in($f->{at}, $name) : open_exactly("$f->{at}/$name");
   return if $mark < 0;
   my $path = "/proc/self/fd/$mark";
   if (is_mark(stat $path) && -f _ && chmod 0300, $path) {
@@ -2939,7 +2959,7 @@ const watch = () => {
   if (space < 0 || ownSpace < 0) return false;
   for (const f of folders.filter(({ isGit }) => !isGit)) {
     // Where the folders of all running commands are.
-    f.commands = f.at.slice((host + "/real").length).replace(/[^/]+\/[^/]+$/, "");
+    f.commands = called(f, "").replace(/[^/]+\/[^/]+\/$/, "");
     const added = call("inotify_add_watch", changes, f.at, f.isCarried ? 0x10003cc : 0x10003c4);
     if (added >= 0) madeIn.set(added, f);
     else mustLook = true;
@@ -2969,6 +2989,7 @@ const noteFolder = (folders, kind, first, second) => {
   else if (kind === "settings") f.copy = { isGit: true, isCopy: true, path: first, seen: f.seen, never: new Set(), inside: f };
   else if (kind === "project") Object.assign(f, { isProject: true, isCarried: first !== "", hasLocks: first === "git", allStays: second !== "", born: new Map(), last: new Map(), changed: new Map() });
   else if (kind === "of") { Object.assign(f, { path: first, since: second }); hasOwn = true; }
+  else if (kind === "held") Object.assign(f, { held: first, note: second });
   else {
     const isFree = kind === "free";
     hasFree ||= isFree;
@@ -2978,6 +2999,7 @@ const noteFolder = (folders, kind, first, second) => {
 // From now on, what the command does in it comes here.
 const know = (f) => {
   if (f.isGit) f.at = f.real;
+  if (f.held !== undefined) holdOwn(f);
   const s = stat(f.at);
   if (s) known.set(folderKey(s), f);
   if (s && !f.isGit) apartFrom.set(f.path, f);
@@ -2992,6 +3014,15 @@ const know = (f) => {
 // A real folder is opened once, and what the command does is done in the one that was opened. A command of another session can
 // put a link in its place, and this process gets further than the command.
 const hold = (f) => keepOpen(f, openExactly(f.path));
+// The same for a folder of the command's own that others can get to. "called" is where they find it.
+const holdOwn = (f) => {
+  const open = openExactly(f.at);
+  if (open < 0) failed(f.at);
+  if (String(stat("/proc/self/fd/" + open)?.number) !== f.held) leadsElsewhere(f.at.slice((host + "/real").length));
+  Object.assign(f, { called: f.at, at: "/proc/self/fd/" + open });
+};
+// What everybody else calls something in a folder of the command's own.
+const called = (f, name) => ((f.called ?? f.at) + "/" + name).slice((host + "/real").length);
 // Another folder gets the number of the one before, so that paths which begin with it lead to the new one.
 const keepOpen = (f, open) => {
   if (open < 0) return false;
@@ -3415,7 +3446,7 @@ const carry = (f, name) => {
   if (f.never.has(name)) return;
   const [real, here] = [f.real + "/" + name, f.at + "/" + name];
   const was = f.carried.get(name);
-  const own = mark(here) === false ? identity(here) : null;
+  const own = mark(here) === false ? identity(f, name) : null;
   // When it was made, see "isBehind". Later on, the command may have read it.
   if (f.hasLocks && !own) f.born.delete(name);
   else if (f.hasLocks && !f.born.has(name)) f.born.set(name, own.times.readBigInt64LE(0) * 1000000000n + own.times.readBigInt64LE(8));
@@ -3441,12 +3472,13 @@ const haveReal = (f) => {
 const uncarry = (f, name) => {
   f.carried.delete(name);
   f.born?.delete(name);
-  const own = identity(f.at + "/" + name);
+  const own = identity(f, name);
   if (own) dropOther(f.real + "/" + name, own);
 };
-const identity = (path) => {
+const identity = (f, name) => {
+  const path = f.at + "/" + name;
   const s = lstat(path);
-  return s && { ...s, link: s.isLink ? readlink(path) : s.isFolder ? path.slice((host + "/real").length) : null };
+  return s && { ...s, link: s.isLink ? readlink(path) : s.isFolder ? called(f, name) : null };
 };
 const dropOther = (real, own) => {
   const s = lstat(real);
@@ -3532,7 +3564,7 @@ const move = (folder, at, toFolder, toAt, flags) => {
   if (isReal === undefined) return 2;
   if (allStays(f, isReal) || (flags & 2 && allStays(f, isRealTo))) return 1;
   if (flags & 1 && isRealTo !== undefined) return 17;
-  const [own, there] = [identity(here), lstat(hereTo)];
+  const [own, there] = [identity(f, from), lstat(hereTo)];
   if (isReal) {
     if (isRealTo === false) {
       if (flags) return;
@@ -3800,7 +3832,8 @@ const replace = (f, from, to) => {
   if (error !== 18) return error;
   // Another disk. What to take away after a crash is noted first. No other command uses this name, and it is short, as the
   // file's own can be as long as a name can be.
-  const [number, command] = f.at.split("/").reverse();
+  const [, number, command] = called(f, "").split("/").reverse();
+  const noteAt = f.note ?? f.at + ".part";
   const name = ".goodvibes-" + command + "-" + number + ".from-command";
   const [folder] = cut(to);
   const part = folder + "/" + name;
@@ -3809,7 +3842,7 @@ const replace = (f, from, to) => {
   const there = lstat(from)?.isFolder ? lstat(to) : null;
   if (there && !there.isFolder) return 20;
   if (there && namesIn(to).length > 0) return 39;
-  const note = call("open", f.at + ".part", 0o1101, 0o666);
+  const note = call("open", noteAt, 0o1101, 0o666);
   if (note < 0) return error;
   const noted = (readlink(folder) ?? f.path).slice((host + "/real").length) + "/" + name;
   call("write", note, Buffer.from(noted, "latin1"), noted.length);
@@ -3817,7 +3850,7 @@ const replace = (f, from, to) => {
   const isDone = copyEntry(from, part, part, new Map()) && does("rename", part, to);
   const result = isDone ? 0 : error;
   deleteWhole(isDone ? from : part);
-  call("unlink", f.at + ".part");
+  call("unlink", noteAt);
   return result;
 };
 // Copies a file, a link, or a folder with all that is in it. "way" is the path of the copy that lasts: while something is done in a
@@ -4050,11 +4083,13 @@ const renew = (f, name, isReplaced = false) => {
   if (isMark === false && !isReplaced && !(put !== undefined && put === readlink(here))) return;
   if (s && closed.has(folderKey(s))) s = null;
   let link = s?.isLink ? readlink(source) : null;
-  if (link !== null && link === here.slice((host + "/real").length)) return;
+  if (link !== null && link === called(f, name)) return;
   if (link !== null && link.startsWith(f.commands) && link.endsWith("/" + name) && /^\d+-\d+-\d+\/\d+$/.test(link.slice(f.commands.length, -name.length - 1))) {
-    // A folder that another command has just made. Any command can make such a link, so its text has to be exactly that.
-    source = host + "/real" + link;
-    s = lstat(source);
+    // A folder that another command has just made. Any command can make such a link, so its text has to be exactly that. On
+    // another disk than GoodVibes' data, one can also change the folders on the way, so none of them may be a link.
+    source = openExactly(host + "/real" + link);
+    if (source >= 0) opened.push(source);
+    s = source >= 0 ? stat("/proc/self/fd/" + source) : null;
     link = null;
   }
   if (!s || link !== null || !(s.isFolder || s.isFile || s.isSocket)) {
@@ -4101,7 +4136,7 @@ const putInstead = (next, here) => {
 // Something was written to a file of the project. Programs that watch the folder for that hear of it in the one they see,
 // because the mark under the file is written to as well: it is made as long as it is.
 const tellWritten = (f, name) => {
-  const mark = f.never.has(name) ? -1 : openExactly(f.at + "/" + name);
+  const mark = f.never.has(name) ? -1 : f.called === undefined ? openExactly(f.at + "/" + name) : openExactlyIn(f.at, name);
   if (mark < 0) return;
   const path = "/proc/self/fd/" + mark;
   const own = stat(path);

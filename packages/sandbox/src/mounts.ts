@@ -47,8 +47,16 @@ export interface WatchedFolder {
   readonly seenAt: string;
   /** The real folder. */
   readonly target: string;
-  /** Where a folder of the command's own stands in for the real one: its path, and when the real one last changed. */
-  readonly standIn?: { readonly path: string; readonly changed: string } | undefined;
+  /**
+   * Where a folder of the command's own stands in for the real one: its path, and when the real one last changed. `held`: other
+   * commands can get there, so the helper has to open the one with this number and only use that. `note` is where it notes what of
+   * a copy has to go after a crash.
+   */
+  readonly standIn?: {
+    readonly path: string;
+    readonly changed: string;
+    readonly held?: { readonly number: string; readonly note: string } | undefined;
+  } | undefined;
   /** It stands in for a folder of the project, or of another repository: what the command makes there is made in the real one right away. */
   readonly isInProject?: boolean | undefined;
   /** Before Linux 5.9: it stands in for a Git folder. A file that is renamed there is only saved if the lock of Git beside it was the command's. */
@@ -335,6 +343,7 @@ const listText = (parts: readonly string[]): string => parts.map((part) => `${pa
 const watchedParts = (watched: readonly WatchedFolder[], canMake = true): readonly string[] =>
   watched.flatMap(({ seenAt, target, standIn, isInProject, isInGit, isOfAnother, isFree, never, ownWorktree, settings, questions }) => [
     ...(standIn ? ['own', real(standIn.path), seenAt, 'of', real(target), standIn.changed] : [isFree ? 'free' : 'git', real(target), seenAt]),
+    ...(standIn?.held ? ['held', standIn.held.number, real(standIn.held.note)] : []),
     ...(isInProject || isInGit ? ['project', canMake ? '' : isInGit ? 'git' : 'carried', isOfAnother ? 'kept' : ''] : []),
     ...never.flatMap((name) => ['never', name, '']),
     ...(ownWorktree === undefined ? [] : ['trees', ownWorktree, '']),

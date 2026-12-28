@@ -33,6 +33,7 @@ import {
 } from './mounts.ts';
 import { namedLinks } from './named-links.ts';
 import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
+import { placesOnOtherDisks } from './other-disks.ts';
 import { IS_COMPILED, throughOwnBun } from './own-bun.ts';
 import { linksInOwnHome } from './own-home.ts';
 import {
@@ -1010,10 +1011,16 @@ function wrapCommand(
       };
 
       const isInProject = (folder: string): boolean => realCwd !== realHome && isPathAtOrInside(folder, realCwd);
+      const placeOnDisk = placesOnOtherDisks();
+      // Before Linux 5.9: where the command's own folder lies that takes the place of this one, if not with GoodVibes' data.
+      const placeFor = remembered((folder: string): string | undefined => {
+        const helper = detectMountHelper(bwrap);
+        return helper?.canMove && !helper.canMake && StandInFolders.areUsable(rawHome) && !StandInFolders.canLinkTo(rawHome, folder) ? placeOnDisk(folder) : undefined;
+      });
       // Whether what a command makes in a folder is there for everybody at once even if that folder is replaced.
       const maySeeAtOnce = (folder: string): boolean => {
         const helper = detectMountHelper(bwrap);
-        return helper !== null && (helper.canMake || (helper.canMove && StandInFolders.canLinkTo(rawHome, folder)));
+        return helper !== null && (helper.canMake || (helper.canMove && (StandInFolders.canLinkTo(rawHome, folder) || placeFor(folder) !== undefined)));
       };
       const registerOverlayAncestorsForTarget = (targetPath: string, targetSt: ReturnType<typeof pathEntryLstat>, isSensitive = false): void => {
         if (!isStrictlyInsideAnyRoot(targetPath, writableBoundRoots)) return;
@@ -1120,7 +1127,7 @@ function wrapCommand(
       // is closed in one, the command has a folder of its own in its place there, too.
       const foldersWithClosed = (git: GitFolder): readonly string[] => [...new Set([...closedByMounts(git), ...git.links].map((path) => dirname(path)))].filter((folder) => pathEntryLstat(folder));
       const replacedGits = helperForGit?.canMove && !helperForGit.canMake && StandInFolders.areUsable(rawHome)
-        ? boundGitFolders.filter((git) => StandInFolders.canLinkTo(rawHome, git.path) && foldersWithClosed(git).every(isOpenFolder)) : [];
+        ? boundGitFolders.filter((git) => maySeeAtOnce(git.path) && foldersWithClosed(git).every(isOpenFolder)) : [];
       const isGitBound = boundGitFolders.length > 0 || boundSubmodules.length > 0;
       const worktrees = isGitBound ? findWorktrees() : null;
       const others = othersByFolder(worktrees);
@@ -1154,6 +1161,7 @@ function wrapCommand(
         || effectiveNonexistentNestedRoPathSet.has(path)
         || coveredSensitiveTargets.has(path)
         || mountedInGit.has(path)
+        || placesOnDisks.has(path)
         || (sessionFolder !== undefined && writableBoundRoots.has(path));
       const overlayMounts: Mount[] = [];
       // Folders the command can't write to for real: it gets an error there instead of losing what it writes.
@@ -1176,6 +1184,7 @@ function wrapCommand(
         if (realDir && !foldersInGit.has(overlayDir) && isForbiddenOverlaySourceDir(realDir, overlayDir)) realDir = null;
         return { overlayDir, sourceDir, realDir };
       });
+      const placesOnDisks = new Set(replacedFolders.flatMap(({ realDir }) => (realDir ? placeFor(realDir) ?? [] : [])));
       const hasProtected = [...coveredSensitiveTargets, ...postRwRoBindPaths]
         .some((path) => isStrictlyInsideAnyRoot(path, writableBoundRoots) && pathEntryLstat(path) !== null);
       const mountHelper = replacedFolders.length > 0 || isGitBound || hasProtected ? detectMountHelper(bwrap) : null;
@@ -1183,8 +1192,11 @@ function wrapCommand(
       const standIns = replacedFolders.length > 0 || mountHelper?.canMove || areChecked
         ? StandInFolders.open(rawHome, replacedFolders.flatMap(({ overlayDir, realDir }) => (realDir ? [{
             target: realDir, seenAt: overlayDir, isInGit: foldersInGit.has(overlayDir), isInProject: !foldersInGit.has(overlayDir) && (isInProject(realDir) || foldersToGit.has(overlayDir)),
+            place: placeFor(realDir),
           }] : [])))
         : null;
+      // The command itself can't get to its folders there, or the helper would take what it does in them for the real ones.
+      for (const place of placesOnDisks) if (!overlayDirs.has(dirname(place)) && isShown(place) && existsSync(place)) addCover(place, true);
       for (const folder of foldersOnTheWay) {
         if (overlayDirs.has(folder)) continue;
         const source = resolveOverlaySourceDir(folder);
@@ -1355,7 +1367,7 @@ function wrapCommand(
         }
       }
 
-      const protectedPaths = [...coveredSensitiveTargets,...postRwRoBindPaths, ...effectiveNonexistentNestedRoPaths, ...closedInGit, ...replacedGits.flatMap((git) => git.links)]
+      const protectedPaths = [...coveredSensitiveTargets,...postRwRoBindPaths, ...effectiveNonexistentNestedRoPaths, ...closedInGit, ...replacedGits.flatMap((git) => git.links), ...placesOnDisks]
         .filter((path) => !notThereYet.has(path));
       const helper = standIns ? mountHelper : null;
       const gitViews = helper?.canMake ? boundGitFolders.map(gitFolderView) : [];

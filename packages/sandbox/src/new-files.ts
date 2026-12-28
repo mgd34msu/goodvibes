@@ -26,6 +26,7 @@ import { basename, dirname, join } from 'node:path';
 import { MostAtOnce } from './at-once.ts';
 import { BESIDE, BesideClosed, STORE, type HelpBeside, type RightsBeside } from './beside-closed.ts';
 import { giveLinkTimes, setWholeMode } from './carry-over.ts';
+import { FoldersOnDisk, type HeldOnDisk } from './folders-on-disk.ts';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand } from './git-command.ts';
 import { EmptyGitFolders, LaterGitFolders } from './git-later.ts';
 import { GATES, GitReports } from './git-reports.ts';
@@ -66,8 +67,10 @@ import { closedNamesIn, type GitFolder, settingsFileOf, type Submodule, worktree
  */
 
 interface StandInFolder {
-  /** The folder on disk that the command sees. */
+  /** The folder on disk that the command sees. For one on another disk than GoodVibes' data, what leads to the open folder. */
   readonly path: string;
+  /** Set for such a one (`folders-on-disk.ts`). */
+  readonly held?: HeldOnDisk | undefined;
   /** The real folder. It may not exist yet. */
   readonly target: string;
   /** Only in lists of GoodVibes 4.4.0 and before: names of real entries that were mounted into the folder. */
@@ -82,8 +85,10 @@ interface StandInFolder {
 
 type CarriedOver =
   | { readonly kind: 'file'; readonly id: string }
-  | { readonly kind: 'folder' }
-  | { readonly kind: 'link'; readonly to: string };
+  | { readonly kind: 'folder' | 'link'; readonly to: string };
+
+/** What everybody else calls such a folder. */
+const nameOf = ({ path, held }: StandInFolder): string => held?.name ?? path;
 
 /** An open folder: the path to use for it, and the one to call it by. */
 interface OpenFolder {
@@ -93,6 +98,8 @@ interface OpenFolder {
 
 const LIST_NAME = 'folders.json';
 const KEPT_NAME = 'mounts';
+/** Where the folders on other disks are. */
+const ON_DISKS_NAME = 'on-disks.json';
 /** What the worktrees of a repository were like when the command started. */
 const WORKTREES_NAME = 'worktrees.json';
 /** The permissions in worktrees, where a helper decides about everything else. */
@@ -317,6 +324,8 @@ export interface StandInPlace {
   readonly isInProject: boolean;
   /** Whether it is a Git folder: see `WatchedFolder`. */
   readonly isInGit?: boolean;
+  /** Where what stands in for it lies if that can't lie with GoodVibes' data (`placesOnOtherDisks`). */
+  readonly place?: string | undefined;
 }
 
 /** When a folder last changed, as the helper reads it. */
@@ -344,6 +353,14 @@ export class StandInFolders {
   private readonly seenAt = new Map<string, string>();
   private readonly inProject = new Set<string>();
   private readonly inGit = new Set<string>();
+  /** The folders of this command on other disks, by their place there. */
+  private readonly onDisks = new Map<string, FoldersOnDisk>();
+  /** These places, also after a crash. */
+  private placesOnDisks: readonly string[] = [];
+  /** What closes one of those folders that was found after a crash, by its path. */
+  private readonly found = new Map<string, () => void>();
+  /** The folders are still needed. */
+  private isSettling = false;
   /** The mount points of each folder, and which of them are folders. They stay for the next command: making them takes longest. */
   private readonly points = new Map<string, Map<string, boolean>>();
   /** When each real folder last changed before its entries were read. */
@@ -429,17 +446,38 @@ export class StandInFolders {
 
   /** Path on disk of what the command sees there, or null when nothing could be written to the real folder anyway. */
   at(seenAt: string): string | null {
-    for (const [path, place] of this.seenAt) if (place === seenAt) return path;
-    return null;
+    const folder = this.folders.find(({ path }) => this.seenAt.get(path) === seenAt);
+    return folder ? nameOf(folder) : null;
   }
 
-  private addFolder({ target, seenAt, isInProject, isInGit = false }: StandInPlace): void {
+  /** At this place, if it can be made there. */
+  private makeFolder(name: string, place: string | undefined): Pick<StandInFolder, 'path' | 'held'> {
+    if (place !== undefined) {
+      try {
+        let folders = this.onDisks.get(place);
+        if (!folders) {
+          this.placesOnDisks = [...new Set([...this.placesOnDisks, place])];
+          // Written first, so that a crash leaves nothing whose place isn't known.
+          this.write(ON_DISKS_NAME, JSON.stringify(this.placesOnDisks));
+          folders = FoldersOnDisk.make(place, basename(this.dir));
+          this.onDisks.set(place, folders);
+        }
+        return folders.add(name);
+      } catch {
+        // The disk is full, for example.
+      }
+    }
+    const path = join(this.dir, name);
+    mkdirSync(path);
+    return { path };
+  }
+
+  private addFolder({ target, seenAt, isInProject, isInGit = false, place }: StandInPlace): void {
     try {
-      const path = join(this.dir, String(this.folders.length));
       const real = ifUsable(target, isInProject);
-      mkdirSync(path);
+      const { path, held } = this.makeFolder(String(this.folders.length), place);
       this.giveRights(path, real);
-      this.folders.push({ path, target, bound: [], covered: [], links: {}, hidden: [] });
+      this.folders.push({ path, held, target, bound: [], covered: [], links: {}, hidden: [] });
       this.readAt.set(path, lastChange(target));
       this.seenAt.set(path, seenAt);
       if (isInProject) this.inProject.add(path);
@@ -798,7 +836,7 @@ export class StandInFolders {
     });
     // Written before the command starts, so that a crash leaves nothing whose place isn't known. While mount points are made there is
     // no list: a crash can leave one that doesn't have its time yet.
-    this.write(LIST_NAME, JSON.stringify(this.folders));
+    this.write(LIST_NAME, JSON.stringify(this.folders.map((folder) => ({ ...folder, path: nameOf(folder), held: folder.held?.number }))));
     const left = mounts.filter((mount) => !linked.has(mount));
     this.last = { mounts, protectedPaths, isFolder: known, left };
     return left;
@@ -811,14 +849,19 @@ export class StandInFolders {
 
   /** What the helper has to know about the folders. */
   watched(): readonly WatchedFolder[] {
-    return this.folders.map(({ path, target, covered, hidden }) => ({
+    return this.folders.map((folder) => ({ ...folder, name: nameOf(folder) })).map(({ path, name, held, target, covered, hidden }) => ({
       seenAt: this.seenAt.get(path) ?? target,
       target,
-      standIn: { path, changed: this.readAt.get(path) ?? '' },
+      standIn: { path: name, changed: this.readAt.get(path) ?? '', held: held && { number: held.number, note: this.noteOf(name) } },
       isInProject: this.inProject.has(path),
       isInGit: this.inGit.has(path),
       never: [...new Set([...covered, ...hidden.map(firstPart), HELPER_NAME])],
     }));
+  }
+
+  /** Where it is noted what of a copy to another disk has to go after a crash. Always here, out of reach of the commands. */
+  private noteOf(folder: string): string {
+    return join(this.dir, `${basename(folder)}.part`);
   }
 
   /** Writes a file beside the folders, unless it is there from the last command and still right. */
@@ -910,7 +953,7 @@ export class StandInFolders {
   }
 
   private isOwnLink(key: string): boolean {
-    const folder = this.folders.find((f) => f.path === dirname(key));
+    const folder = this.folders.find((f) => join(f.path) === dirname(key));
     return folder !== undefined && Object.hasOwn(folder.links, basename(key));
   }
 
@@ -926,7 +969,7 @@ export class StandInFolders {
         if (this.isUntouched(folder)) continue;
         const now = Date.now();
         const { mtimeMs } = statSync(folder.path);
-        const prefix = `${folder.path}/`;
+        const prefix = `${join(folder.path)}/`;
         const mine = [...this.carried.keys()].filter((key) => key.startsWith(prefix));
         const last = this.lastLook.get(folder.path);
         if (last && last.mtimeMs === mtimeMs && last.at - mtimeMs > 50 && mine.every((key) => this.isOwnLink(key))) continue;
@@ -1001,8 +1044,9 @@ export class StandInFolders {
       }
       if (st.isDirectory()) {
         if (folder.hidden.some((h) => h.startsWith(`${name}/`))) return;
-        symlinkSync(from, target);
-        this.carried.set(from, { kind: 'folder' });
+        const to = join(nameOf(folder), name);
+        symlinkSync(to, target);
+        this.carried.set(from, { kind: 'folder', to });
       } else if (st.isSymbolicLink()) {
         const to = readlinkSync(from);
         symlinkSync(to, target);
@@ -1021,7 +1065,6 @@ export class StandInFolders {
     if (!before || !there) return;
     const same =
       before.kind === 'file' ? there.isFile() && fileId(there) === before.id
-      : before.kind === 'folder' ? linkTargetOrNull(target) === from
       : linkTargetOrNull(target) === before.to;
     if (same) unlinkSync(target);
   }
@@ -1069,7 +1112,8 @@ export class StandInFolders {
     this.gitReports = this.gitSteps = undefined;
     if (this.laterGitFolders) this.forget(IN_SUBMODULES_NAME);
     // Something the command has left running can still write to the folder of a repository, so the next one gets another.
-    let isAsBefore = this.key !== null && this.gitFolders.length === 0 && !this.laterGitFolders && !this.besideClosed;
+    let isAsBefore = this.key !== null && this.gitFolders.length === 0 && !this.laterGitFolders && !this.besideClosed && this.onDisks.size === 0;
+    this.isSettling = true;
     if (this.worktrees && !this.endWatch(this.worktrees)) isAsBefore = false;
     this.worktrees = undefined;
     for (const [i, folder] of this.folders.entries()) {
@@ -1093,15 +1137,16 @@ export class StandInFolders {
         } catch (err) {
           const name = firstPart(rel);
           kept.add(name);
-          notes.push(`${join(folder.target, name)} was not saved: ${join(folder.target, rel)} is protected, and what was made there could not be deleted (${messageOf(err)}). It is kept in ${join(folder.path, name)}.`);
+          notes.push(`${join(folder.target, name)} was not saved: ${join(folder.target, rel)} is protected, and what was made there could not be deleted (${messageOf(err)}). It is kept in ${join(nameOf(folder), name)}.`);
         }
       }
       if (this.key === null) this.clearMountPoints(folder);
       const names = namesIn(folder.path).filter((name) => !kept.has(name) && !isOwnEntry(name));
       if (names.length > 0) {
+        const noted = this.noteOf(nameOf(folder));
         const note = (part?: string): void => {
-          if (part === undefined) removeIfPossible(`${folder.path}.part`);
-          else writeFileSync(`${folder.path}.part`, part, { mode: 0o600 });
+          if (part === undefined) removeIfPossible(noted);
+          else writeFileSync(noted, part, { mode: 0o600 });
         };
         try {
           const checked = realFolder(folder.target);
@@ -1109,15 +1154,15 @@ export class StandInFolders {
             const real = checked(at);
             for (const name of names) {
               try {
-                yield* settle({ at: folder.path, name: folder.path }, { at: real, name: folder.target }, name, notes, note);
+                yield* settle({ at: folder.path, name: nameOf(folder) }, { at: real, name: folder.target }, name, notes, note);
               } catch (err) {
-                notes.push(`${join(folder.target, name)} could not be written (${messageOf(err)}). It is kept in ${join(folder.path, name)}.`);
+                notes.push(`${join(folder.target, name)} could not be written (${messageOf(err)}). It is kept in ${join(nameOf(folder), name)}.`);
               }
               yield;
             }
           });
         } catch (err) {
-          notes.push(`${folder.target} could not be written to (${messageOf(err)}). The new files are kept in ${folder.path}.`);
+          notes.push(`${folder.target} could not be written to (${messageOf(err)}). The new files are kept in ${nameOf(folder)}.`);
         }
       }
       this.removeDeadLinks(folder);
@@ -1141,6 +1186,7 @@ export class StandInFolders {
     this.carried.clear();
     this.lastLook.clear();
     this.changedAt.clear();
+    this.isSettling = false;
     if (isAsBefore) {
       StandInFolders.removeAtExit();
       unused.push(this);
@@ -1221,7 +1267,8 @@ export class StandInFolders {
     }
     check.whenRight = () => {
       removeIfPossible(file);
-      this.remove();
+      // At its end, `finish` does that itself.
+      if (!this.isSettling) this.remove();
     };
     return false;
   }
@@ -1233,7 +1280,7 @@ export class StandInFolders {
       withRealFolder(folder.target, (real) => {
         for (const entry of readdirSync(real, { withFileTypes: true })) {
           const to = entry.isSymbolicLink() ? linkTargetOrNull(join(real, entry.name)) : null;
-          if (to !== null && dirname(to) === folder.path && !lstatOrNull(to)) unlinkSync(join(real, entry.name));
+          if (to !== null && dirname(to) === nameOf(folder) && !lstatOrNull(join(folder.path, basename(to)))) unlinkSync(join(real, entry.name));
         }
       });
     } catch {
@@ -1246,7 +1293,7 @@ export class StandInFolders {
    * the command has ended. Takes away what a crash left of such a copy.
    */
   private removePart(folder: StandInFolder): void {
-    const note = `${folder.path}.part`;
+    const note = this.noteOf(nameOf(folder));
     try {
       const part = readFileSync(note, 'utf8');
       if ((/^\..*\.from-command$/.test(basename(part)) || hasUnfinishedName(part)) && lstatOrNull(part)) {
@@ -1268,12 +1315,21 @@ export class StandInFolders {
     HelperQuestions.remove(this.dir);
     for (const folder of this.folders) {
       this.clearMountPoints(folder);
+      this.found.get(folder.path)?.();
+      if (folder.held) continue;
       try {
         rmdirSync(folder.path);
       } catch {
         // Something is still in it.
       }
     }
+    for (const folders of this.onDisks.values()) folders.close();
+    this.onDisks.clear();
+    this.found.clear();
+    // Their paths lead to anything from now on.
+    this.folders = this.folders.filter(({ held }) => !held);
+    this.placesOnDisks = this.placesOnDisks.filter((place) => !FoldersOnDisk.removeEmpty(place, basename(this.dir)));
+    if (this.placesOnDisks.length === 0) removeIfPossible(join(this.dir, ON_DISKS_NAME));
     const store = join(this.dir, STORE);
     const slow = [
       ...(!isAsked && lstatOrNull(store) ? [rm(store, { recursive: true, force: true })] : []),
@@ -1387,6 +1443,7 @@ export class StandInFolders {
     const gitSettings = [...GitSettingsCopy.leftIn(dir)];
     const gitFolders = GitFolderCopy.leftIn(dir, gitSettings);
     if (!gitFolders) return undefined;
+    const placesOnDisks = pathsIn(join(dir, ON_DISKS_NAME));
     let folders: StandInFolder[] = [];
     let list: string | undefined;
     try {
@@ -1400,9 +1457,22 @@ export class StandInFolders {
         if (list !== undefined && /^\d+$/.test(name)) for (const one of namesIn(path)) removeEmpty(join(path, one));
         if (lstatOrNull(path)?.isDirectory()) removeEmpty(path);
       }
+      for (const place of list === undefined ? [] : placesOnDisks) {
+        FoldersOnDisk.removeEmpty(place, basename(dir), (folder) => { for (const one of namesIn(folder)) removeEmpty(join(folder, one)); });
+      }
     }
-    for (const folder of folders) removeSecondNames(folder);
-    const left = new StandInFolders(dir, null, folders);
+    const closings = new Map<string, () => void>();
+    const found = folders.flatMap((folder) => {
+      if (!folder.held) return [folder];
+      const open = FoldersOnDisk.find(folder.held);
+      if (!open) return [];
+      closings.set(open.path, open.close);
+      return [{ ...folder, path: open.path }];
+    });
+    for (const folder of found) removeSecondNames(folder);
+    const left = new StandInFolders(dir, null, found);
+    for (const [path, close] of closings) left.found.set(path, close);
+    left.placesOnDisks = placesOnDisks;
     left.worktrees = WorktreeCheck.abandoned(join(dir, WORKTREES_NAME), goesOn);
     if (!left.worktrees) removeIfPossible(join(dir, WORKTREES_NAME));
     removeIfPossible(join(dir, WORKTREE_RIGHTS_NAME));
@@ -1417,15 +1487,18 @@ export class StandInFolders {
   }
 }
 
-/** Only what `takeAwayAtEnd` can have noted: a command can't write there, but a crash can leave half of it. */
-function pointersIn(file: string): readonly string[] {
+/** Paths that were noted for after a crash. A command can't write there, but a crash can leave half of it. */
+function pathsIn(file: string): readonly string[] {
   try {
     const noted: unknown = JSON.parse(readFileSync(file, 'utf8'));
-    return Array.isArray(noted) ? noted.filter((path): path is string => typeof path === 'string' && basename(path) === 'commondir') : [];
+    return Array.isArray(noted) ? noted.filter((path): path is string => typeof path === 'string') : [];
   } catch {
     return [];
   }
 }
+
+/** Only what `takeAwayAtEnd` can have noted. */
+const pointersIn = (file: string): readonly string[] => pathsIn(file).filter((path) => basename(path) === 'commondir');
 
 function textIn(file: string): string | undefined {
   try {
@@ -1457,13 +1530,16 @@ function readFolderList(text: string, dir: string): StandInFolder[] {
   return parsed.flatMap((entry: unknown) => {
     if (typeof entry !== 'object' || entry === null || !('path' in entry) || !('target' in entry)) return [];
     const { path, target } = entry;
-    if (typeof path !== 'string' || typeof target !== 'string' || dirname(path) !== dir) return [];
+    if (typeof path !== 'string' || typeof target !== 'string') return [];
+    const held = 'held' in entry && typeof entry.held === 'string' ? { name: path, number: entry.held } : undefined;
+    if (!held && dirname(path) !== dir) return [];
     const links: Record<string, string> = {};
     if ('links' in entry && typeof entry.links === 'object' && entry.links !== null) {
       for (const [name, to] of Object.entries(entry.links)) if (typeof to === 'string') links[name] = to;
     }
     return [{
       path,
+      held,
       target,
       bound: strings('bound' in entry ? entry.bound : undefined),
       covered: strings('covered' in entry ? entry.covered : undefined),

@@ -13,6 +13,9 @@ const KEEP_ALL: ReadonlySet<number> = new Set([
   0x9123683e, 0xef53, 0x58465342, 0xf2f52010, 0xca451a4e, 0x2fc12fc1, 0x794c7630, 0x01021994,
 ]);
 
+/** Whether a folder lies on such a disk. Bun gives the number with a sign. */
+export const keepsAll = (folder: string): boolean => KEEP_ALL.has(statfsSync(folder).type >>> 0);
+
 type SyncFileSystem = (file: number) => number;
 
 function loadSync(): SyncFileSystem | null {
@@ -31,8 +34,7 @@ let sync: SyncFileSystem | null | undefined;
 /** Brings everything on the disk of a folder to safety. False when that can't be done, or something could not be written. */
 function syncDisk(folder: string): boolean {
   sync ??= loadSync();
-  // Bun gives the number with a sign.
-  if (!sync || !KEEP_ALL.has(statfsSync(folder).type >>> 0)) return false;
+  if (!sync || !keepsAll(folder)) return false;
   const file = openSync(folder, 'r');
   try {
     return sync(file) === 0;

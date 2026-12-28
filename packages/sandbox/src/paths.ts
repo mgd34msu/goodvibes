@@ -776,8 +776,12 @@ export function listStandInRoots(
   return [...roots];
 }
 
+/** The `<folder>`s of running commands that lie on another disk (`folders-on-disk.ts`). */
+export const standInsElsewhere = new Set<string>();
+
 /** True for what a running command has made (`new-files/<command>/<folder>/<name>` and below), not for the folders around it. */
 export function isStandInContentPath(path: string, homeDir?: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  for (const folder of standInsElsewhere) if (path.startsWith(`${folder}/`)) return true;
   return listStandInRoots(homeDir, env).some((root) => {
     const rel = relative(root, path);
     return rel !== '' && !escapesRelative(rel) && rel.split('/').length >= 3;

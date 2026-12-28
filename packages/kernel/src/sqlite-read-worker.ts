@@ -85,6 +85,13 @@ export type ReadWorkerRequest =
       readonly part: SessionPart | undefined;
     }
   | { readonly kind: 'rows'; readonly id: number; readonly dbPath: string; readonly query: TableQuery }
+  | {
+      readonly kind: 'archiveLines';
+      readonly id: number;
+      readonly dbPath: string;
+      readonly seqs: readonly number[];
+      readonly secretValues: readonly string[];
+    }
   | { readonly kind: 'shellSnapshot' | 'syncLog' | 'checkpoint' | 'quickCheck' | 'tornTexts'; readonly id: number; readonly dbPath: string };
 
 export type ReadWorkerResponse =
@@ -127,7 +134,7 @@ export type ReadWorkerResponse =
       readonly ok: true;
       readonly result: SessionDetailSnapshot | undefined;
     }
-  | { readonly kind: 'rows'; readonly id: number; readonly ok: true; readonly text: string }
+  | { readonly kind: 'rows' | 'archiveLines'; readonly id: number; readonly ok: true; readonly text: string }
   | { readonly kind: 'syncLog' | 'checkpoint'; readonly id: number; readonly ok: true }
   | {
       readonly kind: 'quickCheck';
@@ -497,6 +504,13 @@ export class SqliteReadWorkerClient {
     const resp = await this.dispatch((id) => ({ kind: 'rows', id, dbPath: this.dbPath, query }), signal);
     if (resp.kind !== 'rows') throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
     return rowsInText<Row>(resp.text);
+  }
+
+  /** What the archive holds of these events. */
+  async archiveLines(seqs: readonly number[], secretValues: readonly string[]): Promise<string> {
+    const resp = await this.dispatch((id) => ({ kind: 'archiveLines', id, dbPath: this.dbPath, seqs, secretValues }));
+    if (resp.kind !== 'archiveLines') throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
+    return resp.text;
   }
 
   /** Has the disk write what is in the log. */

@@ -34,6 +34,7 @@ import type { ProjectPlaces } from './project-places.ts';
 import { endRestOfService, onceEach } from './service-entry.ts';
 import type { StartNotice } from './start-notice.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
+import type { DraftsOfDeletedChats } from './unsent-drafts.ts';
 
 /** The modules end the programs and connections they have; each of those has a time of its own to go. */
 const MODULES_END_WITHIN_MS = 60_000;
@@ -54,6 +55,7 @@ export interface DaemonCleanupRefs {
   homeLock: HeldHomeLock | null;
   writtenFolders: WrittenFolders | null;
   sink: EventSink | null;
+  draftsOfDeletedChats: DraftsOfDeletedChats | null;
   projectPlaces: ProjectPlaces | null;
   secrets: EncryptedSecretsStore | null;
   decisionLog: SqliteDecisionLog | null;
@@ -94,6 +96,7 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
     homeLock: null,
     writtenFolders: null,
     sink: null,
+    draftsOfDeletedChats: null,
     projectPlaces: null,
     secrets: null,
     decisionLog: null,
@@ -387,6 +390,7 @@ export function createDaemonStopper(deps: {
       await pluginsSaved();
       await secrets.allWritten();
       try { await sink.closeAsync(); } catch { /* ignore */ }
+      await cleanupRefs.draftsOfDeletedChats?.allForgotten();
       cleanupRefs.projectPlaces?.stop();
       try { secrets.dispose(); } catch { /* ignore */ }
       cleanupRefs.secrets = null;

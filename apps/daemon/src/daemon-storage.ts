@@ -171,11 +171,9 @@ export function startDaemonIdleMaintenanceTimer(deps: {
   const intervalMs = Math.max(50, Math.floor(deps.intervalMs ?? DEFAULT_IDLE_MAINTENANCE_INTERVAL_MS));
   const timer = setInterval(() => {
     if (!deps.isDaemonIdle()) return;
-    try {
-      deps.sink.runEventRetentionPass();
-    } catch {
+    void deps.sink.runEventRetentionPass().catch(() => {
       // Best-effort retention pass during idle maintenance
-    }
+    });
     try {
       deps.sink.runIdleMaintenance();
     } catch {

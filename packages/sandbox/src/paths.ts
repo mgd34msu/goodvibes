@@ -933,6 +933,15 @@ export function assertSafeNewWorkspaceDir(rawPath: string, label = 'workspace pa
 
 /** Ensure `targetPath` resolves cleanly inside `workspaceRoot` AND never targets GoodVibes's own product home. */
 export function assertWithinWorkspace(workspaceRoot: string, targetPath: string): string {
+  return assertWithin(workspaceRoot, targetPath, assertNotGoodVibesProductHome);
+}
+
+/** The same for a folder that GoodVibes keeps for itself in its product home. Not for a path that an agent works with. */
+export function assertWithinOwnFolder(ownFolder: string, targetPath: string): string {
+  return assertWithin(ownFolder, targetPath, () => {});
+}
+
+function assertWithin(workspaceRoot: string, targetPath: string, assertAllowed: (path: string, label: string) => void): string {
   const lexicalRoot = resolve(workspaceRoot);
   const root = resolveRealOrParent(workspaceRoot);
   assertLeadsWhereAdded(lexicalRoot, root);
@@ -962,10 +971,10 @@ export function assertWithinWorkspace(workspaceRoot: string, targetPath: string)
     if (!isPathAtOrInside(realLexFull, root)) {
       throw new Error(`Path "${targetPath}" escapes workspace root "${root}" via symlink`);
     }
-    assertNotGoodVibesProductHome(realLexFull, `target "${targetPath}"`);
+    assertAllowed(realLexFull, `target "${targetPath}"`);
   }
-  assertNotGoodVibesProductHome(lexicalFull, `target "${targetPath}"`);
-  assertNotGoodVibesProductHome(realFull, `target "${targetPath}"`);
+  assertAllowed(lexicalFull, `target "${targetPath}"`);
+  assertAllowed(realFull, `target "${targetPath}"`);
   return realFull;
 }
 

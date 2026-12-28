@@ -323,6 +323,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
   private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
   private eventsSincePrune = 0;
+  /** Ends when the archive that is being written is on the disk and its events are deleted. */
+  private archiving: Promise<void> | undefined;
   /** Is called when something joins or leaves what a restart cut off or what failed at every try. */
   onUndelivered?: (() => void) | undefined;
   private readonly undelivered = new ChangeNotice(() => this.onUndelivered?.(), LIST_TOLD_EVERY_MS);
@@ -966,11 +968,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return readArchivedThroughSeqFromDb(this.db);
   }
 
-  runEventRetentionPass(opts?: {
+  /** One pass after the other. Without an archive to be written, it is done when this returns its promise. */
+  async runEventRetentionPass(opts?: {
     readonly nowMs?: number | undefined;
     readonly maxRows?: number | undefined;
     readonly secretValues?: readonly string[] | undefined;
-  }): EventRetentionPassResult {
+  }): Promise<EventRetentionPassResult> {
+    while (this.archiving) await this.archiving;
     if (this.closed) {
       return {
         prunedCount: 0,
@@ -979,13 +983,25 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         skippedActiveTurnCount: 0,
       };
     }
-    return runEventRetentionPass(this.db, this.retentionPolicy, {
+    const worker = this.longWorker;
+    const pass = runEventRetentionPass(this.db, this.retentionPolicy, {
       ...(this.dataDir !== undefined ? { dataDir: this.dataDir } : {}),
       ...(opts?.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
       ...(opts?.maxRows !== undefined ? { maxRows: opts.maxRows } : {}),
       ...(this.secretValuesProvider !== undefined ? { secretValuesProvider: this.secretValuesProvider } : {}),
       ...(opts?.secretValues !== undefined ? { secretValues: opts.secretValues } : {}),
+      ...(worker ? { readLines: (seqs, secretValues) => this.inTurn(worker, () => worker.archiveLines(seqs, secretValues)) } : {}),
+      isClosed: () => this.closed || worker?.isClosed() === true,
     });
+    if (this.retentionPolicy.archiveEnabled) {
+      this.archiving = pass.then(() => {}, () => {}).finally(() => { this.archiving = undefined; });
+    }
+    return pass;
+  }
+
+  /** The same for when nobody waits for it. What fails is done by a later pass. */
+  private pruneEvents(): void {
+    void this.runEventRetentionPass().catch(() => {});
   }
 
   runIdleMaintenance(opts?: {
@@ -995,11 +1011,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     if (this.closed) {
       return { vacuumedPages: 0, walCheckpointed: false };
     }
-    try {
-      this.runEventRetentionPass();
-    } catch {
-      // Best-effort retention pass during idle maintenance
-    }
+    this.pruneEvents();
 
     let vacuumedPages = 0;
     try {
@@ -1326,7 +1338,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     }
     if (this.eventsSincePrune >= 500) {
       this.eventsSincePrune = 0;
-      try { this.runEventRetentionPass(); } catch { /* best-effort */ }
+      this.pruneEvents();
     }
     this.fanoutEnvelopes(committed);
     return committed;
@@ -1433,11 +1445,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     // Chunked event-log retention runs off the hot commit transaction so active turns and writes stay fast.
     if (this.eventsSincePrune >= 500) {
       this.eventsSincePrune = 0;
-      try {
-        this.runEventRetentionPass();
-      } catch {
-        // Best-effort background retention; never interrupt committed event fanout
-      }
+      this.pruneEvents();
     }
 
     // Deliver committed events in strict monotonic `seq` order even when a subscriber

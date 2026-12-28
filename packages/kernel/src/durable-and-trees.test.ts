@@ -1025,7 +1025,7 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
         .get()?.cnt ?? -1;
       expect(totalStreaming).toBe(0);
 
-      const retention = sink.runEventRetentionPass({ nowMs: Date.now() + 2 * 24 * 60 * 60 * 1000 });
+      const retention = await sink.runEventRetentionPass({ nowMs: Date.now() + 2 * 24 * 60 * 60 * 1000 });
       expect(retention.skippedActiveTurnCount).toBe(0);
       expect(retention.prunedCount).toBeGreaterThan(0);
     } finally {

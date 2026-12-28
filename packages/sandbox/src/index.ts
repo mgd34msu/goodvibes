@@ -128,6 +128,7 @@ export {
   assertSafeNewWorkspaceDir,
   assertSafeWorkspaceDir,
   assertWithinAnyWorkspace,
+  assertWithinOwnFolder,
   assertWithinWorkspace,
   ensurePrivateSafeTmpCwd,
   foldCase,

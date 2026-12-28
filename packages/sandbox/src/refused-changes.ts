@@ -3,6 +3,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import type { ClosedNames } from './git-steps.ts';
 import { realPath, remembered } from './paths.ts';
 import { commandWords, isChangeInPython, LONGEST_PATH, OF_SHELL, programOf, refusedIn, wholeRefusal, wordsOfShell, type CommandWords } from './refused-names.ts';
+import { isWayElsewhere, partsElsewhere } from './runs-elsewhere.ts';
 
 /** What is closed in the folders of a command that can make nothing directly in them. */
 export interface FoldersNotToChange {
@@ -54,6 +55,9 @@ function realPaths(): (path: string) => string | undefined {
   });
   return realOf;
 }
+
+/** A line that doesn't say which program it is from. */
+const OF_NOBODY = /^(?:(?:error|failed|fatal|panic|warning): |[^:]* )/i;
 
 /** `find` says this of a folder that it can't list, and of a program that it can't start. */
 const OF_FIND = /^find: ['"‘„«].*['"’“”»]: [^:]*$/;
@@ -109,6 +113,7 @@ function isClosed(path: string, held: FoldersNotToChange['held']): boolean {
 
 /** Whether this is closed itself, or can't be renamed or deleted because something in it is. */
 function isRefusedItself(path: string, isChange: boolean, held: FoldersNotToChange['held'], realOf: (path: string) => string | undefined): boolean {
+  if (path.length >= LONGEST_PATH) return false;
   if (isClosed(path, held)) return true;
   const above = realOf(dirname(path));
   // A link is made, renamed and deleted itself. Everything else is done to what it leads to.
@@ -193,6 +198,7 @@ export function explainRefusedChanges(folders: FoldersNotToChange, command: read
   const wordsOf = (): CommandWords => (words ??= isScript ? wordsOfShell(script) : commandWords(new Set(command)));
   let isFromStart: ReturnType<typeof whetherFromStart> | undefined;
   let goneTo: readonly string[] | undefined;
+  let elsewhere: ReturnType<typeof partsElsewhere> | undefined;
   const realOf = realPaths();
   const lines = said.split('\n');
   for (const index of lines.keys()) {
@@ -202,7 +208,11 @@ export function explainRefusedChanges(folders: FoldersNotToChange, command: read
     if (unlisted) found.add(unlisted);
     const refused = refusedIn(line, wordsOf);
     const inPython = refused && isChangeInPython(lines, index);
-    if (!refused || inPython === false) continue;
+    // Git has `remote:` before what the other computer says.
+    if (!refused || inPython === false || line.startsWith('remote: ')) continue;
+    const isOfShellHere = OF_SHELL.test(line) && refused.names.flat().some((name) => wordsOf().opened.has(name));
+    elsewhere ??= partsElsewhere(text);
+    if (elsewhere === 'all' && !isOfShellHere && !isWayElsewhere(programOf(line)) && !OF_NOBODY.test(line)) continue;
     // These load the library wherever there is one, as do Node and Bun, who say the last one.
     if (folders.isHelped && (OF_SHELL.test(line) || (STAYING.has(programOf(line)) && programOf(line) !== 'rg') || /, scandir '/.test(line))) continue;
     const isChange = refused.isChange || inPython === true || (STAYING.has(programOf(line)) && !OF_FIND.test(line));
@@ -210,10 +220,12 @@ export function explainRefusedChanges(folders: FoldersNotToChange, command: read
     if (folders.isHelped && refused.names.flat().some((name) => isRefusedItself(resolve(folders.cwd, name), isChange, folders.held, realOf))) continue;
     const isHere = (name: string): boolean => !isAbsolute(name) && name.length < LONGEST_PATH && (isFromStart ??= whetherFromStart(text, wordsOf()))(name, line);
     const isMeantHere = refused.isClear && refused.names.some((ways) => ways.some(isHere));
+    // A full path is one of this computer, unless it can be another one that says it.
+    const isSaidHere = elsewhere === 'none' || isOfShellHere || line.startsWith('scp: open local ');
     for (const ways of refused.names) {
-      const isKnown = isMeantHere || (refused.isClear && ways.every((way) => isAbsolute(way)));
+      const isKnown = isMeantHere || (refused.isClear && isSaidHere && ways.every((way) => isAbsolute(way)));
       // Of a way like `./gradlew`, a shell says it because the file can't be started, and in another folder nobody can look.
-      if (!isKnown && (isUnsure || (OF_SHELL.test(line) && ways.some((way) => way.includes('/'))))) continue;
+      if (!isKnown && (isUnsure || (OF_SHELL.test(line) && ways.some((way) => way.includes('/') && !isAbsolute(way))))) continue;
       // As the command has it, if it does.
       const given = ways.length > 1 ? ways.filter((way) => wordsOf().all.has(way)) : ways;
       const folderFrom = (cwd: string): string | null | undefined => {

@@ -124,7 +124,7 @@ function hasBrightness(segments: readonly Segment[], frame: JpegFrame, colours: 
 }
 
 /** Makes red, green and blue of brightness and the two differences to it, or the three inks that go with black. */
-function mixColours(numbers: Uint8Array | Uint16Array, perPixel: number, bits: number): void {
+export function mixColours(numbers: Uint8Array | Uint16Array | Uint32Array, perPixel: number, bits: number): void {
   const most = 2 ** bits - 1;
   const middle = 2 ** (bits - 1);
   const inRange = (number: number): number => {

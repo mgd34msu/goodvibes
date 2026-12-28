@@ -61,7 +61,7 @@ const DIFFERENCES: Readonly<Record<number, Differences>> = {
   3: { isOfBytes: true, distance: 1 }, 34_894: { isOfBytes: true, distance: 2 }, 34_895: { isOfBytes: true, distance: 4 },
 };
 
-const OTHER_COMPRESSIONS: Readonly<Record<number, string>> = { 34_712: 'JPEG 2000', 34_887: 'LERC', 50_002: 'JPEG XL', 52_546: 'JPEG XL' };
+const OTHER_COMPRESSIONS: Readonly<Record<number, string>> = { 50_002: 'JPEG XL', 52_546: 'JPEG XL' };
 /** As the light fell on its cells, each of which sees one colour, and with all of them for each pixel. */
 const CAMERA: ReadonlySet<number> = new Set([32_803, 34_892]);
 
@@ -401,7 +401,8 @@ export function tiffPages(utif: Utif, bytes: Uint8Array, maxSide: number): Reado
   // The file can hold small copies of its pages, and masks for them.
   const pages = pictures.filter((page) => (first(page, KIND, 0) & 5) === 0);
   return (pages.length > 0 ? pages : pictures).map((page) => async () => {
-    const [{ start, size } = { start: 0, size: 0 }] = partsOf(page, tag(page, TILE_WIDTH) !== undefined, file.length);
+    // Some programs leave out what is empty.
+    const { start, size } = partsOf(page, tag(page, TILE_WIDTH) !== undefined, file.length).find((part) => part.size > 0) ?? { start: 0, size: 0 };
     return {
       pixels: await pixelsOf(utif, file, page, maxSide),
       isPhoto: isPhotoPart(first(page, COMPRESSION, PLAIN), file.subarray(start, start + size)),

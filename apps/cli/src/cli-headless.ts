@@ -787,6 +787,8 @@ export async function executeHeadlessRun(
     /** The agents of the chat, with their names. */
     const trackedChildSessions = new Map<string, string>();
     const runningChildSessions = new Set<string>();
+    /** The ones of them that are paused, or were stopped for an instruction: they go on in their next turn. */
+    const interruptedChildren = new Set<string>();
     const bufferedChildEnvelopes: EventEnvelope[] = [];
     /** The agents that did not finish, with what became of each. */
     const unfinishedChildren = new Map<string, { readonly what: string; readonly isFailed: boolean }>();
@@ -1316,6 +1318,7 @@ export async function executeHeadlessRun(
           const liveSessions = client.getState().sessions;
           const liveApprovals = client.getState().approvals;
           for (const cid of [...runningChildSessions]) {
+            if (interruptedChildren.has(cid)) continue;
             const liveChild = liveSessions.find((s) => s.id === cid);
             if (!liveChild || (liveChild.status !== 'running' && liveChild.status !== 'waiting_approval' && !liveChild.activeTurnId)) {
               runningChildSessions.delete(cid);
@@ -1427,6 +1430,7 @@ export async function executeHeadlessRun(
     /** An agent has ended its reply. `what` says why it did not finish it. */
     const childEnded = (childId: string, what?: string, isFailed = false): void => {
       runningChildSessions.delete(childId);
+      interruptedChildren.delete(childId);
       if (what) unfinishedChildren.set(childId, { what: `"${trackedChildSessions.get(childId) ?? childId}" ${what}`, isFailed });
       if (!pendingParentCompletion || runningChildSessions.size > 0 || settled || cancelling) return;
       const content = pendingParentCompletion.finalContent;
@@ -1464,12 +1468,14 @@ export async function executeHeadlessRun(
         }
       } else if (env.event.type === 'turn.started') {
         runningChildSessions.add(env.sessionId);
+        interruptedChildren.delete(env.sessionId);
         // Whatever became of it before, it works again.
         unfinishedChildren.delete(env.sessionId);
       } else if (env.event.type === 'turn.completed') {
         childEnded(env.sessionId);
       } else if (env.event.type === 'turn.cancelled') {
-        if (!env.event.isSteered && !env.event.isPaused) childEnded(env.sessionId, 'was stopped');
+        if (env.event.isSteered || env.event.isPaused) interruptedChildren.add(env.sessionId);
+        else childEnded(env.sessionId, 'was stopped');
       } else if (env.event.type === 'turn.failed') {
         childEnded(env.sessionId, `failed: ${env.event.error}`, true);
       } else if (env.event.type === 'session.updated') {

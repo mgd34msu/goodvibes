@@ -1,7 +1,7 @@
 import { accessSync, constants } from 'node:fs';
 import { firstChars } from '@goodvibes/contracts';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import {
   doesOnlyWhenRun,
   DOES_TOO_MUCH,
@@ -78,7 +78,7 @@ import {
   type WalkProgramOptions,
   type WalkState,
 } from './walk-types.ts';
-import { createPathWalkHelpers } from './walk-paths.ts';
+import { createPathWalkHelpers, resolvePathFollowSymlinks } from './walk-paths.ts';
 import { foundOnDisk, lookAtDisk, type OnDisk } from './on-disk.ts';
 import { isInHaste, remembered, remembering, type Memory } from './remembered.ts';
 import type { KnownFolders } from './temporary-folder.ts';
@@ -389,8 +389,54 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     const command = node.kind === 'pipeline' && !node.negated && node.commands.length === 1 ? node.commands[0]! : node;
     if (command.kind !== 'command' || command.words[0]?.raw !== 'cd' || command.words.length > 2 || command.assignments.length > 0) return false;
     if (before.cwdOpaque || after.cwdOpaque || before.functions.has('cd') || before.aliases.has('cd')) return false;
-    if (programs.some((p) => p.program === 'rm' || p.program === 'rmdir' || p.program === 'mv')) return false;
+    if (programs.some((p) => canTakeAway(p, after))) return false;
     return canBeEntered(after.cwd);
+  };
+
+  /** Whether the program deletes or moves the folder, one that it is in, or something nobody can name yet. */
+  const canTakeAway = ({ program, words, cwd, cwdOpaque }: WalkedProgram, { cwd: folder, logicalCwd, homeMutated }: WalkState): boolean => {
+    if (program !== 'rm' && program !== 'rmdir' && program !== 'mv') return false;
+    // `mv a b c`: `c` is where they go.
+    const isLastTheTarget = program === 'mv' && !words.some((word) => /^-[a-zA-Z]*t|^--t/.test(word.raw));
+    return words.slice(1, isLastTheTarget ? -1 : undefined).some((word) => {
+      if (word.raw.startsWith('-')) return false;
+      if (word.built || word.hasUnquotedBrace) return true;
+      const isBelowHome = word.raw.startsWith('~/');
+      if (isBelowHome ? homeMutated : word.raw.startsWith('~') || (cwdOpaque && !isAbsolute(word.value))) return true;
+      // Of a pattern, the folder in which it looks. It may match everything there.
+      const named = word.hasUnquotedGlob ? /^(?:[^*?[]*\/)?/.exec(word.value)![0] : word.value;
+      const path = resolve(isBelowHome ? homeDir : cwd, isBelowHome ? named.slice(2) : named);
+      // Of a link itself only the link goes.
+      const real = named.endsWith('/')
+        ? resolvePathFollowSymlinks('/', path)
+        : resolve(resolvePathFollowSymlinks('/', dirname(path)), basename(path));
+      return [path, real].some((gone) => [folder, logicalCwd].some((each) =>
+        (each === gone && !word.hasUnquotedGlob) || each.startsWith(gone === '/' ? gone : `${gone}/`)));
+    });
+  };
+
+  /**
+   * Whether the shell surely ends there: `exit 1`, `{ echo "no src"; exit 1; }`, or a function that does it. What stands behind it
+   * then only runs where everything before it worked.
+   */
+  const surelyEnds = (node: ShellNode | undefined, state: WalkState, calls = 0): boolean => {
+    if (!node || calls > 4) return false;
+    if (node.kind === 'pipeline') return !node.negated && node.commands.length === 1 && surelyEnds(node.commands[0], state, calls);
+    if (node.kind === 'brace-group') return surelyEnds(node.body, state, calls);
+    if (node.kind === 'list') {
+      const last = node.items.at(-1);
+      // Nothing before it may leave the function in another way.
+      return last !== undefined && last.operator !== '&' && surelyEnds(last.node, state, calls)
+        && node.items.slice(0, -1).every(({ node: each, operator }) => (operator === ';' || operator === '\n') && isOneProgram(each));
+    }
+    const name = node.kind === 'command' ? node.words[0]?.raw : undefined;
+    if (node.kind !== 'command' || name === undefined || state.opaqueFunctions.has(name) || state.aliases.has(name)) return false;
+    const body = state.functions.get(name)?.body;
+    return body ? body.length === 1 && surelyEnds(body[0], state, calls + 1) : name === 'exit' && node.words.length < 3;
+  };
+  const isOneProgram = (node: ShellNode): boolean => {
+    const command = node.kind === 'pipeline' && node.commands.length === 1 ? node.commands[0]! : node;
+    return command.kind === 'command' && !/^(?:return|break|continue|eval|source|\.)$/.test(command.words[0]?.raw ?? '');
   };
 
   /** Walks one chain and tells whether the folder is still certain after it. */
@@ -412,6 +458,12 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
         const skipped = cloneWalkState(state);
         walkNode(item.node, skipped, depth, pipedStdin);
         mergeFilesystemWrites(state, skipped);
+      } else if (prevOp === '||' && surelyEnds(item.node, state)) {
+        const ending = cloneWalkState(state);
+        if (chainMoved) markOpaqueControlFlow(ending);
+        walkNode(item.node, ending, depth, pipedStdin);
+        mergeFilesystemWrites(state, ending);
+        entered = cloneWalkState(state);
       } else if (prevOp === '||') {
         // Right side of `||` runs only when the preceding pipeline fails: any prior `cd` or function
         // definition/unset in the preceding `&&` prefix (including nested `{ ... }`/`g()`/`eval`) may have been skipped!

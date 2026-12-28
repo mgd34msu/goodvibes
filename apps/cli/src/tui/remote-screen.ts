@@ -47,6 +47,7 @@ import {
   endAccessKey,
   makeAccessKey,
   PASSKEY_WORDS,
+  passkeyLine,
   readAccessKeys,
   readPasskeys,
   removePasskey,
@@ -397,7 +398,7 @@ class RemoteScreen extends PagesScreen<Page> {
       rows: (this.passkeys ?? []).map((passkey) => ({
         id: `passkey:${passkey.credentialId}`,
         label: `Remove "${passkey.label}"`,
-        detail: passkey.createdAt === undefined ? undefined : sinceDay(passkey.createdAt),
+        detail: passkeyLine(passkey) || undefined,
         isDanger: true,
         run: () => this.open({ at: 'removePasskey', passkey }),
       })),

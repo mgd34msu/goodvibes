@@ -2152,19 +2152,18 @@ export function createRemoteAccessModule(
       ctx.registerRpc({
         method: 'stepup.credentials.list',
         riskClass: 'admin',
-        description: 'List registered WebAuthn step-up passkeys',
+        description: 'List registered WebAuthn step-up passkeys. A paired device gets its own, and `hasOwnerPasskey` says whether there is one that counts for every device',
         inputSchema: z.object({ includeRevoked: z.boolean().optional() }).optional(),
         handler: async (p) => {
           const caller = getCallerPrincipal?.();
-          if (caller && caller.kind !== 'owner') {
-            const callerDeviceId = requireCallerDeviceId(caller);
-            return {
-              credentials: getService().stepUp.listCredentials(p?.includeRevoked ?? false, {
-                deviceId: callerDeviceId,
-              }),
-            };
-          }
-          return { credentials: getService().stepUp.listCredentials(p?.includeRevoked ?? false) };
+          const { stepUp } = getService();
+          return {
+            credentials: stepUp.listCredentials(
+              p?.includeRevoked ?? false,
+              caller && caller.kind !== 'owner' ? { deviceId: requireCallerDeviceId(caller) } : undefined,
+            ),
+            hasOwnerPasskey: stepUp.hasOwnerPasskey(),
+          };
         },
       });
       ctx.registerRpc({

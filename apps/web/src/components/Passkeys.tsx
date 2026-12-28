@@ -2,7 +2,9 @@
 import { useState } from 'react';
 import { Fingerprint } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { aboutRemovingPasskey, PASSKEY_WORDS, passkeysOf, removePasskey, sinceDay, type Passkey } from '@goodvibes/client-runtime/own-keys';
+import {
+  aboutRemovingPasskey, PASSKEY_WORDS, passkeyLine, passkeysOf, removePasskey, type Passkey, type PasskeyList,
+} from '@goodvibes/client-runtime/own-keys';
 import { localhostAddress } from '../lib/address-settings.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { registerPasskey } from '../lib/register-passkey.ts';
@@ -24,16 +26,20 @@ const isWhen = (value: unknown): value is When => typeof value === 'string' && O
 
 const SMALL = { fontSize: 12 } as const;
 
-export function Passkeys({ client, call, isConnected, devices, onNotify }: {
+export function Passkeys({ client, call, isConnected, isPaired, devices, onNotify }: {
   readonly client: GoodVibesClient | null;
   /** Asks for the passkey when the host wants that. */
   readonly call: ProgramRpcCall;
   readonly isConnected: boolean;
+  /** Whether this is a paired device: it sees only its own passkeys, and one it makes counts only here. */
+  readonly isPaired: boolean;
   /** The IDs of the paired devices: a passkey made on one ends with it. */
   readonly devices: string;
   readonly onNotify: Notify;
 }) {
   const [passkeys, setPasskeys] = useState<readonly Passkey[]>([]);
+  /** Whether there is one that counts for every device, without which it can't be asked for. */
+  const [mayAsk, setMayAsk] = useState(false);
   const [when, setWhen] = useState<When>('off');
   const [label, setLabel] = useState('');
   const [removing, setRemoving] = useState<Passkey>();
@@ -45,9 +51,11 @@ export function Passkeys({ client, call, isConnected, devices, onNotify }: {
   const reading = readings['passkeys'];
   const elsewhere = localhostAddress();
 
-  const readPasskeys = (why: WhyRead): Promise<void> => (
-    read<{ readonly credentials: readonly Passkey[] }>('passkeys', 'stepup.credentials.list', {}, (answer) => setPasskeys(passkeysOf(answer)), why)
-  );
+  const readPasskeys = (why: WhyRead): Promise<void> => read<PasskeyList>('passkeys', 'stepup.credentials.list', {}, (answer) => {
+    const active = passkeysOf(answer);
+    setPasskeys(active);
+    setMayAsk(answer.hasOwnerPasskey ?? active.length > 0);
+  }, why);
   const readWhen = (why: WhyRead): Promise<void> => load('when', async (from, isNewest) => {
     const [scope, former] = await Promise.all(['remote.stepUpScope', 'remote.requireStepUpForMutations'].map((key) => (
       from.call<{ readonly value?: unknown }>('settings.get', { key })
@@ -90,17 +98,14 @@ export function Passkeys({ client, call, isConnected, devices, onNotify }: {
         </select>
       </Field>
       {readings['when'] && <ReadingLine reading={readings['when']} what="The rules for the passkey" onLoad={() => void readWhen({ isByPerson: true })} />}
-      {isRead(reading) && passkeys.length === 0 && when === 'off' && (
-        <div className="gv-muted" style={SMALL}>Make a passkey first, then choose when it is asked for.</div>
+      {isRead(reading) && !mayAsk && when === 'off' && (
+        <div className="gv-muted" style={SMALL}>{passkeys.length > 0 || isPaired ? PASSKEY_WORDS.needsOneThere : PASSKEY_WORDS.needsOne}</div>
       )}
       <ReadingLine reading={reading} what="Your passkeys" onLoad={() => void readPasskeys({ isByPerson: true })} />
       {passkeys.map((passkey) => (
         <div key={passkey.credentialId} className="gv-row-between" data-row={passkey.credentialId} style={SMALL}>
           <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-            {passkey.label}
-            {passkey.createdAt !== undefined && (
-              <span className="gv-muted"> {sinceDay(passkey.createdAt)}</span>
-            )}
+            {passkey.label} <span className="gv-muted">{passkeyLine(passkey)}</span>
           </span>
           <button type="button" className="gv-btn" disabled={isBusy} onClick={() => setRemoving(passkey)}>Remove</button>
         </div>

@@ -119,7 +119,7 @@ The **desktop app** has a list of its own under **Hosts** in its settings, where
   - `off`: never.
   - `relay`: when the device is connected through the relay.
   - `all-remote`: from every other device, however it is connected.
-  - The last two can be chosen once there is a passkey, so that you don't lock yourself out.
+  - The last two can be chosen once there is a passkey made on the computer GoodVibes runs on, so that you don't lock yourself out. One made on a paired device only confirms what is changed from that device.
   - What you change for several machines at once, such as a model's price, asks for the passkey of each machine that needs one. The question names the machine when it isn't the open one.
   - Only something you press or send brings up the question for your passkey. A list that needs it says so when its page opens, and a button there loads it. **Show more** at the end of a long one brings the next entries.
   - One change asks for it once, and the page then shows what has become of it without another question.

@@ -19,9 +19,11 @@ export function deviceOfBrowser({ devices, reading }: Pick<PairedDeviceList, 'de
   return !isRead(reading) || devices.some(({ id }) => id === savedId) ? savedId : devices[0]?.id ?? '';
 }
 
-export function PhoneNodeView({ client, call, isConnected, changes, executor, isPrimaryHost, onNotify }: ScreenPart & {
+export function PhoneNodeView({ client, call, isConnected, changes, passkeyChanges, executor, isPrimaryHost, onNotify }: ScreenPart & {
   /** Counts up whenever a device was paired, renamed or removed. */
   readonly changes: number | undefined;
+  /** The same for the passkeys. */
+  readonly passkeyChanges?: number | undefined;
   readonly executor?: PhoneNodeExecutor | undefined;
   readonly isPrimaryHost: boolean;
 }) {
@@ -82,7 +84,7 @@ export function PhoneNodeView({ client, call, isConnected, changes, executor, is
             {mayPair && <PairDevice client={client} call={call} onNotify={onNotify} />}
             {/* With full rights they are under Remote Access */}
             {!isEverythingHere && mayCall(rights, 'stepup.credentials.list') && (
-              <Passkeys client={client} call={call} isConnected={isConnected} isPaired mayChoose={false} devices="" onNotify={onNotify} />
+              <Passkeys client={client} call={call} isConnected={isConnected} changes={passkeyChanges} isPaired mayChoose={false} onNotify={onNotify} />
             )}
           </div>
           {agent}

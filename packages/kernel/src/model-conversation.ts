@@ -105,9 +105,21 @@ export function setContextEdits(db: Database, sessionId: string, edits: readonly
   })();
 }
 
+/** What has another name in the copy of a chat, such as a folder of its own. Both are written in JSON as they are. */
+export interface Renamed {
+  readonly from: string;
+  readonly to: string;
+}
+
+/** The same with the new name in its texts. */
+export function withNewName<T>(value: T, renamed: Renamed | undefined): T {
+  const text = renamed && JSON.stringify(value);
+  return text?.includes(renamed!.from) ? JSON.parse(text.replaceAll(renamed!.from, () => renamed!.to)) as T : value;
+}
+
 /** Copy the edits of a session for one that was given its messages under new ids. */
-export function copyContextEdits(db: Database, from: string, to: string, messageIds: ReadonlyMap<string, string>): void {
-  addContextEdits(db, to, listContextEdits(db, from).flatMap((edit) => {
+export function copyContextEdits(db: Database, from: string, to: string, messageIds: ReadonlyMap<string, string>, renamed?: Renamed): void {
+  addContextEdits(db, to, withNewName(listContextEdits(db, from), renamed).flatMap((edit) => {
     if (edit.targetMessageId === undefined) return [edit];
     const targetMessageId = messageIds.get(edit.targetMessageId);
     return targetMessageId ? [{ ...edit, targetMessageId }] : [];
@@ -132,24 +144,35 @@ export function keysOfTurns(db: Database, sessionId: string, turnIds: ReadonlySe
   };
 }
 
+const READ_OUTPUT = 'SELECT body FROM tool_outputs WHERE session_id = ? AND turn_id = ? AND call_id = ?';
 type PartWithBody = PartRow & { readonly body: Uint8Array };
 const READ_PART = 'SELECT turn_id, seq, summary_id, body FROM conversation_parts WHERE session_id = ? AND turn_id = ? AND seq = ?';
 
+/** A packed text with the new name in it. */
+function packedWithNewName(body: Uint8Array, renamed: Renamed | undefined): Uint8Array {
+  if (!renamed) return body;
+  const text = Bun.zstdDecompressSync(new Uint8Array(body));
+  return text.includes(renamed.from) ? Bun.zstdCompressSync(text.toString('utf8').replaceAll(renamed.from, () => renamed.to)) : body;
+}
+
 /** Copy it for another session that was given the messages of `from` under new ids. */
-export function* copyTurns(db: Database, from: string, to: string, keys: KeysOfTurns, messageIds: ReadonlyMap<string, string>): Generator<void> {
-  const output = db.query(`
-    INSERT OR IGNORE INTO tool_outputs (session_id, turn_id, call_id, body)
-    SELECT ?, turn_id, call_id, body FROM tool_outputs WHERE session_id = ? AND turn_id = ? AND call_id = ?
-  `);
-  for (const [turnId, callId] of keys.toolOutputs) yield void output.run(to, from, turnId, callId);
+export function* copyTurns(
+  db: Database, from: string, to: string, keys: KeysOfTurns, messageIds: ReadonlyMap<string, string>, renamed?: Renamed,
+): Generator<void> {
+  const readOutput = db.query<{ body: Uint8Array }, [string, string, string]>(READ_OUTPUT);
+  const output = db.query(INSERT_OUTPUT);
+  for (const [turnId, callId] of keys.toolOutputs) {
+    const found = readOutput.get(from, turnId, callId);
+    if (found) yield void output.run(to, turnId, callId, packedWithNewName(found.body, renamed));
+  }
   const read = db.query<PartWithBody, [string, string, number]>(READ_PART);
   const part = db.query(INSERT_PART);
   for (const [turnId, seq] of keys.modelMessages) {
     const found = read.get(from, turnId, seq);
     if (!found) continue;
+    const body = packedWithNewName(found.body, renamed);
     // Only what a summary left names messages by their ids.
-    const body = found.summary_id === null ? found.body : pack(withMessageIds(unpack(found.body), messageIds));
-    yield void part.run(to, turnId, seq, found.summary_id, body);
+    yield void part.run(to, turnId, seq, found.summary_id, found.summary_id === null ? body : pack(withMessageIds(unpack(body), messageIds)));
   }
 }
 
@@ -193,9 +216,7 @@ export interface KeptBesideMessages extends KeptOfTurns, KeptOfChat {}
 const asText = (body: Uint8Array): string => Buffer.from(body).toString('base64');
 
 export function readKeptToolOutput(db: Database, sessionId: string, [turnId, callId]: KeysOfTurns['toolOutputs'][number]): KeptToolOutput | undefined {
-  const row = db.query<{ body: Uint8Array }, [string, string, string]>(
-    'SELECT body FROM tool_outputs WHERE session_id = ? AND turn_id = ? AND call_id = ?',
-  ).get(sessionId, turnId, callId);
+  const row = db.query<{ body: Uint8Array }, [string, string, string]>(READ_OUTPUT).get(sessionId, turnId, callId);
   return row ? [turnId, callId, asText(row.body)] : undefined;
 }
 

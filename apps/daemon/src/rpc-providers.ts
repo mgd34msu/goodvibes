@@ -1149,11 +1149,13 @@ export function registerProviderRpcs(
     method: 'plugins.listPanels',
     riskClass: 'read',
     exposure: 'ui',
-    description: 'List sanitized read-only descriptors for sandboxed plugin-registered UI panels',
+    description: 'List sanitized read-only descriptors for sandboxed plugin-registered UI panels. `stillLoading` names the plugins whose panels may be missing yet',
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const caller = assertPluginSurfaceCaller();
+      const stillLoading = pluginHost.stillLoading();
       return cleanRpcOutputForPrincipal({
+        ...(stillLoading.length > 0 ? { stillLoading } : {}),
         panels: pluginHost.getSurfaces().panels.map((panel) => ({
           pluginId: panel.pluginId,
           panelId: panel.id,

@@ -2,6 +2,7 @@ import { whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import {
   loadedRowsOf,
   PANEL_TABLE_ROWS,
+  panelsNow,
   panelWithRows,
   pluginLoadAction,
   pluginMessageIn,
@@ -11,6 +12,7 @@ import {
   withPluginRow,
   type PanelRowsAnswer,
   type PanelRowsRequest,
+  type PluginPanelsAnswer,
   type ProgramCommands,
 } from '@goodvibes/contracts';
 import {
@@ -143,21 +145,20 @@ export async function loadPluginsAndBundles(tui: TuiSessionState): Promise<{
   return { plugins: (rows ?? []).map(entryOf), bundles: bundles ?? [], problem: problems[0] };
 }
 
-async function loadPanelsList(tui: TuiSessionState): Promise<{
+async function loadPanelsList(tui: TuiSessionState, before: readonly PluginPanelModalEntry[] = []): Promise<{
   readonly panels: PluginPanelModalEntry[];
   /** Why they could not be read. */
   readonly problem?: string | undefined;
 }> {
   try {
-    const { panels } = await tui.client.call<{
-      readonly panels: ReadonlyArray<{ readonly pluginId: string; readonly panelId: string; readonly title?: string; readonly hasActions?: boolean }>;
-    }>('plugins.listPanels', {});
-    return {
-      panels: panels.map(({ pluginId, panelId, title, hasActions }) => {
-        const bareId = panelId.startsWith(`${pluginId}:`) ? panelId.slice(pluginId.length + 1) : panelId;
-        return { pluginId, id: bareId, title: title?.trim() || bareId, hasActions: Boolean(hasActions) };
-      }),
-    };
+    const { panels = [], stillLoading } = await tui.client.call<
+      PluginPanelsAnswer<{ readonly pluginId: string; readonly panelId: string; readonly title?: string; readonly hasActions?: boolean }>
+    >('plugins.listPanels', {});
+    const listed = panels.map(({ pluginId, panelId, title, hasActions }): PluginPanelModalEntry => {
+      const bareId = panelId.startsWith(`${pluginId}:`) ? panelId.slice(pluginId.length + 1) : panelId;
+      return { pluginId, id: bareId, title: title?.trim() || bareId, hasActions: Boolean(hasActions) };
+    });
+    return { panels: panelsNow(before, { panels: listed, stillLoading }, getPanelKey) };
   } catch (err) {
     return { panels: [], problem: failure(whyNotLoaded(err), 'The pages of plugins could not be loaded') };
   }
@@ -364,7 +365,7 @@ export async function refreshActivePluginModal(
   if (wm.kind === 'panels') {
     const prevSelected = wm.panels[wm.selectedPanelIndex];
     const prevKey = prevSelected ? getPanelKey(prevSelected) : undefined;
-    const { panels, problem } = await loadPanelsList(tui);
+    const { panels, problem } = await loadPanelsList(tui, wm.panels);
     if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
     if (problem) return problem;
     wm.panels = panels;

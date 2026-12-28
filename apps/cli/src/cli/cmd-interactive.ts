@@ -355,8 +355,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       readonly buildContext: () => SlashCommandContext;
       readonly getApprovalShownAt?: ((approvalId: string) => number | undefined) | undefined;
       readonly markApprovalShown?: ((approvalId: string, at: number) => void) | undefined;
-      /** Runs the call that sends an answer and says what came of it. */
-      readonly whileAnswering?: ((approvalId: string, answer: () => Promise<void>) => Promise<void>) | undefined;
+      readonly sendAnswer?: (<T>(approvalId: string, answer: Promise<T>) => Promise<T>) | undefined;
       readonly getVisibleApprovalId?: (() => string | undefined) | undefined;
       /** Images pasted into this message. */
       readonly attachments?: readonly AttachmentRecord[] | undefined;
@@ -432,15 +431,13 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       }
       state.pendingLineScopeConfirm = null;
       lineApprovalFirstSeenAt.delete(pendingApproval.id);
-      const answer = async (): Promise<void> => {
-        const res = await activeClient.call<{ scope?: ApprovalScope }>('approval.resolve', {
-          approvalId: pendingApproval.id,
-          approved: trimmed !== 'n',
-          scope: wanted ?? 'once',
-        });
-        hooks.out(`${trimmed === 'n' ? 'Denied' : approvedText(res?.scope)}: ${sanitizeDisplayText(pendingApproval.toolName)}\n`);
-      };
-      await (hooks.whileAnswering ? hooks.whileAnswering(pendingApproval.id, answer) : answer());
+      const answer = activeClient.call<{ scope?: ApprovalScope }>('approval.resolve', {
+        approvalId: pendingApproval.id,
+        approved: trimmed !== 'n',
+        scope: wanted ?? 'once',
+      });
+      const res = await (hooks.sendAnswer?.(pendingApproval.id, answer) ?? answer);
+      hooks.out(`${trimmed === 'n' ? 'Denied' : approvedText(res?.scope)}: ${sanitizeDisplayText(pendingApproval.toolName)}\n`);
       return;
     }
     state.pendingLineScopeConfirm = null;

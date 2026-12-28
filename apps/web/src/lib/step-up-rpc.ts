@@ -39,6 +39,10 @@ export interface StepUpChallengePrompt {
 }
 
 export const PASSKEY_NOT_USED = "The passkey wasn't used. Try again.";
+/** For something that was pressed on a page that isn't open any more, where the question for the passkey would have come up. */
+export const PASSKEY_NOT_ASKED = 'What you pressed before needs your passkey, so it was not done. Go back there and press it again.';
+/** The browser gives out no passkey of another address. */
+export const notMadeAt = (host: string): string => `A passkey only works at the address it was made at, and that isn't ${host}. Open GoodVibes at that address to use it.`;
 /** The browser doesn't say that it has none. */
 export const NO_PASSKEY_HERE = 'If this device has none yet, choose "Let it make a passkey" for it, under Remote Access on the computer GoodVibes runs on.';
 

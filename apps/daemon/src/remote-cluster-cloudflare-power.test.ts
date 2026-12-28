@@ -2554,7 +2554,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
     expect(minimal.error?.next).toBeUndefined();
   });
 
-  test('multi-value relay headers fail closed and direct relayed /api/browser-session + /api/ws-ticket enforce step-up while /api/logout stays exempt', async () => {
+  test('multi-value relay headers fail closed, and over a relay a ticket and every change of a cookie need the passkey, the exchange for the cookie and signing out do not', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r6-headers-stepup-'));
     const dataDir = join(dir, 'data');
     const dbPath = join(dir, 'daemon.sqlite');
@@ -2677,8 +2677,8 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         value: true,
       })).ok).toBe(true);
 
-      // [P2-2] Direct relayed POST /api/browser-session without assertion -> 428 STEP_UP_REQUIRED
-      const browserSessBlocked = await fetch(`${daemon.url}/api/browser-session`, {
+      // The token is exchanged for a cookie without a passkey, and the cookie changes nothing without one either
+      const exchanged = await fetch(`${daemon.url}/api/browser-session`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${daemon.token}`,
@@ -2686,34 +2686,15 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
           [RELAY_VIA_HEADER]: '0, 1',
         },
       });
-      expect(browserSessBlocked.status).toBe(428);
-      const browserSessBlockedJson = await browserSessBlocked.json() as { ok: boolean; code: string };
-      expect(browserSessBlockedJson.ok).toBe(false);
-      expect(browserSessBlockedJson.code).toBe('STEP_UP_REQUIRED');
-      expect(browserSessBlocked.headers.get('set-cookie')).toBeNull();
-
-      // [P2-2] Direct relayed POST /api/browser-session WITH valid WebAuthn assertion -> 200 + gv_session cookie
-      const bsMint = await callRpc<{ challenge: string }>(
-        daemon.url,
-        daemon.token,
-        'stepup.challenge.mint',
-        { method: 'POST', path: '/api/browser-session' },
-        { [RELAY_VIA_HEADER]: '1' },
-      );
-      expect(bsMint.ok).toBe(true);
-      const browserSessAllowed = await fetch(`${daemon.url}/api/browser-session`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${daemon.token}`,
-          Origin: daemon.url,
-          [RELAY_VIA_HEADER]: '1',
-          [STEP_UP_ASSERTION_HEADER]: signAssertion('r6-owner-key', bsMint.result!.challenge, daemon.url, 'localhost'),
-        },
-      });
-      expect(browserSessAllowed.status).toBe(200);
-      const setCookieHeader = browserSessAllowed.headers.get('set-cookie') ?? '';
-      const cookiePair = setCookieHeader.split(';')[0] ?? '';
+      expect(exchanged.status).toBe(200);
+      const cookiePair = (exchanged.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
       expect(cookiePair.startsWith('gv_session=')).toBe(true);
+      const changedByCookie = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { Cookie: cookiePair, Origin: daemon.url, [RELAY_VIA_HEADER]: '1', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ method: 'settings.set', params: { key: 'remote.requireStepUpForMutations', value: false } }),
+      });
+      expect(changedByCookie.status).toBe(428);
 
       // [P2-2] Direct relayed POST /api/ws-ticket without assertion -> 428 STEP_UP_REQUIRED
       const wsTicketBlocked = await fetch(`${daemon.url}/api/ws-ticket`, {
@@ -4751,31 +4732,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       }));
       expect(wsTicketResp.status).toBe(499);
 
-      // 6. Mid-step-up aborted relayed POST /api/browser-session -> 499 without setting cookie
-      const bsCh = await callRpc<{ challenge: string }>(
-        daemon.url,
-        daemon.token,
-        'stepup.challenge.mint',
-        { method: 'POST', path: '/api/browser-session' },
-        { [RELAY_VIA_HEADER]: '1' },
-      );
-      expect(bsCh.ok).toBe(true);
-      const bsAc = new AbortController();
-      onNextSubtleVerify = () => bsAc.abort();
-      const bsResp = await daemon.dispatchHttp(new Request(`${daemon.url}/api/browser-session`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${daemon.token}`,
-          Origin: daemon.url,
-          [RELAY_VIA_HEADER]: '1',
-          [STEP_UP_ASSERTION_HEADER]: signAssertion(bsCh.result!.challenge),
-        },
-        signal: bsAc.signal,
-      }));
-      expect(bsResp.status).toBe(499);
-      expect(bsResp.headers.get('set-cookie')).toBeNull();
-
-      // 7. Mid-step-up aborted relayed POST /mcp -> 499 without invoking MCP tool
+      // 6. Mid-step-up aborted relayed POST /mcp -> 499 without invoking MCP tool
       let mcpToolInvoked = 0;
       daemon.tools.registerModuleTool({
         name: 'r9_aborted_mcp_tool',
@@ -5230,7 +5187,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
     }
   });
 
-  test('direct-relayed HTTP (/api/rpc, /mcp, /api/ws-ticket, /api/browser-session) and /ws beforeRpc return 428 STEP_UP_REQUIRED when relay.identity.rotate or mod-remote-access disable occurs mid-evaluateStepUp', async () => {
+  test('direct-relayed HTTP (/api/rpc, /mcp, /api/ws-ticket) and /ws beforeRpc return 428 STEP_UP_REQUIRED when relay.identity.rotate or mod-remote-access disable occurs mid-evaluateStepUp', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r10-p2-1-stepup-'));
     const dataDir = join(dir, 'data');
     const bunRelay = createBunRelayServer({ hostname: '127.0.0.1', port: 0 });
@@ -5418,29 +5375,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         expect(body.ticket).toBeUndefined();
       }
 
-      // A4. POST /api/browser-session (evaluateHttpRouteStepUp)
-      {
-        const rid = await ensureRelayRegistered();
-        const ch = await mintChallenge('POST', '/api/browser-session', rid);
-        onNextSubtleVerify = rotateRelayIdentity;
-        const resp = await fetch(`${daemon.url}/api/browser-session`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${daemon.token}`,
-            Origin: daemon.url,
-            [RELAY_VIA_HEADER]: '1',
-            [STEP_UP_ASSERTION_HEADER]: signAssertion(ch),
-          },
-        });
-        expect(resp.status).toBe(428);
-        expect(resp.headers.get('set-cookie')).toBeNull();
-        const body = (await resp.json()) as { code?: string; refusalCode?: string; nextAction?: string };
-        expect(body.code).toBe('STEP_UP_REQUIRED');
-        expect(body.refusalCode).toBe('binding-mismatch');
-        expect(body.nextAction).toBe('mint-again');
-      }
-
-      // A5. /ws beforeRpc
+      // A4. /ws beforeRpc
       {
         const rid = await ensureRelayRegistered();
         const ws = new WebSocket(daemon.wsUrl, {
@@ -5578,28 +5513,6 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
           },
         });
         expect(resp.status).toBe(428);
-        const body = (await resp.json()) as { code?: string; refusalCode?: string; nextAction?: string };
-        expect(body.code).toBe('STEP_UP_REQUIRED');
-        expect(body.refusalCode).toBe('no-credentials-registered');
-        expect(body.nextAction).toBe('register-locally');
-      }
-
-      // B4. POST /api/browser-session
-      {
-        const rid = await ensureRelayRegistered();
-        const ch = await mintChallenge('POST', '/api/browser-session', rid);
-        onNextSubtleVerify = disableRemoteAccess;
-        const resp = await fetch(`${daemon.url}/api/browser-session`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${daemon.token}`,
-            Origin: daemon.url,
-            [RELAY_VIA_HEADER]: '1',
-            [STEP_UP_ASSERTION_HEADER]: signAssertion(ch),
-          },
-        });
-        expect(resp.status).toBe(428);
-        expect(resp.headers.get('set-cookie')).toBeNull();
         const body = (await resp.json()) as { code?: string; refusalCode?: string; nextAction?: string };
         expect(body.code).toBe('STEP_UP_REQUIRED');
         expect(body.refusalCode).toBe('no-credentials-registered');

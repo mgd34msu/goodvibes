@@ -717,13 +717,6 @@ describe('& + model-free autonomy fallback', () => {
         }),
       },
       {
-        name: '/api/browser-session',
-        makeReq: (url, token) => new Request(`${url}/api/browser-session`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${token}`, [RELAY_VIA_HEADER]: '1' },
-        }),
-      },
-      {
         name: '/api/mcp',
         makeReq: (url, token) => new Request(`${url}/api/mcp`, {
           method: 'POST',

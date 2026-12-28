@@ -21,14 +21,19 @@ export async function removalIn(answer: Response): Promise<DeviceRemovedError | 
   return removalSaidIn(answer.status, await answer.text().catch(() => ''));
 }
 
+/** What a refusal says; nothing when it isn't one of the service's own. */
+export function saidIn(refusal: string): { readonly code?: unknown; readonly message?: unknown; readonly serviceId?: unknown } {
+  try {
+    return Object(JSON.parse(refusal));
+  } catch {
+    return {};
+  }
+}
+
 export function removalSaidIn(status: number, text: string): DeviceRemovedError | undefined {
   if (status !== 401 || !text.includes(DEVICE_REMOVED)) return undefined;
-  try {
-    const { code, serviceId } = Object(JSON.parse(text)) as { readonly code?: unknown; readonly serviceId?: unknown };
-    return code === DEVICE_REMOVED ? new DeviceRemovedError(typeof serviceId === 'string' ? serviceId : undefined) : undefined;
-  } catch {
-    return undefined;
-  }
+  const { code, serviceId } = saidIn(text);
+  return code === DEVICE_REMOVED ? new DeviceRemovedError(typeof serviceId === 'string' ? serviceId : undefined) : undefined;
 }
 
 /** Asks for the reason after a socket was refused, which doesn't give one. */

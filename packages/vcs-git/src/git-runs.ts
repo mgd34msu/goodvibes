@@ -712,6 +712,7 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean, 
       writes: ownWrites,
       pipes: filters.relay?.pipes,
       links: [...links],
+      makesNoFiles,
     };
     const sessionFolder = isPolicy ? hookRun?.sessionFolder ?? filters.sessionFolder ?? programs?.makeSessionFolder() : undefined;
     const { start, endMark } = filters.relay ?? thatStays();

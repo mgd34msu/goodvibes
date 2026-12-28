@@ -455,6 +455,8 @@ function skillTier1Fingerprint(skill: DiscoveredSkill): string {
  */
 export class SkillsIndexDeltaTracker {
   private pinned = new Map<string, { readonly skill: DiscoveredSkill; readonly fingerprint: string }>();
+  /** `pinned` before the last change that was told. */
+  private pinnedBefore = this.pinned;
   private readonly indexOptions: BuildAvailableSkillsIndexOptions;
 
   constructor(opts?: BuildAvailableSkillsIndexOptions) {
@@ -478,6 +480,11 @@ export class SkillsIndexDeltaTracker {
       count: active.length,
       renderedIndex: buildAvailableSkillsIndex(active, this.indexOptions),
     };
+  }
+
+  /** The last change did not get there after all: the next `diff` has it again. */
+  takeBack(): void {
+    this.pinned = this.pinnedBefore;
   }
 
   diff(
@@ -509,6 +516,7 @@ export class SkillsIndexDeltaTracker {
     removed.sort((a, b) => a.id.localeCompare(b.id));
 
     if (opts?.advance !== false) {
+      if (added.length > 0 || removed.length > 0 || updated.length > 0) this.pinnedBefore = this.pinned;
       this.pinned = nextMap;
     }
 

@@ -2405,13 +2405,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             };
           };
           let skillsDeltaBlock = '';
+          /** The change of the skills that goes with this message, for when it has got there and for when it has not after all. */
+          let skillsChange: { readonly told: () => void; readonly notTold: () => void } | undefined;
           let triggeredSkillsBlock = '';
           if (live.skillsRegistry && !liveSec.nonOwner && !ctx.ownTurn) {
             const tracker = skillsDeltaTrackers.get(ctx.session.id);
             const project = skillProject(ctx.session.id);
             if (tracker && skillsTurnOneRendered.has(ctx.session.id)) {
-              const delta = tracker.diff(live.skillsRegistry.list({ onlyEnabled: true, project }));
-              skillsDeltaBlock = delta.renderedDelta;
+              const skills = live.skillsRegistry.list({ onlyEnabled: true, project });
+              skillsDeltaBlock = tracker.diff(skills, { advance: false }).renderedDelta;
+              if (skillsDeltaBlock) skillsChange = { told: () => { tracker.diff(skills); }, notTold: () => { tracker.takeBack(); } };
             }
             triggeredSkillsBlock = await live.skillsRegistry.textForMessage(ctx.prompt, project);
           }
@@ -2495,7 +2498,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               program.seenThrough = newestKnown;
               program.instructionsHash = currentInstructions;
             }
-            if (!isHeldBack) daemon.pageContexts.told(ctx.session.id, fromPages);
+            if (!isHeldBack) {
+              daemon.pageContexts.told(ctx.session.id, fromPages);
+              skillsChange?.told();
+            }
             program.turnMessageId = ctx.userMessageId;
             program.isWorkStopped = false;
             noteMessage(ctx.session.id);
@@ -2515,6 +2521,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (summary) addSummary(sink, summary);
             })();
             isConversationKept = true;
+            skillsChange?.told();
             program.seenThrough = ctx.assistantMessageId;
           };
           /** The row that says the program tries a failed request again; it ends when the program goes on. */
@@ -2566,6 +2573,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             },
             ...(driver.id === 'native' ? { onConversation } : {}),
             onPromptRefused: () => {
+              if (isPromptSent && !isHeldBack) skillsChange?.notTold();
               isPromptSent = false;
               if (program.seenThrough === newestKnown) program.seenThrough = seenBefore;
               program.instructionsHash = instructionsBefore;

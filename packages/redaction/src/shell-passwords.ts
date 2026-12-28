@@ -1,9 +1,10 @@
 import { isSecretContent, nameStrength, type NameStrength } from './credential-names.ts';
-import { givenPasswords, isNoPassword, namingProgram, OPTIONS_BY_PROGRAM, programName, standsForValue, strengthOfOption, type PasswordOptions } from './password-options.ts';
+import { activeBehind, givenPasswords, isNoPassword, looksLikeOption, namingProgram, OPTIONS_BY_PROGRAM, programName, standsForValue, strengthOfOption, type PasswordOptions } from './password-options.ts';
 import {
   hideRead, isPipedProgram, linesOf, LOGIN_OUTPUT, NOTHING_WRITTEN, once, passwordsReadBy, placeholderOf, READS_PASSWORD_RE, TAKES_FILE_RE, UNCLEAR_OUTPUT, WHOLE_OUTPUT, writtenBy,
   type ReadPassword, type Written,
 } from './piped-passwords.ts';
+import { mayBePassword, placedPasswords } from './placed-passwords.ts';
 import { isEmptyContent } from './references.ts';
 import { startsSentence } from './sentences.ts';
 import { isKnownStarter, startedPrograms, SHELLS, TAKES_COMMAND, type StartedProgram } from './started-programs.ts';
@@ -198,6 +199,9 @@ class PasswordFinder {
         if (xargs !== undefined) this.fromInput = { placeholder: placeholderOf(words.slice(xargs.at + 1)), input };
       }
       this.readOptions(all, place);
+      const written = all.map(textOf);
+      const mayBe = (at: number): boolean => all[at]!.segments[0]?.isQuoted === true || mayBePassword(written, at);
+      for (const { at, from } of placedPasswords(written, place.isSure ? undefined : mayBe)) this.hideGiven(all[at]!, from, place);
       this.fromInput = undefined;
     }
     const outputs = all.map((word) => this.readInWord(word, place, commands.has(word), input)).filter((output) => output !== NOTHING_WRITTEN);
@@ -256,7 +260,7 @@ class PasswordFinder {
         active = own.filter(({ after }) => after === undefined);
         continue;
       }
-      if (all.some(({ after }) => after === written)) active = all;
+      active = activeBehind(written, active, all);
       const behind = words[i + 1];
       for (const { from, between } of givenPasswords(written, active)) {
         const held = from === 'next' ? behind : word;
@@ -303,7 +307,7 @@ class PasswordFinder {
   private isPasswordOf(name: string, strength: NameStrength, word: Word, program: string | undefined, { isSure }: Place): boolean {
     const content = textOf(word);
     const isQuoted = word.segments[0]?.isQuoted ?? false;
-    if (/^--?[A-Za-z]/.test(content) && !(isSure && isQuoted)) return false;
+    if (looksLikeOption(content) && !(isSure && isQuoted)) return false;
     if (isNoPassword(() => program, name, content)) return false;
     if (!isQuoted && (/^[<([{|]/.test(content) || standsForValue(content) || /^(?:id|type|source|src)=/.test(content))) return false;
     if (!isSure && !isQuoted) {
@@ -412,8 +416,8 @@ function mayGoOn(text: string, { start, end, quotePrefix }: RedactionSpan): bool
   return /["'\\]/.test(next) || /["'\\]/.test(inside) || (quotePrefix !== undefined && /[^\s;&|<>()[\]{},.:`]/.test(next));
 }
 
-/** `--password=\$ecret`, `PASSWORD=\ secret`: what stands behind a name and begins with a sign that means something to a shell. */
-const ESCAPED_START_RE = /\\+(?=[!$;&|<>()#*?~ ]|'\\'')/g;
+/** `--password=\$ecret`, `PASSWORD=\ secret`, `-p\\\"secret`: what stands behind a name and begins with a sign that means something to a shell. */
+const ESCAPED_START_RE = /\\+(?=[!$;&|<>()#*?~ ]|'\\'')|\\{3,}(?=")/g;
 
 /**
  * Finds the passwords in a text that isn't a command itself but may hold some, on the lines where reading its words one
@@ -442,7 +446,7 @@ export function collectShellSpansInLines(text: string, outSpans: RedactionSpan[]
   }
   const found = new Set(outSpans.map(({ start }) => start));
   for (const { index } of text.matchAll(ESCAPED_START_RE)) {
-    if (!/[\w-][= ]$/.test(text.slice(Math.max(0, index - 2), index)) || !NAMES_PASSWORD_RE.test(text.slice(Math.max(0, index - 80), index))) continue;
+    if (!/[\w-][= ]$|[\s"']-[a-zA-Z]$|\w:$/.test(text.slice(Math.max(0, index - 3), index)) || !NAMES_PASSWORD_RE.test(text.slice(Math.max(0, index - 80), index))) continue;
     found.add(index);
     places.push(index);
   }

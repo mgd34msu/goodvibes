@@ -9,7 +9,9 @@ import { collectFieldSpans } from './fields.ts';
 import { collectIssuedTokenSpans, collectSecurityCodeSpans, collectUrlLoginSpans, isAsciiAlphaNum } from './fixed-forms.ts';
 import { Identity } from './identity.ts';
 import { findKnownValues, readableAddress } from './known-values.ts';
-import { hidePasswordsInList } from './lists.ts';
+import { hidePasswordsInList, markShellText, ShellText } from './lists.ts';
+import { collectAnswerSpans, collectPairSpans } from './pairs.ts';
+import { strengthOfOption } from './password-options.ts';
 import { headerReferenceEnd, isEmptyContent } from './references.ts';
 import { readSentence } from './sentences.ts';
 import { ShellCode } from './shell-code.ts';
@@ -282,6 +284,9 @@ const SIBLING_KEY_TOKENS: ReadonlySet<string> = new Set([
   'key', 'name', 'field', 'header', 'env', 'var', 'setting', 'configkey', 'secretkey', 'credentialkey',
 ]);
 
+/** `{ option: '--password', value: '...' }` */
+const OPTION_KEY_TOKENS: ReadonlySet<string> = new Set(['option', 'flag', 'arg', 'argument', 'param', 'parameter', 'property', 'variable']);
+
 const SIBLING_VALUE_TOKENS: ReadonlySet<string> = new Set([
   'value', 'val', 'data', 'raw', 'text', 'content', 'newvalue', 'oldvalue', 'previousvalue', 'rawvalue',
 ]);
@@ -379,6 +384,8 @@ function findSecretSpans(text: string, secretValues: readonly string[], reading:
     add(false, (out) => {
       collectFieldSpans(scan, out);
       collectStatementSpans(scan, out);
+      collectPairSpans(text, out);
+      collectAnswerSpans(text, out);
     });
     collectCommandSpans(scan, patternSpans, code);
     if (reading !== 'command') collectShellSpansInLines(text, patternSpans);
@@ -740,9 +747,12 @@ const isForLogs = (tier: RedactionTier): boolean => tier === 'log' || tier === '
 /** Whether passwords are hidden that only the words in front of them show as such. */
 const readsCommands = (tier: RedactionTier): boolean => tier === 'log' || tier === 'model';
 
+/** Fields that hold what a shell runs. */
+const SHELL_TEXT_KEYS: ReadonlySet<string> = new Set(['command', 'cmd', 'commandline', 'shellcommand', 'bash', 'shell']);
+
 /** The program that the lists in an object are for: `{ command: 'curl', args: [...] }`. */
 function programIn(value: object): string | undefined {
-  for (const key of ['command', 'cmd', 'program', 'executable']) {
+  for (const key of ['command', 'cmd', 'program', 'executable', 'file', 'bin', 'binary', 'name']) {
     const field = readOwnSafeDataProperty(value, key);
     if (field.ok && typeof field.value === 'string') return field.value;
   }
@@ -846,6 +856,11 @@ function redactSingle(
   // Fail closed on Proxy objects (arbitrary traps)
   if (utilTypes.isProxy(value)) return '[REDACTED]';
 
+  if (value instanceof ShellText) {
+    const shown = redactForModel(value.text, ctx.secretValues, true);
+    return tier === 'model' ? shown : redactLogText(shown, ctx);
+  }
+
   // Fail closed on binary buffers (never dump byte indices!)
   if (isBinaryLike(value)) return '[REDACTED_BINARY]';
 
@@ -906,7 +921,7 @@ function redactParts(
       return '[REDACTED_TRUNCATED]';
     }
     const nextPrefix = tier === 'telemetry' ? [...pathPrefix, '[]'] : pathPrefix;
-    const entries = readsCommands(tier) ? hidePasswordsInList(value, { isSecret: isNamedLikeSecret }) : value;
+    const entries = readsCommands(tier) ? hidePasswordsInList(markShellText(value), { isSecret: isNamedLikeSecret }) : value;
     const arrOut: unknown[] = [];
     const setSafeIndex = (idx: number, elem: unknown): void => {
       Object.defineProperty(arrOut, idx, {
@@ -971,7 +986,8 @@ function redactParts(
       siblingSecret = true;
       break;
     }
-    if (typeof v === 'string' && SIBLING_KEY_TOKENS.has(norm)) {
+    if (typeof v === 'string' && (SIBLING_KEY_TOKENS.has(norm) || (readsCommands(tier) && OPTION_KEY_TOKENS.has(norm)))) {
+      if (readsCommands(tier) && /^--?[A-Za-z]/.test(v) && strengthOfOption(v.replace(/^-+/, '')) === undefined) continue;
       const kind = classifyKey(v, pathPrefix, tier);
       if (kind === 'secret') {
         siblingSecret = true;
@@ -1070,7 +1086,9 @@ function redactParts(
           safeVal = '[REDACTED_TEXT]';
         }
       } else {
-        const inner = program !== undefined && Array.isArray(v) ? hidePasswordsInList(v, { isSecret: isNamedLikeSecret, program }) : v;
+        let inner = v;
+        if (program !== undefined && Array.isArray(v)) inner = hidePasswordsInList(markShellText(v, program), { isSecret: isNamedLikeSecret, program });
+        else if (readsCommands(tier) && typeof v === 'string' && SHELL_TEXT_KEYS.has(norm) && !/^\s*[{[]/.test(v)) inner = new ShellText(v);
         safeVal = cleanInner(inner, nextPrefixOf(k, isSiblingVal), safeKey);
       }
     }

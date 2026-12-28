@@ -1100,7 +1100,8 @@ describe('@goodvibes/redaction tiers', () => {
       ["mysql -e \"ALTER USER 'dan'@'%' IDENTIFIED BY '", "'\""], ['{"sql":"CREATE ROLE dan WITH LOGIN PASSWORD \'', '\';","ms":4}'],
       ['machine example.com\n  login dan\n  password ', '\n'], ['{"value":"', '","type":"secret","name":"DB_PASSWORD"}'],
       ['docker run -e "DB_PASSWORD=', '" nginx'], ['{"msg":"password: ', '","user":"dan"}'], ['curl -H "X-Api-Key: ', '" https://example.com'],
-      ['password: |\n  ', '\nport: 5'], ['ran x="$(tool --password "', '" shop)" in 4 ms'], ['{"command":"echo ', ' | sudo -S ls"}'], ['gpg --passphrase-fd 0 -d a.gpg <<EOF\n', '\nEOF\n'], ['{"command":"x=\\"$(mysql -p\\"', '\\" shop)\\""}'],
+      ['password: |\n  ', '\nport: 5'], ['ran x="$(tool --password "', '" shop)" in 4 ms'], ['{"command":"echo ', ' | sudo -S ls"}'], ['fetch(url, { headers: [["Accept", "text/html"], ["X-Api-Key", "', '"]] })'], ["{\"command\":\"node -e \\\"h.set('Authorization', '", "')\\\"\"}"], ['gpg --passphrase-fd 0 -d a.gpg <<EOF\n', '\nEOF\n'], ['{"command":"x=\\"$(mysql -p\\"', '\\" shop)\\""}'],
+      ['{"command":"cd /srv\\nnpm config set //r.example/:_authToken ', '"}'], ['args:\n  - --token\n  - ', '\n'], ['ran {"command":"curl","args":["-u","dan:', '"]}'], ['expect "password:"; send "', '\\r"'],
     ]) {
       expect(redactLogText(`${before}${password}${after}`)).toBe(`${before}[REDACTED]${after}`);
     }
@@ -1108,6 +1109,8 @@ describe('@goodvibes/redaction tiers', () => {
       'API key: not set, request 8f3a2bc9d1 failed', 'docker run -p 8080:80 nginx', 'mysql -u root -p shop',
       'curl -u "$USER:$PASS" https://example.com', 'Usage: login <user> <password> [options]', '--token string   the token of the account',
       "Each row is identified by 'id'", 'The machine asks for login and password again', '{"value":"dark","name":"theme"},{"name":"DB_PASSWORD"}',
+      "cors({ allowedHeaders: ['Authorization', 'Content-Type'] })", 'new Map([["password", "Your password"]])',
+      'cargo login fails without a network', 'tool --password -h db1', 'args:\n  - --password\n  - --host\n',
     ]) {
       expect(redactLogText(plain)).toBe(plain);
     }
@@ -1143,6 +1146,7 @@ describe('@goodvibes/redaction tiers', () => {
       ['bash -c "x=\\"\\$(tool --token \'', '\' ./run.sh)\\""'], ['echo ', ' | docker login -u dan --password-stdin example.com && ./run.sh'], ['echo "', '$(./run.sh)" | sudo -S ls'],
       ["printf 'dan:%s\\n' ", ' | sudo chpasswd; ./run.sh'], ['sudo -S ./run.sh <<< "', '"'], ['{ echo "', '"; ./run.sh; } | ssh dan@host "sudo -S ls"'], ['tool --no-password ./wipe.sh; tool --password ', ' ./run.sh'],
       ["bash <<'EOF'\nTOKEN=", ';./run.sh\nEOF'], ['git clone https://dan:', '@example.com/x.git; ./run.sh'], ['echo "<password>', '$(./run.sh)</password>"'],
+      ['curl -b "sid=', '$(./run.sh)" https://example.com'], ['aws configure set aws_secret_access_key ', ' && ./run.sh'], ['gh secret set DB_PASSWORD --body "', '"; ./run.sh'], ['htpasswd -nb dan ', ' > a; ./run.sh'],
     ]) {
       expect(redactForModel(`${before}${word}${after}`, [], true).replace(/\[REDACTED_\w+\]/, '[REDACTED]')).toBe(`${before}[REDACTED]${after}`);
     }

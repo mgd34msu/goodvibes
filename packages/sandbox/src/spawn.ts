@@ -36,6 +36,7 @@ import { openGitServers, type GitServers, type GitServersFor } from './git-serve
 import { ReadsAfterEnd, readOn, type RestOfStream } from './left-running.ts';
 import { isEnding as isGoodVibesEnding } from './let-finish.ts';
 import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
+import type { RunFromFile } from './long-command.ts';
 import { LongOutput, type OutputPlace, type WholeOutput } from './long-output.ts';
 import { startExpendable, watchMemory } from './memory-shortage.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn, type OwnProfile } from './paths.ts';
@@ -153,6 +154,8 @@ export interface ContainedRunOptions {
   readonly ownFolderOnly?: boolean | undefined;
   /** `argv` begins with `bun` and is a program of GoodVibes: see `wrapContainedCommand`. */
   readonly isOwnBun?: boolean | undefined;
+  /** For a script as the last word of `argv`: see `wrapContainedCommand`. */
+  readonly runFromFile?: RunFromFile | undefined;
   /** For the agent's own commands: see `wrapContainedCommand`. */
   readonly sessionFolder?: string | undefined;
   /** For programs of others: a folder to use as their home folder, see `wrapContainedCommand`. */
@@ -494,6 +497,7 @@ export async function runContained(
       readOnlyCwd: options.readOnlyCwd,
       ownFolderOnly: options.ownFolderOnly,
       isOwnBun: options.isOwnBun,
+      runFromFile: options.runFromFile,
       sessionFolder: options.sessionFolder,
       homeFolder: options.homeFolder,
       settingsFolder: options.settingsFolder,

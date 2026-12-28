@@ -1,5 +1,5 @@
 /** A thread that finds out who holds a connection: going through all processes must not hold up the conversations. */
-import { holdersOf, type Holder, type Marking, type Part } from './connection-holder.ts';
+import { holdersOf, type Hidden, type Holder, type Marking, type Part } from './connection-holder.ts';
 import { ownLoopbackPeerSockets, queryNativeDarwinLoopbackSockets, readProcFileSafe, type DarwinLoopbackSocketProbe } from './loopback-peer.ts';
 
 export interface AskedConnection {
@@ -25,6 +25,8 @@ export interface HolderAnswer {
   readonly found: ReadonlyArray<{ readonly sockets: string; readonly holder: Holder }>;
   /** Linux: how many processes there are in all parts. */
   readonly processes: number;
+  /** What can't be looked into among the processes of this part. It only counts when nobody holds one of them. */
+  readonly hidden: Hidden;
 }
 
 declare const self: {
@@ -51,6 +53,6 @@ self.onmessage = ({ data: { marking, connections, part, refused } }) => {
     // Without its sockets nobody is found to hold it.
     return refused.has(numbers) ? { numbers, sockets: [], terminals } : { numbers, sockets, terminals };
   });
-  const { holders, processes } = holdersOf(asked, { marking, part });
-  self.postMessage({ found: asked.map(({ numbers }, index) => ({ sockets: numbers, holder: holders[index]! })), processes });
+  const { holders, processes, hidden } = holdersOf(asked, { marking, part });
+  self.postMessage({ found: asked.map(({ numbers }, index) => ({ sockets: numbers, holder: holders[index]! })), processes, hidden });
 };

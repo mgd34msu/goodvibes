@@ -448,6 +448,8 @@ export type ActiveWorkspaceModal =
       powerSummary?: string | undefined;
       formField: HostField;
       form: TypedHost;
+      /** What was typed for a new host, while the form holds a saved one. */
+      newHost?: TypedHost | undefined;
       /** The user wanted to go on with the host in the form, and does as soon as this computer is paired with it. */
       isWanted?: boolean | undefined;
       /** Runs while the form is being saved, which leaving it ends. */

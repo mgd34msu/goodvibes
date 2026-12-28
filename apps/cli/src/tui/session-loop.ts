@@ -2594,7 +2594,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:modules', label: 'Modules (/modules)', category: 'Screen', detail: 'Switch parts of GoodVibes on and off' },
       { id: '__modal:plugins', label: 'Plugins (/plugins)', category: 'Screen', detail: 'See your plugins, stop and load them, and set their trust' },
       { id: '__modal:panels', label: 'Pages of Plugins (/panels)', category: 'Screen', detail: 'What your plugins show, with the actions they offer' },
-      { id: '__modal:hosts', label: 'Hosts (/hosts)', category: 'Screen', detail: 'The computers GoodVibes runs on: go to another one, add or remove one' },
+      { id: '__modal:hosts', label: 'Hosts (/hosts)', category: 'Screen', detail: 'The computers GoodVibes runs on: go to another one, add, change or remove one' },
       { id: '__modal:cluster', label: 'Your Machines (/cluster)', category: 'Screen', detail: 'A group of your machines that work together: let one in, connect it, take it out' },
       { id: '__modal:remote', label: 'Remote Access', category: 'Screen', detail: 'Use this computer from a phone or another one: pair it, go through a relay, see passkeys and access keys' },
       { id: '__modal:tailscale', label: 'Tailscale', category: 'Screen', detail: 'Open GoodVibes to the devices of your Tailscale network, see what is open to them, and close it' },

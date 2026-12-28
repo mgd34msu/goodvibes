@@ -6,9 +6,15 @@ export interface Variable {
   readonly items: ReadonlyMap<string, string>;
   readonly isExported: boolean;
   readonly letters?: 'l' | 'u' | undefined;
-  /** It holds the name of another one and stands for that. */
-  readonly isReference?: boolean | undefined;
+  /**
+   * The name of the variable, or of the one entry `name[place]`, that it stands for (`declare -n`). Empty as long as nobody has said for
+   * which. With places in it, it is one of several; `UNSET` among them: then it holds a value itself.
+   */
+  readonly standsFor?: string | undefined;
+  /** `IS_ARRAY` for one that can't stand for something else because it is an array. With places in it, it is that only in some of the ways. */
+  readonly kind?: string | undefined;
 }
+export const IS_ARRAY = 'a';
 
 /** What a variable of a function was before it, and for which ways, when it became one of the function only there. */
 export interface Before {

@@ -1,0 +1,23 @@
+{
+  "name": "@goodvibes/browser-history",
+  "version": "4.4.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./pages": {
+      "types": "./src/pages.ts",
+      "default": "./src/pages.ts"
+    },
+    "./database": {
+      "types": "./src/database.ts",
+      "default": "./src/database.ts"
+    }
+  },
+  "dependencies": {
+    "@goodvibes/redaction": "workspace:*",
+    "@goodvibes/sandbox": "workspace:*"
+  }
+}

@@ -1620,7 +1620,7 @@ function findReach(
       let reachingScriptPath: string | undefined;
       const walked = walkShellCommand(
         trimmed,
-        { cwd: startBase, env, readScripts: true, knownFolders: input.knownFolders, ...namesFor(trimmed, gvHomes) },
+        { cwd: startBase, env, readScripts: true, knownFolders: input.knownFolders, scriptsInPlainForm: input.scriptsInPlainForm, ...namesFor(trimmed, gvHomes) },
         {
           onCode: (info) => {
             if (!info.code.trim()) return;

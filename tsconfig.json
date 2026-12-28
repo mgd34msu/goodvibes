@@ -8,6 +8,7 @@
     { "path": "packages/policy" },
     { "path": "packages/secrets" },
     { "path": "packages/sandbox" },
+    { "path": "packages/browser-history" },
     { "path": "packages/kernel" },
     { "path": "packages/driver-core" },
     { "path": "packages/plugin-sdk" },

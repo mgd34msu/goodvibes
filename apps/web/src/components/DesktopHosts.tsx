@@ -8,6 +8,7 @@ import {
   HostNotPairedError,
   isOverRelayOnly,
   typedHostOf,
+  wayByAddress,
   whyNoConnection,
   whyNotOpen,
   type SavedHost,
@@ -291,6 +292,7 @@ function HostDialog({ form, onClose, onSaved }: {
       setSaving(false);
     }
   };
+  const told = wayByAddress(typed);
   const isKnown = typed.id !== undefined;
   const title = isKnown ? `Host ${quotedHost(typed)}` : 'New Host';
 
@@ -345,7 +347,7 @@ function HostDialog({ form, onClose, onSaved }: {
         </Field>
         <Field name="Reached Over">
           <select className="gv-select" value={typed.routeTier ?? ''} onChange={({ target }) => change({ routeTier: WAYS.find((way) => way === target.value) })}>
-            <option value="">By its address</option>
+            <option value="">{told ? `By its address (${formatRouteTierBadge(told)})` : 'By its address'}</option>
             {WAYS.map((way) => <option key={way} value={way}>{formatRouteTierBadge(way)}</option>)}
           </select>
         </Field>

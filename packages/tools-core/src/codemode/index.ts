@@ -531,7 +531,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
   }> = {
     name: 'codemode',
     riskClass: 'exec',
-    description: 'Execute TypeScript/JavaScript orchestration code inside an isolated QuickJS-WASM sandbox with access to workspace tools, BM25 searchTools, and branch-scoped KV store. Tools called at once (Promise.all) run side by side.',
+    description: 'Execute TypeScript/JavaScript orchestration code inside an isolated QuickJS-WASM sandbox with access to workspace tools, BM25 searchTools, and branch-scoped KV store. Of the tools called at once (Promise.all), those that only read and changes of different files run side by side. Commands and all others run one after the other, in the order of the calls.',
     inputSchema: z.object({
       code: z.string().min(1).describe('TypeScript/JavaScript body executed inside async QuickJS sandbox (no imports/exports). Whole numbers above 2^53 from tools are BigInts; pass them the same way (123n)'),
       timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms, not counting the time while a tool it called works or waits for approval (clamped to [1000, settings.timeoutMs])'),
@@ -582,7 +582,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
           const tool = host.registry.get(name, ctx.sessionId);
           if (!tool) throw new Error(`Unknown tool "${name}"`);
           const input = readToolInput(tool.inputSchema, args);
-          await call.begin(tool, tool.describeActivity(input, ctx).targetPaths);
+          await call.begin(tool, () => tool.describeActivity(input, ctx));
           const res = await tool.execute(input, subCtx);
           if (!res.ok) throw new Error(toolFailureText(name, res));
           return res.output;

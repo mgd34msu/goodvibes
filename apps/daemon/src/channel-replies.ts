@@ -211,7 +211,7 @@ export class ChannelReplies {
   /** The agent of this session waited for work in the background that is gone, and does not go on: the chat it goes on in is told. */
   tellWorkEnded(sessionId: string, turnId: string): void {
     const chat = this.chatOf(sessionId, LATER);
-    if (chat) this.say(chat, "[GoodVibes] The agent's work in the background ended before it was done, and the agent goes on only when you write again.", sessionId, turnId);
+    if (chat) this.say(chat, "[GoodVibes] The agent's work in the background ended before it was done. Write again and the agent goes on.", sessionId, turnId);
   }
 
   /** Says what had been written of a reply that goes on now, and gives the chat it was to be said in. */

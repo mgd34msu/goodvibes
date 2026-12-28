@@ -16,8 +16,9 @@ const SWITCHED_OFF = `"${CONTINUE_AFTER_RESTART.label}" is turned off`;
 /** Whether a turn goes on with a reply that a restart cut off. */
 export const goesOnAfterRestart = (message: MessageRecord | undefined): boolean => message?.content.startsWith(CONTINUE_REPLY) === true;
 
-/** Work that ends GoodVibes or its program each time is not taken up for ever. */
+/** A reply that ends GoodVibes each time, and work that ends its program each time, are not taken up for ever. */
 const MAX_IN_A_ROW = 3;
+const IN_A_ROW_MS = 5 * 60_000;
 
 /** The sessions here that work on something for another of the user's machines. */
 export interface JobSessions {
@@ -37,6 +38,8 @@ interface CutOffReply {
 }
 
 export class CutOffWork {
+  /** When the work a program lost was taken up again since GoodVibes started, by session. */
+  private readonly takenUp = new Map<string, readonly number[]>();
   /** The replies that an end of GoodVibes cut off, by session; none until it has started. */
   private cutOff: Map<string, CutOffTurn> | undefined;
   private readonly started = Promise.withResolvers<void>();
@@ -103,7 +106,7 @@ export class CutOffWork {
     this.jobs.goOn();
     const hadReply = new Set(cutOff.map(({ sessionId }) => sessionId));
     for (const { sessionId, lastMessageId } of this.conversations.withBackgroundWork()) {
-      if (!hadReply.has(sessionId)) this.continueBackgroundWork(sessionId, lastMessageId, !this.sink.hasCrashedBefore);
+      if (!hadReply.has(sessionId)) this.continueBackgroundWork(sessionId, lastMessageId);
     }
     this.started.resolve();
   }
@@ -148,12 +151,12 @@ export class CutOffWork {
     this.sink.settleCutOffTurn(turn.turnId);
   }
 
-  /** The program of a session that waits for its background work is gone, and the work with it. `isStopped`: because GoodVibes was stopped. */
-  continueBackgroundWork(sessionId: string, lastMessageId: string, isStopped = false): void {
-    this.engine.whenTurnsMayBegin(sessionId, () => this.continueBackgroundWorkNow(sessionId, lastMessageId, isStopped));
+  /** The program of a session that waits for its background work is gone, and the work with it. */
+  continueBackgroundWork(sessionId: string, lastMessageId: string): void {
+    this.engine.whenTurnsMayBegin(sessionId, () => this.continueBackgroundWorkNow(sessionId, lastMessageId));
   }
 
-  private continueBackgroundWorkNow(sessionId: string, lastMessageId: string, isStopped: boolean): void {
+  private continueBackgroundWorkNow(sessionId: string, lastMessageId: string): void {
     const session = this.idleSession(sessionId);
     if (!session) return;
     const [last, ...since] = this.sink.newestMessages(sessionId, (message) => message.id === lastMessageId);
@@ -161,31 +164,28 @@ export class CutOffWork {
     if (last?.id !== lastMessageId || last.deliveryState !== 'sent' || since.some((message) => message.role === 'user')) return;
     const conversation = this.conversations.endingWith(sessionId, lastMessageId)?.conversation;
     if (conversation?.isWorkStopped || !conversation?.resume.backgroundWork?.some(bringsResult)) return;
-    const noteId = `work_ended_${lastMessageId}`;
-    // From then on it is for the user to go on.
-    if (this.sink.listNotes(sessionId).some(({ id }) => id === noteId)) return;
-    const times = this.takenUpInARow(sessionId) + 1;
-    const isTooOften = !isStopped && times > MAX_IN_A_ROW;
+    const now = Date.now();
+    const recent = (this.takenUp.get(sessionId) ?? []).filter((at) => at > now - IN_A_ROW_MS);
+    const isTooOften = recent.length >= MAX_IN_A_ROW;
     if (!isTooOften && this.mayGoOn(session) && this.conversationOf(session, lastMessageId)) {
-      this.chats.goOn(sessionId, undefined, () => this.engine.continueWork(sessionId, CONTINUE_BACKGROUND_WORK, { explicitOwnerTurn: false, beganByItself: false }, { continuesReply: false, crashes: 0 }));
+      if (this.chats.goOn(sessionId, undefined, () => this.engine.continueWork(sessionId, CONTINUE_BACKGROUND_WORK, { explicitOwnerTurn: false, beganByItself: false }, { continuesReply: false, crashes: 0 }))) {
+        this.takenUp.set(sessionId, [...recent, now]);
+      }
       return;
     }
-    const ended = "The agent's work in the background ended";
-    const why = !this.isSwitchedOn() ? `${ended} before it was done, and ${SWITCHED_OFF}.`
-      : isTooOften ? `${ended} ${times} times in a row before it was done, so the agent does not go on by itself.`
-        : `${ended} before it was done, and the agent does not go on by itself.`;
+    const reason = !this.isSwitchedOn() ? 'off' : isTooOften ? 'often' : 'other';
+    const why = {
+      off: `and ${SWITCHED_OFF}`,
+      often: `${recent.length + 1} times within five minutes, so the agent does not go on by itself until GoodVibes is restarted`,
+      other: 'and the agent does not go on by itself',
+    }[reason];
+    // Every start looks again and may find another reason. The session says each of them once, and the chat hears once that nothing goes on.
+    const noteId = `work_ended_${lastMessageId}`;
+    const isTold = this.sink.listNotes(sessionId).some(({ id }) => id.startsWith(noteId));
     this.sink.db.transaction(() => {
-      this.say(sessionId, noteId, why);
-      this.chats.tellWorkEnded(sessionId, last.turnId ?? last.id);
+      this.say(sessionId, `${noteId}_${reason}`, `The agent's work in the background ended before it was done, ${why}.`);
+      if (!isTold) this.chats.tellWorkEnded(sessionId, last.turnId ?? last.id);
     })();
-  }
-
-  /** How often the agent has begun its lost work anew since something came of it, or since the user wrote. The chat knows it after a crash too. */
-  private takenUpInARow(sessionId: string): number {
-    const beginsAnew = ({ role, content }: MessageRecord): boolean => role === 'user' && content.startsWith(CONTINUE_BACKGROUND_WORK);
-    return this.sink
-      .newestMessages(sessionId, (message) => message.role === 'user' && !beginsAnew(message) && !goesOnAfterRestart(message))
-      .filter(beginsAnew).length;
   }
 
   /** Tells the user in the session why nothing goes on there, and how it does when no message waits that the agent goes on with. */

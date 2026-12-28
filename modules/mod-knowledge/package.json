@@ -7,11 +7,11 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
+    "@goodvibes/browser-history": "workspace:*",
     "@goodvibes/contracts": "workspace:*",
     "@goodvibes/judgment": "workspace:*",
     "@goodvibes/kernel": "workspace:*",
     "@goodvibes/policy": "workspace:*",
-    "@goodvibes/redaction": "workspace:*",
     "@goodvibes/sandbox": "workspace:*",
     "@goodvibes/tools-core": "workspace:*",
     "zod": "^3.24.2"

@@ -198,6 +198,7 @@
       "name": "@goodvibes/mod-browser",
       "version": "4.4.0",
       "dependencies": {
+        "@goodvibes/browser-history": "workspace:*",
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/judgment": "workspace:*",
         "@goodvibes/policy": "workspace:*",
@@ -330,11 +331,11 @@
       "name": "@goodvibes/mod-knowledge",
       "version": "4.4.0",
       "dependencies": {
+        "@goodvibes/browser-history": "workspace:*",
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/judgment": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
         "@goodvibes/policy": "workspace:*",
-        "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "@goodvibes/tools-core": "workspace:*",
         "zod": "^3.24.2",
@@ -555,6 +556,14 @@
         "zod": "^3.24.2",
       },
     },
+    "packages/browser-history": {
+      "name": "@goodvibes/browser-history",
+      "version": "4.4.0",
+      "dependencies": {
+        "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
+      },
+    },
     "packages/client-runtime": {
       "name": "@goodvibes/client-runtime",
       "version": "4.4.0",
@@ -576,6 +585,7 @@
       "version": "4.4.0",
       "dependencies": {
         "@goodvibes/client-runtime": "workspace:*",
+        "@goodvibes/contracts": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "@hyzyla/pdfium": "3.0.1",
         "@jsquash/avif": "2.1.1",
@@ -858,6 +868,8 @@
     "@fontsource/geist-mono": ["@fontsource/geist-mono@5.3.1", "", {}, "sha512-Zln23k+Zpo++dJfjTYZ0rJ9fBmWoNBP2b2F60kkeViwTzx1J0EmpEvSMpP4IBrpxJvNTnp3AVCCjgZA4hffS5g=="],
 
     "@fontsource/geist-sans": ["@fontsource/geist-sans@5.3.1", "", {}, "sha512-uSKsOZOxmOnGwLeliFyzojmLwTrVoi45AzY2bOPUOwQP7dBl14y8ck0TpwX9filu59SjdLUOZMItNxBL1xzRRA=="],
+
+    "@goodvibes/browser-history": ["@goodvibes/browser-history@workspace:packages/browser-history"],
 
     "@goodvibes/cli": ["@goodvibes/cli@workspace:apps/cli"],
 

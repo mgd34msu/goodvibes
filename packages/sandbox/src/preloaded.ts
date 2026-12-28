@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runBackendSyncProbe, startForAfterEnd } from './backends.ts';
 import { hashOf, keptFolder } from './git-identity.ts';
+import { keepFolders } from './kept-folders.ts';
 
 /** The file of a small library (`preloaded.h`) for this computer. In a compiled GoodVibes it lies in the program itself. */
 export const libraryFor = (forX64: string, forArm64: string): string | null =>
@@ -25,8 +26,10 @@ export function keptLibrary(home: string, name: string, file: string | null): st
   if (file !== null) {
     const content = readFileSync(file);
     const folder = keptFolder(home, `${name}-${hashOf(content)}`, [[`${name}.so`, content]]);
-    if (folder !== null && isPreloaded(join(folder, `${name}.so`))) library = join(folder, `${name}.so`);
-    else {
+    if (folder !== null && isPreloaded(join(folder, `${name}.so`))) {
+      keepFolders([folder]);
+      library = join(folder, `${name}.so`);
+    } else {
       try {
         const own = mkdtempSync('/tmp/goodvibes-');
         startForAfterEnd(['sh', '-c', 'cat > /dev/null; rm -rf "$1"', 'sh', own]);

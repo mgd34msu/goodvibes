@@ -72,6 +72,10 @@ export function processName(pid: number): string | null {
   return start === null ? null : `${pid}-${start}`;
 }
 
+let ownName: string | undefined;
+/** What this process calls its own folders, or how their names begin. */
+export const serviceName = (): string => (ownName ??= processName(process.pid) ?? `${process.pid}-0`);
+
 /** Whether the process with this name still runs. More may follow after the name. */
 export function isProcessRunning(name: string): boolean {
   const [pid, start] = name.trim().split('-');

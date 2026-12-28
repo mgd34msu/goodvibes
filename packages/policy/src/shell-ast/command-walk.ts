@@ -21,6 +21,7 @@ import {
 } from './parser.ts';
 import { braceValues, tooManyValues } from './brace-values.ts';
 import { printedText } from './stdin-text.ts';
+import { isOnlyShownAt, onlyShows } from './where-output-goes.ts';
 import {
   extractArithmeticExprsFromWord,
   extractCompoundArraySubscripts,
@@ -142,8 +143,8 @@ const homeOf = ({ env }: CommandWalkOptions): string => env?.['HOME']?.trim() ||
 
 /** The walks through this command so far, each with who asked for it. The same command is asked about again and again while it is judged. */
 function walksOf(command: string, options: CommandWalkOptions): Array<{ readonly of: CommandWalkOptions; readonly walk: Walk }> {
-  const { cwd, env, maxDepth, isToItsEnd, names } = options;
-  const question = JSON.stringify(['walk', cwd, homeOf(options), Boolean(env?.['CDPATH']), maxDepth, isToItsEnd, names]);
+  const { cwd, env, maxDepth, isToItsEnd, names, scriptsInPlainForm } = options;
+  const question = JSON.stringify(['walk', cwd, homeOf(options), Boolean(env?.['CDPATH']), maxDepth, isToItsEnd, names, scriptsInPlainForm === true]);
   return remembered<ReturnType<typeof walksOf>>(question, command, () => []);
 }
 
@@ -351,7 +352,12 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     }
     const node = parsed.ok ? parsed.ast : parsed.runs;
     namesKsh ||= text.includes('ksh');
-    const others = otherReadings(text, parsed, namesKsh).map((other) => ({ other, own: cloneWalkState(state) }));
+    const { texts, isCut } = otherReadings(text, parsed, namesKsh);
+    if (isCut) {
+      noteWork(Infinity);
+      noteTooDeep(DOES_TOO_MUCH);
+    }
+    const others = texts.map((other) => ({ other, own: cloneWalkState(state) }));
     if (node) walkNode(node, state, depth, pipedStdin);
     for (const { other, own } of others) {
       walkText(other, own, depth, pipedStdin);
@@ -447,6 +453,17 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
   };
 
   const walkNode = (node: ShellNode, state: WalkState, depth: number, pipedStdin = false): void => {
+    if (state.outputTaken || !('redirects' in node) || node.redirects.every(isOnlyShownAt)) {
+      walkNodeInside(node, state, depth, pipedStdin);
+      return;
+    }
+    state.outputTaken = true;
+    walkNodeInside(node, state, depth, pipedStdin);
+    // What `exec` redirects stays that way.
+    if (node.kind !== 'command' || node.words[0]?.value !== 'exec') state.outputTaken = false;
+  };
+
+  const walkNodeInside = (node: ShellNode, state: WalkState, depth: number, pipedStdin: boolean): void => {
     if (!consumeWalkStep()) return;
     if (depth > maxDepth) {
       noteTooDeep(NESTED_TOO_DEEP);
@@ -517,6 +534,8 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
             ? cloneWalkState(state)
             : state;
           if (idx > 0) pipeState.stdinText = printedText(node.commands[idx - 1]!);
+          const isRedefined = (name: string): boolean => state.functions.has(name) || state.opaqueFunctions.has(name) || state.aliases.has(name) || state.opaqueAliases.has(name);
+          if (!node.commands.slice(idx + 1).every((next) => onlyShows(next, isRedefined))) pipeState.outputTaken = true;
           walkNode(sub, pipeState, depth, idx > 0 || pipedStdin);
           if (node.commands.length > 1) {
             mergeFilesystemWrites(state, pipeState);
@@ -1179,13 +1198,17 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
         }
       }
       if (w.currentShellSubstitutions && w.currentShellSubstitutions.length > 0) {
+        const before = state.outputTaken;
+        state.outputTaken = true;
         for (const csub of w.currentShellSubstitutions) {
           walkText(csub, state, depth + 1);
         }
+        state.outputTaken = before;
       }
       const isWriteProcSub = w.raw.startsWith('>(') || /\s>\(/.test(w.raw);
       for (const sub of w.substitutions) {
         const subState = cloneWalkState(state);
+        subState.outputTaken = true;
         walkText(sub, subState, depth + 1, isWriteProcSub);
         mergeFilesystemWrites(state, subState);
       }
@@ -1860,6 +1883,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       opaqueAliases: new Set(),
       stdinRedirected: false,
       stdinText: undefined,
+      outputTaken: false,
       lastpipeEnabled: false,
       pathMutated: false,
       bashEnvWords: [],

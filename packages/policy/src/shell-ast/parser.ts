@@ -4,6 +4,7 @@ import {
   isEnvAssignmentToken,
   isStandaloneRedirectOperator,
   tokenizeShell,
+  type Comment,
   type ShellToken,
   type ShellWord,
 } from './tokenizer.ts';
@@ -41,6 +42,8 @@ export interface SubshellNode {
   readonly kind: 'subshell';
   readonly body: ShellNode;
   readonly redirects: readonly ShellRedirect[];
+  /** It is `((…))`: what reads as commands in it are sums. */
+  readonly isSum?: boolean | undefined;
 }
 
 export interface BraceGroupNode {
@@ -77,6 +80,7 @@ export interface ParseShellResult {
   readonly endsOtherwise: 'in bash' | 'in ksh' | undefined;
   /** The input without its line continuations, which each word's `at` counts in. */
   readonly text: string;
+  readonly comments: readonly Comment[];
 }
 
 export interface ParseShellFailure {
@@ -111,7 +115,7 @@ function parse(input: string, options: ParseOptions | undefined): ParseShellResu
   const maxNodes = Math.max(32, options?.maxNodes ?? MAX_SHELL_AST_NODES);
   const readsUnclosed = options?.readsUnclosed === true;
   const tellsWhatRuns = readsUnclosed || options?.readsWhatRuns === true;
-  const { tokens: allTokens, truncated, readable, isTooDeep, endsOtherwise, text } = tokenizeShell(input, maxNodes * 4);
+  const { tokens: allTokens, truncated, readable, isTooDeep, endsOtherwise, text, comments } = tokenizeShell(input, maxNodes * 4);
   if (truncated && !tellsWhatRuns) {
     return { ok: false, reason: 'truncated', endsOtherwise };
   }
@@ -331,7 +335,7 @@ function parse(input: string, options: ParseOptions | undefined): ParseShellResu
       const redirects = parseTrailingRedirects();
       if (!body && redirects.length === 0) return null;
       if (!bumpNode()) return null;
-      return { kind: 'subshell', body: body ?? makeEmptyCommandNode(), redirects };
+      return { kind: 'subshell', body: body ?? makeEmptyCommandNode(), redirects, ...(first.opensSum ? { isSum: true } : {}) };
     }
 
     // Brace group `{ ...; }` (only unquoted `{` / `}` are shell reserved words; preserve redirects even on empty body)
@@ -776,5 +780,5 @@ function parse(input: string, options: ParseOptions | undefined): ParseShellResu
       ...(tellsWhatRuns && runs ? { runs } : {}),
     };
   }
-  return { ok: true, ast, truncated: false, endsOtherwise, text };
+  return { ok: true, ast, truncated: false, endsOtherwise, text, comments };
 }

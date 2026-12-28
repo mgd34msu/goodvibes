@@ -666,7 +666,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const trimmedUri = p.uri.trim();
       const scheme = schemeOf(trimmedUri);
       validateMcpResourceUri(trimmedUri, [scheme]);
-      await daemon.whenMcpServerRunsAgain(p.serverName, signal);
+      await daemon.useMcpServer(p.serverName, async () => {}, { signal });
       signal.throwIfAborted();
       if (!daemon.mcpClients.has(p.serverName)) {
         throw new Error(`The MCP server "${p.serverName}" is not running.`);
@@ -773,7 +773,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), targetSess);
         reclampSessionCeilingForLiveGlobal(sink, daemon.engine, policy, p.sessionId);
       }
-      await daemon.whenMcpServerRunsAgain(p.serverName, signal);
+      await daemon.useMcpServer(p.serverName, async () => {}, { signal });
       signal.throwIfAborted();
       const entry = daemon.mcpClients.get(p.serverName);
       if (!entry) {

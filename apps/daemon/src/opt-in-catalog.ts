@@ -128,6 +128,7 @@ export function createSavedTexts(store: {
   readonly names: () => readonly string[];
   /** Reads what a password manager keeps. */
   readonly fetch?: ((place: string, isStillThere: () => boolean) => Promise<string | undefined>) | undefined;
+  /** Knows also why `fetch` failed. */
   readonly outsideKey?: ((key: string) => OutsideKey | undefined) | undefined;
 }): SavedTexts {
   // The keys GoodVibes itself uses are found too, but nobody types those into pages, so they are not offered.
@@ -156,8 +157,8 @@ export function createSavedTexts(store: {
       }
       if (!isSecretRefString(raw)) return prefix + raw;
       const isStillThere = (): boolean => store.get(name) === raw;
-      const fetched = await store.fetch?.(raw, isStillThere);
-      if (fetched !== undefined && !isSecretRefString(fetched)) return prefix + fetched;
+      const fetched = await store.fetch?.(raw, isStillThere).catch(() => undefined);
+      if (fetched && !isSecretRefString(fetched)) return prefix + fetched;
       if (!isStillThere()) return find(asked);
       throw new SignInNeededError(`${lead}${whyNotRead(name, store.outsideKey?.(name))}`);
     }
@@ -734,6 +735,7 @@ export function createDefaultOptInCatalog(deps: {
       load: loader,
     };
   };
+  const historyFolder = deps.dataDir === undefined ? undefined : join(deps.dataDir, 'cache', 'browser-history');
   const areSchedulesAndWatchersOn = (): boolean => isSwitchOn(SCHEDULES_AND_WATCHERS, deps.readSetting?.(SCHEDULES_AND_WATCHERS.key));
 
   return [
@@ -793,6 +795,7 @@ export function createDefaultOptInCatalog(deps: {
         writeLarge: deps.writeLarge,
         writeInSteps: deps.writeInSteps,
         readApart: deps.readApart,
+        historyFolder,
       });
     }),
     entry('mod-schedules', async () => {
@@ -1011,6 +1014,7 @@ export function createDefaultOptInCatalog(deps: {
         cardFieldGuard,
         startBrowserWhenNeeded: true,
         isNeverRun: deps.isProgramNeverRun,
+        historyFolder,
       }), {
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),

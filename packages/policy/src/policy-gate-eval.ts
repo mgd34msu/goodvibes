@@ -109,11 +109,19 @@ export interface PolicyGateEvalContext {
 
 /** Check whether a shell command violates built-in or owner never-run safety rails. Everything else stands still until that is done. */
 export function checkNeverRunWithPatterns(...given: Parameters<typeof checkAsWritten>): string | undefined {
-  const { builtIn, withValues, checkOwn } = checkAsWritten(...given);
-  return builtIn ?? checkFound(withValues, readWithValues(withValues)) ?? checkOwn();
+  try {
+    const { builtIn, withValues, checkOwn } = checkAsWritten(...given);
+    return builtIn ?? checkFound(withValues, readWithValues(withValues)) ?? checkOwn();
+  } catch (err) {
+    return notChecked(err);
+  }
 }
 
-const WAS_STOPPED = 'It was stopped before it was checked for what is never run.';
+/** Why nothing is run when the check doesn't come to its end, whatever the reason and at every level. */
+function notChecked(err: unknown): string {
+  if (err instanceof WasStopped) return 'It was stopped before it was checked for what is never run.';
+  return `This isn't run because checking it failed: ${err instanceof Error ? err.message : String(err)}`;
+}
 
 /** The same, but everything else goes on while a long command or script is read. `stop` ends that at once, and then the command isn't run. */
 export async function checkNeverRunAside(stop: AbortSignal | undefined, ...given: Parameters<typeof checkAsWritten>): Promise<string | undefined> {
@@ -121,8 +129,7 @@ export async function checkNeverRunAside(stop: AbortSignal | undefined, ...given
   try {
     return await checkNeverRun(aside, ...given);
   } catch (err) {
-    if (err instanceof WasStopped) return WAS_STOPPED;
-    throw err;
+    return notChecked(err);
   } finally {
     aside.end();
   }
@@ -145,8 +152,10 @@ function checkAsWritten(
   isOnAnotherMachine = false,
 ) {
   const read = readForNeverRun(plain, workspaceRoot, rawInput, knownFolders);
+  const { builtIn, atWorst } = builtInNeverRun(plain, workspaceRoot, rawInput, knownFolders, read);
   const withValues: WithValues = {
     command,
+    atWorst,
     // On another machine a command begins in the home folder.
     startsIn: isOnAnotherMachine ? [homeFolder()] : read.walkedByCwd.map(({ cwd }) => cwd),
     readsScripts: read.readScripts && !isOnAnotherMachine,
@@ -161,7 +170,24 @@ function checkAsWritten(
     const isAsWritten = plain === command && !knownFolders && !names;
     return checkOwnNeverRun(own, isAsWritten ? read : readForNeverRun(command, workspaceRoot, rawInput, undefined, names), workspaceRoot);
   };
-  return { builtIn: checkBuiltInNeverRun(read), withValues, checkOwn };
+  return { builtIn, withValues, checkOwn };
+}
+
+/**
+ * What a script only prints or looks for isn't something it does. So before it is refused, it is read like a typed command.
+ * `atWorst` is what it could be, by the values that come into it.
+ */
+function builtInNeverRun(
+  plain: string,
+  workspaceRoot: string | undefined,
+  rawInput: Readonly<Record<string, unknown>> | undefined,
+  knownFolders: KnownFolders | undefined,
+  read = readForNeverRun(plain, workspaceRoot, rawInput, knownFolders),
+): { readonly builtIn?: string | undefined; readonly atWorst?: string | undefined } {
+  if (!checkBuiltInNeverRun(read)) return {};
+  const inPlainForm = readForNeverRun(plain, workspaceRoot, rawInput, knownFolders, undefined, true);
+  const atWorst = checkBuiltInNeverRun(inPlainForm);
+  return atWorst === undefined ? {} : { builtIn: checkBuiltInNeverRun(read, true) && checkBuiltInNeverRun(inPlainForm, true), atWorst };
 }
 
 const homeFolder = (): string => process.env['HOME']?.trim() || homedir();
@@ -174,6 +200,7 @@ function readForNeverRun(
   rawInput?: Readonly<Record<string, unknown>>,
   knownFolders?: KnownFolders,
   names?: readonly string[],
+  scriptsInPlainForm = false,
 ) {
   const { dirs: candidateCwds, hasExplicitWorkingDir } = resolveCandidateWorkingDirs(workspaceRoot, rawInput);
   const readScripts = Boolean(workspaceRoot) || hasExplicitWorkingDir;
@@ -192,6 +219,7 @@ function readForNeverRun(
         readScripts,
         knownFolders,
         names,
+        scriptsInPlainForm,
       },
       {
         onCode: (info) => {
@@ -215,18 +243,19 @@ function readForNeverRun(
     for (const prog of walked.programs) allPrograms.push(prog);
   }
 
-  const cmdCandidates = expandShellCommandCandidates(command, workspaceRoot, rawInput);
-  return { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, astUnread, leftOut, readScripts };
+  const cmdCandidates = expandShellCommandCandidates(command, workspaceRoot, rawInput, scriptsInPlainForm);
+  return { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, astUnread, leftOut, readScripts, scriptsInPlainForm };
 }
 
-function checkBuiltInNeverRun(read: NeverRunReading): string | undefined {
-  const { cmdCandidates, allPrograms, walkedByCwd, astUnread, readScripts } = read;
+/** With `onlyAsWritten` nothing is said of words that a value comes into. */
+function checkBuiltInNeverRun(read: NeverRunReading, onlyAsWritten = false): string | undefined {
+  const { cmdCandidates, allPrograms, walkedByCwd, astUnread, readScripts, scriptsInPlainForm } = read;
   if (cmdCandidates.length === 0 && allPrograms.length === 0) return undefined;
   for (const { cwd, programs, assignments } of walkedByCwd) {
-    if (hasCatastrophicRmInPrograms(programs, cwd, assignments) || cmdCandidates.some((c) => hasCatastrophicRm(c, cwd))) {
+    if (hasCatastrophicRmInPrograms(programs, cwd, assignments, onlyAsWritten) || cmdCandidates.some((c) => hasCatastrophicRm(c, cwd))) {
       return neverRunAtAll('deleting the whole system or your home folder');
     }
-    const catastrophicSysOp = hasCatastrophicSystemOpInPrograms(programs, cwd, assignments);
+    const catastrophicSysOp = hasCatastrophicSystemOpInPrograms(programs, cwd, assignments, onlyAsWritten);
     if (catastrophicSysOp) {
       return neverRunAtAll(catastrophicSysOp);
     }
@@ -259,14 +288,14 @@ function checkBuiltInNeverRun(read: NeverRunReading): string | undefined {
       }
       recoveredWalks.push(`${baseCwd}\0${trimmedSub}`);
       recoveryBudget -= 1;
-      const subWalked = walkShellCommand(trimmedSub, { cwd: baseCwd, readScripts });
+      const subWalked = walkShellCommand(trimmedSub, { cwd: baseCwd, readScripts, scriptsInPlainForm });
       if (
-        hasCatastrophicRmInPrograms(subWalked.programs, baseCwd, subWalked.assignments)
+        hasCatastrophicRmInPrograms(subWalked.programs, baseCwd, subWalked.assignments, onlyAsWritten)
         || hasCatastrophicRm(trimmedSub, baseCwd)
       ) {
         return neverRunAtAll('deleting the whole system or your home folder');
       }
-      const subSysOp = hasCatastrophicSystemOpInPrograms(subWalked.programs, baseCwd, subWalked.assignments);
+      const subSysOp = hasCatastrophicSystemOpInPrograms(subWalked.programs, baseCwd, subWalked.assignments, onlyAsWritten);
       if (subSysOp) {
         return neverRunAtAll(subSysOp);
       }
@@ -568,6 +597,8 @@ const LONGEST_SCRIPT = 4 * 1024 * 1024;
  */
 interface WithValues {
   readonly command: string;
+  /** What it could be by the values that come into it. It only counts where the command isn't read to its end. */
+  readonly atWorst: string | undefined;
   readonly startsIn: readonly string[];
   readonly readsScripts: boolean;
   /** Something in it can't be read as it is written. */
@@ -682,23 +713,38 @@ export function readToItsEnd({ command: others, folders, before }: LongCheck, me
 }
 
 /** What was found is looked at each time: where its paths lead can have changed. */
-function checkFound({ knownFolders }: WithValues, { found, isWhole }: CarriedOut, onWork?: (steps: number) => void): string | undefined {
+function checkFound(
+  { command, atWorst, knownFolders }: WithValues,
+  { found, isWhole, areScriptsWhole }: CarriedOut,
+  onWork?: (steps: number) => void,
+): string | undefined {
   const everything = neverRunAtAll('deleting the whole system or your home folder');
-  const check = (text: string, cwd: string): string | undefined => {
+  const check = (text: string, cwd: string, isUnfollowed: boolean): string | undefined => {
     onWork?.(text.length / CHARS_CHECKED_A_STEP);
     const plain = plainCommand(text, cwd);
-    return checkBuiltInNeverRun(readForNeverRun(plain, cwd, undefined, knownFolders))
+    const never = builtInNeverRun(plain, cwd, undefined, knownFolders);
+    return (isUnfollowed ? never.atWorst : never.builtIn)
       ?? (findDeletions({ commands: [text], inlineCode: [], cwd }).refused === everything ? everything : undefined);
   };
-  for (const { commands, cwd } of found) {
-    if (check(commands.join('\n'), cwd) === undefined) continue;
+  for (const { commands, cwd, isUnfollowed } of found) {
+    if (check(commands.join('\n'), cwd, isUnfollowed) === undefined) continue;
     // It has to be one of them by itself, not what two of them would come to in one text.
     for (const each of commands) {
-      const reason = check(each, cwd);
+      const reason = check(each, cwd, isUnfollowed);
       if (reason !== undefined) return reason;
     }
   }
-  return isWhole ? undefined : 'This command does too much to be checked to its end for what is never run. Do it in smaller parts.';
+  if (atWorst && !(isWhole && areScriptsWhole)) return atWorst;
+  return isWhole || !canDelete(command)
+    ? undefined
+    : 'This command does too much to be checked to its end for what is never run. Do it in smaller parts.';
+}
+
+/** Whether a command names a program that can do what is never run, or one that runs others, or runs one whose name isn't written there. */
+function canDelete(command: string): boolean {
+  const bare = command.replace(/["'\\]/g, '');
+  return /(?<![\w-])(?:rm|chmod|dd|find|mkfs|shred|wipefs|eval|xargs|source|base64|xxd|(?:ba|da|z|k|a|fi)?sh)(?![\w-])/.test(bare)
+    || /(?:^|[;&|({\n])\s*(?:[$`]|\.\s)/.test(bare);
 }
 
 const WHERE_YOU_SAID_SO: Readonly<Record<ApprovalScope, string>> = {
@@ -743,8 +789,7 @@ export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: 
       ...(warnings.length > 0 ? { warnings } : {}),
     };
   } catch (err) {
-    if (err instanceof WasStopped) return { action: 'deny', reason: WAS_STOPPED, decidedBy: 'rule' };
-    throw err;
+    return { action: 'deny', reason: notChecked(err), decidedBy: 'rule' };
   } finally {
     aside.end();
   }
@@ -1009,7 +1054,7 @@ async function decideByRules(
 
   // 0e. Product-reach probe: actions touching GoodVibes binaries or ~/.goodvibes state are not approved by a rule.
   //     Pass raw commands (never quote-stripped `cmdCandidates`) so `reachesProductPastGate`'s built-in AST walker preserves POSIX quoting boundaries.
-  const productReach = reachesProductPastGate({
+  const reachInput = {
     sessionId: req.sessionId,
     toolName: req.toolName,
     workspaceRoot: req.workspaceRoot,
@@ -1020,7 +1065,12 @@ async function decideByRules(
     goodvibesHomes: req.goodvibesHomes,
     knownFolders,
     ...(req.sandboxed !== undefined ? { sandboxed: req.sandboxed } : {}),
-  });
+  };
+  const atFirst = reachesProductPastGate(reachInput);
+  // Before that counts, a script is read like a typed command.
+  const productReach = atFirst.reachesProduct && hasShellCommands && req.mode !== 'plan'
+    ? reachesProductPastGate({ ...reachInput, scriptsInPlainForm: true })
+    : atFirst;
   if (productReach.reachesProduct) {
     const isNonOwner = req.turnInputParty?.party === 'other';
     const mustDeny = req.mode === 'plan' || isNonOwner;
@@ -1039,8 +1089,16 @@ async function decideByRules(
 
   // 1. Destructive command rail (applies BEFORE Plan mode too; yolo may override non-catastrophic commands).
   if (plainCandidates.length > 0 && !noticed) {
+    let withPlainScripts: readonly string[] | undefined;
+    const doesIt = (test: (command: string) => boolean): boolean => {
+      if (!plainCandidates.some(test)) return false;
+      withPlainScripts ??= req.mode === 'plan'
+        ? plainCandidates
+        : plainCommands.flatMap((c) => expandShellCommandCandidates(c, req.workspaceRoot, req.rawInput, true));
+      return withPlainScripts.some(test);
+    };
     for (const { test, label } of DESTRUCTIVE_COMMAND_PATTERNS) {
-      if (plainCandidates.some((c) => test(c))) {
+      if (doesIt(test)) {
         if (req.mode === 'yolo') {
           return { action: 'allow', reason: `Runs at YOLO (${label}).`, decidedBy: 'rule' };
         }
@@ -1221,7 +1279,7 @@ async function decideByRules(
           }, unrecoverable);
           if (answer) return answer;
         }
-        const catastrophicSysOp = hasCatastrophicSystemOpInPrograms(walked.programs, cwd, walked.assignments);
+        const catastrophicSysOp = hasCatastrophicSystemOpInPrograms(walked.programs, cwd, walked.assignments, true);
         if (catastrophicSysOp) {
           const answer = held({
             action: 'ask',

@@ -396,7 +396,6 @@ export interface DaemonMcpManager {
   readonly evictExternalDriverSessionsForMcpChange: () => Promise<void>;
   readonly connectAndPersistMcpServer: DaemonContext['connectAndPersistMcpServer'];
   readonly whenMcpServerIsUp: DaemonContext['whenMcpServerIsUp'];
-  readonly whenMcpServerRunsAgain: DaemonContext['whenMcpServerRunsAgain'];
   readonly reconnectMcpServer: DaemonContext['reconnectMcpServer'];
   /** Deletes the sign-in of a server and connects it again without one. */
   readonly signOutOfMcpServer: (id: string) => Promise<{ readonly afterCalls?: true | undefined }>;
@@ -578,6 +577,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   /** A server that is being started may take as long as it needs; only the wait for the next try has a limit. */
   const isBeingStarted = (id: string): boolean => mcpServerStates.get(id)?.isStarting === true && !isRunning(id);
 
+  /** Settles once a server that ended is up again, or a try to start it has failed. */
   const whenMcpServerRunsAgain = async (id: string, signal?: AbortSignal): Promise<void> => {
     const tooLong = AbortSignal.timeout(MCP_RESTART_WAIT_MS);
     await whenToolsReady([`mcp:${id}:`], signal ? AbortSignal.any([signal, tooLong]) : tooLong);
@@ -624,7 +624,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     const state = mcpServerStates.get(id);
     if (!state && !client && !loadSavedMcpServerRow(id)) return `The MCP server "${id}" was removed.`;
     const why = (state && needsText(state)) ?? state?.lastError ?? client?.endedBecause;
-    return `The MCP server "${id}" is not running${why ? `: ${why}` : ''}.`;
+    return `The MCP server "${id}" is not running${why ? `: ${why}` : ''}`.replace(/\.?$/, '.');
   };
 
   /** How many requests of calls run at a connection. It isn't given up for a change before they have ended. */
@@ -1732,7 +1732,6 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     evictExternalDriverSessionsForMcpChange,
     connectAndPersistMcpServer,
     whenMcpServerIsUp,
-    whenMcpServerRunsAgain,
     reconnectMcpServer,
     signOutOfMcpServer,
     useMcpServer,

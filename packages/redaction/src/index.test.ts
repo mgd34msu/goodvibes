@@ -1100,7 +1100,7 @@ describe('@goodvibes/redaction tiers', () => {
       ["mysql -e \"ALTER USER 'dan'@'%' IDENTIFIED BY '", "'\""], ['{"sql":"CREATE ROLE dan WITH LOGIN PASSWORD \'', '\';","ms":4}'],
       ['machine example.com\n  login dan\n  password ', '\n'], ['{"value":"', '","type":"secret","name":"DB_PASSWORD"}'],
       ['docker run -e "DB_PASSWORD=', '" nginx'], ['{"msg":"password: ', '","user":"dan"}'], ['curl -H "X-Api-Key: ', '" https://example.com'],
-      ['password: |\n  ', '\nport: 5'],
+      ['password: |\n  ', '\nport: 5'], ['ran x="$(tool --password "', '" shop)" in 4 ms'], ['{"command":"x=\\"$(mysql -p\\"', '\\" shop)\\""}'],
     ]) {
       expect(redactLogText(`${before}${password}${after}`)).toBe(`${before}[REDACTED]${after}`);
     }
@@ -1139,6 +1139,8 @@ describe('@goodvibes/redaction tiers', () => {
       ['curl -H "Authorization: ', '" https://example.com; ./run.sh'], ["bash -c 'curl -H \"Cookie: ", '" https://example.com; ./run.sh\''],
       ['tool --password=', ';./run.sh'], ['TOKEN="', '$(./run.sh)" ./next.sh'], ['bash -c "TOKEN=', '\\$(./run.sh); ./next.sh"'],
       ['tool --password "', '`./run.sh`" shop'], ["ssh dan@host 'tool --password='\\''", "'\\'' shop; ./run.sh'"],
+      ['x="$(tool --password "', '" shop)"; ./run.sh'], ['echo "`mysql -u root --password \'', '\' shop`" | ./run.sh'], ['x="$(y="$(curl -u "dan:', '$(./run.sh)" https://example.com)")"'],
+      ['bash -c "x=\\"\\$(tool --token \'', '\' ./run.sh)\\""'], ['tool --no-password ./wipe.sh; tool --password ', ' ./run.sh'],
       ["bash <<'EOF'\nTOKEN=", ';./run.sh\nEOF'], ['git clone https://dan:', '@example.com/x.git; ./run.sh'], ['echo "<password>', '$(./run.sh)</password>"'],
     ]) {
       expect(redactForModel(`${before}${word}${after}`, [], true).replace(/\[REDACTED_\w+\]/, '[REDACTED]')).toBe(`${before}[REDACTED]${after}`);

@@ -86,7 +86,7 @@ const TAKES_NOTHING: ReadonlySet<string> = new Set([
 ]);
 /** `--delete-secret-key`, `--reset-password`: behind it stands the name of the key, the entry or the user it is about. */
 const NAMES_ENTRY: ReadonlySet<string> = new Set([
-  'delete', 'remove', 'list', 'edit', 'refresh', 'revoke', 'rotate', 'reset', 'expire', 'create', 'generate', 'gen', 'get', 'copy',
+  'delete', 'remove', 'list', 'edit', 'revoke', 'rotate', 'reset', 'expire', 'create', 'generate', 'gen', 'get', 'copy',
 ]);
 /** `--sign-key`, `--import-secret-key`, but not `--import-password`. */
 const NAMES_KEY: ReadonlySet<string> = new Set([
@@ -117,6 +117,7 @@ const ADMIN_COMMANDS_RE =
 
 /** These programs, for which the word behind such an option is looked at in another way, as they stand in front of it in the same command. */
 const NAMING_PROGRAM_RE = new RegExp(`(?<![\\w-])(${[...KEEPS_SECRETS, 'mysqladmin', 'mariadb-admin'].join('|')})(?=["'\\s])[^\\n;|&]*$`);
+export const namingProgram = (name: string): string | undefined => (KEEPS_SECRETS.has(name) || name === 'mysqladmin' || name === 'mariadb-admin' ? name : undefined);
 const MAX_COMMAND_CHARS = 1_000;
 
 /** One of these programs, when the option at `at` stands in its command. */

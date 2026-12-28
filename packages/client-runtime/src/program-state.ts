@@ -1,4 +1,4 @@
-import { PROGRAM_NAMES } from '@goodvibes/contracts';
+import { DRIVER_IDS, PROGRAM_NAMES, type DriverId } from '@goodvibes/contracts';
 
 const NAMES: Readonly<Partial<Record<string, string>>> = { ...PROGRAM_NAMES, acp: 'ACP agent' };
 
@@ -38,6 +38,19 @@ export function stateInList(programs: readonly ProgramFound[], id: string, mayWo
 export function programInList(programs: readonly ProgramFound[], id: string, mayWorkElsewhere = false): string {
   const state = stateInList(programs, id, mayWorkElsewhere);
   return state === undefined ? nameOfProgram(id) : `${nameOfProgram(id)} (${state})`;
+}
+
+/** Whose name or id a typed text is. */
+export const programCalled = (typed: string): DriverId | undefined => {
+  const wanted = typed.trim().toLowerCase();
+  return DRIVER_IDS.find((id) => id === wanted || nameOfProgram(id).toLowerCase() === wanted);
+};
+
+/** Said when a chat has got this program. */
+export function chatNowUses(programs: readonly ProgramFound[], id: string): string {
+  const isAcp = id === 'acp';
+  const absent = `, ${isAcp ? 'and none is' : 'which is not'} installed on the computer of GoodVibes`;
+  return `This chat now uses ${isAcp ? 'an ACP agent' : nameOfProgram(id)}${isNotInstalled(programs, id) ? absent : ''}`;
 }
 
 /** Said when something is to begin with a program that isn't there. */

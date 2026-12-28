@@ -6,6 +6,7 @@ import {
   isUnknownMethod,
   limitedLine,
   nameOfProgram,
+  programInList,
   replyToStop,
   scopeText,
   SECRET_WANTED,
@@ -364,7 +365,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const splashLines = renderSplashAnsi(cols, {
       workingDir: folderOf(session.id),
       model: session.model ?? 'default',
-      provider: session.driverId,
+      provider: nameOfProgram(session.driverId),
       toolCount: liveToolCount,
       lastSessionId: prevSession?.id,
       version: CLI_VERSION,
@@ -1702,11 +1703,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             writeInline(`${PROGRAM_OVER_SSH}\n`);
             return null;
           }
+          await activeClient.refreshDrivers().catch(() => {});
+          const { drivers } = activeClient.getState();
           const dPicked = await invokePicker({
             title: 'Who Answers in This Chat',
             items: DRIVER_IDS.map((id) => ({
               id,
-              label: nameOfProgram(id),
+              label: programInList(drivers, id),
               category: 'Program',
               detail: id === 'native' ? 'GoodVibes answers itself, with the models of your providers' : 'Answers with its own account and models',
             })),

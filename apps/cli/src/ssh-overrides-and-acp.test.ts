@@ -982,7 +982,7 @@ describe('ssh overrides and acp', () => {
 
     await ctrl!.openWorkspaceModal('setup');
     const callsBeforeInvalid = calls.length;
-    // Type invalid suffix onto 'driver' ('native' -> 'nativeZZZ') and hit Ctrl+S
+    // Type invalid suffix onto 'driver' ('GoodVibes' -> 'GoodVibesZZZ') and hit Ctrl+S
     ctrl!.feedInput('ZZZ');
     ctrl!.feedInput('\x13'); // Ctrl+S
     await flushMicrotasks();
@@ -990,10 +990,10 @@ describe('ssh overrides and acp', () => {
     // Must NOT have called session.update, must stay open, and must display validation error!
     expect(calls.slice(callsBeforeInvalid).some((c) => c.method === 'session.update')).toBe(false);
     expect(getScreenText()).toContain('✦ Setup');
-    expect(getScreenText()).toContain('There is no program "nativeZZZ"');
+    expect(getScreenText()).toContain('There is no program "GoodVibesZZZ"');
 
     // Fix driver back to a valid driver ('codex') via backspace + typing, then trigger RPC failure
-    for (let i = 0; i < 9; i += 1) ctrl!.feedInput('\x7f');
+    for (let i = 0; i < 'GoodVibesZZZ'.length; i += 1) ctrl!.feedInput('\x7f');
     ctrl!.feedInput('codex');
     failSessionUpdate = true;
     ctrl!.feedInput('\x13'); // Ctrl+S

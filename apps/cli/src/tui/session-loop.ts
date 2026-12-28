@@ -5,6 +5,7 @@ import {
   limitedLine,
   loadConnections,
   loadDecisionModel,
+  nameOfProgram,
   providersWithoutList,
   whyNotDone,
   whyNotLoaded,
@@ -1124,6 +1125,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const isAway = (): boolean => tui.client.getState().connection !== 'connected';
 
   /** `before` is the same screen as it is open now. It stays until there is something to show in its place. */
+  /** For a window with the program of the chat, which shows how each one stands. */
+  const findPrograms = (): void => {
+    if (!tui.deps.sshActive) void tui.client.openDrivers().catch(() => {});
+  };
+
   const openWorkspaceModal = async (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions, before?: ActiveWorkspaceModal): Promise<void> => {
     const wasAway = isAway();
     const building = buildWorkspaceModal(kind, opts, before);
@@ -1756,6 +1762,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       };
       tui.activeWorkspaceModal = settings;
       if (isEverythingHere) showVersions(tui, { renderNow }, settings);
+      findPrograms();
       syncSpinner();
       renderNow();
       return;
@@ -2066,7 +2073,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     const fieldsByTopic: Record<OnboardingTopic, OnboardingField[]> = {
       model: [
-        { id: 'driver', label: 'Program', kind: 'text', description: 'Who answers in this chat. Space or Enter goes on to the next one.', value: cur.driverId },
+        { id: 'driver', label: 'Program', kind: 'text', description: 'Who answers in this chat. Space or Enter goes on to the next one.', value: nameOfProgram(cur.driverId) },
         { id: 'model', label: 'Model', kind: 'modelPicker', description: 'The model that answers. Type its name, or go through them with Space or Enter.', value: cur.model ?? 'auto' },
         { id: 'theme', label: 'Theme', kind: 'text', description: 'The colors of this app; "auto" takes those of your terminal. Space or Enter goes on to the next one.', value: tui.themeId },
       ],
@@ -2119,6 +2126,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     };
     tui.activeWorkspaceModal = setup;
     loadSetupModels(tui, setup, cur.driverId);
+    findPrograms();
     renderNow();
   };
 

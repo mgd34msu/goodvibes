@@ -623,7 +623,7 @@ export class GitHubForgeService {
       const data = (await readNeededJson(resp, maxBytes, 'GitHub')) as T;
       return { data, headers: resp.headers };
     } catch (err) {
-      if (init.method !== 'POST' || err instanceof RefusedError) throw err;
+      if (init.method !== 'POST' || init.onlyReads || err instanceof RefusedError) throw err;
       throw new Error(whyServiceFailed(err, true), { cause: err });
     }
   }

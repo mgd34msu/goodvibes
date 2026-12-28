@@ -64,7 +64,7 @@ import {
 import { doAtOnce, doInSteps, type Steps } from './pace.ts';
 import { withNamedGits } from './git-command.ts';
 import type { GitPush } from './git-reports.ts';
-import type { GitSettingsCopy } from './git-settings.ts';
+import { type GitSettingsCopy, SHOWN_AT } from './git-settings.ts';
 import { withKeptFolders } from './kept-folders.ts';
 import { closedInWorktree } from './kept-worktree.ts';
 import { tmpOnMac } from './mac-tmp.ts';
@@ -1342,6 +1342,7 @@ function wrapCommand(
       const helper = standIns ? mountHelper : null;
       const gitViews = helper?.canMake ? boundGitFolders.map(gitFolderView) : [];
       // There can be thousands of submodules, so none of them has a folder of the command's own in its place.
+      const hasMountedSubmodules = helper?.canMove === true && !helper.canMake && boundSubmodules.length > 0;
       const freeGits = helper?.canMove && !helper.canMake
         ? [...boundGitFolders.filter((git) => !replacedGits.includes(git)), ...boundSubmodules].map((git) => freeGitFolder(git, othersIn(git))) : [];
       // Git takes a worktree for left over when it doesn't find its files, and deletes what it keeps for it.
@@ -1415,7 +1416,8 @@ function wrapCommand(
           )), isOfSession && boundGitFolders.length + boundSubmodules.length > 0 ? (settings) => (settings.look() ? '' : 'again') : undefined)
         : undefined;
       const { mounts: gitSettings, folders: settingsFolders } = standIns?.showGitSettings(
-        helper && isOfSession ? [...boundGitFolders, ...boundSubmodules].map(({ path }) => path) : [], isOfSession && questions !== undefined && withSubmodules.size > 0,
+        helper && isOfSession ? boundGitFolders : [], helper && isOfSession ? boundSubmodules : [],
+        isOfSession && questions !== undefined && (withSubmodules.size > 0 || hasMountedSubmodules),
       )
         ?? { mounts: [], folders: undefined };
       const replacedFiles = new Set(gitSettings.map(({ path }) => path));
@@ -1487,11 +1489,19 @@ function wrapCommand(
             // Until the command ends it can only read a new one: which folders are in it and what has to be closed isn't known.
             ...(helper.canMake ? boundGitFolders.flatMap(({ path }) => withRoot({ path, isReadable: true })) : []),
             ...replacedGits.flatMap((git) => closedByMounts(git).flatMap((path) => withRoot({ path, isReadable: true }, git.path))),
-            ...freeGits.flatMap(({ path, fixed }) => [{ path, isReadable: true, isFree: true }, ...fixed.map((one) => ({ path: one, isReadable: true }))].flatMap((one) => withRoot(one, path))),
-          ].filter(({ path }) => pathEntryLstat(path))
+          ].filter(({ path }) => pathEntryLstat(path)).concat(
+            // Those are there.
+            freeGits.flatMap(({ path, fixed }) => [{ path, isReadable: true, isFree: true }, ...fixed.map((one) => ({ path: one, isReadable: true }))].flatMap((one) => withRoot(one, path))),
+          )
         : [];
       const missing = freeGits.flatMap((git) => git.missing.flatMap((path) => withRoot({ path }, git.path)));
-      const list = helperList(helper ? mounts : [], closedFolders, watched, sharedCovers, helper?.canMove ? missing : [], helper?.canMake);
+      const list = helperList(
+        helper ? mounts : [], closedFolders, watched, sharedCovers, helper?.canMove ? missing : [], helper?.canMake,
+        !hasMountedSubmodules ? [] : [
+          ...[...new Set(boundSubmodules.map(({ project }) => join(project, 'modules')))].map((path) => ({ source: path, path })),
+          ...gitSettings.filter(({ path }) => path === SHOWN_AT),
+        ],
+      );
       const hasShell = Boolean(options.hasOwnTerminal || (helper?.language === 'bun' && standIns));
       const command = [...(closedGit ? withFirst(CLOSED_GIT_AT) : []), ...before, ...startOfCommand];
       const inSandbox = hasShell ? behindShell(command, Boolean(options.hasOwnTerminal)) : command;
@@ -1505,7 +1515,8 @@ function wrapCommand(
             ? {
                 finish: function* () {
                   if (worktrees && !check && !options.noOtherPrograms) openWorktrees(worktrees.folders, worktrees.rights);
-                  return [...(standIns ? yield* standIns.finishInSteps() : check?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(ownSettings?.release() ?? [])];
+                  const notes = standIns ? yield* standIns.finishInSteps() : check?.finish() ?? [];
+                  return [...notes, ...(lfsHooks?.((git) => check?.hasSeenChange(git) !== false) ?? []), ...(ownSettings?.release() ?? [])];
                 },
                 keepFor: (pid: number) => standIns?.keepFor(pid),
               }
@@ -1561,8 +1572,8 @@ function wrapCommand(
     const withClosedTrees = new Set(closedTrees.map((folder) => dirname(folder)));
     const isApart = (git: Submodule): boolean => withClosedTrees.has(worktreesOf(git));
     /** With the submodules that aren't open like all others. */
-    const repositories: readonly GitFolder[] = [...gitFolders, ...submodules.filter(isApart)];
-    const together = submodules.filter((git) => !isApart(git));
+    const repositories: readonly GitFolder[] = withClosedTrees.size === 0 ? gitFolders : [...gitFolders, ...submodules.filter(isApart)];
+    const together = withClosedTrees.size === 0 ? submodules : submodules.filter((git) => !isApart(git));
     const hasSecondFolders = (isOfSession || isAlone) && !options.noOtherPrograms;
     const writableGitFolders = hasSecondFolders ? repositories.filter((git) => git.writable) : [];
     const withSubmodules = hasHelper ? gitFolders.filter((git) => git.submoduleAt) : [];
@@ -1575,7 +1586,7 @@ function wrapCommand(
     const decided = hasHelper && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable).map(worktreesOf) : [];
     const rightsBefore = rightsOfWorktrees(decided);
     if (decided.length > 0) gitCopies?.noteWorktreeRights(decided, rightsBefore);
-    const gitSettings = hasHelper ? gitCopies?.copyGitSettings(writableGitFolders.map((git) => git.path)) : undefined;
+    const gitSettings = hasHelper ? gitCopies?.copyGitSettings(writableGitFolders) : undefined;
     const questions = gitCopies?.answerAbout(
       withSubmodules, isOfSession, unlessClosed((git, settings) => submoduleLines(git, settings?.folder)),
       withSubmodules.length > 0 || gitSettings?.size ? (settings) => settings.lookAndPutRealFirst() : undefined,
@@ -1616,7 +1627,8 @@ function wrapCommand(
         ? {
             finish: function* (): Steps<readonly string[]> {
               openWorktrees(decided, rightsBefore);
-              return [...(gitCopies ? yield* gitCopies.finishInSteps() : check?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(ownSettings?.release() ?? []), ...(shared ? noteOnTaken(shared) : [])];
+              const notes = gitCopies ? yield* gitCopies.finishInSteps() : check?.finish() ?? [];
+              return [...notes, ...(lfsHooks?.((git) => check?.hasSeenChange(git) !== false) ?? []), ...(ownSettings?.release() ?? []), ...(shared ? noteOnTaken(shared) : [])];
             },
           }
         : {}),

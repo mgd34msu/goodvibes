@@ -38,7 +38,7 @@ import type { FoldersNotToChange } from './refused-changes.ts';
 import { toolPlaces } from './run-later.ts';
 import { rulesInFile } from './seatbelt-start.ts';
 import { openSockets, showWay, type SharedTmp } from './session-folder.ts';
-import { closedIn, closedNamesIn, type GitFolder, type Submodule, worktreesOf } from './worktree-git.ts';
+import { closedIn, closedNamesIn, type GitFolder, oncePerList, type Submodule, thoseIn, worktreesOf } from './worktree-git.ts';
 
 /** Linux takes no single argument of 128 KiB or more. */
 const MAX_CONFIG_BYTES = 128 * 1024;
@@ -300,7 +300,7 @@ function openInside(git: Submodule): OpenInside {
 }
 
 /** The same for all of them. A repository can have thousands, so those that lie in one folder and hold the same are named together. */
-function openInAll(submodules: readonly Submodule[]): readonly (OpenInside & { readonly at: string; readonly names: readonly string[] })[] {
+const openInAll = oncePerList((submodules): readonly (OpenInside & { readonly at: string; readonly names: readonly string[] })[] => {
   const groups = new Map<string, OpenInside & { readonly at: string; readonly names: string[] }>();
   for (const git of submodules) {
     const [at, open] = [dirname(git.path), openInside(git)];
@@ -310,7 +310,7 @@ function openInAll(submodules: readonly Submodule[]): readonly (OpenInside & { r
     else groups.set(key, { at, names: [basename(git.path)], ...open });
   }
   return [...groups.values()];
-}
+});
 
 /** For `GitSteps`: what is closed in the Git folder of a submodule, and what isn't. `hasWorktrees`: its folder for these was there when the command started. */
 export function rightsInSubmodule(git: Submodule, hasWorktrees: boolean): LandlockRights {
@@ -818,7 +818,7 @@ export function buildLandlockWrappedCommand(
   const isOpen = remembered((path) => isSafeLandlockExtra(path, true));
   const inside = {
     ofCommand: later && later.names.length > 0 ? [{ at: later.dir, names: later.names }] : [],
-    ofSubmodules: openInAll((options.submodules ?? []).filter(({ project, path }) => isOpen(project) || isOpen(path))),
+    ofSubmodules: openInAll(thoseIn(options.submodules ?? [], isOpen)),
   };
   const takesLibrary = TAKES_LIBRARY.test(basename([...(options.before ?? []), ...effectiveArgv][0] ?? ''));
   const canReadAll = (folder: string): boolean => isInOneOf(folder, roSet) || isInOneOf(folder, rwSet);

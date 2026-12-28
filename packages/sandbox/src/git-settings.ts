@@ -12,6 +12,7 @@ import {
   symlinkSync,
   writeFileSync,
   type BigIntStats,
+  type Stats,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
@@ -24,6 +25,7 @@ import { openFolder, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from
 import { ASIDE } from './mount-helper.ts';
 import type { Mount } from './mounts.ts';
 import { FolderRights, giveBackMode, openForOwner, OWNER, removeIfPossible } from './rights.ts';
+import { isUnchanged, settledStats, type Submodule } from './worktree-git.ts';
 
 /**
  * Git's settings of a repository, for a command that may use it but not set it up: the one of its worktree, for example.
@@ -321,6 +323,8 @@ export class GitSettingsCopy {
   /** Those of them that a program may have taken out of the copy because it didn't see them (see `lookAndPutRealFirst`). */
   private unseen: readonly string[] = [];
   private isShown = false;
+  /** For those of a submodule: what was known about the files and the folder when the copy was last found right. */
+  private then: { readonly submodule: Submodule; readonly real: Stats; readonly folder: Stats; readonly copy: Stats } | undefined;
   /** The permissions of the real file before the command. */
   private mode: number | undefined;
   /** The same of the folders on the way to it. */
@@ -354,20 +358,36 @@ export class GitSettingsCopy {
     });
   }
 
-  /** Makes the copy for the next command, or leaves the one of the last command if it is still right. `rights` can be for several. */
-  prepare(rights = new FolderRights()): boolean {
+  /**
+   * Makes the copy for the next command, or leaves the one of the last command if it is still right. `rights` can be for several.
+   * `submodule`: that of these settings. It is described anew as soon as anybody has changed them.
+   */
+  prepare(rights = new FolderRights(), submodule?: Submodule): boolean {
     this.isShown = false;
+    this.rights = rights;
+    if (submodule && this.then?.submodule === submodule && this.isUntouched()) return this.isShown = true;
+    this.then = undefined;
     try {
       this.mode = lstatSync(this.file).mode & 0o7777;
-      this.rights = rights;
       this.rights.note(dirname(this.file));
       if (!this.isRight()) this.write();
+      const [real, folder, copy] = submodule ? [this.file, this.folder, this.copy].map(settledStats) : [];
+      if (submodule && real && folder && copy) this.then = { submodule, real, folder, copy };
     } catch {
       this.remove();
       return false;
     }
-    this.isShown = true;
-    return true;
+    return this.isShown = true;
+  }
+
+  /** Whether nobody has changed the copy of a submodule's settings since `then`. There can be thousands, so this looks at as little as it can. */
+  private isUntouched(): boolean {
+    if (!this.then || this.refused.length > 0 || this.locked.size > 0) return false;
+    try {
+      return isUnchanged(lstatSync(this.folder), this.then.folder) && isUnchanged(lstatSync(this.copy), this.then.copy);
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -443,6 +463,7 @@ export class GitSettingsCopy {
   look(): boolean {
     if (!this.isShown) return true;
     try {
+      if (this.isUntouched() && this.then && isUnchanged(lstatSync(this.file), this.then.real)) return true;
       for (const file of this.locked) this.unlock(file);
       this.save();
       this.refresh();
@@ -532,7 +553,7 @@ export class GitSettingsCopy {
 
   /** Saves the rest once the command has ended. Returns what was not saved. */
   finish(): readonly string[] {
-    if (!this.isShown) return [];
+    if (!this.isShown || this.isUntouched()) return [];
     const notes: string[] = [];
     try {
       // The command can have closed them to itself.

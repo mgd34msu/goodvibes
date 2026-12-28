@@ -343,7 +343,10 @@ const watchedParts = (watched: readonly WatchedFolder[], canMake = true): readon
 export const submoduleText = (watched: readonly WatchedFolder[], mounts: readonly Mount[]): string =>
   listText([...watchedParts(watched), ...mounts.flatMap(({ kind, source, path }) => [kind, real(source), path])]);
 
-/** What to put in the helper's list. The `closed` mounts become read-only in the end. `missing` isn't there, and is deleted at once if the command makes it. */
+/**
+ * What to put in the helper's list. The `closed` mounts become read-only in the end. `missing` isn't there, and is deleted at once if the command makes it.
+ * `trees`: read-only folders into which thousands of others can go. All that goes into one is told together.
+ */
 export function helperList(
   mounts: readonly Mount[],
   closed: readonly string[],
@@ -351,6 +354,7 @@ export function helperList(
   shared: readonly SharedCover[] = [],
   missing: ReadonlyArray<Pick<SharedCover, 'path' | 'root'>> = [],
   canMake = true,
+  trees: ReadonlyArray<Pick<Mount, 'source' | 'path'>> = [],
 ): HelperList {
   const toClose = new Set(closed);
   const aboveOthers = new Set<string>();
@@ -363,10 +367,24 @@ export function helperList(
   }
   // What goes into a folder of the command's own is told by name, and all of it together: the helper opens that folder and the real
   // one only once. The mounts come by depth, so the folder itself is there by then. Not among them are others of these folders.
-  const own = new Map(watched.flatMap(({ seenAt, target, standIn }) => (standIn ? [[seenAt, { target, entries: [] as string[] }] as const] : [])));
+  // The same goes for Git folders that the command writes to itself, as there can be thousands.
+  const own = new Map(watched.flatMap(({ seenAt, target, standIn, isFree = false }) => (standIn || isFree ? [[seenAt, { target, isFree, entries: [] as string[] }] as const] : [])));
   const standIns = new Set(watched.flatMap(({ standIn }) => standIn?.path ?? []));
-  const steps: (string | readonly string[])[] = [];
+  type Step = string | readonly string[];
+  const all: (string | readonly Step[])[] = [];
+  const inTrees = new Map<string, Step[]>();
+  const stepsFor = (path: string): { push(...steps: Step[]): unknown } => {
+    const tree = trees.find((one) => path.startsWith(`${one.path}/`));
+    if (!tree) return all;
+    let steps = inTrees.get(tree.path);
+    if (!steps) {
+      inTrees.set(tree.path, steps = []);
+      all.push(`tree\0${real(tree.source)}\0${tree.path}\0`, steps, 'end\0\0\0');
+    }
+    return steps;
+  };
   for (const { kind, source, path } of mounts) {
+    const steps = stepsFor(path);
     if (kind === 'symlink') {
       steps.push(`${kind}\0${source}\0${path}\0`);
       continue;
@@ -377,7 +395,7 @@ export function helperList(
     const from = isEmpty ? EMPTY_FOLDER : source === '/dev/null' ? CLOSED_FILE : kind === 'tmpfs' ? source : real(source);
     const above = path.slice(0, path.lastIndexOf('/'));
     const folder = own.get(above);
-    if (folder === undefined || how === 'tmpfs' || how === 'link' || standIns.has(source)) {
+    if (folder === undefined || how === 'tmpfs' || (how === 'link' && !folder.isFree) || standIns.has(source)) {
       steps.push(`${how}\0${from}\0${path}\0`);
       continue;
     }
@@ -396,7 +414,7 @@ export function helperList(
     ...missing.flatMap(({ path, root }) => ['missing', root, path]),
   ]);
   const last = listText([...toClose].flatMap((path) => ['closed', '', path]));
-  return { text: `${first}${listText(['devices', '', '', ...system])}${steps.flat().join('')}${last}`, watching: Buffer.byteLength(first) };
+  return { text: `${first}${listText(['devices', '', '', ...system])}${all.flat(2).join('')}${last}`, watching: Buffer.byteLength(first) };
 }
 
 /**

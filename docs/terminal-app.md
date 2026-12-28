@@ -84,6 +84,7 @@ The menu also opens **Purchases**, which shows [what the agent buys](autonomy-an
 - **Measurements**: Send how long replies and tools took and how many tokens they used to a program of yours that takes OpenTelemetry, with its address and key, or save them as a file.
 - **Cut Off or Not Delivered**: Replies, messages, notifications and other things that a restart cut off, or that failed at every try. Read what happened, have it done again, or leave it.
 - **Copied Installation**: Only in a copy of an installation that goes on (`goodvibes backup import --mode clone`). Stop the schedules, watches and chat listeners that came with the copy on this computer, or let them run on both.
+- **Keys and Passwords**: The names of what GoodVibes keeps encrypted. Store a key, with the address of the server it is for when that service can run on a server of your own, enter another one in its place, or delete it. Typing finds one by its name.
 - **Speech Services**: What writes down speech and reads answers aloud in the web app. Enter the key of a service, choose the one that reads, and name its voice.
 
 ### More Slash Commands

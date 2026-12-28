@@ -75,6 +75,8 @@ import {
 import {
   createWorktree,
   findGitRepoRoot,
+  hasFirstCommit,
+  NEEDS_FIRST_COMMIT,
   removeManagedWorktree,
 } from '@goodvibes/vcs-git';
 import {
@@ -530,7 +532,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           whyNoWorktree = err instanceof Error ? err.message : String(err);
           return null;
         });
-        if (resolvedRepoRoot) {
+        // When Git can't be asked, making the worktree says why.
+        const hasFiles = resolvedRepoRoot !== null
+          && await hasFirstCommit(resolvedRepoRoot, { requireOsContainment: () => policy.requiresOsContainment() }).catch(() => true);
+        if (resolvedRepoRoot && !hasFiles) {
+          // One that nobody asked for shares the folder of the project, so that the agent finds the files.
+          if (req.worktree === true) throw new Error(NEEDS_FIRST_COMMIT);
+        } else if (resolvedRepoRoot) {
           let canonProjectPath = resolve(project.path);
           try { canonProjectPath = realpathSync(canonProjectPath); } catch { /* ignore */ }
           let canonRepoRoot = resolve(resolvedRepoRoot);
@@ -561,7 +569,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             if (req.worktree === true) {
               throw err;
             }
-            // Best-effort isolation for implicit concurrent subagents if repo has no commits yet
+            // One that nobody asked for shares the folder of the project then.
           }
         } else if (req.worktree === true) {
           worktreeWarning = `Worktree isolation was requested, but the subagent is sharing the workspace folder: ${whyNoWorktree}`;

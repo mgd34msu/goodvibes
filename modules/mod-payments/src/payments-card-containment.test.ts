@@ -362,7 +362,7 @@ describe('mod-payments', () => {
     mgr.transitionWindow(w1.id, 'awaiting_security_code', 'Need CVV');
     await expect(
       mgr.offerOwnerReply({ replyText: TEST_CVV, transport: 'paired-channel' }),
-    ).rejects.toThrow(/local-cli or local-webui/i);
+    ).rejects.toThrow('not taken from a paired device');
     expect(cardStore.readForFill('pay_1')?.securityCode).toBeUndefined();
 
     const cvvReply = await mgr.offerOwnerReply({ replyText: TEST_CVV, transport: 'local-cli' });
@@ -7433,7 +7433,7 @@ describe('mod-payments', () => {
           profileId: prof.id,
           securityCode: TEST_CVV,
         }),
-      ).rejects.toThrow(/untrusted transport "paired-channel"/i);
+      ).rejects.toThrow('not taken from a paired device');
 
       transport = 'remote-unpaired';
       await expect(
@@ -7442,7 +7442,7 @@ describe('mod-payments', () => {
           profileId: prof.id,
           securityCode: TEST_CVV,
         }),
-      ).rejects.toThrow(/untrusted transport "remote-unpaired"/i);
+      ).rejects.toThrow('not taken from another computer');
 
       // On this machine the CVV is taken for the stored card, whatever session is open
       transport = 'local-cli';

@@ -256,20 +256,25 @@ function wayTo(url: string): RouteKind {
   return kind === 'loopback' ? 'ssh' : kind;
 }
 
-/** What a host in the form is reached over, as far as it can be told by now. */
-export const reachedOver = ({ url, relayUrl, routeTier }: TypedHost): RouteKind | undefined =>
-  routeTier ?? (url.trim() ? wayTo(url.trim()) : relayUrl.trim() ? 'relay' : undefined);
+/** What a host in the form is reached over by its address, as far as it can be told by now. */
+export const wayByAddress = ({ url, relayUrl }: Pick<TypedHost, 'url' | 'relayUrl'>): RouteKind | undefined =>
+  url.trim() ? wayTo(url.trim()) : relayUrl.trim() ? 'relay' : undefined;
 
-/** A host the way it is changed in the form. */
-export const typedHostOf = (host: SavedHost): TypedHost => ({
-  id: host.id,
-  label: host.label,
-  url: isOverRelayOnly(host) ? '' : host.url,
-  relayUrl: host.relayUrl ?? '',
-  routeTier: host.routeTier,
-  isDefault: host.isDefault === true,
-  pairingCode: '',
-});
+/** What a host in the form is reached over, as far as it can be told by now. */
+export const reachedOver = (typed: TypedHost): RouteKind | undefined => typed.routeTier ?? wayByAddress(typed);
+
+/** A host the way it is changed in the form. What it is reached over follows a new address, unless another way was chosen. */
+export function typedHostOf(host: SavedHost): TypedHost {
+  const where = { url: isOverRelayOnly(host) ? '' : host.url, relayUrl: host.relayUrl ?? '' };
+  return {
+    id: host.id,
+    label: host.label,
+    ...where,
+    routeTier: host.routeTier === wayByAddress(where) ? undefined : host.routeTier,
+    isDefault: host.isDefault === true,
+    pairingCode: '',
+  };
+}
 
 /** What a way to a host is called on the screen. */
 export function formatRouteTierBadge(tier: RouteKind): string {

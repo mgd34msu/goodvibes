@@ -8,6 +8,7 @@ import {
   normalizeDaemonWsUrl,
   reachedOver,
   typedHostOf,
+  wayByAddress,
 } from '@goodvibes/client-runtime/hosts';
 import {
   loadSavedHostProfiles,
@@ -340,7 +341,9 @@ export function handleHostsModalKey(
       const isBack = nav === 'move-left';
       const over = reachedOver(wm.form);
       const idx = over ? HOST_ROUTE_TIERS.indexOf(over) : isBack ? 0 : -1;
-      wm.form = { ...wm.form, routeTier: HOST_ROUTE_TIERS[(idx + (isBack ? HOST_ROUTE_TIERS.length - 1 : 1)) % HOST_ROUTE_TIERS.length]! };
+      const chosen = HOST_ROUTE_TIERS[(idx + (isBack ? HOST_ROUTE_TIERS.length - 1 : 1)) % HOST_ROUTE_TIERS.length]!;
+      // With the one the address tells, it follows the address again.
+      wm.form = { ...wm.form, routeTier: chosen === wayByAddress(wm.form) ? undefined : chosen };
       actions.renderNow();
       return;
     }

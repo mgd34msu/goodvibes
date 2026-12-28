@@ -10,6 +10,9 @@ export const isSameName = (one: string, other: string): boolean => keyOf(one) ==
 /** Whether something was called `first` at first: it still is, or has a number after it because another thing had that name. */
 export const isCalledAfter = (first: string, name: string): boolean => name === first || NUMBERED.exec(name.trim())?.[1] === first;
 
+/** For a list that is sorted by name: `laptop 2` stands before `laptop 10`. */
+export const { compare: compareNames } = new Intl.Collator(undefined, { numeric: true });
+
 function firstFree(name: string, taken: ReadonlySet<string>): string {
   const [, base = name, number = '1'] = NUMBERED.exec(name.trim()) ?? [];
   let own = name;

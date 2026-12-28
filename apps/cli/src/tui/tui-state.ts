@@ -2141,7 +2141,7 @@ function waitRows(s: TuiSessionState, { theme, cols }: TurnTreePaintContext): re
   const wait = openWait(s);
   if (!wait) return [];
   const rowsOf = offeredRows({ replyId: wait.suspensionId, reason: waitText(wait) }, { theme, isPlain: s.deps.noColor, cols });
-  return [...rowsOf('Go on now', 'go-on'), ...rowsOf(howToChoose(1, keyOfAction(s.keybindings, 'work-tree.focus', 'Alt+Up')))];
+  return [...rowsOf('Go on now', 'go-on'), ...rowsOf(howToChoose(1, keyOfAction(s.keybindings, 'work-tree.focus', `${ALT_KEY}+Up`)))];
 }
 
 function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows: readonly TranscriptRow[]; readonly hiding: readonly HidingGroup[] } {

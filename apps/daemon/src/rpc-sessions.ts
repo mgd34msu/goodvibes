@@ -11,7 +11,6 @@ import {
   autonomyLevelToPermissionMode,
   CHAT_IS_CLOSED,
   DriverIdSchema,
-  failureInWords,
   foldedSearchTerms,
   foldSearchText,
   HandoffSecurityStateSchema,
@@ -69,6 +68,7 @@ import {
 } from '@goodvibes/driver-native';
 import { redactExportInSteps } from '@goodvibes/redaction';
 import { assertWithinWorkspace, doInSteps, resolveSafeServiceDestination, rest } from '@goodvibes/sandbox';
+import { toolTextForPeople } from '@goodvibes/tools-core';
 import {
   inspectWorktreeSafety,
   resolveCheckpointFolders,
@@ -1097,7 +1097,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         {
           outputs: sink.getToolOutputs(p.sessionId, p.turnId, p.callIds).map(({ callId, text }) => ({
             callId,
-            text: /^(?:Error: [^\n]{0,100}\n)?\[subagent \S{1,100} status=failed\]\n/.test(text) ? failureInWords(text) : text,
+            text: toolTextForPeople(text),
           })),
         },
         requestPrincipalStorage.getStore(),

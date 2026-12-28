@@ -156,8 +156,8 @@ export interface ContractAttemptSessions {
   /** Settles once the daemon has started. */
   readonly ready: () => Promise<void>;
   readonly state: (sessionId: string) => AttemptSessionState;
-  /** Lets a session go on with what a restart interrupted. */
-  readonly goOn: (sessionId: string) => void;
+  /** Lets a session go on with what a restart interrupted, or gives the reason why it doesn't. */
+  readonly goOn: (sessionId: string) => string | undefined;
   readonly isPaused: (sessionId: string) => boolean;
   /** The session whose agent started this one: as a subagent, or for a step of a workflow. */
   readonly startedBy: (sessionId: string) => string | undefined;

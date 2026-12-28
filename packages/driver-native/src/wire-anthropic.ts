@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import type { ReasoningEffort } from '@goodvibes/contracts';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { hasRoom, KeptInMemory, Pace, sizeText, TooLargeError } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
@@ -19,10 +18,10 @@ import {
   type CacheStrategyConfig,
 } from './prompt-cache.ts';
 import { endOfAnswer } from './answer-end.ts';
-import { budgetFor, isLevelRefused, nearestLevel, NO_THINKING, type ListedThinking, type ThinkingLevel } from './listed-thinking.ts';
+import { budgetFor, isLevelRefused, nearestLevel, NO_THINKING, type AskedLevel, type ListedThinking, type ThinkingLevel } from './listed-thinking.ts';
 import { brokenOffAnswer, providerName, refusedInProject, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
-import { isWishRefused, shorter, wishFor, type WishedFields } from './wished-fields.ts';
+import { SentSampling, shorter, type WishedFields } from './wished-fields.ts';
 import {
   asRecord,
   classifyResponseStream,
@@ -315,7 +314,7 @@ const UNLISTED_THINKING: ListedThinking = { canThink: true, canBeOff: true, leve
 
 export function resolveAnthropicReasoningParams(
   model: string,
-  reasoningEffort?: ReasoningEffort,
+  reasoningEffort?: AskedLevel,
   options?: {
     readonly maxTokensOverride?: number | undefined;
     readonly customProviderIds?: ReadonlySet<string> | undefined;
@@ -482,17 +481,18 @@ export async function callAnthropic(...request: Parameters<typeof askAnthropic>)
   const [endpoint, model, messages, tools, callbacks, signal, fetchImpl, effort, retryOpts, options, secrets] = request;
   const name = `${endpoint.baseUrl} ${stripProviderPrefix(model, options?.customProviderIds)}`;
   let isWithoutThinking = options?.isWithoutThinking;
+  const { wished } = options ?? {};
+  // Claude knows no temperature above 1.
+  const sampling = new SentSampling(name, { ...wished, temperature: wished?.temperature && Math.min(1, wished.temperature) }, { temperature: 'temperature', topP: 'top_p' });
   for (;;) {
     const maxOutputTokens = Math.min(options?.maxOutputTokens ?? UNLISTED_MAX_OUTPUT, MOST_OUTPUT.get(name) ?? Number.POSITIVE_INFINITY);
     const thinking = WITHOUT_LEVEL.has(name) ? NO_THINKING : options?.thinking;
-    // Claude knows none above 1.
-    const temperature = wishFor(name, 'temperature', options?.wished?.temperature && Math.min(1, options.wished.temperature));
     try {
       return await askAnthropic(endpoint, model, messages, tools, callbacks, signal, fetchImpl, effort, retryOpts,
-        { ...options, isWithoutThinking, maxOutputTokens, thinking, temperature }, secrets);
+        { ...options, isWithoutThinking, maxOutputTokens, thinking, sampling: sampling.fields() }, secrets);
     } catch (error) {
       const most = mostOutputSaid(error);
-      if (isWishRefused(error, name, 'temperature', temperature)) {
+      if (sampling.isRefused(error)) {
         // The next one goes without.
       } else if (isThinkingRefused(error) && !isWithoutThinking && signedBlocks(messages) > 0) {
         isWithoutThinking = true;
@@ -516,7 +516,7 @@ async function askAnthropic(
   callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
   signal: AbortSignal,
   fetchImpl: FetchLike,
-  reasoningEffort?: ReasoningEffort,
+  reasoningEffort?: AskedLevel,
   retryOpts: { readonly maxRetries: number; readonly baseDelayMs: number; readonly canRetry?: (() => boolean) | undefined } = { maxRetries: 2, baseDelayMs: 250 },
   cacheOpts?: {
     readonly config?: CacheStrategyConfig | undefined;
@@ -528,9 +528,9 @@ async function askAnthropic(
     /** How much the model can answer, and how it thinks, as the model list has it. */
     readonly maxOutputTokens?: number | undefined;
     readonly thinking?: ListedThinking | undefined;
-    /** What a program asks for with the request, and the temperature of it that this model takes. */
+    /** What a program asks for with the request, and the fields for how the words are picked that this model takes. */
     readonly wished?: WishedFields | undefined;
-    readonly temperature?: number | undefined;
+    readonly sampling?: Readonly<Record<string, number | undefined>> | undefined;
     /** None of the thinking in the messages goes along. */
     readonly isWithoutThinking?: boolean | undefined;
     /** The thinking in the messages is of no use any more. */
@@ -621,8 +621,8 @@ async function askAnthropic(
     ...(thinkingBudget > 0 ? { thinking: { type: 'enabled', budget_tokens: thinkingBudget } } : {}),
     ...(isOff ? { thinking: { type: 'disabled' } } : {}),
     ...(outputEffort ? { output_config: { effort: outputEffort } } : {}),
-    // None is taken together with thinking.
-    ...(isAdaptive || thinkingBudget > 0 ? {} : { temperature: cacheOpts?.temperature }),
+    // None of them is taken together with thinking.
+    ...(isAdaptive || thinkingBudget > 0 ? {} : cacheOpts?.sampling),
   };
 
   const base = endpoint.baseUrl.replace(/\/$/, '');

@@ -1704,7 +1704,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const refusal = isHeld ? undefined : programAccounts.refusal(program, ctx.session.projectId);
           if (refusal) throw new Error(refusal);
           const accountSettings = programAccounts.startNow(program)?.fingerprint;
-          const reasoning = ov?.reasoningEffort
+          // A program that asks for the reply can say how much thinking it wants for it.
+          const reasoning = daemon.askedReplies.get(ctx.userMessageId)?.wishes.effort
+            ?? ov?.reasoningEffort
             ?? chosen.reasoningEffort
             ?? sink.getSetting<string | undefined>(effortSettingKey(driver.id, acpAgentId), undefined)
             ?? sink.getSetting<string | undefined>('model.reasoningEffort', undefined);

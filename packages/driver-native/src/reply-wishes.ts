@@ -1,7 +1,8 @@
 /** What a program asks of a whole reply: where it ends, how long and in which form it is, and how many of it there are. */
 import { firstChars } from '@goodvibes/contracts';
 import { inForm, type AnswerForm } from './answer-form.ts';
-import type { WishedFields } from './wished-fields.ts';
+import type { AskedLevel } from './listed-thinking.ts';
+import type { Sampling, WishedFields } from './wished-fields.ts';
 import { deduplicateToolCallIds, isTruncatedStopReason, type ConversationMessage, type ParsedLlmResponse } from './wire-shared.ts';
 
 export interface ReplyWishes {
@@ -9,7 +10,9 @@ export interface ReplyWishes {
   readonly stop?: readonly string[] | undefined;
   /** The most tokens of its text. What the model writes for its work with tools doesn't count: that can be long before the first word of the answer. */
   readonly longest?: number | undefined;
-  readonly temperature?: number | undefined;
+  readonly sampling?: Sampling | undefined;
+  /** How much the model is to think for this reply, in place of what is set for the chat. */
+  readonly effort?: AskedLevel | undefined;
   readonly form?: AnswerForm | undefined;
   /** How many answers there are to be. The work before the answer is done once. */
   readonly answers?: number | undefined;
@@ -107,10 +110,8 @@ export class WishKeeper {
   /** Sends a request and ends it where the answer is to end. */
   async ask(signal: AbortSignal, callbacks: ModelCallbacks, request: AskModel): Promise<ParsedLlmResponse> {
     const { left } = this;
-    const { temperature } = this.wishes;
-    if (left === undefined && this.#stop.length === 0) {
-      return request(signal, callbacks, temperature === undefined ? undefined : { temperature });
-    }
+    const { sampling } = this.wishes;
+    if (left === undefined && this.#stop.length === 0) return request(signal, callbacks, sampling);
     const over = new AbortController();
     const told = this.#isWorkLonger ? undefined : left;
     let taken: number | undefined;
@@ -130,7 +131,7 @@ export class WishKeeper {
         AbortSignal.any([signal, over.signal]),
         { ...callbacks, onDelta },
         // Some formats always name a limit, which is the model's own when none is told here.
-        { temperature, longest: told, onTaken: (longest) => { taken = told && longest; } },
+        { ...sampling, longest: told, onTaken: (longest) => { taken = told && longest; } },
       );
     } catch (err) {
       if (!this.#isOver() || signal.aborted) throw err;

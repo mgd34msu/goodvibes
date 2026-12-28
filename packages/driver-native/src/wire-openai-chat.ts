@@ -7,8 +7,9 @@ import { computeStablePromptCacheKey } from './prompt-cache.ts';
 import { endOfAnswer } from './answer-end.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
-import { LevelOfRequest, type AskedLevel } from './thinking-levels.ts';
-import { isAboutField, isWishRefused, shorter, wishFor, type WishedFields } from './wished-fields.ts';
+import type { AskedLevel } from './listed-thinking.ts';
+import { LevelOfRequest } from './thinking-levels.ts';
+import { isAboutField, isWishRefused, SentSampling, shorter, wishFor, type WishedFields } from './wished-fields.ts';
 import {
   asRecord,
   classifyOpenAiErrorStatus,
@@ -211,7 +212,10 @@ export async function callOpenAiCompatible(
   const { wished } = cacheOpts ?? {};
   const limitField = (): string => (WITH_NEWER_LIMIT.has(asked) ? 'max_completion_tokens' : 'max_tokens');
   let wishedLongest = wishFor(asked, limitField(), wished?.longest);
-  bodyObj['temperature'] = wishFor(asked, 'temperature', wished?.temperature);
+  const sampling = new SentSampling(asked, wished, {
+    temperature: 'temperature', topP: 'top_p', seed: 'seed', presencePenalty: 'presence_penalty', frequencyPenalty: 'frequency_penalty',
+  });
+  Object.assign(bodyObj, sampling.fields());
   const putLongest = (): void => {
     delete bodyObj['max_tokens'];
     bodyObj[limitField()] = shorter(cacheOpts?.longestAnswer, wishedLongest);
@@ -223,8 +227,8 @@ export async function callOpenAiCompatible(
       WITH_NEWER_LIMIT.add(asked);
     } else if (isWishRefused(refusal, asked, limitField(), wishedLongest)) {
       wishedLongest = undefined;
-    } else if (bodyObj['temperature'] !== undefined && isWishRefused(refusal, asked, 'temperature', wished?.temperature)) {
-      bodyObj['temperature'] = undefined;
+    } else if (sampling.isRefused(refusal)) {
+      Object.assign(bodyObj, sampling.fields());
       return true;
     } else {
       return false;

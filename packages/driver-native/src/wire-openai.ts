@@ -1,10 +1,9 @@
 /** Asks a model in OpenAI's format, at the one of its two addresses where the model answers. */
-import type { ReasoningEffort } from '@goodvibes/contracts';
 import { isNoSuchAddress, otherWay, sendsTo, type Way } from './openai-ways.ts';
-import type { ListedThinking } from './listed-thinking.ts';
+import type { AskedLevel, ListedThinking } from './listed-thinking.ts';
 import { providerName } from './provider-error.ts';
 import { ProviderHttpError } from './retry.ts';
-import { forgetTakenLevels, levelFor, noteOnLevel, type AskedLevel } from './thinking-levels.ts';
+import { forgetTakenLevels, levelFor, noteOnLevel } from './thinking-levels.ts';
 import { callOpenAiCompatible, forgetStreamOptions } from './wire-openai-chat.ts';
 import { callOpenAiResponses, forgetRefusedParts, type ResponsesOptions } from './wire-openai-responses.ts';
 import { stripProviderPrefix, type ParsedLlmResponse } from './wire-shared.ts';
@@ -46,7 +45,7 @@ export async function callOpenAi(
   callbacks: Request[4],
   signal: Request[5],
   fetchImpl: Request[6],
-  chosen: ReasoningEffort | undefined,
+  chosen: AskedLevel | undefined,
   retryOpts: Request[8],
   { thinking, endpoints, onNote, ...options }: OpenAiCall,
   secretValues: Request[10],

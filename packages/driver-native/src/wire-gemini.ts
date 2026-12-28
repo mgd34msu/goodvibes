@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { stoppedByRules, type ReasoningEffort } from '@goodvibes/contracts';
+import { stoppedByRules } from '@goodvibes/contracts';
 import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import { KeptInMemory } from '@goodvibes/sandbox';
 import {
@@ -8,12 +8,12 @@ import {
   type CoreToolDefinition,
 } from '@goodvibes/tools-core';
 import { encodeSafePathSegment } from './cloud-auth.ts';
-import { budgetFor, isLevelRefused, nearestLevel, type ListedThinking, type ThinkingLevel } from './listed-thinking.ts';
+import { budgetFor, isLevelRefused, nearestLevel, type AskedLevel, type ListedThinking, type ThinkingLevel } from './listed-thinking.ts';
 import type { GeminiExplicitCacheManager } from './prompt-cache.ts';
 import { endOfAnswer, reasonInWords, StoppedByRules } from './answer-end.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
-import { isWishRefused, wishFor, type WishedFields } from './wished-fields.ts';
+import { isWishRefused, SentSampling, wishFor, type WishedFields } from './wished-fields.ts';
 import {
   asRecord,
   classifyResponseStream,
@@ -62,10 +62,10 @@ export function classifyGeminiErrorStatus(err?: { readonly code?: unknown; reado
 /** What a request says of thinking, by how the model thinks. One that is not in the list is asked for the chosen level. */
 export function resolveGeminiThinkingConfig(
   thinking: ListedThinking | undefined,
-  reasoningEffort: ReasoningEffort | undefined,
+  reasoningEffort: AskedLevel | undefined,
 ): { readonly thinkingBudget: number } | { readonly thinkingLevel: ThinkingLevel } | undefined {
   if (!reasoningEffort) return undefined;
-  if (!thinking) return reasoningEffort === 'none' ? undefined : { thinkingLevel: reasoningEffort === 'max' ? 'high' : reasoningEffort };
+  if (!thinking) return reasoningEffort === 'none' ? undefined : { thinkingLevel: reasoningEffort === 'max' || reasoningEffort === 'xhigh' ? 'high' : reasoningEffort };
   if (thinking.budget) {
     return { thinkingBudget: reasoningEffort === 'none' && thinking.canBeOff ? 0 : budgetFor(thinking.budget, reasoningEffort) };
   }
@@ -88,7 +88,7 @@ export async function callGemini(
   callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
   signal: AbortSignal,
   fetchImpl: FetchLike,
-  reasoningEffort?: ReasoningEffort,
+  reasoningEffort?: AskedLevel,
   retryOpts: { readonly maxRetries: number; readonly baseDelayMs: number; readonly canRetry?: (() => boolean) | undefined } = { maxRetries: 2, baseDelayMs: 250 },
   geminiCache?: GeminiExplicitCacheManager,
   secretValues?: readonly string[] | undefined,
@@ -167,7 +167,9 @@ export async function callGemini(
   const levelKey = `${endpoint.baseUrl} ${modelId}`;
   let thinkingConfig = WITHOUT_LEVEL.has(levelKey) ? undefined : resolveGeminiThinkingConfig(thinking, reasoningEffort);
   let maxOutputTokens = wishFor(levelKey, 'maxOutputTokens', wished?.longest);
-  let temperature = wishFor(levelKey, 'temperature', wished?.temperature);
+  const sampling = new SentSampling(levelKey, wished, {
+    temperature: 'temperature', topP: 'topP', seed: 'seed', presencePenalty: 'presencePenalty', frequencyPenalty: 'frequencyPenalty',
+  });
 
   const geminiToolsPayload = tools.length > 0
     ? [{
@@ -191,8 +193,10 @@ export async function callGemini(
       })
     : undefined;
 
-  const generationConfig = (): Record<string, unknown> | undefined =>
-    (thinkingConfig || maxOutputTokens || temperature !== undefined ? { thinkingConfig, maxOutputTokens, temperature } : undefined);
+  const generationConfig = (): Record<string, unknown> | undefined => {
+    const config = { thinkingConfig, maxOutputTokens, ...sampling.fields() };
+    return Object.values(config).some((value) => value !== undefined) ? config : undefined;
+  };
   const buildGeminiBody = (cacheName: string | undefined): Record<string, unknown> => ({
     ...(cacheName ? { cachedContent: cacheName } : {}),
     ...(!cacheName && systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
@@ -250,8 +254,8 @@ export async function callGemini(
           activeCachedContentName = undefined;
         } else if (isWishRefused(err, levelKey, 'maxOutputTokens', maxOutputTokens)) {
           maxOutputTokens = undefined;
-        } else if (isWishRefused(err, levelKey, 'temperature', temperature)) {
-          temperature = undefined;
+        } else if (sampling.isRefused(err)) {
+          // The next one goes without.
         } else if (thinkingConfig && isLevelRefused(err)) {
           WITHOUT_LEVEL.add(levelKey);
           thinkingConfig = undefined;

@@ -1,8 +1,16 @@
 /** What a program asks for with a request beside the conversation. A model that doesn't take a part of it is asked without. */
 import { isContextSizeExceededError, ProviderHttpError } from './retry.ts';
 
-export interface WishedFields {
+/** How the model is to pick its words. */
+export interface Sampling {
   readonly temperature?: number | undefined;
+  readonly topP?: number | undefined;
+  readonly seed?: number | undefined;
+  readonly presencePenalty?: number | undefined;
+  readonly frequencyPenalty?: number | undefined;
+}
+
+export interface WishedFields extends Sampling {
   /** The longest answer, in tokens. */
   readonly longest?: number | undefined;
   /** The provider takes the request, with this as the longest answer; without one when it doesn't let itself be told. */
@@ -34,6 +42,54 @@ export function isWishRefused(refusal: unknown, asked: string, field: string, va
   if (REFUSED.size >= 1_000) REFUSED.clear();
   REFUSED.add(isOnlyValue ? `${asked} ${field} ${value}` : `${asked} ${field}`);
   return true;
+}
+
+/** How providers name them when they refuse one. Some speak of both penalties together. */
+const SAID: Readonly<Record<keyof Sampling, string>> = {
+  temperature: 'temperature', topP: 'top_?p', seed: 'seed', presencePenalty: '(?:presence_?)?penalty', frequencyPenalty: '(?:frequency_?)?penalty',
+};
+
+interface Wish {
+  readonly name: string;
+  readonly said: string;
+  readonly value: number;
+}
+
+/** What of `wished` goes into the requests to one model, whose provider has `names` for that. */
+export class SentSampling {
+  readonly #wishes: readonly Wish[];
+
+  constructor(private readonly asked: string, wished: Sampling | undefined, names: Partial<Readonly<Record<keyof Sampling, string>>>) {
+    this.#wishes = (['temperature', 'topP', 'seed', 'presencePenalty', 'frequencyPenalty'] as const).flatMap((wish) => {
+      const [name, value] = [names[wish], wished?.[wish]];
+      return name === undefined || value === undefined ? [] : [{ name, said: SAID[wish], value }];
+    });
+  }
+
+  get #sent(): readonly Wish[] {
+    const taken = this.#wishes.filter(({ said, value }) => wishFor(this.asked, said, value) !== undefined);
+    return taken.filter(({ said }) => !taken.some((other) => REFUSED.has(this.#beside(said, other.said))));
+  }
+
+  #beside(said: string, other: string): string {
+    return `${this.asked} ${said} beside ${other}`;
+  }
+
+  /** All that were asked for; those the model doesn't take are undefined. */
+  fields(): Readonly<Record<string, number | undefined>> {
+    const sent = this.#sent;
+    return Object.fromEntries(this.#wishes.map((wish) => [wish.name, sent.includes(wish) ? wish.value : undefined]));
+  }
+
+  /** Whether a request was refused because of one of them, which the next ones then leave out. */
+  isRefused(refusal: unknown): boolean {
+    const [first, second] = this.#sent.filter(({ said }) => isAboutField(refusal, said));
+    if (!first) return false;
+    // Claude takes the temperature or `top_p`, and names both when it gets both.
+    if (second) REFUSED.add(this.#beside(second.said, first.said));
+    else isWishRefused(refusal, this.asked, first.said, first.value);
+    return true;
+  }
 }
 
 /** The shorter of two limits, where one is set. */

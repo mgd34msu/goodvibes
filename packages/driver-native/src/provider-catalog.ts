@@ -1,4 +1,5 @@
-import { firstChars, type KeyHold, type KeyPlace, type ProviderAccess, type ProviderSetting, type ReasoningEffort } from '@goodvibes/contracts';
+import { firstChars, type KeyHold, type KeyPlace, type ProviderAccess, type ProviderSetting } from '@goodvibes/contracts';
+import type { AskedLevel } from './listed-thinking.ts';
 
 export type ProviderProtocol = 'openai' | 'anthropic' | 'gemini';
 
@@ -64,11 +65,13 @@ export const SUBSCRIPTION_PROVIDERS: ReadonlySet<string> = new Set([
 /** What is signed in to rather than given a key. */
 export const SIGN_IN_PROVIDERS: ReadonlySet<string> = new Set(['openai-codex', 'github-copilot']);
 
-export const REASONING_BUDGET_TOKENS: Readonly<Record<ReasoningEffort, number>> = {
+export const REASONING_BUDGET_TOKENS: Readonly<Record<AskedLevel, number>> = {
   none: 0,
+  minimal: 1_024,
   low: 2_048,
   medium: 8_192,
   high: 16_384,
+  xhigh: 24_576,
   max: 32_768,
 };
 

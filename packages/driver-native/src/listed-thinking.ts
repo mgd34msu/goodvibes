@@ -1,4 +1,3 @@
-import type { ReasoningEffort } from '@goodvibes/contracts';
 import { REASONING_BUDGET_TOKENS } from './provider-catalog.ts';
 import { ProviderHttpError } from './retry.ts';
 
@@ -10,6 +9,12 @@ import { ProviderHttpError } from './retry.ts';
 const THINKING_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
+
+/** With `none` a request says that the model is not to think. A program can ask for each of these, and the user picks one of a few. */
+export type AskedLevel = 'none' | ThinkingLevel;
+
+export const askedLevel = (value: unknown): AskedLevel | undefined =>
+  (value === 'none' ? value : THINKING_LEVELS.find((level) => level === value));
 
 export interface ListedThinking {
   readonly canThink: boolean;
@@ -65,7 +70,7 @@ export function savedThinking(value: unknown): ListedThinking | undefined {
 }
 
 /** The level of a model that comes nearest to the chosen one; the most of GoodVibes is the most of the model. */
-export function nearestLevel(levels: readonly ThinkingLevel[], chosen: ReasoningEffort): ThinkingLevel | undefined {
+export function nearestLevel(levels: readonly ThinkingLevel[], chosen: AskedLevel): ThinkingLevel | undefined {
   if (chosen === 'max') return levels.at(-1);
   if (chosen === 'none') return levels[0];
   const wanted = THINKING_LEVELS.indexOf(chosen);
@@ -82,6 +87,6 @@ export function isLevelRefused(error: unknown): boolean {
 }
 
 /** The tokens a model may think with at the chosen level. */
-export function budgetFor(budget: NonNullable<ListedThinking['budget']>, chosen: ReasoningEffort): number {
+export function budgetFor(budget: NonNullable<ListedThinking['budget']>, chosen: AskedLevel): number {
   return Math.min(budget.max ?? Number.POSITIVE_INFINITY, Math.max(budget.min ?? 0, REASONING_BUDGET_TOKENS[chosen]));
 }

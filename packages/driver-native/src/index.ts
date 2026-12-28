@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { endedTooSoon, firstChars, noKeyYet, noProviderFor, nothingFitted, ReasoningEffortSchema, saysKeyNotGiven, saysProviderSetting, toolsFailed, wroteNothing, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
+import { endedTooSoon, firstChars, noKeyYet, noProviderFor, nothingFitted, saysKeyNotGiven, saysProviderSetting, toolsFailed, wroteNothing, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
 import {
   doneOrAborted,
   inferProviderFamily,
@@ -100,6 +100,7 @@ import { providerName } from './provider-error.ts';
 import type { KeySources } from './provider-keys.ts';
 import { ModelFiles, type FileTarget } from './model-files.ts';
 import { askLocalServer, type ModelInputs } from './model-inputs.ts';
+import { askedLevel } from './listed-thinking.ts';
 import { callWithModelNames } from './model-tool-names.ts';
 import { executeToolCallRound } from './tool-round-executor.ts';
 import {
@@ -223,6 +224,7 @@ export {
 export { withoutStopped } from './answer-end.ts';
 export { answerFormOf, type AnswerForm } from './answer-form.ts';
 export type { AskedAnswer, AskedReply, ReplyWishes } from './reply-wishes.ts';
+export { askedLevel, type AskedLevel } from './listed-thinking.ts';
 export { resolveAnthropicReasoningParams } from './wire-anthropic.ts';
 export { resolveGeminiThinkingConfig } from './wire-gemini.ts';
 export {
@@ -896,7 +898,7 @@ export class NativeAgentDriver implements AgentDriver {
     let currentResolvedModel = activeModel;
     let isModelChosen = sessionOpts.model !== undefined;
     let automaticModel: string | undefined;
-    let reasoningEffort = ReasoningEffortSchema.safeParse(sessionOpts.reasoningEffort).data;
+    let reasoningEffort = askedLevel(sessionOpts.reasoningEffort);
     const nextMessageId = (): string => `msg_${randomUUID().slice(0, 12)}`;
     const listDirectWireTools = (): CoreToolDefinition[] => this.directTools(sessionOpts.sessionId);
     const history: ConversationMessage[] = [];
@@ -2676,7 +2678,7 @@ export class NativeAgentDriver implements AgentDriver {
         if (closed) {
           throw new Error(`Native session "${sessionOpts.sessionId}" is already closed`);
         }
-        reasoningEffort = ReasoningEffortSchema.safeParse(effort).data;
+        reasoningEffort = askedLevel(effort);
         if (reasoningEffort && reasoningEffort !== 'none') {
           cacheWarmer?.pause();
         }

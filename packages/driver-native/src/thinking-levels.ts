@@ -1,12 +1,8 @@
 /** Which thinking level a model gets for the one that was chosen, and what the user reads when it is not the same. */
-import type { ReasoningEffort } from '@goodvibes/contracts';
-import { nearestLevel, type ListedThinking, type ThinkingLevel } from './listed-thinking.ts';
-
-/** With `none` a request says that the model is not to think. */
-export type AskedLevel = 'none' | ThinkingLevel;
+import { nearestLevel, type AskedLevel, type ListedThinking } from './listed-thinking.ts';
 
 /** The level a request asks for first: the chosen one, or of those the model has the closest. */
-export function levelFor(chosen: ReasoningEffort | undefined, listed: ListedThinking | undefined): AskedLevel | undefined {
+export function levelFor(chosen: AskedLevel | undefined, listed: ListedThinking | undefined): AskedLevel | undefined {
   // A model that isn't in the list says itself whether it takes it.
   if (chosen === undefined || !listed) return chosen;
   if (!listed.canThink) return undefined;
@@ -61,7 +57,7 @@ export function noteOnLevel(
   model: string,
   provider: string,
   { chosen, sent, listed, isRefused }: {
-    readonly chosen: ReasoningEffort | undefined;
+    readonly chosen: AskedLevel | undefined;
     readonly sent: AskedLevel | undefined;
     readonly listed: ListedThinking | undefined;
     /** The provider did not take the first one. */

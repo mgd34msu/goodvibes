@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { lastChars, shortTitle, type AttachmentRecord } from '@goodvibes/contracts';
-import { answerFormOf, type ReplyWishes } from '@goodvibes/driver-native';
+import { answerFormOf, askedLevel, type ReplyWishes } from '@goodvibes/driver-native';
 import { fetchPublicFile } from '@goodvibes/sandbox';
 import { storedFiles, writeLoose, type LooseFile } from './arriving-files.ts';
 import { heldFilePath, keepWholeFile } from './seen-files.ts';
@@ -136,14 +136,25 @@ const MOST_ANSWERS = 128;
 
 /** What a request to `/v1/chat/completions` asks of the reply. A value that asks for nothing, such as 0 tokens, counts as left out. */
 export function openAiWishes(body: Fields): ReplyWishes {
-  const { stop, temperature } = body;
+  const { stop } = body;
+  const number = (name: string, least = -Infinity): number | undefined => {
+    const value = body[name];
+    return typeof value === 'number' && value >= least && Number.isFinite(value) ? value : undefined;
+  };
   const count = (...names: readonly string[]): number | undefined =>
     names.map((name) => body[name]).find((value): value is number => typeof value === 'number' && value >= 1 && value < Infinity);
   const longest = count('max_completion_tokens', 'max_tokens');
   return {
     stop: (Array.isArray(stop) ? stop : [stop]).filter((text): text is string => typeof text === 'string' && text !== ''),
     longest: longest && Math.floor(longest),
-    temperature: typeof temperature === 'number' && temperature >= 0 && temperature < Infinity ? temperature : undefined,
+    sampling: {
+      temperature: number('temperature', 0),
+      topP: number('top_p', 0),
+      seed: number('seed'),
+      presencePenalty: number('presence_penalty'),
+      frequencyPenalty: number('frequency_penalty'),
+    },
+    effort: askedLevel(body['reasoning_effort']),
     form: answerFormOf(body['response_format']),
     answers: Math.min(MOST_ANSWERS, Math.floor(count('n') ?? 1)),
   };

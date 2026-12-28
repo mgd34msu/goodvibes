@@ -103,19 +103,21 @@ class MailboxesScreen extends PagesScreen<Page> {
       this.say(failedNotice(problem));
       return;
     }
+    const back = this.backFromHere(again ? 2 : 1);
     this.work('Connecting', async () => {
       await connectMailbox(this.client, draft);
       await this.load();
-      if (this.page.at === 'form') this.back(again ? 2 : 1);
+      back();
       return `${draft.id ? 'Saved' : again ? 'Signed in again to' : 'Connected'} ${draft.label}. Its mails are being fetched.`;
     });
   }
 
   private remove({ id, label }: MailAccount): void {
+    const back = this.backFromHere(2);
     this.work('Removing', async () => {
       await this.call('email.accounts.remove', { id });
       await this.load();
-      if (this.page.at === 'remove') this.back(2);
+      back();
       return `Removed ${label}`;
     });
   }
@@ -127,20 +129,22 @@ class MailboxesScreen extends PagesScreen<Page> {
       this.say(failedNotice(problem));
       return;
     }
+    const back = this.backFromHere();
     this.work('Saving', async () => {
       await waitForMail(this.client, toAwait);
-      this.toAwait = { ...NEW_AWAITED_MAIL, hours: toAwait.hours };
+      if (this.toAwait === toAwait) this.toAwait = { ...NEW_AWAITED_MAIL, hours: toAwait.hours };
       await this.load();
-      if (this.page.at === 'wait-form') this.back();
+      back();
       return `GoodVibes waits for ${toAwait.label.trim()} now`;
     });
   }
 
   private forget({ id, label }: AwaitedMail): void {
+    const back = this.backFromHere();
     this.work('Removing', async () => {
       await forgetAwaitedMail(this.client, id);
       await this.load();
-      if (this.page.at === 'awaited') this.back();
+      back();
       return `Removed ${label}`;
     });
   }

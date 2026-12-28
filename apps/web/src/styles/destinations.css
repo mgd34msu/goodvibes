@@ -71,7 +71,8 @@
 .gv-list-part { display: flex; flex-direction: column; gap: inherit; }
 .gv-list-part > * { flex: none; }
 :is(.gv-long-list, .gv-list-part) > .gv-nav-item { padding-block: 5px; line-height: 1.35; white-space: normal; }
-:is(.gv-long-list, .gv-list-part) > .gv-nav-item > .gv-pill { flex: none; }
+/* However long a state is that somebody named themselves, half of the row is left for the title */
+:is(.gv-long-list, .gv-list-part) .gv-nav-item > .gv-pill { flex: none; max-width: 50%; border-radius: 12px; white-space: normal; overflow-wrap: anywhere; }
 
 .gv-kpi {
   background: var(--surface);

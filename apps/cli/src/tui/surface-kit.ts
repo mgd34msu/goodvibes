@@ -819,11 +819,14 @@ export function drawRow(
     canvas.put(markX, y, row.mark, { fg: sel ? ink : (row.markFg ?? t.brand), bold: sel });
   }
 
+  const room = x1 - x0 + 1;
+  const labelW = row.spans?.length ? row.spans.reduce((sum, { text }) => sum + getDisplayWidth(text), 0) : getDisplayWidth(row.label ?? '');
+  // What stands at the right gets the room that the name leaves, or half of the row where both are long
   const right = row.typed
-    ? typedText(row.typed.text, Math.max(8, x1 - x0 - 1 - getDisplayWidth(row.label ?? '')), row.typed.cursor, '▏')
-    : row.right;
+    ? typedText(row.typed.text, Math.max(8, room - 2 - labelW), row.typed.cursor, '▏')
+    : row.right && clipText(row.right, Math.max(1, Math.floor(room / 2), room - 2 - labelW));
   const rightW = right ? getDisplayWidth(right) + 2 : 0;
-  const labelBudget = Math.max(4, x1 - x0 + 1 - rightW);
+  const labelBudget = Math.max(4, room - rightW);
   const baseFg = sel
     ? ink
     : row.danger
@@ -857,7 +860,7 @@ export function drawRow(
   }
 
   if (right) {
-    canvas.right(x1, y, clipText(right, Math.max(1, x1 - x0 + 1)), {
+    canvas.right(x1, y, clipText(right, Math.max(1, room)), {
       fg: sel ? ink : (row.rightFg ?? t.textFaint),
       bold: false,
     });

@@ -8,8 +8,8 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSyn
 import { dirname, join, relative, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import {
-  afterAskingGit, assertSafeWorkspaceDir, boxGit, buildSanitizedEnv, canGitWriteInSandbox, cannotReadSystemSettings, endGit, forgetGitSettings, gitFoldersToShow, gitSettings, hasGitBox, hasOsContainmentBackend,
-  isGitDir, isInWorkFolder, isOwnPlace, isPathAtOrInside, isV4GoodVibesWorktreePath, JOINING, keepGitSettings, leadsElsewhere, makeWorkFolder, matchesForbiddenSystemPath,
+  afterAskingGit, assertSafeWorkspaceDir, boxGit, buildSanitizedEnv, canGitWriteInSandbox, endGit, forgetGitSettings, gitFoldersToShow, gitSettings, hasGitBox, hasOsContainmentBackend,
+  isGitDir, isInWorkFolder, isOwnPlace, isPathAtOrInside, isSystemGitSettingsBroken, isV4GoodVibesWorktreePath, JOINING, keepGitSettings, leadsElsewhere, makeWorkFolder, matchesForbiddenSystemPath,
   openGitServers, planGitFilters, PrivateFolder, readStreamBounded, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit,
   type GitFilterPlan, type GitServers, type GitSettings, untilSandboxIsKnown, usesFilters,
 } from '@goodvibes/sandbox';
@@ -412,7 +412,7 @@ async function runGitOnce(
   // What the person has set for servers counts as it is now.
   if (options.allowHttps || options.allowSsh) {
     forgetGitSettings();
-    if (cannotReadSystemSettings(safeCwd)) plainEnv['GIT_CONFIG_NOSYSTEM'] = '1';
+    if (isSystemGitSettingsBroken(safeCwd)) plainEnv['GIT_CONFIG_NOSYSTEM'] = '1';
   }
   const { safetyFlags: strictFlags, repository } = lookAt(safeCwd, args, options);
   const signInTo = options.allowHttps ? options.signInTo?.filter((address) => !isOverSsh(address)) : undefined;

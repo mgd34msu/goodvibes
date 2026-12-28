@@ -583,7 +583,7 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
       states: [
         {
           stateLabel: 'rules-empty',
-          build: (cols, rows) => buildPermissionsModal({ tab: 'rules', level: 'low', rules: [], neverRun: [], exposures: [], selectedIndex: 0, addingNeverRun: false, neverRunDraft: '', cols, rows }),
+          build: (cols, rows) => buildPermissionsModal({ tab: 'rules', level: 'low', rules: [], known: { projects: [], sessions: [] }, neverRun: [], exposures: [], selectedIndex: 0, addingNeverRun: false, neverRunDraft: '', cols, rows }),
         },
         {
           stateLabel: 'never-run-populated+draft+notice',
@@ -591,7 +591,8 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
             tab: 'never-run',
             level: 'off',
             rules: [{ id: 'r1', toolName: 'bash', action: 'allow', scope: 'session' }],
-            neverRun: [{ id: 'nr1', pattern: 'rm -rf 日本語*', label: 'Block destructive 🚀' }],
+            known: { projects: [], sessions: [] },
+            neverRun:[{ id: 'nr1', pattern: 'rm -rf 日本語*', note: 'Block destructive 🚀' }],
             exposures: [{ surface: 'read', origin: '/tmp/日本語', at: 1_700_000_000_000 }],
             selectedIndex: 0,
             addingNeverRun: true,

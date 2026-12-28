@@ -14,11 +14,12 @@ import { hasChanged, submoduleNow, worktreesOf, type GitFolder, type Submodule, 
  * The worktrees of a repository, where nobody can decide for each call of a command what it may do with them: on macOS, on
  * Linux before 5.9, and with Landlock alone. (Elsewhere the helpers do, see `tree-answers.ts`.)
  *
- * What can be closed beforehand is: everything of a worktree whose files the command can't change either, and the settings
- * of all others. The rest is open, because `git worktree add`, `move`, `remove` and `repair` write there. So GoodVibes looks
- * at it while the command runs and when it has ended, and puts right what Git would not have written: `commondir` always
- * says the same, `gitdir` leads to files that lead back here, and `config.worktree` holds nothing the repository doesn't
- * have already. In the Git folder of the repository itself, there is never a `commondir`.
+ * What can be closed beforehand is: everything of a worktree whose files the command can't change either, and where all others
+ * find their repository. The rest is open, because `git worktree add`, `move`, `remove` and `repair` write there. So GoodVibes
+ * looks at it while the command runs and when it has ended, and puts right what Git would not have written: `commondir` always
+ * says the same, and `gitdir` leads to files that lead back here. Settings in a `config.worktree` are the command's to make.
+ *
+ * In the Git folder of the repository itself, a `commondir` is deleted when the command has ended.
  *
  * A worktree that somebody else makes while the command runs can't be closed any more. When a rebase is begun in it that runs a
  * program, nobody can tell who began it. So it stays as it is, and is told.
@@ -27,7 +28,7 @@ import { hasChanged, submoduleNow, worktreesOf, type GitFolder, type Submodule, 
  * said, and tried again before the next command and at the next start of GoodVibes. Until then, no other command takes it
  * for what was there before.
  */
-const NAMES = ['commondir', 'gitdir', 'config.worktree'] as const;
+const NAMES = ['commondir', 'gitdir'] as const;
 type Name = (typeof NAMES)[number];
 
 /** Something that can't be read or is no file, such as a link, with what tells whether it is still the same. */
@@ -86,7 +87,7 @@ function commandToRead(inFile: string): string {
 }
 
 /** What else Git can't do without in the folder of a worktree. */
-const ALSO_NEEDED = ['HEAD', 'index'] as const;
+const ALSO_NEEDED = ['HEAD', 'index', 'config.worktree'] as const;
 const READ_AND_WRITE = 0o600;
 
 /** Notes the permissions of the folder of a worktree and of what Git needs in there. */
@@ -96,8 +97,8 @@ function noteWorktree(rights: FolderRights, folder: string): void {
 }
 
 const COMMON = '../..\n';
-/** What Git writes there is a path, or settings it has from elsewhere. So a command makes nothing longer than those and this. */
-const MORE_BYTES = 1024 * 1024;
+/** What Git writes there is a path. A longer file can't be right. */
+const LONGEST = 1024 * 1024;
 
 export interface KnownWorktree {
   /** Its folder in `worktrees`. */
@@ -120,16 +121,14 @@ export interface Worktrees {
   /** The folder `worktrees` of each repository. */
   readonly folders: readonly string[];
   readonly all: readonly KnownWorktree[];
-  /** For the Git folder of each repository: the settings for its own files alone, if there are any. */
-  readonly shared: ReadonlyMap<string, Text | null>;
   readonly rights: FolderRights;
   /** Submodules without worktrees. A repository can have thousands, so only those that something changes in are looked at. */
   readonly submodules: readonly SubmoduleThen[];
   readonly reach: Reach;
 }
 
-/** What the sandbox itself keeps as it is: all of a worktree, only its settings, or nothing. */
-const CLOSED_PARTS = ['all', 'settings', 'nothing'] as const;
+/** What the sandbox itself keeps as it is: all of a worktree, or nothing that this has to know about. */
+const CLOSED_PARTS = ['all', 'nothing'] as const;
 export type ClosedPart = (typeof CLOSED_PARTS)[number];
 
 const orNull = <T>(ask: () => T): T | null => {
@@ -160,7 +159,7 @@ const stampFrom = (st: Stats): string => [st.ino, st.size, st.mtimeMs, st.uid ==
  * The command decides what stands there, so nothing but a file is read, no link followed, and no more read than there was
  * when it was opened. Undefined if there is nothing.
  */
-function textOf(path: string, longest = MORE_BYTES): Text | undefined {
+function textOf(path: string, longest = LONGEST): Text | undefined {
   const there = lookAtPlace(path);
   if (!there) return undefined;
   const unread: Unread = { stamp: stampFrom(there) };
@@ -173,7 +172,7 @@ function textOf(path: string, longest = MORE_BYTES): Text | undefined {
   }
   try {
     const st = fstatSync(fd);
-    if (!st.isFile() || st.size > longest || (st.size > MORE_BYTES && st.size > freeMemory() / MEMORY_SHARE)) return unread;
+    if (!st.isFile() || st.size > longest || (st.size > LONGEST && st.size > freeMemory() / MEMORY_SHARE)) return unread;
     return readStart(fd, st.size).toString('latin1');
   } catch {
     return unread;
@@ -182,11 +181,7 @@ function textOf(path: string, longest = MORE_BYTES): Text | undefined {
   }
 }
 
-const textsIn = (folder: string, longest: number): Found => ({
-  commondir: textOf(join(folder, 'commondir'), longest),
-  gitdir: textOf(join(folder, 'gitdir'), longest),
-  'config.worktree': textOf(join(folder, 'config.worktree'), longest),
-});
+const textsIn = (folder: string): Found => ({ commondir: textOf(join(folder, 'commondir')), gitdir: textOf(join(folder, 'gitdir')) });
 
 /** The number of a folder with the time it was made, as a deleted one gives its number to the next. Nothing if there is none. */
 const numberOf = (path: string): string => {
@@ -199,11 +194,6 @@ const stampOf = (path: string): string => {
 };
 const stampsIn = (folder: string): string => NAMES.map((name) => stampOf(join(folder, name))).join();
 const changeOf = (path: string): number => orNull(() => lstatSync(path).ctimeMs) ?? 0;
-/** The same for the next start: the number of a disk can change with it. */
-const birthOf = (path: string): string => orNull(() => {
-  const st = lstatSync(path);
-  return `${st.ino}:${st.birthtimeMs}`;
-}) ?? '';
 
 /** Where the `.git` of the files is, as the folder of a worktree says. */
 const pointerIn = (folder: string, text: Text | null | undefined): string | null => {
@@ -225,41 +215,6 @@ const stillLeadsTo = (pointer: string, folder: string): boolean => {
     return true;
   }
 };
-
-interface Setting {
-  readonly section: string;
-  readonly line: string;
-}
-
-/** The lines of a settings file with the section each one stands in. A section starts itself. */
-function settingsIn(text: string): readonly (Setting & { readonly text: string })[] {
-  let section = '';
-  return text.split(/(?<=\n)/).map((whole) => {
-    const line = whole.trim();
-    if (line.startsWith('[')) section = line;
-    return { section, line, text: whole };
-  });
-}
-
-const keyOf = ({ section, line }: Setting): string => `${section}\n${line}`;
-const setsAnything = (text: string): boolean => /^\s*[^\s[]/m.test(text);
-
-/** What of the settings of a worktree stays: what is known, and what Git notes when only some of the files are to be there. */
-function settingsToKeep(text: string, known: ReadonlySet<string>, isNew: boolean): string {
-  let isLeftOut = false;
-  let kept = '';
-  for (const setting of settingsIn(text)) {
-    const { section, line } = setting;
-    const isPlain = /^\[(?:core|index)\]$/i.test(section);
-    const isStart = line === section;
-    const isSaved = line === '' || known.has(keyOf(setting)) || (isPlain && (isStart || /^sparse(?:checkout(?:cone)?)?\s*=\s*(?:true|false)$/i.test(line)));
-    if (isStart) isLeftOut = !isSaved;
-    // Where another worktree has its files is no setting for this one. Git leaves that out as well.
-    const isOfAnother = isNew && /^\[core\]/i.test(section) && /^(?:\[core\]\s*)?(?:bare|worktree)\s*(?:=|$)/i.test(line);
-    if (isSaved && !isLeftOut && !isOfAnother && !line.endsWith('\\')) kept += setting.text;
-  }
-  return kept;
-}
 
 /** What has to stand in a file instead of what does. Without a text, it is to be gone. */
 interface Correction {
@@ -312,14 +267,19 @@ const put = (path: string, text: string | null, mode?: number): void => changeIn
   folder.rename(next, name);
 });
 
+/** Deletes the `commondir` that a command has left in the Git folder of a repository. Returns what to say about it, as `shown`. */
+export function withoutPointer(pointer: string, shown = pointer): readonly string[] {
+  if (!numberOf(dirname(pointer)) || !lookAtPlace(pointer)) return [];
+  put(pointer, null);
+  return [`${shown} was deleted: it would lead Git to another repository.`];
+}
+
 /** What stays the same for GoodVibes and its next start: `worktrees.json`. */
 interface Noted {
   /** With those of the submodules that nothing has changed in, which are the last ones. */
   readonly folders: readonly string[];
   readonly unchanged: number;
-  readonly worktrees: readonly (Pick<KnownWorktree, 'folder' | 'texts' | 'pointer' | 'isOfAnother' | 'number'> & { readonly birth: string; readonly closed: ClosedPart })[];
-  /** Those of the repositories that had settings for their own files. */
-  readonly shared: readonly (readonly [repository: string, text: Text])[];
+  readonly worktrees: readonly (Pick<KnownWorktree, 'folder' | 'texts' | 'pointer' | 'isOfAnother' | 'number'> & { readonly closed: ClosedPart })[];
   readonly modes: readonly (readonly [path: string, mode: number])[];
   readonly since: number;
   readonly reach: Reach;
@@ -332,22 +292,14 @@ export class WorktreeCheck {
   private static readonly open = new Set<WorktreeCheck>();
 
   private readonly known = new Map<string, KnownWorktree>();
-  /** What stood in each `config.worktree` when the command started, and its lines once they are needed. */
-  private readonly settingsBefore: readonly string[];
-  private linesBefore: ReadonlySet<string> | undefined;
-  /** A longer file can't be right. */
-  private readonly longest: number;
-  /** What the three files of each folder were when they were last found right. */
+  /** What the two files of each folder were when they were last found right. */
   private readonly seen = new Map<string, string>();
   private readonly notes = new Set<string>();
   /** What could not be put right the last time. */
   private readonly failed = new Map<string, unknown>();
-  /**
-   * Once the command has ended: the folders that could not be put right. In all others, the person may have changed the
-   * settings since.
-   */
+  /** Once the command has ended: the folders that could not be put right. */
   private leftWrong: ReadonlySet<string> | undefined;
-  /** Whether GoodVibes has ended since. Nobody knows then when the command did, or who has changed the settings. */
+  /** Whether GoodVibes has ended since. Nobody knows then when the command did, or who has changed something. */
   private isLate = false;
   /** What to do once everything is right, if that isn't when the command ends. */
   whenRight: (() => void) | undefined;
@@ -356,7 +308,6 @@ export class WorktreeCheck {
   private readonly kept = new Map<string, KeptWorktree>();
   /** The repositories that are looked at, as in `Worktrees`, and the submodules in which nothing has changed yet. */
   private readonly folders: string[];
-  private readonly shared: Map<string, Text | null>;
   private readonly submodules: Set<SubmoduleThen>;
   private readonly mayWrite: (path: string) => boolean;
   /**
@@ -370,19 +321,12 @@ export class WorktreeCheck {
 
   /** `closed` says what the sandbox itself keeps of a worktree that was there when the command started. `mayDelete`: see `KeptWorktree`. */
   constructor(private readonly worktrees: Worktrees, private readonly closed: (worktree: KnownWorktree) => ClosedPart, mayDelete = false) {
-    [this.folders, this.shared, this.submodules] = [[...worktrees.folders], new Map(worktrees.shared), new Set(worktrees.submodules)];
+    [this.folders, this.submodules] = [[...worktrees.folders], new Set(worktrees.submodules)];
     this.mayWrite = mayWriteTo(worktrees.reach);
     for (const worktree of worktrees.all) {
       this.known.set(worktree.folder, worktree);
       if (mayDelete && worktree.isOfAnother && worktree.pointer) this.kept.set(worktree.folder, KeptWorktree.open(worktree.folder, worktree.pointer));
     }
-    this.settingsBefore = [...worktrees.shared.values(), ...worktrees.all.map(({ texts }) => texts['config.worktree'])].flatMap((text) => plain(text) ?? []);
-    this.longest = MORE_BYTES + this.settingsBefore.reduce((most, text) => Math.max(most, text.length), 0);
-  }
-
-  private get settings(): ReadonlySet<string> {
-    this.linesBefore ??= new Set(this.settingsBefore.flatMap(settingsIn).filter(({ line }) => line !== '').map(keyOf));
-    return this.linesBefore;
   }
 
   begin(): void {
@@ -395,14 +339,13 @@ export class WorktreeCheck {
       if (!hasChanged(git)) continue;
       this.submodules.delete(git);
       this.folders.push(worktreesOf(git));
-      this.shared.set(git.path, null);
     }
   }
 
   /** The worktrees of these repositories. `own` are the ones the command works in, and `reach` says what else it can change. */
   static worktreesIn(repositories: readonly GitFolder[], submodules: readonly Submodule[], own: ReadonlySet<string>, reach: Reach): Worktrees {
     const mayWrite = mayWriteTo(reach);
-    const isWithout = ({ folders, files, mode }: Submodule): boolean => !folders.includes('worktrees') && !files.includes('config.worktree') && (mode & OWNER) === OWNER;
+    const isWithout = ({ folders, mode }: Submodule): boolean => !folders.includes('worktrees') && (mode & OWNER) === OWNER;
     const folders = [...repositories, ...submodules.filter((git) => !isWithout(git))].map(worktreesOf);
     const isHere = new Set(WorktreeCheck.open.size === 0 ? [] : [...repositories, ...submodules].map(({ path }) => path));
     const others = [...WorktreeCheck.open].filter((check) => check.folders.some((folder) => isHere.has(dirname(folder))) || [...check.submodules].some(({ path }) => isHere.has(path)));
@@ -425,12 +368,12 @@ export class WorktreeCheck {
         if (!number) return [];
         noteWorktree(rights, folder);
         const isOwn = own.has(folder);
-        const texts: Texts = { commondir: null, gitdir: null, 'config.worktree': null };
+        const texts: Texts = { commondir: null, gitdir: null };
         try {
           rights.use(folder, () => {
             // A command that still runs may just have closed or changed them.
             if (others.length > 0) for (const name of NAMES) rights.giveBackFile(join(folder, name));
-            const found = textsIn(folder, Infinity);
+            const found = textsIn(folder);
             for (const check of others) for (const { name, text } of check.wrongIn(folder, found, true)) found[name] = text ?? undefined;
             for (const name of NAMES) texts[name] = found[name] ?? null;
           }, true);
@@ -443,12 +386,7 @@ export class WorktreeCheck {
         return [{ folder, texts, pointer, isOwn, isOfAnother, number }];
       });
     });
-    const shared = new Map(folders.map(dirname).map((repository) => {
-      const text = orNull(() => textOf(join(repository, 'config.worktree'), Infinity)) ?? null;
-      const before = text === null ? undefined : others.find((check) => check.isWrongForAll(repository, text));
-      return [repository, before ? before.shared.get(repository) ?? null : text];
-    }));
-    return { folders, all, shared, rights, submodules: without, reach };
+    return { folders, all, rights, submodules: without, reach };
   }
 
   /** Puts right what is wrong. Until the command has ended, Git may be about to write one of the files. */
@@ -457,7 +395,7 @@ export class WorktreeCheck {
     this.findChanged();
     for (const parent of this.folders) {
       const repository = dirname(parent);
-      this.attempt(repository, () => this.lookAtRepository(repository, isLast));
+      if (isLast) this.attempt(repository, () => this.lookAtRepository(repository));
       let names: readonly string[] = [];
       this.attempt(parent, () => {
         if (isLast) this.worktrees.rights.giveBackOne(parent);
@@ -481,27 +419,10 @@ export class WorktreeCheck {
     }
   }
 
-  private lookAtRepository(repository: string, isLast: boolean): void {
-    if (isLast) this.worktrees.rights.giveBackOne(repository);
-    if (!numberOf(repository)) return;
-    const pointer = join(repository, 'commondir');
-    if (lookAtPlace(pointer)) {
-      put(pointer, null);
-      this.notes.add(`${pointer} was deleted: it would lead Git to another repository.`);
-    }
-    const path = join(repository, 'config.worktree');
-    // One that was there is closed. Git makes one for the files of the repository itself in the same way as for a worktree.
-    const before = this.shared.get(repository);
-    if (!this.areSettingsOfCommand(repository) || typeof before === 'string') return;
-    // One that is new and that the command has closed. One that was closed before stays so.
-    if (before === null) this.worktrees.rights.giveBackFile(path);
-    const text = textOf(path, this.longest);
-    if (text !== undefined && this.isWrongForAll(repository, text)) {
-      const kept = settingsToKeep(plain(text) ?? '', this.settings, false);
-      this.notes.add(`${path} was put back: only what git worktree writes there is saved.${this.keepBeside(path, text, before)}`);
-      put(path, setsAnything(kept) ? kept : null);
-    }
-    if (isLast) this.noteIfLost(path, before);
+  /** Once the command has ended. */
+  private lookAtRepository(repository: string): void {
+    this.worktrees.rights.giveBackOne(repository);
+    for (const note of withoutPointer(join(repository, 'commondir'))) this.notes.add(note);
   }
 
   /** What could not be read before the command can't be written again. `git worktree` changes no such file. */
@@ -509,26 +430,6 @@ export class WorktreeCheck {
     if (!this.isLate && isUnread(before) && stampOf(path) !== before.stamp) {
       this.notes.add(`${path} was changed or deleted by this command, and can't be put back: GoodVibes could not read it before.`);
     }
-  }
-
-  /** Settings that may be the person's are taken out, but not lost. Git doesn't read a file of this name. */
-  private keepBeside(path: string, text: Text | undefined, before: Text | null | undefined): string {
-    if (!(this.isLate || isUnread(before)) || typeof text !== 'string') return '';
-    const mode = this.worktrees.rights.before(path);
-    put(`${path}.before`, text, mode === undefined ? undefined : mode | READ_AND_WRITE);
-    return ` What it held is in ${path}.before.`;
-  }
-
-  /** Whether nobody but the command can have changed the settings there. `path` is the folder of a worktree or of a repository. */
-  private areSettingsOfCommand(path: string): boolean {
-    const { leftWrong } = this;
-    return !leftWrong || [path, dirname(path), dirname(dirname(path))].some((one) => leftWrong.has(one));
-  }
-
-  /** Whether the settings for all worktrees of a repository have become others than Git would write. */
-  private isWrongForAll(repository: string, text: Text): boolean {
-    return this.shared.has(repository) && !isSame(text, this.shared.get(repository))
-      && (isUnread(text) || settingsToKeep(text, this.settings, false).trim() !== text.trim());
   }
 
   /** Git gives none of these folders another name, and the files of its worktree lead to the old one. Returns the ones that have it back. */
@@ -578,22 +479,17 @@ export class WorktreeCheck {
     let before = '';
     try {
       before = stampsIn(folder);
-      const found = textsIn(folder, this.longest);
-      wrong = this.wrongIn(folder, found, isLast);
+      wrong = this.wrongIn(folder, textsIn(folder), isLast);
       for (const { name, text, isTold } of wrong) {
         const path = join(folder, name);
-        const mode = rights.before(path);
-        const beside = isTold && name === 'config.worktree' ? this.keepBeside(path, found[name], known?.texts[name]) : '';
-        put(path, text, mode);
-        if (isTold) this.notes.add(`${path} was put back: only what git worktree writes there is saved.${beside}`);
+        put(path, text, rights.before(path));
+        if (isTold) this.notes.add(`${path} was put back: only what git worktree writes there is saved.`);
       }
     } finally {
       for (const [path, mode] of closedBefore) if (lookAtPlace(path)?.isFile()) setMode(path, mode);
     }
     // Under the same name there can be another worktree now.
-    if (isLast && known?.number === numberOf(folder)) {
-      for (const name of ['gitdir', 'config.worktree'] as const) this.noteIfLost(join(folder, name), known.texts[name]);
-    }
+    if (isLast && known?.number === numberOf(folder)) this.noteIfLost(join(folder, 'gitdir'), known.texts.gitdir);
     if (wrong.length === 0) this.seen.set(folder, closedBefore.length > 0 ? stampsIn(folder) : before);
   }
 
@@ -661,8 +557,7 @@ export class WorktreeCheck {
   private wrongIn(folder: string, found: Found, isLast: boolean): readonly Correction[] {
     const noted = this.known.get(folder);
     const known = noted?.closedSince === undefined ? noted : undefined;
-    const closed = known ? this.closed(known) : 'nothing';
-    if (closed === 'all') return [];
+    if (known && this.closed(known) === 'all') return [];
     const wrong: Correction[] = [];
     // While the command runs, a file that is missing or empty is about to be written.
     const isChanged = (name: Name): boolean => (isLast || Boolean(found[name])) && (!known || !isSame(found[name], known.texts[name]));
@@ -678,19 +573,6 @@ export class WorktreeCheck {
         wrong.push({ name: 'gitdir', text: plain(known?.texts.gitdir), isTold: true });
       } else if (to !== null && to !== folder && basename(dirname(to)) === 'worktrees') {
         wrong.push({ name: 'gitdir', text: null, isTold: true });
-      }
-    }
-
-    const text = found['config.worktree'];
-    const old = plain(known?.texts['config.worktree']);
-    if (!isChanged('config.worktree') || !this.areSettingsOfCommand(folder)) return wrong;
-    if (typeof text !== 'string') {
-      if (isUnread(text) || old !== null) wrong.push({ name: 'config.worktree', text: old, isTold: true });
-    } else if (closed === 'nothing') {
-      const kept = settingsToKeep(text, this.settings, !known);
-      // Git leaves none that sets nothing.
-      if (kept.trim() !== text.trim() || (isLast && old === null && !setsAnything(text))) {
-        wrong.push({ name: 'config.worktree', text: setsAnything(kept) ? kept : old, isTold: settingsToKeep(text, this.settings, false).trim() !== text.trim() });
       }
     }
     return wrong;
@@ -727,9 +609,8 @@ export class WorktreeCheck {
       unchanged: this.submodules.size,
       worktrees: this.worktrees.all.filter(({ closedSince }) => closedSince === undefined).map((worktree) => {
         const { folder, texts, pointer, isOfAnother, number } = worktree;
-        return { folder, texts, pointer, isOfAnother, number, birth: birthOf(folder), closed: this.closed(worktree) };
+        return { folder, texts, pointer, isOfAnother, number, closed: this.closed(worktree) };
       }),
-      shared: [...this.shared].flatMap(([repository, text]) => (text === null ? [] : [[repository, text] as const])),
       modes: this.worktrees.rights.noted(),
       since: this.worktrees.rights.since,
       reach: this.worktrees.reach,
@@ -757,16 +638,14 @@ export class WorktreeCheck {
     const { folders, submodules } = goesOn ? withoutUnchanged(noted) : { folders: noted.folders, submodules: [] };
     const check = new WorktreeCheck({
       folders,
-      all: noted.worktrees.map(({ folder, texts, pointer, birth, isOfAnother, number }) => ({
+      all: noted.worktrees.map(({ folder, texts, pointer, isOfAnother, number }) => ({
         folder,
-        // Another worktree may have been made there since, without settings of its own.
-        texts: birthOf(folder) === birth ? texts : { ...texts, 'config.worktree': null },
+        texts,
         pointer,
         isOwn: false,
         isOfAnother: goesOn && isOfAnother,
         number: goesOn ? number : '',
       })),
-      shared: new Map([...noted.folders.map((folder) => [dirname(folder), null] as const), ...noted.shared]),
       submodules,
       rights,
       reach: noted.reach,
@@ -785,7 +664,7 @@ function withoutUnchanged({ folders, unchanged }: Noted): Pick<Worktrees, 'folde
     const path = dirname(folder);
     const now = i < folders.length - unchanged ? null : orNull(() => {
       const found = submoduleNow(path);
-      return ['worktrees', 'commondir', 'config.worktree'].some((name) => lookAtPlace(join(path, name))) ? null : found;
+      return ['worktrees', 'commondir'].some((name) => lookAtPlace(join(path, name))) ? null : found;
     });
     if (now) submodules.push(now);
     else looked.push(folder);
@@ -811,10 +690,6 @@ function readNoted(text: string): Noted {
     const value = valueIn(from, name);
     return isNoted(value) ? value : null;
   };
-  const pairsIn = <T>(name: string, is: (value: unknown) => value is T): readonly (readonly [string, T])[] => listIn(name).flatMap((entry) => {
-    const [path, value]: readonly unknown[] = Array.isArray(entry) ? entry : [];
-    return isText(path) && is(value) ? [[path, value] as const] : [];
-  });
   const reached = (name: keyof Reach): readonly string[] => {
     const value = valueIn(valueIn(parsed, 'reach'), name);
     return Array.isArray(value) ? value.filter(isText) : [];
@@ -829,13 +704,14 @@ function readNoted(text: string): Noted {
         pointer: textIn(entry, 'pointer'),
         isOfAnother: valueIn(entry, 'isOfAnother') === true,
         number: textIn(entry, 'number') ?? '',
-        birth: textIn(entry, 'birth') ?? '',
         closed: CLOSED_PARTS.find((part) => part === valueIn(entry, 'closed')) ?? 'nothing',
-        texts: { commondir: notedIn(texts, 'commondir'), gitdir: notedIn(texts, 'gitdir'), 'config.worktree': notedIn(texts, 'config.worktree') },
+        texts: { commondir: notedIn(texts, 'commondir'), gitdir: notedIn(texts, 'gitdir') },
       }];
     }),
-    shared: pairsIn('shared', isNoted),
-    modes: pairsIn('modes', (value): value is number => typeof value === 'number'),
+    modes: listIn('modes').flatMap((entry) => {
+      const [path, mode]: readonly unknown[] = Array.isArray(entry) ? entry : [];
+      return isText(path) && typeof mode === 'number' ? [[path, mode] as const] : [];
+    }),
     since: Number(valueIn(parsed, 'since') ?? 0),
     reach: { open: reached('open'), closed: reached('closed'), around: reached('around'), closedAround: reached('closedAround') },
     leftWrong: valueIn(parsed, 'leftWrong') === null ? null : listIn('leftWrong').filter(isText),

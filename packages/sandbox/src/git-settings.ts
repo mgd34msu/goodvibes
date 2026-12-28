@@ -45,7 +45,8 @@ export type Settings = Map<string, readonly (string | null)[]>;
 type Variables = Readonly<Record<string, string>>;
 
 function answerOf(cmd: readonly string[], env: Variables = {}): Uint8Array | null {
-  const all = { PATH: process.env['PATH'] ?? '/usr/bin:/bin', HOME: '/', ...env };
+  // Whatever it is asked, Git gives up when the settings of the computer are broken, and none of this is about them.
+  const all = { PATH: process.env['PATH'] ?? '/usr/bin:/bin', HOME: '/', GIT_CONFIG_NOSYSTEM: '1', ...env };
   const res = runBackendSyncProbe(['env', '-i', ...Object.entries(all).map(([name, value]) => `${name}=${value}`), ...cmd], { stdout: 'pipe', stderr: 'ignore' });
   return res.exitCode === 0 ? res.stdout : null;
 }

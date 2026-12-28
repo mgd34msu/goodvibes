@@ -1538,6 +1538,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             await reconcileRelayReachability();
           }
         } else {
+          if (p.moduleId === 'mod-cloudflare') live.cloudflareService?.manager.forgetTunnel();
           await registry.unregister(p.moduleId);
           if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
             throw new Error('Daemon is shutting down');

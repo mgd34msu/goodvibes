@@ -312,6 +312,7 @@ export async function createOperationalTokenOperation(
             apiTokenRef: existingRecord.apiTokenRef,
           });
           if (accountChanged) {
+            ctx.state.noteTunnel(false);
             await ctx.connector.stop().catch(() => {});
             await clearStaleAccountVaultSecrets(ctx, config);
           }
@@ -477,6 +478,7 @@ export async function createOperationalTokenOperation(
 
   const accountChangedOnMint = Boolean(config.accountId && config.accountId !== accountId);
   if (input.persistConfig !== false && accountChangedOnMint) {
+    ctx.state.noteTunnel(false);
     await ctx.connector.stop().catch(() => {});
     await clearStaleAccountVaultSecrets(ctx, config);
   }

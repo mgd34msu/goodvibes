@@ -765,12 +765,8 @@ export function populateOptInCatalog(deps: {
     onCloudflareReady: (svc) => {
       live.cloudflareService = svc;
       auth.invalidateAuthCache();
-      if (
-        svc
-        && managedPolicy?.limits?.allowRemoteAccess !== false
-        && sink.getSetting<boolean>('cloudflare.autoStart', false) === true
-      ) {
-        void svc.manager.startConnector().catch(() => {});
+      if (svc && managedPolicy?.limits?.allowRemoteAccess !== false) {
+        void svc.manager.openAtStart(sink.getSetting<boolean>('cloudflare.autoStart', false) === true).catch(() => {});
       }
     },
     onChannelsReady: (mgr) => {

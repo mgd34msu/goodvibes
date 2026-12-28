@@ -1268,6 +1268,7 @@ export async function provisionOperation(
       transactionCommitted = true;
 
       if (accountChanged && !connectorStarted) {
+        ctx.state.noteTunnel(false);
         await ctx.connector.stop().catch(() => {});
       }
     }

@@ -101,6 +101,7 @@ export async function disableOperation(
   input: CloudflareDisableInput = {},
 ): Promise<CloudflareDisableResult> {
   const steps: CloudflareProvisionStep[] = [];
+  ctx.state.noteTunnel(false);
   await ctx.connector.stop();
   steps.push({ name: 'tunnel-connector-stop', status: 'ok', message: 'Stopped cloudflared tunnel connector.' });
 

@@ -11,6 +11,7 @@ const STATE_KEY_BEGUN = 'begun_things';
 const STATE_KEY_ELSEWHERE = 'provisioned_elsewhere';
 const STATE_KEY_ACCOUNT_NAMES = 'account_names';
 const STATE_KEY_NAMES = 'thing_names';
+const STATE_KEY_TUNNEL_WANTED = 'tunnel_wanted';
 
 export interface StoredTunnelRow {
   readonly id: string;
@@ -305,6 +306,15 @@ export class CloudflareStateStore {
         'INSERT INTO mod_cloudflare_state (key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at',
       )
       .run(key, JSON.stringify(value), Date.now());
+  }
+
+  /** Whether the person opened the tunnel and has neither closed it nor switched Cloudflare off since. */
+  isTunnelWanted(): boolean {
+    return this.readNote(STATE_KEY_TUNNEL_WANTED) === true;
+  }
+
+  noteTunnel(isWanted: boolean): void {
+    if (this.isTunnelWanted() !== isWanted) this.writeNote(STATE_KEY_TUNNEL_WANTED, isWanted || undefined);
   }
 
   /** What GoodVibes began to make in this account and has in no record yet. */

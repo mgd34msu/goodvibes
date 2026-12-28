@@ -443,7 +443,9 @@ export function InspectorPanels(props: {
   const diffModeRef = useRef(diffMode);
   diffModeRef.current = diffMode;
   const askedGitRef = useRef(Promise.resolve());
-  const refreshGit = (mode = diffMode): Promise<void> => {
+  const refreshGit = async (mode = diffModeRef.current): Promise<void> => {
+    // What was done in another project ends after that one was left. The one that is open now is being read already
+    if (activeCwdRef.current !== activeCwd) return;
     askedGitRef.current = readGit(mode, false);
     return askedGitRef.current;
   };

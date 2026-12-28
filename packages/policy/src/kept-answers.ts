@@ -21,7 +21,7 @@ import {
   hasMalformedRawInputCommands,
   normalizeCandidatePath,
 } from './product-reach.ts';
-import { inputWithPaths } from './tool-input.ts';
+import { inputWithPaths, ownsItsInput } from './tool-input.ts';
 import { canonicalizeWorkspaceRoot, isPlainCommand, matchRulesFromList, placeOfPath, validateAllowPathPrefix } from './remembered-rules.ts';
 
 export interface KeptAnswer {
@@ -56,6 +56,9 @@ const MANNER_FIELDS: ReadonlySet<string> = new Set([
   'timeout', 'timeoutms', 'maxresults', 'maxtokens', 'limit', 'offset', 'verbosity', 'isolatenetwork', 'requiresandbox',
   'runinbackground',
 ]);
+
+/** The command, and what is kept along with it. */
+const COMMAND_FIELDS: ReadonlySet<string> = new Set(['command', 'cmd', 'argv', 'args', 'script', 'cmdbase64', 'commands', 'env', 'stdin']);
 
 const SENDING_FIELDS: ReadonlySet<string> = new Set(['text', 'body', 'content', 'contents', 'message', 'html']);
 const URL_FIELDS: ReadonlySet<string> = new Set(['url', 'uri', 'href', 'link']);
@@ -233,6 +236,17 @@ function byWordsOrPath(req: PolicyRequest): KeptAnswer | undefined {
 }
 
 /**
+ * Whether the tool of a plugin or an MCP server is told more than a command and how to run it, such as the host it is for.
+ * What is kept of such a call is its command alone.
+ */
+function isSentSomewhere(req: PolicyRequest): boolean {
+  const commands = new Set(commandsOf(req));
+  if (!ownsItsInput(req) || commands.size === 0 || req.rawCommandUnverifiable || hasMalformedRawInputCommands(req)) return false;
+  const others = Object.entries(req.rawInput ?? {}).filter(([field]) => !COMMAND_FIELDS.has(plainName(field)));
+  return targetOf(Object.fromEntries(others), commands) !== undefined;
+}
+
+/**
  * What a longer answer to the card for this request covers, and with `host` only there.
  * A card a fixed rule caused is kept as exactly this, so the rule still speaks up about anything else.
  */
@@ -242,8 +256,12 @@ export function keptAnswerFor(
   host?: CallHost,
 ): KeptAnswer {
   const answer = keptAnywhere(req, cause);
-  if (!host) return answer;
   const { covers, listedAs } = answer;
+  if (!host) {
+    if (!isSentSomewhere(req)) return answer;
+    const what = answer.commandPrefix !== undefined || commandsOf(req).length > 1 ? 'them' : 'it';
+    return { ...answer, covers: `${covers}, wherever a call sends ${what}` };
+  }
   const there = `on ${shorten(host.name)}`;
   return { ...answer, host: host.address, covers: `${covers} ${there}`, listedAs: listedAs && `${there} ${listedAs}` };
 }

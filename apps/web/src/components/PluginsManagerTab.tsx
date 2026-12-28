@@ -693,7 +693,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
             <strong>Plugins</strong>
             <div className="gv-muted" style={{ fontSize: 12 }}>
               {statusData?.allowThirdPartyPlugins === false
-                ? 'The managed policy of this computer allows no plugins.'
+                ? 'The managed policy of this computer does not allow any plugins.'
                 : 'A plugin adds tools, commands or pages to GoodVibes. It runs shut off from your files and the network until you trust it.'}
             </div>
           </div>

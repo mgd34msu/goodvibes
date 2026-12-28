@@ -1,4 +1,4 @@
-import { statSync } from 'node:fs';
+import { readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1014,6 +1014,33 @@ function countGlobParentSegments(text: string, globIndex: number): number {
   return count;
 }
 
+/** A name with pairs of brackets in it. One that ends behind the next `/`, as in `[a/b]`, is none of them. */
+const BRACKETED_NAME_RE = /^[^[\]]*(?:\[(?![!^]\])[^[\]]+\][^[\]]*)+$/;
+
+/**
+ * Whether a path with a pattern in it leads to one of `homes`, when `folders` are where the first name with a pattern is
+ * looked for and `index` is where the pattern begins. Undefined for a name such as `[Client] site`, which leads there only
+ * read as it stands: as a pattern, where each pair of brackets is one character, it is no name on the way.
+ */
+function patternLeadsHome(text: string, index: number, folders: readonly string[], homes: StateHomes): boolean | undefined {
+  const near = folders.filter((folder) => pathTouchesOrContainsHome(folder, homes, true));
+  if (near.length === 0) return false;
+  const name = text.slice(text.lastIndexOf('/', index) + 1).split('/', 1)[0] ?? '';
+  if (/[\\$`~]/.test(text) || !BRACKETED_NAME_RE.test(name) || /[*?{}=:]|[@+!]\(/.test(name)) return true;
+  const letters = name.split(/\[[^\]]*\]/).map((piece) => piece.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&'));
+  const pattern = new RegExp(`^${letters.join('[^/]')}$`, 'iu');
+  const isOnTheWay = near.some((folder) => {
+    if (pathTouchesOrContainsHome(folder, homes, false)) return true;
+    if (homes.some((home) => isAtOrBelow(folder, home) && pattern.test(relative(folder, home).split(sep, 1)[0] ?? ''))) return true;
+    try {
+      return readdirSync(folder).some((entry) => pattern.test(entry) && pathTouchesOrContainsHome(join(folder, entry), homes, true));
+    } catch {
+      return true;
+    }
+  });
+  return isOnTheWay || undefined;
+}
+
 export function harnessVariantReachesHomes(
   variant: string,
   baseDir: string,
@@ -1055,10 +1082,8 @@ export function harnessVariantReachesHomes(
       baseDirResolved = dirname(resolve(baseDir, `${rawPrefix}x`));
       baseDirFollowed = dirname(resolvePathFollowSymlinks(baseDir, `${rawPrefix}x`));
     }
-    return (
-      pathTouchesOrContainsHome(baseDirResolved, gvHomes, true)
-      || (baseDirFollowed !== baseDirResolved && pathTouchesOrContainsHome(baseDirFollowed, gvHomes, true))
-    );
+    const leads = patternLeadsHome(text, glob.index, [...new Set([baseDirResolved, baseDirFollowed])], gvHomes);
+    if (leads !== undefined) return leads;
   }
 
   const given = resolve(baseDir, text);
@@ -1839,10 +1864,8 @@ function pathReachesHomes(
           prefixDir = dirname(prefixDir);
           followedPrefixDir = dirname(followedPrefixDir);
         }
-        if (
-          pathTouchesOrContainsHome(prefixDir, gvHomes, true)
-          || (followedPrefixDir !== prefixDir && pathTouchesOrContainsHome(followedPrefixDir, gvHomes, true))
-        ) {
+        const folders = [...new Set([prefixDir, followedPrefixDir])];
+        if (upCount > 0 ? folders.some((folder) => pathTouchesOrContainsHome(folder, gvHomes, true)) : patternLeadsHome(text, metaMatch.index, folders, gvHomes)) {
           return true;
         }
       }

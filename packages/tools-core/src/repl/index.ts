@@ -17,7 +17,6 @@ import {
 import { MAX_EXEC_OUTPUT_BYTES, resolveToolContainment, type CoreToolDefinition } from '../index.ts';
 import { resolveContainedWorkspaceBinds, resolveWorkspaceRoots } from '../multi-workspace.ts';
 import { askScriptThread, QUICK_CHARS } from '../script-thread.ts';
-import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { prepareCode, type PreparedCode, type ReplAnswer, type ReplCode } from './prepare.ts';
 import { PYTHON_PRINTING } from './python-printing.ts';
 
@@ -429,7 +428,6 @@ export function createReplTool(
       if (!input.expression || input.expression.trim().length === 0) {
         return { ok: false, output: '', error: 'expression is required when mode="eval".' };
       }
-      assertNoUnconsumedSecretRefs({ expression: input.expression, bindings: input.bindings }, 'repl tool input');
       if (input.bindings !== undefined && (typeof input.bindings !== 'object' || input.bindings === null || Array.isArray(input.bindings))) {
         return { ok: false, output: '', error: 'bindings must be a plain JSON object.' };
       }

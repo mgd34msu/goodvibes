@@ -892,6 +892,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (rlClosed || modalActive || ((runningCommand || shellCommand) && !lineAsked)) return;
       if (inlineAccessible) {
         writeInline('gv> ');
+        longLines?.showAgain();
       } else {
         rl.prompt(true);
       }
@@ -914,14 +915,27 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeEcho(isHidden ? `${prompt}${text.slice(prompt.length).replace(/[^\r\n]/g, '•')}` : text);
       };
       if (isTyped && !inlineAccessible) {
+        const goOn = (): void => {
+          if (rlClosed) return;
+          process.stdin.setRawMode(true);
+          rl.resume();
+          rl.prompt(true);
+        };
         pastes = new PastesInLine(rl, process.stdin, typedAhead.length, (text) => { process.stdout.write(text); }, persistedHistory);
         onPrinted = () => {
           if (isShellPromptShown) process.stdout.write(`${rl.prevRows ? `\x1b[${rl.prevRows}A` : ''}\r\x1b[J`);
           isShellPromptShown = false;
           rl.prevRows = 0;
         };
-        // Readline stops reading when the program goes on after Ctrl+Z.
-        rl.on('SIGCONT', () => rl.resume());
+        // On Ctrl+Z readline stops only this program. A script that started it goes on waiting then, and nobody has the terminal.
+        rl.on('SIGTSTP', () => {
+          rl.pause();
+          process.stdin.setRawMode(false);
+          process.once('SIGCONT', goOn);
+          process.kill(0, 'SIGTSTP');
+          // Without a shell above it nothing stops.
+          goOn();
+        });
       }
     }
     longLines?.on('typed', () => {

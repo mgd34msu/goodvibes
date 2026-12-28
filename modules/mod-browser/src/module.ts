@@ -417,7 +417,7 @@ export function createBrowserModule(
       });
       ctx.registerTool?.({
         name: 'browser_act',
-        description: 'Interact with a ref-indexed control (`e1`, `e2`, ...) via click, type, paste, select, press, or scroll. Typing and pasting fill a field anew. `paste` tells the page of a paste, which some pages wait for, such as those with a field for each digit of a code; in rich text it goes in where the cursor is. A saved password is typed or pasted by its name, with `saved` in place of `text`.',
+        description: 'Interact with a ref-indexed control (`e1`, `e2`, ...) via click, type, paste, select, press, or scroll. Typing and pasting fill a field anew. In rich text, such as the text of a mail, typing replaces all that is in the field, and `paste` puts something in where the cursor is. `paste` tells the page of a paste, which some pages wait for, such as those with a field for each digit of a code. A saved password is typed or pasted by its name, with `saved` in place of `text`.',
         riskClass: 'write',
         inputSchema: z.object({
           pageId: z.string().min(1),
@@ -478,7 +478,7 @@ export function createBrowserModule(
       });
       ctx.registerTool?.({
         name: 'browser_type',
-        description: 'Type text, or a saved password by its name, into a DOM input on an open CDP browser page.',
+        description: 'Type text, or a saved password by its name, into an input or a field for rich text on an open CDP browser page. It replaces what is in the field.',
         riskClass: 'write',
         inputSchema: z.object({ pageId: z.string().min(1), selector: z.string().min(1), text: z.string().optional(), saved: savedName.optional() }),
         activityLabel: (input) => {

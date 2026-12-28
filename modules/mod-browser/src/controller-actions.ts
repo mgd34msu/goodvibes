@@ -17,6 +17,7 @@ import {
   ORDER_SUBMIT_REFUSAL_FIX,
   placesOrder,
 } from './order-submission.ts';
+import { pasteAt, typeRichText } from './rich-text.ts';
 import {
   buildControlSnapshot,
   FIND_ELEMENT_DEEP_HELPER,
@@ -1123,8 +1124,8 @@ export async function clickInternalImpl(
   }
 
 /**
- * Fills a field anew. With `isPasted` the page hears of it as of a paste: it can take the text itself, such as a code of which
- * each digit has a field of its own. In rich text what is pasted goes in where the cursor is.
+ * Fills a field anew, also one for rich text. With `isPasted` the page hears of it as of a paste: it can take the text itself,
+ * such as a code of which each digit has a field of its own. In rich text what is pasted goes in where the cursor is.
  */
 export async function typeImpl(
   host: BrowserControllerHost,
@@ -1150,15 +1151,13 @@ export async function typeImpl(
       const isEditableTextInput = tag === 'input'
         && EDITABLE_INPUT_TYPES.has(attrType)
         && (idlType === '' || EDITABLE_INPUT_TYPES.has(idlType));
-      const isRich = ${isPasted} && el.isContentEditable === true;
+      const isRich = tag !== 'textarea' && !isEditableTextInput && el.isContentEditable === true;
       if (tag !== 'textarea' && !isEditableTextInput && !isRich) return 'non_editable';
+      ${isPasted ? '' : 'if (isRich) return \'rich\';'}
       const text = ${JSON.stringify(text)};
       el.focus();
       ${isPasted ? `if (!isRich) el.select();
-      const clipboardData = new DataTransfer();
-      clipboardData.setData('text/plain', text);
-      const goesOn = el.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true, composed: true }));
-      if (!goesOn || el.ownerDocument.execCommand('insertText', false, text)) return 'ok';
+      if (${pasteAt('el', 'text')}) return 'ok';
       if (isRich) return 'rejected';` : ''}
       el.value = text;
       el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1166,11 +1165,13 @@ export async function typeImpl(
       return 'ok';
     })()`;
     const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, action: true });
-    const status = String((res['result'] as { value?: unknown } | undefined)?.value ?? 'missing');
+    const found = String((res['result'] as { value?: unknown } | undefined)?.value ?? 'missing');
+    const status = found === 'rich' ? await typeRichText(host, cdp, selector, text, frame) : found;
     const safeSelector = host.scrubForPage(selector, pageId, page.sessionId);
     if (status === 'hidden') throw new Error(`Refused typing into hidden input "${safeSelector}"`);
     if (status === 'non_editable') throw new Error(`Refused typing into non-editable control "${safeSelector}"`);
-    if (status === 'rejected') throw new Error(`Nothing was pasted: "${safeSelector}" takes no text now.`);
+    if (status === 'rejected') throw new Error(`Nothing was ${isPasted ? 'pasted' : 'typed'}: "${safeSelector}" takes no text now.`);
+    if (status === 'unshown') throw new Error(`"${safeSelector}" got the text and shows nothing new. Look at the page with browser_snapshot before you type it again.`);
     if (status !== 'ok') throw new Error(`Input not found for selector "${safeSelector}"`);
     return { ok: true, selector: safeSelector };
   }

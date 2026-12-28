@@ -3,6 +3,7 @@ import { collectCommandSpans } from './commands.ts';
 import { standsOutAsSecret } from './credential-names.ts';
 import { isLongNumber } from './exact-json.ts';
 import { programName } from './password-options.ts';
+import { isPlacingProgram } from './placed-passwords.ts';
 import { ShellCode } from './shell-code.ts';
 import { applySpans, mergeSpans, type RedactionSpan } from './spans.ts';
 import { SHELLS, TAKES_COMMAND } from './started-programs.ts';
@@ -75,7 +76,7 @@ export function markShellText(list: readonly unknown[], program?: string): reado
 
 /** The words of a command with the passwords that are given behind an option hidden. */
 function hideInWords(words: readonly string[]): readonly string[] {
-  if (!words.some((word) => OPTION_RE.test(word))) return words;
+  if (!words.some((word) => OPTION_RE.test(word) || isPlacingProgram(programName(word)))) return words;
   const spans: RedactionSpan[] = [];
   const scan = new TextScan(JSON.stringify(words), true);
   collectCommandSpans(scan, spans, new ShellCode(scan));

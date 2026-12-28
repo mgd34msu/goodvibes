@@ -35,9 +35,12 @@ function closingQuote(text: string, from: number, quote: string): number {
   return -1;
 }
 
-/** `["password", "Your password"]`: what a field is called, and not what is in it. */
+/** `["access-control-allow-credentials", "true"]`, `Bearer ` in front of `${token}` */
+const NO_VALUE_RE = /^(?:true|false|null|undefined|(?:basic|bearer|digest|token)\s*)$/i;
+
+/** `["password", "Your password"]`, `["secret", "secrets.list"]`: what a field is called, and not what is in it. */
 function isLabel(name: string, value: string): boolean {
-  if (standsForValue(value)) return true;
+  if (standsForValue(value) || (/^[a-z]+(?:\.[a-zA-Z]+)+$/.test(value) && value.startsWith(name))) return true;
   if (standsOutAsSecret(value) || !/^[A-Za-z][A-Za-z ]*[?:.]?$/.test(value)) return false;
   const words = value.toLowerCase().split(' ');
   return splitNameWords(name).some((word) => words.includes(word.toLowerCase()));
@@ -53,6 +56,25 @@ function isGiven(text: string, nameStart: number, end: number): boolean {
   return open === '(' && GIVES_VALUE_RE.test(inFront.slice(-80));
 }
 
+const SEND_RE = /send(?:line)?(?:\s{1,20}(?:--\s{1,20})?|\(\s{0,20})('\\''|\\*["'])/g;
+/** A text with the question for a password, closed, and nothing but signs up to the answer. */
+const QUESTION_END_RE = /(?:assword|assphrase|asscode)[^"'\n]{0,60}["'](?:[\s;{}()]|\\[nrt]?){0,60}(?:\w{1,40}\.)?$/i;
+const QUESTION_CHARS = 200;
+
+/** Finds passwords that a program types in when it is asked for them: `expect "password:"; send "...\r"`. */
+export function collectAnswerSpans(text: string, outSpans: RedactionSpan[]): void {
+  for (const match of text.matchAll(SEND_RE)) {
+    const { index } = match;
+    if (!QUESTION_END_RE.test(text.slice(Math.max(0, index - QUESTION_CHARS), index))) continue;
+    const start = index + match[0].length;
+    const close = closingQuote(text, start, match[1]!);
+    if (close === -1) continue;
+    const value = text.slice(start, close).replace(/(?:\\+[rn]|\s)+$/, '');
+    // `send "$password\r"`, `send "[exec cat password.txt]\r"`
+    if (value !== '' && !/\n|^\\*[$[]/.test(value)) outSpans.push({ start, end: start + value.length, replacement: '[REDACTED]', priority: 60 });
+  }
+}
+
 export function collectPairSpans(text: string, outSpans: RedactionSpan[]): void {
   BETWEEN_RE.lastIndex = 0;
   for (let match = BETWEEN_RE.exec(text); match !== null; match = BETWEEN_RE.exec(text)) {
@@ -66,13 +88,18 @@ export function collectPairSpans(text: string, outSpans: RedactionSpan[]): void 
     const name = nameAt === -1 ? undefined : NAME_RE.exec(inFront.slice(nameAt + closing.length))?.[1];
     const strength = name === undefined ? undefined : nameStrength(name);
     if (name === undefined || strength === undefined) continue;
-    const end = closingQuote(text, start, opening);
-    if (end === -1) continue;
-    const value = text.slice(start, end).replace(/\\+(?=[$`])/g, '');
-    if (value.includes('\n') || value.startsWith('[REDACTED') || isEmptyContent(value) || !isSecretContent(strength, name, value)) continue;
+    const close = closingQuote(text, start, opening);
+    if (close === -1) continue;
+    let value = text.slice(start, close);
+    // `Basic ${encode(`...`)}`: what runs in it stays.
+    if (opening.endsWith('`')) value = value.replace(/\\*\$\{[^]*$/, '');
+    if (value.includes('\n') || value.startsWith('[REDACTED') || isEmptyContent(value) || NO_VALUE_RE.test(value) || !isSecretContent(strength, name, value)) continue;
     const isHeader = HEADER_NAME_RE.test(name) && /\S[\s=]+\S/.test(value);
-    const nameStart = index - (inFront.length - nameAt);
-    if (!isHeader && !standsOutAsSecret(value) && (isLabel(name, value) || !isGiven(text, nameStart, end + opening.length))) continue;
-    outSpans.push({ start, end, replacement: '[REDACTED]', priority: 60 });
+    if (!isHeader) {
+      const nameStart = index - (inFront.length - nameAt);
+      const isOneOfNames = nameStrength(value) !== undefined || /^(?:proxy-?)?authorization$/i.test(value);
+      if (!(standsOutAsSecret(value) && !isOneOfNames) && (isLabel(name, value) || !isGiven(text, nameStart, close + opening.length))) continue;
+    }
+    outSpans.push({ start, end: start + value.length, replacement: '[REDACTED]', priority: 60 });
   }
 }

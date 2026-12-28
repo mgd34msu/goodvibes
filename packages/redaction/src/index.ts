@@ -10,7 +10,8 @@ import { collectIssuedTokenSpans, collectSecurityCodeSpans, collectUrlLoginSpans
 import { Identity } from './identity.ts';
 import { findKnownValues, readableAddress } from './known-values.ts';
 import { hidePasswordsInList, markShellText, ShellText } from './lists.ts';
-import { collectPairSpans } from './pairs.ts';
+import { collectAnswerSpans, collectPairSpans } from './pairs.ts';
+import { strengthOfOption } from './password-options.ts';
 import { headerReferenceEnd, isEmptyContent } from './references.ts';
 import { readSentence } from './sentences.ts';
 import { ShellCode } from './shell-code.ts';
@@ -283,6 +284,9 @@ const SIBLING_KEY_TOKENS: ReadonlySet<string> = new Set([
   'key', 'name', 'field', 'header', 'env', 'var', 'setting', 'configkey', 'secretkey', 'credentialkey',
 ]);
 
+/** `{ option: '--password', value: '...' }` */
+const OPTION_KEY_TOKENS: ReadonlySet<string> = new Set(['option', 'flag', 'arg', 'argument', 'param', 'parameter', 'property', 'variable']);
+
 const SIBLING_VALUE_TOKENS: ReadonlySet<string> = new Set([
   'value', 'val', 'data', 'raw', 'text', 'content', 'newvalue', 'oldvalue', 'previousvalue', 'rawvalue',
 ]);
@@ -381,6 +385,7 @@ function findSecretSpans(text: string, secretValues: readonly string[], reading:
       collectFieldSpans(scan, out);
       collectStatementSpans(scan, out);
       collectPairSpans(text, out);
+      collectAnswerSpans(text, out);
     });
     collectCommandSpans(scan, patternSpans, code);
     if (reading !== 'command') collectShellSpansInLines(text, patternSpans);
@@ -747,7 +752,7 @@ const SHELL_TEXT_KEYS: ReadonlySet<string> = new Set(['command', 'cmd', 'command
 
 /** The program that the lists in an object are for: `{ command: 'curl', args: [...] }`. */
 function programIn(value: object): string | undefined {
-  for (const key of ['command', 'cmd', 'program', 'executable']) {
+  for (const key of ['command', 'cmd', 'program', 'executable', 'file', 'bin', 'binary', 'name']) {
     const field = readOwnSafeDataProperty(value, key);
     if (field.ok && typeof field.value === 'string') return field.value;
   }
@@ -978,7 +983,8 @@ function redactParts(
       siblingSecret = true;
       break;
     }
-    if (typeof v === 'string' && SIBLING_KEY_TOKENS.has(norm)) {
+    if (typeof v === 'string' && (SIBLING_KEY_TOKENS.has(norm) || (readsCommands(tier) && OPTION_KEY_TOKENS.has(norm)))) {
+      if (readsCommands(tier) && /^--?[A-Za-z]/.test(v) && strengthOfOption(v.replace(/^-+/, '')) === undefined) continue;
       const kind = classifyKey(v, pathPrefix, tier);
       if (kind === 'secret') {
         siblingSecret = true;

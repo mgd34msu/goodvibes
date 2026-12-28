@@ -6,7 +6,7 @@ import {
 } from '@goodvibes/client-runtime';
 import { letMakePasskey, PASSKEY_WORDS } from '@goodvibes/client-runtime/own-keys';
 import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -58,7 +58,7 @@ export function PairedDevices({ client, call, list, onNotify }: {
     <div className="gv-card" data-testid="paired-devices">
       <strong className="gv-row"><Smartphone size={13} /> Paired devices</strong>
       <ReadingLine reading={reading} what="The paired devices" onLoad={() => load({ isByPerson: true })} />
-      {isRead(reading) && devices.length === 0 && <div className="gv-muted" style={SMALL}>There are none yet.</div>}
+      {isUpToDate(reading) && devices.length === 0 && <div className="gv-muted" style={SMALL}>There are none yet.</div>}
       {isOnlyOwn && <div className="gv-muted" style={SMALL}>Here you see only this device. The others are shown on the computer GoodVibes runs on.</div>}
       {devices.map((device) => (naming?.id === device.id ? (
         <form

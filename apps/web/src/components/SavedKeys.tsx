@@ -4,7 +4,7 @@ import { Trash2 } from 'lucide-react';
 import { deletedKeyNote, keyInEnvironmentNote, typedSecret, type DeletedKey, type ListedKeys } from '@goodvibes/contracts';
 import { filledIn, storeKeys, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { companyOf } from '../lib/key-company.ts';
-import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -95,7 +95,7 @@ export function SavedKeys({ client, call, isConnected, changes, onNotify }: {
       <div className="gv-card">
         <strong>Stored{reading?.isShown ? ` (${names.length})` : ''}</strong>
         <ReadingLine reading={reading} what="The names of the stored keys" onLoad={() => void readNames({ isByPerson: true })} />
-        {isRead(reading) && names.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>Nothing is stored yet.</div>}
+        {isUpToDate(reading) && names.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>Nothing is stored yet.</div>}
         {names.map((key) => (
           <div key={key} className="gv-row-between" data-row={key}>
             <div style={{ minWidth: 0 }}>

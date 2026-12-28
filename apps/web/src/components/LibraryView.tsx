@@ -15,7 +15,7 @@ import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isRead, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, isRead, isUpToDate, useListReading, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
 import { mayDoEverything, pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -93,8 +93,8 @@ const WHEN_OFF: Record<LibraryTab, string> = {
 };
 
 /** Says that a list has nothing to show, or that a search found nothing. */
-function EmptyList({ list, isRead, of }: { readonly list: Pick<PagedList<unknown>, 'items' | 'shownQuery'>; readonly isRead: boolean; readonly of: string }) {
-  if (list.items.length > 0 || (!list.shownQuery && !isRead)) return null;
+function EmptyList({ list, reading, of }: { readonly list: Pick<PagedList<unknown>, 'items' | 'shownQuery'>; readonly reading: Reading | undefined; readonly of: string }) {
+  if (list.items.length > 0 || (!list.shownQuery && !isUpToDate(reading))) return null;
   return <div className="gv-muted" role="status">{list.shownQuery ? `No ${of} found for "${list.shownQuery}".` : `No ${of} saved yet.`}</div>;
 }
 
@@ -543,7 +543,7 @@ export function LibraryView(props: {
                 </form>
                 <ReadingLine reading={memories.reading} what="The memories" onLoad={memories.load} />
                 <div className="gv-long-list">
-                  <EmptyList list={memoryList} isRead={isRead(memories.reading)} of="memories" />
+                  <EmptyList list={memoryList} reading={memories.reading} of="memories" />
                   <MemoryRows memories={memoryList.items} onDelete={confirmDeleteMemory} />
                   <ListEnd shown={memoryList.items.length} hasMore={memoryList.hasMore} onMore={memoryList.loadMore} />
                 </div>
@@ -656,7 +656,7 @@ export function LibraryView(props: {
                   />
                   <ReadingLine reading={entries.reading} what="The entries" onLoad={() => void loadEntries({ isByPerson: true })} />
                   <div ref={entriesRef} className="gv-long-list">
-                    <EmptyList list={nodeList} isRead={isRead(entries.reading)} of="entries" />
+                    <EmptyList list={nodeList} reading={entries.reading} of="entries" />
                     <KnowledgeNodeRows nodes={nodeList.items} onOpen={openEntry} onDelete={confirmDeleteNode} />
                     <ListEnd shown={nodeList.items.length} hasMore={nodeList.hasMore} onMore={nodeList.loadMore} />
                   </div>
@@ -685,7 +685,7 @@ export function LibraryView(props: {
                 <strong>Skills{readings['skills']?.isShown ? ` (${skills.length})` : ''}</strong>
                 <ReadingLine reading={readings['skills']} what="The skills" onLoad={() => void loadSkills({ isByPerson: true })} />
                 {skills.length === 0 ? (
-                  isRead(readings['skills']) && <div className="gv-muted">There are none yet. A skill is a folder with a file named SKILL.md.</div>
+                  isUpToDate(readings['skills']) && <div className="gv-muted">There are none yet. A skill is a folder with a file named SKILL.md.</div>
                 ) : (
                   skills.map((s) => {
                     const reviewState = s.reviewState ?? 'approved';
@@ -883,7 +883,7 @@ export function LibraryView(props: {
               <div className="gv-card">
                 <strong>Saved Templates{countOf(templates.length)}</strong>
                 <ReadingLine reading={readings['templates']} what="The templates" onLoad={() => void readTemplates({ isByPerson: true })} />
-                {isRead(readings['templates']) && templates.length === 0 && <div className="gv-muted">No templates saved yet.</div>}
+                {isUpToDate(readings['templates']) && templates.length === 0 && <div className="gv-muted">No templates saved yet.</div>}
                 {[...deletedTpls, ...templates].map((t, at) => {
                   const kept = tplEdits[t.id];
                   return (
@@ -944,7 +944,7 @@ export function LibraryView(props: {
                 />
                 <ReadingLine reading={bookmarks.reading} what="The bookmarks" onLoad={bookmarks.load} />
                 <div className="gv-long-list">
-                  <EmptyList list={bookmarkList} isRead={isRead(bookmarks.reading)} of="bookmarks" />
+                  <EmptyList list={bookmarkList} reading={bookmarks.reading} of="bookmarks" />
                   <BookmarkRows bookmarks={bookmarkList.items} onDelete={confirmDeleteBookmark} />
                   <ListEnd shown={bookmarkList.items.length} hasMore={bookmarkList.hasMore} onMore={bookmarkList.loadMore} />
                 </div>

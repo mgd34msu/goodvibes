@@ -6,7 +6,7 @@ import {
 import { firstChars } from '@goodvibes/contracts';
 import type { OwnChanges } from '../lib/own-changes.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isRead, type ListReading } from '../lib/readings.ts';
+import { countOf, isUpToDate, type ListReading } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
@@ -111,7 +111,7 @@ export function OwnerNotes({ client, notes: { list, reading }, own, onNotify }: 
           Add Note
         </button>
       </div>
-      {isRead(reading) && reading?.waits === undefined && list.total === 0 && (
+      {isUpToDate(reading) && list.total === 0 && (
         <div className="gv-muted" style={{ fontSize: 12 }}>There are no notes yet.</div>
       )}
       <ListParts rows={list.items}>{(note) => <NoteRow note={note} onDelete={remove} />}</ListParts>

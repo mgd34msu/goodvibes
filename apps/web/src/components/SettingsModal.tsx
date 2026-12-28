@@ -41,7 +41,7 @@ import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '..
 import { usePlaceState } from '../lib/page-place.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from '../lib/permission-mode-guard.ts';
 import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
-import { isRead, useReadings } from '../lib/readings.ts';
+import { isRead, isUpToDate, useReadings } from '../lib/readings.ts';
 import { hasSettings, mayDoEverything } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
@@ -1046,7 +1046,7 @@ export function SettingsModal(props: {
                   </div>
                   <ReadingLine reading={readings['rules']} what="The rules" onLoad={() => readRules(true)} />
                   {rules.length === 0 ? (
-                    isRead(readings['rules']) && <div className="gv-muted" style={{ fontSize: 12 }}>No rules yet.</div>
+                    isUpToDate(readings['rules']) && <div className="gv-muted" style={{ fontSize: 12 }}>No rules yet.</div>
                   ) : (
                     rules.map((r) => (
                       <div key={r.id} className="gv-row-between" data-row={r.id} style={{ fontSize: 12 }}>
@@ -1202,7 +1202,7 @@ export function SettingsModal(props: {
                   {!activeSessionId ? (
                     <div className="gv-muted" style={{ fontSize: 12 }}>No chat is open.</div>
                   ) : sessionExposures.length === 0 ? (
-                    isRead(readings[exposuresOf(activeSessionId)])
+                    isUpToDate(readings[exposuresOf(activeSessionId)])
                       && <div className="gv-muted" style={{ fontSize: 12 }}>This chat has read nothing from outside.</div>
                   ) : (
                     <div style={{ maxHeight: 280, overflowY: 'auto' }}>

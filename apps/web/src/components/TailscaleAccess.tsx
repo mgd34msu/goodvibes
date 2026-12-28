@@ -6,7 +6,7 @@ import {
   type TailscaleNetwork, type TailscaleOpening, type TailscaleOpenings,
 } from '@goodvibes/client-runtime/tailscale';
 import { safeCopyText } from '../lib/copy-text.ts';
-import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, isRead, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
@@ -136,7 +136,7 @@ export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenP
       </form>
       <div className="gv-card">
         <strong>Your Tailscale Devices{countOf(peers.length)}</strong>
-        {isRead(reading) && peers.length === 0 && <div className="gv-muted" style={SMALL}>{WORDS.noDevices}</div>}
+        {isUpToDate(reading) && peers.length === 0 && <div className="gv-muted" style={SMALL}>{WORDS.noDevices}</div>}
         {peers.map((device) => (
           <div key={device.id} className="gv-row-between" data-row={device.id} style={SMALL}>
             <span style={ANYWHERE}>{tailscaleDeviceName(device)}</span>

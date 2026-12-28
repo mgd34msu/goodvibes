@@ -12,7 +12,7 @@ import {
   type UndeliveredMessage,
   type WaitingMessages,
 } from '@goodvibes/client-runtime';
-import { isRead, useListReading } from '../lib/readings.ts';
+import { isRead, isUpToDate, useListReading } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
@@ -49,7 +49,7 @@ function WaitingList<T extends { readonly id: string }>({ waiting: { list, readi
   return (
     <>
       <ReadingLine reading={reading} what="The messages" onLoad={load} />
-      {isRead(reading) && list.total === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>{whenNone}</div>}
+      {isUpToDate(reading) && list.total === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>{whenNone}</div>}
       {list.total > 0 && (
         <div className="gv-long-list" style={{ maxHeight: 420 }}>
           {list.items.map((item) => <div key={item.id} data-row={item.id}>{children(item)}</div>)}

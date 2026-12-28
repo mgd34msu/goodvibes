@@ -31,7 +31,7 @@ import {
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { useOtherMachines } from '../lib/machines.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, isRead, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -405,7 +405,7 @@ export function AutomationView(props: {
               <div className="gv-card">
                 <strong>Workflows{countOf(workflows.length)}</strong>
                 <ReadingLine reading={readings['workflows']} what="The workflows" onLoad={() => void loadTab({ isByPerson: true })} />
-                {isRead(readings['workflows']) && workflows.length === 0 && <div className="gv-muted">There are no workflows yet.</div>}
+                {isUpToDate(readings['workflows']) && workflows.length === 0 && <div className="gv-muted">There are no workflows yet.</div>}
                 {workflows.map((w) => (
                   <WorkflowRow
                     key={`${hostId} ${w.id}`}
@@ -483,7 +483,7 @@ export function AutomationView(props: {
               <div className="gv-card">
                 <strong>Triggers{countOf(triggers.length)}</strong>
                 <ReadingLine reading={readings['triggers']} what="The triggers" onLoad={() => void loadTab({ isByPerson: true })} />
-                {isRead(readings['triggers']) && triggers.length === 0 && <div className="gv-muted">There are no triggers yet.</div>}
+                {isUpToDate(readings['triggers']) && triggers.length === 0 && <div className="gv-muted">There are no triggers yet.</div>}
                 {triggers.map((t) => {
                   const areCommandsKnown = readings['grants']?.isShown === true;
                   const command = commandOfTrigger(t, triggerGrants);
@@ -610,7 +610,7 @@ export function AutomationView(props: {
                 <strong>Commands for Triggers{countOf(triggerGrants.length)}</strong>
                 <ReadingLine reading={readings['grants']} what="The commands" onLoad={() => void loadTab({ isByPerson: true })} />
                 {triggerGrants.length === 0 ? (
-                  isRead(readings['grants']) && <div className="gv-muted">There are no commands yet.</div>
+                  isUpToDate(readings['grants']) && <div className="gv-muted">There are no commands yet.</div>
                 ) : (
                   triggerGrants.map((g) => (
                     <div key={g.id} className="gv-row-between" data-row={g.id} style={{ fontSize: 12, gap: 8 }}>
@@ -717,7 +717,7 @@ export function AutomationView(props: {
               <div className="gv-card">
                 <strong>Watched{countOf(watchers.length)}</strong>
                 <ReadingLine reading={readings['watchers']} what="The watched files and folders" onLoad={() => void loadTab({ isByPerson: true })} />
-                {isRead(readings['watchers']) && watchers.length === 0 && <div className="gv-muted">Nothing is watched yet.</div>}
+                {isUpToDate(readings['watchers']) && watchers.length === 0 && <div className="gv-muted">Nothing is watched yet.</div>}
                 {watchers.map((w) => {
                   const isPaused = w.state === 'paused' || w.state === 'stopped';
                   const statusLabel = w.state ?? 'running';
@@ -820,7 +820,7 @@ export function AutomationView(props: {
                 <strong>Watched{countOf(ciTargets.filter((t) => !t.retiredAt).length)}</strong>
                 <ReadingLine reading={readings['ci']} what="The watched checks" onLoad={() => void loadTab({ isByPerson: true })} />
                 {ciPauses.filter(({ until }) => until > Date.now()).map((pause) => <div key={pause.why} role="status" style={{ fontSize: 12 }}>{askingPauseText(pause)}</div>)}
-                {isRead(readings['ci']) && ciTargets.length === 0 && <div className="gv-muted">Nothing is watched yet.</div>}
+                {isUpToDate(readings['ci']) && ciTargets.length === 0 && <div className="gv-muted">Nothing is watched yet.</div>}
                 <div className="gv-long-list">
                 {ciWatchRows(ciTargets).map((t) => (
                   <div key={t.id} className="gv-row-between" data-row={t.id} style={{ gap: 8 }}>

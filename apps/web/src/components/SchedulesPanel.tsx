@@ -21,7 +21,7 @@ import {
   type ScheduleList,
 } from '@goodvibes/contracts/schedules';
 import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isRead, useListReading, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, isRead, isUpToDate, useListReading, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
@@ -52,7 +52,7 @@ function ScheduleHistory({ client, isConnected, scheduleId, changes }: {
   return (
     <>
       <ReadingLine reading={reading} what="Its runs" onLoad={() => void load()} />
-      {isRead(reading) && (
+      {(runs.total === 0 ? isUpToDate(reading) : isRead(reading)) && (
         <div className="gv-muted" style={{ fontSize: 12 }}>{runs.total === 0 ? 'It has not run yet.' : runs.total === 1 ? '1 run' : `${runs.total} runs`}</div>
       )}
       <div className="gv-long-list" style={{ maxHeight: 360 }}>
@@ -223,7 +223,7 @@ export function SchedulesPanel(props: {
         <div className="gv-card">
           <strong>Schedules{countOf(schedules.length)}</strong>
           <ReadingLine reading={reading} what="The schedules" onLoad={() => void load()} />
-          {isRead(reading) && schedules.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>There are no schedules yet.</div>}
+          {isUpToDate(reading) && schedules.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>There are no schedules yet.</div>}
           {schedules.map((s) => {
             const isOpen = openId === s.id;
             return (

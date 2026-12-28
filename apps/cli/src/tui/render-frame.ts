@@ -65,8 +65,11 @@ import {
   blockStarts,
   getActiveSession,
   getCurrentAutonomyLevel,
+  getCurrentPermissionMode,
+  getGeneralAutonomyLevel,
   getTuiTheme,
   hasFarReplyOnScreen,
+  hasOwnLevel,
   isAnswering,
   isTurnRunning,
   describeRunning,
@@ -247,19 +250,19 @@ function computeWorkspaceModalCacheKey(
     case 'program-server':
       return `${base}|${wm.selectedIndex}|${JSON.stringify([wm.server, programServerOnScreen(s, wm).known, wm.programSignIn, wm.signInElsewhere])}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
     case 'permissions': {
-      const { permissionMode, projects, sessions } = s.client.getState();
-      const permMode = s.activeModeOverride ?? permissionMode;
+      const { projects, sessions } = s.client.getState();
+      const permMode = getCurrentPermissionMode(s);
       return `${base}|${wm.tab}|${permMode}|${keyOf(wm.rules)}|${keyOf(projects)}|${keyOf(sessions)}|${keyOf(wm.neverRun)}|${keyOf(wm.exposures)}|${wm.selectedIndex}|${wm.addingNeverRun ? 1 : 0}|${wm.neverRunDraft}|${wm.statusNotice ?? ''}|${wm.problems[wm.tab] ?? ''}`;
     }
     case 'inspector':
       return `${base}|${wm.resourceKind}|${wm.title}|${wm.query}|${wm.selectedIndex}|${wm.readFrom ?? ''}|${keyOf(wm.items)}|${wm.found ? keyOf(wm.found.items) : ''}|${wm.runningHooks ? keyOf(wm.runningHooks) : ''}|${wm.hooksThatCannotRun ? keyOf(wm.hooksThatCannotRun) : ''}|${wm.emptyMessage}|${wm.statusNotice ?? ''}`;
     case 'settings': {
-      const lvl = getCurrentAutonomyLevel(s);
+      const lvl = getGeneralAutonomyLevel(s);
       const st = s.client.getState();
       const curSess = getActiveSession(s);
       const tick = lvl === 'yolo' ? s.compositor.getSpinnerTick() : 0;
       const vals = wm.entries.map((e) => (isVersionEntry(e) ? `${e.value} ${e.description}` : e.value)).join('|');
-      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.topicIndex}|${wm.focusRegion}|${wm.statusNotice ?? ''}|${lvl}|${keyOf(s.decisionModel)}|${tick}|${s.gitDirty ? 1 : 0}|${curSess.branchName ?? ''}|${st.sessions.length}|${st.connection}|${wm.mcpServerCount ?? ''}|${wm.modulesEnabled ?? ''}/${wm.modulesTotal ?? ''}|${keyOf(st.drivers)}|${vals}`;
+      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.topicIndex}|${wm.focusRegion}|${wm.statusNotice ?? ''}|${lvl}|${getCurrentAutonomyLevel(s)}|${curSess.reasoningEffort ?? ''}|${keyOf(s.decisionModel)}|${tick}|${s.gitDirty ? 1 : 0}|${curSess.branchName ?? ''}|${st.sessions.length}|${st.connection}|${wm.mcpServerCount ?? ''}|${wm.modulesEnabled ?? ''}/${wm.modulesTotal ?? ''}|${keyOf(st.drivers)}|${vals}`;
     }
     case 'autonomy': {
       const lvl = getCurrentAutonomyLevel(s);
@@ -568,7 +571,9 @@ function buildWorkspaceModalLayerUncached(
     const curSess = getActiveSession(s);
     const st = s.client.getState();
     const liveContext: SettingsLiveContext = {
-      autonomyLevel: getCurrentAutonomyLevel(s),
+      autonomyLevel: getGeneralAutonomyLevel(s),
+      chatAutonomyLevel: hasOwnLevel(s) ? getCurrentAutonomyLevel(s) : undefined,
+      chatReasoningEffort: curSess.reasoningEffort,
       decisionModel: s.decisionModel,
       spinnerTick: s.compositor.getSpinnerTick(),
       providers: wm.providers,
@@ -807,7 +812,7 @@ function drawFrame(s: TuiSessionState): void {
     ? [...transcriptRows, ...pendingPreview]
     : transcriptRows;
 
-  const effectivePermMode = s.activeModeOverride ?? st.permissionMode;
+  const effectivePermMode = getCurrentPermissionMode(s);
   const sessionMsgs = (st.messagesBySession[s.activeSessionId] ?? []).filter((m) => !holdsOnlyStarted(m));
   const contextUse = shownContextUse(s);
   // How much an outside program has in its window isn't known here.

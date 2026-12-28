@@ -480,7 +480,8 @@ export function App() {
   const isEverythingHere = mayDoEverything(rights);
   const destination = hasDestination(rights, wantedDestination) ? wantedDestination : 'chat';
   const lastError = useLastError(clientStore);
-  const addressRefusal = useClientStore(clientStore, (state) => state.addressRefusal);
+  const addressRefusal = useClientStore(clientStore, (state) => state.addressRefusal
+    ?? (state.signInProblem && state.connection === 'connected' ? `You may have to sign in again when you load this page again: ${state.signInProblem}` : undefined));
   const sessions = useSessionList(clientStore);
   const projects = useProjectList(clientStore);
   const approvals = usePendingApprovals(clientStore);

@@ -1852,9 +1852,9 @@ sub disk_at {
   }
   return ((stat $f->{real})[0], $f);
 }
-# The path of a file or folder, or of a file that may be made or replaced, if the command may change it, and whether it is
-# one that the command has made itself in its own folder. $is_new: 1 for a file, and 2 for a folder, which can also take the place
-# of an empty one.
+# The path of a file, link or folder, or of one that may be made or replaced, if the command may change it, and whether it is
+# one that the command has made itself in its own folder, or a link there that is to be replaced. $is_new: 1 for a file or a link,
+# and 2 for a folder, which can also take the place of an empty one.
 sub entry_in {
   my ($f, $name, $is_new) = @_;
   if ($f->{git}) {
@@ -1866,8 +1866,10 @@ sub entry_in {
   my ($is_real, $path, $here) = (shown($f, $name), "$f->{real}/$name", "$f->{at}/$name");
   if (!defined $is_real) { have_real($f) if $is_new; return $is_new ? "$f->{real}/$name" : undef }
   return if $is_real && $f->{all_stays};
+  # One that is only in the real folder stands for a folder that another command has just made.
+  return ($path, $is_new) if $is_real && -l $here;
   lstat($is_real ? $path : $here);
-  return -f _ || !$is_new && -d _ ? ($is_new ? $path : $here, 1) : undef unless $is_real;
+  return -f _ || -l _ || !$is_new && -d _ ? ($is_new ? $path : $here, 1) : undef unless $is_real;
   return (-f _ || ($is_new // 0) != 1 && -d _ && !has_mounts("$f->{seen}/$name")) ? $path : undef;
 }
 # Whether something is mounted in a folder, or on it: that would come with the folder, but not what closes it.
@@ -1907,7 +1909,12 @@ sub entry_at {
   @s = lstat $seen;
   @r = lstat "$real/$name";
   return $is_new ? "$real/$name" : undef unless @s || @r;
-  return unless @s && @r && $s[0] == $r[0] && $s[1] == $r[1] && (-f _ || ($is_new // 0) != 1 && -d _);
+  return unless @s && @r && $s[0] == $r[0] && $s[1] == $r[1] && (-f _ || -l _ || ($is_new // 0) != 1 && -d _);
+  if (-l _) {
+    # Not one that stands for a folder that another command has just made.
+    my $link = readlink("$real/$name") // return;
+    return (grep { defined $_->{commands} && index($link, $_->{commands}) == 0 } values %known) ? undef : "$real/$name";
+  }
   return if -d _ && has_mounts(readlink("/proc/self/fd/$open") . "/$name", 1);
   # 30: read-only, for something protected.
   return syscall($n{faccessat}, -100, $seen, 2) == 0 || $! != 30 ? "$real/$name" : undef;
@@ -3704,7 +3711,8 @@ const between = (isLink, found, folder, at, foundTo, toFolder, toAt, flags) => {
   if (!target) return;
   // What the command has made itself is in its own folder, with a second name in the real one.
   const isOwn = found && source !== found[0].real + "/" + found[1];
-  const isOverOwn = foundTo && !isInGit && shown(foundTo[0], foundTo[1]) === false;
+  // Or over a link, which stays in the command's own folder until another one is put there.
+  const isOverOwn = foundTo && !isInGit && mark(foundTo[0].at + "/" + foundTo[1]) === false;
   if (isOwn && !isLink) uncarry(...found);
   let result = !isLink ? renameWith(source, target, flags) : does("linkat", -100, source, -100, target, 0) ? 0 : error;
   // The command's own folder can be on another disk than the real one, which the program has nothing to do with.
@@ -3731,16 +3739,18 @@ const diskAt = (f, place) => {
   }
   return { disk: stat(own.real)?.disk, own };
 };
-// The path of a file or folder, or of a file that may be made or replaced, if the command may change it. One that the
-// command has made itself is in its own folder. isNew: 1 for a file, and 2 for a folder, which can also take the place of an empty one.
+// The path of a file, link or folder, or of one that may be made or replaced, if the command may change it. One that the command has
+// made itself is in its own folder. isNew: 1 for a file or a link, and 2 for a folder, which can also take the place of an empty one.
 const entryIn = ([f, name], isNew) => {
   // A folder there is a mount of its own.
   if (f.isGit) return f.isCopy || f.never.has(name) || isNew === 2 || (f.inTrees && isShut(f)) || (!isNew && lstat(f.real + "/" + name)?.isFolder) ? null : f.real + "/" + name;
   const [isReal, path, here] = [shown(f, name), f.real + "/" + name, f.at + "/" + name];
   if (isReal === undefined) { if (isNew) haveReal(f); return isNew ? f.real + "/" + name : null; }
   if (isReal && f.allStays) return null;
+  // One that is only in the real folder stands for a folder that another command has just made.
+  if (isReal && lstat(here)?.isLink) return path;
   const s = lstat(isReal ? path : here);
-  if (!isReal) return s?.isFile || (!isNew && s?.isFolder) ? (isNew ? path : here) : null;
+  if (!isReal) return s?.isFile || s?.isLink || (!isNew && s?.isFolder) ? (isNew ? path : here) : null;
   return s?.isFile || (isNew !== 1 && s?.isFolder && !hasMounts(f.seen + "/" + name, false)) ? path : null;
 };
 // Whether something is mounted in a folder, or on it: that would come with the folder, but not what closes it.
@@ -3774,7 +3784,12 @@ const entryAt = ({ above, name, open }, isNew) => {
   if (!s || !r || !isSame(s, r) || !does("faccessat", -100, seen, 2)) return null;
   const [there, realThere] = [lstat(seen + "/" + name), lstat(real + "/" + name)];
   if (!there && !realThere) return isNew ? real + "/" + name : null;
-  if (!there || !realThere || !isSame(there, realThere) || !(there.isFile || (isNew !== 1 && there.isFolder))) return null;
+  if (!there || !realThere || !isSame(there, realThere) || !(there.isFile || there.isLink || (isNew !== 1 && there.isFolder))) return null;
+  if (there.isLink) {
+    // Not one that stands for a folder that another command has just made.
+    const link = readlink(real + "/" + name);
+    return link === null || [...known.values()].some(({ commands }) => commands !== undefined && link.startsWith(commands)) ? null : real + "/" + name;
+  }
   if (there.isFolder && hasMounts(readlink(seen) + "/" + name, true)) return null;
   // 30: read-only, for something protected.
   return does("faccessat", -100, seen + "/" + name, 2) || error !== 30 ? real + "/" + name : null;

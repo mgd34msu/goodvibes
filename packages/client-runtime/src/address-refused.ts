@@ -2,6 +2,7 @@
  * A page at an address that GoodVibes doesn't answer pages at yet, such as a new name of the user's own web server. The
  * files and the events come there all the same, and every call is refused.
  */
+import { saidIn } from './device-removed.ts';
 import { hasBrowserWindow, resolveFetchImpl } from './mobile-adapter.ts';
 import { newIdempotencyKey } from './rpc-error.ts';
 import { shareHeaders } from './share-sign-in.ts';
@@ -12,12 +13,8 @@ const REFUSED = 'FORBIDDEN_ORIGIN';
 /** What the service says when it refuses a call for the address of the page. */
 export function addressRefusalIn(status: number, text: string): string | undefined {
   if (status !== 403 || !text.includes(REFUSED)) return undefined;
-  try {
-    const { code, message } = Object(JSON.parse(text)) as { readonly code?: unknown; readonly message?: unknown };
-    return code === REFUSED && typeof message === 'string' ? message : undefined;
-  } catch {
-    return undefined;
-  }
+  const { code, message } = saidIn(text);
+  return code === REFUSED && typeof message === 'string' ? message : undefined;
 }
 
 /** Asks with a call that does nothing whether the address was added meanwhile. */

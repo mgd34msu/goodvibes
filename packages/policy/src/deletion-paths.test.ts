@@ -65,6 +65,18 @@ describe('a deletion names the actual path', () => {
     }
   });
 
+  test('code never starts a deletion of the whole system or the home folder', async () => {
+    const gate = new PolicyGate();
+    const python = (code: string): string => `python3 - <<'EOF'\nimport os, subprocess\n${code}\nEOF`;
+    for (const code of [
+      'subprocess.run("rm -rf /", shell=True)', 'subprocess.call(["rm", "-rf", "/"])', 'subprocess.Popen(["rm", "-rf", os.path.expanduser("~")])',
+      'command = [\n  "rm", "-rf",\n  "/",\n]\nsubprocess.check_output(command)',
+    ]) expect((await judge(gate, python(code), 'yolo')).reason, code).toStartWith('This is never run');
+    for (const code of [
+      'subprocess.run(["echo", "rm -rf /"])', '# subprocess.run(["rm", "-rf", "/"])\nsubprocess.run(["rm", "-rf", "/tmp/x"])', 'subprocess.run(["grep", "-rn", "rm -rf /", "."])',
+    ]) expect((await judge(gate, python(code), 'yolo')).action, code).toBe('allow');
+  });
+
   test('a link with a backslash in its name leads where it leads', async () => {
     const gate = new PolicyGate();
     expect(await judge(gate, "rm -rf 'to\\home/'", 'yolo')).toMatchObject({ action: 'deny' });

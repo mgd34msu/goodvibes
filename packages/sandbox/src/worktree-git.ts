@@ -581,17 +581,22 @@ function fixedParts(project: string, own: string): Pick<GitFolder, 'fixed' | 'li
     const separateSettings = hasSeparateSettings(project);
     for (const each of new Set([project, own])) {
       const file = join(each, 'config.worktree');
-      if (separateSettings && !existsSync(file)) changeIn(each, (folder) => closeSync(folder.open('config.worktree', constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666)));
-      // As long as Git doesn't go by it, a link is as good as none: the command could make that one as well.
-      if (existsSync(file) && (separateSettings || !lstatSync(file).isSymbolicLink())) fixed.push(file);
+      if (separateSettings) {
+        if (!existsSync(file) && !isLink(file)) changeIn(each, (folder) => closeSync(folder.open('config.worktree', constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666)));
+        fixed.push(file);
+      } else if (existsSync(file) && !isLink(file)) {
+        // As long as Git doesn't go by it, a link is as good as none: the command could make that one as well.
+        fixed.push(file);
+      }
     }
     // The submodules have hooks and settings of their own in there.
-    if (existsSync(join(project, 'modules'))) fixed.push(join(project, 'modules'));
+    const modules = join(project, 'modules');
+    if (existsSync(modules)) fixed.push(modules);
     const linked = fixed.filter(isLink);
     if (linked.length === 0) return { fixed, links: [] };
     // People keep their hooks and settings elsewhere, but not what says which repository this is.
-    if (!linked.every((path) => path === hooks || path === config)) return null;
-    const all = [...new Set([...fixed, ...linked.flatMap((link) => leadsThrough(link, project))])];
+    if ([modules, join(own, 'commondir'), join(own, 'gitdir')].some((path) => linked.includes(path))) return null;
+    const all = [...new Set([...fixed, ...linked.flatMap((link) => leadsThrough(link, project, own))])];
     return { fixed: all.filter((path) => !isLink(path)), links: all.filter(isLink) };
   } catch {
     return null;
@@ -599,12 +604,14 @@ function fixedParts(project: string, own: string): Pick<GitFolder, 'fixed' | 'li
 }
 
 /** The entries of a Git folder that a link in there leads through. With another one in the place of any, it would lead elsewhere. */
-function leadsThrough(link: string, project: string): readonly string[] {
+function leadsThrough(link: string, project: string, own: string): readonly string[] {
   const found: string[] = [];
   let path = link;
   // Nobody follows more links than that.
   for (let hops = 0; hops < 40; hops += 1) {
-    if (isPathStrictlyInside(path, project)) found.push(join(project, path.slice(project.length + 1).split('/')[0] ?? ''));
+    // The folder of a worktree lies in the one of the project: only the entry in there, and not everything Git keeps for worktrees
+    const folder = [own, project].find((each) => isPathStrictlyInside(path, each));
+    if (folder) found.push(join(folder, path.slice(folder.length + 1).split('/')[0] ?? ''));
     const names = path.split('/');
     const upTo = (i: number): string => names.slice(0, i + 1).join('/');
     const at = names.findIndex((_, i) => i > 0 && lstatSync(upTo(i), { throwIfNoEntry: false })?.isSymbolicLink());

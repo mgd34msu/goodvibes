@@ -1,7 +1,7 @@
 import type { WsClientFrame, WsServerFrame } from '@goodvibes/contracts';
 import { DEVICE_REMOVED } from '@goodvibes/contracts/device-removed';
 import { addressRefusalIn } from './address-refused.ts';
-import { askWhyRefused, DeviceRemovedError, removalIn, removalSaidIn } from './device-removed.ts';
+import { askWhyRefused, DeviceRemovedError, removalIn, removalSaidIn, saidIn } from './device-removed.ts';
 import { StepQueue } from './in-steps.ts';
 import { unrefTimer } from './runtime-helpers.ts';
 import {
@@ -305,6 +305,12 @@ async function sessionGoodUntil(res: Response): Promise<number> {
   return typeof expiresAt === 'number' ? now + (expiresAt - now) / 2 : now;
 }
 
+/** Says why the browser got no sign-in for the next time the page is loaded; undefined when it got one. */
+function noteSignIn(ctx: ClientTransportContext, problem: string | undefined, connectGen: number): void {
+  if (ctx.closed || ctx.disposed || ctx.connectGen !== connectGen || ctx.state.signInProblem === problem) return;
+  ctx.setState({ ...ctx.state, signInProblem: problem });
+}
+
 async function prepareBrowserWsProtocols(
   ctx: ClientTransportContext,
   route?: ClientRoute,
@@ -351,6 +357,7 @@ async function prepareBrowserWsProtocols(
       if (res.ok) {
         if (sessionsUntil) sessionsUntil.set(base, await sessionGoodUntil(res));
         ctx.noteAddress(undefined, connectGen);
+        noteSignIn(ctx, undefined, connectGen);
         return undefined;
       }
       const text = await res.text().catch(() => '');
@@ -364,7 +371,10 @@ async function prepareBrowserWsProtocols(
         ctx.noteAddress(refusal, connectGen);
         return undefined;
       }
+      // Whose key is refused gets no connection with it, and hears that
+      if (res.status !== 401) noteSignIn(ctx, String(saidIn(text).message ?? `HTTP ${res.status}`), connectGen);
     } catch {
+      if (!signal?.aborted || Object(signal.reason).name === 'TimeoutError') noteSignIn(ctx, 'No answer came', connectGen);
       if (signal?.aborted) return undefined;
       // Fall through to single-use WS ticket if browser-session exchange failed
     }

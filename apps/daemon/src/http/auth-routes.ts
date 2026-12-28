@@ -339,8 +339,12 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     );
   };
 
-  const handleBrowserSession: AuthRouteHandlers['handleBrowserSession'] = async (req, httpCtx, helpers) => {
-    const { url, allowedCorsOrigin, isCookieForHttps, withCors, isAllowedForRequest, classifyRequestTransport, evaluateHttpRouteStepUp } = helpers;
+  /**
+   * Asks for no passkey: the cookie may do what the token it stands for may do, and everything that asks one of those for
+   * a passkey asks the other too.
+   */
+  const handleBrowserSession: AuthRouteHandlers['handleBrowserSession'] = async (req, _httpCtx, helpers) => {
+    const { isCookieForHttps, withCors, isAllowedForRequest } = helpers;
     const syncAuthRes = auth.resolveRequestAuth(req);
     const needsAsyncCfAuth = !syncAuthRes && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
     const authRes = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : syncAuthRes;
@@ -350,43 +354,10 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     }
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelayCode) return withCors(badRelayCode);
-    const reqTransport = classifyRequestTransport(authRes);
-    const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
     if (req.signal.aborted) {
       return withCors(new Response('Client Closed Request', { status: 499 }));
     }
-    let liveAuth = authRes;
-    if (helpers.shouldRequireStepUp(reqIsRelayed) && relayStepUpVerifiedStorage.getStore() !== true) {
-      const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
-        ?? req.headers.get('x-goodvibes-step-up-assertion')
-        ?? undefined;
-      const stepUpBlock = await evaluateHttpRouteStepUp({
-        principal: liveAuth.principal,
-        bindingMethod: 'POST',
-        bindingPath: url.pathname,
-        assertionHeader,
-        validatedOrigin: allowedCorsOrigin,
-        boundPort: httpCtx.boundPort,
-        isRelayed: reqIsRelayed,
-      });
-      if (req.signal.aborted) {
-        return withCors(new Response('Client Closed Request', { status: 499 }));
-      }
-      if (live.daemonStopped || sink.isClosed()) {
-        return withCors(new Response('Service Unavailable', { status: 503 }));
-      }
-      if (stepUpBlock) {
-        return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
-      }
-      const postStepUpAuth = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : auth.resolveRequestAuth(req);
-      if (!auth.isSameAuthContinuity(authRes, postStepUpAuth)) {
-        return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
-      }
-      const postStepUpBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
-      if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
-      liveAuth = postStepUpAuth;
-    }
-    const { principal, rawToken } = liveAuth;
+    const { principal, rawToken } = authRes;
     const nowMs = clockNow();
     const principalKey = toPrincipalKey(principal);
     if (
@@ -418,7 +389,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     auth.browserSessions.set(sessionCookie, {
       rawToken,
       principal,
-      authSource: liveAuth.authSource ?? 'token',
+      authSource: authRes.authSource ?? 'token',
       principalKey,
       ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
       expiresAt: cookieExpiresAt,

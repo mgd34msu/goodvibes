@@ -81,7 +81,7 @@ describe('WebUI workstream 3 controls & helpers', () => {
   test('AutomationView renders multi-step DAG workflow builder, hooks runner selector, trigger grants, and schedule run history', () => {
     const state = createInitialClientState();
     const html = renderToStaticMarkup(
-      <AutomationView client={null} state={state} activeCwd="." onNotify={noop} />,
+      <AutomationView client={null} state={state} activeCwd="." onOpenChat={noop} onNotify={noop} />,
     );
     expect(html).toContain('New Workflow');
     expect(html).toContain('Add Step');
@@ -90,19 +90,19 @@ describe('WebUI workstream 3 controls & helpers', () => {
     expect(html).toContain('Schedules');
 
     const hooksHtml = renderToStaticMarkup(
-      <AutomationView client={null} state={state} activeCwd="." initialTab="hooks" onNotify={noop} />,
+      <AutomationView client={null} state={state} activeCwd="." onOpenChat={noop} initialTab="hooks" onNotify={noop} />,
     );
     expect(hooksHtml).toContain('How it decides');
     for (const runner of Object.values(HOOK_RUNNERS)) expect(hooksHtml).toContain(runner);
 
     const triggersHtml = renderToStaticMarkup(
-      <AutomationView client={null} state={state} activeCwd="." initialTab="triggers" onNotify={noop} />,
+      <AutomationView client={null} state={state} activeCwd="." onOpenChat={noop} initialTab="triggers" onNotify={noop} />,
     );
     expect(triggersHtml).toContain('New Command for Triggers');
     expect(triggersHtml).toContain('Commands for Triggers');
 
     const schedHtml = renderToStaticMarkup(
-      <AutomationView client={null} state={state} activeCwd="." initialTab="schedules" onNotify={noop} />,
+      <AutomationView client={null} state={state} activeCwd="." onOpenChat={noop} initialTab="schedules" onNotify={noop} />,
     );
     expect(schedHtml).toContain('New Schedule');
   });

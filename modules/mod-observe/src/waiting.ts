@@ -38,4 +38,9 @@ export class WaitingItems {
     this.db.query('DELETE FROM mod_observe_waiting WHERE signal = ? AND id <= ?').run(this.signal, last.id);
     this.total -= items.length;
   }
+
+  removeAll(): void {
+    this.db.query('DELETE FROM mod_observe_waiting WHERE signal = ?').run(this.signal);
+    this.total = 0;
+  }
 }

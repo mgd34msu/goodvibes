@@ -246,7 +246,8 @@ export function isAllowedCardEntryTransport(transport: PaymentEntryTransport): b
  */
 export function assertAllowedCardEntryTransport(transport: PaymentEntryTransport): void {
   if (!TRUSTED_CARD_ENTRY_TRANSPORTS.has(transport)) {
-    throw new CardDataInReply(`Refused sensitive payment card/CVV entry over untrusted transport "${transport}" (must be local-cli or local-webui; remote messaging channels are never permitted for card material).`);
+    const from = transport === 'paired-channel' ? 'a paired device or a chat program' : transport === 'agent-tool' ? 'the agent' : 'another computer or over the relay';
+    throw new CardDataInReply(`Enter the card number and the CVV on the computer GoodVibes runs on, in the web app or the terminal app. They are not taken from ${from}.`);
   }
 }
 

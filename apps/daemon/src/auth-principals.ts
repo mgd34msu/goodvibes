@@ -15,6 +15,7 @@ import {
   type GoodVibesModule,
   type PermissionMode,
   type RiskClass,
+  type RpcAuthPolicy,
   type RpcCall,
   type RpcMethodRegistration,
   unrefTimer,
@@ -426,7 +427,8 @@ export const requestRelayedStorage = new AsyncLocalStorage<boolean>();
 /** For a workflow step run for this call: told which session it works in, and ends it when aborted. */
 export const stepCallStorage = new AsyncLocalStorage<{
   readonly onSession?: ((sessionId: string) => void) | undefined;
-  readonly signal: AbortSignal;
+  /** Not for a call with a name, which has a signal of its own. */
+  readonly signal?: AbortSignal | undefined;
 }>();
 export const relayStepUpVerifiedStorage = new AsyncLocalStorage<boolean>();
 export const requestOriginStorage = new AsyncLocalStorage<string | null>();
@@ -462,8 +464,8 @@ export interface ActiveLiveWsClient {
   readonly getPrincipal: () => AuthPrincipal | undefined;
   readonly revalidatePrincipal?: (() => AuthPrincipal | null) | undefined;
   readonly sendCustomEvent: (envelope: Readonly<Record<string, unknown>>) => boolean;
-  /** GoodVibes ends. Who only listens would hear nothing of it otherwise, for as long as the process is there. */
-  readonly closeAtTheEnd: () => void;
+  /** Tells the app that the service stops. */
+  readonly close: () => void;
 }
 
 /** A socket on which an app carries connections for previews. */
@@ -1279,6 +1281,8 @@ export interface DaemonAuthDeps {
   readonly browserSessionTtlMs: number;
   readonly sink: EventSink;
   readonly policy: PolicyGate;
+  /** Who may call a method that a module registered with that. */
+  readonly policyOf?: ((method: string) => RpcAuthPolicy | undefined) | undefined;
   readonly getHub: () => KernelWsHub | null;
   readonly getRemoteAccessService: () => RemoteAccessService | null;
   readonly getCloudflareService?: (() => CloudflareService | null) | undefined;
@@ -1420,7 +1424,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     const decision = authorizePrincipalRpc(
       principal,
       method,
-      undefined,
+      { authPolicy: deps.policyOf?.(method) },
       (deviceId) => deps.getRemoteAccessService()?.stepUp.hasValidRegistrationOffer(deviceId) === true,
     );
     return decision.ok ? null : decision.message;

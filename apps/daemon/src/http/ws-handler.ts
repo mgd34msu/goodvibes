@@ -305,7 +305,7 @@ export function createBunWebsocketHandler(
           notes.send(note);
           return true;
         },
-        closeAtTheEnd: () => detachAndClose(1001, 'Daemon shutting down'),
+        close: () => detachAndClose(1001, 'Daemon shutting down'),
       };
       const notes = new HeldNotes({
         hasRoom: () => outbox.hasRoom(),

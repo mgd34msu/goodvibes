@@ -28,6 +28,10 @@ import {
   type ClientTransportContext,
 } from './ws-framing.ts';
 
+const streamFetch = ({ options }: ClientTransportContext): ((url: string, init: RequestInit) => Promise<Response>) => (
+  options.eventStreams?.open ?? resolveFetchImpl(options.fetchImpl)
+);
+
 function buildSseUrl(ctx: ClientTransportContext): string {
   const base = ctx.resolveCurrentHttpBaseUrl();
   return `${base}${buildRelativeSsePath(ctx.options, ctx.state.cursor)}`;
@@ -77,7 +81,6 @@ export async function dialSseRoute(
     throw new Error('SSE route is missing HTTP base URL');
   }
   const sseTargetUrl = `${base}${buildRelativeSsePath(ctx.options, ctx.state.cursor)}`;
-  const fetchFn = resolveFetchImpl(ctx.options.fetchImpl);
   const abort = new AbortController();
   const onOuterAbort = (): void => {
     abort.abort(signal.reason ?? new Error('Aborted'));
@@ -95,7 +98,7 @@ export async function dialSseRoute(
     headers['Last-Event-ID'] = String(ctx.state.cursor);
   }
   try {
-    const res = await fromService(fetchFn(sseTargetUrl, {
+    const res = await fromService(streamFetch(ctx)(sseTargetUrl, {
       method: 'GET',
       headers,
       ...(hasBrowserWindow() ? { credentials: 'include' as RequestCredentials } : {}),
@@ -157,7 +160,7 @@ export async function connectSse(
     ...ctx.state,
     connection: ctx.reconnectAttempt > 0 ? 'reconnecting' : 'connecting',
   });
-  const fetchFn = override?.fetchFn ?? resolveFetchImpl(ctx.options.fetchImpl);
+  const fetchFn = override?.fetchFn ?? streamFetch(ctx);
   const sseTargetUrl = override?.sseUrl ?? buildSseUrl(ctx);
   const transportLabel = override?.transportLabel ?? 'sse';
   const abort = new AbortController();
@@ -210,15 +213,40 @@ export async function connectSse(
   startSseStreamLoop(ctx, res, abort, transportLabel, streamRoute);
 }
 
+/** Opens the stream once more, over the connection there is now, and lets it take over from the one that is read. */
+async function moveStream(ctx: ClientTransportContext, before: AbortController, route: ClientRoute): Promise<void> {
+  const isCurrent = (): boolean => !ctx.closed && ctx.sseAbort === before;
+  if (!isCurrent()) return;
+  ctx.cameOnce.eventIds.clear();
+  ctx.cameOnce.both = true;
+  try {
+    const { response, abort } = await dialSseRoute(ctx, route, before.signal);
+    if (isCurrent()) startSseStreamLoop(ctx, response, abort, 'sse', route, before);
+    else abort.abort();
+  } finally {
+    if (!ctx.oldStream) ctx.cameOnce.both = false;
+  }
+}
+
+/** @param before the stream that this one takes over from */
 export function startSseStreamLoop(
   ctx: ClientTransportContext,
   res: Response,
   abort: AbortController,
   transportLabel: ActiveClientTransport,
   streamRoute: ClientRoute | null = ctx.activeRoute,
+  before?: AbortController,
 ): void {
   endOldStream(ctx);
-  /** Whether the stream is still read, though a socket has taken over from it. */
+  if (before) {
+    ctx.oldStream = { abort: before, afterSeq: ctx.state.cursor, signsOfLife: 0 };
+    ctx.cameOnce.both = true;
+    ctx.sseAbort = abort;
+  }
+  const stopMoving = transportLabel === 'sse' && streamRoute
+    ? ctx.options.eventStreams?.onMove(() => { moveStream(ctx, abort, streamRoute).catch(() => {}); })
+    : undefined;
+  /** Whether the stream is still read, though a socket or a newer stream has taken over from it. */
   const isOld = (): boolean => ctx.oldStream?.abort === abort;
   const isRead = (): boolean => !ctx.closed && (ctx.sseAbort === abort || isOld());
   ctx.activeTransport = transportLabel;
@@ -272,7 +300,7 @@ export function startSseStreamLoop(
       eventChars = 0;
       isTooLarge = false;
       if (!isRead() || (lines.length === 0 && !wasTooLarge)) return;
-      // The socket that took over from an old stream has everything with a number
+      // What took over from an old stream has everything with a number
       const canBeSkipped = !isOld() && (type === 'event' || type === 'message');
       if (wasTooLarge) {
         if (type === 'snapshot' && !isOld()) {
@@ -290,6 +318,8 @@ export function startSseStreamLoop(
           if (type !== 'event' || oldSeq > (ctx.oldStream?.afterSeq ?? 0)) endOldStream(ctx);
           else if (oldSeq === 0) ctx.handleFrame({ kind: 'event', envelope: parsed as EventEnvelope });
         } else if (type === 'snapshot') {
+          // From here on it has everything, and what an older one still brings belongs to before
+          endOldStream(ctx);
           markStreamHealthy();
           ctx.handleFrame({ kind: 'snapshot', snapshot: parsed as ShellSnapshot });
         } else if (type === 'gap') {
@@ -366,6 +396,7 @@ export function startSseStreamLoop(
     } catch (err) {
       streamError = asNotConnected(err);
     } finally {
+      stopMoving?.();
       if (silenceTimer) clearInterval(silenceTimer);
       if (!abort.signal.aborted) {
         try { abort.abort(); } catch { /* ignore */ }

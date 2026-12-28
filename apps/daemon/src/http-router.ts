@@ -557,6 +557,9 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     if (url.pathname === '/api/events' && req.method === 'GET') {
       return rpcSseWs.handleSseEvents(req, httpCtx, helpers);
     }
+    if (url.pathname === '/api/events/shared' && req.method === 'GET') {
+      return rpcSseWs.handleSharedEvents(req, httpCtx, helpers);
+    }
     if (isMcpPathname) {
       return rpcSseWs.handleMcpRequest(req, httpCtx, helpers);
     }

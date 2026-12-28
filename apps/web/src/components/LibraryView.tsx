@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useRef, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import {
   listTemplates,
@@ -27,13 +27,15 @@ import { KnowledgeEntry } from './KnowledgeEntry.tsx';
 import { KnowledgeMap } from './KnowledgeMap.tsx';
 import { KnowledgePacketPanel } from './KnowledgePacketPanel.tsx';
 import {
-  BookmarkRows,
+  bookmarkEditsAfter, BookmarkFields, BookmarkRows, changesIn, editOfBookmark, isBookmarkTouched, NEW_BOOKMARK, tagsIn,
+  type BookmarkEdit, type BookmarkEdits, type BookmarkItem,
+} from './BookmarkRows.tsx';
+import {
   KnowledgeNodeOptions,
   KnowledgeNodeRows,
   LeftOutSkills,
   MemoryRows,
   NODE_PREVIEW_CHARS,
-  type BookmarkItem,
   type KnowledgeNode,
   type LeftOutSkill,
   type MemoryItem,
@@ -155,8 +157,11 @@ export function LibraryView(props: {
     'typed.templates.values', {}, (now) => Object.fromEntries(Object.keys(now).map((name) => [name, ''])),
   );
 
-  const [bmTitle, setBmTitle] = useState('');
-  const [bmUrl, setBmUrl] = useState('');
+  const [newBookmark, setNewBookmark] = useState(NEW_BOOKMARK);
+  const [bookmarkEdits, setBookmarkEdits] = usePlaceState<BookmarkEdits>('typed.bookmarks.edits', {});
+  /** The one whose form was opened with the last press, and the one that is being saved. */
+  const [begunBookmark, setBegunBookmark] = useState<string>();
+  const [savingBookmark, setSavingBookmark] = useState<string>();
   const [renderingTpl, setRenderingTpl] = useState(false);
   const [confirmAction, setConfirmAction] = useState<{
     readonly title: string;
@@ -233,6 +238,11 @@ export function LibraryView(props: {
     },
   );
   const bookmarkList = bookmarks.list;
+  /** First those with changes that aren't saved, where the list doesn't show them, such as in a search for something else. */
+  const bookmarkRows = useMemo(() => [
+    ...Object.values(bookmarkEdits).filter((edit) => isBookmarkTouched(edit) && bookmarkList.items.every(({ id }) => id !== edit.bookmark.id)).map(({ bookmark }) => bookmark),
+    ...bookmarkList.items,
+  ], [bookmarkEdits, bookmarkList.items]);
   const { readings, load } = useReadings(client);
   const isTabOff = { memory: memories.reading, knowledge: entries.reading, bookmarks: bookmarks.reading, skills: readings['skills'], templates: readings['templates'] }[tab]?.isOff;
   const shown = client && isTabOff ? undefined : tab;
@@ -273,6 +283,7 @@ export function LibraryView(props: {
       setHistorySkillId(null);
       setTemplates([]);
       setTplEdits({});
+      setBookmarkEdits({});
       setRenderModalTpl(null);
       setRenderVars({});
       setLinkFromId('');
@@ -443,9 +454,43 @@ export function LibraryView(props: {
     danger: true,
     run: () => runGuardedMutation(
       (c) => c.call('bookmarks.delete', { id: b.id }),
-      () => loadActive(),
+      () => {
+        closeBookmarkEdit(b.id);
+        return loadActive();
+      },
     ),
   }));
+  const addBookmark = (): Promise<void> => {
+    const { title, url, notes, tags } = newBookmark;
+    return runGuardedMutation(
+      (c) => c.call('bookmarks.save', { title: title.trim(), url: url.trim(), ...(notes.trim() ? { notes } : {}), tags: tagsIn(tags) }),
+      async (_, emptied) => {
+        setNewBookmark((now) => ({ title: emptied(title)(now.title), url: emptied(url)(now.url), notes: emptied(notes)(now.notes), tags: emptied(tags)(now.tags) }));
+        bookmarkList.setQuery(emptied(bookmarkList.query));
+        await loadActive();
+        onNotify('Added bookmark', 'success');
+      },
+    );
+  };
+  const changeBookmarkEdit = useStableCallback((edit: BookmarkEdit) => setBookmarkEdits((all) => ({ ...all, [edit.bookmark.id]: edit })));
+  const closeBookmarkEdit = useStableCallback((id: string) => setBookmarkEdits(({ [id]: _, ...others }) => others));
+  const beginBookmarkEdit = useStableCallback((bookmark: BookmarkItem) => {
+    setBegunBookmark(bookmark.id);
+    changeBookmarkEdit(editOfBookmark(bookmark));
+  });
+  const saveBookmarkEdit = useStableCallback(async (edit: BookmarkEdit): Promise<void> => {
+    const { id } = edit.bookmark;
+    setSavingBookmark(id);
+    await runGuardedMutation(
+      (c) => c.call<BookmarkItem>('bookmarks.update', { id, ...changesIn(edit) }),
+      async (saved) => {
+        setBookmarkEdits((all) => bookmarkEditsAfter(all, edit, saved));
+        await loadActive();
+        onNotify('Saved bookmark', 'success');
+      },
+    );
+    setSavingBookmark(undefined);
+  });
 
   return (
     <div className="gv-dest-root">
@@ -914,23 +959,8 @@ export function LibraryView(props: {
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Add Bookmark</strong>
-                <input className="gv-input" placeholder="Title" value={bmTitle} onChange={(e) => setBmTitle(e.target.value)} />
-                <input className="gv-input" placeholder="https://..." aria-label="Address" value={bmUrl} onChange={(e) => setBmUrl(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={!bmTitle.trim() || !bmUrl.trim()}
-                  onClick={() => void runGuardedMutation(
-                    (c) => c.call('bookmarks.save', { title: bmTitle.trim(), url: bmUrl.trim() }),
-                    async (_, emptied) => {
-                      setBmTitle(emptied(bmTitle));
-                      setBmUrl(emptied(bmUrl));
-                      bookmarkList.setQuery(emptied(bookmarkList.query));
-                      await loadActive();
-                      onNotify('Added bookmark', 'success');
-                    },
-                  )}
-                >
+                <BookmarkFields typed={newBookmark} onType={setNewBookmark} />
+                <button type="button" className="gv-btn gv-btn-accent" disabled={!newBookmark.title.trim() || !newBookmark.url.trim()} onClick={() => void addBookmark()}>
                   Add Bookmark
                 </button>
               </div>
@@ -946,7 +976,17 @@ export function LibraryView(props: {
                 <ReadingLine reading={bookmarks.reading} what="The bookmarks" onLoad={bookmarks.load} />
                 <div className="gv-long-list">
                   <EmptyList list={bookmarkList} reading={bookmarks.reading} of="bookmarks" />
-                  <BookmarkRows bookmarks={bookmarkList.items} onDelete={confirmDeleteBookmark} />
+                  <BookmarkRows
+                    bookmarks={bookmarkRows}
+                    edits={bookmarkEdits}
+                    begun={begunBookmark}
+                    saving={savingBookmark}
+                    onEdit={beginBookmarkEdit}
+                    onDelete={confirmDeleteBookmark}
+                    onChange={changeBookmarkEdit}
+                    onSave={saveBookmarkEdit}
+                    onCancel={closeBookmarkEdit}
+                  />
                   <ListEnd shown={bookmarkList.items.length} hasMore={bookmarkList.hasMore} onMore={bookmarkList.loadMore} />
                 </div>
               </div>

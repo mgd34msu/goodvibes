@@ -437,9 +437,7 @@ class ForgeScreen extends PagesScreen<Page> {
     const { forge, signIn } = shown;
     return {
       title: `Sign-in for ${forge.name}`,
-      lines: [{
-        text: shown.isElsewhere ? 'What is stored now is for another server and is not sent to this one.' : 'What is left empty stays as it is stored.',
-      }],
+      lines: [{ text: 'What is left empty stays as it is stored.' }],
       rows: [
         ...forge.signIn.map((field) => {
           const { key, label, isSecret = false } = field;
@@ -468,11 +466,6 @@ class ForgeScreen extends PagesScreen<Page> {
     const { forge, name, signIn } = shown;
     if (!Object.values(signIn).some(Boolean)) {
       this.say(failedNotice('Fill in what you want to change first.'));
-      return;
-    }
-    const secret = forge.signIn.find(({ isSecret }) => isSecret);
-    if (shown.isElsewhere && secret && !signIn[secret.key]) {
-      this.say(failedNotice(`Fill in the ${lower(secret.label)} for this server first.`));
       return;
     }
     this.work('Saving', async () => {

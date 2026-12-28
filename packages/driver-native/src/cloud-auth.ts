@@ -2,7 +2,7 @@ import { createHash, createHmac, createSign, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { firstChars, readableErrorBody, refusal, settingMissing, settingWrong } from '@goodvibes/contracts';
+import { firstChars, readableErrorBody, refusal, settingMissing, settingWrong, signInUnusable } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   pinnedHttpRequestAnyAddress,
@@ -568,7 +568,7 @@ const ALLOWED_GOOGLE_OAUTH_TOKEN_URIS: ReadonlySet<string> = new Set([
 ]);
 
 const notGoogles = (address: string): Error =>
-  new Error(`The file with the sign-in for Google Cloud names an address that is not one of Google's sign-in: ${firstChars(address, 200)}. Create the file again at Google Cloud.`);
+  new Error(signInUnusable(`The file with the sign-in for Google Cloud names an address that is not one of Google's sign-in: ${firstChars(address, 200)}. Create the file again at Google Cloud.`));
 
 export function assertAllowedGoogleTokenUri(rawUri: string): string {
   const trimmed = rawUri.trim();
@@ -596,7 +596,7 @@ export function assertAllowedGoogleTokenUri(rawUri: string): string {
 }
 
 const unusableSignIn = (path: string): Error =>
-  new Error(`GoodVibes can't use the sign-in for Google Cloud in ${path}. Sign in again on this computer with "gcloud auth application-default login", or use the key file of a service account.`);
+  new Error(signInUnusable(`GoodVibes can't use the sign-in for Google Cloud in ${path}. Sign in again on this computer with "gcloud auth application-default login", or use the key file of a service account.`));
 
 export class GoogleVertexAuthManager {
   private cached: { readonly token: GoogleSignIn; readonly adcStamp: string; readonly generation: number } | null = null;
@@ -679,7 +679,7 @@ export class GoogleVertexAuthManager {
     now: number,
   ): Promise<GoogleSignIn> {
     if (!existsSync(adcPath)) {
-      throw new Error(`There is no sign-in for Google Vertex yet. Enter a token in the list of providers, or sign in on this computer with "gcloud auth application-default login": GoodVibes then takes the sign-in from ${adcPath}.`);
+      throw new Error(signInUnusable(`There is no sign-in for Google Vertex yet. Sign in on this computer with "gcloud auth application-default login": GoodVibes then takes the sign-in from ${adcPath}.`));
     }
     let raw: Record<string, unknown> | null = null;
     try { raw = asRecord(JSON.parse(readFileSync(adcPath, 'utf8'))); } catch { /* no JSON, or it can't be read */ }
@@ -696,17 +696,7 @@ export class GoogleVertexAuthManager {
     } else {
       rawTokenUrl = 'https://oauth2.googleapis.com/token';
     }
-    // Validate external token_uri strictly via public HTTPS SSRF check; allow explicit test override via service base check
-    let tokenDest: ResolvedDestination;
-    if (this.options?.tokenEndpoint) {
-      tokenDest = await resolveSafeServiceDestination(rawTokenUrl, 'Google OAuth token endpoint', {
-        dnsLookupFn: this.options?.dnsLookupFn,
-      });
-    } else {
-      tokenDest = await resolveSafePublicDestination(rawTokenUrl, this.options?.dnsLookupFn, { requireHttps: true });
-    }
-    const validatedTokenUrl = tokenDest.url.toString();
-
+    // Before the network is used: what is wrong with the file is said also without one.
     const form = new URLSearchParams();
     if (
       adcType === 'authorized_user'
@@ -724,11 +714,26 @@ export class GoogleVertexAuthManager {
       && typeof raw['private_key'] === 'string' && raw['private_key']
     ) {
       const sa: AdcServiceAccount = { client_email: raw['client_email'], private_key: raw['private_key'] };
-      const assertion = createServiceAccountJwtAssertion(sa, Math.floor(now / 1000), validatedTokenUrl);
+      let assertion: string;
+      try {
+        assertion = createServiceAccountJwtAssertion(sa, Math.floor(now / 1000), new URL(rawTokenUrl).toString());
+      } catch {
+        throw unusableSignIn(adcPath); // its key is none
+      }
       form.set('grant_type', 'urn:ietf:params:oauth:grant-type:jwt-bearer');
       form.set('assertion', assertion);
     } else {
       throw unusableSignIn(adcPath);
+    }
+
+    // Validate external token_uri strictly via public HTTPS SSRF check; allow explicit test override via service base check
+    let tokenDest: ResolvedDestination;
+    if (this.options?.tokenEndpoint) {
+      tokenDest = await resolveSafeServiceDestination(rawTokenUrl, 'Google OAuth token endpoint', {
+        dnsLookupFn: this.options?.dnsLookupFn,
+      });
+    } else {
+      tokenDest = await resolveSafePublicDestination(rawTokenUrl, this.options?.dnsLookupFn, { requireHttps: true });
     }
 
     const res = await fetchPinnedDestination(tokenDest, fetchFn, {

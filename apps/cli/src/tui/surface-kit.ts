@@ -89,6 +89,8 @@ export const MODAL_MARK_INSET = 2;
 export const INSET_PAD_X = 2;
 const HINT_GAP = 3;
 const HINT_RIGHT_RESERVE = 14;
+/** With fewer rows than these, a window has no room for empty ones. */
+const LOW_SCREEN_ROWS = 14;
 
 function parseHex(hex: string): [number, number, number] {
   const clean = hex.startsWith('#') ? hex.slice(1) : hex;
@@ -546,15 +548,18 @@ export function computeModalFrameLayout(
   const { w, h } = geometry;
   const l = Math.min(MODAL_PAD_X, Math.max(1, Math.floor((w - 6) / 2)));
   const r = Math.max(l, w - l - 1);
-  const titleRow = 2;
+  // In a low terminal the rows that are empty otherwise, and all but the first hints, give way to what the window shows.
+  const isLow = clampTerminalDimension(screenH, 1) < LOW_SCREEN_ROWS;
+  const titleRow = isLow ? 1 : 2;
   const hints = options.hints ?? [];
   const innerW = Math.max(0, r - l + 1);
-  const hintBudget = innerW >= 60 ? innerW - HINT_RIGHT_RESERVE : innerW;
-  const hintRows = hints.length > 0 ? layoutHintRows(hints, Math.max(10, hintBudget), options.mostHintRows ?? (h >= 14 ? 3 : 2)) : [];
-  const lastHintRow = h - 1;
+  const hintBudget = isLow || innerW >= 60 ? innerW - HINT_RIGHT_RESERVE : innerW;
+  const mostHintRows = isLow ? (h >= 10 ? 2 : 1) : options.mostHintRows ?? (h >= 14 ? 3 : 2);
+  const hintRows = hints.length > 0 ? layoutHintRows(hints, Math.max(10, hintBudget), mostHintRows) : [];
+  const lastHintRow = isLow ? h : h - 1;
   const hintTop = hintRows.length > 0 ? Math.max(titleRow + 1, lastHintRow - hintRows.length + 1) : lastHintRow;
-  const bottom = Math.min(lastHintRow, hintRows.length > 0 ? hintTop - 2 : lastHintRow);
-  const top = titleRow + 2;
+  const bottom = Math.min(lastHintRow, hintRows.length > 0 ? hintTop - (isLow ? 1 : 2) : lastHintRow);
+  const top = titleRow + (isLow ? 1 : 2);
   const canvasHeight = h + 2;
   const innerWidth = Math.max(0, Math.min(w - l, r - l + 1));
   const bodyHeight = Math.max(0, Math.min(canvasHeight - 1 - top, bottom - top + 1));
@@ -646,7 +651,8 @@ export function finishModal(frame: ModalFrame): SurfaceLayer & { readonly hitTar
     const lastRow = frame.hintRows.length > 0 ? frame.hintTop + frame.hintRows.length - 1 : frame.hintTop;
     const fits = frame.hintRows.length === 0 || frame.r - width + 1 > lastEnd + 2;
     const targetRow = fits ? lastRow : Math.max(frame.top, frame.hintTop - 1);
-    if (targetRow > 0 && targetRow <= maxInteriorY) {
+    // In a low terminal there is no empty row above the hints, only the list.
+    if (targetRow > 0 && targetRow <= maxInteriorY && (fits || targetRow > frame.bottom)) {
       frame.canvas.right(frame.r, targetRow, rightText, { fg: t.textFaint });
     }
   }

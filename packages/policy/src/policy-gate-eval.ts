@@ -64,6 +64,7 @@ import {
   resolveCandidateWorkingDirs,
   unquoteShellRuleWord,
 } from './command-expansion.ts';
+import { withoutHarmlessCode } from './harmless-code.ts';
 import { detectRunByItselfMutation } from './run-by-itself-mutation.ts';
 import {
   checkInlineCodeAgainstCustomNeverRun,
@@ -185,6 +186,8 @@ function builtInNeverRun(
   read = readForNeverRun(plain, workspaceRoot, rawInput, knownFolders),
 ): { readonly builtIn?: string | undefined; readonly atWorst?: string | undefined } {
   if (!checkBuiltInNeverRun(read)) return {};
+  const withoutCode = withoutHarmlessCode(plain);
+  if (withoutCode !== plain) return builtInNeverRun(withoutCode, workspaceRoot, rawInput, knownFolders);
   const inPlainForm = readForNeverRun(plain, workspaceRoot, rawInput, knownFolders, undefined, true);
   const atWorst = checkBuiltInNeverRun(inPlainForm);
   return atWorst === undefined ? {} : { builtIn: checkBuiltInNeverRun(read, true) && checkBuiltInNeverRun(inPlainForm, true), atWorst };

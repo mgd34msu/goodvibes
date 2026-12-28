@@ -667,8 +667,9 @@ export class PluginRuntimeHost {
     stage: PluginHookStage,
     payload: Readonly<Record<string, unknown>> = {},
     signal?: AbortSignal,
+    takesNoChange?: string,
   ): Promise<PluginHookRunResult> {
-    return runPluginHooks(this.internalCtx, stage, payload, signal);
+    return runPluginHooks(this.internalCtx, stage, payload, signal, takesNoChange);
   }
 
   /**

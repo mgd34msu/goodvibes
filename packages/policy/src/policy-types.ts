@@ -179,6 +179,8 @@ export interface RuleWarning {
   /** Tells the rule from others, so that one is shown once for a turn. */
   readonly id: string;
   readonly text: string;
+  /** Shown once in the whole chat. */
+  readonly isForChat?: true | undefined;
 }
 
 export type PermissionRule = PolicyPackRule;

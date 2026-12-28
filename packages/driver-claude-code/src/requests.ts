@@ -222,6 +222,7 @@ export function claudeRequestHandlers(context: ClaudeRequestContext): ClaudeRequ
     const mayMakeRules = options.suppressAlwaysAllowRule !== true;
     const outcome = await ask(asker, {
       ...approvalReq,
+      takesChange: true,
       describe: (changed) => {
         const { summary: label, command, targetPaths } = evaluateClaudeCanUseToolRequest({ requestId, toolName, rawInputUnknown: changed, isNonOwnerSession }).approvalReq;
         return { label, command, targetPaths };

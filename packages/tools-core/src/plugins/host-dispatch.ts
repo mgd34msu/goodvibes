@@ -6,7 +6,7 @@ import {
   MAX_HOOK_ANSWER_BYTES,
   MAX_HOOK_VARIABLE_BYTES,
 } from '@goodvibes/contracts';
-import type { RuleWarning } from '@goodvibes/policy';
+import { changeLeftOut, type RuleWarning } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { assertSafeWorkspaceDir, runContained } from '@goodvibes/sandbox';
 import {
@@ -312,6 +312,8 @@ export async function runPluginHooks(
   payload: Readonly<Record<string, unknown>> = {},
   /** Ends what runs, and nothing more is started. */
   signal?: AbortSignal,
+  /** The name of the program that makes the call, when it takes no other one for it. */
+  takesNoChange?: string,
 ): Promise<PluginHookRunResult> {
   if (!isPluginHookStage(stage)) {
     throw new Error(`Invalid hook stage "${String(stage)}": must be one of ${PLUGIN_HOOK_STAGES.join(', ')}`);
@@ -351,6 +353,12 @@ export async function runPluginHooks(
   const sessionId = typeof payload['sessionId'] === 'string' ? payload['sessionId'] : undefined;
   const attachedFolders = (): readonly string[] => (sessionId ? ctx.callbacks.attachedFoldersOf?.(sessionId) ?? [] : []);
   let mergedUpdatedInput: Record<string, unknown> | undefined;
+  const change = (pluginId: string, made: Record<string, unknown>): void => {
+    const input = payload['input'] && typeof payload['input'] === 'object' ? { ...payload['input'] } : undefined;
+    const leftOut = takesNoChange && changeLeftOut(takesNoChange, { id: pluginId, name: `The plugin “${pluginId}”` }, input, made);
+    if (leftOut) warnings.push(leftOut);
+    else mergedUpdatedInput = { ...mergedUpdatedInput, ...made };
+  };
   let invoked = 0;
   const isOver = (): boolean => ctx.isDisposed() || signal?.aborted === true;
 
@@ -578,12 +586,7 @@ export async function runPluginHooks(
       }
       if (isPreStage && updated && typeof updated === 'object' && !Array.isArray(updated)) {
         const sanitized = sanitizeHookUpdatedInput(updated as Record<string, unknown>);
-        if (Object.keys(sanitized).length > 0) {
-          mergedUpdatedInput = {
-            ...(mergedUpdatedInput ?? {}),
-            ...sanitized,
-          };
-        }
+        if (Object.keys(sanitized).length > 0) change(params.sourceId, sanitized);
       }
       results.push({
         pluginId: params.sourceId,
@@ -737,9 +740,7 @@ export async function runPluginHooks(
           if (isPreStage && updated && typeof updated === 'object' && !Array.isArray(updated)) {
             if (active.trustTier === 'trusted') {
               const sanitized = sanitizeHookUpdatedInput(updated as Record<string, unknown>);
-              if (Object.keys(sanitized).length > 0) {
-                mergedUpdatedInput = { ...(mergedUpdatedInput ?? {}), ...sanitized };
-              }
+              if (Object.keys(sanitized).length > 0) change(active.id, sanitized);
             } else {
               ctx.callbacks.log?.(
                 active.id,

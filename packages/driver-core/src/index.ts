@@ -190,6 +190,8 @@ export interface DriverApprovalRequest {
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
   /** For the input that a hook has made of `rawInput`. */
   readonly describe?: DescribeCall | undefined;
+  /** Set when the program runs `updatedInput` of the answer in place of the call it asks about. Most take only whether they may make that one. */
+  readonly takesChange?: true | undefined;
   /** The tool is one of a plugin, so what its input means is up to that. */
   readonly ownsItsInput?: boolean | undefined;
   readonly unverifiableReason?: string | undefined;

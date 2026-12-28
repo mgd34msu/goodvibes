@@ -114,6 +114,7 @@ export {
   type TurnInputParty,
 } from './product-reach.ts';
 export { inputWithPaths, ownsItsInput, walkInput, type CallOfTool } from './tool-input.ts';
+export { changeLeftOut } from './unchanged-calls.ts';
 export {
   parseSearchPath,
   pathRunsByItself,

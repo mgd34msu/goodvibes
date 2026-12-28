@@ -15,7 +15,7 @@ import {
 } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
-import type { RuleWarning } from '@goodvibes/policy';
+import { changeLeftOut, type RuleWarning } from '@goodvibes/policy';
 import { MOD_HOOKS_MIGRATIONS } from './migrations.ts';
 import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -823,12 +823,19 @@ export class HookChainEngine {
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly commandRunner?: HookCommandRunnerFn | undefined;
       readonly signal?: AbortSignal | undefined;
+      /** The name of the program that makes this call, when it takes no other one for it. */
+      readonly takesNoChange?: string | undefined;
     },
   ): Promise<HookDispatchResult> {
     const call = { stage, target: toolName, sessionId: context?.sessionId, signal: context?.signal };
     const warnings: string[] = [];
     const additionalContext: string[] = [];
     let updatedInput: Record<string, unknown> | undefined;
+    const change = (rule: HookRule, made: Record<string, unknown>): void => {
+      const leftOut = context?.takesNoChange && changeLeftOut(context.takesNoChange, { id: `hook_${rule.id}`, name: `The hook “${rule.name}”` }, context.input, made);
+      if (!leftOut) updatedInput = { ...updatedInput, ...made };
+      else if (context?.sessionId !== undefined) this.onWarning?.(context.sessionId, leftOut);
+    };
     let pendingAsk: { readonly ruleName: string; readonly reason: string } | undefined;
     const warn = (rule: HookRule, reason: string, durationMs: number): void => {
       const text = `${rule.name}: ${reason}`;
@@ -986,7 +993,7 @@ export class HookChainEngine {
         if (richParsed.kind === 'ok') {
           const rich = richParsed.value;
           if (rich.additionalContext) additionalContext.push(hookContext(rich.additionalContext));
-          if (rich.updatedInput) updatedInput = { ...(updatedInput ?? {}), ...rich.updatedInput };
+          if (rich.updatedInput) change(rule, rich.updatedInput);
           if (rich.decision === 'deny' || rich.allow === false) {
             const reason = rich.reason ?? rule.message;
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
@@ -1208,7 +1215,7 @@ export class HookChainEngine {
             }
             const data = validated.value;
             if (data.additionalContext) additionalContext.push(hookContext(data.additionalContext));
-            if (data.updatedInput) updatedInput = { ...(updatedInput ?? {}), ...data.updatedInput };
+            if (data.updatedInput) change(rule, data.updatedInput);
             if (data.allow === false || data.decision === 'deny') {
               const reason = data.reason ?? rule.message;
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });

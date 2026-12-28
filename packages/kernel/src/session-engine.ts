@@ -195,7 +195,7 @@ export interface SessionLifecycleHooks {
   readonly onPostTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly status: 'completed' | 'cancelled' | 'failed'; readonly content: string; readonly cutOffFor?: CutOffFor | undefined }) => Promise<void> | void) | undefined;
   /** What a pause had cut off does not go on any more. `onPostTurn` came at the pause. */
   readonly onPausedTurnDropped?: ((ctx: { readonly sessionId: string }) => void) | undefined;
-  readonly onPreTool?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly toolName: string; readonly riskClass?: RiskClass | undefined; readonly summary: string; readonly workspaceRoot: string; readonly rawInput?: Readonly<Record<string, unknown>> | undefined }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
+  readonly onPreTool?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly toolName: string; readonly riskClass?: RiskClass | undefined; readonly summary: string; readonly workspaceRoot: string; readonly rawInput?: Readonly<Record<string, unknown>> | undefined; readonly takesNoChange?: string | undefined }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
   readonly onPostTool?: ((ctx: {
     readonly sessionId: string;
     readonly turnId: string;
@@ -1899,6 +1899,8 @@ export class SessionEngine {
     readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
     /** For the input that a hook has made of `rawInput`. */
     readonly describe?: DescribeCall | undefined;
+    /** The name of the program that makes the call, when it takes no other one for it: a hook can't change it then. */
+    readonly takesNoChange?: string | undefined;
     readonly ownsItsInput?: boolean | undefined;
     readonly rawCommandUnverifiable?: string | undefined;
     readonly turnInputParty?: TurnInputParty | undefined;
@@ -1990,6 +1992,7 @@ export class SessionEngine {
           summary: input.summary,
           workspaceRoot: input.workspaceRoot,
           ...(input.rawInput ? { rawInput: input.rawInput } : {}),
+          takesNoChange: input.takesNoChange,
         });
         if (this.disposed || this.sink.isClosed()) {
           return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
@@ -2640,9 +2643,9 @@ export class SessionEngine {
     });
   }
 
-  /** Tell the user what a rule or a hook has to say in a session: once for a turn, however many calls it is about. */
-  addRuleNote(sessionId: string, { id, text }: RuleWarning, turnId = this.sink.getSession(sessionId)?.activeTurnId ?? randomUUID()): void {
-    this.addNote({ sessionId: this.userSessionOf(sessionId), id: ruleNoteId(turnId, id), text, tone: 'plain' });
+  /** Tell the user what a rule or a hook has to say in a session: once for a turn, however many calls it is about, or once for the chat. */
+  addRuleNote(sessionId: string, { id, text, isForChat }: RuleWarning, turnId = this.sink.getSession(sessionId)?.activeTurnId ?? randomUUID()): void {
+    this.addNote({ sessionId: this.userSessionOf(sessionId), id: ruleNoteId(isForChat ? 'chat' : turnId, id), text, tone: 'plain' });
   }
 
   recordCheckpoint(checkpoint: CheckpointRecord): void {

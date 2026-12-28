@@ -2416,6 +2416,7 @@ export class DaemonPluginHost {
     stage: PluginHookStage,
     payload: Readonly<Record<string, unknown>> = {},
     signal?: AbortSignal,
+    takesNoChange?: string,
   ): Promise<PluginHookRunResult> {
     // A plugin that is still being loaded may have a say in this.
     await this.whenLoaded(['register.hook'], signal);
@@ -2435,7 +2436,7 @@ export class DaemonPluginHost {
       hasNonEmptyCwd || hasNonEmptyWorkspaceRoot
         ? payload
         : { ...payload, workspaceRoot: effectiveWorkspaceRoot };
-    return runWithPluginWorkspaceRoot(effectiveWorkspaceRoot, () => this.host.runHooks(stage, effectivePayload, signal));
+    return runWithPluginWorkspaceRoot(effectiveWorkspaceRoot, () => this.host.runHooks(stage, effectivePayload, signal, takesNoChange));
   }
 
   /**

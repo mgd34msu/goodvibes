@@ -25,6 +25,7 @@ import {
   type TurnUsage,
   MAY_HAVE_BEEN_DONE,
   nameProgramWork,
+  PROGRAM_NAMES,
   RefusedError,
   sameValues,
   unrefTimer,
@@ -916,6 +917,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(hctx.rawInput ? { input: hctx.rawInput } : {}),
               eventPath: `pre:tool:${hctx.toolName}`,
               signal,
+              takesNoChange: hctx.takesNoChange,
             })
           : undefined;
         // Only short-circuit early on hard deny; when `decision === 'ask'`, still run plugin
@@ -940,7 +942,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           toolName: hctx.toolName,
           summary: hctx.summary,
           ...(effectiveHookInput ? { input: effectiveHookInput } : {}),
-        }, signal);
+        }, signal, hctx.takesNoChange);
         const preToolContextParts: string[] = [];
         if (res?.additionalContext && res.additionalContext.length > 0) {
           preToolContextParts.push(res.additionalContext.join('\n'));
@@ -2371,6 +2373,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 return { ...described, command: command ?? found.primaryCommand, targetPaths: [...new Set([...targetPaths, ...found.targetPaths])] };
               }),
               ownsItsInput: req.ownsItsInput,
+              takesNoChange: driver.id === 'native' || req.takesChange ? undefined : PROGRAM_NAMES[driver.id],
               rawCommandUnverifiable: unverifiable,
               ...(turnGateParty ? { turnInputParty: turnGateParty } : {}),
               ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),

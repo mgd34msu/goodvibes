@@ -48,6 +48,8 @@ export const CHANGING_LISTS = [
   'terminals',
   /** What a restart cut off, and what failed at every try: something is added, done again, or left as it is. */
   'undelivered',
+  /** The modules: one was switched on or off, by whichever app. Whatever a screen shows of it is read again. */
+  'modules',
 ] as const;
 
 export const ChangingListSchema = z.enum(CHANGING_LISTS);

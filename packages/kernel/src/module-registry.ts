@@ -748,6 +748,7 @@ export class ModuleRegistry {
         });
         this.modules.set(id, mod);
         this.moduleCleanups.set(id, cleanup);
+        this.listChanged('modules');
       } catch (err) {
         cleanup();
         throw err;
@@ -784,6 +785,8 @@ export class ModuleRegistry {
         this.moduleCleanups.delete(moduleId);
         this.modules.delete(moduleId);
         cleanup?.();
+        // It can tell nothing itself any more.
+        this.listChanged('modules');
         didUnregister = true;
         if (mod.dispose) await mod.dispose();
       } finally {

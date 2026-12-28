@@ -9,6 +9,7 @@ import {
   BOARD_COLUMN_NAMES, BOARD_COLUMNS, BOARD_SOURCES, BOARD_WITHOUT_PROJECT, cardTakenLine, heldBackLine, INCOMING_IS_CHECKED, REWORDED_MEANWHILE,
   TEXT_NOT_CHECKED, type BoardCard, type BoardColumn, type BoardSource, type IncomingItem,
 } from '@goodvibes/contracts/board';
+import { useSwitchings } from '../lib/client-store.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
@@ -70,10 +71,11 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
     });
   };
 
-  // Read again whenever a card changes, and when the connection is back.
+  const switchings = useSwitchings();
+  // Read again whenever a card changes, when the connection is back, and when the contracts were switched on or off.
   useEffect(() => {
     if (state.connection === 'connected') read();
-  }, [client, state.connection, state.boardChanges]);
+  }, [client, state.connection, state.boardChanges, switchings]);
 
   const nextFree = useMemo(() => Math.min(...(cards ?? []).flatMap(({ hasActiveLease, leaseExpiresAt }) =>
     (hasActiveLease && leaseExpiresAt !== null ? [leaseExpiresAt] : []))), [cards]);

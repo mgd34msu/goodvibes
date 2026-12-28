@@ -1,5 +1,6 @@
 /** Reaching GoodVibes through Cloudflare, and what there is in the account at Cloudflare. */
 import { useEffect, useState } from 'react';
+import { useSwitchings } from '../lib/client-store.ts';
 import type { CloudflarePlaces, CloudflareStatus, Named } from '../lib/cloudflare.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { useReadings, type WhyRead } from '../lib/readings.ts';
@@ -57,9 +58,10 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
 
   const readStatus = (why?: WhyRead): Promise<void> => read('status', 'cloudflare.status', {}, setStatus, why);
   const readPlaces = (why?: WhyRead): Promise<void> => read('places', 'cloudflare.resources.list', { ...chosen, includeResources: false }, setPlaces, why);
+  const switchings = useSwitchings();
   useEffect(() => {
     if (isConnected) void readStatus();
-  }, [client, isConnected]);
+  }, [client, isConnected, switchings]);
   const hasKey = status?.configured.apiToken === true;
   useEffect(() => {
     if (isConnected && hasKey && !unsaved.includes(chosen.accountId ?? '')) void readPlaces();

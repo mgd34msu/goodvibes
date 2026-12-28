@@ -332,8 +332,8 @@ export function AutomationView(props: {
 
   useEffect(() => {
     if (state.connection === 'connected') setOffTab(undefined);
-    return () => setConfirmAction(null);
-  }, [tab, state.connection, client]);
+  }, [tab, state.connection, client, state.listChanges?.modules]);
+  useEffect(() => () => setConfirmAction(null), [tab, state.connection, client]);
   /** Another value whenever the agent, another app or the service changed something in what this tab shows. */
   const news = tab === 'ci'
     ? state.fleet.filter(({ id }) => id.startsWith(CI_WATCH_NODE_PREFIX)).map(({ id, updatedAt }) => `${id} ${updatedAt}`).join()

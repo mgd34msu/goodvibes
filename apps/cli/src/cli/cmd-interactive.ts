@@ -355,7 +355,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       readonly buildContext: () => SlashCommandContext;
       readonly getApprovalShownAt?: ((approvalId: string) => number | undefined) | undefined;
       readonly markApprovalShown?: ((approvalId: string, at: number) => void) | undefined;
-      readonly onApprovalResolved?: ((approvalId: string) => void) | undefined;
+      /** Runs the call that sends an answer and says what came of it. */
+      readonly whileAnswering?: ((approvalId: string, answer: () => Promise<void>) => Promise<void>) | undefined;
       readonly getVisibleApprovalId?: (() => string | undefined) | undefined;
       /** Images pasted into this message. */
       readonly attachments?: readonly AttachmentRecord[] | undefined;
@@ -431,13 +432,15 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       }
       state.pendingLineScopeConfirm = null;
       lineApprovalFirstSeenAt.delete(pendingApproval.id);
-      const res = await activeClient.call<{ scope?: ApprovalScope }>('approval.resolve', {
-        approvalId: pendingApproval.id,
-        approved: trimmed !== 'n',
-        scope: wanted ?? 'once',
-      });
-      hooks.onApprovalResolved?.(pendingApproval.id);
-      hooks.out(`${trimmed === 'n' ? 'Denied' : approvedText(res?.scope)}: ${sanitizeDisplayText(pendingApproval.toolName)}\n`);
+      const answer = async (): Promise<void> => {
+        const res = await activeClient.call<{ scope?: ApprovalScope }>('approval.resolve', {
+          approvalId: pendingApproval.id,
+          approved: trimmed !== 'n',
+          scope: wanted ?? 'once',
+        });
+        hooks.out(`${trimmed === 'n' ? 'Denied' : approvedText(res?.scope)}: ${sanitizeDisplayText(pendingApproval.toolName)}\n`);
+      };
+      await (hooks.whileAnswering ? hooks.whileAnswering(pendingApproval.id, answer) : answer());
       return;
     }
     state.pendingLineScopeConfirm = null;

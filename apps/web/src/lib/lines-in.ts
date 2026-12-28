@@ -1,6 +1,6 @@
 /** About how many lines a text takes in a field that is as wide as the chat, for browsers in which a field doesn't grow with its text. */
 export function linesIn(text: string, least: number, most: number): number {
-  const columns = Math.min(700, window.innerWidth - 60) / 7.4;
+  const columns = Math.min(700, (globalThis.innerWidth ?? 1280) - 60) / 7.4;
   let lines = 0;
   for (let at = 0; lines < most;) {
     const end = text.indexOf('\n', at);

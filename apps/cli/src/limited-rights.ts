@@ -90,6 +90,17 @@ const SCREENS: { readonly [Kind in WorkspaceModalKind]?: Needs } = {
 
 export const hasScreen = (rights: Rights, kind: WorkspaceModalKind): boolean => isOffered(rights, SCREENS[kind]);
 
+/** Screens about the computer here. With --ssh the app works on another one only. */
+export const NOT_OVER_SSH: ReadonlySet<WorkspaceModalKind> = new Set([
+  'changes', 'mcp', 'modules', 'plugins', 'checkpoints', 'worktrees', 'memory', 'knowledge', 'skills', 'hooks', 'workflows', 'schedules',
+  'channels', 'templates', 'browser', 'ssh', 'cluster', 'forges', 'jira', 'board', 'proposals', 'triggers', 'remote', 'linked',
+  'chat-handover', 'rooms', 'tailscale', 'measurements', 'outbox', 'copied-home', 'speech', 'keys', 'work', 'mail', 'calendar', 'dates',
+  'check-ins', 'about-you', 'home', 'purchases', 'import',
+]);
+
+/** Whether a screen opens on this connection. */
+export const opensHere = (rights: Rights, isOverSsh: boolean, kind: WorkspaceModalKind): boolean => hasScreen(rights, kind) && !(isOverSsh && NOT_OVER_SSH.has(kind));
+
 /** Rows of the menu that don't lead to a screen by its name. */
 const MENU_ROWS: ReadonlySet<string> = new Set(['diff', 'driver', 'blocks', 'shortcuts']);
 

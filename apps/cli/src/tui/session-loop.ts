@@ -58,7 +58,7 @@ import {
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from '../commands.ts';
-import { hasCommand, hasMenuRow, hasScreen, hasSetting } from '../limited-rights.ts';
+import { hasCommand, hasMenuRow, hasScreen, hasSetting, NOT_OVER_SSH } from '../limited-rights.ts';
 import {
   isBesidePluginPrompt,
   parsePluginPromptAnswer,
@@ -103,7 +103,7 @@ import { loadConversationTotal } from './conversation-total.ts';
 import { DATES_ENTRY } from './date-reminders.ts';
 import { DECISION_MODEL_ENTRY, decisionModelEntry, refreshDecisionModel } from './decision-model-screen.ts';
 import type { EnteredLine, LineKind } from './entered-lines.ts';
-import { endLeftSearch, firstRow, followSessions, searchMessages, sessionEntries, type SessionsModal } from './found-chats.ts';
+import { chatScreens, endLeftSearch, firstRow, followSessions, searchMessages, sessionEntries, type SessionsModal } from './found-chats.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { showVersions, versionEntries } from './goodvibes-update.ts';
 import { openImportScreen } from './import-screen.ts';
@@ -1051,51 +1051,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       });
   };
 
-
-  const SSH_DISABLED_WORKSPACE_MODALS: ReadonlySet<WorkspaceModalKind> = new Set([
-    'changes',
-    'mcp',
-    'modules',
-    'plugins',
-    'checkpoints',
-    'worktrees',
-    'memory',
-    'knowledge',
-    'skills',
-    'hooks',
-    'workflows',
-    'schedules',
-    'channels',
-    'templates',
-    'browser',
-    'ssh',
-    'cluster',
-    'forges',
-    'jira',
-    'board',
-    'proposals',
-    'triggers',
-    'remote',
-    'linked',
-    'chat-handover',
-    'rooms',
-    'tailscale',
-    'measurements',
-    'outbox',
-    'copied-home',
-    'speech',
-    'keys',
-    'work',
-    'mail',
-    'calendar',
-    'dates',
-    'check-ins',
-    'about-you',
-    'home',
-    'purchases',
-    'import',
-  ]);
-
   /** Asks for what a screen shows, and keeps why one of the answers is missing: by its setting or its row. */
   const reader = () => {
     const notRead = new Map<string, string>();
@@ -1157,7 +1112,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const buildWorkspaceModal = async (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions, before?: ActiveWorkspaceModal): Promise<void> => {
     if (tui.closed) return;
     tui.keybindings.cancelLeader();
-    if (tui.deps.sshActive && SSH_DISABLED_WORKSPACE_MODALS.has(kind)) {
+    if (tui.deps.sshActive && NOT_OVER_SSH.has(kind)) {
       setTransientStatus('This is about the computer here, and with --ssh you work on the other one only');
       renderNow();
       return;
@@ -1237,6 +1192,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const list: SessionsModal = {
         kind: 'sessions',
         sessions: sessionEntries(tui.client.getState()),
+        screens: chatScreens(tui.client.getState(), tui.deps.sshActive === true),
         query: opts?.initialQuery ?? '',
         selectedIndex: 0,
       };

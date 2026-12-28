@@ -586,6 +586,12 @@ export function createContractsModule(
               ? options.allowWorktreeProvisioning()
               : true
           );
+          if (projectPath && worktreeProvisioningAllowed) {
+            const needed = await options.worktreeProvisioner?.whatIsNeeded?.(projectPath);
+            if (needed !== undefined) throw new Error(needed);
+            if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
+            assertNotOver(eng.getContract(p.contractId)?.status);
+          }
           eng.updateStatus(p.contractId, 'running');
           const candidates = p.candidates ?? [{ label: 'Attempt 1', driverId: 'native' }];
           const criteriaBlock = contract.criteria.length > 0

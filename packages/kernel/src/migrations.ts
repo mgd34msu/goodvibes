@@ -1224,6 +1224,14 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       ensureColumn(db, 'checkpoints', 'gone', 'TEXT');
     },
   },
+  {
+    version: 32,
+    name: 'core_v4_checkpoints_made_elsewhere',
+    checksumSource: '-- additive:sessions(checkpoints_elsewhere)',
+    up(db) {
+      ensureColumn(db, 'sessions', 'checkpoints_elsewhere', 'INTEGER');
+    },
+  },
 ];
 
 /**

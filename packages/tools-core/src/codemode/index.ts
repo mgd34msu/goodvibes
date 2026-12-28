@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { firstChars } from '@goodvibes/contracts';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { fromScriptValue, toScriptValue } from '@goodvibes/redaction';
-import { endThread, startThread } from '@goodvibes/sandbox';
+import { endThread } from '@goodvibes/sandbox';
 import { codemodeClassifyBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
 import { ChatMemoryHere, type ChatMemory } from '../chat-memory.ts';
 import { toolFailureText } from '../exec-format.ts';
@@ -14,6 +14,7 @@ import { ScriptClock } from '../script-clock.ts';
 import { askScriptThread, QUICK_CHARS } from '../script-thread.ts';
 import { keepScriptFiles } from '../tool-files.ts';
 import { readToolInput } from '../tool-input.ts';
+import { giveBackThread, takeThread } from '../waiting-threads.ts';
 import {
   canonicalJsonStringify,
   CodemodeReplayDivergenceError,
@@ -237,13 +238,13 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
   Atomics.store(interruptView, 0, CODEMODE_INTERRUPT_RUNNING);
 
   const workerResult = await new Promise<CodemodeExecutionResult>((resolve) => {
-    const worker = startThread(workerSpecifier);
+    const worker = takeThread(workerSpecifier);
     let settled = false;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     /** Runs from when the script begins. */
     let hardLimit: ScriptClock | undefined;
 
-    const finish = (result: CodemodeExecutionResult): void => {
+    const finish = (result: CodemodeExecutionResult, isThreadDone = false): void => {
       if (settled) return;
       settled = true;
       hardLimit?.stop();
@@ -252,7 +253,8 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         graceTimer = undefined;
       }
       options.signal?.removeEventListener('abort', onAbort);
-      endThread(worker);
+      if (isThreadDone) giveBackThread(worker);
+      else void endThread(worker);
       resolve(result);
     };
 
@@ -316,7 +318,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         return;
       }
       if (msg.type === 'done') {
-        finish(msg.result);
+        finish(msg.result, true);
         return;
       }
       if (msg.type === 'waiting') {

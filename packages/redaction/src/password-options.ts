@@ -12,13 +12,15 @@ export interface PasswordOptions {
   readonly login?: readonly string[];
   /** What stands between the two. */
   readonly between?: string;
-  /** Only from this word on: `docker login -p`, but not `docker run -p`. */
+  /** Only behind one of these words: `docker login -p`, but not `docker run -p`. */
   readonly after?: string;
 }
 
 export const PASSWORD_OPTIONS: readonly PasswordOptions[] = [
   { programs: 'mysql mysqldump mysqladmin mysqlimport mysqlshow mysqlcheck mysqlslap mysqlbinlog mysqlsh mysqlpump mariadb mariadb-dump mariadb-admin mariadb-import mariadb-check mycli', attached: ['-p'] },
   { programs: 'curl', login: ['-u', '-U', '--user', '--proxy-user'], between: ':' },
+  // `-b cookies.txt` names a file
+  { programs: 'curl', login: ['-b', '--cookie'], between: '=' },
   { programs: 'http https ab', login: ['-a', '-A', '--auth'], between: ':' },
   { programs: 'sshpass mongo mongosh mongodump mongorestore mongoimport mongoexport useradd usermod rdesktop', given: ['-p'] },
   { programs: 'docker podman nerdctl buildah skopeo crane helm oc az', given: ['-p'], after: 'login' },
@@ -35,15 +37,32 @@ export const PASSWORD_OPTIONS: readonly PasswordOptions[] = [
   { programs: 'smbclient rpcclient smbget', login: ['-U', '--user'], between: '%' },
   { programs: 'lftp', login: ['-u', '--user'], between: ',' },
   { programs: 'nmcli', given: ['password', 'wifi-sec.psk', '802-11-wireless-security.psk'] },
+  { programs: 'gh', given: ['-b', '--body'], after: 'secret' },
+  { programs: 'security', given: ['-w', '-p', '-P'], after: 'add-generic-password add-internet-password unlock-keychain create-keychain import export' },
+  { programs: 'security', given: ['-k'], after: 'set-key-partition-list' },
+  { programs: 'snmpget snmpgetnext snmpwalk snmpbulkget snmpbulkwalk snmpset snmptable snmptrap', given: ['-c', '-A', '-X'] },
+  { programs: 'twine', given: ['-p'] },
+  { programs: 'dotnet', given: ['-k'], after: 'nuget' },
+  { programs: 'doctl flyctl vercel', given: ['-t'] },
+  { programs: 'tailscale', given: ['--authkey', '--auth-key'] },
+  { programs: 'xfreerdp xfreerdp3 wlfreerdp', attached: ['/p:'] },
 ];
 
-export const OPTIONS_BY_PROGRAM: ReadonlyMap<string, readonly PasswordOptions[]> = (() => {
-  const byProgram = new Map<string, PasswordOptions[]>();
-  for (const options of PASSWORD_OPTIONS) {
-    for (const program of options.programs.split(' ')) byProgram.set(program, [...(byProgram.get(program) ?? []), options]);
+export function byProgram<T extends { readonly programs: string }>(all: readonly T[]): ReadonlyMap<string, readonly T[]> {
+  const found = new Map<string, T[]>();
+  for (const one of all) {
+    for (const program of one.programs.split(' ')) found.set(program, [...(found.get(program) ?? []), one]);
   }
-  return byProgram;
-})();
+  return found;
+}
+
+export const OPTIONS_BY_PROGRAM: ReadonlyMap<string, readonly PasswordOptions[]> = byProgram(PASSWORD_OPTIONS);
+
+/** Which options of a program count from its word `written` on. */
+export function activeBehind(written: string, active: readonly PasswordOptions[], all: readonly PasswordOptions[]): readonly PasswordOptions[] {
+  const more = all.filter((options) => options.after?.split(' ').includes(written) === true && !active.includes(options));
+  return more.length === 0 ? active : [...active, ...more];
+}
 
 /** Where a word says that a password stands: from this place in it on, or in the word behind it. */
 export interface GivenPassword {
@@ -142,6 +161,9 @@ export function isNoPassword(programOf: () => string | undefined, name: string, 
   if (/^secret$/i.test(name)) return KEEPS_SECRETS.has(programOf() ?? '');
   return name === 'password' && ADMIN_COMMANDS_RE.test(content) && /^(?:mysql|mariadb-)admin$/.test(programOf() ?? '');
 }
+
+/** `-h`, `--host`, but not a password that begins with a dash. */
+export const looksLikeOption = (word: string): boolean => /^--?[A-Za-z]/.test(word) && !(word.length > 6 && word[1] !== '-' && standsOutAsSecret(word.slice(1)));
 
 const STANDS_FOR_VALUE_RE = /^(?:string|strings|str|text|value|word|name|path|file|filename|stdin|type|option|options|flag|flags|argument|parameter|switch|instead|[A-Z][A-Z_]*(?:PASSWORD|TOKEN|KEY|SECRET)|PASS|PASSWORD|TOKEN|SECRET|KEY|VALUE|STRING)$/;
 

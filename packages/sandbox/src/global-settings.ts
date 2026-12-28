@@ -78,7 +78,7 @@ export function globalSettings(source: string | null, sessionFolder: string): Gl
     beside,
     release: () => {
       const wasChanged = !isUnchanged(own);
-      const again = fillAgain(own, source);
+      const again = wasChanged ? fillAgain(own, source) : own;
       if (again) ready.push(again);
       return wasChanged
         ? ['What `git config --global` set here counted for this command only, because your own Git settings are closed to commands. '

@@ -112,6 +112,8 @@ setpgrp 0, 0 unless ioctl STDIN, 0x540F, my $group = "\0" x 4;
 our ($none, $tmpfs, $mode, $itself) = ('none', 'tmpfs', 'mode=0755', '');
 # Without a list: started before there is a command. What it needs comes later, over STDIN.
 my $is_early = $list eq '';
+# What to say at the end, see "say_end". The command doesn't know it.
+my $last_word = '';
 # How each path of the list is shown, see "close_inside".
 my ($is_open_inside, %shown_as);
 socketpair(my $said, my $say, 1, 1, 0) && pipe(my $told, my $tell) or failed('pipe');
@@ -128,10 +130,10 @@ if (!$command) {
     make_devices();
     get_ready(told(\*STDIN));
     my $count;
-    ($list, $watching, $cwd, $filter, $count, @ARGV) = told(\*STDIN);
+    ($list, $watching, $cwd, $last_word, $filter, $count, @ARGV) = told(\*STDIN);
     %ENV = splice @ARGV, 0, 2 * $count;
     open STDIN, '<', '/dev/null';
-    my $about = join "\0", $list, $watching, $cwd, '';
+    my $about = join "\0", $list, $watching, $cwd, $last_word, '';
     syswrite $say, pack('L', length $about) . $about;
   }
   make_mounts(fields($watching));
@@ -162,7 +164,7 @@ our ($listener, $changes, $must_look, $waits, @makers) = (-1, -1, 0);
 # Read here, because this process has nothing else to do while the other one makes the mounts.
 if ($watching || $is_early) { eval "$watcher; 1" or failed($@) }
 if ($is_early) {
-  ($list, $watching, $cwd) = told($said);
+  ($list, $watching, $cwd, $last_word) = told($said);
   open STDIN, '<', '/dev/null';
 }
 if ($watching) {
@@ -200,6 +202,7 @@ while (1) {
       if ($must_look) { look() }
       elsif ($listener >= 0) { for (1 .. 64) { read_changes() or last } }
       finish_trees() if @trees;
+      say_end($code, $who < 0) if $last_word ne '';
       # At once, without Perl putting everything in order first.
       syscall($n{exit_group}, $code);
     }
@@ -218,6 +221,25 @@ sub failed {
     ? "goodvibes: The folder \"$path\" isn't there, so nothing can be started in it.\n"
     : "goodvibes: the sandbox could not be set up: $_[0]: $!\n";
   exit 126;
+}
+# The kernel takes longer to take the mounts down than many a command runs. Nobody has to wait for that, only until nothing runs in here
+# any more. So this ends everything else first, and then says so behind all that the command has written, with its exit code.
+sub say_end {
+  my ($code, $is_alone) = @_;
+  if (!$is_alone) {
+    kill 'KILL', -1;
+    1 while waitpid(-1, 0) > 0 || $! == 4;
+  }
+  for my $to (\*STDOUT, \*STDERR) {
+    my $text = sprintf '%s%03d', $last_word, $code;
+    while ($text ne '') {
+      my $count = syswrite $to, $text;
+      if (defined $count) { substr($text, 0, $count) = '' }
+      # A program can have set it up so that this doesn't wait by itself.
+      elsif ($! == 11) { my $full = ''; vec($full, fileno $to, 1) = 1; select undef, $full, undef, undef }
+      elsif ($! != 4) { last }
+    }
+  }
 }
 ${PERL_OPEN}
 # So many bytes, or nothing when the other end is closed.

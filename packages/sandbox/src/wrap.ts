@@ -25,7 +25,7 @@ import { buildLandlockWrappedCommand, submoduleLines } from './landlock.ts';
 import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
 import { setUpLfsHooks } from './lfs-hooks.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
-import { CommandFile } from './long-command.ts';
+import { CommandFile, type RunFromFile } from './long-command.ts';
 import { withCheckedMounts } from './mount-check.ts';
 import {
   behindShell, detectMountHelper, type EarlyStart, helperList, helperStart, mountArgs, mountsOf, type Mount, submoduleText,
@@ -231,7 +231,7 @@ function onlyOnce(finish: () => Steps<readonly string[]>): Required<Pick<Wrapped
  */
 export function wrapContainedCommand(argv: Parameters<typeof wrapCommand>[0], options: Parameters<typeof wrapCommand>[1]): WrappedCommand {
   const { settingsFolder } = options;
-  const text = new CommandFile();
+  const text = new CommandFile(options.runFromFile);
   try {
     const { prepared, end } = withKeptFolders(() => wrapCommand(argv, options, text), settingsFolder === undefined ? [] : [settingsFolder]);
     const { finish, ...command } = prepared;
@@ -291,6 +291,8 @@ function wrapCommand(
      * compiled program, its file is shown, also from a folder that is closed. Other commands get the Bun of the computer.
      */
     readonly isOwnBun?: boolean | undefined;
+    /** The last word of `argv` is a script. One that is too long for Linux goes into a file, and this is what runs it from there. */
+    readonly runFromFile?: RunFromFile | undefined;
     /**
      * For the agent's own commands: the folder of `sessionFolder`, which holds what is `/tmp` for them. Unless `cwd` is
      * read-only, they also see and write the home folder and the person's other folders as they are, except for what is
@@ -327,12 +329,11 @@ function wrapCommand(
   const wantSandbox = Boolean(options.useBubblewrap || needsBoundary);
   const { forGit } = options;
   assertIsFolder(options.cwd);
-  if (wantSandbox) {
-    assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
-  }
   const bwrap = wantSandbox ? detectBubblewrapPath() : null;
   const seatbelt = !bwrap && wantSandbox ? detectSeatbeltPath() : null;
   const landlock = !bwrap && !seatbelt && wantSandbox ? detectLandlockBackend() : null;
+  // Where there is a sandbox, this comes later.
+  if (wantSandbox && !bwrap && !seatbelt && !landlock) assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
   const landlockHelper = landlock ? detectLandlockHelper(landlock.abiVersion) : null;
   const ownProgram = options.isOwnBun && IS_COMPILED ? readRealPath(process.execPath) : undefined;
   const onHost = options.isOwnBun ? throughOwnBun(argv, process.execPath) : [...argv];
@@ -1377,7 +1378,7 @@ function wrapCommand(
       const ownSettings = sessionFolder && settingsAreCovered && !forGit?.settings ? globalSettings(gitIdentity, sessionFolder) : null;
       const settingsForGit = forGit?.settings ?? (gitIdentity || ownSettings ? join(GIT_SETTINGS_AT, '0') : null);
       const settingsCover = settingsAreCovered && realHome !== '' ? gitSettingsCover(realHome, settingsForGit) : null;
-      const closedSettings = settingsCover === null ? new Set<string>() : closedGitSettings(realHome);
+      const closedSettings = settingsCover === null ? new Set<string>() : closedGitSettings(realHome, resolveRealOrParent);
       const covers = mountsOf([...postRwRoBinds, ...sensitiveCovers]).map((mount) => {
         if (mount.source !== '/dev/null') return mount;
         const source = closedSettings.has(mount.path) ? settingsCover : null;

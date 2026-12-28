@@ -49,6 +49,7 @@ import {
   type DriverShellCommand,
   type DriverTurnUsage,
   type ProgramAccount,
+  type RanCommand,
 } from '@goodvibes/driver-core';
 import type { DecisionRouterTier, NativeDriverSession, NativeDriverTurnCallbacks } from '@goodvibes/driver-native';
 import type { TurnExecutionContext } from '@goodvibes/kernel';
@@ -75,6 +76,8 @@ import {
 import {
   createWorktree,
   findGitRepoRoot,
+  hasFirstCommit,
+  NEEDS_FIRST_COMMIT,
   removeManagedWorktree,
 } from '@goodvibes/vcs-git';
 import {
@@ -530,7 +533,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           whyNoWorktree = err instanceof Error ? err.message : String(err);
           return null;
         });
-        if (resolvedRepoRoot) {
+        // When Git can't be asked, making the worktree says why.
+        const hasFiles = resolvedRepoRoot !== null
+          && await hasFirstCommit(resolvedRepoRoot, { requireOsContainment: () => policy.requiresOsContainment() }).catch(() => true);
+        if (resolvedRepoRoot && !hasFiles) {
+          // One that nobody asked for shares the folder of the project, so that the agent finds the files.
+          if (req.worktree === true) throw new Error(NEEDS_FIRST_COMMIT);
+        } else if (resolvedRepoRoot) {
           let canonProjectPath = resolve(project.path);
           try { canonProjectPath = realpathSync(canonProjectPath); } catch { /* ignore */ }
           let canonRepoRoot = resolve(resolvedRepoRoot);
@@ -561,7 +570,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             if (req.worktree === true) {
               throw err;
             }
-            // Best-effort isolation for implicit concurrent subagents if repo has no commits yet
+            // One that nobody asked for shares the folder of the project then.
           }
         } else if (req.worktree === true) {
           worktreeWarning = `Worktree isolation was requested, but the subagent is sharing the workspace folder: ${whyNoWorktree}`;
@@ -659,7 +668,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   };
 
   /** Has the checks watched of what a command of a session has pushed. */
-  const watchPushes = ({ sessionId, ...command }: EndedCommand & Pick<DriverShellCommand, 'output'>): void => {
+  const watchPushes = ({ sessionId, ...command }: EndedCommand & Pick<DriverShellCommand, 'output'> & {
+    readonly ran?: readonly (RanCommand & { readonly folder: string })[] | undefined;
+  }): void => {
     if (!live.ciWatchService) return;
     const folders = command.pushes ? null : daemon.execution?.getSessionWorkspaceContext(sessionId);
     const otherFolders = folders ? [folders.primaryCwd, ...folders.additionalWorkspaceRoots] : [];
@@ -2008,8 +2019,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                       const model = usage.model ?? activeDriverSessions.get(ctx.session.id)?.model ?? effectiveModel ?? driver.id;
                       bookUsage(ctx.session.id, driver.id, model, usage);
                     },
-                    onShellCommand: ({ folder, ...command }) => {
-                      watchPushes({ ...command, sessionId: ctx.session.id, folder: resolve(cwd, folder ?? '.') });
+                    onShellCommand: ({ folder = '.', ran, ...command }) => {
+                      const from = resolve(cwd, folder);
+                      watchPushes({
+                        ...command,
+                        sessionId: ctx.session.id,
+                        folder: from,
+                        ran: ran?.map((one) => ({ ...one, folder: resolve(from, one.folder ?? '.') })),
+                      });
                     },
                   }),
               ...(sessionWsCtx && sessionWsCtx.additionalWorkspaceRoots.length > 0

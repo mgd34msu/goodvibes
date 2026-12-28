@@ -39,9 +39,11 @@ import {
   execHardenedGit,
   folderInRepository,
   getGitStatus,
+  hasFirstCommit,
   isMarkedProductWorktree,
   listWorktrees,
   mergeWorktreeBranch,
+  NEEDS_FIRST_COMMIT,
   removeManagedWorktree,
   resolveCheckpointFolders,
   resolveSessionGitFolders,
@@ -205,6 +207,9 @@ export function createContractWorktreeTools(deps: {
 
   const contractWorktreeProvisioner: ContractWorktreeProvisioner = {
     findProjectFolder,
+    // When Git can't be asked, making the worktree says why.
+    whatIsNeeded: async (projectPath) =>
+      (await hasFirstCommit(projectPath, { requireOsContainment: requireGitOsContainment }).catch(() => true) ? undefined : NEEDS_FIRST_COMMIT),
     createWorktree: async (input) => {
       const projectFolder = await findProjectFolder(input.projectPath);
       const safeContractSlug = input.contractId.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 32);

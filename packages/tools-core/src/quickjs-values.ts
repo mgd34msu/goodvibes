@@ -1,4 +1,4 @@
-import { fromScriptValue, toScriptValue } from '@goodvibes/redaction';
+import { fromScriptValue, numberForJson, toScriptValue } from '@goodvibes/redaction';
 import type { QuickJSContext, QuickJSHandle } from 'quickjs-emscripten-core';
 
 /**
@@ -142,7 +142,7 @@ export function toQuickJsValue(ctx: QuickJSContext, given: unknown, intrinsics: 
       places.push([v === undefined ? 0 : Number.isNaN(v) ? 1 : v > 0 ? 2 : 3, ...path]);
       return null;
     }
-    if (typeof v === 'number') return v;
+    if (typeof v === 'number') return numberForJson(v);
     if (typeof v === 'bigint') places.push([BIG_PLACE, ...path]);
     if (typeof v !== 'object') return String(v);
     if (ancestors.has(v)) return '[Circular]';

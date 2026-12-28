@@ -64,7 +64,11 @@ export function AfterStart({ client, computer, store, isConnected, onNotify }: {
 }) {
   useBegunUpdate(client, onNotify);
   useBegunCommits(client, computer, onNotify);
-  useEffect(() => { void loadAhead(loadRelayParts); }, []);
+  useEffect(() => {
+    void loadAhead(loadRelayParts);
+    // What is typed right after /new is meant for the new chat, so that can't wait for its code
+    void loadAhead(() => import('../app/commands-and-palette.ts'));
+  }, []);
   useEffect(() => { if (isConnected) keepParts(); }, [isConnected]);
   useEffect(() => {
     if (!client || !isConnected || isTauriDesktop() || isLoopbackBrowserOrigin() || !globalThis.isSecureContext) return;

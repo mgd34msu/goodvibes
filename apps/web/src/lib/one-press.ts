@@ -55,10 +55,10 @@ function noteChoice(control: Element | null): void {
 
 /** Whether the last key was one that ends what is typed into a field. */
 export const hasEndedTyping = (): boolean => lastKey === 'Enter' || lastKey === 'Escape';
-/** A shortcut was pressed. It ends that too: who makes a new chat goes on typing there. */
-export function noteShortcut(): void {
-  lastKey = 'Escape';
-}
+
+let isTouched = false;
+/** Whether the last press was one of a finger or a pen on the screen. The keys of a keyboard on the screen don't end that. */
+export const wasTouched = (): boolean => isTouched;
 
 /** The focus went somewhere by itself, or something new stands under it. */
 export function noteNewPlace(): void {
@@ -76,6 +76,7 @@ function onKeyDown(event: KeyboardEvent): void {
   notePlaceOfN(event);
   if (!repeat) {
     lastKey = key;
+    if (event.code) isTouched = false;
     countPress(false);
   }
   if (key !== 'Enter' && key !== ' ' && key !== 'Escape') return;
@@ -109,6 +110,7 @@ function onClick(event: MouseEvent): void {
 export function onePress(): void {
   watchPlaces();
   window.addEventListener('keydown', onKeyDown, true);
+  window.addEventListener('pointerdown', ({ pointerType }) => { isTouched = pointerType !== 'mouse'; }, true);
   window.addEventListener('click', onClick, true);
   window.addEventListener('input', ({ target }) => {
     changesAt(target).count += 1;

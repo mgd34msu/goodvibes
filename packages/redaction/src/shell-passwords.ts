@@ -416,8 +416,8 @@ function mayGoOn(text: string, { start, end, quotePrefix }: RedactionSpan): bool
   return /["'\\]/.test(next) || /["'\\]/.test(inside) || (quotePrefix !== undefined && /[^\s;&|<>()[\]{},.:`]/.test(next));
 }
 
-/** `--password=\$ecret`, `PASSWORD=\ secret`: what stands behind a name and begins with a sign that means something to a shell. */
-const ESCAPED_START_RE = /\\+(?=[!$;&|<>()#*?~ ]|'\\'')/g;
+/** `--password=\$ecret`, `PASSWORD=\ secret`, `-p\\\"secret`: what stands behind a name and begins with a sign that means something to a shell. */
+const ESCAPED_START_RE = /\\+(?=[!$;&|<>()#*?~ ]|'\\'')|\\{3,}(?=")/g;
 
 /**
  * Finds the passwords in a text that isn't a command itself but may hold some, on the lines where reading its words one
@@ -446,7 +446,7 @@ export function collectShellSpansInLines(text: string, outSpans: RedactionSpan[]
   }
   const found = new Set(outSpans.map(({ start }) => start));
   for (const { index } of text.matchAll(ESCAPED_START_RE)) {
-    if (!/[\w-][= ]$/.test(text.slice(Math.max(0, index - 2), index)) || !NAMES_PASSWORD_RE.test(text.slice(Math.max(0, index - 80), index))) continue;
+    if (!/[\w-][= ]$|[\s"']-[a-zA-Z]$|\w:$/.test(text.slice(Math.max(0, index - 3), index)) ||!NAMES_PASSWORD_RE.test(text.slice(Math.max(0, index - 80), index))) continue;
     found.add(index);
     places.push(index);
   }

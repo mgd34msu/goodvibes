@@ -856,7 +856,10 @@ function redactSingle(
   // Fail closed on Proxy objects (arbitrary traps)
   if (utilTypes.isProxy(value)) return '[REDACTED]';
 
-  if (value instanceof ShellText) return redactForModel(value.text, ctx.secretValues, true);
+  if (value instanceof ShellText) {
+    const shown = redactForModel(value.text, ctx.secretValues, true);
+    return tier === 'model' ? shown : redactLogText(shown, ctx);
+  }
 
   // Fail closed on binary buffers (never dump byte indices!)
   if (isBinaryLike(value)) return '[REDACTED_BINARY]';
@@ -918,7 +921,7 @@ function redactParts(
       return '[REDACTED_TRUNCATED]';
     }
     const nextPrefix = tier === 'telemetry' ? [...pathPrefix, '[]'] : pathPrefix;
-    const entries = readsCommands(tier) ? hidePasswordsInList(tier === 'model' ? markShellText(value) : value, { isSecret: isNamedLikeSecret }) : value;
+    const entries = readsCommands(tier) ? hidePasswordsInList(markShellText(value), { isSecret: isNamedLikeSecret }) : value;
     const arrOut: unknown[] = [];
     const setSafeIndex = (idx: number, elem: unknown): void => {
       Object.defineProperty(arrOut, idx, {
@@ -1084,8 +1087,8 @@ function redactParts(
         }
       } else {
         let inner = v;
-        if (program !== undefined && Array.isArray(v)) inner = hidePasswordsInList(tier === 'model' ? markShellText(v, program) : v, { isSecret: isNamedLikeSecret, program });
-        else if (tier === 'model' && typeof v === 'string' && SHELL_TEXT_KEYS.has(norm) && !/^\s*[{[]/.test(v)) inner = new ShellText(v);
+        if (program !== undefined && Array.isArray(v)) inner = hidePasswordsInList(markShellText(v, program), { isSecret: isNamedLikeSecret, program });
+        else if (readsCommands(tier) && typeof v === 'string' && SHELL_TEXT_KEYS.has(norm) && !/^\s*[{[]/.test(v)) inner = new ShellText(v);
         safeVal = cleanInner(inner, nextPrefixOf(k, isSiblingVal), safeKey);
       }
     }

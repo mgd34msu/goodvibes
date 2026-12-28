@@ -856,7 +856,6 @@ export interface BrowserFailureRemediationResult {
 }
 
 export const MAX_REDIRECTS = 5;
-export const MAX_OPEN_PAGES = 50;
 
 export interface BrowserTaintLedgerPort {
   recordRead(sessionId: string, surface: string, origin: string, text: string): unknown;

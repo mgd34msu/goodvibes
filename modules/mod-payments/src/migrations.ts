@@ -63,6 +63,16 @@ const COUNT_SUBMITTED_ORDERS_SQL = `
   WHERE w.state = 'submitted';
 `;
 
+// The rates the European Central Bank published last, with their day. `read_at` is when they were asked for.
+const MOD_PAYMENTS_VAULT_V3_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_payment_exchange_rates (
+    currency TEXT PRIMARY KEY,
+    to_usd REAL NOT NULL,
+    rate_day TEXT NOT NULL,
+    read_at INTEGER NOT NULL
+  );
+`;
+
 export const MOD_PAYMENTS_VAULT_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -94,6 +104,14 @@ export const MOD_PAYMENTS_VAULT_MIGRATIONS: readonly SchemaMigrationSpec[] = [
         "SELECT COUNT(*) AS found FROM sqlite_master WHERE type = 'table' AND name IN ('mod_payment_windows', 'mod_payment_checkout_journal')",
       ).get()?.found === 2;
       if (hasWindows) db.exec(COUNT_SUBMITTED_ORDERS_SQL);
+    },
+  },
+  {
+    version: 3,
+    name: 'mod_payments_vault_v3_exchange_rates',
+    checksumSource: MOD_PAYMENTS_VAULT_V3_DDL,
+    up(db: Database): void {
+      runStatements(db, MOD_PAYMENTS_VAULT_V3_DDL);
     },
   },
 ];

@@ -119,4 +119,5 @@ export const MOD_PAYMENTS_OWNED_TABLES = [
   'mod_standing_merchants',
   'mod_payment_windows',
   'mod_payment_checkout_journal',
+  'mod_payment_exchange_rates',
 ] as const;

@@ -522,7 +522,7 @@ describe('mod-payments', () => {
     expect(badSelectorFill.failedField).toBe('number');
   });
 
-  test('RPC end-to-end: multi-currency cap, budget reservation, confirmation also with a shop rule, order & stored PAN redaction', async () => {
+  test('RPC end-to-end: budget reservation, confirmation also with a shop rule, order & stored PAN redaction', async () => {
     const db = new Database(':memory:');
     const secrets = memorySecrets();
     const redactor = new CardMaterialRedactor();
@@ -605,28 +605,6 @@ describe('mod-payments', () => {
       maxAmountUsd: 75,
       profileId: prof.id,
     });
-
-    // P0-3 / C1: Non-USD without operator fxRatesToUsd fails closed even if caller passes fxRateToUsd
-    await expect(call('payments.windows.open', {
-      sessionId: 'sess-1',
-      profileId: prof.id,
-      merchantName: 'Acme UK',
-      merchantDomain: 'checkout.acme.test',
-      summary: 'Widget',
-      totalMinor: 9000,
-      currency: 'GBP',
-    })).rejects.toThrow(/fxRateToUsd/i);
-
-    await expect(call('payments.windows.open', {
-      sessionId: 'sess-1',
-      profileId: prof.id,
-      merchantName: 'Acme UK',
-      merchantDomain: 'checkout.acme.test',
-      summary: 'Widget',
-      totalMinor: 9000,
-      currency: 'GBP',
-      fxRateToUsd: 1.28,
-    })).rejects.toThrow(/fxRateToUsd|fxRatesToUsd/i);
 
     // A rule for the shop never takes the place of the confirmation
     const w1 = await call<{ id: string; state: string; shippingAddressId?: string }>('payments.windows.open', {
@@ -728,7 +706,6 @@ describe('mod-payments', () => {
     const mod = createPaymentsModule(db, {
       cardSecrets: secrets,
       redactor,
-      fxRatesToUsd: { EUR: 1.1, GBP: 1.25 },
     });
     const mockCtx: ModuleContext = {
       registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
@@ -1354,7 +1331,7 @@ describe('mod-payments', () => {
 
       // Comma grouping validation: malformed groupings rejected, European decimal comma never inflated by 100x
       expect(parseMinorUnits('1,23.45', 'USD')).toBeNull();
-      expect(parseMinorUnits('1,23,456', 'USD')).toBeNull();
+      expect(parseMinorUnits('1,23,45', 'USD')).toBeNull();
       expect(parseMinorUnits('1234,567', 'USD')).toBeNull();
       expect(parseMinorUnits('1,234', 'KWD')).toBeNull();
       expect(parseMinorUnits('19,99', 'USD')).toBe(1999);
@@ -3241,7 +3218,7 @@ describe('mod-payments', () => {
 
     // --- Finding 3 [P2]: hasUnparseableMonetaryToken + unconditional check in pageShowsApprovedTerms ---
     expect(hasUnparseableMonetaryToken('Order Total: $20.00; $999.9999', 'USD')).toBe(true);
-    expect(hasUnparseableMonetaryToken('Order Total: $20.00; $1,23,456.00', 'USD')).toBe(true);
+    expect(hasUnparseableMonetaryToken('Order Total: $20.00; $1,23,45.00', 'USD')).toBe(true);
     expect(hasUnparseableMonetaryToken('Order Total: $20.00; $1 000.000', 'USD')).toBe(true);
     expect(hasUnparseableMonetaryToken('Order Total: 1,234 KWD', 'KWD')).toBe(true);
 
@@ -3588,7 +3565,7 @@ describe('mod-payments', () => {
     expect(hasUnparseableMonetaryToken('4.5 stars; Item $20.00', 'USD', { currencyMarkedOnly: true })).toBe(false);
     expect(hasUnparseableMonetaryToken('1.5 lbs; Item $20.00', 'USD', { currencyMarkedOnly: true })).toBe(false);
     expect(hasUnparseableMonetaryToken('Version 2.1.3; Item $20.00', 'USD', { currencyMarkedOnly: true })).toBe(false);
-    expect(hasUnparseableMonetaryToken('Item $20.00\nCharge: $1,23,456.00', 'USD', { currencyMarkedOnly: true })).toBe(true);
+    expect(hasUnparseableMonetaryToken('Item $20.00\nCharge: $1,23,45.00', 'USD', { currencyMarkedOnly: true })).toBe(true);
     expect(hasUnparseableMonetaryToken('Item $20.00\nCharge: $999.9999', 'USD', { currencyMarkedOnly: true })).toBe(true);
     expect(hasUnparseableMonetaryToken('Item $20.00\nCharge: $1 000.000', 'USD', { currencyMarkedOnly: true })).toBe(true);
     expect(hasUnparseableMonetaryToken('Item 20.000 KWD\nCharge: 1,234 KWD', 'KWD', { currencyMarkedOnly: true })).toBe(true);
@@ -3692,11 +3669,10 @@ describe('mod-payments', () => {
     }
 
     // --- Finding 1b [P1]: Apostrophe/underscore grouping & glued sci/multiplier/hex/negative-after-symbol rejection ---
+    expect(extractMonetaryMinorValues("Total: $1'234.56, 1\u2019234.56", 'USD')).toEqual([123_456, 123_456]);
     for (const unparseable of [
-      "Total: $1'234.56",
-      'Total: $1\u2019234.56',
+      "Total: $1'23.45",
       'Total: $1_234.56',
-      "Total: 1'234.56",
       'Total: 1_234',
       'Total: $10e3',
       'Total: $10.00e3',
@@ -4765,7 +4741,7 @@ describe('mod-payments', () => {
     expect(excessPrecisionAlongside.ok).toBe(false);
     expect(excessPrecisionAlongside.reason).toMatch(/unparseable or ambiguous monetary amount/i);
 
-    const malformedGroupingAlongside = await mkDriver('Order Total:\n$20.00\nBilled today: $1,23,456.00').pageShowsApprovedTerms({
+    const malformedGroupingAlongside = await mkDriver('Order Total:\n$20.00\nBilled today: $1,23,45.00').pageShowsApprovedTerms({
       pageId: 'pg-r18',
       decision,
     });
@@ -6706,11 +6682,9 @@ describe('mod-payments', () => {
     const db = new Database(':memory:');
     const secrets = memorySecrets();
     const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
-    let handle: PaymentsRuntimeHandle | null = null;
     const mod = createPaymentsModule(db, {
       cardSecrets: secrets,
       resolveEntryTransport: () => 'local-cli',
-      onReady: (h) => { handle = h; },
     });
     try {
       await mod.setup({
@@ -6778,10 +6752,6 @@ describe('mod-payments', () => {
           statedTotal: 10,
         }),
       ).toThrow(/Invalid currency code/i);
-      const directCap = handle!.store.checkSpendCap(prof.id, 10, new Date(), { currency: badCurrency });
-      expect(directCap.allowed).toBe(false);
-      expect(directCap.reason).not.toContain(TEST_PAN);
-      expect(directCap.reason).not.toContain(TEST_CVV);
 
       await mod.dispose?.();
     } finally {

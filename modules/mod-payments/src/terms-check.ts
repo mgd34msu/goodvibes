@@ -7,10 +7,21 @@ import {
   hasUnparseableMonetaryToken,
   MAX_PARSEABLE_MINOR_UNITS,
   overlapsOneOf,
+  readableAmounts,
   stripInvisibleFormatChars,
   withKeptScans,
   type MinorUnits,
 } from './money.ts';
+import {
+  CHARGE_PATTERN,
+  DISCOUNT_PATTERN,
+  inPlainLetters,
+  PART_OF_TOTAL_PATTERN,
+  SUM_OF_GOODS_PATTERN,
+  TOTAL_LABEL_PATTERN,
+  TOTAL_TO_PAY_PATTERN,
+  WITH_TAX_PATTERN,
+} from './shop-words.ts';
 
 export interface ShownTerms {
   readonly title: string;
@@ -34,28 +45,44 @@ export interface TermsReading {
 // Explicitly labeled payable grand/order totals count only in the checkout BODY (never letting
 // `<title>` or product names like "Total Gym Cable $12.99" satisfy an approved total).
 const NON_PAYABLE_PATTERN =
-  '\\b(?:sub[\\s-]?total|item\\s+total|cart\\s+total|bag\\s+total|product\\s+total|merchandise\\s+total|goods\\s+total|shipping\\s+total|tax\\s+total)\\b|\\btotal\\s+(?:savings?|discounts?|items?|weight|quantity|qty|tax|shipping|before)\\b';
-const NON_PAYABLE_LINE_RE = new RegExp(NON_PAYABLE_PATTERN, 'i');
-const NON_PAYABLE_SPAN_RE = new RegExp(NON_PAYABLE_PATTERN, 'gi');
-const PRE_DISCOUNT_LINE_RE =
-  /\b(?:sub[\s-]?total|item\s+total|cart\s+total|bag\s+total|product\s+total|merchandise\s+total|goods\s+total|original\s+price|list\s+price|retail\s+price)\b|\btotal\s+before\b/i;
+  `\\b(?:sub[\\s-]?total|item\\s+total|cart\\s+total|bag\\s+total|product\\s+total|merchandise\\s+total|goods\\s+total|shipping\\s+total|tax\\s+total)\\b|\\btotal\\s+(?:savings?|discounts?|items?|weight|quantity|qty|tax|shipping|before)\\b|${PART_OF_TOTAL_PATTERN}`;
+const NON_PAYABLE_LINE_RE = new RegExp(NON_PAYABLE_PATTERN, 'u');
+const NON_PAYABLE_SPAN_RE = new RegExp(NON_PAYABLE_PATTERN, 'gu');
+const PRE_DISCOUNT_LINE_RE = new RegExp(
+  `\\b(?:sub[\\s-]?total|item\\s+total|cart\\s+total|bag\\s+total|product\\s+total|merchandise\\s+total|goods\\s+total|original\\s+price|list\\s+price|retail\\s+price)\\b|\\btotal\\s+before\\b|${SUM_OF_GOODS_PATTERN}`,
+  'u',
+);
 const FORMER_PRICE_LINE_RE =
   /^\s*(?:was|originally|orig\.?|reg\.?|regular(?:ly)?|list(?:\s+price)?|msrp|compare\s+at)\b/i;
-const CHARGE_COMPONENT_LINE_RE =
-  /\b(?:tax(?:es)?|estimated\s+tax|sales\s+tax|vat|gst|shipping|delivery|handling|fee|fees|surcharge|tip|gratuity)\b/i;
-const CHARGE_DISALLOWED_DISCOUNT_LINE_RE =
-  /\b(?:charge|tax(?:es)?|estimated\s+tax|sales\s+tax|vat|gst|shipping|delivery|handling|fee|fees|surcharge|tip|gratuity)\b/i;
-const DISCOUNT_LINE_LABEL_RE =
-  /\b(?:discount|promo(?:tion)?\s+(?:discount|code\s+applied|savings?|credit)|coupon(?:\s+(?:discount|savings?|applied))?|total\s+savings?|savings?|rebate|voucher|(?:store|account)\s+credit|gift\s*card\s+(?:applied|credit|redeemed|discount))\b/i;
-const STANDALONE_BREAKDOWN_LINE_RE =
-  /\b(?:tax(?:es)?|estimated\s+tax|sales\s+tax|vat|gst|shipping|delivery|handling|fee|fees|surcharge|discount|promo(?:tion)?|coupon|savings?|tip|gratuity|sub[\s-]?total)\b/i;
-const STRONG_PAYABLE_TOTAL_RE =
-  /\b(?:order\s+total|grand\s+total|total\s+due|amount\s+due|total\s+to\s+pay|final\s+total|final\s+price|balance\s+due|due\s+today|billed\s+today|charged\s+today|amount\s+to\s+charge|you\s+pay|pay\s+now|pay\s+today|final\s+charge|total\s+charge|estimated\s+total|total\s+payable|total\s+price|total\s+cost|total\s+amount)\b|\bpay\b(?=\s*(?:now\s*)?(?:\p{Sc}|[A-Za-z]{1,3}\$|[A-Za-z]{3}\s*\d|\d))/giu;
+const CHARGE = `(?:\\b(?:tax(?:es)?|vat|gst|shipping|delivery|handling|fees?|surcharge|tip|gratuity)\\b|${CHARGE_PATTERN})`;
+const CHARGE_COMPONENT_LINE_RE = new RegExp(CHARGE, 'u');
+const CHARGE_DISALLOWED_DISCOUNT_LINE_RE = new RegExp(`\\bcharge\\b|${CHARGE}`, 'u');
+const DISCOUNT_LINE_LABEL_RE = new RegExp(
+  `\\b(?:discount|promo(?:tion)?\\s+(?:discount|code\\s+applied|savings?|credit)|coupon(?:\\s+(?:discount|savings?|applied))?|total\\s+savings?|savings?|rebate|voucher|(?:store|account)\\s+credit|gift\\s*card\\s+(?:applied|credit|redeemed|discount))\\b|${DISCOUNT_PATTERN}`,
+  'u',
+);
+const STANDALONE_BREAKDOWN_LINE_RE = new RegExp(`${CHARGE}|\\b(?:discount|promo(?:tion)?|coupon|savings?|sub[\\s-]?total)\\b|${DISCOUNT_PATTERN}`, 'u');
+/** What is said about a price beside it: that a tax or the shipping is in it or not. With an amount after it, it is a charge. */
+const NOTE_ABOUT_CHARGES_RE = new RegExp(
+  '(?<!\\p{L})(?:(?:in[ck]l|einschl|ex[ck]l|ekskl|zzgl|zuzugl)\\p{L}*\\.?|ohne|hors|sans|without|before|plus|sin|sem|senza|bez|brez|fara|cu|z|s|uden|uten|utan)'
+    + `\\s+(?:\\d+(?:[.,]\\d+)?\\s?%\\s+)?(?:\\p{L}+\\.?\\s+)??${CHARGE}(?:[\\s,&/+]+(?:\\p{L}{1,5}\\.?\\s+)?${CHARGE}){0,3}(?!\\.?\\s*:?\\s*(?:\\p{Sc}|[a-z]{3}\\s?)?\\d)`
+    + `|${CHARGE}\\s+(?:in[ck]l|ex[ck]l|dah|compris)\\p{L}*|税込み?|税抜き?|税別|含税|未税|부가세\\s?포함`,
+  'gu',
+);
+const withoutNotes = (plain: string): string => plain.replace(NOTE_ABOUT_CHARGES_RE, ' ');
+const STRONG_PAYABLE_TOTAL_RE = new RegExp(
+  '\\b(?:order\\s+total|grand\\s+total|total\\s+due|amount\\s+due|total\\s+to\\s+pay|final\\s+total|final\\s+price|balance\\s+due|due\\s+today|billed\\s+today|charged\\s+today|amount\\s+to\\s+charge|you\\s+pay|pay\\s+now|pay\\s+today|final\\s+charge|total\\s+charge|estimated\\s+total|total\\s+payable|total\\s+price|total\\s+cost|total\\s+amount)\\b'
+    + `|\\bpay\\b(?=\\s*(?:now\\s*)?(?:\\p{Sc}|[a-z]{1,3}\\$|[a-z]{3}\\s*\\d|\\d))|${TOTAL_TO_PAY_PATTERN}`,
+  'gu',
+);
 // Match standalone "total" ONLY as a label/amount cue (followed by `:`, `=`, dash, EOL, parenthetical, currency, or digit),
 // never inside arbitrary product names like "Total Gym Cable $12.99". The group holds the bracket of a parenthetical.
-const STANDALONE_TOTAL_RE =
-  /\btotal\b(?=\s*(?:[:=—–-]|$|\p{Sc}|[A-Za-z]{1,3}\$|\d|(\()|(?:[A-Za-z]{3}|S?Fr\.|Rs\.?|Rp\.?|RM|kr\.?|zł\.?|Kč\.?|Ft\.?)(?=\s*\d)))/giu;
-const AFTER_PARENTHETICAL_RE = /\s*(?:[:=—–-]|$|\p{Sc}|[A-Za-z]{1,3}\$|\d)/uy;
+const STANDALONE_TOTAL_RE = new RegExp(
+  `(?:\\btotal\\b|${TOTAL_LABEL_PATTERN})${WITH_TAX_PATTERN}`
+    + '(?=\\s*(?:[:=—–-]|$|\\p{Sc}|[a-z]{1,3}\\$|\\d|(\\()|(?:[a-z]{3}|s?fr\\.|rs\\.?|rp\\.?|rm|kr\\.?|zl\\.?|kc\\.?|ft\\.?)(?=\\s*\\d)))',
+  'gu',
+);
+const AFTER_PARENTHETICAL_RE = /\s*(?:[:=—–-]|$|\p{Sc}|[a-z]{1,3}\$|\d)/uy;
 
 /** Every "total" that is a label. Where one parenthetical ends is looked up once for all words before it, so a long line takes no longer than it has to. */
 function* standaloneTotals(line: string): Generator<RegExpExecArray, void> {
@@ -76,13 +103,15 @@ function* standaloneTotals(line: string): Generator<RegExpExecArray, void> {
   }
 }
 
-/** Where in a line the label of the total to pay begins, or null. */
+/** Where in a line in plain letters the label of the total to pay begins, or null. */
 function findPayableTotalAnchor(line: string): number | null {
-  if (!/total|due|pay|price|today|charge/i.test(line)) return null;
-  const nonPayable = [...line.matchAll(NON_PAYABLE_SPAN_RE)].map((m) => ({ start: m.index, end: m.index + m[0].length }));
+  // Most lines name no total at all, so the sums that aren't one are only looked for beside a name.
+  let nonPayable: Array<{ readonly start: number; readonly end: number }> | undefined;
   const firstOf = (labels: Iterable<RegExpExecArray>): number => {
-    const isNonPayable = overlapsOneOf(nonPayable);
+    let isNonPayable: ReturnType<typeof overlapsOneOf> | undefined;
     for (const { 0: label, index } of labels) {
+      nonPayable ??= [...line.matchAll(NON_PAYABLE_SPAN_RE)].map((m) => ({ start: m.index, end: m.index + m[0].length }));
+      isNonPayable ??= overlapsOneOf(nonPayable);
       if (!isNonPayable(index, index + label.length)) return index;
     }
     return Infinity;
@@ -93,15 +122,35 @@ function findPayableTotalAnchor(line: string): number | null {
 
 interface PageLine {
   readonly text: string;
+  /** The same in plain letters, for the words in it. */
+  readonly plain: string;
   readonly anchor: number | null;
 }
 
+/** An amount stands beside the name of a total or in one of the next two lines. */
+const LINES_AFTER_NAME = 2;
+
 /** The lines of a text that aren't empty. */
 function readLines(text: string): PageLine[] {
-  return text.split(/\r?\n/).flatMap((raw) => {
-    const line = raw.trim();
-    return line ? [{ text: line, anchor: findPayableTotalAnchor(line) }] : [];
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const isNearAmount = lines.map(() => false);
+  for (const [at, line] of lines.entries()) {
+    if (/[\d\p{Sc}]/u.test(line)) isNearAmount.fill(true, Math.max(0, at - LINES_AFTER_NAME), at + 1);
+  }
+  return lines.map((line, at) => {
+    const plain = inPlainLetters(line);
+    return { text: line, plain, anchor: isNearAmount[at] ? findPayableTotalAnchor(plain) : null };
   });
+}
+
+/** Nothing but an amount, with at most the letters of a currency. */
+const BARE_AMOUNT_RE = /^[^\p{L}\d]*(?:\p{L}{1,3}[^\p{L}\d]*)?\d[\d.,' \u00A0\u202F]*(?:[^\p{L}\d]*\p{L}{1,3})?[^\p{L}\d]*$/u;
+
+/** The text that has the amount of what a line names: the line itself, or an amount that stands alone soon after it. */
+function amountTextOf(lines: readonly PageLine[], at: number): string | undefined {
+  const { text } = lines[at]!;
+  if (/\d/.test(text)) return text;
+  return lines.slice(at + 1, at + 1 + LINES_AFTER_NAME).find((next) => /\d/.test(next.text) && BARE_AMOUNT_RE.test(next.text))?.text;
 }
 
 export function readApprovedTerms(terms: ShownTerms): TermsReading {
@@ -110,8 +159,8 @@ export function readApprovedTerms(terms: ShownTerms): TermsReading {
 
 function readTerms({ title, text, totalMinor: expectedMinor, currency, shop }: ShownTerms): TermsReading {
   const expectedFormatted = formatMinorUnits(expectedMinor, currency);
-  const cleanTitle = stripInvisibleFormatChars(title);
-  const cleanBody = stripInvisibleFormatChars(text);
+  const cleanTitle = readableAmounts(stripInvisibleFormatChars(title).normalize('NFC'), currency);
+  const cleanBody = readableAmounts(stripInvisibleFormatChars(text).normalize('NFC'), currency);
   const combined = `${cleanTitle}\n${cleanBody}`;
   const titleLines = readLines(cleanTitle);
   const bodyLines = readLines(cleanBody);
@@ -130,18 +179,23 @@ function readTerms({ title, text, totalMinor: expectedMinor, currency, shop }: S
     for (const amount of amounts) totalDiscountMinor = Math.min(MAX_PARSEABLE_MINOR_UNITS, totalDiscountMinor + amount);
   };
   addDiscounts(extractCurrencyDiscountMinorValues(cleanBody, currency));
-  for (const { text: line, anchor } of bodyLines) {
+  for (const [at, { plain, anchor }] of bodyLines.entries()) {
     if (anchor !== null) continue;
-    if (!DISCOUNT_LINE_LABEL_RE.test(line)) continue;
-    if (CHARGE_COMPONENT_LINE_RE.test(line) || PRE_DISCOUNT_LINE_RE.test(line)) continue;
-    addDiscounts(extractMonetaryMinorValues(line, currency));
+    const amountText = amountTextOf(bodyLines, at);
+    if (amountText === undefined || !DISCOUNT_LINE_LABEL_RE.test(plain)) continue;
+    if (CHARGE_COMPONENT_LINE_RE.test(withoutNotes(plain)) || PRE_DISCOUNT_LINE_RE.test(plain)) continue;
+    const amounts = extractMonetaryMinorValues(amountText, currency);
+    // With a currency and a minus it was added above.
+    addDiscounts(amounts.length > 0 || extractCurrencyDiscountMinorValues(amountText, currency).length > 0
+      ? amounts
+      : extractMonetaryMinorValues(amountText.replace(/[-−–](?=\s*\d)/g, ' '), currency));
   }
 
   // Strip benign parenthetical label qualifiers like "(2 items)" or "(incl. 8% tax)" when
   // checking whether a total line still needs next-line lookahead (never stripping parentheticals
   // that carry a currency symbol, foreign currency, valid monetary value, or unparseable monetary token).
   const stripBenignLabelQualifiers = (label: string): string =>
-    label.replace(/\([^()]*\)/g, (paren) => {
+    label.replace(/[(（][^()（）]*[)）]/g, (paren) => {
       if (
         /\p{Sc}/u.test(paren)
         || hasForeignCurrencyAmount(paren, currency)
@@ -157,15 +211,15 @@ function readTerms({ title, text, totalMinor: expectedMinor, currency, shop }: S
   let sawForeignCurrencyOnTotalLine = false;
   let sawUnparseableTotalLine = false;
   let labeledTotalMismatch: MinorUnits | undefined;
-  for (const [i, { text: line, anchor }] of bodyLines.entries()) {
+  for (const [i, { text: line, plain, anchor }] of bodyLines.entries()) {
     if (anchor === null) continue;
-    const prefix = line.slice(0, anchor);
+    const prefix = plain.slice(0, anchor);
     const hasPrefixBreakdown = anchor > 0 && (NON_PAYABLE_LINE_RE.test(prefix) || STANDALONE_BREAKDOWN_LINE_RE.test(prefix));
 
     let candidate = hasPrefixBreakdown ? line.slice(anchor) : line;
-    for (const next of bodyLines.slice(i + 1, i + 3)) {
+    for (const next of bodyLines.slice(i + 1, i + 1 + LINES_AFTER_NAME)) {
       if (/\d/.test(stripBenignLabelQualifiers(candidate))) break;
-      const nextHasNonPayable = NON_PAYABLE_LINE_RE.test(next.text) || STANDALONE_BREAKDOWN_LINE_RE.test(next.text);
+      const nextHasNonPayable = NON_PAYABLE_LINE_RE.test(next.plain) || STANDALONE_BREAKDOWN_LINE_RE.test(withoutNotes(next.plain));
       if (nextHasNonPayable && next.anchor === null) {
         sawUnparseableTotalLine = true;
         break;
@@ -204,10 +258,9 @@ function readTerms({ title, text, totalMinor: expectedMinor, currency, shop }: S
   const hasUnparseable = (part: string, allowCurrencyMarkedDiscounts = false): boolean =>
     hasUnparseableMonetaryToken(part, currency, { currencyMarkedOnly: true, allowCurrencyMarkedDiscounts });
   const pageHasUnparseable = hasLabeledTotal
-    ? hasUnparseable(cleanTitle) || bodyLines.some(({ text: line, anchor }) => {
-      const before = anchor ? line.slice(0, anchor) : '';
-      if (before) return hasUnparseable(before, !CHARGE_DISALLOWED_DISCOUNT_LINE_RE.test(before)) || hasUnparseable(line.slice(before.length));
-      return hasUnparseable(line, anchor === null && !CHARGE_DISALLOWED_DISCOUNT_LINE_RE.test(line));
+    ? hasUnparseable(cleanTitle) || bodyLines.some(({ text: line, plain, anchor }) => {
+      if (anchor) return hasUnparseable(line.slice(0, anchor), !CHARGE_DISALLOWED_DISCOUNT_LINE_RE.test(withoutNotes(plain.slice(0, anchor)))) || hasUnparseable(line.slice(anchor));
+      return hasUnparseable(line, anchor === null && !CHARGE_DISALLOWED_DISCOUNT_LINE_RE.test(withoutNotes(plain)));
     })
     : hasUnparseable(combined);
   if (pageHasUnparseable) {
@@ -241,20 +294,20 @@ function readTerms({ title, text, totalMinor: expectedMinor, currency, shop }: S
   // delivery, handling, fees, surcharges, tax, tip, or payable totals, and ALWAYS inspect the
   // pre-anchor segment on single-line summaries (e.g. "Subtotal: $500.00 | Order Total: $20.00").
   const highestAllowed = (part: string, isPreDiscount: boolean, isTitle: boolean): MinorUnits =>
-    !isTitle && isPreDiscount && !CHARGE_COMPONENT_LINE_RE.test(part) ? expectedMinor + totalDiscountMinor : expectedMinor;
+    !isTitle && isPreDiscount && !CHARGE_COMPONENT_LINE_RE.test(withoutNotes(part)) ? expectedMinor + totalDiscountMinor : expectedMinor;
   const higherIn = (part: string, allowed: MinorUnits): MinorUnits | undefined =>
     extractMonetaryMinorValues(part, currency).find((amount) => amount > allowed);
   for (const [lines, isTitle] of [[titleLines, true], [bodyLines, false]] as const) {
-    for (const { text: line, anchor } of lines) {
+    for (const { text: line, plain, anchor } of lines) {
       let higher: MinorUnits | undefined;
       if (anchor) {
-        const before = line.slice(0, anchor);
-        higher = higherIn(line.slice(anchor), expectedMinor) ?? higherIn(before, highestAllowed(before, PRE_DISCOUNT_LINE_RE.test(before), isTitle));
+        const before = plain.slice(0, anchor);
+        higher = higherIn(line.slice(anchor), expectedMinor) ?? higherIn(line.slice(0, anchor), highestAllowed(before, PRE_DISCOUNT_LINE_RE.test(before), isTitle));
       } else if (anchor === 0) {
         higher = higherIn(line, expectedMinor);
       } else {
-        if (!isTitle && FORMER_PRICE_LINE_RE.test(line) && !CHARGE_COMPONENT_LINE_RE.test(line)) continue;
-        higher = higherIn(line, highestAllowed(line, PRE_DISCOUNT_LINE_RE.test(line) || !NON_PAYABLE_LINE_RE.test(line), isTitle));
+        if (!isTitle && FORMER_PRICE_LINE_RE.test(plain) && !CHARGE_COMPONENT_LINE_RE.test(plain)) continue;
+        higher = higherIn(line, highestAllowed(plain, PRE_DISCOUNT_LINE_RE.test(plain) || !NON_PAYABLE_LINE_RE.test(plain), isTitle));
       }
       if (higher !== undefined) return higherThanApproved(higher);
     }

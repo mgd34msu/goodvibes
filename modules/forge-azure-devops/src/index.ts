@@ -32,7 +32,7 @@ import {
   isRestrictedHost,
   MAX_LIST_CURSOR_CHARS,
   MAX_LIST_PAGE_BYTES,
-  readBoundedJsonStrict,
+  readNeededJson,
   requestFromService,
   resolveSafeServiceDestination,
   serviceRefusal,
@@ -268,7 +268,7 @@ export class AzureDevOpsForgeService {
         throw new Error(serviceMoved('Azure DevOps', resp.status));
       }
       if (!resp.ok) throw await serviceRefusal('Azure DevOps', resp, (said) => redactKnownValues(said, [pat, basicAuth]));
-      const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_AZDO_RESPONSE_BYTES, 'Azure DevOps');
+      const json = await readNeededJson(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_AZDO_RESPONSE_BYTES, 'Azure DevOps');
       return readPage ? readPage(json, baseUrl) : json as T;
     } catch (err) {
       if (err instanceof RefusedError) throw err;

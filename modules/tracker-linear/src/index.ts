@@ -145,6 +145,8 @@ export class LinearTrackerService {
           if (!resp.ok) throw new ServiceRefusedError('Linear', resp.status);
           throw new UnreadableAnswerError('Linear', rawText);
         }
+      } else if (resp.ok) {
+        throw new UnreadableAnswerError('Linear', rawText);
       }
       const parsed = (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed) ? rawParsed : {}) as {
         data?: unknown;

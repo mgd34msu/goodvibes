@@ -36,7 +36,7 @@ import {
   MAX_LIST_CURSOR_CHARS,
   MAX_LIST_PAGE_BYTES,
   pageQuery,
-  readBoundedJsonStrict,
+  readNeededJson,
   requestFromService,
   resolveSafeServiceDestination,
   serviceRefusal,
@@ -249,7 +249,7 @@ export class BitbucketForgeService {
         throw new Error(serviceMoved('Bitbucket', resp.status));
       }
       if (!resp.ok) throw await serviceRefusal('Bitbucket', resp, (said) => redactKnownValues(said, [token]));
-      const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_BB_RESPONSE_BYTES, 'Bitbucket');
+      const json = await readNeededJson(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_BB_RESPONSE_BYTES, 'Bitbucket');
       return readPage ? readPage(json) : json as T;
     } catch (err) {
       if (err instanceof RefusedError) throw err;

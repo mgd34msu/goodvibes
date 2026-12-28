@@ -34,6 +34,7 @@ import {
   nextPageQuery,
   pageQuery,
   readBoundedJsonStrict,
+  readNeededJson,
   requestFromService,
   resolveSafeServiceDestination,
   serviceRefusal,
@@ -169,7 +170,7 @@ export class ForgejoService {
   /** `readPage` picks what is needed out of a page of a list. */
   private async request<T>(
     path: string,
-    init?: { readonly method?: string; readonly body?: unknown },
+    init?: { readonly method?: string; readonly body?: unknown; readonly mayBeEmpty?: boolean },
     readPage?: (json: unknown, headers: Headers) => T,
   ): Promise<T> {
     const { token, address } = this.signIn();
@@ -203,7 +204,8 @@ export class ForgejoService {
         throw new Error(serviceMoved('Forgejo', resp.status));
       }
       if (!resp.ok) throw await serviceRefusal('Forgejo', resp, (said) => redactKnownValues(said, [token]));
-      const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_FJ_RESPONSE_BYTES, 'Forgejo');
+      const read = init?.mayBeEmpty ? readBoundedJsonStrict : readNeededJson;
+      const json = await read(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_FJ_RESPONSE_BYTES, 'Forgejo');
       return readPage ? readPage(json, resp.headers) : json as T;
     } catch (err) {
       if (err instanceof RefusedError) throw err;
@@ -283,7 +285,8 @@ export class ForgejoService {
     let commit: string | undefined;
     const known = new Set<unknown>();
     for (let page = 1, isLast = false; !isLast; page += 1) {
-      const { data, total } = await this.request(`/api/v1/repos/${o}/${r}/commits/${safeRef}/status?limit=50&page=${page}`, {}, (body, headers) => ({
+      const { data, total } = await this.request(`/api/v1/repos/${o}/${r}/commits/${safeRef}/status?limit=50&page=${page}`, { mayBeEmpty: true }, (body, headers) => ({
+        // Some servers send nothing at all for a commit without checks
         data: body, total: Number(headers.get('x-total-count')),
       })).catch(async (err: unknown) => {
         if (!(err instanceof ServiceRefusedError) || err.status !== 404) throw err;

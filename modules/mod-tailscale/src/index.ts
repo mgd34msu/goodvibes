@@ -330,8 +330,11 @@ export class TailscaleService {
     private readonly sockets: readonly string[] = runner === runTailscale ? SOCKETS : [],
   ) {}
 
+  /** Goes up whenever one of these services has opened or closed something, or tried to. */
+  static changes = 0;
+
   private enqueueServe<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.serveChain.then(fn, fn);
+    const run = this.serveChain.then(fn, fn).finally(() => { TailscaleService.changes += 1; });
     this.serveChain = run.then(
       () => undefined,
       () => undefined,

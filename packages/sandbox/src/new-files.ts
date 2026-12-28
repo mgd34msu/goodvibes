@@ -970,6 +970,7 @@ export class StandInFolders {
 
   /** The same as work in steps: what goes to another disk can be large. */
   *finishInSteps(): Steps<readonly string[]> {
+    for (const folder of this.gitFolders) yield* folder.waitForLocks();
     for (const name of [WORKTREE_RIGHTS_NAME, SANDBOX_NAME]) if (this.written.has(name)) this.forget(name);
     this.questions?.finish();
     this.questions = undefined;

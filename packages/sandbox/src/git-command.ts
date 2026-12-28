@@ -262,18 +262,20 @@ export class GitFolderCopy {
 
   /**
    * For a Git that starts, before it goes on: gives it the files. `gitDir` and `commonDir` are what it was told. False if it
-   * has to wait. Undefined if it doesn't use this folder.
+   * has to wait. Undefined if it doesn't use this folder. `canPack`: it can change the list of packed branches in the real one.
    */
-  letBegin(pid: number, gitDir: string | undefined, commonDir: string | undefined, use: (own: string) => GitUse, isLast: boolean): boolean | undefined {
+  letBegin(
+    pid: number, gitDir: string | undefined, commonDir: string | undefined, use: (own: string) => GitUse, isLast: boolean, canPack: () => boolean,
+  ): boolean | undefined {
     if (!this.files) return undefined;
-    if (gitDir === this.folder) return this.files.begin(pid, use(this.real), isLast);
-    if (commonDir === this.folder) return this.files.begin(pid, 'branches', isLast);
+    if (gitDir === this.folder) return this.files.begin(pid, use(this.real), isLast, canPack());
+    if (commonDir === this.folder) return this.files.begin(pid, 'branches', isLast, canPack());
     const above = join(this.folder, LINKED, 'worktrees');
     if (gitDir === undefined || dirname(gitDir) !== above) return undefined;
     const id = basename(gitDir);
     const files = this.filesOf(id);
     if (!files.begin(pid, use(join(this.real, 'worktrees', id)), isLast)) return false;
-    this.files.begin(pid, 'branches', true);
+    this.files.begin(pid, 'branches', true, canPack());
     this.showLinked(id, files);
     return true;
   }
@@ -343,6 +345,11 @@ exec ${quoted(hook)} "$@"
       writeFileSync(join(this.hooks, name), this.hookScript(isAbsolute(from) ? hook : `./${hook}`), { mode: 0o700 });
     }
     return true;
+  }
+
+  /** Before `finish` (see `git-files.ts`). */
+  *waitForLocks(): Steps<void> {
+    for (const files of [...this.linked.values(), this.files]) if (files) yield* files.waitForLocks();
   }
 
   /**
@@ -698,7 +705,7 @@ export function watchGits(copies: readonly GitFolderCopy[], steps: GitSteps): Gi
         const [gitDir, commonDir, called] = [valueOf('GIT_DIR'), valueOf('GIT_COMMON_DIR'), calledAs(read('cmdline'))];
         for (const copy of copies) {
           if (copy.isFor(gitDir, commonDir) && !steps.mayGoOn(pid, called.name, valueOf(STEPS_VARIABLE), copy.real)) return true;
-          const mayGoOn = copy.letBegin(pid, gitDir, commonDir, (own) => useOf(called, own, copy.real), isLast);
+          const mayGoOn = copy.letBegin(pid, gitDir, commonDir, (own) => useOf(called, own, copy.real), isLast, () => steps.canPack(pid, copy.real));
           if (mayGoOn !== undefined) return mayGoOn;
         }
       } catch {

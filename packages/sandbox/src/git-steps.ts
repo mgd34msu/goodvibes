@@ -22,7 +22,8 @@ import { isPreloaded, libraryFor } from './preloaded.ts';
  * without following a link, and what is closed is closed here too.
  *
  * The same goes for the folder `worktrees` of a repository, where the one of another session's worktree is closed: a new
- * worktree is made there step by step. And when Git cleans a repository, it works with a few files directly in its folder.
+ * worktree is made there step by step. And when Git cleans a repository, or deletes a branch that is in the list of the packed
+ * ones, it works with a few files directly in its folder.
  *
  * A Git without shared libraries loads none. The same file is a program for it, which starts that Git and sees its calls
  * (`git-steps-watch.h`). That makes each of them slower, so it is only for those that need it.
@@ -81,7 +82,7 @@ function isUpkeep(inside: string, what: string, isTo: boolean): boolean {
   return isLock ? what === 'unlink' || what === 'rename' : what === 'unlink' && inside === 'locked';
 }
 
-/** What Git changes directly in the folder of a repository when it cleans it. What it checks out is only locked for that. */
+/** What Git changes directly in the folder of a repository when it cleans it, or its list of packed branches. What it checks out is only locked for that. */
 function isCleaning(name: string, what: string, isTo: boolean): boolean {
   const isNew = /^(?:(?:HEAD|gc\.pid|gc\.log|packed-refs|shallow)\.lock|packed-refs\.new)$/.test(name);
   if (what === 'new' || what === 'file') return isNew;
@@ -269,15 +270,16 @@ export class GitSteps {
    * For the `git` that comes before the real one, where it is about this repository. Where there are worktrees of others, any Git
    * that does more than read can have something to change for one of them. If it does without the library, only that isn't
    * changed: a slash at the end of the folder says so. One that cleans the repository gives up by itself before it begins.
-   * A Git that isn't known to load the library is started by it.
+   * A Git that isn't known to load the library is started by it. Any other one that loads it can change the list of packed branches.
    */
   toShell(real: string): string {
     const { library } = this;
     const steps = (end: string): string => `${quoted(`${this.folder}${end}`)} LD_PRELOAD="\${LD_PRELOAD:+$LD_PRELOAD:}${library}"`;
-    const names = this.repositories.some((repository) => repository.real === real && repository.hasOthers) ? '*' : CLEANS.join(' | ');
-    const others = library === null ? '' : ` ${names}) [ "$gv_how" = reads ] || export ${STEPS_VARIABLE}=${steps('/')} ;;`;
+    const isForAll = this.repositories.some((repository) => repository.real === real && repository.hasOthers);
+    const some = isForAll ? ['*'] : [...CLEANS.map((name) => `${name}:*`), ...this.loading.map((git) => `*:${quoted(git)}`)];
+    const others = library === null ? '' : ` ${some.join(' | ')}) [ "$gv_how" = reads ] || export ${STEPS_VARIABLE}=${steps('/')} ;;`;
     const loading = this.loading.length === 0 ? '' : ` ${this.loading.map(quoted).join(' | ')}) ;;`;
-    return `  case $gv_name in ${[...CHANGES_FILES].join(' | ')}) export ${STEPS_VARIABLE}=${library === null ? "''" : steps('')} ;;${others} esac
+    return `  case $gv_name:$gv_git in ${[...CHANGES_FILES].map((name) => `${name}:*`).join(' | ')}) export ${STEPS_VARIABLE}=${library === null ? "''" : steps('')} ;;${others} esac
 ${library === null ? '' : `  case $gv_git in${loading} *) [ -z "\${${STEPS_VARIABLE}-}" ] || ${BY_VARIABLE}=${quoted(library)} ;; esac\n`}`;
   }
 
@@ -290,13 +292,22 @@ ${library === null ? '' : `  case $gv_git in${loading} *) [ -z "\${${STEPS_VARIA
     const tops = this.findTops().filter((top) => top.real === real && (top.kind === 'files' || (top.kind === 'worktrees' && name === 'worktree')));
     if (tops.length === 0) return true;
     const program = `/proc/${pid}/exe`;
-    const loaded = readFileSync(`/proc/${pid}/maps`);
-    const has = (library: string | null): boolean => library !== null && loaded.includes(library);
-    if ((has(this.library) || (has(this.beside) && tops.every((top) => top.kind === 'files'))) && canBeHelped(program)) return true;
-    if (this.library !== null && isWatched(pid, this.library)) return true;
+    if (this.beside !== null && tops.every((top) => top.kind === 'files') && readFileSync(`/proc/${pid}/maps`).includes(this.beside) && canBeHelped(program)) return true;
+    if (this.isWith(pid)) return true;
     const where = tops.every((top) => top.kind === 'worktrees') ?`in ${tops[0]?.path}` : 'directly in the top folder of the repository';
     this.notes.add(`git ${name} was not begun, and nothing is changed: in this sandbox, ${readlinkSync(program)} can't make or delete files ${where}.`);
     return false;
+  }
+
+  /** Whether a Git that has started has the library. */
+  private isWith(pid: number): boolean {
+    const { library } = this;
+    return library !== null && ((readFileSync(`/proc/${pid}/maps`).includes(library) && canBeHelped(`/proc/${pid}/exe`)) || isWatched(pid, library));
+  }
+
+  /** Whether it can change the list of packed branches in the folder of this repository. */
+  canPack(pid: number, real: string): boolean {
+    return this.findTops().some((top) => top.real === real && top.kind === 'repository') && this.isWith(pid);
   }
 
   private answer(name: string, [what = '', mode = '', umask = '', first = '', second = '']: readonly string[]): void {

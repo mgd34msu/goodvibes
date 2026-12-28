@@ -180,7 +180,7 @@ export class GoodVibesClient {
     onWaiting: (call, stop) => {
       this.waitingCalls.set(call.callId, { call, stop });
       const shown = this.transport.state.waitingCalls?.find(({ callId }) => callId === call.callId);
-      if (shown?.canStop !== call.canStop) this.showWaitingCalls();
+      if (shown?.canStop !== call.canStop || shown.awaits !== call.awaits) this.showWaitingCalls();
     },
     onEnded: (callId) => {
       if (this.waitingCalls.delete(callId)) this.showWaitingCalls();

@@ -689,8 +689,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       if (!inlineTurnActive) repaintPromptFn?.();
     } else if (env.event.type === 'approval.requested') {
-      approvalShownAtById.set(env.event.approval.id, Date.now());
-      writeCard(env.event.approval);
+      const { id } = env.event.approval;
+      approvalShownAtById.set(id, Date.now());
+      if (id === lastCardId) lastCardId = undefined;
+      // After an answer that is on its way, the next card comes by itself
+      if (answersOnTheWay.size > 0) return;
+      if (!writeNextCard()) writeInline('\nOne more question waits here. It is shown once the one before it is answered.\n');
       repaintPromptFn?.();
     } else if (env.event.type === 'approval.resolved') {
       const { id, scope } = env.event.approval;

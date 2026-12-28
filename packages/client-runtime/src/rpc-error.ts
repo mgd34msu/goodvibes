@@ -81,6 +81,11 @@ export interface GoodVibesRpcCallOptions {
   /** The service says that it works on the call. It is asked when the answer isn't there after a second. */
   readonly onRunning?: (() => void) | undefined;
   /**
+   * What the person has to do so that the answer comes, such as to unlock 1Password, and nothing once that is done. For a
+   * caller that says so where the answer will stand. For any other it stands among `state.waitingCalls` as soon as it is known.
+   */
+  readonly onAwaited?: ((awaits: string | undefined) => void) | undefined;
+  /**
    * Gets what ends the call from its first moment on. The service stops the work, and the call says how it ended then; where
    * that can't be stopped, only the waiting ends. It gives false when the call was over already.
    */

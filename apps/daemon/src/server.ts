@@ -6,9 +6,9 @@ import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   acpSelection,
-  DriverIdSchema,
   firstChars,
   isSwitchOn,
+  keyHoldReason,
   LOOK_FOR_UPDATES,
   MAY_ONLY,
   notAllowed,
@@ -23,7 +23,7 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { ProgramSetups, stopLeftoverPrograms } from '@goodvibes/driver-core';
-import { parseLocalEnvEndpoints, type DecisionRouterTier } from '@goodvibes/driver-native';
+import type { DecisionRouterTier } from '@goodvibes/driver-native';
 import { PausedSessions, type FleetCoordinator } from '@goodvibes/fleet';
 import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import { OWNER_ANSWERS, SqliteDecisionLog } from '@goodvibes/judgment';
@@ -35,6 +35,7 @@ import {
   EventSink,
   KernelWsHub,
   ModuleRegistry,
+  noteAwaited,
   SessionEngine,
   sweepStaleWebSocketOutboxes,
   whyItWaits,
@@ -86,7 +87,6 @@ import {
 } from '@goodvibes/secrets';
 import {
   McpToolPinStore,
-  RESERVED_BUILTIN_PROVIDER_IDS,
   ToolRegistry,
   type CodeIndexReindexScheduler,
   type CodeIndexStore,
@@ -130,7 +130,8 @@ import { settleAfterImport } from './after-import.ts';
 import { ChannelReplies } from './channel-replies.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
 import { commandFolder } from './command-folder.ts';
-import { Connections } from './connections.ts';
+import { Connections, isOwnName } from './connections.ts';
+import { RENEWED_BY_ITSELF } from './lasting-place.ts';
 import { CopiedHomeState } from './copied-home.ts';
 import { DecisionModel } from './decision-model.ts';
 import { letGoOfFormerAccounts, takeOverSecretsOfNamedAccounts } from './former-accounts.ts';
@@ -1383,15 +1384,19 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isOneGiven ||= isGiven;
       outsideKeys.changed();
     };
+    secrets.onAwaiting = (by) => noteAwaited(keyHoldReason({ why: 'awaited', by }));
+    const { lasting } = options;
+    if (lasting) {
+      secrets.alsoSave = (changes, isFollowed) => (
+        isFollowed || Object.keys(changes).some((name) => RENEWED_BY_ITSELF.test(name)) ? lasting.saveKeys(changes) : undefined
+      );
+    }
     const connections = nativeDriver && new Connections({
       path: join(dataDir, 'providers.json'),
       secrets,
       native: nativeDriver,
-      isTaken: (id) =>
-        RESERVED_BUILTIN_PROVIDER_IDS.has(id)
-        || DriverIdSchema.safeParse(id).success
-        || parseLocalEnvEndpoints(process.env).some((endpoint) => endpoint.id === id)
-        || pluginHost.listProviders().some(({ name }) => name.toLowerCase() === id),
+      lasting: options.lasting,
+      isTaken: (id) => isOwnName(id) || pluginHost.listProviders().some(({ name }) => name.toLowerCase() === id),
       onChanged: () => { if (!sink.isClosed()) auth.broadcastCustomEvent({ type: 'connections.updated' }, { adminOnly: true }); },
       stopped: daemonShutdownAbort.signal,
     });
@@ -2343,6 +2348,8 @@ export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './bo
 export { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
 export { KEEPS_COPY } from './start-notice.ts';
 export { setUpAsInTerminal } from './daemon-cli.ts';
+export { dropConnection, isOwnName, storeConnection } from './connections.ts';
+export type { LastingPlace } from './lasting-place.ts';
 export { withMentionedFiles } from './mentioned-files.ts';
 export { ProjectFiles, type FoundFiles } from './project-files.ts';
 export { startWhenThereIsRoom } from './room-to-start.ts';

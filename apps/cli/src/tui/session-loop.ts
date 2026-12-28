@@ -246,6 +246,7 @@ import { openQueueScreen } from './queue-screen.ts';
 import { openTriggerScreen } from './trigger-screen.ts';
 import { openRemoteScreen } from './remote-screen.ts';
 import { openRoomScreen } from './room-screen.ts';
+import { openKeysScreen } from './keys-screen.ts';
 import { openSpeechScreen } from './speech-screen.ts';
 import { openTailscaleScreen } from './tailscale-screen.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
@@ -1083,6 +1084,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'outbox',
     'copied-home',
     'speech',
+    'keys',
     'work',
     'mail',
     'calendar',
@@ -1306,6 +1308,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'queue') { openQueueScreen(tui, actions); return; }
     if (kind === 'fleet') { openFleetScreen(tui, actions); return; }
     if (kind === 'speech') { openSpeechScreen(tui, actions); return; }
+    if (kind === 'keys') { openKeysScreen(tui, actions); return; }
     if (kind === 'purchases') { openPurchases(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
 
@@ -2611,6 +2614,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:tailscale', label: 'Tailscale', category: 'Screen', detail: 'Open GoodVibes to the devices of your Tailscale network, see what is open to them, and close it' },
       { id: '__modal:linked', label: 'Linked Computers', category: 'Screen', detail: 'Other computers with GoodVibes that chats can move to: link one, enter its token, end a link' },
       { id: '__modal:measurements', label: 'Measurements', category: 'Screen', detail: 'Send how long replies and tools took to a program of yours, or save it as a file' },
+      { id: '__modal:keys', label: 'Keys and Passwords', category: 'Screen', detail: 'What GoodVibes keeps encrypted: see the names, store one, replace or delete it' },
       { id: '__modal:speech', label: 'Speech Services', category: 'Screen', detail: 'What writes down speech and reads answers aloud: enter a key, choose the voice' },
       { id: '__modal:fleet', label: 'Fleet (/fleet)', category: 'Screen', detail: 'The agents at work: open the chat of one, pause or stop it, tell it something, start another one' },
       { id: '__modal:queue', label: 'Waiting to Be Sent (/queue)', category: 'Screen', detail: 'The messages of this chat that go out when the reply has ended: change or remove them' },
@@ -2656,6 +2660,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:outbox') { await openWorkspaceModal('outbox'); return; }
     if (picked.id === '__modal:copied-home') { await openWorkspaceModal('copied-home'); return; }
     if (picked.id === '__modal:speech') { await openWorkspaceModal('speech'); return; }
+    if (picked.id === '__modal:keys') { await openWorkspaceModal('keys'); return; }
     if (picked.id === '__modal:forges') { await openWorkspaceModal('forges'); return; }
     if (picked.id === '__modal:jira') { await openWorkspaceModal('jira'); return; }
     if (picked.id === '__modal:board') { await openWorkspaceModal('board'); return; }

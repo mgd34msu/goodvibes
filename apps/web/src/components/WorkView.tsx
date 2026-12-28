@@ -20,6 +20,7 @@ import { saveFile } from '../lib/save-file.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useIsShown, useIsThere, useOnNew } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
+import { useWayToCard } from '../lib/way-to-card.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 import {
   parseWorkApprovalParams,
@@ -62,10 +63,10 @@ const SUB_TAB_CALLS: PageCalls<WorkSubTab> = {
 };
 
 /**
- * The last press on a notification whose approval was brought into view. Each press does that once, as soon as the approval is
- * there, also when Work is left and opened again: after that the page stays where somebody reads or answers.
+ * The last press on a notification that led to its approval. Each press does that once, as soon as the approval is there, also
+ * when Work is left and opened again: after that the page stays where somebody reads or answers.
  */
-let shownNotification: string | undefined;
+let ledBy: string | undefined;
 
 /** Drawn again only when a chat changes, not with every other change on the page. */
 const ChatRows = memo(function ChatRows({ chats, onSelect }: {
@@ -248,13 +249,17 @@ export function WorkView(props: {
     }
   });
 
+  const way = useWayToCard();
   useEffect(() => {
     const card = subTab === 'approvals' && focusApprovalId ? approvalCardRefs.current[focusApprovalId] : undefined;
     const notification = `${requestedSeq} ${focusApprovalId}`;
-    if (!card || shownNotification === notification) return;
-    shownNotification = notification;
-    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }, [subTab, focusApprovalId, requestedSeq, state.approvals]);
+    if (!card) way.end();
+    else if (ledBy === notification) way.goOn(card);
+    else {
+      ledBy = notification;
+      way.begin(card);
+    }
+  }, [subTab, focusApprovalId, requestedSeq, state.approvals, way]);
 
   const loadContracts = async (): Promise<void> => {
     const reqClient = client;

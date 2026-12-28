@@ -309,7 +309,7 @@ function executeShellSnapshot(db: Database): WorkerShellSnapshotData {
       created_at: number;
       resolved_at: number | null;
       extra_json: string | null;
-    }>(db, "SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at ASC").map((r) => ({
+    }>(db, "SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at, rowid").map((r) => ({
       id: r.id,
       sessionId: r.session_id,
       turnId: r.turn_id,

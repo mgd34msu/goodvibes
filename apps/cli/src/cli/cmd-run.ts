@@ -12,7 +12,6 @@ import {
   type ShellSnapshot,
 } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from '../cli-args.ts';
-import { modelFilesProblems } from '../cli-daemon-bootstrap.ts';
 import {
   executeHeadlessRun,
   reconcileHeadlessIntakeResume,
@@ -240,7 +239,6 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     const sshWorkspaceDir = join(lifecycle.ephemeralStandaloneDir ?? dataDir, 'ssh-workspace');
     mkdirSync(sshWorkspaceDir, { recursive: true, mode: 0o700 });
     project = await activeClient.call<StartedIn>('project.upsert', { name: `ssh:${parsed.sshTarget}`, path: sshWorkspaceDir });
-    if (parsed.command === 'run') for (const problem of modelFilesProblems(dataDir)) errOut(`${sanitizeDisplayText(problem)}\n`);
   } else {
     project = await projectToStartIn(activeClient, cwd);
   }

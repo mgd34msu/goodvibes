@@ -15,6 +15,13 @@ interface NamedPage extends PlaceOfPage {
   readonly title: string;
 }
 
+interface OpenedPage {
+  readonly page: string;
+  /** It came by itself, nobody has chosen it now. */
+  readonly isBack: boolean;
+  isUsed?: boolean;
+}
+
 const keyOf = ({ server, uri }: PlaceOfPage): string => `${server} ${uri}`;
 
 export function McpServerPages({ client, isConnected, changes, sessionId, httpBaseUrl }: {
@@ -29,11 +36,31 @@ export function McpServerPages({ client, isConnected, changes, sessionId, httpBa
   const [problem, setProblem] = useState<string>();
   /** It stays open when its server is away for a moment. */
   const [open, setOpen] = usePlaceState<PlaceOfPage | undefined>('mcp.page', undefined);
-  /** The pages that are there, and whether each came back by itself. Those that were open before stay, with what is typed there. */
-  const opened = useRef(new Map<string, boolean>());
+  /**
+   * The pages that are there. Those that were shown before stay, with what is typed there. A page speaks with one chat, so in
+   * another chat it is another one. That one goes again with the chat unless somebody has used it.
+   */
+  const opened = useRef(new Map<string, OpenedPage>());
   const areFramesOpen = useContext(FramesOpen);
+  const inChat = (page: PlaceOfPage): string => `${keyOf(page)} ${sessionId ?? ''}`;
+  const shown = open && inChat(open);
   if (!areFramesOpen) opened.current.clear();
-  else if (open && !opened.current.has(keyOf(open))) opened.current.set(keyOf(open), true);
+  else if (open && shown && !opened.current.has(shown)) {
+    for (const [key, one] of opened.current) if (one.page === keyOf(open) && !one.isUsed) opened.current.delete(key);
+    opened.current.set(shown, { page: keyOf(open), isBack: true });
+  }
+  const box = useRef<HTMLDivElement>(null);
+  const shownNow = useRef(shown);
+  shownNow.current = shown;
+  useEffect(() => {
+    // The window loses the keyboard to the page in the frame
+    const noteUsed = (): void => {
+      const used = opened.current.get(shownNow.current ?? '');
+      if (used && document.activeElement instanceof HTMLIFrameElement && box.current?.contains(document.activeElement)) used.isUsed = true;
+    };
+    window.addEventListener('blur', noteUsed);
+    return () => window.removeEventListener('blur', noteUsed);
+  }, []);
   const [shownClient, setShownClient] = useState(client);
   if (shownClient !== client) {
     setShownClient(client);
@@ -65,7 +92,7 @@ export function McpServerPages({ client, isConnected, changes, sessionId, httpBa
   }, [client, isConnected, changes]);
 
   return (
-    <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
+    <div ref={box} className="gv-card gv-dest-stack" style={{ gap: 8 }}>
       <strong>Pages of MCP servers</strong>
       {problem && <span role="alert" className="gv-text-danger" style={{ fontSize: 12 }}>{whyNotDone('They could not be loaded', problem)}</span>}
       {pages === undefined ? !problem && <span className="gv-muted" style={{ fontSize: 12 }}>Loading…</span>
@@ -78,8 +105,8 @@ export function McpServerPages({ client, isConnected, changes, sessionId, httpBa
               value={open ? keyOf(open) : ''}
               onChange={(event) => {
                 const page = pages.find((one) => keyOf(one) === event.target.value);
-                if (!page && open) opened.current.delete(keyOf(open));
-                if (page && !opened.current.has(keyOf(page))) opened.current.set(keyOf(page), false);
+                if (!page && shown) opened.current.delete(shown);
+                if (page && !opened.current.has(inChat(page))) opened.current.set(inChat(page), { page: keyOf(page), isBack: false });
                 setOpen(page);
               }}
             >
@@ -88,8 +115,8 @@ export function McpServerPages({ client, isConnected, changes, sessionId, httpBa
               {pages.map((page) => <option key={keyOf(page)} value={keyOf(page)}>{page.title} ({page.server})</option>)}
             </select>
           )}
-      {[...opened.current].map(([key, isBack]) => (
-        <Tab key={key} id={key} shown={open && keyOf(open)}>
+      {[...opened.current].map(([key, { isBack }]) => (
+        <Tab key={key} id={key} shown={shown}>
           {open && (
             <Suspense fallback={<div className="gv-muted" style={{ fontSize: 12 }}>Loading the page…</div>}>
               <McpAppFrame client={client} page={open} sessionId={sessionId} httpBaseUrl={httpBaseUrl} isBack={isBack} />

@@ -478,6 +478,14 @@ export const SessionDetailSnapshotSchema = z.object({
   /** How many messages come before these, when only a part of the session was asked for. */
   olderMessages: z.number().int().positive().optional(),
   suggestion: NextMessageSuggestionSchema.optional(),
+  /** What it waits for, as long as it does. */
+  wait: z.object({
+    suspensionId: z.string().min(1),
+    reason: z.string(),
+    wakeAt: z.number().optional(),
+    signalName: z.string().optional(),
+    suspendedAt: z.number(),
+  }).optional(),
   /** Absent when its program does nothing beside its reply. */
   activity: ProgramActivitySchema.optional(),
   /** What came of the sign-ins that MCP servers of the programs needed, in any session. */

@@ -6,7 +6,7 @@ import {
 } from '@goodvibes/client-runtime';
 import type { OwnChanges } from '../lib/own-changes.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isRead, useListReading, useModuleOff } from '../lib/readings.ts';
+import { countOf, isUpToDate, useListReading, useModuleOff } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
@@ -94,7 +94,7 @@ export function CheckInsPage({ client, isConnected, changes, own, onNotify, onMo
         </div>
         <div className="gv-card">
           <strong>Your Check-Ins{countOf(reading?.isShown ? list.total : 0)}</strong>
-          {isRead(reading) && list.total === 0 && <div className="gv-muted" role="status">No check-ins saved yet.</div>}
+          {isUpToDate(reading) && list.total === 0 && <div className="gv-muted" role="status">No check-ins saved yet.</div>}
           <ListParts rows={list.items}>{(checkIn) => <CheckInRow checkIn={checkIn} onDelete={askToDelete} />}</ListParts>
           <ListEnd shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
         </div>

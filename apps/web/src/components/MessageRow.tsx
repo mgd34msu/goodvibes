@@ -16,17 +16,18 @@ import {
 import { formatElapsed, progressText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { PROGRAM_NAMES, type AttachmentRecord, type FileInMessage, type MessageRecord, type OutputInMessage, type SessionNote, type ToolActivitySummary } from '@goodvibes/contracts';
 import { sentParts } from '@goodvibes/contracts/message-files';
-import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { useActiveClientStore } from '../lib/client-store.ts';
 import { safeCopyText } from '../lib/copy-text.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-kind.ts';
 import { lazy } from '../lib/lazy-part.ts';
+import { linesIn } from '../lib/lines-in.ts';
 import type { OwnTurnPlace } from '../lib/own-turns.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { inOrder, thinkingLine, wordsOf } from '../lib/reply-order.ts';
 import { WithFullRights } from '../lib/rights.ts';
 import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
 import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
+import { CallWords } from './CallWords.tsx';
 import { MarkdownMessage } from './MarkdownMessage.tsx';
 import {
   MemoryProvenanceChip,
@@ -44,6 +45,7 @@ const McpAppFrame = lazy(() =>
 const ProgramServerActions = lazy(() =>
   import('./ProgramServerActions.tsx').then((m) => ({ default: m.ProgramServerActions })),
 );
+const ToolOutput = lazy(() => import('./ToolOutput.tsx').then((m) => ({ default: m.ToolOutput })));
 
 function resolveClientHttpBaseUrl(client: GoodVibesClient | null | undefined): string | undefined {
   const raw = (client?.getActiveRoute?.()?.httpBaseUrl ?? client?.getActiveRoute?.()?.url ?? '').trim();
@@ -89,6 +91,8 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
   // A row of an earlier version names its page in the text alone.
   const hasPage = tool.page !== undefined || page !== 'closed' || (expanded && /\bui:\/\/\w/.test(tool.detail ?? ''));
   const store = useActiveClientStore();
+  const isOutputKept = tool.output !== undefined && tool.output.lines > 0;
+  const words = <CallWords detail={tool.detail} error={tool.error} />;
   if (tool.server) {
     return (
       <div className="gv-tool-card">
@@ -125,10 +129,11 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
         </span>
       </button>
       {tool.status === 'running' && tool.progress && <div className="gv-tool-progress">{progressText(tool)}</div>}
-      {expanded && (tool.detail || tool.error) && (
+      {expanded && (tool.detail || tool.error || isOutputKept) && (
         <div className="gv-tool-detail">
-          {tool.detail && <pre className="gv-code"><AnsiText text={tool.detail} /></pre>}
-          {tool.error && <div className="gv-text-danger" style={{ maxHeight: 320, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{tool.error}</div>}
+          {client && sessionId && turnId && tool.output && isOutputKept
+            ? <Suspense fallback={words}><ToolOutput client={client} sessionId={sessionId} turnId={turnId} tool={tool} info={tool.output} /></Suspense>
+            : words}
         </div>
       )}
       {hasPage && turnId && (
@@ -179,7 +184,7 @@ function NamedFiles({ files }: { readonly files: readonly FileInMessage[] }) {
       {files.some(isAlong) && (
         <div className="gv-row-wrap">
           {files.filter(isAlong).map(({ name, isCut }, i) => (
-            <span key={i} className="gv-pill" style={{ whiteSpace: 'normal' }}>
+            <span key={i} className="gv-pill" style={{ whiteSpace: 'pre-wrap' }}>
               <Paperclip size={11} style={{ flex: 'none' }} /> {name}{isCut && ' (only its beginning)'}
             </span>
           ))}
@@ -277,6 +282,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     () => (m.role === 'user' ? sentParts(content) : { text: content, files: [], outputs: [] }),
     [m.role, content],
   );
+  const fileNames = useMemo(() => new Set(namedFiles.map(({ name }) => name)), [namedFiles]);
   const isStreaming = m.deliveryState === 'streaming';
   /** The outside program that wrote it. */
   const program = !m.driverId || m.driverId === 'native' ? undefined : m.driverId === 'acp' ? 'ACP agent' : PROGRAM_NAMES[m.driverId];
@@ -456,12 +462,13 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
       })}
 
       {editingText !== undefined ? (
-        <div className="gv-dest-stack" style={{ marginTop: 6 }}>
+        // The bubble is as wide as what is in it, and that is not to be the text while it is typed
+        <div className="gv-dest-stack" style={{ marginTop: 6, width: 620, maxWidth: '100%' }}>
           <textarea
             data-kept
             className="gv-input"
             aria-label="Your message"
-            rows={3}
+            rows={linesIn(editingText, 3, 12)}
             value={editingText}
             readOnly={branchActionBusy}
             onChange={(e) => onChangeEditingText(m, e.target.value)}
@@ -482,7 +489,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         </div>
       ) : m.role === 'user' ? (
         <div className="gv-markdown">
-          <MarkdownMessage content={displayContent} />
+          <MarkdownMessage content={displayContent} names={fileNames} />
           <NamedFiles files={namedFiles} />
           {outputs.map((output, i) => <CommandOutput key={i} name={`${m.id} ${i}`} of={output} />)}
         </div>

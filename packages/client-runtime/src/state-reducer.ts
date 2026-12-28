@@ -677,6 +677,10 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     ...(detail.suggestion ? { suggestionBySession: setOwnRecordEntry(state.suggestionBySession ?? {}, sid, detail.suggestion) } : {}),
     ...(detail.activity ? { activityBySession: setOwnRecordEntry(state.activityBySession ?? {}, sid, detail.activity) }
       : state.activityBySession ? { activityBySession: deleteOwnRecordEntry(state.activityBySession, sid) } : {}),
+    ...(isStaleSnapshot && existingSession ? {}
+      : detail.wait ? { suspendedBySession: setOwnRecordEntry(state.suspendedBySession, sid, detail.wait) }
+      // A service that doesn't say what a chat waits for still says that it does.
+        : state.suspendedBySession && detail.session.status !== 'suspended' ? { suspendedBySession: deleteOwnRecordEntry(state.suspendedBySession, sid) } : {}),
     ...(detail.programServers ? { programServers: detail.programServers } : {}),
     ...(detail.programAccounts ? { programAccounts: detail.programAccounts } : {}),
     thinkingByMessage: thinkingByMessage ?? state.thinkingByMessage,
@@ -710,6 +714,7 @@ function withLoadedSession(next: ClientRuntimeState, loaded: ClientRuntimeState,
     notesBySession: kept(next.notesBySession, loaded.notesBySession),
     suggestionBySession: kept(next.suggestionBySession, loaded.suggestionBySession),
     activityBySession: kept(next.activityBySession, loaded.activityBySession),
+    ...(next.suspendedBySession || loaded.suspendedBySession ? { suspendedBySession: kept(next.suspendedBySession, loaded.suspendedBySession) } : {}),
     lastUsageBySession: kept(next.lastUsageBySession, loaded.lastUsageBySession),
     thinkingByMessage: loaded.thinkingByMessage,
     needsResync: loaded.needsResync,

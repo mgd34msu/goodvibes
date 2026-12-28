@@ -1,7 +1,7 @@
 /** What 1Password holds for GoodVibes: the names of the entries, and whether a reference to one works. */
 import { useState } from 'react';
 import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
@@ -74,7 +74,7 @@ export function OnePassword({ client, call, isConnected, onNotify }: ScreenPart)
           <button type="submit" className="gv-btn" disabled={!isConnected || typedVault.trim() === vault}>Show only this vault</button>
         </form>
         <ReadingLine reading={reading} what="The entries in 1Password" onLoad={() => load({ isByPerson: true })} />
-        {isRead(reading) && entries.length === 0 && <div className="gv-muted" style={SMALL}>There is no entry here.</div>}
+        {isUpToDate(reading) && entries.length === 0 && <div className="gv-muted" style={SMALL}>There is no entry here.</div>}
         {entries.map(({ id, title, vault: from }) => (
           <div key={id} className="gv-row-between" data-row={id} style={SMALL}>
             <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{title}</span>

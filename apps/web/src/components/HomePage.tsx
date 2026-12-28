@@ -7,7 +7,7 @@ import {
   type GoodVibesClient, type HomeAccess, type HomeDevice, type HomeRooms, type HomeStates,
 } from '@goodvibes/client-runtime';
 import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
@@ -153,7 +153,7 @@ export function HomePage({ client, isConnected, onNotify, onModuleOff }: {
         <strong>Devices</strong>
         <ReadingLine reading={readings['devices']} what="The devices" onLoad={() => void readDevices({ isByPerson: true })} />
         {!isConfigured && <div className="gv-muted" style={SMALL}>GoodVibes doesn't know yet where Home Assistant is.</div>}
-        {isConfigured && isRead(readings['devices']) && states.length === 0 && <div className="gv-muted" style={SMALL}>Home Assistant knows no devices.</div>}
+        {isConfigured && isUpToDate(readings['devices']) && states.length === 0 && <div className="gv-muted" style={SMALL}>Home Assistant knows no devices.</div>}
         {isConfigured && states.length > 0 && roomsProblem && <Problem text={whyNotDone('Shown without their rooms', roomsProblem).replace(/\.$/, '')} />}
         {states.length > 0 && (
           <input

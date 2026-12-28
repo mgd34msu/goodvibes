@@ -2,7 +2,7 @@
 import { useState, type ReactNode } from 'react';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import type { CloudflarePart } from '../lib/cloudflare.ts';
-import { isRead, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -61,7 +61,7 @@ export function CloudflareList<T extends { readonly id: string }>({ list, what, 
           <ListEnd shown={drawn} hasMore={drawn < found.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
         </div>
       )}
-      {isRead(reading) && found.length === 0 && <div className="gv-muted">{query.trim() ? 'Nothing found.' : none}</div>}
+      {isUpToDate(reading) && found.length === 0 && <div className="gv-muted">{query.trim() ? 'Nothing found.' : none}</div>}
     </>
   );
 }

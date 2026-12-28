@@ -4,7 +4,7 @@ import { GitBranch } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import { whyNotIdle, type BranchSummaryRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { shownMessage } from '@goodvibes/contracts/message-files';
-import { isRead, useReadings } from '../lib/readings.ts';
+import { isUpToDate, useReadings } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { Fold } from './Fold.tsx';
@@ -125,7 +125,7 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
     <div className="gv-card gv-dest-stack" style={{ gap: 8 }} data-testid="chat-branches">
       <strong className="gv-row"><GitBranch size={13} /> Branches{branches.length > 1 ? ` (${branches.length})` : ''}</strong>
       <ReadingLine reading={readings['tree']} what="The branches" onLoad={load} />
-      {isRead(readings['tree']) && branches.length <= 1 && (
+      {isUpToDate(readings['tree']) && branches.length <= 1 && (
         <div className="gv-muted" style={SMALL}>
           This chat has one line. It gets a second one when you go on from an earlier message.
         </div>

@@ -332,8 +332,8 @@ export function InspectorPanels(props: {
     setConfirmRestoreCheckpoint(null);
     setConfirmKillPty(null);
     setConfirmPluginAction(null);
-    // The keyboard goes back to the page
-    goOnIn(document.querySelector('.gv-main'));
+    // The keyboard goes back to the page, unless the page goes on for another computer
+    if (isThere.current) goOnIn(document.querySelector('.gv-main'));
   }, []);
 
   useEffect(() => {

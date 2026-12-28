@@ -7,7 +7,7 @@ import {
 } from '@goodvibes/client-runtime';
 import { proposalSourceLine, type SkillProposal } from '@goodvibes/contracts/board';
 import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, useListReading } from '../lib/readings.ts';
+import { isUpToDate, useListReading } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { Field } from './FormField.tsx';
@@ -72,7 +72,7 @@ export function SkillProposals({ where, client, call, state, onNotify, onError }
         GoodVibes writes them down from your conversations. An agent uses one only after you take it.
       </span>
       <ReadingLine reading={reading} what="The proposals" onLoad={load} />
-      {isRead(reading) && total === 0 && <div className="gv-muted">No proposals at the moment.</div>}
+      {isUpToDate(reading) && total === 0 && <div className="gv-muted">No proposals at the moment.</div>}
       {proposals.length > 0 && (
         <Field label="Why you turn one down (if you like)">
           <input className="gv-input" value={reason} onChange={(event) => setReason(event.target.value)} />

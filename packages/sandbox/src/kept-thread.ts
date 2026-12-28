@@ -1,5 +1,5 @@
 /** A thread that stays for the next question. */
-import { endThread, startThread } from './busy-threads.ts';
+import { endThread, keepGoingFor, startThread } from './busy-threads.ts';
 import { unrefTimer } from './spawn.ts';
 
 /** Asks one thread after another question and gets the answers in the same order. The first question starts the thread. */
@@ -15,6 +15,8 @@ export class KeptThread<Question, Answer> {
   ask(question: Question): Promise<Answer> {
     clearTimeout(this.idle);
     this.worker ??= this.start();
+    // Only an answer is worth waiting for before the program ends.
+    keepGoingFor(this.worker, true);
     this.worker.postMessage(question);
     const answer = Promise.withResolvers<Answer>();
     this.asked.push(answer);
@@ -23,12 +25,12 @@ export class KeptThread<Question, Answer> {
 
   private start(): Worker {
     const worker = startThread(this.file());
-    // The thread alone is no reason for the program to go on.
-    unrefTimer(worker);
     worker.onmessage = ({ data }: MessageEvent<Answer>) => {
       if (this.worker !== worker) return;
       this.asked.shift()?.resolve(data);
-      if (this.asked.length > 0 || this.idleMs === undefined) return;
+      if (this.asked.length > 0) return;
+      keepGoingFor(worker, false);
+      if (this.idleMs === undefined) return;
       this.idle = setTimeout(() => this.end(worker), this.idleMs);
       unrefTimer(this.idle);
     };

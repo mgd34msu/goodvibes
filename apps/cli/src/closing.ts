@@ -3,6 +3,7 @@ import { JUST_SHOWN_MS } from './tui/one-press.ts';
 import { isCopying, stopCopying } from './tui/selection-clipboard.ts';
 
 const COPYING = 'What you copied is still being put on the clipboard. Ctrl+C stops that.';
+const WAITING = 'GoodVibes is still closing. Ctrl+C stops waiting.';
 const CLOSING = 'GoodVibes is still closing. Ctrl+C ends it at once.';
 
 /**
@@ -48,7 +49,13 @@ export class Closing {
     await Promise.race([work, this.stopped]);
   }
 
-  private readonly onSignal = (signal: NodeJS.Signals): void => {
+  /** Says something in the terminal, on a line of its own. */
+  tell(text: string): void {
+    this.isLineOpen = false;
+    this.write(`\r${text}\n`);
+  }
+
+  private readonly onSignal =(signal: NodeJS.Signals): void => {
     const isKey = signal === 'SIGINT';
     this.isLineOpen ||= isKey;
     if (!this.isAgo(this.since)) return;
@@ -73,8 +80,7 @@ export class Closing {
     this.since = Date.now();
     clearInterval(this.timer);
     this.timer = setInterval(() => {
-      if (isCopying()) this.say(COPYING);
-      else if (this.isStopped) this.say(CLOSING);
+      this.say(isCopying() ? COPYING : this.isStopped ? CLOSING : WAITING);
     }, JUST_SHOWN_MS);
   }
 
@@ -85,8 +91,7 @@ export class Closing {
   private say(text: string): void {
     if (this.said.has(text)) return;
     this.said.set(text, Date.now());
-    this.isLineOpen = false;
-    this.write(`\r${text}\n`);
+    this.tell(text);
   }
 
   private endLine(): void {

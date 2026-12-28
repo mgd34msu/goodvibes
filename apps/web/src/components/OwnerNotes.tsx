@@ -1,7 +1,7 @@
 /** The notes about the person: a new one, and all there are, page by page. */
 import { memo } from 'react';
 import {
-  addOwnerNote, NOTE_ABOUT, takeBackOwnerNote, type GoodVibesClient, type OwnerNote, type OwnerNoteDraft, type ProgramRpcCall,
+  addOwnerNote, NOTE_ABOUT, NOTE_TOLD, takeBackOwnerNote, type GoodVibesClient, type OwnerNote, type OwnerNoteDraft, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
 import type { OwnChanges } from '../lib/own-changes.ts';
@@ -94,9 +94,7 @@ export function OwnerNotes({ client, notes: { list, reading }, own, onNotify }: 
             value={isAddress ? 'closed' : typed.disclosure}
             onChange={(e) => change({ disclosure: e.target.value as OwnerNoteDraft['disclosure'] })}
           >
-            <option value="auto">If it is about what you like</option>
-            <option value="open">Always</option>
-            <option value="closed">Never</option>
+            {Object.entries(NOTE_TOLD).map(([id, when]) => <option key={id} value={id}>{when}</option>)}
           </select>
         </Field>
       </div>

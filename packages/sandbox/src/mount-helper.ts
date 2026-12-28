@@ -1,5 +1,6 @@
 import { PERL_OLDER_CALLS } from './older-calls.ts';
 import { BUN_REST_IN_GIT, PERL_REST_IN_GIT } from './git-folder-calls.ts';
+import { STAYS } from './stays-behind.ts';
 import { BUN_TREES, PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
 import { BUN_COPY, PERL_COPY_WHEN_NEEDED } from './whole-copies.ts';
 
@@ -114,6 +115,8 @@ our ($none, $tmpfs, $mode, $itself) = ('none', 'tmpfs', 'mode=0755', '');
 my $is_early = $list eq '';
 # What to say at the end, see "say_end". The command doesn't know it.
 my $last_word = '';
+# What the command leaves running goes on, see "stays-behind.ts": 3 and 4 are its input and output, and 5 is told when it has ended.
+my $stays = delete $ENV{${STAYS}};
 # How each path of the list is shown, see "close_inside".
 my ($is_open_inside, %shown_as);
 socketpair(my $said, my $say, 1, 1, 0) && pipe(my $told, my $tell) or failed('pipe');
@@ -153,11 +156,18 @@ if (!$command) {
   syscall($n{rt_sigprocmask}, 2, $before, 0, 8);
   $ENV{PWD} = $cwd;
   delete $ENV{PERL_BADLANG};
+  if ($stays) {
+    syscall($n{dup3}, $_ + 3, $_, 0) for 0, 1;
+    syscall($n{close}, $_) for 3 .. 5;
+    # The shell outside has been told to pass over them.
+    $SIG{$_} = 'DEFAULT' for qw(HUP INT QUIT TERM);
+  }
   exec { $ARGV[0] } @ARGV or print STDERR "goodvibes: $ARGV[0]: $!\n";
   exit 127;
 }
 close $say;
 close $told;
+if ($stays) { syscall($n{close}, $_) for 3, 4 }
 rights(1 << 18 | 1 << 19 | 1 << 21);
 syscall($n{prctl}, 4, 0, 0, 0, 0);
 our ($listener, $changes, $must_look, $waits, @makers) = (-1, -1, 0);
@@ -197,14 +207,22 @@ while (1) {
     $waits ||= grep { $got > $_ && unpack("x$_ L", $which) == 30 } 0, 128;
     my $who;
     while (($who = waitpid -1, 1) > 0) { $code = $? & 127 ? 128 + ($? & 127) : $? >> 8 if $who == $command }
-    if (defined $code && (!$waits || $who < 0)) {
+    if (defined $code && ($stays || !$waits || $who < 0)) {
       # The last thing it did may still be waiting here. There are never more than 16384 changes.
       if ($must_look) { look() }
       elsif ($listener >= 0) { for (1 .. 64) { read_changes() or last } }
-      finish_trees() if @trees;
-      say_end($code, $who < 0) if $last_word ne '';
-      # At once, without Perl putting everything in order first.
-      syscall($n{exit_group}, $code);
+      if ($stays && $who >= 0) {
+        settle_trees(1) if @trees;
+        my $end = "$code left\n";
+        syscall($n{write}, 5, $end, length $end);
+        syscall($n{close}, 5);
+        ($stays, $waits) = (0, 1);
+      } else {
+        finish_trees() if @trees;
+        say_end($code, $who < 0) if $last_word ne '';
+        # At once, without Perl putting everything in order first.
+        syscall($n{exit_group}, $code);
+      }
     }
     end_makers() if $waits && @makers;
   }
@@ -2662,6 +2680,8 @@ const answered = (count) => {
 export const BUN_HELPER = String.raw`${BUN_CALLS}
 const [list, watchingText, host, cwd, numbers, filter, , ...argv] = all.slice(START);
 const watching = Number(watchingText);
+// What the command leaves running goes on, see "stays-behind.ts": 3 and 4 are its input and output, and 5 is told when it has ended.
+const stays = environment().includes("${STAYS}=1");
 const rights = (which) => does("capset", new Uint32Array([0x20080522, 0]), new Uint32Array([which, which, 0, 0, 0, 0]));
 const CLOSED = () => new BigUint64Array([1n, 0n, 0n, 0n]);
 
@@ -2848,17 +2868,21 @@ if (n.say) {
   for (let right = 0; right < 64; right += 1) if (!does("prctl", 24, right, 0, 0, 0)) break;
   call("prctl", 47, 4, 0, 0, 0);
   if (!rights(0)) failed("capset");
-  becomeCommand(argv, [...environment().filter((one) => !/^(BUN_BE_BUN|PWD)=/.test(one)), "PWD=" + cwd]);
+  if (stays) for (const given of [0, 1]) call("dup3", given + 3, given, 0);
+  becomeCommand(argv, [...environment().filter((one) => !/^(BUN_BE_BUN|${STAYS}|PWD)=/.test(one)), "PWD=" + cwd]);
 }
 
 if (!does("ioctl", 0, 0x540f, new Int32Array(1))) call("setpgid", 0, 0);
 const canHear = openEnds();
 const [said, told] = [new Int32Array(2), new Int32Array(2)];
 if (!does("pipe", said) || !does("pipe", told)) failed("pipe");
+// 2, 0: Bun has seen to it that nothing it starts gets what it was given itself.
+if (stays) for (const given of [3, 4]) call("fcntl", given, 2, 0);
 const command = startOther(all.with(START + 4, numbers + ",say=" + said[1] + ",told=" + told[0]));
 const [ends, leftEnds] = hearEnds(canHear);
 call("close", said[1]);
 call("close", told[0]);
+if (stays) for (const given of [3, 4]) call("close", given);
 rights(1 << 18 | 1 << 19 | 1 << 21);
 call("prctl", 4, 0, 0, 0, 0);
 
@@ -4149,6 +4173,7 @@ const poll = Buffer.alloc(40);
 const wait = mustLook || ends < 0 ? new BigInt64Array([0n, 500_000_000n]) : 0;
 const soon = new BigInt64Array([0n, 50_000_000n]);
 const [status, signals] = [new Int32Array(1), Buffer.alloc(128)];
+let [code, isSaid] = [-1, false];
 for (;;) {
   const count = call("ppoll", poll, 5, pending.size ? soon : wait, 0, 0);
   if (count === 0 && mustLook) look();
@@ -4156,13 +4181,23 @@ for (;;) {
   // Read first, so that one that ends from now on is told of again.
   if (count > 0 && poll.readInt16LE(30)) call("read", ends, signals, 128);
   if (count > 0 && poll.readInt16LE(38)) call("read", leftEnds, signals, 128);
-  for (let who; (who = call("waitpid", -1, status, 1)) > 0;) {
-    if (who !== command) continue;
+  let who;
+  while ((who = call("waitpid", -1, status, 1)) > 0) if (who === command) code = status[0] & 127 ? 128 + (status[0] & 127) : status[0] >> 8 & 255;
+  if (code >= 0 && (who < 0 || !isSaid)) {
     // The last thing it did may still be waiting here. There are never more than 16384 changes.
     if (mustLook) look();
     else if (listener >= 0) for (let i = 0; i < 64 && readChanges(); i += 1);
-    if (trees.length) finishTrees();
-    call("exit", status[0] & 127 ? 128 + (status[0] & 127) : status[0] >> 8 & 255);
+    if (!stays || who < 0) {
+      if (trees.length) finishTrees();
+      call("exit", code);
+    }
+    if (trees.length) { settleTrees(true); closeOpened(); }
+    const end = Buffer.from(code + " left\n");
+    call("write", 5, end, end.length);
+    call("close", 5);
+    // Its end isn't waited for any more.
+    poll.writeInt32LE(-1, 0);
+    isSaid = true;
   }
   if (count <= 0) continue;
   const [asks, changed] = [poll.readInt16LE(14), poll.readInt16LE(22)];

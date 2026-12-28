@@ -2,9 +2,11 @@
  * What a command leaves running, such as a server, has the same outputs as the command and can keep them open for days after its
  * end. Nobody waits for that: the result has what was written until then, and what is written later is read on.
  */
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { LongOutput, type OutputPlace } from './long-output.ts';
+import type { MarkBehind } from './output-pipes.ts';
 
 type Take = (piece: Uint8Array) => Promise<void> | void;
 /** Hands on what still comes, until the end. Somebody has to: a program is ended when it writes into a pipe that nobody reads. */
@@ -17,32 +19,46 @@ export type RestOfStream = (take: Take) => Promise<void>;
 const LAST_WORDS_MS = 250;
 /** No program can have more waiting in a pipe, unless the system was set up for it. */
 const MOST_IN_PIPE_BYTES = 1024 * 1024;
-/** What waits in a pipe is handed over with the next turn. The others are for good measure. */
+/** What waits in a socket is handed over with the next turn. The others are for good measure. */
 const TURNS = 3;
 
 type Read = Promise<{ readonly value?: Uint8Array | undefined }>;
 
 /** Follows the reads of one output, and tells which of them have nothing more from the command. */
 export class ReadsAfterEnd {
+  /** Stands in the output behind all that the command has written, once it is known that something else goes on. */
+  mark: Buffer | undefined;
   private isLate = false;
   private isDone = false;
+  /** Everything ends, or comes to the mark. */
+  private isCertain = false;
   private bytes = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private wake: (() => void) | undefined;
 
   /** `ended` settles when the command has ended by itself, and never when it is stopped: then all it has started ends too. */
-  constructor(ended: Promise<unknown>) {
+  constructor(ended: Promise<unknown>, private readonly markBehind: MarkBehind | undefined) {
     void ended.then(() => {
       if (this.isDone) return;
       this.timer = setTimeout(() => {
         this.isLate = true;
+        this.setMark();
         this.wake?.();
       }, LAST_WORDS_MS);
     });
   }
 
+  private setMark(): void {
+    const mark = Buffer.from(randomUUID());
+    const place = this.markBehind?.(mark);
+    if (place === 'marked') this.mark = mark;
+    this.isCertain = place === 'marked' || place === 'ends';
+  }
+
   /** Waits for a read. False when the command has ended and all that it has written was read before. */
   async isOfCommand(next: Read): Promise<boolean> {
+    // There was no room for it before.
+    if (this.isLate && !this.isCertain) this.setMark();
     let hasCome = false;
     const come = new Promise<void>((resolve) => {
       this.wake = resolve;
@@ -56,7 +72,11 @@ export class ReadsAfterEnd {
       });
     });
     if (!this.isLate) await come;
-    else if (this.bytes > MOST_IN_PIPE_BYTES) return false;
+    else if (!this.isCertain && this.bytes > MOST_IN_PIPE_BYTES) return false;
+    if (this.isCertain) {
+      await next.catch(() => {});
+      return true;
+    }
     for (let turn = 0; !hasCome && turn < TURNS; turn += 1) await new Promise<void>((resolve) => { setImmediate(resolve); });
     return hasCome;
   }

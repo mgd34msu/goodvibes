@@ -676,7 +676,7 @@ describe('Git plugin bundle shallow-fetch fallback & security invariants', () =>
       );
       expect(uploadPackHits).toBeGreaterThanOrEqual(1);
       expect(verifiedBranch.sha256).toBe(expectedSha256);
-      const unpacked = unpackBundleArchive(verifiedBranch.bytes);
+      const unpacked = unpackBundleArchive(verifiedBranch);
       expect(unpacked.manifest.id).toBe('git-fallback-plugin');
       expect(unpacked.files.has('index.js')).toBe(true);
 

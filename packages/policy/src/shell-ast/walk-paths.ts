@@ -278,7 +278,7 @@ export function readLocalScriptBounded(
 const lookAtScript = lookAtDisk('script', (at) => readLocalScriptBounded(at.slice(at.indexOf(' ') + 1), Number.parseInt(at, 10)));
 
 /** A script as a shell carries it out, which passes over zero bytes: up to so many bytes of it. Nothing for a program of the machine. */
-export function readScriptAsRun(filePath: string, maxBytes: number): string | undefined {
+export function readScriptAsRun(filePath: string, maxBytes: number): Buffer | undefined {
   try {
     const found = statSync(filePath);
     if (!found.isFile()) return undefined;
@@ -288,7 +288,7 @@ export function readScriptAsRun(filePath: string, maxBytes: number): string | un
       const beginning = buffer.subarray(0, readSync(file, buffer, 0, Math.min(MAGIC_BYTES, buffer.length), 0));
       if (beginning.includes(0) && hasNativeBinaryMagic(beginning, beginning.length)) return undefined;
       const bytes = buffer.length > beginning.length ? buffer.subarray(0, readSync(file, buffer, 0, buffer.length, 0)) : beginning;
-      if (!bytes.includes(0)) return bytes.toString();
+      if (!bytes.includes(0)) return bytes;
       if (hasNativeBinaryMagic(bytes, bytes.length)) return undefined;
       let length = 0;
       for (let i = 0; i < bytes.length; i += 1) {
@@ -297,7 +297,7 @@ export function readScriptAsRun(filePath: string, maxBytes: number): string | un
         bytes[length] = byte;
         length += 1;
       }
-      return bytes.toString('utf8', 0, length);
+      return bytes.subarray(0, length);
     } finally {
       closeSync(file);
     }

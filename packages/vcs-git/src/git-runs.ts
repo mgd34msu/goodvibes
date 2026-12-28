@@ -4,6 +4,7 @@
  * So Git itself has a sandbox, unless the computer has none. A run that changes nothing in the project gets a small one that
  * takes hardly any time. Any other gets the one of the commands, so it can do no more than they can.
  */
+import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
@@ -362,6 +363,8 @@ function environmentFor({ env, exactFiles, objects, allowHttps, allowHttp, allow
 
 /** What one run of Git is started with: safe arguments, and the filters its files have to pass through. */
 interface Run {
+  /** What Git and all that it starts is known by. */
+  readonly id: string;
   readonly hardenedArgs: readonly string[];
   readonly hardenedEnv: Readonly<Record<string, string>>;
   readonly filters: GitFilterPlan;
@@ -458,14 +461,15 @@ async function runGitOnce(
     servers?.end();
     throw err;
   });
+  const id = randomUUID();
   const run: Run = {
-    safeCwd, allowed, options: handed ? { ...options, onOutput: handed.take } : options, repository, elsewhere, links, filters,
+    id, safeCwd, allowed, options: handed ? { ...options, onOutput: handed.take } : options, repository, elsewhere, links, filters,
     hardenedArgs: [...filters.flags, ...flags, ...args],
     hardenedEnv: { ...env, ...filters.env },
     begun: (pid) => {
       options.onStart?.(pid);
-      hookRun?.begun(pid, filters.relay);
-      filters.begun(pid);
+      hookRun?.begun(pid, filters.relay, id);
+      filters.begun(pid, id);
     },
   };
   let res: GitExecResult | undefined;
@@ -511,7 +515,7 @@ function contentsOf(
   }
 }
 
-async function runHere(argv: readonly string[], { safeCwd, options, allowed, filters, begun }: Run, more: Partial<Parameters<typeof runContained>[1]>): Promise<GitExecResult> {
+async function runHere(argv: readonly string[], { id, safeCwd, options, allowed, filters, begun }: Run, more: Partial<Parameters<typeof runContained>[1]>): Promise<GitExecResult> {
   const res = await runContained(argv, {
     cwd: safeCwd,
     ...(isInWorkFolder(safeCwd) ? { isWorkFolder: true } : { workspaceRoot: safeCwd }),
@@ -524,6 +528,7 @@ async function runHere(argv: readonly string[], { safeCwd, options, allowed, fil
     onOutput: options.onOutput,
     input: options.input,
     onStart: begun,
+    id,
     ...more,
   });
   return {
@@ -651,6 +656,8 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
       links: [...links],
     };
     const sessionFolder = isPolicy ? hookRun?.sessionFolder ?? filters.sessionFolder ?? programs?.makeSessionFolder() : undefined;
+    // Here what Git starts runs in the same sandbox, and so does what that leaves running.
+    const thoseLeft = isPolicy ? hookRun?.ownFolder ?? filters.ownFolder ?? programs : undefined;
     const { start, endMark } = filters.relay ?? thatStays();
     const handle = await afterAskingGit(() => spawnContainedProcess(['git', ...(sandboxCwd !== safeCwd ? ['-C', safeCwd] : []), ...hardenedArgs], {
       cwd: sandboxCwd,
@@ -660,18 +667,22 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
       stdin: input ? 'pipe' : 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
+      hasOutputsByName: true,
       sandboxPolicy: 'contain',
       boundary: isContainmentRequired(options) ? 'required' : 'host-allowed',
       noOtherPrograms: !isPolicy || !(filters.active || hookRun || programs),
       sessionFolder,
       forGit,
       around: start,
+      thoseLeft,
+      id: run.id,
       ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
       ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
       ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
     }), signal);
     run.begun(handle.pid);
-    for (const folder of [programs, place]) folder?.begun(handle.pid);
+    programs?.begun(handle.pid, run.id, true);
+    place?.begun(handle.pid);
 
     const maxBytes = options.maxOutputBytes ?? 256 * 1024;
     const readerKillController = new AbortController();

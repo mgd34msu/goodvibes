@@ -175,7 +175,7 @@ export function buildActivePluginStatus(record: ActivePluginRecord): PluginRunti
     kind: 'plugin',
     version: record.version,
     trustTier: record.trustTier,
-    state: record.newer ? 'error' : 'active',
+    state: 'active',
     ...(record.newer ? { reason: oldOneRuns(record.newer.why), olderRuns: true } : {}),
     tools: record.tools.map((t) => t.name),
     commands: record.commands.map((c) => c.name),

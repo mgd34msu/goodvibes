@@ -18,6 +18,7 @@ import {
 } from '@goodvibes/client-runtime';
 import {
   deletedKeyNote,
+  getAutonomyLevelSpec,
   KEEPS_CONVERSATIONS,
   mayCall,
   PERMISSION_MODE_MEANINGS,
@@ -177,6 +178,7 @@ export function SettingsModal(props: {
   const [neverRunPatterns, setNeverRunPatterns] = useState<NeverRunEntry[]>([]);
   const [sessionExposuresBySession, setSessionExposuresBySession] = useState<Record<string, readonly Exposure[]>>({});
   const sessionExposures = activeSessionId ? (sessionExposuresBySession[activeSessionId] ?? []) : [];
+  const levelOfOpenChat = state.sessions.find(({ id }) => id === activeSessionId)?.autonomyLevel;
   const { readings, read, note: noteReading } = useReadings(client);
   const [driverUsage, setDriverUsage] = useState<DriverUsageEntry[]>([]);
   const [desktopInfo, setDesktopInfo] = useState<DesktopInfo | null>(null);
@@ -987,6 +989,11 @@ export function SettingsModal(props: {
                     </select>
                   </div>
                   <div className="gv-muted" style={{ fontSize: 12 }}>{PERMISSION_MODE_MEANINGS[state.permissionMode]}</div>
+                  {levelOfOpenChat && (
+                    <div className="gv-muted" style={{ fontSize: 12 }}>
+                      The open chat has its own level ({getAutonomyLevelSpec(levelOfOpenChat).label}). The control above the chat changes it.
+                    </div>
+                  )}
                 </div>
                 <DecisionModel {...decisionModel} />
 

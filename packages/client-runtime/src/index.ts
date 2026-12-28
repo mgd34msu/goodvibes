@@ -19,11 +19,13 @@ export * from './speech-services.ts';
 export * from './key-company.ts';
 export * from './forges.ts';
 export * from './jira.ts';
+export * from './linear.ts';
 export * from './machine-group.ts';
 export * from './linked-computers.ts';
 export * from './remote-access.ts';
 export * from './purchases.ts';
 export * from './shops.ts';
+export * from './cards.ts';
 export * from './plugin-log.ts';
 export * from './plugin-rows.ts';
 export * from './running-hooks.ts';
@@ -39,6 +41,7 @@ export * from './call-times.ts';
 export * from './contract-change.ts';
 export * from './line-diff.ts';
 export * from './conversation-list.ts';
+export * from './chat-level.ts';
 export * from './chat-search.ts';
 export * from './chat-place.ts';
 export * from './chat-wait.ts';
@@ -102,6 +105,7 @@ export type {
   ActiveClientTransport,
   ClientAccess,
   ClientTransportMode,
+  EventStreams,
   GoodVibesClientOptions,
   GoodVibesResumeOptions,
 } from './ws-framing.ts';

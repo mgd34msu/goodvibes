@@ -121,7 +121,7 @@ Agents run in parallel — in isolated git worktrees when needed — with hidden
 ```sh
 goodvibes ps                    # live tree of running agents, schedules, watchers & hosts
 goodvibes ps inspect <id>       # status, provenance, project, model & cost
-goodvibes ps stop <id>          # stop a running agent or contract cleanly
+goodvibes ps stop <id>          # stop a running agent cleanly
 goodvibes ps clean --dry-run    # preview safe cleanup of stale/orphaned work
 ```
 

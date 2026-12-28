@@ -1,4 +1,5 @@
 /** What GoodVibes measures, sent to a program of the person's own or saved as a file, as both apps offer it. */
+import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
 import type { ProgramRpcCall } from './program-models.ts';
 
 export const MEASURING_MODULE = 'mod-observe';
@@ -93,7 +94,7 @@ export function sentLine({ queuedItems, exportedTotal, failedTotal, droppedTotal
     `${queuedItems} waiting`,
     ...(failedTotal > 0 ? [`${failedTotal} failed`] : []),
     ...(droppedTotal > 0 ? [`${droppedTotal} left out because too many were waiting`] : []),
-    ...(lastExportAt ? [`the last one at ${new Date(lastExportAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`] : []),
+    ...(lastExportAt ? [`the last one at ${new Date(lastExportAt).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' })}`] : []),
   ].join(', ')}.`;
   if (takesOnly === undefined) return counts;
   return `The program takes only ${takesOnly}, so no ${takesOnly === 'metrics' ? 'traces' : 'metrics'} are kept for it. ${counts}`;

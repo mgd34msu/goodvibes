@@ -140,7 +140,7 @@ export function AppTopbar(props: AppTopbarProps) {
         <Suspense fallback={<span className="gv-autonomy-badge">{autonomyLevel === 'yolo' ? 'YOLO!' : `Auto: ${autonomyLevel}`}</span>}>
           <AutonomySlider
             key={hostMountKey}
-            hostEpoch={hostMountKey}
+            hostEpoch={`${hostMountKey}/${activeSession?.id ?? ''}`}
             value={autonomyLevel}
             variant="compact"
             disabled={connection !== 'connected' || !mayDoEverything(rights)}

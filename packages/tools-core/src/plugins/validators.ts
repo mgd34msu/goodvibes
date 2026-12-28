@@ -972,7 +972,8 @@ export const bytesOfText = (text: string): Uint8Array<ArrayBuffer> => Buffer.fro
 export type TakeRoom = (bytes: number) => void;
 
 export interface BridgedPluginHostCallbacks {
-  readonly log?: ((level: string, msg: string) => void) | undefined;
+  /** `leftOut` is how many characters of it are not in `msg`, which is the beginning of a very long line. */
+  readonly log?: ((level: string, msg: string, leftOut?: number) => void) | undefined;
   readonly getConfig?: ((key: string) => unknown) | undefined;
   readonly hostFsRead?: ((pluginId: string, relPath: string, call: PluginHostCall) => Promise<string> | string) | undefined;
   readonly hostFsWrite?: ((pluginId: string, relPath: string, content: string, call: PluginHostCall) => Promise<void> | void) | undefined;

@@ -84,12 +84,8 @@ function makeSlashCtx(client: GoodVibesClient, out: string[]): SlashCommandConte
   };
 }
 
-function flushMicrotasks(): Promise<void> {
-  return Promise.resolve()
-    .then(() => Promise.resolve())
-    .then(() => Promise.resolve())
-    .then(() => Promise.resolve());
-}
+/** Until every promise that is ready has been gone through, however many follow each other. */
+const settled = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
 function gridText(ctrl: FullScreenTuiController): string {
   const frame = ctrl.getLastFrame();
@@ -272,11 +268,11 @@ describe('CLI /skills slash command, goodvibes skills subcommand, and TUI Skills
         onReadyController: (c) => { ctrl = c; resolveReady(); },
       });
       await ready;
-      await flushMicrotasks();
+      await settled();
 
       // Open /skills inspector modal
       ctrl!.feedInput('/skills\r');
-      await flushMicrotasks();
+      await settled();
       const initialScreen = gridText(ctrl!);
       expect(initialScreen).toContain('Search skills');
       expect(initialScreen).toContain('Draft Ops');
@@ -286,27 +282,27 @@ describe('CLI /skills slash command, goodvibes skills subcommand, and TUI Skills
 
       // Enter previews disabled/draft skill using allowUnapproved: true
       ctrl!.feedInput('\x1b[20~\r'); // F9 in between: a press of its own, not the Enter that opened this
-      await flushMicrotasks();
+      await settled();
       expect(client.calls.some((c) => c.method === 'skills.read' && c.params['id'] === 'draft-ops' && c.params['allowUnapproved'] === true)).toBe(true);
       expect(gridText(ctrl!)).toContain('Body for draft-ops');
 
       // Ctrl+T (\x14) toggles enabled -> true and refreshes list
       ctrl!.feedInput('\x14');
-      await flushMicrotasks();
+      await settled();
       expect(client.calls.some((c) => c.method === 'skills.governance' && c.params['id'] === 'draft-ops' && c.params['enabled'] === true)).toBe(true);
       expect(gridText(ctrl!)).toContain('Draft Ops: on');
       expect(gridText(ctrl!)).toContain('Status: draft, on');
 
       // Ctrl+A (\x01) approves skill and refreshes list
       ctrl!.feedInput('\x01');
-      await flushMicrotasks();
+      await settled();
       expect(client.calls.some((c) => c.method === 'skills.governance' && c.params['id'] === 'draft-ops' && c.params['reviewState'] === 'approved')).toBe(true);
       expect(gridText(ctrl!)).toContain('Draft Ops: approved');
       expect(gridText(ctrl!)).toContain('Status: approved, on');
 
       // Ctrl+X (\x18) rejects skill and refreshes list
       ctrl!.feedInput('\x18');
-      await flushMicrotasks();
+      await settled();
       expect(client.calls.some((c) => c.method === 'skills.governance' && c.params['id'] === 'draft-ops' && c.params['reviewState'] === 'rejected')).toBe(true);
       expect(gridText(ctrl!)).toContain('Draft Ops: rejected');
       expect(gridText(ctrl!)).toContain('Status: rejected, on');

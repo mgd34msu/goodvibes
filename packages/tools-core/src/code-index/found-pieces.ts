@@ -1,7 +1,7 @@
 /** What a search of the code index found: in which order it is given, and what is shown of it. */
 import { firstChars } from '@goodvibes/contracts';
-import { CALL_LIMIT_MS, isTooLongToRead, JudgmentError, mapLimit, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
-import { codeSearchRerankBattery, whyNoAnswer } from '../batteries.ts';
+import { CALL_LIMIT_MS, mapLimit, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
+import { codeSearchRerankBattery, isAboutOneQuestion, UNSURE, whyNoAnswer } from '../batteries.ts';
 import { MAX_CHUNK_EMBED_CHARS } from './chunking.ts';
 import type { FoundPiece } from './index-search.ts';
 import type { CodeIndexSearchHit } from './store.ts';
@@ -12,8 +12,6 @@ export const MAX_EMBED_QUERY_CHARS = 4_096;
 /** The decision model is asked about so many pieces for one search at most, and about so many at once. */
 const MOST_ASKED = 20;
 const ASKED_AT_ONCE = 8;
-/** How well a piece fits of which the decision model says neither that it does nor that it doesn't. */
-const UNSURE = 0.5;
 
 export interface FoundText extends FoundPiece {
   /** What stands in the piece now. Missing when that can't be read. */
@@ -23,10 +21,6 @@ export interface FoundText extends FoundPiece {
 
 /** About how many pieces the decision model is asked when `limit` are wanted: some more, so that others can take their place. */
 export const askedAbout = (limit: number): number => Math.min(MOST_ASKED, limit * 2);
-
-/** The decision model answered, but says neither yes nor no about this piece, or can't read so much. Others it may well judge. */
-const isAboutThePiece = (err: unknown): boolean =>
-  isTooLongToRead(err) || (err instanceof JudgmentError && (err.reason === 'abstained' || err.reason === 'malformed-response'));
 
 /**
  * The pieces in the order in which they fit by what the decision model says, when there is one. It is asked about the first
@@ -64,7 +58,7 @@ export async function inDecidedOrder<T extends FoundText>(
       try {
         return { ...one, score: await howWellFits(one) };
       } catch (err) {
-        if (!isAboutThePiece(err)) throw err;
+        if (!isAboutOneQuestion(err)) throw err;
         unanswered.push(err);
         return { ...one, score: UNSURE };
       }

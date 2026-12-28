@@ -7,6 +7,7 @@ import {
   fileSizeText,
   holdsOnlyStarted,
   isSameServer,
+  openStep,
   partsOf,
   partTexts,
   partThinking,
@@ -156,10 +157,10 @@ export function toolBead(
   const group = toolGroup(tool.toolName);
   const count = !group || tool.status !== 'done' ? undefined
     : group === 'read' && info.kind === 'code' ? info.lines : resultCount(group, detail);
-  const isLeftRunning = tool.status === 'done' && startsInBackground(tool.label);
+  const openEnd = tool.status === 'done' && startsInBackground(tool.label) ? 'in the background' : openStep(tool);
   const changed = changeParts(info.added ?? 0, info.removed ?? 0);
   const said = tool.status === 'running' ? (tool.progress ? [{ text: progressText(tool), tone: 'live' } as const] : undefined)
-    : isLeftRunning ? [{ text: 'in the background', tone: 'plain' } as const]
+    : openEnd ? [{ text: openEnd, tone: 'plain' } as const]
       : tool.status === 'done' && changed.length > 0 ? changed
         : describeResult(tool.toolName, words.arg, tool.status, detail, error, tool.output);
   const result = tool.page && ended
@@ -173,7 +174,7 @@ export function toolBead(
     doing: words.doing,
     ...(arg ? { arg } : {}),
     // A command that ran and said no is a warning; a call that could not be made is a failure.
-    status: isLeftRunning ? 'bg' : failed && failedExit(detail) ? 'warn' : BEAD_STATUS[tool.status],
+    status: openEnd === 'in the background' ? 'bg' : openEnd ? 'waiting' : failed && failedExit(detail) ? 'warn' : BEAD_STATUS[tool.status],
     startedAt: tool.startedAt,
     ...(result ? { result } : {}),
     ...(group ? { group } : {}),

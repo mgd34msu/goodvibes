@@ -2449,13 +2449,13 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       relayedWs.send(JSON.stringify({ kind: 'rpc.request', requestId: 'r5-ws-card', method: 'payments.card.set', params: cardPayload }));
       const wsCardResp = await wsCardPromise;
       expect(wsCardResp.ok).toBe(false);
-      expect(wsCardResp.error?.message).toContain('untrusted transport "paired-channel"');
+      expect(wsCardResp.error?.message).toContain('not taken from a paired device');
 
       const wsCvvPromise = waitWsResponse('r5-ws-cvv');
       relayedWs.send(JSON.stringify({ kind: 'rpc.request', requestId: 'r5-ws-cvv', method: 'payments.card.setSecurityCode', params: cvvPayload }));
       const wsCvvResp = await wsCvvPromise;
       expect(wsCvvResp.ok).toBe(false);
-      expect(wsCvvResp.error?.message).toContain('untrusted transport "paired-channel"');
+      expect(wsCvvResp.error?.message).toContain('not taken from a paired device');
       relayedWs.close();
 
       // 2b. Relayed direct HTTP /api/rpc (without relay code -> remote-unpaired; with relay code -> paired-channel)
@@ -2463,14 +2463,14 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         [RELAY_VIA_HEADER]: '1',
       });
       expect(httpRelayedNoCode.ok).toBe(false);
-      expect(httpRelayedNoCode.message).toContain('untrusted transport "remote-unpaired"');
+      expect(httpRelayedNoCode.message).toContain('not taken from another computer');
 
       const httpRelayedWithCode = await callRpc(daemon.url, daemon.token, 'payments.card.setSecurityCode', cvvPayload, {
         'x-goodvibes-relayed': '1',
         [RELAY_CODE_HEADER]: relayCodeSecret,
       });
       expect(httpRelayedWithCode.ok).toBe(false);
-      expect(httpRelayedWithCode.message).toContain('untrusted transport "paired-channel"');
+      expect(httpRelayedWithCode.message).toContain('not taken from a paired device');
 
       // 2c. Live E2EE Relay Tunnel (owner Bearer + valid relay code -> paired-channel)
       const clientWs = await connectRelayWebSocket(bunRelay.url, { allowLoopback: true });
@@ -2489,7 +2489,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         });
         const tunCardJson = JSON.parse(new TextDecoder().decode(tunCardResp.body)) as { ok: boolean; message?: string };
         expect(tunCardJson.ok).toBe(false);
-        expect(tunCardJson.message).toContain('untrusted transport "paired-channel"');
+        expect(tunCardJson.message).toContain('not taken from a paired device');
 
         const tunCvvResp = await tunnelClient.request({
           method: 'POST',
@@ -2499,7 +2499,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         });
         const tunCvvJson = JSON.parse(new TextDecoder().decode(tunCvvResp.body)) as { ok: boolean; message?: string };
         expect(tunCvvJson.ok).toBe(false);
-        expect(tunCvvJson.message).toContain('untrusted transport "paired-channel"');
+        expect(tunCvvJson.message).toContain('not taken from a paired device');
       } finally {
         tunnelClient.close();
       }
@@ -2669,7 +2669,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         { [RELAY_VIA_HEADER]: '0, 1' },
       );
       expect(multiCardRes.ok).toBe(false);
-      expect(multiCardRes.message).toContain('untrusted transport "remote-unpaired"');
+      expect(multiCardRes.message).toContain('not taken from another computer');
 
       // Re-enable step-up for P2-2 checks
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', {

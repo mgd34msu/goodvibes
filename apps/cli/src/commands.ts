@@ -7,12 +7,14 @@ import {
   commitRunLine,
   COMMIT_NOT_BEGUN,
   foundText,
+  heldLevelText,
   isUnknownMethod,
   listTemplates,
   lookForUpdate,
   nameOfProgram,
   newIdempotencyKey,
   limitedLine,
+  ofThisChat,
   parseContractCriteria,
   projectPlace,
   readWholeList,
@@ -26,6 +28,7 @@ import {
   versionLine,
   whyNotDone,
   type GoodVibesClient,
+  type LevelPicked,
   type ProgramRpcCall,
   type RestoreAnswer,
   type SavedRule,
@@ -41,6 +44,7 @@ import {
   type DeletedKey,
   deletedKeyNote,
   DRIVER_IDS,
+  DATE_LANGUAGE,
   eachListPage,
   hookTimeoutOf,
   isAtWork,
@@ -48,6 +52,7 @@ import {
   mcpServerAfterCallsLine,
   parseAutonomyLevel,
   PERMISSION_MODES,
+  permissionModeToAutonomyLevel,
   providerStandingLine,
   REASONING_CHOICES,
   shownMessage,
@@ -270,6 +275,7 @@ export type WorkspaceModalKind =
   | 'cluster'
   | 'forges'
   | 'jira'
+  | 'linear'
   | 'board'
   | 'proposals'
   | 'triggers'
@@ -418,7 +424,7 @@ function folderNamed(ctx: SlashCommandContext, args: readonly string[]): string 
 const SEE_STARTS = 'See how it goes in /mcp.';
 
 /** The session a command works on, with the program that answers it. */
-function answeredSession(ctx: SlashCommandContext): Pick<SessionRecord, 'id' | 'driverId' | 'model' | 'options'> {
+function answeredSession(ctx: SlashCommandContext): Pick<SessionRecord, 'id' | 'driverId' | 'model' | 'options' | 'reasoningEffort'> {
   return ctx.client.getState().sessions.find((session) => session.id === ctx.sessionId) ?? { id: ctx.sessionId, driverId: 'native' };
 }
 
@@ -706,6 +712,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           sessionId: ctx.sessionId,
           ...(title ? { title } : {}),
         });
+        await ctx.client.loadSessionDetail(forked.id).catch(() => {});
         ctx.setSessionId(forked.id);
         ctx.refreshStatus?.();
         ctx.write(`You are in the new chat "${sanitizeDisplayText(forked.title)}" (${sanitizeDisplayText(forked.id)}).\n`);
@@ -1256,7 +1263,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             await ctx.openWorkspaceModal('autonomy');
             return;
           }
-          const res = await ctx.client.call<{ level: string; spec: { label: string; description: string } }>('autonomy.get', {});
+          const res = await ctx.client.call<{ level: string; spec: { label: string; description: string } }>('autonomy.get', { sessionId: ctx.sessionId });
           ctx.write(`Autonomy: ${res.spec.label} (${res.level}) — ${res.spec.description}\n`);
           ctx.write(`Levels: ${AUTONOMY_LEVEL_SPECS.map((s) => `${s.level} (${s.label})`).join(' | ')}\n`);
           return;
@@ -1266,7 +1273,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Usage: /autonomy <${AUTONOMY_LEVELS.join('|')}>\n`);
           return;
         }
-        const res = await ctx.client.call<{ level: string; spec: { label: string }; permissionMode: PermissionMode }>('autonomy.set', { level });
+        const res = await ctx.client.call<LevelPicked & { level: string; spec: { label: string }; permissionMode: PermissionMode }>(
+          'autonomy.set', { level, sessionId: ctx.sessionId },
+        );
         const appliedLevel = parseAutonomyLevel(res.level) ?? level;
         if (ctx.onAutonomyChanged) {
           await ctx.onAutonomyChanged(appliedLevel, res.permissionMode);
@@ -1274,7 +1283,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.onModeChanged?.(res.permissionMode);
         }
         ctx.refreshStatus?.();
-        ctx.write(`Autonomy: ${res.spec.label} (${appliedLevel}).\n`);
+        ctx.write(`${ofThisChat('Autonomy', res)}: ${res.spec.label} (${appliedLevel})${heldLevelText(appliedLevel, res)}.\n`);
       },
     }),
     defineCommand({
@@ -1297,11 +1306,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Usage: /mode <${PERMISSION_MODES.join('|')}>\n`);
           return;
         }
-        const modeRes = await ctx.client.call<{ mode?: PermissionMode } | null>('permissions.setMode', { mode });
+        const modeRes = await ctx.client.call<LevelPicked & { mode?: PermissionMode } | null>('permissions.setMode', { mode, sessionId: ctx.sessionId });
         const appliedMode = modeRes?.mode ?? mode;
         await ctx.onModeChanged?.(appliedMode);
         ctx.refreshStatus?.();
-        ctx.write(`Permission mode: ${appliedMode}.\n`);
+        ctx.write(`${ofThisChat('Permission mode', modeRes)}: ${appliedMode}${heldLevelText(permissionModeToAutonomyLevel(appliedMode), modeRes)}.\n`);
       },
     }),
     defineCommand({
@@ -1370,7 +1379,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         ctx.write(`This chat has read from outside (${exposures.length}):\n`);
         for (const e of exposures) {
-          ctx.write(`  - [${sanitizeDisplayText(e.surface)}] ${sanitizeDisplayText(e.origin)} (${new Date(e.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })})\n`);
+          ctx.write(`  - [${sanitizeDisplayText(e.surface)}] ${sanitizeDisplayText(e.origin)} (${new Date(e.at).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' })})\n`);
         }
         ctx.write('`/exposure clear` empties the list.\n');
       },

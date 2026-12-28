@@ -27,6 +27,8 @@ export async function seekSocket(ctx: ClientTransportContext, stream: AbortSigna
   const sessionsUntil: SessionsUntil = new Map();
   for (let pauseMs = FIRST_PAUSE_MS; ; pauseMs = Math.min(LONGEST_PAUSE_MS, pauseMs * 2)) {
     await pause(pauseMs, stream);
+    // No more than two connections bring the events at once
+    if (ctx.oldStream && !stream.aborted) continue;
     // Until the address of the page is added no socket opens there either
     while (ctx.state.addressRefusal !== undefined && !stream.aborted) {
       if (await isAnsweredNow(ctx, stream)) ctx.noteAddress(undefined, ctx.connectGen);
@@ -39,7 +41,7 @@ export async function seekSocket(ctx: ClientTransportContext, stream: AbortSigna
       ctx.cameOnce.both = true;
       const ws = await dialWsRoute(ctx, route, stream, sessionsUntil).catch(() => null);
       if (ws && await takeOver(ctx, ws, route, stream)) return;
-      ctx.cameOnce.both = false;
+      if (!ctx.oldStream) ctx.cameOnce.both = false;
     }
     if (stream.aborted) return;
   }

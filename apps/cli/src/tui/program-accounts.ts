@@ -328,15 +328,26 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
   }
 
   addAgent(add: () => Promise<string>): void {
+    const { screen } = this;
+    const { editor, search } = screen;
+    const typed = editor?.text;
     this.attempt(async () => {
       const account = { driverId: 'acp', acpAgentId: await add() } as const;
       await this.read();
       if (this.isOver()) return;
+      // Adding one can take long, and the person may do something else meanwhile.
+      const isElsewhere = screen.path.length > 1 && screen.path.at(-1)?.page.at !== 'agents';
+      const hasTyped = screen.editor ? screen.editor !== editor || screen.editor.text !== typed : screen.search !== '' && screen.search !== search;
+      if (isElsewhere || hasTyped) {
+        const name = this.accounts.find((known) => sameProgram(known, account))?.name ?? account.acpAgentId;
+        this.say(doneNotice(`${name} was added.`));
+        return;
+      }
       // The way back leads to the new one.
-      const [list] = this.screen.path;
+      const [list] = screen.path;
       if (list) list.leftFrom = keyOf(account);
       // The list itself can be shown again by now, with Esc.
-      if (this.screen.path.length > 1) this.back(this.screen.path.length - 1);
+      if (screen.path.length > 1) this.back(screen.path.length - 1);
       this.open({ at: 'account', account });
       this.say(doneNotice('Added. Sign in next, or change its settings first.'));
     });

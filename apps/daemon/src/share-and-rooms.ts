@@ -11,6 +11,7 @@ import {
   type DriverId,
   type ModuleContext,
   type PermissionMode,
+  type ProjectRecord,
   type RoomMessage,
   type RoomParticipant,
   type RoomParticipantKind,
@@ -396,6 +397,16 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     if (!loaded) throw new Error(`Room not found: ${roomId}`);
     if (!canPrincipalAccessRoom(caller, loaded.room)) throw notAllowed(whyNotThat(caller));
     return loaded;
+  };
+
+  /** The project the agents of a room work in. A room that was made before there was any gets one now, the same as a new room would. */
+  const projectOf = ({ id, projectId }: RoomRecord): ProjectRecord => {
+    if (projectId) return daemon.resolveTargetProject(projectId, 'find the project of a room');
+    const caller = requestPrincipalStorage.getStore();
+    const project = daemon.sink.listProjects().find((pr) => isPrincipalAllowedProject(caller, pr.id))
+      ?? daemon.resolveTargetProject(undefined, 'find the project of a room');
+    daemon.sink.db.query('UPDATE rooms SET project_id = ? WHERE id = ?').run(project.id, id);
+    return project;
   };
 
   const assertMayChangeRooms = (caller: AuthPrincipal | undefined): void => {
@@ -980,7 +991,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           assertPrincipalCanAccessSession(caller, existingSess);
           if (loaded.room.projectId && existingSess.projectId !== loaded.room.projectId) throw new Error(OTHER_PROJECT);
         } else {
-          const project = daemon.resolveTargetProject(loaded.room.projectId, 'create room agent session');
+          const project = projectOf(loaded.room);
           const created = daemon.engine.createSession({
             projectId: project.id,
             title: `${loaded.room.title} [@${displayName}]`,
@@ -1107,7 +1118,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           const chat = own ? daemon.sink.getSession(own) : undefined;
           let sessionId = chat?.id;
           if (sessionId === undefined || chat?.status === 'closed') {
-            const project = daemon.resolveTargetProject(loaded.room.projectId, 'room agent mention');
+            const project = projectOf(loaded.room);
             sessionId = daemon.engine.createSession({
               projectId: project.id,
               title: `${loaded.room.title} [@${agent.displayName}]`,

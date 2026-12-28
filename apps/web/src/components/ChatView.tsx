@@ -27,6 +27,7 @@ import {
   elsewhereLine,
   GoodVibesRpcError,
   isStopping,
+  levelOfChat,
   newIdempotencyKey,
   NotReachedError,
   replyToStop,
@@ -315,7 +316,7 @@ export function ChatView(props: {
   const isTouch = useTouch();
   const withKey = useWithKey();
   const sessions = stateProp ? stateProp.sessions : storeSessions;
-  const autonomyLevel = stateProp ? stateProp.autonomyLevel : storeAutonomyLevel;
+  const autonomyLevel = levelOfChat({ autonomyLevel: stateProp ? stateProp.autonomyLevel : storeAutonomyLevel }, activeSession);
   const defaultDriver = stateProp ? stateProp.defaultDriver : storeDrivers.defaultDriver;
   const drivers = stateProp ? stateProp.drivers : storeDrivers.drivers;
   const programAccounts = stateProp ? stateProp.programAccounts : storeAccounts;

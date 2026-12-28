@@ -142,8 +142,69 @@ export function queriesForWord({ table, index, text }: IndexedTexts, word: strin
   };
 }
 
-/** Whether a text holds a word that is already folded. */
-export function holdsWord(text: string, folded: string): boolean {
-  // Folding a long text takes several times as long, and most hold a word without accents as it is
-  return (/^[\x00-\x7f]*$/.test(folded) && text.toLowerCase().includes(folded)) || foldSearchText(text).includes(folded);
+/** A character that `foldSearchText` changes, such as "É", "²" or "½", and what it becomes. */
+interface FoldedSign {
+  readonly sign: string;
+  readonly folded: string;
+}
+
+/** The characters outside of these are Chinese, Korean or of scripts that are not written any more, and mean only themselves. */
+const FOLDED_RANGES: readonly (readonly [number, number])[] = [[0x21, 0x33ff], [0xa000, 0xabff], [0xf900, 0xffff], [0x1d400, 0x1fbff]];
+
+let foldedSigns: readonly FoldedSign[] | undefined;
+
+function signsThatFold(): readonly FoldedSign[] {
+  if (foldedSigns) return foldedSigns;
+  const signs = FOLDED_RANGES.flatMap(([first, last]) => Array.from({ length: last - first + 1 }, (_, i) => String.fromCodePoint(first + i)));
+  const folded = foldSearchText(signs.join('\n')).split('\n');
+  return foldedSigns = signs.flatMap((sign, i) => (folded[i] === sign ? [] : [{ sign, folded: folded[i]! }]));
+}
+
+/** Whether a word can begin, end or lie within what a character becomes, or the other way around: "12" and the "12." of "⒓". */
+function canShare(folded: string, word: string): boolean {
+  if (word.includes(folded) || folded.includes(word)) return true;
+  for (let chars = 1; chars < Math.min(folded.length, word.length); chars += 1) {
+    if (folded.endsWith(word.slice(0, chars)) || folded.startsWith(word.slice(-chars))) return true;
+  }
+  return false;
+}
+
+/** Letters outside of ASCII can go together with what stands behind them. */
+const STANDS_ALONE_RE = /^[\x21-\x7e\p{S}\p{P}\p{N}]{1,64}$/u;
+
+/** One of these characters, as a pattern without the flag `u`, which takes several times as long. */
+function anySign(signs: readonly string[]): string {
+  const half = (sign: string, at: number): string => `\\u${sign.charCodeAt(at).toString(16).padStart(4, '0')}`;
+  const short = signs.filter((sign) => sign.length === 1).map((sign) => half(sign, 0));
+  const long = signs.filter((sign) => sign.length === 2);
+  const byFirst = [...new Set(long.map((sign) => half(sign, 0)))]
+    .map((first) => `${first}[${long.filter((sign) => half(sign, 0) === first).map((sign) => half(sign, 1)).join('')}]`);
+  return `(?:${[...(short.length > 0 ? [`[${short.join('')}]`] : []), ...byFirst].join('|')})`;
+}
+
+function lookFor(word: string): (text: string) => boolean {
+  const isFolded = (text: string): boolean => foldSearchText(text).includes(word);
+  if (!STANDS_ALONE_RE.test(word)) return isFolded;
+  const signs = signsThatFold();
+  const marks = signs.filter(({ sign, folded }) => folded === '' && sign.length === 1).map(({ sign }) => sign).join('');
+  const written = [...word].map((char) => anySign([char, ...signs.flatMap(({ sign, folded }) => (folded === char ? [sign] : []))])).join(`[${marks}]*`);
+  const isWritten = new RegExp(written);
+  const several = signs.flatMap(({ sign, folded }) => ([...folded].length > 1 && canShare(folded, word) ? [sign] : []));
+  if (several.length === 0) return (text) => isWritten.test(text);
+  // A single class is gone through several times as fast as anything with a choice in it
+  const canHaveOne = new RegExp(`[${[...new Set(several.map((sign) => sign.charAt(0)))].join('')}]`);
+  const hasOne = new RegExp(anySign(several));
+  return (text) => isWritten.test(text) || (canHaveOne.test(text) && hasOne.test(text) && isFolded(text));
+}
+
+/** The last word that was looked for. The texts come a few hundred at a time. */
+let last: { readonly word: string; readonly isIn: (text: string) => boolean } | undefined;
+
+/**
+ * Tells of texts whether they hold a word that is already folded. Folding a long text takes many times as long as to look
+ * for all that becomes the word.
+ */
+export function holderOf(word: string): (text: string) => boolean {
+  if (last?.word !== word) last = { word, isIn: lookFor(word) };
+  return last.isIn;
 }

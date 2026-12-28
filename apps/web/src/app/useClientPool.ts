@@ -40,6 +40,7 @@ import {
   type ResolvedDaemonConnection,
 } from '../lib/desktop-bridge.ts';
 import { aboutToChange } from '../lib/click-place.ts';
+import { eventStreams } from '../lib/event-streams.ts';
 import { forgetDeletedDraft } from '../lib/kept-drafts.ts';
 import { loadAhead, loadPart, noteServiceAway, whenIdle } from '../lib/lazy-part.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
@@ -322,6 +323,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
           showsFiles: true,
           textsOnce: true,
           fetchImpl: createStepUpAwareFetch(),
+          eventStreams,
           isSharePage: () => sharePageState() !== undefined,
           onBeforeNews: aboutToChange,
         },

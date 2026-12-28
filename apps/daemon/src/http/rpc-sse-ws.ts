@@ -57,6 +57,7 @@ import {
   type ActiveSseClient,
   type AuthPrincipal,
   type DeviceAuthKind,
+  type ResolvedRequestAuth,
   type WsData,
 } from '../auth-principals.ts';
 import { CleanedReplies } from '../cleaned-replies.ts';
@@ -74,6 +75,7 @@ import {
   type HttpRequestHelpers,
   type HttpRouterState,
 } from './shared.ts';
+import { SharedEvents } from './shared-events.ts';
 import { AnswerPortions } from './unsent.ts';
 import { createBunWebsocketHandler } from './ws-handler.ts';
 
@@ -103,6 +105,14 @@ async function takesLongerThan(work: Promise<unknown>, ms: number): Promise<bool
 
 const tooLarge = (err: BodyTooLargeError): Response =>
   Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: err.message }, { status: 413, headers: { connection: 'close' } });
+
+const eventStreamHeaders = (): Record<string, string> => ({
+  'Content-Type': 'text/event-stream; charset=utf-8',
+  'Cache-Control': 'no-cache, no-transform',
+  Connection: 'keep-alive',
+  'X-Accel-Buffering': 'no',
+  ...securityHeaders(),
+});
 
 function* partsOf(head: string, json: string | LongJson): Generator<string> {
   yield head;
@@ -136,6 +146,12 @@ export interface RpcSseWsHandlers {
     helpers: HttpRequestHelpers,
   ) => Response | Promise<Response | undefined> | undefined;
   readonly handleSseEvents: (
+    req: Request,
+    httpCtx: HttpRequestContext,
+    helpers: HttpRequestHelpers,
+  ) => Response | Promise<Response>;
+  /** Opens a connection that several tabs get their events over, or ends the stream of a tab that has `left` it. */
+  readonly handleSharedEvents: (
     req: Request,
     httpCtx: HttpRequestContext,
     helpers: HttpRequestHelpers,
@@ -634,22 +650,55 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     return finishWsUpgrade(syncAuthRes);
   };
 
-  const handleSseEvents: RpcSseWsHandlers['handleSseEvents'] = (req, httpCtx, helpers) => {
-    const { url, withCors, isAllowedForRequest } = helpers;
+  /** Lets `answer` give whoever asks its events, or says why it gets none. */
+  const withEventReader = (
+    req: Request,
+    { withCors, isAllowedForRequest }: HttpRequestHelpers,
+    answer: (authRes: ResolvedRequestAuth) => Response,
+  ): Response | Promise<Response> => {
     const syncAuthRes = auth.resolveRequestAuth(req);
     const needsAsyncCfAuth = !syncAuthRes && !auth.hasExplicitBearerAuth(req.headers) && req.headers.has('cf-access-jwt-assertion');
-    const finishSseRequest = (authRes: ReturnType<typeof auth.resolveRequestAuth>): Response => {
+    const finish = (authRes: ResolvedRequestAuth | null): Response => {
       if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
       const refused = (code: string, message: string): Response => withCors(Response.json({ ok: false, code, message }, { status: 403 }));
-      if (!isAllowedForRequest(authRes.viaCookie, true)) {
-        return refused('FORBIDDEN_ORIGIN', NOT_ITS_ADDRESS);
-      }
+      if (!isAllowedForRequest(authRes.viaCookie, true)) return refused('FORBIDDEN_ORIGIN', NOT_ITS_ADDRESS);
       const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
       if (badRelayCode) return withCors(badRelayCode);
+      const denied = auth.authorizeDaemonRpc(authRes.principal, 'shell.snapshot', 'read');
+      return denied ? refused('FORBIDDEN', denied) : answer(authRes);
+    };
+    return needsAsyncCfAuth ? auth.resolveRequestAuthAsync(req).then(finish) : finish(syncAuthRes);
+  };
+
+  const sharedEvents = new SharedEvents();
+  const handleSharedEvents: RpcSseWsHandlers['handleSharedEvents'] = (req, httpCtx, helpers) => withEventReader(req, helpers, () => {
+    const { url: { searchParams }, withCors } = helpers;
+    const name = searchParams.get('name') ?? '';
+    const left = searchParams.get('left');
+    if (left !== null) {
+      sharedEvents.of(name)?.leave(Number(left));
+      return withCors(Response.json({ ok: true }));
+    }
+    const body = /^\w{32}$/.test(name) ? sharedEvents.open(name, httpCtx) : undefined;
+    return withCors(body
+      ? new Response(body, { headers: eventStreamHeaders() })
+      : Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'A new connection for events needs a new name of 32 characters' }, { status: 400 }));
+  });
+
+  const handleSseEvents: RpcSseWsHandlers['handleSseEvents'] = (req, ownConnection, helpers) => {
+    const { url, withCors } = helpers;
+    const answer = (authRes: ResolvedRequestAuth): Response => {
       const ssePresentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
-      const principal = authRes.principal;
-      const denied = auth.authorizeDaemonRpc(principal, 'shell.snapshot', 'read');
-      if (denied) return refused('FORBIDDEN', denied);
+      const { principal } = authRes;
+      const over = url.searchParams.get('over');
+      const shared = over === null ? undefined : sharedEvents.of(over);
+      if (over !== null && !shared) {
+        return withCors(Response.json({ ok: false, code: 'SHARED_EVENTS_GONE', message: 'The connection that was to bring these events has ended' }, { status: 410 }));
+      }
+      // Over a shared one it goes as fast as that takes it, and ends when that says so
+      const { remotePort, endWhenIdle, ...neither } = ownConnection;
+      const httpCtx: HttpRequestContext = shared ? neither : ownConnection;
+      const { signal } = shared ? new AbortController() : req;
 
       const compactWireParam = url.searchParams.get('compact')?.trim().toLowerCase();
       const compactWire = compactWireParam === '1' || compactWireParam === 'true';
@@ -932,17 +981,17 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
               clearInterval(keepAlive);
               keepAlive = null;
             }
-            req.signal.removeEventListener('abort', onAbort);
+            signal.removeEventListener('abort', onAbort);
           };
 
-          if (req.signal.aborted) {
+          if (signal.aborted) {
             cleanup();
             try { controller.close(); } catch { /* already closed */ }
             return;
           }
 
           auth.activeSseClients.add(clientHandle);
-          req.signal.addEventListener('abort', onAbort, { once: true });
+          signal.addEventListener('abort', onAbort, { once: true });
 
           if (!auth.isCookieSessionAlive(authRes.cookieId)) {
             clientHandle.close();
@@ -1020,23 +1069,11 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         },
       }, new ByteLengthQueuingStrategy({ highWaterMark: SSE_QUEUE_BYTES }));
 
-      return withCors(
-        new Response(stream, {
-          status: 200,
-          headers: {
-            'Content-Type': 'text/event-stream; charset=utf-8',
-            'Cache-Control': 'no-cache, no-transform',
-            Connection: 'keep-alive',
-            'X-Accel-Buffering': 'no',
-            ...securityHeaders(),
-          },
-        }),
-      );
+      if (!shared) return withCors(new Response(stream, { headers: eventStreamHeaders() }));
+      void shared.bring(Number(url.searchParams.get('as')), stream);
+      return withCors(Response.json({ ok: true }));
     };
-    if (needsAsyncCfAuth) {
-      return (async () => finishSseRequest(await auth.resolveRequestAuthAsync(req)))();
-    }
-    return finishSseRequest(syncAuthRes);
+    return withEventReader(req, helpers, answer);
   };
 
   const handleMcpRequest: RpcSseWsHandlers['handleMcpRequest'] = async (req, httpCtx, helpers) => {
@@ -1375,6 +1412,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     universalHttpMcp,
     handleWsUpgrade,
     handleSseEvents,
+    handleSharedEvents,
     handleMcpRequest,
     handleRpcPost,
     handleRpcParts,

@@ -86,7 +86,15 @@ export interface GoodVibesClientOptions extends ShareSignInOptions {
   readonly textsOnce?: boolean | undefined;
   readonly heartbeatIntervalMs?: number | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
+  /** For event streams in place of `fetchImpl`, where several pages share one connection for them. */
+  readonly eventStreams?: EventStreams | undefined;
   readonly webSocketImpl?: typeof WebSocket | undefined;
+}
+
+export interface EventStreams {
+  readonly open: (url: string, init: RequestInit) => Promise<Response>;
+  /** Calls `move` when an open stream is to be opened once more, because the connection is another one now. Returns what ends that. */
+  readonly onMove: (move: () => void) => () => void;
 }
 
 /** With what the client adds by itself. */
@@ -295,7 +303,7 @@ export function buildRelativeSsePath(
 }
 
 /**
- * What was sent on it before the socket opened has come as soon as something comes that was sent later: an event after
+ * What was sent on it before the newer connection opened has come as soon as something comes that was sent later: an event after
  * `afterSeq`, or the second of the signs of life that the service gives every 20 seconds.
  */
 export interface OldStream {
@@ -343,7 +351,7 @@ export interface ClientTransportContext {
    * other one brings them too. Those with a number and the pieces of an answer are recognised without it.
    */
   readonly cameOnce: { both: boolean; readonly eventIds: Set<string> };
-  /** The event stream that a socket took over from, while something without a number may still be on its way there. */
+  /** The event stream that a socket or a newer stream took over from, while something without a number may still be on its way there. */
   oldStream: OldStream | null;
   setState(next: ClientRuntimeState): void;
   isRouteAllowedForCredentials(route: ClientRoute | null): boolean;

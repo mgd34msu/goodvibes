@@ -99,6 +99,7 @@ export type {
   ActiveClientTransport,
   ClientAccess,
   ClientTransportMode,
+  EventStreams,
   GoodVibesClientOptions,
   GoodVibesResumeOptions,
 } from './ws-framing.ts';

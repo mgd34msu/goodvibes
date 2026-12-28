@@ -695,39 +695,51 @@ export function listMessagesTreeAwareInDb(db: Database, sessionId: string): Mess
 /** So many messages are read at once from the newest backwards. */
 const NEWEST_AT_ONCE = 20;
 
-/** The messages on the branch a session shows, newest first. No more are read than are asked for, also in a very long chat. */
-export function* newestMessagesInDb(db: Database, sessionId: string): Generator<MessageRecord> {
-  type Row = RawMessageRowWithTree & { readonly rid: number };
-  const row = db.query<Row, [string, string]>('SELECT *, rowid AS rid FROM messages WHERE id = ? AND session_id = ?');
+/** What a message can be looked for by. Its text and its files, which can be many megabytes, are not read for that. */
+export type MessageMarks = Pick<MessageRecord, 'id' | 'role' | 'turnId' | 'model'>;
+
+type MarksRow = Pick<RawMessageRowWithTree, 'id' | 'role' | 'turn_id' | 'model' | 'parent_id' | 'branch_id' | 'created_at'> & { readonly rid: number };
+const MARKS = 'rowid AS rid, id, role, turn_id, model, parent_id, branch_id, created_at';
+
+/** The messages on the branch a session shows, newest first, and where each is stored. No more are read than are asked for, also in a very long chat. */
+function* newestMarks(db: Database, sessionId: string): Generator<{ readonly rid: number; readonly marks: MessageMarks }> {
+  const found = ({ rid, id, role, turn_id: turnId, model }: MarksRow): { readonly rid: number; readonly marks: MessageMarks } =>
+    ({ rid, marks: { id, role: role as MessageRecord['role'], ...(turnId ? { turnId } : {}), ...(model ? { model } : {}) } });
+  const row = db.query<MarksRow, [string, string]>(`SELECT ${MARKS} FROM messages WHERE id = ? AND session_id = ?`);
   const leafId = db.query<{ active_leaf_id: string | null }, [string]>('SELECT active_leaf_id FROM sessions WHERE id = ?').get(sessionId)?.active_leaf_id;
   let last = leafId ? row.get(leafId, sessionId) : null;
   if (!last) {
-    type Place = Pick<Row, 'rid' | 'created_at'>;
-    const before = db.query<Place, [string, number, number, number]>(`
-      SELECT rowid AS rid, created_at FROM messages WHERE session_id = ? AND (created_at, rowid) < (?, ?) ORDER BY created_at DESC, rowid DESC LIMIT ?
+    const before = db.query<MarksRow, [string, number, number, number]>(`
+      SELECT ${MARKS} FROM messages WHERE session_id = ? AND (created_at, rowid) < (?, ?) ORDER BY created_at DESC, rowid DESC LIMIT ?
     `);
-    const newest = db.query<Place, [string, number]>('SELECT rowid AS rid, created_at FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?');
-    // One can have a text of many megabytes, so only those that are asked for are read
-    const at = db.query<RawMessageRowWithTree, [number]>('SELECT * FROM messages WHERE rowid = ?');
-    let places = newest.all(sessionId, NEWEST_AT_ONCE);
-    for (let oldest = places.at(-1); oldest; oldest = places.at(-1)) {
-      for (const { rid } of places) {
-        const each = at.get(rid);
-        if (each) yield rowToMessageWithTree(each);
-      }
-      places = places.length < NEWEST_AT_ONCE ? [] : before.all(sessionId, oldest.created_at, oldest.rid, NEWEST_AT_ONCE);
+    const newest = db.query<MarksRow, [string, number]>(`SELECT ${MARKS} FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`);
+    let rows = newest.all(sessionId, NEWEST_AT_ONCE);
+    for (let oldest = rows.at(-1); oldest; oldest = rows.at(-1)) {
+      yield* rows.map(found);
+      rows = rows.length < NEWEST_AT_ONCE ? [] : before.all(sessionId, oldest.created_at, oldest.rid, NEWEST_AT_ONCE);
     }
     return;
   }
   const seen = new Set<string>();
-  for (let next: Row | null = last; next && !seen.has(next.id); next = next.parent_id ? row.get(next.parent_id, sessionId) : null) {
+  for (let next: MarksRow | null = last; next && !seen.has(next.id); next = next.parent_id ? row.get(next.parent_id, sessionId) : null) {
     last = next;
     seen.add(next.id);
-    yield rowToMessageWithTree(next);
+    yield found(next);
   }
   if (last.parent_id || last.branch_id) return;
   // The branch can start from messages that were stored before sessions had any.
-  for (const each of shownMessageRows(db, sessionId).reverse()) if (!seen.has(each.id)) yield rowToMessageWithTree(each);
+  for (const { rid, id, role, turn_id, model, created_at } of shownMessageRows(db, sessionId).reverse()) {
+    if (!seen.has(id)) yield found({ rid, id, role, turn_id, model: model ?? null, created_at });
+  }
+}
+
+/** The messages on the branch a session shows, newest first, those of them that `isIt`. No more are read than are asked for. */
+export function* newestMessagesInDb(db: Database, sessionId: string, isIt: (marks: MessageMarks) => boolean = () => true): Generator<MessageRecord> {
+  const at = db.query<RawMessageRowWithTree, [number]>('SELECT * FROM messages WHERE rowid = ?');
+  for (const { rid, marks } of newestMarks(db, sessionId)) {
+    const row = isIt(marks) ? at.get(rid) : null;
+    if (row) yield rowToMessageWithTree(row);
+  }
 }
 
 /** The newest messages of a session, or the newest of those before one of them, up to about `maxChars` together. */

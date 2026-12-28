@@ -77,19 +77,25 @@ export interface Mention {
 
 /** Each file that is named in a text, so that a very long one can be gone through in steps. No path is longer than 4,096 characters. */
 export function* eachMention(text: string): Generator<Mention, void> {
-  const next = /(?:^|[\s(["'])@(?=(\S{1,4096}))/g;
-  for (let found = next.exec(text); found; found = next.exec(text)) {
-    const [, plain = ''] = found;
-    const start = next.lastIndex + 1;
-    const end = plain.startsWith('"') ? endOfQuoted(text, start) : start;
-    if (end > start && text[end] === '"') {
-      const written = text.slice(start, end);
-      next.lastIndex = end + 1;
+  const name = /\S{1,4096}/y;
+  // Most long texts have no `@` or few, and those are found at once.
+  for (let start = text.indexOf('@'), next = 0; start >= 0; start = text.indexOf('@', next)) {
+    next = start + 1;
+    if (start > 0 && !/[\s(["']/.test(text[start - 1]!)) continue;
+    name.lastIndex = next;
+    const plain = name.exec(text)?.[0];
+    if (plain === undefined) continue;
+    const quoted = next + 1;
+    const end = plain.startsWith('"') ? endOfQuoted(text, quoted) : quoted;
+    // What the next one begins behind is no part of this one.
+    if (end > quoted && text[end] === '"') {
+      const written = text.slice(quoted, end);
+      next = end + 2;
       // Somebody who typed it may have meant each backslash as it is.
-      yield { names: [...new Set([unquoted(written), written])], start: start - 2, quotedEnd: end + 1 };
+      yield { names: [...new Set([unquoted(written), written])], start, quotedEnd: end + 1 };
     } else {
-      next.lastIndex += plain.length;
-      yield { names: namesIn(plain), start: start - 2 };
+      next += plain.length + 1;
+      yield { names: namesIn(plain), start };
     }
   }
 }

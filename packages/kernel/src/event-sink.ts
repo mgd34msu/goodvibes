@@ -2467,10 +2467,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   /** The newest message a session shows, or the newest of those that `isIt`. */
-  lastMessage(sessionId: string, isIt: (message: MessageRecord) => boolean = () => true): MessageRecord | undefined {
+  lastMessage(sessionId: string, isIt?: (message: treeDurable.MessageMarks) => boolean): MessageRecord | undefined {
     this.flushStreamingDeltas([sessionId]);
-    for (const message of treeDurable.newestMessagesInDb(this.db, sessionId)) if (isIt(message)) return message;
-    return undefined;
+    const [message] = treeDurable.newestMessagesInDb(this.db, sessionId, isIt);
+    return message;
   }
 
   /** The user's newest messages in a session, oldest first, up to `maxChars` together. */

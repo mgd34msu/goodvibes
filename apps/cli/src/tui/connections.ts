@@ -371,7 +371,7 @@ export async function refreshConnections(tui: TuiSessionState, actions: Actions 
   const { hostGen } = tui;
   const ticket = ++tui.modelCatalogLoadSeq;
   from.loadTicket = ticket;
-  const providers = await actions.loadProvidersForModal();
+  const providers = await actions.loadProvidersForModal(from);
   if (tui.closed || tui.hostGen !== hostGen || from.loadTicket !== ticket) return;
   const selected = filterProviderModalEntries(from.providers, from.query, from.filter)[from.selectedIndex]?.id;
   from.providers = providers;

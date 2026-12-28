@@ -58,7 +58,7 @@ class TriggerScreen extends PagesScreen<Page> {
   override onChanges(kind?: ChangeKind): void {
     if (kind !== undefined && kind !== 'triggers') return;
     void this.load();
-    if (this.history?.rows) void this.history.reload();
+    this.history?.follow();
   }
 
   private async load(): Promise<void> {

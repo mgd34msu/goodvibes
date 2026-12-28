@@ -54,7 +54,7 @@ export function closedAmongFiles(closed: Iterable<string>, isThere: (path: strin
  */
 export type NextGit = 'real' | 'own' | 'alone';
 
-const script = (closed: ReadonlyMap<string, readonly string[]>, next: NextGit, isAlone: boolean): string => `#!/bin/sh
+const script = (closed: ReadonlyMap<string, readonly string[]>, next: NextGit, ownTmp: string | undefined): string => `#!/bin/sh
 # Git, for a command of GoodVibes. Files in Git that are closed to commands stay as they are, as if nothing had changed there.
 gv_rest=$PATH:
 gv_git=
@@ -68,7 +68,7 @@ while [ -n "$gv_rest" ]; do
   [ -n "$gv_git" ] || [ ! -f "$gv_one/git" ] || [ ! -x "$gv_one/git" ] || gv_git=$gv_one/git
 done
 PATH=\${gv_path#:}
-${isAlone ? '# A Git without this starts this one again (see "beside-closed.c").\nexport GV_STARTED=1\n' : ''}${next === 'real' ? 'gv_git=${GV_GIT:-$gv_git}\nunset GV_GIT\n' : ''}if [ -z "$gv_git" ]; then
+${ownTmp === undefined ? '' : '# A Git without this starts this one again (see "beside-closed.c").\nexport GV_STARTED=1\n'}${next === 'real' ? 'gv_git=${GV_GIT:-$gv_git}\nunset GV_GIT\n' : ''}if [ -z "$gv_git" ]; then
   echo 'git: not found' >&2
   exit 127
 fi
@@ -205,7 +205,9 @@ gv_as_called() {
   gv_end
   exec "$gv_git" "$@"
 }
-gv_own=$(mktemp -d "\${TMPDIR:-/tmp}/gv-git.XXXXXX") || gv_as_called "$@"
+${ownTmp === undefined ? '' : `# The programs that start this can have taken the variable away, and /tmp is closed.
+[ -n "\${TMPDIR-}" ] || export TMPDIR=${inShell(ownTmp)}
+`}gv_own=$(mktemp -d "\${TMPDIR:-/tmp}/gv-git.XXXXXX") || gv_as_called "$@"
 gv_copy=$gv_own/index
 # What has another date than the index has to be looked at again, so it keeps its own.
 cp -p "$gv_index" "$gv_copy" || gv_as_called "$@"
@@ -287,12 +289,12 @@ exit "$gv_code"
 `;
 
 /**
- * The folder with this `git`, which stays for later. Null when there is no such file, or it can't be written. With `isAlone`,
- * Landlock is alone.
+ * The folder with this `git`, which stays for later. Null when there is no such file, or it can't be written. `ownTmp` is the
+ * temporary folder of the command where Landlock is alone.
  */
-export function gitForClosedFiles(home: string, closed: ReadonlyMap<string, readonly string[]>, next: NextGit, isAlone = false): string | null {
+export function gitForClosedFiles(home: string, closed: ReadonlyMap<string, readonly string[]>, next: NextGit, ownTmp?: string): string | null {
   if (closed.size === 0) return null;
-  const text = script(closed, next, isAlone);
+  const text = script(closed, next, ownTmp);
   return keptFolder(home, `closed-${hashOf(text)}`, [['git', text, 0o700]]);
 }
 

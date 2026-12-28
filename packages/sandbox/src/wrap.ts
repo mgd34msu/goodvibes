@@ -1556,7 +1556,8 @@ function wrapCommand(
     })), hasSecondFolders ? together : [], gitSettingsFile, openSettings, isAlone);
     const script = ownGit || !needsSettings ? null : gitThatFindsSettings(rawHome, gitSettingsFile, { real: join(realCwd, '.git'), top: realCwd }, openSettings, ownSettings?.beside);
     const otherGit = ownGit ?? (script === null ? undefined : { folder: script, readable: [script], writable: [], env: {}, pushes: [] });
-    const closedGit = gitForClosedFiles(rawHome, closedFiles, !otherGit ? 'real' : ownGit && isAlone ? 'alone' : 'own', isAlone);
+    const effectivePrivateTmpDir = options.privateTmpDir?.trim() || ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+    const closedGit = gitForClosedFiles(rawHome, closedFiles, !otherGit ? 'real' : ownGit && isAlone ? 'alone' : 'own', isAlone ? effectivePrivateTmpDir : undefined);
     const firstGit = closedGit === null
       ? otherGit
       : { folder: closedGit, writable: [], env: {}, pushes: [], ...otherGit, readable: [...(otherGit?.readable ?? []), closedGit] };
@@ -1608,9 +1609,6 @@ function wrapCommand(
       for (const { at, source } of options.noOtherPrograms ? [] : programPlacesOn(process.env['PATH'] ?? '')) {
         (statSync(source).isDirectory() ? programFolders : seatbeltRoFiles).push(at);
       }
-      const effectivePrivateTmpDir = options.privateTmpDir?.trim()
-        ? options.privateTmpDir.trim()
-        : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
       const id = options.id ?? randomUUID();
       gitCopies?.noteSandbox(id);
       const inTmp = sessionFolder ? tmpOnMac(id, sessionFolder, effectivePrivateTmpDir, shownFolders, argv) : undefined;
@@ -1667,9 +1665,6 @@ function wrapCommand(
       );
     }
     if (landlock) {
-      const effectivePrivateTmpDir = options.privateTmpDir?.trim()
-        ? options.privateTmpDir.trim()
-        : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
       const notToChange: FoldersNotToChange[] = [];
       const cmd = buildLandlockWrappedCommand(command, {
         launcherPath: landlock.launcherPath,

@@ -774,7 +774,7 @@ export function readMessagesInDb(
 }
 
 /** The messages on the branch a session shows, oldest first. */
-function shownMessageRows(db: Database, sessionId: string): RawMessageRowWithTree[] {
+function shownMessageRows(db: Database, sessionId: string): Array<RawMessageRowWithTree & { readonly rid: number }> {
   const msgStmt = db.prepare<RawMessageRowWithTree & { readonly rid: number }, [string]>(
     'SELECT *, rowid AS rid FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC',
   );

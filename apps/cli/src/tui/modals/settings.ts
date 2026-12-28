@@ -1,4 +1,4 @@
-import { AUTONOMY_LEVEL_SPECS, type AutonomyLevel } from '@goodvibes/contracts';
+import { AUTONOMY_LEVEL_SPECS, type AutonomyLevel, type ReasoningEffort } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
@@ -275,6 +275,9 @@ function decisionModelLine(
 
 export interface SettingsLiveContext {
   readonly autonomyLevel?: AutonomyLevel | undefined;
+  /** The levels of the open chat, when it has its own. */
+  readonly chatAutonomyLevel?: AutonomyLevel | undefined;
+  readonly chatReasoningEffort?: ReasoningEffort | undefined;
   readonly decisionModel?: DecisionModelState | undefined;
   readonly spinnerTick?: number | undefined;
   readonly providers?: ReadonlyArray<{ readonly id: string; readonly configured: boolean }> | undefined;
@@ -563,8 +566,11 @@ export function buildSettingsModal(input: {
           const focusedDesc = focused.id === 'cycle:autonomy' && live?.autonomyLevel
             ? (AUTONOMY_LEVEL_SPECS.find((s) => s.level === live.autonomyLevel)?.description ?? focused.description)
             : focused.description;
+          const ownLevel = focused.id === 'cycle:autonomy' ? live?.chatAutonomyLevel
+            : focused.id === 'cycle:effort' ? live?.chatReasoningEffort : undefined;
           insetLines(frame.canvas, p, p.l, y, [
             ...(!showedWidget && !input.statusNotice ? [{ text: focused.label, style: { fg: tokens.text, bold: true } }] : []),
+            ...(ownLevel ? [{ text: `The open chat keeps its own level: ${ownLevel}.`, style: { fg: tokens.textMuted } }] : []),
             { text: focusedDesc, style: { fg: tokens.textMuted } },
             ...(focused.settingKey ? [{ text: `Its key: ${focused.settingKey}`, style: { fg: tokens.textFaint } }] : []),
           ]);

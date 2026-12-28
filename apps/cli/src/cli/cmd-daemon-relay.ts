@@ -1,11 +1,6 @@
 import { GoodVibesClient, isRefused, nameOfProgram, type ClientAccess, type GoodVibesClientOptions } from '@goodvibes/client-runtime';
 import { connectOrFail } from '@goodvibes/client-runtime/hosts';
-import type {
-  AutonomyLevel,
-  PermissionMode,
-  ReasoningEffort,
-  ShellSnapshot,
-} from '@goodvibes/contracts';
+import type { ShellSnapshot } from '@goodvibes/contracts';
 import type { RunningDaemon, ServiceStart } from '@goodvibes/daemon';
 import { removeTreeSync } from '@goodvibes/sandbox';
 import { emitUsageError, type ParsedCliArgs } from '../cli-args.ts';
@@ -19,18 +14,9 @@ import {
 } from '../cli-daemon-bootstrap.ts';
 import { createSwitchableGoodVibesClient } from '../cli-hosts.ts';
 import { beginTheEnd, CommandClient } from '../command-client.ts';
+import { takeBackFromRun, type RunOverrides } from '../run-overrides.ts';
 import { stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
-
-export interface TransientSessionOverridesRestore {
-  readonly sessionId: string;
-  readonly previous: {
-    readonly permissionMode?: PermissionMode | undefined;
-    readonly autonomyLevel?: AutonomyLevel | undefined;
-    readonly reasoningEffort?: ReasoningEffort | undefined;
-    readonly systemPrompt?: string | undefined;
-  } | null;
-}
 
 export interface DaemonSessionLifecycleState {
   embeddedDaemon: RunningDaemon | null;
@@ -43,7 +29,7 @@ export interface DaemonSessionLifecycleState {
   /** Another connection to a host the window was on, which has more than an address and a key. */
   connectAgain?: (() => GoodVibesClient) | undefined;
   isStillOnBootstrapHost: () => boolean;
-  overrideSessionToRestore: TransientSessionOverridesRestore | null;
+  overrideSessionToRestore: RunOverrides | null;
   readonly priorConfigToRestore: Map<string, { readonly exists: boolean; readonly value: unknown }>;
   readonly transientRuleIds: string[];
 }
@@ -282,18 +268,7 @@ export async function undoSettingsOfRun(lifecycle: DaemonSessionLifecycleState, 
       if (isRefused(err, 'SESSION_NOT_FOUND') || client.getState().sessions.some(({ id, status }) => id === sessionId && status === 'closed')) return;
       failures.push(`the permission mode, effort and system prompt of the chat ${sessionId}`);
     };
-    if (overrideSessionToRestore.previous) {
-      await client.call('session.setOverrides', {
-        sessionId,
-        replace: true,
-        ...(overrideSessionToRestore.previous.permissionMode ? { permissionMode: overrideSessionToRestore.previous.permissionMode } : {}),
-        ...(overrideSessionToRestore.previous.autonomyLevel ? { autonomyLevel: overrideSessionToRestore.previous.autonomyLevel } : {}),
-        ...(overrideSessionToRestore.previous.reasoningEffort ? { reasoningEffort: overrideSessionToRestore.previous.reasoningEffort } : {}),
-        ...(overrideSessionToRestore.previous.systemPrompt ? { systemPrompt: overrideSessionToRestore.previous.systemPrompt } : {}),
-      }).catch(noteStays);
-    } else {
-      await client.call('session.setOverrides', { sessionId, clear: true }).catch(noteStays);
-    }
+    await takeBackFromRun(client, overrideSessionToRestore).catch(noteStays);
   }
   return failures;
 }

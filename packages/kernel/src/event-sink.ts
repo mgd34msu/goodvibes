@@ -51,6 +51,7 @@ import {
   type PendingStreamingDelta,
   type StreamingDeltaKind,
 } from './delta-coalescer.ts';
+import { ownLevelsOf, SELECT_SESSIONS, withOwnLevels } from './own-level.ts';
 import * as treeDurable from './session-tree-and-durable.ts';
 import { newestMessageId, TranscriptProjection } from './transcript-projection.ts';
 import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
@@ -1306,12 +1307,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       let lastSeq = 0;
       for (const entry of plan.events) {
         const eventId = randomUUID();
-        const sessionId = entry.sessionId ?? inferSessionId(entry.event);
-        const res = insertEvent.run(eventId, now, sessionId ?? null, entry.event.type, eventToStore(entry.event));
+        const event = withOwnLevels(this.db, entry.event);
+        const sessionId = entry.sessionId ?? inferSessionId(event);
+        const res = insertEvent.run(eventId, now, sessionId ?? null, event.type, eventToStore(event));
         const seq = Number(res.lastInsertRowid);
         lastSeq = seq;
-        this.applyProjection(entry.event, now);
-        committed.push({ seq, eventId, ts: now, ...(sessionId !== undefined ? { sessionId } : {}), event: entry.event });
+        this.applyProjection(event, now);
+        committed.push({ seq, eventId, ts: now, ...(sessionId !== undefined ? { sessionId } : {}), event });
       }
       plan.afterProjections?.();
       this.keepWhatFollows(committed);
@@ -1370,7 +1372,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       );
       let lastSeq = 0;
 
-      const log = (event: SessionEvent, sessionId: string | undefined, at: number): void => {
+      const log = (told: SessionEvent, sessionId: string | undefined, at: number): void => {
+        const event = withOwnLevels(this.db, told);
         const eventId = randomUUID();
         const seq = Number(insertEvent.run(eventId, at, sessionId ?? null, event.type, eventToStore(event)).lastInsertRowid);
         lastSeq = seq;
@@ -2406,7 +2409,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   listSessions(): SessionRecord[] {
     const wsBySession = treeDurable.listAllSessionWorkspacesBySessionInDb(this.db);
-    return this.db.query<RawSessionRow, []>('SELECT * FROM sessions ORDER BY updated_at DESC, created_at DESC, id').all().map((r) => rowToSession(r, wsBySession.get(r.id)));
+    return this.db.query<RawSessionRow, []>(`${SELECT_SESSIONS} ORDER BY updated_at DESC, created_at DESC, id`).all().map((r) => rowToSession(r, wsBySession.get(r.id)));
   }
 
   /**
@@ -2424,7 +2427,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   getSession(id: string): SessionRecord | undefined {
-    const row = this.db.query<RawSessionRow, [string]>('SELECT * FROM sessions WHERE id = ?').get(id);
+    const row = this.db.query<RawSessionRow, [string]>(`${SELECT_SESSIONS} WHERE id = ?`).get(id);
     if (!row) return undefined;
     const roots = treeDurable.listSessionWorkspacesInDb(this.db, id);
     return rowToSession(row, roots.length > 0 ? roots : undefined);
@@ -3407,6 +3410,7 @@ interface RawSessionRow {
   updated_at: number;
   pinned: number | null;
   archived: number | null;
+  overrides_json: string | null;
 }
 
 function rowToSession(
@@ -3427,6 +3431,7 @@ function rowToSession(
     driverId: r.driver_id as DriverId,
     ...(r.model ? { model: r.model } : {}),
     ...(r.options_json ? { options: JSON.parse(r.options_json) as SessionRecord['options'] } : {}),
+    ...ownLevelsOf(r.overrides_json),
     ...(r.worktree_path ? { worktreePath: r.worktree_path } : {}),
     ...(r.branch_name ? { branchName: r.branch_name } : {}),
     ...(workspaceRoots && workspaceRoots.length > 0 ? { workspaceRoots: [...workspaceRoots] } : {}),

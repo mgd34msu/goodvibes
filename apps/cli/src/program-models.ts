@@ -30,7 +30,7 @@ import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import type { PickerItem } from './tui/palette.ts';
 
 type Client = Pick<GoodVibesClient, 'call' | 'getState'>;
-type AnsweredSession = Pick<SessionRecord, 'id' | 'driverId' | 'model' | 'options'>;
+type AnsweredSession = Pick<SessionRecord, 'id' | 'driverId' | 'model' | 'options' | 'reasoningEffort'>;
 
 /** So long who wants to choose sees nothing, before it is said why. */
 const OPTIONS_WAIT_MS = 15_000;
@@ -215,7 +215,7 @@ async function setPickedOption(client: Client, session: AnsweredSession, view: M
   const blocked = group?.blocked ?? group?.rows.find((row) => row.value === value)?.blocked;
   if (blocked) throw new Error(blocked);
   const options = await chooseModelOption((method, params) => client.call(method, params), session.id, id, value);
-  return { ...session, options: [...(options ?? [])] };
+  return { ...session, options: [...(options ?? [])], ...(id === THINKING_OPTION ? { reasoningEffort: undefined } : {}) };
 }
 
 /** Shows the options of a session's model on one screen, which comes back after each change until it is closed. */
@@ -253,7 +253,7 @@ export async function effortItems(client: Client, session: AnsweredSession): Pro
   if (!programOf(session)) {
     const { rights, reasoningEffort } = client.getState();
     if (rights) throw new Error(`${limitedLine(rights)} How much GoodVibes' own agent thinks is a setting for all of them.`);
-    const inUse = reasoningEffort ?? 'auto';
+    const inUse = session.reasoningEffort ?? reasoningEffort ?? 'auto';
     return REASONING_CHOICES.map((level) => ({
       id: level,
       label: `${level}${level === inUse ? ' ✓' : ''}`,
@@ -272,5 +272,5 @@ export async function effortItems(client: Client, session: AnsweredSession): Pro
 
 export async function setSessionEffort(client: Client, session: AnsweredSession, level: string): Promise<void> {
   if (programOf(session)) await chooseModelOption((method, params) => client.call(method, params), session.id, THINKING_OPTION, level);
-  else await chooseReasoningEffort((method, params) => client.call(method, params), level);
+  else await chooseReasoningEffort((method, params) => client.call(method, params), level, session);
 }

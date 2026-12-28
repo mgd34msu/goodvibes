@@ -249,8 +249,8 @@ describe('inline renderer and paste', () => {
     expect(placeholderRow).toContain('\x1b[');
   });
 
-  test('autonomyLevel high is preserved in session.setOverrides and restored on CLI exit', async () => {
-    // 2a. Full-screen TUI Shift+Tab cycling medium -> high passes autonomyLevel: 'high' alongside permissionMode: 'jev-decides'
+  test('a level picked in a chat goes to that chat, and what a chat had before is restored on CLI exit', async () => {
+    // 2a. Full-screen TUI Shift+Tab cycling medium -> high says which chat it was picked in
     const dataDir = makeTmp('gv-r4-2-tui-');
     const sess = makeFakeSession('s-r4-2');
     const { client, calls } = createFakeClient(sess, async (method) => {
@@ -290,35 +290,12 @@ describe('inline renderer and paste', () => {
 
     ctrl!.feedInput('\x1b[Z'); // Shift+Tab cycles medium -> high
     await flushTicks();
-    const overrideCall = calls.find((c) => c.method === 'session.setOverrides');
-    expect(overrideCall).toBeDefined();
-    expect(overrideCall?.params).toEqual({
-      sessionId: 's-r4-2',
-      permissionMode: 'jev-decides',
-      autonomyLevel: 'high',
-    });
-
-    // 2b. Onboarding Wizard autonomy change to 'high' ALSO passes autonomyLevel: 'high'
-    calls.length = 0;
-    await ctrl!.openWorkspaceModal('setup');
-    // Navigate from topic 0 (model) to topic 4 (safety) via 4 Right Arrows
-    for (let i = 0; i < 4; i += 1) ctrl!.feedInput('\x1b[C');
-    // Field 0 on safety is `autonomy` (currently `high`); 6 spaces cycle full AUTONOMY_LEVELS ring back to `high` and mark dirty
-    for (let k = 0; k < 6; k += 1) ctrl!.feedInput(' ');
-    ctrl!.feedInput('\x13'); // Ctrl+S save
-    await flushTicks();
-    const wizardOv = calls.find((c) => c.method === 'session.setOverrides');
-    expect(wizardOv).toBeDefined();
-    expect(wizardOv?.params).toEqual({
-      sessionId: 's-r4-2',
-      permissionMode: 'jev-decides',
-      autonomyLevel: 'high',
-    });
+    expect(calls.find((c) => c.method === 'autonomy.set')?.params).toEqual({ level: 'high', sessionId: 's-r4-2' });
 
     ctrl!.exit();
     await loopPromise;
 
-    // 2c. Real daemon round-trip: pre-existing session override `autonomyLevel: 'high'` MUST be restored intact on CLI exit!
+    // 2b. Real daemon round-trip: pre-existing session override `autonomyLevel: 'high'` MUST be restored intact on CLI exit!
     const daemonDir = makeTmp('gv-r4-2-daemon-');
     const daemon = await startDaemon({
       port: 0,

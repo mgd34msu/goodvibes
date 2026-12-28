@@ -9,6 +9,7 @@ import {
   isOfService,
   isStopping,
   keptOfDeleted,
+  modeOfChat,
   PluginRows,
   replyToStop,
   stopWaitingLabel,
@@ -901,7 +902,8 @@ export interface TuiSessionActions {
   readonly refreshOpenModelList?: (() => Promise<void>) | undefined;
   readonly openShortcutsModal: () => void;
   readonly openApprovalDetailModal: (approval: ApprovalRecord) => void;
-  readonly applyAutonomyLevel: (nextLvl: AutonomyLevel) => Promise<void>;
+  /** Sets the level picked in the open chat, or with `isGeneral` the one of all chats without one of their own. */
+  readonly applyAutonomyLevel: (nextLvl: AutonomyLevel, isGeneral?: boolean) => Promise<void>;
   readonly triggerModelWorkspaceRefresh: (wm: Extract<ActiveWorkspaceModal, { kind: 'model' }>, force: boolean) => void;
   readonly loadProvidersForModal: () => Promise<ProviderModalEntry[]>;
   readonly startSubscriptionAuthFlow: (wm: Extract<ActiveWorkspaceModal, { kind: 'providers' }>, subProvider: SubscriptionAuthKind) => void;
@@ -1372,7 +1374,21 @@ export function offeredNextMessage(s: TuiSessionState): NextMessageSuggestion | 
   return suggestion?.messageId === s.dismissedSuggestion ? undefined : suggestion;
 }
 
+/** Whether the open chat has a level of its own, as the service has it or as this terminal was started for it. */
+export const hasOwnLevel = (s: TuiSessionState): boolean => getActiveSession(s).autonomyLevel !== undefined || s.activeModeOverride !== undefined;
+
+/** The level of all chats without one of their own, which the settings show and change. */
+export const getGeneralAutonomyLevel = (s: TuiSessionState): AutonomyLevel =>
+  (hasOwnLevel(s) ? s.client.getState().autonomyLevel : getCurrentAutonomyLevel(s));
+
+export function getCurrentPermissionMode(s: TuiSessionState): PermissionMode {
+  return modeOfChat({ permissionMode: s.activeModeOverride ?? s.client.getState().permissionMode }, getActiveSession(s));
+}
+
+/** The level the open chat runs at. */
 export function getCurrentAutonomyLevel(s: TuiSessionState): AutonomyLevel {
+  const own = getActiveSession(s).autonomyLevel;
+  if (own) return own;
   const st = s.client.getState();
   const effectiveMode = s.activeModeOverride ?? st.permissionMode;
   if (s.explicitAutonomyOverride && autonomyLevelToPermissionMode(s.explicitAutonomyOverride) === effectiveMode) {

@@ -39,6 +39,7 @@ export * from './call-times.ts';
 export * from './contract-change.ts';
 export * from './line-diff.ts';
 export * from './conversation-list.ts';
+export * from './chat-level.ts';
 export * from './chat-search.ts';
 export * from './chat-place.ts';
 export * from './chat-wait.ts';

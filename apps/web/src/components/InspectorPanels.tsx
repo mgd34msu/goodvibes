@@ -802,7 +802,7 @@ export function InspectorPanels(props: {
       setActivePtyId(res.ptyId);
     } catch (err) {
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
+      notifyRpcErr(err);
     } finally {
       if (isCurrentHost(reqClient, reqHostGen)) {
         creatingPtyRef.current = false;
@@ -1068,7 +1068,7 @@ export function InspectorPanels(props: {
                       onNotify(whyHere ?? 'The new agent has started', 'success');
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      onNotify(err instanceof Error ? err.message : String(err), 'error');
+                      notifyRpcErr(err);
                     } finally {
                       if (isCurrentHost(reqClient, reqHostGen)) {
                         spawningDelegateRef.current = false;
@@ -1115,7 +1115,7 @@ export function InspectorPanels(props: {
                       onNotify('Checkpoint saved', 'success');
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      onNotify(err instanceof Error ? err.message : String(err), 'error');
+                      notifyRpcErr(err);
                     } finally {
                       if (isCurrentHost(reqClient, reqHostGen)) {
                         savingCheckpointRef.current = false;

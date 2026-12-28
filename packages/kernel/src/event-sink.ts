@@ -990,7 +990,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       ...(opts?.maxRows !== undefined ? { maxRows: opts.maxRows } : {}),
       ...(this.secretValuesProvider !== undefined ? { secretValuesProvider: this.secretValuesProvider } : {}),
       ...(opts?.secretValues !== undefined ? { secretValues: opts.secretValues } : {}),
-      ...(worker ? { readLines: (seqs, secretValues) => this.inTurn(worker, () => worker.archiveLines(seqs, secretValues)) } : {}),
+      readLines: worker ? (seqs, secretValues) => this.inTurn(worker, () => worker.archiveLines(seqs, secretValues)) : undefined,
       isClosed: () => this.closed || worker?.isClosed() === true,
     });
     if (this.retentionPolicy.archiveEnabled) {

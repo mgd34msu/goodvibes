@@ -561,14 +561,14 @@ function areEndsIn(pattern: string, target: string): boolean {
 
 /**
  * Test whether a POSIX shell glob pattern (`*`, `?`, `[...]`, `[!...]`, `[[:class:]]`) can match `target`.
- * `*`, `?`, and `[...]` do not match `/`. Caps pattern length and fails CLOSED on unparseable/unknown classes.
+ * `*`, `?`, and `[...]` do not match `/`. Caps the length of a pattern with `[...]` and fails CLOSED on unparseable/unknown classes.
  */
 export function shellGlobMatches(pattern: string, target: string): boolean {
   if (pattern === target) return true;
-  if (pattern.length > 512) return true;
   // Each piece of a long text can come here, and to make a regular expression takes long.
   if (!pattern.includes('[')) return starsMatch(pattern, target);
   if (!/\[[:=.]/.test(pattern) && !areEndsIn(pattern, target)) return false;
+  if (pattern.length > 512) return true;
   let rx = '^';
   let i = 0;
   while (i < pattern.length) {

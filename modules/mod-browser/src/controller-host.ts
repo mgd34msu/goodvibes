@@ -80,6 +80,8 @@ export interface BrowserControllerHost {
   readonly controlFrames: Map<string, Map<string, PlacedFrame>>;
   /** For each page, the ref of every control in the last snapshot with what it was called, and the highest number given so far. */
   readonly controlRefs: Map<string, { readonly last: number; readonly refs: ReadonlyMap<string, string>; readonly names: Map<string, KnownName> }>;
+  /** For each page, what the decision model has said that the text fields in it are for. */
+  readonly fieldKinds: Map<string, ReadonlyMap<string, string>>;
   /** For each page with the card in a frame, what that frame was marked with when the card was typed into it. */
   readonly cardMarks: Map<string, string>;
   /** For each page in the browser, how it was reached. */

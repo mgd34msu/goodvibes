@@ -1,11 +1,12 @@
 import { firstChars } from '@goodvibes/contracts';
-import { CALL_LIMIT_MS, withCallLimit } from '@goodvibes/judgment';
+import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import {
+  askWhatFieldsAreFor,
   browserActionSafetyBattery,
-  browserControlIdentityBattery,
   browserFailureRemediationBattery,
   pageContentBattery,
   pageSummaryBattery,
+  type AskedField,
 } from './batteries.ts';
 import type { BrowserControllerHost, FrameAddress, KnownName, PlacedFrame } from './controller-host.ts';
 import { ANSWER_LIMIT_MS } from './cdp-client.ts';
@@ -45,8 +46,11 @@ import {
 
 /** The beginning of a page's text, which is kept with the page. */
 export const KEPT_TEXT_CHARS = 32 * 1024;
-/** So many fields that don't say what they are for the decision model is asked about, for one snapshot. */
-const FIELDS_ASKED_ABOUT = 6;
+/** The types of a field that say what goes in, so that the decision model is not asked about it. */
+const SAYS_WHAT_IT_TAKES: ReadonlySet<string> = new Set([
+  'button', 'checkbox', 'color', 'date', 'datetime-local', 'email', 'file', 'hidden', 'image', 'password',
+  'radio', 'range', 'reset', 'search', 'submit', 'time', 'url', 'week',
+]);
 
 interface FoundControl {
   readonly control: RawDomControl;
@@ -104,6 +108,42 @@ export function noteNewName(host: BrowserControllerHost, page: BrowserPageSessio
   if (snap) host.controlSnapshots.set(page.pageId, { ...snap, controls: snap.controls.map((each) => (each.ref === ref ? { ...each, name: newName! } : each)) });
   const called = (name: string): string => (name ? `“${name}”` : 'a control without a name');
   return `Nothing was done: the page has changed. ${ref} was ${called(oldName!)} and is ${called(newName!)} now. Use ${ref} again if that is the one you want, or take a new snapshot (browser_snapshot).`;
+}
+
+/**
+ * Asks the decision model what the text fields are for that don't say it themselves. Gives back what adds the answer to a field.
+ * A field that reads the same as one before is not asked about again, so most snapshots of a page ask nothing.
+ */
+async function fieldKinds(
+  host: BrowserControllerHost,
+  port: JudgmentPort,
+  page: BrowserPageSession,
+  controls: readonly RawDomControl[],
+  stop: AbortSignal | undefined,
+): Promise<(ctrl: RawDomControl) => RawDomControl> {
+  const fields = new Map<RawDomControl, string>();
+  const asked = new Map<string, AskedField>();
+  for (const ctrl of controls) {
+    const { tag, autocomplete, name, inputType = 'text' } = ctrl;
+    if (tag !== 'input' || autocomplete || !name || SAYS_WHAT_IT_TAKES.has(inputType)) continue;
+    const field = { name: host.scrubForPage(name, page.pageId, page.sessionId), inputType };
+    const key = JSON.stringify(field);
+    fields.set(ctrl, key);
+    asked.set(key, field);
+  }
+  const before = host.fieldKinds.get(page.pageId);
+  const open = [...asked].filter(([key]) => !before?.has(key));
+  const answers = await askWhatFieldsAreFor(port, open.map(([, field]) => field), { site: 'mod-browser.control-identity', stop });
+  const kinds = new Map([...before ?? []].filter(([key]) => asked.has(key)));
+  answers.forEach((kind, i) => {
+    // Without an answer, what the page itself says of the field counts this time, and the next snapshot asks again.
+    if (kind) kinds.set(open[i]![0], kind.outcome === 'act' ? kind.choice : 'normal');
+  });
+  if (host.pages.has(page.pageId)) host.fieldKinds.set(page.pageId, kinds);
+  return (ctrl) => {
+    const kind = kinds.get(fields.get(ctrl) ?? '') ?? 'normal';
+    return kind === 'normal' ? ctrl : { ...ctrl, autocomplete: kind };
+  };
 }
 
 /** `shownText` picks what of the page the reader gets to see. Without it that is the beginning and all controls. */
@@ -173,28 +213,10 @@ export async function snapshotControlsInternalImpl(
       || host.hasActiveSecretContainment(pageId)
       || host.secretContainmentEpochByPage.get(pageId) !== startEpoch;
     const port = isContainedOrEpochChanged() ? undefined : host.judgmentPort?.();
-    const kinds = new Map<RawDomControl, string>();
-    if (port) {
-      const unclear = controls.filter(({ tag, autocomplete, inputType, name }) => tag === 'input' && !autocomplete && inputType !== 'password' && name);
-      // None of them depends on another, so the snapshot waits only as long as for one.
-      await Promise.all(unclear.slice(0, FIELDS_ASKED_ABOUT).map(async (ctrl) => {
-        try {
-          const name = host.scrubForPage(ctrl.name, pageId, page.sessionId);
-          const { readings: { field_kind: kind } } = await withCallLimit(port, CALL_LIMIT_MS, undefined, (signal) => browserControlIdentityBattery.run(
-            port,
-            { tag: ctrl.tag, name, inputType: ctrl.inputType ?? 'text', autocomplete: ctrl.autocomplete ?? '' },
-            { site: 'mod-browser.control-identity', signal },
-          ));
-          if (kind.outcome === 'act' && kind.choice !== 'normal') kinds.set(ctrl, kind.choice);
-        } catch {
-          // What the page itself says of the field counts then.
-        }
-      }));
-    }
-    const enrichedControls = controls.map((ctrl): RawDomControl => {
-      const kind = kinds.get(ctrl);
-      return kind === undefined ? ctrl : { ...ctrl, autocomplete: kind };
-    });
+    const withKind = port
+      ? await fieldKinds(host, port, page, [...controls, ...otherFrames.frames.flatMap((frame) => frame.controls)], stop)
+      : (ctrl: RawDomControl) => ctrl;
+    stop?.throwIfAborted();
 
     if (!host.pages.has(pageId) || host.cdpClients.get(pageId) !== cdp) {
       throw new Error(`Browser page "${pageId}" was closed while capturing control snapshot.`);
@@ -216,8 +238,8 @@ export async function snapshotControlsInternalImpl(
     const snapUrl = resolvedLive ? resolvedLive.markedUrl : storedPageUrl;
     const shownFrames = otherFrames.frames;
     const found: FoundControl[] = [
-      ...enrichedControls.map((control) => ({ control })),
-      ...shownFrames.flatMap((frame) => frame.controls.map((control) => ({ control: { ...control, frame: frame.host }, frame: frame.placed }))),
+      ...controls.map((control) => ({ control: withKind(control) })),
+      ...shownFrames.flatMap((frame) => frame.controls.map((control) => ({ control: { ...withKind(control), frame: frame.host }, frame: frame.placed }))),
     ];
     const refs = giveRefs(host, pageId, found, readFrames);
     const pageText = [

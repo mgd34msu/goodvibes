@@ -90,6 +90,7 @@ export class BrowserController {
   private readonly internalControlSelectors = new Map<string, Map<string, string>>();
   private readonly controlFrames: BrowserControllerHost['controlFrames'] = new Map();
   private readonly controlRefs: BrowserControllerHost['controlRefs'] = new Map();
+  private readonly fieldKinds: BrowserControllerHost['fieldKinds'] = new Map();
   private readonly cardMarks = new Map<string, string>();
   private readonly pageTrails = new Map<string, PageTrail>();
   private readonly pageTexts = new Map<string, string>();
@@ -673,6 +674,7 @@ export class BrowserController {
       internalControlSelectors: this.internalControlSelectors,
       controlFrames: this.controlFrames,
       controlRefs: this.controlRefs,
+      fieldKinds: this.fieldKinds,
       cardMarks: this.cardMarks,
       pageTrails: this.pageTrails,
       pageTexts: this.pageTexts,

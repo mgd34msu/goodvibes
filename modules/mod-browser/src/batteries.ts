@@ -1,4 +1,20 @@
-import { defineBattery, oneOf, STAKES_BANDS, yesNo } from '@goodvibes/judgment';
+import {
+  askAs,
+  CALL_LIMIT_MS,
+  choice,
+  defineBattery,
+  oneOf,
+  readChoice,
+  recordReadings,
+  STAKES_BANDS,
+  toJson,
+  withCallLimit,
+  yesNo,
+  type ChoiceReading,
+  type ChoiceResponse,
+  type EntryType,
+  type JudgmentPort,
+} from '@goodvibes/judgment';
 import { registerDecisionBatteries } from '@goodvibes/policy';
 
 /**
@@ -116,6 +132,54 @@ export const browserControlIdentityBattery = defineBattery({
     { name: 'password input', state: { tag: 'input', name: 'Password', inputType: 'password', autocomplete: 'current-password' }, expect: { field_kind: 'password_or_otp' } },
   ],
 });
+
+/** A field of a page as the decision model is told of it. */
+export interface AskedField {
+  readonly name: string;
+  readonly inputType: string;
+}
+
+type FieldKinds = typeof browserControlIdentityBattery.items.field_kind.question.criteria;
+export type FieldKindReading = ChoiceReading<keyof FieldKinds & string>;
+
+/** So many fields go into one request. */
+const FIELDS_PER_REQUEST = 32;
+
+/**
+ * What each of the fields is for, asked in as few requests as they fit in, all of them at the same time. Undefined for a field
+ * that the model gave no answer for.
+ */
+export async function askWhatFieldsAreFor(
+  port: JudgmentPort,
+  fields: readonly AskedField[],
+  options: { readonly site: string; readonly stop?: AbortSignal | undefined },
+): Promise<readonly (FieldKindReading | undefined)[]> {
+  const { question, band } = browserControlIdentityBattery.items.field_kind;
+  const told = ({ name, inputType }: AskedField) => ({ tag: 'input', name, inputType, autocomplete: '' });
+  const groups = Array.from({ length: Math.ceil(fields.length / FIELDS_PER_REQUEST) }, (_, i) =>
+    fields.slice(i * FIELDS_PER_REQUEST, (i + 1) * FIELDS_PER_REQUEST));
+  const answers = await Promise.all(groups.map(async (group): Promise<readonly (FieldKindReading | undefined)[]> => {
+    try {
+      return await withCallLimit(port, CALL_LIMIT_MS, options.stop, async (signal) => {
+        const call = { site: options.site, signal };
+        if (group.length === 1) return [(await browserControlIdentityBattery.run(port, told(group[0]!), call)).readings.field_kind];
+        const keyOf = (i: number): string => `field_kind_${i}`;
+        const questions = Object.fromEntries(group.map((_, i) => [
+          keyOf(i),
+          choice(toJson({ question: question.instructions ?? null, control: `\`controls[${i}]\`` }) as EntryType, question.criteria),
+        ]));
+        const result = await askAs(port, browserControlIdentityBattery, 'battery', { controls: group.map(told) }, questions, call);
+        const kinds = Object.keys(question.criteria) as (keyof FieldKinds & string)[];
+        const readings = group.map((_, i) => readChoice(result.answers[keyOf(i)] as ChoiceResponse<FieldKinds>, band, kinds));
+        recordReadings(port, result, Object.fromEntries(readings.map((each, i) => [keyOf(i), each])));
+        return readings;
+      });
+    } catch {
+      return group.map(() => undefined);
+    }
+  }));
+  return answers.flat();
+}
 
 export const browserProvisionFailureBattery = defineBattery({
   name: 'engine.browser.provision-failure',

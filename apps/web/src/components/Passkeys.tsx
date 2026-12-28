@@ -62,15 +62,9 @@ export function Passkeys({ client, call, isConnected, devices, onNotify }: {
   });
 
   const askWhen = (next: When): Promise<boolean> => act(async () => {
-    const isOn = next !== 'off';
-    const settings = [
-      // The service refuses this one while there is no passkey, so it comes first.
-      { key: 'remote.requireStepUpForMutations', value: isOn },
-      { key: 'remote.stepUpScope', value: next },
-    ];
-    for (const setting of isOn ? settings : settings.reverse()) await call('settings.set', setting);
+    await call('settings.set', { key: 'remote.stepUpScope', value: next });
     setWhen(next);
-    return isOn ? `Your passkey is asked for ${WHEN[next]} now.` : 'Your passkey is no longer asked for.';
+    return next === 'off' ? 'Your passkey is no longer asked for.' : `Your passkey is asked for ${WHEN[next]} now.`;
   });
   const make = (): Promise<boolean> => act(async () => {
     const emptied = emptiedSince();

@@ -72,6 +72,7 @@ import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, valida
 import { DECISION_KEYS_SETTING } from './decision-model.ts';
 import { requestForDevice } from './device-requests.ts';
 import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
+import { isStepUpScope, resolveEffectiveStepUpScope } from './http/shared.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
 import { LentDeviceSchema } from './lent-devices.ts';
 import { lateAnswerLine, OTHER_DEVICE_ASKED } from './phone-command-store.ts';
@@ -1380,14 +1381,22 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         if (typeof p.value !== 'boolean') {
           throw new Error('remote.requireStepUpForMutations must be a boolean');
         }
-        if (p.value === true) {
-          if (!live.remoteAccessService) {
-            throw new Error('The module “Remote Access”, which checks passkeys, is switched off. Switch it on first.');
-          }
-          const admission = live.remoteAccessService.stepUp.admitStepUpRequirement(true);
-          if (!admission.admitted) {
-            throw new Error(admission.reason);
-          }
+      }
+      if (p.key === 'remote.stepUpScope' && p.value !== null && !isStepUpScope(p.value)) {
+        throw new Error('remote.stepUpScope must be one of off, relay, all-remote');
+      }
+      const asksForPasskey = p.key === 'remote.requireStepUpForMutations'
+        ? p.value === true
+        : p.key === 'remote.stepUpScope' && resolveEffectiveStepUpScope({
+          getSetting: <T>(key: string, fallback: T): T => (key === p.key ? p.value as T : sink.getSetting(key, fallback)),
+        }) !== 'off';
+      if (asksForPasskey) {
+        if (!live.remoteAccessService) {
+          throw new Error('The module “Remote Access”, which checks passkeys, is switched off. Switch it on first.');
+        }
+        const admission = live.remoteAccessService.stepUp.admitStepUpRequirement(true);
+        if (!admission.admitted) {
+          throw new Error(admission.reason);
         }
       }
       if (p.key === ALLOWED_ORIGINS_SETTING) {

@@ -25,7 +25,7 @@ import {
 } from './auth-principals.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { callOfRequest, rpcParts } from './http/rpc-parts.ts';
-import { refusalOfModuleRoute } from './http/shared.ts';
+import { refusalOfModuleRoute, resolveEffectiveStepUpScope } from './http/shared.ts';
 import { needsPasskey, passkeyHolder } from './passkey-gate.ts';
 import { isPreviewOrigin } from './preview-addresses.ts';
 
@@ -205,7 +205,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
       const isReadOnlyHttpMethod =
         upperMethod === 'GET' || upperMethod === 'HEAD' || upperMethod === 'OPTIONS';
       const stepUpVerifiedByRelay =
-        sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true
+        resolveEffectiveStepUpScope(sink) !== 'off'
         && !isStepUpExemptRoute
         && !isReadOnlyHttpMethod;
       const resp = await requestRelayedStorage.run(true, () =>
@@ -412,7 +412,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
           rawLocalDispatch,
           {
             relayEnabled: () => controller.isEnabled(),
-            requireStepUp: () => sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true,
+            requireStepUp: () => resolveEffectiveStepUpScope(sink) !== 'off',
             rendezvousId: () => controller.rendezvousId,
             relayCodeAdmits: (code) => Boolean(code && (svc.revokeExpiredPairingRelayCodes(), svc.relayCodes.isCodeActive(code))),
             expectedOrigin: (hdrs) => resolveTunnelOriginExpectations(hdrs).expectedOrigins,

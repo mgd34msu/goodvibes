@@ -90,6 +90,7 @@ import type {
 } from './daemon-context.ts';
 import { registerDeviceAddressRpc } from './device-addresses.ts';
 import { createRepositoryFinder, forgeAddresses } from './forge-addresses.ts';
+import { resolveEffectiveStepUpScope } from './http/shared.ts';
 import { afterKeys, fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
 import { namesInEnvironment } from './keys-in-environment.ts';
 import { MailNotices } from './mail-notices.ts';
@@ -862,7 +863,7 @@ export function populateOptInCatalog(deps: {
       const exp = auth.resolveStepUpWebAuthnExpectations(boundPort, validatedOrigin);
       return { rpId: exp.expectedRpId, expectedOrigins: exp.expectedOrigins };
     },
-    isStepUpRequired: () => sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true,
+    isStepUpRequired: () => resolveEffectiveStepUpScope(sink) !== 'off',
     onClusterReady: (svc: ClusterService | null) => {
       authoritySync.detachClusterTransportBridge();
       live.clusterService = svc;

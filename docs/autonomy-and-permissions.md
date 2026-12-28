@@ -21,6 +21,8 @@ At every stop, `yolo` included, the built-in and your own `never-run` rules, OS 
 
 You can change the stop while a reply runs. The reply goes on, and the new stop counts from the agent's next action, also for the agents it has started. A card that is already open stays open until you answer it.
 
+The stop counts for every chat that has none of its own. A chat has its own when it was started with `--autonomy` or `--mode`, or came from another computer with a lower one. The slider above the chat and the bottom line of the terminal app then show that one, and a stop you pick there counts for this chat only. The settings show and change the one of the other chats.
+
 ### How `high` decides
 
 - The decision model sees the action, what you wrote in this conversation, and what the fixed rules noticed about the action. Passwords, keys and card numbers are masked first. So a push or pull request you asked for simply runs.
@@ -60,7 +62,7 @@ With `mod-payments` and a stored card, the agent buys in the browser by itself, 
 - Runs nobody is watching ask you in the same way and wait.
 - When your bank checks the payment, you are told in the chat, by a notification and in your Telegram chat, with the shop and the address the bank asks at. Confirm it in your banking app, or write what the bank asks for in the chat, such as the code it sent you, a password or a date. The agent types only what you wrote there after the bank asked, only on the bank's page, and never the card's number, expiry date or CVV. It presses buttons there such as "Continue" and picks how to confirm by itself. A code the bank doesn't take isn't typed again; you are told what the bank says. The bank's page stays open for as long as the bank waits. When GoodVibes is restarted meanwhile, the page is gone, and the order counts as one of which it isn't known whether the shop took it.
 - When an order was sent and it isn't known whether the shop took it, for example because GoodVibes ended before the shop answered, you are told in the chat, and the order counts toward the limit. The agent looks in the shop before it does anything else about it: an order the shop has is recorded as bought, and one it doesn't have no longer counts.
-- The web app lists all purchases under **Personal → Payments**, the terminal app under **Purchases** in the menu (`Ctrl+K`). You confirm, decline or cancel a purchase there, and say yourself whether an open order was placed. The addresses the agent has things sent to are there too: add, change and delete them.
+- The web app lists all purchases under **Personal → Payments**, the terminal app under **Purchases** in the menu (`Ctrl+K`). You confirm, decline or cancel a purchase there, and say yourself whether an open order was placed. The addresses the agent has things sent to are there too: add, change and delete them. So are your cards: add one, store its number and its CVV, and delete it. The number and the CVV are taken only on the computer GoodVibes runs on, not from a paired device.
 
 ### Deletions name the actual path
 

@@ -327,14 +327,7 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
       const recordedReply = `Found key ${syntheticSecret} in output.`;
 
       const fakeClient = {
-        call: async () => ({
-          session: { id: 'sess-1', status: 'idle' },
-          messages: [
-            { id: 'm1', sessionId: 'sess-1', role: 'user', content: 'check secret', turnId: 'turn-1', createdAt: 1 },
-            { id: 'm2', sessionId: 'sess-1', role: 'assistant', content: recordedReply, turnId: 'turn-1', createdAt: 2 },
-            { id: 'm3', sessionId: 'sess-1', role: 'assistant', content: recordedReply, turnId: 'turn-2', createdAt: 3 },
-          ],
-        }),
+        call: async () => ({ state: 'completed', replies: [{ turnId: 'turn-1', messageId: 'm2', content: recordedReply }] }),
       } as unknown as GoodVibesClient;
       const parsedJson = parseCliArgs(['run', '--output', 'json', 'check secret']);
 
@@ -345,7 +338,7 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
           command: { requestId: 'req-1', inputId: 'in-1', text: 'check secret' },
           state: 'turn',
           sessionId: 'sess-1',
-          turnId: 'turn-1',
+          messageId: 'm1',
         },
         null,
       );
@@ -371,7 +364,7 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
           command: { requestId: 'req-2', inputId: 'in-2', text: 'check secret' },
           state: 'turn',
           sessionId: 'sess-1',
-          turnId: 'turn-2',
+          messageId: 'm1',
         },
         null,
       );

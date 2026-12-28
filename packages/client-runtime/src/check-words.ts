@@ -1,3 +1,5 @@
+import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
+
 /** What a check of a pull request or a watched branch has come to, by the names that GitHub, GitLab and others have for it. */
 const CHECK_STATES: Readonly<Record<string, string>> = {
   success: 'passed',
@@ -45,7 +47,7 @@ const DAY_MS = 24 * 60 * 60_000;
 
 export const askingPauseText = ({ why, until }: AskingPause, now = Date.now()): string => {
   const end = new Date(until);
-  return `${why}. Nothing is asked there until ${until - now < DAY_MS ? end.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : end.toLocaleString()}.`;
+  return `${why}. Nothing is asked there until ${until - now < DAY_MS ? end.toLocaleTimeString(DATE_LANGUAGE, { hour: 'numeric', minute: '2-digit' }) : end.toLocaleString(DATE_LANGUAGE)}.`;
 };
 
 export interface WatchedCheck {

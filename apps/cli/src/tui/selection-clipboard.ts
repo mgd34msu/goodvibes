@@ -359,14 +359,17 @@ export function stopCopying(): void {
 /**
  * Copy text to the native OS clipboard (`wl-copy`, `xclip`, `xsel`, `pbcopy`, `clip.exe`),
  * falling back to tmux and then bare OSC 52 (including automatically on SSH sessions). A copy that is still going on
- * is stopped first: a slow program for it would put the older text on the clipboard afterwards.
+ * is stopped first: a slow program for it would put the older text on the clipboard afterwards. So is one whose text is
+ * still loading.
  */
-export async function copyToClipboard(text: string, options?: CopyOptions): Promise<CopyOutcome> {
+export async function copyToClipboard(text: string | Promise<string>, options?: CopyOptions): Promise<CopyOutcome> {
   if (!text) return 'failed';
   const before = latest;
   before?.stopper.abort();
   const stopper = new AbortController();
-  const outcome = Promise.resolve(before?.ended).then(() => copyUnlessStopped(text, stopper.signal, options));
+  const isStopped = new Promise<string>((resolve) => { stopper.signal.addEventListener('abort', () => resolve('')); });
+  const whole = Promise.race([text, isStopped]);
+  const outcome = Promise.all([whole, before?.ended]).then(([loaded]) => copyUnlessStopped(loaded, stopper.signal, options));
   const own = { stopper, ended: outcome.catch(() => {}) };
   latest = own;
   followCopy(stopper, own.ended);
@@ -417,6 +420,7 @@ async function hasTaken([bin = '', ...args]: readonly string[], text: string, si
 async function copyUnlessStopped(text: string, signal: AbortSignal, options: CopyOptions | undefined): Promise<CopyOutcome> {
   const whyStopped = (): CopyOutcome => (signal.reason === 'stopped' ? 'stopped' : 'replaced');
   if (signal.aborted) return whyStopped();
+  if (!text) return 'failed';
   const env = options?.env ?? process.env;
   let isCopied = false;
   for (const program of clipboardWritePrograms(options?.platform ?? process.platform, env)) {

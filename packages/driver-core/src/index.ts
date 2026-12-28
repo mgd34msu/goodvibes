@@ -79,6 +79,7 @@ export { attachedImages, attachedText, whoAttached, withAttachmentPaths, type At
 export {
   backgroundWorkLabel,
   bringsResult,
+  END_UNTOLD,
   endedWithProgram,
   LEFT_RUNNING,
   lostWorkNote,
@@ -146,6 +147,7 @@ export {
   getKnownBinarySearchDirs,
   harnessSearchPath,
   KNOWN_ACP_CANDIDATES,
+  programToStart,
   resolveHarnessBinary,
   type DiscoveredAcpPreset,
   type DiscoveredHarness,

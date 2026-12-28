@@ -960,8 +960,9 @@ export class MemoryStore {
           id: record.id,
           content: `${record.title}: ${partOfEntry(record.content, trimmed, 400, closestPiece)}`,
         }));
-        const reranked = await withCallLimit(port, CALL_LIMIT_MS, opts.signal, (signal) =>
-          memorySearchRerankBattery.rerank(port, trimmed, shown, { site: 'mod-memory.hybrid-search', signal }));
+        const reranked = await memorySearchRerankBattery.rerank(port, trimmed, shown, {
+          site: 'mod-memory.hybrid-search', ...(opts.signal ? { signal: opts.signal } : {}),
+        });
         if (opts.signal?.aborted) return [];
         const reordered: RankedHit[] = [];
         for (const r of reranked.ranked) {

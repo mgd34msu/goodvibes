@@ -9,6 +9,7 @@ import {
   isOfService,
   isStopping,
   keptOfDeleted,
+  modeOfChat,
   PluginRows,
   replyToStop,
   stopWaitingLabel,
@@ -138,6 +139,7 @@ import type {
   ProviderOAuthModalState,
   ProgramSignInView,
   ResourceInspectorItem,
+  ChatScreen,
   SessionModalEntry,
   SettingsModalEntry,
   SubscriptionAuthKind,
@@ -171,6 +173,7 @@ import { isLongText, textGroups } from './text-pieces.ts';
 import { ansiWrap, getThemeTokens, type TuiThemePalette } from './themes.ts';
 import { linkBlock, selectTextRow, textRowBlock } from './tree-row.ts';
 import type { AgentWork } from './reply-events.ts';
+import type { TextOnItsWay } from './tool-outputs.ts';
 import { countOf } from './tool-words.ts';
 import { createTurnTree, forgetRows, paintTurnTree, updateTurnTree, type TurnTree, type TurnTreePaintContext } from './turn-tree.ts';
 import {
@@ -395,6 +398,8 @@ export type ActiveWorkspaceModal =
       sessions: SessionModalEntry[];
       /** The archived ones are shown instead of the others. */
       isArchive?: boolean | undefined;
+      /** What the rows above the chats lead to. */
+      screens: readonly ChatScreen[];
       query: string;
       selectedIndex: number;
       /** The chats whose messages hold the words of the search. */
@@ -850,6 +855,8 @@ export interface TuiSessionState extends KeptChats {
   readonly typedCommands: Map<string, RunningCommand>;
   /** Text shown here that is on its way to be kept with its chat. */
   readonly notesOnTheWay: Set<Promise<unknown>>;
+  /** What is to be copied or saved and is still loading. */
+  readonly textsOnTheWay: Set<TextOnItsWay>;
   paletteProbeListener: ((chunk: string) => void) | null;
   paletteProbeRunning: boolean;
   readonly pasteTrackerState: BracketedPasteTrackerState;
@@ -901,7 +908,8 @@ export interface TuiSessionActions {
   readonly refreshOpenModelList?: (() => Promise<void>) | undefined;
   readonly openShortcutsModal: () => void;
   readonly openApprovalDetailModal: (approval: ApprovalRecord) => void;
-  readonly applyAutonomyLevel: (nextLvl: AutonomyLevel) => Promise<void>;
+  /** Sets the level picked in the open chat, or with `isGeneral` the one of all chats without one of their own. */
+  readonly applyAutonomyLevel: (nextLvl: AutonomyLevel, isGeneral?: boolean) => Promise<void>;
   readonly triggerModelWorkspaceRefresh: (wm: Extract<ActiveWorkspaceModal, { kind: 'model' }>, force: boolean) => void;
   readonly loadProvidersForModal: () => Promise<ProviderModalEntry[]>;
   readonly startSubscriptionAuthFlow: (wm: Extract<ActiveWorkspaceModal, { kind: 'providers' }>, subProvider: SubscriptionAuthKind) => void;
@@ -1182,6 +1190,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     lines: new EnteredLines(client),
     typedCommands: new Map(),
     notesOnTheWay: new Set(),
+    textsOnTheWay: new Set(),
     paletteProbeListener: null,
     paletteProbeRunning: false,
     pasteTrackerState: createBracketedPasteTrackerState(),
@@ -1372,7 +1381,21 @@ export function offeredNextMessage(s: TuiSessionState): NextMessageSuggestion | 
   return suggestion?.messageId === s.dismissedSuggestion ? undefined : suggestion;
 }
 
+/** Whether the open chat has a level of its own, as the service has it or as this terminal was started for it. */
+export const hasOwnLevel = (s: TuiSessionState): boolean => getActiveSession(s).autonomyLevel !== undefined || s.activeModeOverride !== undefined;
+
+/** The level of all chats without one of their own, which the settings show and change. */
+export const getGeneralAutonomyLevel = (s: TuiSessionState): AutonomyLevel =>
+  (hasOwnLevel(s) ? s.client.getState().autonomyLevel : getCurrentAutonomyLevel(s));
+
+export function getCurrentPermissionMode(s: TuiSessionState): PermissionMode {
+  return modeOfChat({ permissionMode: s.activeModeOverride ?? s.client.getState().permissionMode }, getActiveSession(s));
+}
+
+/** The level the open chat runs at. */
 export function getCurrentAutonomyLevel(s: TuiSessionState): AutonomyLevel {
+  const own = getActiveSession(s).autonomyLevel;
+  if (own) return own;
   const st = s.client.getState();
   const effectiveMode = s.activeModeOverride ?? st.permissionMode;
   if (s.explicitAutonomyOverride && autonomyLevelToPermissionMode(s.explicitAutonomyOverride) === effectiveMode) {

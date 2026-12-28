@@ -36,7 +36,7 @@ import {
   type ScheduleList,
   type WorkflowUse,
 } from '@goodvibes/contracts';
-import { endSignals, removeUnfinishedFiles, runContained, writeFileAtomic } from '@goodvibes/sandbox';
+import { endAsInterrupted, endSignals, removeUnfinishedFiles, runContained, writeFileAtomic } from '@goodvibes/sandbox';
 // Not by way of the whole service, which takes a while to load.
 import {
   dropUnreadEntry,
@@ -734,7 +734,8 @@ export async function handleExtendedSubcommand(input: {
       let sharedReadLine: (() => Promise<string | null>) | undefined;
       let closeAccessibleReader: (() => void) | undefined;
       let setupAborted = false;
-      const onSetupAbort = (): void => {
+      const onSetupAbort = (signal: NodeJS.Signals): void => {
+        endAsInterrupted(signal);
         setupAborted = true;
         closeAccessibleReader?.();
       };
@@ -1063,7 +1064,10 @@ export async function handleExtendedSubcommand(input: {
           finishWait(3, 'The connection to GoodVibes was lost while waiting.');
         }
       });
-      const onSig = (): void => { finishWait(130, 'Stopped waiting. The agent goes on.'); };
+      const onSig = (signal: NodeJS.Signals): void => {
+        endAsInterrupted(signal);
+        finishWait(130, 'Stopped waiting. The agent goes on.');
+      };
       for (const signal of endSignals()) process.on(signal, onSig);
       const timer = timeoutMs && timeoutMs > 0
         ? setTimeout(() => finishWait(124, 'The time is over, and the agent still works.'), timeoutMs)

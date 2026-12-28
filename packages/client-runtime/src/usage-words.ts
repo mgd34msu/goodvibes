@@ -1,4 +1,5 @@
 /** How the usage history is put into figures and sentences, the same in every client. */
+import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
 import {
   addFigures, allTokens, KEEPS_ALL_RECORDS, NO_USAGE, wholeCost,
   type ConversationUsage, type UsageFigures, type UsageRequest, type UsageSpeed,
@@ -46,12 +47,12 @@ export function usageCount(count: number, one: string): string {
 }
 
 export function usageDate(at: number, timeZone: string): string {
-  return new Intl.DateTimeFormat(undefined, { timeZone, day: 'numeric', month: 'short', year: 'numeric' }).format(at);
+  return new Intl.DateTimeFormat(DATE_LANGUAGE, { timeZone, day: 'numeric', month: 'short', year: 'numeric' }).format(at);
 }
 
 /** `14:00` for an hour, `Dec 3` for a day; with `long`, enough to stand alone. */
 export function usageSlotName(at: number, { by, timeZone }: UsageRequest, isLong = false): string {
-  return new Intl.DateTimeFormat(undefined, {
+  return new Intl.DateTimeFormat(DATE_LANGUAGE, {
     timeZone,
     ...(by === 'hour'
       ? { hour: 'numeric', minute: '2-digit', ...(isLong ? { weekday: 'short' } : {}) }

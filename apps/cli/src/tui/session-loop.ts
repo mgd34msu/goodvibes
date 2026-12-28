@@ -1,14 +1,18 @@
 import { StringDecoder } from 'node:string_decoder';
 import {
   DeviceRemovedError,
+  heldLevelText,
   isUnknownMethod,
   limitedLine,
   loadConnections,
   loadDecisionModel,
+  nameOfProgram,
+  ofThisChat,
   providersWithoutList,
   whyNotDone,
   whyNotLoaded,
   type ClientRuntimeState,
+  type LevelPicked,
 } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
@@ -59,7 +63,7 @@ import {
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from '../commands.ts';
-import { hasCommand, hasMenuRow, hasScreen, hasSetting } from '../limited-rights.ts';
+import { hasCommand, hasMenuRow, hasScreen, hasSetting, NOT_OVER_SSH } from '../limited-rights.ts';
 import {
   isBesidePluginPrompt,
   parsePluginPromptAnswer,
@@ -105,7 +109,7 @@ import { loadConversationTotal } from './conversation-total.ts';
 import { DATES_ENTRY } from './date-reminders.ts';
 import { DECISION_MODEL_ENTRY, decisionModelEntry, refreshDecisionModel } from './decision-model-screen.ts';
 import type { EnteredLine, LineKind } from './entered-lines.ts';
-import { endLeftSearch, firstRow, followSessions, searchMessages, sessionEntries, type SessionsModal } from './found-chats.ts';
+import { chatScreens, endLeftSearch, firstRow, followSessions, searchMessages, sessionEntries, type SessionsModal } from './found-chats.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { showVersions, versionEntries } from './goodvibes-update.ts';
 import { openImportScreen } from './import-screen.ts';
@@ -195,7 +199,9 @@ import {
   extractTranscriptActionBlocks,
   getActiveSession,
   getCurrentAutonomyLevel,
+  getGeneralAutonomyLevel,
   getTuiTheme,
+  hasOwnLevel,
   hydrateSessionFolds,
   hydrateSessionTranscript,
   isAnswering,
@@ -237,6 +243,7 @@ import { openFleetScreen } from './fleet-screen.ts';
 import { openForgeScreen } from './forge-screen.ts';
 import { openHomeScreen } from './home-screen.ts';
 import { openJiraScreen } from './jira-screen.ts';
+import { openLinearScreen } from './linear-screen.ts';
 import { openLinkedScreen } from './linked-screen.ts';
 import { openMachineScreen } from './machine-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
@@ -363,7 +370,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   const refreshAutonomyFallback = (): void => {
     const hostGen = tui.hostGen;
-    void tui.client.call<DecisionModelState>('autonomy.get', {})
+    void tui.client.call<DecisionModelState>('autonomy.get', { sessionId: tui.activeSessionId })
       .then((res) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
         tui.decisionModel = res ?? {};
@@ -378,7 +385,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const syncSpinner = (): void => {
     const yoloModalAnimating =
       (tui.activeWorkspaceModal?.kind === 'autonomy' && tui.activeWorkspaceModal.selectedIndex === AUTONOMY_LEVELS.indexOf('yolo'))
-      || (tui.activeWorkspaceModal?.kind === 'settings' && getCurrentAutonomyLevel(tui) === 'yolo');
+      || (tui.activeWorkspaceModal?.kind === 'settings' && getGeneralAutonomyLevel(tui) === 'yolo');
     // An agent can go on working after the turn that started it.
     const running = isTurnRunning(tui) || transcriptTrees(tui).some(isTreeRunning) || yoloModalAnimating;
     if (running && !tui.spinnerInterval && !tui.closed) {
@@ -1053,51 +1060,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       });
   };
 
-
-  const SSH_DISABLED_WORKSPACE_MODALS: ReadonlySet<WorkspaceModalKind> = new Set([
-    'changes',
-    'mcp',
-    'modules',
-    'plugins',
-    'checkpoints',
-    'worktrees',
-    'memory',
-    'knowledge',
-    'skills',
-    'hooks',
-    'workflows',
-    'schedules',
-    'channels',
-    'templates',
-    'browser',
-    'ssh',
-    'cluster',
-    'forges',
-    'jira',
-    'board',
-    'proposals',
-    'triggers',
-    'remote',
-    'linked',
-    'chat-handover',
-    'rooms',
-    'tailscale',
-    'measurements',
-    'outbox',
-    'copied-home',
-    'speech',
-    'keys',
-    'work',
-    'mail',
-    'calendar',
-    'dates',
-    'check-ins',
-    'about-you',
-    'home',
-    'purchases',
-    'import',
-  ]);
-
   /** Asks for what a screen shows, and keeps why one of the answers is missing: by its setting or its row. */
   const reader = () => {
     const notRead = new Map<string, string>();
@@ -1122,6 +1084,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     readonly isUnfilled: boolean;
   } | undefined;
   const isAway = (): boolean => tui.client.getState().connection !== 'connected';
+
+  /** For a window with the program of the chat, which shows how each one stands. */
+  const findPrograms = (): void => {
+    if (!tui.deps.sshActive) void tui.client.openDrivers().catch(() => {});
+  };
 
   /** `before` is the same screen as it is open now. It stays until there is something to show in its place. */
   const openWorkspaceModal = async (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions, before?: ActiveWorkspaceModal): Promise<void> => {
@@ -1159,7 +1126,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const buildWorkspaceModal = async (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions, before?: ActiveWorkspaceModal): Promise<void> => {
     if (tui.closed) return;
     tui.keybindings.cancelLeader();
-    if (tui.deps.sshActive && SSH_DISABLED_WORKSPACE_MODALS.has(kind)) {
+    if (tui.deps.sshActive && NOT_OVER_SSH.has(kind)) {
       setTransientStatus('This is about the computer here, and with --ssh you work on the other one only');
       renderNow();
       return;
@@ -1201,7 +1168,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     renderNow();
 
     if (kind === 'autonomy') {
-      const res = await tui.client.call<DecisionModelState & { configuredLevel?: AutonomyLevel }>('autonomy.get', {}).catch(() => null);
+      const res = await tui.client.call<DecisionModelState & { configuredLevel?: AutonomyLevel }>('autonomy.get', { sessionId: tui.activeSessionId }).catch(() => null);
       if (isStaleOpen()) return;
       const curLvl = res?.configuredLevel ?? getCurrentAutonomyLevel(tui);
       tui.decisionModel = res ?? {};
@@ -1239,6 +1206,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const list: SessionsModal = {
         kind: 'sessions',
         sessions: sessionEntries(tui.client.getState()),
+        screens: chatScreens(tui.client.getState(), tui.deps.sshActive === true),
         query: opts?.initialQuery ?? '',
         selectedIndex: 0,
       };
@@ -1296,6 +1264,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'cluster') { openMachineScreen(tui, actions); return; }
     if (kind === 'forges') { openForgeScreen(tui, actions); return; }
     if (kind === 'jira') { openJiraScreen(tui, actions); return; }
+    if (kind === 'linear') { openLinearScreen(tui, actions); return; }
     if (kind === 'board') { openBoardScreen(tui, actions); return; }
     if (kind === 'proposals') { openProposalScreen(tui, actions); return; }
     if (kind === 'triggers') { openTriggerScreen(tui, actions); return; }
@@ -1398,7 +1367,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         : 'none';
       const spokenLanguage = speechLanguage(languageRes?.value);
       const historyTokens = isHistoryTokens(historyRes?.value) ? historyRes.value : HISTORY_AS_TEXT.initial;
-      const curAutonomy = getCurrentAutonomyLevel(tui);
+      const curAutonomy = getGeneralAutonomyLevel(tui);
       const themeChoices = ['auto', ...getAllTuiThemes(tui.dataDir).map((t) => t.id)];
       const entries: SettingsModalEntry[] = [
         // 1. Autonomy
@@ -1756,6 +1725,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       };
       tui.activeWorkspaceModal = settings;
       if (isEverythingHere) showVersions(tui, { renderNow }, settings);
+      findPrograms();
       syncSpinner();
       renderNow();
       return;
@@ -2066,7 +2036,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     const fieldsByTopic: Record<OnboardingTopic, OnboardingField[]> = {
       model: [
-        { id: 'driver', label: 'Program', kind: 'text', description: 'Who answers in this chat. Space or Enter goes on to the next one.', value: cur.driverId },
+        { id: 'driver', label: 'Program', kind: 'text', description: 'Who answers in this chat. Space or Enter goes on to the next one.', value: nameOfProgram(cur.driverId) },
         { id: 'model', label: 'Model', kind: 'modelPicker', description: 'The model that answers. Type its name, or go through them with Space or Enter.', value: cur.model ?? 'auto' },
         { id: 'theme', label: 'Theme', kind: 'text', description: 'The colors of this app; "auto" takes those of your terminal. Space or Enter goes on to the next one.', value: tui.themeId },
       ],
@@ -2080,7 +2050,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         { id: 'remote.cloudflareHostname', label: 'Cloudflare Tunnel', kind: 'text', description: 'The name of your own tunnel GoodVibes may be opened at, such as goodvibes.example.com. goodvibes pair uses it too.', value: cloudflareDomain },
       ],
       safety: [
-        { id: 'autonomy', label: 'Autonomy Level', kind: 'text', description: 'How much GoodVibes does without asking you, from off to yolo. Space or Enter goes on to the next one.', value: getCurrentAutonomyLevel(tui) },
+        { id: 'autonomy', label: 'Autonomy Level', kind: 'text', description: 'How much GoodVibes does without asking you, from off to yolo. Space or Enter goes on to the next one.', value: getGeneralAutonomyLevel(tui) },
         { id: 'safety.sandbox', label: 'Sandbox for Commands', kind: 'checklist', description: 'Run the commands of GoodVibes\' own agent in the OS sandbox', value: sandboxEnabled },
       ],
       memory: [
@@ -2119,6 +2089,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     };
     tui.activeWorkspaceModal = setup;
     loadSetupModels(tui, setup, cur.driverId);
+    findPrograms();
     renderNow();
   };
 
@@ -2216,44 +2187,39 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   let autonomyApplySeq = 0;
-  const applyAutonomyLevel = async (nextLvl: AutonomyLevel): Promise<void> => {
+  const applyAutonomyLevel = async (nextLvl: AutonomyLevel, isGeneral = false): Promise<void> => {
     const seq = ++autonomyApplySeq;
     const hostGen = tui.hostGen;
     const switchGen = tui.sessionSwitchGen;
     const targetSessionId = tui.activeSessionId;
     const prevAutonomy = tui.explicitAutonomyOverride;
     const prevMode = tui.activeModeOverride;
+    // The settings leave a chat alone that has a level of its own.
+    const staysOwn = isGeneral && hasOwnLevel(tui);
     try {
-      const setRes = await tui.client.call<DecisionModelState & { level?: string; permissionMode?: PermissionMode }>('autonomy.set', { level: nextLvl });
+      const setRes = await tui.client.call<DecisionModelState & LevelPicked & { level?: string; permissionMode?: PermissionMode }>(
+        'autonomy.set', { level: nextLvl, ...(isGeneral ? {} : { sessionId: targetSessionId }) },
+      );
       if (tui.closed || tui.hostGen !== hostGen || autonomyApplySeq !== seq) return;
       const appliedLvl = (setRes?.level ? parseAutonomyLevel(setRes.level) : null) ?? nextLvl;
       const appliedMode = setRes?.permissionMode ?? autonomyLevelToPermissionMode(appliedLvl);
-      if (
-        prevMode !== undefined
-        && tui.sessionSwitchGen === switchGen
-        && tui.activeSessionId === targetSessionId
-      ) {
-        await tui.client.call('session.setOverrides', {
-          sessionId: targetSessionId,
-          permissionMode: appliedMode,
-          autonomyLevel: appliedLvl,
-        });
-        if (tui.closed || tui.hostGen !== hostGen || autonomyApplySeq !== seq) return;
-        if (tui.sessionSwitchGen === switchGen && tui.activeSessionId === targetSessionId) {
+      if (!staysOwn && tui.sessionSwitchGen === switchGen && tui.activeSessionId === targetSessionId) {
+        if (prevMode !== undefined) {
           tui.activeModeOverride = appliedMode;
           deps.onModeOverrideChanged?.(appliedMode);
         }
+        tui.explicitAutonomyOverride = appliedLvl;
+        deps.onAutonomyLevelChanged?.(appliedLvl);
       }
-      tui.explicitAutonomyOverride = appliedLvl;
-      deps.onAutonomyLevelChanged?.(appliedLvl);
-      if (setRes && typeof setRes.fallbackActive === 'boolean') {
+      if (!staysOwn && setRes && typeof setRes.fallbackActive === 'boolean') {
         tui.decisionModel = setRes;
       } else {
         refreshAutonomyFallback();
       }
       syncSpinner();
       const clampedNote = appliedLvl !== nextLvl ? `. The rules of your organization don't allow ${nextLvl}` : '';
-      setTransientStatus(`Autonomy is ${appliedLvl} now${clampedNote}`);
+      const what = staysOwn ? 'Autonomy of the other chats' : ofThisChat('Autonomy', setRes);
+      setTransientStatus(`${what} is ${appliedLvl} now${clampedNote}${heldLevelText(appliedLvl, setRes)}`);
     } catch (err) {
       if (!tui.closed && tui.hostGen === hostGen && autonomyApplySeq === seq) {
         tui.explicitAutonomyOverride = prevAutonomy;
@@ -2591,6 +2557,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:bookmarks', label: 'Bookmarks (/bookmarks)', category: 'Screen', detail: 'The replies and pieces of code you saved' },
       { id: '__modal:forges', label: 'Pull Requests and Issues', category: 'Screen', detail: 'At GitHub, GitLab, Forgejo, Bitbucket and Azure DevOps: read, review and open them' },
       { id: '__modal:jira', label: 'Issues on Jira', category: 'Screen', detail: 'Your open issues, a search through all of them, and new ones of any type' },
+      { id: '__modal:linear', label: 'Issues on Linear', category: 'Screen', detail: 'The issues of all teams or of one, and new ones' },
       { id: '__modal:board', label: 'Board', category: 'Screen', detail: 'What is to be done, being done and finished: put work on it, move it, sort in new things' },
       { id: '__modal:proposals', label: 'Proposed Skills', category: 'Screen', detail: 'What GoodVibes would like to remember as a skill: read it, take it or turn it down' },
       { id: '__modal:triggers', label: 'Triggers', category: 'Screen', detail: 'What starts by itself when something happens: see and stop what runs, and what it did' },
@@ -2600,7 +2567,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:check-ins', label: 'Check-ins', category: 'Screen', detail: 'A journal of your days: write down how you are, read what you wrote before' },
       { id: '__modal:about-you', label: 'About You', category: 'Screen', detail: 'Your name, email address and time zone, and the notes about you' },
       { id: '__modal:home', label: 'Home Assistant', category: 'Screen', detail: 'The devices in your home by their rooms, with switches' },
-      { id: '__modal:purchases', label: 'Purchases', category: 'Screen', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it, with your shipping addresses and limits for shops' },
+      { id: '__modal:purchases', label: 'Purchases', category: 'Screen', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it, with your cards, shipping addresses and limits for shops' },
       { id: '__modal:mcp', label: 'MCP Servers (/mcp)', category: 'Screen', detail: 'Servers that bring tools along: add, change and remove them, and sign in' },
       { id: '__modal:sessions', label: 'Chats (/sessions)', category: 'Screen', detail: 'Open another chat, or begin a new one' },
       { id: '__modal:chat-handover', label: 'Move or Save a Chat', category: 'Screen', detail: 'Move it to GoodVibes on another computer, save it as a file, or take in one from a file' },
@@ -2665,6 +2632,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:keys') { await openWorkspaceModal('keys'); return; }
     if (picked.id === '__modal:forges') { await openWorkspaceModal('forges'); return; }
     if (picked.id === '__modal:jira') { await openWorkspaceModal('jira'); return; }
+    if (picked.id === '__modal:linear') { await openWorkspaceModal('linear'); return; }
     if (picked.id === '__modal:board') { await openWorkspaceModal('board'); return; }
     if (picked.id === '__modal:proposals') { await openWorkspaceModal('proposals'); return; }
     if (picked.id === '__modal:triggers') { await openWorkspaceModal('triggers'); return; }
@@ -2723,32 +2691,21 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         const modeSeq = ++autonomyApplySeq;
         const switchGen = tui.sessionSwitchGen;
         const targetSessionId = tui.activeSessionId;
-        const hadModeOverride = tui.activeModeOverride !== undefined;
         try {
-          const modeRes = await tui.client.call<{ mode?: PermissionMode } | null>('permissions.setMode', { mode: nextMode });
+          const modeRes = await tui.client.call<LevelPicked & { mode?: PermissionMode } | null>('permissions.setMode', { mode: nextMode, sessionId: targetSessionId });
           if (tui.closed || tui.hostGen !== hostGen || autonomyApplySeq !== modeSeq) return;
           const appliedMode: PermissionMode = modeRes?.mode ?? nextMode;
           const mappedAutonomy = permissionModeToAutonomyLevel(appliedMode);
-          if (
-            hadModeOverride
-            && tui.sessionSwitchGen === switchGen
-            && tui.activeSessionId === targetSessionId
-          ) {
-            await tui.client.call('session.setOverrides', {
-              sessionId: targetSessionId,
-              permissionMode: appliedMode,
-              autonomyLevel: mappedAutonomy,
-            });
-            if (tui.closed || tui.hostGen !== hostGen || autonomyApplySeq !== modeSeq) return;
-            if (tui.sessionSwitchGen === switchGen && tui.activeSessionId === targetSessionId) {
+          if (tui.sessionSwitchGen === switchGen && tui.activeSessionId === targetSessionId) {
+            if (tui.activeModeOverride !== undefined) {
               tui.activeModeOverride = appliedMode;
               deps.onModeOverrideChanged?.(appliedMode);
             }
+            tui.explicitAutonomyOverride = mappedAutonomy;
+            deps.onAutonomyLevelChanged?.(mappedAutonomy);
           }
-          tui.explicitAutonomyOverride = mappedAutonomy;
-          deps.onAutonomyLevelChanged?.(mappedAutonomy);
           const clampedNote = appliedMode !== nextMode ? `. The rules of your organization don't allow ${nextMode}` : '';
-          setTransientStatus(`Permission mode: ${appliedMode}${clampedNote}`);
+          setTransientStatus(`${ofThisChat('Permission mode', modeRes)}: ${appliedMode}${clampedNote}${heldLevelText(mappedAutonomy, modeRes)}`);
         } catch (err) {
           if (!tui.closed && tui.hostGen === hostGen && autonomyApplySeq === modeSeq) {
             setTransientStatus(whyNotDone('The permission mode stays as it was', err));
@@ -3528,7 +3485,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     // Hydrate daemon's authoritative 6-level autonomy state (`off..yolo`, distinguishing `medium` vs `high`) + fallback posture
     const startupHostGen = tui.hostGen;
-    void tui.client.call<DecisionModelState & { level?: string }>('autonomy.get', {})
+    void tui.client.call<DecisionModelState & { level?: string }>('autonomy.get', { sessionId: tui.activeSessionId })
       .then((res) => {
         if (tui.closed || tui.hostGen !== startupHostGen) return;
         let dirty = Boolean(res?.fallbackActive);
@@ -3694,6 +3651,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     // What still waits for a connection is in the input again the next time
     await stopSending(tui.client);
     await closing.waitFor(answerSoon(tui.client, Promise.all(tui.notesOnTheWay)));
+    await closing.waitFor(answerSoon(tui.client, Promise.all([...tui.textsOnTheWay].map(({ ended }) => ended)), 'session.toolOutputs'));
+    for (const { giveUp, lost } of tui.textsOnTheWay) {
+      giveUp();
+      closing.tell(sanitizeDisplayText(lost));
+    }
     await closing.waitFor(copyEnded());
     keepAllUnsent(tui, kept);
     if (!deps.closing) closing.end();

@@ -940,14 +940,17 @@ export function compactSmallWindow(
   if (dropped.length === 0 || cleanTail.length === 0) {
     throw new NothingToCompactError('Unable to drop older messages without breaking turn structure');
   }
-  const written = userMessagesSection(dropped, userMessagesLimit(contextWindow));
+  const limit = userMessagesLimit(contextWindow);
+  const written = userMessagesSection(dropped, limit);
+  const earlier = earlierSection(dropped, limit);
   const notice = [
     `${COMPACTION_HANDOFF_HEADER}\nDropped ${dropped.length} older message(s) to fit the model's small context window.`,
     ...(written ? [written] : []),
+    ...earlier,
   ].join('\n\n');
   return {
     messages: [...system, ...assembleSummaryAndTail([{ role: 'user', content: notice }], cleanTail)],
-    sectionsIncluded: ['small-window-drop'],
+    sectionsIncluded: ['small-window-drop', ...(earlier.length > 0 ? ['earlier-summary'] : [])],
     summary: notice,
   };
 }
@@ -1505,8 +1508,9 @@ function summaryHead(older: readonly CompactableMessage[], modelWindow: number, 
 
 /** The part of a summary with what the ones before it said. */
 const EARLIER_SUMMARY = '## Earlier Summary';
-/** The parts that the next summary writes anew with what is in them. */
-const WRITTEN_ANEW = /^## (?:Tracked Files|Session Lineage)\n/;
+const TOO_LONG_NOTE = '[The messages before this one are left out: they were too long for the model.]';
+/** The parts that the next summary writes anew with what is in them, and those that only say that something is missing. */
+const WRITTEN_ANEW = /^(?:## (?:Tracked Files|Session Lineage)\n|Dropped \d+ older message\(s\) to fit [^\n]*\s*$|\[The messages before this one are left out: [^\n]*\s*$)/;
 
 /** What the summaries among these messages say, the oldest first: what was said before them stands only there. */
 function earlierSummaries(older: readonly CompactableMessage[]): string {
@@ -1516,6 +1520,12 @@ function earlierSummaries(older: readonly CompactableMessage[]): string {
     .filter((part) => !WRITTEN_ANEW.test(part))
     .map((part) => part.replace(`${EARLIER_SUMMARY}\n`, '').replace(/^## /, '### ').trim())
     .join('\n\n');
+}
+
+/** The same as a part of its own, for the ways that write no other summary. */
+function earlierSection(older: readonly CompactableMessage[], maxTokens: number): string[] {
+  const earlier = clipHeadTail(earlierSummaries(older), maxTokens * 4);
+  return earlier ? [`${EARLIER_SUMMARY}\n${earlier}`] : [];
 }
 
 function formatBoundedReinjectedSection(
@@ -1832,7 +1842,11 @@ function cutToFit(
   let kept = units.slice(from).flat();
   const anchor: string[] = [];
   if (older.length > 0) {
-    anchor.push(...summaryHead(older, modelWindow, Math.floor(body / 2)),'[The messages before this one are left out: they were too long for the model.]');
+    anchor.push(
+      ...summaryHead(older, modelWindow, Math.floor(body / 2)),
+      TOO_LONG_NOTE,
+      ...earlierSection(older, Math.min(userMessagesLimit(modelWindow), Math.floor(body / 4))),
+    );
   } else if (kept.length === 0) {
     anchor.push(COMPACTION_HANDOFF_HEADER, clipHeadTail(nonSys.at(-1)?.content.trim() ?? '', 512) || '[Recovered after emergency context truncation]');
   } else if (kept[0]?.role !== 'user') {

@@ -291,6 +291,8 @@ export class RelayTunnelSession {
   private closed = false;
   /** Why it was closed. */
   private closedBy: Error | null = null;
+  /** Why it takes nothing more, while what came in before is still read. */
+  private endingFor: Error | null = null;
   /** The same as the relay, the service or this end names it, such as `daemon-offline`. */
   closedFor: string | undefined;
   private pendingRecvCount = 0;
@@ -396,11 +398,25 @@ export class RelayTunnelSession {
     });
 
     socket.onClose((_code, reason) => {
-      const end = (): void => this.teardown(new Error(`Relay tunnel closed: ${reason ?? 'disconnected'}`), reason);
-      // What came in before is still read, and given to whoever asked for it: the last answer says why the line was closed.
-      if (this.pendingRecvCount > 0) void this.recvQueue.then(() => setTimeout(end, 0));
-      else end();
+      const err = new Error(`Relay tunnel closed: ${reason ?? 'disconnected'}`);
+      this.endingFor ??= err;
+      this.onceRead(() => this.teardown(err, reason));
     });
+  }
+
+  /** What came in before is still read, and given to whoever asked for it: the last answer says why the line was closed. */
+  private onceRead(end: () => void): void {
+    if (this.pendingRecvCount > 0) void this.recvQueue.then(() => setTimeout(end, 0));
+    else end();
+  }
+
+  /** A line that takes nothing is closed, also when it hasn't said so yet. */
+  private endAfterFailedSend(cause: unknown): Error {
+    if (this.endingFor) return this.endingFor;
+    const err = new Error('Relay tunnel closed: send-failed', { cause });
+    this.endingFor = err;
+    this.onceRead(() => this.failAndClose(err, 1011, 'send-failed'));
+    return err;
   }
 
   private maxIncomingBinaryFrameBytes(): number {
@@ -428,7 +444,7 @@ export class RelayTunnelSession {
   }
 
   get isConnected(): boolean {
-    return !this.closed && this.channel !== null;
+    return !this.closed && this.endingFor === null && this.channel !== null;
   }
 
   /** When the relay last sent anything, a piece of a larger message included. */
@@ -895,44 +911,29 @@ export class RelayTunnelSession {
       }
     }
     const task = this.sendQueue.then(async () => {
-      const initialChannel = this.channel;
-      if (!initialChannel || initialChannel.closed || this.closed) {
-        throw new Error(`${this.clientLabel} is closed`);
-      }
-      if (frags) {
-        for (const f of frags) {
-          const ch = this.channel;
-          if (!ch || ch.closed || this.closed) {
-            throw new Error(`${this.clientLabel} is closed`);
-          }
-          const sealed = await ch.seal(encodeTunnelMessage(f));
-          if (this.closed || this.channel !== ch || ch.closed) {
-            throw new Error(`${this.clientLabel} is closed`);
-          }
-          try {
-            this.socket.sendBinary(sealed);
-          } catch (err) {
-            const e = err instanceof Error ? err : new Error(String(err));
-            this.failAndClose(e, 1011, 'send-failed');
-            throw e;
-          }
-        }
-        return;
-      }
-      const sealed = await initialChannel.seal(encoded);
-      if (this.closed || this.channel !== initialChannel || initialChannel.closed) {
-        throw new Error(`${this.clientLabel} is closed`);
-      }
-      try {
-        this.socket.sendBinary(sealed);
-      } catch (err) {
-        const e = err instanceof Error ? err : new Error(String(err));
-        this.failAndClose(e, 1011, 'send-failed');
-        throw e;
-      }
+      if (!frags) return this.sealAndSend(encoded);
+      for (const f of frags) await this.sealAndSend(encodeTunnelMessage(f));
     }).catch((err: unknown) => { throw this.closedBy ?? err; });
     this.sendQueue = task.catch(() => {});
     return task;
+  }
+
+  private async sealAndSend(bytes: Uint8Array): Promise<void> {
+    const channel = this.channelToSend();
+    const sealed = await channel.seal(bytes);
+    if (this.channelToSend() !== channel) throw new Error(`${this.clientLabel} is closed`);
+    try {
+      this.socket.sendBinary(sealed);
+    } catch (err) {
+      throw this.endAfterFailedSend(err);
+    }
+  }
+
+  /** The other end counts what is sealed, so nothing goes out after a message that didn't. */
+  private channelToSend(): RelaySecureChannel {
+    if (this.endingFor) throw this.endingFor;
+    if (!this.channel || this.channel.closed || this.closed) throw new Error(`${this.clientLabel} is closed`);
+    return this.channel;
   }
 
   private async handleControl(frame: RelayControlFrame): Promise<void> {

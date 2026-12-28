@@ -38,6 +38,10 @@ export class CodexTurn {
   isBetween = false;
   /** Codex has said that the reply came to its end, though it was to be stopped. */
   isComplete = false;
+  /** Set once it was stopped and what it has started is being ended, which the end of the turn waits for. */
+  endingWork: Promise<void> | undefined;
+  /** All its turns in Codex: more than one when Codex works on for its goal. */
+  readonly ids = new Set<string>();
 
   /** What Codex has begun and not reported the end of yet, with its type. */
   private readonly open = new Map<string, string>();
@@ -72,6 +76,7 @@ export class CodexTurn {
 
   name(id: string | undefined): void {
     this.givenId ??= id;
+    if (this.givenId !== undefined) this.ids.add(this.givenId);
     this.naming.resolve();
   }
 
@@ -79,6 +84,7 @@ export class CodexTurn {
   goOn(id: string): void {
     this.isBetween = false;
     this.givenId = id;
+    this.ids.add(id);
     this.lastError = undefined;
     this.earlierLength = this.content.length;
     this.isSeparatorDue = this.content !== '';

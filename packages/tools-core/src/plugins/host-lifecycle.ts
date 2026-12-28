@@ -971,7 +971,7 @@ export async function performPluginReload(
         ...(ctx.useWorker !== undefined ? { useWorker: ctx.useWorker } : {}),
         signal: end,
         host: {
-          log: (level, msg) => ctx.callbacks.log?.(manifest.id, level, msg),
+          log: (level, msg, leftOut) => ctx.callbacks.log?.(manifest.id, level, msg, leftOut),
           getConfig: (key) => {
             const domain = key.split('.')[0] ?? key;
             if (!guard.allows('configDomains', key) && !guard.allows('configDomains', domain)) {

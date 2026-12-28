@@ -170,6 +170,10 @@ export const SessionRecordSchema = z.object({
   model: z.string().optional(),
   /** What the user has set for the model of an outside program, such as its thinking level. */
   options: z.array(OptionValueSchema).optional(),
+  /** The autonomy level it has of its own. Missing while the general one counts. */
+  autonomyLevel: AutonomyLevelSchema.optional(),
+  /** The same for how much GoodVibes' own agent thinks. */
+  reasoningEffort: ReasoningEffortSchema.optional(),
   worktreePath: z.string().optional(),
   branchName: z.string().optional(),
   workspaceRoots: z.array(SessionWorkspaceRootSchema).optional(),

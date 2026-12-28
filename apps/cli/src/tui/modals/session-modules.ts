@@ -1,5 +1,5 @@
 import { nameOfProgram, SECRET_WANTED, secretPromptIn, stateWords } from '@goodvibes/client-runtime';
-import { firstChars, type OneUseSecretPromptRecord } from '@goodvibes/contracts';
+import { DATE_LANGUAGE, firstChars, type OneUseSecretPromptRecord } from '@goodvibes/contracts';
 import { START_AGAIN } from '@goodvibes/contracts/failed-modules';
 import { foldSearchText } from '@goodvibes/contracts/search-text';
 import type { SurfaceLayer } from '../cell-grid.ts';
@@ -190,6 +190,8 @@ export function buildSessionPickerModal(input: {
   readonly sessions: readonly SessionModalEntry[];
   /** What the rows above them lead to. These are the first ones to select. */
   readonly screens?: readonly ChatScreen[] | undefined;
+  /** False on a connection where conversations of other programs can't be taken in. */
+  readonly canImport?: boolean | undefined;
   /** How many archived ones there are, when they can be shown instead of the others. */
   readonly archivedCount?: number | undefined;
   readonly isArchive?: boolean | undefined;
@@ -223,7 +225,7 @@ export function buildSessionPickerModal(input: {
       ...(focused ? [['→', 'rename, delete'], ['ctrl+p', focused.pinned ? 'unpin' : 'pin'], ['ctrl+a', focused.archived ? 'unarchive' : 'archive']] satisfies KitHint[] : []),
       ...(input.archivedCount === undefined ? [] : [['tab', input.isArchive ? 'chats' : 'archived']] satisfies KitHint[]),
       ['ctrl+n', 'new chat'],
-      ['ctrl+o', 'import'],
+      ...(input.canImport === false ? [] : [['ctrl+o', 'import']] satisfies KitHint[]),
       ['esc', 'close'],
     ],
     height: fitModalPresetHeight(input.rows, 'standard'),
@@ -280,7 +282,7 @@ export function buildSessionPickerModal(input: {
             ? [{ text: [focused.pinned ? 'Pinned' : '', focused.archived ? 'Archived' : ''].filter(Boolean).join(', '), style: { fg: tokens.textMuted } }]
             : []),
           ...(waitsForSecret(focused) ? [{ text: SECRET_WANTED, style: { fg: tokens.warning } }] : []),
-          ...(focused.updatedAt ? [{ text: `Updated: ${new Date(focused.updatedAt).toLocaleString()}`, style: { fg: tokens.textFaint } }] : []),
+          ...(focused.updatedAt ? [{ text: `Updated: ${new Date(focused.updatedAt).toLocaleString(DATE_LANGUAGE)}`, style: { fg: tokens.textFaint } }] : []),
           ...(focused.matches ? [{ text: '' }, { text: `${focused.matches} in messages`, style: { fg: tokens.brand } }] : []),
           ...(focused.excerpt ? [{ text: focused.excerpt, style: { fg: tokens.textMuted } }] : []),
         ]
@@ -288,7 +290,7 @@ export function buildSessionPickerModal(input: {
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
     const about = focused?.excerpt ?? (focused && [
-      nameOfProgram(focused.driverId), focused.model, focused.branchName, stateWords(focused.status), focused.updatedAt && new Date(focused.updatedAt).toLocaleString(),
+      nameOfProgram(focused.driverId), focused.model, focused.branchName, stateWords(focused.status), focused.updatedAt && new Date(focused.updatedAt).toLocaleString(DATE_LANGUAGE),
     ].filter(Boolean).join(' · '));
     drawNarrowList(frame, rows, bodyTop, { text: about ?? (screen ? ABOUT_CHAT_SCREENS[screen].about : ''), style: { fg: tokens.textMuted } });
   }

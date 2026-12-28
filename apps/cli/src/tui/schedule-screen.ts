@@ -1,6 +1,7 @@
 /** A schedule as pages of the terminal app, opened from the list of schedules: its switch, what it does and its history, or the form for a new one. */
 import {
   CRON_HELP,
+  DATE_LANGUAGE,
   daysText,
   EMPTY_SCHEDULE,
   EVERY_UNITS,
@@ -45,7 +46,7 @@ const ROW_CHARS = 200;
 let zones: readonly string[] | undefined;
 const timeZones = (): readonly string[] => (zones ??= Intl.supportedValuesOf('timeZone'));
 
-const timeText = (at: number): string => new Date(at).toLocaleString();
+const timeText = (at: number): string => new Date(at).toLocaleString(DATE_LANGUAGE);
 const runTime = ({ ranAt }: ListedScheduleRun): string => timeText(ranAt);
 const noteOf = (run: ListedScheduleRun): string => scheduleRunNote(run, timeText);
 

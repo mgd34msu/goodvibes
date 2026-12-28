@@ -1,9 +1,14 @@
 /** What several screens of pages of the terminal app have in common. */
+import { keyFieldHelp, type AccessField } from '@goodvibes/client-runtime';
+import { typedSecret } from '@goodvibes/contracts';
 import { openWithDesktop } from './full-table.ts';
 import { copyNotice, doneNotice, failedNotice } from './modals/notice.ts';
-import type { Row, View } from './pages.ts';
+import type { Field, Row, View } from './pages.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
 import type { TuiSessionState } from './tui-state.ts';
+
+/** More than fits into a row of the widest window. */
+export const ROW_CHARS = 200;
 
 /** Rows that belong together, with what they are above the first one. */
 export const headed = (heading: string, rows: readonly Row<unknown>[]): Row<unknown>[] => rows.map((row, at) => (at === 0 ? { ...row, heading } : row));
@@ -52,6 +57,40 @@ export const switchedOff = (about: string, run: () => void): View<unknown> => ({
   lines: [{ text: about }],
   rows: [{ id: 'on', label: 'Switch it on', decides: true, run }],
 });
+
+/** The fields of a sign-in. What is stored already is not shown, and a field that is left empty changes nothing. */
+export const signInRows = (
+  fields: readonly AccessField[],
+  { typed, inEnvironment, field, fill }: {
+    readonly typed: Readonly<Record<string, string>>;
+    /** The keys that are taken from the environment GoodVibes was started with. */
+    readonly inEnvironment: readonly string[];
+    readonly field: (field: Field, save: (text: string) => void) => Row<unknown>;
+    readonly fill: (part: Readonly<Record<string, string>>) => void;
+  },
+): Row<unknown>[] => fields.map((asked) => {
+  const { key, label, isSecret = false } = asked;
+  return field(
+    { id: key, label, value: typed[key] ?? '', help: keyFieldHelp(asked, inEnvironment), whenEmpty: 'not changed', isSecret },
+    (text) => fill({ [key]: isSecret ? typedSecret(text) : text }),
+  );
+});
+
+/** The page of one issue of a service that keeps them. */
+export function issuePage(
+  tui: TuiSessionState,
+  { key, title, state, url }: { readonly key: string; readonly title: string; readonly state: string; readonly url?: string | undefined },
+  say: (notice: string) => void,
+): View<unknown> {
+  return {
+    title: key,
+    lines: [title, state, url ?? ''].filter(Boolean).map((text) => ({ text })),
+    rows: url ? [
+      { id: 'browse', label: 'Open it in the browser', run: () => openInBrowser(tui, url, say) },
+      { id: 'copy', label: 'Copy its address', run: () => copyText(tui, url, 'the address', say) },
+    ] : [{ id: 'copy', label: 'Copy its key', run: () => copyText(tui, key, 'the key', say) }],
+  };
+}
 
 /** Opens a page of the web and says whether that worked. */
 export function openInBrowser({ deps, cwd }: TuiSessionState, url: string, say: (notice: string) => void): void {

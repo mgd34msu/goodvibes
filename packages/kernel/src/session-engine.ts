@@ -66,6 +66,7 @@ import { rest } from '@goodvibes/sandbox';
 import { readTurnContinuation, type CommitEntry, type CutOffTurn, type EventSink, type OutboxLine, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
 import { branchLeftOf } from './lost-parents.ts';
 import { copyContextEdits, copyTurns, keysOfTurns, withNewName, type Renamed } from './model-conversation.ts';
+import { hasSameLevels, ownLevelsIn } from './own-level.ts';
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 import { GO_ON_AFTER_PAUSE, PausedTurns } from './paused-turns.ts';
 import { withNothingHidden, withUnseenNamed } from './shown-question.ts';
@@ -633,7 +634,7 @@ export class SessionEngine {
         this.sessionOverrides.delete(sessionId);
         this.sink.deleteSetting(key);
       }
-      this.notifyOverridesChanged(sessionId);
+      this.overridesChanged(sessionId, existing);
       return;
     }
     const effectiveParty: TurnInputParty | undefined =
@@ -646,7 +647,7 @@ export class SessionEngine {
     };
     this.sessionOverrides.set(sessionId, merged);
     this.sink.setSetting(key, merged);
-    this.notifyOverridesChanged(sessionId);
+    this.overridesChanged(sessionId, existing);
   }
 
   /** Calls the listener with the session whose own settings, such as its level, were set or cleared. */
@@ -655,10 +656,19 @@ export class SessionEngine {
     return () => { this.overridesListeners.delete(listener); };
   }
 
-  private notifyOverridesChanged(sessionId: string): void {
+  private overridesChanged(sessionId: string, before: Parameters<typeof ownLevelsIn>[0]): void {
     for (const listener of this.overridesListeners) {
       try { listener(sessionId); } catch { /* a listener never breaks the change */ }
     }
+    if (hasSameLevels(ownLevelsIn(before), ownLevelsIn(this.getSessionOverrides(sessionId)))) return;
+    /** The apps show the levels a session has of its own. */
+    const tell = (): void => {
+      const session = this.sink.isClosed() ? undefined : this.sink.getSession(sessionId);
+      if (session) this.sink.commit([{ event: { type: 'session.updated', session }, sessionId }]);
+    };
+    // A session that is just being added is told of once it is there.
+    if (this.sink.db.inTransaction) queueMicrotask(tell);
+    else tell();
   }
 
   getSessionOverrides(sessionId: string): {
@@ -1727,7 +1737,8 @@ export class SessionEngine {
   } {
     const sess = this.sink.getSession(sessionId);
     const existingFleetNode = this.sink.listFleetNodes().find((n) => n.id === `session:${sessionId}`);
-    const isTerminated = Boolean(this.isSessionTerminated?.(sessionId)) || existingFleetNode?.status === 'done';
+    // Whoever knows it says so: a chat that was stopped and has a message since goes on, although its entry is still done.
+    const isTerminated = this.isSessionTerminated ? this.isSessionTerminated(sessionId) : existingFleetNode?.status === 'done';
     const preservePausedWaiting = !isTerminated && (
       Boolean(this.isSessionPaused?.(sessionId))
       || (preserveWaitingWithoutApprovals && existingFleetNode?.status === 'waiting' && this.sink.listApprovals(true).every((a) => a.sessionId !== sessionId))
@@ -2600,12 +2611,12 @@ export class SessionEngine {
           copyToolMemory(sink.db, sourceSessionId, forked.id, renamed);
         }
         // Propagate security sessionOverrides (including monotonic turnInputParty pin & permissionMode), untrusted-content exposure AND retained taint ledger
-        if (overrides && Object.keys(overrides).length > 0) sink.setSetting(`session.overrides.${forked.id}`, overrides);
+        if (overrides && Object.keys(overrides).length > 0) this.setSessionOverrides(forked.id, overrides);
         this.policy.exposure.inherit(sourceSessionId, forked.id);
         this.policy.taintLedger.inherit(sourceSessionId, forked.id);
       });
     });
-    return forked;
+    return { ...forked, ...ownLevelsIn(this.getSessionOverrides(forked.id)) };
   }
 
   /** Keep text the app showed in a session. */

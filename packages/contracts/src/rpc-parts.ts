@@ -61,6 +61,7 @@ export type RefusalCode =
   | 'NEEDS_HTTPS'
   | 'NO_ADDRESS'
   | 'NO_NAME_AT_CLOUDFLARE'
+  | 'NO_PROJECT'
   | 'NO_TAILSCALE'
   | 'NOT_ON_THIS_SERVER'
   | 'ONLY_LASTING'

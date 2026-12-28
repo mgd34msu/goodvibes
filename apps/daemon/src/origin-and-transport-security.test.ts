@@ -1214,7 +1214,7 @@ describe('origin and transport security', () => {
       const proxiedErr = typeof proxiedBody.error === 'string'
         ? proxiedBody.error
         : (proxiedBody.error?.message ?? proxiedBody.message ?? '');
-      expect(proxiedErr).toMatch(/transport|remote-unpaired|local/i);
+      expect(proxiedErr).toMatch(/not taken from another computer/);
 
       // 3. P2 #3: session.update({ model: null }) evicts cached driver and recreates with model=undefined
       const mSess = daemon.engine.createSession({ projectId: proj.id, title: 'Model Reset', model: 'openai/gpt-5' });

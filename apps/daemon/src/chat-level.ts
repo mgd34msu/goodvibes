@@ -1,5 +1,5 @@
 import { permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode } from '@goodvibes/contracts';
-import { readSessionCeiling, reclampSessionCeilingForLiveGlobal, writeSessionCeiling } from './auth-principals.ts';
+import { deleteSessionCeiling, readSessionCeiling, reclampSessionCeilingForLiveGlobal, writeSessionCeiling } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 
 interface OwnLevel {
@@ -53,4 +53,20 @@ export function changeLevelOf(deps: LevelDeps, sessionId: string, change: () => 
     }
     reclampSessionCeilingForLiveGlobal(sink, engine, policy, id, { allowRestoreToCeiling: true });
   }
+}
+
+/**
+ * Gives a chat with a level of its own the one that was picked in it. False for every other chat, for which the general
+ * level counts, and for one a channel writes in: that one runs at the general level up to the one of its channel.
+ */
+export function pickLevelIn(deps: LevelDeps, sessionId: string, picked: Required<OwnLevel>): boolean {
+  const { sink, engine } = deps;
+  const session = sink.getSession(sessionId);
+  const own = engine.getSessionOverrides(sessionId);
+  if (session?.autonomyLevel === undefined || session.status === 'closed' || own?.turnInputParty?.party === 'other') return false;
+  changeLevelOf(deps, sessionId, () => {
+    engine.setSessionOverrides(sessionId, { ...own, ...picked });
+    deleteSessionCeiling(sink, sessionId);
+  });
+  return true;
 }

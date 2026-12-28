@@ -2,7 +2,7 @@
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { isFailedFiring, triggerFiringNote, triggerFiringText, type ListedTrigger, type TriggerFiring } from '@goodvibes/contracts/triggers';
-import { isRead, useListReading } from '../lib/readings.ts';
+import { isRead, isUpToDate, useListReading } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
@@ -29,7 +29,7 @@ function TriggerHistory({ client, isConnected, trigger: { id }, changes }: Shown
   return (
     <>
       <ReadingLine reading={reading} what="What it did" onLoad={() => void load()} />
-      {isRead(reading) && (
+      {(firings.total === 0 ? isUpToDate(reading) : isRead(reading)) && (
         <div className="gv-muted" style={{ fontSize: 12 }}>{firings.total === 0 ? 'It has not run yet.' : firings.total === 1 ? '1 run' : `${firings.total} runs`}</div>
       )}
       <div className="gv-long-list" style={{ maxHeight: 360 }}>

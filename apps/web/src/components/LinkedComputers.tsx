@@ -7,7 +7,7 @@ import {
 import type { PermissionMode } from '@goodvibes/contracts';
 import { OwnChanges } from '../lib/own-changes.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useTypedPlace } from '../lib/typed-place.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
@@ -151,7 +151,7 @@ export function LinkedComputers({ client, call, isConnected, changes, onNotify }
       <div className="gv-card">
         <strong>Linked Computers{countOf(links.length)}</strong>
         <ReadingLine reading={reading} what="The links to other computers" onLoad={() => load({ isByPerson: true })} />
-        {isRead(reading) && links.length === 0 && <div className="gv-muted" style={SMALL}>None is linked yet.</div>}
+        {isUpToDate(reading) && links.length === 0 && <div className="gv-muted" style={SMALL}>None is linked yet.</div>}
         {[...links, ...entering.filter((link) => reading?.isShown && !isLinked(link))].sort((one, other) => other.createdAt - one.createdAt).map((link) => {
           const isEnded = !isLinked(link);
           return (

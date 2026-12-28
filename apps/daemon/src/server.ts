@@ -170,7 +170,7 @@ import {
   createEmptyCleanupRefs,
 } from './daemon-shutdown.ts';
 import { NoRoomForCopyError } from './database-backup.ts';
-import { FailedModules } from './failed-modules.ts';
+import { FailedModules, whyMissing } from './failed-modules.ts';
 import { FinishedTurns } from './finished-turns.ts';
 import { forgeAddresses } from './forge-addresses.ts';
 import { goBack, leaveEntryToVersionBefore } from './going-back.ts';
@@ -736,7 +736,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const tools = new ToolRegistry((sessionId) => projectFolderOf(sink, sessionId), (sessionId) => sessionFolder(sessionId, dataDir));
     const registeredOutboxKinds = new Set<string>();
     const registeredModuleHttpRoutes = new Set<string>();
-    const registry = new ModuleRegistry(sink, {
+    const registry: ModuleRegistry = new ModuleRegistry(sink, {
       toolBridge: {
         hasTool: (name) => tools.get(name) !== undefined,
         registerTool: (tool) => tools.registerModuleTool({ ...tool, execute: (input, ctx) => secrets.following(() => tool.execute(input, ctx)) }),
@@ -774,6 +774,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         const named = list === 'machines' ? { ...event, computerName: sink.computerName() } : event;
         cleanupRefs.auth?.broadcastCustomEvent((principal) => (mayKnowComputer(principal) ? named : event));
       },
+      whyMissing: (method) => whyMissing(method, optInMap.values(), failedBootModules, (id) => registry.has(id)),
     });
     cleanupRefs.registry = registry;
 

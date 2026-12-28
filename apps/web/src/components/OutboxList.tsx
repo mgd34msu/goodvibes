@@ -16,7 +16,7 @@ import {
   type OutboxRow,
 } from '@goodvibes/client-runtime/outbox';
 import { useFollowing } from '../lib/following.ts';
-import { isRead, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -77,7 +77,7 @@ export function OutboxList({ list, changes, client, call, isConnected, nameOfCha
     <div className="gv-card" data-testid={`outbox-${list}`}>
       <strong>{title}{page.total > 0 ? ` (${page.total})` : ''}</strong>
       <ReadingLine reading={reading} what={what} onLoad={() => void load({ isByPerson: true })} />
-      {isRead(reading) && page.rows.length === 0 && !page.nextCursor && <div className="gv-muted" style={SMALL}>{none}</div>}
+      {isUpToDate(reading) && page.rows.length === 0 && !page.nextCursor && <div className="gv-muted" style={SMALL}>{none}</div>}
       {page.rows.length > 0 && (
         <div className="gv-long-list">
           {page.rows.map((row) => {

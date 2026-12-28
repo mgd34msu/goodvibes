@@ -183,6 +183,8 @@ export interface ModuleRegistryBridges {
   readonly outboxBridge?: ModuleOutboxBridge | undefined;
   readonly httpRouteBridge?: ModuleHttpRouteBridge | undefined;
   readonly onListChanged?: ((list: ChangingList) => void) | undefined;
+  /** Why no module that runs has this method, when one that doesn't run has it. */
+  readonly whyMissing?: ((method: string) => string | undefined) | undefined;
   /** Does what a call asks for and comes back once the keys that it stored are in their file. */
   readonly untilKept?: (<T>(run: () => Promise<T>) => Promise<T>) | undefined;
 }
@@ -400,6 +402,9 @@ function normalizeHttpRouteRequiredScopes(
   return Object.freeze([...seen]);
 }
 
+/** Said to a call of a method that no module of this GoodVibes has, also none that is switched off. */
+const NOT_KNOWN_HERE = 'This GoodVibes can\'t do what was asked of it. It may be older than the app that asks.';
+
 function isModuleToolBridge(value: ModuleToolBridge | ModuleRegistryBridges): value is ModuleToolBridge {
   return 'registerTool' in value && typeof value.registerTool === 'function';
 }
@@ -422,6 +427,7 @@ export class ModuleRegistry {
   private readonly outboxBridge?: ModuleOutboxBridge | undefined;
   private readonly httpRouteBridge?: ModuleHttpRouteBridge | undefined;
   private readonly onListChanged?: ((list: ChangingList) => void) | undefined;
+  private readonly whyMissing?: ((method: string) => string | undefined) | undefined;
   private readonly untilKept?: ModuleRegistryBridges['untilKept'];
   private readonly listNotices = new Map<ChangingList, ChangeNotice>();
 
@@ -444,6 +450,7 @@ export class ModuleRegistry {
       this.outboxBridge = toolBridgeOrBridges.outboxBridge;
       this.httpRouteBridge = toolBridgeOrBridges.httpRouteBridge;
       this.onListChanged = toolBridgeOrBridges.onListChanged;
+      this.whyMissing = toolBridgeOrBridges.whyMissing;
       this.untilKept = toolBridgeOrBridges.untilKept;
     } else {
       this.toolBridge = toolBridgeOrBridges;
@@ -753,6 +760,7 @@ export class ModuleRegistry {
         });
         this.modules.set(id, mod);
         this.moduleCleanups.set(id, cleanup);
+        this.listChanged('modules');
       } catch (err) {
         cleanup();
         throw err;
@@ -789,6 +797,8 @@ export class ModuleRegistry {
         this.moduleCleanups.delete(moduleId);
         this.modules.delete(moduleId);
         cleanup?.();
+        // It can tell nothing itself any more.
+        this.listChanged('modules');
         didUnregister = true;
         if (mod.dispose) await mod.dispose();
       } finally {
@@ -943,7 +953,7 @@ export class ModuleRegistry {
   ): Promise<RpcOutcome> {
     const reg = this.rpcMethods.get(method);
     if (!reg) {
-      return { ok: false, code: 'METHOD_NOT_FOUND', message: `Unknown RPC method: ${method}`, status: 404 };
+      return { ok: false, code: 'METHOD_NOT_FOUND', message: this.whyMissing?.(method) ?? NOT_KNOWN_HERE, status: 404 };
     }
     if (authorize) {
       const deniedMsg = authorize(reg.method, reg.riskClass);

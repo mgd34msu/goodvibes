@@ -25,7 +25,7 @@ import {
 import type { DriverId, ProjectRecord, RoomRecord } from '@goodvibes/contracts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
-import { isRead, useListReading, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useListReading, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { Field } from './FormField.tsx';
@@ -91,7 +91,7 @@ export function Rooms(props: RoomsProps) {
         <strong className="gv-row"><Users size={13} /> Rooms{list.total > 0 ? ` (${list.total})` : ''}</strong>
         <div className="gv-muted" style={SMALL}>{ABOUT_ROOMS}</div>
         <ReadingLine reading={reading} what="The rooms" onLoad={() => void load()} />
-        {isRead(reading) && list.total === 0 && <div className="gv-muted" style={SMALL}>There is no room yet.</div>}
+        {isUpToDate(reading) && list.total === 0 && <div className="gv-muted" style={SMALL}>There is no room yet.</div>}
         {list.items.length > 0 && (
           <div className="gv-long-list" style={{ maxHeight: 180, gap: 4 }}>
             {list.items.map((room) => (
@@ -213,7 +213,7 @@ function Room({ client, call, isConnected, changes, projects, drivers, onSelectS
           )}
           <Field label="Message">
             <textarea
-              className="gv-input gv-grows"
+              className="gv-input"
               rows={Math.max(2, text.split('\n', MOST_ROWS).length)}
               placeholder={agents[0] ? `@${agents[0].displayName} …` : ''}
               value={text}

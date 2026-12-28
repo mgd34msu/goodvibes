@@ -1,5 +1,7 @@
 /** What stands behind some of the switches in Settings and Setup. */
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { isSwitchedOn } from '@goodvibes/contracts/failed-modules';
+import type { TuiSessionState } from './tui-state.ts';
 
 /** The question before YOLO. */
 export const YOLO_QUESTION = 'Enable YOLO? Only what may never run is still refused, and you are asked about purchases.';
@@ -22,6 +24,31 @@ export interface ListedModule {
 
 export function isModuleSwitchOn(settingKey: string, modules: readonly ListedModule[] | undefined): boolean {
   return modules?.some((m) => m.id === moduleBehind(settingKey) && m.enabled) ?? false;
+}
+
+/** The open list of the modules, and the switches in Settings, show what was switched elsewhere. */
+export async function followModuleSwitches(tui: TuiSessionState, renderNow: () => void): Promise<void> {
+  const screen = tui.activeWorkspaceModal;
+  if (screen?.kind !== 'modules' && screen?.kind !== 'settings') return;
+  const { modules } = await tui.client.call<{ modules: ReadonlyArray<{ id: string; enabled: boolean; builtIn?: boolean; bootError?: string }> }>('modules.list', {});
+  if (tui.closed || tui.activeWorkspaceModal !== screen) return;
+  if (screen.kind === 'modules') {
+    const now = new Map(modules.map((module) => [module.id, module]));
+    screen.modules = screen.modules.map((shown) => {
+      const listed = now.get(shown.id);
+      return listed ? { ...shown, enabled: isSwitchedOn(listed), bootError: listed.bootError } : shown;
+    });
+  } else {
+    const optional = modules.filter(({ builtIn }) => !builtIn);
+    screen.modulesEnabled = optional.filter(({ enabled }) => enabled).length;
+    screen.modulesTotal = optional.length;
+    screen.entries = screen.entries.map((entry) => {
+      if (entry.id === 'open:modules') return { ...entry, value: `${screen.modulesEnabled} of ${screen.modulesTotal} on` };
+      if (entry.isNotRead || entry.settingKey === undefined || !moduleBehind(entry.settingKey)) return entry;
+      return { ...entry, value: isModuleSwitchOn(entry.settingKey, modules) ? 'on' : 'off' };
+    });
+  }
+  renderNow();
 }
 
 export async function setModuleSwitch(client: GoodVibesClient, settingKey: string, enabled: boolean): Promise<void> {

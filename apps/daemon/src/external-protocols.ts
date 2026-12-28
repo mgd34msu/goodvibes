@@ -340,7 +340,7 @@ export class ExternalProtocolsHandler {
     if (sink.getSession(run.sessionId)?.status !== 'idle' || sink.listQueued(run.sessionId).length > 0) return;
     const { id } = execution.suspendSessionTurn({
       sessionId: run.sessionId,
-      reason: wait.signalName ? `Waiting for signal "${wait.signalName}"` : 'Durable scheduled wakeup',
+      reason: 'another program sent a message for later',
       ...(wait.wakeAt !== undefined ? { wakeAt: wait.wakeAt } : {}),
       ...(wait.signalName ? { signalName: wait.signalName } : {}),
       payload: { runId: run.id, ...(wait.prompt ? { resumePrompt: wait.prompt } : {}) },

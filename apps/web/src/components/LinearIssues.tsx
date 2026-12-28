@@ -4,7 +4,7 @@ import { createLinearIssue, LINEAR_SIGN_IN, linearTeamOf, readLinearIssues, type
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { takenOut, useKeptForm, useSending } from '../lib/kept-form.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
 import { useReturns } from '../lib/use-project-remotes.ts';
@@ -104,7 +104,7 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
         >
           <strong>New Issue on Linear</strong>
           {!isSignInNeeded && <ReadingLine reading={teamsReading} what="The teams" onLoad={() => void loadTeams({ isByPerson: true })} />}
-          {isRead(teamsReading) && teams.length === 0 && <div className="gv-muted">Linear shows no team for this key.</div>}
+          {isUpToDate(teamsReading) && teams.length === 0 && <div className="gv-muted">Linear shows no team for this key.</div>}
           {teams.length > 1 && (
             <select className="gv-select" aria-label="Team of the new issue" value={team?.id ?? ''}onChange={(event) => type(() => ({ team: event.target.value }))}>
               <option value="">Choose the team of the new issue</option>

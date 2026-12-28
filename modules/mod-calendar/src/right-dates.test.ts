@@ -36,7 +36,7 @@ describe('calendar dates', () => {
     await store.importIcs(icsOf(['UID:a', 'SUMMARY:Holiday', 'DTSTART;VALUE=DATE:20270103', 'DTEND;VALUE=DATE:20270104']), 'imported', true);
     const { ics: exported } = await store.exportIcs('2027-01-01T00:00:00Z', '2027-02-01T00:00:00Z');
     const again = new CalendarStore(new Database(':memory:'));
-    await again.importIcs(exported, 'imported', true);
+    await again.importIcs(String(exported), 'imported', true);
     // Midnight to midnight on January 2, 3 and 4 in each zone.
     for (const [zone, offset] of [['America/Los_Angeles', '-08:00'], ['Europe/Berlin', '+01:00'], ['Pacific/Auckland', '+13:00']] as const) {
       for (const calendar of [store, again]) {

@@ -27,6 +27,7 @@ import {
   isRestrictedHost,
   MAX_LIST_CURSOR_CHARS,
   readBoundedJsonStrict,
+  readNeededJson,
   requestFromService,
   resolveSafeServiceDestination,
   serviceRefusal,
@@ -176,7 +177,9 @@ export class JiraTrackerService {
     return isOwn;
   }
 
-  private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown; readonly onlyReads?: boolean }): Promise<T> {
+  private async request<T>(path: string, init?: {
+    readonly method?: string; readonly body?: unknown; readonly onlyReads?: boolean; readonly mayBeEmpty?: boolean;
+  }): Promise<T> {
     const { address, authHeader, secrets } = this.access();
     try {
       const dest = await this.resolveDestination(address);
@@ -212,7 +215,8 @@ export class JiraTrackerService {
         await resp.body?.cancel().catch(() => {});
         return {} as T;
       }
-      return await readBoundedJsonStrict(resp, MAX_JIRA_RESPONSE_BYTES, 'Jira') as T;
+      const read = init?.mayBeEmpty ? readBoundedJsonStrict : readNeededJson;
+      return await read(resp, MAX_JIRA_RESPONSE_BYTES, 'Jira') as T;
     } catch (err) {
       if (err instanceof RefusedError) throw err;
       throw new Error(redactKnownValues(whyServiceFailed(err, init?.method === 'POST' && !init.onlyReads), secrets));
@@ -401,6 +405,7 @@ export class JiraTrackerService {
     await this.request(path, {
       method: 'POST',
       body: { transition: { id: transitionId } },
+      mayBeEmpty: true,
     });
     return { transitioned: true, issueKey };
   }

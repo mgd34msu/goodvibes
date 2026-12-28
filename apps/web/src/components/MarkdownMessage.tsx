@@ -3,11 +3,12 @@ import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform 
 import remarkGfm from 'remark-gfm';
 import { Image as ImageIcon } from 'lucide-react';
 import { codeFence, endsCode, type CodeFence } from '@goodvibes/contracts/code-fence';
-import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import { LateParts, type LatePart } from '../lib/late-parts.tsx';
 import { markdownParts, withDefinitions, type MarkdownPart, type MarkdownParts } from '../lib/markdown-parts.ts';
+import { withoutNames } from '../lib/named-files.ts';
 import { CODE_LINE_PX, HighlightedCodeBlock } from '../lib/syntax.tsx';
+import { WebLink } from './WebLink.tsx';
 
 const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=\s]+$/i;
 const SAFE_ATTACHMENT_IMAGE_MIME_RE = /^image\/(?:png|jpeg|jpg|gif|webp|avif|bmp)$/i;
@@ -87,8 +88,8 @@ export function classifyMarkdownImageSource(
  * Strictly allowlist `<a href>` targets in rendered Markdown:
  * ONLY clean `http:` / `https:` URLs with a hostname and no embedded credentials.
  * Rejects `javascript:`, `data:`, `vbscript:`, `file:`, `mailto:`, `tel:`,
- * `#pair=...` fragments, relative paths, and `//` protocol-relative URLs so
- * middle-click or "Open link in new tab" can never bypass `openExternalUrl`.
+ * `#pair=...` fragments, relative paths, and `//` protocol-relative URLs, however
+ * the link is opened.
  */
 export function sanitizeMarkdownHref(rawHref: string | undefined): string | null {
   if (typeof rawHref !== 'string') return null;
@@ -227,19 +228,7 @@ const MARKDOWN_COMPONENTS: Components = {
         </span>
       );
     }
-    return (
-      <a
-        href={safeHref}
-        target="_blank"
-        rel="noopener noreferrer"
-        onClick={(e) => {
-          e.preventDefault();
-          void openExternalUrl(safeHref);
-        }}
-      >
-        {children}
-      </a>
-    );
+    return <WebLink href={safeHref}>{children}</WebLink>;
   },
   img({ src, alt }) {
     return <MarkdownImage src={typeof src === 'string' ? src : undefined} alt={alt} />;
@@ -267,19 +256,21 @@ const MemoMarkdownBlock = memo(function MemoMarkdownBlock(props: {
   readonly live: boolean;
   readonly deferHighlight: boolean;
   readonly firstNumber?: number | undefined;
+  readonly names?: ReadonlySet<string> | undefined;
 }) {
   const mode = useMemo<MarkdownRenderMode>(
     () => ({ live: props.live, deferHighlight: props.deferHighlight, firstNumber: props.firstNumber }),
     [props.live, props.deferHighlight, props.firstNumber],
   );
+  const read = props.names && withoutNames(props.content, props.names);
   return (
     <LiveMarkdownContext.Provider value={mode}>
       <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
+        remarkPlugins={read ? [...REMARK_PLUGINS, read.putBack] : REMARK_PLUGINS}
         components={MARKDOWN_COMPONENTS}
         urlTransform={markdownUrlTransform}
       >
-        {props.content}
+        {read?.text ?? props.content}
       </ReactMarkdown>
     </LiveMarkdownContext.Provider>
   );
@@ -320,10 +311,11 @@ function heightOf(part: MarkdownPart): number {
 }
 
 /** One of the parts of a very long text. */
-const LongMarkdownPart = memo(function LongMarkdownPart({ part, all, isWritten }: {
+const LongMarkdownPart = memo(function LongMarkdownPart({ part, all, isWritten, names }: {
   readonly part: MarkdownPart;
   readonly all: MarkdownParts;
   readonly isWritten: boolean;
+  readonly names: ReadonlySet<string> | undefined;
 }) {
   const text = useMemo(() => withDefinitions(part, all.definitions), [part, all.definitions]);
   if (part.language !== undefined) {
@@ -331,16 +323,18 @@ const LongMarkdownPart = memo(function LongMarkdownPart({ part, all, isWritten }
   }
   return isWritten && part.firstNumber === undefined
     ? <GrowingMarkdown content={text} />
-    : <MemoMarkdownBlock content={text} live={isWritten} deferHighlight={isWritten} firstNumber={part.firstNumber} />;
-}, (before, now) => before.part === now.part && before.isWritten === now.isWritten
+    : <MemoMarkdownBlock content={text} live={isWritten} deferHighlight={isWritten} firstNumber={part.firstNumber} names={names} />;
+}, (before, now) => before.part === now.part && before.isWritten === now.isWritten && before.names === now.names
   && (before.all.definitions === now.all.definitions || (before.all.definitions.size === 0 && now.all.definitions.size === 0)));
 
 /** Shorter texts are never drawn in parts. */
 const SHORT_CHARS = 10_000;
 
-export const MarkdownMessage = memo(function MarkdownMessage({ content, streaming: isWritten = false }: {
+export const MarkdownMessage = memo(function MarkdownMessage({ content, streaming: isWritten = false, names }: {
   readonly content: string;
   readonly streaming?: boolean | undefined;
+  /** For what a person wrote: the files that went with it, which are named in it with an `@`. */
+  readonly names?: ReadonlySet<string> | undefined;
 }) {
   const before = useRef<MarkdownParts>(undefined);
   const all = useMemo(() => (content.length > SHORT_CHARS ? markdownParts(content, before.current) : undefined), [content]);
@@ -351,11 +345,11 @@ export const MarkdownMessage = memo(function MarkdownMessage({ content, streamin
       text: part.text,
       height: heightOf(part),
       goesOn: part.goesOn,
-      content: <LongMarkdownPart part={part} all={all} isWritten={isWritten && i === all.parts.length - 1} />,
+      content: <LongMarkdownPart part={part} all={all} isWritten={isWritten && i === all.parts.length - 1} names={names} />,
     }))
-    : undefined), [all, isWritten]);
+    : undefined), [all, isWritten, names]);
   if (late) return <LateParts parts={late} isGrowing={isWritten} />;
-  return isWritten ? <GrowingMarkdown content={content} /> : <MemoMarkdownBlock content={content} live={false} deferHighlight={false} />;
+  return isWritten ? <GrowingMarkdown content={content} /> : <MemoMarkdownBlock content={content} live={false} deferHighlight={false} names={names} />;
 });
 
 /** A text that is still being written: what is finished of it isn't read again with every word. */

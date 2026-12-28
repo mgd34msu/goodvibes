@@ -1,6 +1,8 @@
 /** Why a channel's service did not take a message, or gave none, in a plain sentence and with the service's own words. */
 import { firstChars } from '@goodvibes/contracts';
-import { NoAnswerError, readBoundedTextStream, UnreadableAnswerError, wasNeverSent, type ResolvedDestination } from '@goodvibes/sandbox';
+import {
+  jsonOfNeededAnswer, NoAnswerError, readBoundedTextStream, readFittingText, UnreadableAnswerError, wasNeverSent, type ResolvedDestination,
+} from '@goodvibes/sandbox';
 
 export type Reason = 'token' | 'address' | 'forbidden' | 'tooMany' | 'tooLong' | 'fault';
 
@@ -16,7 +18,11 @@ export interface Refusal {
 const BODY_BYTES = 16 * 1024;
 const WORDS_CHARS = 200;
 
-export const KIND_NAMES: Readonly<Record<string, string>> = {
+/** The JSON a service answered with. Why it can't be read is a sentence for the Channels screen. */
+export const jsonFrom = async (service: string, resp: Response): Promise<unknown> =>
+  jsonOfNeededAnswer(await readFittingText(resp, `The answer of ${service}`), service);
+
+export const KIND_NAMES:Readonly<Record<string, string>> = {
   telegram: 'Telegram',
   slack: 'Slack',
   discord: 'Discord',

@@ -59,6 +59,7 @@ import { typedHostText } from './modal-keys/hosts.ts';
 import { wrapLines } from './surface-kit.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
 import { cursorIn, cursorKey } from './typed-line.ts';
+import { TREE_KEYS_HINT } from './work-tree.ts';
 import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
 import {
   blockStarts,
@@ -815,7 +816,7 @@ function drawFrame(s: TuiSessionState): void {
 
   const [askedByPlugin, ...askedLater] = pluginQuestions(s);
   const effectiveStatusMessage =
-    s.statusMessage
+    (s.statusMessage === TREE_KEYS_HINT && !s.workTreeFocus.isFocused() ? undefined : s.statusMessage)
     ?? (askedByPlugin
       ? `The plugin ${sanitizeDisplayText(askedByPlugin.pluginId)} waits for your answer${askedLater.length > 0 ? `, and ${askedLater.length} more` : ''}: ${firstChars(sanitizeDisplayText(askedByPlugin.prompt), 80)}`
       : undefined);

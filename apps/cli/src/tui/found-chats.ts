@@ -48,13 +48,28 @@ export const chatScreens = ({ rights }: Pick<ClientRuntimeState, 'rights'>, isOv
 /** Shows in the open list what was made, renamed, moved up or deleted since. The selection stays on its session. */
 export function followSessions(tui: Pick<TuiSessionState, 'activeWorkspaceModal' | 'deps'>, now: Known, before: Known): void {
   const wm = tui.activeWorkspaceModal;
-  if (wm?.kind !== 'sessions' || (now.sessions === before.sessions && now.rights === before.rights)) return;
+  if (wm?.kind === 'sessions' && (now.sessions !== before.sessions || now.rights !== before.rights)) showNow(tui, wm, now);
+}
+
+function showNow(tui: Pick<TuiSessionState, 'deps'>, wm: SessionsModal, now: Known): void {
   const selected = rowId(listRows(wm)[wm.selectedIndex]);
   wm.sessions = sessionEntries(now);
   wm.screens = chatScreens(now, tui.deps.sshActive === true);
   const rows = listRows(wm);
   const at = rows.findIndex((row) => rowId(row) === selected);
   wm.selectedIndex = at >= 0 ? at : Math.max(0, Math.min(wm.selectedIndex, rows.length - 1));
+}
+
+/** Goes back to the list from the page of a chat. */
+export function showListAgain(tui: TuiSessionState, actions: Actions, wm: SessionsModal): void {
+  showNow(tui, wm, tui.client.getState());
+  tui.activeWorkspaceModal = wm;
+  // Its search was ended when the page came up.
+  if (wm.query.trim()) {
+    wm.found = undefined;
+    searchMessages(tui, actions, wm);
+  }
+  actions.renderNow();
 }
 
 export type ListRow = SessionModalEntry | ChatScreen;

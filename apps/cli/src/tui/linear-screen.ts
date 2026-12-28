@@ -55,6 +55,8 @@ class LinearScreen extends PagesScreen<Page> {
 
   begin(): void {
     this.show();
+    // The list has asked for its first page already.
+    this.asks(MODULE);
     this.readTeams();
     void readNamesInEnvironment(this.call).then((names) => this.keepingRows(() => { this.inEnvironment = names; }));
   }

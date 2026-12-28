@@ -31,6 +31,7 @@ function openList({ activeWorkspaceModal: open }: TuiSessionState): InspectorMod
 function hasChanged(kind: ResourceInspectorModalKind, sessionId: string, now: ClientRuntimeState, before: ClientRuntimeState): boolean {
   if (kind === 'checkpoints') return now.checkpointsBySession[sessionId] !== before.checkpointsBySession[sessionId];
   const changes = CHANGES[kind];
+  if ((changes || kind === 'browser') && now.listChanges?.modules !== before.listChanges?.modules) return true;
   return changes !== undefined && now.listChanges?.[changes] !== before.listChanges?.[changes];
 }
 

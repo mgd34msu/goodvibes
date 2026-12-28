@@ -1,5 +1,6 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { chooseReasoningEffort, isRefused, newIdempotencyKey, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { flushSync } from 'react-dom';
+import { chooseReasoningEffort, deleteChatText, isRefused, newIdempotencyKey, replyToStop, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningChoice, SessionRecord } from '@goodvibes/contracts';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
 import { NOTHING_SHOWN, PLUGIN_QUESTION_IS_OVER } from '@goodvibes/contracts/plugin-screen';
@@ -24,7 +25,6 @@ import { lazy, loadPart, whenIdle } from './lib/lazy-part.ts';
 import { hasOpenModal } from './lib/modal-stack-state.ts';
 import type { Renamed } from './lib/new-names.ts';
 import { messageField } from './lib/notice-place.ts';
-import { dropBegunLetter, noteShortcut } from './lib/one-press.ts';
 import { OpenImport } from './lib/open-import.ts';
 import { chatBefore, forgetPlace, goOnFor, keepChat, pageBefore, placeBefore, usePlaceState } from './lib/page-place.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from './lib/permission-mode-guard.ts';
@@ -40,6 +40,7 @@ import {
 import type { ShareRedeemSuccess } from './lib/share-redeem.ts';
 import { sayWhatIsShown } from './lib/shown-here.ts';
 import { isStepUpCancelledError } from './lib/step-up-rpc.ts';
+import { typeAhead } from './lib/type-ahead.ts';
 import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WayIn, type WorkSubTab } from './lib/work-deeplink.ts';
 import { AppTopbar } from './app/AppTopbar.tsx';
 import { ArtifactsPanelBridge, ClientStateBridge } from './app/ClientStoreBridge.tsx';
@@ -476,6 +477,7 @@ export function App() {
   const isEverythingHere = mayDoEverything(rights);
   const destination = hasDestination(rights, wantedDestination) ? wantedDestination : 'chat';
   const lastError = useLastError(clientStore);
+  const addressRefusal = useClientStore(clientStore, (state) => state.addressRefusal);
   const sessions = useSessionList(clientStore);
   const projects = useProjectList(clientStore);
   const approvals = usePendingApprovals(clientStore);
@@ -1023,17 +1025,25 @@ export function App() {
     const now = placeRef.current;
     if (now.activeSessionId !== askedAt.activeSessionId && now.activeSessionId !== id) return false;
     recentlyCreatedSessionRef.current = { id, hostEpoch: hostEpochRef.current };
-    setActiveSessionId(id);
-    if (now.destination !== askedAt.destination) return false;
-    navigate('chat');
-    return true;
+    const isShown = now.destination === askedAt.destination;
+    flushSync(() => {
+      setActiveSessionId(id);
+      if (isShown) navigate('chat');
+    });
+    return isShown;
   }, [navigate]);
 
-  const handleNewChat = useCallback(async (): Promise<void> => {
+  /** @param hasBegunSign see `typeAhead` */
+  const handleNewChat = useCallback(async (hasBegunSign = false): Promise<void> => {
     const client = clientRef.current;
     if (!client) return;
     const reqEpoch = hostEpochRef.current;
     const askedAt = placeRef.current;
+    const sentAt = performance.now();
+    const service = client.getState().serviceId;
+    const endTyping = typeAhead(hasBegunSign);
+    let madeId: string | undefined;
+    let isShown = false;
     try {
       let projectId = activeProject?.id;
       if (!projectId) {
@@ -1046,13 +1056,20 @@ export function App() {
         title: 'New chat',
         driverId: defaultDriver,
       }, { idempotencyKey: newIdempotencyKey() });
+      madeId = created.id;
       if (hostEpochRef.current !== reqEpoch || clientRef.current !== client) return;
       setFreshSessionId(created.id);
-      openMadeChat(created.id, askedAt);
+      isShown = openMadeChat(created.id, askedAt);
     } catch (err) {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
+    } finally {
+      const text = await endTyping(isShown);
+      if (text) {
+        const { putInBox } = await loadPart(() => import('./lib/drafts.ts'));
+        putInBox(madeId ?? askedAt.activeSessionId, activeEnvId, service, { text, failure: undefined, sentAt });
+      }
     }
-  }, [activeProject?.id, callWithStepUp, notify, defaultDriver, openMadeChat]);
+  }, [activeEnvId, activeProject?.id, callWithStepUp, notify, defaultDriver, openMadeChat]);
 
   const handleForkSession = useCallback(async (sessionId: string): Promise<void> => {
     const reqEpoch = hostEpochRef.current;
@@ -1175,8 +1192,6 @@ export function App() {
       if (action !== 'ignore' && action !== 'escape') {
         e.preventDefault();
         shortcutKeyRef.current = e.code;
-        noteShortcut();
-        if (e.key === 'Dead') dropBegunLetter();
         if (e.repeat) return;
       }
       if (action === 'palette') {
@@ -1188,7 +1203,7 @@ export function App() {
         return;
       }
       if (action === 'new_chat') {
-        void handleNewChat();
+        void handleNewChat(e.key === 'Dead');
         return;
       }
       if (action === 'artifacts') {
@@ -1234,9 +1249,15 @@ export function App() {
         if (hasOpenModalInDom(document)) return;
         // A second stop ends the program at once, so a key that is held down stops only once.
         if (e.repeat || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || isInputMethodKey({ nativeEvent: e })) return;
+        // There the list of chats and the side panel lie over the reply.
+        if (isNarrowViewport && (sidebarOpen || inspectorOpen)) {
+          setSidebarOpen(false);
+          setInspectorOpen(false);
+          return;
+        }
         const isAnswering = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
         if (destination === 'chat' && isAnswering && activeSessionId) {
-          void callWithStepUp('turn.cancel', { sessionId: activeSessionId }).catch((err) => {
+          void callWithStepUp('turn.cancel', replyToStop(activeSessionId, activeSession?.activeTurnId)).catch((err) => {
             if (!isStepUpCancelledError(err)) notify(errMsg(err), 'error');
           });
         }
@@ -1244,7 +1265,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, openSettingsTab, paletteOpen, pluginQuestion, preservedWorktreeConfirm, settingsOpen, shareLink, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
+  }, [accountMenuOpen, activeSession?.activeTurnId, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, inspectorOpen, isNarrowViewport, notify, openSettingsTab, paletteOpen, pluginQuestion, preservedWorktreeConfirm, settingsOpen, shareLink, shortcutsOpen, sidebarOpen, signedOut, toggleInspector, toggleSidebar]);
 
   const paletteContext: AppPaletteContext = useMemo(() => ({
     rights,
@@ -1575,6 +1596,8 @@ export function App() {
             </div>
           )}
 
+          {addressRefusal && <div className="gv-banner-warn" role="alert" style={{ margin: '8px 16px' }}>{addressRefusal}</div>}
+
           {/* For a host of the desktop app its own line says why it is away */}
           {((connection !== 'connected' && !activeEnvId.startsWith(HOST_ENV)) || pendingPair !== null || blockedExternalNotice !== undefined || activeStepUpPrompt !== null) && (
             <Suspense fallback={null}>
@@ -1810,7 +1833,7 @@ export function App() {
           <ConfirmDialog
             open
             title="Delete This Chat?"
-            message="The chat and its checkpoints are deleted for good. Its worktree stays when it has uncommitted files or commits that aren't merged."
+            message={deleteChatText(sessions.find(({ id }) => id === confirmDeleteId)?.title ?? 'This chat')}
             confirmLabel="Delete"
             danger
             onCancel={() => setConfirmDeleteId(null)}

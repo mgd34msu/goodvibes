@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from 'react';
 import { isRefused, refusalOf, whyNotLoaded, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { RefusalCode } from '@goodvibes/contracts';
 import { askingInTurn, isPasskeyMissing, sayingAwaited, type Asker } from './asking-in-turn.ts';
+import { useSwitchings } from './client-store.ts';
 import { isRpcNotFound } from './rpc-helpers.ts';
 import { isStepUpCancelledError, isStepUpRequiredError, unwrapStepUpRawClient } from './step-up-rpc.ts';
 import { useIsShown, useOnChange } from './use-on-change.ts';
@@ -33,8 +34,11 @@ export type Readings = Readonly<Record<string, Reading | undefined>>;
 export const READ: Reading = { isShown: true };
 const READ_NOT_YET: Reading = { isShown: false };
 
-/** Whether it is known, so that "there is none" is true. */
+/** Whether it is known, as it was when it was read last. */
 export const isRead = (reading: Reading | undefined): boolean => reading?.isShown === true && reading.problem === undefined;
+
+/** The same, and nothing may have changed since, so that "there is none" is true. */
+export const isUpToDate = (reading: Reading | undefined): boolean => isRead(reading) && reading?.waits === undefined;
 
 /** How many there are, for a heading. Nothing for none, which may only mean that they are not read yet. */
 export const countOf = (total: number, more = ''): string => (total > 0 ? ` (${total}${more})` : '');
@@ -171,7 +175,10 @@ export function useReadings(client: GoodVibesClient | null): {
   };
 }
 
-/** Reads when a screen comes up or shows something else, and again whenever `changes` is another one or the connection is back. */
+/**
+ * Reads when a screen comes up or shows something else, and again whenever `changes` is another one, the connection is back,
+ * or a part of GoodVibes was switched on or off somewhere.
+ */
 export function useReadingByItself(
   client: GoodVibesClient | null,
   isConnected: boolean,
@@ -180,12 +187,13 @@ export function useReadingByItself(
   shown = '',
 ): void {
   const before = useRef({ client, changes, shown });
+  const switchings = useSwitchings();
   useEffect(() => {
     const isSame = before.current.client === client && before.current.shown === shown;
     const isChanged = isSame && before.current.changes !== changes;
     before.current = { client, changes, shown };
     if (isConnected) load({ isChanged });
-  }, [client, isConnected, changes, shown]);
+  }, [client, isConnected, changes, shown, switchings]);
 }
 
 /** Tells the page around a tab that the part it reads is switched off. */
@@ -208,7 +216,7 @@ export interface ListReading<T, A = undefined> {
   readonly load: (why?: WhyRead, start?: () => Promise<boolean>) => Promise<boolean>;
 }
 
-/** A list that is read when the screen comes up, and again whenever `changes` is another one or the connection is back. */
+/** A list that is read when the screen comes up, and again as with `useReadingByItself`. */
 export function useListReading<T extends { readonly id: string }, A = undefined>(
   client: GoodVibesClient | null,
   isConnected: boolean,
@@ -224,6 +232,7 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
 ): ListReading<T, A> {
   const [reading, setReading] = useState<Reading>();
   const isOnScreen = useIsShown();
+  const switchings = useSwitchings();
   const now = useRef({
     client,
     changes,
@@ -322,7 +331,7 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
     const isByPerson = now.isOpening;
     now.isOpening = false;
     void read({ isByPerson, isChanged });
-  }, [client, isConnected, changes]);
+  }, [client, isConnected, changes, switchings]);
 
   /** What is shown is known to be right, so a press at its end needs only what follows. */
   const isCurrent = reading?.problem === undefined && (reading?.waits === undefined || reading.waits === 'more');

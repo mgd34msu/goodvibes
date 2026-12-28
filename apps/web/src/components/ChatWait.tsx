@@ -1,16 +1,13 @@
 /** What a chat waits for, going on with it at once, and sending a signal by hand. */
 import { useState } from 'react';
 import { PauseCircle, Send } from 'lucide-react';
-import type { GoodVibesClient, ProgramRpcCall, SessionSignalSummary, SessionSuspensionSummary } from '@goodvibes/client-runtime';
+import { goOnNow, waitText, type GoodVibesClient, type ProgramRpcCall, type SessionSignalSummary, type SessionSuspensionSummary } from '@goodvibes/client-runtime';
 import type { SessionRecord } from '@goodvibes/contracts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { Fold } from './Fold.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
-
-/** Any name wakes a wait that names none. */
-const GO_ON = 'go-on';
 
 const SMALL = { fontSize: 12 } as const;
 
@@ -56,11 +53,9 @@ export function ChatWait({ client, call, isConnected, session, wait, lastSignal,
       {isWaiting ? (
         <div className="gv-banner-warn gv-row-between" style={{ ...SMALL, flexWrap: 'wrap' }}>
           <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-            This chat waits{wait?.reason ? `: ${wait.reason}` : '.'}
-            {wait?.signalName && ` It goes on with the signal "${wait.signalName}".`}
-            {wait?.wakeAt && ` It goes on by itself at ${new Date(wait.wakeAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}.`}
+            {waitText(wait ?? {})}
           </span>
-          <button type="button" className="gv-btn" disabled={isOff} onClick={() => void signal(wait?.signalName ?? GO_ON, {})}>Go on now</button>
+          <button type="button" className="gv-btn" disabled={isOff} onClick={() => void act(() => goOnNow(call, session.id, wait))}>Go on now</button>
         </div>
       ) : (
         <div className="gv-muted" style={SMALL}>This chat waits for nothing.</div>

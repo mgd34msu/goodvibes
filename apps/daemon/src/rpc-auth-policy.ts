@@ -146,6 +146,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'bookmarks.list': ADMIN_FORBIDDEN,
   'bookmarks.save': ADMIN_FORBIDDEN,
   'bookmarks.search': ADMIN_FORBIDDEN,
+  'bookmarks.update': ADMIN_FORBIDDEN,
   'browser.actRef': ADMIN_FORBIDDEN,
   'browser.assessSafety': ADMIN_FORBIDDEN,
   'browser.click': ADMIN_FORBIDDEN,

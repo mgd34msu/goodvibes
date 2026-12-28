@@ -38,6 +38,7 @@ import {
   type PluginPanelMetric,
   type PluginPanelProgress,
   type PluginPanelTab,
+  type VerifiedBundle,
 } from '@goodvibes/tools-core';
 import {
   buildPluginPackage,
@@ -915,9 +916,11 @@ export async function handlePluginSubcommand(input: {
           ? { kind: 'url', location: refLoc, sha256 }
           : { kind: 'file', location: resolve(cwd, refLoc), sha256 };
 
+      let arrived: VerifiedBundle | undefined;
       try {
-        const verified = await stoppable('the plugin', (stop) => fetchAndVerifyBundle(source, { stop, dnsLookupFn: input.dnsLookupFn }));
-        const unpacked = unpackBundleArchive(verified.bytes);
+        const verified = await stoppable('the plugin', (stop) => fetchAndVerifyBundle(source, { ecosystemDir, stop, dnsLookupFn: input.dnsLookupFn }));
+        arrived = verified;
+        const unpacked = unpackBundleArchive(verified);
         const qualifiedBundleId = `${unpacked.manifest.kind}:${unpacked.manifest.id}`;
         const allowlistRefusal = enforceThirdPartyPluginsAllowed(qualifiedBundleId);
         if (allowlistRefusal !== null) return allowlistRefusal;
@@ -951,6 +954,8 @@ export async function handlePluginSubcommand(input: {
       } catch (err) {
         const isPin = err instanceof BundlePinRefusal;
         return emitNotDone('Nothing was installed', err, isPin ? 'pin_refusal' : 'install_failed', isPin ? 2 : 1);
+      } finally {
+        arrived?.close();
       }
     }
 

@@ -19,6 +19,9 @@ export interface SwapNames {
 /** The folder with the files of the version that ran last, until a newer one has started (`ran-last.ts`). */
 export const keptName = (plugin: string): string => `.ran-last-${plugin}`;
 
+/** The new folders this process is in the middle of writing, by their names. */
+export const beingWritten = new Set<string>();
+
 /** What an installation calls its folders and its file. The plugin has its kind in front of its name. */
 export function swapNames(plugin: string, isKept = false): SwapNames {
   const mark = `.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
@@ -63,7 +66,7 @@ export function finishSwaps(ecosystemDir: string): void {
     // The same versions named no process.
     const [, kind, plugin, mark] = /^\.(staging|backup)-(.+?)(\.tmp\.\d+\.[0-9a-f]{12}|-[0-9a-f]{8}-[0-9a-f]{3})$/.exec(name)
       ?? /^\.(ran-last)-(.+?)(\.tmp\.\d+\.[0-9a-f]{12})?$/.exec(name) ?? [];
-    if (!plugin || (mark?.startsWith('.tmp.') && !isLeftBehind(left))) return;
+    if (!plugin || beingWritten.has(name) || (mark?.startsWith('.tmp.') && !isLeftBehind(left))) return;
     const isInstalled = existsSync(join(receipts, `${plugin}.json`));
     if (kind !== 'staging' && mark && isInstalled && !existsSync(join(bundles, plugin))) {
       renameSync(left, join(bundles, plugin));

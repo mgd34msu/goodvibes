@@ -5,14 +5,14 @@
  */
 import { existsSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
-import { removeTree } from '@goodvibes/sandbox';
+import { doInSteps, removeTree } from '@goodvibes/sandbox';
 import { keptName, swapNames } from './bundle-swap.ts';
 import type { BundleKind } from './bundles.ts';
 import { resolveConfinedInstallDir } from './confinement.ts';
 import {
-  capturePluginDirectorySnapshot,
   MAX_MANIFEST_BYTES,
   PluginTrustStore,
+  snapshotInSteps,
   type CapturedPluginDirectorySnapshot,
   type PluginTrustTier,
   type RanLastTrust,
@@ -61,18 +61,18 @@ export function forgetRan(places: PluginPlaces, kind: BundleKind, id: string): v
 }
 
 /** The version whose files were kept, when they are still those that ran. */
-export function keptVersion(
+export async function keptVersion(
   places: PluginPlaces,
   kind: BundleKind,
   id: string,
   mainFile: string,
   shouldCapture: (relPosix: string, size: number) => boolean,
-): KeptVersion | undefined {
+): Promise<KeptVersion | undefined> {
   const folder = resolveConfinedInstallDir(places.ecosystemDir, join(places.ecosystemDir, 'bundles', keptName(`${kind}-${id}`)));
   if (!folder) return undefined;
   const ran = new PluginTrustStore(places.trustStorePath).getTrust(id, kind)?.ranLast;
   try {
-    const snapshot = ran && capturePluginDirectorySnapshot(folder, mainFile, { maxFileBytes: MAX_MANIFEST_BYTES, shouldCapture });
+    const snapshot = ran && await doInSteps(snapshotInSteps(folder, mainFile, { maxFileBytes: MAX_MANIFEST_BYTES, shouldCapture }));
     if (snapshot && snapshot.aggregateDigest === ran.contentDigest) return { tier: ran.tier, snapshot };
   } catch {
     // They can't be read.

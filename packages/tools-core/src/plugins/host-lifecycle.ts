@@ -1,5 +1,6 @@
 import { firstChars } from '@goodvibes/contracts';
 import { doneOrAborted } from '@goodvibes/driver-core';
+import { doInSteps } from '@goodvibes/sandbox';
 import { isBundlePrivilegeDowngraded } from './bundle-activation.ts';
 import {
   createBundleCapabilityGuard,
@@ -104,13 +105,13 @@ import {
 } from './status-mappers.ts';
 import { leftOutLines } from './style-sheets.ts';
 import {
-  capturePluginDirectorySnapshot,
   checkMinRuntimeVersion,
   DEFAULT_PLUGIN_RUNTIME_VERSION,
   MAX_MANIFEST_BYTES,
   PluginTierRefusalError,
   PluginTrustStore,
   resolveEffectiveRuntimeTrustTier,
+  snapshotInSteps,
   type CapturedPluginDirectorySnapshot,
   type PluginTrustTier,
 } from './trust.ts';
@@ -334,8 +335,8 @@ function startOf(
 }
 
 /** The version that ran before GoodVibes started, when another one was installed over it since then and hasn't started yet. */
-function ranBefore(ctx: PluginHostLifecycleContext, id: string, root: string): VersionThatRan | undefined {
-  const kept = keptVersion(ctx, 'plugin', id, 'index.js', isManifestFile);
+async function ranBefore(ctx: PluginHostLifecycleContext, id: string, root: string): Promise<VersionThatRan | undefined> {
+  const kept = await keptVersion(ctx, 'plugin', id, 'index.js', isManifestFile);
   if (!kept) return undefined;
   const { snapshot, tier } = kept;
   const read = readBundleManifestFromSnapshot(snapshot);
@@ -598,16 +599,18 @@ export async function performPluginReload(
     // read when the plugin's own one reaches it, and must match its digest then.
     let snapshot: CapturedPluginDirectorySnapshot;
     try {
-      snapshot = capturePluginDirectorySnapshot(installDir, 'index.js', {
+      snapshot = await doInSteps(snapshotInSteps(installDir, 'index.js', {
         maxFileBytes: MAX_MANIFEST_BYTES,
         shouldCapture: isManifestFile,
-      });
+      }));
     } catch (err) {
       await stopPlugin(ctx, receipt.id);
       if (ctx.isDisposed()) break;
       setQuarantinedReceipt(receipt, filesNotRead(err));
       continue;
     }
+    if (ctx.isDisposed() || stop?.aborted) break;
+    if (isStopped(receipt)) continue;
 
     const manifestRead = readBundleManifestFromSnapshot(snapshot);
     if (!manifestRead.ok || manifestRead.manifest.id !== receipt.id) {
@@ -669,7 +672,8 @@ export async function performPluginReload(
     // with approved high-risk capabilities activate cleanly while 'limited' stays restricted.
     const plan = planBundleActivation(manifest, { trustTier: effectiveTier });
     if (!ctx.activePlugins.has(manifest.id) && !ctx.ranLast.has(manifest.id)) {
-      const kept = ranBefore(ctx, manifest.id, snapshot.rootRealpath);
+      const kept = await ranBefore(ctx, manifest.id, snapshot.rootRealpath);
+      if (ctx.isDisposed()) break;
       if (kept) ctx.ranLast.set(manifest.id, kept);
     }
     const isAsTrusted = (ctx.activePlugins.get(manifest.id) ?? ctx.ranLast.get(manifest.id))?.start.tier === effectiveTier;

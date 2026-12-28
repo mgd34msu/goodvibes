@@ -32,7 +32,6 @@ import { nearForms, pathFits, slashesOfCall, someFits, type FitSteps } from './r
 import { isBundleAllowedByPolicy, normalizeAllowedPluginsSet } from './status-mappers.ts';
 import { ToldMap } from './told-map.ts';
 import {
-  capturePluginDirectorySnapshot,
   checkMinRuntimeVersion,
   DEFAULT_PLUGIN_RUNTIME_VERSION,
   hasSnapshotFile,
@@ -42,6 +41,7 @@ import {
   readRegularFileNoFollow,
   readSnapshotFile,
   resolveEffectiveRuntimeTrustTier,
+  snapshotInSteps,
   type CapturedPluginDirectorySnapshot,
   type PluginTrustTier,
 } from './trust.ts';
@@ -1407,19 +1407,19 @@ export class BundleActivationLoader {
 
     const trustStore = new PluginTrustStore(this.places.trustStorePath);
 
+    const isUnloaded = (key: string, { id, name: displayName, kind, version }: (typeof installed)[number]): boolean => {
+      if (!this.unwanted?.has(key)) return false;
+      // One that still runs is ended by the unload itself.
+      if (!this.activeBundles.has(key)) {
+        this.statuses.set(key, unloaded(this.statuses.get(key) ?? { id, name: id, displayName, kind, version, trustTier: 'untrusted' }));
+      }
+      return true;
+    };
+
     for (const receipt of installed) {
       if (this.disposed) break;
       const key = bundleMapKey(receipt.kind, receipt.id);
-      if (!isMeant(key)) continue;
-      if (this.unwanted?.has(key)) {
-        // One that still runs is ended by the unload itself.
-        if (!this.activeBundles.has(key)) {
-          this.statuses.set(key, unloaded(this.statuses.get(key) ?? {
-            id: receipt.id, name: receipt.id, displayName: receipt.name, kind: receipt.kind, version: receipt.version, trustTier: 'untrusted',
-          }));
-        }
-        continue;
-      }
+      if (!isMeant(key) || isUnloaded(key, receipt)) continue;
 
       const { kind, id } = receipt;
       /** Ends the one that runs, and says in its row why this one can't. */
@@ -1446,11 +1446,13 @@ export class BundleActivationLoader {
 
       let snapshot: CapturedPluginDirectorySnapshot;
       try {
-        snapshot = capturePluginDirectorySnapshot(installDir, MAIN_FILES[kind], { maxFileBytes: MAX_MANIFEST_BYTES, shouldCapture: isReadOf(kind) });
+        snapshot = await doInSteps(snapshotInSteps(installDir, MAIN_FILES[kind], { maxFileBytes: MAX_MANIFEST_BYTES, shouldCapture: isReadOf(kind) }));
       } catch (err) {
         await turnAway(filesNotRead(err), receipt);
         continue;
       }
+      if (this.disposed) break;
+      if (isUnloaded(key, receipt)) continue;
 
       const manifestRead = readBundleManifestFromSnapshot(snapshot);
       if (!manifestRead.ok || manifestRead.manifest.id !== id || manifestRead.manifest.kind !== kind) {
@@ -1479,8 +1481,9 @@ export class BundleActivationLoader {
 
       const plan = planBundleActivation(manifest, { trustTier: effectiveTier });
       const root = snapshot.rootRealpath;
+      const kept = await this.ranBefore(kind, id, root);
+      if (this.disposed) break;
       const prior = this.activeBundles.get(key);
-      const kept = this.ranBefore(kind, id, root);
       // Since another one was installed over it, its files lie in the folder of the kept one.
       const last = kept && kept.bundle.installDir !== prior?.bundle.installDir ? kept : prior ?? this.ranLast.get(key);
       if (plan.quarantine.required) {
@@ -1529,8 +1532,8 @@ export class BundleActivationLoader {
   }
 
   /** The version that ran before GoodVibes started, when another one was installed over it since then and hasn't started yet. */
-  private ranBefore(kind: NonPluginBundleKind, id: string, root: string): ActiveBundleRecord | undefined {
-    const kept = keptVersion(this.places, kind, id, MAIN_FILES[kind], isReadOf(kind));
+  private async ranBefore(kind: NonPluginBundleKind, id: string, root: string): Promise<ActiveBundleRecord | undefined> {
+    const kept = await keptVersion(this.places, kind, id, MAIN_FILES[kind], isReadOf(kind));
     if (!kept) return undefined;
     const read = readBundleManifestFromSnapshot(kept.snapshot);
     if (!read.ok || !checkMinRuntimeVersion(this.runtimeVersion, read.manifest.minRuntimeVersion).ok) return undefined;

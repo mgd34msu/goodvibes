@@ -9,21 +9,19 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
-import { removeTreeSync } from '@goodvibes/sandbox';
+import { doAtOnce, removeTreeSync, type Steps } from '@goodvibes/sandbox';
+import { allOf, assertRoom, bytesInMemory, fileIn, whyNotWritten, writeFileInSteps, type BundleBytes, type BundleFile } from './bundle-archive.ts';
 import {
   isPluginCapability,
-  MAX_PLUGIN_BYTES,
-  MAX_PLUGIN_ENTRIES,
+  MAX_MANIFEST_BYTES,
   PLUGIN_NAME_RE,
-  pluginTooLarge,
   PluginTrustStore,
-  tooManyPluginFiles,
   readRegularFileNoFollow,
   type PluginCapability,
   type PluginTrustTier,
   resolveCapabilityManifest,
 } from './trust.ts';
-import { finishSwaps, keptName, swapNames } from './bundle-swap.ts';
+import { beingWritten, finishSwaps, keptName, swapNames } from './bundle-swap.ts';
 import type { PinnedBundleSource } from './signed-catalog.ts';
 export {
   computeEd25519SpkiFingerprint,
@@ -46,7 +44,7 @@ export {
  * runtime bundle capability guard, and governed marketplace index parser.
  */
 
-export { BundlePinRefusal, fetchAndVerifyBundle, isAddressForSsh, SHA256_HEX_RE } from './bundle-download.ts';
+export { BundlePinRefusal, fetchAndVerifyBundle, isAddressForSsh, SHA256_HEX_RE, type VerifiedBundle } from './bundle-download.ts';
 export { fetchCatalog, readCatalogFile } from './catalog-source.ts';
 
 export const RESERVED_GRANT_FILENAME = '.bundle-grant.json';
@@ -364,54 +362,59 @@ function normalizeAndCheckArchivePath(rawPath: string, isDir: boolean): string {
 
 export interface UnpackedBundle {
   readonly manifest: BundleManifestV1;
-  readonly files: ReadonlyMap<string, Uint8Array>;
+  /** They are read from the archive when they are needed. */
+  readonly files: ReadonlyMap<string, BundleFile>;
 }
+
+const NOT_A_BUNDLE = 'Bundle payload is neither a valid USTAR tar archive nor a bare goodvibes-bundle.json.';
+
+export const unpackBundleArchive = (archive: Uint8Array | BundleBytes): UnpackedBundle => doAtOnce(unpackInSteps(archive));
 
 /**
  * Unpack a USTAR tar bundle (or bare `goodvibes-bundle.json`) with fail-closed archive safety:
  * regular files + directories + safe PAX only; refuses symlinks, devices, `..`, absolute paths,
  * drive letters, backslashes, NUL bytes, duplicate entries, file/dir conflicts, and `.bundle-grant.json`.
  */
-export function unpackBundleArchive(bytes: Uint8Array): UnpackedBundle {
-  const isTar =
-    bytes.byteLength >= 512 &&
-    readTarString(bytes.subarray(0, 512), 257, 5) === 'ustar';
+export function* unpackInSteps(from: Uint8Array | BundleBytes): Steps<UnpackedBundle> {
+  const archive = from instanceof Uint8Array ? bytesInMemory(from) : from;
+  const isTar = archive.size >= 512 && readTarString(archive.read(0, 512), 257, 5) === 'ustar';
 
   if (!isTar) {
+    if (archive.size > MAX_MANIFEST_BYTES) throw new Error(NOT_A_BUNDLE);
     let parsed: unknown;
     try {
-      parsed = JSON.parse(new TextDecoder('utf-8').decode(bytes));
+      parsed = JSON.parse(new TextDecoder('utf-8').decode(archive.read(0, archive.size)));
     } catch {
-      throw new Error('Bundle payload is neither a valid USTAR tar archive nor a bare goodvibes-bundle.json.');
+      throw new Error(NOT_A_BUNDLE);
     }
     const validated = validateBundleManifest(parsed);
     if (!validated.ok) {
       throw new Error(`Invalid bundle manifest: ${validated.errors.join('; ')}`);
     }
-    const files = new Map<string, Uint8Array>([['goodvibes-bundle.json', bytes]]);
-    return { manifest: validated.manifest, files };
+    return { manifest: validated.manifest, files: new Map([['goodvibes-bundle.json', fileIn(archive, 0, archive.size)]]) };
   }
 
-  const files = new Map<string, Uint8Array>();
+  const files = new Map<string, BundleFile>();
   const dirs = new Set<string>();
   const filesLower = new Set<string>();
   const dirsLower = new Set<string>();
   let offset = 0;
   let nextPaxPath: string | undefined;
   let hasPendingPax = false;
-  let contentBytes = 0;
   let sawZeroEof = false;
 
-  while (offset + 512 <= bytes.byteLength) {
-    const header = bytes.subarray(offset, offset + 512);
+  while (offset + 512 <= archive.size) {
+    yield;
+    const header = archive.read(offset, 512);
     if (header.every((b) => b === 0)) {
       if (hasPendingPax) {
         throw new Error('Dangling PAX extended header before end-of-archive.');
       }
-      for (let i = offset + 512; i < bytes.byteLength; i += 1) {
-        if (bytes[i] !== 0) {
+      for (const piece of fileIn(archive, offset + 512, archive.size - offset - 512).pieces()) {
+        if (piece.some((byte) => byte !== 0)) {
           throw new Error('Refused trailing non-zero data after tar end-of-archive zero block.');
         }
+        yield;
       }
       sawZeroEof = true;
       break;
@@ -423,10 +426,9 @@ export function unpackBundleArchive(bytes: Uint8Array): UnpackedBundle {
     const size = readTarOctal(header, 124, 12);
     const dataStart = offset + 512;
     const dataEnd = dataStart + size;
-    if (dataEnd > bytes.byteLength) {
+    if (dataEnd > archive.size) {
       throw new Error('Truncated tar archive entry');
     }
-    const payload = bytes.subarray(dataStart, dataEnd);
     const paddedSize = Math.ceil(size / 512) * 512;
     offset = dataStart + paddedSize;
 
@@ -438,7 +440,9 @@ export function unpackBundleArchive(bytes: Uint8Array): UnpackedBundle {
             : 'Refused global PAX header following a pending local PAX header.',
         );
       }
-      const pax = parsePaxRecords(payload);
+      // It holds the name of one file.
+      if (size > MAX_MANIFEST_BYTES) throw new Error('Malformed PAX header record');
+      const pax = parsePaxRecords(archive.read(dataStart, size));
       if ('size' in pax || 'linkpath' in pax) {
         throw new Error('Refused PAX size/linkpath override in bundle archive.');
       }
@@ -467,10 +471,6 @@ export function unpackBundleArchive(bytes: Uint8Array): UnpackedBundle {
     const isDir = typeFlag === '5';
     const relPath = normalizeAndCheckArchivePath(rawName, isDir);
     if (!relPath) continue;
-    contentBytes += size;
-    if (contentBytes > MAX_PLUGIN_BYTES) throw pluginTooLarge(relPath, contentBytes);
-    // The installer adds one file.
-    if (files.size + dirs.size >= MAX_PLUGIN_ENTRIES) throw tooManyPluginFiles();
 
     // Check parent prefixes do not collide with existing files for BOTH directory and file entries
     // (including case-insensitive collisions for APFS/NTFS safety)
@@ -499,7 +499,7 @@ export function unpackBundleArchive(bytes: Uint8Array): UnpackedBundle {
       if (dirs.has(relPath) || dirsLower.has(relLower)) {
         throw new Error(`Archive directory/file conflict at "${relPath}"`);
       }
-      files.set(relPath, new Uint8Array(payload));
+      files.set(relPath, fileIn(archive, dataStart, size));
       filesLower.add(relLower);
     }
   }
@@ -507,17 +507,18 @@ export function unpackBundleArchive(bytes: Uint8Array): UnpackedBundle {
   if (hasPendingPax) {
     throw new Error('Dangling PAX extended header at end of bundle archive.');
   }
-  if (!sawZeroEof && offset !== bytes.byteLength) {
+  if (!sawZeroEof && offset !== archive.size) {
     throw new Error('Truncated tar archive or trailing unaligned data at end of bundle archive.');
   }
 
-  const manifestBytes = files.get('goodvibes-bundle.json');
-  if (!manifestBytes) {
+  const manifestFile = files.get('goodvibes-bundle.json');
+  if (!manifestFile) {
     throw new Error('Bundle archive missing required top-level "goodvibes-bundle.json".');
   }
   let manifestJson: unknown;
   try {
-    manifestJson = JSON.parse(new TextDecoder('utf-8').decode(manifestBytes));
+    if (manifestFile.size > MAX_MANIFEST_BYTES) throw new Error('No manifest is as large as that.');
+    manifestJson = JSON.parse(new TextDecoder('utf-8').decode(allOf(manifestFile)));
   } catch {
     throw new Error('Unparseable top-level "goodvibes-bundle.json".');
   }
@@ -579,13 +580,18 @@ function ensureConfinedRealDirectory(
 
 const trustFileBeside = (ecosystemDir: string): string => join(dirname(resolve(ecosystemDir)), 'plugin-trust.json');
 
-export function installVerifiedBundle(params: {
+export interface BundleInstallation {
   readonly unpacked: UnpackedBundle;
   readonly source: PinnedBundleSource;
   readonly sha256: string;
   readonly ecosystemDir: string;
   readonly trustTier?: PluginTrustTier | undefined;
-}): InstalledBundleReceipt {
+}
+
+export const installVerifiedBundle = (params: BundleInstallation): InstalledBundleReceipt => doAtOnce(installInSteps(params));
+
+/** Writes the files in steps, and then puts all of it in its place at once. */
+export function* installInSteps(params: BundleInstallation): Steps<InstalledBundleReceipt> {
   const plan = planBundleActivation(params.unpacked.manifest, { trustTier: params.trustTier });
   const m = params.unpacked.manifest;
   if (typeof m.id !== 'string' || !PLUGIN_NAME_RE.test(m.id) || typeof m.kind !== 'string' || !ALLOWED_BUNDLE_KINDS.has(m.kind)) {
@@ -594,15 +600,12 @@ export function installVerifiedBundle(params: {
   const ecosystemRoot = ensureConfinedRealDirectory(params.ecosystemDir, 'ecosystem directory');
   const bundlesRootDir = ensureConfinedRealDirectory(join(ecosystemRoot.abs, 'bundles'), 'bundles root', ecosystemRoot.real);
   const bundlesRoot = bundlesRootDir.abs;
-  const installDir = join(bundlesRoot, `${m.kind}-${m.id}`);
+  const plugin = `${m.kind}-${m.id}`;
+  const installDir = join(bundlesRoot, plugin);
   finishSwaps(ecosystemRoot.abs);
-  // When the one in place ran last, it runs again if this one doesn't start. One that is kept already is that one.
-  const keptDir = join(bundlesRoot, keptName(`${m.kind}-${m.id}`));
-  const trust = new PluginTrustStore(trustFileBeside(ecosystemRoot.abs)).getTrust(m.id, m.kind);
-  const isKept = trust?.ranLast !== undefined && trust.ranLast.contentDigest === trust.contentDigest && !existsSync(keptDir);
-  const names = swapNames(`${m.kind}-${m.id}`, isKept);
+  const names = swapNames(plugin);
   const stageDir = join(bundlesRoot, names.stage);
-  const backupDir = join(bundlesRoot, names.before);
+  const bytes = [...params.unpacked.files.values()].reduce((sum, { size }) => sum + size, 0);
 
   let existingInstallLst: ReturnType<typeof lstatSync> | undefined;
   try {
@@ -615,9 +618,11 @@ export function installVerifiedBundle(params: {
     throw new Error(`Refused to overwrite symlinked or non-directory bundle install path: "${installDir}"`);
   }
 
-  mkdirSync(stageDir, { recursive: true, mode: 0o700 });
+  assertRoom(bundlesRoot, bytes);
+  beingWritten.add(names.stage);
   const stageRoot = resolve(stageDir);
   try {
+    mkdirSync(stageDir, { recursive: true, mode: 0o700 });
     for (const [relPath, content] of params.unpacked.files.entries()) {
       const dest = resolve(stageRoot, relPath);
       const rel = relative(stageRoot, dest);
@@ -625,8 +630,13 @@ export function installVerifiedBundle(params: {
         throw new Error(`Refused bundle file escaping staging directory: "${relPath}"`);
       }
       mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
-      writeFileSync(dest, content);
+      yield* writeFileInSteps(dest, content);
     }
+    // When the one in place ran last, it runs again if this one doesn't start. One that is kept already is that one.
+    const keptDir = join(bundlesRoot, keptName(plugin));
+    const trust = new PluginTrustStore(trustFileBeside(ecosystemRoot.abs)).getTrust(m.id, m.kind);
+    const isKept = trust?.ranLast !== undefined && trust.ranLast.contentDigest === trust.contentDigest && !existsSync(keptDir);
+    const backupDir = join(bundlesRoot, swapNames(plugin, isKept).before);
 
     // Persist authoritative runtime capability grant inside staged bundle directory BEFORE atomic swap
     writeFileSync(
@@ -716,7 +726,9 @@ export function installVerifiedBundle(params: {
     return receipt;
   } catch (err) {
     removeTreeSync(stageDir);
-    throw err;
+    throw whyNotWritten(err, bundlesRoot, bytes);
+  } finally {
+    beingWritten.delete(names.stage);
   }
 }
 

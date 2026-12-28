@@ -27,6 +27,7 @@ import {
   openInPlace,
   openSafePublic,
   OUT_OF_MEMORY,
+  readOn,
   readPieces,
   removeIfUnfinished,
   resolveShellCommandArgv,
@@ -44,6 +45,7 @@ import {
   type DnsLookupFn,
   type GitPush,
   type ProgramMark,
+  type RestOfStream,
 } from '@goodvibes/sandbox';
 import { zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
@@ -62,7 +64,7 @@ import {
   type PlaceOfFile,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-import { fileSizeText, firstChars, unrefTimer } from '@goodvibes/contracts';
+import { fileSizeText, firstChars } from '@goodvibes/contracts';
 import { ChatMemoryHere, type ChatMemory } from './chat-memory.ts';
 import { isNoAccessError } from './file-search.ts';
 import { textToShow } from './file-text.ts';
@@ -1496,9 +1498,8 @@ export function createBuiltinCoreTools(options?: {
         throw err;
       }
       const streamAbort = new AbortController();
-      const output = new JoinedOutput(MAX_BACKGROUND_OUTPUT_BYTES, privateTmpDir === undefined
-        ? undefined
-        : { folder: privateTmpDir, shownAs: wrapped.sandboxedWithBwrap ? '/tmp' : privateTmpDir });
+      const place = privateTmpDir === undefined ? undefined : { folder: privateTmpDir, shownAs: wrapped.sandboxedWithBwrap ? '/tmp' : privateTmpDir };
+      const output = new JoinedOutput(MAX_BACKGROUND_OUTPUT_BYTES, place);
       const rec: BackgroundProcessRecord = {
         id,
         sessionId: ctx.sessionId,
@@ -1516,22 +1517,18 @@ export function createBuiltinCoreTools(options?: {
       };
       bgProcesses.set(id, rec);
       activeBgProcessesGlobal.add(rec);
-      const pump = async (stream: ReadableStream<Uint8Array>, index: number): Promise<void> => {
-        await readPieces(stream, (piece) => output.addFrom(index, piece), streamAbort.signal);
+      // What it leaves running can hold its outputs open for days, and the command would be listed as running for as long. But of
+      // one that was told to end, what it has started may still finish something: `endCommand` says when that is over.
+      const endedByItself = proc.exited.then(() => (rec.stopping ? new Promise<void>(() => {}) : undefined));
+      const pump = async (stream: ReadableStream<Uint8Array>, index: number): Promise<RestOfStream | undefined> => {
+        const left = await readPieces(stream, (piece) => output.addFrom(index, piece), streamAbort.signal, undefined, endedByItself);
         await output.endOf(index);
+        return left;
       };
-      const drainPromise = Promise.allSettled([proc.stdout, proc.stderr].map(pump));
+      const drainPromise = Promise.all([proc.stdout, proc.stderr].map(pump));
       void proc.exited.then(async (code) => {
         hasFinished(mark);
         servers?.end();
-        // Bound post-exit stdio drain so detached grandchildren holding inherited stdout/stderr
-        // open cannot hang drainPromise indefinitely, so that the command would be listed as running for ever.
-        // Of a command that was told to end, what it has started may still finish something, and ends at once when nobody reads
-        // what it says: `endCommand` says when that is over.
-        const drainGraceTimer = rec.stopping ? undefined : setTimeout(() => {
-          streamAbort.abort();
-        }, 250);
-        if (drainGraceTimer) unrefTimer(drainGraceTimer);
         // Many can end at the same moment.
         if (!rec.stopping) await rest();
         const notes = [...(code !== 0 && hasRunOut() ? [OUT_OF_MEMORY] : []), ...(release?.() ?? [])];
@@ -1539,11 +1536,8 @@ export function createBuiltinCoreTools(options?: {
           const { sessionId, command: text, cwd: started, startedAt } = rec;
           void Promise.resolve(hearPushes?.()).then((pushes) => tell({ sessionId, text, folder: started, startedAt, isDone: code === 0, isBackground: true, pushes }));
         }
-        try {
-          await drainPromise;
-        } finally {
-          clearTimeout(drainGraceTimer);
-        }
+        const left = (await drainPromise).filter((one) => one !== undefined);
+        if (left.length > 0) notes.push(await readOn(left, place));
         const said = output.text();
         const aboutGh = wrapped.containmentStatus === 'active' ? aboutGhSignIn(said, options?.toolsOf?.(rec.sessionId)) : undefined;
         notes.push(...(wrapped.explain?.(said) ?? []), ...(servers?.notes(said) ?? []), ...(aboutGh === undefined ? [] : [aboutGh]));

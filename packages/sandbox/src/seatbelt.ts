@@ -752,7 +752,9 @@ export function buildSeatbeltRules(
     '(allow pseudo-tty)',
     '(allow system-fsctl)',
     '(allow system-sched)',
-    '(allow signal (target same-sandbox))',
+    // Each command has a sandbox of its own, and there is no rule for those of a session. A later one has to end what an earlier one has
+    // left running, such as a server that holds a port.
+    '(allow signal)',
     '(allow file-ioctl)',
     '(allow file-map-executable)',
     '(allow user-preference-read)',

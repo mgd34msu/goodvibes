@@ -59,6 +59,7 @@ import {
   MAX_SPOKEN_SESSION_CHARS,
   StreamingVoiceSessionManager,
   stripMarkdownForSpeech,
+  VOICE_SWITCHED_OFF,
   type SpokenTurnStatus,
 } from './spoken-turn.ts';
 
@@ -1073,7 +1074,7 @@ export class VoiceService {
   async dispose(): Promise<void> {
     this.disposed = true;
     try {
-      this.disposeController.abort(new Error('VoiceService disposed'));
+      this.disposeController.abort(new Error(VOICE_SWITCHED_OFF));
     } catch { /* ignore */ }
     this.spokenSessions.dispose();
     const active = this.activeCaptures();
@@ -1091,7 +1092,7 @@ export function createVoiceModule(
   let disposed = true;
   let generation = 0;
   const getService = (): VoiceService => {
-    if (disposed) throw new Error('mod-voice module has been disposed');
+    if (disposed) throw new Error(VOICE_SWITCHED_OFF);
     if (!service) service = typeof serviceOrFactory === 'function' ? serviceOrFactory() : serviceOrFactory;
     return service;
   };

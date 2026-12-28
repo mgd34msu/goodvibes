@@ -37,6 +37,8 @@ export function whyRequestFailed(err: unknown, method = 'GET'): string {
 const withDoubt = (said: string): string =>
   `${said.replace(/\.$/, '')}. The change can have been made there all the same. Sync the calendar to see it.`;
 
+export const SWITCHED_OFF = 'The calendar was switched off in GoodVibes meanwhile, or GoodVibes stopped.';
+
 /** What came is stored. What did not is not taken away here, for it can still be there. */
 export function partlySynced(who: string): CalendarSyncError {
   return new CalendarSyncError('other', `${who} gave only a part of the events of this calendar.`);

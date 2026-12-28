@@ -420,7 +420,7 @@ describe('the watchers as a module', () => {
     const { id } = (await gen1.get('watchers.register')!(watched)) as { id: string };
     mod.dispose?.();
     const refuseAll = async (): Promise<void> => {
-      for (const [method, call] of gen1) await expect(call(method === 'watchers.register' ? watched : { id })).rejects.toThrow(/disposed/i);
+      for (const [method, call] of gen1) await expect(call(method === 'watchers.register' ? watched : { id })).rejects.toThrow(/switched off/);
     };
     await refuseAll();
 

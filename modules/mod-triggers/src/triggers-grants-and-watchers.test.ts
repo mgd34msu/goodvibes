@@ -820,7 +820,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(engine.evaluate('r16.evt', 'match payload')).toEqual([]);
       expect(engine.evaluateDetailed('r16.evt', 'match payload')).toEqual([]);
       expect(engine.listFirings()).toHaveLength(0);
-      expect(() => engine.createStreamWatcher({ eventType: 'r16.stream' })).toThrow(/disposed/i);
+      expect(() => engine.createStreamWatcher({ eventType: 'r16.stream' })).toThrow(/switched off/);
     } finally {
       db.close();
     }
@@ -985,20 +985,20 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       mod.dispose?.();
 
       // Direct TriggerEngine post-dispose guards
-      expect(() => eng.create({ name: 'Late', eventType: 'ev', actionPrompt: 'No' })).toThrow(/disposed/i);
-      expect(() => eng.delete(rule.id)).toThrow(/disposed/i);
+      expect(() => eng.create({ name: 'Late', eventType: 'ev', actionPrompt: 'No' })).toThrow(/switched off/);
+      expect(() => eng.delete(rule.id)).toThrow(/switched off/);
       expect(() => eng.registerGrant({
         id: 'grant_late',
         description: 'Late',
         command: process.execPath,
         args: ['-v'],
         confirmedBy: 'owner',
-      })).toThrow(/disposed/i);
-      expect(() => eng.revokeGrant(grant.id)).toThrow(/disposed/i);
+      })).toThrow(/switched off/);
+      expect(() => eng.revokeGrant(grant.id)).toThrow(/switched off/);
       const grantRes = await eng.executeGrant(grant.id, grant.digest, grant.approvedAction);
       expect(grantRes.ok).toBe(false);
       expect(grantRes.refused).toBe(true);
-      expect(grantRes.stderr).toContain('disposed');
+      expect(grantRes.stderr).toContain('switched off');
       expect(eng.list()).toEqual([]);
       expect(eng.listGrants()).toEqual([]);
       expect(eng.listFirings()).toEqual([]);
@@ -1026,7 +1026,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       ];
       expect(rpcCalls.map(([method]) => method).sort()).toEqual([...rpcs.keys()].sort());
       for (const [method, input] of rpcCalls) {
-        await expect(rpcs.get(method)!(input)).rejects.toThrow(/disposed/i);
+        await expect(rpcs.get(method)!(input)).rejects.toThrow(/switched off/);
       }
     } finally {
       dbDisp.close();

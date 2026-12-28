@@ -26,7 +26,7 @@ import { ArrivingIcs, inSlices, NO_TITLE } from './ics-parts.ts';
 import type { FileEvent } from './ics-writing.ts';
 import { hasTable } from './migrations.ts';
 import { completeWithSeries, EVER, KEPT_AHEAD_MS, KEPT_BACK_MS, withoutDayAtEnds, type Stretch } from './stretches.ts';
-import { asSyncError, CALENDAR_IS_GONE, CalendarSyncError, movedAway, notReadThere, partlySynced, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
+import { asSyncError, CALENDAR_IS_GONE, CalendarSyncError, movedAway, notReadThere, partlySynced, refusedChange, refusedSync, SWITCHED_OFF, whyRequestFailed } from './sync-errors.ts';
 import { FIRST_CALENDAR } from './sync-marks.ts';
 
 /** The stored events of a feed, by its id twice. All of them are in its calendar, which leads to them without reading all others. */
@@ -737,7 +737,7 @@ export class CalendarAccountRegistry {
 
   private assertNotDisposed(): void {
     if (this.disposeSignal?.aborted) {
-      throw new Error('Calendar account registry has been disposed');
+      throw new Error(SWITCHED_OFF);
     }
   }
 

@@ -853,7 +853,7 @@ describe('mod-cluster core P1/P2/P3 regression suite', () => {
       });
       expect(readyCount).toBe(1);
       await mod.dispose?.();
-      await expect(rpcs.get('cluster.status')!.handler({})).rejects.toThrow(/disposed/);
+      await expect(rpcs.get('cluster.status')!.handler({})).rejects.toThrow(/switched off/);
     } finally {
       modDb1.close();
     }
@@ -898,7 +898,7 @@ describe('mod-cluster core P1/P2/P3 regression suite', () => {
         registerRpc: () => {},
         publishEvent: () => ({ seq: 1, ts: 1, event: { type: 'settings.updated' } }) as unknown as EventEnvelope,
       };
-      expect(() => modRef!.setup(ctx)).toThrow(/disposed/);
+      expect(() => modRef!.setup(ctx)).toThrow(/switched off/);
       await modRef.dispose?.();
     } finally {
       modDb3.close();

@@ -65,6 +65,7 @@ import {
   MAX_ADMISSION_FAILURE_KEYS,
   MAX_CANDIDATE_NODE_ID_LENGTH,
   MAX_FORGET_NODE_ID_LENGTH,
+  SWITCHED_OFF,
   type ClusterGroupRuntimeOptions,
   type Goodbye,
   type PersistedGroupMaterial,
@@ -113,7 +114,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     readonly joinKey: string;
     readonly keyGeneration: number;
   }> {
-    if (this.disposed) throw new Error('Cluster group runtime is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     if (this.isGroupTransitionInFlight() && this.pendingLeavePromise === null) {
       throw new Error('Cluster group transition is already in flight');
     }
@@ -123,7 +124,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     const groupId = generateGroupId();
     const joinKey = input.joinKey?.trim() || generateJoinKey();
     const joinVerifier = await deriveJoinVerifier(joinKey, groupId);
-    if (this.disposed) throw new Error('Cluster group runtime is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     if (this.groupSessionEpoch !== initialEpoch || (this.isGroupTransitionInFlight() && this.pendingLeavePromise === null)) {
       throw new Error('Cluster group changed during group creation');
     }
@@ -151,7 +152,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
         previousDetach?.();
         this.activeTransitionEpochs.delete(stopEpoch);
       }
-      if (this.disposed) throw new Error('Cluster group runtime is disposed');
+      if (this.disposed) throw new Error(SWITCHED_OFF);
       if (this.groupSessionEpoch !== stopEpoch) {
         throw new Error('Cluster group changed during group creation');
       }
@@ -350,7 +351,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
       };
     }
     if (this.disposed) {
-      return { ok: false, code: 'NOT_IN_GROUP', reason: 'Cluster group runtime is disposed' };
+      return { ok: false, code: 'NOT_IN_GROUP', reason: SWITCHED_OFF };
     }
     if (this.isGroupTransitionInFlight()) {
       return { ok: false, code: 'NOT_IN_GROUP', reason: 'Cluster group transition is in flight' };
@@ -707,7 +708,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     };
   }): { readonly ok: true; readonly keyGeneration: number } | { readonly ok: false; readonly reason: string } {
     if (this.disposed) {
-      return { ok: false, reason: 'Cluster group runtime is disposed' };
+      return { ok: false, reason: SWITCHED_OFF };
     }
     if (this.isGroupTransitionInFlight() && this.pendingLeavePromise === null) {
       return { ok: false, reason: 'Cluster group transition is in flight' };
@@ -1005,7 +1006,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     readonly reason?: string | undefined;
   } {
     if (this.disposed) {
-      return { ok: false, keyGeneration: 0, reason: 'Cluster group runtime is disposed' };
+      return { ok: false, keyGeneration: 0, reason: SWITCHED_OFF };
     }
     if (this.isGroupTransitionInFlight()) {
       return {
@@ -1126,7 +1127,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     readonly authorityDelta: SignedAuthorityDelta;
   }> {
     if (this.disposed) {
-      throw new Error('Cluster group runtime is disposed');
+      throw new Error(SWITCHED_OFF);
     }
     if (this.isGroupTransitionInFlight()) {
       throw new Error('Cluster group transition is in flight');
@@ -1146,7 +1147,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
       newJoinKey = options.newJoinKey?.trim() || generateJoinKey();
       const joinVerifier = await deriveJoinVerifier(newJoinKey, initialGroupId);
       if (this.disposed) {
-        throw new Error('Cluster group runtime is disposed');
+        throw new Error(SWITCHED_OFF);
       }
       if (
         this.isGroupTransitionInFlight() ||
@@ -1249,7 +1250,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
   }
 
   renameGroup(newName: string): void {
-    if (this.disposed) throw new Error('Cluster group runtime is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     if (this.isGroupTransitionInFlight()) throw new Error('Cluster group transition is in flight');
     if (!this.material || !this.authority) throw new Error('Node is not in a cluster group');
     if (this.isMemberRevoked(this.nodeId)) {
@@ -1418,7 +1419,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
         readonly id: string;
         readonly reason: string;
       }): AuthorityDocument {
-    if (this.disposed) throw new Error('Cluster group runtime is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     if (this.isGroupTransitionInFlight()) throw new Error('Cluster group transition is in flight');
     if (!this.material || !this.authority) throw new Error('Node is not in a cluster group');
     if (this.isMemberRevoked(this.nodeId)) {

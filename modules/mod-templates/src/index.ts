@@ -571,7 +571,7 @@ export function createTemplatesModule(
       activeStore.onListChanged = () => ctx.listChanged?.('templates');
       const assertActive = (): TemplateStore => {
         if (disposed || gen !== generation || !store) {
-          throw new Error('Templates module disposed');
+          throw new Error('The templates were switched off meanwhile, or GoodVibes stopped.');
         }
         return activeStore;
       };

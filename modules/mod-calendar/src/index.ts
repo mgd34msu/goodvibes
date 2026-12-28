@@ -71,7 +71,7 @@ import {
 } from './ics-parts.ts';
 import { createIcsTimeReader, type IcsTime, type IcsTimeReader } from './ics-times.ts';
 import { CUT_RULE, exportEventsToIcs, foldIcsLine, writeIcs, type FileEvent } from './ics-writing.ts';
-import { asSyncError, CALENDAR_IS_GONE, CalendarSyncError, NotWantedError, partlySynced, refusedSync } from './sync-errors.ts';
+import { asSyncError, CALENDAR_IS_GONE, CalendarSyncError, NotWantedError, partlySynced, refusedSync, SWITCHED_OFF } from './sync-errors.ts';
 import { accountOf, FIRST_CALENDAR, FROM_ENVIRONMENT, isFirstCalendar, SyncMarks, syncKey, type SyncedCalendar } from './sync-marks.ts';
 import { expandRruleOccurrences, MAX_RRULE_LENGTH, startsOfSeries, type DatedEvent } from './recurrence.ts';
 import {
@@ -920,12 +920,12 @@ export class CalendarStore {
     this.disposed = true;
     this.keeper.stop();
     this.notice.end();
-    this.disposeController.abort(new Error('CalendarStore has been disposed'));
+    this.disposeController.abort(new Error(SWITCHED_OFF));
   }
 
   private assertNotDisposed(): void {
     if (this.disposed || this.disposeController.signal.aborted) {
-      throw new Error('CalendarStore has been disposed');
+      throw new Error(SWITCHED_OFF);
     }
   }
 
@@ -3449,7 +3449,7 @@ export function createCalendarModule(
   let generation = 0;
   const getStore = (expectedGen?: number): CalendarStore => {
     if (disposed || (expectedGen !== undefined && expectedGen !== generation)) {
-      throw new Error('mod-calendar module has been disposed');
+      throw new Error(SWITCHED_OFF);
     }
     if (!store) store = new CalendarStore(db, options);
     return store;

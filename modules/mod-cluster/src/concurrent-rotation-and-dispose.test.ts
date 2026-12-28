@@ -140,15 +140,15 @@ describe('mod-cluster regression suite', () => {
       const disposePromise = nodeA.dispose();
 
       await disposePromise;
-      await expect(createPromise).rejects.toThrow(/disposed/i);
+      await expect(createPromise).rejects.toThrow(/switched off/);
 
       expect(nodeA.getStatus().inGroup).toBe(false);
       expect(nodeA.getStatus().elections.length).toBe(0);
       expect(clock.pendingTimers()).toBe(0);
 
       // Post-dispose calls fail closed
-      await expect(nodeA.createGroup({ name: 'After Dispose' })).rejects.toThrow(/disposed/i);
-      await expect(nodeA.rotateKeys()).rejects.toThrow(/disposed/i);
+      await expect(nodeA.createGroup({ name: 'After Dispose' })).rejects.toThrow(/switched off/);
+      await expect(nodeA.rotateKeys()).rejects.toThrow(/switched off/);
       const keysX = generateNodeKeyBundle();
       const admitAfterDispose = await nodeA.admitMember({
         candidateNodeId: 'node-x',

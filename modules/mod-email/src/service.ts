@@ -30,7 +30,8 @@ const MOD_EMAIL_V1_DDL = `
   );
   CREATE INDEX IF NOT EXISTS idx_email_attachments_email ON mod_email_attachments(email_id);
 `;
-const EMAIL_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
+export const SWITCHED_OFF = 'Email was switched off in GoodVibes meanwhile, or GoodVibes stopped.';
+const EMAIL_ADDITIVE_COLS:readonly (readonly [string, string])[] = [
   ['account_id', 'TEXT'], ['thread_id', 'TEXT'], ['message_id', 'TEXT'],
   ['in_reply_to', 'TEXT'], ['references_hdr', 'TEXT'], ['uid', 'INTEGER'],
   ['flags_json', 'TEXT'], ['triage_status', 'TEXT'],
@@ -821,7 +822,7 @@ export class EmailService {
 
   dispose(): void {
     this.disposed = true;
-    this.disposeController.abort(new Error('EmailService disposed'));
+    this.disposeController.abort(new Error(SWITCHED_OFF));
     this.supervisor.stop();
     this.forgetFiles();
   }
@@ -1373,7 +1374,7 @@ export class EmailService {
         (shared) => this.fetchAttachment(row, place, AbortSignal.any([this.disposeController.signal, shared])),
         signal,
       );
-      if (this.disposed) throw new Error('EmailService has been disposed');
+      if (this.disposed) throw new Error(SWITCHED_OFF);
       // The size in the list came from the mail account, which counts some files larger than they are.
       if (bytes.length !== row.sizeBytes) this.db.query('UPDATE mod_email_attachments SET size_bytes = ? WHERE id = ?').run(bytes.length, row.id);
     }
@@ -1975,7 +1976,7 @@ export class EmailService {
     signal?: AbortSignal,
   ): Promise<{ readonly synced: number; readonly provider: EmailAccountProvider; readonly goesOn?: boolean | undefined }> {
     if (this.disposed) {
-      throw new Error('EmailService has been disposed');
+      throw new Error(SWITCHED_OFF);
     }
     const gen = this.accounts.getAccountGeneration(accountId);
     const key = `${accountId}:${gen}`;
@@ -2667,7 +2668,7 @@ export class EmailService {
   /** Fetches what came in for the IMAP or Gmail mailbox set up in the settings. */
   async syncInbound(limit = 10, signal?: AbortSignal): Promise<InboundSync> {
     if (this.disposed) {
-      throw new Error('EmailService has been disposed');
+      throw new Error(SWITCHED_OFF);
     }
     return runSingleFlight(this.inboundSyncs, 'default', (sharedSignal) => this.noting('default', async (): Promise<InboundSync> => {
       const mailbox = await this.defaultMailbox();

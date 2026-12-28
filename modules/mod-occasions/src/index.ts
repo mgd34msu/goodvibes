@@ -201,7 +201,8 @@ const GiftYearSchema = z.number().int().min(1000).max(9999);
 /** What the decision model reads of a date, however much was written. */
 const toJudge = (title: string, notes: string) => ({ title: firstChars(title, 512), notes: firstChars(notes, 16_384) });
 
-const DELETED_DATE = 'This date was deleted in the meantime. Add it as a new one if you still need it.';
+const SWITCHED_OFF = 'The important dates were switched off meanwhile, or GoodVibes stopped.';
+const DELETED_DATE ='This date was deleted in the meantime. Add it as a new one if you still need it.';
 const DELETED_GIFT = 'This gift was deleted in the meantime. Add it as a new one if you still need it.';
 const DELETED_PLAN = 'This plan was deleted in the meantime. Add it as a new one if you still need it.';
 
@@ -437,7 +438,7 @@ export class OccasionStore implements OutsideReminders {
 
   private assertNotDisposed(): void {
     if (this.disposed) {
-      throw new Error('OccasionStore disposed');
+      throw new Error(SWITCHED_OFF);
     }
   }
 
@@ -502,7 +503,7 @@ export class OccasionStore implements OutsideReminders {
     this.disposed = true;
     this.notice.end();
     clearTimeout(this.nextLook);
-    this.disposeController.abort(new Error('OccasionStore disposed'));
+    this.disposeController.abort(new Error(SWITCHED_OFF));
   }
 
   /** `input.subjectAttribution` is what the user said; `judged` is what the decision model says. */
@@ -1135,7 +1136,7 @@ export function createOccasionsModule(
       store = st;
       const assertActive = (): OccasionStore => {
         if (disposed || gen !== generation || store !== st) {
-          throw new Error('Occasions module disposed');
+          throw new Error(SWITCHED_OFF);
         }
         return st;
       };

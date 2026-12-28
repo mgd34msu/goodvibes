@@ -453,7 +453,14 @@ sub get_ready {
     next if attach('bind', $group->{own}, $at) != 0;
     @$group{'at', 'paths', 'changes'} = ($at, \@paths, \@changes);
     my ($of, $to) = (open_exactly($group->{of}), open_exactly($at));
-    if (grep { !attach_in($of, $to, @$_) } @{$group->{all}}) { drop_ready($group) } else { push @ready, $group }
+    # Before Linux 5.12, what is to be read-only is closed once it is there, and that goes by its path.
+    my $is_there = sub {
+      my ($kind, $source, $name) = @_;
+      return 1 if attach_in($of, $to, $kind, $source, $name);
+      $kind =~ s/-try\z//;
+      return $group->{goes_by_path} = attach($kind, $source eq '' ? "$group->{of}/$name" : $source, "$at/$name") == 0;
+    };
+    if (grep { !$is_there->(@$_) } @{$group->{all}}) { drop_ready($group) } else { push @ready, $group }
     for ($of, $to) { syscall($n{close}, $_) if $_ >= 0 }
   }
   syscall($n{close}, $_) for grep { $_ >= 0 } values %sources;
@@ -577,6 +584,7 @@ sub mount_all {
       $shown_as{$path} = $kind;
       my $group = delete $ready{$source};
       my $is_done = put_ready($group, $path);
+      if ($is_done && $group->{goes_by_path}) { $shown_as{"$path/$_->[2]"} = $_->[0] =~ s/-try\z//r for @{$group->{all}} }
       # The rest of it, or all.
       unshift @mounts, $is_done ? ('in', $group->{of}, $path, map { @$_ } @{$group->{apart}}) : split /\0/, substr($group->{said}, 1), -1;
       next if $is_done;
@@ -835,7 +843,8 @@ sub watch {
   # In a folder that is free, the settings are fixed themselves.
   my %links = map { ("$_->{seen}/config", "$_->{copy}{path}.link") } grep { $_->{free} && $_->{copy} } @folders;
   $_->{link} = $links{$_->{path}} for @covers;
-  cover_again($_) for @covers;
+  my %first;
+  cover_again($_, 0, \%first) for @covers;
   cover_settings(@folders);
   return 1;
 }
@@ -909,20 +918,23 @@ sub follow {
   renew_all($f);
 }
 
-# Every folder on the way is watched, because one of them may be replaced as well.
+# Every folder on the way is watched, because one of them may be replaced as well. Before the command begins, all of them come one
+# after the other, and thousands can have the same folders on the way: $first has the number of each one that is watched by then.
 sub cover_again {
-  my ($c, $is_again) = @_;
+  my ($c, $is_again, $first) = @_;
   my ($path, $open, $at, %way) = ($c->{path}, -1);
   for (0 .. ($is_again ? 1000 : 0)) {
     my $is_closed;
     $at = "$host/real$c->{root}";
     for (split m{/}, substr $path, 1 + length $c->{root}) {
       # As well as what is watched for there already.
-      my $added = syscall($n{inotify_add_watch}, $changes, $at, 0x210003c0);
+      my $added = $first && $first->{$at} // syscall($n{inotify_add_watch}, $changes, $at, 0x210003c0);
       if ($added >= 0) { $guarded{$added}{$_}{$path} = $c; $c->{was_open}{$at} = 1 }
       elsif ($! == 13 && $c->{was_open}{$at}) { $is_closed = 1 }
+      $first->{$at} = $added if $first;
       $at .= "/$_";
     }
+    return if $first && is_as_listed($c, $at);
     $open = open_exactly($at);
     last unless ($is_closed || $open < 0 && $! == 13) && $is_again && open_way($c, \%way);
     syscall($n{close}, $open) if $open >= 0;
@@ -956,6 +968,19 @@ sub cover_again {
   # Under another name it stays out of reach, as it may get its old one back. It is held, so that nothing else has its number.
   syscall($n{close}, $open) unless $is_apart && !$closed{"$s[0] $s[1]"}++;
   close_way(\%way) if %way;
+}
+# Nearly always, nobody has changed anything since the list was made: the command sees what is there, and that is closed.
+sub is_as_listed {
+  my ($c, $at) = @_;
+  my ($above) = cut($c->{path});
+  return 0 if !$c->{fixed} || $c->{link} || $apart_from{"$host/real$above"};
+  my @s = lstat $at or return 0;
+  my $seen = "$view$c->{path}";
+  my @shown = stat $seen or return 0;
+  return 0 if $s[0] != $shown[0] || $s[1] != $shown[1];
+  return $c->{number} = "$s[0] $s[1]" if $c->{is_free};
+  # 30: read-only.
+  return syscall($n{faccessat}, -100, $seen, 2) != 0 && $! == 30;
 }
 
 ${PERL_ANSWERS}
@@ -2774,7 +2799,8 @@ const watch = () => {
   }
   // In a folder that is free, the settings are fixed themselves.
   const links = new Map(folders.flatMap(({ isFree, copy, seen }) => (isFree && copy ? [[seen + "/config", copy.path + ".link"]] : [])));
-  for (const cover of covers) { cover.link = links.get(cover.path); coverAgain(cover, false); }
+  const first = new Map();
+  for (const cover of covers) { cover.link = links.get(cover.path); coverAgain(cover, false, first); }
   coverSettings(folders);
   return true;
 };
@@ -2844,14 +2870,15 @@ const follow = (f) => {
 };
 
 // Every folder on the way is watched, because one of them may be replaced as well.
-const coverAgain = (cover, isAgain) => {
+const coverAgain = (cover, isAgain, first) => {
   const way = new Map();
   let open = -1;
   for (let i = isAgain ? 1000 : 0; i >= 0; i -= 1) {
     let [at, isClosed] = [host + "/real" + cover.root, false];
     for (const part of cover.path.slice(1 + cover.root.length).split("/")) {
       // As well as what is watched for there already.
-      const added = call("inotify_add_watch", changes, at, 0x210003c0);
+      const added = first?.get(at) ?? call("inotify_add_watch", changes, at, 0x210003c0);
+      first?.set(at, added);
       if (added >= 0) {
         const names = guarded.get(added) ?? guarded.set(added, new Map()).get(added);
         (names.get(part) ?? names.set(part, new Set()).get(part)).add(cover);
@@ -2859,6 +2886,7 @@ const coverAgain = (cover, isAgain) => {
       } else if (error === 13 && cover.wasOpen.has(at)) isClosed = true;
       at += "/" + part;
     }
+    if (first && isAsListed(cover, at)) return;
     open = openExactly(at);
     if (!(isClosed || (open < 0 && error === 13)) || !isAgain || !openWay(cover, way)) break;
     if (open >= 0) call("close", open);
@@ -2893,6 +2921,15 @@ const coverAgain = (cover, isAgain) => {
   if (isApart && !closed.has(folderKey(s))) closed.add(folderKey(s));
   else call("close", open);
   closeWay(way);
+};
+// Nearly always, nobody has changed anything since the list was made: the command sees what is there, and that is closed.
+const isAsListed = (cover, at) => {
+  if (!cover.isFixed || cover.link || apartFrom.has(host + "/real" + cut(cover.path)[0])) return false;
+  const [s, shown] = [lstat(at), stat(view + cover.path)];
+  if (!s || !shown || !isSame(s, shown)) return false;
+  if (cover.isFree) { cover.key = folderKey(s); return true; }
+  // 30: read-only.
+  return !does("faccessat", -100, view + cover.path, 2) && error === 30;
 };
 // Something the command has made for a worktree that it can't change: Git would go by it there. Before Linux 5.9, nothing can keep
 // it from that. So that it isn't there again and again, the command can only read the folder of that worktree from then on.

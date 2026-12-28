@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, isNotReached, isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { addCosts, ApprovalAnswerSchema, firstChars, NOTHING_SHOWN, pluginScreenAfter, PURCHASE_TOOL, saysKeyNotGiven, saysNoAgent, saysNoKeyYet, saysNoProvider, saysProviderSetting, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type MessageRecord, type PluginQuestion, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
+import { addCosts, ApprovalAnswerSchema, firstChars, NOTHING_SHOWN, pluginScreenAfter, PURCHASE_TOOL, saysKeyNotGiven, saysNoAgent, saysNoKeyYet, saysNoProvider, saysProviderSetting, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type MessageRecord, type PluginQuestion, type SessionDetailSnapshot, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { runningService } from './cli-daemon-bootstrap.ts';
 import {
@@ -22,6 +22,7 @@ import { filesNotice, type NamedInMessage } from './tui-helpers.ts';
 import { wasStopped } from './waiting-note.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
+import type { TurnOutcome } from '@goodvibes/contracts/rpc-parts';
 import { endSignals } from '@goodvibes/sandbox/program-end';
 
 function validateHeadlessSchemaOutput(
@@ -352,6 +353,24 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
   };
 }
 
+/** Nothing is known of the reply. */
+const NOT_KNOWN: TurnOutcome = { state: 'gone', replies: [] };
+
+/** What became of the reply to a run's message, also where it went on in other turns: after a restart, a pause or an instruction. */
+async function outcomeOfRun(client: GoodVibesClient, sessionId: string, { messageId, turnId, command }: NativeIntakeJournalRecord): Promise<TurnOutcome> {
+  const idInChat = async (): Promise<string | undefined> => {
+    // The connection was lost before the service said which message it is.
+    const { messages, queued } = await client.call<Pick<SessionDetailSnapshot, 'messages' | 'queued'>>('session.detail', { sessionId });
+    const mine = messages.filter((message) => message.role === 'user');
+    if (turnId !== undefined) return mine.find((message) => message.turnId === turnId)?.id;
+    // The files that it names came into it at the service.
+    const asked = shownMessage({ content: command.text }).trim();
+    return [...mine, ...queued].findLast((message) => shownMessage(message).trim() === asked)?.id;
+  };
+  const id = messageId ?? await idInChat();
+  return id === undefined ? NOT_KNOWN : client.call<TurnOutcome>('turn.outcome', { sessionId, messageId: id }, { isRepeatable: true });
+}
+
 /**
  * Reconcile `--intake-resume` BEFORE `session.fork`, `session.setOverrides`, or `permissions.rules.add`
  * so an in-flight driver turn is NEVER stopped or mutated before checking its live status, and an already-dispatched
@@ -398,54 +417,21 @@ export async function reconcileHeadlessIntakeResume(input: {
   }
   const alreadyDispatched = resumedIntakeRecord.state === 'turn' || resumedIntakeRecord.state === 'processing';
   if (alreadyDispatched && resumedIntakeRecord.sessionId) {
-    const detail = await client.call<{
-      session?: SessionRecord;
-      messages?: Array<{ role: string; content: string; turnId?: string; deliveryState?: string }>;
-    }>('session.detail', { sessionId: resumedIntakeRecord.sessionId }).catch((err: unknown) => {
+    const { sessionId } = resumedIntakeRecord;
+    const { state, replies, error, isCutOff } = await outcomeOfRun(client, sessionId, resumedIntakeRecord).catch((err: unknown) => {
       if (wasStopped(err)) throw err;
-      return null;
+      return NOT_KNOWN;
     });
-    if (
-      detail?.session
-      && (detail.session.status === 'running' || detail.session.status === 'waiting_approval' || Boolean(detail.session.activeTurnId))
-    ) {
-      const msg = `The run is still going on in the chat ${sanitizeDisplayText(resumedIntakeRecord.sessionId)}. Try again when it is done.`;
+    if (state === 'waiting' || state === 'running') {
+      const msg = `The run is still going on in the chat ${sanitizeDisplayText(sessionId)}. Try again when it is done.`;
       if (parsed.output === 'json' || parsed.output === 'stream-json') {
-        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', sessionId: resumedIntakeRecord.sessionId, error: msg })}\n`);
+        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', sessionId, error: msg })}\n`);
       } else {
         errOut(`Error: ${msg}\n`);
       }
       return exitCodeForStopReason('native-unknown');
     }
-    const msgs = detail?.messages ?? [];
-    const isDeliveredAssistant = (m: { role: string; content: string; deliveryState?: string }): boolean =>
-      m.role === 'assistant'
-      && m.content.trim().length > 0
-      && (m.deliveryState === undefined || m.deliveryState === 'sent');
-    let recordedAssistant: { role: string; content: string; turnId?: string; deliveryState?: string } | undefined;
-    if (detail?.session) {
-      if (resumedIntakeRecord.turnId !== undefined) {
-        recordedAssistant = msgs.find(
-          (m) => m.turnId === resumedIntakeRecord!.turnId && isDeliveredAssistant(m),
-        );
-      } else {
-        // The files that it names came into it at the service.
-        const asked = shownMessage({ content: resumedIntakeRecord.command.text }).trim();
-        const matchedUserIdx = [...msgs].reverse().findIndex((m) => m.role === 'user' && shownMessage(m).trim() === asked);
-        if (matchedUserIdx >= 0) {
-          const absUserIdx = msgs.length - 1 - matchedUserIdx;
-          for (let i = absUserIdx + 1; i < msgs.length; i += 1) {
-            const candidate = msgs[i]!;
-            if (candidate.role === 'user') break;
-            if (isDeliveredAssistant(candidate)) {
-              recordedAssistant = candidate;
-              break;
-            }
-          }
-        }
-      }
-    }
-    if (recordedAssistant) {
+    if (state !== 'gone') {
       try {
         intakeJournal.remove(
           effectiveIntakeBinding,
@@ -453,28 +439,32 @@ export async function reconcileHeadlessIntakeResume(input: {
           resumedIntakeRecord.command.inputId,
         );
       } catch { /* ignore */ }
-      if (parsedSchemaObj) {
-        const schemaErr = validateHeadlessSchemaOutput(recordedAssistant.content, parsedSchemaObj);
-        if (schemaErr) {
-          if (parsed.output === 'json') {
-            out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'schema_error', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content, error: schemaErr })}\n`);
-          } else if (parsed.output === 'stream-json') {
-            out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ok: false, stopReason: 'schema_error', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content, error: schemaErr })}\n`);
-          } else {
-            errOut(`Error: ${stripAllAnsi(schemaErr)}.\n`);
-          }
-          return exitCodeForStopReason('schema_error');
-        }
-      }
-      if (parsed.output === 'json') {
-        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-recorded', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content })}\n`);
-      } else if (parsed.output === 'stream-json') {
-        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ok: true, stopReason: 'native-recorded', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content })}\n`);
+      const { content, schemaError } = answerOf(replies.map((reply) => reply.content), state === 'completed' ? parsedSchemaObj : undefined);
+      const end = ((): { readonly stopReason: HeadlessStopReason; readonly why?: string } => {
+        if (state === 'failed') return { stopReason: classifyTurnFailureStopReason(error ?? ''), why: error || 'The answer broke off.' };
+        if (isCutOff) return { stopReason: 'error', why: `GoodVibes ended before the answer was done, and it doesn't go on by itself. To go on: goodvibes --resume ${sanitizeDisplayText(sessionId)}` };
+        if (state === 'cancelled') return { stopReason: 'cancelled', why: 'Stopped before the end.' };
+        if (!content.trim()) return { stopReason: 'empty_response', why: 'Model returned an empty response' };
+        return schemaError ? { stopReason: 'schema_error', why: schemaError } : { stopReason: 'native-recorded' };
+      })();
+      const { stopReason, why } = end;
+      if (parsed.output === 'json' || parsed.output === 'stream-json') {
+        out(`${JSON.stringify({
+          schemaVersion: HEADLESS_SCHEMA_VERSION,
+          ...(parsed.output === 'stream-json' ? { type: 'TURN_RESULT' } : {}),
+          ok: why === undefined,
+          stopReason,
+          ...(stopReason === 'cancelled' ? { cancelled: true } : {}),
+          sessionId,
+          content,
+          ...(why === undefined ? {} : { error: why }),
+        })}\n`);
       } else {
         const stdoutIsTty = isTty ?? Boolean(process.stdout.isTTY);
-        out(`${stdoutIsTty ? stripAllAnsi(recordedAssistant.content) : recordedAssistant.content}\n`);
+        if (content.trim() && !schemaError) out(`${stdoutIsTty ? stripAllAnsi(content) : content}\n`);
+        if (why !== undefined) errOut(`${stopReason === 'cancelled' ? '' : 'Error: '}${stripAllAnsi(why)}\n`);
       }
-      return exitCodeForStopReason('native-recorded');
+      return exitCodeForStopReason(stopReason);
     }
   }
   // Fail-closed idempotency invariant: if the intake was already dispatched to the daemon (`turn` or `processing`),
@@ -999,6 +989,7 @@ export async function executeHeadlessRun(
           {
             command: intakeRecord.command,
             sessionId,
+            messageId: ack.messageId,
             ...(ack.turnId ? { turnId: ack.turnId } : {}),
             state: ack.turnId ? 'turn' : 'processing',
             stage: 'deciding',

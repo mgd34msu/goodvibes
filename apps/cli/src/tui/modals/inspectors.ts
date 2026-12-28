@@ -1,5 +1,5 @@
 import type { ChangeableContract, MessagingChannel, SavedTemplate } from '@goodvibes/client-runtime';
-import type { ListedHook, ScheduleList } from '@goodvibes/contracts';
+import { DATE_LANGUAGE, type ListedHook, type ScheduleList } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { KeybindingsManager } from '../keybindings.ts';
 import { buildTuiShortcutSections, type GeneratedShortcutSection } from '../modal-key-contexts.ts';
@@ -224,7 +224,7 @@ export function buildCompactionModal(input: {
         return {
           mark: e.trigger === 'manual' ? '◆' : '●',
           markFg: e.trigger === 'manual' ? tokens.brand : tokens.accent,
-          label: `${new Date(e.createdAt).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' })} · ${e.beforeMessages} → ${e.afterMessages} messages`,
+          label: `${new Date(e.createdAt).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'short', timeStyle: 'short' })} · ${e.beforeMessages} → ${e.afterMessages} messages`,
           right: [savingsPct > 0 ? `-${savingsPct}%` : 'not shorter', gradeStr].filter(Boolean).join(' · '),
           rightFg: savingsPct >= 30 ? tokens.success : tokens.textMuted,
           selected: idx === clamped,
@@ -243,7 +243,7 @@ export function buildCompactionModal(input: {
     if (focused) {
       const savingsPct = Math.max(0, percentShorter(focused));
       let y = p.top;
-      frame.canvas.put(p.l, y, clipText(new Date(focused.createdAt).toLocaleString(), p.r - p.l + 1), { fg: tokens.text, bold: true, bg: p.bg });
+      frame.canvas.put(p.l, y, clipText(new Date(focused.createdAt).toLocaleString(DATE_LANGUAGE), p.r - p.l + 1), { fg: tokens.text, bold: true, bg: p.bg });
       y += 1;
       frame.canvas.put(p.l, y, clipText(focused.trigger === 'manual' ? 'You shortened the chat' : 'Shortened by itself', p.r - p.l + 1), { fg: tokens.brand, bg: p.bg });
       y += 2;

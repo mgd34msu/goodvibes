@@ -1,4 +1,5 @@
 /** The calendar as the apps show it: when events are, loading them, and what a person writes about one. */
+import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
 import { NO_TOKENS, signInWith, tokensProblem, type AccountTokens } from './account-tokens.ts';
 import type { Caller } from './large-files.ts';
 import { whyNotDone } from './not-reached.ts';
@@ -64,7 +65,7 @@ export function localDateTimeInput(ms: number): string {
 /** From when to when an event is, for the reader: on this device's clock, or the dates of an all-day event, which no clock moves. */
 export function eventWhen({ startIso, endIso, allDay }: EventDates): string {
   const range = (format: Intl.DateTimeFormatOptions): string =>
-    new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', ...format }).formatRange(Date.parse(startIso), Math.max(Date.parse(startIso), Date.parse(endIso)));
+    new Intl.DateTimeFormat(DATE_LANGUAGE,{ dateStyle: 'medium', ...format }).formatRange(Date.parse(startIso), Math.max(Date.parse(startIso), Date.parse(endIso)));
   return allDay ? `${range({ timeZone: 'UTC' })}, all day` : range({ timeStyle: 'short' });
 }
 
@@ -232,7 +233,7 @@ export function changingCalendar(client: Caller, fromIso: string, toIso: string,
   };
 }
 
-const dateAndTime = (ms: number): string => new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+const dateAndTime = (ms: number): string => new Date(ms).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' });
 
 /** How it stands with the events of another calendar, or of all calendars of an account, in words. */
 export function calendarSyncText({ lastSyncedAt, problem, calendars = [] }: CalendarSyncState): string {

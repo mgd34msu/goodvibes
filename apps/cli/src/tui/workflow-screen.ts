@@ -1,6 +1,6 @@
 /** A workflow as pages of the terminal app, opened from their list: starting it, its steps, its runs with what they wait for, and the question before it is deleted. */
 import { stateWords } from '@goodvibes/client-runtime';
-import { aboutDeletingWorkflow, firstChars, RUNS_KEPT, type WorkflowUse } from '@goodvibes/contracts';
+import { aboutDeletingWorkflow, DATE_LANGUAGE, firstChars, RUNS_KEPT, type WorkflowUse } from '@goodvibes/contracts';
 import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
 import { doneNotice, failedNotice, failure } from './modals/notice.ts';
 import type { ListedWorkflow } from './modals/inspectors.ts';
@@ -49,7 +49,7 @@ const KINDS: Readonly<Record<string, string>> = { tool: 'a tool runs', approval:
 /** Rows of the first page above its runs. */
 const ABOVE_RUNS = 3;
 
-const timeOf = (at: number): string => new Date(at).toLocaleString();
+const timeOf = (at: number): string => new Date(at).toLocaleString(DATE_LANGUAGE);
 const wordsOf = ({ status, waitsOn, pendingApprovals = [] }: WorkflowRun): string => (
   status !== 'running' ? stateWords(status) : pendingApprovals.length > 0 ? stateWords('waiting_approval') : waitsOn ?? stateWords(status)
 );

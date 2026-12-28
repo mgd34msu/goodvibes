@@ -31,14 +31,17 @@ export interface CommandView {
   readonly onEnd: (command: RunningCommand, note: string) => void;
 }
 
-/** Gives every piece of the output to `onPiece`, and goes on no faster than what that returns. */
+/** Gives every piece of the output to `onPiece`, and goes on no faster than what that returns. `folder` is for files of the chat. */
 export type CommandStarter = (
   onPiece: (piece: Uint8Array, stream: number) => Promise<void>,
   signal: AbortSignal,
+  folder: string | undefined,
 ) => Promise<{
   readonly exitCode: number | null;
   /** How it ended, where there are words for that. */
   readonly ending?: string | undefined;
+  /** What else there is to know, below its output. */
+  readonly note?: string | undefined;
 }>;
 
 const BEGUN_SEQUENCE = /\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]{0,4096}\x1b?)?$/;
@@ -101,6 +104,13 @@ export async function runTypedCommand(options: {
     },
   };
   const pieces = [new PieceText(clean), new PieceText(clean)];
+  const take = (piece: Uint8Array, stream: number): Promise<void> => {
+    const text = view.onText && pieces[stream]?.add(piece);
+    if (text) view.onText?.(text, stream);
+    const written = output.addFrom(stream, piece);
+    view.onOutput?.();
+    return written;
+  };
   view.onStart(running);
 
   let exit = 'failed';
@@ -112,13 +122,13 @@ export async function runTypedCommand(options: {
       return;
     }
     try {
-      const { exitCode, ending } = await start((piece, stream) => {
-        const text = view.onText && pieces[stream]?.add(piece);
-        if (text) view.onText?.(text, stream);
-        const written = output.addFrom(stream, piece);
-        view.onOutput?.();
-        return written;
-      }, stopper.signal);
+      const { exitCode, ending, note } = await start(take, stopper.signal, tmp);
+      if (note) {
+        await output.endOf(0);
+        await output.endOf(1);
+        const said = output.text();
+        await take(Buffer.from(`${said === '' || said.endsWith('\n') ? '' : '\n'}[${note}]\n`), 0);
+      }
       exit = String(exitCode);
       if (exitCode !== 0 && !stopper.signal.aborted) notes.push(`[${ending ?? `exit ${exit}`}]`);
     } catch (err) {

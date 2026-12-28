@@ -12,7 +12,7 @@ import { addressOf, type CommandRepositories, type ServerRepository } from './gi
 import { personIn } from './git-ways.ts';
 import type { HeaderLines } from './passed-on.ts';
 import { makeWorkFolder } from './private-folder.ts';
-import type { AskProgram } from './ssh-here.ts';
+import type { AskProgram } from './ssh-keys.ts';
 
 /** Where a server wants the files of Git LFS to be sent to, or has them, and what it wants to see there. */
 export interface FilesPlace {

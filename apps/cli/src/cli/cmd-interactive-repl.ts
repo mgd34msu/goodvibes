@@ -442,6 +442,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     writeInline(`\n${lines.join('\n')}\n`);
     if (!isPromptNext) repaintPromptFn?.();
   };
+  /** To be called before what is typed for a card that was not answered here is taken for something else. */
+  let onCardOver: ((card: ApprovalRecord) => void) | null = null;
   const approvalShownAtById = new Map<string, number>();
   const questionProgress: QuestionProgress = new Map();
   /** The cards whose answer is on its way, and those the service has it for. */
@@ -718,9 +720,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (typedSecret?.askedBy === id) {
         typedSecret.isOver = true;
         writeInline('\nThis question is over. Press Enter to go back.\n');
-      } else if (scope !== undefined && writeNextCard()) {
+      } else {
+        const isShownStill = id === lastCardId && !answeredHere.has(id) && !answersOnTheWay.has(id);
+        if (isShownStill) onCardOver?.(env.event.approval);
         // An answer has a scope. Without one the reply ends, and all its cards with it.
-        repaintPromptFn?.();
+        if (scope === undefined) return;
+        if (isShownStill) writeInline('\nThis question is over.\n');
+        if (writeNextCard() || isShownStill) repaintPromptFn?.();
       }
     } else if (env.event.type === 'queue.enqueued') {
       writeInline(renderQueuedTray(activeClient.getState().queuedBySession[state.activeSessionId] ?? [], theme));
@@ -881,6 +887,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     onPluginQuestionOver = (promptId) => {
       const isEmpty = rl.line === '' && longLines?.isEmpty !== false;
       isAnswerLeft = isTyped && (inlineAccessible && !longLines || (asked?.id === promptId && !asked.wasWriting && !isEmpty));
+    };
+    onCardOver = (card) => {
+      const begun = (longLines?.begun ?? rl.line).trim();
+      if (!isTyped || begun === '') return;
+      isAnswerLeft ||= card.questions?.length ? asked?.id === `${card.id}:${nextQuestionIndex(card)}` && !asked.wasWriting : /^[yawAn]$/.test(begun);
     };
     const questionNow = (): string | null => {
       noteAsked();

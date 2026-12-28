@@ -2,8 +2,8 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  chatsOf, computerTimeZone, defineModule, firstChars, hasToLookLike, HeldKeys, notEncrypted, notEntered, onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead,
-  placesFor, SignInNeededError, userTimeZone, whyNotRead, type GoodVibesModule, type KeyLookUp, type OutsideKey, type RpcMethodRegistration,
+  chatsOf, computerTimeZone, defineModule, firstChars, givenKey, hasToLookLike, HeldKeys, notEncrypted, notEntered, onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead,
+  placesFor, refusedKey, SignInNeededError, userTimeZone, whyNotRead, type GoodVibesModule, type KeyLookUp, type OutsideKey, type RpcMethodRegistration,
 } from '@goodvibes/contracts';
 import { ChangeNotice, runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CALENDAR_MIGRATIONS } from './migrations.ts';
@@ -1473,12 +1473,18 @@ export class CalendarStore {
     if (!trimmed) return raw;
     if (!CalendarStore.EXTERNAL_SECRET_REF_RE.test(trimmed) && !CalendarStore.UNRESOLVED_SECRET_REF_RE.test(trimmed)) return raw;
     if (!CalendarStore.ALLOWED_OP_REF_RE.test(trimmed)) throw new Error(onlySaysWhere(label));
-    const found = await this.resolveExternalRefAsync(trimmed);
+    const found = await this.resolveExternalRefAsync(trimmed).catch((err: unknown) => {
+      throw new Error(partsNotRead('the calendar', [label], [refusedKey(err)]));
+    });
     if (!found) throw new Error(partsNotRead('the calendar', [label], [this.options?.outsideKey?.(trimmed)]));
     return found;
   }
 
-  private async lookupSavedAsync(key: string): ReturnType<KeyLookUp> {
+  private lookupSavedAsync(key: string): ReturnType<KeyLookUp> {
+    return givenKey(key, () => this.findSavedAsync(key));
+  }
+
+  private async findSavedAsync(key: string): ReturnType<KeyLookUp> {
     const isUrlKey = CalendarStore.URL_CONFIG_KEYS.has(key);
     if (this.options?.vaultSecretResolverAsync) {
       const raw = (await this.options.vaultSecretResolverAsync(key))?.trim();
@@ -1510,7 +1516,7 @@ export class CalendarStore {
   private async lookupEnvDetailedAsync(key: string): ReturnType<KeyLookUp> {
     const raw = process.env[key]?.trim();
     if (!raw) return { present: false, value: undefined };
-    return { present: true, value: await this.resolveExternalRefAsync(raw, CalendarStore.URL_CONFIG_KEYS.has(key)) };
+    return { present: true, value: await givenKey(key, () => this.resolveExternalRefAsync(raw, CalendarStore.URL_CONFIG_KEYS.has(key))) };
   }
 
   private unreadable(key: string): Error {
@@ -1897,7 +1903,7 @@ export class CalendarStore {
     if (!acc.caldavUrl?.trim()) throw new Error(noAddressStored(acc));
     const safeBaseUrl = assertSafeServiceBaseUrl(acc.caldavUrl, 'the address of the CalDAV server', { preserveTrailingSlash: true });
     const { credentials: creds, unresolvedFields } = await this.accounts.readCredentialsStrictAsync(acc.id);
-    if (unresolvedFields.length > 0) throw new Error(partsNotRead(`the calendar "${acc.label}"`, unresolvedFields));
+    if (unresolvedFields.length > 0) throw new Error(partsNotRead(`the calendar "${acc.label}"`, unresolvedFields, this.accounts.keysOutside(acc.id)));
     const { username = '', password = '' } = creds ?? await this.signInOfSettings(new URL(safeBaseUrl).origin) ?? {};
     const address = this.calendars.of(acc.id)
       .find((calendar) => calendar.address && calendar.calendarId === event.calendarId && event.remoteHref?.startsWith(calendar.address))?.address;
@@ -2429,7 +2435,7 @@ export class CalendarStore {
         (explicitUser === undefined && unresolvedFields.includes('username'))
         || (explicitPass === undefined && unresolvedFields.includes('password'))
       ) {
-        throw new Error(partsNotRead(`the calendar "${acc.label}"`, unresolvedFields));
+        throw new Error(partsNotRead(`the calendar "${acc.label}"`, unresolvedFields, this.accounts.keysOutside(acc.id)));
       }
       const { username = '', password = '' } = creds ?? await this.signInOfSettings(new URL(accountUrl).origin) ?? {};
       user = explicitUser ?? username;

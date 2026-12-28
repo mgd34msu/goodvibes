@@ -1,7 +1,9 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { actingChat, type ActingChat, defineModule, type GoodVibesModule, homeAssistantSignIn, RefusedError, unrefTimer } from '@goodvibes/contracts';
+import {
+  actingChat, type ActingChat, defineModule, givenKey, type GoodVibesModule, homeAssistantSignIn, type OutsideKey, RefusedError, unrefTimer, whyNotRead,
+} from '@goodvibes/contracts';
 import { sentUnreadable } from '@goodvibes/contracts/no-answer';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runSchemaMigrations } from '@goodvibes/kernel';
@@ -653,6 +655,8 @@ export class ChannelManager implements MessageTaker {
        * Vault-only async secret resolver that MUST NEVER read `process.env`: what is saved comes before what is set there.
        */
       readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+      /** What is known of a key that another password manager keeps, without waiting for that one. */
+      readonly outsideKey?: ((key: string) => OutsideKey | undefined) | undefined;
       readonly secretStore?: ChannelSecretStorePort | undefined;
       readonly fetchImpl?: typeof fetch | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -722,17 +726,24 @@ export class ChannelManager implements MessageTaker {
         return resolvedRef;
       }
     }
-    throw notReadFromManager(key);
+    throw this.notGiven(key);
+  }
+
+  /** What is entered under this name only says where it is kept, and it can't be read there. */
+  private notGiven(key: string): Error {
+    const kept = this.options?.outsideKey?.(key);
+    return kept && kept.value === undefined ? new Error(whyNotRead(key, kept)) : notReadFromManager(key);
   }
 
   private async lookupVaultSecretAsync(key: string): Promise<string | undefined> {
-    if (this.options?.vaultSecretResolverAsync) {
-      const resolved = (await this.options.vaultSecretResolverAsync(key))?.trim();
+    const { vaultSecretResolverAsync, secretStore } = this.options ?? {};
+    if (vaultSecretResolverAsync) {
+      const resolved = (await givenKey(key, () => vaultSecretResolverAsync(key)))?.trim();
       if (resolved) {
         return this.resolveExternalRefOrThrow(key, resolved);
       }
       // What was entered last would be passed over without a word, and something older used instead.
-      if (resolved === undefined && this.options.secretStore?.has?.(key)) throw notReadFromManager(key);
+      if (resolved === undefined && secretStore?.has?.(key)) throw this.notGiven(key);
     }
     const syncVal = this.lookupVaultSecret(key);
     if (!syncVal) return undefined;
@@ -748,8 +759,9 @@ export class ChannelManager implements MessageTaker {
   async lookupSecretAsync(key: string): Promise<string | undefined> {
     const vaultVal = await this.lookupVaultSecretAsync(key);
     if (vaultVal) return vaultVal;
-    if (this.options?.secretResolverAsync) {
-      const resolved = (await this.options.secretResolverAsync(key))?.trim();
+    const { secretResolverAsync } = this.options ?? {};
+    if (secretResolverAsync) {
+      const resolved = (await givenKey(key, () => secretResolverAsync(key)))?.trim();
       if (resolved) {
         return this.resolveExternalRefOrThrow(key, resolved);
       }
@@ -761,7 +773,7 @@ export class ChannelManager implements MessageTaker {
     if (!this.options?.vaultSecretResolverAsync && !this.options?.secretResolverAsync) {
       const syncVal = this.lookupSecret(key);
       if (syncVal && isUnresolvedSecretRef(syncVal, URL_SECRET_KEYS.has(key))) {
-        throw notReadFromManager(key);
+        throw this.notGiven(key);
       }
       return syncVal;
     }
@@ -2768,7 +2780,7 @@ export class ChannelManager implements MessageTaker {
       || this.lookupSecret('WHATSAPP_APP_SECRET')
       || this.lookupSecret('whatsapp.appSecret');
     if (!appSecret) throw noAppSecret();
-    if (isUnresolvedSecretRef(appSecret)) throw notReadFromManager('WHATSAPP_APP_SECRET');
+    if (isUnresolvedSecretRef(appSecret)) throw this.notGiven('WHATSAPP_APP_SECRET');
     const out: ChannelInboundMessage[] = [];
     for (const { id, sender, content, files, sessionId: boundTo } of this.readWhatsAppPayload(profile, appSecret, rawBody, signatureHeader, sessionId)) {
       try {
@@ -2813,7 +2825,7 @@ export class ChannelManager implements MessageTaker {
       }
     }
     if (!appSecret) throw noAppSecret();
-    if (isUnresolvedSecretRef(appSecret)) throw notReadFromManager('WHATSAPP_APP_SECRET');
+    if (isUnresolvedSecretRef(appSecret)) throw this.notGiven('WHATSAPP_APP_SECRET');
     const out: ChannelInboundMessage[] = [];
     for (const message of this.readWhatsAppPayload(profile, appSecret, rawBody, signatureHeader, sessionId)) {
       try {
@@ -3779,6 +3791,7 @@ export function createChannelsModule(
     readonly secretResolver?: ((key: string) => string | undefined) | undefined;
     readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
     readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+    readonly outsideKey?: ((key: string) => OutsideKey | undefined) | undefined;
     readonly secretStore?: (ChannelSecretStorePort & ExtendedChannelSecretStorePort) | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;

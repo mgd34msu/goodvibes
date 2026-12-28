@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  fileText, firstChars, HeldKeys, placesFor, unrefTimer, whyNotRead, type FoundFile, type KeyLookUp, type OutsideKey, type PdfQuestion,
+  fileText, firstChars, givenKey, HeldKeys, placesFor, unrefTimer, whyNotRead, type FoundFile, type KeyLookUp, type OutsideKey, type PdfQuestion,
 } from '@goodvibes/contracts';
 import { CALL_LIMIT_MS, withCallLimit } from '@goodvibes/judgment';
 import { runSchemaMigrations, runStatements, type SchemaMigrationSpec, type TableReads } from '@goodvibes/kernel';
@@ -856,8 +856,12 @@ export class EmailService {
     return new Error(whyNotRead(key, this.transport?.outsideKey?.(key)));
   }
 
+  private lookupSavedAsync(key: string, isAtHand: boolean): ReturnType<KeyLookUp> {
+    return givenKey(key, () => this.findSavedAsync(key, isAtHand));
+  }
+
   /** `isAtHand`: with what is known now, without waiting for another password manager. */
-  private async lookupSavedAsync(key: string, isAtHand: boolean): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
+  private async findSavedAsync(key: string, isAtHand: boolean): ReturnType<KeyLookUp> {
     const kept = isAtHand && this.transport?.secretStore?.has?.(key) ? this.transport.outsideKey?.(key) : undefined;
     if (kept) return { present: true, value: this.failClosedSecretValue(kept.value) };
     if (this.transport?.vaultSecretResolverAsync) {
@@ -889,7 +893,7 @@ export class EmailService {
     const env = this.transport?.env ?? process.env;
     const raw = env[key]?.trim();
     if (!raw) return { present: false, value: undefined };
-    return { present: true, value: await this.resolveExternalRefAsync(raw, isAtHand) };
+    return { present: true, value: await givenKey(key, () => this.resolveExternalRefAsync(raw, isAtHand)) };
   }
 
   private async lookupDetailedAsync(key: string, isAtHand = false): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
@@ -1307,8 +1311,8 @@ export class EmailService {
     }
     const account = this.accounts.getAccount(accountId);
     if (account?.provider !== 'imap-smtp' || !account.imapHost) return undefined;
-    const creds = await this.accounts.readCredentialsAsync(accountId);
-    if (!creds?.username || !creds.password) return undefined;
+    const creds = await this.accounts.userAndPassword(accountId);
+    if (!creds) return undefined;
     return {
       mailbox: { host: account.imapHost, port: account.imapPort ?? 993, user: creds.username, pass: creds.password, ...sockets },
       hadNumber: hadNumberIn(this.namesOf(accountId)),
@@ -1535,8 +1539,8 @@ export class EmailService {
       if (account.provider !== 'imap-smtp') {
         throw new Error(`IMAP draft sync requires an imap-smtp account (got "${account.provider}")`);
       }
-      const creds = await this.accounts.readCredentialsAsync(targetAccountId);
-      if (!account.imapHost || !creds?.username || !creds.password) {
+      const creds = await this.accounts.userAndPassword(targetAccountId);
+      if (!account.imapHost || !creds) {
         throw signInMissing(account);
       }
       host = account.imapHost;
@@ -3017,8 +3021,8 @@ export class EmailService {
               ...sending,
             });
           } else {
-            const creds = await this.accounts.readCredentialsAsync(targetAccount.id);
-            if (!targetAccount.smtpHost || !creds?.username || !creds.password) {
+            const creds = await this.accounts.userAndPassword(targetAccount.id);
+            if (!targetAccount.smtpHost || !creds) {
               throw signInMissing(targetAccount);
             }
             needsCopy = Boolean(targetAccount.imapHost);

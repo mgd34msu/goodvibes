@@ -3,6 +3,7 @@ import { z } from 'zod';
 import {
   cantBeRead,
   defineModule,
+  givenKey,
   joinSpoken,
   notEncrypted,
   notEntered,
@@ -11,6 +12,7 @@ import {
   spokenText,
   type EnteredKey,
   type GoodVibesModule,
+  type KeyLookUp,
   type OutsideKey,
 } from '@goodvibes/contracts';
 import { diagnoseRecorderFailure } from '@goodvibes/contracts/recorder-failure';
@@ -299,10 +301,11 @@ export class VoiceService {
     return failClosedSecretValue(trimmed, isUrlKey);
   }
 
-  private async lookupVaultDetailedAsync(
-    key: string,
-    isUrlKey = URL_CONFIG_KEYS.has(key),
-  ): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
+  private lookupVaultDetailedAsync(key: string, isUrlKey = URL_CONFIG_KEYS.has(key)): ReturnType<KeyLookUp> {
+    return givenKey(key, () => this.findInVaultAsync(key, isUrlKey));
+  }
+
+  private async findInVaultAsync(key: string, isUrlKey: boolean): ReturnType<KeyLookUp> {
     const presentInVault = Boolean(this.hasVaultKey?.(key));
     if (this.vaultSecretResolverAsync) {
       const raw = (await this.vaultSecretResolverAsync(key))?.trim();
@@ -336,7 +339,7 @@ export class VoiceService {
 
   private async lookupEnvAsync(key: string): Promise<string | undefined> {
     const isUrlKey = URL_CONFIG_KEYS.has(key);
-    return this.resolveExternalRefAsync(this.env[key], isUrlKey);
+    return givenKey(key, () => this.resolveExternalRefAsync(this.env[key], isUrlKey));
   }
 
   private lookup(key: string): string | undefined {

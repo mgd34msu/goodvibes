@@ -157,6 +157,7 @@ export interface BitbucketForgeServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
+  readonly outsideKey?: EnteredKeys['outside'];
   readonly secretStore?: BitbucketSecretStorePort | undefined;
   readonly stop?: AbortSignal | undefined;
 }
@@ -197,8 +198,8 @@ export class BitbucketForgeService {
   }
 
   private get entered(): EnteredKeys {
-    const { vaultSecretResolver, hasVaultKey, secretStore } = this.options ?? {};
-    return { env: this.env, saved: vaultSecretResolver ?? ((key) => secretStore?.get?.(key)), isSaved: hasVaultKey };
+    const { vaultSecretResolver, hasVaultKey, outsideKey, secretStore } = this.options ?? {};
+    return { env: this.env, saved: vaultSecretResolver ?? ((key) => secretStore?.get?.(key)), isSaved: hasVaultKey, outside: outsideKey };
   }
 
   private access(): Access {
@@ -259,7 +260,7 @@ export class BitbucketForgeService {
 
   verifyWebhook(rawBody: string, signatureHeader: string): boolean {
     const { value } = readEntered('BITBUCKET_WEBHOOK_SECRET', this.entered);
-    return verifyBitbucketWebhookSignature(usableKey(value, 'BITBUCKET_WEBHOOK_SECRET'), rawBody, signatureHeader);
+    return verifyBitbucketWebhookSignature(usableKey(value, 'BITBUCKET_WEBHOOK_SECRET', this.options?.outsideKey), rawBody, signatureHeader);
   }
 
   async listPullRequests(

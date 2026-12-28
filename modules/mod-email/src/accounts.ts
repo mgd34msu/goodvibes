@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { onlySaysWhere, partHasLineBreak, partsNotRead, wholeSignIn, type OutsideKey } from '@goodvibes/contracts';
+import { onlySaysWhere, partHasLineBreak, partsNotRead, refusedKey, wholeSignIn, type OutsideKey } from '@goodvibes/contracts';
 import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
@@ -613,14 +613,15 @@ export class EmailAccountRegistry {
   }> {
     const parsed = await this.readRawCredentialsAsync(id);
     if (!parsed) return { credentials: null, unresolvedFields: [] };
-    const [username, password, accessToken, refreshToken, clientId, clientSecret] = await Promise.all([
-      this.resolveCredentialFieldAsync(parsed.username),
-      this.resolveCredentialFieldAsync(parsed.password),
-      this.resolveCredentialFieldAsync(parsed.accessToken),
-      this.resolveCredentialFieldAsync(parsed.refreshToken),
-      this.resolveCredentialFieldAsync(parsed.clientId),
-      this.resolveCredentialFieldAsync(parsed.clientSecret),
-    ]);
+    const refused: { readonly part: string; readonly refusal: unknown }[] = [];
+    const [username, password, accessToken, refreshToken, clientId, clientSecret] = await Promise.all(
+      (['username', 'password', 'accessToken', 'refreshToken', 'clientId', 'clientSecret'] as const).map((part) =>
+        this.resolveCredentialFieldAsync(parsed[part]).catch((refusal: unknown) => {
+          refused.push({ part, refusal });
+          return undefined;
+        })),
+    );
+    if (refused[0]) throw new Error(partsNotRead('this mailbox', refused.map(({ part }) => part), [refusedKey(refused[0].refusal)]));
     const unresolvedFields: string[] = [];
     const check = (name: string, rawVal: unknown, resolvedVal: string | undefined): void => {
       if (typeof rawVal === 'string' && rawVal.trim().length > 0 && resolvedVal === undefined) {
@@ -652,6 +653,15 @@ export class EmailAccountRegistry {
   async readCredentialsAsync(id: string): Promise<EmailAccountCredentials | null> {
     const { credentials } = await this.readCredentialsStrictAsync(id);
     return credentials;
+  }
+
+  /** What a mail server is given. Undefined when a part of it was never entered. */
+  async userAndPassword(id: string): Promise<{ readonly username: string; readonly password: string } | undefined> {
+    const { credentials, unresolvedFields } = await this.readCredentialsStrictAsync(id);
+    const unread = unresolvedFields.filter((part) => part === 'username' || part === 'password');
+    if (unread.length > 0) throw new Error(partsNotRead('this mailbox', unread, this.keysOutside(id)));
+    const { username, password } = credentials ?? {};
+    return username && password ? { username, password } : undefined;
   }
 
   /**

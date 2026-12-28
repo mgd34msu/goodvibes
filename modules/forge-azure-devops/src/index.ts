@@ -176,6 +176,7 @@ export interface AzureDevOpsForgeServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
+  readonly outsideKey?: EnteredKeys['outside'];
   readonly secretStore?: AzureDevOpsSecretStorePort | undefined;
   readonly stop?: AbortSignal | undefined;
 }
@@ -211,8 +212,8 @@ export class AzureDevOpsForgeService {
   }
 
   private get entered(): EnteredKeys {
-    const { vaultSecretResolver, hasVaultKey, secretStore } = this.options ?? {};
-    return { env: this.env, saved: vaultSecretResolver ?? ((key) => secretStore?.get?.(key)), isSaved: hasVaultKey };
+    const { vaultSecretResolver, hasVaultKey, outsideKey, secretStore } = this.options ?? {};
+    return { env: this.env, saved: vaultSecretResolver ?? ((key) => secretStore?.get?.(key)), isSaved: hasVaultKey, outside: outsideKey };
   }
 
   private async resolveDestination(rawBase: string): Promise<ResolvedDestination> {
@@ -282,7 +283,7 @@ export class AzureDevOpsForgeService {
     readonly sharedSecretHeader?: string | undefined;
   }): boolean {
     const { value } = readEntered('AZURE_DEVOPS_WEBHOOK_SECRET', this.entered);
-    return verifyAzureDevOpsWebhook({ ...input, secret: usableKey(value, 'AZURE_DEVOPS_WEBHOOK_SECRET') });
+    return verifyAzureDevOpsWebhook({ ...input, secret: usableKey(value, 'AZURE_DEVOPS_WEBHOOK_SECRET', this.options?.outsideKey) });
   }
 
   async listPullRequests(

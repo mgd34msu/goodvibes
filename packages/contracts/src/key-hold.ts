@@ -41,6 +41,9 @@ export interface OutsideKey {
   readonly problem?: string | undefined;
 }
 
+/** A key that was asked for, when `refusal` came instead of it. Its sentence names the password manager. */
+export const refusedKey = (refusal: unknown): OutsideKey => ({ by: '', problem: refusal instanceof Error ? refusal.message : String(refusal) });
+
 /** What keeps something from the keys it needs: one that is on its way comes before one that was not given. */
 export function holdOfKeys(keys: readonly (OutsideKey | undefined)[]): KeyHold | undefined {
   const missing = keys.flatMap((key) => (key && key.value === undefined ? [key] : []));

@@ -1555,7 +1555,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     if (!options.checkStartOnly) await carryHomeAssistantAddress(sink.db, secrets);
     const github = new GitHubForgeService({
       secretResolver: (k) => secrets.resolveRef(k),
-      savedKeys: { get: (k) => secrets.resolveRef(k, {}), isSaved: (k) => secrets.has(k) },
+      savedKeys: { get: (k) => secrets.resolveRef(k, {}), isSaved: (k) => secrets.has(k), outside: (k) => secrets.outsideKey(k, {}) },
       forgeAddresses: () => forgeAddresses(secrets),
       requireOsContainment: () => policy.requiresOsContainment(),
     });

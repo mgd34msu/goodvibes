@@ -621,7 +621,7 @@ export function createDefaultOptInCatalog(deps: {
     return undefined;
   };
   /** The tokens of the forges and the trackers. */
-  const savedTokens = { vaultSecretResolver, hasVaultKey };
+  const savedTokens = { vaultSecretResolver, hasVaultKey, outsideKey };
   const resolvedSecretPort = deps.secretPort
     ? {
         get: vaultSecretResolver,
@@ -1294,6 +1294,7 @@ export function createDefaultOptInCatalog(deps: {
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
+        outsideKey,
         secretStore: resolvedSecretPort,
         warmSecrets: () => fetchKeys(deps.secretsStore, READ_AT_ONCE.channels),
         resolveHomeAssistantBaseUrl: () => savedAddress(deps.db, vaultSecretResolver(SAVED_ADDRESS)),

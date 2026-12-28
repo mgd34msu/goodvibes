@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { cantBeRead, chatsOf, defineModule, firstChars, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, homeAssistantSignIn, ledFromChannel, type OutsideKey, readableErrorBody, type SecretChanges, shortTitle, StoppedError, whyNotRead } from '@goodvibes/contracts';
+import { cantBeRead, chatsOf, defineModule, firstChars, foldedSearchTerms, foldSearchText, givenKey, type GoodVibesModule, holdsEveryTerm, homeAssistantSignIn, ledFromChannel, type OutsideKey, readableErrorBody, type SecretChanges, shortTitle, StoppedError, whyNotRead } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -629,7 +629,7 @@ export class HomeAssistantClient {
     if (DISALLOWED_INTERNAL_HA_REF_RE.test(trimmed)) throw this.notRead(key);
     if (ALLOWED_OP_HA_REF_RE.test(trimmed)) {
       const resolver = this.options?.secretResolverAsync ?? this.options?.vaultSecretResolverAsync;
-      const resolved = (await resolver?.(trimmed))?.trim();
+      const resolved = (await givenKey(key, () => resolver?.(trimmed)))?.trim();
       if (!resolved || unresolvedRe.test(resolved)) throw this.notRead(key);
       return resolved;
     }
@@ -642,12 +642,13 @@ export class HomeAssistantClient {
   }
 
   private async lookupVaultAsync(key: string): Promise<string | undefined> {
-    if (this.options?.vaultSecretResolverAsync) {
-      const raw = (await this.options.vaultSecretResolverAsync(key))?.trim();
+    const { vaultSecretResolverAsync, secretStore } = this.options ?? {};
+    if (vaultSecretResolverAsync) {
+      const raw = (await givenKey(key, () => vaultSecretResolverAsync(key)))?.trim();
       if (raw) return this.resolveExternalRefAsync(raw, key);
     }
-    if (this.options?.secretStore?.getAsync) {
-      const raw = (await this.options.secretStore.getAsync(key))?.trim();
+    if (secretStore?.getAsync) {
+      const raw = (await givenKey(key, () => secretStore.getAsync?.(key)))?.trim();
       if (raw) return this.resolveExternalRefAsync(raw, key);
     }
     const rawSync = this.options?.secretStore?.get(key)?.trim();
@@ -668,7 +669,7 @@ export class HomeAssistantClient {
       readSaved: async (name) => (own !== undefined && !isAddress(name) ? own : this.lookupVaultAsync(name)),
       readEither: vaultSecretResolverAsync || !secretResolverAsync
         ? undefined
-        : async (name) => this.resolveExternalRefAsync(await secretResolverAsync(name), name),
+        : async (name) => this.resolveExternalRefAsync(await givenKey(name, () => secretResolverAsync(name)), name),
       readEnv: (name) => this.lookupEnvAsync(name),
     });
     if (!address || !token) throw new NotConfiguredError();

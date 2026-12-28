@@ -5,6 +5,7 @@ import {
   cantBeRead,
   chatsOf,
   defineModule,
+  type EnteredKeys,
   firstChars,
   type GoodVibesModule,
   hasLineBreak,
@@ -127,6 +128,7 @@ export interface ForgejoServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
+  readonly outsideKey?: EnteredKeys['outside'];
   readonly stop?: AbortSignal | undefined;
 }
 
@@ -158,6 +160,7 @@ export class ForgejoService {
       env: this.env,
       saved: this.options?.vaultSecretResolver,
       isSaved: this.options?.hasVaultKey,
+      outside: this.options?.outsideKey,
     });
   }
 

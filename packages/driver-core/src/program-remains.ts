@@ -60,7 +60,8 @@ exec "$@"`;
 
 /**
  * Arguments: the id, the scope or nothing, the program's process group, and what it carries beside the id: a number, or
- * the path of an open file. This shell is in that group too, so the group's number cannot become another's meanwhile. A
+ * the path of an open file. On macOS, a file beside that one names what it has left running (see "left-on-mac.ts" in the
+ * sandbox package). This shell is in that group too, so the group's number cannot become another's meanwhile. A
  * line from the daemon says that there is nothing to do; the end of the pipe without one says that the daemon is gone.
  */
 const WATCH = `
@@ -78,6 +79,7 @@ started() {
     } | cut -d/ -f3 | sort -u | grep -vxF "$$" # This shell carries the number too
   else
     [ -f "$2" ] && [ -O "$2" ] && [ ! -L "$2" ] && [ ! -s "$2" ] && /usr/sbin/lsof -nPw -t -- "$2"
+    [ -f "$2.left" ] && [ -O "$2.left" ] && [ ! -L "$2.left" ] && cut -d' ' -f1 "$2.left" | grep -vxF "$$"
     ps -xwwE -o pid=,command= | while read -r pid rest; do
       case " $rest " in *" ${ID}=$1 "*) echo "$pid" ;; esac
     done
@@ -85,7 +87,7 @@ started() {
 }
 for signal in TERM KILL; do
   for pid in $(started "$1" "$4"); do kill -s "$signal" "$pid"; done
-  case "$signal $4" in "KILL /"*) rm -f "$4" ;; esac
+  case "$signal $4" in "KILL /"*) rm -f "$4" "$4.left" ;; esac
   # The last one ends this shell too
   kill -s "$signal" -- "-$3"
   sleep ${GRACE_SECONDS}

@@ -49,8 +49,10 @@ export const childrenOnMac = (parent: number): readonly number[] => listOnMac(PR
 /** All of this user. */
 export const ownOnMac = (): readonly number[] => listOnMac(PROC_UID_ONLY, process.getuid?.() ?? 0);
 
+export const allOnMac = (): readonly number[] => listOnMac(PROC_ALL_PIDS, 0);
+
 /** All in the session that this process began, also when it has ended itself. */
-export const inSessionOnMac = (first: number): readonly number[] => listOnMac(PROC_ALL_PIDS, 0).filter((pid) => sessionOnMac(pid) === first);
+export const inSessionOnMac = (first: number): readonly number[] => allOnMac().filter((pid) => sessionOnMac(pid) === first);
 
 /** `struct sockaddr_un`: its length, `AF_UNIX`, and the path, which ends with a zero. */
 const ADDRESS = { bytes: 106, path: 2 };
@@ -119,13 +121,27 @@ function loadNumbers(): NonNullable<typeof askNumbers> | null {
   }
 }
 
-/** The number the system has given a process, which no other ever gets, and that of the one that has started it, even when that one has ended. */
+/**
+ * The number the system has given a process, which no other ever gets, and that of the one that has started it, even when that
+ * one has ended. It also tells them of a process that has ended itself, until its parent has taken note of that.
+ */
 export function numbersOnMac(pid: number): { readonly own: bigint; readonly parent: bigint } | undefined {
   askNumbers ??= loadNumbers();
   const info = new Uint8Array(NUMBERS.bytes);
-  if (askNumbers?.(pid, NUMBERS.kind, 0, info, info.length) !== info.length) return undefined;
+  // 1: also when it has ended.
+  if (askNumbers?.(pid, NUMBERS.kind, 1, info, info.length) !== info.length) return undefined;
   const numbers = new DataView(info.buffer);
   return { own: numbers.getBigUint64(NUMBERS.own, true), parent: numbers.getBigUint64(NUMBERS.parent, true) };
+}
+
+/** `PROC_PIDCOALITIONINFO`, whose struct begins with the number of the job. */
+const JOB = { kind: 20, bytes: 40 };
+
+/** The job of launchd that a process is in: a service, or an app with all that runs in its windows. Nothing it starts leaves it. */
+export function jobOnMac(pid: number): bigint | undefined {
+  askNumbers ??= loadNumbers();
+  const info = new Uint8Array(JOB.bytes);
+  return askNumbers?.(pid, JOB.kind, 0, info, info.length) === info.length ? new DataView(info.buffer).getBigUint64(0, true) : undefined;
 }
 
 /** `SANDBOX_FILTER_GLOBAL_NAME` with `SANDBOX_CHECK_NO_REPORT`: a refusal isn't written into the log of the computer. */

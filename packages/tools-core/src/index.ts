@@ -1474,7 +1474,8 @@ export function createBuiltinCoreTools(options?: {
         servers?.addTo(commandEnv, wrapped);
         hasRunOut = watchMemory();
         mark = markForCommand(wrapped);
-        started = startWithOutputs((stdout, stderr) => startIn(safeCwd, () => startExpendable(() => startMarked(mark, (descriptors) => Bun.spawn([...wrapped.cmd], {
+        const isInSandbox = wrapped.containmentStatus === 'active';
+        started = startWithOutputs((stdout, stderr) => startIn(safeCwd, () => startExpendable(() => startMarked(mark, isInSandbox, (descriptors) => Bun.spawn([...wrapped.cmd], {
           cwd: safeCwd,
           env: { ...commandEnv, ...mark },
           stdio: ['ignore', stdout, stderr, ...descriptors],

@@ -102,6 +102,13 @@ export async function readJiraIssues(call: ProgramRpcCall, { jql, jqlIfRefused, 
 
 export const jiraProjectsOf = (issues: readonly JiraIssue[]): readonly string[] => [...new Set(issues.map(({ key }) => key.replace(/-\d+$/, '')))];
 
+const MOST_IN_TITLE = 255;
+export const JIRA_TITLE_HELP = `Up to ${MOST_IN_TITLE} characters.`;
+
+/** Why Jira takes no issue with this title, for a pasted text for example. */
+export const jiraTitleProblem = (title: string): string | undefined =>
+  (title.trim().length > MOST_IN_TITLE ? `A title on Jira can have up to ${MOST_IN_TITLE} characters, and this one has ${title.trim().length}.` : undefined);
+
 /** The type that is chosen, as long as the project has it, and otherwise the preset one. */
 export const jiraTypeOf = ({ issueTypes, preset }: JiraIssueTypes, chosen: string | undefined): JiraIssueType | undefined =>
   issueTypes.find(({ id }) => id === chosen) ?? issueTypes.find(({ id }) => id === preset);

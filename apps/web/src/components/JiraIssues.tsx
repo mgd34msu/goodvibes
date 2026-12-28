@@ -6,6 +6,7 @@ import {
   jiraProjectsOf,
   jiraSearchFor,
   jiraSignInOf,
+  jiraTitleProblem,
   jiraTypeOf,
   MY_OPEN_JIRA_ISSUES,
   readJiraIssues,
@@ -19,7 +20,7 @@ import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.t
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
 import { useReturns } from '../lib/use-project-remotes.ts';
-import { AS_TYPED } from './FormField.tsx';
+import { AS_TYPED, WARNING } from './FormField.tsx';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SignInDetails } from './SignInDetails.tsx';
@@ -102,7 +103,8 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
   const issueType = types && jiraTypeOf(types, typed['type']);
   const parent = typed['parent'] ?? '';
   const title = typed['title'] ?? '';
-  const isReady = projectKey !== '' && title.trim() !== '' && (!issueType?.isSubtask || parent.trim() !== '');
+  const titleProblem = jiraTitleProblem(title);
+  const isReady = projectKey !== '' && title.trim() !== '' && titleProblem === undefined && (!issueType?.isSubtask || parent.trim() !== '');
   const isSignInNeeded = issues.reading?.code === 'SIGN_IN_NEEDED';
   const create = (): void => {
     if (!client || !isReady) return;
@@ -213,6 +215,7 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
             />
             <button type="submit" className="gv-btn gv-btn-accent" disabled={!client || isSending || !isReady}>{isSending ? 'Creating…' : 'Create Issue'}</button>
           </div>
+          {titleProblem && <div role="alert" style={WARNING}>{titleProblem}</div>}
         </form>
         <SignInDetails client={client} service="Jira" fields={JIRA_SIGN_IN} isNeeded={isSignInNeeded} toSave={jiraSignInOf} onSaved={loadAll} onNotify={onNotify} />
       </div>

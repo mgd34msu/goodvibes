@@ -2,9 +2,11 @@
 import {
   createJiraIssue,
   JIRA_SIGN_IN,
+  JIRA_TITLE_HELP,
   jiraProjectsOf,
   jiraSearchFor,
   jiraSignInOf,
+  jiraTitleProblem,
   jiraTypeOf,
   keyFieldHelp,
   loadsByItself,
@@ -226,7 +228,7 @@ class JiraScreen extends PagesScreen<Page> {
         ...(issueType?.isSubtask ? [
           this.field({ id: 'parent', label: 'Issue it belongs to', value: typed.parent ?? '', help: 'Its key, as ENG-12.' }, (parent) => this.fillIn({ parent })),
         ] : []),
-        this.field({ id: 'title', label: 'Title', value: typed.title }, (title) => this.fillIn({ title })),
+        this.field({ id: 'title', label: 'Title', value: typed.title, help: JIRA_TITLE_HELP }, (title) => this.fillIn({ title })),
         ...(failure ? [{ id: 'again', label: 'Load the types again', run: () => this.readTypes() }] : []),
         { id: 'create', label: 'Create it', decides: true, run: () => this.create(issueType?.isSubtask === true) },
       ],
@@ -255,6 +257,11 @@ class JiraScreen extends PagesScreen<Page> {
     const { typed, types } = this;
     if (!typed.project || !typed.title) {
       this.say(failedNotice('Fill in the project and the title first.'));
+      return;
+    }
+    const titleProblem = jiraTitleProblem(typed.title);
+    if (titleProblem !== undefined) {
+      this.say(failedNotice(titleProblem));
       return;
     }
     if (isSubtask && !typed.parent) {

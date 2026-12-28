@@ -496,7 +496,8 @@ export function createJiraTrackerModule(
         description: 'Create a Jira issue of a type its project has: issueTypeId, or its name as issueType, otherwise the preset one. A subtask needs the key of the issue it belongs to as parentKey',
         inputSchema: z.object({
           projectKey: z.string().trim().min(1).max(MAX_NAME_CHARS),
-          summary: z.string().trim().min(1).max(512),
+          // Jira says itself when it is too long
+          summary: z.string().trim().min(1).max(65_536),
           description: z.string().max(65_536).optional(),
           issueTypeId: z.string().trim().min(1).max(32).optional(),
           issueType: z.string().max(MAX_NAME_CHARS).optional(),

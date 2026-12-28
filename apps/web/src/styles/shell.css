@@ -261,10 +261,9 @@
   pointer-events: auto;
 }
 
-/* Not on a touch screen: there a finger would first meet these buttons with the tap that is to open the chat. */
+/* Not for a finger, which would first meet these buttons with the tap that is to open the chat. */
 @media (any-hover: hover), (any-pointer: none) {
-  .gv-session-row:hover .gv-session-hover-actions,
-  .gv-session-row:focus-within .gv-session-hover-actions {
+  .gv-session-row:is(.active, :not([data-pointer='touch'])):is(:hover, :focus-within) .gv-session-hover-actions {
     position: static;
     opacity: 1;
     pointer-events: auto;

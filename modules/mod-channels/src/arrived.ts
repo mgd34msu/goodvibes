@@ -84,8 +84,9 @@ export async function hasArrivedOnNtfy({ call, id, text, since, onFound, isAnoth
   if (!resp.ok) return undefined;
   const from = sinceThere(resp, since);
   const kept = (await resp.text()).split('\n').flatMap((line) => (line.trim() ? NtfyLineSchema.safeParse(JSON.parse(line)).data ?? [] : []));
-  const found = kept.find((message) => message.sequence_id === id
-    || (message.tags?.includes(NTFY_SELF_TAG) === true && message.message.trim() === text.trim() && message.time * 1_000 >= from && !isAnother(message.id)));
+  // Only a server that gives no numbers back leaves it to the words.
+  const found = kept.find((message) => (message.sequence_id !== undefined ? message.sequence_id === id
+    : message.tags?.includes(NTFY_SELF_TAG) === true && message.message.trim() === text.trim() && message.time * 1_000 >= from && !isAnother(message.id)));
   if (found) onFound(found.id);
   // A topic with nothing in it may be one that keeps nothing.
   return found ? true : kept.length > 0 ? false : undefined;

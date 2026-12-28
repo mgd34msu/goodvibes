@@ -845,8 +845,8 @@ export class EmailService {
     if (ALLOWED_OP_MAIL_SECRET_REF_RE.test(trimmed)) {
       if (isAtHand && this.transport?.outsideKey) return this.failClosedSecretValue(this.transport.outsideKey(trimmed)?.value);
       const resolver = this.transport?.secretResolverAsync ?? this.transport?.vaultSecretResolverAsync;
-      if (!resolver) return undefined;
-      const resolved = (await resolver(trimmed))?.trim();
+      // Whoever asked for it says what is missing, and why it was refused.
+      const resolved = (await resolver?.(trimmed).catch(() => undefined))?.trim();
       return this.failClosedSecretValue(resolved);
     }
     return this.failClosedSecretValue(trimmed);

@@ -1477,8 +1477,8 @@ export class CalendarStore {
     }
     if (CalendarStore.ALLOWED_OP_REF_RE.test(trimmed)) {
       const resolver = this.options?.secretResolverAsync ?? this.options?.vaultSecretResolverAsync;
-      if (!resolver) return undefined;
-      const resolved = (await resolver(trimmed))?.trim();
+      // Whoever asked for it says what is missing, and why it was refused.
+      const resolved = (await resolver?.(trimmed).catch(() => undefined))?.trim();
       return CalendarStore.failClosedSecretValue(resolved, isUrlKey);
     }
     return CalendarStore.failClosedSecretValue(trimmed, isUrlKey);
@@ -1916,7 +1916,7 @@ export class CalendarStore {
     if (!acc.caldavUrl?.trim()) throw new Error(noAddressStored(acc));
     const safeBaseUrl = assertSafeServiceBaseUrl(acc.caldavUrl, 'the address of the CalDAV server', { preserveTrailingSlash: true });
     const { credentials: creds, unresolvedFields } = await this.accounts.readCredentialsStrictAsync(acc.id);
-    if (unresolvedFields.length > 0) throw new Error(partsNotRead(`the calendar "${acc.label}"`, unresolvedFields));
+    if (unresolvedFields.length > 0) throw new Error(partsNotRead(`the calendar "${acc.label}"`, unresolvedFields, this.accounts.keysOutside(acc.id)));
     const { username = '', password = '' } = creds ?? await this.signInOfSettings(new URL(safeBaseUrl).origin) ?? {};
     const address = this.calendars.of(acc.id)
       .find((calendar) => calendar.address && calendar.calendarId === event.calendarId && event.remoteHref?.startsWith(calendar.address))?.address;
@@ -2448,7 +2448,7 @@ export class CalendarStore {
         (explicitUser === undefined && unresolvedFields.includes('username'))
         || (explicitPass === undefined && unresolvedFields.includes('password'))
       ) {
-        throw new Error(partsNotRead(`the calendar "${acc.label}"`, unresolvedFields));
+        throw new Error(partsNotRead(`the calendar "${acc.label}"`, unresolvedFields, this.accounts.keysOutside(acc.id)));
       }
       const { username = '', password = '' } = creds ?? await this.signInOfSettings(new URL(accountUrl).origin) ?? {};
       user = explicitUser ?? username;

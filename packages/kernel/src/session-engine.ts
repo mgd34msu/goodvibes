@@ -15,6 +15,7 @@ import {
   noSuchMessage,
   OptionValueSchema,
   permissionModeToAutonomyLevel,
+  whyNotIdle,
   type ApprovalAnswer,
   type ApprovalDetailKind,
   type ApprovalQuestion,
@@ -1868,10 +1869,8 @@ export class SessionEngine {
 
   private getSessionUnavailableReason(sessionId: string): string | undefined {
     const session = this.sink.getSession(sessionId);
-    if (!session) return 'Session not found or deleted';
-    if (session.status === 'closed') return 'Session is closed';
-    if (session.status === 'suspended') return 'Session is suspended';
-    return undefined;
+    if (!session) return 'This chat was deleted.';
+    return session.status === 'closed' || session.status === 'suspended' ? whyNotIdle(session) : undefined;
   }
 
   async gateToolAction(input: {
@@ -1929,7 +1928,7 @@ export class SessionEngine {
     readonly needsApproval?: boolean | undefined;
   }> {
     if (this.disposed || this.sink.isClosed()) {
-      return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+      return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
     }
     const unavailableInit = this.getSessionUnavailableReason(input.sessionId);
     if (unavailableInit) {
@@ -1982,7 +1981,7 @@ export class SessionEngine {
           ...(input.rawInput ? { rawInput: input.rawInput } : {}),
         });
         if (this.disposed || this.sink.isClosed()) {
-          return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+          return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
         }
         const unavailableAfterHook = this.getSessionUnavailableReason(input.sessionId);
         if (unavailableAfterHook) {
@@ -2129,7 +2128,7 @@ export class SessionEngine {
       }
     }
     if (this.disposed || this.sink.isClosed()) {
-      return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+      return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
     }
     const unavailableAfterEval = this.getSessionUnavailableReason(input.sessionId);
     if (unavailableAfterEval) {
@@ -2252,7 +2251,7 @@ export class SessionEngine {
     const outcome = await this.waitForOwner(approval, fields, input.signal);
 
     if (this.disposed || this.sink.isClosed()) {
-      return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+      return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
     }
     const unavailableAfterOutcome = this.getSessionUnavailableReason(input.sessionId);
     if (unavailableAfterOutcome) {
@@ -2288,7 +2287,7 @@ export class SessionEngine {
    */
   async askOwner(input: AskOwnerInput): Promise<AskOwnerResult> {
     if (this.disposed || this.sink.isClosed()) {
-      return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+      return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
     }
     const unavailable = this.getSessionUnavailableReason(input.sessionId);
     if (unavailable) {
@@ -2342,7 +2341,7 @@ export class SessionEngine {
       input.signal,
     );
     if (this.disposed || this.sink.isClosed()) {
-      return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+      return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
     }
     const unavailableAfter = this.getSessionUnavailableReason(input.sessionId);
     if (unavailableAfter) {

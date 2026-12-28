@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { MCP_APPS_OPAQUE_CSP } from '@goodvibes/client-runtime/sandbox-html';
-import { firstChars, type PermissionMode, type RiskClass, type ToolActivitySummary } from '@goodvibes/contracts';
+import { firstChars, noSuchChat, whyNotIdle, type PermissionMode, type RiskClass, type ToolActivitySummary } from '@goodvibes/contracts';
 import { pageMadeSafe } from '@goodvibes/documents/safe-pages';
 import { orAborted, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
@@ -1000,7 +1000,7 @@ export class McpUpstreamGateway {
       if (!targetSess) {
         return helpers.withCors(
           Response.json(
-            { ok: false, code: 'NOT_FOUND', message: `Session not found: ${explicitSessionId}` },
+            { ok: false, code: 'NOT_FOUND', message: noSuchChat().message },
             { status: 404 },
           ),
         );
@@ -1008,7 +1008,7 @@ export class McpUpstreamGateway {
       if (targetSess.status === 'closed' || targetSess.status === 'suspended') {
         return helpers.withCors(
           Response.json(
-            { ok: false, code: 'SESSION_UNAVAILABLE', message: `Session "${explicitSessionId}" is ${targetSess.status}` },
+            { ok: false, code: 'SESSION_UNAVAILABLE', message: whyNotIdle(targetSess) },
             { status: 409 },
           ),
         );

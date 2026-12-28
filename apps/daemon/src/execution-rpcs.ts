@@ -651,7 +651,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           throw noSuchChat();
         }
         if (targetSess.status === 'closed' || targetSess.status === 'suspended') {
-          throw new Error(`Session "${p.sessionId}" is ${targetSess.status} and cannot read MCP App resources`);
+          throw new Error(whyNotIdle(targetSess));
         }
         assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), targetSess);
         reclampSessionCeilingForLiveGlobal(sink, daemon.engine, policy, p.sessionId);
@@ -760,7 +760,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           throw noSuchChat();
         }
         if (targetSess.status === 'closed' || targetSess.status === 'suspended') {
-          throw new Error(`Session "${p.sessionId}" is ${targetSess.status} and cannot invoke MCP App tools`);
+          throw new Error(whyNotIdle(targetSess));
         }
         assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), targetSess);
         reclampSessionCeilingForLiveGlobal(sink, daemon.engine, policy, p.sessionId);
@@ -929,7 +929,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         throw noSuchChat();
       }
       if (sess.status === 'closed' || sess.status === 'suspended') {
-        throw new Error(`Session "${p.sessionId}" is ${sess.status} and cannot update MCP App model context`);
+        throw new Error(whyNotIdle(sess));
       }
       assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), sess);
       const sourceRef = `mcp-app:${p.serverName}:${p.uri?.trim() || 'context'}`;

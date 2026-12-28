@@ -1926,7 +1926,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => {
       assertSessionScope(p.sessionId);
       const session = sink.getSession(p.sessionId);
-      if (!session) throw new Error(`Session "${p.sessionId}" not found`);
+      if (!session) throw noSuchChat();
       if (!nativeDriver || session.driverId !== 'native') return {};
       const model = sessionOrDefaultModel(sink, session);
       return nativeDriver.contextUse(

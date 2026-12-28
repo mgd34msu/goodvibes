@@ -640,7 +640,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         summary: 'after dispose',
         command: 'echo hi',
       });
-      expect(resAfterDispose).toEqual({ allowed: false, scope: 'once', reason: 'Session engine disposed' });
+      expect(resAfterDispose).toEqual({ allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' });
 
       // 5b: dispose() + sink.close() inside async onPreTool hook
       const sinkPre = new EventSink(join(dir, 'r6-f5-pre.db'));
@@ -666,7 +666,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         summary: 'dispose in onPreTool',
         command: 'echo hi',
       });
-      expect(resPre).toEqual({ allowed: false, scope: 'once', reason: 'Session engine disposed' });
+      expect(resPre).toEqual({ allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' });
 
       // 5c: dispose() + sink.close() inside async jev.evaluate()
       const sinkEval = new EventSink(join(dir, 'r6-f5-eval.db'));
@@ -698,7 +698,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         command: 'npm publish',
       });
       expect(jevEvalCalled).toBe(true);
-      expect(resEval).toEqual({ allowed: false, scope: 'once', reason: 'Session engine disposed' });
+      expect(resEval).toEqual({ allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' });
 
       // 5d: sink.commit() throwing on approval.requested cleans up pendingApprovals and settles denied
       const sinkCommit = new EventSink(join(dir, 'r6-f5-commit.db'));

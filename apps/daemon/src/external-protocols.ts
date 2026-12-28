@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { firstChars, MAY_ONLY, unrefTimer, type AttachmentRecord, type DriverId, type MessageRecord, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
+import { CHAT_IS_CLOSED, firstChars, MAY_ONLY, noSuchChat, unrefTimer, type AttachmentRecord, type DriverId, type MessageRecord, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
 import type { AskedAnswer, ReplyWishes } from '@goodvibes/driver-native';
 import type { ExternalProtocolRunRecord } from '@goodvibes/kernel';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
@@ -446,10 +446,10 @@ export class ExternalProtocolsHandler {
     if (opts.sessionId) {
       const existing = this.daemon.sink.getSession(opts.sessionId);
       if (!existing) {
-        return { ok: false, status: 404, message: `Session not found: ${opts.sessionId}` };
+        return { ok: false, status: 404, message: noSuchChat().message };
       }
       if (existing.status === 'closed') {
-        return { ok: false, status: 409, message: `Session "${opts.sessionId}" is closed` };
+        return { ok: false, status: 409, message: CHAT_IS_CLOSED };
       }
       if (!this.canReadSession(principal, existing.id)) {
         return { ok: false, status: 403, message: whyNotThat(principal) };

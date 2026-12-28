@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  CHAT_IS_CLOSED,
   DriverIdSchema,
   firstChars,
   GuestAccessRoleSchema,
@@ -756,7 +757,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
             throw noSuchChat();
           }
           if (sess.status === 'closed') {
-            throw new Error(`Session "${p.sessionId}" is closed and cannot be attached to a room`);
+            throw new Error(CHAT_IS_CLOSED);
           }
           assertPrincipalCanAccessSession(caller, sess);
           if (p.projectId && sess.projectId !== p.projectId) throw new Error(OTHER_PROJECT);
@@ -986,7 +987,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
             throw noSuchChat();
           }
           if (existingSess.status === 'closed') {
-            throw new Error(`Session "${backingSessionId}" is closed and cannot be attached to a room agent`);
+            throw new Error(CHAT_IS_CLOSED);
           }
           assertPrincipalCanAccessSession(caller, existingSess);
           if (loaded.room.projectId && existingSess.projectId !== loaded.room.projectId) throw new Error(OTHER_PROJECT);

@@ -200,7 +200,7 @@ describe('FTS5 surrogate safety and closed-session lifecycle invariants', () => 
       });
       unsubClosed();
       expect(closedGateRes.allowed).toBe(false);
-      expect(closedGateRes.reason).toBe('Session is closed');
+      expect(closedGateRes.reason).toBe('This chat is closed.');
       expect(approvalRequestedOnClosed).toBe(0);
       expect(sink.getSession(sess.id)?.status).toBe('closed');
 
@@ -223,7 +223,7 @@ describe('FTS5 surrogate safety and closed-session lifecycle invariants', () => 
       });
       engine.setLifecycleHooks(undefined);
       expect(midHookRes.allowed).toBe(false);
-      expect(midHookRes.reason).toBe('Session is closed');
+      expect(midHookRes.reason).toBe('This chat is closed.');
       expect(sink.getSession(sessHook.id)?.status).toBe('closed');
 
       // 4. Closing a session while an approval is pending: resolveApproval(true, always) denies, remembers nothing, and leaves session closed
@@ -259,7 +259,7 @@ describe('FTS5 surrogate safety and closed-session lifecycle invariants', () => 
 
       const pendingGateRes = await gatePromise;
       expect(pendingGateRes.allowed).toBe(false);
-      expect(pendingGateRes.reason).toBe('Session is closed');
+      expect(pendingGateRes.reason).toBe('This chat is closed.');
       expect(sink.getSession(sessPending.id)?.status).toBe('closed');
 
       // 5. Aborting a pending approval on a closed session also leaves session 'closed'
@@ -291,7 +291,7 @@ describe('FTS5 surrogate safety and closed-session lifecycle invariants', () => 
       abortCtrl.abort();
       const abortGateRes = await abortGatePromise;
       expect(abortGateRes.allowed).toBe(false);
-      expect(abortGateRes.reason).toBe('Session is closed');
+      expect(abortGateRes.reason).toBe('This chat is closed.');
       expect(sink.getSession(sessAbort.id)?.status).toBe('closed');
 
       engine.dispose();

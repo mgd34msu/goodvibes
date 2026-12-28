@@ -151,8 +151,8 @@ export function partsNotRead(whose: string, parts: readonly string[], kept: read
 export const partHasLineBreak = (part: string): string => `The ${signInPart(part)} has a line break in it. Enter it again.`;
 
 /** What was entered is `env:…`, `secret://…` and the like. */
-export const onlySaysWhere = (part: string, canBeInOnePassword = true): string =>
-  `This only says where the ${signInPart(part)} is kept. Enter the ${signInPart(part)} itself${canBeInOnePassword ? ', or its place in 1Password (op://…)' : ''}.`;
+export const onlySaysWhere = (part: string): string =>
+  `This only says where the ${signInPart(part)} is kept. Enter the ${signInPart(part)} itself, or its place in 1Password (op://…).`;
 
 export const notEncrypted = (tokenKey: string, host: string): string =>
   `The ${nameOf(tokenKey)} is not sent to ${host} without encryption. Use an https:// address.`;

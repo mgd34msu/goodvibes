@@ -435,7 +435,8 @@ export function expandShellCommandCandidates(
 const DESTRUCTIVE_RM_RE =
   /\brm\s+(?:(?:-[a-zA-Z]*[rR][a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*[rR])[a-zA-Z]*|(?:-(?:r|R)|--r(?:e(?:c(?:u(?:r(?:s(?:i(?:v(?:e)?)?)?)?)?)?)?)?)\s+(?:-f|--f(?:o(?:r(?:c(?:e)?)?)?)?)|(?:-f|--f(?:o(?:r(?:c(?:e)?)?)?)?)\s+(?:-(?:r|R)|--r(?:e(?:c(?:u(?:r(?:s(?:i(?:v(?:e)?)?)?)?)?)?)?)?))(?:\s+--)?\s+(?:\/|(?:~|\$HOME|\$\{HOME\}|\.\.)(?=$|[\s/;|&)]))/;
 const GIT_PUSH_HEAD_RE = /\bgit\s+push\b/;
-const GIT_FORCE_FLAG_RE = /(?:--for(?:c(?:e(?:-[a-z-]+)?)?)?|-f\b)/;
+/** `--force…`, `-f` also behind other letters (`-uf`; what follows an `o` is the value of `-o`), and a `+` in front of a branch. */
+const GIT_FORCE_FLAG_RE = /(?:^|[\s"'])(?:--for(?:c(?:e(?:-[a-z-]+)?)?)?(?![a-z])|-[vqndu46]*f|\+[^\s"'+])/;
 const CURL_WGET_HEAD_RE = /\b(?:curl|wget)\b/;
 const PIPE_SHELL_TAIL_RE = /\|\s*(?:sh|bash|zsh)\b/;
 export const DESTRUCTIVE_COMMAND_PATTERNS: ReadonlyArray<{ readonly test: (s: string) => boolean; readonly label: string }> = [

@@ -14,7 +14,7 @@ export interface GitFolder {
   readonly writable: boolean;
   /** Hooks, settings and what leads to them: not even writable if the folder is. */
   readonly fixed: readonly string[];
-  /** Would lead Git to other hooks and settings, so it must stay missing. */
+  /** Would lead Git to other hooks and settings, so nothing of this name is there any more once the command has ended. */
   readonly missing: readonly string[];
   /** Folders on the way to a fixed file: they must not be moved away either. */
   readonly onTheWay: readonly string[];
@@ -49,15 +49,15 @@ export interface Submodule extends GitFolder {
   readonly stamp: string;
 }
 
-/** What is closed in a writable Git folder, whether it is there or not. Git may start to follow a `config.worktree` at any time. */
-export const closedIn = (git: GitFolder): readonly string[] => {
-  const paths = [...git.fixed, ...git.missing];
-  return [...new Set([...paths, ...paths.map((path) => join(dirname(path), 'config.worktree')), ...(git.rebase ? [git.rebase] : [])])];
-};
+/** What is closed in a writable Git folder with Bubblewrap, whether it is there or not. What is `missing` goes when the command has ended. */
+export const closedByMounts = (git: GitFolder): readonly string[] => [...git.fixed, ...(git.rebase ? [git.rebase] : [])];
 
-/** The names directly in a Git folder that a command must not make or change. */
+/** The same with Landlock and on macOS. What is `missing` can't be made there. */
+export const closedIn = (git: GitFolder): readonly string[] => [...closedByMounts(git), ...git.missing];
+
+/** The names directly in a Git folder that a command must not make or change there. */
 export const closedNamesIn = (git: GitFolder): readonly string[] =>
-  ['config.worktree', ...[...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path))];
+  [...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path));
 
 /** The folder with the worktrees of a repository. Each one has a folder of its own in there. */
 export const worktreesOf = (git: Pick<GitFolder, 'path'>): string => join(git.path, 'worktrees');
@@ -75,9 +75,7 @@ export const settingsFileOf = (git: GitFolder): string => join(git.path, 'config
  */
 export function gitFolderView(git: GitFolder): { readonly mounts: readonly Mount[]; readonly watched: readonly WatchedFolder[] } {
   const never = new Map<string, Set<string>>([[git.path, new Set(['worktrees', ...(git.rebase ? [basename(git.rebase)] : [])])]]);
-  for (const path of [...git.fixed, ...git.missing]) never.set(dirname(path), (never.get(dirname(path)) ?? new Set()).add(basename(path)));
-  // Git may start to follow it at any time, and the person may make one meanwhile.
-  for (const names of never.values()) names.add('config.worktree');
+  for (const path of git.fixed) never.set(dirname(path), (never.get(dirname(path)) ?? new Set()).add(basename(path)));
   const bind = (path: string): Mount => ({ kind: 'bind', source: path, path, folder: true });
   const mounts: Mount[] = [];
   for (const [folder, names] of never) {
@@ -103,10 +101,10 @@ export const closedInOther = (folder: string): readonly string[] => CLOSED_IN_OT
  * What is seen to before Linux 5.9 where the command writes to the Git folder itself: that of a submodule, and one on another
  * disk than the folders of the command. Nobody can make a file for it there, so each thing that is fixed is closed by a mount
  * of its own. What isn't there can't be. So the helper sees to it that nothing gets such a name, and deletes at once what the
- * command makes there all the same: `missing`. `others` are the folders of the worktrees that the command can't change.
+ * command makes there all the same: `missing`, all of it for worktrees that the command can't change. `others` are their folders.
  */
 export function freeGitFolder(git: GitFolder, others: readonly string[]): FreeGitFolder {
-  const closed = [...closedIn(git), ...others.flatMap(closedInOther)];
+  const closed = [...closedByMounts(git), ...others.flatMap(closedInOther)];
   const isThere = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
   return {
     path: git.path,

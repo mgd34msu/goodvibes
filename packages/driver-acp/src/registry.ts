@@ -6,7 +6,7 @@ import {
   type DriverSession,
   type DriverSessionOptions,
 } from '@goodvibes/driver-core';
-import { isAcpAgentAllowed, type ManagedPolicy } from '@goodvibes/policy';
+import { isAcpAgentAllowed, notInManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import {
   pinnedHttpsFetch,
   readBoundedJsonStrict,
@@ -168,7 +168,6 @@ function asPlainRecord(v: unknown): Record<string, unknown> | null {
 const NO_COMMAND = 'It has no command that starts it.';
 const UNREADABLE = 'It is not written as in such a list.';
 const NAMELESS = 'one without a name';
-const notAllowed = (id: string): string => `The managed policy of this computer (allowedAcpAgents) doesn't allow "${id}".`;
 
 function normalizeAgentId(raw: string): string {
   const normalized = raw.trim().toLowerCase();
@@ -316,7 +315,7 @@ export class DynamicAcpRegistry {
     const { binary, args } = extractCommandTuple(input);
     const policy = this.getEffectivePolicy();
     if (!isAcpAgentAllowed(policy, id)) {
-      throw new Error(notAllowed(id));
+      throw new Error(notInManagedPolicy(policy, `"${id}"`));
     }
     const addDirFlag = validateAddDirFlag(input.addDirFlag);
     const displayName = input.displayName.trim() || id;
@@ -441,7 +440,7 @@ export class DynamicAcpRegistry {
     }
     const policy = this.getEffectivePolicy();
     if (!isAcpAgentAllowed(policy, entry.id)) {
-      throw new AcpHostError('spawn', notAllowed(entry.id));
+      throw new AcpHostError('spawn', notInManagedPolicy(policy, `"${entry.id}"`));
     }
     const workspaceBinds = partitionWorkspaceBinds(
       launchOpts.cwd,

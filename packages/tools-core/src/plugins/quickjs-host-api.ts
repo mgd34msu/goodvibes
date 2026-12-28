@@ -3,7 +3,6 @@ import type { QuickJSDeferredPromise, QuickJSHandle } from 'quickjs-emscripten-c
 import { MAX_PLUGIN_QUESTION_CHARS, shownPluginText } from '@goodvibes/contracts';
 import { parseJsonExactly, toScriptValue } from '@goodvibes/redaction';
 import { assertSafePublicHttpUrl } from '@goodvibes/sandbox';
-import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import {
   assertPluginAllowedDomain,
   assertPluginAllowedPath,
@@ -618,7 +617,6 @@ export function attachPluginHostApis(
       throw new Error('api.fetch requires a non-empty URL string');
     }
     const url = rawUrl.trim();
-    assertNoUnconsumedSecretRefs({ url }, `plugin "${options.pluginId}" fetch request`);
     const safeUrl = assertSafePublicHttpUrl(url).toString();
     checkAllowedDomain(url);
     checkAllowedDomain(safeUrl);
@@ -668,7 +666,6 @@ export function attachPluginHostApis(
         if (type === 'undefined' || (type === 'object' && !vm.isNonNullObject(bodyH))) return undefined;
         throw new Error('api.fetch can only send text as the body of a request.');
       });
-      assertNoUnconsumedSecretRefs({ url: safeUrl, headers, body }, `plugin "${options.pluginId}" fetch request`);
       fetchInit = {
         ...(method !== undefined ? { method } : {}),
         ...(safeHeaders !== undefined ? { headers: safeHeaders } : {}),

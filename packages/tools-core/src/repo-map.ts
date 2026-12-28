@@ -12,7 +12,6 @@ import { paceProgress } from './mcp/progress.ts';
 import { resolveWorkspaceRoots } from './multi-workspace.ts';
 import { searchPace, TOLD_BY_BYTES, type SearchPace } from './search-in-file.ts';
 import { Enough, foldersOf, isSensitiveByLink, isSensitiveIn, mayBeSearched, OFFSET, openedFolder, openIn, SAID_AFTER_MS, shownIn, type SearchedFolder } from './search-tools.ts';
-import { assertNoUnconsumedSecretRefs } from './secret-ref-store.ts';
 import { textPieces } from './text-lines.ts';
 
 export interface RepoMapInput {
@@ -149,9 +148,6 @@ export function createRepoMapTool(): CoreToolDefinition<RepoMapInput> {
         ...(input.dir ? { targetPaths: [input.dir] } : {}),
       };
     },
-    async execute(input, ctx) {
-      assertNoUnconsumedSecretRefs(input, 'repo_map tool input');
-      return mapHere(input, ctx);
-    },
+    execute: mapHere,
   };
 }

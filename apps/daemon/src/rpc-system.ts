@@ -33,7 +33,18 @@ import {
 import { assertProviderDriverCompatible, type DriverSession } from '@goodvibes/driver-core';
 import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import { validateRelayUrl } from './opt-in-ports.ts';
-import { findLocalCalibrationRecord, gateRegistry, isRelativePath, platformDecisionRegistry } from '@goodvibes/policy';
+import {
+  findLocalCalibrationRecord,
+  gateRegistry,
+  givenNote,
+  isRelativePath,
+  notInManagedPolicy,
+  platformDecisionRegistry,
+  remarkOnRule,
+  signInTheWay,
+  type NeverRunPattern,
+  type RememberedRule,
+} from '@goodvibes/policy';
 import { redactValue } from '@goodvibes/redaction';
 import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE } from '@goodvibes/sandbox';
 import {
@@ -220,6 +231,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     policy,
     engine,
     registry,
+    tools,
     nativeDriver,
     fleet,
     exposure,
@@ -457,6 +469,17 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     },
   });
 
+  /** The rules, and with each that never counts, or only at High, the reason. */
+  const rulesWithRemarks = async (): Promise<Array<RememberedRule & { readonly remark?: string }>> => {
+    const kinds = new Map(tools.list().map(({ name, riskClass }) => [name.toLowerCase(), riskClass]));
+    const rules: Array<RememberedRule & { readonly remark?: string }> = [];
+    for (const rule of policy.listRules()) {
+      const remark = await remarkOnRule(rule, kinds.get(rule.toolName.trim().toLowerCase()));
+      rules.push(remark === undefined ? rule : { ...rule, remark });
+    }
+    return rules;
+  };
+
   ctx.registerRpc({
     method: 'permissions.rules.list',
     riskClass: 'admin',
@@ -464,7 +487,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const caller = requestPrincipalStorage.getStore();
-      const rules = policy.listRules();
+      const rules = await rulesWithRemarks();
       return { rules: isRestrictedDevicePrincipal(caller) ? withoutSecretsAndIdentity(rules) : rules };
     },
   });
@@ -508,9 +531,16 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           : {}),
       });
       if (!isKept) {
-        throw new Error('This can\'t be allowed: it covers the whole project, your home folder or the system, or has a * or ? in it. Name one folder, such as src/.');
+        const sign = signInTheWay(p.pathPrefix ?? '', workspaceRoot, process.env['HOME']?.trim() || homedir());
+        throw new Error(sign === undefined
+          ? 'This can\'t be allowed: it covers the whole project, your home folder or the system. Name one folder, such as src/.'
+          : sign === '*' || sign === '?'
+            ? `This can't be allowed: there is a ${sign} in it. Name one folder, such as src/. Everything in it is allowed then.`
+            : `This can't be allowed: there is a ${sign} in it, and no folder or file has exactly this name. Name one that is there.`);
       }
-      return { rules: policy.listRules() };
+      const savedId = policy.listRules().at(-1)?.id;
+      const rules = await rulesWithRemarks();
+      return { rules, saved: p.scope === 'once' ? undefined : rules.find(({ id }) => id === savedId) };
     },
   });
 
@@ -522,6 +552,11 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     handler: async (p) => ({ revoked: policy.revokeRule(p.id) }),
   });
 
+  const neverRunPatterns = (): Array<NeverRunPattern & { readonly note?: string }> => policy.listNeverRunPatterns().map((entry) => {
+    const note = givenNote(entry);
+    return note === undefined ? entry : { ...entry, note };
+  });
+
   ctx.registerRpc({
     method: 'permissions.neverRun.list',
     riskClass: 'admin',
@@ -529,7 +564,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const caller = requestPrincipalStorage.getStore();
-      const patterns = policy.listNeverRunPatterns();
+      const patterns = neverRunPatterns();
       return { patterns: isRestrictedDevicePrincipal(caller) ? withoutSecretsAndIdentity(patterns) : patterns };
     },
   });
@@ -543,7 +578,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       const added = policy.addNeverRunPattern({ pattern: p.pattern, ...(p.label ? { label: p.label } : {}) });
       sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
       syncClusterNeverRunRules();
-      return { pattern: added, patterns: policy.listNeverRunPatterns() };
+      return { pattern: added, patterns: neverRunPatterns() };
     },
   });
 
@@ -558,7 +593,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
         syncClusterNeverRunRules();
       }
-      return { removed, patterns: policy.listNeverRunPatterns() };
+      return { removed, patterns: neverRunPatterns() };
     },
   });
 
@@ -1324,9 +1359,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           throw new Error('remote.relayEnabled must be a boolean');
         }
         if (p.value === true && managedPolicy?.limits?.allowRemoteAccess === false) {
-          throw new Error(
-            `Managed policy (${managedPolicy.organization}) prohibits remote access; cannot enable remote relay.`,
-          );
+          throw new Error(notInManagedPolicy(managedPolicy, 'remote access'));
         }
       }
       if (p.key === 'remote.relayLabel' && p.value !== null && typeof p.value !== 'string') {
@@ -1374,7 +1407,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         }
         valueToStore = p.value?.trim() ? parseTunnelHostname(p.value) : null;
         if (valueToStore !== null && managedPolicy?.limits?.allowRemoteAccess === false) {
-          throw new Error(`Managed policy (${managedPolicy.organization}) prohibits remote access; cannot open GoodVibes to a tunnel.`);
+          throw new Error(notInManagedPolicy(managedPolicy, 'remote access'));
         }
       }
       if (p.key === 'safety.sandbox' && typeof p.value !== 'boolean') {

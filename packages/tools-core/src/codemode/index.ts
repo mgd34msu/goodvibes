@@ -12,7 +12,6 @@ import { getToolJsonSchema } from '../index.ts';
 import { ScriptCalls, type ScriptCall } from '../script-calls.ts';
 import { ScriptClock } from '../script-clock.ts';
 import { askScriptThread, QUICK_CHARS } from '../script-thread.ts';
-import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { keepScriptFiles } from '../tool-files.ts';
 import { readToolInput } from '../tool-input.ts';
 import {
@@ -490,7 +489,6 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       return { label: `Generating image: ${firstChars(input.prompt, 48)}` };
     },
     async execute(input, ctx) {
-      assertNoUnconsumedSecretRefs(input, 'codemode_generate_images input');
       if (!host.generateImages) {
         return { ok: false, output: '', error: 'Image generation backend is not configured.' };
       }

@@ -6,7 +6,7 @@ import { utf16Of } from '../file-content.ts';
 import { readableFileText } from '../file-text.ts';
 import { TOLD_BY_BYTES } from '../search-in-file.ts';
 import { textPieces } from '../text-lines.ts';
-import { chunkCodeFile, DEFAULT_WINDOW_LINES, DEFAULT_WINDOW_OVERLAP_LINES, detectCodeLanguage, roomBeside, splitChunkBody, type CodeChunkDraft } from './chunking.ts';
+import { chunkCodeFile, DEFAULT_WINDOW_LINES, DEFAULT_WINDOW_OVERLAP_LINES, detectCodeLanguage, roomBeside, splitLines, type CodeChunkDraft } from './chunking.ts';
 
 /** Up to this size a file is read at once, and cut where its functions and classes begin and end. */
 export const WHOLE_FILE_BYTES = 1024 * 1024;
@@ -102,11 +102,11 @@ async function* cutLarge({ path, open }: FileToCut, pace: Pace): AsyncGenerator<
     chars = charsIn(kept);
   };
   const cut = (): readonly CodeChunkDraft[] => {
-    const [first, last] = [lines[0], lines.at(-1)];
-    if (!first || !last || lines.length === repeated) return [];
-    return splitChunkBody(header, lines.map(({ text }) => text).join('\n')).map((piece) => ({
-      chunkId: `${path}#${count++}`, path, lang, symbol: '', kind: 'window', startLine: first.line, endLine: last.line, startByte: first.from, endByte: last.to, ...piece,
-    }));
+    if (lines.length === repeated) return [];
+    return splitLines(header, lines.map(({ text }) => text)).map(({ first, last, ...piece }) => {
+      const [{ line: startLine, from: startByte }, { line: endLine, to: endByte }] = [lines[first]!, lines[last]!];
+      return { chunkId: `${path}#${count++}`, path, lang, symbol: '', kind: 'window', startLine, endLine, startByte, endByte, ...piece };
+    });
   };
   const fd = open();
   try {

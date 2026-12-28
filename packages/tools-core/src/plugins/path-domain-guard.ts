@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { realPath, withSlashes } from '@goodvibes/sandbox';
 import { PluginTierRefusalError, type PluginTrustTier } from './trust.ts';
@@ -37,7 +37,7 @@ function resolveCanonicalRelativeInWorkspace(
 ): { readonly ok: true; readonly canonicalRel: string } | { readonly ok: false; readonly reason: 'symlink' | 'escape' } {
   let rootReal: string;
   try {
-    rootReal = realpathSync(resolve(workspaceRoot));
+    rootReal = realPath(resolve(workspaceRoot));
   } catch {
     return { ok: false, reason: 'escape' };
   }

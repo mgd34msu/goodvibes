@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, statSync } from 'node:fs';
 import { builtinModules } from 'node:module';
 import { dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { Lang, parse as parseAstGrep } from '@ast-grep/napi';
@@ -11,6 +11,7 @@ import {
   PLUGIN_PANEL_SLOTS,
   SAFE_PLUGIN_CAPABILITIES,
 } from '@goodvibes/plugin-sdk';
+import { realPath } from '@goodvibes/sandbox';
 import { inBackground, isThreadEnding } from '@goodvibes/sandbox/in-thread';
 import {
   addressInStyleSheet,
@@ -155,7 +156,7 @@ function assertNoSymlinksAlongPath(rootReal: string, targetPath: string): string
       throw new Error(`Refused symlink inside sandboxed plugin directory: "${rel}"`);
     }
   }
-  const resolved = realpathSync(targetPath);
+  const resolved = realPath(targetPath);
   if (!isConfinedWithin(rootReal, resolved)) {
     throw new Error(`Plugin file escapes plugin directory after realpath: "${rel}"`);
   }
@@ -762,7 +763,7 @@ function resolvePluginNodeModulesReal(rootReal: string, specifier: string): stri
   if (!lst.isDirectory()) {
     throw new Error('Sandboxed plugin npm import refused: "node_modules" is not a directory.');
   }
-  const nmReal = realpathSync(nmPath);
+  const nmReal = realPath(nmPath);
   if (!isStrictlyInside(rootReal, nmReal)) {
     throw new Error('Sandboxed plugin npm import refused: "node_modules" escapes plugin directory.');
   }
@@ -782,7 +783,7 @@ function verifyConfinedNpmFile(
       `Sandboxed plugin npm import "${specifierLabel}" refused: forbidden path or escape outside plugin node_modules.`,
     );
   }
-  const resolved = realpathSync(candidatePath);
+  const resolved = realPath(candidatePath);
   if (!isStrictlyInside(nodeModulesReal, resolved) || !isStrictlyInside(allowedRootReal, resolved)) {
     throw new Error(
       `Sandboxed plugin npm import "${specifierLabel}" refused: symlink or resolved path escapes plugin node_modules confinement.`,
@@ -850,7 +851,7 @@ function probeConfinedNpmFile(
     if (lst.isSymbolicLink()) {
       let targetReal: string;
       try {
-        targetReal = realpathSync(cand);
+        targetReal = realPath(cand);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
           throw new Error(
@@ -971,7 +972,7 @@ function resolveRelativeImportInNodeModules(
   }
   try {
     const st = lstatSync(base);
-    const baseReal = st.isSymbolicLink() ? realpathSync(base) : base;
+    const baseReal = st.isSymbolicLink() ? realPath(base) : base;
     if (!isStrictlyInside(nodeModulesReal, baseReal)) {
       throw new Error(
         `Sandboxed plugin npm import "${specifier}" refused: symlink escapes plugin node_modules confinement.`,
@@ -1058,7 +1059,7 @@ function resolveBundledNpmImport(
       throw new Error(`Sandboxed plugin npm import "${specifier}" refused: nested node_modules symlink is not allowed.`);
     }
     if (!nmStat.isDirectory()) continue;
-    const nmDirReal = realpathSync(nmDir);
+    const nmDirReal = realPath(nmDir);
     if (!isConfinedWithin(nodeModulesReal, nmDirReal)) {
       throw new Error(`Sandboxed plugin npm import "${specifier}" refused: node_modules escapes confinement.`);
     }
@@ -1067,7 +1068,7 @@ function resolveBundledNpmImport(
       const scopeDir = join(nmDirReal, parts[0]!);
       try {
         const scopeStat = lstatSync(scopeDir);
-        const scopeReal = scopeStat.isSymbolicLink() ? realpathSync(scopeDir) : scopeDir;
+        const scopeReal = scopeStat.isSymbolicLink() ? realPath(scopeDir) : scopeDir;
         if (!isStrictlyInside(nodeModulesReal, scopeReal)) {
           throw new Error(
             `Sandboxed plugin npm import "${specifier}" refused: scoped package symlink escapes plugin node_modules.`,
@@ -1089,7 +1090,7 @@ function resolveBundledNpmImport(
     }
     let pkgDirReal: string;
     try {
-      pkgDirReal = realpathSync(pkgDir);
+      pkgDirReal = realPath(pkgDir);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
         throw new Error(
@@ -1200,7 +1201,7 @@ export async function bundleLimitedPluginSource(
   readonly files: readonly string[];
   readonly leftOut: readonly LeftOutAddress[];
 }> {
-  const rootReal = realpathSync(resolve(pluginDir));
+  const rootReal = realPath(resolve(pluginDir));
   const snapshot = options?.snapshot;
   const bundleNpm = options?.bundleNpm === true;
 

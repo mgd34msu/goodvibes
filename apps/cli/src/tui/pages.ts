@@ -220,7 +220,7 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
   private clear(): void {
     this.screen.editor = undefined;
     this.screen.search = '';
-    this.screen.scroll = 0;
+    this.screen.scroll = undefined;
     this.screen.statusNotice = undefined;
     this.screen.underSelection = undefined;
   }

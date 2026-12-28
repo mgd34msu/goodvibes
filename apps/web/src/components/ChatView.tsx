@@ -23,6 +23,7 @@ import {
   askedElsewhereLine,
   backgroundWorkLine,
   chooseProgramModel,
+  collectBranchLineage,
   createInitialClientState,
   elsewhereLine,
   GoodVibesRpcError,
@@ -67,7 +68,6 @@ import {
   nextApprovalVisibilityState,
 } from '../lib/approval-hotkey-guard.ts';
 import { isPasskeyMissing } from '../lib/asking-in-turn.ts';
-import { collectBranchLineage } from '../lib/branch-lineage.ts';
 import { useChatHistory, useKeptMatch } from '../lib/chat-history.ts';
 import { evaluateChatSearchKeydown } from '../lib/chat-keys.ts';
 import { useChatScroll } from '../lib/chat-scroll.ts';

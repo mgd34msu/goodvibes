@@ -134,6 +134,8 @@ export interface SessionModalEntry {
   readonly branchName?: string | undefined;
   readonly pinned?: boolean | undefined;
   readonly archived?: boolean | undefined;
+  /** It was forked from another chat, or another one from it. */
+  readonly hasBranches?: boolean | undefined;
   readonly messageCount?: number | undefined;
   readonly updatedAt?: number | undefined;
   /** How often its messages hold the words of the search, and the text around the best place. */
@@ -222,7 +224,7 @@ export function buildSessionPickerModal(input: {
     hints: [
       ['↑↓', 'move'],
       ['⏎', screen ? 'choose' : 'switch'],
-      ...(focused ? [['→', 'rename, delete'], ['ctrl+p', focused.pinned ? 'unpin' : 'pin'], ['ctrl+a', focused.archived ? 'unarchive' : 'archive']] satisfies KitHint[] : []),
+      ...(focused ? [['→', focused.hasBranches ? 'rename, compare, delete' : 'rename, delete'], ['ctrl+p', focused.pinned ? 'unpin' : 'pin'], ['ctrl+a', focused.archived ? 'unarchive' : 'archive']] satisfies KitHint[] : []),
       ...(input.archivedCount === undefined ? [] : [['tab', input.isArchive ? 'chats' : 'archived']] satisfies KitHint[]),
       ['ctrl+n', 'new chat'],
       ...(input.canImport === false ? [] : [['ctrl+o', 'import']] satisfies KitHint[]),

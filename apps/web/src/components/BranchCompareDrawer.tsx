@@ -3,7 +3,6 @@ import { GitBranch, RefreshCw, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { SessionRecord } from '@goodvibes/contracts';
 import { isPasskeyMissing } from '../lib/asking-in-turn.ts';
-import { collectBranchLineage } from '../lib/branch-lineage.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges } from '../lib/changed-files.ts';
 import type { ClientStore } from '../lib/client-store.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
@@ -14,8 +13,6 @@ import { LIST_PAGE_ROWS, useStableCallback } from '../lib/use-paged-list.ts';
 import { ComparedChats } from './ComparedChats.tsx';
 import { DiffFileCard } from './DiffFileCard.tsx';
 import { ListEnd } from './ListEnd.tsx';
-
-export { collectBranchLineage };
 
 /** The files that differ between two branches, and which ones these are. */
 interface BranchDiff {

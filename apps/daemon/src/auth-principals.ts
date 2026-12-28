@@ -464,6 +464,8 @@ export interface ActiveLiveWsClient {
   readonly getPrincipal: () => AuthPrincipal | undefined;
   readonly revalidatePrincipal?: (() => AuthPrincipal | null) | undefined;
   readonly sendCustomEvent: (envelope: Readonly<Record<string, unknown>>) => boolean;
+  /** Tells the app that the service stops. */
+  readonly close: () => void;
 }
 
 /** A socket on which an app carries connections for previews. */

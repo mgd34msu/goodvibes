@@ -33,6 +33,7 @@ import { holdToStartedFrom, keepReadTexts, StartedFromSchema, type ReadTexts } f
 import { goesOnAfterRestart } from './cut-off-work.ts';
 import { writtenOf } from './failed-reply.ts';
 import type { ClusterRuntimePort } from './opt-in-ports.ts';
+import { QuestionsOfWork } from './questions-of-work.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
 /** With fewer characters no link breaks off five times while the result is sent. */
@@ -47,10 +48,8 @@ const FROM_BACKUP = 'GoodVibes was set up there again from a backup that was mad
 interface JobHere {
   readonly frame: JobClaimFrame;
   readonly abort: AbortController;
-  /** The sessions the job works in. */
-  readonly sessionIds: Set<string>;
-  /** The cards and secret requests of the job that wait here for an answer. */
-  readonly openQuestions: Set<string>;
+  /** What the job asks here, and the sessions it works in. */
+  readonly questions: QuestionsOfWork;
   /** What the machine that sent it last heard: whether it waits for the user here. */
   saidToAsk: boolean;
   readonly detach: Array<() => void>;
@@ -253,8 +252,7 @@ export class JobsHere {
     const job: JobHere = {
       frame,
       abort: new AbortController(),
-      sessionIds: new Set(),
-      openQuestions: new Set(),
+      questions: new QuestionsOfWork(this.daemon),
       saidToAsk: false,
       detach: [],
       written: new Map(),
@@ -351,7 +349,7 @@ export class JobsHere {
   /** The branch that this session, or the one that started it, repairs for another machine. */
   branchOf(sessionId: string): CiBranch | undefined {
     if (this.jobs.size === 0) return undefined;
-    return [...this.jobs.values()].find((job) => job.ci && this.isOfJob(job, sessionId))?.ci;
+    return [...this.jobs.values()].find((job) => job.ci && job.questions.has(sessionId))?.ci;
   }
 
   /** What was sent to this machine from now on may not have arrived. */
@@ -407,7 +405,7 @@ export class JobsHere {
   takeReadTexts(ownerNodeId: string, id: string, texts: ReadTexts): void {
     const job = [...this.jobs.values()].find(({ frame }) => frame.ownerNodeId === ownerNodeId && (frame.sessionId === id || frame.jobId === id));
     if (!job) return;
-    const [sessionId] = job.sessionIds;
+    const [sessionId] = job.questions.sessionIds;
     if (sessionId === undefined) job.readTexts = texts;
     else keepReadTexts(this.daemon, sessionId, texts);
   }
@@ -581,38 +579,14 @@ export class JobsHere {
   /** Follow what a session of the job, or an agent it started, asks here. */
   private follow(job: JobHere, sessionId: string): void {
     if (job.isOver) return;
-    const { sink } = this.daemon;
+    const { questions } = job;
     if (this.isForAnother(job.frame)) this.leases.setWorkerSession(job.frame.jobId, sessionId);
-    job.sessionIds.add(sessionId);
-    if (job.sessionIds.size > 1) return;
+    questions.sessionIds.add(sessionId);
+    if (questions.sessionIds.size > 1) return;
     if (job.readTexts) keepReadTexts(this.daemon, sessionId, job.readTexts);
     job.readTexts = undefined;
-    job.detach.push(sink.subscribe(({ event }) => {
-      const asked = event.type === 'approval.requested' ? event.approval
-        : event.type === 'secret_prompt.requested' ? event.prompt : undefined;
-      const answered = event.type === 'approval.resolved' ? event.approval.id
-        : event.type === 'secret_prompt.resolved' ? event.promptId : undefined;
-      if (asked && this.isOfJob(job, asked.sessionId)) job.openQuestions.add(asked.id);
-      else if (answered) job.openQuestions.delete(answered);
-      else return;
-      tell();
-    }));
     // The machine that sent the job hears at once; the next heartbeat repeats it.
-    const tell = (): void => { if (this.isAsking(job) !== job.saidToAsk) this.beat(job); };
-    job.detach.push(this.daemon.sessionWaits.onChange(tell));
-  }
-
-  /** Whether something of the job waits for an answer here, a workflow it has called too. */
-  private isAsking(job: JobHere): boolean {
-    return job.openQuestions.size > 0 || [...job.sessionIds].some((id) => this.daemon.sessionWaits.of(id)?.isForUser);
-  }
-
-  /** Whether the job works in this session, or in one that started it. */
-  private isOfJob(job: JobHere, sessionId: string): boolean {
-    for (let at: string | undefined = sessionId; at; at = this.daemon.sink.getSession(at)?.parentSessionId) {
-      if (job.sessionIds.has(at)) return true;
-    }
-    return false;
+    job.detach.push(questions.follow(() => { if (questions.isAsking() !== job.saidToAsk) this.beat(job); }));
   }
 
   private stopWork(job: JobHere, action: 'kill' | 'interrupt'): void {
@@ -680,7 +654,7 @@ export class JobsHere {
   /** How far work got that did not finish; the other machine may have been away while an agent wrote. */
   private gotSoFar(job: JobHere): Record<string, unknown> {
     const output = writtenText(job);
-    const exposed = [...job.sessionIds].some((id) => this.daemon.exposure.isExposed(id));
+    const exposed = [...job.questions.sessionIds].some((id) => this.daemon.exposure.isExposed(id));
     if (!output && !exposed) return {};
     return { output, ...replyStarts(job), ...restartsOf(job), exposed };
   }
@@ -700,7 +674,7 @@ export class JobsHere {
     if (job.isOver) return;
     const { frame } = job;
     this.leases.keepOwnLease(frame.jobId, frame.workerNodeId);
-    job.saidToAsk = this.isAsking(job);
+    job.saidToAsk = job.questions.isAsking();
     const isSent = this.send(frame.ownerNodeId, {
       kind: 'job.heartbeat',
       jobId: frame.jobId,

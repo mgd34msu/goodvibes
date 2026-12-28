@@ -374,12 +374,8 @@ function actionLine({ domain = '', service = '', data = {} }: { readonly domain?
   return shortTitle(`Home Assistant ${domain}.${service}${given.length > 0 ? `: ${given.join(', ')}` : ''}`, MAX_ACTION_CHARS);
 }
 
-/** Where the user can still run an action that a level started without asking them. The form for it takes a device and nothing else. */
-function whereToConfirm(data: Record<string, unknown>): string {
-  return Object.entries(data).every(([name, value]) => name === 'entity_id' && typeof value === 'string')
-    ? 'They can run it themselves: in the web app under Personal, Home Assistant, Something Else, or in the terminal app under Home Assistant in the menu, Run another action.'
-    : "With these details it can't be entered in the apps. It runs when the user is asked about exactly this call and approves it. Low autonomy asks them, unless a rule they saved lets it through.";
-}
+/** Where the user can still run an action that a level started without asking them. */
+const WHERE_TO_CONFIRM = 'They can run it themselves: in the web app under Personal, Home Assistant, Something Else, or in the terminal app under Home Assistant in the menu, Run another action.';
 
 /** Why Home Assistant refused a request, in its own words where it gives some. */
 async function refusalOf(resp: Response): Promise<Error> {
@@ -575,7 +571,7 @@ export class HomeAssistantClient {
     }
     if (ownerConfirmedPhysicalSecurity !== true && this.needsUser(domain, service, data)) {
       throw new Error(
-        `"${key}" of Home Assistant can open, unlock or switch off something that protects the home, directly or through what it starts. It only runs once the user confirms it. ${whereToConfirm(data)}`,
+        `"${key}" of Home Assistant can open, unlock or switch off something that protects the home, directly or through what it starts. It only runs once the user confirms it. ${WHERE_TO_CONFIRM}`,
       );
     }
   }

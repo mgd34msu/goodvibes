@@ -62,6 +62,7 @@ import {
 import { CleanedReplies } from '../cleaned-replies.ts';
 import type { DaemonContext } from '../daemon-context.ts';
 import { MCP_RESTART_WAIT_MS } from '../mcp-manager.ts';
+import { tellingQuestions } from '../questions-of-work.ts';
 import { TextsOnce } from '../texts-once.ts';
 import { HeldNotes, type Note } from './held-notes.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
@@ -1324,8 +1325,11 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
                     principalScope,
                     callId,
                   );
+                  if (methodName !== 'workflows.executeStep') return invoke();
                   // A step run for another machine ends when that machine drops the request, unless it can ask after it by its name.
-                  return methodName === 'workflows.executeStep' && !callId ? stepCallStorage.run({ signal: req.signal }, invoke) : invoke();
+                  return callId
+                    ? tellingQuestions(daemon, (isAsking) => registry.tellAsking(principalScope, callId, isAsking), invoke)
+                    : stepCallStorage.run({ signal: req.signal }, invoke);
                 }),
               ),
             ),

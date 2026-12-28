@@ -16,6 +16,7 @@ import type {
   ModuleToolRegistration,
   OutboxReplayClass,
   RiskClass,
+  RpcAuthPolicy,
   RpcCall,
   RpcMethodRegistration,
   RpcOutcome,
@@ -818,6 +819,11 @@ export class ModuleRegistry {
     return this.rpcMethods.get(method)?.riskClass === 'read';
   }
 
+  /** Who may call a method, where it was registered with that. */
+  policyOf(method: string): RpcAuthPolicy | undefined {
+    return this.rpcMethods.get(method)?.authPolicy;
+  }
+
   listMethods(): Array<{ readonly method: string; readonly riskClass: string; readonly description: string }> {
     return [...this.rpcMethods.values()].map((m) => ({
       method: m.method,
@@ -931,6 +937,11 @@ export class ModuleRegistry {
   /** What became of a call that a client gave an id. Waits for its end up to `waitMs`. */
   followCall(principalScope: string, callId: string, method: string, waitMs: number): Promise<CallFate> {
     return this.calls.follow(principalScope, callId, this.rpcMethods.get(method), waitMs);
+  }
+
+  /** For `followCall`: whether a call under way waits for an answer of the user here. */
+  tellAsking(principalScope: string, callId: string, isAsking: boolean): void {
+    this.calls.tellAsking(principalScope, callId, isAsking);
   }
 
   /** Keeps the answer of a call under way until its client asks for it, which it does once `onEnd` has told it of the end. False when it has ended. */

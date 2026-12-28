@@ -111,10 +111,36 @@ export function loadWantedOutputs(s: TuiSessionState, renderNow: () => void): vo
   if (next.length > 0) void loadOutputs(s, next).then(renderNow);
 }
 
-/** Hand over the text copying a row gives, once all of it is here. */
-export function withBlockText(s: TuiSessionState, block: PaintedWorkTreeBlock, use: (text: string) => void): void {
+/** The text of a row that is still loading, for something the person asked for. One that never came stays when the app closes. */
+export interface TextOnItsWay {
+  /** Ends when the text is here, can't be loaded, or is no longer needed. */
+  readonly ended: Promise<unknown>;
+  readonly giveUp: () => void;
+  /** What to say of one that never came. */
+  readonly lost: string;
+}
+
+/**
+ * Does something with the text copying a row gives, as soon as all of it is here. `text` fails when nothing of it could be
+ * loaded. The app waits for it when it is closed, and `notDone` says what didn't happen when it never came.
+ */
+export function withBlockText(s: TuiSessionState, block: PaintedWorkTreeBlock, notDone: string, use: (text: Promise<string>) => Promise<unknown>): void {
   const calls = block.kind === 'bead' ? beadsOfBlock(transcriptTrees(s), block) : [];
-  if (calls.length === 0) use(block.rawContent);
-  else if (calls.every(isKept)) use(copyableText(calls));
-  else void loadOutputs(s, calls).then(() => use(copyableText(calls)));
+  if (calls.every(isKept)) {
+    void use(Promise.resolve(calls.length === 0 ? block.rawContent : copyableText(calls)));
+    return;
+  }
+  const given = Promise.withResolvers<never>();
+  const loaded = loadOutputs(s, calls).then(() => {
+    if (calls.every(({ tree, bead }) => tree.failed.has(bead.id))) throw new Error('It could not be loaded');
+    return copyableText(calls);
+  });
+  const text = Promise.race([loaded, given.promise]);
+  const leave = (): void => { s.textsOnTheWay.delete(own); };
+  const own: TextOnItsWay = {
+    ended: Promise.race([text, use(text)]).then(leave, () => { if (!s.closed) leave(); }),
+    giveUp: () => given.reject(new Error('The app is closing')),
+    lost: `${notDone}: it had not been loaded yet`,
+  };
+  s.textsOnTheWay.add(own);
 }

@@ -167,6 +167,7 @@ import { isLongText, textGroups } from './text-pieces.ts';
 import { ansiWrap, getThemeTokens, type TuiThemePalette } from './themes.ts';
 import { linkBlock, selectTextRow, textRowBlock } from './tree-row.ts';
 import type { AgentWork } from './reply-events.ts';
+import type { TextOnItsWay } from './tool-outputs.ts';
 import { countOf } from './tool-words.ts';
 import { createTurnTree, forgetRows, paintTurnTree, updateTurnTree, type TurnTree, type TurnTreePaintContext } from './turn-tree.ts';
 import {
@@ -846,6 +847,8 @@ export interface TuiSessionState extends KeptChats {
   readonly typedCommands: Map<string, RunningCommand>;
   /** Text shown here that is on its way to be kept with its chat. */
   readonly notesOnTheWay: Set<Promise<unknown>>;
+  /** What is to be copied or saved and is still loading. */
+  readonly textsOnTheWay: Set<TextOnItsWay>;
   paletteProbeListener: ((chunk: string) => void) | null;
   paletteProbeRunning: boolean;
   readonly pasteTrackerState: BracketedPasteTrackerState;
@@ -1176,6 +1179,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     lines: new EnteredLines(client),
     typedCommands: new Map(),
     notesOnTheWay: new Set(),
+    textsOnTheWay: new Set(),
     paletteProbeListener: null,
     paletteProbeRunning: false,
     pasteTrackerState: createBracketedPasteTrackerState(),

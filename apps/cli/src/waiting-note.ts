@@ -18,13 +18,13 @@ export function stopWaiting(client: WaitingClient): boolean {
   return waitingCalls.length > 0;
 }
 
-/** What `asked` gives, or undefined as soon as the connection is gone or GoodVibes takes long for something. */
-export async function answerSoon<T>(client: Pick<WaitingClient, 'getState' | 'subscribeState'>, asked: Promise<T>): Promise<T | undefined> {
+/** What `asked` gives, or undefined as soon as the connection is gone or GoodVibes takes long for something, or only for `method`. */
+export async function answerSoon<T>(client: Pick<WaitingClient, 'getState' | 'subscribeState'>, asked: Promise<T>, method?: string): Promise<T | undefined> {
   let stopLooking = (): void => {};
   const isLate = new Promise<undefined>((resolve) => {
     const look = (): void => {
-      const { connection, waitingCalls } = client.getState();
-      if (connection !== 'connected' || waitingCalls) resolve(undefined);
+      const { connection, waitingCalls = [] } = client.getState();
+      if (connection !== 'connected' || waitingCalls.some((call) => method === undefined || call.method === method)) resolve(undefined);
     };
     stopLooking = client.subscribeState(look);
     look();

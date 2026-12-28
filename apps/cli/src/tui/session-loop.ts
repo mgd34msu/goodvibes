@@ -3683,6 +3683,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     // What still waits for a connection is in the input again the next time
     await stopSending(tui.client);
     await closing.waitFor(answerSoon(tui.client, Promise.all(tui.notesOnTheWay)));
+    await closing.waitFor(answerSoon(tui.client, Promise.all([...tui.textsOnTheWay].map(({ ended }) => ended)), 'session.toolOutputs'));
+    for (const { giveUp, lost } of tui.textsOnTheWay) {
+      giveUp();
+      closing.tell(sanitizeDisplayText(lost));
+    }
     await closing.waitFor(copyEnded());
     keepAllUnsent(tui, kept);
     if (!deps.closing) closing.end();

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir, platform, release, userInfo } from 'node:os';
 import { z } from 'zod';
 import {
-  cantBeRead, defineModule, firstChars, hasLineBreak, KEEPS_NO_KEYS, type GoodVibesModule,
+  defineModule, firstChars, hasLineBreak, KEEPS_NO_KEYS, whyNotRead, type GoodVibesModule, type OutsideKey,
 } from '@goodvibes/contracts';
 import { DECISIONS_KEPT_DAYS } from '@goodvibes/contracts/decision-model';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
@@ -85,6 +85,8 @@ export interface ObserveServiceOptions {
     delete(key: string): boolean;
     has?(key: string): boolean;
   } | undefined;
+  /** Knows why another password manager did not give a key. */
+  readonly outsideKey?: ((key: string) => OutsideKey | undefined) | undefined;
   readonly onVolumeAlert?: ((alert: JudgmentVolumeAlert) => void) | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
 }
@@ -216,11 +218,11 @@ export class ObserveService {
   }
 
   /** What is saved comes before what stands where GoodVibes was started, also when it can't be read. */
-  private async authHeader({ getOtlpAuthHeader, getOtlpAuthHeaderAsync }: ObserveServiceOptions): Promise<string | undefined> {
+  private async authHeader({ getOtlpAuthHeader, getOtlpAuthHeaderAsync, outsideKey }: ObserveServiceOptions): Promise<string | undefined> {
     const store = this.secretStore;
     if (!store?.has?.(OTLP_HEADER_KEY)) return this.askForKey(async () => (getOtlpAuthHeaderAsync ? getOtlpAuthHeaderAsync() : getOtlpAuthHeader?.()));
     const saved = await this.askForKey(() => store.getAsync(OTLP_HEADER_KEY));
-    if (saved === undefined) throw new Error(cantBeRead(OTLP_HEADER_KEY));
+    if (saved === undefined) throw new Error(whyNotRead(OTLP_HEADER_KEY, outsideKey?.(OTLP_HEADER_KEY)));
     return saved;
   }
 

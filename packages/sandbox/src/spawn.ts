@@ -39,6 +39,7 @@ import { LongOutput, type OutputPlace, type WholeOutput } from './long-output.ts
 import { startExpendable, watchMemory } from './memory-shortage.ts';
 import { markerFor, startWithOutputs, type OutputEnd } from './output-pipes.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn, type OwnProfile } from './paths.ts';
+import type { PrivateFolder } from './private-folder.ts';
 import { Progress, STUCK_AFTER_MS } from './progress.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { removeIfPossible } from './rights.ts';
@@ -211,6 +212,8 @@ export interface ContainedRunOptions {
   readonly typedByUser?: boolean | undefined;
   /** For a command that begins with what a `StartAround` has as its `start`: the one that it has as well. */
   readonly endMark?: string | undefined;
+  /** The id the caller has for the command already, for what it has started to be found by. */
+  readonly id?: string | undefined;
 }
 
 export interface ContainedRunResult {
@@ -489,6 +492,7 @@ export async function runContained(
       noOtherPrograms: options.noOtherPrograms,
       isDetached: true,
       resourceLimits: options.resourceLimits,
+      id: options.id,
     });
     const wrapped = wantsSandbox ? await afterAskingGit(wrap, options.signal) : wrap();
     const { cmd, sandboxedWithBwrap, processesAbove, sandboxBackend, containmentStatus, containmentWarning } = wrapped;
@@ -500,7 +504,7 @@ export async function runContained(
     let aborted = false;
 
     const hasRunOut = watchMemory();
-    const mark = options.exactEnv ? {} : markForCommand(wrapped);
+    const mark = options.exactEnv ? {} : markForCommand({ ...wrapped, id: wrapped.id ?? options.id });
     const keys = options.exactEnv || options.replaceEnv ? {} : sshAgentFor(containmentStatus);
     const start = (out: OutputEnd, err: OutputEnd) => startMarked(mark, (descriptors) => Bun.spawn(cmd, {
       cwd,
@@ -700,6 +704,8 @@ export interface ContainedProcessOptions {
   readonly forGit?: ForGit | undefined;
   /** What starts the sandbox, instead of this process itself. It gets the command behind its own arguments. */
   readonly around?: readonly string[] | undefined;
+  /** Only with `sandboxPolicy: 'contain'`: what the command leaves running goes on in every sandbox, see `wrapContainedCommand`. */
+  readonly thoseLeft?: Pick<PrivateFolder, 'forThoseLeft' | 'isLater'> | undefined;
   readonly resourceLimits?: ContainmentResourceLimits | undefined;
   /**
    * Only with `sandboxPolicy: 'host'`: a command that is given `argv` behind its own arguments and in the
@@ -835,6 +841,7 @@ export function spawnContainedProcess(
           forGit: options.forGit,
           isDetached: true,
           resourceLimits: options.resourceLimits,
+          thoseLeft: options.thoseLeft?.forThoseLeft(),
           id: options.id,
         })
       : wrapContainedCommand(argv, {
@@ -856,7 +863,7 @@ export function spawnContainedProcess(
 
     const launcher = useSandbox ? undefined : options.launcher;
     // Whoever starts something on the host has its own way to end what that has started.
-    const mark = useSandbox && !options.exactEnv ? markForCommand(wrapped) : {};
+    const mark = useSandbox && !options.exactEnv ? markForCommand({ ...wrapped, id: wrapped.id ?? options.id }) : {};
     const keys = useSandbox && !options.exactEnv ? sshAgentFor(wrapped.containmentStatus) : {};
     const start = (stdout: OutputEnd | 'ignore', stderr: OutputEnd | 'ignore') => startIn(safeCwd, () => startExpendable(() => (launcher
       ? startMarked(launcher.mark, (descriptors) => Bun.spawn([...launcher.argv, ...wrapped.cmd], {
@@ -886,7 +893,7 @@ export function spawnContainedProcess(
       procExited = true;
       exitedContainedProcesses.add(handle);
       hasFinished(mark);
-      for (const note of (await wrapped.releaseInSteps?.()) ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
+      if (!options.thoseLeft?.isLater(wrapped)) for (const note of (await wrapped.releaseInSteps?.()) ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
       if (madeTmpDir) await removeTemporary(madeTmpDir);
     });
 

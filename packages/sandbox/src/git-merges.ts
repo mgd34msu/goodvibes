@@ -7,9 +7,10 @@
 import { join } from 'node:path';
 import { detectBubblewrapPath } from './backends.ts';
 import { HEAR, heard, NOT_HANDED_DOWN } from './git-relay.ts';
+import type { PrivateFolder } from './private-folder.ts';
 import { temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
-import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
+import { wrapContainedCommand } from './wrap.ts';
 
 /** The commands of Git that join two versions of a file. */
 export const JOINING: ReadonlySet<string> = new Set(['cherry-pick', 'merge', 'merge-recursive', 'merge-tree', 'rebase', 'revert']);
@@ -87,17 +88,17 @@ const commandWith = (program: string): string => program.split(/%([OABLPSXY%])/)
 
 /** What starts the sandbox for these programs, each byte as one character. In the folder `joins` are the pipes, whose names begin with `call`. */
 export function mergeScript(
-  programs: readonly string[], { worktree, sessionFolder, joins, call }: Record<'worktree' | 'sessionFolder' | 'joins' | 'call', string>,
-): Pick<WrappedCommand, 'release' | 'keepFor'> & { readonly script: string } {
+  place: PrivateFolder, programs: readonly string[], { worktree, sessionFolder, joins, call }: Record<'worktree' | 'sessionFolder' | 'joins' | 'call', string>,
+): string {
   const temp = detectBubblewrapPath() ? '/tmp' : temporaryPath(sessionFolder);
-  const { cmd, release, keepFor } = wrapContainedCommand(['/bin/sh', '-c', joinScript(temp), 'sh', call], {
+  const { before, command } = place.start(wrapContainedCommand(['/bin/sh', '-c', joinScript(temp), 'sh', call], {
     cwd: worktree,
     useBubblewrap: true,
     boundary: 'required',
     privateTmpDir: join(sessionFolder, 'tmp'),
     sessionFolder,
+    thoseLeft: place.forThoseLeft(),
     forGit: { reads: [joins], writes: [], pipes: [joins] },
-  });
-  const start = Buffer.from(cmd.map(quote).join(' ')).toString('latin1');
-  return { script: `exec ${start} ${programs.map((program) => quote(commandWith(program))).join(' ')}\n`, release, keepFor };
+  }));
+  return `${Buffer.from(`${before}exec ${command}`).toString('latin1')} ${programs.map((program) => quote(commandWith(program))).join(' ')}\n`;
 }

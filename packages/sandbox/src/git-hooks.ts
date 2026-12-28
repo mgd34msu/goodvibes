@@ -15,7 +15,7 @@ import { PrivateFolder } from './private-folder.ts';
 import { foldersOfPerson, temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
 import { unrefTimer } from './spawn.ts';
-import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
+import { wrapContainedCommand } from './wrap.ts';
 
 const homeFolder = (): string => process.env['HOME']?.trim() || homedir();
 
@@ -290,16 +290,16 @@ export class CommitHookRun extends HooksUnderWay {
   readonly readable: readonly string[];
   /** What the hooks of this commit see as `/tmp`, as for a session. With it they see all that an agent's commands see. */
   readonly sessionFolder: string;
-  private readonly releases: NonNullable<WrappedCommand['release']>[] = [];
-  private readonly keepFor: NonNullable<WrappedCommand['keepFor']>[] = [];
+  private readonly isContained: boolean;
 
   static async prepare(input: CommitHookInput): Promise<CommitHookRun> {
     return new CommitHookRun(input, await PrivateFolder.make('commit-hooks'));
   }
 
-  private constructor(input: CommitHookInput, private readonly ownFolder: PrivateFolder) {
+  private constructor(input: CommitHookInput, readonly ownFolder: PrivateFolder) {
     const { hooks, worktree, gitFolder, contained } = input;
     super(ownFolder.path, hooks.programs);
+    this.isContained = contained;
     try {
       if (contained) this.folder = ownFolder.makeShared('hooks');
       this.indexFolder = ownFolder.makeShared('index');
@@ -373,12 +373,10 @@ export class CommitHookRun extends HooksUnderWay {
         forGit: { reads: [], writes: [this.indexFolder] },
         privateTmpDir: join(this.sessionFolder, 'tmp'),
         sessionFolder: this.sessionFolder,
+        thoseLeft: this.ownFolder.forThoseLeft(),
       });
-      if (wrapped.release) this.releases.push(wrapped.release);
-      if (wrapped.keepFor) this.keepFor.push(wrapped.keepFor);
-      if (wrapped.containmentStatus === 'active') {
-        command = wrapped.cmd.map(quote).join(' ');
-      }
+      const started = this.ownFolder.start(wrapped);
+      if (wrapped.containmentStatus === 'active') command = `${started.before}${started.command}`;
     }
     const at = (entry: string): string => quote(join(this.folder, entry));
     // `running` is written before the look at `stop`, so that `stop()` either finds the hook or keeps it from starting.
@@ -399,17 +397,15 @@ rm -f ${at('running')}
 `;
   }
 
-  /** To be told once Git runs. */
-  begun(pid: number, relay?: GitRelay): void {
+  /** To be told once Git runs. `id` is what all that it starts is known by. */
+  begun(pid: number, relay?: GitRelay, id?: string): void {
     this.pid = pid;
     this.relay = relay;
-    this.ownFolder.begun(pid);
-    for (const keepFor of this.keepFor) keepFor(pid);
+    this.ownFolder.begun(pid, id, this.isContained);
   }
 
   override finish(): void {
     super.finish();
-    for (const note of this.releases.splice(0).flatMap((release) => release())) console.warn(`[goodvibes:sandbox] ${note}`);
     this.ownFolder.remove();
   }
 }

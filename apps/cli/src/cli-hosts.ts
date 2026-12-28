@@ -26,7 +26,7 @@ import {
   withOwnName,
   type HostAccess,
 } from '@goodvibes/client-runtime/hosts';
-import { firstChars, type EventEnvelope, type ShellSnapshot } from '@goodvibes/contracts';
+import { compareNames, firstChars, type EventEnvelope, type ShellSnapshot } from '@goodvibes/contracts';
 import { createHostClient, readHostAccess, type OpenHost } from './host-connection.ts';
 import { deleteHostKey, readHostKey } from './host-keys.ts';
 import { readPrivateJson, replacePrivateJson, whyNotReadable } from './private-state-file.ts';
@@ -1001,7 +1001,7 @@ export class CliMultiHostController {
         const rank = { online: 0, draining: 1, sleeping: 2, offline: 3 };
         return rank[a.status] - rank[b.status];
       }
-      return a.id.localeCompare(b.id);
+      return compareNames(a.label, b.label) || a.id.localeCompare(b.id);
     });
     return out;
   }

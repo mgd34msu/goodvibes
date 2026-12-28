@@ -1089,23 +1089,12 @@ sub take_from_command {
   my $seen = "$view$folder";
   # 30: read-only.
   my $is_shut = syscall($n{faccessat}, -100, $seen, 2) != 0 && $! == 30 || show($in, $folder, 1);
-  $is_done ||= delete_whole($in, $name);
+  $is_done ||= delete_whole($path);
   syscall($n{close}, $in);
   return if !$is_done || $c->{is_told}++;
   tell_kept("$c->{path} was deleted: " . ($name eq 'commondir' ? 'it would lead Git to another repository.'
     : $name eq 'config.worktree' ? q{a command can't make settings of its own there.} : 'it belongs to another worktree of the repository.')
     . ($is_shut ? " This command can only read $folder from now on." : ''));
-}
-sub delete_whole {
-  my ($in, $name) = @_;
-  my $path = "/proc/self/fd/$in/$name";
-  return 1 if unlink($path) || rmdir($path) || $! == 2;
-  my $open = syscall($n{openat}, $in, $name, 0xb0000, 0);
-  return 0 if $open < 0;
-  opendir my $all, "/proc/self/fd/$open";
-  for (grep { !/\A\.\.?\z/ } readdir $all) { delete_whole($open, $_) }
-  syscall($n{close}, $open);
-  return rmdir $path;
 }
 # The command can close a folder on the way to itself, and to this process with that. What could be read before is opened
 # again. Returns how many have been, and notes in $way for each what it had, and what it has now.
@@ -1637,25 +1626,44 @@ sub between {
   my ($to_above, $to_name) = $g ? () : path_at($to_folder, $to_at);
   return unless ($f || defined $name) && ($g || defined $to_name);
   return if !$f && !$g && $above eq $to_above;
-  my $open = $f ? undef : open_in($view, $above) // return;
+  # A folder that the command has just made is found by its name in the real one ("real_at"), which it may not have yet.
+  for (1 .. 64) { read_changes() or last }
+  my $open =$f ? undef : open_in($view, $above) // return;
   my $to_open = $g ? undef : open_in($view, $to_above) // return;
   return if !$f && !$g && mount_of($open) eq mount_of($to_open);
   my ($source, $is_own) = $f ? entry_in($f, $from) : entry_at($above, $name, $open);
-  my ($target, $is_over_own) = $g ? entry_in($g, $to, 1) : entry_at($to_above, $to_name, $to_open, 1);
-  return unless defined $source && defined $target;
+  return unless defined $source && lstat $source;
+  my $is_new = -d _ ? 2 : 1;
+  my ($target, $is_over_own) = $g ? entry_in($g, $to, $is_new) : entry_at($to_above, $to_name, $to_open, $is_new);
+  return unless defined $target;
   # What the command has made itself is in its own folder, with a second name in the real one.
   uncarry($f, $from) if $is_own && !$is_link;
   my $error = !$is_link ? rename_with($source, $target, $flags) : syscall($n{linkat}, -100, $source, -100, $target, 0) == 0 ? 0 : $! + 0;
   # The command's own folder can be on another disk than the real one, which the program has nothing to do with.
-  $error = replace($f, $source, $target) ? 0 : $! + 0 if $error == 18 && $is_own && !$is_link && !$flags && is_one_disk($f->{real}, cut($target));
+  if ($error == 18 && !$is_link && !$flags) {
+    my ($disk, $own) = disk_at($f, $above, $open);
+    my ($to_disk, $its_own) = disk_at($g, $to_above, $to_open);
+    $error = replace($own // $its_own, $source, $target) ? 0 : $! + 0 if ($own || $its_own) && defined $disk && $disk == ($to_disk // 0);
+  }
   if ($error) { carry($f, $from) if $is_own && !$is_link; return $error }
   if ($f && !$is_link) { take_mark("$f->{at}/$from") unless $is_own; note_links($f, $from) }
   if ($g) { delete $g->{carried}{$to}; renew($g, $to, $is_over_own) }
   return 0;
 }
-sub is_one_disk { my ($one) = stat $_[0]; my ($other) = stat $_[1]; return defined $one && defined $other && $one == $other }
+# The disk that a folder is on for the command: the one of the real folder, also where its own one stands in for that, or is
+# around this one. That own one comes second.
+sub disk_at {
+  my ($f, $above, $open) = @_;
+  if (!$f) {
+    ($f) = sort { length $b->{seen} <=> length $a->{seen} } grep { index("$above/", "$_->{seen}/") == 0 } values %apart_from;
+    my $top = $f && open_in($view, $f->{seen});
+    return (stat "/proc/self/fd/$open")[0] unless defined $top && mount_of($top) eq mount_of($open);
+  }
+  return ((stat $f->{real})[0], $f);
+}
 # The path of a file or folder, or of a file that may be made or replaced, if the command may change it, and whether it is
-# one that the command has made itself in its own folder.
+# one that the command has made itself in its own folder. $is_new: 1 for a file, and 2 for a folder, which can also take the place
+# of an empty one.
 sub entry_in {
   my ($f, $name, $is_new) = @_;
   return if $f->{git};
@@ -1664,7 +1672,7 @@ sub entry_in {
   return if $is_real && $f->{all_stays};
   lstat($is_real ? $path : $here);
   return -f _ || !$is_new && -d _ ? ($is_new ? $path : $here, 1) : undef unless $is_real;
-  return (-f _ || !$is_new && -d _ && !has_mounts("$f->{seen}/$name")) ? $path : undef;
+  return (-f _ || ($is_new // 0) != 1 && -d _ && !has_mounts("$f->{seen}/$name")) ? $path : undef;
 }
 # Whether something is mounted in a folder, or on it: that would come with the folder, but not what closes it.
 sub has_mounts {
@@ -1703,7 +1711,7 @@ sub entry_at {
   @s = lstat $seen;
   @r = lstat "$real/$name";
   return $is_new ? "$real/$name" : undef unless @s || @r;
-  return unless @s && @r && $s[0] == $r[0] && $s[1] == $r[1] && (-f _ || !$is_new && -d _);
+  return unless @s && @r && $s[0] == $r[0] && $s[1] == $r[1] && (-f _ || ($is_new // 0) != 1 && -d _);
   return if -d _ && has_mounts(readlink("/proc/self/fd/$open") . "/$name", 1);
   # 30: read-only, for something protected.
   return syscall($n{faccessat}, -100, $seen, 2) == 0 || $! != 30 ? "$real/$name" : undef;
@@ -1718,18 +1726,98 @@ sub replace {
   my ($command, $number) = $f->{at} =~ m{([^/]+)/([^/]+)\z};
   my $part = ".goodvibes-$command-$number.from-command";
   my ($at) = cut($to);
-  my $link = readlink $from;
-  my $in = defined $link ? undef : open_made($from);
-  return do { $! = 18; 0 } unless (defined $link || $in && -f $in) && !lstat "$at/$part";
+  return do { $! = 18; 0 } if lstat "$at/$part";
+  # A folder can't take the place of a file (20), nor of a folder with something in it (39).
+  if (!-l $from && -d $from && lstat $to) {
+    return do { $! = 20; 0 } unless -d _;
+    my $all;
+    return do { $! = 39; 0 } if opendir($all, $to) && grep { !/\A\.\.?\z/ } readdir $all;
+  }
   open my $note, '>', "$f->{at}.part" or return 0;
   syswrite $note, substr(readlink($at) // $f->{path}, length "$host/real") . "/$part";
   close $note;
-  my $done = (defined $link ? copy_link($link, $from, "$at/$part") : copy_file($in, "$at/$part")) && rename("$at/$part", $to);
+  my $done = copy_entry($from, "$at/$part", "$at/$part", {}) && rename("$at/$part", $to);
   my $error = $! + 0;
-  unlink $done ? $from : "$at/$part";
+  delete_whole($done ? $from : "$at/$part");
   unlink "$f->{at}.part";
   $! = $error;
   return $done;
+}
+# Copies a file, a link, or a folder with all that is in it. $way is the path of the copy that lasts: while something is done in a
+# folder, that is held open, so that no link is followed that the command puts on the way meanwhile. $known: the copies there
+# are of files with several names. With all names in one folder, each stays one file.
+sub copy_entry {
+  my ($from, $to, $way, $known) = @_;
+  my @s = lstat $from or return 0;
+  return copy_link(readlink($from), $from, $to) if -l _;
+  return copy_folder($from, $to, $way, $known) if -d _;
+  # The socket or pipe of a program would be another one there.
+  return do { $! = 18; 0 } unless -f _;
+  my $one = $s[3] > 1 ? "$s[0] $s[1]" : undef;
+  return 1 if defined $one && $known->{$one} && link_again(@{$known->{$one}}, $to);
+  my $in = open_made($from) or return 0;
+  my $mode = $s[2] & 07777;
+  chmod $mode | 0400, $in unless $mode & 0400;
+  my $done = copy_file($in, $to, $mode);
+  my $error = $! + 0;
+  chmod $mode, $in unless $mode & 0400;
+  $known->{$one} = [$way, which_file($to)] if $done && defined $one;
+  $! = $error;
+  return $done;
+}
+sub which_file { my @s = stat $_[0]; return @s ? "$s[0] $s[1]" : '' }
+sub link_again {
+  my ($way, $made, $to) = @_;
+  my $open = syscall($n{openat}, -100, $way, 0x280000 | $n{nofollow}, 0);
+  return 0 if $open < 0;
+  my $place = "/proc/self/fd/$open";
+  my $done = which_file($place) eq $made && syscall($n{linkat}, -100, $place, -100, $to, 0x400) == 0;
+  syscall($n{close}, $open);
+  return $done;
+}
+sub copy_folder {
+  my ($from, $to, $way, $known) = @_;
+  my ($in, $mode) = open_folder_made($from) or return 0;
+  my $here = '/proc/self/fd/' . fileno $in;
+  my $times = moments($here);
+  my ($out, $all);
+  my $done = mkdir($to, 0700) && sysopen($out, $to, $n{nofollow}) && -d $out && opendir $all, $here;
+  my $there = $done && '/proc/self/fd/' . fileno $out;
+  my @names = $done ? grep { !/\A\.\.?\z/ } readdir $all : ();
+  # One folder in the other can be many, and each one is open.
+  undef $all;
+  for (@names) { $done = copy_entry("$here/$_", "$there/$_", "$way/$_", $known) or last }
+  my $error = $! + 0;
+  copy_rights($in, $out, $times, $mode) if $done;
+  chmod $mode, $here;
+  $! = $error;
+  return $done;
+}
+# Opens a folder of the command to do something in it, also one that it has closed to itself, and says what permissions it had.
+sub open_folder_made {
+  my ($path) = @_;
+  my $open = syscall($n{openat}, -100, $path, 0x280000 | $n{nofollow}, 0);
+  return if $open < 0;
+  my $place = "/proc/self/fd/$open";
+  my $mode = (stat $place)[2];
+  my ($in, $is_open);
+  if (-d _) {
+    chmod $mode & 07777 | 0700, $place if ($mode & 0700) != 0700;
+    $is_open = sysopen $in, $place, 0;
+  }
+  syscall($n{close}, $open);
+  return $is_open ? ($in, $mode & 07777) : ();
+}
+sub delete_whole {
+  my ($path) = @_;
+  return 1 if unlink($path) || rmdir($path) || $! == 2;
+  my ($in) = open_folder_made($path) or return 0;
+  my $here = '/proc/self/fd/' . fileno $in;
+  opendir my $all, $here or return 0;
+  my @names = grep { !/\A\.\.?\z/ } readdir $all;
+  undef $all;
+  for (@names) { delete_whole("$here/$_") }
+  return rmdir $path;
 }
 # Opens a file of the command to read it, also one that it has closed to itself. Never through a link: this process gets further
 # than the command.
@@ -2759,15 +2847,6 @@ const takeFromCommand = (cover, at) => {
     : name === "config.worktree" ? "a command can't make settings of its own there." : "it belongs to another worktree of the repository.")
     + (isShut ? " This command can only read " + seen + " from now on." : ""));
 };
-const deleteWhole = (path) => {
-  if (takeMark(path) || error === 2) return true;
-  const open = call("open", path, n.nofollow | 0x90000);
-  if (open < 0) return false;
-  const at = "/proc/self/fd/" + open;
-  for (const name of namesIn(at)) deleteWhole(at + "/" + name);
-  call("close", open);
-  return does("rmdir", path);
-};
 // The command can close a folder on the way to itself, and to this process with that. What could be read before is opened
 // again. Returns whether something was closed, and notes in way for each what it had, and what it has now.
 const openWay = (cover, way) => {
@@ -3343,33 +3422,53 @@ const between = (isLink, found, folder, at, foundTo, toFolder, toAt, flags) => {
   }
   const [from, to] = [found ? null : pathAt(folder, at), foundTo ? null : pathAt(toFolder, toAt)];
   if (!(found || from) || !(foundTo || to) || (from && to && from.above === to.above)) return;
+  // A folder that the command has just made is found by its name in the real one ("realAt"), which it may not have yet.
+  for (let i = 0; i < 64 && readChanges(); i += 1);
   for (const path of [from, to]) if (path && (path.open = openIn(view, path.above)) < 0) return;
   if (from && to && mountOf(from.open) === mountOf(to.open)) return;
-  const [source, target] = [found ? entryIn(found, false) : entryAt(from, false), foundTo ? entryIn(foundTo, true) : entryAt(to, true)];
-  if (!source || !target) return;
+  const source = found ? entryIn(found, 0) : entryAt(from, 0);
+  const its = source && lstat(source);
+  if (!its) return;
+  const isNew = its.isFolder ? 2 : 1;
+  const target = foundTo ? entryIn(foundTo, isNew) : entryAt(to, isNew);
+  if (!target) return;
   // What the command has made itself is in its own folder, with a second name in the real one.
   const isOwn = found && source !== found[0].real + "/" + found[1];
   const isOverOwn = foundTo && shown(foundTo[0], foundTo[1]) === false;
   if (isOwn && !isLink) uncarry(...found);
   let result = !isLink ? renameWith(source, target, flags) : does("linkat", -100, source, -100, target, 0) ? 0 : error;
   // The command's own folder can be on another disk than the real one, which the program has nothing to do with.
-  if (result === 18 && isOwn && !isLink && !flags && isOneDisk(found[0].real, cut(target)[0])) result = replace(found[0], source, target);
+  if (result === 18 && !isLink && !flags) {
+    const [one, other] = [diskAt(found?.[0], from), diskAt(foundTo?.[0], to)];
+    if ((one.own || other.own) && one.disk !== undefined && one.disk === other.disk) result = replace(one.own ?? other.own, source, target);
+  }
   if (result) { if (isOwn && !isLink) carry(...found); return result; }
   if (found && !isLink) { if (!isOwn) takeMark(found[0].at + "/" + found[1]); noteLinks(...found.slice(0, 2)); }
   if (foundTo) { foundTo[0].carried.delete(foundTo[1]); renew(foundTo[0], foundTo[1], isOverOwn); }
   return 0;
 };
-const isOneDisk = (one, other) => { const [s, t] = [stat(one), stat(other)]; return Boolean(s && t && s.disk === t.disk); };
+// The disk that a folder is on for the command: the one of the real folder, also where its own one stands in for that, or is
+// around this one. That own one is "own".
+const diskAt = (f, place) => {
+  let own = f;
+  if (!own) {
+    const [around] = [...apartFrom.values()].filter(({ seen }) => (place.above + "/").startsWith(seen + "/")).sort((a, b) => b.seen.length - a.seen.length);
+    const top = around ? openIn(view, around.seen) : -1;
+    if (top < 0 || mountOf(top) !== mountOf(place.open)) return { disk: stat("/proc/self/fd/" + place.open)?.disk };
+    own = around;
+  }
+  return { disk: stat(own.real)?.disk, own };
+};
 // The path of a file or folder, or of a file that may be made or replaced, if the command may change it. One that the
-// command has made itself is in its own folder.
-const entryIn = ([f, name], isNew) => {
+// command has made itself is in its own folder. isNew: 1 for a file, and 2 for a folder, which can also take the place of an empty one.
+const entryIn =([f, name], isNew) => {
   if (f.isGit) return null;
   const [isReal, path, here] = [shown(f, name), f.real + "/" + name, f.at + "/" + name];
   if (isReal === undefined) { if (isNew) haveReal(f); return isNew ? f.real + "/" + name : null; }
   if (isReal && f.allStays) return null;
   const s = lstat(isReal ? path : here);
   if (!isReal) return s?.isFile || (!isNew && s?.isFolder) ? (isNew ? path : here) : null;
-  return s?.isFile || (!isNew && s?.isFolder && !hasMounts(f.seen + "/" + name, false)) ? path : null;
+  return s?.isFile || (isNew !== 1 && s?.isFolder && !hasMounts(f.seen + "/" + name, false)) ? path : null;
 };
 // Whether something is mounted in a folder, or on it: that would come with the folder, but not what closes it.
 const hasMounts = (path, orOnIt) => {
@@ -3402,7 +3501,7 @@ const entryAt = ({ above, name, open }, isNew) => {
   if (!s || !r || !isSame(s, r) || !does("faccessat", -100, seen, 2)) return null;
   const [there, realThere] = [lstat(seen + "/" + name), lstat(real + "/" + name)];
   if (!there && !realThere) return isNew ? real + "/" + name : null;
-  if (!there || !realThere || !isSame(there, realThere) || !(there.isFile || (!isNew && there.isFolder))) return null;
+  if (!there || !realThere || !isSame(there, realThere) || !(there.isFile || (isNew !== 1 && there.isFolder))) return null;
   if (there.isFolder && hasMounts(readlink(seen) + "/" + name, true)) return null;
   // 30: read-only, for something protected.
   return does("faccessat", -100, seen + "/" + name, 2) || error !== 30 ? real + "/" + name : null;
@@ -3417,20 +3516,95 @@ const replace = (f, from, to) => {
   const name = ".goodvibes-" + command + "-" + number + ".from-command";
   const [folder] = cut(to);
   const part = folder + "/" + name;
-  const link = readlink(from);
-  const input = link === null ? openMade(from) : -1;
-  const s = input < 0 ? null : stat("/proc/self/fd/" + input);
-  if ((link === null && !s?.isFile) || lstat(part)) { if (input >= 0) call("close", input); return 18; }
+  if (lstat(part)) return 18;
+  // A folder can't take the place of a file (20), nor of a folder with something in it (39).
+  const there = lstat(from)?.isFolder ? lstat(to) : null;
+  if (there && !there.isFolder) return 20;
+  if (there && namesIn(to).length > 0) return 39;
   const note = call("open", f.at + ".part", 0o1101, 0o666);
-  if (note < 0) { const result = error; if (input >= 0) call("close", input); return result; }
+  if (note < 0) return error;
   const noted = (readlink(folder) ?? f.path).slice((host + "/real").length) + "/" + name;
   call("write", note, Buffer.from(noted, "latin1"), noted.length);
   call("close", note);
-  const isDone = (link !== null ? copyLink(link, from, part) : copyFile(input, s, part)) && does("rename", part, to);
+  const isDone = copyEntry(from, part, part, new Map()) && does("rename", part, to);
   const result = isDone ? 0 : error;
-  call("unlink", isDone ? from : part);
+  deleteWhole(isDone ? from : part);
   call("unlink", f.at + ".part");
   return result;
+};
+// Copies a file, a link, or a folder with all that is in it. "way" is the path of the copy that lasts: while something is done in a
+// folder, that is held open, so that no link is followed that the command puts on the way meanwhile. "known": the copies there
+// are of files with several names. With all names in one folder, each stays one file.
+const copyEntry = (from, to, way, known) => {
+  const s = lstat(from);
+  if (!s) return false;
+  if (s.isLink) return copyLink(readlink(from), from, to);
+  if (s.isFolder) return copyFolder(from, to, way, known);
+  // The socket or pipe of a program would be another one there.
+  if (!s.isFile) { error = 18; return false; }
+  const one = s.links > 1 ? folderKey(s) : null;
+  if (one !== null && known.has(one) && linkAgain(known.get(one), to)) return true;
+  const input = openMade(from);
+  const its = input < 0 ? null : stat("/proc/self/fd/" + input);
+  if (!its?.isFile) { if (input >= 0) call("close", input); return false; }
+  // Nobody can read the attributes of what is closed.
+  const isClosed = !(s.permissions & 0o400);
+  const again = isClosed ? call("fcntl", input, 1030, 0) : -1;
+  if (isClosed) call("fchmod", input, s.permissions | 0o400);
+  const isDone = copyFile(input, { ...its, permissions: s.permissions }, to);
+  const result = error;
+  if (isClosed) { call("fchmod", again, s.permissions); call("close", again); }
+  error = result;
+  if (!isDone) return false;
+  if (one !== null) known.set(one, { way, made: whichFile(to) });
+  return true;
+};
+const whichFile = (path) => { const s = stat(path); return s && folderKey(s); };
+const linkAgain = ({ way, made }, to) => {
+  const open = call("openat", -100, way, 0x280000 | n.nofollow, 0);
+  if (open < 0) return false;
+  const place = "/proc/self/fd/" + open;
+  const isDone = whichFile(place) === made && does("linkat", -100, place, -100, to, 0x400);
+  call("close", open);
+  return isDone;
+};
+const copyFolder = (from, to, way, known) => {
+  const { open, mode } = openFolderMade(from);
+  if (open < 0) return false;
+  const here = "/proc/self/fd/" + open;
+  const s = { ...stat(here), permissions: mode };
+  const output = does("mkdir", to, 0o700) ? call("open", to, n.nofollow | 0x80000, 0) : -1;
+  const there = "/proc/self/fd/" + output;
+  const isDone = output >= 0 && stat(there).isFolder && namesIn(here).every((name) => copyEntry(here + "/" + name, there + "/" + name, way + "/" + name, known));
+  const result = error;
+  if (isDone) {
+    giveRest(open, output, s);
+    call("futimens", output, s.times);
+  }
+  call("chmod", here, mode);
+  for (const one of [open, output]) if (one >= 0) call("close", one);
+  error = result;
+  return isDone;
+};
+// Opens a folder of the command to do something in it, also one that it has closed to itself, and says what permissions it had.
+const openFolderMade = (path) => {
+  const place = call("openat", -100, path, 0x280000 | n.nofollow, 0);
+  if (place < 0) return { open: -1, mode: 0 };
+  const at = "/proc/self/fd/" + place;
+  const { isFolder, permissions } = stat(at);
+  if (isFolder && (permissions & 0o700) !== 0o700) call("chmod", at, permissions | 0o700);
+  const open = isFolder ? call("open", at, 0x80000, 0) : -1;
+  call("close", place);
+  return { open, mode: permissions };
+};
+const deleteWhole = (path) => {
+  if (takeMark(path) || error === 2) return true;
+  const { open } = openFolderMade(path);
+  if (open < 0) return false;
+  const at = "/proc/self/fd/" + open;
+  for (const name of namesIn(at)) deleteWhole(at + "/" + name);
+  call("close", open);
+  return does("rmdir", path);
 };
 // Opens a file of the command to read it, also one that it has closed to itself. Never through a link: this process gets further
 // than the command.

@@ -486,14 +486,18 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         sessionId: curSid,
         dataDir,
         isRemote: sshClient !== undefined,
-        start: sshClient ? startOverSsh(sshClient, rawCmd) : (onPiece, signal) => runContained(['sh', '-c', rawCmd], {
-          cwd: folderHereOf(curSid),
-          workspaceRoot: folderHereOf(curSid),
-          onOutput: (piece) => onPiece(piece, 0),
-          onErrorOutput: (piece) => onPiece(piece, 1),
-          signal,
-          typedByUser: true,
-        }),
+        start: sshClient ? startOverSsh(sshClient, rawCmd) : async (onPiece, signal, folder) => {
+          const { exitCode, newFileNotes } = await runContained(['sh', '-c', rawCmd], {
+            cwd: folderHereOf(curSid),
+            workspaceRoot: folderHereOf(curSid),
+            onOutput: (piece) => onPiece(piece, 0),
+            onErrorOutput: (piece) => onPiece(piece, 1),
+            laterOutput: { folder },
+            signal,
+            typedByUser: true,
+          });
+          return { exitCode, note: newFileNotes?.join(' ') };
+        },
         view: hooks.commandView,
         ...(isLocalOnly ? {} : {
           nextMessage: {

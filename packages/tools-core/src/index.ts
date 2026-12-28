@@ -27,6 +27,7 @@ import {
   openInPlace,
   openSafePublic,
   OUT_OF_MEMORY,
+  readOn,
   readPieces,
   removeIfUnfinished,
   resolveShellCommandArgv,
@@ -44,6 +45,7 @@ import {
   type DnsLookupFn,
   type GitPush,
   type ProgramMark,
+  type RestOfStream,
 } from '@goodvibes/sandbox';
 import { zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
@@ -62,7 +64,7 @@ import {
   type PlaceOfFile,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-import { fileSizeText, firstChars, unrefTimer } from '@goodvibes/contracts';
+import { fileSizeText, firstChars } from '@goodvibes/contracts';
 import { ChatMemoryHere, type ChatMemory } from './chat-memory.ts';
 import { isNoAccessError } from './file-search.ts';
 import { textToShow } from './file-text.ts';
@@ -70,7 +72,7 @@ import { openToChange, putFile, readToChange } from './files-to-change.ts';
 import { findForTool, inspectReadPath, notAttached, notOpened, openForTool, openRegularFile, type SessionFiles } from './files-to-read.ts';
 import { aboutGhSignIn } from './gh-sign-in.ts';
 import { gitServersFor } from './git-servers.ts';
-import { KeptEdits } from './kept-edits.ts';
+import { KeptEdits, stateOfFile } from './kept-edits.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
 import { answerForModel, LongAnswer } from './long-answer.ts';
 import { paceProgress } from './mcp/progress.ts';
@@ -80,7 +82,7 @@ import { createRepoMapTool } from './repo-map.ts';
 import { createGlobTool, createGrepTool } from './search-tools.ts';
 import { HEAD_BYTES, MAX_TEXT_READ_BYTES, showFile, wholeSize } from './shown-file.ts';
 import { fromColumn, linesOfText, rangeOf, showFolder, type ReadInput } from './text-lines.ts';
-import type { NotedChange } from './undo-change.ts';
+import { hashOf, type NotedChange } from './undo-change.ts';
 import { WebPages } from './web-page.ts';
 import { searchServiceFor, searchWeb } from './web-search.ts';
 
@@ -893,8 +895,8 @@ export function createBuiltinCoreTools(options?: {
         }
         return absPath;
       };
-      const last = actCtx?.sessionId === undefined ? undefined : keptEdits.last(actCtx.sessionId);
-      const target = last && formatTarget(last.path);
+      const next = actCtx?.sessionId === undefined ? undefined : keptEdits.next(actCtx.sessionId);
+      const target = next && formatTarget(next.path);
       return {
         label: `Undoing edit${target ? ` on ${target}` : ''}`,
         detail: target,
@@ -915,8 +917,16 @@ export function createBuiltinCoreTools(options?: {
         }
         wanted = checkedWanted.fullPath;
       }
-      const entry = keptEdits.last(ctx.sessionId, wanted);
+      const entry = keptEdits.next(ctx.sessionId, wanted);
       if (!entry) return { ok: false, output: '', error: `There is no edit ${input.path ? `of ${input.path} ` : ''}to take back. ${whatIsKept}` };
+      const state = stateOfFile(entry.path);
+      let hash: string | undefined;
+      /** It stays, for when the file is another one, but doesn't stand in the way of those before it. */
+      const notBack = (error: string): ToolRunOutput => {
+        keptEdits.passOver(ctx.sessionId, entry, state, hash);
+        const next = keptEdits.next(ctx.sessionId, wanted);
+        return { ok: false, output: '', error: next && next.name !== entry.name ? `${error} The next \`undo_edit\` goes on to the edit before it.` : error };
+      };
       // Re-validate entry.path is still inside an allowed writable workspace root and non-symlink BEFORE splicing
       let rel = entry.path;
       let inspected: WorkspacePathInspection;
@@ -940,20 +950,13 @@ export function createBuiltinCoreTools(options?: {
           requireWritable: true,
         });
       } catch (err) {
-        return {
-          ok: false,
-          output: '',
-          error: err instanceof Error ? err.message : String(err),
-        };
+        return notBack(err instanceof Error ? err.message : String(err));
       }
-      if (!inspected.ok) {
-        return { ok: false, output: '', error: inspected.error };
-      }
+      if (!inspected.ok) return notBack(inspected.error);
       rel = relative(inspected.matchedRoot, entry.path);
       const { name, change: noted } = entry;
-      const forget = (): void => keptEdits.forget(ctx.sessionId, name);
       if (typeof noted === 'string') {
-        forget();
+        keptEdits.forget(ctx.sessionId, entry.path, [name]);
         return {
           ok: false,
           output: '',
@@ -964,25 +967,26 @@ export function createBuiltinCoreTools(options?: {
       }
       try {
         const found = await readToChange(inspected, rel, 'restore');
-        const toTakeBack = await keptEdits.toTakeBack(ctx.sessionId, name, noted, found?.bytes);
-        if (!toTakeBack) {
-          forget();
-          return { ok: true, output: `${rel} is already as it was before its last edit`, summary: rel };
-        }
+        // What was read can belong to a thread afterwards.
+        hash = found?.bytes && hashOf(found.bytes);
+        const gone = hash === undefined ? 0 : keptEdits.forgetGone(ctx.sessionId, entry.path, hash);
+        if (gone > 0) return { ok: true, output: `${rel} is already as it was before its last ${gone === 1 ? 'edit' : `${gone} edits`}`, summary: rel };
+        const toTakeBack = await keptEdits.toTakeBack(ctx.sessionId, name, noted, found?.bytes, hash);
         const restored = await restore(rel, toTakeBack, found?.bytes, ctx.signal);
-        if (typeof restored === 'string') return { ok: false, output: '', error: restored };
+        if (typeof restored === 'string') return notBack(restored);
         const { bytes, isLater, shown } = restored;
+        const which = keptEdits.isLast(ctx.sessionId, entry) ? 'the last' : 'an earlier';
         await putFile(ctx, entry.path, { bytes, label: rel, action: 'restore', signal: ctx.signal, found: found?.stat });
-        forget();
+        keptEdits.forget(ctx.sessionId, entry.path, [name], bytes);
         return {
           ok: true,
-          output: isLater ? `Took back the last edit of ${rel} and kept what was changed since` : `Restored previous content of ${rel}`,
+          output: isLater ? `Took back ${which} edit of ${rel} and kept what was changed since` : `Restored previous content of ${rel}`,
           summary: rel,
           shown,
         };
       } catch (err) {
         if (!(err instanceof NotChanged)) throw err;
-        return { ok: false, output: '', error: err.message };
+        return notBack(err.message);
       }
     }),
   };
@@ -1496,9 +1500,8 @@ export function createBuiltinCoreTools(options?: {
         throw err;
       }
       const streamAbort = new AbortController();
-      const output = new JoinedOutput(MAX_BACKGROUND_OUTPUT_BYTES, privateTmpDir === undefined
-        ? undefined
-        : { folder: privateTmpDir, shownAs: wrapped.sandboxedWithBwrap ? '/tmp' : privateTmpDir });
+      const place = privateTmpDir === undefined ? undefined : { folder: privateTmpDir, shownAs: wrapped.sandboxedWithBwrap ? '/tmp' : privateTmpDir };
+      const output = new JoinedOutput(MAX_BACKGROUND_OUTPUT_BYTES, place);
       const rec: BackgroundProcessRecord = {
         id,
         sessionId: ctx.sessionId,
@@ -1516,34 +1519,27 @@ export function createBuiltinCoreTools(options?: {
       };
       bgProcesses.set(id, rec);
       activeBgProcessesGlobal.add(rec);
-      const pump = async (stream: ReadableStream<Uint8Array>, index: number): Promise<void> => {
-        await readPieces(stream, (piece) => output.addFrom(index, piece), streamAbort.signal);
+      // What it leaves running can hold its outputs open for days, and the command would be listed as running for as long. But of
+      // one that was told to end, what it has started may still finish something: `endCommand` says when that is over.
+      const endedByItself = proc.exited.then(() => (rec.stopping ? new Promise<void>(() => {}) : undefined));
+      const pump = async (stream: ReadableStream<Uint8Array>, index: number): Promise<RestOfStream | undefined> => {
+        const left = await readPieces(stream, (piece) => output.addFrom(index, piece), streamAbort.signal, undefined, endedByItself);
         await output.endOf(index);
+        return left;
       };
-      const drainPromise = Promise.allSettled([proc.stdout, proc.stderr].map(pump));
+      const drainPromise = Promise.all([proc.stdout, proc.stderr].map(pump));
       void proc.exited.then(async (code) => {
         hasFinished(mark);
         servers?.end();
-        // Bound post-exit stdio drain so detached grandchildren holding inherited stdout/stderr
-        // open cannot hang drainPromise indefinitely, so that the command would be listed as running for ever.
-        // Of a command that was told to end, what it has started may still finish something, and ends at once when nobody reads
-        // what it says: `endCommand` says when that is over.
-        const drainGraceTimer = rec.stopping ? undefined : setTimeout(() => {
-          streamAbort.abort();
-        }, 250);
-        if (drainGraceTimer) unrefTimer(drainGraceTimer);
         // Many can end at the same moment.
         if (!rec.stopping) await rest();
-        const notes = [...(code !== 0 && hasRunOut() ? [OUT_OF_MEMORY] : []), ...(release?.() ?? [])];
+        const notes = [...(code !== 0 && hasRunOut() ? [OUT_OF_MEMORY] : []), ...((await wrapped.releaseInSteps?.()) ?? [])];
         if (tell) {
           const { sessionId, command: text, cwd: started, startedAt } = rec;
           void Promise.resolve(hearPushes?.()).then((pushes) => tell({ sessionId, text, folder: started, startedAt, isDone: code === 0, isBackground: true, pushes }));
         }
-        try {
-          await drainPromise;
-        } finally {
-          clearTimeout(drainGraceTimer);
-        }
+        const left = (await drainPromise).filter((one) => one !== undefined);
+        if (left.length > 0) notes.push(await readOn(left, place));
         const said = output.text();
         const aboutGh = wrapped.containmentStatus === 'active' ? aboutGhSignIn(said, options?.toolsOf?.(rec.sessionId)) : undefined;
         notes.push(...(wrapped.explain?.(said) ?? []), ...(servers?.notes(said) ?? []), ...(aboutGh === undefined ? [] : [aboutGh]));

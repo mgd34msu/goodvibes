@@ -145,6 +145,94 @@ const MARKS: ReadonlySet<number | undefined> = new Set([0x20, 0x2b, 0x2d, 0x5c])
 
 const isSameName = (a: PatchName | null | undefined, b: PatchName | null): boolean => (a && b ? a.bytes.equals(b.bytes) : a === b);
 
+/** The lines that a change needs to find in the file, as it was before it or, when it is taken out again, after it. */
+export async function linesNeeded(shown: string, isBack: boolean): Promise<Buffer> {
+  const own = isBack ? '+' : '-';
+  const lines: string[] = [];
+  const pace = new Pace();
+  let isLastNeeded = false;
+  for (let from = 0; from < shown.length;) {
+    const end = shown.indexOf('\n', from) + 1 || shown.length;
+    if (shown[from] === '\\') {
+      if (isLastNeeded) lines.push(lines.pop()!.slice(0, -1));
+    } else {
+      isLastNeeded = shown[from] === ' ' || shown[from] === own;
+      if (isLastNeeded) lines.push(`${shown.slice(from + 1, end)}${shown[end - 1] === '\n' ? '' : '\n'}`);
+    }
+    from = end;
+    if (lines.length % 1_000 === 0 && pace.isDue()) await pace.rest();
+  }
+  return Buffer.from(lines.join(''), 'utf8');
+}
+
+/** The number of the line at which these lines stand in the file: `wanted` when they are there, otherwise that of the only place that has them. */
+export async function findLines(file: Buffer, lines: Buffer, wanted: number): Promise<number | undefined> {
+  const isToItsEnd = lines.at(-1) !== NEW_LINE;
+  const pace = new Pace();
+  let [line, at] = [1, 0];
+  let [other, isInMore]: [number | undefined, boolean] = [undefined, false];
+  for (let hit = file.indexOf(lines); hit >= 0; hit = file.indexOf(lines, hit + 1)) {
+    if ((hit > 0 && file[hit - 1] !== NEW_LINE) || (isToItsEnd && hit + lines.length !== file.length)) continue;
+    while (at < hit) {
+      at = file.indexOf(NEW_LINE, at) + 1;
+      line += 1;
+      if (line % 1_000 === 0 && pace.isDue()) await pace.rest();
+    }
+    if (line === wanted) return line;
+    isInMore ||= other !== undefined;
+    other = line;
+  }
+  return isInMore ? undefined : other;
+}
+
+/** Collects all of a file from a comparison with nothing, where each of its lines is an added one, as it comes. */
+export class WholeFile {
+  private readonly pieces: Buffer[] = [];
+  /** The beginning of a line that is read once all of it is there. */
+  private rest: Buffer = Buffer.alloc(0);
+  private isInLine = false;
+  private isFile = false;
+  private isInText = false;
+  private isWithoutEnd = false;
+
+  constructor(private readonly name: PatchName) {}
+
+  take(piece: Uint8Array): void {
+    const bytes = Buffer.concat([this.rest, piece]);
+    const text = Buffer.allocUnsafe(bytes.length);
+    let size = 0;
+    let at = 0;
+    while (at < bytes.length) {
+      const end = bytes.indexOf(NEW_LINE, at);
+      const next = end < 0 ? bytes.length : end + 1;
+      if (this.isInLine || (this.isInText && bytes[at] === 0x2b)) {
+        if (this.isFile) size += bytes.copy(text, size, this.isInLine ? at : at + 1, next);
+        this.isInLine = end < 0;
+      } else if (end < 0) {
+        break;
+      } else {
+        this.read(bytes.toString('utf8', at, end));
+      }
+      at = next;
+    }
+    if (size > 0) this.pieces.push(text.subarray(0, size));
+    this.rest = bytes.subarray(at);
+  }
+
+  /** The file, when all has come that Git writes. */
+  end(): Buffer {
+    const all = Buffer.concat(this.pieces);
+    return this.isWithoutEnd ? all.subarray(0, -1) : all;
+  }
+
+  private read(line: string): void {
+    if (line.startsWith('\\')) this.isWithoutEnd ||= this.isFile;
+    else if (line.startsWith('@@')) this.isInText = true;
+    else if (line.startsWith('+++ ')) this.isFile = isSameName(readPatchName(line, '+++ b/'), this.name);
+    else if (line.startsWith('diff --')) this.isInText = this.isFile = false;
+  }
+}
+
 export interface FoundHunk {
   readonly place: HunkPlace;
   /** Its lines with their ends, in pieces of any length: put together, 100 MB would hold everything else up. */

@@ -18,6 +18,8 @@ export interface ClassifiedTurnFailure {
   readonly title: string;
   readonly guidance: string;
   readonly rawDetail: string;
+  /** What has to be known before it is tried again. It stands in the guidance too. */
+  readonly beforeRetry?: string | undefined;
   readonly canRetry: boolean;
   readonly canSwitchModel: boolean;
   readonly canSignIn: boolean;
@@ -62,10 +64,12 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   if (elsewhere) {
     const { what, more, hasFailed } = elsewhere;
     const why = hasFailed && isLong(more) ? 'The details say why.' : /[.!?…]$/.test(more) ? more : `${more}.`;
+    const beforeRetry = 'If you try again, it runs on this computer.';
     return {
       category: 'unknown',
       title: what,
-      guidance: `${why} If you try again, it runs on this computer.`,
+      guidance: `${why} ${beforeRetry}`,
+      beforeRetry,
       rawDetail: text,
       canRetry: true,
       canSwitchModel: hasFailed,

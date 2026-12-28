@@ -6,7 +6,7 @@ import {
   type ApprovalScope,
   type EventEnvelope,
 } from '@goodvibes/contracts';
-import { approvalChoices, approvedText, limitedLine, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, goOnNow, limitedLine, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
 import { programOf, setSessionModel } from '../program-models.ts';
 import { otherMessagesText } from '../tree-and-checkpoints.ts';
@@ -109,7 +109,7 @@ import {
 import { openMessageFile, saveMessageFile } from './message-files.ts';
 import { withBlockText } from './tool-outputs.ts';
 import { handleUsageHit } from './usage-screen.ts';
-import type { PaintedWorkTreeBlock, WorkTreeKeyAction } from './work-tree.ts';
+import { TREE_KEYS_HINT, type PaintedWorkTreeBlock, type WorkTreeKeyAction } from './work-tree.ts';
 
 const APPROVAL_SCOPE_CONFIRM_MS = 5_000;
 
@@ -150,8 +150,6 @@ async function pasteFromClipboard(tui: TuiSessionState, actions: TuiSessionActio
   actions.renderNow();
 }
 
-const TREE_KEYS_HINT = 'Row selected · ↑↓ move · ←→ fold · n next problem · s save · b bookmark · esc back';
-
 /** Open a table's Markdown file, or show the table in the app where no file can be opened in front of the person. */
 function openFullTable(tui: TuiSessionState, actions: TuiSessionActions, table: FullTable): void {
   try {
@@ -177,6 +175,15 @@ function openFullTable(tui: TuiSessionState, actions: TuiSessionActions, table: 
 function takeWay(tui: TuiSessionState, actions: TuiSessionActions, { way, replyId }: OfferedWay): void {
   tui.workTreeFocus.leaveFocus();
   tui.onePress.spend();
+  if (way === 'go-on') {
+    const { activeSessionId: sessionId, client } = tui;
+    tui.endedWait = replyId;
+    void goOnNow((method, params) => client.call(method, params), sessionId, client.getState().suspendedBySession?.[sessionId]).catch((err: unknown) => {
+      if (tui.endedWait === replyId) tui.endedWait = undefined;
+      if (!tui.closed) actions.setTransientStatus(whyNotDone('The chat still waits', err));
+    });
+    return;
+  }
   if (way === 'retry') {
     // The rows go at once, so that nothing is tried twice.
     tui.retriedReply = replyId;

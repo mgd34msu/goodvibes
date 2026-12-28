@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
@@ -31,7 +31,8 @@ import {
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { useOtherMachines } from '../lib/machines.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { folderPlaces, projectPlaces, useProjectOfForm } from '../lib/project-of-form.ts';
+import { countOf, isRead, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -46,6 +47,7 @@ import { LinearIssues } from './LinearIssues.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
+import { ProjectSelect } from './ProjectSelect.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SchedulesPanel } from './SchedulesPanel.tsx';
@@ -205,10 +207,11 @@ export function AutomationView(props: {
   const [triggerGrants, setTriggerGrants] = useState<ReadonlyArray<TriggerCommand & { readonly revokedAt?: number }>>([]);
   const [trGrantId, setTrGrantId] = usePlaceState('typed.triggers.command', '');
   const trGrant = triggerGrants.find((g) => g.id === trGrantId);
-  const [trName, setTrName] = useState('');
+  const [trName, setTrName] = usePlaceState('typed.triggers.name', '');
   const [trEvent, setTrEvent] = usePlaceState('typed.triggers.event', 'turn.failed');
-  const [trContains, setTrContains] = useState('');
-  const [trPrompt, setTrPrompt] = useState('');
+  const [trContains, setTrContains] = usePlaceState('typed.triggers.words', '');
+  const [trPrompt, setTrPrompt] = usePlaceState('typed.triggers.prompt', '');
+  const [trProject, setTrProject, onTriggerSent] = useProjectOfForm('typed.triggers.project', activeProjectId, `${trName}${trContains}${trPrompt}${trGrantId}` !== '');
   const [grantId, setGrantId] = useState('');
   const [grantDesc, setGrantDesc] = useState('');
   const [grantCmd, setGrantCmd] = useState('');
@@ -226,8 +229,12 @@ export function AutomationView(props: {
     lastError?: string;
     lastEventAt?: number;
   }>>([]);
-  const [watcherPath, setWatcherPath] = useState('');
-  const [watcherLabel, setWatcherLabel] = useState('');
+  const [watcherPath, setWatcherPath] = usePlaceState('typed.watchers.path', '');
+  const [watcherLabel, setWatcherLabel] = usePlaceState('typed.watchers.name', '');
+  /** Where the open chat works: in the folder of its project or in a worktree of its own. */
+  const openFolder = useMemo(() => (activeCwd === '.' ? undefined : { projectId: activeProjectId, folder: activeCwd }), [activeProjectId, activeCwd]);
+  const [watcherAt, setWatcherAt, onWatcherSent] = useProjectOfForm('typed.watchers.folder', openFolder, `${watcherPath}${watcherLabel}` !== '');
+  const watcherPlaces = folderPlaces(state.projects, [openFolder, watcherAt]);
   const [watcherChanges, setWatcherChanges] = useState<WatcherChangeView[]>([]);
 
   // CI Watch
@@ -333,8 +340,8 @@ export function AutomationView(props: {
 
   useEffect(() => {
     if (state.connection === 'connected') setOffTab(undefined);
-    return () => setConfirmAction(null);
-  }, [tab, state.connection, client]);
+  }, [tab, state.connection, client, state.listChanges?.modules]);
+  useEffect(() => () => setConfirmAction(null), [tab, state.connection, client]);
   /** Another value whenever the agent, another app or the service changed something in what this tab shows. */
   const news = tab === 'ci'
     ? state.fleet.filter(({ id }) => id.startsWith(CI_WATCH_NODE_PREFIX)).map(({ id, updatedAt }) => `${id} ${updatedAt}`).join()
@@ -402,11 +409,11 @@ export function AutomationView(props: {
 
           <Tab id="workflows" shown={shown}>{shown === 'workflows' && (
             <div className="gv-dest-grid">
-              <WorkflowForm {...workflowPart} workflows={workflows} madeHere={madeHere} />
+              <WorkflowForm {...workflowPart} workflows={workflows} projects={state.projects} openProjectId={activeProjectId} />
               <div className="gv-card">
                 <strong>Workflows{countOf(workflows.length)}</strong>
                 <ReadingLine reading={readings['workflows']} what="The workflows" onLoad={() => void loadTab({ isByPerson: true })} />
-                {isRead(readings['workflows']) && workflows.length === 0 && <div className="gv-muted">There are no workflows yet.</div>}
+                {isUpToDate(readings['workflows']) && workflows.length === 0 && <div className="gv-muted">There are no workflows yet.</div>}
                 {workflows.map((w) => (
                   <WorkflowRow
                     key={`${hostId} ${w.id}`}
@@ -456,6 +463,7 @@ export function AutomationView(props: {
                   </select>
                 )}
                 {!trGrant && <textarea className="gv-input" rows={2} aria-label="What the agent should do then" placeholder="What the agent should do then" value={trPrompt} onChange={(e) => setTrPrompt(e.target.value)} />}
+                <ProjectSelect label="Project of the trigger" places={projectPlaces(state.projects)} value={trProject ?? ''} onChange={setTrProject} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -463,7 +471,7 @@ export function AutomationView(props: {
                   onClick={() => void runGuardedMutation(
                     (c) => c.call('triggers.create', {
                       name: trName.trim(),
-                      ...madeHere,
+                      ...(trProject ? { from: { projectId: trProject } } : {}),
                       eventType: trEvent,
                       ...(trContains.trim() ? { contains: trContains.trim() } : {}),
                       ...(trGrant
@@ -475,6 +483,7 @@ export function AutomationView(props: {
                       setTrContains(emptied(trContains));
                       setTrPrompt(emptied(trPrompt));
                       setTrGrantId(emptied(trGrantId));
+                      onTriggerSent();
                       await loadTab();
                       onNotify('Added the trigger', 'success');
                     },
@@ -486,7 +495,7 @@ export function AutomationView(props: {
               <div className="gv-card">
                 <strong>Triggers{countOf(triggers.length)}</strong>
                 <ReadingLine reading={readings['triggers']} what="The triggers" onLoad={() => void loadTab({ isByPerson: true })} />
-                {isRead(readings['triggers']) && triggers.length === 0 && <div className="gv-muted">There are no triggers yet.</div>}
+                {isUpToDate(readings['triggers']) && triggers.length === 0 && <div className="gv-muted">There are no triggers yet.</div>}
                 {triggers.map((t) => {
                   const areCommandsKnown = readings['grants']?.isShown === true;
                   const command = commandOfTrigger(t, triggerGrants);
@@ -613,7 +622,7 @@ export function AutomationView(props: {
                 <strong>Commands for Triggers{countOf(triggerGrants.length)}</strong>
                 <ReadingLine reading={readings['grants']} what="The commands" onLoad={() => void loadTab({ isByPerson: true })} />
                 {triggerGrants.length === 0 ? (
-                  isRead(readings['grants']) && <div className="gv-muted">There are no commands yet.</div>
+                  isUpToDate(readings['grants']) && <div className="gv-muted">There are no commands yet.</div>
                 ) : (
                   triggerGrants.map((g) => (
                     <div key={g.id} className="gv-row-between" data-row={g.id} style={{ fontSize: 12, gap: 8 }}>
@@ -657,28 +666,38 @@ export function AutomationView(props: {
               <div className="gv-card">
                 <strong>Watch a File or Folder</strong>
                 <div className="gv-muted" style={{ fontSize: 12 }}>A folder is watched with everything in it, except .git, node_modules and .goodvibes.</div>
-                <input className="gv-input" aria-label="Path in the project" placeholder={`Its path ${activeCwd === '.' ? 'in the project' : projectPlace(activeCwd, state)}`} value={watcherPath} onChange={(e) => setWatcherPath(e.target.value)} />
+                <input className="gv-input" aria-label="Path in the project" placeholder={`Its path ${watcherAt ? projectPlace(watcherAt.folder, state) : 'in the project'}`} value={watcherPath} onChange={(e) => setWatcherPath(e.target.value)} />
                 <input className="gv-input" aria-label="Name of what is watched" placeholder="Name (optional)" value={watcherLabel} onChange={(e) => setWatcherLabel(e.target.value)} />
+                <ProjectSelect
+                  label="Project the path is in"
+                  places={watcherPlaces}
+                  value={watcherPlaces.find(({ folder }) => folder === watcherAt?.folder)?.id ?? ''}
+                  onChange={(id) => {
+                    const place = watcherPlaces.find((one) => one.id === id);
+                    if (place) setWatcherAt({ projectId: place.projectId, folder: place.folder });
+                  }}
+                />
                 <div className="gv-row">
                   <button
                     type="button"
                     className="gv-btn gv-btn-accent"
                     disabled={!watcherPath.trim()}
                     onClick={() => {
-                      if (activeCwd === '.') {
+                      if (!watcherAt) {
                         onNotify('Add the project first in which something is to be watched.', 'error');
                         return;
                       }
                       void runGuardedMutation(
                         (c) => c.call('watchers.register', {
-                          ...madeHere,
-                          workspaceRoot: activeCwd,
+                          ...(watcherAt.projectId ? { from: { projectId: watcherAt.projectId } } : {}),
+                          workspaceRoot: watcherAt.folder,
                           path: watcherPath.trim(),
                           ...(watcherLabel.trim() ? { label: watcherLabel.trim() } : {}),
                         }),
                         async (_, emptied) => {
                           setWatcherPath(emptied(watcherPath));
                           setWatcherLabel(emptied(watcherLabel));
+                          onWatcherSent();
                           await loadTab();
                           onNotify('Watching it now', 'success');
                         },
@@ -720,7 +739,7 @@ export function AutomationView(props: {
               <div className="gv-card">
                 <strong>Watched{countOf(watchers.length)}</strong>
                 <ReadingLine reading={readings['watchers']} what="The watched files and folders" onLoad={() => void loadTab({ isByPerson: true })} />
-                {isRead(readings['watchers']) && watchers.length === 0 && <div className="gv-muted">Nothing is watched yet.</div>}
+                {isUpToDate(readings['watchers']) && watchers.length === 0 && <div className="gv-muted">Nothing is watched yet.</div>}
                 {watchers.map((w) => {
                   const isPaused = w.state === 'paused' || w.state === 'stopped';
                   const statusLabel = w.state ?? 'running';
@@ -823,7 +842,7 @@ export function AutomationView(props: {
                 <strong>Watched{countOf(ciTargets.filter((t) => !t.retiredAt).length)}</strong>
                 <ReadingLine reading={readings['ci']} what="The watched checks" onLoad={() => void loadTab({ isByPerson: true })} />
                 {ciPauses.filter(({ until }) => until > Date.now()).map((pause) => <div key={pause.why} role="status" style={{ fontSize: 12 }}>{askingPauseText(pause)}</div>)}
-                {isRead(readings['ci']) && ciTargets.length === 0 && <div className="gv-muted">Nothing is watched yet.</div>}
+                {isUpToDate(readings['ci']) && ciTargets.length === 0 && <div className="gv-muted">Nothing is watched yet.</div>}
                 <div className="gv-long-list">
                 {ciWatchRows(ciTargets).map((t) => (
                   <div key={t.id} className="gv-row-between" data-row={t.id} style={{ gap: 8 }}>

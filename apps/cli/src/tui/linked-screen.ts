@@ -66,6 +66,10 @@ class LinkedScreen extends PagesScreen<Page> {
     return at === 'new' && `${this.typed.label}${this.typed.url}${this.typed.token}`.trim() !== '';
   }
 
+  protected override drop({ at }: Page): void {
+    if (at === 'new') this.typed = NO_LINK;
+  }
+
   private async load(): Promise<void> {
     const turn = ++this.turn;
     const put = (change: () => void): void => { if (turn === this.turn) this.keepingRows(change); };

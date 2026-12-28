@@ -8,7 +8,7 @@ import {
   addressForLinks, assessPairingOrigin, isThroughRelay, savePairingOrigin, type PairingOriginPosture,
 } from '../lib/pairing-origin.ts';
 import { useHoldPage, usePlaceState } from '../lib/page-place.ts';
-import { isRead, useListReading } from '../lib/readings.ts';
+import { isUpToDate, useListReading } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useLinkAddress } from '../lib/use-link-address.ts';
@@ -154,7 +154,7 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
         </>
       )}
       <ReadingLine reading={reading} what="The links to this chat" onLoad={() => void load()} />
-      {isRead(reading) && list.total === 0 && <div className="gv-muted" style={SMALL}>There is no link to this chat.</div>}
+      {isUpToDate(reading) && list.total === 0 && <div className="gv-muted" style={SMALL}>There is no link to this chat.</div>}
       {list.items.length > 0 && (
         <div className="gv-long-list" style={{ maxHeight: 260, gap: 6 }}>
           {list.items.map((link) => (

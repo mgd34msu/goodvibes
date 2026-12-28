@@ -5,6 +5,7 @@
  */
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { jsonFrom } from './refusals.ts';
 import type { AnsweringMachine } from './sharing.ts';
 import { toSlack } from './slack-text.ts';
 import { NTFY_SELF_TAG } from './whatsapp-ntfy.ts';
@@ -62,10 +63,10 @@ export function markedOnNtfy(tags: readonly string[]): string | undefined {
  * the one it answers, and the first of them counts; the others take theirs back.
  */
 export async function markInSlack(call: ServiceCall, token: string, channel: string, timestamp: string, me: AnsweringMachine): Promise<boolean> {
-  const ask = async (method: string, body: Readonly<Record<string, unknown>>): Promise<unknown> => (await call('POST', `https://slack.com/api/${method}`, {
+  const ask = async (method: string, body: Readonly<Record<string, unknown>>): Promise<unknown> => jsonFrom('Slack', await call('POST', `https://slack.com/api/${method}`, {
     headers: { 'content-type': 'application/json; charset=utf-8', authorization: `Bearer ${token}` },
     body: JSON.stringify({ channel, ...body }),
-  })).json();
+  }));
   const reacted = SlackAnswerSchema.safeParse(await ask('reactions.add', { timestamp, name: SEEN.slack })).data;
   if (reacted?.ok) return true;
   if (reacted?.error === 'already_reacted') return false;
@@ -94,12 +95,12 @@ export async function markInDiscord(call: ServiceCall, token: string, channelId:
     headers: { 'content-type': 'application/json', authorization },
     body: JSON.stringify({ content: signature(me), nonce: `gv${messageId}`, enforce_nonce: true, flags: SILENT_FLAG, allowed_mentions: { parse: [] } }),
   });
-  const marker = MarkerSchema.safeParse(await made.json()).data;
+  const marker = MarkerSchema.safeParse(await jsonFrom('Discord', made)).data;
   if (!made.ok || !marker) return true;
   if (marker.content !== signature(me)) return false;
   const remove = (): Promise<Response> => call('DELETE', `${messages}/${marker.id}`, { headers: { authorization } });
   const found = await call('GET', `${messages}/${messageId}`, { headers: { authorization } });
-  if (isMarkedInDiscord(await found.json())) {
+  if (isMarkedInDiscord(await jsonFrom('Discord', found))) {
     await remove();
     return false;
   }
@@ -132,7 +133,7 @@ export async function markOnNtfy(
       await said.body?.cancel();
       continue;
     }
-    const mine = NtfyMessageSchema.safeParse(await said.json()).data?.id;
+    const mine = NtfyMessageSchema.safeParse(await jsonFrom('ntfy', said)).data?.id;
     for (let look = 0; said.ok && mine && look < NTFY_LOOKS; look += 1) {
       if (look > 0) await Bun.sleep(NTFY_LOOK_MS);
       const listed = await (await call('GET', `${topic}/json?poll=1&since=${message.since}`, { headers: authorization })).text();

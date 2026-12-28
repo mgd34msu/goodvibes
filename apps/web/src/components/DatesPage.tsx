@@ -9,7 +9,7 @@ import {
   type OccasionReminders, type Occasions, type PlanDraft,
 } from '@goodvibes/client-runtime';
 import { usePlaceState } from '../lib/page-place.ts';
-import { useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { EntryRow, type Edited } from './EntryRow.tsx';
 import { COLUMN } from './FormField.tsx';
@@ -252,7 +252,7 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
     return (
       <div className="gv-dest-stack" style={{ gap: 6, marginTop: 4 }}>
         <ReadingLine reading={reading} what="The gifts" onLoad={() => void readGifts(date.id, { isByPerson: true })} />
-        {reading?.isShown && known.length === 0 && <div className="gv-muted" style={SMALL}>No gifts noted yet.</div>}
+        {isUpToDate(reading) && known.length === 0 && <div className="gv-muted" style={SMALL}>No gifts noted yet.</div>}
         {known.map((one) => giftRow(date, one))}
         <GiftFields draft={gift} onChange={setGift} />
         <Problem text={gift.item.trim() ? newGiftProblem : undefined} />
@@ -331,7 +331,7 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
 
         <div className="gv-card">
           <strong>Dates</strong>
-          {readings['dates']?.isShown && occasions.length === 0 && (
+          {isUpToDate(readings['dates']) && occasions.length === 0 && (
             <div className="gv-muted" style={SMALL}>Birthdays and other dates GoodVibes should remind you of stand here.</div>
           )}
           {comingOccasions(occasions, new Date()).map((date) => {

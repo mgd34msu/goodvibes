@@ -170,7 +170,7 @@
     padding-bottom: 0;
   }
   .gv-chat-root[data-state='new'] .gv-chat-scroll {
-    flex: 1 1 auto;
+    flex: 1 1000 auto;
     justify-content: center;
   }
   .gv-greeting-title { font-size: var(--text-2xl); line-height: 32px; }
@@ -295,6 +295,14 @@
   .gv-approval-tray { padding: 8px 12px 0; }
   .gv-composer-wrap { padding: 8px 12px calc(12px + env(safe-area-inset-bottom, 0px)); }
   .gv-dest-root { padding: 16px 14px calc(20px + env(safe-area-inset-bottom, 0px)); }
+}
+
+/* A phone that lies on its side has less room above and below */
+@media (max-height: 420px) {
+  .gv-chat-scroll { padding-block: 8px; }
+  .gv-approval-tray { min-height: 60px; }
+  .gv-approval-tray ~ .gv-composer-wrap textarea { max-height: 80px; }
+  .gv-composer-wrap { padding-block: 4px calc(8px + env(safe-area-inset-bottom, 0px)); }
 }
 
 /* A finger finds no corner to pull a field larger with, so the field grows with its text. The browser then ignores its number of rows */

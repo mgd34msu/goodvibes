@@ -8,6 +8,7 @@ import { FORMS } from '../lib/kept-names.ts';
 import type { OtherMachines } from '../lib/machines.ts';
 import { keptIn } from '../lib/own-copies.ts';
 import { usePlaceState } from '../lib/page-place.ts';
+import { projectPlaces } from '../lib/project-of-form.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import {
@@ -30,6 +31,7 @@ import {
 import { DeleteWorkflow } from './DeleteWorkflow.tsx';
 import { MachineChoice, MachinesLine } from './MachineChoice.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
+import { ProjectSelect } from './ProjectSelect.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
 
 const SMALL = { fontSize: 11 } as const;
@@ -108,13 +110,14 @@ function ChangeToDeleted({ id, ...part }: WorkflowPart & { readonly id: string }
   );
 }
 
-export function WorkflowForm({ client, hostId, machines, saved, workflows = [], madeHere = {}, isBegun = false, onSaved, onClose, onNotify }: WorkflowPart & {
+export function WorkflowForm({ client, hostId, machines, saved, workflows = [], projects = [], openProjectId, isBegun = false, onSaved, onClose, onNotify }: WorkflowPart & {
   /** The workflow that is changed, as it is now. */
   readonly saved?: SavedWorkflow | undefined;
   /** Those there are, for a new one. */
   readonly workflows?: readonly SavedWorkflow[];
-  /** Where a new one belongs. */
-  readonly madeHere?: { readonly from?: { readonly projectId: string } };
+  /** Where a new one can belong. It is the open one until something is typed. */
+  readonly projects?: readonly ProjectRecord[];
+  readonly openProjectId?: string | undefined;
   readonly isBegun?: boolean;
   readonly onClose?: () => void;
 }) {
@@ -124,11 +127,11 @@ export function WorkflowForm({ client, hostId, machines, saved, workflows = [], 
   const draft = useMemo(() => keptDraft(text) ?? untouched, [text, untouched]);
   /** What is asked before something else than was opened is replaced. */
   const [question, setQuestion] = useState<string>();
-  const { steps } = draft;
+  const { steps, projectId = openProjectId } = draft;
 
   const change = (next: (now: WorkflowDraft) => Partial<WorkflowDraft>): void => type((typed) => {
     const now = keptDraft(typed['draft']) ?? untouched;
-    return { draft: JSON.stringify({ ...now, ...next(now) }) };
+    return { draft: JSON.stringify({ projectId: openProjectId, ...now, ...next(now) } satisfies WorkflowDraft) };
   });
   const updateStep = (key: number, patch: Partial<DraftStep>): void =>
     change((now) => ({ steps: now.steps.map((step) => (step.key === key ? { ...step, ...patch } : step)) }));
@@ -144,7 +147,12 @@ export function WorkflowForm({ client, hostId, machines, saved, workflows = [], 
     }
     const isOut = takenOut({ draft: text });
     void send(async () => {
-      const now = await client.call<SavedWorkflow>('workflows.define', { ...definition, ...(saved ? {} : madeHere), ...(isReplacing ? { replace: true } : {}) });
+      const now = await client.call<SavedWorkflow>('workflows.define', {
+        ...definition,
+        // Given as where it was made, a replaced one would keep its project, and the form names this one
+        ...(saved || !projectId ? {} : isReplacing && projects.length > 1 ? { projectId } : { from: { projectId } }),
+        ...(isReplacing ? { replace: true } : {}),
+      });
       type((typed) => {
         const left = isOut(typed);
         const more = keptDraft(left['draft']);
@@ -163,7 +171,8 @@ export function WorkflowForm({ client, hostId, machines, saved, workflows = [], 
       return;
     }
     const taken = workflows.find(({ id }) => id === draft.id.trim());
-    if (taken) setQuestion(`There is a workflow with the short name "${taken.id}": "${taken.name}", ${stepCount(taken.steps)}. Replace it?`);
+    const elsewhere = taken?.projectId === projectId ? undefined : projects.find(({ id }) => id === taken?.projectId);
+    if (taken) setQuestion(`There is a workflow with the short name "${taken.id}": "${taken.name}", ${stepCount(taken.steps)}${elsewhere ? `, in ${elsewhere.name}` : ''}. Replace it?`);
     else save(false);
   };
 
@@ -195,6 +204,7 @@ export function WorkflowForm({ client, hostId, machines, saved, workflows = [], 
         />
       ))}
       <MachinesLine {...machines} />
+      <ProjectSelect label="Project of the workflow" places={projectPlaces(projects)} value={saved ? '' : projectId ?? ''} onChange={(id) => change(() => ({ projectId: id }))} />
       <div className="gv-row-wrap">
         <button
           type="button"

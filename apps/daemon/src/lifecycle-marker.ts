@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { uptime } from 'node:os';
 import { join } from 'node:path';
-import { writeFileAtomic } from '@goodvibes/sandbox';
+import { writeFileAside, writeFileAtomic } from '@goodvibes/sandbox';
 import type { BootReceipt, UndoNote } from './boot-rollback.ts';
 import { normalizeVersion } from './program-places.ts';
 
@@ -63,9 +63,15 @@ export function readLifecycle(path: string, current: string): LifecycleMarker {
   };
 }
 
+const written = (marker: LifecycleMarker): string => JSON.stringify(marker, null, 2);
+
 export function writeLifecycle(path: string, marker: LifecycleMarker): void {
-  writeFileAtomic(path, JSON.stringify(marker, null, 2), { mode: 0o600, ensurePrivateParent: true });
+  writeFileAtomic(path, written(marker), { mode: 0o600, ensurePrivateParent: true });
 }
+
+/** The same while the service goes on. `place` puts it there, or leaves it when something else was noted meanwhile. */
+export const writeLifecycleAside = (path: string, marker: LifecycleMarker, place: (put: () => void) => void): Promise<void> =>
+  writeFileAside(path, written(marker), { place });
 
 /** The starts of `version` that have failed in a row. One that went down with the whole computer, as in a power cut, is none. */
 export function failedStarts({ version: noted, failedStartTimestamps, startUnderway }: LifecycleMarker, version: string, now: number): readonly number[] {

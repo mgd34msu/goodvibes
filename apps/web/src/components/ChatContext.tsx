@@ -5,7 +5,7 @@ import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodv
 import { whyNotIdle, type SessionRecord } from '@goodvibes/contracts';
 import { isInConversation } from '@goodvibes/contracts/message-files';
 import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -154,7 +154,7 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
       <strong>Messages the model doesn&apos;t get as they are{edits.length > 0 ? ` (${edits.length})` : ''}</strong>
       <div className="gv-muted" style={SMALL}>The chat itself keeps every message.</div>
       <ReadingLine reading={readings['edits']} what="What was left out or replaced" onLoad={() => void loadEdits({ isByPerson: true })} />
-      {isRead(readings['edits']) && edits.length === 0 && <div className="gv-muted" style={SMALL}>None. The model gets every message.</div>}
+      {isUpToDate(readings['edits']) && edits.length === 0 && <div className="gv-muted" style={SMALL}>None. The model gets every message.</div>}
       {edits.length > 0 && (
         <div className="gv-long-list" style={{ maxHeight: 260 }}>
           {newestFirst.slice(0, drawn).map((edit) => (

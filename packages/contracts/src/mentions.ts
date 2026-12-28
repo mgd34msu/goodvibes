@@ -66,9 +66,17 @@ function namesIn(plain: string): readonly string[] {
   return [...new Set(names)].filter(Boolean);
 }
 
-/** For each file that is named in a text the names it could have, the likeliest first. No path is longer than 4,096 characters. */
-export function mentionsIn(text: string): readonly (readonly string[])[] {
-  const mentions: (readonly string[])[] = [];
+interface Mention {
+  /** The names it could have, the likeliest first. */
+  readonly names: readonly string[];
+  /** Where its `@` stands. */
+  readonly start: number;
+  /** Where it ends when it is in quotes. */
+  readonly quotedEnd?: number;
+}
+
+/** Each file that is named in a text. No path is longer than 4,096 characters. */
+function* eachMention(text: string): Generator<Mention, void> {
   const next = /(?:^|[\s(["'])@(?=(\S{1,4096}))/g;
   for (let found = next.exec(text); found; found = next.exec(text)) {
     const [, plain = ''] = found;
@@ -76,13 +84,27 @@ export function mentionsIn(text: string): readonly (readonly string[])[] {
     const end = plain.startsWith('"') ? endOfQuoted(text, start) : start;
     if (end > start && text[end] === '"') {
       const written = text.slice(start, end);
-      // Somebody who typed it may have meant each backslash as it is.
-      mentions.push([...new Set([unquoted(written), written])]);
       next.lastIndex = end + 1;
+      // Somebody who typed it may have meant each backslash as it is.
+      yield { names: [...new Set([unquoted(written), written])], start: start - 2, quotedEnd: end + 1 };
     } else {
-      mentions.push(namesIn(plain));
       next.lastIndex += plain.length;
+      yield { names: namesIn(plain), start: start - 2 };
     }
   }
-  return mentions;
+}
+
+/** For each file that is named in a text the names it could have, the likeliest first. */
+export const mentionsIn = (text: string): readonly (readonly string[])[] => [...eachMention(text)].map(({ names }) => names);
+
+/** The part of a name that could be nothing else. */
+const SURE_NAME = /^(?!https?:)[\p{L}\p{M}\p{N}._/-]*[\p{L}\p{M}\p{N}]/iu;
+
+/** Where the files stand that are named in a text, from the `@` to the end of the name. `known` are names that are files. */
+export function mentionPlaces(text: string, known: ReadonlySet<string>): ReadonlyArray<{ readonly start: number; readonly end: number }> {
+  return [...eachMention(text)].flatMap(({ names, start, quotedEnd }) => {
+    if (quotedEnd !== undefined) return [{ start, end: quotedEnd }];
+    const name = names.find((one) => known.has(one)) ?? SURE_NAME.exec(names[0] ?? '')?.[0];
+    return name === undefined ? [] : [{ start, end: start + 1 + name.length }];
+  });
 }

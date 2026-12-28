@@ -9,7 +9,7 @@ import { z } from 'zod';
 import type { ServiceCall } from './answer-marks.ts';
 import { telegramSaid, type Said } from './arrived-files.ts';
 import { AGAIN_AFTER_MS, pause } from './outgoing.ts';
-import { refusalOf } from './refusals.ts';
+import { jsonFrom, refusalOf } from './refusals.ts';
 
 const AnswerSchema = z.object({ ok: z.boolean(), description: z.string().optional() });
 const NO_PLACE = /no live location/i;
@@ -47,7 +47,7 @@ export async function readOnTelegram(
   const resp = await post(ask, 'forwardMessage', { chat_id: chatId, from_chat_id: chatId, message_id: number, disable_notification: true });
   // It is tried again later.
   if (isForNow(resp)) throw new Error((await refusalOf('Telegram', resp)).text);
-  const copy = CopySchema.safeParse(await resp.json()).data?.result;
+  const copy = CopySchema.safeParse(await jsonFrom('Telegram', resp)).data?.result;
   if (!copy) return undefined;
   noteCopy(copy.message_id);
   await deleteOnTelegram(chatId, copy.message_id, ask);
@@ -61,7 +61,7 @@ const ChatSchema = z.object({ ok: z.literal(true), result: z.object({ has_protec
 export async function canReadOnTelegram(chatId: string, ask: AskTelegram): Promise<boolean> {
   const resp = await post(ask, 'getChat', { chat_id: chatId });
   if (isForNow(resp)) throw new Error((await refusalOf('Telegram', resp)).text);
-  const chat = ChatSchema.safeParse(await resp.json()).data;
+  const chat = ChatSchema.safeParse(await jsonFrom('Telegram', resp)).data;
   return chat !== undefined && chat.result.has_protected_content !== true;
 }
 
@@ -228,7 +228,7 @@ export class TelegramNumbers {
     const before = this.looked.get(key);
     if (before !== undefined) return before ? { number, ...before } : undefined;
     const resp = await post(ask, 'stopMessageLiveLocation', { chat_id: chatId, message_id: number });
-    const { ok, description = '' } = AnswerSchema.parse(await resp.json());
+    const { ok, description = '' } = AnswerSchema.parse(await jsonFrom('Telegram', resp));
     const isByBot = ok || NO_PLACE.test(description);
     if (!isByBot && !NOT_ITS_OWN.test(description)) {
       if (!NOT_THERE.test(description)) throw new Error(description);

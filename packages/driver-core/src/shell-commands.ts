@@ -13,9 +13,21 @@ export interface DriverShellCommand {
   readonly isDone: boolean;
   /** The program went on meanwhile. */
   readonly isBackground?: boolean | undefined;
+  /** What a helper has run, when the program keeps a record of it. */
+  readonly ran?: readonly RanCommand[] | undefined;
 }
 
-type RunningCommand = Omit<DriverShellCommand, 'isDone' | 'output'>;
+/** A command of a helper. */
+export interface RanCommand {
+  readonly text: string;
+  readonly folder?: string | undefined;
+  readonly startedAt: number;
+  readonly isDone: boolean;
+}
+
+interface RunningCommand extends Omit<DriverShellCommand, 'isDone' | 'output' | 'ran'> {
+  readonly readRan?: (() => Promise<readonly RanCommand[]>) | undefined;
+}
 
 const words = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() ? value : undefined);
 
@@ -31,10 +43,18 @@ export class ShellCommands {
 
   constructor(private readonly tell: ((command: DriverShellCommand) => void) | undefined) {}
 
-  /** A command runs, or there is more to say about one. `text` and `folder` as the program gives them. */
+  /**
+   * A command runs, or there is more to say about one. `text` and `folder` as the program gives them. `readRan` is for a
+   * helper, and gives what it has run once it has ended.
+   */
   note(
     id: string,
-    { text, folder, isBackground }: { readonly text?: unknown; readonly folder?: unknown; readonly isBackground?: boolean | undefined },
+    { text, folder, isBackground, readRan }: {
+      readonly text?: unknown;
+      readonly folder?: unknown;
+      readonly isBackground?: boolean | undefined;
+      readonly readRan?: RunningCommand['readRan'];
+    },
     startedAt = Date.now(),
   ): void {
     const known = this.running.get(id);
@@ -43,6 +63,7 @@ export class ShellCommands {
       folder: words(folder) ?? known?.folder,
       startedAt: known?.startedAt ?? startedAt,
       isBackground: isBackground ?? known?.isBackground,
+      readRan: readRan ?? known?.readRan,
     });
   }
 
@@ -63,11 +84,18 @@ export class ShellCommands {
     const command = this.running.get(id);
     if (!command) return undefined;
     this.running.delete(id);
-    try {
-      this.tell?.({ ...command, isDone, ...(command.text === undefined && readOutput ? { output: readOutput() } : {}) });
-    } catch {
-      // Its own affair.
-    }
+    const { tell } = this;
+    if (!tell) return command;
+    const { readRan, ...known } = command;
+    const tellOf = (ran?: readonly RanCommand[]): void => {
+      try {
+        tell({ ...known, isDone, ran, ...(command.text === undefined && readOutput ? { output: readOutput() } : {}) });
+      } catch {
+        // Its own affair.
+      }
+    };
+    if (readRan) void readRan().then(tellOf, () => tellOf());
+    else tellOf();
     return command;
   }
 

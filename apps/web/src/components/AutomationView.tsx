@@ -15,7 +15,7 @@ import {
   Workflow,
   Zap,
 } from 'lucide-react';
-import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { projectPlace, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { type AskingPause, askingPauseText, WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, type WatchedCheck, type WatchEnd } from '@goodvibes/client-runtime/check-words';
 import { CI_WATCH_NODE_PREFIX, splitCommandLine } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
@@ -654,27 +654,33 @@ export function AutomationView(props: {
               <div className="gv-card">
                 <strong>Watch a File or Folder</strong>
                 <div className="gv-muted" style={{ fontSize: 12 }}>A folder is watched with everything in it, except .git, node_modules and .goodvibes.</div>
-                <input className="gv-input" aria-label="Path in the project" placeholder="Its path in the project" value={watcherPath} onChange={(e) => setWatcherPath(e.target.value)} />
+                <input className="gv-input" aria-label="Path in the project" placeholder={`Its path ${activeCwd === '.' ? 'in the project' : projectPlace(activeCwd, state)}`} value={watcherPath} onChange={(e) => setWatcherPath(e.target.value)} />
                 <input className="gv-input" aria-label="Name of what is watched" placeholder="Name (optional)" value={watcherLabel} onChange={(e) => setWatcherLabel(e.target.value)} />
                 <div className="gv-row">
                   <button
                     type="button"
                     className="gv-btn gv-btn-accent"
                     disabled={!watcherPath.trim()}
-                    onClick={() => void runGuardedMutation(
-                      (c) => c.call('watchers.register', {
-                        ...madeHere,
-                        workspaceRoot: activeCwd || '.',
-                        path: watcherPath.trim(),
-                        ...(watcherLabel.trim() ? { label: watcherLabel.trim() } : {}),
-                      }),
-                      async (_, emptied) => {
-                        setWatcherPath(emptied(watcherPath));
-                        setWatcherLabel(emptied(watcherLabel));
-                        await loadTab();
-                        onNotify('Watching it now', 'success');
-                      },
-                    )}
+                    onClick={() => {
+                      if (activeCwd === '.') {
+                        onNotify('Add the project first in which something is to be watched.', 'error');
+                        return;
+                      }
+                      void runGuardedMutation(
+                        (c) => c.call('watchers.register', {
+                          ...madeHere,
+                          workspaceRoot: activeCwd,
+                          path: watcherPath.trim(),
+                          ...(watcherLabel.trim() ? { label: watcherLabel.trim() } : {}),
+                        }),
+                        async (_, emptied) => {
+                          setWatcherPath(emptied(watcherPath));
+                          setWatcherLabel(emptied(watcherLabel));
+                          await loadTab();
+                          onNotify('Watching it now', 'success');
+                        },
+                      );
+                    }}
                   >
                     Watch
                   </button>

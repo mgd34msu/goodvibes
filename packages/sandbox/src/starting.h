@@ -197,6 +197,8 @@ static int is_git_at(const char *path, char *real) {
 
 /* What a library does so that the system no longer refuses to start this. Whether it is worth another try. */
 static int is_made_startable(const char *path);
+/* Whether the library starts this program, as one itself, and sees its calls from then on (`beside-watch.h`). */
+static int is_to_be_seen(const char *path);
 
 static int start(const char *path, char *const arguments[], char *const variables[], const struct spawn *as) {
   char git[MOST];
@@ -211,6 +213,15 @@ static int start(const char *path, char *const arguments[], char *const variable
   const char *preload = value_of(variables, "LD_PRELOAD="), *set = value_of(variables, "ASAN_OPTIONS=");
   int has_this = preload && contains(preload, own);
   int is_right = !without && (is_other ? !has_this : has_this && value_of(variables, IN_VARIABLE) && set && contains(set, sanitizer));
+  if (kind && is_to_be_seen(path)) {
+    size n = 0;
+    while (arguments[n]) n++;
+    char *all[n + 3];
+    all[0] = (char *)own;
+    all[1] = (char *)path;
+    for (size i = 0; i <= n; i++) all[i + 2] = arguments[i];
+    if (!(is_right ? start_as_it_is(own, all, variables, as) : start_with(own, all, variables, as, 0, without))) return 0;
+  }
   for (int is_second = 0;; is_second = 1) {
     int error = is_right ? start_as_it_is(path, arguments, variables, as) : start_with(path, arguments, variables, as, is_other, without);
     if (is_second || error != NO_ACCESS || !is_made_startable(path)) return error;

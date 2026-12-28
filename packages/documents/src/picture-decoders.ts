@@ -7,7 +7,7 @@ import { partOfProgram } from './packed-files.ts';
 import type { Picture, PicturePage } from './pictures.ts';
 import { doesWebpMove, isPhoto, orientationOf } from './picture-types.ts';
 import { ANY_SIZE, checkSize, KeptPixels, keptOf, ofUnknownKind, TooLargePicture, UnreadablePicture, type Pixels } from './pixels.ts';
-import { tiffPages } from './tiff-pages.ts';
+import { tiffPages, type TiffPage } from './tiff-pages.ts';
 import { turned } from './turned-pictures.ts';
 import { bmpPixels, iconPicture } from './windows-pictures.ts';
 
@@ -94,14 +94,16 @@ function neededFor(type: string, width: number, height: number, maxSide: number)
   return width * height * (4 / Math.min(8, Math.max(1, 1 / share / 1.5)) ** 2 + 12 * share ** 2);
 }
 
-/** A large picture of a kind that `Bun.Image` reads by itself. Here it doesn't take the memory of the service. */
-const large = (type: string) => async (bytes: Uint8Array, maxSide: number): Promise<Picture[]> => {
+async function largePicture(type: string, bytes: Uint8Array, maxSide: number, orientation: number): Promise<Picture> {
   const { width, height } = await new Bun.Image(bytes, ANY_SIZE).metadata();
   checkSize(width, height, neededFor(type, width, height, maxSide));
+  return drawn(await turned(new Bun.Image(bytes, ANY_SIZE), orientation), Math.max(width, height), maxSide, isPhoto(type, bytes));
+}
+
+/** A large picture of a kind that `Bun.Image` reads by itself. Here it doesn't take the memory of the service. */
+const large = (type: string) => async (bytes: Uint8Array, maxSide: number): Promise<Picture[]> =>
   // A JPEG is turned when it is read.
-  const image = await turned(new Bun.Image(bytes, ANY_SIZE), type === 'image/jpeg' ? 1 : orientationOf(type, bytes));
-  return [await drawn(image, Math.max(width, height), maxSide, isPhoto(type, bytes))];
-};
+  [await largePicture(type, bytes, maxSide, type === 'image/jpeg' ? 1 : orientationOf(type, bytes))];
 
 async function heic(bytes: Uint8Array, maxSide: number): Promise<Picture[]> {
   const { default: start } = await import('libheif-js/libheif-wasm/libheif.js');
@@ -152,12 +154,17 @@ async function avif(bytes: Uint8Array, maxSide: number): Promise<Picture[]> {
 
 const reasonOf = (err: unknown): string => (err instanceof UnreadablePicture ? err.message : 'It is damaged.');
 
+const pictureOfPage = (page: TiffPage, maxSide: number): Promise<Picture> => ('jpeg' in page
+  // One that says itself how it is to be turned is turned when it is read.
+  ? largePicture('image/jpeg', page.jpeg, maxSide, orientationOf('image/jpeg', page.jpeg) === 1 ? page.orientation : 1)
+  : pictureOf(page.pixels, maxSide, page.isPhoto, page.orientation));
+
 /** One page after another, since a page can be large. */
 async function tiff(bytes: Uint8Array, maxSide: number): Promise<PicturePage[]> {
   const { default: UTIF } = await import('utif2');
   const made: PicturePage[] = [];
   for (const read of tiffPages(UTIF, bytes, maxSide)) {
-    made.push(await read().then((page) => pictureOf(page.pixels, maxSide, page.isPhoto, page.orientation)).catch((err: unknown) => ({ problem: reasonOf(err) })));
+    made.push(await read().then((page) => pictureOfPage(page, maxSide)).catch((err: unknown) => ({ problem: reasonOf(err) })));
   }
   const [first] = made;
   if (!first) throw new UnreadablePicture('There is no picture in it.');

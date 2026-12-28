@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { ExposureTracker } from '@goodvibes/policy';
 import { createSystemOnePort, type JudgmentPort } from '@goodvibes/judgment';
 import {
+  buildUstarTar,
   bundleLimitedPluginSource,
   capturePluginDirectorySnapshot,
   chunkCodeFile,
@@ -31,6 +32,7 @@ import {
   runCodemodeSandbox,
   serveOperatorMcp,
   ToolRegistry,
+  unpackBundleArchive,
   type EmbeddingProvider,
   type McpOAuthTokenRecord,
   type UnpackedBundle,
@@ -76,15 +78,10 @@ function installSyntheticPluginBundle(params: {
       configDomains: params.capabilities.configDomains ?? [],
     },
   };
-  const fileMap = new Map<string, Buffer>();
-  fileMap.set('goodvibes-bundle.json', Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'));
-  for (const [k, v] of Object.entries(params.files)) {
-    fileMap.set(k, Buffer.from(v, 'utf8'));
-  }
-  const unpacked: UnpackedBundle = {
-    manifest: manifest as unknown as UnpackedBundle['manifest'],
-    files: fileMap,
-  };
+  const unpacked = unpackBundleArchive(buildUstarTar([
+    { path: 'goodvibes-bundle.json', content: JSON.stringify(manifest, null, 2) },
+    ...Object.entries(params.files).map(([path, content]) => ({ path, content })),
+  ]));
   const receipt = installVerifiedBundle({
     ecosystemDir: params.ecosystemDir,
     unpacked,
@@ -399,14 +396,10 @@ describe('Plugin runtime, snapshot, selector, and sandbox ABI hardening', () => 
           author: 'tester',
           capabilities: { runtime: [], tools: [], hooks: [], channels: [], configDomains: [] },
         };
-        const files = new Map<string, Buffer>([
-          ['goodvibes-bundle.json', Buffer.from(JSON.stringify(manifest), 'utf8')],
-          ['index.js', Buffer.from(body, 'utf8')],
-        ]);
-        return {
-          manifest: manifest as unknown as UnpackedBundle['manifest'],
-          files,
-        };
+        return unpackBundleArchive(buildUstarTar([
+          { path: 'goodvibes-bundle.json', content: JSON.stringify(manifest) },
+          { path: 'index.js', content: body },
+        ]));
       };
 
       const v1 = installVerifiedBundle({

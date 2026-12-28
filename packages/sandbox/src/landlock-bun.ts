@@ -250,8 +250,15 @@ call("prctl", 15, "to " + command, 0, 0, 0);
 
 // Makes what is missing in a store. Each thing in it has a name that is never used again.
 const empty = (path) => {
-  for (const name of namesIn(path)) if (/^[fdprt]\d/.test(name)) drop(path + "/" + name);
+  for (const name of namesIn(path)) if (/^(?:[fdprt]\d|\.gitignore$)/.test(name)) drop(path + "/" + name);
   call("rmdir", path);
+};
+const isLeft = (path) => {
+  const lock = call("open", path, 0x90000);
+  if (lock < 0) return true;
+  const isFree = does("flock", lock, 6);
+  call("close", lock);
+  return isFree;
 };
 const drop = (path) => { if (!does("rmdir", path)) call("unlink", path); };
 const isOver = (pid) => call("kill", Number(pid), 0) < 0 && error === 3;
@@ -262,16 +269,16 @@ const fill = (pool) => {
   // Files, folders, pipes, and what is not to be used right now. All that is there when the command starts. And what has been
   // deleted and is not to be used yet.
   Object.assign(pool, { f: [], d: [], p: [], r: [], all: new Set(), aside: new Map() });
-  call("mkdir", path, 0o700);
+  const isNew = does("mkdir", path, 0o700);
   const s = lstat(path);
-  // Anybody can make one in /tmp.
-  if (!s?.isFolder || s.owner !== process.geteuid() || s.permissions & 0o77) return;
+  // Anybody can make one in /tmp. On some disks, everything can be read by others.
+  if (!s?.isFolder || s.owner !== process.geteuid() || s.permissions & 0o22) { if (isNew) call("rmdir", path); return; }
   let time = Math.floor(Date.now() / 1000);
   if (pool.isBrief) {
     // One for this command alone, beside those of others that still run.
     for (const name of namesIn(path)) {
       const [, pid] = /^(\d+)-\d+$/.exec(name) ?? [];
-      if (pid && isOver(pid)) empty(path + "/" + name);
+      if (pid && isOver(pid) && isLeft(path + "/" + name)) empty(path + "/" + name);
     }
     pool.above = path;
     pool.path = path + "/" + process.pid + "-" + time;
@@ -284,6 +291,12 @@ const fill = (pool) => {
   // other one makes.
   const lock = call("open", path, 0x90000);
   call("flock", lock, 2);
+  if (pool.isBrief) {
+    // The disk can be the one of a project.
+    const ignored = call("open", path + "/.gitignore", 0x80241, 0o600);
+    call("write", ignored, "*\n", 2);
+    call("close", ignored);
+  }
   const age = new Map();
   for (const name of namesIn(path)) {
     const [, by, kind, at, number] = /^(?:r(\d+)-)?([fdp])(\d+)-(\d+)/.exec(name) ?? [];
@@ -303,7 +316,8 @@ const fill = (pool) => {
       pool[kind].push(name);
     }
   }
-  call("close", lock);
+  // The one of this command stays locked, because the disk can be shared with a container, where processes have other numbers.
+  if (!pool.isBrief) call("close", lock);
   pool.all = new Set(namesOf(pool).map((name) => name.replace(/^r\d+-/, "")));
 };
 
@@ -1040,16 +1054,19 @@ const startProgram = (folder, at, flags) => {
   call("fcntl", open, 1024, 2);
   const disk = stat(dir)?.disk;
   for (const pool of pools) {
-    while (pool.disk === disk && (pool.f.length || lookAgain(pool, "f") || takeBack(pool))) {
+    while (pool.disk === disk && !f.other?.has(pool) && (pool.f.length || lookAgain(pool, "f") || takeBack(pool))) {
       const was = pool.f.shift();
       const next = pool.path + "/t" + process.pid;
       // Another command of the session may have taken it.
       if (!does("rename", pool.path + "/" + was, next)) continue;
       const id = idOf(next)?.id;
-      if (!copy(open, next, about) && claim(f, name, id) && !renameWith(next, dir + "/" + name, 0)) {
+      const result = copy(open, next, about) || (claim(f, name, id) ? renameWith(next, dir + "/" + name, 0) : 5);
+      if (!result) {
         given.set(id, [pool, was, f, name]);
         return;
       }
+      // Another disk after all.
+      if (result === 18) (f.other ??= new Set()).add(pool);
       call("unlink", next);
       break;
     }
@@ -1065,12 +1082,15 @@ const copy = (from, path, about) => {
   let got;
   while ((got = call("copy_file_range", from, at, to, 0, 1 << 30, 0)) > 0);
   const result = got < 0 ? error : 0;
-  call("fchown", to, -1, about.readUInt32LE(24));
-  call("fchmod", to, about.readUInt16LE(28) & 0o7777);
-  // Seconds and their parts.
-  call("futimens", to, new BigInt64Array([64, 112].flatMap((one) => [about.readBigInt64LE(one), BigInt(about.readUInt32LE(one + 8))])));
-  call("close", to);
+  giveFacts(to, about);
   return result;
+};
+const giveFacts = (open, about) => {
+  call("fchown", open, -1, about.readUInt32LE(24));
+  call("fchmod", open, about.readUInt16LE(28) & 0o7777);
+  // Seconds and their parts.
+  call("futimens", open, new BigInt64Array([64, 112].flatMap((one) => [about.readBigInt64LE(one), BigInt(about.readUInt32LE(one + 8))])));
+  call("close", open);
 };
 // When there is nothing left in the store: a program that isn't running gets a file of its own again.
 const takeBack = (pool) => {
@@ -1143,13 +1163,12 @@ const move = (folder, at, toFolder, toAt, flags) => {
   }
   if (from?.closed || to?.closed || !from && !to) return;
   if (!from || !to) {
-    // The rights of a folder stay behind when something leaves it. A file is opened here then, but another folder can't be
-    // looked after with all that is in it. Told that it is another disk, programs copy.
+    // The rights of a folder stay behind when something leaves it. A file is opened here then.
     if (flags & 2) return 18;
     if (from) to = inWritable(toFolder, toAt);
     else {
       from = inWritable(folder, at);
-      if (from && lstat(from.dir + "/" + from.name)?.isFolder) return 18;
+      if (from && lstat(from.dir + "/" + from.name)?.isFolder) return moveFolder(from.dir + "/" + from.name, to, flags);
     }
     if (!from || !to) return 18;
   }
@@ -1166,6 +1185,52 @@ const move = (folder, at, toFolder, toAt, flags) => {
   if (to.f.isCopy && to.name === "config" && !result) { writtenTo.add(to.f); saveSettings(); }
   if (!result && stat(pathTo)?.isFolder) lookWhere();
   return result;
+};
+
+const moveFolder = (path, to, flags) => {
+  const pathTo = to.dir + "/" + to.name;
+  if (to.f.inTrees || to.f.isCopy) return 18;
+  const old = lstat(pathTo);
+  if (old) {
+    if (flags & 1) return 17;
+    if (!old.isFolder) return 20;
+    if (!isOwn(to)) return tellTaken(to.f, to.name);
+    if (namesIn(pathTo).length) return 39;
+  }
+  if (isFilled(path, to, old)) return 0;
+  // Then it is looked after with all that is in it, as a new one is when there is nothing left in the store.
+  if (to.f.own && !claim(to.f, to.name, idOf(path)?.id)) return 5;
+  const result = renameWith(path, pathTo, flags);
+  if (!result) lookWhere();
+  return result;
+};
+// A folder from the store takes the name, or an empty one there that has rights, and gets all that is in the other one.
+const isFilled = (path, to, old) => {
+  const [pathTo, s] = [to.dir + "/" + to.name, lstat(path)];
+  const id = old ? idOf(pathTo)?.id : undefined;
+  if (old && (!given.has(id) && !there.has(id) || !isPlain(pathTo))) return false;
+  const open = call("openat", -100, path, 0x280000 | n.nofollow, 0);
+  if (open < 0) return false;
+  opened.push(open);
+  const about = aboutOpen(open);
+  if (!s || !about || (s.permissions & 0o700) !== 0o700 || s.disk !== stat(to.dir)?.disk || !isPlain(path)) return false;
+  if (!old && take("d", 0o700, to) !== 0) return false;
+  const moved = [];
+  while (!does("rmdir", path)) {
+    let isStuck = error !== 39;
+    for (const name of isStuck ? [] : namesIn(path)) {
+      const result = renameWith(path + "/" + name, pathTo + "/" + name, 1);
+      if (!result) moved.push(name);
+      else if ((isStuck = result !== 2)) break;
+    }
+    if (!isStuck) continue;
+    for (const name of moved) renameWith(pathTo + "/" + name, path + "/" + name, 1);
+    if (!old && removeFolder(pathTo) === undefined) call("rmdir", pathTo);
+    return false;
+  }
+  const made = call("open", pathTo, 0x80000 | n.nofollow, 0);
+  if (made >= 0) giveFacts(made, about);
+  return true;
 };
 
 // Everything is done in the folders themselves here, and nothing can be said of a call before its folder is open.
@@ -1208,9 +1273,17 @@ ${BUN_PROCESS_FILES}
 const noMoreThere = (f) => Boolean(f.inTrees) && isShut(f);
 
 const makeLink = (folder, at, toFolder, toAt, flags) => {
-  const [from, to] = [placeOf(folder, at), placeOf(toFolder, toAt)];
+  let [from, to] = [placeOf(folder, at), placeOf(toFolder, toAt)];
   if (from?.closed || to?.closed || !from && !to || to && noMoreThere(to.f)) return;
-  if (!from || !to) return 18;
+  if (!from || !to) {
+    // The other one is a folder that the command has all rights to, as with a file that is moved.
+    if ((from ?? to).f.isCopy) return 18;
+    if (from) {
+      if (noMoreThere(from.f)) return;
+      to = inWritable(toFolder, toAt);
+    } else from = inWritable(folder, at);
+    if (!from || !to) return 18;
+  }
   const [path, pathTo] = [from.dir + "/" + from.name, to.dir + "/" + to.name];
   const isIts = isOwn(from);
   if (isIts === undefined) return 2;

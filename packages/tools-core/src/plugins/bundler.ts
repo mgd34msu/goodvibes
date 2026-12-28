@@ -22,7 +22,6 @@ import {
 import {
   type CapturedPluginDirectorySnapshot,
   hasSnapshotFile,
-  MAX_PLUGIN_BYTES,
   readRegularFileNoFollow,
   readSnapshotFile,
 } from './trust.ts';
@@ -901,7 +900,7 @@ function resolvePackageDirEntry(
       specifierLabel,
     );
     const rawPkg = JSON.parse(
-      readRegularFileNoFollow(pkgJsonReal, MAX_PLUGIN_BYTES).toString('utf8'),
+      readRegularFileNoFollow(pkgJsonReal).toString('utf8'),
     ) as Record<string, unknown>;
     const subpathKey = subpath ? `./${subpath}` : '.';
     const exportRes = resolvePackageJsonExport(rawPkg['exports'], subpathKey);
@@ -1166,7 +1165,7 @@ function readFileOfStyleSheet(
     return bytes;
   }
   try {
-    return readRegularFileNoFollow(assertNoSymlinksAlongPath(rootReal, join(rootReal, file)), MAX_PLUGIN_BYTES);
+    return readRegularFileNoFollow(assertNoSymlinksAlongPath(rootReal, join(rootReal, file)));
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     throw code === 'ENOENT' || code === 'ENOTDIR' ? new Error(missing) : err;
@@ -1311,7 +1310,7 @@ export async function bundleLimitedPluginSource(
       const relPosix = relative(rootReal, file).split(sep).join('/');
       const vPath = toVirtualPath(relPosix);
       if (virtualSourceCache.has(vPath)) continue;
-      const source = readRegularFileNoFollow(file, MAX_PLUGIN_BYTES).toString('utf8');
+      const source = readRegularFileNoFollow(file).toString('utf8');
       const ext = extname(file).toLowerCase();
       const isScript = ext !== '.json' && ext !== '.css';
       if (isScript) {
@@ -1359,7 +1358,7 @@ export async function bundleLimitedPluginSource(
     if (virtualSourceCache.has(vPath)) return;
     virtualSourceCache.set(vPath, snapshot
       ? sourceIn(snapshot, relPosix)
-      : readRegularFileNoFollow(resolve(rootReal, relPosix), MAX_PLUGIN_BYTES).toString('utf8'));
+      : readRegularFileNoFollow(resolve(rootReal, relPosix)).toString('utf8'));
     validatedVirtualFiles.add(vPath);
     relPosixList.push(relPosix);
   };

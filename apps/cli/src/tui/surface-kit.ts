@@ -896,14 +896,22 @@ export function drawList(canvas: SurfaceCanvas, opts: KitList): KitListResult {
   let start = 0;
   if (opts.rows.length > capacity && selIdx >= 0) {
     start = Math.max(0, Math.min(opts.rows.length - capacity, selIdx - Math.floor(capacity / 2)));
-    // Keep preceding section header visible when selection sits immediately beneath it
-    if (start > 0 && opts.rows[start - 1]?.header !== undefined && selIdx === start) {
-      start -= 1;
-    }
   }
   const end = Math.min(opts.rows.length, start + capacity);
   let y = opts.top;
   let rendered = 0;
+  // The first row on the screen may belong to a group that begins further up: its heading stands there instead. With more than
+  // one row on the screen, the selected one is below it.
+  const heading = start > 0 && start < selIdx && opts.rows[start]?.header === undefined
+    ? opts.rows.findLast(({ header }, at) => at < start && header !== undefined)
+    : undefined;
+  if (heading) {
+    start += 1;
+    if (opts.rows[start]?.header === undefined) {
+      y += drawRow(canvas, y, heading, opts.x0, opts.x1);
+      rendered += 1;
+    }
+  }
   for (let i = start; i < end && y <= safeBottom; i += 1) {
     const used = drawRow(canvas, y, opts.rows[i]!, opts.x0, opts.x1);
     y += used;

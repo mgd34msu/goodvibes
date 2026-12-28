@@ -26,8 +26,10 @@ export interface FoundInMessages {
 
 type Known = Pick<ClientRuntimeState, 'sessions' | 'loadedSessions' | 'olderMessagesBySession' | 'messagesBySession' | 'rights'>;
 
-export const sessionEntries = ({ sessions, loadedSessions, olderMessagesBySession, messagesBySession }: Omit<Known, 'rights'>): SessionModalEntry[] =>
-  sessions.map((s) => ({
+export function sessionEntries({ sessions, loadedSessions, olderMessagesBySession, messagesBySession }: Omit<Known, 'rights'>): SessionModalEntry[] {
+  const ids = new Set(sessions.map(({ id }) => id));
+  const parents = new Set(sessions.map(({ parentSessionId }) => parentSessionId));
+  return sessions.map((s) => ({
     id: s.id,
     title: s.title,
     driverId: s.driverId,
@@ -36,10 +38,12 @@ export const sessionEntries = ({ sessions, loadedSessions, olderMessagesBySessio
     branchName: s.branchName,
     pinned: s.pinned,
     archived: s.archived,
+    hasBranches: parents.has(s.id) || (s.parentSessionId !== undefined && ids.has(s.parentSessionId)),
     // Known once it was loaded
     messageCount: loadedSessions?.[s.id] ? (olderMessagesBySession?.[s.id] ?? 0) + (messagesBySession[s.id] ?? []).length : undefined,
     updatedAt: s.updatedAt,
   }));
+}
 
 /** The screens about chats that open on this connection. */
 export const chatScreens = ({ rights }: Pick<ClientRuntimeState, 'rights'>, isOverSsh: boolean): readonly ChatScreen[] =>

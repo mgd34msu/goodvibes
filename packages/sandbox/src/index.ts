@@ -152,6 +152,7 @@ export {
   resolvePathThroughSymlinks,
   startIn,
   tooManyLinks,
+  watchFolder,
   withSlashes,
 } from './paths.ts';
 export { asTyped, stopCommand } from './stop-command.ts';

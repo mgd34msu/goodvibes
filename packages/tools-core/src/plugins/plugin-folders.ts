@@ -1,6 +1,6 @@
-import { mkdirSync, realpathSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { discardFolder, removeSessionFolder, sessionFolder } from '@goodvibes/sandbox';
+import { discardFolder, realPath, removeSessionFolder, sessionFolder } from '@goodvibes/sandbox';
 
 /** The bundles that can start commands. */
 export type CommandBundleKind = 'plugin' | 'hook-pack';
@@ -23,7 +23,7 @@ export function pluginFolders(
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const folder = sessionFolder(`${kind}:${id}`, dataDir);
   if (!folder) throw new Error(`Could not make the temporary folder of "${id}".`);
-  return { homeFolder: realpathSync(home), sessionFolder: folder };
+  return { homeFolder: realPath(home), sessionFolder: folder };
 }
 
 /** Deletes them when the bundle is removed. */

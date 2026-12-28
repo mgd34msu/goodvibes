@@ -80,6 +80,9 @@ function lineAt({ starts }: DiffLayout, row: number): number {
   return low;
 }
 
+/** The row that a line begins in. */
+export const rowOfLine = (lines: readonly string[], width: number, line: number): number => layoutOf(lines, Math.max(1, width)).starts[line] ?? 0;
+
 /** How far down a diff can be scrolled when `room` rows are there for it. */
 export function maxDiffScroll(lines: readonly string[], width: number, room: number, saysHidden = saysWhatIsHidden(room)): number {
   const { starts } = layoutOf(lines, Math.max(1, width));

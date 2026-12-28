@@ -10,7 +10,6 @@ import {
   readdirSync,
   readFileSync,
   readSync,
-  realpathSync,
   renameSync,
   writeFileSync,
 } from 'node:fs';
@@ -26,7 +25,7 @@ import {
   type PluginManifest,
   type PluginTrustTier,
 } from '@goodvibes/plugin-sdk';
-import { doAtOnce, type Steps } from '@goodvibes/sandbox';
+import { doAtOnce, realPath, type Steps } from '@goodvibes/sandbox';
 import { allOf, PIECE_BYTES, type BundleFile } from './bundle-archive.ts';
 
 /**
@@ -498,7 +497,7 @@ function aggregateDigestOf(digests: Readonly<Record<string, string>>): string {
  * does this with `doInSteps`.
  */
 export function* snapshotInSteps(pluginDir: string, mainFile = 'index.js', capture?: SnapshotCapture): Steps<CapturedPluginDirectorySnapshot> {
-  const rootReal = realpathSync(resolve(pluginDir));
+  const rootReal = realPath(resolve(pluginDir));
   const normalizedMain = posix.normalize(mainFile.replaceAll('\\', '/')).replace(/^\.\//, '');
   if (
     normalizedMain.startsWith('/')
@@ -1104,7 +1103,7 @@ export class PluginTrustStore {
         throw new Error('Invalid plugin directory snapshot provided to setTrust()');
       }
       if (opts.pluginDir) {
-        const expectedRoot = realpathSync(resolve(opts.pluginDir));
+        const expectedRoot = realPath(resolve(opts.pluginDir));
         if (opts.snapshot.rootRealpath !== expectedRoot) {
           throw new Error(
             `Snapshot root "${opts.snapshot.rootRealpath}" does not match pluginDir "${expectedRoot}"`,
@@ -1353,7 +1352,7 @@ export class PluginTrustStore {
       let dirReal: string | undefined = snap?.rootRealpath;
       if (!dirReal && pluginDir && kindMatches.length > 0) {
         try {
-          dirReal = realpathSync(pluginDir);
+          dirReal = realPath(pluginDir);
         } catch {
           dirReal = undefined;
         }

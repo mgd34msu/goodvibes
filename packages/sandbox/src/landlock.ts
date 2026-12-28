@@ -224,6 +224,8 @@ const LANDLOCK_BUN_LAUNCHER = [
   'const isFile = (path) => { try { return statSync(path).isFile(); } catch { return false; } };',
   'const holds = new Set([...has].filter(isFile).map((path) => path.slice(0, path.lastIndexOf("/"))));',
   'const isOfUse = (folder) => {',
+  '  // Bun finds another folder, or none, when a name holds a backslash.',
+  '  if (folder.includes("\\\\")) return true;',
   '  let path = "";',
   '  try { path = folder.startsWith("/") ? realpathSync(folder) : ""; } catch {}',
   '  if (!path || holds.has(path)) return true;',

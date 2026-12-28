@@ -255,6 +255,7 @@ import { openQueueScreen } from './queue-screen.ts';
 import { openTriggerScreen } from './trigger-screen.ts';
 import { openRemoteScreen } from './remote-screen.ts';
 import { openRoomScreen } from './room-screen.ts';
+import { openSavedLinksScreen } from './saved-links-screen.ts';
 import { openKeysScreen } from './keys-screen.ts';
 import { openSpeechScreen } from './speech-screen.ts';
 import { openTailscaleScreen } from './tailscale-screen.ts';
@@ -1258,6 +1259,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'calendar') { openCalendarScreen(tui, actions); return; }
     if (kind === 'dates') { openDatesScreen(tui, actions); return; }
     if (kind === 'check-ins') { openCheckInScreen(tui, actions); return; }
+    if (kind === 'saved-links') { openSavedLinksScreen(tui, actions); return; }
     if (kind === 'about-you') { openAboutYouScreen(tui, actions); return; }
     if (kind === 'home') { openHomeScreen(tui, actions); return; }
     if (kind === 'ssh') { openSshScreen(tui, actions); return; }
@@ -1585,6 +1587,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           category: 'Workspace',
           label: 'Check-ins',
           description: 'A journal of your days: write down how you are, and read what you wrote before.',
+          kind: 'action',
+          value: 'Open',
+        },
+        {
+          id: 'open:saved-links',
+          category: 'Workspace',
+          label: 'Saved Links',
+          description: 'Web pages you or the agent saved, which are the bookmarks of the web app: find, open and add them.',
           kind: 'action',
           value: 'Open',
         },
@@ -2565,6 +2575,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:calendar', label: 'Calendar', category: 'Screen', detail: 'Your events by days: add and change them, answer invitations, connect other calendars' },
       { id: '__modal:dates', label: DATES_ENTRY, category: 'Screen', detail: 'Birthdays and other dates GoodVibes reminds you of, the gifts for them, and your plans' },
       { id: '__modal:check-ins', label: 'Check-ins', category: 'Screen', detail: 'A journal of your days: write down how you are, read what you wrote before' },
+      { id: '__modal:saved-links', label: 'Saved Links', category: 'Screen', detail: 'Web pages you or the agent saved, the bookmarks of the web app: find, open and add them' },
       { id: '__modal:about-you', label: 'About You', category: 'Screen', detail: 'Your name, email address and time zone, and the notes about you' },
       { id: '__modal:home', label: 'Home Assistant', category: 'Screen', detail: 'The devices in your home by their rooms, with switches' },
       { id: '__modal:purchases', label: 'Purchases', category: 'Screen', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it, with your cards, shipping addresses and limits for shops' },
@@ -2641,6 +2652,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:calendar') { await openWorkspaceModal('calendar'); return; }
     if (picked.id === '__modal:dates') { await openWorkspaceModal('dates'); return; }
     if (picked.id === '__modal:check-ins') { await openWorkspaceModal('check-ins'); return; }
+    if (picked.id === '__modal:saved-links') { await openWorkspaceModal('saved-links'); return; }
     if (picked.id === '__modal:about-you') { await openWorkspaceModal('about-you'); return; }
     if (picked.id === '__modal:home') { await openWorkspaceModal('home'); return; }
     if (picked.id === '__modal:purchases') { await openWorkspaceModal('purchases'); return; }

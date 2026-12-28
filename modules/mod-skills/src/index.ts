@@ -7,7 +7,6 @@ import {
   lstatSync,
   readdirSync,
   readSync,
-  realpathSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -31,6 +30,7 @@ import {
   FORBIDDEN_SYSTEM_ROOTS,
   openInPlace,
   Pace,
+  realPath,
   resolvePathThroughSymlinks,
   safeRegexOrWhy,
   type SafeRegex,
@@ -1223,7 +1223,7 @@ function followedPath(canonicalRoot: string, targetPath: string): string {
   if (!rel || escapesSkillRelativePath(rel)) {
     throw new Error(`Path "${targetPath}" escapes trusted user skills root "${canonicalRoot}"`);
   }
-  const real = normalizeSkillDirPath(realpathSync(path));
+  const real = normalizeSkillDirPath(realPath(path));
   if (real !== path && (isForbiddenSkillSystemPath(real) || isDisallowedV3SkillsDataDir(real))) {
     throw new NoSkillError(`It leads to ${real}. ${NOT_FROM_THERE}`);
   }
@@ -1348,7 +1348,7 @@ export class SkillRegistry {
     const resolvedRoot = normalizeSkillDirPath(projectRoot);
     let canonicalRoot = resolvedRoot;
     try {
-      canonicalRoot = normalizeSkillDirPath(realpathSync(resolvedRoot));
+      canonicalRoot = normalizeSkillDirPath(realPath(resolvedRoot));
     } catch {
       canonicalRoot = resolvedRoot;
     }
@@ -1359,7 +1359,7 @@ export class SkillRegistry {
       const normSkillDir = skill.rootDir ? normalizeSkillDirPath(skill.rootDir) : '';
       let canonicalSkillRoot = skillProjectRoot;
       try {
-        canonicalSkillRoot = normalizeSkillDirPath(realpathSync(skillProjectRoot));
+        canonicalSkillRoot = normalizeSkillDirPath(realPath(skillProjectRoot));
       } catch {
         canonicalSkillRoot = skillProjectRoot;
       }
@@ -1384,7 +1384,7 @@ export class SkillRegistry {
     const resolvedRoot = normalizeSkillDirPath(projectRoot);
     let canonicalRoot = resolvedRoot;
     try {
-      canonicalRoot = normalizeSkillDirPath(realpathSync(resolvedRoot));
+      canonicalRoot = normalizeSkillDirPath(realPath(resolvedRoot));
     } catch {
       canonicalRoot = resolvedRoot;
     }
@@ -1395,7 +1395,7 @@ export class SkillRegistry {
       const normSkillDir = skill.rootDir ? normalizeSkillDirPath(skill.rootDir) : '';
       let canonicalSkillRoot = skillProjectRoot;
       try {
-        canonicalSkillRoot = normalizeSkillDirPath(realpathSync(skillProjectRoot));
+        canonicalSkillRoot = normalizeSkillDirPath(realPath(skillProjectRoot));
       } catch {
         canonicalSkillRoot = skillProjectRoot;
       }
@@ -1518,7 +1518,7 @@ export class SkillRegistry {
       throw new Error(`Refused symlink or non-directory skill root "${resolvedRoot}"`);
     }
     if (sourceTier === 'user') {
-      const canonicalRoot = normalizeSkillDirPath(realpathSync(resolvedRoot));
+      const canonicalRoot = normalizeSkillDirPath(realPath(resolvedRoot));
       if (lstatSync(canonicalRoot).isDirectory() && this.isTrustedUserSkillsRoot(resolvedRoot, canonicalRoot)) {
         return followedPath(canonicalRoot, targetPath);
       }
@@ -1599,7 +1599,7 @@ export class SkillRegistry {
       throw new NoSkillError(sourceTier === 'user' ? `${behindLink} Make it a folder of its own; links in it are followed.` : behindLink);
     }
     if (!rootSt.isDirectory()) throw new NoSkillError('This is not a folder.');
-    const real = normalizeSkillDirPath(realpathSync(folder));
+    const real = normalizeSkillDirPath(realPath(folder));
     if (options?.projectRoot) {
       const projectRoot = normalizeSkillDirPath(options.projectRoot);
       // The project itself can be a link
@@ -2416,7 +2416,7 @@ export class SkillRegistry {
   folderOf(skill: DiscoveredSkill): string | undefined {
     if (skill.sourceTier === 'db') {
       const folder = this.pluginFolders.get(skill.id);
-      return folder !== undefined && existsSync(folder) ? realpathSync(folder) : undefined;
+      return folder !== undefined && existsSync(folder) ? realPath(folder) : undefined;
     }
     const folder = dirname(skill.path);
     if (basename(skill.path) !== 'SKILL.md' || folder === normalizeSkillDirPath(skill.rootDir)) return undefined;

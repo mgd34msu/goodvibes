@@ -139,9 +139,9 @@ export class JobsHere {
     }
   }
 
-  /** Whether an agent of another machine works in this session. */
+  /** Whether an agent of another machine works in this session, or a step of one goes on in it. */
   has(sessionId: string): boolean {
-    return [...this.jobs.values()].some((job) => job.agentSessionId === sessionId);
+    return [...this.jobs.values()].some((job) => job.agentSessionId === sessionId || job.continueIn === sessionId);
   }
 
   /** Begins a job another machine gives to this one. */
@@ -573,7 +573,7 @@ export class JobsHere {
       }),
     );
     if (invoked.ok) this.finish(job, true, invoked.result);
-    else this.finish(job, false, undefined, invoked.message || SAID_NOTHING);
+    else this.finish(job, false, invoked.code === 'STEP_GIVEN_UP' ? { isGivenUp: true } : undefined, invoked.message || SAID_NOTHING);
   }
 
   /** Follow what a session of the job, or an agent it started, asks here. */
@@ -723,12 +723,13 @@ export class JobsHere {
   }
 
   private finish(job: JobHere, ok: true, result: unknown): void;
-  private finish(job: JobHere, ok: false, result: { readonly isStopped: true } | undefined, error: string): void;
+  private finish(job: JobHere, ok: false, result: { readonly isStopped: true } | { readonly isGivenUp: true } | undefined, error: string): void;
   private finish(job: JobHere, ok: boolean, given: unknown, error?: string): void {
     // What the end of GoodVibes cuts off is reported when it runs again.
     if (job.isOver || this.daemon.sink.isClosed() || (this.daemon.live.daemonStopped && !ok)) return;
     this.forget(job);
-    if (job.agentSessionId) this.daemon.cutOffWork.settle(job.agentSessionId);
+    const workedIn = job.agentSessionId ?? job.continueIn;
+    if (workedIn !== undefined) this.daemon.cutOffWork.settle(workedIn);
     const { frame } = job;
     const result = ok ? given : { ...this.gotSoFar(job), ...(given ?? {}) };
     const outcome: JobResultFrame = {

@@ -4,6 +4,7 @@ import {
   DriverIdSchema,
   isSameName,
   permissionModeToAutonomyLevel,
+  RefusedError,
   type DriverId,
   type PermissionMode,
   type ProjectRecord,
@@ -1031,7 +1032,13 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     } catch (err) {
       // What was stopped or cut off by the end of GoodVibes is not over, and what was lost did not fail.
       if (isLost) leases.giveUp(lease.jobId);
-      else if (!waiting.signal.aborted && mayStopSteps()) endLease(leases, lease, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      else if (!waiting.signal.aborted && mayStopSteps()) {
+        endLease(leases, lease, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          ...(err instanceof RefusedError && err.code === 'STEP_GIVEN_UP' ? { result: { isGivenUp: true } } : {}),
+        });
+      }
       throw err;
     } finally {
       clearInterval(renewal);
@@ -1173,7 +1180,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       const lease = jobOfStep(jobLeaseManager, { runId, stepId, fencingToken });
       if (!lease) return undefined;
       if (lease.status === 'completed') return Promise.resolve(jobsElsewhere.stepText(lease.result, context));
-      if (lease.status === 'failed') return Promise.reject(new Error(lease.error ?? 'The step failed there.'));
+      if (lease.status === 'failed') return Promise.reject(jobsElsewhere.stepFailed(lease));
       if (!isOverToken(lease)) {
         return lease.status === 'active' || lease.status === 'paused'
           ? jobsElsewhere.awaitStep(lease, signal, context, mayStopSteps)

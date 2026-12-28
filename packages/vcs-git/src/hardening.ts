@@ -1,8 +1,8 @@
-import { accessSync, constants as fsConstants, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, type Dirent, type Stats } from 'node:fs';
+import { accessSync, constants as fsConstants, lstatSync, readdirSync, readFileSync, readlinkSync, statSync, type Dirent, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
-  escapesRelative, everyGitSetting, freeMemory, isGitDir, isGitFolderOf, isOwnWorktreeSetting, isWithoutSystemGitSettings, lineFor, tooManyLinks, withoutHook,
+  escapesRelative, everyGitSetting, freeMemory, isGitDir, isGitFolderOf, isOwnWorktreeSetting, isWithoutSystemGitSettings, lineFor, realPath, tooManyLinks, withoutHook,
   withoutPersonalHooks,
 } from '@goodvibes/sandbox';
 import { isClosed } from './closed-places.ts';
@@ -255,7 +255,7 @@ function readText(filePath: string, mostBytes: number | undefined, label: string
   const st = lookThrough(filePath);
   if (st === undefined) return null;
   if (!st.isFile()) throw new GitHardeningError(`Git can't be used here: "${filePath}" should be a file.`);
-  const real = realpathSync(filePath);
+  const real = realPath(filePath);
   if (real !== filePath && isClosed(real)) throw new GitHardeningError(`Git can't be used here: "${filePath}" is a link to "${real}", which is closed to commands in the sandbox. A command may have made that link. If it is right, put the file itself there.`);
   // To ask for the free memory takes longer than to read a small file.
   const maxBytes = mostBytes ?? (st.size < SMALL_CONFIG_BYTES ? SMALL_CONFIG_BYTES : Math.floor(freeMemory() / CONFIG_MEMORY));
@@ -331,7 +331,7 @@ export function follow(base: string, path: string, links?: Set<string>): Place |
     if (isDamaged(path)) throw new Error('it is not in UTF-8');
     const names = path.split('/').filter((name) => name !== '' && name !== '.');
     const last = names.at(-1);
-    const from = isAbsolute(path) ? '/' : realpathSync(base);
+    const from = isAbsolute(path) ? '/' : realPath(base);
     if (last === undefined || last === '..') {
       const there = go(from, names);
       return { folder: dirname(there), path: there };
@@ -376,7 +376,7 @@ const beginModuleScan = (): ModuleScan => ({ activeGitDirs: new Set(), completed
 
 function canonicalizeDirForCycleCheck(dirPath: string): string {
   try {
-    return realpathSync(dirPath);
+    return realPath(dirPath);
   } catch {
     return resolve(dirPath);
   }
@@ -522,7 +522,7 @@ function followGitFile(top: string, size: number, links: Set<string>): { readonl
 export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
   let startDir = resolve(repoRoot);
   try {
-    startDir = realpathSync(startDir);
+    startDir = realPath(startDir);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code !== 'ENOENT' && code !== 'ENOTDIR') {
@@ -671,7 +671,7 @@ function collectWorktreeSubmodules(
 ): void {
   let realWorktree = resolve(worktreeRoot);
   try {
-    realWorktree = realpathSync(realWorktree);
+    realWorktree = realPath(realWorktree);
   } catch {
     return;
   }
@@ -1068,7 +1068,7 @@ export const explainWay =(way: WayToServer): string =>
 function isStrictlyInsideWorktree(rootDir: string, candidate: string): boolean {
   let realRoot: string;
   try {
-    realRoot = realpathSync(rootDir);
+    realRoot = realPath(rootDir);
   } catch {
     return false;
   }
@@ -1100,7 +1100,7 @@ function assertSafeSubmoduleCoreWorktree(
   }
   let realConfigDir: string;
   try {
-    realConfigDir = realpathSync(dirname(configPath));
+    realConfigDir = realPath(dirname(configPath));
   } catch {
     throw new GitHardeningError(
       `Refusing repo-local "core.worktree" override in "${configPath}"`,
@@ -1113,7 +1113,7 @@ function assertSafeSubmoduleCoreWorktree(
       throw new GitHardeningError(`Refusing malformed submodule core.worktree: "${trimmed}" in "${configPath}"`);
     }
     try {
-      candidate = realpathSync(candidate);
+      candidate = realPath(candidate);
     } catch {
       // Nothing is there.
     }
@@ -1134,7 +1134,7 @@ function assertOwnCoreWorktree(
   const trimmed = rawValue.trim();
   let named: string;
   try {
-    const realConfigDir = realpathSync(dirname(configPath));
+    const realConfigDir = realPath(dirname(configPath));
     if (trimmed.startsWith('~')) throw new Error('not a path Git writes');
     named = follow(realConfigDir, trimmed)?.path ?? resolve(realConfigDir, trimmed);
   } catch {

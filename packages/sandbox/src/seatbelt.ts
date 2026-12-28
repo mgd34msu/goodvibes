@@ -28,6 +28,7 @@ import {
   pathsOfProfile,
   pathEntryLstat,
   remembered,
+  realPath,
   realPlaceOf,
   SEATBELT_ALLOWED_HOME_TOOLCHAINS,
 } from './paths.ts';
@@ -82,7 +83,7 @@ const inAnySpelling = remembering(patterns, patternOf);
 function onDisk(path: string, known: Map<string, string>): string {
   return remembering(known, (asked) => {
     try {
-      return realpathSync.native(asked);
+      return asked.includes('\\') ? realPath(asked) : realpathSync.native(asked);
     } catch {
       return dirname(asked) === asked ? asked : join(onDisk(dirname(asked), known), basename(asked));
     }

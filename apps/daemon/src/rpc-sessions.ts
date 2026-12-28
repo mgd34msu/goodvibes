@@ -11,7 +11,6 @@ import {
   autonomyLevelToPermissionMode,
   CHAT_IS_CLOSED,
   DriverIdSchema,
-  failureInWords,
   foldedSearchTerms,
   foldSearchText,
   HandoffSecurityStateSchema,
@@ -71,6 +70,7 @@ import {
 } from '@goodvibes/driver-native';
 import { redactExportInSteps } from '@goodvibes/redaction';
 import { assertWithinWorkspace, doInSteps, resolveSafeServiceDestination, rest } from '@goodvibes/sandbox';
+import { toolTextForPeople } from '@goodvibes/tools-core';
 import {
   inspectWorktreeSafety,
   resolveCheckpointFolders,
@@ -1101,7 +1101,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         {
           outputs: sink.getToolOutputs(p.sessionId, p.turnId, p.callIds).map(({ callId, text }) => ({
             callId,
-            text: /^(?:Error: [^\n]{0,100}\n)?\[subagent \S{1,100} status=failed\]\n/.test(text) ? failureInWords(text) : text,
+            text: toolTextForPeople(text),
           })),
         },
         requestPrincipalStorage.getStore(),
@@ -1191,7 +1191,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     session: SessionRecord,
     message: { readonly content: string; readonly attachments?: readonly AttachmentRecord[] | undefined },
   ) => {
-    if (!message.content.trim()) throw new Error('Message content cannot be empty');
+    if (!/\S/.test(message.content)) throw new Error('Message content cannot be empty');
     await assertSessionTurnDriverAllowed(session, message.content);
     const files = await filesOf({ sessionId: session.id, attachments: message.attachments });
     reclampSessionCeilingForLiveGlobal(sink, engine, policy, session.id);

@@ -99,11 +99,13 @@ export function toolGroup(toolName: string): ToolGroup | undefined {
   return GROUPS[toolKey(toolName)];
 }
 
+const WAITING = { doing: 'Waiting for', done: 'Waited for', arg: 'an agent' };
+
 /** Labels that say what they do in a way of their own. */
 const WHOLE_LABELS: ReadonlyArray<readonly [label: RegExp, words: ToolWords]> = [
   [/^Updating plan \(\d+ items\)$/, { doing: 'Updating', done: 'Updated', arg: 'the plan' }],
   [/^Reading work plan$/, { doing: 'Reading', done: 'Read', arg: 'the plan' }],
-  [/^Awaiting subagent /, { doing: 'Waiting for', done: 'Waited for', arg: 'an agent' }],
+  [/^(?:Awaiting subagent |Waiting for an agent$)/, WAITING],
   [/^Background process: list$/, { doing: 'Listing', done: 'Listed', arg: 'background commands' }],
   [/^Background process: output$/, { doing: 'Checking', done: 'Checked', arg: 'a background command' }],
   [/^Background process: stop$/, { doing: 'Stopping', done: 'Stopped', arg: 'a background command' }],
@@ -111,13 +113,15 @@ const WHOLE_LABELS: ReadonlyArray<readonly [label: RegExp, words: ToolWords]> = 
 
 export const startsInBackground = (label: string): boolean => label.trim().startsWith('Starting background: ');
 
-/** The start of the id of the agent a call waits for. */
+/** The start of the id of the agent a call waits for, as earlier versions named it. */
 export const waitsForAgent = (label: string): string | undefined => /^Awaiting subagent (\S+)$/.exec(label.trim())?.[1];
 
 export function describeTool(toolName: string, label: string): ToolWords {
   const text = label.trim();
   const whole = WHOLE_LABELS.find(([pattern]) => pattern.test(text));
   if (whole) return whole[1];
+  const agent = /^Waiting for the agent "(.+)"$/.exec(text)?.[1];
+  if (agent) return { ...WAITING, arg: agent };
   for (const [prefix, doing, done] of LABEL_WORDS) {
     // The number of hunks is part of the result, not of what was edited.
     if (text.startsWith(prefix)) return { doing, done, arg: text.slice(prefix.length).replace(/ \(\d+ hunks\)$/, '') };

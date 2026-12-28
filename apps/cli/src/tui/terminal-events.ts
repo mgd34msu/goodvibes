@@ -30,6 +30,7 @@ import { handleImportHit, searchImport } from './import-screen.ts';
 import {
   activateSettingsEntry,
   chooseListRow,
+  compareBranches,
   getSettingsTopics,
   handleHostsModalHit,
   handleWorkspaceModalKey,
@@ -40,6 +41,7 @@ import {
 } from './modal-key-handlers.ts';
 import {
   CHANGES_VIEWS,
+  COMPARE_HIT,
   filterBookmarks,
   filterModuleModalEntries,
   filterSettingsEntries,
@@ -604,6 +606,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
               if (CHANGES_VIEWS.includes(scope)) {
                 switchChangesScope(tui, actions, tui.activeWorkspaceModal, scope);
               }
+            } else if (hit.id === COMPARE_HIT) {
+              compareBranches(tui, actions, tui.activeWorkspaceModal);
             } else if (hit.id.startsWith('file:')) {
               const idx = Number.parseInt(hit.id.slice('file:'.length), 10);
               if (Number.isFinite(idx) && idx >= 0 && idx < tui.activeWorkspaceModal.files.length) {

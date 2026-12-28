@@ -1,12 +1,13 @@
 import {
   chmodSync, closeSync, constants, copyFileSync, fchmodSync, fstatSync, futimesSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, symlinkSync, unlinkSync,
-  watch, writeFileSync, type FSWatcher,
+  writeFileSync, type FSWatcher,
 } from 'node:fs';
 import { basename, join } from 'node:path';
 import { haveSameEntries } from './git-index.ts';
 import { readFileAt } from './git-settings.ts';
 import { openPlace } from './held-folder.ts';
 import type { LongStep, Steps } from './pace.ts';
+import { watchFolder } from './paths.ts';
 import { removeAllSync, removeIfPossible } from './rights.ts';
 
 /**
@@ -374,7 +375,7 @@ export class GitFiles {
   private listen(): void {
     if (this.watcher) return;
     try {
-      this.watcher = watch(this.real, { persistent: false }, () => this.takeNews());
+      this.watcher = watchFolder(this.real, {}, () => this.takeNews());
       this.watcher.on('error', () => this.stopListening());
     } catch {
       // The person's programs watch as many folders already as the system lets them.

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { createInitialClientState, parseContractCriteria, SignInRefusedError } from '@goodvibes/client-runtime';
+import { collectBranchLineage, createInitialClientState, parseContractCriteria, SignInRefusedError } from '@goodvibes/client-runtime';
 import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
 import { highlightCodeLines, highlightCodeLinesAsync } from '../lib/highlight.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';
@@ -12,7 +12,7 @@ import {
   type ContractAttemptView,
 } from './AttemptComparison.tsx';
 import { AutonomySlider } from './AutonomySlider.tsx';
-import { BranchCompareDrawer, collectBranchLineage } from './BranchCompareDrawer.tsx';
+import { BranchCompareDrawer } from './BranchCompareDrawer.tsx';
 import { ChatView } from './ChatView.tsx';
 import {
   CompactionRestoreCard,

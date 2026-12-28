@@ -34,8 +34,8 @@ export interface PageEditor<Visit> {
 }
 
 export interface Pages<Page, Visit> {
-  /** The pages gone through to the one shown, each with the row that was selected on it. */
-  readonly path: Array<{ readonly page: Page; selectedIndex: number }>;
+  /** The pages gone through to the one shown, each with the row that was selected on it and what was searched for there. */
+  readonly path: Array<{ readonly page: Page; selectedIndex: number; search?: string }>;
   selectedIndex: number;
   /** The rows of a longer text that were scrolled past. */
   scroll?: number | undefined;
@@ -181,7 +181,10 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
   open(page: Page, selectedIndex = 0): void {
     const { screen } = this;
     const shown = screen.path.at(-1);
-    if (shown) shown.selectedIndex = screen.selectedIndex;
+    if (shown) {
+      shown.selectedIndex = screen.selectedIndex;
+      shown.search = screen.search;
+    }
     screen.path.push({ page, selectedIndex });
     screen.selectedIndex = selectedIndex;
     this.clear();
@@ -196,8 +199,11 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
       return;
     }
     path.splice(-pages);
-    this.screen.selectedIndex = path.at(-1)?.selectedIndex ?? 0;
+    const { selectedIndex = 0, search = '' } = path.at(-1) ?? {};
+    this.screen.selectedIndex = selectedIndex;
     this.clear();
+    // The row that was selected is one of those that were found.
+    this.screen.search = search;
     this.renderNow();
   }
 
@@ -214,7 +220,7 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
   private clear(): void {
     this.screen.editor = undefined;
     this.screen.search = '';
-    this.screen.scroll = 0;
+    this.screen.scroll = undefined;
     this.screen.statusNotice = undefined;
     this.screen.underSelection = undefined;
   }
@@ -401,6 +407,7 @@ const CHANGES = {
   workflowRuns: ({ listChanges }: ClientRuntimeState) => listChanges?.['workflowRuns'],
   undelivered: ({ listChanges }: ClientRuntimeState) => listChanges?.['undelivered'],
   checkins: ({ listChanges }: ClientRuntimeState) => listChanges?.['checkins'],
+  bookmarks: ({ listChanges }: ClientRuntimeState) => listChanges?.['bookmarks'],
   owner: ({ listChanges }: ClientRuntimeState) => listChanges?.['owner'],
   payments: ({ listChanges }: ClientRuntimeState) => listChanges?.['payments'],
   purchases: ({ purchaseChanges }: ClientRuntimeState) => purchaseChanges,
@@ -531,6 +538,9 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   /** Runs after a key has selected another row, or would have gone further down if there were more. */
   protected selected(_page: Page, _index: number): void {}
 
+  /** Runs after something else is searched for on a page. */
+  protected searched(_page: Page, _query: string): void {}
+
   /** Whether something is filled in on a page that is lost when it is left. */
   protected isFilledIn(_page: Page): boolean {
     return false;
@@ -571,13 +581,20 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   protected keepingRows(change: () => void): void {
     const { screen } = this;
     const { path } = screen;
+    let { search } = screen;
+    const rowsOf = (shown: typeof path[number]): readonly Row<unknown>[] => {
+      screen.search = shown === path.at(-1) ? search : shown.search ?? '';
+      return this.view(shown.page).rows;
+    };
     if (path.at(-1)) path.at(-1)!.selectedIndex = screen.selectedIndex;
-    const selected = path.map(({ page, selectedIndex }) => this.view(page).rows[selectedIndex]?.id);
+    const selected = path.map((shown) => rowsOf(shown)[shown.selectedIndex]?.id);
     change();
+    ({ search } = screen);
     path.forEach((shown, i) => {
-      const at = this.view(shown.page).rows.findIndex(({ id }) => id === selected[i]);
+      const at = rowsOf(shown).findIndex(({ id }) => id === selected[i]);
       if (at >= 0) shown.selectedIndex = at;
     });
+    screen.search = search;
     screen.selectedIndex = path.at(-1)?.selectedIndex ?? 0;
     if (!this.isOver()) this.renderNow();
   }
@@ -655,24 +672,32 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
     // At the end of what is loaded the selection stays where it is, and more is asked for.
     const wantsMore = ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end';
     if (hasMoved || (wantsMore && this.page === page && !this.screen.editor)) this.selected(page, this.screen.selectedIndex);
+    if (this.page === page && this.screen.search !== search) this.searched(page, this.screen.search);
     this.renderNow();
   }
 
   type(text: string): void {
+    const { search } = this.screen;
     if (!typeOnPage(this.screen, text, this.viewNow(this.page).search !== undefined)) return;
     if (this.screen.search) this.isTouched = true;
+    if (this.screen.search !== search) this.searched(this.page, this.screen.search);
     this.renderNow();
   }
 
   click(hitId: string): void {
     const { selectedIndex: before } = this.screen;
     if (!selectClicked(this.screen, hitId)) return;
-    if (this.screen.selectedIndex !== before) this.isTouched = true;
+    if (this.screen.selectedIndex !== before) {
+      this.isTouched = true;
+      this.selected(this.page, this.screen.selectedIndex);
+    }
     this.press({ kind: 'key', name: 'return' }, 'choose');
   }
 
   escape(): void {
+    const { search } = this.screen;
     if (escapeOnPage(this.screen)) {
+      if (this.screen.search !== search) this.searched(this.page, this.screen.search);
       this.renderNow();
     } else if (this.isFilledIn(this.page) && !this.isDropping) {
       this.isDropping = true;

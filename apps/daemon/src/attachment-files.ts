@@ -5,7 +5,7 @@
  */
 import { createHash } from 'node:crypto';
 import { constants, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { copyFile, link, mkdir, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
+import { copyFile, link, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileSizeText, lastChars, type AttachmentRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { isLost, notesOnLostPages } from '@goodvibes/documents/pages';
@@ -17,8 +17,8 @@ import { removeUnfinished, unfinishedPath, writeWhole } from '@goodvibes/documen
 import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type DriverSessionOptions } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
-import { freeMemory, removeTree } from '@goodvibes/sandbox';
-import { ATTACHMENT_PATH, countLines, readTextPart, tokensOfText, type AttachedFile, type FileOfConversation } from '@goodvibes/tools-core';
+import { doInSteps, freeMemory, realPath, removeTree } from '@goodvibes/sandbox';
+import { ATTACHMENT_PATH, countLines, countTokens, readTextPart, type AttachedFile, type FileOfConversation } from '@goodvibes/tools-core';
 import { heldFilePath } from './seen-files.ts';
 import { asFileText, CHARS_PER_TOKEN, partShown, roomForTexts, withinRoom, type FileText } from './texts-in-window.ts';
 import { workingCopy } from './working-copies.ts';
@@ -322,7 +322,7 @@ async function textOf(dataDir: string, sessionId: string, file: AttachmentRecord
   const office = await officeTextFile(path, signal);
   if (office?.problem !== undefined) return `Its text can't be read: ${asSentence(office.problem)}`;
   if (!office && file.storedAs === undefined) return NO_TEXT;
-  const place = await realpath(office?.path ?? path);
+  const place = realPath(office?.path ?? path);
   const part = await readTextPart(place, { maxChars });
   if (!part) return NO_TEXT;
   return asFileText(part, part.total ?? (office && await linesOfKept(place)));
@@ -357,7 +357,7 @@ export async function withAttachedTexts<M extends MessageWithFiles>(
   };
 
   // The message can hold the texts of files it names, which leave at least half of the room.
-  const room = Math.max(roomForTexts(window) / 2, roomForTexts(window) - tokensOfText(message.content));
+  const room = files.length === 0 ? 0 : Math.max(roomForTexts(window) / 2, roomForTexts(window) - await doInSteps(countTokens(message.content)));
   const texts = await Promise.all(files.map((file) => textOf(dataDir, sessionId, file, room * CHARS_PER_TOKEN, signal)));
   const blocks = await Promise.all(withinRoom(texts, room).map(async (given, i) => {
     const file = files[i]!;
@@ -393,7 +393,7 @@ const attachedFile = (sink: EventSink, sessionId: string, idAndName: string): At
 /** A file of the conversation as it was attached, for a tool that passes it on, by the ID and the name a message has it under. */
 export function fileOfConversation(sink: EventSink, dataDir: string, sessionId: string, idAndName: string): FileOfConversation | undefined {
   const file = attachedFile(sink, sessionId, idAndName);
-  return file && { name: file.name, sizeBytes: file.sizeBytes, path: async () => realpath(await neededFile(dataDir, sessionId, file)) };
+  return file && { name: file.name, sizeBytes: file.sizeBytes, path: async () => realPath(await neededFile(dataDir, sessionId, file)) };
 }
 
 /** The same for the agent's own tool for reading. */
@@ -408,8 +408,8 @@ export async function readAttachment(sink: EventSink, dataDir: string, sessionId
   const path = await neededFile(dataDir, sessionId, file);
   const textPath = (await officeTextFile(path, signal))?.path;
   const forCommands = await workingCopy(dataDir, sessionId, path);
-  if (textPath === undefined) return { file: await realpath(path), forCommands };
-  const place = await realpath(textPath);
+  if (textPath === undefined) return { file: realPath(path), forCommands };
+  const place = realPath(textPath);
   return { file: place, forCommands, totalLines: await linesOfKept(place) };
 }
 

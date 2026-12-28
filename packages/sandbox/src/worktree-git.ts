@@ -1,9 +1,9 @@
-import { closeSync, constants, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, type BigIntStats, type Dirent, type Stats } from 'node:fs';
+import { closeSync, constants, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync, type BigIntStats, type Dirent, type Stats } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { isGitDir } from './git-dir.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
-import { isPathAtOrInside, isPathStrictlyInside, remembered, resolveRealOrParent } from './paths.ts';
+import { isPathAtOrInside, isPathStrictlyInside, realPath, remembered, resolveRealOrParent } from './paths.ts';
 import { changeIn } from './worktree-check.ts';
 
 /** A Git folder outside of the folders a command is shown. */
@@ -231,7 +231,7 @@ export function hooksPathOf(own: string, top: string): string | null {
 /** The folder whose files a submodule's Git folder keeps, as its settings say. */
 function filesOfSubmodule(own: string): string | null {
   const value = coreSetting(own, 'worktree');
-  return value === null ? null : realpathSync(resolve(own, value));
+  return value === null ? null : realPath(resolve(own, value));
 }
 
 /** The folder a Git folder belongs to, if its settings name one, as the ones of a submodule do. */
@@ -246,9 +246,9 @@ export function folderOfGitFolder(own: string): string | null {
 /** Whether the `.git` in this folder is this Git folder, or leads to it. */
 function leadsTo(folder: string, own: string): boolean {
   const pointer = join(folder, '.git');
-  if (statSync(pointer).isDirectory()) return realpathSync(pointer) === own;
+  if (statSync(pointer).isDirectory()) return realPath(pointer) === own;
   const target = /^gitdir: (.+)$/.exec(smallFile(pointer) ?? '')?.[1];
-  return target !== undefined && realpathSync(resolve(folder, target)) === own;
+  return target !== undefined && realPath(resolve(folder, target)) === own;
 }
 
 /**
@@ -266,10 +266,10 @@ export function isOwnWorktreeSetting(setting: {
 }): boolean {
   const { file, named, opened } = setting;
   try {
-    const own = realpathSync(dirname(file));
-    const isOfOther = opened.commonDir !== undefined && own === realpathSync(opened.commonDir) && own !== realpathSync(opened.gitDir)
+    const own = realPath(dirname(file));
+    const isOfOther = opened.commonDir !== undefined && own === realPath(opened.commonDir) && own !== realPath(opened.gitDir)
       && !(setting.separateSettings && basename(file) === 'config');
-    if (!isOfOther) return realpathSync(named) === realpathSync(opened.worktreeRoot);
+    if (!isOfOther) return realPath(named) === realPath(opened.worktreeRoot);
     // It is about the submodule this worktree was made from, and Git passes over it here.
     if (existsSync(join(named, '.git'))) return leadsTo(named, own);
     // The files of the submodule have been taken away meanwhile.
@@ -322,22 +322,22 @@ function repositoryAt(top: string, mayFollow: (own: string) => boolean): Reposit
     const found = statSync(pointer, { throwIfNoEntry: false });
     if (!found) return undefined; // A link to nothing
     if (found.isDirectory()) {
-      const own = realpathSync(pointer);
+      const own = realPath(pointer);
       if (!isPathAtOrInside(own, top)) return null;
       if (!isGitDir(own)) return undefined;
       return isGitFolder(own) ? { project: own, own } : null;
     }
     const target = /^gitdir: (.+)$/.exec(smallFile(pointer) ?? '')?.[1];
     if (!target) return null;
-    const own = realpathSync(resolve(top, target));
+    const own = realPath(resolve(top, target));
     if (basename(dirname(own)) === 'worktrees' && existsSync(join(own, 'gitdir'))) {
       const project = dirname(dirname(own));
       const back = smallFile(join(own, 'gitdir'));
-      return back && realpathSync(resolve(own, back)) === realpathSync(pointer) && isGitFolder(project) ? { project, own } : null;
+      return back && realPath(resolve(own, back)) === realPath(pointer) && isGitFolder(project) ? { project, own } : null;
     }
     if (!isGitFolder(own)) return null;
     const files = filesOfSubmodule(own);
-    if (files !== null) return files === realpathSync(top) ? { project: own, own } : null;
+    if (files !== null) return files === realPath(top) ? { project: own, own } : null;
     return !isOfOtherFiles(own) && mayFollow(own) ? { project: own, own, pointer } : null;
   } catch {
     return null;

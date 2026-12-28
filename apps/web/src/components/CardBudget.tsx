@@ -14,7 +14,7 @@ export function CardBudget({ client, changes, profileId, label, onClose }: {
   readonly onClose: () => void;
 }) {
   const [spent, setSpent] = useState<CardSpending>();
-  const { list: purchases, reading, load } = useListReading<CardPurchase>(client, client !== null, changes, async (call, page) => {
+  const { list: purchases, reading, load } = useListReading<CardPurchase, CardSpending>(client, client !== null, changes, async (call, page) => {
     const read = await readCardPurchases(call, profileId, page);
     setSpent(read.about);
     return read;

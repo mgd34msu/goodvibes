@@ -73,6 +73,8 @@ function isRunning(pid: number): boolean {
 
 /** The places that are cleared as soon as GoodVibes has ended, however that happens. */
 const seenTo = new Set<string>();
+/** What the names of all its stores begin with. One in a container can have the same process number. */
+const own = `${process.pid}-${Date.now()}`;
 let made = 0;
 
 /**
@@ -95,7 +97,7 @@ export function makeStore(place: string, lock: Lock): { readonly at: string; rea
       const pid = /^(\d+)-\d+$/.exec(name)?.[1];
       if (pid && !isRunning(Number(pid)) && isLeft(join(place, name), lock)) void rm(join(place, name), { recursive: true, force: true }).catch(() => {});
     }
-    const at = join(place, `${process.pid}-${Date.now()}${made += 1}`);
+    const at = join(place, `${own}${made += 1}`);
     // The last command there may just be taking the place away.
     mkdirSync(at, { recursive: true, mode: 0o700 });
     const fd = openSync(at, constants.O_RDONLY | constants.O_DIRECTORY);
@@ -104,7 +106,7 @@ export function makeStore(place: string, lock: Lock): { readonly at: string; rea
     writeFileSync(join(at, '.gitignore'), '*\n');
     if (!seenTo.has(place)) {
       seenTo.add(place);
-      startForAfterEnd(['sh', '-c', 'cat > /dev/null; rm -rf "$1/$2"-*; rmdir "$1"', 'sh', place, String(process.pid)]);
+      startForAfterEnd(['sh', '-c', 'cat > /dev/null; rm -rf "$1/$2"*; rmdir "$1"', 'sh', place, own]);
     }
     return {
       at,

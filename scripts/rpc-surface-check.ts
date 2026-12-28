@@ -583,7 +583,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'power.status': 'ui',
   'power.workSignal.set': 'ui',
   'preview.here': 'ui',
-  'preview.list': 'agent',
+  'preview.list': 'ui',
   'preview.open': 'ui',
   'preview.place': 'ui',
   'preview.register': 'agent',

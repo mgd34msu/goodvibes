@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { detectBubblewrapPath } from './backends.ts';
 import { isPathStrictlyInside, isV4GoodVibesWorktreePath, listStandInRoots } from './paths.ts';
-import { isProcessRunning, processName } from './process-start.ts';
+import { isProcessRunning, processName, serviceName } from './process-start.ts';
 import { removeSessionFolder, removeWithContents, sessionFolder } from './session-folder.ts';
 import { untilSandboxIsKnown } from './spawn.ts';
 
@@ -11,10 +11,6 @@ import { untilSandboxIsKnown } from './spawn.ts';
 const temporaryPlace = (folder: string): [name: string, dataDir: string] => [join(basename(dirname(folder)), basename(folder)), dirname(dirname(folder))];
 /** In the private folder: which process Git is. */
 const GIT_NOTE = 'git';
-
-let ownName: string | undefined;
-/** What the names of this process' own folders begin with, see `isProcessRunning`. */
-export const serviceName = (): string => (ownName ??= processName(process.pid) ?? `${process.pid}-0`);
 
 /** The folders of the runs of Git there are now, and the ones that are being deleted. */
 const inUse = new Set<string>();

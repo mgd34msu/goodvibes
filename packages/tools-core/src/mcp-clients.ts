@@ -351,7 +351,10 @@ async function handleServerInitiatedRequest(
   }
 }
 
-/** A server without a call that says nothing for this long hangs, and is started again. */
+/**
+ * A server without a call that says nothing for this long hangs, and is started again. So is one at an address that
+ * leaves a question of its start unanswered for this long: there a new try costs nothing, and nothing is lost by it.
+ */
 const HUNG_AFTER_MS = 5 * 60_000;
 
 /** So often a server that is silent during a call is asked whether it is still there. Its call goes on either way. */
@@ -510,11 +513,18 @@ abstract class McpClientBase {
     this.config.onEnded?.(why);
   }
 
-  /** A request that is no call. While it waits, a silent server is asked for a sign of life, and ends when it gives none. */
+  /**
+   * A request that is no call. While it waits, a silent server is asked for a sign of life, and ends when it gives none.
+   * One that is still starting can't be asked anything else.
+   */
   protected async whileItLives(answer: Promise<unknown>): Promise<unknown> {
     const since = Date.now();
     const watch = setInterval(() => {
-      if (Date.now() - Math.max(since, this.lastAnswerAt) >= ASK_DURING_CALL_MS) this.noticeSilence();
+      if (this.isUp) {
+        if (Date.now() - Math.max(since, this.lastAnswerAt) >= ASK_DURING_CALL_MS) this.noticeSilence();
+      } else if (this.riskClass === 'network' && Date.now() - since >= HUNG_AFTER_MS - 1_000) {
+        this.reportEnd(notAnsweredText(HUNG_AFTER_MS));
+      }
     }, ASK_DURING_CALL_MS);
     unrefTimer(watch);
     try {
@@ -1403,6 +1413,42 @@ export class McpHttpSseClient extends McpClientBase {
     this.sseAbort?.abort();
     const abort = new AbortController();
     this.sseAbort = abort;
+    const begun = Date.now();
+    let limit: ReturnType<typeof setTimeout> | undefined;
+    const hangs = new Promise<never>((_resolve, reject) => {
+      limit = setTimeout(() => reject(new Error(this.lastAnswerAt >= begun
+        ? `What is at the address of the MCP server "${this.config.id}" doesn't answer as an MCP server. Check the address.`
+        : `MCP server "${this.config.id}" is not running: ${notAnsweredText(HUNG_AFTER_MS)}`)), HUNG_AFTER_MS);
+      unrefTimer(limit);
+    });
+    try {
+      const { url, advertised } = await Promise.race([this.openStream(raw, abort), hangs]).finally(() => clearTimeout(limit));
+      if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
+        throw new Error(`MCP server "${this.config.id}" stopped during start`);
+      }
+      const validatedEndpoint = await validateSseEndpointUrl(url, advertised, this.fetchImpl !== fetch, this.config.dnsLookupFn);
+      if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
+        throw new Error(`MCP server "${this.config.id}" stopped during start`);
+      }
+      this.messageEndpoint = validatedEndpoint;
+
+      this.noteAbilities(await this.request('initialize', {
+        protocolVersion: '2024-11-05',
+        clientInfo: CLIENT_INFO,
+        capabilities: clientCapabilities(this.config),
+      }));
+      if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
+        throw new Error(`MCP server "${this.config.id}" stopped during start`);
+      }
+      await this.whileItLives(this.notify('notifications/initialized', {}));
+    } catch (err) {
+      await this.stop();
+      throw err;
+    }
+  }
+
+  /** Opens the stream of the server and waits until it says there where it wants its messages. */
+  private async openStream(raw: string, abort: AbortController): Promise<{ readonly url: string; readonly advertised: string }> {
     const sseDest = await resolveSafeServiceDestination(raw, `the address of the MCP server "${this.config.id}"`, {
       allowQuery: true,
       preserveTrailingSlash: true,
@@ -1456,60 +1502,36 @@ export class McpHttpSseClient extends McpClientBase {
       await cancelResponseBody(resp);
       throw new Error(`MCP server "${this.config.id}" stopped during start`);
     }
-    try {
-      const endpointReady = new Promise<string>((resolve, reject) => {
-        let settled = false;
-        const finishResolve = (ep: string): void => {
-          if (settled) return;
-          settled = true;
-          abort.signal.removeEventListener('abort', onAbort);
-          resolve(ep);
-        };
-        const finishReject = (err: Error): void => {
-          if (settled) return;
-          settled = true;
-          abort.signal.removeEventListener('abort', onAbort);
-          reject(err);
-        };
-        const onAbort = (): void => {
-          finishReject(new Error(`MCP server "${this.config.id}" stopped during start`));
-        };
-        if (abort.signal.aborted) {
-          onAbort();
-          return;
-        }
-        abort.signal.addEventListener('abort', onAbort, { once: true });
-        void this.consumeSse(
-          resp.body!,
-          abort,
-          finishResolve,
-          finishReject,
-        );
-      });
-
-      const advertised = await endpointReady;
-      if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
-        throw new Error(`MCP server "${this.config.id}" stopped during start`);
+    const advertised = await new Promise<string>((resolve, reject) => {
+      let settled = false;
+      const finishResolve = (ep: string): void => {
+        if (settled) return;
+        settled = true;
+        abort.signal.removeEventListener('abort', onAbort);
+        resolve(ep);
+      };
+      const finishReject = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        abort.signal.removeEventListener('abort', onAbort);
+        reject(err);
+      };
+      const onAbort = (): void => {
+        finishReject(new Error(`MCP server "${this.config.id}" stopped during start`));
+      };
+      if (abort.signal.aborted) {
+        onAbort();
+        return;
       }
-      const validatedEndpoint = await validateSseEndpointUrl(url, advertised, this.fetchImpl !== fetch, this.config.dnsLookupFn);
-      if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
-        throw new Error(`MCP server "${this.config.id}" stopped during start`);
-      }
-      this.messageEndpoint = validatedEndpoint;
-
-      this.noteAbilities(await this.request('initialize', {
-        protocolVersion: '2024-11-05',
-        clientInfo: CLIENT_INFO,
-        capabilities: clientCapabilities(this.config),
-      }));
-      if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
-        throw new Error(`MCP server "${this.config.id}" stopped during start`);
-      }
-      await this.notify('notifications/initialized', {});
-    } catch (err) {
-      await this.stop();
-      throw err;
-    }
+      abort.signal.addEventListener('abort', onAbort, { once: true });
+      void this.consumeSse(
+        resp.body!,
+        abort,
+        finishResolve,
+        finishReject,
+      );
+    });
+    return { url, advertised };
   }
 
   private async consumeSse(

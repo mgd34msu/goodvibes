@@ -1853,7 +1853,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       handleChannelInbound: (msg) => channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: false }),
       connectAndPersistMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       whenMcpServerIsUp: async (id, stop) => mcpManager.whenMcpServerIsUp(id, stop),
-      whenMcpServerRunsAgain: async (id, signal) => mcpManager.whenMcpServerRunsAgain(id, signal),
       reconnectMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       signOutOfMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       useMcpServer: async (id, work, options) => mcpManager.useMcpServer(id, work, options),

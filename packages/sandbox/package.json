@@ -15,6 +15,10 @@
       "types": "./src/in-thread.ts",
       "default": "./src/in-thread.ts"
     },
+    "./pace": {
+      "types": "./src/pace.ts",
+      "default": "./src/pace.ts"
+    },
     "./program-end": {
       "types": "./src/program-end.ts",
       "default": "./src/program-end.ts"

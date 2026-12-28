@@ -1,5 +1,5 @@
-import { StoppedCallError, waitingWork, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { endSignals } from '@goodvibes/sandbox/program-end';
+import { isOnlyNotWaited, StoppedCallError, waitingWork, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { endAsInterrupted, endSignals } from '@goodvibes/sandbox/program-end';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 
 type WaitingClient = Pick<GoodVibesClient, 'getState' | 'subscribeState' | 'stopCall'>;
@@ -7,6 +7,9 @@ type WaitingClient = Pick<GoodVibesClient, 'getState' | 'subscribeState' | 'stop
 /** What is written when a command didn't get to its end. One that the person stopped has not failed. */
 export const failureText = (err: unknown): string =>
   stripAllAnsi(err instanceof StoppedCallError ? err.message : whyNotDone('Error', err));
+
+/** The person ended the call or the waiting for it, so that it says nothing about what was asked. */
+export const wasStopped = (err: unknown): boolean => err instanceof StoppedCallError || isOnlyNotWaited(err);
 
 /** Ends all calls that take long. False when there is none. */
 export function stopWaiting(client: WaitingClient): boolean {
@@ -53,12 +56,16 @@ export function noteWaiting(client: WaitingClient, write: (text: string) => void
   });
 }
 
-const LONG_MS = 1_000;
+/** After so long it is said what is waited for. */
+export const LONG_MS = 1_000;
 
 /** For what a command does itself, without the service, and ends by itself. Ctrl+C stops it, and `onLong` says so when it takes a moment. */
 export async function doStoppably<T>(work: (stop: AbortSignal) => Promise<T>, onLong: () => void): Promise<T> {
   const stopped = new AbortController();
-  const stop = (): void => stopped.abort(new StoppedCallError());
+  const stop = (signal: NodeJS.Signals): void => {
+    if (signal === 'SIGINT') endAsInterrupted();
+    stopped.abort(new StoppedCallError());
+  };
   const signals = endSignals();
   const timer = setTimeout(onLong, LONG_MS);
   for (const name of signals) process.once(name, stop);
@@ -68,22 +75,4 @@ export async function doStoppably<T>(work: (stop: AbortSignal) => Promise<T>, on
     clearTimeout(timer);
     for (const name of signals) process.off(name, stop);
   }
-}
-
-/** The same for a command that ends by itself, which Ctrl+C would end otherwise without telling GoodVibes. */
-export function noteWaitingCommand(client: WaitingClient, write: (text: string) => void): void {
-  const onStop = (): void => {
-    stopWaiting(client);
-    // What the command fails with is that it was stopped
-    process.exitCode = 130;
-  };
-  let listens = false;
-  noteWaiting(client, write);
-  client.subscribeState(({ waitingCalls }) => {
-    if (listens === (waitingCalls !== undefined)) return;
-    listens = !listens;
-    // Once, so that a second Ctrl+C always ends the command
-    if (listens) process.once('SIGINT', onStop);
-    else process.off('SIGINT', onStop);
-  });
 }

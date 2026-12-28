@@ -19,6 +19,7 @@ import { pluginLineIn } from './plugin-ui-events.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 import { sanitizeDisplayText, StreamingAnsiStripper, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { filesNotice, type NamedInMessage } from './tui-helpers.ts';
+import { wasStopped } from './waiting-note.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
 import { endSignals } from '@goodvibes/sandbox/program-end';
@@ -388,7 +389,10 @@ export async function reconcileHeadlessIntakeResume(input: {
     const detail = await client.call<{
       session?: SessionRecord;
       messages?: Array<{ role: string; content: string; turnId?: string; deliveryState?: string }>;
-    }>('session.detail', { sessionId: resumedIntakeRecord.sessionId }).catch(() => null);
+    }>('session.detail', { sessionId: resumedIntakeRecord.sessionId }).catch((err: unknown) => {
+      if (wasStopped(err)) throw err;
+      return null;
+    });
     if (
       detail?.session
       && (detail.session.status === 'running' || detail.session.status === 'waiting_approval' || Boolean(detail.session.activeTurnId))

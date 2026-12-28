@@ -169,9 +169,10 @@ export async function callUntilAnswered(
   let work: WorkSeen = 'not known';
   /** The person stopped the call, and the service was told. How the call ends then is still waited for. */
   let isStopping = false;
+  let isListed = false;
   const askToStop = async (): Promise<void> => {
     isStopping = true;
-    showWaiting(work);
+    if (isListed) showWaiting(work);
     const answer = await callUntilAnswered(line, 'calls.stop', { callId }, { signal, isShown: true }, true).catch(() => undefined) as { readonly stopped?: unknown } | undefined;
     if (answer?.stopped !== false) return;
     // It came too late: what was asked for is being done, and the answer says so.
@@ -196,6 +197,7 @@ export async function callUntilAnswered(
   const showWaiting = (seen: WorkSeen): void => {
     work = seen;
     if (options.isShown) return;
+    isListed = true;
     const canStop = seen === 'can stop' && !isStopping;
     line.onWaiting({ callId, method, since, canStop }, () => {
       if (!canStop) return stopWaiting();
@@ -267,6 +269,21 @@ export async function callUntilAnswered(
         question = { ...question, waitMs: Math.floor(lastedMs / 2) };
       }
     }
+  };
+
+  /** Nobody wants to wait for another one. */
+  let isLastConnection = false;
+  /** `onBegun` says what it does. */
+  const end = async (): Promise<boolean> => {
+    if (wasSent && !isStopping && work !== 'goes on' && line.connection() !== null) {
+      isLastConnection = true;
+      await askToStop();
+      if (isStopping) return true;
+      const fate = await ask({ ...question, waitMs: 0 }).catch(() => undefined);
+      if (fate && fate.state !== 'running') return false;
+    }
+    stopWaiting();
+    return true;
   };
 
   /** Makes the request, and asks after it for as long as its answer isn't there. */
@@ -380,6 +397,7 @@ export async function callUntilAnswered(
     else stop(reason);
   };
   options.signal?.addEventListener('abort', onCallerStop, { once: true });
+  options.onBegun?.(end);
   const { timeoutMs = 0 } = options;
   const bound = timeoutMs > 0
     ? setTimeout(() => stop(new DOMException(`RPC "${method}" timed out after ${timeoutMs}ms`, 'TimeoutError')), timeoutMs)
@@ -401,6 +419,10 @@ export async function callUntilAnswered(
         if (isRefused(err)) throw err;
         // Without a connection it has not left. Only a call that may wait for one does so.
         if (connection === null && !repeatable && !canGoOn(params, callId)) throw err;
+        if (isLastConnection) {
+          stopWaiting();
+          throw signal.reason;
+        }
         const settled = await settle(connection, err);
         if (settled) return settled.result;
       }

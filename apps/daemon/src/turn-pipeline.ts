@@ -92,6 +92,7 @@ import {
   writeSessionCeiling,
 } from './auth-principals.ts';
 import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
+import { replyAsAsked } from './asked-program-reply.ts';
 import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
 import { isReadOnlySession } from './command-folder.ts';
 import type { CallsOfTurn } from './calls-to-servers.ts';
@@ -2725,10 +2726,15 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           };
           if (lost.length > 0) leaveOut(lost, 'does not have');
           for (const note of [...notesOnChanges(), ...tools.notes.splice(0)]) sayNote(`files-${ctx.turnId}-${++notesOnFiles}`, note);
+          const wanted = driver.id === 'native' ? undefined : daemon.askedReplies.get(ctx.userMessageId);
+          // What one of its own commands says has a form of its own.
+          const asked = wanted && isOwnCommand ? { ...wanted, wishes: { ...wanted.wishes, form: undefined } } : wanted;
           const runDriverTurn = () =>
             (isHeld && dSession.showOwnTurn
               ? dSession.showOwnTurn(turnCallbacks, ctx.signal)
-              : dSession.sendTurn(turnPrompt, turnCallbacks, ctx.signal)
+              : asked
+                ? replyAsAsked(asked, turnPrompt, turnCallbacks, ctx.signal, (...turn) => dSession.sendTurn(...turn))
+                : dSession.sendTurn(turnPrompt, turnCallbacks, ctx.signal)
             ).then(
               (ended) => {
                 endRetry('done');

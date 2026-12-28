@@ -223,7 +223,7 @@ export {
 } from './wire-shared.ts';
 export { withoutStopped } from './answer-end.ts';
 export { answerFormOf, type AnswerForm } from './answer-form.ts';
-export type { AskedAnswer, AskedReply, ReplyWishes } from './reply-wishes.ts';
+export { answerAs, askForForm, MAX_FORM_REPAIRS, WishKeeper, type AskedAnswer, type AskedReply, type ReplyWishes } from './reply-wishes.ts';
 export { askedLevel, type AskedLevel } from './listed-thinking.ts';
 export { resolveAnthropicReasoningParams } from './wire-anthropic.ts';
 export { resolveGeminiThinkingConfig } from './wire-gemini.ts';

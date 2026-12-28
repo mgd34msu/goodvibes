@@ -35,6 +35,7 @@ import {
   type ServiceStart,
 } from '@goodvibes/daemon';
 import type { AgentDriver } from '@goodvibes/driver-core';
+import { readConnectionFile } from '@goodvibes/driver-native';
 import { claimIn, EventSink, homeHolder, HomeLockBusyError, whyItWaits, type HomeOwnerClaim } from '@goodvibes/kernel';
 import {
   loadManagedPolicy,
@@ -1131,8 +1132,30 @@ const SSH_CLIENT_READONLY_FILES = [
   'gate-calibration.json',
 ] as const;
 
+const CONNECTIONS_FILE = 'providers.json';
 /** What the person wrote about models: connections, and how much a model takes. These may be links to another place. */
-const SSH_CLIENT_MODEL_FILES = ['providers.json', 'context-window-overrides.json'] as const;
+const SSH_CLIENT_MODEL_FILES = [CONNECTIONS_FILE, 'context-window-overrides.json'] as const;
+
+/** Those files, and why some can't be read. */
+function readModelFiles(dataDir: string): { readonly found: ReadonlyMap<string, Uint8Array>; readonly problems: readonly string[] } {
+  const found = new Map<string, Uint8Array>();
+  const problems: string[] = [];
+  for (const filename of SSH_CLIENT_MODEL_FILES) {
+    const path = join(dataDir, filename);
+    if (!existsSync(path)) continue;
+    try {
+      const problem = filename === CONNECTIONS_FILE ? readConnectionFile(path).problem : undefined;
+      if (problem === undefined) found.set(filename, readFileSync(path));
+      else problems.push(problem);
+    } catch (err) {
+      problems.push(`${path} can't be read: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return { found, problems };
+}
+
+/** What a session with `--ssh` goes without, as it can't be read on this computer. */
+export const modelFilesProblems = (dataDir: string): readonly string[] => readModelFiles(dataDir).problems;
 
 interface ReadOnlyBootstrapSnapshot {
   readonly settings: ReadonlyArray<{ readonly key: string; readonly value: unknown }>;
@@ -1253,10 +1276,7 @@ function copyReadOnlySshClientFiles(sourceDataDir: string, targetDataDir: string
       // Best-effort copy for non-policy files
     }
   }
-  for (const filename of SSH_CLIENT_MODEL_FILES) {
-    const src = join(sourceDataDir, filename);
-    if (existsSync(src)) writeFileSync(join(targetDataDir, filename), readFileSync(src), { mode: 0o600 });
-  }
+  for (const [filename, bytes] of readModelFiles(sourceDataDir).found) writeFileSync(join(targetDataDir, filename), bytes, { mode: 0o600 });
 }
 
 /**

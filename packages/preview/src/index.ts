@@ -185,7 +185,6 @@ export const COMMON_DEV_PORTS: ReadonlySet<number> = new Set([
   9000, 9090,
 ]);
 
-const DEFAULT_MAX_PREVIEW_TARGETS = 64;
 export const MAX_PREVIEW_URL_LENGTH = 2048;
 export const MAX_PREVIEW_TITLE_LENGTH = 200;
 export const MAX_PREVIEW_PROJECT_ID_LENGTH = 128;
@@ -200,7 +199,6 @@ export interface PreviewScanOptions {
 }
 
 export interface PreviewRegistryOptions {
-  readonly maxTargets?: number | undefined;
   /** Where GoodVibes itself listens. That is never a preview. */
   readonly isOwnPort?: ((port: number) => boolean) | undefined;
   /** Optional DNS lookup function passed through to `@goodvibes/sandbox` destination validation. */
@@ -211,7 +209,6 @@ export interface PreviewRegistryOptions {
 
 export class PreviewRegistry {
   private readonly targets = new Map<string, PreviewTargetRecord>();
-  private readonly maxTargets: number;
   private readonly isOwnPort: (port: number) => boolean;
   private readonly dnsLookupFn: DnsLookupFn | undefined;
   private readonly readListeners: typeof listenersHere;
@@ -221,7 +218,6 @@ export class PreviewRegistry {
     private readonly emitEvent?: (event: SessionEvent) => void,
     options?: PreviewRegistryOptions,
   ) {
-    this.maxTargets = Math.max(1, options?.maxTargets ?? DEFAULT_MAX_PREVIEW_TARGETS);
     this.isOwnPort = options?.isOwnPort ?? (() => false);
     this.dnsLookupFn = options?.dnsLookupFn;
     this.readListeners = options?.readListeners ?? listenersHere;
@@ -327,9 +323,6 @@ export class PreviewRegistry {
 
     // One that was found takes its new name and path from here, and stays when it ends like every registered one.
     if (existing) this.targets.delete(existing.id);
-    if (this.targets.size >= this.maxTargets) {
-      throw new Error(`Maximum preview targets (${this.maxTargets}) reached; remove an existing preview first.`);
-    }
     const id = `prev_${randomUUID().slice(0, 8)}`;
     const record: PreviewTargetRecord = {
       id,
@@ -420,7 +413,7 @@ export class PreviewRegistry {
     for (const [port, host] of detected.entries()) {
       const existing = existingByPort.get(port);
       const nextUrl = `http://${host}:${port}`;
-      if (!existing && this.targets.size < this.maxTargets) {
+      if (!existing) {
         const record: PreviewTargetRecord = {
           id: `prev_port_${port}`,
           projectId,
@@ -432,7 +425,7 @@ export class PreviewRegistry {
         };
         this.targets.set(record.id, record);
         changed = true;
-      } else if (existing && isFoundByPort(existing) && existing.url !== nextUrl) {
+      } else if (isFoundByPort(existing) && existing.url !== nextUrl) {
         this.targets.set(existing.id, {
           ...existing,
           url: nextUrl,

@@ -34,7 +34,7 @@ import {
   nextPageQuery,
   pageQuery,
   placeOfSshRemote,
-  readBoundedJsonStrict,
+  readNeededJson,
   reasonGiven,
   requestFromService,
   resolveSafePublicDestination,
@@ -613,7 +613,7 @@ export class GitHubForgeService {
 
   private async requestJsonWithHeaders<T>(
     path: string | ((access: GitHubAccess) => string),
-    init: { readonly method?: string | undefined; readonly body?: string | undefined },
+    init: { readonly method?: string | undefined; readonly body?: string | undefined; readonly onlyReads?: boolean | undefined },
     maxBytes = MAX_GITHUB_RESPONSE_BYTES,
   ): Promise<{ readonly data: T; readonly headers: Headers }> {
     const access = this.access();
@@ -636,10 +636,10 @@ export class GitHubForgeService {
         const refusal = await refusalOf(resp, token);
         throw token === undefined ? this.withoutToken(refusal) : refusal;
       }
-      const data = (await readBoundedJsonStrict(resp, maxBytes, 'GitHub')) as T;
+      const data = (await readNeededJson(resp, maxBytes, 'GitHub')) as T;
       return { data, headers: resp.headers };
     } catch (err) {
-      if (init.method !== 'POST' || err instanceof RefusedError) throw err;
+      if (init.method !== 'POST' || init.onlyReads || err instanceof RefusedError) throw err;
       throw new Error(whyServiceFailed(err, true), { cause: err });
     }
   }
@@ -917,7 +917,7 @@ export class GitHubForgeService {
     const parts = Array.from({ length: Math.ceil(branches.length / BRANCHES_AT_ONCE) }, (_, at) => branches.slice(at * BRANCHES_AT_ONCE, (at + 1) * BRANCHES_AT_ONCE));
     const found = await Promise.all(parts.map(async (part) => {
       const body = questionForMarks(safeSlug(owner, 'owner'), safeSlug(repo, 'repo'), part);
-      const { data: answer, headers } = await this.requestJsonWithHeaders<AnswerForMarks>(questionAddress, { method: 'POST', body })
+      const { data: answer, headers } = await this.requestJsonWithHeaders<AnswerForMarks>(questionAddress, { method: 'POST', body, onlyReads: true })
         .catch((err: unknown) => {
           if (err instanceof GitHubForbiddenError) this.withoutMarks.add(asker);
           throw err;

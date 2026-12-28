@@ -1721,7 +1721,7 @@ export function registerProviderRpcs(
                   { status: 409, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
                 );
               }
-              secrets.setAll({ OPENAI_CODEX_ACCESS_TOKEN: bundle.accessToken, OPENAI_CODEX_REFRESH_TOKEN: bundle.refreshToken || null });
+              await secrets.following(() => secrets.setAll({ OPENAI_CODEX_ACCESS_TOKEN: bundle.accessToken, OPENAI_CODEX_REFRESH_TOKEN: bundle.refreshToken || null }));
               nativeDriver?.providerHealth.clearProvider('openai-codex');
               rec.status = 'authorized';
               rec.completedAt = Date.now();

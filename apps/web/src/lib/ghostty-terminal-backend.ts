@@ -1,3 +1,4 @@
+import { keyLetter } from './shortcut-registry.ts';
 import type {
   GhosttyWasmRuntime,
   TerminalBackend,
@@ -71,11 +72,9 @@ export function encodeKeyboardEventToVt(ev: KeyboardEvent): string | null {
   if (ev.metaKey) return null;
   // Allow Shift+Tab to move keyboard focus out of the terminal canvas (WCAG no-keyboard-trap)
   if (ev.key === 'Tab' && ev.shiftKey) return null;
-  if (ev.ctrlKey && !ev.altKey && ev.key.length === 1) {
-    const code = ev.key.toUpperCase().charCodeAt(0);
-    if (code >= 65 && code <= 90) {
-      return String.fromCharCode(code - 64);
-    }
+  if (ev.ctrlKey && !ev.altKey) {
+    const letter = keyLetter(ev);
+    if (/^[a-z]$/.test(letter)) return String.fromCharCode(letter.charCodeAt(0) - 96);
   }
   switch (ev.key) {
     case 'Enter':

@@ -89,6 +89,8 @@ export const MODAL_MARK_INSET = 2;
 export const INSET_PAD_X = 2;
 const HINT_GAP = 3;
 const HINT_RIGHT_RESERVE = 14;
+/** With fewer rows than these, a window has no room for empty ones. */
+const LOW_SCREEN_ROWS = 14;
 
 function parseHex(hex: string): [number, number, number] {
   const clean = hex.startsWith('#') ? hex.slice(1) : hex;
@@ -546,15 +548,18 @@ export function computeModalFrameLayout(
   const { w, h } = geometry;
   const l = Math.min(MODAL_PAD_X, Math.max(1, Math.floor((w - 6) / 2)));
   const r = Math.max(l, w - l - 1);
-  const titleRow = 2;
+  // In a low terminal the rows that are empty otherwise, and all but the first hints, give way to what the window shows.
+  const isLow = clampTerminalDimension(screenH, 1) < LOW_SCREEN_ROWS;
+  const titleRow = isLow ? 1 : 2;
   const hints = options.hints ?? [];
   const innerW = Math.max(0, r - l + 1);
-  const hintBudget = innerW >= 60 ? innerW - HINT_RIGHT_RESERVE : innerW;
-  const hintRows = hints.length > 0 ? layoutHintRows(hints, Math.max(10, hintBudget), options.mostHintRows ?? (h >= 14 ? 3 : 2)) : [];
-  const lastHintRow = h - 1;
+  const hintBudget = isLow || innerW >= 60 ? innerW - HINT_RIGHT_RESERVE : innerW;
+  const mostHintRows = isLow ? (h >= 10 ? 2 : 1) : options.mostHintRows ?? (h >= 14 ? 3 : 2);
+  const hintRows = hints.length > 0 ? layoutHintRows(hints, Math.max(10, hintBudget), mostHintRows) : [];
+  const lastHintRow = isLow ? h : h - 1;
   const hintTop = hintRows.length > 0 ? Math.max(titleRow + 1, lastHintRow - hintRows.length + 1) : lastHintRow;
-  const bottom = Math.min(lastHintRow, hintRows.length > 0 ? hintTop - 2 : lastHintRow);
-  const top = titleRow + 2;
+  const bottom = Math.min(lastHintRow, hintRows.length > 0 ? hintTop - (isLow ? 1 : 2) : lastHintRow);
+  const top = titleRow + (isLow ? 1 : 2);
   const canvasHeight = h + 2;
   const innerWidth = Math.max(0, Math.min(w - l, r - l + 1));
   const bodyHeight = Math.max(0, Math.min(canvasHeight - 1 - top, bottom - top + 1));
@@ -579,6 +584,24 @@ export const titleRoom = ({ l, r }: Pick<ModalFrameLayout, 'l' | 'r'>, options: 
   Math.max(1, r - escWidth(options) - l - 2)
 );
 
+/** So much of the last part of a heading is shown before the parts in front of it get more than their first letters. */
+const LAST_PART_WIDTH = 40;
+const CUT_PART_WIDTH = 4;
+
+/** The parts of a heading as they fit. The last one says where one is, so the ones in front of it are cut first, and then left out. */
+function headingParts(parts: readonly string[], room: number): readonly string[] {
+  const widths = parts.map(getDisplayWidth);
+  const last = widths.length - 1;
+  let over = widths.reduce((sum, width, at) => sum + (at === last ? Math.min(width, LAST_PART_WIDTH) : width + 3), 0) - room;
+  const cutParts = parts.map((part, at) => {
+    const width = widths[at] ?? 0;
+    const cut = at === last ? 0 : Math.max(0, Math.min(over, width - CUT_PART_WIDTH));
+    over -= cut;
+    return cut === 0 ? part : clipText(part, width - cut);
+  });
+  return over > 0 ? parts.slice(-1) : cutParts;
+}
+
 export function beginModal(screenW: number, screenH: number, options: ModalOptions): ModalFrame {
   const t = resolveKitTokens(options.tokens, options.isLight);
   const layout = computeModalFrameLayout(screenW, screenH, options);
@@ -599,8 +622,9 @@ export function beginModal(screenW: number, screenH: number, options: ModalOptio
   const escW = escWidth(options);
   let tx = l;
   tx = canvas.gradFg(tx, titleRow, '✦', capFrom, capTo);
-  tx = canvas.put(tx + 1, titleRow, clipText(options.title, titleRoom(layout, options)), { fg: t.text, bold: true });
-  for (const crumb of options.crumbs ?? []) {
+  const [title = '', ...crumbs] = headingParts([options.title, ...(options.crumbs ?? [])], titleRoom(layout, options));
+  tx = canvas.put(tx + 1, titleRow, clipText(title, titleRoom(layout, options)), { fg: t.text, bold: true });
+  for (const crumb of crumbs) {
     if (tx + 4 > r - escW) break;
     canvas.put(tx + 1, titleRow, '›', { fg: t.textFaint });
     tx = canvas.put(tx + 3, titleRow, clipText(crumb, Math.max(1, r - escW - tx - 3)), { fg: t.textMuted });
@@ -646,7 +670,8 @@ export function finishModal(frame: ModalFrame): SurfaceLayer & { readonly hitTar
     const lastRow = frame.hintRows.length > 0 ? frame.hintTop + frame.hintRows.length - 1 : frame.hintTop;
     const fits = frame.hintRows.length === 0 || frame.r - width + 1 > lastEnd + 2;
     const targetRow = fits ? lastRow : Math.max(frame.top, frame.hintTop - 1);
-    if (targetRow > 0 && targetRow <= maxInteriorY) {
+    // In a low terminal there is no empty row above the hints, only the list.
+    if (targetRow > 0 && targetRow <= maxInteriorY && (fits || targetRow > frame.bottom)) {
       frame.canvas.right(frame.r, targetRow, rightText, { fg: t.textFaint });
     }
   }
@@ -819,11 +844,14 @@ export function drawRow(
     canvas.put(markX, y, row.mark, { fg: sel ? ink : (row.markFg ?? t.brand), bold: sel });
   }
 
+  const room = x1 - x0 + 1;
+  const labelW = row.spans?.length ? row.spans.reduce((sum, { text }) => sum + getDisplayWidth(text), 0) : getDisplayWidth(row.label ?? '');
+  // What stands at the right gets the room that the name leaves, or half of the row where both are long
   const right = row.typed
-    ? typedText(row.typed.text, Math.max(8, x1 - x0 - 1 - getDisplayWidth(row.label ?? '')), row.typed.cursor, '▏')
-    : row.right;
+    ? typedText(row.typed.text, Math.max(8, room - 2 - labelW), row.typed.cursor, '▏')
+    : row.right && clipText(row.right, Math.max(1, Math.floor(room / 2), room - 2 - labelW));
   const rightW = right ? getDisplayWidth(right) + 2 : 0;
-  const labelBudget = Math.max(4, x1 - x0 + 1 - rightW);
+  const labelBudget = Math.max(4, room - rightW);
   const baseFg = sel
     ? ink
     : row.danger
@@ -857,7 +885,7 @@ export function drawRow(
   }
 
   if (right) {
-    canvas.right(x1, y, clipText(right, Math.max(1, x1 - x0 + 1)), {
+    canvas.right(x1, y, clipText(right, Math.max(1, room)), {
       fg: sel ? ink : (row.rightFg ?? t.textFaint),
       bold: false,
     });
@@ -896,14 +924,22 @@ export function drawList(canvas: SurfaceCanvas, opts: KitList): KitListResult {
   let start = 0;
   if (opts.rows.length > capacity && selIdx >= 0) {
     start = Math.max(0, Math.min(opts.rows.length - capacity, selIdx - Math.floor(capacity / 2)));
-    // Keep preceding section header visible when selection sits immediately beneath it
-    if (start > 0 && opts.rows[start - 1]?.header !== undefined && selIdx === start) {
-      start -= 1;
-    }
   }
   const end = Math.min(opts.rows.length, start + capacity);
   let y = opts.top;
   let rendered = 0;
+  // The first row on the screen may belong to a group that begins further up: its heading stands there instead. With more than
+  // one row on the screen, the selected one is below it.
+  const heading = start > 0 && start < selIdx && opts.rows[start]?.header === undefined
+    ? opts.rows.findLast(({ header }, at) => at < start && header !== undefined)
+    : undefined;
+  if (heading) {
+    start += 1;
+    if (opts.rows[start]?.header === undefined) {
+      y += drawRow(canvas, y, heading, opts.x0, opts.x1);
+      rendered += 1;
+    }
+  }
   for (let i = start; i < end && y <= safeBottom; i += 1) {
     const used = drawRow(canvas, y, opts.rows[i]!, opts.x0, opts.x1);
     y += used;

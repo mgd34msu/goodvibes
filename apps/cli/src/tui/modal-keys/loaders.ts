@@ -23,6 +23,7 @@ import { runContained } from '@goodvibes/sandbox';
 import type { ResourceInspectorModalKind } from '../../commands.ts';
 import { isOnThisComputer } from '../../session-folder.ts';
 import { checkpointsOf } from '../../tree-and-checkpoints.ts';
+import { isByItself } from '../by-itself.ts';
 import type { TerminalEvent } from '../compositor.ts';
 import type { KeybindingsManager } from '../keybindings.ts';
 import {
@@ -223,20 +224,21 @@ export function callAutoEnableRpc<T>(
   return withModule(tui, moduleId, () => tui.client.call<T>(method, params));
 }
 
-/** Asks a module, and turns it on first when it is off. */
+/** Asks a module, and turns it on first when it is off and a person has opened or chosen something. */
 export async function withModule<T>(tui: TuiSessionState, moduleId: string, ask: () => Promise<T>): Promise<T> {
   if (tui.deps.sshActive) {
     throw new Error('This is about the computer here, and with --ssh you work on the other one only');
   }
-  try {
-    return await ask();
-  } catch (err) {
-    if (isUnknownMethod(err)) {
-      await tui.client.call('modules.setEnabled', { moduleId, enabled: true });
-      return ask();
-    }
-    throw err;
-  }
+  const open = tui.activeWorkspaceModal;
+  const screen = open?.kind === 'pages' ? open : undefined;
+  screen?.asks(moduleId);
+  const answer = await ask().catch(async (err: unknown) => {
+    if (!isUnknownMethod(err) || isByItself()) throw err;
+    await tui.client.call('modules.setEnabled', { moduleId, enabled: true });
+    return ask();
+  });
+  screen?.answeredBy(moduleId);
+  return answer;
 }
 
 /** The code the channel waits for, while it is on. */
@@ -375,10 +377,14 @@ export const MAIN_WORKTREE = 'main folder';
 
 export async function loadResourceInspector(tui: TuiSessionState, resourceKind: ResourceInspectorModalKind): Promise<ResourceInspectorList> {
   let problem: string | undefined;
+  let isOff = false;
   const list = await readResourceInspector(tui, resourceKind, (value) => (err) => {
     problem = whyNotLoaded(err);
+    // A person who opens the list has its module switched on.
+    isOff = isUnknownMethod(err) && isByItself();
     return value;
   });
+  if (isOff) return { ...list, items: [], subtitle: 'switched off', emptyMessage: `${problem} Ctrl+R switches it on.` };
   return problem === undefined ? list : { ...list, problem, subtitle: 'not loaded', emptyMessage: whyNotDone('This list could not be loaded', problem) };
 }
 
@@ -444,7 +450,7 @@ async function readResourceInspector(
       const project = projectFolder(tui);
       // Files come and go without a word. When this fails, so does the list, and that one says why.
       await callAutoEnableRpc(tui, 'mod-skills', 'skills.discover', { projectRoot: project }).catch(() => {});
-      const res = await callAutoEnableRpc<{
+      interface SkillList {
         skills?: Array<{
           id: string;
           project?: string;
@@ -455,7 +461,8 @@ async function readResourceInspector(
           problem?: string;
         }>;
         leftOut?: ReadonlyArray<{ path: string; why: string }>;
-      }>(tui, 'mod-skills', 'skills.list', { project }).catch(otherwise({ skills: [] }));
+      }
+      const res = await callAutoEnableRpc<SkillList>(tui, 'mod-skills', 'skills.list', { project }).catch(otherwise<SkillList>({ skills: [] }));
       const list = Array.isArray(res?.skills) ? res.skills : [];
       const notUsed = (res?.leftOut ?? []).map(({ path, why }): ResourceInspectorItem => ({
         id: `not-used:${path}`,

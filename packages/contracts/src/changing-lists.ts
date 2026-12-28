@@ -28,6 +28,10 @@ export const CHANGING_LISTS = [
   'linkedComputers',
   /** Those that are paired: one is added, gets another name, or is removed. */
   'devices',
+  /** One is made or removed, or ends with its device. Also when they are asked for. */
+  'passkeys',
+  /** The one this computer is reached through: which it is, how that stands, and the codes for it. */
+  'relay',
   /** The keys other programs reach GoodVibes with: one is made, gets another in its place, or is ended. */
   'accessKeys',
   /** The addresses of the user's own web server that GoodVibes may be opened at. */
@@ -48,6 +52,8 @@ export const CHANGING_LISTS = [
   'terminals',
   /** What a restart cut off, and what failed at every try: something is added, done again, or left as it is. */
   'undelivered',
+  /** The modules: one was switched on or off, by whichever app. Whatever a screen shows of it is read again. */
+  'modules',
 ] as const;
 
 export const ChangingListSchema = z.enum(CHANGING_LISTS);

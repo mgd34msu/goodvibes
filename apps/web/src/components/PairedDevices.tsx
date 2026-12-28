@@ -2,11 +2,11 @@
 import { useState } from 'react';
 import { Smartphone } from 'lucide-react';
 import {
-  aboutRemovingDevice, removeDevice, renameDevice, rightsLine, type GoodVibesClient, type PairedDevice, type ProgramRpcCall,
+  aboutRemovingDevice, readPairedDevices, removeDevice, renameDevice, rightsLine, type GoodVibesClient, type PairedDevice, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import { letMakePasskey, PASSKEY_WORDS } from '@goodvibes/client-runtime/own-keys';
 import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -25,10 +25,15 @@ const SMALL = { fontSize: 12 } as const;
 /** They are read when the screen opens, and again whenever one is paired, renamed or removed. */
 export function usePairedDevices(client: GoodVibesClient | null, isConnected: boolean, changes: number | undefined): PairedDeviceList {
   const [found, setFound] = useState<{ readonly devices: readonly PairedDevice[]; readonly isOnlyOwn?: boolean | undefined }>({ devices: [] });
-  const { readings, read } = useReadings(client);
-  const load = (why: WhyRead): void => void read('devices', 'remote.listDevices', {}, setFound, why);
-  useReadingByItself(client, isConnected, changes, load);
-  return { devices: found.devices, isOnlyOwn: found.isOnlyOwn === true, reading: readings['devices'], load };
+  const { readings, load } = useReadings(client);
+  const readDevices = (why: WhyRead): void => void load('devices', async (from, isNewest) => {
+    const now = await readPairedDevices((method, params) => from.call(method, params));
+    if (!isNewest()) return false;
+    setFound(now);
+    return true;
+  }, why);
+  useReadingByItself(client, isConnected, changes, readDevices);
+  return { devices: found.devices, isOnlyOwn: found.isOnlyOwn === true, reading: readings['devices'], load: readDevices };
 }
 
 export function PairedDevices({ client, call, list, onNotify }: {
@@ -58,7 +63,7 @@ export function PairedDevices({ client, call, list, onNotify }: {
     <div className="gv-card" data-testid="paired-devices">
       <strong className="gv-row"><Smartphone size={13} /> Paired devices</strong>
       <ReadingLine reading={reading} what="The paired devices" onLoad={() => load({ isByPerson: true })} />
-      {isRead(reading) && devices.length === 0 && <div className="gv-muted" style={SMALL}>There are none yet.</div>}
+      {isUpToDate(reading) && devices.length === 0 && <div className="gv-muted" style={SMALL}>There are none yet.</div>}
       {isOnlyOwn && <div className="gv-muted" style={SMALL}>Here you see only this device. The others are shown on the computer GoodVibes runs on.</div>}
       {devices.map((device) => (naming?.id === device.id ? (
         <form

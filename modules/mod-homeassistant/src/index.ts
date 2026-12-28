@@ -7,6 +7,8 @@ import {
   isAtHome,
   isCloudMetadataHost,
   isRestrictedHost,
+  jsonOfAnswer,
+  jsonOfNeededAnswer,
   openlyOnInternet,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
@@ -14,6 +16,7 @@ import {
   requestUntilSilent,
   resolveSafeServiceDestination,
   SILENCE_MS,
+  UnreadableAnswerError,
   wasConnectionLost,
   wasNeverSent,
   type DnsLookupFn,
@@ -403,9 +406,8 @@ const roomListSchema = z.array(z.tuple([z.string(), z.array(z.string())]));
 /** All of it, however long it is: a home with many devices has megabytes of states and actions. */
 const answerIn = (resp: Response): Promise<string> => readFittingText(resp, 'The answer of Home Assistant');
 
-async function readAnswer(resp: Response): Promise<unknown> {
-  const text = await answerIn(resp);
-  return text.trim() ? JSON.parse(text) as unknown : {};
+async function readAnswer(resp: Response, mayBeEmpty = false): Promise<unknown> {
+  return (mayBeEmpty ? jsonOfAnswer : jsonOfNeededAnswer)(await answerIn(resp), 'Home Assistant');
 }
 
 function roomsIn(answer: string): z.infer<typeof roomListSchema> {
@@ -543,6 +545,17 @@ export class HomeAssistantClient {
     return allowed.includes(key) || allowed.includes(`${domain}.*`);
   }
 
+  /** Whether an action can open, unlock or switch off something that protects the home. It only runs once the user has confirmed it. */
+  needsUser(domain: string, service: string, data: Record<string, unknown>): boolean {
+    const key = `${domain}.${service}`;
+    return !this.isServiceExplicitlyAllowed(domain, service) && (
+      PHYSICAL_SECURITY_HA_SERVICES.has(key)
+      || PHYSICAL_SECURITY_HA_FULL_DOMAINS.has(domain)
+      || INDIRECT_HA_ENTITY_DOMAINS.has(domain)
+      || (GENERIC_ACTUATION_HA_SERVICES.has(key) && targetsPhysicalSecurityEntity(data))
+    );
+  }
+
   private assertServicePermitted(
     domain: string,
     service: string,
@@ -560,12 +573,7 @@ export class HomeAssistantClient {
         `GoodVibes doesn't use "${key}" of Home Assistant: actions that run programs on its computer, change its backups, or reload, stop or restart it are blocked.`,
       );
     }
-    const isPhysicalSecurityCall =
-      PHYSICAL_SECURITY_HA_SERVICES.has(key)
-      || PHYSICAL_SECURITY_HA_FULL_DOMAINS.has(domain)
-      || INDIRECT_HA_ENTITY_DOMAINS.has(domain)
-      || (GENERIC_ACTUATION_HA_SERVICES.has(key) && targetsPhysicalSecurityEntity(data));
-    if (isPhysicalSecurityCall && ownerConfirmedPhysicalSecurity !== true) {
+    if (ownerConfirmedPhysicalSecurity !== true && this.needsUser(domain, service, data)) {
       throw new Error(
         `"${key}" of Home Assistant can open, unlock or switch off something that protects the home, directly or through what it starts. It only runs once the user confirms it. ${whereToConfirm(data)}`,
       );
@@ -933,9 +941,11 @@ export class HomeAssistantClient {
           throw new Error(`${name} failed in Home Assistant: ${why}`);
         }
         try {
-          return await readAnswer(resp);
+          return await readAnswer(resp, true);
         } catch (err) {
-          throw new OpenEndError(`${name} is done, but what Home Assistant answered could not be read: ${messageOf(err).replace(/\.$/, '')}.`);
+          throw new OpenEndError(err instanceof UnreadableAnswerError
+            ? `${name} is done, but ${err.what}`
+            : `${name} is done, but what Home Assistant answered could not be read: ${messageOf(err).replace(/\.$/, '')}.`);
         }
       } catch (err) {
         if (err instanceof StoppedError) throw err;
@@ -1203,6 +1213,8 @@ export function createHomeAssistantModule(
           returnResponse: z.boolean().optional(),
         }),
         activityLabel: (i) => actionLine(i as Parameters<typeof actionLine>[0]),
+        needsUser: ({ domain, service, data = {} }) => typeof domain === 'string' && typeof service === 'string'
+          && typeof data === 'object' && data !== null && activeClient().needsUser(domain, service, { ...data }),
         execute: async (i, toolCtx) => {
           const active = activeClient();
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {

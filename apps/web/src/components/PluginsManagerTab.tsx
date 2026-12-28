@@ -11,7 +11,7 @@ import {
   withPluginRow,
 } from '@goodvibes/contracts/plugin-states';
 import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, useReadings } from '../lib/readings.ts';
+import { isRead, isUpToDate, useReadings } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
@@ -396,6 +396,11 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       onNotify(msg, 'error');
     }
   }, [onNotify]);
+  /** Says why a change failed, also when this was closed before the answer came: it would be taken for done. */
+  const tellFailed = (err: unknown, reqClient: GoodVibesClient): void => {
+    const why = isStepUpCancelledError(err) ? (err as Error).cause : err;
+    if (why !== undefined && activeClientRef.current === reqClient) notifyRpcErr(why);
+  };
 
   // Each of the three is read by itself; away from home each has its own press for the passkey.
   type Why = { readonly isByPerson?: boolean; readonly isChanged?: boolean };
@@ -450,7 +455,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         await refreshAll({ isChanged: true });
       }
     } catch (err) {
-      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+      tellFailed(err, reqClient);
     } finally {
       if (isCurrentHost(reqClient, reqHostGen)) {
         setBusyKey(null);
@@ -662,7 +667,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         parsed.valid ? 'success' : 'error',
       );
     } catch (err) {
-      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+      tellFailed(err, reqClient);
     } finally {
       if (isCurrentHost(reqClient, reqHostGen)) {
         setBusyKey(null);
@@ -773,7 +778,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         <strong>Your Plugins{isRead(readings['status']) ? ` (${plugins.length})` : ''}</strong>
         <ReadingLine reading={readings['status']} what="The plugins" onLoad={() => void readStatus({ isByPerson: true })} />
         {plugins.length === 0 ? (
-          isRead(readings['status']) && <div className="gv-muted" style={{ fontSize: 12 }}>No plugin is installed.</div>
+          isUpToDate(readings['status']) && <div className="gv-muted" style={{ fontSize: 12 }}>No plugin is installed.</div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {plugins.map((p) => {
@@ -1023,7 +1028,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         </Field>
         <ReadingLine reading={readings['trust']} what="The plugins you trust" onLoad={() => void readTrust({ isByPerson: true })} />
         {trustRecords.length === 0 ? (
-          isRead(readings['trust']) && <div className="gv-muted" style={{ fontSize: 12 }}>You have not trusted any plugin yet.</div>
+          isUpToDate(readings['trust']) && <div className="gv-muted" style={{ fontSize: 12 }}>You have not trusted any plugin yet.</div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {trustRecords.map((rec) => {

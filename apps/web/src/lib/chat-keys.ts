@@ -1,6 +1,6 @@
 /** What the keys do in an open chat: its search, and the thinking level of its model. */
 import { hasOpenModalInDom, isEditableKeyTarget, isOnScreen, isTerminalKeyTarget, matchesClosest } from './keyboard-shortcut-guards.ts';
-import { findMatchingShortcut, TERMINAL_SURFACE_SELECTOR } from './shortcut-registry.ts';
+import { findMatchingShortcut, keyLetter, TERMINAL_SURFACE_SELECTOR } from './shortcut-registry.ts';
 
 const CHAT_SEARCH_BLOCKED_CONTAINERS = `${TERMINAL_SURFACE_SELECTOR}, .gv-inspector, [role="dialog"], [role="alertdialog"], [aria-modal="true"], .gv-modal-backdrop`;
 const CHAT_SEARCH_ESCAPE_INTERACTIVE_CONTAINERS =
@@ -11,6 +11,7 @@ export type ChatSearchKeyAction = 'open' | 'close' | 'ignore';
 
 export interface ChatSearchKeyInput {
   readonly key: string;
+  readonly code?: string | undefined;
   readonly ctrlKey: boolean;
   readonly metaKey: boolean;
   readonly altKey: boolean;
@@ -25,7 +26,7 @@ export interface ChatSearchKeyInput {
 
 export function evaluateChatSearchKeydown(input: ChatSearchKeyInput): ChatSearchKeyAction {
   const modalPresent = input.modalOpen || hasOpenModalInDom(input.doc);
-  if ((input.ctrlKey || input.metaKey) && input.key.toLowerCase() === 'f') {
+  if ((input.ctrlKey || input.metaKey) && keyLetter(input) === 'f') {
     if (input.defaultPrevented || input.altKey || input.shiftKey || modalPresent) {
       return 'ignore';
     }

@@ -75,7 +75,7 @@ import {
   type HttpRequestHelpers,
   type HttpRouterState,
 } from './shared.ts';
-import { AnswerPortions } from './unsent.ts';
+import { AnswerPortions, heldForSlowClient } from './unsent.ts';
 import { createBunWebsocketHandler } from './ws-handler.ts';
 
 /** So much of the event stream is made before its reader takes it. */
@@ -112,21 +112,24 @@ function* partsOf(head: string, json: string | LongJson): Generator<string> {
   yield '\n\n';
 }
 
-/** What came of a call. With a very long text in it, such as a calendar file, it goes out piece by piece, and nothing else waits for all of it. */
-function answerWith(res: RpcOutcome): Response {
+/**
+ * What came of a call. With a very long text in it, such as a calendar file, it goes out piece by piece as the client reads it,
+ * and nothing else waits for all of it.
+ */
+function answerWith(res: RpcOutcome, httpCtx: HttpRequestContext): Response {
   const status = res.ok ? 200 : res.status;
   if (!hasLongText(res)) return Response.json(res, { status });
   const pieces = new LongJson(res)[Symbol.iterator]();
   const encoder = new TextEncoder();
   const pace = new Pace();
-  return new Response(new ReadableStream<Uint8Array>({
+  return heldForSlowClient(new Response(new ReadableStream<Uint8Array>({
     pull: async (controller) => {
       if (pace.isDue()) await pace.rest();
       const { done, value } = pieces.next();
       if (done) controller.close();
       else controller.enqueue(encoder.encode(value));
     },
-  }), { status, headers: { 'content-type': 'application/json;charset=utf-8' } });
+  }), { status, headers: { 'content-type': 'application/json;charset=utf-8' } }), httpCtx);
 }
 
 export interface RpcSseWsHandlers {
@@ -1343,7 +1346,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         });
         if (registry.letGoOfCall(principalScope, callId, tellEnd)) return withCors(Response.json({ ok: true }, { status: ANSWER_LATER_STATUS }));
       }
-      return withCors(answerWith(await work));
+      return withCors(answerWith(await work, httpCtx));
     })();
   };
 

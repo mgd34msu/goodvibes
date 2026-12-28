@@ -72,7 +72,7 @@ export function ApprovalQuestions(props: {
                   key={i}
                   type="button"
                   className={`gv-btn ${selected ? 'gv-btn-accent' : ''}`}
-                  style={{ justifyContent: 'flex-start' }}
+                  style={{ justifyContent: 'flex-start', textAlign: 'left' }}
                   aria-pressed={selected}
                   onClick={() => choose(index, i, false)}
                 >

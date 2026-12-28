@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { Server } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { isRead, useReadings } from '../lib/readings.ts';
+import { isUpToDate, useReadings } from '../lib/readings.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -51,7 +51,7 @@ export function DaemonOpsPanel({ client, connected, undelivered, onNotify }: {
         {starts?.rejectedVersion && (
           <div className="gv-muted" style={SMALL}>Version {starts.rejectedVersion} did not run here and is not installed again by itself.</div>
         )}
-        {isRead(readings['starts']) && receipts.length === 0 && <div className="gv-muted" style={SMALL}>No updates and no trouble at the start so far.</div>}
+        {isUpToDate(readings['starts']) && receipts.length === 0 && <div className="gv-muted" style={SMALL}>No updates and no trouble at the start so far.</div>}
         {receipts.length > 0 && (
           <div className="gv-long-list" style={{ maxHeight: 220, gap: 4, ...SMALL }}>
             {receipts.map((receipt, index) => (

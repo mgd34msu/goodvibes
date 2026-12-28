@@ -21,7 +21,7 @@ import {
 } from '@goodvibes/client-runtime';
 import { lazy } from '../lib/lazy-part.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
@@ -376,7 +376,7 @@ export function Channels({ client, call, isConnected, changes, projects, onNotif
         <div className="gv-card">
           <strong>Channels{reading?.isShown ? ` (${channels.length})` : ''}</strong>
           <ReadingLine reading={reading} what="Your channels" onLoad={() => void readChannels({ isByPerson: true })} />
-          {isRead(reading) && channels.length === 0 && <div className="gv-muted" style={SMALL}>There are none yet.</div>}
+          {isUpToDate(reading) && channels.length === 0 && <div className="gv-muted" style={SMALL}>There are none yet.</div>}
           {channels.map((channel) => (
             <ChannelRow
               key={channel.id}

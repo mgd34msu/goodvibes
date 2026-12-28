@@ -1,7 +1,7 @@
 /** Every change of a skill, the newest first, with the way back to what it was before one of them. */
 import { useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { isRead, useListReading } from '../lib/readings.ts';
+import { isUpToDate, useListReading } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -51,7 +51,7 @@ export function SkillHistory({ client, news, skillId, project, name, isDbBacked,
       <span className="gv-section-label">History{reading?.isShown ? ` (${changes.total})` : ''}</span>
       <ReadingLine reading={reading} what="The changes" onLoad={load} />
       {changes.items.length === 0 ? (
-        isRead(reading) && <div className="gv-muted" style={{ fontSize: 12 }}>No change was recorded yet.</div>
+        isUpToDate(reading) && <div className="gv-muted" style={{ fontSize: 12 }}>No change was recorded yet.</div>
       ) : (
         <div className="gv-long-list">
           {changes.items.map((change) => (

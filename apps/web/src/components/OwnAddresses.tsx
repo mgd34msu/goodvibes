@@ -5,7 +5,7 @@ import {
   aboutRemovingAddress, addOwnAddress, OWN_ADDRESS_WORDS as WORDS, readOwnAddresses, removeOwnAddress, type OwnAddress,
 } from '@goodvibes/client-runtime/own-addresses';
 import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { ScreenPart } from '../lib/use-client-calls.ts';
@@ -75,7 +75,7 @@ export function OwnAddresses({ client, call, isConnected, changes, onNotify }: S
         <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !typed.trim()}>Add</button>
       </form>
       <ReadingLine reading={reading} what="The addresses" onLoad={() => read({ isByPerson: true })} />
-      {isRead(reading) && addresses.length === 0 && <div className="gv-muted" style={SMALL}>There are none.</div>}
+      {isUpToDate(reading) && addresses.length === 0 && <div className="gv-muted" style={SMALL}>There are none.</div>}
       {addresses.map(({ address, isPreview }) => (
         <div key={address} className="gv-row-between" data-row={address} style={SMALL}>
           <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>

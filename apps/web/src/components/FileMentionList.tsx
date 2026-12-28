@@ -23,17 +23,25 @@ interface Found extends FilePage {
   readonly query: string;
 }
 
-/** Takes a key while the list is open, and says whether it did. */
+/** Takes a key that is for the list, and says whether it did. */
 export type ListKeys = (key: string) => boolean;
 
+/** Tab or Enter, pressed behind what was typed of a name before its files were here. It counts once they are. */
+export interface EarlyKey {
+  readonly key: string;
+  readonly begun: string | undefined;
+}
+
 /** The files and folders of the project that fit what is typed behind an `@`. */
-export function FileMentionList({ id, client, folder, begun, keys, onRow, onPick, onSend }: {
+export function FileMentionList({ id, client, folder, begun, keys, early, onEarly, onRow, onPick, onSend }: {
   readonly id: string;
   readonly client: GoodVibesClient;
   readonly folder: string;
   /** What is typed, with its quote if it has one. */
   readonly begun: string;
   readonly keys: RefObject<ListKeys | null>;
+  readonly early: EarlyKey | undefined;
+  readonly onEarly: (key: EarlyKey | undefined) => void;
   /** Gets the id of the marked row, and nothing when there is none. */
   readonly onRow: (row: string | undefined) => void;
   readonly onPick: (path: string) => void;
@@ -42,11 +50,9 @@ export function FileMentionList({ id, client, folder, begun, keys, onRow, onPick
 }) {
   const query = typedName(begun);
   const [found, setFound] = useState<Found>();
-  const [trouble, setTrouble] = useState<string>();
+  const [trouble, setTrouble] = useState<{ readonly query: string; readonly text: string }>();
   /** The path that is chosen, once the person has moved to it. */
   const [chosen, setChosen] = useState<string>();
-  /** Tab or Enter, pressed before the files were here for what stood there then. */
-  const pressed = useRef<{ readonly key: string; readonly begun: string }>(undefined);
   const isMoreAsked = useRef(false);
   /** How many files are in the list. */
   const shown = useRef(0);
@@ -82,7 +88,7 @@ export function FileMentionList({ id, client, folder, begun, keys, onRow, onPick
         if (here.signal.aborted) return;
         // A device without the right to it just has no list.
         if ((err as { code?: string }).code === 'FORBIDDEN') show({ files: [] });
-        else setTrouble(whyNotDone("The files can't be listed", err));
+        else setTrouble({ query, text: whyNotDone("The files can't be listed", err) });
       });
     }, TYPING_MS);
     return () => {
@@ -112,20 +118,23 @@ export function FileMentionList({ id, client, folder, begun, keys, onRow, onPick
 
   /** Enter sends once the whole name stands there. */
   const isWhole = files.some((path) => mentionOf(path) === begun);
-  const isAnswered = isCurrent || trouble !== undefined;
+  // While the project is still looked through, the file can be one that isn't found yet.
+  const isAnswered = (isCurrent && (files.length > 0 || !isListing)) || trouble?.query === query;
   useEffect(() => {
-    const { current: kept } = pressed;
-    if (!kept || !isAnswered) return;
-    pressed.current = undefined;
-    // Something else was typed since.
-    if (kept.begun !== begun) return;
-    if (isCurrent && files[0] !== undefined && !(kept.key === 'Enter' && isWhole)) onPick(files[0]);
-    else if (kept.key === 'Enter') onSend();
+    // Something else can have been typed since.
+    if (early?.begun !== begun || !isAnswered) return;
+    onEarly(undefined);
+    if (isCurrent && files[0] !== undefined && !(early.key === 'Enter' && isWhole)) onPick(files[0]);
+    else if (early.key === 'Enter') onSend();
   });
 
-  const isOpen = trouble !== undefined || files.length > 0 || isListing;
+  const isOpen = trouble !== undefined || files.length > 0 || isListing || early !== undefined;
   useEffect(() => {
     keys.current = (key) => {
+      if ((key === 'Tab' || key === 'Enter') && !isAnswered && !(key === 'Enter' && chosen === undefined && isWhole)) {
+        onEarly({ key, begun });
+        return true;
+      }
       if (!isOpen) return false;
       if (key === 'Escape') return true;
       if (files.length === 0) return false;
@@ -140,10 +149,8 @@ export function FileMentionList({ id, client, folder, begun, keys, onRow, onPick
         return true;
       }
       if (key !== 'Tab' && key !== 'Enter') return false;
-      if (key === 'Enter' && chosen === undefined && isWhole) return false;
-      if (isCurrent) onPick(files[index]!);
-      else if (isAnswered) return false;
-      else pressed.current = { key, begun };
+      if (!isCurrent || (key === 'Enter' && chosen === undefined && isWhole)) return false;
+      onPick(files[index]!);
       return true;
     };
     return () => { keys.current = null; };
@@ -175,7 +182,7 @@ export function FileMentionList({ id, client, folder, begun, keys, onRow, onPick
       ))}
       <ListEnd shown={files.length} hasMore={isCurrent && next !== undefined} onMore={more} />
       <div className="gv-muted" role="status" style={{ fontSize: 12, padding: '7px 10px' }}>
-        {trouble ?? (isListing ? 'Looking through the project…'
+        {trouble?.text ?? (isListing || (early && files.length === 0) ? 'Looking through the project…'
           : total > files.length ? `${files.length.toLocaleString()} of ${total.toLocaleString()}`
             : files.length === 1 ? '1 file' : `${files.length.toLocaleString()} files`)}
       </div>

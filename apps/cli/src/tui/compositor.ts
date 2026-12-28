@@ -16,13 +16,14 @@ import {
   type TerminalCapabilities,
 } from './cell-grid.ts';
 import { ComposerBuffer } from './composer.ts';
-import type { KeybindingsManager } from './keybindings.ts';
+import { ALT_KEY, type KeybindingsManager } from './keybindings.ts';
 import { buildTuiShortcutsHelpLines, type MainKeys } from './modal-key-contexts.ts';
 import { buildCommandPaletteModal, buildShortcutsHelpModal, buildSurfaceModalLayer } from './modals.ts';
 import type { PlaceOnScreen } from './one-press.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
 import {
   buildComposerPopupLayer,
+  firstLines,
   tailText,
   type KitRow,
   type SurfaceHitTarget,
@@ -1460,7 +1461,7 @@ export function buildScreenFrame(
     const denyAndDetails = [
       ...(question ? [] : [{ key: 'n', label: 'deny', color: tokens.error }]),
       // A typed answer may begin with any letter, so its card names a key that types nothing.
-      { key: question?.allowText ? 'Alt+D' : 'd', label: 'details', color: tokens.textMuted },
+      { key: question?.allowText ? `${ALT_KEY}+D` : 'd', label: 'details', color: tokens.textMuted },
     ];
     const allActions = [...onceAction, ...lastingActions, ...denyAndDetails];
     const styledActions = (actions: typeof allActions): string =>
@@ -1620,6 +1621,24 @@ export function buildScreenFrame(
     footerPreRows.push(fitDisplayWidth(`   ${fg(tokens.warning)}${truncateDisplay(`${start}${end}`, room)}${rst}`, cols));
   }
 
+  // What is said below the chat for some seconds: in the last line where that has room for it, or else in rows of its own.
+  const saidWidth = Math.max(1, cols - 6);
+  const said = state.header.statusMessage ? singleLine(state.header.statusMessage) : '';
+  const saidRow = (line: string): string => fitDisplayWidth(`   ${fg(tokens.warning)}${line}${rst}`, cols);
+  const isSaidLong = getDisplayWidth(said) > saidWidth;
+  const saidRows: string[] = [];
+  if (isSaidLong && !state.modal) {
+    // A row of the message box and three of the chat stay in sight.
+    const room = height - headerRows.length - footerPreRows.length - searchBarHeight - composerChromeRows - 5;
+    if (room > 1) saidRows.push(...firstLines(said, saidWidth, room));
+    footerPreRows.push(...saidRows.map(saidRow));
+  } else if (isSaidLong && state.modal?.surfaceLayer) {
+    // Behind a window only the rows under it can be read.
+    const { y, lines } = state.modal.surfaceLayer;
+    const room = height - y - lines.length;
+    if (room > 1) saidRows.push(...firstLines(said, saidWidth, room));
+  }
+
   const pushRunningRow = (glyph: string, phrase: string, elapsed: string, keyShown: RunningKey | undefined): void => {
     const keyHint = keyShown
       ? `${renderKeycapPill(keyShown.key, tokens, colorOn)} ${fg(tokens.textFaint)}${keyShown.does}${rst}`
@@ -1777,12 +1796,14 @@ export function buildScreenFrame(
   if (state.header.activeFleetCount > 0) {
     leftParts.push(`${fg(tokens.primary)}${state.header.activeFleetCount} agent${state.header.activeFleetCount === 1 ? '' : 's'}${rst}`);
   }
-  if (state.header.statusMessage) {
-    const said = singleLine(state.header.statusMessage);
-    const width = cols - 6;
+  if (state.modal && saidRows.length > 0) {
+    const last = saidRows.pop()!;
+    composerBoxRows.push(...saidRows.map(saidRow));
+    leftParts.splice(0, leftParts.length, `${fg(tokens.warning)}${last}${rst}`);
+  } else if (said && saidRows.length === 0) {
     // It stands there for some seconds only. Where it doesn't fit beside the others, it is shown instead of them.
-    if (getDisplayWidth(stripAnsi(leftParts.join('  '))) + 2 + getDisplayWidth(said) > width) leftParts.length = 0;
-    leftParts.push(`${fg(tokens.warning)}${truncateDisplay(said, width)}${rst}`);
+    if (getDisplayWidth(stripAnsi(leftParts.join('  '))) + 2 + getDisplayWidth(said) > saidWidth) leftParts.length = 0;
+    leftParts.push(`${fg(tokens.warning)}${truncateDisplay(said, saidWidth)}${rst}`);
   }
   const pluginLines = state.header.pluginLines ?? [];
   for (const { text } of pluginLines.slice(0, MAX_PLUGIN_TEXTS_BELOW)) {
@@ -2142,7 +2163,7 @@ export function buildScreenFrame(
         - trimmedBottomCount
         - trimmedTopCount;
       const plainApprovalRow = stripAnsi(footerPreRows[rowOffset] ?? '');
-      for (const [key, label] of [['y', 'once'], ['a', 'this chat'], ['w', 'this project'], ['A', 'always'], ['n', 'deny'], ['Alt+D', 'details'], ['d', 'details']] as const) {
+      for (const [key, label] of [['y', 'once'], ['a', 'this chat'], ['w', 'this project'], ['A', 'always'], ['n', 'deny'], [`${ALT_KEY}+D`, 'details'], ['d', 'details']] as const) {
         const needle = `${key}  ${label}`;
         const altNeedle = `[${key}] ${label}`;
         const matchNeedle = plainApprovalRow.indexOf(needle) >= 0 ? needle : altNeedle;

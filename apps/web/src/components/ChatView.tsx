@@ -29,6 +29,7 @@ import {
   isStopping,
   newIdempotencyKey,
   NotReachedError,
+  replyToStop,
   secretPromptIn,
   suggestedNextMessage,
   whyNotDone,
@@ -97,13 +98,15 @@ import {
   useSessionList,
   useSessionMessages,
 } from '../lib/client-store.ts';
+import { keepFrameWhole } from '../lib/composer-frame.ts';
 import { captureDesktopScreenshot } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, noteAnswered, settleSending, useDraft, type DraftFile, type Edited, type Sending } from '../lib/drafts.ts';
 import { blobAsBase64 } from '../lib/file-bytes.ts';
 import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
 import { hasSignedOutSince } from '../lib/kept-drafts.ts';
-import { lazy, loadPart } from '../lib/lazy-part.ts';
+import { lazy, loadPart, useIsPartMissing } from '../lib/lazy-part.ts';
+import { linesIn } from '../lib/lines-in.ts';
 import { intoView, keepFocus, rowId } from '../lib/list-over-box.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
@@ -119,7 +122,7 @@ import { mayDoEverything } from '../lib/rights.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { saveFile } from '../lib/save-file.ts';
-import { MOD_KEY } from '../lib/shortcut-registry.ts';
+import { keyLetter, MOD_KEY } from '../lib/shortcut-registry.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { isTouchEnter, useTouch, useWithKey } from '../lib/touch-keyboard.ts';
 import {
@@ -138,7 +141,7 @@ import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
 import { ConversationTotal } from './ConversationTotal.tsx';
 import { DeletedPaths } from './DeletedPaths.tsx';
-import type { ListKeys } from './FileMentionList.tsx';
+import type { EarlyKey, ListKeys } from './FileMentionList.tsx';
 import { ImportButton } from './ImportButton.tsx';
 import { ImportNote } from './ImportNote.tsx';
 import type { InspectorTab } from './InspectorPanels.tsx';
@@ -396,7 +399,7 @@ export function ChatView(props: {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
   };
   const stopSession = (): void => {
-    void callWithStepUp('turn.cancel', { sessionId: activeSessionId }).catch(notifyRpcErr);
+    if (activeSessionId) void callWithStepUp('turn.cancel', replyToStop(activeSessionId, activeSession?.activeTurnId)).catch(notifyRpcErr);
   };
   const [compareOpen, setCompareOpen] = usePlaceState('chat.compare', false);
   const [lastFailureBySession, setLastFailureBySession] = useState<Record<string, string>>(loadPersistedTurnFailures);
@@ -545,6 +548,7 @@ export function ChatView(props: {
     const onKey = (e: KeyboardEvent): void => {
       const action = evaluateChatSearchKeydown({
         key: e.key,
+        code: e.code,
         ctrlKey: e.ctrlKey,
         metaKey: e.metaKey,
         altKey: e.altKey,
@@ -585,7 +589,8 @@ export function ChatView(props: {
     }
     return undefined;
   };
-  const isSearching = searchOpen && searchQuery.trim() !== '';
+  const searchedWords = searchOpen ? searchQuery.trim().toLowerCase() : '';
+  const isSearching = searchedWords !== '';
   useKeptPlace('chat.place', () => ({ chat: activeSessionId, ...scroll.place() }));
   const [isAtPlace, setIsAtPlace] = useState(false);
   const was = isAtPlace ? undefined : placeBefore<{ readonly chat?: string; readonly id?: string; readonly top?: number; readonly nth?: number }>('chat.place');
@@ -602,10 +607,12 @@ export function ChatView(props: {
     messages,
     olderCount,
     wantsAll: isSearching || (placeToFind !== undefined && !isPlaceLoaded),
+    search: searchedWords,
     scrollRef: scroll.boxRef,
     isAtEnd: scroll.isAtEnd,
     onError: notifyRpcErr,
   });
+  const isSearchCut = isSearching && olderCount > 0 && history.hasStopped;
 
   const isTurnActive = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
   const askedElsewhere = askedElsewhereLine(rights, activeSession);
@@ -691,7 +698,6 @@ export function ChatView(props: {
   );
 
   // In-chat search matches + O(1) lookup Set
-  const searchedWords = searchOpen ? searchQuery.trim().toLowerCase() : '';
   const search = useMemo(() => searchFor(searchedWords), [searchedWords]);
   const searchMatches = useMemo(() => search(messages), [search, messages]);
   const searchMatchSet = useMemo(() => new Set(searchMatches), [searchMatches]);
@@ -895,7 +901,7 @@ export function ChatView(props: {
       }
       const cardVisible = hotkeyCardObservedVisibleRef.current && liveRectVisible;
       const decision = evaluateApprovalHotkey({
-        key: e.key,
+        key: keyLetter(e),
         keyCode: e.keyCode,
         repeat: e.repeat,
         isComposing: e.isComposing,
@@ -949,6 +955,11 @@ export function ChatView(props: {
   const markedRow = markedCommand ? rowId(listId, markedCommand.command) : fileRow;
 
   const mention = useBegunMention(composer, setComposer);
+  const isPartMissing = useIsPartMissing();
+  const isNamingFile = mention.begun !== undefined && !!client && connection === 'connected'
+    && slashMatches.length === 0 && closedListAt !== composer && !isPartMissing;
+  const [earlyKey, setEarlyKey] = useState<EarlyKey>();
+  useEffect(() => { setEarlyKey(undefined); }, [composer, mention.begun, activeSessionId, isNamingFile]);
 
   const ingestFiles = async (fileList: FileList | readonly File[]): Promise<void> => {
     const next: DraftFile[] = [];
@@ -1501,13 +1512,13 @@ export function ChatView(props: {
             </div>
           )}
           {searchOpen && (
-            <div className="gv-row" data-chat-search="true" style={{ flex: 1 }}>
+            <div className="gv-row-wrap" data-chat-search="true" style={{ flex: 1 }}>
               <Search size={13} />
               <input
                 autoFocus
                 className="gv-input"
                 aria-label="Search in this chat"
-                style={{ flex: 1, maxWidth: 280 }}
+                style={{ flex: '1 1 160px', maxWidth: 280 }}
                 placeholder="Search in this chat"
                 value={searchQuery}
                 onChange={(e) => { setSearchQuery(e.target.value); setSearchCursor(0); setSearchCount((n) => n + 1); }}
@@ -1518,9 +1529,13 @@ export function ChatView(props: {
               <span className="gv-muted" style={{ fontSize: 12 }}>
                 {searchMatches.length > 0
                   ? `${(searchCursor % searchMatches.length) + 1}/${searchMatches.length}`
-                  : isSearching && history.isLoading ? '' : '0 matches'}
+                  : isSearching && !history.isLoading && '0 matches'}
                 {isSearching && history.isLoading && ' Searching earlier messages…'}
+                {isSearchCut && '. Earlier messages were not searched.'}
               </span>
+              {isSearchCut && (
+                <button type="button" className="gv-btn" onClick={() => void history.load()}>Try again</button>
+              )}
               {searchMatches.length > 1 && (
                 <button type="button" className="gv-btn" onClick={findNext}>Next</button>
               )}
@@ -1977,7 +1992,7 @@ export function ChatView(props: {
                       style={{ flex: 1 }}
                       aria-label={`Queued message ${idx + 1}`}
                       enterKeyHint="enter"
-                      rows={Math.min(changed.split('\n').length, 6)}
+                      rows={linesIn(changed, 1, 6)}
                       value={changed}
                       onChange={(e) => setEdited(item.id, { text: e.target.value, isQueued: true, createdAt: item.createdAt })}
                       onKeyDown={(e) => {
@@ -2068,7 +2083,7 @@ export function ChatView(props: {
           </div>
         )}
         {isSending && <MessagesOnTheWay sending={draft.sending} files={draft.onTheWay} />}
-        <div className="gv-composer">
+        <div ref={keepFrameWhole} className="gv-composer">
           {(slashMatches.length > 0 || arePluginCommandsMissing) && (
             <div id={listId} className="gv-slash-popup" role="listbox" aria-label="Slash commands" onMouseDown={keepFocus}>
               {slashMatches.map((item, i) => (
@@ -2103,9 +2118,24 @@ export function ChatView(props: {
             </div>
           )}
 
-          {mention.begun !== undefined && client && connection === 'connected' && slashMatches.length === 0 && closedListAt !== composer && (
-            <Suspense fallback={null}>
-              <FileMentionList id={listId} client={client} folder={activeCwd || '.'} begun={mention.begun} keys={mentionKeys} onRow={setFileRow} onPick={mention.insert} onSend={() => void handleSend()} />
+          {isNamingFile && client && mention.begun !== undefined && (
+            <Suspense
+              fallback={earlyKey && (
+                <div className="gv-slash-popup"><div className="gv-muted" role="status" style={{ fontSize: 12, padding: '7px 10px' }}>Looking through the project…</div></div>
+              )}
+            >
+              <FileMentionList
+                id={listId}
+                client={client}
+                folder={activeCwd || '.'}
+                begun={mention.begun}
+                keys={mentionKeys}
+                early={earlyKey}
+                onEarly={setEarlyKey}
+                onRow={setFileRow}
+                onPick={mention.insert}
+                onSend={() => void handleSend()}
+              />
             </Suspense>
           )}
 
@@ -2149,6 +2179,7 @@ export function ChatView(props: {
             aria-controls={markedRow && listId}
             aria-activedescendant={markedRow}
             className={offeredText !== undefined ? 'gv-suggested' : undefined}
+            rows={linesIn(composer, 2, 8)}
             enterKeyHint="enter"
             placeholder={
               isTurnActive
@@ -2185,11 +2216,17 @@ export function ChatView(props: {
                 else setComposer((c) => (c.trimStart().startsWith('/') ? '' : c));
                 return;
               }
-              if (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && mentionKeys.current?.(e.key)) {
-                e.preventDefault();
-                e.stopPropagation();
-                if (e.key === 'Escape') setClosedListAt(composer);
-                return;
+              if (isNamingFile && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                const keys = mentionKeys.current;
+                // The list can be on its way itself.
+                const isEarly = !keys && (e.key === 'Enter' || e.key === 'Tab');
+                if (isEarly) setEarlyKey({ key: e.key, begun: mention.begun });
+                if (isEarly || (keys ? keys(e.key) : earlyKey !== undefined && e.key === 'Escape')) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (e.key === 'Escape') setClosedListAt(composer);
+                  return;
+                }
               }
               if (slashMatches.length > 0) {
                 if (e.key === 'ArrowDown') {

@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
 import { MAY_ONLY, notAllowed } from '@goodvibes/contracts';
 import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { ToldRows } from './told-rows.ts';
 
 const MOD_STEPUP_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_stepup_credentials (
@@ -255,6 +256,8 @@ export function describeStepUpRefusal(code: StepUpRefusalCode): {
 export class StepUpService {
   private readonly challenges = new Map<string, StepUpChallengeRecord>();
   private readonly registrationChallenges = new Map<string, StepUpRegistrationChallengeRecord>();
+  /** Tells when a passkey was made, removed, or ended with its device. */
+  readonly passkeyChanges: ToldRows;
 
   constructor(
     private readonly db: Database,
@@ -264,6 +267,7 @@ export class StepUpService {
     runSchemaMigrations(this.db, 'mod-remote-access-stepup', MOD_STEPUP_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
     });
+    this.passkeyChanges = new ToldRows(this.db, 'mod_stepup_credentials');
   }
 
   dispose(): void {
@@ -467,7 +471,7 @@ export class StepUpService {
     const effectivePrincipalId = effectiveDeviceId !== undefined
       ? effectiveDeviceId
       : (input.principalId?.trim() || 'owner');
-    return this.db.transaction(() => {
+    const made = this.db.transaction((): StepUpCredentialRecord => {
       if (input.offeredTo !== undefined) {
         if (!offeredTo || !this.consumeRegistrationOffer(offeredTo)) {
           throw notAllowed(MAY_ONLY.noPasskeyOffer);
@@ -507,6 +511,8 @@ export class StepUpService {
         createdAt: now,
       };
     })();
+    this.passkeyChanges.look();
+    return made;
   }
 
   listCredentials(
@@ -569,9 +575,11 @@ export class StepUpService {
         this.registrationChallenges.delete(k);
       }
     }
-    return this.db.query(
+    const { changes } = this.db.query(
       'UPDATE mod_stepup_credentials SET revoked_at = ? WHERE (device_id = ? OR principal_id = ?) AND revoked_at IS NULL',
-    ).run(revokedAt, clean, clean).changes;
+    ).run(revokedAt, clean, clean);
+    this.passkeyChanges.look();
+    return changes;
   }
 
   removeCredential(
@@ -582,7 +590,7 @@ export class StepUpService {
     },
   ): boolean {
     const stepUpOn = options?.requireStepUp ?? (this.isStepUpRequired?.() === true);
-    return this.db.transaction(() => {
+    const isRemoved = this.db.transaction(() => {
       const target = this.db.query<{ credential_id: string; principal_id: string; device_id: string | null }, [string]>(
         'SELECT credential_id, principal_id, device_id FROM mod_stepup_credentials WHERE credential_id = ? AND revoked_at IS NULL',
       ).get(credentialId);
@@ -608,6 +616,8 @@ export class StepUpService {
       return this.db.query('UPDATE mod_stepup_credentials SET revoked_at = ? WHERE credential_id = ? AND revoked_at IS NULL')
         .run(this.nowFn(), credentialId).changes > 0;
     })();
+    this.passkeyChanges.look();
+    return isRemoved;
   }
 
   private pruneChallenges(now: number): void {

@@ -127,11 +127,13 @@ export function ArtifactsPanel(props: {
   readonly messages: readonly MessageRecord[];
   /** Earlier messages, and what they hold, are still on their way. */
   readonly isLoading?: boolean | undefined;
+  /** Loads the earlier messages that did not come. */
+  readonly onLoadRest?: (() => void) | undefined;
   readonly activeCwd?: string | undefined;
   readonly onClose: () => void;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { open, client, messages, isLoading, activeCwd, onClose, onNotify } = props;
+  const { open, client, messages, isLoading, onLoadRest, activeCwd, onClose, onNotify } = props;
   const isOnThisComputer = useIsOnThisComputer();
   const artifacts = useMemo(() => extractSessionArtifacts(messages), [messages]);
   const [selectedId, setSelectedId] = usePlaceState<string | null>('chat.files.shown', null);
@@ -252,6 +254,12 @@ export function ArtifactsPanel(props: {
             <FileCode2 size={16} />
             <strong>Files of this chat ({artifacts.length})</strong>
             {isLoading && <span className="gv-muted">Looking through earlier messages…</span>}
+            {onLoadRest && (
+              <>
+                <span className="gv-muted">Earlier messages were not looked through.</span>
+                <button type="button" className="gv-btn" onClick={onLoadRest}>Try again</button>
+              </>
+            )}
           </div>
           <div className="gv-row">
             <KeyName>Esc</KeyName>
@@ -259,7 +267,7 @@ export function ArtifactsPanel(props: {
           </div>
         </div>
 
-        {artifacts.length === 0 ? !isLoading && (
+        {artifacts.length === 0 ? !isLoading && !onLoadRest && (
           <div className="gv-muted" style={{ padding: '24px 8px' }}>
             Nothing here yet. The files you attach and the pieces of code in the answers are listed here.
           </div>

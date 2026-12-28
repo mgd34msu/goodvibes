@@ -995,6 +995,12 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     renew();
     const renewal = setInterval(renew, LEASE_RENEWAL_MS);
     let isLost = false;
+    let isAway = false;
+    let isAsking = false;
+    const sayWaiting = (): void => {
+      if (waiting.signal.aborted) return;
+      context.onWaiting?.(isAway ? elsewhere.awayNotice(workerNodeId) : isAsking ? elsewhere.waitNotice(workerNodeId) : undefined);
+    };
     try {
       const result = await postToWorker({
         find,
@@ -1006,10 +1012,12 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         named: { callId: callNameOf(lease), madeAt: params ? undefined : lease.claimedAt },
         silenceMs: Infinity,
         onConnection: (isThere) => {
-          if (!waiting.signal.aborted) context.onWaiting?.(isThere ? undefined : elsewhere.awayNotice(workerNodeId));
+          isAway = !isThere;
+          sayWaiting();
         },
-        onRunning: (isAsking) => {
-          if (!waiting.signal.aborted) context.onWaiting?.(isAsking ? elsewhere.waitNotice(workerNodeId) : undefined);
+        onAsking: (isAskingNow) => {
+          isAsking = isAskingNow;
+          sayWaiting();
         },
         unreached: (err) => input.unreached(redactKnownValues(err instanceof Error ? err.message : String(err), [token])),
         lost: () => {

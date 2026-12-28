@@ -145,9 +145,12 @@ export interface UseClientPoolParams {
     readonly isInitialBootstrapConnect: boolean;
     readonly nextEpoch: number;
     readonly envId: string;
+    /** The connection that was on the screen until now. */
+    readonly before: string | undefined;
   }) => void;
   readonly onReconnectResetUi: () => void;
-  readonly onSwitchEnvironmentResetUi: () => void;
+  /** Both name a connection. They are the same when the page begins anew for the same computer. */
+  readonly onSwitchEnvironmentResetUi: (before: string, next: string) => void;
   readonly onSignOutResetUi: () => void;
 }
 
@@ -410,12 +413,13 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
           : {}),
     });
     const client = createStepUpAwareClientProxy(rawClient, requestGlobalStepUpAssertion);
+    const before = rawClientRef.current ? activeEnvIdRef.current : undefined;
     activeEnvIdRef.current = envId;
     setActiveEnvId(envId);
     hostEpochRef.current += 1;
     const nextEpoch = hostEpochRef.current;
     setHostEpoch(nextEpoch);
-    onConnectResetUi({ isInitialBootstrapConnect, nextEpoch, envId });
+    onConnectResetUi({ isInitialBootstrapConnect, nextEpoch, envId, before });
     rawClientRef.current = rawClient;
     clientRef.current = client;
     activeConnectionTargetRef.current = {
@@ -1118,7 +1122,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     hostEpochRef.current += 1;
     setHostEpoch(hostEpochRef.current);
     clearPluginUiState(prevEnvId);
-    onSwitchEnvironmentResetUi();
+    const service = serviceAt(prevEnvId);
+    onSwitchEnvironmentResetUi(service !== undefined && service === serviceAt(envId) ? envId : prevEnvId, envId);
     rawClientRef.current = rawClient;
     clientRef.current = client;
     activeConnectionTargetRef.current = {
@@ -1238,7 +1243,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   }, [activeEnvIdRef, ensurePool, handleReconnect, handleSwitchPoolEnvironment, notify, rawClientRef]);
 
   // Its connection has ended by itself, and nothing of it is held on the screens any more. The pairing goes as well. What
-  // was typed there stays: it is in its chat again once this device is paired with the computer again.
+  // was typed there stays: it is in its place again once this device is paired with the computer again.
   leaveRemovedRef.current = async ({ environmentId: envId, serviceId }, askedWith) => {
     const pool = poolRef.current;
     const token = askedWith ?? pool?.getToken(envId);
@@ -1257,7 +1262,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const otherWays = serviceId === undefined ? [] : records.filter((one) =>
       one.environmentId !== envId && !one.isRemoved && (one.serviceId ?? serviceAt(one.environmentId)) === serviceId);
     const otherWay = otherWays.find(({ connected }) => connected);
-    forgetAnswers(envId);
     if (envId.startsWith(HOST_ENV)) {
       const isLeft = isOnScreen() && await handleSwitchHost('local');
       const { forgetRemovedHost } = await loadPart(() => import('../lib/desktop-hosts.ts'));
@@ -1269,12 +1273,14 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         rememberConnection(undefined);
         if (otherWay) handleSwitchPoolEnvironment(otherWay.environmentId);
         else if (client) beginAnew(envId, client, undefined);
+        forgetAnswers(envId);
         if (!otherWay) return;
       }
       notify(`${label ?? 'The other computer'} has removed this device. What you typed there is kept. ${otherWays.length > 0
         ? 'There is another way to it.'
         : 'To go there again, pair this device with it again.'}`, 'error');
     }
+    forgetAnswers(envId);
     if (!isOnScreen()) pool.removeEnvironment(envId);
   };
 

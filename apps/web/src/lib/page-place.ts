@@ -91,6 +91,14 @@ export function useKeptPlace(name: string, now: () => unknown): void {
 /** What was open under `name` on the page before this one. */
 export const placeBefore = <T>(name: string): T | undefined => wasOpen.get(name) as T | undefined;
 
+const CHAT_KEY = 'gv_page_chat';
+/** The chat this window was at last. Of a page that a person loads again it is all that is kept of what was open. */
+export const chatBefore = (): string | undefined => safeGetSessionStorage(CHAT_KEY) ?? undefined;
+export function keepChat(id: string | undefined): void {
+  if (id === undefined) safeRemoveSessionStorage(CHAT_KEY);
+  else safeSetSessionStorage(CHAT_KEY, id);
+}
+
 /** As `useState` of React, for what is open on the page: the new page begins with it when this one is loaded again. */
 export function usePlaceState<T>(name: string, initial: T | (() => T)): [T, Dispatch<SetStateAction<T>>] {
   const [value, setValue] = useState<T>(() => placeBefore<T>(name) ?? (initial instanceof Function ? initial() : initial));
@@ -120,16 +128,38 @@ export function keepPage(): boolean | Promise<boolean> {
   const isKept = keeper.keep();
   return untilTextsAreKept()?.then(() => isKept) ?? isKept;
 }
-/** After signing out, or for another computer: nothing of the page before comes back any more. */
+/** After signing out: nothing of the page before comes back any more. */
 export function forgetPlace(): void {
   wasOpen.clear();
+  keepChat(undefined);
   void writePlace('');
   for (const one of storedIn(leftFor(''))) void shareText(leftFor(one), '');
   keeper.forget();
 }
 
+const TYPED = 'typed.';
+/** What was typed for a computer that the page isn't on now. The name of its connection comes after it. */
+const LEFT = 'left ';
+
+/**
+ * The page goes on for another computer, or begins anew for the same one, as after it was paired with again. What was typed
+ * for `before` is in its fields again once the page is back there, and never in those of another computer.
+ * @param staysOpen what else was open comes back too
+ */
+export function goOnFor(before: string, next: string, staysOpen = false): void {
+  const now = new Map([...wasOpen, ...[...isOpen].map(([name, ask]) => [name, ask()] as const)]);
+  const left = new Map([...wasOpen].filter(([name]) => name.startsWith(LEFT)));
+  left.set(LEFT + before, Object.fromEntries([...now].filter(([name]) => name.startsWith(TYPED))));
+  if (!staysOpen) forgetPlace();
+  for (const names of [wasOpen, isOpen]) for (const name of [...names.keys()]) if (name.startsWith(TYPED) || name.startsWith(LEFT)) names.delete(name);
+  const back = Object.entries(left.get(LEFT + next) ?? {});
+  left.delete(LEFT + next);
+  for (const [name, value] of [...left, ...back]) wasOpen.set(name, value);
+}
+
 /** The page can't be drawn, perhaps because of what was open on it. The next one begins without that. */
 export function forgetOpen(): void {
+  keepChat(undefined);
   const kept = read();
   if (kept) void writePlace(JSON.stringify({ filled: kept['filled'], refused: kept['refused'] }));
 }

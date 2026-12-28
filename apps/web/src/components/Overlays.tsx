@@ -56,6 +56,7 @@ import {
   isStepUpRequiredError,
   parseStepUpChallenge,
   NO_PASSKEY_HERE,
+  notMadeAt,
   PASSKEY_NOT_USED,
   type StepUpChallengeData,
   type StepUpChallengePrompt,
@@ -389,6 +390,8 @@ export async function requestWebAuthnStepUpAssertion(input: {
       userVerification: 'required',
       timeout: challenge.timeoutMs ?? 60_000,
     },
+  }).catch((err: unknown) => {
+    throw err instanceof DOMException && err.name === 'SecurityError' ? new Error(notMadeAt(window.location.host), { cause: err }) : err;
   });
   if (!cred || cred.type !== 'public-key') {
     throw new Error(PASSKEY_NOT_USED);

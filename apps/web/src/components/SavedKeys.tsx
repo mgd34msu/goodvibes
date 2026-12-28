@@ -1,10 +1,11 @@
 /** The keys and passwords GoodVibes keeps: a new one, and the names of those it has. */
 import { useState } from 'react';
 import { Trash2 } from 'lucide-react';
-import { deletedKeyNote, keyInEnvironmentNote, typedSecret, type DeletedKey, type ListedKeys } from '@goodvibes/contracts';
-import { filledIn, storeKeys, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
-import { companyOf } from '../lib/key-company.ts';
-import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { keyInEnvironmentNote, type ListedKeys } from '@goodvibes/contracts';
+import {
+  companyOf, deleteNamedKey, SAVED_KEYS_WORDS as WORDS, storeNamedKey, type GoodVibesClient, type ProgramRpcCall,
+} from '@goodvibes/client-runtime';
+import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -44,22 +45,18 @@ export function SavedKeys({ client, call, isConnected, changes, onNotify }: {
   useOnChange([secrets], () => setDeleting((asked) => (asked !== undefined && names.includes(asked) ? asked : undefined)));
 
   const store = (): Promise<boolean> => act(async () => {
-    const key = name.trim();
     const emptied = emptiedSince();
-    const value = typedSecret(text);
-    const others = filledIn(Object.fromEntries(company.map((field) => [field.key, beside[field.key] ?? ''])));
-    const alsoStored = Object.keys(others);
-    const note = await storeKeys(call, { ...others, [key]: value });
+    const said = await storeNamedKey(call, name, text, beside);
     setName(emptied(name));
     setText(emptied(text));
     setBeside((now) => (now === beside ? {} : now));
     void readNames({ isChanged: true });
-    return [alsoStored.length > 0 ? `${[key, ...alsoStored].join(' and ')} are stored.` : `${key} is stored.`, note].filter(Boolean).join(' ');
+    return said;
   });
   const remove = (key: string): Promise<boolean> => act(async () => {
-    const note = deletedKeyNote(key, await call('secrets.delete', { key }) as DeletedKey);
+    const said = await deleteNamedKey(call, key);
     void readNames({ isChanged: true });
-    return note ?? `${key} is deleted.`;
+    return said;
   });
 
   return (
@@ -72,11 +69,11 @@ export function SavedKeys({ client, call, isConnected, changes, onNotify }: {
         }}
       >
         <strong>Store a Key or Password</strong>
-        <div className="gv-muted" style={{ fontSize: 12 }}>GoodVibes keeps it encrypted and doesn&apos;t show it again.</div>
-        <Field label="Name" help={noteOn(name.trim()) ?? 'For example OPENAI_API_KEY or GITHUB_TOKEN'}>
+        <div className="gv-muted" style={{ fontSize: 12 }}>{WORDS.about}</div>
+        <Field label="Name" help={noteOn(name.trim()) ?? WORDS.nameHelp}>
           <input {...AS_TYPED} className="gv-input gv-mono" value={name} onChange={(event) => setName(event.target.value)} />
         </Field>
-        <Field label="Key or password">
+        <Field label={WORDS.valueLabel}>
           <SecretInput {...AS_TYPED} className="gv-input gv-mono" autoComplete="new-password" value={text} onText={setText} />
         </Field>
         {company.map(({ key, label, help }) => (
@@ -95,7 +92,7 @@ export function SavedKeys({ client, call, isConnected, changes, onNotify }: {
       <div className="gv-card">
         <strong>Stored{reading?.isShown ? ` (${names.length})` : ''}</strong>
         <ReadingLine reading={reading} what="The names of the stored keys" onLoad={() => void readNames({ isByPerson: true })} />
-        {isRead(reading) && names.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>Nothing is stored yet.</div>}
+        {isUpToDate(reading) && names.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>{WORDS.isEmpty}</div>}
         {names.map((key) => (
           <div key={key} className="gv-row-between" data-row={key}>
             <div style={{ minWidth: 0 }}>
@@ -111,7 +108,7 @@ export function SavedKeys({ client, call, isConnected, changes, onNotify }: {
       <ConfirmDialog
         open={deleting !== undefined}
         title={`Delete ${deleting ?? ''}?`}
-        message="What needs it stops working. It can't be brought back."
+        message={WORDS.deleteAbout}
         confirmLabel="Delete It"
         danger
         onCancel={() => setDeleting(undefined)}

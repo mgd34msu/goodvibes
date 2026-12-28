@@ -90,7 +90,7 @@ function troublesOf(parts: readonly Part[]): ReadonlyArray<{ readonly reading: R
   for (const part of parts) {
     const { reading } = part;
     if (!isTrouble(reading)) continue;
-    const said = reading.problem ?? reading.waits ?? '';
+    const said = reading.awaits ?? reading.problem ?? reading.waits ?? '';
     const same = troubles.get(said);
     if (same) same.parts.push(part);
     else troubles.set(said, { reading, parts: [part] });
@@ -351,7 +351,7 @@ function ItemRow({ item: { name, title, state, url }, onReview }: { readonly ite
     <div className="gv-row-between">
       <button type="button" className="gv-nav-item" style={{ whiteSpace: 'normal', minWidth: 0 }} onClick={() => void openExternalUrl(url)}>
         <span style={{ overflowWrap: 'anywhere' }}>{name} {title}</span>
-        <span className="gv-pill" style={{ flex: 'none' }}>{state}</span>
+        <span className="gv-pill">{state}</span>
       </button>
       {onReview && <button type="button" className="gv-btn" style={{ flex: 'none' }} aria-label={`Review ${name}`} onClick={onReview}>Review</button>}
     </div>
@@ -419,6 +419,7 @@ function ReviewForm({ name, forge, number, isBegun, typed, type, onSend, onNotif
   };
   return (
     <form
+      data-kept
       className="gv-dest-stack"
       style={{ gap: 6 }}
       data-testid="forge-review-form"
@@ -488,6 +489,7 @@ function PullRequestForm({ name, forge, typed, type, from, into, onSend, onNotif
   );
   return (
     <form
+      data-kept
       className="gv-dest-stack"
       style={{ gap: 6 }}
       data-testid="forge-new-pull-request"

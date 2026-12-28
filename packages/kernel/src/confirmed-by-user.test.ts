@@ -10,6 +10,7 @@ test('only the user who approved exactly this call has confirmed it', async () =
   const sink = new EventSink(':memory:');
   const engine = new SessionEngine(sink, new PolicyGate({
     ruleStore: { load: () => sink.listPermissionRules(), save: (rule) => sink.savePermissionRule(rule) },
+    needsUser: (_tool, { domain }) => domain !== 'light',
   }));
   try {
     const { id: projectId } = engine.upsertProject({ name: 'home', path: '/home/project' });
@@ -46,7 +47,8 @@ test('only the user who approved exactly this call has confirmed it', async () =
     expect(await call(front)).toEqual({ cards: 0, allowed: true, confirmedByUser: true });
     expect(await call(back)).toEqual({ cards: 1, allowed: false, confirmedByUser: undefined });
     expect(await call(say('turn on the light'), { scope: 'session' })).toEqual({ cards: 1, allowed: true, confirmedByUser: true });
-    expect(await call(say('unlock the door'))).toEqual({ cards: 0, allowed: true, confirmedByUser: undefined });
+    expect(await call(say('turn on the light'))).toEqual({ cards: 0, allowed: true, confirmedByUser: true });
+    expect(await call(say('unlock the door'))).toEqual({ cards: 1, allowed: false, confirmedByUser: undefined });
 
     // One given before the card lets the call through as well, but nobody has looked at it, also after a restart.
     const garage = { domain: 'cover', service: 'open_cover', data: { entity_id: 'cover.garage' } };

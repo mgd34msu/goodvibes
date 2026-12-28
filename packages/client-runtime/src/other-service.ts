@@ -22,8 +22,8 @@ export interface OtherServiceCall {
   readonly silenceMs?: number | undefined;
   /** Hears when nothing is heard of the other service any more, and when something is again. */
   readonly onConnection?: ((isThere: boolean) => void) | undefined;
-  /** Hears that the other service works on it, and whether that waits for an answer of the user there. */
-  readonly onRunning?: ((isAsking: boolean) => void) | undefined;
+  /** Hears when it waits for an answer of the user there, and when it has that. */
+  readonly onAsking?: ((isAsking: boolean) => void) | undefined;
   /** For a call whose answer is to be fetched even after this service was restarted. */
   readonly named?: NamedCall | undefined;
   /** Whether a request would end with this error again, however often it is made. */
@@ -58,7 +58,7 @@ function refusalOf(err: GoodVibesRpcError, isLarge: boolean): RefusedThereError 
  * version doesn't know the question; with it the wait lasts as long as the connection does.
  */
 export async function callOtherService(send: SendRequest, call: OtherServiceCall): Promise<unknown> {
-  const { method, params, token, signal, mayHaveArrived, silenceMs = SILENCE_MS, onConnection, onRunning, named, isHopeless } = call;
+  const { method, params, token, signal, mayHaveArrived, silenceMs = SILENCE_MS, onConnection, onAsking, named, isHopeless } = call;
   const connection = {};
   let silentSince: number | undefined;
   let isAway = false;
@@ -106,7 +106,7 @@ export async function callOtherService(send: SendRequest, call: OtherServiceCall
     onEnded: () => {},
   };
   try {
-    return await callUntilAnswered(line, method, params, { signal, onRunning }, false, named);
+    return await callUntilAnswered(line, method, params, { signal, isShown: true, onAsking }, false, named);
   } catch (err) {
     if (err instanceof GoodVibesRpcError) throw refusalOf(err, !fitsOneRequest(JSON.stringify({ method, params })));
     // The cause says more exactly what is wrong with the connection

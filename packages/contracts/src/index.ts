@@ -478,6 +478,14 @@ export const SessionDetailSnapshotSchema = z.object({
   /** How many messages come before these, when only a part of the session was asked for. */
   olderMessages: z.number().int().positive().optional(),
   suggestion: NextMessageSuggestionSchema.optional(),
+  /** What it waits for, as long as it does. */
+  wait: z.object({
+    suspensionId: z.string().min(1),
+    reason: z.string(),
+    wakeAt: z.number().optional(),
+    signalName: z.string().optional(),
+    suspendedAt: z.number(),
+  }).optional(),
   /** Absent when its program does nothing beside its reply. */
   activity: ProgramActivitySchema.optional(),
   /** What came of the sign-ins that MCP servers of the programs needed, in any session. */
@@ -793,6 +801,11 @@ export interface ModuleToolRegistration {
   readonly whyWithheld?: ((sessionId: string, input?: unknown) => string | undefined) | undefined;
   /** For a tool with commands that run on SSH hosts: on which one this call does. */
   readonly hostOf?: ((input: Readonly<Record<string, unknown>>) => CallHost | undefined) | undefined;
+  /**
+   * Whether this call only runs with `confirmedByUser`. What the user allows or refuses for longer than once then holds
+   * for exactly this call, with every text in it.
+   */
+  readonly needsUser?: ((input: Readonly<Record<string, unknown>>) => boolean) | undefined;
   readonly execute: (
     input: unknown,
     ctx: {

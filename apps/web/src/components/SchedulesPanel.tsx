@@ -21,12 +21,14 @@ import {
   type ScheduleList,
 } from '@goodvibes/contracts/schedules';
 import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isRead, useListReading, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { projectPlaces, useProjectOfForm } from '../lib/project-of-form.ts';
+import { countOf, isRead, isUpToDate, useListReading, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
+import { ProjectSelect } from './ProjectSelect.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 
@@ -34,6 +36,9 @@ const SWITCHES = [SCHEDULES_AND_WATCHERS];
 const PROMPT_CHARS = 300;
 
 type Schedule = ScheduleList['schedules'][number];
+
+/** What stays there for the next one doesn't begin it. */
+const isBegun = ({ when: _when, everyUnit: _unit, ...typed }: Partial<ScheduleDraft>): boolean => Object.values(typed).some((value) => value !== '');
 
 /** All runs of a schedule, the newest first. */
 function ScheduleHistory({ client, isConnected, scheduleId, changes }: {
@@ -52,7 +57,7 @@ function ScheduleHistory({ client, isConnected, scheduleId, changes }: {
   return (
     <>
       <ReadingLine reading={reading} what="Its runs" onLoad={() => void load()} />
-      {isRead(reading) && (
+      {(runs.total === 0 ? isUpToDate(reading) : isRead(reading)) && (
         <div className="gv-muted" style={{ fontSize: 12 }}>{runs.total === 0 ? 'It has not run yet.' : runs.total === 1 ? '1 run' : `${runs.total} runs`}</div>
       )}
       <div className="gv-long-list" style={{ maxHeight: 360 }}>
@@ -82,7 +87,8 @@ function NewSchedule({ where, projects, activeProjectId, defaultTimeZone, onMake
   const [typed, setTyped] = usePlaceState<Partial<ScheduleDraft>>(`typed.schedules.new ${where}`, {});
   const [isMaking, setIsMaking] = useState(false);
   const zonesId = useId();
-  const draft: ScheduleDraft = { ...EMPTY_SCHEDULE, projectId: activeProjectId, timeZone: defaultTimeZone ?? '', ...typed };
+  const [projectId, chooseProject, onSent] = useProjectOfForm(`typed.schedules.project ${where}`, activeProjectId, isBegun(typed));
+  const draft: ScheduleDraft = { ...EMPTY_SCHEDULE, timeZone: defaultTimeZone ?? '', ...typed, projectId };
   const change = (part: Partial<ScheduleDraft>): void => setTyped((before) => ({ ...before, ...part }));
   const { problem, input } = newScheduleOf(draft, defaultTimeZone);
   const isFilledIn = draft.name.trim() !== '' && draft.prompt.trim() !== '' && (draft.when !== 'once' || draft.onceAt !== '');
@@ -93,6 +99,7 @@ function NewSchedule({ where, projects, activeProjectId, defaultTimeZone, onMake
     const isMade = await onMake(input);
     setIsMaking(false);
     if (!isMade) return;
+    onSent();
     const { when, everyUnit } = typed;
     setTyped((now) => (now === typed ? { ...(when ? { when } : {}), ...(everyUnit ? { everyUnit } : {}) } : now));
   };
@@ -102,10 +109,7 @@ function NewSchedule({ where, projects, activeProjectId, defaultTimeZone, onMake
       <strong>New Schedule</strong>
       <input className="gv-input" aria-label="Schedule name" placeholder="Name" value={draft.name} onChange={(e) => change({ name: e.target.value })} />
       <textarea className="gv-input" rows={3} aria-label="What it does" placeholder="What it does, such as: Look through yesterday's changes and write a summary" value={draft.prompt} onChange={(e) => change({ prompt: e.target.value })} />
-      <select aria-label="Project it runs in" className="gv-select" value={draft.projectId ?? ''} onChange={(e) => change({ projectId: e.target.value })}>
-        <option value="">In the project used last</option>
-        {projects.map((p) => <option key={p.id} value={p.id}>In {p.name}</option>)}
-      </select>
+      <ProjectSelect label="Project it runs in" places={projectPlaces(projects)} value={projectId ?? ''} otherwise="In the project used last" onChange={chooseProject} />
       <div className="gv-row-wrap">
         <select aria-label="When it runs" className="gv-select" value={draft.when} onChange={(e) => change({ when: e.target.value as ScheduleDraft['when'] })}>
           <option value="once">Once</option>
@@ -223,7 +227,7 @@ export function SchedulesPanel(props: {
         <div className="gv-card">
           <strong>Schedules{countOf(schedules.length)}</strong>
           <ReadingLine reading={reading} what="The schedules" onLoad={() => void load()} />
-          {isRead(reading) && schedules.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>There are no schedules yet.</div>}
+          {isUpToDate(reading) && schedules.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>There are no schedules yet.</div>}
           {schedules.map((s) => {
             const isOpen = openId === s.id;
             return (

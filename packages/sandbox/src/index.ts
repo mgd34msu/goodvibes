@@ -235,6 +235,7 @@ export {
 } from './git-hooks.ts';
 export { JOINING } from './git-merges.ts';
 export { boxGit, canGitWriteInSandbox, hasGitBox, type BoxedGit, type ForGit, type GitReach } from './git-box.ts';
+export { ownTransfers } from './git-lfs.ts';
 export { thatStays } from './git-relay.ts';
 export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './own-bun.ts';
 export { inDataFolder, isInWorkFolder, isOwnPlace, makeWorkFolder, PrivateFolder } from './private-folder.ts';

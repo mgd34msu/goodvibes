@@ -2,18 +2,20 @@
  * Git LFS sends its files from a hook of the repository, and GoodVibes pushes without those: a command can have written them. Without
  * its files, a server refuses the push, or people get no more than their names. So GoodVibes has Git LFS send them first. That runs in
  * the sandbox of the commands, for the settings of the repository can name programs that it starts, and signs in just as it does there.
+ * Only the programs that the person has set for it in their own settings run outside, as they do when GoodVibes checks files out.
  */
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
 import {
-  gitSettings, hasOsContainmentBackend, makeCommonFolder, openGitServers, PrivateFolder, runContained, untilSandboxIsKnown, type ContainedRunResult, type GitServersFor,
+  gitSettings, hasOsContainmentBackend, makeCommonFolder, openGitServers, ownTransfers, PrivateFolder, runContained, untilSandboxIsKnown, type ContainedRunResult, type GitServersFor,
 } from '@goodvibes/sandbox';
 import { listGit, nameText, readGit } from './file-names.ts';
 import { isGitContained } from './git-runs.ts';
 import { discoverRepoLayout, type DiscoveredRepoLayout } from './hardening.ts';
 import { execHardenedGit, type VcsContainmentOptions } from './index.ts';
 import { settingsOutside } from './settings-outside.ts';
+import { personFor } from './sign-in.ts';
 
 /** Its folder is there once it has kept a file, unless that is elsewhere. */
 async function usesLfs(cwd: string, { gitDir, commonDir = gitDir }: DiscoveredRepoLayout, c: VcsContainmentOptions): Promise<boolean> {
@@ -77,26 +79,46 @@ const listed = (names: readonly string[]): string => {
 /** What Git and Git LFS say is read here. */
 const IN_ENGLISH = { LC_ALL: 'C' };
 
-type Send = (args: readonly string[]) => Promise<Pick<ContainedRunResult, 'exitCode' | 'stdout' | 'stderr' | 'newFileNotes'>>;
-
-/** On a computer without a sandbox. Git LFS gets the settings of the repository without the programs in them. */
-function sendsOutside(place: PrivateFolder, layout: DiscoveredRepoLayout, gitServers: GitServersFor, options: Parameters<typeof runContained>[1]): Send {
+/**
+ * Has Git LFS send files, `args` say which. It takes the programs that the person has set for that, and those run outside, unless all of
+ * Git has to stay in the sandbox: then it does without them. On a computer without a sandbox, Git LFS gets the settings of the repository
+ * without the programs in them.
+ */
+async function send(
+  args: readonly string[], top: string, layout: DiscoveredRepoLayout, c: VcsContainmentOptions, input: Uint8Array,
+): Promise<Pick<ContainedRunResult, 'exitCode' | 'stdout' | 'stderr' | 'newFileNotes'>> {
+  const isAllInside = isGitContained(c);
   const { gitDir = '', commonDir = gitDir } = layout;
-  const settings = gitSettings();
-  const common = makeCommonFolder(place, commonDir, settingsOutside(layout, settings.lfsStorage));
-  return async (args) => {
+  const place = await PrivateFolder.make('git-filters');
+  try {
+    const settings = gitSettings();
+    let made: string | undefined;
+    const common = (): string => (made ??= makeCommonFolder(place, commonDir, settingsOutside(layout, settings.lfsStorage)));
+    const own = isAllInside ? undefined : ownTransfers(place, { worktree: top, gitDir, commonDir, common, settings, person: personFor(top, layout) });
+    const gitServers: GitServersFor = { folders: [top], mayPush: () => true, namesGit: true, isOwn: true, actionsAt: own?.actionsAt };
+    const secrets = own?.secrets ?? {};
+    const options = {
+      input, signal: c.signal, cwd: top, workspaceRoot: top, onStart: (pid: number) => place.begun(pid), around: own?.around, endMark: own?.endMark, allowSecretEnvKeys: Object.keys(secrets),
+    };
+    const env: Record<string, string> = { ...IN_ENGLISH, ...own?.env, ...secrets };
+    if (isAllInside || hasOsContainmentBackend()) {
+      // Without the folder of a session, it would find nothing in the home folder.
+      return await runContained(args, { ...options, boundary: 'required', useBubblewrap: true, gitServers, sessionFolder: place.makeSessionFolder(), env, forGit: own?.forGit });
+    }
+    Object.assign(env, {
+      GIT_CONFIG_GLOBAL: own?.forGit.settings ?? settings.withoutPrograms, GIT_CONFIG_NOSYSTEM: '1', GIT_DIR: gitDir, GIT_COMMON_DIR: common(), GIT_WORK_TREE: top,
+    });
     const servers = await openGitServers(gitServers);
     try {
-      const env: Record<string, string> = {
-        ...IN_ENGLISH, GIT_CONFIG_GLOBAL: settings.withoutPrograms, GIT_CONFIG_NOSYSTEM: '1', GIT_DIR: gitDir, GIT_COMMON_DIR: common, GIT_WORK_TREE: options.cwd,
-      };
       servers.addTo(env, { sandboxedWithBwrap: false, containmentStatus: 'active' });
       const res = await runContained(args, { ...options, boundary: 'host-allowed', env, allowDangerousEnvKeys: Object.keys(env) });
       return { ...res, newFileNotes: servers.notes(`${res.stdout}\n${res.stderr}`) };
     } finally {
       servers.end();
     }
-  };
+  } finally {
+    place.remove();
+  }
 }
 
 /**
@@ -117,34 +139,22 @@ export async function sendLfsFiles(
   // The push itself says that there is no such branch.
   if (!head.ok || commit === '') return undefined;
   const input = Buffer.from(`${ref} ${commit} ${ref} ${'0'.repeat(commit.length)}\n`);
-  const gitServers: GitServersFor = { folders: [top], mayPush: () => true, namesGit: true, isOwn: true };
-  const place = await PrivateFolder.make('git-filters');
-  try {
-    const options = { cwd: top, workspaceRoot: top, input, signal: c.signal, onStart: (pid: number) => place.begun(pid) };
-    let sessionFolder: string | undefined;
-    const send: Send = !hasOsContainmentBackend() && !isGitContained(c)
-      ? sendsOutside(place, layout, gitServers, options)
-      // Without the folder of a session, it would find nothing in the home folder.
-      : (args) => runContained(args, { ...options, boundary: 'required', useBubblewrap: true, gitServers, sessionFolder: sessionFolder ??= place.makeSessionFolder(), env: IN_ENGLISH });
-    for (const address of addresses) {
-      // It goes by the last one that the settings name.
-      const way = addresses.length > 1 ? ['-c', `remote.${remote}.pushurl=${address}`] : [];
-      const { exitCode, stdout, stderr, newFileNotes = [] } = await send(['git', ...way, 'lfs', 'pre-push', remote, address]);
-      if (exitCode === 0) continue;
-      const said = `${stderr}\n${stdout}`;
-      const isMissing = /^git: 'lfs' is not a git command/m.test(said);
-      const files = await filesToSend(cwd, remote, commit, c).catch((): ReadonlyMap<string, string> => new Map());
-      if (isMissing && files.size === 0) continue;
-      const named = [...files].filter(([file, name]) => said.includes(file) || said.includes(`) ${name} (`));
-      const names = [...new Set((named.length > 0 ? named : [...files]).map(([, name]) => name))];
-      const why = isMissing ? 'Git LFS is not installed on this computer. Install it from https://git-lfs.com and push again.' : whyNot(said, files, newFileNotes);
-      const where = address.replace(/^(https:\/\/)[^/@]*@/i, '$1');
-      throw new Error(names.length > 0
-        ? `Nothing was pushed, because Git LFS could not send ${listed(names)} to ${where}: ${why}`
-        : `Nothing was pushed, because Git LFS did not agree to a push to ${where}: ${why}`);
-    }
-  } finally {
-    place.remove();
+  for (const address of addresses) {
+    // It goes by the last one that the settings name.
+    const way = addresses.length > 1 ? ['-c', `remote.${remote}.pushurl=${address}`] : [];
+    const { exitCode, stdout, stderr, newFileNotes = [] } = await send(['git', ...way, 'lfs', 'pre-push', remote, address], top, layout, c, input);
+    if (exitCode === 0) continue;
+    const said = `${stderr}\n${stdout}`;
+    const isMissing = /^git: 'lfs' is not a git command/m.test(said);
+    const files = await filesToSend(cwd, remote, commit, c).catch((): ReadonlyMap<string, string> => new Map());
+    if (isMissing && files.size === 0) continue;
+    const named = [...files].filter(([file, name]) => said.includes(file) || said.includes(`) ${name} (`));
+    const names = [...new Set((named.length > 0 ? named : [...files]).map(([, name]) => name))];
+    const why = isMissing ? 'Git LFS is not installed on this computer. Install it from https://git-lfs.com and push again.' : whyNot(said, files, newFileNotes);
+    const where = address.replace(/^(https:\/\/)[^/@]*@/i, '$1');
+    throw new Error(names.length > 0
+      ? `Nothing was pushed, because Git LFS could not send ${listed(names)} to ${where}: ${why}`
+      : `Nothing was pushed, because Git LFS did not agree to a push to ${where}: ${why}`);
   }
   return commit;
 }

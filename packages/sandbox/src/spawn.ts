@@ -207,6 +207,9 @@ export interface ContainedRunOptions {
   readonly resourceLimits?: ContainmentResourceLimits | undefined;
   /** Then `startExpendable` is not for it. */
   readonly typedByUser?: boolean | undefined;
+  readonly forGit?: ForGit | undefined;
+  /** What starts the command, instead of this process itself. It gets the command behind its own arguments, and `env` is what both will have. */
+  readonly around?: ((env: Readonly<Record<string, string>>) => readonly string[]) | undefined;
   /** For a command that begins with what a `StartAround` has as its `start`: the one that it has as well. */
   readonly endMark?: string | undefined;
 }
@@ -471,6 +474,7 @@ export async function runContained(
       settingsFolder: options.settingsFolder,
       serversFolder: servers?.folder,
       noOtherPrograms: options.noOtherPrograms,
+      forGit: options.forGit,
       isDetached: true,
       resourceLimits: options.resourceLimits,
     });
@@ -486,15 +490,17 @@ export async function runContained(
     const hasRunOut = watchMemory();
     const mark = options.exactEnv ? {} : markForCommand(wrapped);
     const keys = options.exactEnv || options.replaceEnv ? {} : sshAgentFor(containmentStatus);
-    const start = () => startMarked(mark, (descriptors) => Bun.spawn(cmd, {
+    const all = { ...keys, ...env, ...mark };
+    const around = options.around?.(all) ?? [];
+    const start = () => startMarked(mark, (descriptors) => Bun.spawn([...around, ...cmd], {
       cwd,
-      env: { ...keys, ...env, ...mark },
+      env: all,
       stdio: [options.input ?? 'ignore', 'pipe', 'pipe', ...descriptors],
       detached: true,
     }));
     // Only the agent's commands come one after the other.
-    const early = options.sessionFolder && !options.input && !options.typedByUser ? wrapped.early : undefined;
-    const proc = (early && useEarlySandbox(early, cwd, { ...keys, ...env, ...mark }))
+    const early = options.sessionFolder && !options.input && !options.typedByUser && !options.around ? wrapped.early : undefined;
+    const proc = (early && useEarlySandbox(early, cwd, all))
       ?? startIn(cwd, () => (options.typedByUser ? start() : startExpendable(start)));
     void proc.exited.finally(() => {
       hasFinished(mark);

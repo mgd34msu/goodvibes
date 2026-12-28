@@ -92,6 +92,8 @@ export class CommandAccess {
     readonly mayPush: boolean,
     /** GoodVibes has started it for itself, and not for an agent. */
     readonly isOwn = false,
+    /** A folder that it doesn't see: see `GitServersFor`. */
+    readonly actionsAt?: string | undefined,
   ) {}
 
   /** The first repository that fits, and rather one that can be pushed to. */

@@ -8,11 +8,14 @@
  */
 import { closeSync, constants, mkdirSync, openSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { detectBubblewrapPath } from './backends.ts';
 import { buildSanitizedEnv } from './env.ts';
+import type { AsPerson } from './git-as-person.ts';
+import type { ForGit } from './git-box.ts';
 import { everyGitSetting, inBytes, lineFor, quoted, type GitSettings } from './git-identity.ts';
-import { NOT_HANDED_DOWN, RELAY_FOLDER, relayProgram } from './git-relay.ts';
+import { FILES_HOST } from './git-over-http.ts';
+import { letRunAsPerson, makeRelay, NOT_HANDED_DOWN, RELAY_FOLDER, relayProgram } from './git-relay.ts';
 import { inLfsConfig } from './git-remotes.ts';
 import { openGitServers, type GitServers } from './git-servers.ts';
 import type { Shared } from './git-settings.ts';
@@ -42,7 +45,7 @@ export interface LfsPlaces {
   readonly shared: () => Shared;
 }
 
-const [SCRIPT, ASKED, ANSWER] = ['lfs', 'lfs-asked', 'lfs-answer'];
+const [SCRIPT, ASKED, ANSWER, ACTIONS] = ['lfs', 'lfs-asked', 'lfs-answer', 'lfs-actions'];
 
 /**
  * What starts the program of such a filter, for the shell outside. Each byte is one character, in `program` too, see `relayProgram`. When
@@ -80,7 +83,40 @@ interface OwnSettings {
 /** How the person gets to servers. Where GoodVibes goes there for Git LFS, it sees to that itself. */
 const WAYS = /^http\.(?:[^]*\.)?(?:proxy|proxyauthmethod|sslcainfo|sslcapath|sslverify)$/;
 
-function ownSettings(folder: string, goesAlone: boolean): OwnSettings {
+/** What says how files are sent. All that Git LFS itself does of it goes by way of GoodVibes. */
+const ABOUT_TRANSFERS = /^lfs\.(?:customtransfer\.[^]+|(?:[^]+\.)?standalonetransferagent|basictransfersonly|concurrenttransfers)$/;
+
+/**
+ * Starts a program of the person that sends or fetches files. Git LFS in the sandbox only knows an address of GoodVibes for a file, and no
+ * sign-in, so what the server has really said is put in its place: that lies in `actions`, see `actionsAt` of `GitServersFor`. When the
+ * program ends early, Git LFS has to hear of it at once, also when it has more to say itself.
+ */
+const transferProgram = (command: string, actions: string): string => `gv_at=${inBytes(quote(actions))}
+exec 3<&0
+mkfifo "$gv_at/in-$$" || exit 1
+{
+  LC_ALL=C
+  while IFS= read -r gv_line || [ "$gv_line" ]; do
+    case $gv_line in
+      *',"action":{'*'https://${FILES_HOST}/'*)
+        gv_id=\${gv_line##*',"action":{'}
+        gv_id=\${gv_id#*'https://${FILES_HOST}/'}
+        gv_id=\${gv_id%%[!0-9]*}
+        [ -z "$gv_id" ] || [ ! -f "$gv_at/$gv_id" ] || gv_line=\${gv_line%',"action":{'*}',"action":'$(cat "$gv_at/$gv_id")'}'
+        ;;
+    esac
+    printf '%s\\n' "$gv_line" || exit
+  done
+} <&3 > "$gv_at/in-$$" &
+gv_feeds=$!
+exec 3<&-
+${relayProgram(`${command} < "$gv_at/in-$$"`, true)}gv_code=$?
+kill "$gv_feeds" 2>/dev/null
+rm -f "$gv_at/in-$$"
+exit "$gv_code"
+`;
+
+function ownSettings(folder: string, isForIt: (key: string) => boolean, actions: string): OwnSettings {
   const programs = new Map<string, string>();
   const lines: string[] = [];
   const transfers = new Map<string, { path?: string; args?: string }>();
@@ -90,7 +126,7 @@ function ownSettings(folder: string, goesAlone: boolean): OwnSettings {
     return name;
   };
   for (const { key, value } of everyGitSetting(folder)) {
-    if (!key.startsWith('lfs.') && !(goesAlone && WAYS.test(key))) continue;
+    if (!isForIt(key)) continue;
     const [, transfer, part] = /^lfs\.customtransfer\.([^]+)\.(path|args)$/.exec(key) ?? [];
     if (transfer !== undefined) transfers.set(transfer, { ...transfers.get(transfer), [part!]: value ?? '' });
     else if (value?.trim() && /^lfs\.extension\.[^]+\.(?:clean|smudge)$/.test(key)) {
@@ -99,7 +135,7 @@ function ownSettings(folder: string, goesAlone: boolean): OwnSettings {
   }
   for (const [transfer, { path, args = '' }] of transfers) {
     if (!path) continue;
-    const name = nameFor(relayProgram(`${quote(path)} ${args}`, true));
+    const name = nameFor(transferProgram(`${quote(path)} ${args}`, actions));
     lines.push(lineFor(`lfs.customtransfer.${transfer}.path`, '/bin/sh'), lineFor(`lfs.customtransfer.${transfer}.args`, `"$${RELAY_FOLDER}/ask" ${name}`));
   }
   return { text: lines.join(''), programs };
@@ -131,6 +167,54 @@ if (cd -P -- "$gv_temp" && [ "$PWD" = "$gv_temp" ]) 2>/dev/null; then
   export TMPDIR="$gv_temp" TEMP="$gv_temp" TMP="$gv_temp"
 fi
 `;
+
+/** Puts the programs where the shell outside finds them, and gives back the file with the settings, in a folder of its own. */
+function writeOwn(place: PrivateFolder, own: OwnSettings, settings: Pick<GitSettings, 'withoutPrograms'>, temporary: string): string {
+  for (const [name, program] of own.programs) {
+    writeFileSync(join(place.path, name), Buffer.from(`${inTemporary(temporary)}${program}`, 'latin1'), { flag: 'wx', mode: 0o600 });
+  }
+  const file = join(place.makeShared('lfs-settings'), 'config');
+  writeFileSync(file, Buffer.from(`[include]\n\tpath = ${quoted(inBytes(settings.withoutPrograms))}\n${own.text}`, 'latin1'), { flag: 'wx', mode: 0o600 });
+  return file;
+}
+
+/** For a Git LFS that sends files with programs of the person. */
+export interface OwnTransfers {
+  /** Holds the settings of the person for it. */
+  readonly forGit: ForGit & { readonly settings: string };
+  /** What starts it. The programs start from there, and get none of what `env` has only for Git LFS. */
+  readonly around: (env: Readonly<Record<string, string>>) => readonly string[];
+  readonly endMark: string;
+  readonly env: Readonly<Record<string, string>>;
+  /** More for its environment, that only the programs get. */
+  readonly secrets: Readonly<Record<string, string>>;
+  /** See `GitServersFor`. */
+  readonly actionsAt: string;
+}
+
+/**
+ * What the person has set for sending files, for a Git LFS that GoodVibes starts itself. Their programs run outside of its sandbox, as in a
+ * terminal, and those that the repository names run in it. `common` makes the folder of `makeCommonFolder`. Undefined when they have none.
+ */
+export function ownTransfers(
+  place: PrivateFolder,
+  { worktree, gitDir, commonDir, common, settings, person }: Pick<LfsPlaces, 'worktree' | 'gitDir' | 'commonDir' | 'settings'> & { readonly common: () => string; readonly person: AsPerson | undefined },
+): OwnTransfers | undefined {
+  const actionsAt = join(place.path, ACTIONS);
+  const own = ownSettings(worktree, (key) => ABOUT_TRANSFERS.test(key), actionsAt);
+  if (own.programs.size === 0) return undefined;
+  place.makeShared(ACTIONS);
+  const file = writeOwn(place, own, settings, join(storageOf(settings) ?? join(commonDir, 'lfs'), 'tmp'));
+  const relay = makeRelay(join(place.path, 'relay'), { filters: place.path, person, worktree, gitDir, common: common() }, [], undefined);
+  return {
+    forGit: { settings: file, reads: [dirname(file), ...settings.folders, relay.folder], writes: [], pipes: relay.pipes },
+    around: (env) => {
+      if (person) letRunAsPerson(place.path, person, [], env);
+      return relay.start;
+    },
+    endMark: relay.endMark, env: relay.env, secrets: relay.secrets, actionsAt,
+  };
+}
 
 export class LfsSandbox {
   private answer: number | undefined;
@@ -184,21 +268,19 @@ export class LfsSandbox {
     if (!isPathAtOrInside(gitDir, commonDir)) throw new Error('the Git folder of this repository is spread over several places.');
     const { folders, links } = shared();
     const filesAt = inLfsConfig(worktree, gitDir, { folders: [commonDir, ...folders], links });
-    const servers = await openGitServers({ folders: [worktree], mayPush: () => false, namesGit: true, isOwn: true, filesAt });
+    const actionsAt = place.makeShared(ACTIONS);
+    const servers = await openGitServers({ folders: [worktree], mayPush: () => false, namesGit: true, isOwn: true, filesAt, actionsAt });
     this.servers = servers;
     if (this.isOver) {
       servers.end();
       return '';
     }
-    const own = ownSettings(worktree, servers.folder === undefined);
+    const goesAlone = servers.folder === undefined;
+    const own = ownSettings(worktree, (key) => key.startsWith('lfs.') || (goesAlone && WAYS.test(key)), actionsAt);
     const storage = storageOf(settings);
     const temporary = join(storage ?? join(commonDir, 'lfs'), 'tmp');
-    for (const [name, program] of own.programs) {
-      writeFileSync(join(place.path, name), Buffer.from(`${inTemporary(temporary)}${program}`, 'latin1'), { flag: 'wx', mode: 0o600 });
-    }
-    const folder = place.makeShared('lfs-settings');
-    const file = join(folder, 'config');
-    writeFileSync(file, Buffer.from(`[include]\n\tpath = ${quoted(inBytes(settings.withoutPrograms))}\n${own.text}`, 'latin1'), { flag: 'wx', mode: 0o600 });
+    const file = writeOwn(place, own, settings, temporary);
+    const folder = dirname(file);
     const sessionFolder = place.makeSessionFolder();
     const temp = detectBubblewrapPath() ? '/tmp' : temporaryPath(sessionFolder);
     const asks = own.programs.size > 0;

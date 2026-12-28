@@ -2,7 +2,9 @@
  * What a Git or a Git LFS in the sandbox asks a server for over HTTP. GoodVibes reads each request, asks the server itself, and signs
  * in where the command may have that. All else goes on as it came.
  */
+import { writeFileSync } from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
+import { join } from 'node:path';
 import { connect as connectTls, getCACertificates, rootCertificates, type ConnectionOptions } from 'node:tls';
 import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib';
 import { ONLY_NAMED, type CommandAccess, type FilesPlace } from './git-access.ts';
@@ -371,7 +373,11 @@ function withoutSignIns(access: CommandAccess, text: string, { repository, mayWr
         object['error'] = { code: 403, message: `GoodVibes doesn't go to ${origin}` };
         break;
       }
-      action['href'] = standInFor(access, action['href'], action['header'], { isService: false, mayWrite, repository });
+      const standIn = standInFor(access, action['href'], action['header'], { isService: false, mayWrite, repository });
+      if (access.actionsAt !== undefined && answer['transfer'] !== undefined && answer['transfer'] !== 'basic') {
+        writeFileSync(join(access.actionsAt, standIn.slice(standIn.lastIndexOf('/') + 1)), JSON.stringify(action), { flag: 'wx', mode: 0o600 });
+      }
+      action['href'] = standIn;
       // Git LFS sends the file as this says.
       action['header'] = Object.fromEntries(headersIn(action['header']).filter(([name]) => /^(?:transfer-encoding|content-type)$/i.test(name)));
     }

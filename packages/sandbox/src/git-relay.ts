@@ -495,12 +495,21 @@ const KEEPS_FROM_SERVERS = /^(?:(?:credential|http|protocol|remote)\.|core\.(?:a
 export const settingsForPerson = (flags: readonly string[], filters: string): string =>
   handedOn(flags.filter((flag, i) => !KEEPS_FROM_SERVERS.test(flags[flag === '-c' ? i + 1 : i] ?? '')), filters);
 
-/** Makes `folder` anew, for one run of Git, which has these `flags` behind its name and `before` as its environment. */
+/** Puts into `filters` what makes a program of the person run as theirs. `start` has `before` as its environment. */
+export function letRunAsPerson(filters: string, person: AsPerson, flags: readonly string[], before: Readonly<Record<string, string>>): void {
+  writeFileSync(join(filters, 'settings-person'), settingsForPerson(flags, filters), { flag: 'wx', mode: 0o600 });
+  writeFileSync(join(filters, 'person'), `${becomePerson(person, before, filters)}\n`, { flag: 'wx', mode: 0o600 });
+}
+
+/**
+ * Makes `folder` anew, for one run of Git, which has these `flags` behind its name and `before` as its environment. Whoever knows that
+ * only later calls `letRunAsPerson` then.
+ */
 export function makeRelay(
   folder: string,
   { own = '', filters, hooks = '', contents = '', signIn = '', person, worktree = '', gitDir = '', common = '', joinsFiles = false }: RelayPlaces,
   flags: readonly string[],
-  before: Readonly<Record<string, string>>,
+  before: Readonly<Record<string, string>> | undefined,
 ): GitRelay {
   const pipes = join(folder, 'pipes');
   const joins = joinsFiles ? { joins: join(folder, dirname(JOINS)), call: join(folder, JOINS) } : undefined;
@@ -508,10 +517,7 @@ export function makeRelay(
   for (const path of [folder, ...pipeFolders]) mkdirSync(path, { mode: 0o700 });
   writeFileSync(join(folder, 'ask'), ASK, { flag: 'wx', mode: 0o600 });
   writeFileSync(join(filters, 'settings'), handedOn(flags, filters), { flag: 'wx', mode: 0o600 });
-  if (person) {
-    writeFileSync(join(filters, 'settings-person'), settingsForPerson(flags, filters), { flag: 'wx', mode: 0o600 });
-    writeFileSync(join(filters, 'person'), `${becomePerson(person, before, filters)}\n`, { flag: 'wx', mode: 0o600 });
-  }
+  if (person && before) letRunAsPerson(filters, person, flags, before);
   const secrets = person ? secretsOf(person) : {};
   for (const name of ['calls', 'free']) makePipe(join(pipes, name));
   for (const call of [...[1, 2].map((n) => join(pipes, String(1e14 + n))), ...(joins ? [joins.call] : [])]) {

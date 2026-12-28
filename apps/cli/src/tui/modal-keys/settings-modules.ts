@@ -1,4 +1,4 @@
-import { chooseReasoningEffort, nameOfProgram, whyNotDone } from '@goodvibes/client-runtime';
+import { chatNowUses, chooseReasoningEffort, nameOfProgram, programCalled, whyNotDone } from '@goodvibes/client-runtime';
 import {
   acpSelection,
   AUTONOMY_LEVELS,
@@ -196,7 +196,7 @@ export function activateSettingsEntry(
     const seq = nextModalEntrySeq(wm, entry.id);
     wm.pendingYoloConfirm = false;
     if (rawIdx >= 0) wm.entries[rawIdx] = { ...entry, value: nextChoice };
-    wm.statusNotice = `${entry.label}: ${nextChoice}`;
+    wm.statusNotice = `${entry.label}: ${entry.id === 'cycle:driver' ? nameOfProgram(nextChoice) : nextChoice}`;
     if (entry.id === 'cycle:theme') {
       const prevThemeId = tui.themeId;
       actions.setThemeId(nextChoice);
@@ -216,7 +216,7 @@ export function activateSettingsEntry(
       void tui.client.call('session.update', { sessionId: targetSessionId, driverId: nextChoice as DriverId })
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
-          tellOutcome(tui, actions, wm, doneNotice, `This chat now uses ${nameOfProgram(nextChoice as DriverId)}`);
+          tellOutcome(tui, actions, wm, doneNotice, chatNowUses(tui.client.getState().drivers, nextChoice));
           void keepOrSay(tui.client, 'drivers.default', nextChoice).then((notKept) => {
             if (notKept && !tui.closed) tellOutcome(tui, actions, wm, failedNotice, notKept);
           });
@@ -691,9 +691,9 @@ export function handleOnboardingModalKey(
         const allowed: readonly DriverId[] = tui.deps.sshActive
           ? ['native']
           : DRIVER_IDS;
-        const curIdx = allowed.indexOf(f.value as DriverId);
+        const curIdx = allowed.findIndex((id) => id === programCalled(String(f.value)));
         const driverId = allowed[(curIdx + 1) % allowed.length]!;
-        fields[wm.selectedIndex] = { ...f, value: driverId, dirty: true, validationError: undefined };
+        fields[wm.selectedIndex] = { ...f, value: nameOfProgram(driverId), dirty: true, validationError: undefined };
         // Another program has models of its own, and GoodVibes keeps the one last picked for it.
         const modelIdx = fields.findIndex((field) => field.id === 'model');
         const modelField = fields[modelIdx];
@@ -739,8 +739,9 @@ export function handleOnboardingModalKey(
         let validationError: string | undefined;
         if (f.id === 'driver') {
           const val = typeof f.value === 'string' ? f.value.trim() : '';
-          if (!allowedDrivers.includes(val as DriverId)) {
-            validationError = tui.deps.sshActive ? PROGRAM_OVER_SSH : `There is no program "${val}". There are: ${allowedDrivers.join(', ')}`;
+          const driverId = programCalled(val);
+          if (!driverId || !allowedDrivers.includes(driverId)) {
+            validationError = tui.deps.sshActive ? PROGRAM_OVER_SSH : `There is no program "${val}". There are: ${allowedDrivers.map(nameOfProgram).join(', ')}`;
           }
         } else if (f.id === 'autonomy') {
           const val = typeof f.value === 'string' ? f.value.trim() : '';
@@ -835,8 +836,8 @@ export function handleOnboardingModalKey(
       for (let fIdx = 0; fIdx < topicFields.length; fIdx += 1) {
         const f = topicFields[fIdx]!;
         if (!f.dirty) continue;
-        if (f.id === 'driver' && typeof f.value === 'string') {
-          const driverVal = f.value.trim() as DriverId;
+        const driverVal = f.id === 'driver' ? programCalled(String(f.value)) : undefined;
+        if (driverVal) {
           saveTasks.push({
             topicIdx: tIdx,
             fieldIdx: fIdx,
@@ -857,7 +858,7 @@ export function handleOnboardingModalKey(
         } else if (f.id === 'model' && typeof f.value === 'string') {
           const nextModel = f.value.trim();
           const session = getActiveSession(tui);
-          const driverId = (topicFields.find((field) => field.id === 'driver')?.value ?? session.driverId) as DriverId;
+          const driverId = programCalled(String(topicFields.find((field) => field.id === 'driver')?.value ?? '')) ?? session.driverId;
           saveTasks.push({
             topicIdx: tIdx,
             fieldIdx: fIdx,

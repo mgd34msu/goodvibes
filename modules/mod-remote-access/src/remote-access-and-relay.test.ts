@@ -3861,7 +3861,7 @@ describe('mod-remote-access', () => {
         // Trigger sendBinary failure during request() — R10 P2-1 immediately tears down the tunnel
         // so the desynchronized Noise-NK counter is never reused on subsequent requests.
         failNextSendBinary = true;
-        await expect(client.request({ id: 'req-fail-1', method: 'GET', path: '/api/health' })).rejects.toThrow(/simulated-send-fail/);
+        await expect(client.request({ id: 'req-fail-1', method: 'GET', path: '/api/health' })).rejects.toThrow(/closed: send-failed/);
         expect(client.isConnected).toBe(false);
 
         // Confirm 'req-fail-1' was cleaned up and client is closed (NOT rejected as "Duplicate active tunnel request id")

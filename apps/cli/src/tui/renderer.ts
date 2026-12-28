@@ -6,6 +6,7 @@ import {
   endsCode,
   firstChars,
   mayEndCode,
+  openStep,
   permissionModeToAutonomyLevel,
   shownMessage,
   type ApprovalRecord,
@@ -158,6 +159,7 @@ export function renderToolCard(tool: ToolActivitySummary, theme: TuiThemePalette
   const glyph =
     tool.status === 'running'
       ? ansiWrap(theme.accent, '◌')
+      : openStep(tool) ? ansiWrap(theme.muted, '○')
       : tool.status === 'done'
         ? ansiWrap(theme.success, '✓')
         : ansiWrap(theme.danger, '✗');

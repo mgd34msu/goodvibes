@@ -301,7 +301,7 @@ export function attachPluginHostApis(
   /** What the plugin shows. A text is whole. */
   const textOf = (valueH: QuickJSHandle | undefined, what: string): string => {
     if (!valueH) return '';
-    return ctx.typeof(valueH) === 'string' ? vm.takeText(valueH, what) : textOfValue(vm.dumpVm(valueH) ?? '');
+    return ctx.typeof(valueH) === 'string' ? vm.takeText(valueH, what) : textOfValue(vm.dumpShown(valueH) ?? '');
   };
   const keyOf = (keyH: QuickJSHandle | undefined, what: string): string => {
     const key = textOf(keyH, what);

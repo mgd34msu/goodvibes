@@ -1,10 +1,10 @@
-import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
+import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping, nameOfProgram } from '@goodvibes/client-runtime';
 import { listedAgents, waitsWhilePaused } from '@goodvibes/client-runtime/agents-at-work';
 import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, NOTHING_SHOWN, shownMessage } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { copiedHomeNotice } from '../copied-home.ts';
-import { hasCommand } from '../limited-rights.ts';
+import { hasCommand, opensHere } from '../limited-rights.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
 import { closedMatches } from './closed-matches.ts';
@@ -262,7 +262,7 @@ function computeWorkspaceModalCacheKey(
       const curSess = getActiveSession(s);
       const tick = lvl === 'yolo' ? s.compositor.getSpinnerTick() : 0;
       const vals = wm.entries.map((e) => (isVersionEntry(e) ? `${e.value} ${e.description}` : e.value)).join('|');
-      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.topicIndex}|${wm.focusRegion}|${wm.statusNotice ?? ''}|${lvl}|${getCurrentAutonomyLevel(s)}|${curSess.reasoningEffort ?? ''}|${keyOf(s.decisionModel)}|${tick}|${s.gitDirty ? 1 : 0}|${curSess.branchName ?? ''}|${st.sessions.length}|${st.connection}|${wm.mcpServerCount ?? ''}|${wm.modulesEnabled ?? ''}/${wm.modulesTotal ?? ''}|${vals}`;
+      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.topicIndex}|${wm.focusRegion}|${wm.statusNotice ?? ''}|${lvl}|${getCurrentAutonomyLevel(s)}|${curSess.reasoningEffort ?? ''}|${keyOf(s.decisionModel)}|${tick}|${s.gitDirty ? 1 : 0}|${curSess.branchName ?? ''}|${st.sessions.length}|${st.connection}|${wm.mcpServerCount ?? ''}|${wm.modulesEnabled ?? ''}/${wm.modulesTotal ?? ''}|${keyOf(st.drivers)}|${vals}`;
     }
     case 'autonomy': {
       const lvl = getCurrentAutonomyLevel(s);
@@ -289,7 +289,7 @@ function computeWorkspaceModalCacheKey(
     case 'setup': {
       const topic = ONBOARDING_TOPICS[wm.topicIndex] ?? 'model';
       const fields = wm.fieldsByTopic[topic] ?? [];
-      return `${base}|${wm.topicIndex}|${wm.selectedIndex}|${fields.map((f) => `${f.id}:${String(f.value)}:${f.dirty ? 1 : 0}:${f.validationError ?? ''}`).join('|')}`;
+      return `${base}|${wm.topicIndex}|${wm.selectedIndex}|${keyOf(s.client.getState().drivers)}|${fields.map((f) => `${f.id}:${String(f.value)}:${f.dirty ? 1 : 0}:${f.validationError ?? ''}`).join('|')}`;
     }
   }
 }
@@ -599,6 +599,7 @@ function buildWorkspaceModalLayerUncached(
       focusRegion: wm.focusRegion,
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       liveContext,
+      programs: st.drivers,
       isLight,
       tokens,
     });
@@ -636,6 +637,7 @@ function buildWorkspaceModalLayerUncached(
       rows,
       sessions: shownSessions(wm),
       screens: screenRows(wm),
+      canImport: opensHere(s.client.getState().rights, s.deps.sshActive === true, 'import'),
       archivedCount: archivedToShow(wm),
       isArchive: wm.isArchive,
       count: sessionsCount(wm),
@@ -746,6 +748,7 @@ function buildWorkspaceModalLayerUncached(
     rows,
     topic,
     fields,
+    programs: s.client.getState().drivers,
     selectedIndex: wm.selectedIndex,
     cursor: cursorIn(wm, String(fields[wm.selectedIndex]?.value ?? '')),
     isLight,
@@ -875,7 +878,7 @@ function drawFrame(s: TuiSessionState): void {
     splash: {
       workingDir: sessionFolder(s),
       model: cur.model ?? 'default',
-      provider: cur.driverId,
+      provider: nameOfProgram(cur.driverId),
       toolCount: s.toolCount,
       lastSessionId: s.deps.lastSessionId,
       version: s.deps.cliVersion,

@@ -1,4 +1,5 @@
 /** The mails a person waits for. When one arrives, the list says so and the devices with notifications switched on are told. */
+import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
 import type { GoodVibesClient } from './client.ts';
 
 export interface AwaitedMail {
@@ -59,7 +60,7 @@ export const awaitedMailText = ({ fromPattern, subjectPattern }: AwaitedMail): s
 
 /** Whether it has arrived, is still waited for, or did not come in time. */
 export function howAwaitedMailStands({ matchedEmailId, matchedAt, expiresAt }: AwaitedMail, now = Date.now()): { readonly hasArrived: boolean; readonly text: string } {
-  const at = (time: number): string => new Date(time).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
+  const at = (time: number): string => new Date(time).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'short', timeStyle: 'short' });
   if (matchedEmailId !== undefined) return { hasArrived: true, text: matchedAt === undefined ? 'arrived' : `arrived ${at(matchedAt)}` };
   return { hasArrived: false, text: expiresAt > now ? `waiting until ${at(expiresAt)}` : `did not arrive by ${at(expiresAt)}` };
 }

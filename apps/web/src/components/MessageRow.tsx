@@ -14,7 +14,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import { formatElapsed, progressText, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { PROGRAM_NAMES, type AttachmentRecord, type FileInMessage, type MessageRecord, type OutputInMessage, type SessionNote, type ToolActivitySummary } from '@goodvibes/contracts';
+import { openStep, PROGRAM_NAMES, type AttachmentRecord, type FileInMessage, type MessageRecord, type OutputInMessage, type SessionNote, type ToolActivitySummary } from '@goodvibes/contracts';
 import { sentParts } from '@goodvibes/contracts/message-files';
 import { useActiveClientStore } from '../lib/client-store.ts';
 import { safeCopyText } from '../lib/copy-text.ts';
@@ -93,6 +93,7 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
   const store = useActiveClientStore();
   const isOutputKept = tool.output !== undefined && tool.output.lines > 0;
   const words = <CallWords detail={tool.detail} error={tool.error} />;
+  const openEnd = openStep(tool);
   if (tool.server) {
     return (
       <div className="gv-tool-card">
@@ -119,13 +120,13 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
       >
         <span className="gv-tool-left">
           {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          <span className={`gv-dot ${tool.status}`} />
+          <span className={`gv-dot ${openEnd ? '' : tool.status}`} />
           <span className="gv-tool-label">{tool.label}</span>
         </span>
         <span className="gv-tool-right">
           {durationMs !== null && <span>{formatElapsed(durationMs)}</span>}
           {tool.status === 'running' && <RunningTime since={tool.startedAt} />}
-          <span className="gv-pill">{tool.status}</span>
+          <span className="gv-pill">{openEnd ?? tool.status}</span>
         </span>
       </button>
       {tool.status === 'running' && tool.progress && <div className="gv-tool-progress">{progressText(tool)}</div>}
@@ -462,7 +463,8 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
       })}
 
       {editingText !== undefined ? (
-        <div className="gv-dest-stack" style={{ marginTop: 6 }}>
+        // The bubble is as wide as what is in it, and that is not to be the text while it is typed
+        <div className="gv-dest-stack" style={{ marginTop: 6, width: 620, maxWidth: '100%' }}>
           <textarea
             data-kept
             className="gv-input"

@@ -928,6 +928,7 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
             state={CONNECTED_STATE}
             activeCwd="/tmp/repo"
             initialTab="workflows"
+            onOpenChat={() => {}}
             onNotify={() => {}}
           />,
         );

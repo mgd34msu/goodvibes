@@ -1,5 +1,6 @@
 /** The steps of a workflow run with what each of them wrote. */
 import { useState } from 'react';
+import { MessageSquare } from 'lucide-react';
 import { stateWords, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { LongText } from './LongText.tsx';
@@ -15,9 +16,17 @@ export interface WorkflowRunStep {
   readonly error?: string | undefined;
   /** The other machine it runs on, or why it runs here although it was meant for one. */
   readonly where?: string | undefined;
+  /** The chat it works in, on whatever machine that is. */
+  readonly sessionId?: string | undefined;
 }
 
-export function WorkflowRunSteps({ client, isConnected, runId, changes, nameOf }: {
+export interface ChatsOfSteps {
+  /** The chats of this service. The one of a step can have been deleted, or be on another machine. */
+  readonly chats: ReadonlyArray<{ readonly id: string }>;
+  readonly onOpenChat: (sessionId: string) => void;
+}
+
+export function WorkflowRunSteps({ client, isConnected, chats, onOpenChat, runId, changes, nameOf }: ChatsOfSteps & {
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
   readonly runId: string;
@@ -35,8 +44,9 @@ export function WorkflowRunSteps({ client, isConnected, runId, changes, nameOf }
   return (
     <>
       <ReadingLine reading={readings['steps']} what="The steps" onLoad={() => load({ isByPerson: true })} />
-      {steps?.map(({ stepId, status, output, error, where }) => {
+      {steps?.map(({ stepId, status, output, error, where, sessionId }) => {
         const wrote = [error, output].filter((part) => part?.trim()).join('\n\n');
+        const chat = sessionId === undefined ? undefined : chats.find(({ id }) => id === sessionId);
         return (
           <div key={stepId}>
             <div className="gv-row-between">
@@ -48,6 +58,11 @@ export function WorkflowRunSteps({ client, isConnected, runId, changes, nameOf }
               <div tabIndex={0} style={{ maxHeight: 240, overflowY: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
                 <LongText id={`step ${runId} ${stepId}`} text={wrote} chars={STEP_CHARS} />
               </div>
+            )}
+            {chat && (
+              <button type="button" className="gv-btn" style={{ marginTop: 4 }} aria-label={`Open Chat of ${nameOf(stepId)}`} onClick={() => onOpenChat(chat.id)}>
+                <MessageSquare size={12} /> Open Chat
+              </button>
             )}
           </div>
         );

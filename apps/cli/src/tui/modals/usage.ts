@@ -6,6 +6,7 @@ import {
   type JoinedUsage, type KnownUsagePrices, type UsageFact, type UsageMachine, type UsageMachineState, type UsageMeasure, type UsagePart,
   type UsagePriceDraft, type UsagePriceWay, type UsageSaving, type UsageSlotSum, type UsageView,
 } from '@goodvibes/client-runtime/usage-history';
+import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
 import { USAGE_PERIOD_NAMES, USAGE_PERIODS, type UsageFigures, type UsagePeriod, type UsageRequest } from '@goodvibes/contracts/usage';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
@@ -258,7 +259,7 @@ export function usageLines(screen: UsageScreen): readonly UsageLine[] {
         ...(sessionId ? { opens: { sessionId, machineId } } : {}),
         details: [
           title(name),
-          { text: `${usage.names.get(program) ?? program}, ${new Date(lastAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`, tone: 'muted' },
+          { text: `${usage.names.get(program) ?? program}, ${new Date(lastAt).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' })}`, tone: 'muted' },
           ...(folder ? [{ text: folder, tone: 'muted' as const }] : []),
           ...figureDetails(figures),
         ],

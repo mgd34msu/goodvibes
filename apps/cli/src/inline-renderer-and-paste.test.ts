@@ -90,6 +90,7 @@ function createFakeClient(
   const calls: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = [];
   const fake = {
     getState: () => state,
+    openDrivers: async () => {},
     subscribeEvents: (fn: (env: EventEnvelope) => void) => {
       eventListeners.add(fn);
       return () => { eventListeners.delete(fn); };

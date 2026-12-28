@@ -1,8 +1,9 @@
 /** The user's machines as a group: what both apps read of it, do in it and say about it. */
-import { compareNames } from '@goodvibes/contracts';
+import { compareNames, typedSecret } from '@goodvibes/contracts';
 import { StoppedWaitingError } from './not-reached.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 import { isUnknownMethod } from './rpc-error.ts';
+import { storeKeys } from './stored-keys.ts';
 
 export interface GroupMachine {
   readonly id: string;
@@ -92,6 +93,8 @@ export interface WorkingMachine {
   readonly draining: boolean;
   /** How busy it is, in percent. */
   readonly loadScore: number;
+  /** Of one that was entered by hand: whether an access token of it is stored here. An older service doesn't say. */
+  readonly hasToken?: boolean | undefined;
 }
 
 export interface Machines {
@@ -153,8 +156,15 @@ export const MACHINE_GROUP_WORDS = {
   aboutLeaving: 'This machine keeps its chats and settings and no longer gets anything from the group. The others go on without it.',
   remove: 'Remove from the group…',
   enteredByHand: 'Computers that were entered by hand',
-  aboutEnteredByHand: 'They get no work, because they aren\'t in your group.',
+  aboutEnteredByHand: 'They aren\'t in your group. One gets work from this machine only with its access token, and only workflow steps.',
+  accessToken: 'Access token…',
 } as const;
+
+/** Said beside each field for an access token of another computer. */
+export const WHICH_TOKEN_LASTS =
+  'The token of a device that is paired there works until you remove the device. The one in daemon.json there works only until GoodVibes is restarted.';
+
+export const ABOUT_ACCESS_TOKEN = `A workflow step needs the token of a device with full rights. ${WHICH_TOKEN_LASTS}`;
 
 /** The characters a machine's name may have. */
 export const LONGEST_MACHINE_NAME = 64;
@@ -327,6 +337,16 @@ export async function removeMachine(call: ProgramRpcCall, { id, name }: GroupMac
   const { ok, reason } = await call('cluster.group.forget', { targetNodeId: id }) as { readonly ok: boolean; readonly reason?: string };
   if (!ok) throw new Error(reason ?? `"${name}" could not be removed.`);
   return `"${name}" is no longer in the group.`;
+}
+
+export const tokenFieldOf = ({ label }: WorkingMachine): string => `Access token of "${label}"`;
+
+export const tokenLine = ({ hasToken }: WorkingMachine): string | undefined =>
+  (hasToken === undefined ? undefined : hasToken ? 'gets workflow steps' : 'gets no work');
+
+export async function storeAccessToken(call: ProgramRpcCall, { id, label }: WorkingMachine, token: string): Promise<string> {
+  const note = await storeKeys(call, { [`cluster.worker.${id}`]: typedSecret(token) });
+  return note ?? `The access token of "${label}" is stored.`;
 }
 
 export async function removeEnteredByHand(call: ProgramRpcCall, { id, label }: WorkingMachine): Promise<string> {

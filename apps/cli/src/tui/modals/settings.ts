@@ -1,3 +1,4 @@
+import { isNotInstalled, nameOfProgram, programCalled, programInList } from '@goodvibes/client-runtime';
 import { AUTONOMY_LEVEL_SPECS, type AutonomyLevel, type ReasoningEffort } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { SurfaceLayer } from '../cell-grid.ts';
@@ -117,6 +118,8 @@ export interface OnboardingField {
   readonly validationError?: string | undefined;
 }
 
+type ProgramsFound = Parameters<typeof programInList>[0];
+
 /** Whether a field is one to type in. */
 export const isTypedField = ({ kind }: OnboardingField): boolean => kind === 'text' || kind === 'masked' || kind === 'modelPicker';
 
@@ -126,6 +129,8 @@ export function buildOnboardingWizardModal(input: {
   readonly cursor?: number | undefined;
   readonly fields: readonly OnboardingField[];
   readonly selectedIndex: number;
+  /** How the programs that can answer stand. */
+  readonly programs?: ProgramsFound | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -135,6 +140,9 @@ export function buildOnboardingWizardModal(input: {
   const topicIdx = Math.max(0, ONBOARDING_TOPICS.indexOf(input.topic));
   const clamped = input.fields.length > 0 ? Math.max(0, Math.min(input.fields.length - 1, input.selectedIndex)) : 0;
   const focused = input.fields[clamped];
+  const program = focused?.id === 'driver' ? programCalled(String(focused.value)) : undefined;
+  const programLine = program && isNotInstalled(input.programs ?? [], program)
+    ? [{ text: `${nameOfProgram(program)} is not installed on the computer of GoodVibes.`, style: { fg: tokens.warning } }] : [];
 
   const frame = beginModal(input.cols, input.rows, {
     title: 'Setup',
@@ -182,7 +190,7 @@ export function buildOnboardingWizardModal(input: {
 
     const rightX0 = railX1 + 4;
     const rightW = Math.max(20, frame.r - rightX0 + 1);
-    const maxListBottom = Math.max(frame.top, frame.bottom - (focused ? (focused.validationError ? 6 : 5) : 0));
+    const maxListBottom = Math.max(frame.top, frame.bottom - (focused ? (focused.validationError ? 6 : 5) + programLine.length : 0));
     const res = drawList(frame.canvas, { rows: fieldRows, top: frame.top, bottom: maxListBottom, x0: rightX0, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
     if (focused) {
@@ -193,12 +201,13 @@ export function buildOnboardingWizardModal(input: {
         insetLines(frame.canvas, p, p.l, p.top, [
           ...(focused.validationError ? [{ text: `Error: ${focused.validationError}`, style: { fg: tokens.error, bold: true } }] : []),
           { text: focused.label, style: { fg: tokens.text, bold: true } },
+          ...programLine,
           { text: focused.description, style: { fg: tokens.textMuted } },
         ]);
       }
     }
   } else {
-    const footerReserve = focused ? (focused.validationError ? 5 : 4) : 0;
+    const footerReserve = focused ? (focused.validationError ? 5 : 4) + programLine.length : 0;
     const narrowListBottom = Math.max(frame.top, frame.bottom - footerReserve);
     const res = drawList(frame.canvas, { rows: fieldRows, top: frame.top, bottom: narrowListBottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
@@ -210,6 +219,7 @@ export function buildOnboardingWizardModal(input: {
         insetLines(frame.canvas, p, p.l, p.top, [
           ...(focused.validationError ? [{ text: `Error: ${focused.validationError}`, style: { fg: tokens.error, bold: true } }] : []),
           { text: focused.label, style: { fg: tokens.text, bold: true } },
+          ...programLine,
           { text: focused.description, style: { fg: tokens.textMuted } },
         ]);
       } else if (focused.validationError && frame.bottom >= frame.top) {
@@ -344,6 +354,8 @@ export function buildSettingsModal(input: {
   readonly focusRegion?: 'topics' | 'rows' | undefined;
   readonly statusNotice?: string | undefined;
   readonly liveContext?: SettingsLiveContext | undefined;
+  /** How the programs that can answer stand. */
+  readonly programs?: ProgramsFound | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -412,7 +424,7 @@ export function buildSettingsModal(input: {
         const rightDisplay = entry.kind === 'toggle'
           ? (isOn ? '● on' : '○ off')
           : entry.kind === 'cycle'
-            ? `◀ ${entry.value} ▶`
+            ? `◀ ${entry.id === 'cycle:driver' ? programInList(input.programs ?? [], entry.value) : entry.value} ▶`
             : entry.kind === 'action'
               ? `▶ ${entry.value}`
               : entry.value;

@@ -104,7 +104,7 @@ export interface VariableChange {
 export const noAgentHere = (agent: string): string => `The ACP agent "${agent}" is not set up here.`;
 
 /** The same for a message that such an agent was to answer. */
-export const noAgentFor = (agent: string): string => `${noAgentHere(agent)} Choose another program for this chat, or add the agent under Settings → Providers.`;
+export const noAgentFor = (agent: string): string => `${noAgentHere(agent)} Choose another program for this chat, or add the agent in the settings.`;
 
 /** The same in the settings opened from its chat. */
 export const agentToAddAgain = (agent: string): string => `${noAgentHere(agent)} Add it again, or choose another program for the chat.`;

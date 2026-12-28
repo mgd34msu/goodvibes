@@ -9,6 +9,7 @@ import {
   modeOfChat,
   nameOfProgram,
   ofThisChat,
+  programInList,
   replyToStop,
   scopeText,
   SECRET_WANTED,
@@ -379,7 +380,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const splashLines = renderSplashAnsi(cols, {
       workingDir: folderOf(session.id),
       model: session.model ?? 'default',
-      provider: session.driverId,
+      provider: nameOfProgram(session.driverId),
       toolCount: liveToolCount,
       lastSessionId: prevSession?.id,
       version: CLI_VERSION,
@@ -983,6 +984,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       // Clear any stray partial line (e.g. from Ctrl+P) BEFORE detaching readline's stdin keypress listeners
       try { rl.write(null, { ctrl: true, name: 'u' }); } catch { /* ignore */ }
+      // That draws the prompt anew, and what comes up now would begin beside it.
+      if (process.stdout.isTTY) process.stdout.write('\r\x1b[J');
       rl.pause();
       const savedKeypress = process.stdin.isTTY
         ? (process.stdin.rawListeners('keypress') as Array<(...args: unknown[]) => void>)
@@ -1671,11 +1674,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             writeInline(`${PROGRAM_OVER_SSH}\n`);
             return null;
           }
+          await activeClient.refreshDrivers().catch(() => {});
+          const { drivers } = activeClient.getState();
           const dPicked = await invokePicker({
             title: 'Who Answers in This Chat',
             items: DRIVER_IDS.map((id) => ({
               id,
-              label: nameOfProgram(id),
+              label: programInList(drivers, id),
               category: 'Program',
               detail: id === 'native' ? 'GoodVibes answers itself, with the models of your providers' : 'Answers with its own account and models',
             })),

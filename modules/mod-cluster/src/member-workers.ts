@@ -166,6 +166,11 @@ export class MemberWorkers {
     deleteWorkerAuthToken(secretStore, row.id);
   }
 
+  /** Whether an access token of that machine is stored here. */
+  hasToken(nodeId: string): boolean {
+    return this.tokenOf(nodeId) !== null;
+  }
+
   private tokenOf(nodeId: string): string | null {
     try {
       return getWorkerAuthToken(this.port.secretStore, nodeId);

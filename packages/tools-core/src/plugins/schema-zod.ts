@@ -374,7 +374,7 @@ export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks, P
   readonly runHookCommand?: ((request: PluginHookCommandRequest) => Promise<PluginHookCommandResult> | PluginHookCommandResult) | undefined;
   /** `stop` ends a check that takes long, and then the command isn't run. */
   readonly checkNeverRun?: ((command: string, cwd?: string, stop?: AbortSignal) => NeverRunAnswer | Promise<NeverRunAnswer>) | undefined;
-  readonly log?: ((pluginId: string, level: string, message: string) => void) | undefined;
+  readonly log?: ((pluginId: string, level: string, message: string, leftOut?: number) => void) | undefined;
   /** The folders attached to a session besides its own. */
   readonly attachedFoldersOf?: ((sessionId: string) => readonly string[]) | undefined;
   readonly getConfig?: ((pluginId: string, key: string) => unknown) | undefined;

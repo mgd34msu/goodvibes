@@ -21,6 +21,7 @@ import {
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   createContainedKeychainRunner,
+  endAsInterrupted,
   endSignals,
   freeSpaceIn,
   isCloudMetadataHost,
@@ -328,7 +329,10 @@ async function stoppable<T>(
 ): Promise<T> {
   const controller = new AbortController();
   const progress = progressLine(write);
-  const stop = (): void => controller.abort(new StoppedError('Stopped before it was finished. Nothing half done is left.'));
+  const stop = (signal: NodeJS.Signals): void => {
+    endAsInterrupted(signal);
+    controller.abort(new StoppedError('Stopped before it was finished. Nothing half done is left.'));
+  };
   for (const name of endSignals()) process.on(name, stop);
   try {
     return await work(controller.signal, progress.show);

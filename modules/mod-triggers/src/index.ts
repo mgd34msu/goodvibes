@@ -1171,9 +1171,6 @@ export class TriggerEngine {
   } {
     if (this.disposed) throw new Error('TriggerEngine is disposed');
     const id = config.id?.trim() || `stream_${randomUUID().slice(0, 10)}`;
-    if (!this.streamWatchers.has(id) && this.streamWatchers.size >= 64) {
-      throw new Error('Maximum stream watcher limit (64) reached');
-    }
     const proc = new StreamLineProcessor({ ...config, id });
     this.streamWatchers.set(id, proc);
     return { id, eventType: proc.eventType };

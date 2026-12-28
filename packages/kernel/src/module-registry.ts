@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { ZodIssue } from 'zod';
 import type {
   CallFate,
   ChangingList,
@@ -15,6 +16,7 @@ import type {
   ModuleToolRegistration,
   OutboxReplayClass,
   RiskClass,
+  RpcAuthPolicy,
   RpcCall,
   RpcMethodRegistration,
   RpcOutcome,
@@ -80,6 +82,13 @@ const IDEMPOTENCY_SENSITIVE_VALUE_RE =
   /\bgv(?:dev|cont|pair|tok|sess)?_[A-Za-z0-9_-]{8,}|"(?:token|accessToken|refreshToken|deviceToken|companionToken|continuationToken|sessionToken|pairingCode|oneTimeCode|code|secret|password|apiKey|privateKey|authorization|cookie|credential|credentials)"\s*:/i;
 
 const MAX_IDEMPOTENCY_RESPONSE_BYTES = 64 * 1024;
+
+/** What is wrong with a call, for the person who filled in the fields. */
+const problemsIn = (issues: readonly ZodIssue[]): string => issues.map((issue) => {
+  const name = issue.path.join('.') || 'root';
+  const isTooLong = issue.code === 'too_big' && issue.type === 'string' && issue.message.startsWith('String must');
+  return isTooLong ? `"${name}" can have ${issue.maximum} characters at most` : `${name}: ${issue.message}`;
+}).join('; ');
 
 /** Whether a call with a key is done only once. The others take in or give out secrets, and nothing is kept of them. */
 function isDoneOncePerKey(method: string): boolean {
@@ -810,6 +819,11 @@ export class ModuleRegistry {
     return this.rpcMethods.get(method)?.riskClass === 'read';
   }
 
+  /** Who may call a method, where it was registered with that. */
+  policyOf(method: string): RpcAuthPolicy | undefined {
+    return this.rpcMethods.get(method)?.authPolicy;
+  }
+
   listMethods(): Array<{ readonly method: string; readonly riskClass: string; readonly description: string }> {
     return [...this.rpcMethods.values()].map((m) => ({
       method: m.method,
@@ -925,6 +939,11 @@ export class ModuleRegistry {
     return this.calls.follow(principalScope, callId, this.rpcMethods.get(method), waitMs);
   }
 
+  /** For `followCall`: whether a call under way waits for an answer of the user here. */
+  tellAsking(principalScope: string, callId: string, isAsking: boolean): void {
+    this.calls.tellAsking(principalScope, callId, isAsking);
+  }
+
   /** Keeps the answer of a call under way until its client asks for it, which it does once `onEnd` has told it of the end. False when it has ended. */
   letGoOfCall(principalScope: string, callId: string, onEnd: () => void): boolean {
     return this.calls.letGo(principalScope, callId, onEnd);
@@ -958,7 +977,7 @@ export class ModuleRegistry {
       return {
         ok: false,
         code: 'INVALID_PARAMS',
-        message: parsed.error.issues.map((i) => `${i.path.join('.') || 'root'}: ${i.message}`).join('; '),
+        message: problemsIn(parsed.error.issues),
         status: 400,
       };
     }

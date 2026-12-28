@@ -48,11 +48,11 @@ export function endWithout(thread: Worker, isAtWork: () => boolean = () => true)
 let isInterrupted = false;
 
 /**
- * Ctrl+C is why the program ends, so `endProgram` ends it as that key does without a listener. A shell goes on with the
- * next step of its script or loop when a program only exits with 130.
+ * This signal is why the program ends. After Ctrl+C `endProgram` ends it as that key does without a listener: a shell goes
+ * on with the next step of its script or loop when a program only exits with 130.
  */
-export function endAsInterrupted(): void {
-  isInterrupted = true;
+export function endAsInterrupted(by: NodeJS.Signals = 'SIGINT'): void {
+  isInterrupted ||= by === 'SIGINT';
 }
 
 /**

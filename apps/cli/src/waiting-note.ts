@@ -63,7 +63,7 @@ export const LONG_MS = 1_000;
 export async function doStoppably<T>(work: (stop: AbortSignal) => Promise<T>, onLong: () => void): Promise<T> {
   const stopped = new AbortController();
   const stop = (signal: NodeJS.Signals): void => {
-    if (signal === 'SIGINT') endAsInterrupted();
+    endAsInterrupted(signal);
     stopped.abort(new StoppedCallError());
   };
   const signals = endSignals();

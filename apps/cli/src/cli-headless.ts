@@ -22,7 +22,7 @@ import { filesNotice, type NamedInMessage } from './tui-helpers.ts';
 import { wasStopped } from './waiting-note.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
-import { endSignals } from '@goodvibes/sandbox/program-end';
+import { endAsInterrupted, endSignals } from '@goodvibes/sandbox/program-end';
 
 function validateHeadlessSchemaOutput(
   finalContent: string,
@@ -1119,7 +1119,10 @@ export async function executeHeadlessRun(
     const endCancelled = (content: string, why?: string): void =>
       finishAfterCancellingChildren(exitCodeForStopReason('cancelled'), () => emitCancelled(content, why));
 
-    const onSignal = (): void => cancelAndFinish('cancelled', () => emitCancelled(replySoFar()), true);
+    const onSignal = (signal: NodeJS.Signals): void => {
+      endAsInterrupted(signal);
+      cancelAndFinish('cancelled', () => emitCancelled(replySoFar()), true);
+    };
 
     for (const signal of endSignals()) process.on(signal, onSignal);
 

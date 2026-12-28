@@ -1441,7 +1441,7 @@ sub move {
   my ($folder, $at, $to_folder, $to_at, $flags) = @_;
   @asked = ();
   my ($f, $from, $is_closed) = place_of($folder, $at);
-  return unless $f || $has_own || $has_free;
+  return unless $f || $has_own || $has_free || @with_trees;
   my ($g, $to, $is_closed_to) = place_of($to_folder, $to_at, !$flags);
   # 30: as if the folder was read-only, which it is on newer kernels.
   return 30 if $is_refused;
@@ -1634,10 +1634,11 @@ sub mount_at {
 }
 
 # Moves or links something from one folder to another, one of which may be the command's own: for the kernel, each entry of
-# that is a disk of its own.
+# that is a disk of its own. So is each folder in a Git folder, and in that itself, nothing but the helper can make a second name.
 sub between {
   my ($is_link, $f, $from, $folder, $at, $g, $to, $to_folder, $to_at, $flags) = @_;
-  return if $flags & ~1 || !$has_own || ($f || $g) && !($f && !$f->{git} || $g && !$g->{git});
+  return if $flags & ~1 || !$has_own && !@with_trees;
+  my $is_in_git = $f && $f->{git} || $g && $g->{git};
   if (!$f && !$g) {
     # Nearly always. On one mount, the kernel does it.
     return if @asked < 2 || $asked[0] eq $asked[1];
@@ -1651,6 +1652,7 @@ sub between {
   my $open = $f ? undef : open_in($view, $above) // return;
   my $to_open = $g ? undef : open_in($view, $to_above) // return;
   return if !$f && !$g && mount_of($open) eq mount_of($to_open);
+  return if ($is_in_git || !$has_own) && !are_in_one_git($f ? $f->{seen} : readlink "/proc/self/fd/$open", $g ? $g->{seen} : readlink "/proc/self/fd/$to_open");
   my ($source, $is_own) = $f ? entry_in($f, $from) : entry_at($above, $name, $open);
   my ($target, $is_over_own) = $g ? entry_in($g, $to, 1) : entry_at($to_above, $to_name, $to_open, 1);
   return unless defined $source && defined $target;
@@ -1660,16 +1662,22 @@ sub between {
   # The command's own folder can be on another disk than the real one, which the program has nothing to do with.
   $error = replace($f, $source, $target) ? 0 : $! + 0 if $error == 18 && $is_own && !$is_link && !$flags && is_one_disk($f->{real}, cut($target));
   if ($error) { carry($f, $from) if $is_own && !$is_link; return $error }
+  return 0 if $is_in_git;
   if ($f && !$is_link) { take_mark("$f->{at}/$from") unless $is_own; note_links($f, $from) }
   if ($g) { delete $g->{carried}{$to}; renew($g, $to, $is_over_own) }
   return 0;
 }
 sub is_one_disk { my ($one) = stat $_[0]; my ($other) = stat $_[1]; return defined $one && defined $other && $one == $other }
+sub are_in_one_git { my ($one, $other) = @_; return defined $one && defined $other && grep { index("$one/", "$_->{seen}/") == 0 && index("$other/", "$_->{seen}/") == 0 } @with_trees }
 # The path of a file or folder, or of a file that may be made or replaced, if the command may change it, and whether it is
 # one that the command has made itself in its own folder.
 sub entry_in {
   my ($f, $name, $is_new) = @_;
-  return if $f->{git};
+  if ($f->{git}) {
+    return if $f->{is_copy} || $f->{never}{$name} || $f->{in_trees} && is_shut($f);
+    lstat "$f->{real}/$name";
+    return !$is_new && -d _ ? undef : "$f->{real}/$name";
+  }
   my ($is_real, $path, $here) = (shown($f, $name), "$f->{real}/$name", "$f->{at}/$name");
   if (!defined $is_real) { have_real($f) if $is_new; return $is_new ? "$f->{real}/$name" : undef }
   return if $is_real && $f->{all_stays};
@@ -3166,7 +3174,7 @@ const allStays = (f, isReal) => {
 const move = (folder, at, toFolder, toAt, flags) => {
   asked = [];
   const found = placeOf(folder, at);
-  if (!found && !hasOwn && !hasFree) return;
+  if (!found && !hasOwn && !hasFree && !withTrees.length) return;
   const foundTo = placeOf(toFolder, toAt, !flags);
   // 30: as if the folder was read-only, which it is on newer kernels.
   if (isRefused) return 30;
@@ -3352,9 +3360,10 @@ const mountAt = (path) => {
 };
 
 // Moves or links something from one folder to another, one of which may be the command's own: for the kernel, each entry of
-// that is a disk of its own.
+// that is a disk of its own. So is each folder in a Git folder, and in that itself, nothing but the helper can make a second name.
 const between = (isLink, found, folder, at, foundTo, toFolder, toAt, flags) => {
-  if (flags & ~1 || !hasOwn || ((found || foundTo) && (found?.[0].isGit ?? true) && (foundTo?.[0].isGit ?? true))) return;
+  if (flags & ~1 || (!hasOwn && !withTrees.length)) return;
+  const isInGit = Boolean(found?.[0].isGit || foundTo?.[0].isGit);
   if (!found && !foundTo) {
     // Nearly always. On one mount, the kernel does it.
     if (asked[0] === asked[1]) return;
@@ -3365,25 +3374,28 @@ const between = (isLink, found, folder, at, foundTo, toFolder, toAt, flags) => {
   if (!(found || from) || !(foundTo || to) || (from && to && from.above === to.above)) return;
   for (const path of [from, to]) if (path && (path.open = openIn(view, path.above)) < 0) return;
   if (from && to && mountOf(from.open) === mountOf(to.open)) return;
+  if ((isInGit || !hasOwn) && !areInOneGit(...[[found, from], [foundTo, to]].map(([known, path]) => (known ? known[0].seen : readlink("/proc/self/fd/" + path.open))))) return;
   const [source, target] = [found ? entryIn(found, false) : entryAt(from, false), foundTo ? entryIn(foundTo, true) : entryAt(to, true)];
   if (!source || !target) return;
   // What the command has made itself is in its own folder, with a second name in the real one.
   const isOwn = found && source !== found[0].real + "/" + found[1];
-  const isOverOwn = foundTo && shown(foundTo[0], foundTo[1]) === false;
+  const isOverOwn = foundTo && !isInGit && shown(foundTo[0], foundTo[1]) === false;
   if (isOwn && !isLink) uncarry(...found);
   let result = !isLink ? renameWith(source, target, flags) : does("linkat", -100, source, -100, target, 0) ? 0 : error;
   // The command's own folder can be on another disk than the real one, which the program has nothing to do with.
   if (result === 18 && isOwn && !isLink && !flags && isOneDisk(found[0].real, cut(target)[0])) result = replace(found[0], source, target);
   if (result) { if (isOwn && !isLink) carry(...found); return result; }
+  if (isInGit) return 0;
   if (found && !isLink) { if (!isOwn) takeMark(found[0].at + "/" + found[1]); noteLinks(...found.slice(0, 2)); }
   if (foundTo) { foundTo[0].carried.delete(foundTo[1]); renew(foundTo[0], foundTo[1], isOverOwn); }
   return 0;
 };
 const isOneDisk = (one, other) => { const [s, t] = [stat(one), stat(other)]; return Boolean(s && t && s.disk === t.disk); };
+const areInOneGit = (one, other) => withTrees.some(({ seen }) => (one + "/").startsWith(seen + "/") && (other + "/").startsWith(seen + "/"));
 // The path of a file or folder, or of a file that may be made or replaced, if the command may change it. One that the
 // command has made itself is in its own folder.
 const entryIn = ([f, name], isNew) => {
-  if (f.isGit) return null;
+  if (f.isGit) return f.isCopy || f.never.has(name) || (f.inTrees && isShut(f)) || (!isNew && lstat(f.real + "/" + name)?.isFolder) ? null : f.real + "/" + name;
   const [isReal, path, here] = [shown(f, name), f.real + "/" + name, f.at + "/" + name];
   if (isReal === undefined) { if (isNew) haveReal(f); return isNew ? f.real + "/" + name : null; }
   if (isReal && f.allStays) return null;

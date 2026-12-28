@@ -114,7 +114,8 @@ export function workingCopiesDir(dataDir: string, sessionId: string): string | u
 
 /** A copy has such a name until it is whole. */
 const THIS_START = `unfinished-${randomUUID()}`;
-const isLeftOver = (name: string): boolean => /^unfinished-[0-9a-f-]{73}$/.test(name) && !name.startsWith(THIS_START);
+const isUnfinished = (name: string): boolean => /^unfinished-[0-9a-f-]{73}$/.test(name);
+const isLeftOver = (name: string): boolean => isUnfinished(name) && !name.startsWith(THIS_START);
 
 interface Original {
   readonly size: number;
@@ -256,9 +257,11 @@ function isToRun(fd: number, mode: number): boolean {
 }
 
 /** Copies what is missing in `copy`. What is there belongs to the commands. Gives what can't be read, and so is not in it. */
-async function fill(copies: HeldFolder, copy: HeldFolder, original: HeldFolder, signal: AbortSignal | undefined): Promise<readonly string[]> {
+async function fill(
+  copies: HeldFolder, copy: HeldFolder, original: HeldFolder, signal: AbortSignal | undefined, isNoPart = isHistory,
+): Promise<readonly string[]> {
   const leftOut: string[] = [];
-  for await (const { path, folder, name, kind } of filesBelow(original, isHistory, signal)) {
+  for await (const { path, folder, name, kind } of filesBelow(original, isNoPart, signal)) {
     if (kind === 'closed folder') {
       leftOut.push(`${path}/`);
       continue;
@@ -338,8 +341,57 @@ export async function workingFolder(dataDir: string, sessionId: string, name: st
   }
 }
 
-export const removeWorkingCopies = (dataDir: string, sessionId: string): Promise<void> =>
-  inFolder(wayToCopies(dataDir), (folder) => folder.removeAll(folderOf(sessionId), 'evenLocked'));
+/** Opens the folder with the copies of a session. Undefined when there is none. */
+function heldCopies(dataDir: string, sessionId: string): HeldFolder | undefined {
+  let folder: HeldFolder | undefined;
+  try {
+    folder = openFolder(realpathSync(cacheFolder()));
+    for (const name of wayOf(dataDir, sessionId)) {
+      const above = folder;
+      folder = undefined;
+      try {
+        folder = above.folder(name);
+      } finally {
+        above.close();
+      }
+    }
+    return folder;
+  } catch (err) {
+    if (hasCode(err, ['ENOENT', 'ENOTDIR', 'ELOOP'])) return undefined;
+    throw err;
+  }
+}
+
+/** Copies of chats that got theirs since the service started. A chat gets them before it is there itself. */
+const given = new Set<string>();
+
+/**
+ * Gives the copy of a chat what the commands of the first one had, as it is now. Says how that was named in the chat, and
+ * how it is named for the copy; undefined when there is nothing.
+ */
+export async function copyWorkingCopies(dataDir: string, from: string, to: string, signal?: AbortSignal): Promise<{ readonly from: string; readonly to: string } | undefined> {
+  let original: HeldFolder | undefined;
+  try {
+    original = heldCopies(dataDir, from);
+    if (!original || (await original.entries()).length === 0) return undefined;
+    given.add(to);
+    await inFolder(wayOf(dataDir, to), (copies) => fill(copies, copies, original, signal, isUnfinished));
+    return { from: `/${wayOf(dataDir, from).join('/')}`, to: `/${wayOf(dataDir, to).join('/')}` };
+  } catch (err) {
+    await removeWorkingCopies(dataDir, to).catch(() => {});
+    signal?.throwIfAborted();
+    // The texts of the copy go on naming what the first chat has.
+    console.error(`[goodvibes-daemon] The files that commands had in session ${from} could not be copied for ${to}: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  } finally {
+    original?.close();
+  }
+}
+
+export function removeWorkingCopies(dataDir: string, sessionId: string): Promise<void> {
+  given.delete(sessionId);
+  return inFolder(wayToCopies(dataDir), (folder) => folder.removeAll(folderOf(sessionId), 'evenLocked'));
+}
 
 /** Removes the copies of sessions that are gone, and what an earlier start of the service left unfinished. */
 export async function removeOldWorkingCopies(dataDir: string, sessionIds: () => ReadonlySet<string>): Promise<void> {
@@ -347,7 +399,7 @@ export async function removeOldWorkingCopies(dataDir: string, sessionIds: () => 
     const namesIn = async (held: HeldFolder): Promise<string[]> => (await held.entries()).map(({ name }) => name);
     const names = await namesIn(folder);
     if (names.length === 0) return;
-    const kept = new Set([...sessionIds()].map(folderOf));
+    const kept = new Set([...sessionIds(), ...given].map(folderOf));
     const removeLeftOvers = async (copies: HeldFolder): Promise<unknown> =>
       Promise.all((await namesIn(copies)).filter(isLeftOver).map((name) => copies.removeAll(name)));
     // What can't be deleted now is tried again at the next start.

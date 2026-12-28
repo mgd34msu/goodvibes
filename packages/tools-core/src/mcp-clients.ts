@@ -1083,15 +1083,16 @@ export class McpStdioPluginClient extends McpClientBase {
       });
       release = wrapped.release;
       const { sandboxedWithBwrap, processesAbove } = wrapped;
+      const isInSandbox = wrapped.containmentStatus === 'active';
       // With Bubblewrap it has a `/tmp` of its own and doesn't see the one of the computer.
       if (sandboxedWithBwrap) void removeTmpDir();
-      else if (wrapped.containmentStatus !== 'active') mcpTmpDir ??= makeTmpDir();
+      else if (!isInSandbox) mcpTmpDir ??= makeTmpDir();
       const tmp = sandboxedWithBwrap ? '/tmp' : mcpTmpDir ?? (sessionFolder && temporaryPath(sessionFolder));
       const env = { ...buildSanitizedEnv(process.env, { ...(this.config.env ?? {}), TMPDIR: tmp, TEMP: tmp, TMP: tmp }), ...mark };
       const startedAt = Date.now();
       this.hasRunOut = watchMemory();
       // What is in a sandbox of bubblewrap ends with it, whatever it has open.
-      proc = startIn(cwd, () => startExpendable(() => startMarked(sandboxedWithBwrap ? {} : mark, (descriptors) => Bun.spawn(wrapped.cmd, {
+      proc = startIn(cwd, () => startExpendable(() => startMarked(sandboxedWithBwrap ? {} : mark, isInSandbox, (descriptors) => Bun.spawn(wrapped.cmd, {
         cwd,
         env,
         stdio: ['pipe', 'pipe', 'pipe', ...descriptors],

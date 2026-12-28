@@ -1303,6 +1303,7 @@ export function createDefaultOptInCatalog(deps: {
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
+        outsideKey,
         secretStore: resolvedSecretPort,
         warmSecrets: () => fetchKeys(deps.secretsStore, READ_AT_ONCE.channels),
         resolveHomeAssistantBaseUrl: () => savedAddress(deps.db, vaultSecretResolver(SAVED_ADDRESS)),

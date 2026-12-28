@@ -111,20 +111,21 @@ export class FormerKeys {
   }
 
   /** Call when the version before can't come back any more. Stopped in the middle, it does the rest after the next start. */
-  removeOthers(): void {
+  async removeOthers(): Promise<void> {
     const { dataDir, secrets } = this.context;
     const file = this.read();
     if (!file || this.chosen.size === 0) return;
     const done = new Set<string>();
     for (const { providerId, slotId, target } of [...this.chosen.values()]) {
+      const formers = file.slots.filter((key) => key.providerId === providerId).map((key) => [nameOf(providerId, key.slotId), null] as const);
       if (slotId !== null) {
         const value = secrets.get(nameOf(providerId, slotId));
         // The chosen one is gone, so another one is needed: the next start chooses among those that are there then.
         if (value === undefined) continue;
-        secrets.set(target, value, 'daemon-needed');
-        nameStoredKey(join(dataDir, 'providers.json'), providerId, (keyName) => keyName === target);
+        await secrets.save({ [target]: value });
+        await nameStoredKey(join(dataDir, 'providers.json'), providerId, (keyName) => keyName === target);
       }
-      for (const key of file.slots) if (key.providerId === providerId) secrets.delete(nameOf(providerId, key.slotId));
+      await secrets.save(Object.fromEntries(formers));
       done.add(providerId);
     }
     const isLeft = ({ providerId }: FormerKey | Choice): boolean => !done.has(providerId);

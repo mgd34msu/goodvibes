@@ -736,6 +736,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'stepup.credentials.remove': 'internal',
   'stepup.registration.begin': 'internal',
   'stepup.registration.complete': 'internal',
+  'stepup.registration.offer': 'internal',
   'stepup.requirement.admit': 'internal',
   'support.bundle': 'ui',
   'tailscale.peers': 'ui',

@@ -13,6 +13,7 @@ import {
 import {
   CloudflareAccessManager,
   restoreAccessApplicationState,
+  signInIsForAnother,
   validateAccessPolicyInput,
   type CloudflareAccessPoliciesBefore,
 } from './access-client.ts';
@@ -648,7 +649,7 @@ export async function ensureTunnel(
     tunnel = await client.getTunnel(input.accountId, cleanString(input.tunnelId));
     if (tunnel.deletedAt) {
       throw new CloudflareControlPlaneError(
-        `Configured Zero Trust Tunnel "${tunnel.id}" was deleted (${tunnel.deletedAt}). Clear tunnelId or specify an active tunnel.`,
+        `The chosen tunnel ${tunnel.name || tunnel.id} is deleted at Cloudflare. Leave its ID empty for a new one, or enter one that is still there.`,
         'CLOUDFLARE_TUNNEL_DELETED',
         410,
       );
@@ -1053,7 +1054,7 @@ export async function ensureAccess(
       input.steps.push({
         name: 'zero-trust-access-app',
         status: 'warning',
-        message: `GoodVibes did not make the sign-in "${existingApp.name || 'without a name'}" (Access application ${existingApp.id}), so it stays as it is.`,
+        message: `GoodVibes did not make the sign-in "${existingApp.name || 'without a name'}" (Access application), so it stays as it is.`,
         resourceId: existingApp.id,
       });
       return {
@@ -1066,7 +1067,7 @@ export async function ensureAccess(
     const existingDomain = normalizeHostname(existingApp.domain);
     if (!existingDomain || existingDomain !== normalizedDomain) {
       throw new CloudflareControlPlaneError(
-        `Refusing to mutate Cloudflare Access application "${existingApp.id}" in place because its current domain "${existingApp.domain || 'unknown'}" does not match target domain "${shownHostname(normalizedDomain)}".`,
+        signInIsForAnother(existingApp.domain, shownHostname(normalizedDomain)),
         'CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH',
         409,
       );
@@ -1131,7 +1132,7 @@ export async function ensureAccess(
         input.steps.push({
           name: 'zero-trust-access-service-token-expired',
           status: 'warning',
-          message: `The service token "${st.name}" (${st.id}) ran out on ${st.expiresAt} and is not used.`,
+          message: `The service token "${st.name}" ran out on ${st.expiresAt} and is not used.`,
           resourceId: st.id,
         });
       }
@@ -1257,7 +1258,7 @@ export async function ensureAccess(
       input.steps.push({
         name: 'zero-trust-access-service-token-lost',
         status: 'warning',
-        message: `The service token "${st.name}" (${st.id}) is no longer used, but could not be deleted: ${err instanceof Error ? err.message : String(err)}`,
+        message: `The service token "${st.name}" is no longer used, but could not be deleted: ${err instanceof Error ? err.message : String(err)}`,
         resourceId: st.id,
       });
     }

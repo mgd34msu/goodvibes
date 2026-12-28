@@ -1,5 +1,5 @@
 import type { OutsideKey } from './key-hold.ts';
-import { cantBeRead, hasLineBreak, hasToLookLike, notEntered, SignInNeededError, whyNotRead, type SecretChanges } from './saved-keys.ts';
+import { hasLineBreak, hasToLookLike, notEntered, SignInNeededError, whyNotRead, type SecretChanges } from './saved-keys.ts';
 
 /** Reads what is entered under a name. */
 type ReadKey = (name: string) => string | undefined;
@@ -118,11 +118,11 @@ export function readEntered(name: string, { env, saved, isSaved, outsideKey }: E
 }
 
 /** A key as it can be sent. Refuses one that is missing, or is still a reference to where it is kept. */
-export function usableKey(entered: string | undefined, name: string): string {
+export function usableKey(entered: string | undefined, name: string, outsideKey?: EnteredKeys['outsideKey']): string {
   if (entered !== undefined && LINE_BREAK_RE.test(entered)) throw new SignInNeededError(hasLineBreak(name));
   const value = entered?.trim();
   if (!value) throw new SignInNeededError(notEntered(name));
-  if (REFERENCE_RE.test(value)) throw new SignInNeededError(cantBeRead(name));
+  if (REFERENCE_RE.test(value)) throw new SignInNeededError(whyNotRead(name, outsideKey?.(name)));
   return value;
 }
 
@@ -132,7 +132,7 @@ export function signInFor(tokenKey: string, entered: EnteredKeys): { readonly to
   const token = readEntered(tokenKey, entered);
   const address = readEntered(addressKey, entered).value?.trim() || usual;
   if (address === undefined) throw new SignInNeededError(notEntered(addressKey));
-  const usable = usableKey(token.value, tokenKey);
+  const usable = usableKey(token.value, tokenKey, entered.outsideKey);
   if (!canBeAddress(address, { kind })) throw new SignInNeededError(hasToLookLike(addressKey));
   return { token: usable, isSaved: token.isSaved, address };
 }

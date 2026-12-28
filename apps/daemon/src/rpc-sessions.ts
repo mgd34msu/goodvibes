@@ -127,6 +127,7 @@ import { roomForTexts } from './texts-in-window.ts';
 import { withoutHeld, withoutHeldTexts } from './texts-once.ts';
 import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { turnOutcome } from './turn-outcome.ts';
+import { copyWorkingCopies, removeWorkingCopies } from './working-copies.ts';
 
 /** Up to here nobody has to look for the model that would be chosen. */
 const ALWAYS_FITS_BYTES = 64 * 1024;
@@ -676,7 +677,20 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       ...(source.model !== undefined ? { model: source.model } : {}),
       source: 'fork',
     }, stop);
-    const forked = await orAborted(leftCalls.copied(source.id, () => engine.forkSession(source.id, { ...copy, stop })), stop);
+    const make = async (): Promise<SessionRecord> => {
+      let copyId: string | undefined;
+      const furnish = (sessionId: string) => {
+        copyId = sessionId;
+        return copyWorkingCopies(dataDir, source.id, sessionId, stop);
+      };
+      try {
+        return await engine.forkSession(source.id, { ...copy, stop, furnish });
+      } catch (err) {
+        if (copyId !== undefined) await removeWorkingCopies(dataDir, copyId).catch(() => {});
+        throw err;
+      }
+    };
+    const forked = await orAborted(leftCalls.copied(source.id, make), stop);
     call?.goesThrough();
     // At once, before anything can happen in the copy.
     exposure.inherit(source.id, forked.id);

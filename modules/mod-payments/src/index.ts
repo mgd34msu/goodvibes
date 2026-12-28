@@ -20,6 +20,7 @@ import {
   BANK_CUT_OFF,
   FILLING_IN,
   forTheUser,
+  isWithoutRate,
   NOT_FILLED_IN,
   ORDER_CUT_OFF,
   ORDER_SENT,
@@ -30,6 +31,7 @@ import {
 } from './checkout-flow.ts';
 import type { OrderAnswerTiming } from './order-answer.ts';
 import { repriceCheckout } from './checkout-repricing.ts';
+import { ExchangeRates } from './exchange-rates.ts';
 import { extractCanonicalHostname, receiverAt, registrableDomain, type CheckoutBrowserEngine } from './fill-card.ts';
 import {
   convertMinorUnitsToUsd,
@@ -202,11 +204,20 @@ export class PaymentVaultStore {
     }));
   }
 
-  /** What was spent with a card since the user's day or month began. */
-  private spentUsdSince(profileId: string, start: 'day' | 'month', now: Date): number {
+  /** When the user's day or month began. */
+  private startOf(start: 'day' | 'month', now: Date): number {
     const zone = this.timeZone();
     const today = calendarDayIn(zone, now);
-    const from = startOfDayIn(zone, start === 'day' ? today : { ...today, day: 1 });
+    return startOfDayIn(zone, start === 'day' ? today : { ...today, day: 1 });
+  }
+
+  startOfToday(): number {
+    return this.startOf('day', new Date());
+  }
+
+  /** What was spent with a card since the user's day or month began. */
+  private spentUsdSince(profileId: string, start: 'day' | 'month', now: Date): number {
+    const from = this.startOf(start, now);
     return this.db.query<{ total: number | null }, [string, number]>(
       'SELECT SUM(amount_usd) AS total FROM mod_payment_ledger WHERE profile_id = ? AND created_at >= ?',
     ).get(profileId, from)?.total ?? 0;
@@ -219,13 +230,10 @@ export class PaymentVaultStore {
 
   checkSpendCap(
     profileId: string,
-    amountUsd: number,
+    /** Missing for an amount in a currency without an exchange rate: the limits don't count it. */
+    amountUsd: number | undefined,
     now = new Date(),
-    options?: {
-      readonly reservedUsd?: number | undefined;
-      readonly currency?: string | undefined;
-      readonly fxRateToUsd?: number | undefined;
-    },
+    options?: { readonly reservedUsd?: number | undefined },
   ): { readonly allowed: boolean; readonly reason: string; readonly resolvedAmountUsd?: number | undefined } {
     const profile = this.listProfiles().find((p) => p.id === profileId);
     if (!profile) return { allowed: false, reason: `Unknown payment profile: ${redactPaymentCards(profileId)}` };
@@ -233,54 +241,37 @@ export class PaymentVaultStore {
     if (profile.expYear < today.year || (profile.expYear === today.year && profile.expMonth < today.month)) {
       return { allowed: false, reason: `The card ending in ${profile.last4} has expired (${profile.expMonth}/${profile.expYear})` };
     }
-    let currency: string;
-    try {
-      currency = normalizeCurrencyCode(options?.currency);
-    } catch {
-      return {
-        allowed: false,
-        reason: 'Invalid currency code: expected a 3-letter ISO-4217 code (e.g. USD, EUR, JPY).',
-      };
+    if (amountUsd === undefined) {
+      return { allowed: true, reason: 'There is no exchange rate for this currency, so the amount doesn\'t count toward the limit of the card' };
     }
-    let effectiveUsd = amountUsd;
-    if (currency !== 'USD') {
-      const minor = parseMinorUnits(amountUsd, currency);
-      const converted = minor !== null ? convertMinorUnitsToUsd(minor, currency, options?.fxRateToUsd) : null;
-      if (converted === null) {
-        return {
-          allowed: false,
-          reason: `Unsupported non-USD currency "${currency}" without an operator-configured fxRatesToUsd rate (caller fxRateToUsd overrides are not permitted) — refusing to compare raw ${currency} against USD spend cap.`,
-        };
-      }
-      effectiveUsd = converted;
-    }
-    if (effectiveUsd <= 0 || !Number.isFinite(effectiveUsd)) {
+    if (amountUsd <= 0 || !Number.isFinite(amountUsd)) {
       return { allowed: false, reason: 'Invalid transaction amount' };
     }
     const dollars = (amount: number): string => `$${PaymentVaultStore.ceilUsdCents(amount).toFixed(2)}`;
     const limit = `the limit of $${profile.spendLimitUsd.toFixed(2)} a day for the card ending in ${profile.last4}`;
-    if (effectiveUsd > profile.spendLimitUsd + 1e-9) {
-      return { allowed: false, reason: `${dollars(effectiveUsd)} is more than ${limit}`, resolvedAmountUsd: effectiveUsd };
+    if (amountUsd > profile.spendLimitUsd + 1e-9) {
+      return { allowed: false, reason: `${dollars(amountUsd)} is more than ${limit}`, resolvedAmountUsd: amountUsd };
     }
     const rawDaily = this.spentUsdSince(profileId, 'day', now);
     const reserved = Math.max(0, options?.reservedUsd ?? 0);
-    if (rawDaily + reserved + effectiveUsd > profile.spendLimitUsd + 1e-9) {
+    if (rawDaily + reserved + amountUsd > profile.spendLimitUsd + 1e-9) {
       const already = [
         ...(rawDaily > 0 ? [`${dollars(rawDaily)} bought today`] : []),
         ...(reserved > 0 ? [`${dollars(reserved)} for open purchases`] : []),
       ];
       return {
         allowed: false,
-        reason: `With ${already.join(' and ')}, another ${dollars(effectiveUsd)} would go over ${limit}`,
-        resolvedAmountUsd: effectiveUsd,
+        reason: `With ${already.join(' and ')}, another ${dollars(amountUsd)} would go over ${limit}`,
+        resolvedAmountUsd: amountUsd,
       };
     }
-    return { allowed: true, reason: `Within ${limit}`, resolvedAmountUsd: effectiveUsd };
+    return { allowed: true, reason: `Within ${limit}`, resolvedAmountUsd: amountUsd };
   }
 
   recordPurchase(input: {
     readonly profileId: string;
     readonly merchant: string;
+    /** What counts toward the limits. An order in a currency without an exchange rate counts nothing. */
     readonly amountUsd: number;
     readonly currency?: string | undefined;
     readonly amountMinor?: number | undefined;
@@ -293,9 +284,6 @@ export class PaymentVaultStore {
     readonly unconfirmed?: boolean | undefined;
   }): PurchaseLedgerEntry {
     const currency = normalizeCurrencyCode(input.currency);
-    if (currency !== 'USD' && (typeof input.fxRateToUsd !== 'number' || !Number.isFinite(input.fxRateToUsd) || input.fxRateToUsd <= 0)) {
-      throw new Error(`Refused to record non-USD (${currency}) purchase in USD ledger without an explicit verified fxRateToUsd.`);
-    }
     if (currency !== 'USD' && input.amountMinor !== undefined && input.fxRateToUsd !== undefined) {
       const expectedUsd = convertMinorUnitsToUsd(input.amountMinor, currency, input.fxRateToUsd);
       if (expectedUsd === null || Math.abs(input.amountUsd - expectedUsd) > 0.01 + 1e-9) {
@@ -651,7 +639,8 @@ export function createPaymentsModule(
     readonly redactor?: CardMaterialRedactor | undefined;
     readonly browserEngine?: (() => CheckoutBrowserEngine | undefined) | undefined;
     readonly resolveEntryTransport?: ((method: string) => PaymentEntryTransport) | undefined;
-    readonly fxRatesToUsd?: Readonly<Record<string, number>> | undefined;
+    /** Reads the file with the exchange rates. Without it, it is the one of the European Central Bank. */
+    readonly readExchangeRates?: ((stop: AbortSignal) => Promise<string>) | undefined;
     readonly onReady?: ((handle: PaymentsRuntimeHandle | null) => void) | undefined;
     readonly orderAnswerTiming?: OrderAnswerTiming | undefined;
   },
@@ -705,15 +694,16 @@ export function createPaymentsModule(
     host.tellByChannel(win, `Stopped: the payment of ${nameOrder(win)}. Don't confirm it with your bank any more. Without that, the shop doesn't get the money.`, false);
   };
   const checkCard = (win: PurchaseWindowRecord): { readonly allowed: boolean; readonly reason: string } =>
-    getStore().checkSpendCap(win.profileId, win.amountUsd, new Date(), {
+    getStore().checkSpendCap(win.profileId, isWithoutRate(win) ? undefined : win.amountUsd, new Date(), {
       reservedUsd: getWindows().reservedUsdForProfile(win.profileId, win.id),
     });
 
-  // Strictly resolve FX rates from operator-configured table only; never trust caller-supplied overrides.
-  const resolveFxRate = (currency: string): number | undefined => {
-    const code = currency.trim().toUpperCase();
-    const rate = options?.fxRatesToUsd?.[code];
-    return typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? rate : undefined;
+  let exchangeRates: ExchangeRates | null = null;
+  /** The rates never come from the agent, which could put an amount below the limits with them. */
+  const getExchangeRates = (): ExchangeRates => {
+    const s = getStore();
+    exchangeRates ??= new ExchangeRates(db, () => s.startOfToday(), options?.readExchangeRates);
+    return exchangeRates;
   };
 
   // Per-window and per-(session, page) in-flight locks to serialize fillCard vs submit and block half-filled checkouts.
@@ -984,10 +974,14 @@ export function createPaymentsModule(
         }),
         handler: async (p) => {
           const currency = normalizeCurrencyCode(p.currency);
-          return getStore().checkSpendCap(p.profileId, p.amountUsd, new Date(), {
+          let amountUsd: number | undefined = p.amountUsd;
+          if (currency !== 'USD') {
+            const minor = parseMinorUnits(p.amountUsd, currency);
+            if (minor === null) return { allowed: false, reason: `${p.amountUsd} is no amount in ${currency}` };
+            amountUsd = convertMinorUnitsToUsd(minor, currency, await getExchangeRates().toUsd(currency)) ?? undefined;
+          }
+          return getStore().checkSpendCap(p.profileId, amountUsd, new Date(), {
             reservedUsd: getWindows().reservedUsdForProfile(p.profileId),
-            currency,
-            fxRateToUsd: resolveFxRate(currency),
           });
         },
       });
@@ -1244,7 +1238,7 @@ export function createPaymentsModule(
         merchantDomain: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
         checkoutUrl: z.string().trim().min(1).optional(),
         summary: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
-        totalMinor: z.number().int().positive(),
+        totalMinor: z.number().int().positive().safe(),
         currency: currencyCodeSchema.default('USD'),
         shippingAddressId: z.string().trim().min(1).optional(),
         /** An open purchase of the same session that this one takes the place of, for example with the shop's new total. */
@@ -1372,11 +1366,9 @@ export function createPaymentsModule(
 
         const sessionId = openChats.ofCall(p.sessionId)!;
         const currency = normalizeCurrencyCode(p.currency);
-        const fxRate = resolveFxRate(currency);
-        const amountUsd = convertMinorUnitsToUsd(p.totalMinor, currency, fxRate);
-        if (amountUsd === null) {
-          throw new Error(`Unsupported non-USD currency "${currency}" without an operator-configured fxRatesToUsd rate (caller fxRateToUsd overrides are not permitted) — refusing to compare raw ${currency} against USD spend cap.`);
-        }
+        const fxRate = currency === 'USD' ? undefined : await getExchangeRates().toUsd(currency);
+        // Without a rate the limits can't be compared, so it needs the user's confirmation at every level.
+        const amountUsd = convertMinorUnitsToUsd(p.totalMinor, currency, fxRate) ?? undefined;
 
         const shippingAddr = p.shippingAddressId ? getStore().getAddress(p.shippingAddressId) : null;
         if (p.shippingAddressId && !shippingAddr) {
@@ -1391,6 +1383,8 @@ export function createPaymentsModule(
         if (open) throw new Error(`Not bought. ${sayOpenOrder(open)}`);
         const problem = agent && await whyNotThere(sessionId, normalizedMerchantDomain);
         if (problem) throw new Error(`Not bought. ${problem}`);
+        // The user stopped the reply meanwhile, so they aren't asked any more.
+        agent?.signal?.throwIfAborted();
         const replaced = p.replacesWindowId ? replaceableWindow(p.replacesWindowId, sessionId) : undefined;
         const host = agent ? options?.purchaseHost : undefined;
         const level = host?.levelOf(sessionId);
@@ -1401,7 +1395,7 @@ export function createPaymentsModule(
           && replaced
           && !goesElsewhere
           && (replaced.state === 'approved' || replaced.state === 'filled')
-          && (replaced.buysAt === undefined || level === undefined || buysWithoutAnswer(level))
+          && (replaced.buysAt === undefined || (amountUsd !== undefined && (level === undefined || buysWithoutAnswer(level))))
           && replaced.expiresAt > Date.now()
           && replaced.profileId === p.profileId
           && replaced.currency === currency
@@ -1431,7 +1425,7 @@ export function createPaymentsModule(
         if (!cap.allowed) throw new Error(cap.reason);
 
         if (replaced) waits?.forget(replaced.id);
-        const buysAt = decided ? decided.buysAt : host && Date.now() + host.waitMs();
+        const buysAt = decided ? decided.buysAt : host && amountUsd !== undefined ? Date.now() + host.waitMs() : undefined;
         const win = db.transaction(() => {
           if (replaced && !isTerminalWindowState(replaced.state)) {
             getWindows().cancelWindow(replaced.id, goesElsewhere ? `Opened again, because the card goes to ${cardGoesTo?.join(' or ')}.` : 'Opened again with the shop\'s new total.');
@@ -1444,7 +1438,7 @@ export function createPaymentsModule(
             summary: p.summary,
             totalMinor: p.totalMinor,
             currency,
-            amountUsd,
+            ...(amountUsd !== undefined ? { amountUsd } : {}),
             ...(fxRate !== undefined ? { fxRateToUsd: fxRate } : {}),
             ...(shippingAddr ? { shippingAddressId: shippingAddr.id } : {}),
             agentWaits: host !== undefined && !decided,
@@ -1803,11 +1797,6 @@ export function createPaymentsModule(
           getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
           return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
         }
-        if (win.currency !== 'USD' && (win.amountUsd <= 0 || win.fxRateToUsd === undefined)) {
-          const reason = `Purchase window "${win.id}" lacks verified USD FX conversion for currency "${win.currency}".`;
-          getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
-          return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
-        }
         if (engine.cardFieldGuard() !== redactor) {
           const reason = 'Browser CardFieldGuard identity mismatch.';
           getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
@@ -2073,7 +2062,7 @@ export function createPaymentsModule(
       });
       ctx.registerTool?.({
         name: 'payments_checkout_verify',
-        description: 'Check a checkout before opening the purchase: adds up the items, discounts, shipping, tax and fees and compares them with the stated total. Give the card in profileId, and the shippingAddressId if you will open the purchase with one. The answer has in openWith the values for payments_window_open.',
+        description: 'Check a checkout before opening the purchase: adds up the items, discounts, shipping, tax and fees and compares them with the stated total. Leave out a tax that the prices already include, and give the currency of the shop as its three letters, such as EUR. Give the card in profileId, and the shippingAddressId if you will open the purchase with one. The answer has in openWith the values for payments_window_open.',
         riskClass: 'read',
         inputSchema: toolVerifySchema,
         activityLabel: (input) => `Verifying checkout at ${String((input as { merchantName?: unknown })?.merchantName ?? 'merchant')}`,
@@ -2093,6 +2082,8 @@ export function createPaymentsModule(
             }
             const receipt = extractAndVerifyCheckout(parsed);
             if (!receipt.ok || !sid) return { data: receipt };
+            // So that opening the purchase doesn't have to wait for the rate.
+            void getExchangeRates().toUsd(receipt.currency).catch(() => { /* asked again when it is opened */ });
             const merchantDomain = extractCanonicalHostname(parsed.merchantDomain) ?? parsed.merchantDomain;
             const [open] = getWindows().openOrdersAt(merchantDomain);
 
@@ -2425,6 +2416,8 @@ export function createPaymentsModule(
       unregisterStoredSecrets?.();
       unregisterStoredSecrets = null;
       options?.onReady?.(null);
+      exchangeRates?.dispose();
+      exchangeRates = null;
       store = null;
       windows = null;
     },

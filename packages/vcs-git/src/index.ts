@@ -31,7 +31,7 @@ import {
 import { compareReadable, countLines, readDiffWithin, type LineCount } from './comparisons.ts';
 import { foldersOf } from './checkpoint-notes.ts';
 import { createHiddenCheckpoint, isAtOrIn } from './checkpoints.ts';
-import { closedNamesIn, isGitContained, runGit, type GitExecResult } from './git-runs.ts';
+import { closedNamesIn, isGitContained, missingClosedNamesIn, runGit, type GitExecResult } from './git-runs.ts';
 import {
   copyIndex, findNameBytes, folderOf, isDamagedName, isDotGitSegmentAlias, joinNames, listAllGit, listChangedFiles, listGit, listNameBytes, look,
   nameText, onNames, placeOf, readGit, textName,
@@ -595,6 +595,8 @@ export async function getGitStatus(cwd: string, containment?: VcsContainmentOpti
     ? await readStatus('--untracked-files=all')
     : listed;
 
+  const hasStandIns = missingClosedNamesIn(discoverRepoLayout(cwd).worktreeRoot ?? cwd, c).length > 0;
+
   const files: GitFileStatus[] = [];
   let totalAdditions = 0;
   let totalDeletions = 0;
@@ -604,7 +606,7 @@ export async function getGitStatus(cwd: string, containment?: VcsContainmentOpti
     const indexStatus = entry[0]!;
     const worktreeStatus = entry[1]!;
     const name = entry.slice(3 + folder.length);
-    if (indexStatus === '?' && removeIfUnfinished(join(cwd, nameText(name)), true)) continue;
+    if (indexStatus === '?' && ((hasStandIns && !look(placeOf(cwd, name))) || removeIfUnfinished(join(cwd, nameText(name)), true))) continue;
     let oldPath: string | undefined;
     if (/[RC]/.test(indexStatus + worktreeStatus)) {
       i += 1;
@@ -1040,7 +1042,7 @@ export async function getGitChanges(
     const files = join(tmpDir, 'new-files');
     writeFileSync(files, joinNames([
       ...where.slice(1).map((path) => Buffer.from(path === '.' ? path : `:(literal)${path}`, 'utf8')),
-      ...[...repositories, ...new Set(inConflict.map(([name]) => name))].map(without),
+      ...[...repositories, ...new Set(inConflict.map(([name]) => name)), ...missingClosedNamesIn(worktreeRoot ?? safeCwd, c)].map(without),
     ]));
     if (gitDir) await markSubmodules(worktreeRoot ?? safeCwd, opts, readHashSize(gitDir, commonDir));
     const added = await git(
@@ -1671,13 +1673,14 @@ interface FilesToStage {
 async function findClosedFiles(cwd: string, names: readonly Buffer[], c: VcsContainmentOptions): Promise<FilesToStage> {
   const { worktreeRoot } = discoverRepoLayout(cwd);
   const places = worktreeRoot === undefined ? [] : closedNamesIn(worktreeRoot);
-  if (worktreeRoot === undefined || places.length === 0) return { open: { names, without: [] }, closed: [] };
+  const missing = worktreeRoot === undefined ? [] : missingClosedNamesIn(worktreeRoot, c);
+  if (worktreeRoot === undefined || places.length + missing.length === 0) return { open: { names, without: [] }, closed: [] };
   const asked = namesFromTop(worktreeRoot, cwd, names);
   const inClosed = [...asked.keys()].filter((name) => isAtOrIn(name, places));
   const inAsked = places.filter((place) => asked.has('') || isAtOrIn(place, [...asked.keys()]));
   const open = { names: [...asked].flatMap(([name, bytes]) => (inClosed.includes(name) ? [] : [bytes])), without: inAsked };
   if (isGitContained(c)) {
-    if (open.names.length > 0) return { open, closed: [] };
+    if (open.names.length > 0) return { open: { names: open.names, without: [...inAsked, ...missing] }, closed: [] };
     throw new Error(`${inClosed.map((name) => `"${nameText(name)}"`).join(', ')} can't be staged: Git runs only in the sandbox here, and such files are closed in there.`);
   }
   const wanted = [...inClosed, ...inAsked];

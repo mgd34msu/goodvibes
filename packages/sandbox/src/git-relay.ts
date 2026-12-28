@@ -538,16 +538,36 @@ const handedOn = (args: readonly string[], filters: string): string => {
 
 /** Those of the safety flags that keep Git from signing in and from going the way to a server that the person has set. */
 const KEEPS_FROM_SERVERS = /^(?:(?:credential|http|protocol|remote)\.|core\.(?:askpass|gitproxy|sshcommand)=)/i;
-/** What is handed on to the programs of the person, for `GIT_CONFIG_PARAMETERS`: they reach servers as in a terminal. */
-export const settingsForPerson = (flags: readonly string[], filters: string): string =>
-  handedOn(flags.filter((flag, i) => !KEEPS_FROM_SERVERS.test(flags[flag === '-c' ? i + 1 : i] ?? '')), filters);
+/**
+ * Files that come from a folder on this computer or go to one are handed over by a second Git LFS. It also looks at the repository there,
+ * and with `GIT_COMMON_DIR` it would find the one here in its place.
+ */
+const BETWEEN_FOLDERS = 'customtransfer.lfs-standalone-file';
+export const betweenFolders = [
+  [`lfs.${BETWEEN_FOLDERS}.path`, '/bin/sh'], [`lfs.${BETWEEN_FOLDERS}.args`, "-c 'unset GIT_COMMON_DIR; exec git-lfs standalone-file'"],
+] as const;
 
-/** Makes `folder` anew, for one run of Git, which has these `flags` behind its name and `before` as its environment. */
+/** What is handed on to the programs of the person, for `GIT_CONFIG_PARAMETERS`: they reach servers as in a terminal. */
+export const settingsForPerson = (flags: readonly string[], filters: string, { settings }: AsPerson): string => handedOn([
+  ...flags.filter((flag, i) => !KEEPS_FROM_SERVERS.test(flags[flag === '-c' ? i + 1 : i] ?? '')),
+  ...(settings.includes(BETWEEN_FOLDERS) ? [] : betweenFolders.flatMap(([key, value]) => ['-c', `${key}=${value}`])),
+], filters);
+
+/** Puts into `filters` what makes a program of the person run as theirs. `start` has `before` as its environment. */
+export function letRunAsPerson(filters: string, person: AsPerson, flags: readonly string[], before: Readonly<Record<string, string>>): void {
+  writeFileSync(join(filters, 'settings-person'), settingsForPerson(flags, filters, person), { flag: 'wx', mode: 0o600 });
+  writeFileSync(join(filters, 'person'), `${becomePerson(person, before, filters)}\n`, { flag: 'wx', mode: 0o600 });
+}
+
+/**
+ * Makes `folder` anew, for one run of Git, which has these `flags` behind its name and `before` as its environment. Whoever knows that
+ * only later calls `letRunAsPerson` then.
+ */
 export function makeRelay(
   folder: string,
   { own = '', filters, hooks = '', contents = '', signIn = '', person, worktree = '', gitDir = '', common = '', joinsFiles = false }: RelayPlaces,
   flags: readonly string[],
-  before: Readonly<Record<string, string>>,
+  before: Readonly<Record<string, string>> | undefined,
 ): GitRelay {
   const pipes = join(folder, 'pipes');
   const joins = joinsFiles ? { joins: join(folder, dirname(JOINS)), call: join(folder, JOINS) } : undefined;
@@ -555,10 +575,7 @@ export function makeRelay(
   for (const path of [folder, ...pipeFolders]) mkdirSync(path, { mode: 0o700 });
   writeFileSync(join(folder, 'ask'), ASK, { flag: 'wx', mode: 0o600 });
   writeFileSync(join(filters, 'settings'), handedOn(flags, filters), { flag: 'wx', mode: 0o600 });
-  if (person) {
-    writeFileSync(join(filters, 'settings-person'), settingsForPerson(flags, filters), { flag: 'wx', mode: 0o600 });
-    writeFileSync(join(filters, 'person'), `${becomePerson(person, before, filters)}\n`, { flag: 'wx', mode: 0o600 });
-  }
+  if (person && before) letRunAsPerson(filters, person, flags, before);
   const secrets = person ? secretsOf(person) : {};
   for (const name of ['calls', 'free']) makePipe(join(pipes, name));
   for (const call of [...[1, 2].map((n) => join(pipes, String(1e14 + n))), ...(joins ? [joins.call] : [])]) {

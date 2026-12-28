@@ -1,8 +1,11 @@
 /**
  * Which processes belong to a program on macOS, also when they have left its session, closed its open file and lost their
  * parent. The system tells for each process the number of the one that has started it, as long as it runs. And a command never
- * leaves its sandbox, whose rules hold a name that only this one has.
+ * leaves its sandbox, whose rules hold a name that only this one has. A program without a sandbox is followed from its start.
  */
+import { followedProcesses, followProgram, forgetFollowed, isFollowed, prepareToFollow } from './fork-thread.ts';
+import { readLeft } from './left-on-mac.ts';
+import type { FollowedProcess } from './mac-forks.ts';
 import { mayLookFor, numbersOnMac, ownOnMac } from './mac-processes.ts';
 
 /** In the rules for a command with this id, as a service it may look for. There is none. */
@@ -40,9 +43,45 @@ export function noteFamily(id: string, pids: readonly number[]): void {
   }
 }
 
+/**
+ * Starts a program that has no sandbox. All that it starts is noted at once, since nothing may show later whose it is.
+ */
+export function startFollowed<T extends { readonly pid: number }>(id: string, start: () => T): T {
+  if (process.platform !== 'darwin') return start();
+  prepareToFollow(id);
+  const started = start();
+  followProgram(id, started.pid);
+  return started;
+}
+
+/** By the id of a program, those that it or something else that goes on has started. */
+const doubtful = new Map<string, readonly FollowedProcess[]>();
+
+/**
+ * After a look at all processes and before `familiesOf`, so that all those are known which were there at that look. `areEnding`:
+ * whether these programs end now, with everything they have started.
+ */
+export async function noteFollowed(programs: readonly string[], areEnding: boolean): Promise<void> {
+  const seen = await followedProcesses(programs, areEnding);
+  for (const id of programs) {
+    const possible = seen.filter(({ ids }) => ids.includes(id));
+    for (const { own, isTheirs } of possible) if (isTheirs) families.get(id)?.add(own);
+    doubtful.set(id, possible.filter(({ isTheirs }) => !isTheirs));
+  }
+}
+
+/** The processes of which nobody can say whether this program has started them, after `familiesOf`. Undefined when that isn't known. */
+export function doubtfulOf(id: string): readonly number[] | undefined {
+  if (!isFollowed(id)) return undefined;
+  const isKnown = (own: bigint): boolean => [...families.values()].some((family) => family.has(own));
+  return doubtful.get(id)?.filter(({ own }) => !isKnown(own)).map(({ pid }) => pid);
+}
+
 export function forgetFamily(id: string): void {
   families.delete(id);
   inSandbox.delete(id);
+  doubtful.delete(id);
+  forgetFollowed(id);
 }
 
 /** Whether everything this program has started can be told from what others have started. */
@@ -62,7 +101,8 @@ export function familiesOf(
   const numbers = new Map(seen.map(({ pid }) => [pid, numbersOnMac(pid)]));
   const underRules = seen.filter(({ pid }) => !mayLookFor(pid));
   return new Map(ids.map((id) => {
-    const family = families.get(id) ?? new Set<bigint>();
+    // Of a program that an earlier GoodVibes has started, only that is known.
+    const family = families.get(id) ?? new Set(readLeft(id));
     const own = new Set<number>();
     const add = (pid: number): void => {
       own.add(pid);
@@ -75,9 +115,13 @@ export function familiesOf(
       inSandbox.add(id);
     }
     for (const pid of known(id)) add(pid);
+    const isNoted = (pid: number): boolean => {
+      const { own: number = 0n, parent = 0n } = numbers.get(pid) ?? {};
+      return family.has(number) || family.has(parent);
+    };
     for (let count = -1; count !== own.size;) {
       count = own.size;
-      for (const { pid, parentPid } of seen) if (!own.has(pid) && (own.has(parentPid) || family.has(numbers.get(pid)?.parent ?? 0n))) add(pid);
+      for (const { pid, parentPid } of seen) if (!own.has(pid) && (own.has(parentPid) || isNoted(pid))) add(pid);
     }
     return [id, own];
   }));

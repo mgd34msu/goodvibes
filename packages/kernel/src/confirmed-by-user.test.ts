@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import type { DescribeCall } from '@goodvibes/contracts';
 import { PolicyGate } from '@goodvibes/policy';
 import { EventSink, SessionEngine } from './index.ts';
 
@@ -15,16 +16,19 @@ test('only the user who approved exactly this call has confirmed it', async () =
     const { id: sessionId } = engine.createSession({ projectId, title: 'Home' });
     let answer: Answer | undefined;
     let cards = 0;
+    let named = '';
+    let describe: DescribeCall | undefined;
     sink.subscribe(({ event }) => {
       if (event.type !== 'approval.requested') return;
       cards += 1;
+      named = event.approval.summary;
       engine.resolveApproval(event.approval.id, answer !== undefined, answer);
     });
     const call = async (rawInput: Readonly<Record<string, unknown>>, given?: Answer) => {
       answer = given;
       const before = cards;
       const { allowed, confirmedByUser } = await engine.gateToolAction({
-        sessionId, turnId: 't', callId: crypto.randomUUID(), workspaceRoot: '/home/project', toolName: 'ha_call_service', riskClass: 'admin', summary: 'unlock', rawInput,
+        sessionId, turnId: 't', callId: crypto.randomUUID(), workspaceRoot: '/home/project', toolName: 'ha_call_service', riskClass: 'admin', summary: 'unlock', rawInput, describe,
       });
       return { cards: cards - before, allowed, confirmedByUser };
     };
@@ -61,6 +65,10 @@ test('only the user who approved exactly this call has confirmed it', async () =
     engine.setLifecycleHooks({ onPreTool: () => ({ allow: true, decision: 'ask', updatedInput: back }) });
     engine.policy.revokeRule(engine.policy.listRules().find((rule) => rule.matchKey === undefined)!.id!);
     expect(await call({ domain: 'light', service: 'turn_on' }, { scope: 'once' })).toEqual({ cards: 1, allowed: true, confirmedByUser: undefined });
+    // It names the lock when the tool can describe the new call.
+    describe = ({ domain }) => ({ label: `describes ${String(domain)}` });
+    expect(await call({ domain: 'light', service: 'turn_on' }, { scope: 'once' })).toEqual({ cards: 1, allowed: true, confirmedByUser: true });
+    expect(named).toBe('describes lock');
   } finally {
     engine.dispose();
     sink.close();

@@ -37,7 +37,9 @@ export interface PurchaseWindowRecord {
   readonly summary: string;
   readonly totalMinor: MinorUnits;
   readonly currency: string;
+  /** What it counts toward the limits: nothing without a rate for its currency. */
   readonly amountUsd: number;
+  /** The rate of the day it was opened. */
   readonly fxRateToUsd?: number | undefined;
   readonly shippingAddressId?: string | undefined;
   readonly state: PurchaseWindowState;
@@ -57,6 +59,10 @@ export interface PurchaseWindowRecord {
   readonly resolvedAt?: number | undefined;
   readonly resolutionNote?: string | undefined;
 }
+
+/** Its currency had no exchange rate, so no limit can be compared with it. */
+export const isWithoutRate = ({ currency, fxRateToUsd }: Pick<PurchaseWindowRecord, 'currency' | 'fxRateToUsd'>): boolean =>
+  currency !== 'USD' && fxRateToUsd === undefined;
 
 interface PurchaseWindowRow {
   readonly id: string;

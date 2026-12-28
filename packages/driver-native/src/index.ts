@@ -160,7 +160,6 @@ import { loadCustomProviders } from './connection-file.ts';
 
 export {
   connectionKeyName,
-  connectionsAsNow,
   nameStoredKey,
   readConnectionFile,
   removeConnection,

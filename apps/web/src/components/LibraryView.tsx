@@ -30,10 +30,12 @@ import {
   BookmarkRows,
   KnowledgeNodeOptions,
   KnowledgeNodeRows,
+  LeftOutSkills,
   MemoryRows,
   NODE_PREVIEW_CHARS,
   type BookmarkItem,
   type KnowledgeNode,
+  type LeftOutSkill,
   type MemoryItem,
 } from './LibraryLists.tsx';
 import { ListEnd } from './ListEnd.tsx';
@@ -136,6 +138,7 @@ export function LibraryView(props: {
   const [linkRelation, setLinkRelation] = useState('relates to');
 
   const [skills, setSkills] = useState<SkillItem[]>([]);
+  const [leftOutSkills, setLeftOutSkills] = useState<readonly LeftOutSkill[]>([]);
   const [skillPreview, setSkillPreview] = usePlaceState<{ id: string; name: string; content: string } | null>('skills.preview', null);
   const [historySkillId, setHistorySkillId] = usePlaceState<string | null>('skills.history', null);
 
@@ -265,6 +268,7 @@ export function LibraryView(props: {
       setNodeTitles([]);
       setOpenedEntries([]);
       setSkills([]);
+      setLeftOutSkills([]);
       setSkillPreview(null);
       setHistorySkillId(null);
       setTemplates([]);
@@ -284,9 +288,10 @@ export function LibraryView(props: {
     return load('skills', async (from, isNewest) => {
       await from.call('skills.discover', project ? { projectRoot: project } : {});
       if (!isWanted(isNewest)) return false;
-      const res = await from.call<{ skills: SkillItem[] }>('skills.list', project ? { project } : {});
+      const res = await from.call<{ skills: SkillItem[]; leftOut?: readonly LeftOutSkill[] }>('skills.list', project ? { project } : {});
       if (!isWanted(isNewest)) return false;
       setSkills(res.skills ?? []);
+      setLeftOutSkills(res.leftOut ?? []);
       return true;
     }, why);
   };
@@ -840,6 +845,7 @@ export function LibraryView(props: {
                     );
                   })
                 )}
+                <LeftOutSkills entries={leftOutSkills} />
               </div>
               {skillPreview && (
                 <div className="gv-card">

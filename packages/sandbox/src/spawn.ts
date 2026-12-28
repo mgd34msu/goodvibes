@@ -214,6 +214,9 @@ export interface ContainedRunOptions {
   readonly resourceLimits?: ContainmentResourceLimits | undefined;
   /** Then `startExpendable` is not for it. */
   readonly typedByUser?: boolean | undefined;
+  readonly forGit?: ForGit | undefined;
+  /** What starts the command, instead of this process itself. It gets the command behind its own arguments, and `env` is what both will have. */
+  readonly around?: ((env: Readonly<Record<string, string>>) => readonly string[]) | undefined;
   /** For a command that begins with what a `StartAround` has as its `start`: the one that it has as well. */
   readonly endMark?: string | undefined;
   /** The id the caller has for the command already, for what it has started to be found by. */
@@ -509,6 +512,7 @@ export async function runContained(
       settingsFolder: options.settingsFolder,
       serversFolder: servers?.folder,
       noOtherPrograms: options.noOtherPrograms,
+      forGit: options.forGit,
       isDetached: true,
       resourceLimits: options.resourceLimits,
       id: options.id,
@@ -524,16 +528,18 @@ export async function runContained(
 
     const mark = options.exactEnv ? {} : markForCommand({ ...wrapped, id: wrapped.id ?? options.id });
     const keys = options.exactEnv || options.replaceEnv ? {} : sshAgentFor(containmentStatus);
-    const start = (out: OutputEnd, err: OutputEnd) => startMarked(mark, (descriptors) => Bun.spawn(cmd, {
+    const all = { ...keys, ...env, ...mark };
+    const around = options.around?.(all) ?? [];
+    const start = (out: OutputEnd, err: OutputEnd) => startMarked(mark, containmentStatus === 'active', (descriptors) => Bun.spawn([...around, ...cmd], {
       cwd,
-      env: { ...keys, ...env, ...mark },
+      env: all,
       stdio: [options.input ?? 'ignore', out, err, ...descriptors],
       detached: true,
     }));
     // Only the agent's commands come one after the other.
-    const early = options.sessionFolder && !options.input && !options.typedByUser && options.endMark === undefined ? wrapped.early : undefined;
+    const early = options.sessionFolder && !options.input && !options.typedByUser && !options.around && options.endMark === undefined ? wrapped.early : undefined;
     const lastWord = randomUUID();
-    const ready = early && useEarlySandbox(early, cwd, { ...keys, ...env, ...mark }, lastWord);
+    const ready = early && useEarlySandbox(early, cwd, all, lastWord);
     const { proc, stdout, stderr } = ready
       ?? startWithOutputs((out, err) => startIn(cwd, () => (options.typedByUser ? start(out, err) : startExpendable(() => start(out, err)))));
     // From here on it runs beside what is done here.
@@ -894,13 +900,13 @@ export function spawnContainedProcess(
     const mark = useSandbox && !options.exactEnv ? markForCommand({ ...wrapped, id: wrapped.id ?? options.id }) : {};
     const keys = useSandbox && !options.exactEnv ? sshAgentFor(wrapped.containmentStatus) : {};
     const start = (stdout: OutputEnd | 'ignore', stderr: OutputEnd | 'ignore') => startIn(safeCwd, () => startExpendable(() => (launcher
-      ? startMarked(launcher.mark, (descriptors) => Bun.spawn([...launcher.argv, ...wrapped.cmd], {
+      ? startMarked(launcher.mark, false, (descriptors) => Bun.spawn([...launcher.argv, ...wrapped.cmd], {
           cwd: safeCwd,
           env: cleanEnv,
           stdio: [options.stdin ?? 'pipe', stdout, stderr, 'pipe', ...descriptors],
           detached: true,
         }))
-      : startMarked(mark, (descriptors) => Bun.spawn([...(options.around ?? []), ...wrapped.cmd], {
+      : startMarked(mark, wrapped.containmentStatus === 'active', (descriptors) => Bun.spawn([...(options.around ?? []), ...wrapped.cmd], {
           cwd: safeCwd,
           env: { ...keys, ...cleanEnv, ...mark },
           stdio: [options.stdin ?? 'pipe', stdout, stderr, ...descriptors],

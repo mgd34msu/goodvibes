@@ -583,9 +583,10 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
     ['esc', 'close'],
   ];
 
+  const count = input.items.filter((item) => !item.isNote).length;
   const frame = beginModal(input.cols, input.rows, {
     title: input.title,
-    sub: input.subtitle ?? `${input.items.length} item${input.items.length === 1 ? '' : 's'}`,
+    sub: input.subtitle ?? `${count} item${count === 1 ? '' : 's'}`,
     hints,
     height: fitModalPresetHeight(input.rows, 'tall'),
     center: true,

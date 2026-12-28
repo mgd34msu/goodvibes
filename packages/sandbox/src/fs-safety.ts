@@ -13,13 +13,15 @@ import {
   readlinkSync,
   readSync,
   realpathSync,
+  renameSync,
   rmSync,
   type Stats,
 } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { open, rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { FolderByPath, removeDeep, writeWholeIn } from './held-folder.ts';
 import { doAtOnce, doInSteps } from './pace.ts';
+import { unfinishedName } from './unfinished-files.ts';
 
 /** Best-effort directory fsync so atomic renames survive power loss. */
 export function syncDirectoryBestEffort(dirPath: string): void {
@@ -261,6 +263,44 @@ export function writeFileAtomic(
     mkdirSync(dir, { recursive: true });
   }
   writeWholeIn(new FolderByPath(dir), basename(filePath), typeof content === 'string' ? Buffer.from(content, 'utf8') : content, mode);
+}
+
+/**
+ * As `writeFileAtomic`, but nobody else waits for the drive, which can take many seconds while it is busy. `place` gets what
+ * gives the new file its name, to do that together with something else, or not at all when it no longer fits.
+ */
+export async function writeFileAside(
+  filePath: string,
+  content: string,
+  { mode = 0o600, place = (put) => { put(); } }: { readonly mode?: number | undefined; readonly place?: ((put: () => void) => void) | undefined } = {},
+): Promise<void> {
+  const folder = dirname(filePath);
+  const unfinished = join(folder, unfinishedName(basename(filePath)));
+  try {
+    const file = await open(unfinished, 'wx', 0o600);
+    try {
+      await file.writeFile(content, 'utf8');
+      await file.chmod(mode).catch(() => {
+        // Ignore on filesystems without POSIX fchmod
+      });
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    place(() => { renameSync(unfinished, filePath); });
+  } finally {
+    await rm(unfinished, { force: true });
+  }
+  try {
+    const held = await open(folder, 'r');
+    try {
+      await held.sync();
+    } finally {
+      await held.close();
+    }
+  } catch {
+    // Unsupported on some platforms/filesystems
+  }
 }
 
 /** The first bytes of an open file. With the size it had when it was opened, whoever goes on writing to it can't make this longer. */

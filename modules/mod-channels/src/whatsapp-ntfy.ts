@@ -5,6 +5,7 @@ import {
   requestUntilSilent,
   resolveSafePublicDestination,
   SILENCE_MS,
+  UnreadableAnswerError,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
@@ -216,7 +217,12 @@ export async function publishNtfy(params: {
   /** The number of this message here. A phone shows a second one with the same number in the place of the first. */
   readonly sequenceId?: string | undefined;
   readonly stop?: AbortSignal | undefined;
-}): Promise<Sent & { /** The number ntfy gave it. */ readonly id?: string | undefined }> {
+}): Promise<Sent & {
+  /** The number ntfy gave it. */
+  readonly id?: string | undefined;
+  /** The answer broke off, and the number may have been in the rest. */
+  readonly isCut?: boolean | undefined;
+}> {
   const accessToken = params.accessToken?.trim();
   if (accessToken && isUnresolvedSecretValue(accessToken)) {
     throw new Error('The saved token for ntfy is not one (NTFY_ACCESS_TOKEN).');
@@ -246,8 +252,12 @@ export async function publishNtfy(params: {
     throw new Error(movedText('ntfy', resp.status));
   }
   if (!resp.ok) return { refusal: await refusalOf('ntfy', resp) };
-  const said = await readBoundedJsonStrict(resp, 64 * 1024, 'ntfy').catch(() => undefined) as { readonly id?: unknown } | null | undefined;
-  return { id: typeof said?.id === 'string' ? said.id : undefined };
+  let isCut = false;
+  // A server that works like ntfy may answer something else than JSON.
+  const said = await readBoundedJsonStrict(resp, 64 * 1024, 'ntfy').catch((err: unknown) => {
+    isCut = !(err instanceof UnreadableAnswerError);
+  }) as { readonly id?: unknown } | null | undefined;
+  return { id: typeof said?.id === 'string' ? said.id : undefined, isCut };
 }
 
 /**

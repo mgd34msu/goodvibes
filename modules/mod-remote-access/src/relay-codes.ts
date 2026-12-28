@@ -9,6 +9,7 @@ import {
   hashRelayCode,
   type RelayCodeRecord,
 } from '@goodvibes/relay-protocol';
+import { ToldRows } from './told-rows.ts';
 
 export {
   MAX_RELAY_CODES,
@@ -33,6 +34,8 @@ export interface RelayCodeStoreOptions {
 
 export class RelayCodeStore {
   private readonly beforeQuery?: ((now: number) => void) | undefined;
+  /** Tells when a code was made or ended. */
+  readonly changes: ToldRows;
 
   constructor(
     private readonly db: Database,
@@ -52,6 +55,7 @@ export class RelayCodeStore {
       );
       CREATE INDEX IF NOT EXISTS idx_relay_codes_device ON mod_relay_codes(device_id);
     `);
+    this.changes = new ToldRows(this.db, 'mod_relay_codes');
   }
 
   mint(input: { readonly deviceId: string; readonly name: string }): { readonly record: RelayCodeRecord; readonly code: string } {
@@ -69,6 +73,7 @@ export class RelayCodeStore {
     this.db.query(
       'INSERT INTO mod_relay_codes (id, device_id, name, code_hash, created_at) VALUES (?, ?, ?, ?, ?)',
     ).run(id, input.deviceId, name, hashRelayCode(code), now);
+    this.changes.look();
     return {
       record: { id, deviceId: input.deviceId, name, createdAt: now },
       code,
@@ -166,12 +171,14 @@ export class RelayCodeStore {
   }
 
   revoke(id: string): boolean {
-    return this.db.query('UPDATE mod_relay_codes SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
-      .run(this.nowFn(), id).changes > 0;
+    const { changes } = this.db.query('UPDATE mod_relay_codes SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(this.nowFn(), id);
+    if (changes > 0) this.changes.look();
+    return changes > 0;
   }
 
   revokeByDevice(deviceId: string): number {
-    return this.db.query('UPDATE mod_relay_codes SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL')
-      .run(this.nowFn(), deviceId).changes;
+    const { changes } = this.db.query('UPDATE mod_relay_codes SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL').run(this.nowFn(), deviceId);
+    if (changes > 0) this.changes.look();
+    return changes;
   }
 }

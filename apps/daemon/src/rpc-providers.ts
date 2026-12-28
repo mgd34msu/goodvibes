@@ -653,11 +653,9 @@ export function registerProviderRpcs(
     const keys = [`mcp.${id}.headers`, `mcp.${id}.env`, mcpOAuthSecretKey(id)];
     const hadKeys = keys.some((key) => secrets.has(key));
     let wasSaved = false;
-    saveWithKeys(
-      sink.db,
-      () => { wasSaved = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(id).changes > 0; },
-      () => secrets.setAll(Object.fromEntries(keys.map((key) => [key, null]))),
-    );
+    await saveWithKeys(sink.db, secrets, Object.fromEntries(keys.map((key) => [key, null])), () => {
+      wasSaved = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(id).changes > 0;
+    });
     daemon.mcpServersChanged();
     if (entry) {
       const { transport, command, url } = entry.client.config;
@@ -1151,11 +1149,13 @@ export function registerProviderRpcs(
     method: 'plugins.listPanels',
     riskClass: 'read',
     exposure: 'ui',
-    description: 'List sanitized read-only descriptors for sandboxed plugin-registered UI panels',
+    description: 'List sanitized read-only descriptors for sandboxed plugin-registered UI panels. `stillLoading` names the plugins whose panels may be missing yet',
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const caller = assertPluginSurfaceCaller();
+      const stillLoading = pluginHost.stillLoading();
       return cleanRpcOutputForPrincipal({
+        ...(stillLoading.length > 0 ? { stillLoading } : {}),
         panels: pluginHost.getSurfaces().panels.map((panel) => ({
           pluginId: panel.pluginId,
           panelId: panel.id,
@@ -1721,7 +1721,7 @@ export function registerProviderRpcs(
                   { status: 409, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
                 );
               }
-              secrets.setAll({ OPENAI_CODEX_ACCESS_TOKEN: bundle.accessToken, OPENAI_CODEX_REFRESH_TOKEN: bundle.refreshToken || null });
+              await secrets.following(() => secrets.setAll({ OPENAI_CODEX_ACCESS_TOKEN: bundle.accessToken, OPENAI_CODEX_REFRESH_TOKEN: bundle.refreshToken || null }));
               nativeDriver?.providerHealth.clearProvider('openai-codex');
               rec.status = 'authorized';
               rec.completedAt = Date.now();

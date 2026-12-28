@@ -13,12 +13,14 @@ import { emptiedSince } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { useOtherMachines } from '../lib/machines.ts';
 import { usePlaceState } from '../lib/page-place.ts';
+import { projectPlaces, useProjectOfForm } from '../lib/project-of-form.ts';
 import { mayDoEverything, pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useIsShown, useIsThere, useOnNew } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
+import { useWayToCard } from '../lib/way-to-card.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 import {
   parseWorkApprovalParams,
@@ -37,6 +39,7 @@ import { DeletedPaths } from './DeletedPaths.tsx';
 import { ListParts } from './ListParts.tsx';
 import { OutboxList } from './OutboxList.tsx';
 import { ProgramChoice } from './ProgramChoice.tsx';
+import { ProjectSelect } from './ProjectSelect.tsx';
 import { Tab } from './Tab.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
@@ -60,10 +63,10 @@ const SUB_TAB_CALLS: PageCalls<WorkSubTab> = {
 };
 
 /**
- * The last press on a notification whose approval was brought into view. Each press does that once, as soon as the approval is
- * there, also when Work is left and opened again: after that the page stays where somebody reads or answers.
+ * The last press on a notification that led to its approval. Each press does that once, as soon as the approval is there, also
+ * when Work is left and opened again: after that the page stays where somebody reads or answers.
  */
-let shownNotification: string | undefined;
+let ledBy: string | undefined;
 
 /** Drawn again only when a chat changes, not with every other change on the page. */
 const ChatRows = memo(function ChatRows({ chats, onSelect }: {
@@ -124,6 +127,7 @@ export function WorkView(props: {
   const [newTitle, setNewTitle] = usePlaceState('typed.work.title', '');
   const [newGoal, setNewGoal] = usePlaceState('typed.work.goal', '');
   const [newCriteria, setNewCriteria] = usePlaceState('typed.work.criteria', '');
+  const [newProject, setNewProject, onContractSent] = useProjectOfForm('typed.work.project', activeProjectId, `${newTitle}${newGoal}${newCriteria}` !== '');
   const [newTaskTitle, setNewTaskTitle] = usePlaceState('typed.work.task', '');
   const [newTaskDep, setNewTaskDep] = usePlaceState('typed.work.taskAfter', '');
   const [bestOfCount, setBestOfCount] = usePlaceState<number>('typed.work.bestOf', 2);
@@ -245,13 +249,17 @@ export function WorkView(props: {
     }
   });
 
+  const way = useWayToCard();
   useEffect(() => {
     const card = subTab === 'approvals' && focusApprovalId ? approvalCardRefs.current[focusApprovalId] : undefined;
     const notification = `${requestedSeq} ${focusApprovalId}`;
-    if (!card || shownNotification === notification) return;
-    shownNotification = notification;
-    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }, [subTab, focusApprovalId, requestedSeq, state.approvals]);
+    if (!card) way.end();
+    else if (ledBy === notification) way.goOn(card);
+    else {
+      ledBy = notification;
+      way.begin(card);
+    }
+  }, [subTab, focusApprovalId, requestedSeq, state.approvals, way]);
 
   const loadContracts = async (): Promise<void> => {
     const reqClient = client;
@@ -524,6 +532,7 @@ export function WorkView(props: {
                 value={newCriteria}
                 onChange={(e) => setNewCriteria(e.target.value)}
               />
+              <ProjectSelect label="Project of the contract" places={projectPlaces(state.projects)} value={newProject ?? ''} onChange={setNewProject} />
               <button
                 type="button"
                 className="gv-btn gv-btn-accent"
@@ -537,7 +546,7 @@ export function WorkView(props: {
                   const emptied = emptiedSince();
                   try {
                     const created = await callWithStepUp<ContractRow>('contracts.create', {
-                      projectId,
+                      projectId: newProject ?? projectId,
                       title: newTitle.trim(),
                       goal: newGoal.trim(),
                       criteria: parseContractCriteria(newGoal, newCriteria),
@@ -546,6 +555,7 @@ export function WorkView(props: {
                     setNewTitle(emptied(newTitle));
                     setNewGoal(emptied(newGoal));
                     setNewCriteria(emptied(newCriteria));
+                    onContractSent();
                     setSelectedContractId(created.id);
                     await loadContracts();
                     if (isCurrentHost(reqClient, reqHostGen)) onNotify('The contract was created.', 'success');

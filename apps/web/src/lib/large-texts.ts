@@ -16,6 +16,8 @@ declare global {
 }
 
 export const LARGE = '\u0001';
+/** Before the name of what one window holds for itself. The others don't need it, and it always stands in the database. */
+export const OF_WINDOW = 'gv_own:';
 
 const DATABASE = 'goodvibes-texts';
 const STORE = 'texts';
@@ -52,7 +54,7 @@ async function writeDue(): Promise<void> {
     return text === undefined ? [] : [{ key, text }];
   });
   due.clear();
-  for (const told of texts) channel?.postMessage(told);
+  for (const told of texts) if (!told.key.startsWith(OF_WINDOW)) channel?.postMessage(told);
   const isKept = database !== undefined && await runOnStore(database, STORE, 'readwrite', (store) => {
     for (const key of gone) store.delete(key);
     for (const { key, text } of texts) store.put(text, key);
@@ -90,7 +92,7 @@ export function sharedText(key: string): string | null {
  */
 export function shareText(key: string, text: string): boolean | Promise<boolean> {
   const wasLarge = large.delete(key) || isLarge(key);
-  const isIn = text !== '' && safeSetLocalStorage(key, text);
+  const isIn = text !== '' && !key.startsWith(OF_WINDOW) && safeSetLocalStorage(key, text);
   const isNowLarge = text !== '' && !isIn && safeSetLocalStorage(key, LARGE);
   if (isNowLarge) large.set(key, text);
   else if (!isIn) safeRemoveLocalStorage(key);

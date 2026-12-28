@@ -75,6 +75,7 @@ export class PolicyGate {
   private managedPolicy?: ManagedPolicy | undefined;
   private readonly ruleStore?: PolicyRuleStore | undefined;
   private readonly findHost: ((toolName: string, input: Readonly<Record<string, unknown>>) => CallHost | undefined) | undefined;
+  private readonly isForUser: ((toolName: string, input: Readonly<Record<string, unknown>>) => boolean) | undefined;
   private readonly semanticAllowCache = new Map<string, { readonly decision: Extract<PolicyDecision, { action: 'allow' }>; readonly expiresAt: number }>();
   readonly exposure: ExposureTracker;
   readonly taintLedger: UntrustedContentLedger;
@@ -93,9 +94,12 @@ export class PolicyGate {
     readonly calibrationEndpoint?: string | undefined;
     /** Which SSH host a call goes to, when it is one of a tool for them. */
     readonly hostOf?: ((toolName: string, input: Readonly<Record<string, unknown>>) => CallHost | undefined) | undefined;
+    /** Whether a call only runs once the user has confirmed exactly this one. */
+    readonly needsUser?: ((toolName: string, input: Readonly<Record<string, unknown>>) => boolean) | undefined;
   }) {
     this.jev = options?.jev;
     this.findHost = options?.hostOf;
+    this.isForUser = options?.needsUser;
     this.dataDir = options?.dataDir;
     this.calibrationEndpoint = options?.calibrationEndpoint;
     if (options?.calibrationRecords !== undefined) {
@@ -618,6 +622,11 @@ export class PolicyGate {
     return rawInput && this.findHost?.(toolName, rawInput);
   }
 
+  /** Whether this call only runs once the user has confirmed exactly this one. */
+  needsUser({ toolName, rawInput }: PolicyRequest): boolean {
+    return rawInput !== undefined && this.isForUser?.(toolName, rawInput) === true;
+  }
+
   /** The rules without those that are for another SSH host than the one this call goes to. */
   private rulesWhereItRuns(req: PolicyRequest): readonly RememberedRule[] {
     if (this.remembered.every(({ host }) => host === undefined)) return this.remembered;
@@ -659,7 +668,8 @@ export class PolicyGate {
     isFromCard = false,
   ): RememberedRule | undefined {
     const tool = req.toolName.trim().toLowerCase();
-    let same: KeptAnswer | undefined;
+    let same: readonly KeptAnswer[] | undefined;
+    const needsUser = this.needsUser(req);
     const rules = this.rulesWhereItRuns(req);
     for (let i = rules.length - 1; i >= 0; i -= 1) {
       const rule = rules[i]!;
@@ -667,8 +677,12 @@ export class PolicyGate {
       if (isFromCard && rule.inAdvance) continue;
       if (rule.scope === 'session' && rule.sessionId !== req.sessionId) continue;
       if (rule.scope === 'workspace' && !workspaceRootsMatch(rule.workspaceRoot, req.workspaceRoot)) continue;
-      same ??= sameThing(req, deletes);
-      if (same.matchKey === rule.matchKey) return rule;
+      same ??= [
+        sameThing(req, deletes, needsUser),
+        // Up to 4.5.0 a refusal of such a call was kept for whatever text is in it
+        ...(needsUser && action === 'deny' ? [sameThing(req, deletes)] : []),
+      ];
+      if (same.some(({ matchKey }) => matchKey === rule.matchKey)) return rule;
     }
     return undefined;
   }
@@ -678,7 +692,7 @@ export class PolicyGate {
    * text, doesn't count, and neither does an answer that was there before the card.
    */
   hasConfirmed(req: PolicyRequest, deletes: readonly string[]): boolean {
-    return this.findKept(req, deletes, 'allow', true) !== undefined && isKeptAsWhole(req);
+    return this.findKept(req, deletes, 'allow', true) !== undefined && (this.needsUser(req) || isKeptAsWhole(req));
   }
 
   /** The rules of all packs with this action. A path in one that doesn't allow counts from every folder of the session. */

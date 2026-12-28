@@ -90,6 +90,7 @@ import type {
 } from './daemon-context.ts';
 import { registerDeviceAddressRpc } from './device-addresses.ts';
 import { createRepositoryFinder, forgeAddresses } from './forge-addresses.ts';
+import { resolveEffectiveStepUpScope } from './http/shared.ts';
 import { afterKeys, fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
 import { namesInEnvironment } from './keys-in-environment.ts';
 import { MailNotices } from './mail-notices.ts';
@@ -765,12 +766,8 @@ export function populateOptInCatalog(deps: {
     onCloudflareReady: (svc) => {
       live.cloudflareService = svc;
       auth.invalidateAuthCache();
-      if (
-        svc
-        && managedPolicy?.limits?.allowRemoteAccess !== false
-        && sink.getSetting<boolean>('cloudflare.autoStart', false) === true
-      ) {
-        void svc.manager.startConnector().catch(() => {});
+      if (svc && managedPolicy?.limits?.allowRemoteAccess !== false) {
+        void svc.manager.openAtStart(sink.getSetting<boolean>('cloudflare.autoStart', false) === true).catch(() => {});
       }
     },
     onChannelsReady: (mgr) => {
@@ -866,7 +863,7 @@ export function populateOptInCatalog(deps: {
       const exp = auth.resolveStepUpWebAuthnExpectations(boundPort, validatedOrigin);
       return { rpId: exp.expectedRpId, expectedOrigins: exp.expectedOrigins };
     },
-    isStepUpRequired: () => sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true,
+    isStepUpRequired: () => resolveEffectiveStepUpScope(sink) !== 'off',
     onClusterReady: (svc: ClusterService | null) => {
       authoritySync.detachClusterTransportBridge();
       live.clusterService = svc;
@@ -906,7 +903,8 @@ export function populateOptInCatalog(deps: {
         readonly url: string;
         readonly wsUrl?: string | undefined;
         readonly kind: 'local' | 'cluster-node' | 'peer-link';
-        readonly online: boolean;
+        /** Missing for a linked computer: nobody knows whether it is on until it is called. */
+        readonly online?: boolean;
         readonly draining: boolean;
         readonly capabilities: readonly string[];
       }> = [{
@@ -946,7 +944,6 @@ export function populateOptInCatalog(deps: {
             label: link.label,
             url: link.url,
             kind: 'peer-link',
-            online: true,
             draining: false,
             capabilities: ['peer-link'],
           });

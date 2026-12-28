@@ -1,6 +1,6 @@
 /** What was spent with a card today and this month, and all that was bought with it. */
 import { useState } from 'react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { purchaseAmount, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { useListReading } from '../lib/readings.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -9,6 +9,10 @@ interface CardPurchase {
   readonly id: string;
   readonly merchant: string;
   readonly amountUsd: number;
+  readonly currency?: string | undefined;
+  /** The total in that currency. Missing for one that was entered in dollars. */
+  readonly amountMinor?: number | undefined;
+  readonly fxRateToUsd?: number | undefined;
   readonly createdAt: number;
   readonly unconfirmed?: boolean | undefined;
 }
@@ -19,6 +23,12 @@ interface BudgetPage {
   readonly recent: readonly CardPurchase[];
   /** Missing from a service up to 4.4.0, which gives the newest 25. */
   readonly total?: number | undefined;
+}
+
+function amountOf({ amountUsd, currency = 'USD', amountMinor, fxRateToUsd }: CardPurchase): string {
+  if (currency === 'USD' || amountMinor === undefined) return `$${amountUsd.toFixed(2)}`;
+  const amount = purchaseAmount({ totalMinor: amountMinor, currency, amountUsd, fxRateToUsd });
+  return fxRateToUsd === undefined ? `${amount} (not counted, no exchange rate)` : amount;
 }
 
 export function CardBudget({ client, changes, profileId, label, onClose }: {
@@ -56,7 +66,7 @@ export function CardBudget({ client, changes, profileId, label, onClose }: {
             <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
               {r.merchant}{r.unconfirmed ? ' (not confirmed)' : ''} <span className="gv-muted">{new Date(r.createdAt).toLocaleDateString()}</span>
             </span>
-            <span>${r.amountUsd.toFixed(2)}</span>
+            <span>{amountOf(r)}</span>
           </div>
         ))}
         <ListEnd shown={purchases.items.length} hasMore={purchases.hasMore} onMore={purchases.loadMore} />

@@ -362,6 +362,7 @@ export class ClientRelayTunnel extends RelayTunnelSession implements RelayTunnel
     const sessionOpts: RelayTunnelSessionOptions = {
       ...options,
       clientLabel: 'ClientRelayTunnel',
+      page: globalThis.location?.origin,
     };
     super(socket, sessionOpts);
   }

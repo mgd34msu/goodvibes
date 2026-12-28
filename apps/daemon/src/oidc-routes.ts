@@ -641,11 +641,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
         new OidcSsoServiceCtor(cfg, { nowFn: daemon.clockNow });
 
         const secret = p.clearClientSecret ? null : p.clientSecret?.trim() || undefined;
-        saveWithKeys(
-          daemon.sink.db,
-          () => daemon.sink.setSetting(OIDC_CONFIG_SETTING_KEY, cfg),
-          () => daemon.secrets.setAll({ [OIDC_CLIENT_SECRET_KEY]: secret }),
-        );
+        await saveWithKeys(daemon.sink.db, daemon.secrets, { [OIDC_CLIENT_SECRET_KEY]: secret }, () => daemon.sink.setSetting(OIDC_CONFIG_SETTING_KEY, cfg));
         cachedService = null;
         cachedConfigJson = '';
         const normalizeList = (items?: readonly string[]): readonly string[] | null =>

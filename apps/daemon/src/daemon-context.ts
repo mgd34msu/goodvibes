@@ -84,6 +84,7 @@ import type { PageContexts } from './mcp-pages.ts';
 import type { Connections } from './connections.ts';
 import type { CopiedHomeState } from './copied-home.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
+import type { LastingPlace } from './lasting-place.ts';
 import type { DriverStatuses } from './driver-statuses.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
 import type { DaemonHandoffV2Service } from './handoff-v2.ts';
@@ -138,6 +139,8 @@ export interface DaemonOptions {
   readonly token?: string | undefined;
   readonly webDistDir?: string | undefined;
   readonly writeDiscoveryFile?: boolean | undefined;
+  /** For a service whose own data goes when it ends. */
+  readonly lasting?: LastingPlace | undefined;
   /** Enforce single-writer SQLite home lock on `dataDir` (default `true` for file-backed DBs). */
   readonly enforceSingleWriter?: boolean | undefined;
   /** Optional binary targets for crash-loop auto-rollback. */

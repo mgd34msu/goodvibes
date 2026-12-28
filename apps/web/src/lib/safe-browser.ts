@@ -48,12 +48,9 @@ export function alsoForgotten(forget: (isForgotten: (key: string) => boolean) =>
   holders.push(forget);
 }
 
-/** Removes all that is stored under names that begin with `prefix`, or what of it is of one computer. */
-export function forgetStored(prefix: string, computer?: string): void {
-  const start = computer === undefined ? prefix : `${prefix}${computer}:`;
-  // The same address with a port is another computer
-  const mayHavePort = computer !== undefined && /^direct:/.test(computer) && !/:\d+$/.test(computer);
-  const isForgotten = (key: string): boolean => key.startsWith(start) && !(mayHavePort && /^\d+:/.test(key.slice(start.length)));
+/** Removes all that is stored under names that begin with `prefix`. */
+export function forgetStored(prefix: string): void {
+  const isForgotten = (key: string): boolean => key.startsWith(prefix);
   for (const key of storedIn('')) if (isForgotten(key)) safeRemoveLocalStorage(key);
   for (const forget of holders) forget(isForgotten);
 }

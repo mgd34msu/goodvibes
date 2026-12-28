@@ -1,11 +1,12 @@
 import {
   chmodSync, closeSync, constants, copyFileSync, fchmodSync, fstatSync, futimesSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, symlinkSync, unlinkSync,
-  writeFileSync,
+  watch, writeFileSync, type FSWatcher,
 } from 'node:fs';
 import { basename, join } from 'node:path';
 import { haveSameEntries } from './git-index.ts';
 import { readFileAt } from './git-settings.ts';
 import { openPlace } from './held-folder.ts';
+import type { LongStep, Steps } from './pace.ts';
 import { removeAllSync, removeIfPossible } from './rights.ts';
 
 /**
@@ -14,9 +15,13 @@ import { removeAllSync, removeIfPossible } from './rights.ts';
  * in the same folder. So a Git that changes something works in the second folder of `git-command.ts`.
  *
  * Copies of the files are there from the moment such a Git starts until it has ended. For as long as it can change what is
- * checked out, GoodVibes has the locks in the real folder that Git itself would take: another Git there says that they are
- * taken, and while another one has them, the Git of the command is shown them and says the same. What it has changed is then
+ * checked out, GoodVibes has the lock of the index in the real folder, as Git itself would: another Git there says that it is
+ * taken, and while another one has it, the Git of the command is shown it and says the same. What it has changed is then
  * put into the real folder, but never in the place of something that another program has changed since.
+ *
+ * Cleaning a repository and giving a branch another name go on meanwhile, as beside any Git. They put branches into the list of
+ * the packed ones, and change `HEAD`. So a Git that can change that list where it is has a link to it, and what another program
+ * changes in a copy's place comes into the copy.
  *
  * GoodVibes can be killed at any moment, and the command goes on. So `HEAD` comes last into the second folder and is the first
  * to go: without one it is no repository to Git, which then changes nothing. With one, everything else is there and is noted.
@@ -28,8 +33,13 @@ export type GitUse = 'branches' | 'all';
 
 /** Folders that Git makes and deletes there while it is in the middle of something. */
 const STATE_FOLDERS = new Set(['rebase-merge', 'rebase-apply', 'sequencer']);
-/** What stands for all that is checked out. */
-const LOCKED = ['index', 'HEAD'];
+/** What stands for all that is checked out. It comes into the real folder last, one after the other. */
+const LAST = ['HEAD', 'index'];
+const HEAD_LOCK = 'HEAD.lock';
+/** The branches and tags that have no file of their own. */
+const PACKED = 'packed-refs';
+/** Git itself waits this long for the lock of a branch or of `HEAD` when it isn't told otherwise. */
+const BRANCH_LOCK_WAIT_MS = 100;
 
 /** Whether only a Git that changes what is checked out needs this one. An index can say that most of it is in another file. */
 const isCheckedOut = (name: string): boolean => name === 'index' || name.startsWith('sharedindex.') || STATE_FOLDERS.has(name);
@@ -40,6 +50,13 @@ const PLACE = 0o10000000 | constants.O_RDONLY | (constants.O_DIRECTORY ?? 0);
 const codeOf = (err: unknown): unknown => (err instanceof Error && 'code' in err ? err.code : undefined);
 
 const isThere = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+const isLink = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+
+const pause = new Int32Array(new SharedArrayBuffer(4));
+const A_MOMENT: LongStep = {
+  now: () => { Atomics.wait(pause, 0, 0, 1); },
+  aside: () => new Promise((resolve) => setTimeout(resolve, 1)),
+};
 
 /**
  * A folder that is opened step by step, from one that the command can't put anything in the place of. A path that starts at
@@ -219,6 +236,10 @@ export class GitFiles {
   private lockNote = 'locks';
   /** `HEAD` is with the notes, so that no Git begins to work in the second folder. */
   private isTaken = false;
+  /** Those that could not come into the real folder yet because others had the lock. */
+  private readonly waiting = new Set<string>();
+  /** From the first Git on: hears what other programs change in the real folder. */
+  private watcher: FSWatcher | undefined;
 
   private constructor(private readonly places: GitPlaces) {
     this.real = join(places.real, places.insideReal ?? '');
@@ -300,20 +321,22 @@ export class GitFiles {
   }
 
   /**
-   * For a Git that starts, before it goes on. False if it has to wait because another one has the locks. `isLast`: it has
+   * For a Git that starts, before it goes on. False if it has to wait because another one has the lock. `isLast`: it has
    * waited for as long as Git does. A command of GoodVibes is waited for until it has ended, unless a hook or an editor runs.
+   * `canPack`: it can change the list of packed branches in the real folder.
    */
-  begin(pid: number, use: GitUse, isLast: boolean): boolean {
+  begin(pid: number, use: GitUse, isLast: boolean, canPack = false): boolean {
     const holder = holders.get(this.real);
-    if (use === 'all' && holder !== this) {
-      const taken = this.takeLocks();
-      if (taken.length > 0) {
-        if (!isLast || (holder && ![...holder.users].some(([user, its]) => its === 'all' && hasChild(user)))) return false;
-        for (const name of taken) this.show(`${name}.lock`);
-      }
+    if (use === 'all' && holder !== this && !this.takeLock()) {
+      if (!isLast || (holder && ![...holder.users].some(([user, its]) => its === 'all' && hasChild(user)))) return false;
+      this.show('index.lock');
     }
     this.users.set(pid, use);
     try {
+      this.listen();
+      // Others have that one only for a moment, and Git waits for it when it needs it. `takeNews` says when it is gone.
+      if (this.watcher && isThere(join(this.there.at, HEAD_LOCK))) this.show(HEAD_LOCK);
+      if (this.places.insideReal === undefined) this.showPacked(canPack);
       this.fill(use);
     } catch (err) {
       // Git must not take what is missing for something that nobody has. Without this one it does nothing at all.
@@ -328,8 +351,16 @@ export class GitFiles {
   end(pid: number): boolean {
     if (!this.users.delete(pid)) return false;
     // Not in the middle of a larger change that a Git makes by starting others.
-    if (![...this.users.values()].includes('all')) this.giveBack();
+    if (!this.isChanging()) this.giveBack();
     return true;
+  }
+
+  /** Before `finish`: others only have a lock for a moment, but may need what else GoodVibes does for them to be done with it. */
+  *waitForLocks(): Steps<void> {
+    const until = performance.now() + BRANCH_LOCK_WAIT_MS;
+    const isWaiting = (): boolean => [...this.same].some(([name, { copy }]) => isThere(`${join(this.there.at, name)}.lock`)
+      && !(name === 'index' && holders.get(this.real) === this) && stampOf(this.copyOf(name)) !== copy);
+    while (isWaiting() && performance.now() < until) yield A_MOMENT;
   }
 
   /** Once the command has ended. Returns what the person or the model should know, and the names that are kept here for now. */
@@ -340,7 +371,43 @@ export class GitFiles {
     return { notes: [...this.notes], late };
   }
 
+  private listen(): void {
+    if (this.watcher) return;
+    try {
+      this.watcher = watch(this.real, { persistent: false }, () => this.takeNews());
+      this.watcher.on('error', () => this.stopListening());
+    } catch {
+      // The person's programs watch as many folders already as the system lets them.
+    }
+  }
+
+  private stopListening(): void {
+    this.watcher?.close();
+    this.watcher = undefined;
+    this.hide(HEAD_LOCK);
+  }
+
+  private isChanging(): boolean {
+    return [...this.users.values()].includes('all');
+  }
+
+  /** What another program has changed comes into the copy at once, unless a Git here has changed that. Bun names only the first of several files. */
+  private takeNews(): void {
+    const isLocked = (name: string): boolean => isThere(`${join(this.there.at, name)}.lock`);
+    try {
+      if (!isLocked('HEAD')) this.hide(HEAD_LOCK);
+      if (this.waiting.size > 0 && !this.isChanging() && ![...this.waiting].some(isLocked)) this.giveBack();
+      if (this.users.size === 0) return;
+      if (this.places.insideReal === undefined && this.take(PACKED)) this.note();
+      // Without one, no Git works here (see `begin`).
+      if (this.same.has('HEAD')) this.take('HEAD');
+    } catch {
+      // It is being changed again.
+    }
+  }
+
   private close(): void {
+    this.stopListening();
     this.there.close();
     this.here.close();
   }
@@ -373,20 +440,16 @@ export class GitFiles {
     }
   }
 
-  /** Returns the ones that others have. Then it has none. */
-  private takeLocks(): readonly string[] {
-    this.noteLocks(LOCKED);
-    const taken = LOCKED.filter((name) => {
-      try {
-        this.lock(name);
-        return false;
-      } catch (err) {
-        return codeOf(err) === 'EEXIST';
-      }
-    });
-    if (taken.length > 0) this.release();
-    else holders.set(this.real, this);
-    return taken;
+  /** The one of the index. False if somebody else has it. */
+  private takeLock(): boolean {
+    this.noteLocks(['index']);
+    try {
+      this.lock('index');
+    } catch (err) {
+      if (codeOf(err) === 'EEXIST') return this.release(), false;
+    }
+    holders.set(this.real, this);
+    return true;
   }
 
   private release(): void {
@@ -417,45 +480,60 @@ export class GitFiles {
     this.shown.set(name, stampOf(copy));
   }
 
+  /** Unless something else stands there now. */
+  private hide(name: string): void {
+    const [copy, stamp] = [join(this.here.at, name), this.shown.get(name)];
+    if (stamp !== undefined && stampOf(copy) === stamp) removeIfPossible(copy);
+    this.shown.delete(name);
+  }
+
+  /** Git itself makes a new list beside the one that such a link leads to. It is there before the list is. */
+  private showPacked(canPack: boolean): void {
+    if (!canPack && isLink(join(this.here.at, PACKED))) unlinkSync(join(this.here.at, PACKED));
+    else if (canPack && !this.same.has(PACKED)) this.here.link(join(this.real, PACKED), PACKED);
+  }
+
   /** Copies everything that Git may change, unless it is there. */
   private fill(use: GitUse): void {
-    const next = this.noteOn('next');
-    let isNoted = false;
     for (const name of STATE_FOLDERS) {
       // Git would not make a folder where a link for reading still stands.
       const copy = join(this.here.at, name);
-      const isLink = use === 'all' && lstatSync(copy, { throwIfNoEntry: false })?.isSymbolicLink();
-      if (isLink && !isThere(join(this.there.at, name))) unlinkSync(copy);
+      if (use === 'all' && isLink(copy) && !isThere(join(this.there.at, name))) unlinkSync(copy);
     }
     const others = [...new Set([...this.same.keys(), ...readdirSync(this.there.at)])].filter((name) => name !== 'HEAD' && this.isOne(name));
+    let isNoted = false;
     for (const name of [...others, 'HEAD']) {
-      const [real, copy, last] = [join(this.there.at, name), join(this.here.at, name), this.same.get(name)];
-      if (!last && use === 'branches' && isCheckedOut(name)) {
+      if (!this.same.has(name) && use === 'branches' && isCheckedOut(name)) {
         // To be read. Git can't change it by way of a link.
         this.here.link(join(this.real, name), name);
-        continue;
-      }
-      const now = stampOf(real);
-      // If both have changed, `giveBack` says what becomes of it.
-      if (last && (now === last.real || stampOf(copy) !== last.copy)) continue;
-      removeIfPossible(next);
-      copyTo(next, real);
-      const [stamp, had] = [stampOf(next), lstatSync(copy, { throwIfNoEntry: false })];
-      if (name === 'packed-refs') {
-        removeIfPossible(this.noteOn(name));
-        copyTo(this.noteOn(name), next);
-      } else if (name === 'index') {
-        this.keepIndex(real, next);
-      } else if (name === 'HEAD') {
-        this.same.set(name, { real: now, copy: stamp });
-        this.note();
-        isNoted = true;
-      }
-      if (had && (stamp === null || had.isDirectory())) removeAllSync(copy);
-      if (stamp !== null) renameSync(next, copy);
-      this.same.set(name, { real: now, copy: stamp });
+      } else if (this.take(name)) isNoted = name === 'HEAD';
     }
     if (!isNoted) this.note();
+  }
+
+  /** Copies one of them, unless it is there. Then `HEAD` is noted, and with it all that came before. */
+  private take(name: string): boolean {
+    const [real, copy, last, next] = [join(this.there.at, name), join(this.here.at, name), this.same.get(name), this.noteOn('next')];
+    if (name === PACKED && isLink(copy)) return false;
+    const now = stampOf(real);
+    // If both have changed, `giveBack` says what becomes of it. The same goes for one that a Git here has made.
+    if (last ? now === last.real || stampOf(copy) !== last.copy : now === null || (isThere(copy) && !isLink(copy))) return false;
+    removeIfPossible(next);
+    copyTo(next, real);
+    const [stamp, had] = [stampOf(next), lstatSync(copy, { throwIfNoEntry: false })];
+    if (name === PACKED) {
+      removeIfPossible(this.noteOn(name));
+      copyTo(this.noteOn(name), next);
+    } else if (name === 'index') {
+      this.keepIndex(real, next);
+    } else if (name === 'HEAD') {
+      this.same.set(name, { real: now, copy: stamp });
+      this.note();
+    }
+    if (had && (stamp === null || had.isDirectory())) removeAllSync(copy);
+    if (stamp !== null) renameSync(next, copy);
+    this.same.set(name, { real: now, copy: stamp });
+    return true;
   }
 
   /** To tell later what another program has changed in it. Git always makes a new file for it, so a second name keeps the old one. */
@@ -500,6 +578,7 @@ export class GitFiles {
   private giveBack(): ReadonlyMap<string, unknown> {
     const late = new Map<string, unknown>();
     const isHolding = holders.get(this.real) === this;
+    this.waiting.clear();
     try {
       const names = [...new Set([...this.same.keys(), ...readdirSync(this.here.at)])].filter((name) => this.isOne(name));
       const changed = names.flatMap((name) => {
@@ -510,18 +589,21 @@ export class GitFiles {
       // Everything beside it first, so that a full disk doesn't leave half of it there.
       const next = (name: string): string => `${join(this.there.at, name)}.goodvibes`;
       try {
-        if (changed.length > 0) this.noteLocks(new Set([...LOCKED, ...changed.map(({ name }) => name)]));
+        if (changed.length > 0) this.noteLocks(new Set(['index', ...changed.map(({ name }) => name)]));
         for (const { name, now } of changed) {
           removeIfPossible(next(name));
           copyTo(next(name), this.copyOf(name));
           this.coming.set(name, { real: stampOf(next(name)), copy: now });
         }
         if (changed.length > 0) this.note();
-        for (const change of changed.sort((a, b) => Number(LOCKED.includes(a.name)) - Number(LOCKED.includes(b.name)))) {
+        for (const change of changed.sort((a, b) => LAST.indexOf(a.name) - LAST.indexOf(b.name))) {
           try {
-            this.put(change.name, next(change.name), change.last, change.now, isHolding && LOCKED.includes(change.name));
+            // The one belongs to the other.
+            if (change.name === 'index' && late.has('HEAD')) throw late.get('HEAD');
+            this.put(change.name, next(change.name), change.last, change.now, isHolding && change.name === 'index');
           } catch (err) {
             late.set(change.name, err);
+            if (codeOf(err) === 'EEXIST') this.waiting.add(change.name);
           }
         }
       } catch (err) {
@@ -532,8 +614,7 @@ export class GitFiles {
       }
       if (late.size === 0) this.tidyUp(names);
       if (this.users.size === 0) {
-        for (const [name, stamp] of this.shown) if (stampOf(join(this.here.at, name)) === stamp) removeIfPossible(join(this.here.at, name));
-        this.shown.clear();
+        for (const name of [...this.shown.keys()]) this.hide(name);
       }
       if (changed.length > 0 || this.users.size === 0) this.note();
     } catch (err) {
@@ -581,7 +662,7 @@ export class GitFiles {
           this.same.set(name, { real: now, copy });
           return;
         }
-        if (name === 'packed-refs') {
+        if (name === PACKED) {
           this.mergePackedRefs(next, real);
           isDeleted = false;
         } else if (name !== 'index' || !this.isSameIndex(real, last.real)) {
@@ -603,7 +684,7 @@ export class GitFiles {
 
   /** Each branch and tag stands for itself: makes one list of what the command has changed in it, and what others have. */
   private mergePackedRefs(next: string, real: string): void {
-    const [before, now, { head, refs }] = [packedRefs(this.noteOn('packed-refs')).refs, packedRefs(next).refs, packedRefs(real)];
+    const [before, now, { head, refs }] = [packedRefs(this.noteOn(PACKED)).refs, packedRefs(next).refs, packedRefs(real)];
     for (const name of new Set([...before.keys(), ...now.keys()])) {
       const [had, has] = [before.get(name), now.get(name)];
       if (had === has || refs.get(name) !== had) continue;

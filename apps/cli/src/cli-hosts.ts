@@ -26,7 +26,7 @@ import {
   withOwnName,
   type HostAccess,
 } from '@goodvibes/client-runtime/hosts';
-import { firstChars, type EventEnvelope, type ShellSnapshot } from '@goodvibes/contracts';
+import { compareNames, firstChars, ownNames, type EventEnvelope, type ShellSnapshot } from '@goodvibes/contracts';
 import { createHostClient, readHostAccess, type OpenHost } from './host-connection.ts';
 import { deleteHostKey, readHostKey } from './host-keys.ts';
 import { readPrivateJson, replacePrivateJson, whyNotReadable } from './private-state-file.ts';
@@ -44,7 +44,7 @@ export interface SavedHostProfile {
   readonly isDefault?: boolean | undefined;
   /** Vault or env reference key (`vault:...` or `env:...`) — NEVER a raw plaintext secret token. */
   readonly tokenRef?: string | undefined;
-  /** Which service answered there last, until it removes this computer. Two saved hosts can lead to the same one. */
+  /** Which service answered there last, until it removes this computer. */
   readonly serviceId?: string | undefined;
   readonly updatedAt?: number | undefined;
 }
@@ -298,7 +298,9 @@ export function loadSavedHostProfiles(dataDir: string): SavedHostProfile[] {
       // Skip invalid or tampered entries fail-closed
     }
   }
-  return out;
+  // Each has a name of its own, also in a list where two were saved under the same one
+  const names = ownNames(out.map(({ label }) => label));
+  return out.map((host, index) => ({ ...host, label: names[index]! }));
 }
 
 /** Atomically persist saved host profiles to `<dataDir>/hosts.json` with strict `0600` permissions. */
@@ -362,31 +364,45 @@ export function removeSavedHostProfile(dataDir: string, id: string): SavedHostPr
 }
 
 /**
- * Stores with a host which service has answered there. One that was called after its relay so far gets the name of its
- * computer.
+ * Changes a saved host the way it stands in the list now: another window may have changed or removed it since it was read.
+ * @param change gives back nothing when the host is to stay as it is
+ * @returns the host as it stands in the list then. Nothing when it isn't there any more.
  */
-export function keepWhoAnswered(dataDir: string, host: SavedHostProfile, { computerName, serviceId }: Pick<ShellSnapshot, 'computerName' | 'serviceId'>): SavedHostProfile {
-  const own = withOwnName(host, computerName, () => loadSavedHostProfiles(dataDir));
-  if (!own && serviceId === host.serviceId) return host;
-  const named = { ...(own ?? host), serviceId };
+function changeSavedHost(dataDir: string, id: string, change: (host: SavedHostProfile) => SavedHostProfile | undefined): SavedHostProfile | undefined {
+  const isIt = (one: SavedHostProfile): boolean => one.id === id;
+  const host = loadSavedHostProfiles(dataDir).find(isIt);
+  const changed = host && change(host);
+  return changed ? upsertSavedHostProfile(dataDir, { ...changed, updatedAt: Date.now() }).find(isIt) : host;
+}
+
+/**
+ * Stores with a host which service has answered there. One that was called after its relay so far gets the name of its
+ * computer. Nothing is stored when the host was removed from the list since it was called, or has another address by now.
+ */
+export function keepWhoAnswered(dataDir: string, called: SavedHostProfile, { computerName, serviceId }: Pick<ShellSnapshot, 'computerName' | 'serviceId'>): SavedHostProfile {
+  let answered = called;
   try {
-    return upsertSavedHostProfile(dataDir, { ...named, updatedAt: Date.now() }).find(({ id }) => id === host.id) ?? named;
+    return changeSavedHost(dataDir, called.id, (host) => {
+      if (host.url !== called.url) return undefined;
+      const own = withOwnName(host, computerName, () => loadSavedHostProfiles(dataDir));
+      if (!own && serviceId === host.serviceId) return undefined;
+      answered = { ...(own ?? host), serviceId };
+      return answered;
+    }) ?? called;
   } catch {
     // The list can't be written now. It is stored the next time.
-    return named;
+    return answered;
   }
 }
 
-/** A host has removed this computer: its key and what is kept of its chats go. It stays saved, to be paired with again. */
-export async function forgetRemovedHost(dataDir: string, id: string, token: string | undefined, serviceId: string | undefined): Promise<void> {
-  if (serviceId) await (await import('./tui/kept-chats.ts')).forgetServiceHere(dataDir, serviceId);
+/** A host has removed this computer, and the key to it goes. It stays saved, to be paired with again, and what was typed in its chats is kept. */
+export async function forgetRemovedHost(dataDir: string, id: string, token: string | undefined): Promise<void> {
   const host = loadSavedHostProfiles(dataDir).find((one) => one.id === id);
   const key = host && await readHostKey(dataDir, host).catch(() => undefined);
   // Another window may have paired with it again meanwhile.
   if (!host || !token || key?.token !== token) return;
   await deleteHostKey(dataDir, host);
-  const { tokenRef, serviceId: _left, ...left } = host;
-  upsertSavedHostProfile(dataDir, { ...left, ...(isFromVariable(host) ? { tokenRef } : {}), updatedAt: Date.now() });
+  changeSavedHost(dataDir, id, ({ tokenRef, serviceId: _left, ...left }) => ({ ...left, ...(isFromVariable(host) ? { tokenRef } : {}) }));
 }
 
 /** Such a key can't be deleted here, so it stays with the host when that has removed this computer. */
@@ -394,8 +410,6 @@ const isFromVariable = ({ tokenRef }: SavedHostProfile): boolean => tokenRef?.st
 
 /** A host has removed this computer. */
 export interface RemovalByHost {
-  /** Whose chats are forgotten. Nothing when another saved host leads there too. */
-  readonly serviceId: string | undefined;
   /** What is said about it. */
   readonly said: string;
   /** The terminal was working on it. */
@@ -404,7 +418,7 @@ export interface RemovalByHost {
   readonly wasAsked: boolean;
   /** There is the host the terminal began with, to go on there. */
   readonly canGoBack: boolean;
-  /** Fails when something that is kept here of it can't be deleted. */
+  /** Fails when the key to it can't be deleted. */
   readonly isForgotten: Promise<void>;
 }
 
@@ -436,7 +450,8 @@ function resolvePowerAndStatus(entry: ClusterRouteEntry): {
   if (entry.draining === true) {
     return { powerState: 'online', status: 'draining' };
   }
-  return { powerState: 'online', status: 'online' };
+  // Of a linked computer the service only knows the address
+  return { powerState: entry.online === undefined && entry.awake === undefined && rawPower === undefined ? 'unknown' : 'online', status: 'online' };
 }
 
 export function buildClientRouteFromClusterEntry(entry: ClusterRouteEntry): ClientRoute | null {
@@ -459,7 +474,7 @@ export function formatClusterPowerSummary(power: ClusterRoutesSnapshot['power'])
 
 export function formatCliHostList(result: CliHostsListResult): string {
   const lines = result.hosts.map((h) => {
-    const state = h.active ? h.connection : h.powerState === 'unknown' ? 'not called yet' : h.status === 'draining' ? 'takes no new work' : h.status;
+    const state = h.active ? h.connection : h.powerState === 'unknown' ? 'not connected' : h.status === 'draining' ? 'takes no new work' : h.status;
     return `  ${h.active ? '▸' : ' '} ${sanitizeDisplayText(h.id).padEnd(18)} ${sanitizeDisplayText(h.label).padEnd(18)} ${sanitizeDisplayText(h.url)}  (${formatRouteTierBadge(h.routeTier)}, ${sanitizeDisplayText(state)})`;
   });
   if (result.powerSummary) lines.push(result.powerSummary);
@@ -608,13 +623,30 @@ export class CliMultiHostController {
       if (profiles.some((profile) => profile.id === id)) continue;
       this.savedProfiles.delete(id);
       this.registeredAsOf.delete(id);
-      if (id === this.activeHostId || id === this.initialHostId) continue;
-      this.pool.removeEnvironment(id);
-      this.metaByEnv.delete(id);
-      this.provenanceByEnv.delete(id);
-      this.tokenByEnv.delete(id);
+      if (id !== this.activeHostId && id !== this.initialHostId) this.takeOut(id);
     }
     for (const profile of profiles) this.registerSavedProfileInPool(profile);
+  }
+
+  private takeOut(id: string): void {
+    this.pool.removeEnvironment(id);
+    this.metaByEnv.delete(id);
+    this.provenanceByEnv.delete(id);
+    this.tokenByEnv.delete(id);
+  }
+
+  /**
+   * Takes out the computers that the service the terminal is on listed before and lists no more, because a link was ended or a
+   * machine left the group. What the user saved, what is in use and what there is a key for stays.
+   */
+  private takeOutUnlisted(isListed: (id: string) => boolean): void {
+    const isOnInitialHost = this.isOnInitialHost();
+    const connected = new Set(this.pool.listEnvironments().filter(({ connection }) => connection !== 'disconnected').map(({ environmentId }) => environmentId));
+    for (const [id, from] of [...this.provenanceByEnv]) {
+      const wasListedHere = isOnInitialHost ? from.kind === 'bootstrap' : from.kind === 'foreign' && from.sourceHostId === this.activeHostId;
+      if (!wasListedHere || isListed(id) || id === this.activeHostId || id === this.initialHostId) continue;
+      if (!this.savedProfiles.has(id) && !connected.has(id) && this.tokenByEnv.get(id)?.token === undefined) this.takeOut(id);
+    }
   }
 
   private registerSavedProfileInPool(profile: SavedHostProfile): void {
@@ -889,6 +921,7 @@ export class CliMultiHostController {
       });
     }
 
+    this.takeOutUnlisted((id) => grouped.has(id));
     if (membershipNodes.length > 0) {
       await this.pool.updateClusterMembership(membershipNodes, {
         pruneMissing: false,
@@ -989,7 +1022,7 @@ export class CliMultiHostController {
         const rank = { online: 0, draining: 1, sleeping: 2, offline: 3 };
         return rank[a.status] - rank[b.status];
       }
-      return a.id.localeCompare(b.id);
+      return compareNames(a.label, b.label) || a.id.localeCompare(b.id);
     });
     return out;
   }
@@ -1013,7 +1046,7 @@ export class CliMultiHostController {
     } catch (err) {
       client.dispose();
       const why = await whyNoConnection(err, this.nameOf(hostId, known?.label, routes), { routes, token });
-      if (why instanceof HostNotPairedError && why.removal) await this.forgetRemoved(why.host, token, why.removal.serviceId, false);
+      if (why instanceof HostNotPairedError && why.removal) await this.forgetRemoved(why.host, token);
       throw why;
     }
   }
@@ -1022,12 +1055,11 @@ export class CliMultiHostController {
   async noteRemoval(): Promise<void> {
     const { activeHostId: id } = this;
     const host = this.nameOf(id, this.activeHostLabel, []);
-    await this.forgetRemoved(host, this.tokenByEnv.get(id)?.token, this.client.getState().serviceId, true);
+    await this.forgetRemoved(host, this.tokenByEnv.get(id)?.token, { wasOpen: true });
   }
 
   /**
-   * Asks the saved hosts that aren't open, once, whether they have removed this computer. Otherwise only going there tells it,
-   * and what is kept here of their chats would stay until then.
+   * Asks the saved hosts that aren't open, once, whether they have removed this computer. Otherwise only going there tells it.
    * @param exceptDefault the window goes to the default host by itself, and hears it then
    */
   async askSavedHosts(exceptDefault: boolean): Promise<void> {
@@ -1035,49 +1067,29 @@ export class CliMultiHostController {
     if (!dataDir) return;
     const hosts = loadSavedHostProfiles(dataDir).filter((host) =>
       host.tokenRef !== undefined && host.id !== this.activeHostId && !(exceptDefault && host.isDefault)
-      // Nothing is kept of it since it was removed, and it would say so at every start
+      // Its key stays when it removes this computer, and that would be told anew at every start
       && !(isFromVariable(host) && host.serviceId === undefined));
     if (hosts.length === 0) return;
     const { askIfRemoved } = await import('@goodvibes/client-runtime/ask-removed');
-    /** One after the other: of two hosts that lead to the same computer, the second one is the last way to it. */
-    let leaving = Promise.resolve();
     await Promise.all(hosts.map(async (host) => {
       const access = await readHostAccess(dataDir, host).catch(() => undefined);
-      const said = access?.token && await askIfRemoved(access.routes, access.token);
-      if (!(said instanceof DeviceRemovedError)) return;
-      leaving = leaving.then(() => this.leaveAsked(dataDir, host.id, access?.token, said.serviceId)).catch(() => {});
-      await leaving;
+      const token = access?.token;
+      if (!access || !token || !(await askIfRemoved(access.routes, token) instanceof DeviceRemovedError)) return;
+      const now = loadSavedHostProfiles(dataDir).find((one) => one.id === host.id);
+      const key = now && await readHostKey(dataDir, now).catch(() => undefined);
+      // Opened meanwhile, its connection says it. Another window may also have paired with it again.
+      if (now && now.id !== this.activeHostId && key?.token === token) await this.forgetRemoved(now, token, { wasAsked: true });
     }));
-  }
-
-  private async leaveAsked(dataDir: string, id: string, token: string | undefined, serviceId: string | undefined): Promise<void> {
-    const saved = loadSavedHostProfiles(dataDir);
-    const host = saved.find((one) => one.id === id);
-    // Opened meanwhile, its connection says it. Another window may also have paired with it again.
-    if (!host || id === this.activeHostId || (await readHostKey(dataDir, host))?.token !== token) return;
-    const isThereToo = (one: SavedHostProfile): boolean => one !== host && one.serviceId === serviceId && one.tokenRef !== undefined;
-    const hasOtherWay = serviceId !== undefined && (this.client.getState().serviceId === serviceId || saved.some(isThereToo));
-    await this.forgetRemoved(host, token, serviceId, false, { hasOtherWay });
   }
 
   private async forgetRemoved(
     host: Pick<SavedHostProfile, 'id' | 'label'>,
     token: string | undefined,
-    serviceId: string | undefined,
-    wasOpen: boolean,
-    asked?: { readonly hasOtherWay: boolean },
+    { wasOpen = false, wasAsked = false }: Partial<Pick<RemovalByHost, 'wasOpen' | 'wasAsked'>> = {},
   ): Promise<void> {
     this.tokenByEnv.delete(host.id);
-    const left = asked?.hasOtherWay ? undefined : serviceId;
-    const isForgotten = this.dataDir ? forgetRemovedHost(this.dataDir, host.id, token, left) : Promise.resolve();
-    this.onRemoved?.({
-      serviceId: left,
-      said: removedBy(host, asked?.hasOtherWay),
-      wasOpen,
-      wasAsked: asked !== undefined,
-      canGoBack: wasOpen && !this.isOnInitialHost(),
-      isForgotten,
-    });
+    const isForgotten = this.dataDir ? forgetRemovedHost(this.dataDir, host.id, token) : Promise.resolve();
+    this.onRemoved?.({ said: removedBy(host), wasOpen, wasAsked, canGoBack: wasOpen && !this.isOnInitialHost(), isForgotten });
     await isForgotten.catch(() => {});
   }
 
@@ -1289,7 +1301,7 @@ export class CliMultiHostController {
       }
       const host = this.nameOf(targetEnvId, targetLabel, targetRoutes);
       const why = await whyNoConnection(err, host, { routes: targetRoutes, token: targetToken });
-      if (why instanceof HostNotPairedError && why.removal && !isSameHost) await this.forgetRemoved(host, targetToken, why.removal.serviceId, false);
+      if (why instanceof HostNotPairedError && why.removal && !isSameHost) await this.forgetRemoved(host, targetToken);
       if (why instanceof HostNotPairedError) throw why;
       // What the other computers have heard of it can be old, so it is only told when nobody answers there.
       const said = whyNotDone(`Failed to switch to “${sanitizeDisplayText(host.label)}”`, why);

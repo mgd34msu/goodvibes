@@ -39,6 +39,12 @@ export interface StepUpChallengePrompt {
 }
 
 export const PASSKEY_NOT_USED = "The passkey wasn't used. Try again.";
+/** For something that was pressed on a page that isn't open any more, where the question for the passkey would have come up. */
+export const PASSKEY_NOT_ASKED = 'What you pressed before needs your passkey, so it was not done. Go back there and press it again.';
+/** The browser gives out no passkey of another address. */
+export const notMadeAt = (host: string): string => `A passkey only works at the address it was made at, and that isn't ${host}. Open GoodVibes at that address to use it.`;
+/** The browser doesn't say that it has none. */
+export const NO_PASSKEY_HERE = 'If this device has none yet, choose "Let it make a passkey" for it, under Remote Access on the computer GoodVibes runs on.';
 
 let stepUpPromptSeq = 0;
 
@@ -61,6 +67,7 @@ export interface StepUpClientCallOptions {
   readonly stepUpAssertion?: string | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly isShown?: boolean | undefined;
+  readonly onAwaited?: ((awaits: string | undefined) => void) | undefined;
 }
 
 export type StepUpRpcClient = Pick<GoodVibesClient, 'call'> & {
@@ -79,6 +86,7 @@ export interface CallRpcWithStepUpOptions {
   readonly signal?: AbortSignal | undefined;
   readonly isShown?: boolean | undefined;
   readonly onRunning?: (() => void) | undefined;
+  readonly onAwaited?: ((awaits: string | undefined) => void) | undefined;
 }
 
 export type StepUpAssertionPayload = string | WebAuthnStepUpAssertionPayload;
@@ -424,6 +432,7 @@ export async function callRpcWithStepUp<TResult = unknown>(
     ...(options?.signal ? { signal: options.signal } : {}),
     ...(options?.isShown ? { isShown: true } : {}),
     ...(options?.onRunning ? { onRunning: options.onRunning } : {}),
+    ...(options?.onAwaited ? { onAwaited: options.onAwaited } : {}),
   };
   if (!stepUpAssertion) {
     return Object.keys(callOptions).length > 0
@@ -515,6 +524,7 @@ export function createStepUpAwareClientProxy(
       ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
       ...(optsObj?.signal ? { signal: optsObj.signal } : {}),
       ...(optsObj?.isShown ? { isShown: true } : {}),
+      ...(optsObj?.onAwaited ? { onAwaited: optsObj.onAwaited } : {}),
     };
     const existingAssertion = typeof optsObj?.stepUpAssertion === 'string' && optsObj.stepUpAssertion.trim().length > 0
       ? optsObj.stepUpAssertion.trim()

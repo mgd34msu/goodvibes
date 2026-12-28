@@ -1,4 +1,5 @@
 /** The user's machines as a group: what both apps read of it, do in it and say about it. */
+import { compareNames } from '@goodvibes/contracts';
 import { StoppedWaitingError } from './not-reached.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 import { isUnknownMethod } from './rpc-error.ts';
@@ -21,6 +22,7 @@ export interface MachineGroup {
   readonly removedFrom?: string | undefined;
   /** What this machine is called. */
   readonly machine: string;
+  /** This one first, then by name. */
   readonly machines: readonly GroupMachine[];
   readonly reachable: {
     readonly isOn: boolean;
@@ -77,7 +79,7 @@ export async function readMachineGroup(call: ProgramRpcCall): Promise<MachineGro
       isConnected: connected.has(nodeId),
       isTried: tried.has(nodeId),
       isDisconnected: disconnected.has(nodeId),
-    })),
+    })).sort((one, other) => Number(other.isThis) - Number(one.isThis) || compareNames(one.name, other.name)),
     reachable: mesh.reachable ?? reachableAt(mesh),
     isOlder: mesh.reachable === undefined,
   };
@@ -107,7 +109,7 @@ export async function readMachines(call: ProgramRpcCall): Promise<Machines> {
 
 /** Those that stand in the list only because somebody once entered them there. */
 export const enteredByHand = ({ group, workers }: Machines): readonly WorkingMachine[] =>
-  workers.filter(({ id }) => !group.machines.some((machine) => machine.id === id));
+  workers.filter(({ id }) => !group.machines.some((machine) => machine.id === id)).sort((one, other) => compareNames(one.label, other.label));
 
 export const MACHINE_GROUP_MODULE = 'mod-cluster';
 
@@ -310,8 +312,11 @@ export async function disconnectMachine(call: ProgramRpcCall, { id, name }: Grou
 /** Without a name it is called after its computer again. */
 export async function renameMachine(call: ProgramRpcCall, { id, name }: GroupMachine, typed: string): Promise<string> {
   const { name: now } = await call('cluster.group.renameMachine', { id, name: typed.trim() }) as { readonly name: string };
-  return now === name ? `It is still called "${name}".` : `"${name}" is called "${now}" now.`;
+  return saidOfNewName(name, now);
 }
+
+export const saidOfNewName = (before: string, now: string): string =>
+  (now === before ? `It is still called "${before}".` : `"${before}" is called "${now}" now.`);
 
 export async function changeTakesWork(call: ProgramRpcCall, { id, draining }: WorkingMachine, name: string): Promise<string> {
   await call('cluster.setDraining', { id, draining: !draining });

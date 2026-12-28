@@ -545,6 +545,17 @@ export class HomeAssistantClient {
     return allowed.includes(key) || allowed.includes(`${domain}.*`);
   }
 
+  /** Whether an action can open, unlock or switch off something that protects the home. It only runs once the user has confirmed it. */
+  needsUser(domain: string, service: string, data: Record<string, unknown>): boolean {
+    const key = `${domain}.${service}`;
+    return !this.isServiceExplicitlyAllowed(domain, service) && (
+      PHYSICAL_SECURITY_HA_SERVICES.has(key)
+      || PHYSICAL_SECURITY_HA_FULL_DOMAINS.has(domain)
+      || INDIRECT_HA_ENTITY_DOMAINS.has(domain)
+      || (GENERIC_ACTUATION_HA_SERVICES.has(key) && targetsPhysicalSecurityEntity(data))
+    );
+  }
+
   private assertServicePermitted(
     domain: string,
     service: string,
@@ -562,12 +573,7 @@ export class HomeAssistantClient {
         `GoodVibes doesn't use "${key}" of Home Assistant: actions that run programs on its computer, change its backups, or reload, stop or restart it are blocked.`,
       );
     }
-    const isPhysicalSecurityCall =
-      PHYSICAL_SECURITY_HA_SERVICES.has(key)
-      || PHYSICAL_SECURITY_HA_FULL_DOMAINS.has(domain)
-      || INDIRECT_HA_ENTITY_DOMAINS.has(domain)
-      || (GENERIC_ACTUATION_HA_SERVICES.has(key) && targetsPhysicalSecurityEntity(data));
-    if (isPhysicalSecurityCall && ownerConfirmedPhysicalSecurity !== true) {
+    if (ownerConfirmedPhysicalSecurity !== true && this.needsUser(domain, service, data)) {
       throw new Error(
         `"${key}" of Home Assistant can open, unlock or switch off something that protects the home, directly or through what it starts. It only runs once the user confirms it. ${whereToConfirm(data)}`,
       );
@@ -631,7 +637,7 @@ export class HomeAssistantClient {
     if (DISALLOWED_INTERNAL_HA_REF_RE.test(trimmed)) throw this.notRead(key);
     if (ALLOWED_OP_HA_REF_RE.test(trimmed)) {
       const resolver = this.options?.secretResolverAsync ?? this.options?.vaultSecretResolverAsync;
-      const resolved = (await resolver?.(trimmed))?.trim();
+      const resolved = (await resolver?.(trimmed).catch(() => undefined))?.trim();
       if (!resolved || unresolvedRe.test(resolved)) throw this.notRead(key);
       return resolved;
     }
@@ -1207,6 +1213,8 @@ export function createHomeAssistantModule(
           returnResponse: z.boolean().optional(),
         }),
         activityLabel: (i) => actionLine(i as Parameters<typeof actionLine>[0]),
+        needsUser: ({ domain, service, data = {} }) => typeof domain === 'string' && typeof service === 'string'
+          && typeof data === 'object' && data !== null && activeClient().needsUser(domain, service, { ...data }),
         execute: async (i, toolCtx) => {
           const active = activeClient();
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {

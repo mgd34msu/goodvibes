@@ -158,6 +158,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   // Remote, infrastructure & external vaults
   { key: 'CLOUDFLARE_API_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon manages Cloudflare tunnels.' },
   { key: 'GOODVIBES_CLOUDFLARE_OPERATIONAL_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon narrow-scoped Cloudflare operational token stored in vault by mod-cloudflare.' },
+  { key: 'GOODVIBES_CLOUDFLARE_EARLIER_KEY_', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Former operational tokens that Cloudflare could not delete yet, kept in vault by mod-cloudflare to tell whether they are still there.' },
   { key: 'GOODVIBES_CLOUDFLARE_TUNNEL_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon Cloudflare Tunnel connector token stored in vault by mod-cloudflare.' },
   { key: 'GOODVIBES_CLOUDFLARE_ACCESS_SERVICE_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon Cloudflare Access service token credentials stored in vault by mod-cloudflare.' },
   { key: 'GOODVIBES_CLOUDFLARE_WORKER_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon Cloudflare Worker client token stored in vault by mod-cloudflare.' },

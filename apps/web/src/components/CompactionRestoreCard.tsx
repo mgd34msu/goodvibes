@@ -139,12 +139,12 @@ export function CompactionRestoreCard(props: {
           <button
             type="button"
             className="gv-icon-btn"
-            style={{ padding: 0, color: 'var(--text-primary)', textAlign: 'left' }}
+            style={{ padding: 0, maxWidth: '100%', justifyContent: 'flex-start', color: 'var(--text-primary)', textAlign: 'left' }}
             aria-expanded={expanded}
             onClick={() => setExpanded((v) => !v)}
           >
-            {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-            <History size={13} />
+            {expanded ? <ChevronDown size={13} style={{ flex: 'none' }} /> : <ChevronRight size={13} style={{ flex: 'none' }} />}
+            <History size={13} style={{ flex: 'none' }} />
             <strong>
               Shortened for the model{shown && compactedCount > 0 ? `: ${shown.messagesBefore} messages became ${shown.messagesAfter}` : ''}
             </strong>

@@ -145,7 +145,7 @@ describe('mod-channels', () => {
           ],
         }), { status: 200 });
       }
-      return new Response('', { status: shouldFailPrimary ? 500 : 200 });
+      return shouldFailPrimary ? new Response('', { status: 500 }) : Response.json({ ok: true, result: { message_id: 60 } });
     }) as typeof fetch;
 
     const mgr = new ChannelManager(db, exposure, undefined, {
@@ -816,7 +816,7 @@ describe('mod-channels', () => {
     const seenUrls: string[] = [];
     const fakeFetch: typeof fetch = (async (input: string | URL | Request) => {
       seenUrls.push(String(input));
-      return Response.json({ messages: [{ id: 'ok-1' }] });
+      return Response.json({ id: 'ok-1', messages: [{ id: 'ok-1' }] });
     }) as unknown as typeof fetch;
 
     try {

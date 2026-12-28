@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { ChevronDown, ChevronRight, ExternalLink, FolderOpen, MessageSquarePlus, RotateCcw } from 'lucide-react';
 import { openWorkspaceFile, revealInFileManager } from '../lib/desktop-actions.ts';
 import { useIsOnThisComputer } from '../lib/desktop-hosts.ts';
@@ -38,6 +38,15 @@ export interface DiffFileCardProps {
   readonly onSendHunkComment?: ((filePath: string, hunk: ParsedDiffHunk, comment: string) => void) | undefined;
   /** Counts the files in which a comment is being written. */
   readonly onCommenting?: ((count: (before: number) => number) => void) | undefined;
+  /** The comments that are begun, where this one stands under `commentKey`. They stay while the changes of another folder are shown. */
+  readonly comments?: RefObject<Record<string, BegunComment> | undefined> | undefined;
+  readonly commentKey?: string | undefined;
+}
+
+export interface BegunComment {
+  /** The part it is about. */
+  readonly hunkId: string;
+  readonly text: string;
 }
 
 export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps) {
@@ -62,13 +71,25 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
     onRevertHunk,
     onSendHunkComment,
     onCommenting,
+    comments,
+    commentKey = '',
   } = props;
 
   // Keep hunk review comment draft local to this card so typing never re-renders sibling diff files
   const isOnThisComputer = useIsOnThisComputer();
-  const [commentingHunkId, setCommentingHunkId] = useState<string | null>(null);
-  const [hunkCommentText, setHunkCommentText] = useState('');
-  const isCommenting = commentingHunkId !== null;
+  const begun = comments?.current?.[commentKey];
+  const [commentingHunkId, setCommentingHunkId] = useState<string | null>(begun?.hunkId ?? null);
+  const [hunkCommentText, setHunkCommentText] = useState(begun?.text ?? '');
+  /** The keyboard goes there with the press, but not when the comment is only shown again. */
+  const isPressed = useRef(false);
+  // The part can be missing for a while, as in a long file whose lines have to be loaded again
+  const isCommenting = commentingHunkId !== null && file.hunks.some(({ id }) => id === commentingHunkId);
+  useEffect(() => {
+    if (!comments) return;
+    const all = comments.current ??= {};
+    if (commentingHunkId !== null && hunkCommentText) all[commentKey] = { hunkId: commentingHunkId, text: hunkCommentText };
+    else delete all[commentKey];
+  }, [comments, commentKey, commentingHunkId, hunkCommentText]);
   useEffect(() => {
     if (!isCommenting || !onCommenting) return undefined;
     onCommenting((n) => n + 1);
@@ -215,6 +236,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                           className="gv-icon-btn"
                           title="Tell the agent something about this part"
                           onClick={() => {
+                            isPressed.current = true;
                             setCommentingHunkId(commentingHunkId === hunk.id ? null : hunk.id);
                             setHunkCommentText('');
                           }}
@@ -237,7 +259,8 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                   {commentingHunkId === hunk.id && (
                     <div className="gv-row-wrap" style={{ padding: '6px 8px', background: 'var(--bg-elevated, rgba(255,255,255,0.03))' }}>
                       <input
-                        autoFocus
+                        autoFocus={isPressed.current}
+                        data-kept={comments ? true : undefined}
                         className="gv-input"
                         style={{ flex: '1 1 230px', minWidth: 0, fontSize: 12 }}
                         aria-label={`What the agent should know about ${file.path}, line ${hunk.newStart}`}

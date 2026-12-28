@@ -2812,7 +2812,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   listApprovals(pendingOnly = true): ApprovalRecord[] {
     const sql = pendingOnly
-      ? 'SELECT * FROM approvals WHERE status = \'pending\' ORDER BY created_at ASC'
+      ? 'SELECT * FROM approvals WHERE status = \'pending\' ORDER BY created_at, rowid'
       : 'SELECT * FROM approvals ORDER BY created_at DESC LIMIT 100';
     return this.db.query<
       {

@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { loadedRowsOf, PANEL_TABLE_ROWS, panelWithRows, type PanelRowsAnswer } from '@goodvibes/contracts/panel-table';
+import { panelsNow, type PluginPanelsAnswer } from '@goodvibes/contracts/plugin-states';
 import type { PluginPanelDescriptor, PluginPanelSlot, RenderedPluginPanel } from '../components/PluginPanelRenderer.tsx';
 import { errMsg, isRpcNotFound } from './rpc-helpers.ts';
 import { unwrapStepUpRawClient } from './step-up-rpc.ts';
@@ -44,15 +45,12 @@ function panelOf(listed: ListedPanel): PluginPanelDescriptor {
   };
 }
 
-async function loadPanels(client: GoodVibesClient): Promise<readonly PluginPanelDescriptor[]> {
-  const list = await client.call<{ readonly panels?: readonly ListedPanel[] }>('plugins.listPanels', {}).then(
-    (answer) => answer?.panels,
-    async (err: unknown) => {
-      if (!isRpcNotFound(err)) throw err;
-      return (await unwrapStepUpRawClient(client).call<{ readonly surfaces?: { readonly panels?: readonly ListedPanel[] } }>('plugins.list', {}))?.surfaces?.panels;
-    },
-  );
-  return Array.isArray(list) ? list.map(panelOf) : [];
+async function loadPanels(client: GoodVibesClient): Promise<PluginPanelsAnswer<PluginPanelDescriptor>> {
+  const { panels, stillLoading } = await client.call<PluginPanelsAnswer<ListedPanel>>('plugins.listPanels', {}).catch(async (err: unknown) => {
+    if (!isRpcNotFound(err)) throw err;
+    return (await unwrapStepUpRawClient(client).call<{ readonly surfaces?: PluginPanelsAnswer<ListedPanel> }>('plugins.list', {})).surfaces;
+  }) ?? {};
+  return { panels: Array.isArray(panels) ? panels.map(panelOf) : [], stillLoading };
 }
 
 /** Whether a message of the service says that this plugin is another one now. Without names it may be any. */
@@ -127,7 +125,7 @@ export function usePluginPanels(input: {
     try {
       const next = await loadPanels(client);
       if (!isCurrent()) return;
-      setPanels(next);
+      setPanels((before = NONE) => panelsNow(before, next, panelKeyOf));
       setListError(undefined);
     } catch (err) {
       if (isCurrent()) setListError(errMsg(err));

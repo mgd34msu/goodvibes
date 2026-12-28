@@ -292,8 +292,8 @@ export class VoiceService {
     if (!trimmed) return undefined;
     if (EXTERNAL_SECRET_REF_RE.test(trimmed)) {
       const resolver = this.secretResolverAsync ?? this.vaultSecretResolverAsync;
-      if (!resolver) return undefined;
-      const resolved = (await resolver(trimmed))?.trim();
+      // Whoever asked for it says what is missing, and why it was refused.
+      const resolved = (await resolver?.(trimmed).catch(() => undefined))?.trim();
       return failClosedSecretValue(resolved, isUrlKey);
     }
     return failClosedSecretValue(trimmed, isUrlKey);

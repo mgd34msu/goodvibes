@@ -6,9 +6,9 @@ import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   acpSelection,
-  DriverIdSchema,
   firstChars,
   isSwitchOn,
+  keyHoldReason,
   LOOK_FOR_UPDATES,
   MAY_ONLY,
   notAllowed,
@@ -23,7 +23,7 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { ProgramSetups, stopLeftoverPrograms } from '@goodvibes/driver-core';
-import { parseLocalEnvEndpoints, type DecisionRouterTier } from '@goodvibes/driver-native';
+import type { DecisionRouterTier } from '@goodvibes/driver-native';
 import { PausedSessions, type FleetCoordinator } from '@goodvibes/fleet';
 import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import { OWNER_ANSWERS, SqliteDecisionLog } from '@goodvibes/judgment';
@@ -35,6 +35,7 @@ import {
   EventSink,
   KernelWsHub,
   ModuleRegistry,
+  noteAwaited,
   SessionEngine,
   sweepStaleWebSocketOutboxes,
   whyItWaits,
@@ -86,7 +87,6 @@ import {
 } from '@goodvibes/secrets';
 import {
   McpToolPinStore,
-  RESERVED_BUILTIN_PROVIDER_IDS,
   ToolRegistry,
   type CodeIndexReindexScheduler,
   type CodeIndexStore,
@@ -130,7 +130,8 @@ import { settleAfterImport } from './after-import.ts';
 import { ChannelReplies } from './channel-replies.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
 import { commandFolder } from './command-folder.ts';
-import { Connections } from './connections.ts';
+import { Connections, isOwnName } from './connections.ts';
+import { RENEWED_BY_ITSELF } from './lasting-place.ts';
 import { CopiedHomeState } from './copied-home.ts';
 import { DecisionModel } from './decision-model.ts';
 import { letGoOfFormerAccounts, takeOverSecretsOfNamedAccounts } from './former-accounts.ts';
@@ -215,7 +216,7 @@ import { mayKnowComputer } from './principal-isolation.ts';
 import { ProjectPlaces } from './project-places.ts';
 import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
-import { ALLOWED_ORIGINS_SETTING } from './remote-origins.ts';
+import { LISTS_OF_SETTINGS } from './remote-origins.ts';
 import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
@@ -511,6 +512,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const openVault = (wait?: KeychainWait): Promise<EncryptedSecretsStore> => EncryptedSecretsStore.open(dataDir, {
       keychainRunner: createContainedKeychainRunner(),
       needsKeyAtEveryStart: true,
+      writesAside: true,
       ...(options.keyStorage !== undefined ? { keyStorage: options.keyStorage } : {}),
       ...(wait ? { wait } : {}),
     });
@@ -647,6 +649,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         revoke: (id) => sink.revokePermissionRule(id),
       },
       hostOf: (toolName, input) => tools.get(toolName)?.hostOf?.(input),
+      needsUser: (toolName, input) => tools.get(toolName)?.needsUser?.(input) === true,
     });
     for (const entry of savedNeverRun) {
       try {
@@ -736,7 +739,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const registry = new ModuleRegistry(sink, {
       toolBridge: {
         hasTool: (name) => tools.get(name) !== undefined,
-        registerTool: (tool) => tools.registerModuleTool(tool),
+        registerTool: (tool) => tools.registerModuleTool({ ...tool, execute: (input, ctx) => secrets.following(() => tool.execute(input, ctx)) }),
         unregisterTool: (name) => { tools.unregister(name); },
       },
       outboxBridge: {
@@ -763,6 +766,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         },
         unregisterRoute: (method, path) => { registeredModuleHttpRoutes.delete(`${method} ${path}`); },
       },
+      untilKept: (run) => secrets.following(run),
       onListChanged: (list) => {
         if (live.daemonStopped) return;
         if (list === 'watchers') copiedHome.changed();
@@ -1251,7 +1255,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       }
       if (key === 'modules.enabled') bootRollback.noteRunningModules();
       if (isOfPinnedModels(key)) pinnedModelsNotice.changed();
-      if (key === ALLOWED_ORIGINS_SETTING) registry.listChanged('allowedOrigins');
+      const list = LISTS_OF_SETTINGS.get(key);
+      if (list) registry.listChanged(list);
       const subs = settingSubscribers.get(key);
       if (!subs) return;
       for (const cb of [...subs]) {
@@ -1380,15 +1385,19 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isOneGiven ||= isGiven;
       outsideKeys.changed();
     };
+    secrets.onAwaiting = (by) => noteAwaited(keyHoldReason({ why: 'awaited', by }));
+    const { lasting } = options;
+    if (lasting) {
+      secrets.alsoSave = (changes, isFollowed) => (
+        isFollowed || Object.keys(changes).some((name) => RENEWED_BY_ITSELF.test(name)) ? lasting.saveKeys(changes) : undefined
+      );
+    }
     const connections = nativeDriver && new Connections({
       path: join(dataDir, 'providers.json'),
       secrets,
       native: nativeDriver,
-      isTaken: (id) =>
-        RESERVED_BUILTIN_PROVIDER_IDS.has(id)
-        || DriverIdSchema.safeParse(id).success
-        || parseLocalEnvEndpoints(process.env).some((endpoint) => endpoint.id === id)
-        || pluginHost.listProviders().some(({ name }) => name.toLowerCase() === id),
+      lasting: options.lasting,
+      isTaken: (id) => isOwnName(id) || pluginHost.listProviders().some(({ name }) => name.toLowerCase() === id),
       onChanged: () => { if (!sink.isClosed()) auth.broadcastCustomEvent({ type: 'connections.updated' }, { adminOnly: true }); },
       stopped: daemonShutdownAbort.signal,
     });
@@ -1561,7 +1570,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     if (!options.checkStartOnly) await carryHomeAssistantAddress(sink.db, secrets);
     const github = new GitHubForgeService({
       secretResolver: (k) => secrets.resolveRef(k),
-      savedKeys: { get: (k) => secrets.resolveRef(k, {}), isSaved: (k) => secrets.has(k) },
+      savedKeys: { get: (k) => secrets.resolveRef(k, {}), isSaved: (k) => secrets.has(k), outsideKey: (k) => secrets.outsideKey(k, {}) },
       forgeAddresses: () => forgeAddresses(secrets),
       requireOsContainment: () => policy.requiresOsContainment(),
     });
@@ -2198,11 +2207,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           logProblem('The packages of earlier versions are removed after the next start', err, dataDir);
         }
         // Until now the version before could have come back, and it still needed these.
-        try {
-          formerKeys.removeOthers();
-        } catch (err) {
+        formerKeys.removeOthers().catch((err: unknown) => {
           logProblem('The keys that are no longer used are removed after the next start', err, dataDir);
-        }
+        });
         try {
           new DecisionModel(sink, secrets).dropFormerKeys();
         } catch (err) {
@@ -2342,6 +2349,8 @@ export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './bo
 export { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
 export { KEEPS_COPY } from './start-notice.ts';
 export { setUpAsInTerminal } from './daemon-cli.ts';
+export { dropConnection, isOwnName, storeConnection } from './connections.ts';
+export type { LastingPlace } from './lasting-place.ts';
 export { withMentionedFiles } from './mentioned-files.ts';
 export { ProjectFiles, type FoundFiles } from './project-files.ts';
 export { startWhenThereIsRoom } from './room-to-start.ts';

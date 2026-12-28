@@ -167,9 +167,10 @@ export const openPanels = (): readonly Element[] => [...document.querySelectorAl
 /** Whether nothing else is typed, open or running on the page that would be disturbed if it were loaded again now. */
 export function isPageAtRest(): boolean {
   const box = messageField();
-  // What is chosen in one that opens a panel isn't typed. The panel is looked at by itself. What is kept and out of sight, as
-  // the message begun in the chat behind another page, is there again afterwards.
-  return filledFields().every((field) => field.matches('[data-opens-panel]') || (fieldsBefore.get(field)?.isKept && field.getClientRects().length === 0))
+  // What is chosen in one that opens a panel isn't typed. The panel is looked at by itself. What is kept and chosen, or out of
+  // sight, as the message begun in the chat behind another page, is there again afterwards.
+  return filledFields().every((field) => field.matches('[data-opens-panel]')
+    || (fieldsBefore.get(field)?.isKept && (field instanceof HTMLSelectElement || field.getClientRects().length === 0)))
     && !hasUnkept()
     && !(isField(box) && box.value)
     && ![...holds.values()].some((isBusy) => isBusy())

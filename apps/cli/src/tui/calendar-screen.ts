@@ -23,12 +23,15 @@ import {
   eventWhen,
   importIcs,
   invitedLines,
+  isUnknownMethod,
   loadCalendarEvents,
   loadCalendars,
+  loadOwnerDetails,
   localDateTimeInput,
   notInFileText,
   notReadText,
   oneCalendarText,
+  OWN_ADDRESS,
   passwordHelp,
   REMOVING_CALENDAR,
   repeatProblem,
@@ -47,6 +50,7 @@ import {
   type Calendars,
   type CalendarSyncState,
   type CalendarWithoutAccount,
+  type EventAnswer,
   type EventDraft,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
@@ -54,7 +58,7 @@ import { momentOfText } from '@goodvibes/contracts';
 import { SAID_ELSEWHERE_MS, sayBelowChat } from './below-chat.ts';
 import { withModule } from './modal-keys/loaders.ts';
 import { doneNotice, failedNotice, failure, markFor } from './modals/notice.ts';
-import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
+import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { saveToDownloads } from './received-files.ts';
 import { collapseHome } from './splash.ts';
 import { tokenRows } from './token-rows.ts';
@@ -145,7 +149,7 @@ class CalendarScreen extends PagesScreen<Page> {
   readonly name = 'Calendar';
   private month: Month = { first: thisMonth(), days: [] };
   private calendars: Calendars | undefined;
-  private ownerEmail = '';
+  private owner: { readonly email?: string | undefined; readonly problem?: string | undefined } = {};
   /** What is filled in for an event, and the event it belongs to. */
   private draft: EventDraft = eventDraft();
   private draftOf: CalendarEvent | undefined;
@@ -170,10 +174,16 @@ class CalendarScreen extends PagesScreen<Page> {
   private loadAll(): void {
     void this.load();
     void this.loadCalendars();
+    void this.loadOwner();
   }
 
-  override onChanges(kind?: 'mail' | 'calendar' | 'dates'): void {
-    if (kind === undefined || kind === 'calendar') this.loadAll();
+  override onChanges(kind?: ChangeKind): void {
+    if (kind === undefined) this.loadAll();
+    else if (kind === 'owner') void this.loadOwner();
+    else if (kind === 'calendar') {
+      void this.load();
+      void this.loadCalendars();
+    }
   }
 
   protected leave(): void {
@@ -231,9 +241,19 @@ class CalendarScreen extends PagesScreen<Page> {
     this.beginAt(this.monthView().rows.findIndex(({ id }) => id === next?.id));
   }
 
+  /** The own address counts for answering invitations. The profile can be switched off, and then there is none. */
+  private async loadOwner(): Promise<void> {
+    let owner: typeof this.owner;
+    try {
+      const { email } = await loadOwnerDetails(this.call);
+      owner = { email };
+    } catch (err) {
+      owner = isUnknownMethod(err) ? {} : { ...this.owner, problem: whyNotLoaded(err) };
+    }
+    if (!this.isOver()) this.keepingRows(() => { this.owner = owner; });
+  }
+
   private async loadCalendars(): Promise<void> {
-    // The own address counts for answering invitations. The profile may be turned off.
-    void this.client.call<{ profile?: { email?: string } }>('owner.get', {}).then(({ profile }) => { this.ownerEmail = profile?.email ?? ''; }, () => {});
     try {
       const calendars = await withModule(this.tui, MODULE, () => loadCalendars(this.client));
       this.keepingRows(() => { this.calendars = calendars; });
@@ -300,16 +320,32 @@ class CalendarScreen extends PagesScreen<Page> {
     });
   }
 
-  private answer(event: CalendarEvent, status: (typeof EVENT_ANSWERS)[number][0], label: string): void {
+  private answer(event: CalendarEvent, status: EventAnswer, label: string): void {
+    const address = this.addressFor(event);
+    if (address === undefined) {
+      this.edit({
+        label: 'Your own address',
+        help: OWN_ADDRESS.wanted,
+        enter: `answer "${label}"`,
+        before: '',
+        save: (_, typed) => {
+          this.typedAddress = typed.trim();
+          this.screen.editor = undefined;
+          if (this.typedAddress) this.answer(event, status, label);
+          else this.renderNow();
+        },
+      });
+      return;
+    }
     this.work('Answering', async () => {
-      await answerInvitation(this.client, event, this.addressFor(event), status);
+      await answerInvitation(this.client, event, address, status);
       await this.load();
       return `Answered "${label}" to "${event.title}"`;
     });
   }
 
-  private addressFor(event: CalendarEvent): string {
-    return this.typedAddress || answeringAddress(event, this.calendars?.accounts ?? [], this.ownerEmail);
+  private addressFor(event: CalendarEvent): string | undefined {
+    return this.typedAddress || answeringAddress(event, this.calendars?.accounts ?? [], this.owner.email);
   }
 
   private importFile(path: string): void {
@@ -344,6 +380,10 @@ class CalendarScreen extends PagesScreen<Page> {
     if (page.at === 'account-form') return !Bun.deepEquals({ ...this.account, provider: '' }, { ...accountStart(page.again), provider: '' });
     if (page.at === 'new-feed') return `${this.feed.label}${this.feed.url}` !== '';
     return page.at === 'form' && page.event !== undefined && !Bun.deepEquals(eventDraft(page.event), this.draft);
+  }
+
+  protected override drop(page: Page): void {
+    if (page.at === 'new-feed') this.feed = NEW_FEED;
   }
 
   protected view(page: Page): View {
@@ -412,7 +452,7 @@ class CalendarScreen extends PagesScreen<Page> {
 
   private eventView(event: CalendarEvent): View {
     const isInvitation = Boolean(event.attendees?.length);
-    const address = isInvitation ? this.addressFor(event) : '';
+    const address = isInvitation ? this.addressFor(event) : undefined;
     const answered = answerOf(event, address);
     const text = [event.notes?.trim(), isInvitation ? `Invited:\n${invitedLines(event).join('\n')}` : ''].filter(Boolean).join('\n\n');
     const unknownDates = repeatProblem(event);
@@ -424,6 +464,7 @@ class CalendarScreen extends PagesScreen<Page> {
         ...(event.cancelled ? [{ text: 'This event was cancelled.', isWarning: true }] : []),
         ...(event.location ? [{ text: event.location }] : []),
         ...(event.keptIn ? [{ text: `Kept in ${event.keptIn}, where it can be changed.` }] : []),
+        ...(isInvitation && this.owner.problem !== undefined ? [{ text: whyNotDone('Your details could not be loaded', this.owner.problem), isWarning: true }] : []),
       ],
       rows: [
         ...(isInvitation
@@ -438,7 +479,7 @@ class CalendarScreen extends PagesScreen<Page> {
               this.field(
                 {
                   id: 'address', label: 'Answer as', value: this.typedAddress, whenEmpty: address,
-                  help: 'Your address in the invitation. Empty: the address of yours that is invited.',
+                  help: address === undefined ? OWN_ADDRESS.wanted : 'Your address in the invitation. Empty: the address of yours that is invited.',
                 },
                 (typed) => { this.typedAddress = typed; },
               ),

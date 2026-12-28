@@ -2829,7 +2829,7 @@ describe('mod-remote-access', () => {
           principalId: redeemedWithoutOffer.device.id,
           rpId: 'goodvibes.example.test',
           label: 'Denied',
-        })).rejects.toThrow(/can't add a passkey now/);
+        })).rejects.toThrow(/can't make a passkey yet/);
         await expect(rpcs.get('stepup.credentials.register')!.handler({
           credentialId: 'denied-cred',
           publicKeyCoseBase64Url: cose1,
@@ -2880,7 +2880,7 @@ describe('mod-remote-access', () => {
           principalId: redeemedWithOffer.device.id,
           rpId: 'goodvibes.example.test',
           label: 'Second Denied',
-        })).rejects.toThrow(/can't add a passkey now/);
+        })).rejects.toThrow(/can't make a passkey yet/);
 
         // [P1-3] relay.reachability.status NEVER echoes caller-supplied status
         currentCaller = { kind: 'owner' };

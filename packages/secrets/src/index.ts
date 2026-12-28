@@ -30,7 +30,6 @@ import {
   savedServerAddress,
   type SecretChanges,
   type StoredKeys,
-  unrefTimer,
 } from '@goodvibes/contracts';
 import {
   classifyCredentialScope,
@@ -39,7 +38,8 @@ import {
   type CredentialScopeClass,
 } from '@goodvibes/policy';
 import { knownValuesOfAddress, secretValuesInAddress } from '@goodvibes/redaction';
-import { asTyped } from '@goodvibes/sandbox';
+import { asTyped, freeSpaceIn, whyDiskFull, withReason, writeFileAside } from '@goodvibes/sandbox';
+import { type ChangedEntries, type ChangeOnTheWay, ChangesOnTheWay, type Together, withChanges } from './changes-on-the-way.ts';
 import { readTextFileNoFollowSync } from './fs-nofollow.ts';
 import {
   computeMasterKeyFingerprint,
@@ -147,6 +147,11 @@ export interface EncryptedSecretsStoreOptions {
   readonly externalRefCacheMaxEntries?: number | undefined;
   /** Optional clock provider (defaults to `Date.now`), useful for deterministic TTL testing. */
   readonly now?: (() => number) | undefined;
+  /**
+   * For the service: a change counts at once and gets into the file while the service does other things, as neither the
+   * drive nor another program that has the file may hold it up. `following`, `save` and `allWritten` wait for that.
+   */
+  readonly writesAside?: boolean | undefined;
 }
 
 export interface EncryptedSecretsStoreAsyncOptions extends Omit<EncryptedSecretsStoreOptions, 'keychainRunner'> {
@@ -262,7 +267,7 @@ interface StoredSecretEntry {
 }
 
 /** Under their names. `undefined` stands for one that isn't there. */
-type StoredSecretEntries = ReadonlyMap<string, StoredSecretEntry | undefined>;
+type StoredSecretEntries = ChangedEntries<StoredSecretEntry>;
 
 type PersistedSecretEntry = StoredSecretEntry | EncryptedSecretEntryV2;
 
@@ -420,6 +425,26 @@ function validateSecretKey(raw: string): string {
     throw new Error(`Invalid secret key format: "${key.slice(0, 32)}"`);
   }
   return key;
+}
+
+interface WantedSecret {
+  readonly key: string;
+  /** `null` for one that goes. */
+  readonly value: string | null;
+  readonly scope: CredentialScopeClass;
+}
+
+function wantedSecrets(
+  changes: ReadonlyArray<readonly [key: string, value: string | null | undefined]>,
+  requestedScope: CredentialScopeClass | undefined,
+): readonly WantedSecret[] {
+  return changes.flatMap(([keyRaw, value]) => {
+    if (value === undefined) return [];
+    const key = validateSecretKey(keyRaw);
+    if (value === '') throw new Error('Secret value cannot be empty');
+    const { scope } = resolveEffectiveCredentialScope(key, requestedScope ?? classifyCredentialScope(key)?.scope ?? 'daemon-needed');
+    return [{ key, value, scope }];
+  });
 }
 
 function normalizeExternalScheme(raw: string): string {
@@ -607,9 +632,6 @@ function writeAllSync(fd: number, buf: Uint8Array): void {
   }
 }
 
-const CREATE_SECRETS_LOCK_TABLE_SQL = 'CREATE TABLE IF NOT EXISTS _secrets_lock (id INTEGER PRIMARY KEY CHECK (id = 1), pid INTEGER NOT NULL, updated_at INTEGER NOT NULL);';
-function ensureSecretsLockTable(db: Database): void { db.exec('PRAGMA journal_mode = DELETE;'); db.exec(CREATE_SECRETS_LOCK_TABLE_SQL); }
-function recordSecretsLockHolder(db: Database): void { db.query('INSERT INTO _secrets_lock (id, pid, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET pid = excluded.pid, updated_at = excluded.updated_at').run(process.pid, Date.now()); }
 const inProcessAsyncLockQueues = new Map<string, Promise<void>>();
 const activeInProcessAsyncLocks = new Set<string>();
 const activeInProcessSyncLocks = new Set<string>();
@@ -618,6 +640,7 @@ const activeInProcessSyncLocks = new Set<string>();
  * Acquire a kernel-released cross-process exclusive lock via SQLite `BEGIN IMMEDIATE`
  * (as `home-lock.ts` does: eliminates PID-file unlink reaping races
  * and releases automatically if a holder crashes or receives SIGKILL).
+ * Nothing is written to that database: every write would wait for the drive, once more than the file itself has to.
  *
  * Fails fast instead of deadlocking the JS event loop if the same lock path is currently held
  * synchronously or asynchronously by this process.
@@ -638,11 +661,9 @@ function withCrossProcessLock<T>(lockDbPath: string, fn: () => T): T {
   try {
     try { chmodSync(lockDbPath, 0o600); } catch { /* ignore */ }
     db.exec('PRAGMA busy_timeout = 15000;');
-    ensureSecretsLockTable(db);
     db.exec('BEGIN IMMEDIATE;');
     activeInProcessSyncLocks.add(lockKey);
     try {
-      recordSecretsLockHolder(db);
       const res = fn();
       db.exec('COMMIT;');
       return res;
@@ -684,13 +705,6 @@ function isSqliteBusyError(err: unknown): boolean {
   return msg.includes('SQLITE_BUSY') || msg.includes('database is locked');
 }
 
-function sleepAsyncUnref(ms: number): Promise<void> {
-  return new Promise((resolveTimer) => {
-    const timer = setTimeout(resolveTimer, ms);
-    unrefTimer(timer);
-  });
-}
-
 /**
  * Acquire a cross-process exclusive lock asynchronously without ever blocking the JS event
  * loop or holding the synchronous vault write lock (`secrets.lock.sqlite`) across `await`.
@@ -713,7 +727,6 @@ async function withCrossProcessLockAsync<T>(
       let backoffMs = 15;
       while (true) {
         try {
-          ensureSecretsLockTable(db);
           db.exec('BEGIN IMMEDIATE;');
           acquired = true;
           break;
@@ -722,12 +735,11 @@ async function withCrossProcessLockAsync<T>(
             throw err;
           }
           const remaining = deadline - Date.now();
-          await sleepAsyncUnref(Math.min(backoffMs, Math.max(1, remaining)));
+          await pause(Math.min(backoffMs, Math.max(1, remaining)));
           backoffMs = Math.min(100, backoffMs * 2);
         }
       }
       try {
-        recordSecretsLockHolder(db);
         activeInProcessAsyncLocks.add(lockKey);
         const res = await fn();
         db.exec('COMMIT;');
@@ -1116,7 +1128,12 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   private activeStorage: MasterKeyStorageStatus;
   private masterKey: Buffer | null = null;
   private lastStoreIdentity: string | null = null;
+  /** What everybody is answered with. */
   private entries: Record<string, StoredSecretEntry> = Object.create(null) as Record<string, StoredSecretEntry>;
+  /** What the file holds. */
+  private inFile = this.entries;
+  /** Missing in a process that writes at once. */
+  private readonly changes: ChangesOnTheWay<StoredSecretEntry> | undefined;
   /** Keys that are answered with the entry of another one. */
   private readonly standIns = new Map<string, { readonly from: string; readonly onEnded: () => void }>();
   /** The name a version of GoodVibes that can come back looks for a key under. */
@@ -1132,6 +1149,13 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   private readonly outsideAnswers = new Map<string, OutsideAnswer>();
   /** Hears when `outsideKey` would say something else of a key than it did, and whether that is because the key was given. */
   onOutsideKey: ((isGiven: boolean) => void) | undefined;
+  /**
+   * Saves what was changed in another place too, for a store with `writesAside`. `isFollowed`: whoever changed it waits
+   * for that and is told when it fails, as everyone who enters a key.
+   */
+  alsoSave: ((changes: SecretChanges, isFollowed: boolean) => Promise<void> | undefined) | undefined;
+  /** Hears that somebody waits for a password manager (`by`), and gives what is called once that one has answered. */
+  onAwaiting: ((by: string) => (() => void) | undefined) | undefined;
   /** Hears when a name comes to those that are stored or goes from them. Another value under the same name changes nothing in the list. */
   onListChanged: (() => void) | undefined;
   private readonly externalRefCacheTtlMs: number;
@@ -1176,6 +1200,13 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       };
     } else {
       this.activeStorage = { storage: 'file', hardened: false };
+    }
+    if (options?.writesAside) {
+      this.changes = new ChangesOnTheWay(() => this.writeNext(), (err) => {
+        console.warn(`[goodvibes-daemon] ${err instanceof Error ? err.message : String(err)}`);
+      }, (entries, isFollowed) => (
+        this.alsoSave?.(Object.fromEntries([...entries].map(([name, entry]) => [name, entry?.value ?? null])), isFollowed)
+      ));
     }
     this.load();
   }
@@ -1233,6 +1264,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       ...(options?.externalRefCacheTtlMs !== undefined ? { externalRefCacheTtlMs: options.externalRefCacheTtlMs } : {}),
       ...(options?.externalRefCacheMaxEntries !== undefined ? { externalRefCacheMaxEntries: options.externalRefCacheMaxEntries } : {}),
       ...(options?.now !== undefined ? { now: options.now } : {}),
+      ...(options?.writesAside ? { writesAside: true } : {}),
     };
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     try { chmodSync(dataDir, 0o700); } catch { /* ignore */ }
@@ -1651,12 +1683,14 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   }
 
   /**
-   * Explicitly zero the in-memory master key buffer and clear in-memory cached entries.
+   * Explicitly zero the in-memory master key buffer and clear in-memory cached entries. A store that writes aside has to
+   * have `allWritten` before.
    */
   dispose(): void {
     zeroBuffer(this.masterKey);
     this.masterKey = null;
     this.entries = Object.create(null) as Record<string, StoredSecretEntry>;
+    this.inFile = this.entries;
     this.lastStoreIdentity = null;
     this.externalRefResolvers.clear();
     this.externalRefCache.clear();
@@ -1665,6 +1699,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     this.inFlightExternalRefs.clear();
     this.outsideAnswers.clear();
     this.onOutsideKey = undefined;
+    this.onAwaiting = undefined;
   }
 
   private isKeychainUsable(): boolean {
@@ -2146,9 +2181,11 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     this.takeOver(freshEntries);
   }
 
-  /** From now on these are the stored ones, as they were read from the file. */
-  private takeOver(entries: Record<string, StoredSecretEntry>): void {
+  /** From now on these are the stored ones, as the file has them. */
+  private takeOver(inFile: Record<string, StoredSecretEntry>): void {
     const before = this.entries;
+    const entries = this.changes?.over(inFile) ?? inFile;
+    this.inFile = inFile;
     this.entries = entries;
     const names = Object.keys(entries);
     if (names.length !== Object.keys(before).length || names.some((name) => !Object.hasOwn(before, name))) this.onListChanged?.();
@@ -2168,10 +2205,11 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     }
   }
 
-  private persist(): void {
+  /** What is written into the file for these entries. */
+  private sealed(entries: Readonly<Record<string, StoredSecretEntry>>): string {
     const key = this.ensureMasterKeyForWrite();
     const sealedEntries: Record<string, EncryptedSecretEntryV2> = Object.create(null) as Record<string, EncryptedSecretEntryV2>;
-    for (const [entryKey, entry] of Object.entries(this.entries)) {
+    for (const [entryKey, entry] of Object.entries(entries)) {
       const sealed = encryptSecretEntryValue(key, entryKey, entry.value);
       sealedEntries[entryKey] = {
         version: 2,
@@ -2185,28 +2223,30 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
 
     const iv = randomBytes(12);
     const plaintext = Buffer.from(JSON.stringify(sealedEntries), 'utf8');
-    let envelope: EncryptedEnvelopeV2;
     try {
       const cipher = createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
       cipher.setAAD(Buffer.from(OUTER_ENVELOPE_AAD_V2, 'utf8'));
       const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
       const tag = cipher.getAuthTag();
-      envelope = {
+      return JSON.stringify({
         version: 2,
         aad: OUTER_ENVELOPE_AAD_V2,
         iv: iv.toString('base64'),
         tag: tag.toString('base64'),
         ciphertext: ciphertext.toString('base64'),
-      };
+      } satisfies EncryptedEnvelopeV2, null, 2);
     } finally {
       zeroBuffer(plaintext);
     }
+  }
 
+  private persist(): void {
+    const sealed = this.sealed(this.entries);
     const tmpStore = `${this.storePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
     try {
       const fd = openSync(tmpStore, 'wx', 0o600);
       try {
-        writeAllSync(fd, Buffer.from(JSON.stringify(envelope, null, 2), 'utf8'));
+        writeAllSync(fd, Buffer.from(sealed, 'utf8'));
         try { fchmodSync(fd, 0o600); } catch { /* ignore */ }
         fsyncSync(fd);
       } finally {
@@ -2219,6 +2259,115 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       try { unlinkSync(tmpStore); } catch { /* ignore */ }
       throw err;
     }
+  }
+
+  /** Puts what was changed since the last time into the file. Whatever can take long is waited for beside everything else. */
+  private async writeNext(): Promise<void> {
+    const changes = this.changes!;
+    let now: readonly ChangeOnTheWay<StoredSecretEntry>[] = [];
+    try {
+      await withCrossProcessLockAsync(this.lockPath, async () => {
+        await this.writeFirstKey();
+        this.syncFromDiskIfChanged(true);
+        now = changes.next();
+        const after = withChanges(this.inFile, now);
+        await writeFileAside(this.storePath, this.sealed(after), { place: (put) => { this.place(now, after, put); } });
+      });
+    } catch (err) {
+      const lost = (now.length > 0 ? now : changes.next()).filter((change) => changes.isWaiting(change));
+      if (lost.length > 0) {
+        const why = this.whyNotSaved(err);
+        changes.end(lost);
+        this.takeOver(this.inFile);
+        this.clearExternalRefCache();
+        for (const { placed, kept } of lost) {
+          placed.reject(why);
+          kept.reject(why);
+        }
+      }
+    }
+    for (const { kept } of now) kept.resolve();
+  }
+
+  /** The file gets what `after` holds, together with what belongs to it. */
+  private place(now: readonly ChangeOnTheWay<StoredSecretEntry>[], after: Record<string, StoredSecretEntry>, put: () => void): void {
+    const [{ together, entries, placed }] = now as readonly [ChangeOnTheWay<StoredSecretEntry>];
+    const before = new Map([...entries.keys()].map((name) => [name, this.inFile[name]] as const));
+    let isPut = false;
+    let problem: { readonly why: unknown } | undefined;
+    if (together) {
+      try {
+        together(() => {
+          put();
+          isPut = true;
+        });
+      } catch (why) {
+        problem = { why };
+      }
+    } else {
+      put();
+      isPut = true;
+    }
+    this.changes!.end(now);
+    if (isPut) {
+      this.lastStoreIdentity = statIdentity(this.storePath);
+      this.takeOver(after);
+      if (together) for (const entry of [...before.values(), ...entries.values()]) this.invalidateExternalRefCacheForValue(entry?.value);
+    }
+    if (!problem) {
+      for (const change of now) change.placed.resolve();
+      return;
+    }
+    // What belongs to them was undone at the very end, as when there is no more room for it.
+    if (isPut) this.changes!.add(before);
+    placed.reject(problem.why);
+  }
+
+  /** The key of a new store, which has to be there before anything is stored with it. */
+  private async writeFirstKey(): Promise<void> {
+    if (this.masterKey !== null || this.keyStorageMode === 'keychain' || this.preloadedKeychainBackend !== null || this.isKeychainUsable()) return;
+    if ([this.keyPath, this.keyMetaPath, this.storePath].some((path) => statIdentity(path) !== null)) return;
+    await writeFileAside(this.keyPath, randomBytes(32).toString('hex'), {
+      place: (put) => {
+        if (statIdentity(this.keyPath) === null) put();
+      },
+    });
+  }
+
+  private whyNotSaved(err: unknown): Error {
+    if (err instanceof SecretStoreUnreadableError) return err;
+    if (isSqliteBusyError(err)) return new Error('Your stored keys could not be changed: another program has kept them to itself for over half a minute.', { cause: err });
+    return new Error(withReason('Your stored keys could not be changed', err, this.dataDir), { cause: err });
+  }
+
+  /** Says at once what would keep a change from getting into the file, as far as that can be seen without writing. */
+  private assertWritable(): void {
+    const bytes = (statSync(this.storePath, { throwIfNoEntry: false })?.size ?? 0) + 4096;
+    if ((freeSpaceIn(this.dataDir) ?? bytes) < bytes) throw new Error(`Your stored keys could not be changed, as ${whyDiskFull('ENOSPC', this.dataDir, bytes)}.`);
+    if (this.masterKey !== null || [this.keyPath, this.keyMetaPath, this.storePath].some((path) => statIdentity(path) !== null)) this.ensureMasterKeyForWrite();
+  }
+
+  /** Changes something with what the file has now. */
+  private changing<T>(change: () => T): T {
+    if (!this.changes) {
+      return this.withWriteLock(() => {
+        this.syncFromDiskIfChanged(true);
+        return change();
+      });
+    }
+    this.assertWritable();
+    this.syncFromDiskIfChanged();
+    return change();
+  }
+
+  /** Does something and answers when the changes to the stored keys that it made are in the file. Fails when one could not be saved. */
+  async following<T>(run: () => T | Promise<T>): Promise<T> {
+    return this.changes ? this.changes.following(run) : run();
+  }
+
+  /** For the end of the service: until every change is in the file, or can't get there. */
+  async allWritten(): Promise<void> {
+    await this.changes?.allWritten();
   }
 
   /**
@@ -2296,12 +2445,33 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const given = Object.entries(changes).flatMap(([key, value]) => (value === undefined ? [] : [[key, value] as const]));
     if (given.length === 0) return () => {};
     const { before } = this.change(given, 'daemon-needed');
-    return () => {
-      this.withWriteLock(() => {
-        this.syncFromDiskIfChanged(true);
-        this.putAll(before);
-      });
-    };
+    return () => { this.changing(() => this.putAll(before)); };
+  }
+
+  /**
+   * As `setAll`, with something that belongs to the secrets: `together` saves that and calls `put` in between, which saves
+   * them. Both are saved or neither. It comes back once they are, and until then nobody is answered with them.
+   */
+  async save(changes: SecretChanges, together: Together = (put) => { put(); }): Promise<void> {
+    if (!this.changes) {
+      let putBack: (() => void) | undefined;
+      try {
+        together(() => { putBack = this.setAll(changes); });
+      } catch (err) {
+        try {
+          putBack?.();
+        } catch {
+          // What went wrong first is what the person has to know.
+        }
+        throw err;
+      }
+      return;
+    }
+    const wanted = wantedSecrets(Object.entries(changes), 'daemon-needed');
+    const after = wanted.length > 0 ? this.changing(() => this.entriesAfter(wanted, Date.now())) : undefined;
+    if (after && after.size > 0) await this.changes.add(after, together).placed.promise;
+    else together(() => {});
+    for (const { key } of wanted) this.endStandIn(key);
   }
 
   /** Saves the secrets of a backup in one write. */
@@ -2312,13 +2482,10 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       const { scope } = resolveEffectiveCredentialScope(key, requestedScope);
       return [key, { value, scope, updatedAt }] as const;
     }));
-    this.withWriteLock(() => {
-      this.syncFromDiskIfChanged(true);
-      this.putAll(restored);
-    });
+    this.changing(() => this.putAll(restored));
   }
 
-  /** Writes these entries at once and returns what stood there before. */
+  /** These entries count at once. Returns what stood there before. */
   private putAll(entries: StoredSecretEntries): StoredSecretEntries {
     const before = new Map([...entries.keys()].map((name) => [name, Object.hasOwn(this.entries, name) ? this.entries[name] : undefined] as const));
     if (entries.size === 0) return before;
@@ -2329,11 +2496,15 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       }
     };
     put(entries);
-    try {
-      this.persist();
-    } catch (err) {
-      put(before);
-      throw err;
+    if (this.changes) {
+      this.changes.add(entries);
+    } else {
+      try {
+        this.persist();
+      } catch (err) {
+        put(before);
+        throw err;
+      }
     }
     for (const entry of [...before.values(), ...entries.values()]) this.invalidateExternalRefCacheForValue(entry?.value);
     if ([...entries].some(([name, entry]) => (entry === undefined) !== (before.get(name) === undefined))) this.onListChanged?.();
@@ -2344,30 +2515,10 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     changes: ReadonlyArray<readonly [key: string, value: string | null]>,
     requestedScope?: CredentialScopeClass,
   ): { readonly written: readonly SecretMetadataRecord[]; readonly hasRemoved: boolean; readonly before: StoredSecretEntries } {
-    const wanted = changes.map(([keyRaw, value]) => {
-      const key = validateSecretKey(keyRaw);
-      if (value === '') throw new Error('Secret value cannot be empty');
-      const { scope } = resolveEffectiveCredentialScope(key, requestedScope ?? classifyCredentialScope(key)?.scope ?? 'daemon-needed');
-      return { key, value, scope };
-    });
-    return this.withWriteLock(() => {
-      this.syncFromDiskIfChanged(true);
+    const wanted = wantedSecrets(changes, requestedScope);
+    return this.changing(() => {
       const updatedAt = Date.now();
-      const after = new Map<string, StoredSecretEntry | undefined>();
-      for (const { key, value, scope } of wanted) {
-        for (const name of [key, this.formerNames.get(key)]) {
-          if (name === undefined) continue;
-          const previous = Object.hasOwn(this.entries, name) ? this.entries[name] : undefined;
-          // What was stored under a former name goes along; nothing is added there.
-          if (!previous && (value === null || name !== key)) continue;
-          after.set(name, value === null ? undefined : {
-            value,
-            scope: name !== key && previous ? previous.scope : scope,
-            updatedAt,
-          });
-        }
-      }
-      const before = this.putAll(after);
+      const before = this.putAll(this.entriesAfter(wanted, updatedAt));
       const written: SecretMetadataRecord[] = [];
       let hasRemoved = false;
       for (const { key, value, scope } of wanted) {
@@ -2377,6 +2528,25 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       }
       return { written, hasRemoved, before };
     });
+  }
+
+  /** What changes in the store for these. */
+  private entriesAfter(wanted: readonly WantedSecret[], updatedAt: number): StoredSecretEntries {
+    const after = new Map<string, StoredSecretEntry | undefined>();
+    for (const { key, value, scope } of wanted) {
+      for (const name of [key, this.formerNames.get(key)]) {
+        if (name === undefined) continue;
+        const previous = Object.hasOwn(this.entries, name) ? this.entries[name] : undefined;
+        // What was stored under a former name goes along; nothing is added there.
+        if (!previous && (value === null || name !== key)) continue;
+        after.set(name, value === null ? undefined : {
+          value,
+          scope: name !== key && previous ? previous.scope : scope,
+          updatedAt,
+        });
+      }
+    }
+    return after;
   }
 
   /**
@@ -2804,6 +2974,21 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     return this.dereferenceExternalRefSync(this.get(refOrEnvKey), false, 1, new Set([trimmedInput]));
   }
 
+  /** For somebody who waits for the answer. */
+  private async awaitExternalRef(
+    scheme: string,
+    ref: string,
+    resolver: ExternalSecretRefResolver,
+    options?: ResolveRefAsyncOptions,
+  ): Promise<string | undefined> {
+    const answered = this.onAwaiting?.(managerOf(scheme));
+    try {
+      return await this.resolveExternalRefWithCache(scheme, ref, resolver, options);
+    } finally {
+      answered?.();
+    }
+  }
+
   private async resolveExternalRefWithCache(
     scheme: string,
     ref: string,
@@ -2986,7 +3171,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       }
       return value;
     }
-    return this.resolveExternalRefWithCache(scheme, trimmed, resolver, options);
+    return this.awaitExternalRef(scheme, trimmed, resolver, options);
   }
 
   /**
@@ -3153,7 +3338,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       }
       const externalResolver = this.externalRefResolvers.get(scheme);
       if (!externalResolver) return undefined;
-      return this.resolveExternalRefWithCache(scheme, trimmedInput, externalResolver, options);
+      return this.awaitExternalRef(scheme, trimmedInput, externalResolver, options);
     }
     const envVal = Object.hasOwn(env, refOrEnvKey) ? env[refOrEnvKey] : undefined;
     const envRaw = typeof envVal === 'string' ? envVal.trim() : '';

@@ -1,4 +1,5 @@
 /** What can be done with the open chat as a whole, and the rooms. */
+import { useRef } from 'react';
 import { ArrowRightLeft, GitBranch, Layers, Link2, Users } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { mayCall } from '@goodvibes/contracts';
@@ -39,6 +40,10 @@ export function SessionOpsPanel({ client, state, activeSessionId, onSelectSessio
   const isConnected = state.connection === 'connected';
   const session = state.sessions.find(({ id }) => id === activeSessionId);
   const all = { client, call: callWithStepUp, isConnected, onNotify };
+  /** The chats for which something was typed or pressed here. It stays with each of them while another one is open, and never goes there. */
+  const begun = useRef(new Set<string>());
+  const noteBegun = (): void => { if (session) begun.current.add(session.id); };
+  const others = [...begun.current].filter((id) => id !== session?.id && state.sessions.some((one) => one.id === id));
 
   return (
     <div className="gv-dest-stack" data-testid="session-ops-panel">
@@ -50,20 +55,23 @@ export function SessionOpsPanel({ client, state, activeSessionId, onSelectSessio
         ))}
       </div>
       {tab !== 'rooms' && !session && <div className="gv-card gv-muted">Open a chat first.</div>}
-      {/* What is typed for one chat never goes to another. */}
-      {session && (
-        <div key={session.id} className="gv-dest-stack" style={tab === 'rooms' ? { display: 'none' } : undefined}>
-          <Tab id="chat" shown={tab}>
-            <ShortenChat {...all} session={session} />
-            <ChatWait {...all} session={session} wait={state.suspendedBySession?.[session.id]} lastSignal={state.lastSignalBySession?.[session.id]} />
-            <ChatFolders {...all} session={session} />
-            {session.driverId === 'native' && <ContextEdits {...all} session={session} />}
-          </Tab>
-          <Tab id="branches" shown={tab}><ChatBranches {...all} session={session} /></Tab>
-          <Tab id="move" shown={tab}><ChatMove {...all} changes={state.listChanges?.linkedComputers} session={session} /></Tab>
-          <Tab id="links" shown={tab}><ShareLinks {...all} session={session} /></Tab>
-        </div>
-      )}
+      {[...others, ...(session ? [session.id] : [])].map((id) => (
+        <Tab key={id} id={id} shown={session?.id}>
+          {session && (
+            <div className="gv-dest-stack" style={tab === 'rooms' ? { display: 'none' } : undefined} onInput={noteBegun} onClick={noteBegun}>
+              <Tab id="chat" shown={tab}>
+                <ShortenChat {...all} session={session} />
+                <ChatWait {...all} session={session} wait={state.suspendedBySession?.[session.id]} lastSignal={state.lastSignalBySession?.[session.id]} />
+                <ChatFolders {...all} session={session} />
+                {session.driverId === 'native' && <ContextEdits {...all} session={session} />}
+              </Tab>
+              <Tab id="branches" shown={tab}><ChatBranches {...all} session={session} /></Tab>
+              <Tab id="move" shown={tab}><ChatMove {...all} changes={state.listChanges?.linkedComputers} session={session} /></Tab>
+              <Tab id="links" shown={tab}><ShareLinks {...all} session={session} /></Tab>
+            </div>
+          )}
+        </Tab>
+      ))}
       <Tab id="rooms" shown={tab}><Rooms {...all} changes={state.roomChanges} projects={state.projects} drivers={state.drivers} projectId={session?.projectId} onSelectSession={onSelectSession} /></Tab>
       <StepUpVerificationModal
         open={pendingPrompt !== null}

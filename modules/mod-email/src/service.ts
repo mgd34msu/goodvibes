@@ -137,7 +137,6 @@ import {
   localThread,
   mailSaysInSteps,
   referenceTo,
-  whatMailSays,
   type MailThread,
 } from './answered-mail.ts';
 import {
@@ -449,6 +448,8 @@ interface SyncedDraft {
 
 export type SavedDraft = EmailMessageRecord & Pick<SyncedDraft, 'earlierCopyStaysBecause'> & {
   readonly syncedMailbox?: string;
+  /** Why the draft is stored here only, and not in the mailbox of its account. */
+  readonly notInMailboxBecause?: string;
   /** The draft it was to replace says something else by now. It is still there, and this is another one. */
   readonly draftStays?: true;
   /** The names of files it was to have, and that are nowhere here any more. */
@@ -509,6 +510,8 @@ export class EmailService {
   /** Why the last sync of a mailbox failed. */
   private readonly problems = new Map<string, string>();
   private readonly heldKeys = new HeldKeys((accountId) => this.keysOutside(accountId));
+  /** Those without which no mails come. The ones for sending don't keep them. */
+  private readonly heldKeysToRead = new HeldKeys((accountId) => this.keysOutside(accountId, true));
   private isPolling = false;
   private readonly inboundSyncs = new Map<string, SingleFlightEntry<InboundSync>>();
   /** Accounts whose stored mails without labels were put into the folders Gmail has them in, since this service started. */
@@ -659,32 +662,36 @@ export class EmailService {
     }
   }
 
-  /** Why no mails come from a mailbox: its keys are not here yet, or the last sync failed. `default` is the one set up in the settings. */
+  /**
+   * What is wrong with a mailbox: the keys to read it are not here yet, the last sync failed, or the keys to send are not
+   * here yet. `default` is the one set up in the settings.
+   */
   problemOf(accountId: string): string | undefined {
-    return this.heldKeys.awaited(accountId) ?? this.problems.get(accountId);
+    const awaited = this.heldKeys.awaited(accountId);
+    return this.heldKeysToRead.awaited(accountId) ?? this.problems.get(accountId) ?? awaited;
   }
 
   /** What is known of the keys of a mailbox that another password manager keeps. */
-  private keysOutside(accountId: string): readonly (OutsideKey | undefined)[] {
+  private keysOutside(accountId: string, isToRead = false): readonly (OutsideKey | undefined)[] {
     if (accountId !== 'default') return this.accounts.keysOutside(accountId);
     const { outsideKey, secretStore, env = process.env } = this.transport ?? {};
     const isAtGmail = secretStore?.has?.(GMAIL_KEY) || Boolean(env[GMAIL_KEY]?.trim());
-    return [...(isAtGmail ? [GMAIL_KEY] : SERVER_KEYS), 'SMTP_FROM'].map((key) => outsideKey?.(key));
+    return [...(isAtGmail ? [GMAIL_KEY] : SERVER_KEYS), 'SMTP_FROM'].map((key) => (isToRead && key.startsWith('SMTP_') ? undefined : outsideKey?.(key)));
   }
 
   /** Another password manager gave a key, or said why it doesn't: the lists show that, and mailboxes that failed without the key are asked again. */
   outsideKeysHeard(): void {
-    const changed = this.heldKeys.changed();
-    for (const { id, isGiven } of changed) {
+    const toRead = this.heldKeysToRead.changed();
+    for (const { id, isGiven } of toRead) {
       if (!isGiven || !this.problems.has(id)) continue;
       this.accountPollBackoff.delete(id);
       if (this.isPolling) void this.pollAccount(id);
     }
-    if (changed.length === 0) return;
+    if (this.heldKeys.changed().length + toRead.length === 0) return;
     // Older mails were not asked for without the key, and are now.
     for (const { key } of this.mailboxesOnServer()) {
       const accountId = this.accounts.getAccount(key)?.id ?? 'default';
-      if (changed.some(({ id }) => id === accountId)) this.older.answersAgain(key);
+      if (toRead.some(({ id }) => id === accountId)) this.older.answersAgain(key);
     }
     this.mailsChanged();
   }
@@ -845,8 +852,8 @@ export class EmailService {
     if (ALLOWED_OP_MAIL_SECRET_REF_RE.test(trimmed)) {
       if (isAtHand && this.transport?.outsideKey) return this.failClosedSecretValue(this.transport.outsideKey(trimmed)?.value);
       const resolver = this.transport?.secretResolverAsync ?? this.transport?.vaultSecretResolverAsync;
-      if (!resolver) return undefined;
-      const resolved = (await resolver(trimmed))?.trim();
+      // Whoever asked for it says what is missing, and why it was refused.
+      const resolved = (await resolver?.(trimmed).catch(() => undefined))?.trim();
       return this.failClosedSecretValue(resolved);
     }
     return this.failClosedSecretValue(trimmed);
@@ -1666,7 +1673,7 @@ export class EmailService {
     for (;;) {
       const now = this.headOf(id ?? repliesTo ?? '');
       if (now && (id === undefined || now.folder === 'drafts')) return {};
-      const folder = this.folderOfSame(typed, had);
+      const folder = await this.folderOfSame(typed, had);
       if (folder) return folder === 'sent' ? { isSent: true } : { isSaved: true };
       const isConnected = this.accounts.getAccount(typed.accountId ?? '') !== null;
       try {
@@ -1681,19 +1688,24 @@ export class EmailService {
   }
 
   /** Where there is a mail that was sent or saved later than the draft and says the same, with the same files. */
-  private folderOfSame(
+  private async folderOfSame(
     { toAddr, subject, body, draftSavedAt = 0, takenOff = [] }: TypedMail, had: readonly NamedFile[],
-  ): string | undefined {
+  ): Promise<string | undefined> {
     const fileIds = had.map((file) => file.id).filter((id) => !takenOff.includes(id) && this.fileOrCopy(id) !== null);
-    return this.db.query<{ folder: string; to: string; body: string }, [string, number, string]>(
-      `SELECT folder, to_addr AS "to", ${WHOLE_TEXT} AS body FROM mod_emails m
+    const mails = this.db.query<StoredText & { readonly folder: string; readonly to: string }, [string, number, string]>(
+      `SELECT folder, to_addr AS "to", body, text_rest FROM mod_emails m
        WHERE folder IN ('drafts', 'sent') AND subject = ? AND received_at >= ? AND NOT EXISTS (
          SELECT 1 FROM json_each(?) wanted WHERE NOT EXISTS (
            SELECT 1 FROM mod_email_attachments a WHERE a.email_id = m.id AND wanted.value IN (a.id, a.copy_of)
          )
        ) ORDER BY folder DESC`,
-    ).all(subject.trim(), draftSavedAt, JSON.stringify(fileIds))
-      .find((mail) => (mail.folder === 'sent' || mail.to === toAddr.trim()) && whatMailSays(mail.to, mail.body) === whatMailSays(toAddr, body))?.folder;
+    ).all(subject.trim(), draftSavedAt, JSON.stringify(fileIds)).filter(({ folder, to }) => folder === 'sent' || to === toAddr.trim());
+    if (mails.length === 0) return undefined;
+    const typed = await doInSteps(mailSaysInSteps(toAddr, body));
+    for (const { folder, to, ...text } of mails) {
+      if (await doInSteps(mailSaysInSteps(to, await this.longTexts.read(text))) === typed) return folder;
+    }
+    return undefined;
   }
 
   private async addressOf(accountId: string | undefined): Promise<string | undefined> {
@@ -1724,16 +1736,16 @@ export class EmailService {
   }
 
   private async syncSaved(draft: SavedDraft, input: MailWithFilesToKeep): Promise<SavedDraft> {
-    const effectiveAccountId = input.accountId ?? draft.accountId;
-    if (input.syncRemote !== false && effectiveAccountId && effectiveAccountId !== 'default') {
-      const account = this.accounts.getAccount(effectiveAccountId);
-      const creds = account ? await this.accounts.readCredentialsAsync(effectiveAccountId) : null;
-      if (account?.provider === 'imap-smtp' && account.imapHost && creds?.username && creds.password) {
-        const { mailbox, earlierCopyStaysBecause } = await this.syncDraftToImap(draft.id, effectiveAccountId);
-        return { ...draft, syncedMailbox: mailbox, ...(earlierCopyStaysBecause !== undefined ? { earlierCopyStaysBecause } : {}) };
-      }
+    const accountId = input.accountId ?? draft.accountId ?? 'default';
+    const account = input.syncRemote === false || accountId === 'default' ? null : this.accounts.getAccount(accountId);
+    if (account?.provider !== 'imap-smtp' || !account.imapHost) return draft;
+    try {
+      const { mailbox, earlierCopyStaysBecause } = await this.syncDraftToImap(draft.id, accountId);
+      return { ...draft, syncedMailbox: mailbox, ...(earlierCopyStaysBecause !== undefined ? { earlierCopyStaysBecause } : {}) };
+    } catch (err) {
+      // Whoever is told that saving failed saves again, and has the draft twice
+      return { ...draft, notInMailboxBecause: err instanceof Error ? err.message : String(err) };
     }
-    return draft;
   }
 
   /** Takes a mail out of the database. What it leaves goes with `letGoOf` when that is done. */
@@ -2371,7 +2383,7 @@ export class EmailService {
   private async stepToOlder(key: string, wish: WalkWish, signal: AbortSignal): Promise<(Reached & { readonly kept: number }) | undefined> {
     const account = this.accounts.getAccount(key);
     // The older mails of the other mailboxes don't wait until another password manager has given a key. This one goes on when it has.
-    const awaited = this.heldKeys.awaited(account?.id ?? 'default');
+    const awaited = this.heldKeysToRead.awaited(account?.id ?? 'default');
     if (awaited !== undefined) throw new Error(awaited);
     const mailbox = account ? await this.mailboxOfAccount(account) : await this.defaultMailbox();
     if (mailbox?.key !== key) {

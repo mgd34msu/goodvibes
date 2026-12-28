@@ -86,7 +86,7 @@ export const MAY_ONLY = {
   ofOtherComputer: 'The other computer doesn\'t let this one do that.',
   shortTime: 'This connection only lasts for a short time, so devices, passkeys and other computers can\'t be changed with it.',
   onlyThere: 'This can only be done on the computer GoodVibes runs on.',
-  noPasskeyOffer: 'This device can\'t add a passkey now. Offer it one from the computer GoodVibes runs on, then try again.',
+  noPasskeyOffer: 'This device can\'t make a passkey yet. On the computer GoodVibes runs on, open Remote Access and choose "Let it make a passkey" for this device. Then try again here.',
 } as const;
 
 export const notAllowed = (why: string): RefusedError => new RefusedError('FORBIDDEN', why);
@@ -103,7 +103,8 @@ export const NO_LONGER_WAITS = 'This message no longer waits. It has been sent o
  * the connection broke. The client gives each call an id of its own for this.
  */
 export type CallFate =
-  | { readonly state: 'running'; readonly canStop: boolean }
+  /** `awaits`: what the person has to do so that it goes on, as a sentence, such as to unlock 1Password. */
+  | { readonly state: 'running'; readonly canStop: boolean; readonly awaits?: string | undefined }
   | { readonly state: 'done'; readonly outcome: RpcOutcome }
   /**
    * The service has no such call. One that only reads (`canRepeat`) may have ended. Any other never arrived when it was

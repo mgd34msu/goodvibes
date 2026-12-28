@@ -9,7 +9,13 @@ import type {
   RemoteAccessService,
   StepUpMethodFacts,
 } from '@goodvibes/mod-remote-access';
-import { DEFAULT_MAX_TUNNEL_MESSAGE_BYTES, RELAY_IN_PIECES_HEADER, RELAY_VIA_HEADER } from './opt-in-ports.ts';
+import {
+  DEFAULT_MAX_TUNNEL_MESSAGE_BYTES,
+  RELAY_IN_PIECES_HEADER,
+  RELAY_PAGE_HEADER,
+  RELAY_VIA_HEADER,
+  STEP_UP_ASSERTION_HEADER,
+} from './opt-in-ports.ts';
 import type { ManagedPolicy } from '@goodvibes/policy';
 import { roomForGrowing } from '@goodvibes/sandbox';
 import {
@@ -25,7 +31,7 @@ import {
 } from './auth-principals.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { callOfRequest, rpcParts } from './http/rpc-parts.ts';
-import { refusalOfModuleRoute } from './http/shared.ts';
+import { refusalOfModuleRoute, resolveEffectiveStepUpScope } from './http/shared.ts';
 import { needsPasskey, passkeyHolder } from './passkey-gate.ts';
 import { isPreviewOrigin } from './preview-addresses.ts';
 
@@ -205,7 +211,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
       const isReadOnlyHttpMethod =
         upperMethod === 'GET' || upperMethod === 'HEAD' || upperMethod === 'OPTIONS';
       const stepUpVerifiedByRelay =
-        sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true
+        resolveEffectiveStepUpScope(sink) !== 'off'
         && !isStepUpExemptRoute
         && !isReadOnlyHttpMethod;
       const resp = await requestRelayedStorage.run(true, () =>
@@ -356,21 +362,30 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
       };
     };
 
+    const isOwnOrigin = (origin: string): boolean => isAllowedWsOrigin(origin, {
+      boundPort: getBoundPort(),
+      boundHost: host,
+      allowedRemoteOrigins: auth.readAllowedRemoteOrigins(),
+      isPreview: (page) => isPreviewOrigin(sink, page),
+      requireOrigin: true,
+    });
     const resolveTunnelOriginExpectations = (reqHeaders?: Readonly<Record<string, string | undefined>>) => {
-      const boundPort = getBoundPort();
       const rawOrigin = reqHeaders
         ? Object.entries(reqHeaders).find(([k]) => k.toLowerCase() === 'origin')?.[1]?.trim() || null
         : null;
-      const validatedOrigin = rawOrigin && isAllowedWsOrigin(rawOrigin, {
-        boundPort,
-        boundHost: host,
-        allowedRemoteOrigins: auth.readAllowedRemoteOrigins(),
-        isPreview: (origin) => isPreviewOrigin(sink, origin),
-        requireOrigin: true,
-      })
-        ? rawOrigin
-        : null;
-      return auth.resolveStepUpWebAuthnExpectations(boundPort, validatedOrigin);
+      return auth.resolveStepUpWebAuthnExpectations(getBoundPort(), rawOrigin && isOwnOrigin(rawOrigin) ? rawOrigin : null);
+    };
+    /**
+     * A request that asks for a passkey or brings one counts as one of the page it comes from, as it would without a relay.
+     * That only goes for a page at an address of GoodVibes itself. Otherwise the address is left out, and nothing else changes.
+     */
+    const asFromItsPage = async (headers: Record<string, string>, call?: unknown): Promise<Record<string, string>> => {
+      const page = headers[RELAY_PAGE_HEADER]?.trim();
+      const { method, stepUpAssertion } = (call ?? {}) as { readonly method?: unknown; readonly stepUpAssertion?: unknown };
+      const isForPasskey = method === 'stepup.challenge.mint' || Boolean(stepUpAssertion) || headers[STEP_UP_ASSERTION_HEADER] !== undefined;
+      if (!page || !isForPasskey) return headers;
+      await auth.lookAtTailscale(page, null);
+      return isOwnOrigin(page) ? { ...headers, origin: page } : headers;
     };
 
     const remoteAccessRt = live.optInRuntimes.remoteAccess;
@@ -412,7 +427,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
           rawLocalDispatch,
           {
             relayEnabled: () => controller.isEnabled(),
-            requireStepUp: () => sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true,
+            requireStepUp: () => resolveEffectiveStepUpScope(sink) !== 'off',
             rendezvousId: () => controller.rendezvousId,
             relayCodeAdmits: (code) => Boolean(code && (svc.revokeExpiredPairingRelayCodes(), svc.relayCodes.isCodeActive(code))),
             expectedOrigin: (hdrs) => resolveTunnelOriginExpectations(hdrs).expectedOrigins,
@@ -515,7 +530,8 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
         );
         return async (req) => {
           if (req.path !== '/api/rpc' || !req.body) {
-            return relayedRequestStorage.run({ body: req.body }, () => stepUpDispatched(req));
+            const headers = await asFromItsPage(req.headers);
+            return relayedRequestStorage.run({ body: req.body }, () => stepUpDispatched({ ...req, headers }));
           }
           // The checks have to see the whole call, so its parts are put together and read before them
           const read = await rpcParts.read([req.body]);
@@ -527,7 +543,8 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
             };
           }
           const { call } = read;
-          const answer = await relayedRequestStorage.run({ call }, () => stepUpDispatched({ ...req, body: undefined, call }));
+          const headers = await asFromItsPage(req.headers, call);
+          const answer = await relayedRequestStorage.run({ call }, () => stepUpDispatched({ ...req, headers, body: undefined, call }));
           // A relay closes a connection whose other end takes in a large answer more slowly than it comes
           const partBytes = Number(req.headers[RPC_ANSWER_PART_HEADER] ?? NaN);
           const parts = answer.body && Number.isSafeInteger(partBytes) && partBytes >= 1024
@@ -539,6 +556,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
         };
       })(),
     });
+    controller.onStatusChange(() => registry.listChanged('relay'));
     return controller;
   };
 

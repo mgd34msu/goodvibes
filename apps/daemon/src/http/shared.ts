@@ -144,6 +144,8 @@ export function refusalOfModuleRoute(
 
 export type StepUpScope = 'off' | 'relay' | 'all-remote';
 
+export const isStepUpScope = (value: unknown): value is StepUpScope => value === 'off' || value === 'relay' || value === 'all-remote';
+
 /**
  * Resolve the effective 3-way passkey step-up scope (`off` | `relay` | `all-remote`).
  * - If `remote.stepUpScope` is explicitly configured to one of the 3 valid values, it wins
@@ -155,9 +157,7 @@ export function resolveEffectiveStepUpScope(sink: {
   getSetting<T>(key: string, fallback: T): T;
 }): StepUpScope {
   const rawScope = sink.getSetting<unknown>('remote.stepUpScope', undefined);
-  if (rawScope === 'off' || rawScope === 'relay' || rawScope === 'all-remote') {
-    return rawScope;
-  }
+  if (isStepUpScope(rawScope)) return rawScope;
   const legacyRequire = sink.getSetting<unknown>('remote.requireStepUpForMutations', false);
   return legacyRequire === true ? 'relay' : 'off';
 }

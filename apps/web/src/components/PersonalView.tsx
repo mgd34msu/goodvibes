@@ -8,10 +8,13 @@ import {
   DELETING_LIMIT,
   limitText,
   loadCalendars,
+  loadOwnerDetails,
   loadOwnerNotes,
   NEW_ADDRESS,
   NEW_LIMIT,
   otherClockText,
+  OWNER_DETAILS_TOLD,
+  OWNER_MODULE,
   PurchaseList,
   purchaseActions,
   purchaseAmount,
@@ -19,6 +22,7 @@ import {
   purchaseStateText,
   saveAddress,
   saveLimit,
+  saveOwnerDetails,
   waitsForUser,
   type AddressDraft,
   type Calendars,
@@ -72,7 +76,7 @@ const PARTS: Readonly<Record<PersonalTab, { readonly moduleId: string; readonly 
   checkins: { moduleId: 'mod-checkins', what: 'The check-ins', whenOff: 'Check-ins are switched off.' },
   payments: { moduleId: 'mod-payments', what: 'The cards and addresses', whenOff: 'Cards and purchases are switched off.' },
   home: { moduleId: 'mod-homeassistant', what: 'The devices', whenOff: 'Home Assistant is switched off.' },
-  profile: { moduleId: 'mod-owner-profile', what: 'Your details', whenOff: 'Your profile is switched off.' },
+  profile: { moduleId: OWNER_MODULE, what: 'Your details', whenOff: 'Your profile is switched off.' },
 };
 
 /** These read what they show themselves. */
@@ -261,16 +265,9 @@ export function PersonalView(props: {
   /** Reads what a tab shows, and gives back what puts it there. */
   const readTab = async (from: Asker, targetTab: PersonalTab): Promise<() => void> => {
     if (targetTab === 'calendar') {
-      // The events load beside this, a month at a time
-      const [loaded, owner] = await Promise.all([
-        loadCalendars(from),
-        // The own address counts for answering invitations. The profile may be switched off.
-        from.call<{ profile: typeof storedOwner | null }>('owner.get', {}).catch(insteadOf(undefined)),
-      ]);
-      return () => {
-        setCalendars(loaded);
-        if (owner) showOwner(owner.profile ?? {});
-      };
+      // The events load beside this, a month at a time, and so does the own address
+      const loaded = await loadCalendars(from);
+      return () => setCalendars(loaded);
     }
     if (targetTab === 'payments') {
       const [profRes, addrRes, ruleRes, waitRes] = await Promise.all([
@@ -290,8 +287,8 @@ export function PersonalView(props: {
     }
     if (targetTab === 'profile') {
       // The notes load beside this, page by page
-      const { profile } = await from.call<{ profile: typeof storedOwner | null }>('owner.get', {});
-      return () => showOwner(profile ?? {});
+      const details = await loadOwnerDetails((...asked) => from.call(...asked));
+      return () => showOwner(details);
     }
     return () => {};
   };
@@ -314,7 +311,15 @@ export function PersonalView(props: {
     ]);
     // One after the other, so that the passkey is asked for once. By themselves the notes are read beside the details.
     if (expectedTab === 'profile' && why.isByPerson && isTabShown) await notes.load(why);
+    if (expectedTab === 'calendar' && why.isByPerson && isTabShown) await loadOwner(why);
   };
+  /** The own address counts for answering invitations in the calendar. */
+  const loadOwner = (why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => load('owner', own.reading('profile', why, async (from, isNewest) => {
+    const details = await loadOwnerDetails((...asked) => from.call(...asked));
+    if (!isNewest()) return false;
+    showOwner(details);
+    return true;
+  }), why);
   const loadPurchases = (why: WhyRead, read = () => purchaseList?.read()): Promise<void> => load('purchases', own.reading('purchases', why, async (from) => {
     const now: typeof purchasesReadRef.current = { from };
     purchasesReadRef.current = now;
@@ -341,6 +346,7 @@ export function PersonalView(props: {
     : tab === 'payments' ? state.listChanges?.payments
       : tab === 'profile' ? state.listChanges?.owner : undefined;
   useReadingByItself(client, state.connection === 'connected', news, (why) => void loadTab(tab, why), tab);
+  useReadingByItself(client, state.connection === 'connected' && tab === 'calendar', state.listChanges?.owner, (why) => void loadOwner(why), tab);
 
   // The agent opened a purchase or went on with one, or it was decided somewhere else.
   useEffect(() => {
@@ -825,9 +831,7 @@ export function PersonalView(props: {
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>You</strong>
-                <div className="gv-muted" style={{ fontSize: 12 }}>
-                  The agent is told only your time zone. Your name and address are left out of chats you export and of the file you can save for support.
-                </div>
+                <div className="gv-muted" style={{ fontSize: 12 }}>{OWNER_DETAILS_TOLD}</div>
                 <input className="gv-input" placeholder="Name" value={ownerName} onChange={(e) => setOwnerName(e.target.value)} />
                 <input className="gv-input" placeholder="Email" value={ownerEmail} onChange={(e) => setOwnerEmail(e.target.value)} />
                 <input className="gv-input" placeholder="Time zone, such as Europe/Berlin" list={zonesId} value={ownerTz} onChange={(e) => setOwnerTz(e.target.value)} />
@@ -838,7 +842,7 @@ export function PersonalView(props: {
                   className="gv-btn gv-btn-accent"
                   disabled={Object.keys(changedOwner).length === 0}
                   onClick={() => void runGuardedMutation(
-                    (c) => own.change(() => c.call<typeof storedOwner>('owner.update', changedOwner), () => ({ profile: 1 })),
+                    (c) => own.change(() => saveOwnerDetails((...asked) => c.call(...asked), changedOwner), () => ({ profile: 1 })),
                     (saved) => {
                       showOwner(saved);
                       onNotify('Saved', 'success');
@@ -872,6 +876,8 @@ export function PersonalView(props: {
             }}
             onModuleOff={(err) => note('calendar', err)}
             ownerEmail={storedOwner.email ?? ''}
+            ownerReading={readings['owner']}
+            onLoadOwner={() => void loadOwner()}
             onNotify={onNotify}
           />
         </div>

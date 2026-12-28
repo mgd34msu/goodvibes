@@ -26,7 +26,7 @@ import {
 import { BOARD_WITHOUT_PROJECT } from '@goodvibes/contracts/board';
 import { GitHubForgeService } from '@goodvibes/forge-github';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
-import type { ReadApart } from '@goodvibes/kernel';
+import { noteAwaited, type ReadApart } from '@goodvibes/kernel';
 import type { BrowserController, SavedTexts } from '@goodvibes/mod-browser';
 import type { ChannelInboundMessage, ChannelManager } from '@goodvibes/mod-channels';
 import type { ForgejoService } from '@goodvibes/forge-forgejo';
@@ -514,7 +514,7 @@ export function createDefaultOptInCatalog(deps: {
   const resolveSecretAsync = async (key: string): Promise<string | undefined> => {
     // Defense-in-depth: never allow opt-in modules to dereference arbitrary internal `secret://` / `goodvibes://` URIs.
     if (isInternalVaultUriRef(key)) return undefined;
-    if (deps.secretResolverAsync) return deps.secretResolverAsync(key);
+    if (deps.secretResolverAsync) return naming(key, deps.secretResolverAsync(key));
     return deps.secretResolver?.(key);
   };
   // Vault-only resolver: NEVER reads `process.env` (preserving vault-vs-env tier separation),
@@ -526,6 +526,15 @@ export function createDefaultOptInCatalog(deps: {
   const outsideKey = (key: string): OutsideKey | undefined => {
     if (isInternalVaultUriRef(key)) return undefined;
     return deps.secretsStore?.outsideKey?.(key, canBeStoredAs(key) && !hasVaultKey(key) ? process.env : {});
+  };
+  /** What another password manager says when it refuses doesn't tell which key was asked for. A mere place has no name, so whoever asks for one says it. */
+  const naming = async (key: string, answer: Promise<string | undefined>): Promise<string | undefined> => {
+    try {
+      return await answer;
+    } catch (err) {
+      const kept = isSecretRefString(key) ? undefined : outsideKey(key);
+      throw kept?.problem === undefined ? err : new Error(whyNotRead(key, kept), { cause: err });
+    }
   };
   const vaultSecretResolver = (key: string): string | undefined => {
     if (isInternalVaultUriRef(key)) return undefined;
@@ -600,9 +609,9 @@ export function createDefaultOptInCatalog(deps: {
           const name = curKey;
           const isStillThere = (): boolean => deps.secretPort?.get(name) === raw;
           const resolved = deps.secretsStore?.resolveSecretStringAsync
-            ? await deps.secretsStore.resolveSecretStringAsync(raw, { isStillThere })
+            ? await naming(key, deps.secretsStore.resolveSecretStringAsync(raw, { isStillThere }))
             : deps.secretsStore?.resolveRefAsync
-              ? await deps.secretsStore.resolveRefAsync(raw, {})
+              ? await naming(key, deps.secretsStore.resolveRefAsync(raw, {}))
               : await resolveSecretAsync(curKey);
           if (resolved === undefined && !isStillThere()) return vaultSecretResolverAsync(key);
           if (resolved === undefined || isSecretRefString(resolved)) return undefined;
@@ -621,7 +630,7 @@ export function createDefaultOptInCatalog(deps: {
     return undefined;
   };
   /** The tokens of the forges and the trackers. */
-  const savedTokens = { vaultSecretResolver, hasVaultKey };
+  const savedTokens = { vaultSecretResolver, hasVaultKey, outsideKey };
   const resolvedSecretPort = deps.secretPort
     ? {
         get: vaultSecretResolver,
@@ -1294,6 +1303,7 @@ export function createDefaultOptInCatalog(deps: {
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
+        outsideKey,
         secretStore: resolvedSecretPort,
         warmSecrets: () => fetchKeys(deps.secretsStore, READ_AT_ONCE.channels),
         resolveHomeAssistantBaseUrl: () => savedAddress(deps.db, vaultSecretResolver(SAVED_ADDRESS)),
@@ -1805,7 +1815,20 @@ export function createDefaultOptInCatalog(deps: {
       return {
         manifest: inner.manifest,
         setup: async (ctx: ModuleContext) => {
-          await inner.setup(ctx);
+          await inner.setup({
+            ...ctx,
+            registerRpc: (reg) => ctx.registerRpc({
+              ...reg,
+              handler: async (input, call) => {
+                const answered = noteAwaited('1Password has not answered yet. Unlock it if it is locked.');
+                try {
+                  return await reg.handler(input, call);
+                } finally {
+                  answered?.();
+                }
+              },
+            }),
+          });
           void Promise.resolve(deps.secretsStore?.warmExternalRefsAsync?.(undefined, process.env)).catch(() => {}).then(() => {
             deps.onOnePasswordReady?.();
           });
@@ -1870,6 +1893,7 @@ export function createDefaultOptInCatalog(deps: {
           getOtlpAuthHeader: () => deps.secretResolver?.('OTEL_EXPORTER_OTLP_AUTH_HEADER'),
           getOtlpAuthHeaderAsync: () => resolveSecretAsync('OTEL_EXPORTER_OTLP_AUTH_HEADER'),
           secretStore: resolvedSecretPort,
+          outsideKey,
           ...(deps.onVolumeAlert ? { onVolumeAlert: deps.onVolumeAlert } : {}),
         },
         deps.onObserveReady,

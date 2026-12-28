@@ -177,7 +177,23 @@ export class PushNotifier {
 
   private placesOf(deviceId: string): readonly Place[] {
     if (!this.scopesOf(deviceId)) return [];
-    return this.db.query<Place, [string]>(`${PLACES} WHERE device_id = ? LIMIT 16`).all(deviceId);
+    return this.db.query<Place, [string]>(`${PLACES} WHERE device_id = ?`).all(deviceId);
+  }
+
+  /** What waits for the `former` addresses of the device goes to the place that they are replaced by. */
+  replacePlaces(deviceId: string, former: readonly string[], byId: string): void {
+    this.db.transaction(() => {
+      for (const address of former) {
+        const ended = this.db.query<{ id: string }, [string, string]>('DELETE FROM mod_push_subscriptions WHERE device_id = ? AND endpoint = ? RETURNING id').all(deviceId, address);
+        for (const { id } of ended) {
+          this.db.query('UPDATE OR IGNORE mod_waiting_pushes SET subscription_id = ?, not_before = 0 WHERE subscription_id = ?').run(byId, id);
+          this.db.query('DELETE FROM mod_waiting_pushes WHERE subscription_id = ?').run(id);
+          this.holdups.delete(id);
+          this.quietUntil.delete(id);
+        }
+      }
+    })();
+    this.tryDue();
   }
 
   private has({ id, device_id }: Place): boolean {

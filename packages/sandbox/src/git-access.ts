@@ -12,7 +12,7 @@ import { addressOf, type CommandRepositories, type ServerRepository } from './gi
 import { personIn } from './git-ways.ts';
 import type { HeaderLines } from './passed-on.ts';
 import { makeWorkFolder } from './private-folder.ts';
-import type { AskProgram } from './ssh-here.ts';
+import type { AskProgram } from './ssh-keys.ts';
 
 /** Where a server wants the files of Git LFS to be sent to, or has them, and what it wants to see there. */
 export interface FilesPlace {
@@ -72,6 +72,8 @@ export class CommandAccess {
   readonly signal = this.over.signal;
   /** By the name that the command has for it. */
   readonly files = new Map<string, FilesPlace>();
+  /** The repositories of which files of Git LFS are on a server where GoodVibes doesn't go, with the server. */
+  readonly refusals = new Set<string>();
   private readonly moved: ServerRepository[] = [];
   private readonly otherServers = new Set<string>();
   private submodules: readonly ServerRepository[] | undefined;
@@ -90,6 +92,8 @@ export class CommandAccess {
     readonly mayPush: boolean,
     /** GoodVibes has started it for itself, and not for an agent. */
     readonly isOwn = false,
+    /** A folder that it doesn't see: see `GitServersFor`. */
+    readonly actionsAt?: string | undefined,
   ) {}
 
   /** The first repository that fits, and rather one that can be pushed to. */

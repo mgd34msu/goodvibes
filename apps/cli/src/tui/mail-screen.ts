@@ -16,6 +16,7 @@ import { keepTypedMails, NEW_MAIL, openDraftDeletion, openMailForm, unsentMail, 
 import { openMailboxes } from './mailboxes.ts';
 import { callAutoEnableRpc, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
 import {
+  allAddresses,
   MAIL_FOLDERS,
   maxMailScroll,
   olderLines,
@@ -318,14 +319,18 @@ function openFile(tui: TuiSessionState, actions: TuiSessionActions, screen: Mail
 }
 
 function handleOpenedKey(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, opened: OpenedMail, ev: ModalKeyEvent, nav: ModalNav): void {
-  const rows = openedRows(screen, opened);
+  const rows = openedRows(screen, opened, tui.getSize());
   const row = rows[opened.rowIndex];
   if ((nav === 'choose' || ev.name === 'return') && row) {
     screen.saidOfTyped = undefined;
     if (row.does === 'open') openFile(tui, actions, screen, opened, row.file);
     else if (row.does === 'reply') reply(tui, actions, screen, opened.mail);
     else if (row.does === 'write on') writeOn(tui, actions, screen, opened.mail);
-    else openDraftDeletion(tui, actions.renderNow, opened.mail, backToMails(tui, actions, screen, () => { screen.opened = undefined; }));
+    else if (row.does === 'addresses') {
+      screen.opened = { ...opened, scroll: 0, shownFile: { name: 'Addresses', text: allAddresses(opened.mail) } };
+      screen.notice = undefined;
+      draw(actions, screen);
+    } else openDraftDeletion(tui, actions.renderNow, opened.mail, backToMails(tui, actions, screen, () => { screen.opened = undefined; }));
     return;
   }
   if (ev.char === 's' && !ev.ctrl && !ev.alt && row?.does === 'open' && !row.file.link) {
@@ -426,7 +431,7 @@ export function handleMailHit(tui: TuiSessionState, actions: TuiSessionActions, 
   const { opened } = screen;
   if (what !== 'mail-row' || !opened) return false;
   // The first click on a file chooses it, the next one opens it.
-  const isChosen = opened.rowIndex === index || openedRows(screen, opened)[index]?.does !== 'open';
+  const isChosen = opened.rowIndex === index || openedRows(screen, opened, tui.getSize())[index]?.does !== 'open';
   opened.rowIndex = index;
   if (isChosen) choose();
   else draw(actions, screen);

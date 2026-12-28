@@ -103,9 +103,13 @@ export async function readDeviceAddresses(call: ProgramRpcCall, reached: string)
 export const aboutRemovingDevice = (name: string): string => `"${name}" is signed out at once, and its codes for the relay end. To use it again, pair it again.`;
 export const aboutEndingCode = (name: string): string => `"${name}" can't connect through the relay with it any more. It stays paired.`;
 
-/** A device gets only itself. */
+/** Those that are paired now; the service also has the ones that were removed. A device gets only itself. */
 export async function readPairedDevices(call: ProgramRpcCall): Promise<{ readonly devices: readonly PairedDevice[]; readonly isOnlyOwn?: boolean | undefined }> {
-  return await call('remote.listDevices', {}) as { readonly devices: readonly PairedDevice[]; readonly isOnlyOwn?: boolean };
+  const { devices, isOnlyOwn } = await call('remote.listDevices', {}) as {
+    readonly devices: ReadonlyArray<PairedDevice & { readonly revokedAt?: number }>;
+    readonly isOnlyOwn?: boolean;
+  };
+  return { devices: devices.filter(({ revokedAt }) => revokedAt === undefined), isOnlyOwn };
 }
 
 export async function readRelay(call: ProgramRpcCall): Promise<{ readonly status: RelayStatus; readonly codes: readonly RelayCode[] }> {

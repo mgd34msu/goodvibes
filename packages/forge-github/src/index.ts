@@ -5,7 +5,6 @@ import {
   AskedTooOftenError,
   askedTooOften,
   BranchNotThereError,
-  cantBeRead,
   defineModule,
   eachListPage,
   type GoodVibesModule,
@@ -18,6 +17,7 @@ import {
   serviceMoved,
   ServiceRefusedError,
   SignInNeededError,
+  whyNotRead,
 } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactKnownValues } from '@goodvibes/redaction';
@@ -567,9 +567,22 @@ export class GitHubForgeService {
         if (token !== undefined) return { ...server, token, variable: isSaved ? undefined : key };
       }
     }
-    const unread = server.ownHost === undefined ? undefined : TOKEN_KEYS.find((key) => this.savedKeys?.isSaved(key));
-    if (unread !== undefined) throw new SignInNeededError(cantBeRead(unread));
+    const unread = server.ownHost === undefined ? undefined : this.unreadToken();
+    if (unread !== undefined) throw new SignInNeededError(unread);
     return { ...server, token: undefined };
+  }
+
+  /** Why the saved token is not there, if there is one that can't be read. */
+  private unreadToken(): string | undefined {
+    const unread = TOKEN_KEYS.find((key) => this.savedKeys?.isSaved(key));
+    return unread === undefined ? undefined : whyNotRead(unread, this.savedKeys?.outsideKey?.(unread));
+  }
+
+  /** Without a token github.com shows only what is public, and answers seldom. A saved one that can't be read is why. */
+  private withoutToken(refusal: Error): Error {
+    const unread = refusal instanceof RefusedError && refusal.code === 'SIGN_IN_NEEDED' ? this.unreadToken() : undefined;
+    if (unread !== undefined) refusal.message = `${refusal.message} ${unread}`;
+    return refusal;
   }
 
   private secretValues(): string[] {
@@ -619,7 +632,10 @@ export class GitHubForgeService {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('GitHub', resp.status));
       }
-      if (!resp.ok) throw await refusalOf(resp, token);
+      if (!resp.ok) {
+        const refusal = await refusalOf(resp, token);
+        throw token === undefined ? this.withoutToken(refusal) : refusal;
+      }
       const data = (await readNeededJson(resp, maxBytes, 'GitHub')) as T;
       return { data, headers: resp.headers };
     } catch (err) {

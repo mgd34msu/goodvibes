@@ -184,7 +184,7 @@ export interface ExecuteSharedInteractiveLineHooks {
   readonly buildContext: () => SlashCommandContext;
   readonly getApprovalShownAt?: ((approvalId: string) => number | undefined) | undefined;
   readonly markApprovalShown?: ((approvalId: string, at: number) => void) | undefined;
-  readonly onApprovalResolved?: ((approvalId: string) => void) | undefined;
+  readonly sendAnswer?: (<T>(approvalId: string, answer: Promise<T>) => Promise<T>) | undefined;
   readonly getVisibleApprovalId?: (() => string | undefined) | undefined;
 }
 
@@ -427,9 +427,26 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   };
   const approvalShownAtById = new Map<string, number>();
   const questionProgress: QuestionProgress = new Map();
+  /** The cards whose answer is on its way, and those the service has it for. */
+  const answersOnTheWay = new Set<string>();
+  const answeredHere = new Set<string>();
+  const sendAnswer = async <T>(approvalId: string, answer: Promise<T>): Promise<T> => {
+    answersOnTheWay.add(approvalId);
+    try {
+      const result = await answer;
+      answeredHere.add(approvalId);
+      approvalShownAtById.delete(approvalId);
+      return result;
+    } finally {
+      answersOnTheWay.delete(approvalId);
+    }
+  };
+  /** The cards of the open session. The first of them is answered next. */
+  const openCards = (): readonly ApprovalRecord[] =>
+    activeClient.getState().approvals.filter((a) => a.sessionId === state.activeSessionId && !answeredHere.has(a.id));
   /** The card being answered, when an external program asks a question with it. */
   const openQuestionCard = (): ApprovalRecord | undefined => {
-    const shown = activeClient.getState().approvals.find((a) => a.sessionId === state.activeSessionId);
+    const [shown] = openCards();
     return shown?.questions?.length ? shown : undefined;
   };
   const nextQuestionIndex = (card: ApprovalRecord): number => questionProgress.get(card.id)?.length ?? 0;
@@ -440,9 +457,21 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   const isLineShown = inlineAccessible && !options.stdin && process.stdin.isTTY;
   const questionHint = (question: ApprovalQuestion | undefined): string =>
     `${question?.secret && isLineShown ? HIDDEN_QUESTION_HINT : QUESTION_HINT} Ctrl+C stops the turn.`;
+  let lastCardId: string | undefined;
   /** Writes a card with the question that is open. The ones before it may have been answered already. */
-  const writeCard = (card: ApprovalRecord): void =>
+  const writeCard = (card: ApprovalRecord): void => {
+    lastCardId = card.id;
     writeInline(renderApprovalCard(card, getEffectiveTheme(), questionHint(nextQuestion(card)), nextQuestionIndex(card)));
+  };
+  /** Writes the card that is answered next once more when another one stands below it, answered or not. */
+  const writeNextCard = (): boolean => {
+    const [next] = openCards();
+    if (!next || next.id === lastCardId || answersOnTheWay.size > 0) return false;
+    // Lines that come from a file were written for it before
+    if (!options.stdin && process.stdin.isTTY) approvalShownAtById.set(next.id, Date.now());
+    writeCard(next);
+    return true;
+  };
   /** The secrets this window says the agent wants, by the id of the request. */
   const requestsShown = new Map<string, string>();
   /** Requests answered here of which the client's state doesn't know yet that they are over. */
@@ -464,7 +493,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     for (const prompt of activeClient.getState().pendingSecretPrompts) {
       if (secretPromptIn([prompt], state.activeSessionId)) showSecretRequest(prompt);
     }
-    const pending = activeClient.getState().approvals.filter((a) => a.sessionId === state.activeSessionId);
+    const pending = openCards();
     if (pending.length === 0) return;
     const now = Date.now();
     // The first of them is answered first, so it comes last, right above the prompt.
@@ -660,12 +689,22 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       if (!inlineTurnActive) repaintPromptFn?.();
     } else if (env.event.type === 'approval.requested') {
-      approvalShownAtById.set(env.event.approval.id, Date.now());
-      writeCard(env.event.approval);
+      const { id } = env.event.approval;
+      approvalShownAtById.set(id, Date.now());
+      if (id === lastCardId) lastCardId = undefined;
+      // After an answer that is on its way, the next card comes by itself
+      if (answersOnTheWay.size > 0) return;
+      if (!writeNextCard()) writeInline('\nOne more question waits here. It is shown once the one before it is answered.\n');
       repaintPromptFn?.();
-    } else if (env.event.type === 'approval.resolved' && typedSecret?.askedBy === env.event.approval.id) {
-      typedSecret.isOver = true;
-      writeInline('\nThis question is over. Press Enter to go back.\n');
+    } else if (env.event.type === 'approval.resolved') {
+      const { id, scope } = env.event.approval;
+      if (typedSecret?.askedBy === id) {
+        typedSecret.isOver = true;
+        writeInline('\nThis question is over. Press Enter to go back.\n');
+      } else if (scope !== undefined && writeNextCard()) {
+        // An answer has a scope. Without one the reply ends, and all its cards with it.
+        repaintPromptFn?.();
+      }
     } else if (env.event.type === 'queue.enqueued') {
       writeInline(renderQueuedTray(activeClient.getState().queuedBySession[state.activeSessionId] ?? [], theme));
     } else if (env.event.type === 'turn.usage') {
@@ -801,12 +840,21 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     // Closing it on a terminal that is gone fails while it resets the keyboard, and it closes only when that is heard.
     rl.on('error', () => {});
     /** The question that a typed line answers now, since when it can be read, and whether something else was being written when it came up. */
-    let asked: { readonly id: string; at: number; wasWriting: boolean } | undefined;
+    let asked: { readonly id: string; readonly isSecret: boolean; at: number; wasWriting: boolean } | undefined;
     /** To be called when a question may have come up or gone. */
     const noteAsked = (): void => {
       const card = openQuestionCard();
-      const id = pluginQuestion()?.promptId ?? (card && `${card.id}:${nextQuestionIndex(card)}`);
-      if (id !== asked?.id) asked = id === undefined ? undefined : { id, at: Infinity, wasWriting: rl.line !== '' || longLines?.isEmpty === false };
+      const pluginPrompt = pluginQuestion();
+      const id = pluginPrompt?.promptId ?? (card && `${card.id}:${nextQuestionIndex(card)}`);
+      if (id !== asked?.id) {
+        asked = id === undefined ? undefined : {
+          id,
+          // A plugin doesn't say when it asks for something secret.
+          isSecret: pluginPrompt !== undefined || secretAsked(),
+          at: Infinity,
+          wasWriting: rl.line !== '' || longLines?.isEmpty === false,
+        };
+      }
       if (!asked) return;
       if (modalActive) asked.at = Infinity;
       else if (asked.at === Infinity) asked.at = Date.now();
@@ -822,6 +870,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       return asked?.id ?? null;
     };
     const safePrompt = (): void => {
+      if (!rlClosed && !modalActive) writeNextCard();
       noteAsked();
       if (rlClosed || modalActive || ((runningCommand || shellCommand) && !lineAsked)) return;
       if (inlineAccessible) {
@@ -1358,7 +1407,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     };
 
     const runLine = async (line: string): Promise<void> => {
-      const waiting = line.trim() === 'd' && activeClient.getState().approvals.find((a) => a.sessionId === state.activeSessionId);
+      const waiting = line.trim() === 'd' && openCards()[0];
       if (waiting && !waiting.questions?.length) {
         writeInline(renderApprovalDetails(waiting, getEffectiveTheme()));
         return;
@@ -1374,7 +1423,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         buildContext: () => ({ ...buildCmdContext(), messageHooks }),
         getApprovalShownAt: (id) => approvalShownAtById.get(id),
         markApprovalShown: (id, at) => { approvalShownAtById.set(id, at); },
-        onApprovalResolved: (id) => { approvalShownAtById.delete(id); },
+        sendAnswer,
       });
     };
 
@@ -1899,7 +1948,6 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
     };
 
-    const resolvingApprovalIds = new Set<string>();
     const inlineKeyPasteGuard = createPasteBurstGuard();
     let inlineKeypressSeq = 0;
     let pendingInlineScopeConfirm: {
@@ -1963,9 +2011,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const pasteRes = ch ? trackPasteFloodGuard(inlineKeyPasteGuard, now) : { dispatch: !inlineKeyPasteGuard.suspended, showHintNow: false };
       // Case-sensitive, grace-windowed, paste-burst-protected single-key approval resolution when
       // composer line is empty and no plugin prompt is awaiting input. Persistent scopes (`a`/`w`/`A`) require 2-step confirm.
-      const pendingApproval = activeClient.getState().approvals.find(
-        (a) => a.sessionId === state.activeSessionId && !resolvingApprovalIds.has(a.id),
-      );
+      const pendingApproval = openCards().find((a) => !answersOnTheWay.has(a.id));
       if (pendingApproval && !approvalShownAtById.has(pendingApproval.id)) {
         approvalShownAtById.set(pendingApproval.id, now);
       }
@@ -2002,8 +2048,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             || (!isLater && inlineKeypressSeq !== myKeypressSeq)
             || inlineKeyPasteGuard.suspended
             || (rl.line !== '' && rl.line !== exactCh)
-            || resolvingApprovalIds.has(candidateApproval.id)
-            || activeClient.getState().approvals.every((a) => a.id !== candidateApproval.id || a.sessionId !== state.activeSessionId)
+            || answersOnTheWay.has(candidateApproval.id)
+            || openCards().every((a) => a.id !== candidateApproval.id)
           ) {
             return;
           }
@@ -2046,23 +2092,18 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           }
           const spendAgain = onePress.spend();
           pendingInlineScopeConfirm = null;
-          resolvingApprovalIds.add(candidateApproval.id);
           rl.write(null, { ctrl: true, name: 'u' });
-          void activeClient.call<{ scope?: ApprovalScope }>('approval.resolve', {
+          void sendAnswer(candidateApproval.id, activeClient.call<{ scope?: ApprovalScope }>('approval.resolve', {
             approvalId: candidateApproval.id,
             approved: exactCh !== 'n',
             scope: wanted ?? 'once',
-          }).then((res) => {
+          })).then((res) => {
             writeInline(`\n${exactCh === 'n' ? 'Denied' : approvedText(res?.scope)}: ${sanitizeDisplayText(candidateApproval.toolName)}\n`);
             safePrompt();
           }).catch((err) => {
             writeInlineErr(`\n${failedLine("Your answer didn't arrive", err)}`);
             safePrompt();
-          }).finally(() => {
-            spendAgain();
-            resolvingApprovalIds.delete(candidateApproval.id);
-            approvalShownAtById.delete(candidateApproval.id);
-          });
+          }).finally(spendAgain);
         });
         return true;
       };
@@ -2272,12 +2313,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           writeInline(`\n${formatQuestionLines(card, nextQuestionIndex(card)).join('\n')}\n${questionHint(nextQuestion(card))}\n`);
         } else {
           try {
-            await activeClient.call('approval.resolve', {
+            await sendAnswer(card.id, activeClient.call('approval.resolve', {
               approvalId: card.id,
               approved: step.approved,
               ...(step.answers ? { answers: step.answers } : {}),
-            });
-            approvalShownAtById.delete(card.id);
+            }));
             questionProgress.delete(card.id);
             writeInline(step.approved ? '[Answer sent]\n' : '[Question declined]\n');
           } catch (err) {
@@ -2312,9 +2352,14 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     let lineChain: Promise<void> = Promise.resolve();
     /** Counts up when the window has to leave its host. What was entered there before doesn't go to the chat it is in then. */
     let stay = 0;
+    /** The up arrow brings the line back. With `--accessible` there is none, so all of it has to be told. */
+    const tellNotSent = (line: string): void => {
+      const isWhole = inlineAccessible || line.length <= 80;
+      writeInline(`[Not sent: ${sanitizeDisplayText(isWhole ? line : `${firstChars(line, 80)}…`)}]\n`);
+    };
     const takeLine = (line: string, askedThen: string | null | undefined, enteredIn: number): Promise<void> => {
       if (enteredIn === stay) return processTuiLine(line, askedThen);
-      writeInline(`[Not sent: ${sanitizeDisplayText(line.length > 80 ? `${firstChars(line, 80)}…` : line)}]\n`);
+      tellNotSent(line);
       return Promise.resolve();
     };
     const finishLoop = (): void => {
@@ -2383,7 +2428,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (pluginQuestion()) return isPluginAnswer(line);
       return openQuestionCard() !== undefined
         || (text === '' && wantedSecret() !== undefined)
-        || (/^[yawAn]$/.test(text) && activeClient.getState().approvals.some((a) => a.sessionId === state.activeSessionId));
+        || (/^[yawAn]$/.test(text) && openCards().length > 0);
     };
     /** Takes a line after those that were entered before it, also when a command still runs. */
     const queueLine = (line: string, askedThen: string | null | undefined): void => {
@@ -2469,11 +2514,24 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         void lineChain.finally(finishLoop);
       }
     });
-    /** What was typed for the host that is left is gone, also what is still in the line. */
+    /**
+     * Takes what was not entered yet out of the line: it was for a chat of the host that is left. It is kept as what was
+     * entered is, unless it may be the answer to a question for a secret, which was typed hidden.
+     */
+    const takeBegun = (): string => {
+      const mayBeSecret = lineAsked?.isHidden === true || isAnswerLeft || (asked?.isSecret === true && !asked.wasWriting);
+      const begun = inlineAccessible ? [linesTogether?.takeWaiting(), longLines?.takeLine()].filter(Boolean).join('\n') : rl.line;
+      if (!inlineAccessible && begun) for (const name of ['e', 'u']) rl.write(null, { ctrl: true, name });
+      if (mayBeSecret || begun.trim() === '') return '';
+      const line = pastes?.unfold(begun) ?? begun;
+      if (isLineEditor(rl)) rl.history?.unshift(redactCommandLineForHistory(begun, slashMap));
+      typedHistory.add(line);
+      return line;
+    };
+    /** What was entered on the host that is left isn't sent any more. */
     const leaveHost = async (): Promise<void> => {
       stay += 1;
       lineAsked?.take(undefined);
-      if (!inlineAccessible && !rlClosed) rl.write(null, { ctrl: true, name: 'u' });
       await lineChain;
       const { host } = await switchInteractiveHost('local', enterHost);
       stay += 1;
@@ -2482,15 +2540,17 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       printStatus();
     };
     input.onRemovedByHost(({ said, wasOpen, wasAsked, canGoBack, isForgotten }) => {
-      const say = (err: unknown): void => {
+      const say = (text: string): void => {
         if (rlClosed) return;
-        writeInlineErr(`${failureText(err)}\n`);
+        writeInlineErr(text);
         safePrompt();
       };
-      isForgotten.catch(say);
+      isForgotten.catch((err: unknown) => say(failedLine('The key to it could not be deleted', err)));
       if (!(wasOpen || wasAsked) || rlClosed) return;
+      const begun = canGoBack ? takeBegun() : '';
       writeInline(`\n${said}\n`);
-      if (canGoBack) lineChain = leaveHost().catch(say).then(safePrompt);
+      if (begun) tellNotSent(begun);
+      if (canGoBack) lineChain = leaveHost().catch((err: unknown) => say(`${failureText(err)}\n`)).then(safePrompt);
       else safePrompt();
     });
     if (parsed.screen) {

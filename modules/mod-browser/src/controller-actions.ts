@@ -149,7 +149,11 @@ export async function snapshotControlsInternalImpl(
       return secretContained && !allowInternalContainedText ? redactedSnap : rawSnap;
     }
 
-    const script = readPageScript();
+    // A purchase reads the page here and the frames in it by themselves (checkout-frames.ts), so that it knows what comes from
+    // whom. On a page that holds a card the frames are read for their fields, so that the CVV can still go into one of them:
+    // what is typed into them and their text stay hidden.
+    const readFrames = !allowInternalContainedText;
+    const script = readPageScript(readFrames);
     const { evalRes: res, frameUrl: authoritativeSnapUrl } = await host.evaluateInIsolatedWorld(cdp, script, { reading: { stop } });
     if (!host.pages.has(pageId) || host.cdpClients.get(pageId) !== cdp) {
       throw new Error(`Browser page "${pageId}" was closed while capturing control snapshot.`);
@@ -157,11 +161,7 @@ export async function snapshotControlsInternalImpl(
     const rawStr = ((res['result'] as { value?: unknown } | undefined)?.value ?? '{}') as string;
     const parsed = JSON.parse(rawStr) as CollectedPage;
     const controls = Array.isArray(parsed.controls) ? parsed.controls : [];
-    // A purchase reads the page here and the frames in it by themselves (checkout-frames.ts), so that it knows what comes from
-    // whom. On a page that holds a card the frames are read for their fields, so that the CVV can still go into one of them:
-    // what is typed into them and their text stay hidden.
-    const readFrames = !allowInternalContainedText;
-    const otherFrames = readFrames ? await readOtherFrames(host, cdp, pageId, script, stop) : { frames: [], missing: [] };
+    const otherFrames = readFrames ? await readOtherFrames(host, cdp, pageId, { stop }) : { frames: [], missing: [] };
     stop?.throwIfAborted();
 
     // Optionally run System One `browserControlIdentityBattery` on ambiguous unnamed text inputs.

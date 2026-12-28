@@ -777,7 +777,7 @@ export function buildPageNetworkGuardScript(params: { readonly blockWebSockets: 
 
 /**
  * Evaluate a CDP `Fetch.requestPaused` URL against the browser SSRF/metadata network guard.
- * Allows `about:blank`, `data:`, and `blob:` browser-internal loads; blocks all other non-HTTP(S)
+ * Allows `about:blank`, `about:srcdoc`, `data:`, and `blob:` browser-internal loads; blocks all other non-HTTP(S)
  * schemes (`file:`, `ftp:`, etc.) and validates every HTTP(S)/WS(S) URL against `resolveUrl`.
  */
 export async function evaluateCdpInterceptedRequest(
@@ -785,7 +785,7 @@ export async function evaluateCdpInterceptedRequest(
   resolveUrl: (url: string) => Promise<URL>,
 ): Promise<{ readonly allowed: boolean; readonly reason?: string | undefined }> {
   const trimmed = rawUrl.trim();
-  if (trimmed === 'about:blank' || trimmed.startsWith('data:')) {
+  if (trimmed === 'about:blank' || trimmed === 'about:srcdoc' || trimmed.startsWith('data:')) {
     return { allowed: true };
   }
   if (trimmed.startsWith('blob:')) {

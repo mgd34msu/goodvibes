@@ -233,11 +233,28 @@ export function isFormSubmittingAction(
 }
 
 /**
+ * `ownFrameDocument(el)`: what a frame shows when it is part of the page itself: from the same origin, or without an address,
+ * as an editor makes one for its text. Null for one of another site, and for one that nothing has arrived for yet.
+ */
+const OWN_FRAME_HELPER = `function ownFrameDocument(el) {
+  try {
+    if (!el.tagName || !/^i?frame$/i.test(el.tagName) || !el.contentWindow || typeof location === 'undefined') return null;
+    const doc = el.contentDocument;
+    if (!doc) return null;
+    if (el.contentWindow.location.origin === location.origin) return doc;
+    return doc.URL === 'about:srcdoc' || (doc.URL === 'about:blank' && !/^https?:/.test(el.src)) ? doc : null;
+  } catch {
+    return null;
+  }
+}`;
+
+/**
  * Shadow- and same-origin-`<iframe>`-piercing selector resolver snippet evaluated inside CDP.
  * Splits on `>>>` boundaries and traverses either `el.shadowRoot` or a same-origin `<iframe>`'s
  * `contentDocument` at each hop; NEVER falls back to outer/light DOM when `>>>` is present.
  */
-export const QUERY_SELECTOR_DEEP_HELPER = `function querySelectorDeep(root, selector) {
+export const QUERY_SELECTOR_DEEP_HELPER = `${OWN_FRAME_HELPER}
+function querySelectorDeep(root, selector) {
   if (!root || typeof selector !== 'string' || !selector.trim()) return null;
   if (selector.indexOf('>>>') === -1) {
     return typeof root.querySelector === 'function' ? root.querySelector(selector) : null;
@@ -254,21 +271,7 @@ export const QUERY_SELECTOR_DEEP_HELPER = `function querySelectorDeep(root, sele
       if (found.shadowRoot) {
         currentRoot = found.shadowRoot;
       } else {
-        let nextDoc = null;
-        try {
-          if (
-            found.tagName
-            && found.tagName.toLowerCase() === 'iframe'
-            && found.contentDocument
-            && found.contentWindow
-            && typeof location !== 'undefined'
-            && found.contentWindow.location.origin === location.origin
-          ) {
-            nextDoc = found.contentDocument;
-          }
-        } catch {
-          nextDoc = null;
-        }
+        const nextDoc = ownFrameDocument(found);
         if (!nextDoc) return null;
         currentRoot = nextDoc;
       }
@@ -289,14 +292,10 @@ function findElInDoc(doc, sel, depth) {
   let el = querySelectorDeep(doc, sel);
   if (el) return el;
   if (typeof sel !== 'string' || sel.indexOf('>>>') !== -1) return null;
-  const frames = typeof doc.querySelectorAll === 'function' ? doc.querySelectorAll('iframe') : [];
+  const frames = typeof doc.querySelectorAll === 'function' ? [...doc.querySelectorAll('iframe'), ...doc.querySelectorAll('frame')] : [];
   for (const f of frames) {
-    try {
-      if (f.contentDocument && f.contentWindow && typeof location !== 'undefined' && f.contentWindow.location.origin === location.origin) {
-        el = findElInDoc(f.contentDocument, sel, depth + 1);
-        if (el) return el;
-      }
-    } catch { /* cross-origin iframe refused */ }
+    el = findElInDoc(ownFrameDocument(f), sel, depth + 1);
+    if (el) return el;
   }
   return null;
 }
@@ -468,8 +467,9 @@ export const SEEN_HELPER = `function isSeen(el) {
  * Self-contained DOM + open-shadow-DOM interactive control collector evaluated inside CDP: every control and the whole text.
  * Assigns deterministic unique CSS selectors (scoping nested open shadow roots with ` >>> `)
  * and detects form membership and submit controls. A page with more than `maxChars` characters is cut there, and the counts tell.
+ * Without `withUnaddressed` it leaves out frames that have no address of their own, such as those of advertisements in a shop.
  */
-export const collectPageScript = (maxChars: number): string => `(() => {
+export const collectPageScript = (maxChars: number, withUnaddressed = true): string => `(() => {
   const MAX_CHARS = ${maxChars};
   const IS_FRAME = typeof window !== 'undefined' && window.top !== window;
   const results = [];
@@ -478,6 +478,8 @@ export const collectPageScript = (maxChars: number): string => `(() => {
   const visited = new Set();
   let controlCount = 0;
   let controlChars = 0;
+
+  ${OWN_FRAME_HELPER}
 
   ${NAME_HELPER}
 
@@ -657,22 +659,20 @@ export const collectPageScript = (maxChars: number): string => `(() => {
         if (shadowText) shadowTexts.push(shadowText);
         walk(el.shadowRoot, hostSelectors.concat([uniqueSelectorInRoot(el)]), view, shadowTexts);
       }
-      if (el.tagName && el.tagName.toLowerCase() === 'iframe') {
+      if (el.tagName && /^i?frame$/i.test(el.tagName)) {
         try {
-          if (
-            el.contentDocument
-            && !visited.has(el.contentDocument)
-            && el.contentWindow
-            && el.contentWindow.location.origin === location.origin
-          ) {
-            visited.add(el.contentDocument);
+          const own = ownFrameDocument(el);
+          // What has an address in a frame without one is read by itself, like the frames of other sites.
+          const isTaken = own && (/^about:/.test(own.URL) ? ${withUnaddressed} : !/^about:/.test(el.ownerDocument && el.ownerDocument.URL));
+          if (isTaken && !visited.has(own)) {
+            visited.add(own);
             const inside = viewInFrame(el, view);
-            const texts = [el.contentDocument.body && !inside.hidden ? el.contentDocument.body.innerText : ''];
+            const texts = [own.body && !inside.hidden ? own.body.innerText : ''];
             const place = frameTexts.push('') - 1;
             const before = controlCount;
-            walk(el.contentDocument, hostSelectors.concat([uniqueSelectorInRoot(el)]), inside, texts);
+            walk(own, hostSelectors.concat([uniqueSelectorInRoot(el)]), inside, texts);
             frameTexts[place] = texts.filter(Boolean).join('\\n\\n');
-            if (el.contentDocument.readyState !== 'complete' && !frameTexts[place] && controlCount === before) waitingFrames.push(location.hostname);
+            if (own.readyState !== 'complete' && !frameTexts[place] && controlCount === before) waitingFrames.push(location.hostname);
           } else if (/^https?:/.test(el.src) && el.contentDocument && el.contentDocument.URL === 'about:blank') {
             // Until something has arrived for it, the frame holds an empty document of this page.
             waitingFrames.push(new URL(el.src).hostname);

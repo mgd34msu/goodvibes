@@ -474,6 +474,7 @@ export function App() {
   const isEverythingHere = mayDoEverything(rights);
   const destination = hasDestination(rights, wantedDestination) ? wantedDestination : 'chat';
   const lastError = useLastError(clientStore);
+  const addressRefusal = useClientStore(clientStore, (state) => state.addressRefusal);
   const sessions = useSessionList(clientStore);
   const projects = useProjectList(clientStore);
   const approvals = usePendingApprovals(clientStore);
@@ -1559,6 +1560,8 @@ export function App() {
               </span>
             </div>
           )}
+
+          {addressRefusal && <div className="gv-banner-warn" role="alert" style={{ margin: '8px 16px' }}>{addressRefusal}</div>}
 
           {/* For a host of the desktop app its own line says why it is away */}
           {((connection !== 'connected' && !activeEnvId.startsWith(HOST_ENV)) || pendingPair !== null || blockedExternalNotice !== undefined || activeStepUpPrompt !== null) && (

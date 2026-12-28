@@ -64,6 +64,7 @@ export {
   type KeptToolOutput,
   type ModelMessage,
   type ModelMessagesPart,
+  type Renamed,
 } from './model-conversation.ts';
 export { CLAUDE_COST_MIGRATIONS, CLAUDE_COST_MIGRATIONS_NAMESPACE, costsFromRunningTotals } from './claude-cost-migration.ts';
 export {

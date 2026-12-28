@@ -929,7 +929,8 @@ function wrapCommand(
         });
       }
       // Sort shallower targets first so deeper full-deny covers always mount on top of shallower read-only covers.
-      const sensitiveSpecs = shallowFirst(sensitiveSpecMap.values(), ({ target }) => target);
+      const isForMissing = !(forGit?.makesNoFiles && options.noOtherPrograms);
+      const sensitiveSpecs = shallowFirst([...sensitiveSpecMap.values()].filter(({ target }) => isForMissing || pathEntryLstat(target) !== null), ({ target }) => target);
       const sensitiveTargetSet = new Set(sensitiveSpecs.map((s) => s.target));
 
       // Linux VFS/bwrap hardening:

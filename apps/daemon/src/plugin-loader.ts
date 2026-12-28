@@ -1465,6 +1465,10 @@ export class DaemonPluginHost {
       || this.host.isReplacingAnyWith(capabilities);
   }
 
+  stillLoading(): readonly string[] {
+    return this.disposed ? [] : this.host.stillLoading();
+  }
+
   /** Settles once the plugins that can have one of these capabilities, or all, have come up or failed, or at the limit. */
   async whenLoaded(capabilities?: readonly PluginCapability[], limit?: AbortSignal): Promise<void> {
     while (this.isLoading(capabilities) && !limit?.aborted) {

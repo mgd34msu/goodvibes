@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { Pace } from '@goodvibes/sandbox';
+import type { Renamed } from './model-conversation.ts';
 import type { StepwiseWrites } from './stepwise-writes.ts';
 
 /** One takes 1 to 3 ms to write. */
@@ -173,9 +174,10 @@ function* allPiecesLeft(db: Database, sessionId?: string): Generator<void> {
  * A copy of a chat goes on with the same plan and the same stored values. The edits stay with the chat that made them. The
  * variables of its Python scripts are in a program that belongs to that chat, so the copy only knows that it has none.
  */
-export function copyToolMemory(db: Database, from: string, to: string): void {
+export function copyToolMemory(db: Database, from: string, to: string, renamed?: Renamed): void {
+  // Nothing in the place of nothing changes nothing
   db.query(`
     INSERT INTO tool_memory (session_id, kind, name, value)
-    SELECT ?2, kind, name, iif(kind = 'python', 'copied', value) FROM tool_memory WHERE session_id = ?1 AND kind <> 'edits' ORDER BY rowid
-  `).run(from, to);
+    SELECT ?2, kind, name, iif(kind = 'python', 'copied', replace(value, ?3, ?4)) FROM tool_memory WHERE session_id = ?1 AND kind <> 'edits' ORDER BY rowid
+  `).run(from, to, renamed?.from ?? '', renamed?.to ?? '');
 }

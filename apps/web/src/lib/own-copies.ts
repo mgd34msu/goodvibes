@@ -103,7 +103,7 @@ const forgetOwn = (isForgotten: (key: string) => boolean): void => { for (const 
 alsoForgotten(forgetOwn);
 alsoForgotten((isForgotten) => { for (const key of storedIn(ASIDE)) if (isForgotten(key)) setAside(key, []); });
 
-/** Holds something else each time after somebody has signed out, or a computer has removed this device. */
+/** Holds something else each time after somebody has signed out. */
 const FORGOTTEN = 'gv_forgotten';
 const noteHeard = (): void => setOwnCopy(FORGOTTEN, safeGetLocalStorage(FORGOTTEN) ?? '');
 

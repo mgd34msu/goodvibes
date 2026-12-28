@@ -31,6 +31,24 @@ const MemoryRow = memo(function MemoryRow({ memory: m, onDelete }: {
   );
 });
 
+/** What lies in the folders for skills and is not used. */
+export interface LeftOutSkill { readonly path: string; readonly why: string }
+
+export function LeftOutSkills({ entries }: { readonly entries: readonly LeftOutSkill[] }) {
+  if (entries.length === 0) return null;
+  return (
+    <div>
+      <strong>Not used ({entries.length})</strong>
+      {entries.map(({ path, why }) => (
+        <div key={path} style={{ marginTop: 8, overflowWrap: 'anywhere' }}>
+          <code style={{ fontSize: 11 }}>{path}</code>
+          <div className="gv-muted" style={{ fontSize: 12 }}>{why}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export const MemoryRows = memo(function MemoryRows({ memories, onDelete }: {
   readonly memories: readonly MemoryItem[];
   readonly onDelete: (memory: MemoryItem) => void;

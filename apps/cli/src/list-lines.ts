@@ -2,7 +2,7 @@
 import { stateWords } from '@goodvibes/client-runtime';
 import { WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, type WatchedCheck, type WatchEnd } from '@goodvibes/client-runtime/check-words';
 import { tailscaleText, type TailscaleState } from '@goodvibes/client-runtime/tailscale';
-import { firstChars, hookText, SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedHook, type ScheduleList } from '@goodvibes/contracts';
+import { compareNames, firstChars, hookText, SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedHook, type ScheduleList } from '@goodvibes/contracts';
 import { sshSignInText } from '@goodvibes/contracts/ssh-runs';
 import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
 import { sanitizeDisplayText as clean, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -73,13 +73,18 @@ export interface ListedSkill extends InProject {
   readonly problem?: string | undefined;
 }
 
-/** `find`: the command that looks for new ones. */
-export const skillLines = (skills: readonly ListedSkill[], find: string): string =>
-  linesOf(skills, `There are no skills yet. \`${find}\` looks for them.`, (skill) => [
+export interface SkillList {
+  readonly skills: readonly ListedSkill[];
+  /** What lies in the folders for skills and is not used. Missing from a service up to 4.4.0. */
+  readonly leftOut?: ReadonlyArray<{ readonly path: string; readonly why: string }> | undefined;
+}
+
+export const skillLines = ({ skills, leftOut = [] }: SkillList): string =>
+  linesOf(skills, 'There are no skills yet. A skill is a folder with a file named SKILL.md.', (skill) => [
     `${skill.id} [${skill.reviewState ?? 'approved'}, ${skill.enabled === false ? 'off' : 'on'}]`,
     `${skill.name}: ${skill.description} (${skill.project ? 'this project' : 'all projects'})`,
     skill.problem ?? '',
-  ]);
+  ]) + (leftOut.length === 0 ? '' : `Not used:\n${linesOf(leftOut, '', ({ path, why }) => [path, why])}`);
 
 export const foundSkillsLine = (skills: readonly unknown[]): string => `Found ${skills.length} ${skills.length === 1 ? 'skill' : 'skills'}.\n`;
 
@@ -183,7 +188,7 @@ export const sshHostLines = (hosts: readonly ListedSshHost[]): string =>
 export interface ListedMachine { readonly id: string; readonly label: string; readonly online: boolean; readonly draining: boolean }
 
 export const machineLines = (machines: readonly ListedMachine[]): string =>
-  linesOf(machines, 'No machine shares the work yet.', ({ id, label, online, draining }) => [
+  linesOf([...machines].sort((one, other) => compareNames(one.label, other.label)), 'No machine shares the work yet.', ({ id, label, online, draining }) => [
     id, `${label}: ${online ? 'can be reached' : "can't be reached"}${draining ? ', takes no work from the others' : ''}`,
   ]);
 

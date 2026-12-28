@@ -37,7 +37,7 @@ export class HostNotPairedError extends Error {
   constructor(
     readonly host: NamedHost,
     message: string,
-    /** Set when it says itself that it removed this computer. Nothing of it may stay here then. */
+    /** Set when it says itself that it removed this computer. The key to it is of no use then. */
     readonly removal?: DeviceRemovedError | undefined,
   ) {
     super(message);
@@ -53,14 +53,9 @@ export const neverPaired = (host: NamedHost): HostNotPairedError =>
 export const noLongerPaired = (host: NamedHost): HostNotPairedError =>
   new HostNotPairedError(host, `${quoted(host)} no longer lets this computer in. It needs a new pairing code from there.`);
 
-/**
- * What is said when a host has removed this computer.
- * @param hasOtherWay this computer can still go to it over another connection, and keeps what was typed for its chats
- */
-export const removedBy = (host: Pick<SavedHost, 'label'>, hasOtherWay = false): string =>
-  `${quoted(host)} has removed this computer. ${hasOtherWay
-    ? 'There is another way to it, so what you typed there is kept.'
-    : 'What was kept here of its chats is deleted. To go there again, it needs a new pairing code from there.'}`;
+/** What is said when a host has removed this computer. */
+export const removedBy = (host: Pick<SavedHost, 'label'>): string =>
+  `${quoted(host)} has removed this computer. What you typed in its chats is kept. To go there again, it needs a new pairing code from there.`;
 
 /** The code in what was typed or pasted, which may be the whole link that the other computer shows. */
 export function readPairingCode(typed: string): { readonly code: string; readonly address?: string | undefined } {

@@ -39,6 +39,11 @@ export interface GitServersFor {
   readonly isOwn?: boolean | undefined;
   /** It also fetches files of Git LFS, from the server that the settings of the repository name for them or from these, whichever that is. */
   readonly filesAt?: readonly string[] | undefined;
+  /**
+   * A folder that it doesn't see. There a program of the person that sends or fetches files for Git LFS outside finds what the server has
+   * really said about a file, by the number at the end of the address that stands in for the real one.
+   */
+  readonly actionsAt?: string | undefined;
 }
 
 export interface GitServers {
@@ -269,7 +274,7 @@ export async function openGitServers(what: GitServersFor): Promise<GitServers> {
       port = await start();
       const pushes = mayPush();
       folder = makeWorkFolder();
-      access = new CommandAccess(found, pushes, what.isOwn);
+      access = new CommandAccess(found, pushes, what.isOwn, what.actionsAt);
       accesses.set(access.token, access);
     }
   } catch {

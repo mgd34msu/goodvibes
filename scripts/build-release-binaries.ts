@@ -8,7 +8,7 @@
  * off-thread WAL read worker, the deletion of old decisions, the check of long scripts for what is
  * never run, the reader of Claude Code's stored conversations, the readers of attached Office files and pictures, the
  * usage history, the reader of browser histories, the copies of databases for a backup, the look at who
- * holds a connection, the reader of checkout pages, the changes to files,
+ * holds a connection, the watch over what programs start on macOS, the reader of checkout pages, the changes to files,
  * the preparation of long scripts, the search in the code index and the builds of it, and the watch over a
  * start all run inside real OS Worker threads in compiled binaries — and
  * verifies every compiled executable actually embeds:
@@ -41,6 +41,7 @@ export const COMPILED_WORKER_ENTRYPOINTS = [
   'packages/browser-history/src/history-worker-entry.ts',
   'packages/secrets/src/backup-database-worker-entry.ts',
   'packages/sandbox/src/holder-worker-entry.ts',
+  'packages/sandbox/src/fork-worker-entry.ts',
   'modules/mod-payments/src/page-worker-entry.ts',
   'apps/daemon/src/start-watch-worker-entry.ts',
 ] as const;
@@ -63,6 +64,7 @@ export const EXPECTED_BUNDLED_WORKER_PATHS = [
   'packages/browser-history/src/history-worker-entry.js',
   'packages/secrets/src/backup-database-worker-entry.js',
   'packages/sandbox/src/holder-worker-entry.js',
+  'packages/sandbox/src/fork-worker-entry.js',
   'modules/mod-payments/src/page-worker-entry.js',
   'apps/daemon/src/start-watch-worker-entry.js',
 ] as const;

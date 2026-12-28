@@ -10,7 +10,7 @@ import {
 import { becomePerson, secretsOf, type AsPerson } from './git-as-person.ts';
 import { prepareContents, type ContentsFetch, type ContentsSource } from './git-contents.ts';
 import { isLfsFilter } from './command-filters.ts';
-import { explainHookName, inBytes, UNKNOWN_TO_GIT, type GitSettings } from './git-identity.ts';
+import { explainHookName, gitSettingsFiles, inBytes, UNKNOWN_TO_GIT, type GitSettings } from './git-identity.ts';
 import { lfsScript, LfsSandbox, type LfsPlaces } from './git-lfs.ts';
 import { JOINING, mergeScript } from './git-merges.ts';
 import { questionsAbout } from './git-questions.ts';
@@ -78,9 +78,8 @@ export interface GitFilterInput {
 }
 
 /** For Git LFS, when it is a filter of the person or of the computer: see `LfsSandbox`. */
-export interface ForLfs {
+export interface ForLfs extends Pick<LfsPlaces, 'shared' | 'addresses' | 'headCommit' | 'closed'> {
   readonly settings: Pick<GitSettings, 'lfsFilters' | 'withoutPrograms' | 'folders' | 'lfsStorage'>;
-  readonly shared: LfsPlaces['shared'];
 }
 
 export interface GitFilterPlan {
@@ -172,8 +171,10 @@ async function askForFilters({ cwd, env, signal }: Pick<GitFilterInput, 'cwd' | 
   const found = await find(...scope, '--show-scope');
   if (found) return found;
   // Git before 2.26 doesn't say whose it is. What neither the computer nor the person has set like that counts as the repository's.
-  const [all = [], ofComputer = [], ofPerson = []] = await Promise.all([find(...scope), find('--system'), find('--global')]);
-  return all.flatMap((entry) => [ofComputer.includes(entry) ? 'system' : ofPerson.includes(entry) ? 'global' : 'local', entry]);
+  // Asked for the person's settings, it reads only one of their two files.
+  const files = gitSettingsFiles(env['HOME'] || homedir()).filter((file) => existsSync(file));
+  const [all = [], ofComputer = [], ...ofPerson] = await Promise.all([find(...scope), find('--system'), ...files.map((file) => find('--file', file))]);
+  return all.flatMap((entry) => [ofComputer.includes(entry) ? 'system' : ofPerson.some((entries) => entries?.includes(entry)) ? 'global' : 'local', entry]);
 }
 
 /** Git LFS packages of several systems put their filter into the settings of the computer, so those count too. */
@@ -242,6 +243,8 @@ interface FilterProgram {
   /** The command with the place of its program written out, for the sandbox shows the program only there. */
   readonly command: string;
   readonly shown: readonly string[];
+  /** Where the program was found, which can be a link to it. */
+  readonly found?: string | undefined;
   /** The program was named and is nowhere on this computer. */
   readonly missing?: string | undefined;
 }
@@ -267,14 +270,14 @@ function locateProgram(command: string, path: string | undefined): FilterProgram
   if (word.includes('/') && !isAbsolute(word)) return { command, shown: [] };
   const program = isAbsolute(word) ? (existsSync(word) ? word : null) : find(word);
   if (!program) return { command, shown: [], missing: word };
-  if (/^\/(?:usr|bin|sbin|opt|nix\/store)\//.test(program)) return { command, shown: [] };
+  if (/^\/(?:usr|bin|sbin|opt|nix\/store)\//.test(program)) return { command, shown: [], found: program };
   const real = realpathSync(program);
-  if (!isProgramFile(real)) return { command, shown: [] };
+  if (!isProgramFile(real)) return { command, shown: [], found: program };
   for (const candidate of [program, real]) {
     const environment = pythonEnvironment(candidate);
-    if (environment) return { command: `${quote(candidate)}${rest}`, shown: [environment] };
+    if (environment) return { command: `${quote(candidate)}${rest}`, shown: [environment], found: program };
   }
-  return { command: `${quote(real)}${rest}`, shown: [real] };
+  return { command: `${quote(real)}${rest}`, shown: [real], found: program };
 }
 
 /** A script that starts the filter in the sandbox. */
@@ -379,8 +382,8 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
       lfs = new LfsSandbox(place, {
         worktree: worktree ?? commonDir, gitDir: input.worktree === undefined ? gitDir : commonDir, commonDir, common, settings: forLfs.settings, before: input.env,
         relay: { folder: made.folder, pipes: join(made.folder, 'pipes') },
-        programs: () => [...lfsFilters.values(), ...lfsOfSystem].flatMap((program) => locateProgram(program, input.env['PATH']).shown),
-        shared: forLfs.shared,
+        programs: () => [...new Set([...lfsFilters.values(), ...lfsOfSystem])].map((text) => ({ ...locateProgram(text, input.env['PATH']), text })),
+        shared: forLfs.shared, addresses: forLfs.addresses, headCommit: forLfs.headCommit, closed: forLfs.closed,
       });
     }
     const begun = (pid: number, id?: string): void => {
@@ -467,7 +470,7 @@ async function planFilters(input: GitFilterInput): Promise<PlannedFilters> {
     ownFolder ??= await PrivateFolder.make('git-filters');
     // As with the relay.
     return (before ??= `${becomePerson(one, env, ownFolder.path)}
-export GIT_CONFIG_PARAMETERS=${quote(settingsForPerson(input.safetyFlags, ''))} GIT_NO_LAZY_FETCH=1
+export GIT_CONFIG_PARAMETERS=${quote(settingsForPerson(input.safetyFlags, '', one))} GIT_NO_LAZY_FETCH=1
 export GIT_DIR=${quote(input.worktree === undefined ? gitDir : commonDir)} GIT_COMMON_DIR=${quote(makeCommonFolder(ownFolder, commonDir, input.settingsOutside?.() ?? []))}
 export GIT_WORK_TREE=${quote(worktree)}
 `);

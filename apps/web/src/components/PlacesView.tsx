@@ -48,7 +48,7 @@ const TAB_CALLS: PageCalls<PlacesTab> = {
   infra: 'tailscale.status',
 };
 
-const NO_CONNECTIONS: AppConnections = { poolEnvironments: [], others: [] };
+const NO_CONNECTIONS: AppConnections = { machines: [], others: [] };
 
 export function PlacesView({ client, state, activeProjectId, activeCwd, initialTab, phoneExecutor, connections = NO_CONNECTIONS, onNotify }: {
   readonly client: GoodVibesClient | null;

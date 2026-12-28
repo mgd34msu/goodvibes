@@ -9,7 +9,7 @@ test('an address over SSH that leads back to this computer with the own account 
   try {
     const own = String(process.getuid?.());
     const behind = (host: string, isByOther = false, uid = own): Promise<string | undefined> =>
-      folderBehind(folder, { host, port: '22', isByOther, user: 'person', keyNames: [host], keyFiles: [] }, async ([program]) => (program === 'id' ? `${uid}\n` : ''));
+      folderBehind(folder, { host, port: '22', isByOther, user: 'person', known: { names: [host], files: [], tokens: {} } }, async ([program]) => (program === 'id' ? `${uid}\n` : ''));
 
     expect(await behind('127.0.0.1')).toBe(folder);
     expect(await behind('::1')).toBe(folder);

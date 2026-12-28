@@ -406,7 +406,7 @@ export function OpenedPluginPanels({ plugins, client, onRequestDangerAction }: {
   if (panel) opened.current.add(openKey);
   const route = client?.getActiveRoute?.();
   return [...opened.current].filter((key) => key === openKey || !panels || panels.some((one) => panelKeyOf(one) === key)).map((key) => (
-    <Tab key={key} id={key} shown={panel && openKey}>
+    <Tab key={key} id={key} title={panels?.find((one) => panelKeyOf(one) === key)?.title} shown={panel && openKey}>
       {panel && (
         <PluginPanelRenderer
           panel={panel}

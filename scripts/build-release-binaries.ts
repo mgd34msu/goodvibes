@@ -7,7 +7,7 @@
  * entrypoints so QuickJS-WASM plugins, QuickJS-WASM codemode, the SQLite
  * off-thread WAL read worker, the deletion of old decisions, the check of long scripts for what is
  * never run, the reader of Claude Code's stored conversations, the readers of attached Office files and pictures, the
- * usage history, the copies of databases for a backup, the look at who
+ * usage history, the reader of browser histories, the copies of databases for a backup, the look at who
  * holds a connection, the reader of checkout pages, the changes to files,
  * the preparation of long scripts, the search in the code index and the builds of it, and the watch over a
  * start all run inside real OS Worker threads in compiled binaries — and
@@ -38,6 +38,7 @@ export const COMPILED_WORKER_ENTRYPOINTS = [
   'packages/documents/src/office-text-worker-entry.ts',
   'packages/documents/src/media-worker-entry.ts',
   'packages/usage-history/src/usage-worker-entry.ts',
+  'packages/browser-history/src/history-worker-entry.ts',
   'packages/secrets/src/backup-database-worker-entry.ts',
   'packages/sandbox/src/holder-worker-entry.ts',
   'modules/mod-payments/src/page-worker-entry.ts',
@@ -59,6 +60,7 @@ export const EXPECTED_BUNDLED_WORKER_PATHS = [
   'packages/documents/src/office-text-worker-entry.js',
   'packages/documents/src/media-worker-entry.js',
   'packages/usage-history/src/usage-worker-entry.js',
+  'packages/browser-history/src/history-worker-entry.js',
   'packages/secrets/src/backup-database-worker-entry.js',
   'packages/sandbox/src/holder-worker-entry.js',
   'modules/mod-payments/src/page-worker-entry.js',

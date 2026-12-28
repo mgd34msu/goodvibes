@@ -15,6 +15,7 @@ import {
   resolveKitTokens,
   scrollCountText,
   searchRow,
+  titleRoom,
   wrapLines,
   type KitHint,
   type KitRow,
@@ -198,7 +199,9 @@ function openedParts(screen: MailScreen, opened: OpenedMail, { cols, rows }: Dra
   const layout = computeModalFrameLayout(cols, rows, { hints: openedHints(screen, opened, { cols, rows }), height: fitModalPresetHeight(rows, 'tall'), center: true });
   const { mail, shownFile, isLoading } = opened;
   const body = layout.bottom - layout.top + 1;
+  const subject = oneLine(mail.subject);
   const head = shownFile ? [] : [
+    ...(clipText(subject, titleRoom(layout)) === subject ? [] : firstLines(`Subject: ${subject}`, layout.innerWidth, 8)),
     ...addressLines(mail, layout.innerWidth).lines,
     ...wrapLines(new Date(mail.receivedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }), layout.innerWidth),
     ...mailRemarks(mail).flatMap((remark) => firstLines(oneLine(remark), layout.innerWidth, 8)),

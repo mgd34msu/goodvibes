@@ -11,6 +11,14 @@ export interface SavedRule {
   readonly covers?: string | undefined;
   /** The address of the only SSH host it counts for. `covers` has what the person calls it. */
   readonly host?: string | undefined;
+  /** That it never counts, or only at High, and why, in whole sentences. */
+  readonly remark?: string | undefined;
+}
+
+/** What the service answers when a rule was saved. */
+export interface SavedRules<T extends SavedRule> {
+  readonly rules: T[];
+  readonly saved?: T | undefined;
 }
 
 /** What an app knows of projects and chats, to call them by their names. */
@@ -42,6 +50,9 @@ function placeOf({ scope, workspaceRoot, sessionId, host }: SavedRule, known: Kn
   if (chat) return `in the chat "${chat}"`;
   return host !== undefined && scope === 'always' ? 'in every project' : RULE_SCOPES[scope] ?? scope;
 }
+
+/** Said once a rule is saved. */
+export const savedRuleNotice = ({ saved }: SavedRules<SavedRule>): string => ['Saved the rule.', saved?.remark].filter(Boolean).join(' ');
 
 /** Which uses of the tool the rule is about, and where it counts. */
 export function ruleLine(rule: SavedRule, known: KnownPlaces): string {

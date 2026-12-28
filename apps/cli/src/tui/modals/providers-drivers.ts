@@ -1148,8 +1148,8 @@ export function buildPermissionsModal(input: {
   const rows: KitRow[] =
     input.tab === 'rules'
       ? input.rules.map((r, idx) => ({
-          mark: r.action === 'allow' ? '●' : '✕',
-          markFg: r.action === 'allow' ? tokens.success : tokens.error,
+          mark: r.remark ? '!' : r.action === 'allow' ? '●' : '✕',
+          markFg: r.remark ? tokens.warning : r.action === 'allow' ? tokens.success : tokens.error,
           label: r.toolName,
           desc: ruleLine(r, input.known),
           right: r.action === 'allow' ? 'allow' : 'refuse',
@@ -1246,6 +1246,7 @@ export function buildPermissionsModal(input: {
         lines.push(
           { text: r.toolName, style: { fg: tokens.text, bold: true } },
           { text: `${r.action === 'allow' ? 'Allow' : 'Refuse'}: ${ruleLine(r, input.known)}`, style: { fg: r.action === 'allow' ? tokens.success : tokens.error } },
+          ...(r.remark ? [{ text: '' }, { text: r.remark, style: { fg: tokens.warning } }] : []),
           { text: '' },
           { text: 'Press d to remove this rule. Without it, the autonomy level decides.', style: { fg: tokens.textFaint } },
         );
@@ -1304,7 +1305,7 @@ export function buildPermissionsModal(input: {
       const never = input.tab === 'never-run' ? input.neverRun[clamped] : undefined;
       const read = input.tab === 'exposure' ? input.exposures[clamped] : undefined;
       drawNarrowList(frame, rows, curTop, {
-        text: rule ? `${rule.toolName}: ${ruleLine(rule, input.known)}`
+        text: rule ? [`${rule.toolName}: ${ruleLine(rule, input.known)}`, rule.remark].filter(Boolean).join('. ')
           : never ? [never.pattern, nameOfNeverRun(never)].filter(Boolean).join(' · ')
           : read ? `${whatAndWhen(read)} · ${read.origin}` : '',
         style: { fg: tokens.textMuted },

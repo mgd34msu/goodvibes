@@ -196,3 +196,4 @@ export { keptAnswerFor, type KeptAnswer } from './kept-answers.ts';
 export { PolicyGate } from './policy-gate.ts';
 export { isRelativePath } from './remembered-rules.ts';
 export { runsOnAnotherMachine } from './policy-gate-eval.ts';
+export { remarkOnRule } from './rule-remarks.ts';

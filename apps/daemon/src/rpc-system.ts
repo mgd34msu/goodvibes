@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -33,7 +34,7 @@ import {
 import { assertProviderDriverCompatible, type DriverSession } from '@goodvibes/driver-core';
 import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import { validateRelayUrl } from './opt-in-ports.ts';
-import { findLocalCalibrationRecord, gateRegistry, isRelativePath, platformDecisionRegistry } from '@goodvibes/policy';
+import { findLocalCalibrationRecord, gateRegistry, isRelativePath, platformDecisionRegistry, remarkOnRule, type RememberedRule } from '@goodvibes/policy';
 import { redactValue } from '@goodvibes/redaction';
 import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE } from '@goodvibes/sandbox';
 import {
@@ -220,6 +221,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     policy,
     engine,
     registry,
+    tools,
     nativeDriver,
     fleet,
     exposure,
@@ -457,6 +459,17 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     },
   });
 
+  /** The rules, and with each that never counts, or only at High, the reason. */
+  const rulesWithRemarks = async (): Promise<Array<RememberedRule & { readonly remark?: string }>> => {
+    const kinds = new Map(tools.list().map(({ name, riskClass }) => [name.toLowerCase(), riskClass]));
+    const rules: Array<RememberedRule & { readonly remark?: string }> = [];
+    for (const rule of policy.listRules()) {
+      const remark = await remarkOnRule(rule, kinds.get(rule.toolName.trim().toLowerCase()));
+      rules.push(remark === undefined ? rule : { ...rule, remark });
+    }
+    return rules;
+  };
+
   ctx.registerRpc({
     method: 'permissions.rules.list',
     riskClass: 'admin',
@@ -464,7 +477,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const caller = requestPrincipalStorage.getStore();
-      const rules = policy.listRules();
+      const rules = await rulesWithRemarks();
       return { rules: isRestrictedDevicePrincipal(caller) ? withoutSecretsAndIdentity(rules) : rules };
     },
   });
@@ -495,7 +508,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (isRelativeAllow && !workspaceRoot) {
         throw new Error('This rule needs the full path of the folder, because it doesn\'t belong to one project.');
       }
+      const id = `rule_${randomUUID()}`;
       const isKept = policy.remember({
+        id,
         scope: p.scope,
         toolName: p.toolName,
         action: p.action,
@@ -510,7 +525,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (!isKept) {
         throw new Error('This can\'t be allowed: it covers the whole project, your home folder or the system, or has a * or ? in it. Name one folder, such as src/.');
       }
-      return { rules: policy.listRules() };
+      const rules = await rulesWithRemarks();
+      return { rules, saved: rules.find((rule) => rule.id === id) };
     },
   });
 

@@ -5,6 +5,7 @@ import {
   programState,
   projectPlace,
   ruleLine,
+  savedRuleNotice,
   SPEECH_WORDS,
   speechServiceName,
   storeKeys,
@@ -12,6 +13,7 @@ import {
   type ClientRuntimeState,
   type GoodVibesClient,
   type ModelLists,
+  type SavedRules,
   type SpeechService,
 } from '@goodvibes/client-runtime';
 import {
@@ -1021,7 +1023,7 @@ export function SettingsModal(props: {
                         }
                         const emptied = emptiedSince();
                         try {
-                          const res = await callWithStepUp<{ rules: PolicyRuleEntry[] }>('permissions.rules.add', {
+                          const res = await callWithStepUp<SavedRules<PolicyRuleEntry>>('permissions.rules.add', {
                             scope: ruleScope,
                             toolName: ruleTool.trim(),
                             action: ruleAction,
@@ -1035,7 +1037,7 @@ export function SettingsModal(props: {
                           noteReading('rules');
                           setRuleCmdPrefix(emptied(ruleCmdPrefix));
                           setRulePathPrefix(emptied(rulePathPrefix));
-                          onNotify('Saved the rule.', 'success');
+                          onNotify(savedRuleNotice(res), res.saved?.remark ? 'info' : 'success');
                         } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                       }}
                     >
@@ -1050,6 +1052,7 @@ export function SettingsModal(props: {
                       <div key={r.id} className="gv-row-between" data-row={r.id} style={{ fontSize: 12 }}>
                         <span style={LONG_TEXT}>
                           {r.action === 'deny' ? 'Refuse' : 'Allow'} <code>{r.toolName}</code>: {ruleLine(r, state)}
+                          {r.remark && <span className="gv-muted" style={{ display: 'block' }}>{r.remark}</span>}
                         </span>
                         <button
                           type="button"

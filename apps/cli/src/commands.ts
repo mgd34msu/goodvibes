@@ -1404,7 +1404,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const res = await ctx.client.call<{ rules: Array<SavedRule & { readonly id: string; readonly toolName: string; readonly action: string }> }>('permissions.rules.list', {});
         if (res.rules.length === 0) { ctx.write('There are no rules yet.\n'); return; }
         for (const r of res.rules) {
-          ctx.write(`  ${sanitizeDisplayText(r.id)}  ${sanitizeDisplayText(r.action).padEnd(5)} ${sanitizeDisplayText(r.toolName)}: ${sanitizeDisplayText(ruleLine(r, ctx.client.getState()))}\n`);
+          ctx.write(`  ${sanitizeDisplayText(r.id)}  ${sanitizeDisplayText(r.action).padEnd(5)} ${sanitizeDisplayText(r.toolName)}: ${sanitizeDisplayText([ruleLine(r, ctx.client.getState()), r.remark].filter(Boolean).join('. '))}\n`);
         }
       },
     }),

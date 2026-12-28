@@ -762,11 +762,16 @@ export async function actRefInternalImpl(
         if (rawPressVal === 'focused') {
           // A key event made by a script is ignored by the browser itself: only a real one sends a form or moves on.
           const event = keyPressEvent(key);
-          /** Which page this is, and how many key presses it has had. Another answer than before says that the key has arrived. */
+          /** Which page or frame the control is in, and how many key presses that has had. Another answer than before says that the key has arrived. */
           const heard = async (): Promise<string | undefined> => {
             const { evalRes } = await host.evaluateInIsolatedWorld(
               cdp,
-              `performance.eventCounts ? performance.timeOrigin + ':' + performance.eventCounts.get('keydown') : undefined`,
+              `(() => {
+                ${FIND_ELEMENT_DEEP_HELPER}
+                const el = findEl(${JSON.stringify(rawTargetSelector)});
+                const { performance: its } = (el && el.ownerDocument.defaultView) || window;
+                return its.eventCounts ? [Boolean(el), its.timeOrigin, its.eventCounts.get('keydown')].join(':') : undefined;
+              })()`,
               { ...frame, isHeard: true },
             );
             const count = (evalRes['result'] as { value?: unknown } | undefined)?.value;

@@ -937,7 +937,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.readWorker !== null && !this.closed;
   }
 
-  /** Whether one of the threads that read has started. Each starts with the first request for it. */
+  /** Starts the thread that reads chats for the apps, so that the first one to open doesn't wait for it. */
+  startReading(): void {
+    this.readWorker?.start();
+  }
+
+  /** Whether one of the threads that read has started. */
   isReadWorkerRunning(): boolean {
     return !this.closed && [this.readWorker, this.longWorker, this.moduleWorker].some((worker) => worker?.isRunning() === true);
   }

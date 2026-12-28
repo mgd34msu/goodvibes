@@ -2846,7 +2846,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /** Also those that are gone, with why. */
   listAllCheckpoints(sessionId: string): Array<{ readonly checkpoint: CheckpointRecord; readonly gone: 'cleared' | 'broken' | undefined }> {
-    return this.db.query<treeDurable.RawCheckpointRowWithGroup, [string]>('SELECT * FROM checkpoints WHERE session_id = ? ORDER BY created_at DESC')
+    return this.db.query<treeDurable.RawCheckpointRowWithGroup, [string]>('SELECT * FROM checkpoints WHERE session_id = ? ORDER BY created_at DESC, rowid DESC')
       .all(sessionId).map((row) => ({ checkpoint: treeDurable.rowToCheckpointWithGroup(row), gone: row.gone ?? undefined }));
   }
 

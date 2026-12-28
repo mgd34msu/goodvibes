@@ -13,7 +13,7 @@ const START_BYTES = 150 * 1024;
 const END_BYTES = 100 * 1024;
 
 const KINDS: ReadonlySet<unknown> = new Set(['toolCall', 'userShell', 'subagent', 'webSearch', 'commandExecution', 'tool']);
-const SHELLS: ReadonlySet<string> = new Set(['bash', 'shell', 'powershell', 'monitor']);
+export const SHELLS: ReadonlySet<string> = new Set(['bash', 'shell', 'powershell', 'monitor']);
 const PLANS: ReadonlySet<string> = new Set(['write_todos', 'update_plan', 'TodoWrite']);
 const FAILED: ReadonlySet<unknown> = new Set(['failed', 'rejected', 'timedOut', 'declined', 'error']);
 const STOPPED: ReadonlySet<unknown> = new Set(['cancelled', 'interrupted']);
@@ -28,7 +28,8 @@ export const isPlan = (toolName: string): boolean => PLANS.has(toolName);
 /** The beginning of a text that can be very long. */
 const oneLine = (text: string): string => firstChars(firstChars(text.trimStart(), 8 * MAX_LINE_CHARS).replace(/\s+/g, ' ').trim(), MAX_LINE_CHARS);
 
-function parsed(text: string): Json {
+/** Nothing for a text that is no JSON. */
+export function parsed(text: string): Json {
   try {
     return record(JSON.parse(text));
   } catch {

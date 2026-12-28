@@ -5,8 +5,10 @@
  * started and a transcript. A helper counts as at work until these files prove that it is not.
  */
 import { closeSync, fstatSync, readFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { AcpHelper, AcpUnseenWork } from '@goodvibes/driver-acp';
+import { GrowingRecord, type RanCommand } from '@goodvibes/driver-core';
 import { Pace, type HeldFolder } from '@goodvibes/sandbox';
 import { findOwnFolder, openFileIn, readEnd } from './own-folder.ts';
 import type { AntigravityProfilePaths } from './profile.ts';
@@ -93,11 +95,19 @@ interface TranscriptLine {
   readonly at: number;
   readonly text: string | undefined;
   readonly model: string | undefined;
-  readonly calls: ReadonlyArray<{ readonly name: string }>;
+  readonly calls: ReadonlyArray<{ readonly name: string; readonly input: Json }>;
 }
 
 /** The lines that say something but answer no tool call. */
 const NO_RESULT: ReadonlySet<string> = new Set(['PLANNER_RESPONSE', 'SYSTEM_MESSAGE', 'USER_INPUT', 'CHECKPOINT', 'ERROR_MESSAGE']);
+
+/** What the lines say of a command that goes on in the background. */
+const wentOn = (text: string): string | undefined => /^Tool is running as a background task with task id: (\S+)$/mu.exec(text)?.[1];
+const cancelledTasks = (text: string): readonly string[] => [...text.matchAll(/^Task "([^"]+)" cancelled\.\s*$/gmu)].map(([, id]) => id!);
+/** With the text that says how each has ended. */
+const finishedTasks = (text: string): ReadonlyArray<readonly [id: string, result: string]> =>
+  [...text.matchAll(/\bTask id "([^"]+)" finished with result:/gu)].map(({ index, 1: id }) => [id!, text.slice(index)]);
+const hasGoneWell = (result: string): boolean => /^Command exited with code (-?\d+)\.$/mu.exec(result)?.[1] === '0';
 
 interface Transcript {
   readonly bytes: number;
@@ -108,6 +118,8 @@ interface Started {
   readonly id: string;
   readonly role: string;
   readonly isKilled: boolean;
+  /** Where it works. */
+  readonly folder: string | undefined;
 }
 
 /** What the swarm's list says of a worker: parked ones wait to be woken and hold nobody up. */
@@ -116,6 +128,9 @@ type WorkerState = 'working' | 'parked' | 'ended';
 /** The files of one agent. Messages never change once they are written, so each is read once. */
 class AgentFiles {
   private readonly messages = new Map<string, Message>();
+  private readonly record = new GrowingRecord();
+  private readonly commands = new RanCommands();
+  private reading: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly paths: Paths, readonly id: string) {}
 
@@ -176,7 +191,7 @@ class AgentFiles {
         const json = AGENT_ID.test(id) ? readJsonIn(folder, name) : undefined;
         if (json && (json['conversationId'] === undefined || json['conversationId'] === id)) {
           const role = words(asRecord(json['subagentDescriptor'])?.['role']).trim();
-          found.push({ id, role, isKilled: json['state'] === 'SUBAGENT_STATE_KILLED' });
+          found.push({ id, role, isKilled: json['state'] === 'SUBAGENT_STATE_KILLED', folder: firstFolder(json['workspaceUris']) });
         }
         if (pace.isDue()) await pace.rest();
       }
@@ -215,6 +230,79 @@ class AgentFiles {
       }
     }) ?? { bytes: 0, lines: [] };
   }
+
+  /** The commands that have ended since the last time, and those that have no result yet. `folder`: where they run. */
+  ran(folder: string | undefined, since: number): Promise<readonly RanCommand[]> {
+    const read = this.reading.then(async () => {
+      await this.within('logs', async (logs) => {
+        // The other one cuts off what is long.
+        const fd = openFileIn(logs, 'transcript_full.jsonl');
+        if (fd === undefined) return;
+        try {
+          await this.record.read(fd, (line) => { for (const said of toTranscriptLine(line.toString('utf8'))) this.commands.take(said); });
+        } finally {
+          closeSync(fd);
+        }
+      });
+      return this.commands.taken()
+        .filter(({ startedAt }) => !(startedAt < since))
+        .map((command) => ({
+          ...command,
+          startedAt: command.startedAt || since,
+          folder: folder === undefined ? command.folder : resolve(folder, command.folder ?? '.'),
+        }));
+    });
+    this.reading = read.catch(() => {});
+    return read;
+  }
+}
+
+function firstFolder(uris: unknown): string | undefined {
+  try {
+    return Array.isArray(uris) ? fileURLToPath(words(uris[0])) : undefined;
+  } catch {
+    // Not a folder of this computer.
+    return undefined;
+  }
+}
+
+/** The commands that an agent has run, by its transcript, see `openWork`. */
+class RanCommands {
+  private awaited: Array<RanCommand | undefined> = [];
+  private readonly inBackground = new Map<string, RanCommand>();
+  private ended: RanCommand[] = [];
+
+  take({ type, status, at, text = '', calls }: TranscriptLine): void {
+    if (type === 'PLANNER_RESPONSE') {
+      // Those before it that got no result were cut off.
+      this.ended.push(...this.awaited.filter((command) => command !== undefined));
+      this.awaited = calls.map(({ name, input }) => {
+        const line = name === 'run_command' ? words(input['CommandLine']) : '';
+        return line.trim() ? { text: line, folder: words(input['Cwd']) || undefined, startedAt: at, isDone: false } : undefined;
+      });
+      return;
+    }
+    for (const id of cancelledTasks(text)) this.endTask(id, false);
+    for (const [id, result] of finishedTasks(text)) this.endTask(id, hasGoneWell(result));
+    if (NO_RESULT.has(type)) return;
+    const command = this.awaited.shift();
+    if (!command) return;
+    const task = wentOn(text);
+    if (task) this.inBackground.set(task, command);
+    else this.ended.push({ ...command, isDone: !isRunning(status) && hasGoneWell(text) });
+  }
+
+  /** Gives each that has ended once, and one that still runs every time. */
+  taken(): readonly RanCommand[] {
+    const { ended } = this;
+    this.ended = [];
+    return [...ended, ...this.awaited.filter((command) => command !== undefined), ...this.inBackground.values()];
+  }
+
+  private endTask(id: string, isDone: boolean): void {
+    const command = this.inBackground.get(id);
+    if (command && this.inBackground.delete(id)) this.ended.push({ ...command, isDone });
+  }
 }
 
 function toTranscriptLine(line: string): readonly TranscriptLine[] {
@@ -234,7 +322,7 @@ function toTranscriptLine(line: string): readonly TranscriptLine[] {
     at: Date.parse(words(at)),
     text: typeof content === 'string' ? content : undefined,
     model: words(model) || undefined,
-    calls: (Array.isArray(calls) ? calls : []).map((call) => ({ name: words(asRecord(call)?.['name']) })),
+    calls: (Array.isArray(calls) ? calls : []).map(asRecord).map((call) => ({ name: words(call?.['name']), input: asRecord(call?.['args']) ?? {} })),
   }];
 }
 
@@ -253,13 +341,13 @@ function openWork(lines: readonly TranscriptLine[], startedAt: number): { readon
       awaited = calls.map(({ name }) => ({ name, at }));
       continue;
     }
-    for (const [, id] of text.matchAll(/^Task "([^"]+)" cancelled\.\s*$/gmu)) tasks.delete(id!);
-    for (const [, id] of text.matchAll(/\bTask id "([^"]+)" finished with result:/gu)) tasks.delete(id!);
+    for (const id of cancelledTasks(text)) tasks.delete(id);
+    for (const [id] of finishedTasks(text)) tasks.delete(id);
     if (NO_RESULT.has(type)) continue;
     const call = awaited.shift();
     // A command from before this `agy` was started has ended with the one before.
     if (call?.name !== 'run_command' || call.at < startedAt) continue;
-    const task = /^Tool is running as a background task with task id: (\S+)$/mu.exec(text)?.[1];
+    const task = wentOn(text);
     if (task) tasks.add(task);
     else if (isRunning(status)) runningCommands += 1;
   }
@@ -274,6 +362,8 @@ export class AntigravityHelpers {
   private readonly agents = new Map<string, AgentFiles>();
   /** The call each helper was started by. It never changes. */
   private readonly startedBy = new Map<string, string>();
+  /** What was run before this `agy` was told of then. Times are written to the second. */
+  private readonly begunAt = Math.floor(Date.now() / 1_000) * 1_000;
 
   constructor(private readonly paths: Paths) {}
 
@@ -296,7 +386,7 @@ export class AntigravityHelpers {
   async helpers(sessionId: string, calls: ReadonlySet<string>): Promise<readonly AcpHelper[]> {
     const session = this.agent(sessionId);
     const [started, workers] = await Promise.all([session.started(), session.workers()]);
-    const byCall = new Map<string, Array<{ role: string; isWorking: boolean; report: string }>>();
+    const byCall = new Map<string, Array<Started & { readonly isWorking: boolean; readonly report: string }>>();
     await Promise.all(started.map(async (helper) => {
       const callId = await this.callOf(helper.id, sessionId);
       if (!callId) return;
@@ -304,7 +394,7 @@ export class AntigravityHelpers {
       if (!isWorking && !calls.has(callId)) return;
       const reports = (await session.readableInbox()).filter((m) => m.from === helper.id);
       const group = byCall.get(callId) ?? [];
-      group.push({ role: helper.role, isWorking, report: reports.sort((a, b) => a.at - b.at).at(-1)?.text.trim() ?? '' });
+      group.push({ ...helper, isWorking, report: reports.sort((a, b) => a.at - b.at).at(-1)?.text.trim() ?? '' });
       byCall.set(callId, group);
     }));
     return [...byCall].map(([callId, group]) => {
@@ -314,8 +404,19 @@ export class AntigravityHelpers {
         title: group.map(({ role }) => role).filter(Boolean).join(', '),
         isWorking: group.some(({ isWorking }) => isWorking),
         report: reports.map(({ role, report }) => (reports.length > 1 && role ? `${role}: ${report}` : report)).join('\n\n') || undefined,
+        readRan: () => this.ranBy(group),
       };
     });
+  }
+
+  /** What these helpers and those they have started have run since the last time. */
+  private async ranBy(helpers: readonly Started[], depth = 1): Promise<readonly RanCommand[]> {
+    const found = await Promise.all(helpers.map(async ({ id, folder }) => {
+      const own = this.agent(id);
+      const below = depth < MAX_DEPTH ? await own.started().catch(() => []) : [];
+      return [await own.ran(folder, this.begunAt).catch(() => []), await this.ranBy(below, depth + 1)];
+    }));
+    return found.flat(2);
   }
 
   /** `line` holds the agents above the helper, the conversation first. */

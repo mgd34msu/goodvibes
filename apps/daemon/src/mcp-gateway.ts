@@ -7,7 +7,6 @@ import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { readJsonBytes } from '@goodvibes/sandbox';
 import {
-  assertNoUnconsumedSecretRefs,
   mcpFiles,
   parseToolInput,
   toolFailureText,
@@ -556,12 +555,6 @@ export class McpUpstreamGateway {
       if (!requestedName) {
         return jsonRpcError(id, -32602, 'tools/call requires a non-empty string "name"');
       }
-      // Block unconsumed one-use `secret-ref:` handles from ever crossing to upstream MCP servers
-      try {
-        assertNoUnconsumedSecretRefs(argsObj, `MCP gateway tool "${record.serverName}/${requestedName}"`);
-      } catch (err) {
-        return jsonRpcError(id, -32602, err instanceof Error ? err.message : String(err));
-      }
 
       const registeredName = toolNames.find(
         (n) => n === requestedName || readToolNameSuffix(n, record.serverName) === requestedName,
@@ -619,11 +612,6 @@ export class McpUpstreamGateway {
         }
         effectiveArgs = gate.updatedInput ?? argsObj;
         isolateNetwork = gate.isolateNetwork === true;
-      }
-      try {
-        assertNoUnconsumedSecretRefs(effectiveArgs, `MCP gateway tool "${record.serverName}/${requestedName}"`);
-      } catch (err) {
-        return jsonRpcError(id, -32602, err instanceof Error ? err.message : String(err));
       }
       const parsedArgs = parseToolInput(tool.inputSchema, effectiveArgs);
       if (!parsedArgs.success) {
@@ -1102,13 +1090,6 @@ export class McpUpstreamGateway {
           Response.json({ ok: false, code: 'FORBIDDEN', message: `This page may not be shown: ${decision.reason}` }, { status: 403 }),
         );
       }
-    }
-    try {
-      assertNoUnconsumedSecretRefs({ uri: effectiveUri }, `MCP App HTML resource "${serverName}"`);
-    } catch (err) {
-      return helpers.withCors(
-        Response.json({ ok: false, code: 'INVALID_PARAMS', message: err instanceof Error ? err.message : String(err) }, { status: 400 }),
-      );
     }
 
     const readOut = await readMcpResource({ client: resourcesOf(this.daemon, serverName, req.signal), uri: effectiveUri });

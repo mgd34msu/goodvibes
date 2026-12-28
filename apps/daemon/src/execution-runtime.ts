@@ -20,8 +20,8 @@ import { sessionFolder } from '@goodvibes/sandbox';
 import {
   createPythonPtcTool,
   createRequestUserSecretTool,
-  OneUseSecretRefStore,
   PythonPtcKernelManager,
+  SecretPrompts,
 } from '@goodvibes/tools-core';
 import {
   cleanupSessionManagedWorktrees,
@@ -49,7 +49,7 @@ import { checkpointsMadeWith, keepInSession, sayWithoutCheckpoint } from './safe
 // ---------------------------------------------------------------------------
 // Core Execution Runtime Services & Reserved HTTP Route Guard
 // (Multi-Repo Workspaces, Durable Suspension/PTC/Trees, ACP/CredPool,
-//  MCP Gateway/Apps/OneUseSecretRef, External Protocols)
+//  MCP Gateway/Apps, Secret Prompts, External Protocols)
 // ---------------------------------------------------------------------------
 
 const EXECUTION_RESERVED_EXACT_PATHS = new Set<string>([
@@ -106,7 +106,7 @@ export interface SessionWorkspaceResolution {
 
 export interface DaemonExecutionRuntime {
   readonly acpRegistry: DynamicAcpRegistry;
-  readonly secretRefStore: OneUseSecretRefStore;
+  readonly secretPrompts: SecretPrompts;
   readonly pythonPtc: PythonPtcKernelManager;
   readonly mcpGateway: McpUpstreamGateway;
   readonly getAllSecretValues: () => readonly string[];
@@ -201,7 +201,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
   };
   syncAcpRegistryFromSink();
 
-  const secretRefStore = new OneUseSecretRefStore({
+  const secretPrompts = new SecretPrompts({
     clock: daemon.clockNow,
     onPromptRequested: (prompt) => {
       if (daemon.live.daemonStopped || daemon.sink.isClosed()) return;
@@ -404,7 +404,10 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     if (gitRepos.length === 0) return [];
     const turnNumber = daemon.sink.nextCheckpointNumber(sessionId);
     const clearUp = async (folder: string): Promise<void> => {
-      const { brokenRefs } = await pruneHiddenCheckpoints(folder, { requireOsContainment: requireOs });
+      const { brokenRefs } = await pruneHiddenCheckpoints(folder, {
+        requireOsContainment: requireOs,
+        whenMade: (refNames) => (daemon.sink.isClosed() ? [] : daemon.sink.checkpointsNamed(refNames)),
+      });
       if (brokenRefs.length > 0 && !daemon.live.daemonStopped && !daemon.sink.isClosed()) daemon.sink.noteBrokenCheckpoints(brokenRefs);
     };
 
@@ -503,7 +506,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     options,
   ) => {
     mcpGateway.revokeBySession(sessionId);
-    secretRefStore.clearSession(sessionId);
+    secretPrompts.clearSession(sessionId);
     await pythonPtc.teardownSession(sessionId).catch(() => {});
 
     // Collect all daemon-managed worktrees (primary + attached multi-repo workspaces) to clean up safely
@@ -837,7 +840,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
 
   const registerExecutionTools = (): void => {
     if (!daemon.tools.get('request_user_secret')) {
-      daemon.tools.register(createRequestUserSecretTool(secretRefStore));
+      daemon.tools.register(createRequestUserSecretTool(secretPrompts));
     }
     if (!daemon.tools.get('python_ptc')) {
       daemon.tools.register(createPythonPtcTool(pythonPtc));
@@ -845,7 +848,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
   };
 
   const getAllSecretValues = (): readonly string[] => [
-    ...secretRefStore.getActiveSecretValues(),
+    ...secretPrompts.getActiveSecretValues(),
     ...mcpGateway.getActiveTokenValues(),
   ];
 
@@ -856,14 +859,14 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     }
     scheduledWakeTimers.clear();
     mcpGateway.revokeAll();
-    secretRefStore.dispose();
+    secretPrompts.dispose();
     daemon.externalProtocols?.dispose();
     await pythonPtc.teardownAll().catch(() => {});
   };
 
   return {
     acpRegistry,
-    secretRefStore,
+    secretPrompts,
     pythonPtc,
     mcpGateway,
     getAllSecretValues,

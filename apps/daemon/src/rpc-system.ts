@@ -38,8 +38,10 @@ import {
   gateRegistry,
   givenNote,
   isRelativePath,
+  notInManagedPolicy,
   platformDecisionRegistry,
   remarkOnRule,
+  signInTheWay,
   type NeverRunPattern,
   type RememberedRule,
 } from '@goodvibes/policy';
@@ -529,7 +531,12 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           : {}),
       });
       if (!isKept) {
-        throw new Error('This can\'t be allowed: it covers the whole project, your home folder or the system, or has a * or ? in it. Name one folder, such as src/.');
+        const sign = signInTheWay(p.pathPrefix ?? '', workspaceRoot, process.env['HOME']?.trim() || homedir());
+        throw new Error(sign === undefined
+          ? 'This can\'t be allowed: it covers the whole project, your home folder or the system. Name one folder, such as src/.'
+          : sign === '*' || sign === '?'
+            ? `This can't be allowed: there is a ${sign} in it. Name one folder, such as src/. Everything in it is allowed then.`
+            : `This can't be allowed: there is a ${sign} in it, and no folder or file has exactly this name. Name one that is there.`);
       }
       const savedId = policy.listRules().at(-1)?.id;
       const rules = await rulesWithRemarks();
@@ -1352,9 +1359,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           throw new Error('remote.relayEnabled must be a boolean');
         }
         if (p.value === true && managedPolicy?.limits?.allowRemoteAccess === false) {
-          throw new Error(
-            `Managed policy (${managedPolicy.organization}) prohibits remote access; cannot enable remote relay.`,
-          );
+          throw new Error(notInManagedPolicy(managedPolicy, 'remote access'));
         }
       }
       if (p.key === 'remote.relayLabel' && p.value !== null && typeof p.value !== 'string') {
@@ -1402,7 +1407,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         }
         valueToStore = p.value?.trim() ? parseTunnelHostname(p.value) : null;
         if (valueToStore !== null && managedPolicy?.limits?.allowRemoteAccess === false) {
-          throw new Error(`Managed policy (${managedPolicy.organization}) prohibits remote access; cannot open GoodVibes to a tunnel.`);
+          throw new Error(notInManagedPolicy(managedPolicy, 'remote access'));
         }
       }
       if (p.key === 'safety.sandbox' && typeof p.value !== 'boolean') {

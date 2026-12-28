@@ -38,6 +38,7 @@ import type { AgentDriver } from '@goodvibes/driver-core';
 import { claimIn, EventSink, homeHolder, HomeLockBusyError, whyItWaits, type HomeOwnerClaim } from '@goodvibes/kernel';
 import {
   loadManagedPolicy,
+  notInManagedPolicy,
   parseManagedPolicyObject,
   PolicyGate,
   type ManagedPolicy,
@@ -1059,7 +1060,7 @@ export async function handleRelayCommand(input: {
     return 1;
   }
   if (managedPolicy?.limits?.allowRemoteAccess === false) {
-    const msg = `The managed policy of this computer (${managedPolicy.organization}) allows no remote access, so no relay runs here.`;
+    const msg = `${notInManagedPolicy(managedPolicy, 'remote access')} No relay runs here.`;
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
       out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', error: msg })}\n`);
     } else {

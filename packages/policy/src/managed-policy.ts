@@ -700,6 +700,10 @@ export function applyManagedPolicyToAutonomyLevel(
   return ceiling;
 }
 
+/** Why something isn't done where the managed policy rules it out, in the same words everywhere. */
+export const notInManagedPolicy = (policy: ManagedPolicy | null | undefined, what: string): string =>
+  `The managed policy of this computer${policy ? ` (${policy.organization})` : ''} does not allow ${what}.`;
+
 /** Check whether `driverId` is permitted by `policy.limits.allowedDrivers` (returns `true` if unrestricted). */
 export function isDriverAllowedByManagedPolicy(
   driverId: DriverId,

@@ -19,7 +19,6 @@ import {
   whenWhole,
   withSlashes,
 } from '@goodvibes/sandbox';
-import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { isSensitiveByOtherName, isSensitiveWorkspaceFilePath } from '../sensitive-files.ts';
 import type { BundleCapabilityGuard } from './bundles.ts';
 import { callOfItsOwn, type PluginHostCall, type UnderWay } from './host-calls.ts';
@@ -689,10 +688,6 @@ export function normalizeAndValidatePluginFetchRequest(
   url: string,
   init?: PluginHostFetchInit,
 ): NormalizedPluginFetchRequest {
-  assertNoUnconsumedSecretRefs(
-    { url, headers: init?.headers, body: init?.body },
-    `plugin "${pluginId}" fetch request`,
-  );
   if (typeof url !== 'string' || !url.trim() || /[\r\n\0]/.test(url)) {
     throw new Error('Plugin fetch requires a non-empty valid URL string.');
   }
@@ -838,10 +833,6 @@ export async function normalizeAndValidatePluginExecRequest(
   opts?: PluginHostExecOptions,
   stop?: AbortSignal,
 ): Promise<NormalizedPluginExecRequest> {
-  assertNoUnconsumedSecretRefs(
-    { command, args, cwd: opts?.cwd },
-    `plugin "${pluginId}" exec request`,
-  );
   const root = ctx.getEffectiveWorkspaceRoot();
   const cwd = opts?.cwd
     ? resolvePluginWorkspacePath(root, opts.cwd, true)

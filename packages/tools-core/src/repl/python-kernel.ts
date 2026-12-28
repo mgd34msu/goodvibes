@@ -31,7 +31,6 @@ import { LongAnswer } from '../long-answer.ts';
 import { resolveWorkspaceRoots } from '../multi-workspace.ts';
 import { ScriptCalls, type CardTurn, type ScriptCall } from '../script-calls.ts';
 import { ScriptClock } from '../script-clock.ts';
-import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { keepScriptFiles } from '../tool-files.ts';
 import { parseToolInput } from '../tool-input.ts';
 import {
@@ -358,8 +357,6 @@ export class PythonPtcKernelManager {
   }
 
   async eval(input: PythonPtcEvalInput, ctx: ToolExecutionContext): Promise<PythonPtcEvalResult> {
-    assertNoUnconsumedSecretRefs({ code: input.code, bindings: input.bindings }, 'python_ptc input');
-
     for (let attempt = 0; attempt < 4; attempt += 1) {
       if (ctx.signal.aborted) return notRun(ABORTED, true);
 

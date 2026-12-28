@@ -793,6 +793,11 @@ export interface ModuleToolRegistration {
   readonly whyWithheld?: ((sessionId: string, input?: unknown) => string | undefined) | undefined;
   /** For a tool with commands that run on SSH hosts: on which one this call does. */
   readonly hostOf?: ((input: Readonly<Record<string, unknown>>) => CallHost | undefined) | undefined;
+  /**
+   * Whether this call only runs with `confirmedByUser`. What the user allows or refuses for longer than once then holds
+   * for exactly this call, with every text in it.
+   */
+  readonly needsUser?: ((input: Readonly<Record<string, unknown>>) => boolean) | undefined;
   readonly execute: (
     input: unknown,
     ctx: {

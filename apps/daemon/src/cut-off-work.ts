@@ -17,7 +17,7 @@ const SWITCHED_OFF = `"${CONTINUE_AFTER_RESTART.label}" is turned off`;
 export const goesOnAfterRestart = (message: MessageRecord | undefined): boolean => message?.content.startsWith(CONTINUE_REPLY) === true;
 
 /** A reply that ends GoodVibes each time, and work that ends its program each time, are not taken up for ever. */
-const MAX_IN_A_ROW = 3;
+export const MAX_IN_A_ROW = 3;
 const IN_A_ROW_MS = 5 * 60_000;
 const endedTooOften = (crashes: number): string => `GoodVibes ended ${crashes} times in a row during this reply, so the reply does not go on by itself.`;
 

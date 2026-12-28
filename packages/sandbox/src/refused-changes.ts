@@ -174,8 +174,12 @@ function closedIn(folder: string, held: ReadonlyMap<string, ClosedNames>): reado
 export function explainRefusedSettings(files: readonly string[], cwd: string, said: string): readonly string[] {
   const names = said.split('\n').flatMap((line) => refusedIn(line)?.names.flat() ?? []);
   const named = new Set(names.map((name) => resolve(cwd, name).replace(/\.lock$/, '')));
-  return files.filter((file) => named.has(file)).map((file) => `${file} is closed to commands. Which remote branch belongs to a branch `
-    + 'can be saved there, but only by a Git that is called by its name, as in `git branch --set-upstream-to`.');
+  return [
+    ...files.filter((file) => named.has(file)).map((file) => `${file} is closed to commands. Which remote branch belongs to a branch `
+      + 'can be saved there, but only by a Git that is called by its name, as in `git branch --set-upstream-to`.'),
+    ...(said.includes("could not set 'core.worktree'")
+      ? ['The settings of a submodule are closed to commands, so this Git ended. `git submodule update` brings a submodule to the commit that the repository has for it.'] : []),
+  ];
 }
 
 /**

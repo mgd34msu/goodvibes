@@ -1,5 +1,5 @@
 /** Issues on Jira: first the open ones of the user, then what they look for, and a new one. */
-import { useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   createJiraIssue,
   JIRA_SIGN_IN,
@@ -65,7 +65,12 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
   }, `${jql} ${presses} ${useReturns()}`);
 
   const projects = jiraProjectsOf(issues.items);
-  const project = typed['project'] ?? (projects.length === 1 ? projects[0] ?? '' : '');
+  const isBegun = Boolean(typed['title']?.trim() || typed['type']);
+  const isLeftEmpty = typed['project'] === '' && (isTypingProject || isBegun);
+  const project = typed['project'] || (projects.length === 1 && !isLeftEmpty ? projects[0] ?? '' : '');
+  // Once something else is filled in, the project stays, whatever is looked for and found then.
+  const isToStay = isBegun && issues.isLoaded && typed['project'] === undefined;
+  useEffect(() => { if (isToStay) type(() => ({ project })); }, [isToStay]);
   const projectKey = project.trim().toUpperCase();
   /** The project whose types are read. Nobody means the one whose key is only half typed. */
   const chosenProject = isTypingProject && !projects.includes(projectKey) ? '' : projectKey;
@@ -167,12 +172,9 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
               onChange={(event) => {
                 setTypingProject(true);
                 // Another project has other types and other issues.
-                type(() => ({ project: event.target.value, type: undefined, parent: undefined }));
+                type(() => ({ project: event.target.value.trimStart(), type: undefined, parent: undefined }));
               }}
-              onBlur={() => {
-                setTypingProject(false);
-                if (!typed['project']?.trim()) type(() => ({ project: undefined }));
-              }}
+              onBlur={() => setTypingProject(false)}
             />
             <datalist id={suggestions}>{projects.map((key) => <option key={key} value={key} />)}</datalist>
             <select

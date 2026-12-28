@@ -965,7 +965,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'session.gone',
     riskClass: 'read',
-    description: 'Say which of these sessions were deleted here, and which this service does not know',
+    description: 'Say which of these sessions were deleted here',
     inputSchema: z.object({ sessionIds: z.array(z.string().min(1)).max(500) }),
     handler: async ({ sessionIds }) => goneChats(daemon, sessionIds),
   });

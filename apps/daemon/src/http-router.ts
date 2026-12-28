@@ -5,11 +5,12 @@ import { PLUGIN_PANEL_HTML_SANDBOX_CSP } from '@goodvibes/client-runtime/sandbox
 import { deviceRemovedAnswer, isThisComputer, MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION, RPC_PARTS_PATH } from '@goodvibes/contracts';
 import { PIPES_PATH } from '@goodvibes/contracts/pipes';
 import { redactLocalText } from '@goodvibes/redaction';
-import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { makePausable, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { BACKUP_BYTES_HEADER } from '@goodvibes/secrets';
 import type { createUniversalHttpMcpHandler } from '@goodvibes/tools-core';
 import {
   createSessionScopeLookup,
+  isLoopbackAddress,
   isLoopbackHostName,
   parseHostHeaderHostname,
   securityHeaders,
@@ -39,6 +40,8 @@ import { endExpiredMcpSignIns, refusalText } from './mcp-sign-ins.ts';
 
 /** How long a connection may be silent while nobody works on an answer for it. */
 const IDLE_SECONDS = 10;
+/** A program on this computer sends so much in a few milliseconds. */
+const LARGE_BODY_BYTES = 8 * 1024 * 1024;
 
 export {
   LOCAL_BOOTSTRAP_HEADER,
@@ -661,8 +664,11 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         const reqIp = srv.requestIP(req);
         // Bun counts a connection as idle while a request without a body is worked on, and while a stream is silent.
         // With a body it does so only until that has arrived.
-        const hasBody = req.headers.has('transfer-encoding') || Number(req.headers.get('content-length') ?? 0) > 0;
+        const bodyBytes = req.headers.has('transfer-encoding') ? Infinity : Number(req.headers.get('content-length') ?? 0);
+        const hasBody = bodyBytes > 0;
         if (!hasBody) srv.timeout(req, 0);
+        // Nobody else would get an answer until all of it is here.
+        if (bodyBytes > LARGE_BODY_BYTES && reqIp && isLoopbackAddress(reqIp.address)) makePausable(reqIp.address, reqIp.port);
         const httpCtx: HttpRequestContext = {
           boundPort: srv.port ?? port,
           remoteAddress: reqIp?.address ?? '',

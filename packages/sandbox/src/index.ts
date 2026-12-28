@@ -66,6 +66,7 @@ export { lookUpName, untilNameIsKnown } from './name-lookup.ts';
 export { ANY_ADDRESS, isForOthers, networkHosts } from './own-network.ts';
 export { askerAt, reasonGiven, serviceRefusal, waitSaid } from './service-refusal.ts';
 export { endThread, keepGoingFor, startThread } from './busy-threads.ts';
+export { joinText } from './join-thread.ts';
 export { KeptThread } from './kept-thread.ts';
 export { endAsInterrupted, endProgram, endSignals, endWithout } from './program-end.ts';
 export { terminalLine, type TerminalLine } from './terminal-line.ts';
@@ -259,7 +260,7 @@ export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, q
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
 export { changedInSteps, doAtOnce, doInSteps, Pace, rest, sortedInSteps, STEP_MS, textPieces, type LongStep, type Steps } from './pace.ts';
 export { isLongJson, JSON_AT_ONCE_CHARS, JsonInOrder, parseLongJson, readJsonBytes, readJsonLine, readRestOfJson } from './long-json.ts';
-export { unsentTo } from './connection-checks.ts';
+export { makePausable, unsentTo } from './connection-checks.ts';
 export { afterAwake, awakeTime, computingTime } from './computing-time.ts';
 export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
 export { memoryBelow } from './memory-use.ts';

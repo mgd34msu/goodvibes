@@ -133,7 +133,8 @@ export function unsentTo(address: string, port: number): () => number | undefine
 
 /**
  * What the system keeps at most for a connection until this program takes it. Bun takes 512 KB at a time, and a pause holds
- * only once it got less than that. From a program on the same computer that can take forever.
+ * only once it got less than that. Until then Bun does nothing else either. From a program on the same computer that can
+ * take forever.
  */
 const ARRIVED_BYTES = 256 * 1024;
 

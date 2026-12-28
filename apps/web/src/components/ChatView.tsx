@@ -23,10 +23,12 @@ import {
   askedElsewhereLine,
   backgroundWorkLine,
   chooseProgramModel,
+  collectBranchLineage,
   createInitialClientState,
   elsewhereLine,
   GoodVibesRpcError,
   isStopping,
+  levelOfChat,
   newIdempotencyKey,
   NotReachedError,
   replyToStop,
@@ -67,7 +69,6 @@ import {
   nextApprovalVisibilityState,
 } from '../lib/approval-hotkey-guard.ts';
 import { isPasskeyMissing } from '../lib/asking-in-turn.ts';
-import { collectBranchLineage } from '../lib/branch-lineage.ts';
 import { useChatHistory, useKeptMatch } from '../lib/chat-history.ts';
 import { evaluateChatSearchKeydown } from '../lib/chat-keys.ts';
 import { useChatScroll } from '../lib/chat-scroll.ts';
@@ -315,7 +316,7 @@ export function ChatView(props: {
   const isTouch = useTouch();
   const withKey = useWithKey();
   const sessions = stateProp ? stateProp.sessions : storeSessions;
-  const autonomyLevel = stateProp ? stateProp.autonomyLevel : storeAutonomyLevel;
+  const autonomyLevel = levelOfChat({ autonomyLevel: stateProp ? stateProp.autonomyLevel : storeAutonomyLevel }, activeSession);
   const defaultDriver = stateProp ? stateProp.defaultDriver : storeDrivers.defaultDriver;
   const drivers = stateProp ? stateProp.drivers : storeDrivers.drivers;
   const programAccounts = stateProp ? stateProp.programAccounts : storeAccounts;

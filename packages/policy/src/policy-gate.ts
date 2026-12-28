@@ -679,7 +679,7 @@ export class PolicyGate {
       if (rule.scope === 'workspace' && !workspaceRootsMatch(rule.workspaceRoot, req.workspaceRoot)) continue;
       same ??= [
         sameThing(req, deletes, needsUser),
-        // Up to 4.5.0 a refusal of such a call was kept for whatever text is in it
+        // Up to 4.4.0 a refusal of such a call was kept for whatever text is in it
         ...(needsUser && action === 'deny' ? [sameThing(req, deletes)] : []),
       ];
       if (same.some(({ matchKey }) => matchKey === rule.matchKey)) return rule;

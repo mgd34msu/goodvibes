@@ -81,7 +81,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | --- | --- |
 | `--driver <id>` | Driver override (`native`, `claude-code`, `codex`, `opencode`, `muse`, `acp`, `antigravity`) |
 | `--model`, `-m <provider/model>` | Model for this session, new or continued (does not overwrite the saved model) |
-| `--effort <none\|low\|medium\|high\|max>` | Per-session reasoning effort override |
+| `--effort <none\|low\|medium\|high\|max>` | Per-session reasoning effort override, until you pick another level in the chat |
 | `--autonomy <off\|low\|medium\|high\|max\|yolo>` | Per-session Autonomy Slider stop (cannot be combined with `--mode`, `--just-vibes`, or `--yolo`) |
 | `--mode <ask\|jev-decides\|plan\|just-vibes\|yolo>` | Per-session permission mode override |
 | `--just-vibes` / `--yolo` | Shorthand permission mode flags. In a folder you have said you don't trust, a chat opens at your saved level instead of `yolo` and says so; `--trust --yolo` trusts the folder and uses it |

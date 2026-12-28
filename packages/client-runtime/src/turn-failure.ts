@@ -1,5 +1,5 @@
 /** What a failed reply is about, and what can be done about it: the same in every app. */
-import { failureInWords, firstChars, saysKeyNotGiven, saysNoKeyYet, saysNoProvider, saysNothingFitted, saysProviderSetting, saysStoppedByRules, saysToolsFailed, type MessageRecord } from '@goodvibes/contracts';
+import { failureInWords, firstChars, saysKeyNotGiven, saysNoKeyYet, saysNoProvider, saysNothingFitted, saysProviderSetting, saysSignInUnusable, saysStoppedByRules, saysToolsFailed, type MessageRecord } from '@goodvibes/contracts';
 import { aboutElsewhere } from '@goodvibes/contracts/agent-elsewhere';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
 import { endedForSignIn, endedProgram, saysNoAgent } from '@goodvibes/contracts/programs';
@@ -164,7 +164,8 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   if (isInSettings || saysNoProvider(text)) {
     return {
       category: 'model',
-      title: isInSettings ? 'Check the settings of the provider' : 'No provider for this model',
+      title: saysSignInUnusable(reason) ? 'Sign-in needed'
+        : isInSettings ? 'Check the settings of the provider' : 'No provider for this model',
       guidance: text,
       rawDetail: text,
       canRetry: true,

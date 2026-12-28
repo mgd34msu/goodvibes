@@ -81,6 +81,11 @@ export function codexItemResult(item: Record<string, unknown>, cwd: string): Dri
 
 export const ENDED_WITH_CODEX = endedWithProgram('Codex');
 
+export const STOPPED_WITH_REPLY: DriverCallOutcome = { status: 'cancelled', detail: 'Stopped with the reply' };
+
+export const stoppedCommandResult = (item: Record<string, unknown>, cwd: string): DriverCallOutcome => (
+  { ...STOPPED_WITH_REPLY, output: codexItemOutput(item, cwd) });
+
 /** The exit code of a command that Codex ended itself, as it does with all it runs when it ends. */
 export const ENDED_BY_CODEX = -1;
 

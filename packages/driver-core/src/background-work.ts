@@ -1,13 +1,17 @@
+import { STEP_END_UNTOLD, STEP_STILL_RUNS, STEP_WENT_ON } from '@goodvibes/contracts';
 import type { DriverCallResult } from './index.ts';
 
 /** How a call went, without saying which. */
 export type DriverCallOutcome = Omit<DriverCallResult, 'callId'>;
 
 /** What the row of a call says that goes on after its reply. */
-export const LEFT_RUNNING: DriverCallOutcome = { status: 'done', detail: 'Still running in the background' };
+export const LEFT_RUNNING: DriverCallOutcome = { status: 'done', detail: STEP_STILL_RUNS };
 
 /** The same where nobody will tell how it ends, as in a chat that came from another computer. */
-export const WENT_ON: DriverCallOutcome = { status: 'done', detail: 'Went on in the background' };
+export const WENT_ON: DriverCallOutcome = { status: 'done', detail: STEP_WENT_ON };
+
+/** The program finished its reply without telling how the call had ended. It may still run. */
+export const END_UNTOLD: DriverCallOutcome = { status: 'done', detail: STEP_END_UNTOLD };
 
 /** And once it has ended because its program has. */
 export const endedWithProgram = (program: string): DriverCallOutcome => ({ status: 'cancelled', detail: `Ended together with ${program}` });

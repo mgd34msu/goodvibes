@@ -19,6 +19,8 @@ export interface CodexSubprocessLike {
   readonly stderr?: ReadableStream<Uint8Array> | undefined;
   readonly exited: Promise<number>;
   kill(signal?: number | NodeJS.Signals): void;
+  /** Called when Codex has started so far that it answers. */
+  readonly onStarted?: (() => void) | undefined;
 }
 
 export type CodexRequestId = number | string;
@@ -91,6 +93,7 @@ export class CodexAppServer {
       clientInfo: { name: 'GoodVibes', version: GOODVIBES_VERSION },
       capabilities: { experimentalApi: true },
     }, { timeoutMs });
+    this.program.onStarted?.();
     this.send({ method: 'initialized', params: {} });
     return record(about);
   }

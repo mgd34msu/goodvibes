@@ -92,6 +92,7 @@ export * from './mentions.ts';
 export * from './message-files.ts';
 export * from './message-parts.ts';
 export * from './not-asked.ts';
+export * from './open-steps.ts';
 export * from './own-names.ts';
 export * from './own-turn.ts';
 export * from './fleet-rows.ts';

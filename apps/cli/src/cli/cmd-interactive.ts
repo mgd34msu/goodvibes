@@ -1,5 +1,5 @@
 import {
-  approvalChoices, approvedText, limitedLine, scopeText, unofferedApprovalText, type ClientRuntimeState, type GoodVibesClient,
+  approvalChoices, approvedText, limitedLine, modeOfChat, scopeText, unofferedApprovalText, type ClientRuntimeState, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
@@ -299,7 +299,10 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       createSshToolAuthorizer({
         evaluateSshPolicy,
         getSessionId: () => state.activeSessionId,
-        getMode: () => state.activeModeOverride ?? activeClient.getState().permissionMode,
+        getMode: () => {
+          const { permissionMode, sessions } = activeClient.getState();
+          return modeOfChat({ permissionMode: state.activeModeOverride ?? permissionMode }, sessions.find(({ id }) => id === state.activeSessionId));
+        },
         workspaceRoot: cwd,
         destination: sshTargetParsed.destination,
       }),
@@ -449,12 +452,13 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       if (!rawCmd) { hooks.out('Usage: !<shell command> (attach to next prompt) or !!<shell command> (local only)\n'); return; }
       if (sshClient) {
         const level = activeClient.getState();
+        const chat = level.sessions.find(({ id }) => id === curSid);
         const modeOverride = hooks.getModeOverride();
-        const curMode = modeOverride ?? level.permissionMode;
-        const isHigh = !modeOverride && curMode === 'jev-decides' && level.autonomyLevel === 'high';
+        const curMode = modeOfChat({ permissionMode: modeOverride ?? level.permissionMode }, chat);
+        const isHigh = curMode === 'jev-decides' && (chat?.autonomyLevel ?? (modeOverride ? undefined : level.autonomyLevel)) === 'high';
         // Medium acts like Max while no decision model answers.
         const withoutModel = curMode === 'jev-decides' && !isHigh
-          && (await activeClient.call<{ decisionModelAvailable?: boolean }>('autonomy.get', {}).catch(() => null))?.decisionModelAvailable === false;
+          && (await activeClient.call<{ decisionModelAvailable?: boolean }>('autonomy.get', { sessionId: curSid }).catch(() => null))?.decisionModelAvailable === false;
         const dec = await evaluateSshPolicy({
           sessionId: curSid,
           toolName: 'ssh.exec',
@@ -645,11 +649,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         // Lines run beside each other while a command runs, so it stays set after this one.
         state.activeConfirmDirectSshExec = (summary) => io.confirmAction('Run This on the Other Computer?', summary);
         /** For the chat of this line. The screen passes on what it has now, when that is the chat it shows. */
-        const setLevel = async (autonomyLevel: AutonomyLevel, permissionMode: PermissionMode): Promise<void> => {
-          if (io.getModeOverride() !== undefined) {
-            await activeClient.call('session.setOverrides', { sessionId: io.getSessionId(), permissionMode, autonomyLevel });
-            io.setModeOverride(permissionMode);
-          }
+        const setLevel = (autonomyLevel: AutonomyLevel, permissionMode: PermissionMode): void => {
+          if (io.getModeOverride() !== undefined) io.setModeOverride(permissionMode);
           io.setAutonomyLevel(autonomyLevel, permissionMode);
         };
         try {

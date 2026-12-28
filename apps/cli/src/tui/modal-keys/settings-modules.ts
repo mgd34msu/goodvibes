@@ -1,15 +1,13 @@
-import { chooseReasoningEffort, nameOfProgram, whyNotDone } from '@goodvibes/client-runtime';
+import { chatNowUses, chooseReasoningEffort, nameOfProgram, programCalled, whyNotDone } from '@goodvibes/client-runtime';
 import {
   acpSelection,
   AUTONOMY_LEVELS,
-  autonomyLevelToPermissionMode,
   DRIVER_IDS,
   HISTORY_AS_TEXT,
   parseAutonomyLevel,
   REASONING_CHOICES,
   type AutonomyLevel,
   type DriverId,
-  type PermissionMode,
 } from '@goodvibes/contracts';
 import type { WorkspaceModalKind } from '../../commands.ts';
 import { keepChoice, keepOrSay } from '../../limited-rights.ts';
@@ -35,7 +33,7 @@ import { getAllTuiThemes } from '../themes.ts';
 import { LEVEL_SETTING, showThinkingLevel } from '../thinking-level.ts';
 import { pressedInLine } from '../typed-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
-import { getActiveSession, getCurrentAutonomyLevel, setReplyDetails, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
+import { getActiveSession, getGeneralAutonomyLevel, hasOwnLevel, setReplyDetails, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 import {
   type ModalKeyEvent,
   type ModalNav,
@@ -168,10 +166,10 @@ export function activateSettingsEntry(
       if (rawIdx >= 0) wm.entries[rawIdx] = { ...entry, value: nextLvl };
       wm.statusNotice = `${entry.label}: ${nextLvl === 'yolo' ? 'YOLO!' : nextLvl}`;
       actions.syncSpinner();
-      void actions.applyAutonomyLevel(nextLvl)
+      void actions.applyAutonomyLevel(nextLvl, true)
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
-          const appliedLvl = getCurrentAutonomyLevel(tui);
+          const appliedLvl = getGeneralAutonomyLevel(tui);
           if (rawIdx >= 0 && wm.entries[rawIdx]?.id === entry.id) {
             wm.entries[rawIdx] = { ...entry, value: appliedLvl };
           }
@@ -198,7 +196,7 @@ export function activateSettingsEntry(
     const seq = nextModalEntrySeq(wm, entry.id);
     wm.pendingYoloConfirm = false;
     if (rawIdx >= 0) wm.entries[rawIdx] = { ...entry, value: nextChoice };
-    wm.statusNotice = `${entry.label}: ${nextChoice}`;
+    wm.statusNotice = `${entry.label}: ${entry.id === 'cycle:driver' ? nameOfProgram(nextChoice) : nextChoice}`;
     if (entry.id === 'cycle:theme') {
       const prevThemeId = tui.themeId;
       actions.setThemeId(nextChoice);
@@ -218,7 +216,7 @@ export function activateSettingsEntry(
       void tui.client.call('session.update', { sessionId: targetSessionId, driverId: nextChoice as DriverId })
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
-          tellOutcome(tui, actions, wm, doneNotice, `This chat now uses ${nameOfProgram(nextChoice as DriverId)}`);
+          tellOutcome(tui, actions, wm, doneNotice, chatNowUses(tui.client.getState().drivers, nextChoice));
           void keepOrSay(tui.client, 'drivers.default', nextChoice).then((notKept) => {
             if (notKept && !tui.closed) tellOutcome(tui, actions, wm, failedNotice, notKept);
           });
@@ -539,7 +537,7 @@ export function handleSessionsModalKey(
   }
   if (nav === 'move-right') {
     const row = listed[wm.selectedIndex];
-    if (row && typeof row !== 'string') openChatScreen(tui, actions, wm, row, () => chooseListRow(tui, actions, row));
+    if (row && typeof row !== 'string') openChatScreen(tui, actions, wm, row, (chat) => goToListedChat(tui, actions, chat));
     return;
   }
   if (ev.ctrl && (ev.name === 'p' || ev.name === 'a')) {
@@ -693,9 +691,9 @@ export function handleOnboardingModalKey(
         const allowed: readonly DriverId[] = tui.deps.sshActive
           ? ['native']
           : DRIVER_IDS;
-        const curIdx = allowed.indexOf(f.value as DriverId);
+        const curIdx = allowed.findIndex((id) => id === programCalled(String(f.value)));
         const driverId = allowed[(curIdx + 1) % allowed.length]!;
-        fields[wm.selectedIndex] = { ...f, value: driverId, dirty: true, validationError: undefined };
+        fields[wm.selectedIndex] = { ...f, value: nameOfProgram(driverId), dirty: true, validationError: undefined };
         // Another program has models of its own, and GoodVibes keeps the one last picked for it.
         const modelIdx = fields.findIndex((field) => field.id === 'model');
         const modelField = fields[modelIdx];
@@ -741,8 +739,9 @@ export function handleOnboardingModalKey(
         let validationError: string | undefined;
         if (f.id === 'driver') {
           const val = typeof f.value === 'string' ? f.value.trim() : '';
-          if (!allowedDrivers.includes(val as DriverId)) {
-            validationError = tui.deps.sshActive ? PROGRAM_OVER_SSH : `There is no program "${val}". There are: ${allowedDrivers.join(', ')}`;
+          const driverId = programCalled(val);
+          if (!driverId || !allowedDrivers.includes(driverId)) {
+            validationError = tui.deps.sshActive ? PROGRAM_OVER_SSH : `There is no program "${val}". There are: ${allowedDrivers.map(nameOfProgram).join(', ')}`;
           }
         } else if (f.id === 'autonomy') {
           const val = typeof f.value === 'string' ? f.value.trim() : '';
@@ -837,8 +836,8 @@ export function handleOnboardingModalKey(
       for (let fIdx = 0; fIdx < topicFields.length; fIdx += 1) {
         const f = topicFields[fIdx]!;
         if (!f.dirty) continue;
-        if (f.id === 'driver' && typeof f.value === 'string') {
-          const driverVal = f.value.trim() as DriverId;
+        const driverVal = f.id === 'driver' ? programCalled(String(f.value)) : undefined;
+        if (driverVal) {
           saveTasks.push({
             topicIdx: tIdx,
             fieldIdx: fIdx,
@@ -859,7 +858,7 @@ export function handleOnboardingModalKey(
         } else if (f.id === 'model' && typeof f.value === 'string') {
           const nextModel = f.value.trim();
           const session = getActiveSession(tui);
-          const driverId = (topicFields.find((field) => field.id === 'driver')?.value ?? session.driverId) as DriverId;
+          const driverId = programCalled(String(topicFields.find((field) => field.id === 'driver')?.value ?? '')) ?? session.driverId;
           saveTasks.push({
             topicIdx: tIdx,
             fieldIdx: fIdx,
@@ -886,32 +885,20 @@ export function handleOnboardingModalKey(
           const parsedLvl = parseAutonomyLevel(f.value.trim());
           if (parsedLvl) {
             let appliedLvl: AutonomyLevel = parsedLvl;
-            let appliedMode: PermissionMode = autonomyLevelToPermissionMode(parsedLvl);
             saveTasks.push({
               topicIdx: tIdx,
               fieldIdx: fIdx,
               label: f.label,
               submittedValue: f.value,
               run: async () => {
-                const res = await tui.client.call<{ level?: string; permissionMode?: PermissionMode } | null>('autonomy.set', { level: parsedLvl });
-                if (tui.closed || tui.hostGen !== hostGen) return;
+                const res = await tui.client.call<{ level?: string } | null>('autonomy.set', { level: parsedLvl });
                 appliedLvl = (res?.level ? parseAutonomyLevel(res.level) : null) ?? parsedLvl;
-                appliedMode = res?.permissionMode ?? autonomyLevelToPermissionMode(appliedLvl);
-                if (tui.activeModeOverride !== undefined && tui.activeSessionId === targetSessionId) {
-                  await tui.client.call('session.setOverrides', {
-                    sessionId: targetSessionId,
-                    permissionMode: appliedMode,
-                    autonomyLevel: appliedLvl,
-                  });
-                }
               },
               onSuccess: () => {
+                // A chat with a level of its own keeps it
+                if (hasOwnLevel(tui)) return;
                 tui.explicitAutonomyOverride = appliedLvl;
                 tui.deps.onAutonomyLevelChanged?.(appliedLvl);
-                if (tui.activeModeOverride !== undefined && tui.activeSessionId === targetSessionId) {
-                  tui.activeModeOverride = appliedMode;
-                  tui.deps.onModeOverrideChanged?.(appliedMode);
-                }
               },
             });
           }

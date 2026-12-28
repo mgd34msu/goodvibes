@@ -1,5 +1,5 @@
 import { createHash, type Hash } from 'node:crypto';
-import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readlinkSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
 import { assertSafeWorkspaceDir, realPath, withSlashes } from '@goodvibes/sandbox';
@@ -357,7 +357,7 @@ export async function findSubmoduleCommitOnlyHere(
       continue; // Deleted
     }
     // One without files, where Git would tell of the project around it.
-    if (discoverRepoLayout(folder).worktreeRoot !== realpathSync(folder)) continue;
+    if (discoverRepoLayout(folder).worktreeRoot !== realPath(folder)) continue;
     if (await countCommitsOnlyHere(folder, ['HEAD'], { requireOsContainment }) !== 0) return path;
   }
   return undefined;
@@ -594,7 +594,7 @@ export function findLinkLeadingOut(safeWorktreePath: string, changedPaths: reado
 export function canonicalizeExistingDir(rawPath: string, label: string): string {
   const safe = assertSafeWorkspaceDir(resolve(rawPath), label);
   try {
-    return realpathSync(safe);
+    return realPath(safe);
   } catch {
     return safe;
   }

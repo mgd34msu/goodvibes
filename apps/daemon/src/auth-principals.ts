@@ -1,6 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
-import { realpathSync } from 'node:fs';
 import { homedir, networkInterfaces } from 'node:os';
 import { isAbsolute, relative, resolve } from 'node:path';
 import {
@@ -44,6 +43,7 @@ import {
   assertSafeNewWorkspaceDir,
   assertWithinWorkspace,
   isPathAtOrInside,
+  realPath,
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
 import { EventStreams } from './event-streams.ts';
@@ -544,7 +544,7 @@ export interface SessionScopeLookup {
 function canonicalizeFsPath(rawPath: string): string {
   const resolved = resolve(rawPath.trim());
   try {
-    return realpathSync(resolved);
+    return realPath(resolved);
   } catch {
     return resolved;
   }
@@ -2409,7 +2409,7 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
       } else {
         let canonicalBase = baseWorkspaceRoot;
         try {
-          canonicalBase = realpathSync(baseWorkspaceRoot);
+          canonicalBase = realPath(baseWorkspaceRoot);
         } catch {
           // baseWorkspaceRoot is already canonicalized by assertContainedInRegisteredProject
         }

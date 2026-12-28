@@ -12,7 +12,6 @@ import {
   readFileSync,
   readlinkSync,
   readSync,
-  realpathSync,
   renameSync,
   rmSync,
   type Stats,
@@ -21,6 +20,7 @@ import { open, rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { FolderByPath, removeDeep, writeWholeIn } from './held-folder.ts';
 import { doAtOnce, doInSteps } from './pace.ts';
+import { realPath } from './paths.ts';
 import { unfinishedName } from './unfinished-files.ts';
 
 /** Best-effort directory fsync so atomic renames survive power loss. */
@@ -472,7 +472,7 @@ function systemOwnerUids(): ReadonlySet<number> {
 
 function safeRealpath(targetPath: string): string | undefined {
   try {
-    return realpathSync(targetPath);
+    return realPath(targetPath);
   } catch {
     return undefined;
   }

@@ -3,13 +3,13 @@
  * read, also the submodules on the same servers and what the command itself says is to be cloned. What the command changes about that
  * while it runs doesn't count. Only the settings of the person can put another address in the place of one of these.
  */
-import { realpathSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { hasOsContainmentBackend } from './backends.ts';
 import { settingsIn } from './git-identity.ts';
 import { askGitWithin, type Shared } from './git-settings.ts';
 import { otherNames, personalSetting, whereTo, type OtherName } from './git-ways.ts';
-import { isPathAtOrInside } from './paths.ts';
+import { isPathAtOrInside, realPath } from './paths.ts';
 import { placesClosedToCommands } from './project-places.ts';
 import { isTrustedFolder, repositoryAround } from './worktree-git.ts';
 
@@ -93,7 +93,7 @@ const OF_FILES = /^(?:lfs\.(?:push)?url|remote\.[^]+\.lfs(?:push)?url)$/;
 /** Whether it is a file, and no link to one that a command can't read. A command can have put that there, and its Git can't read it either. */
 function isItsOwn(file: string): boolean {
   try {
-    const real = realpathSync(file);
+    const real = realPath(file);
     return statSync(real).isFile()
       && (real === file || !hasOsContainmentBackend() || !placesClosedToCommands().some((place) => isPathAtOrInside(real, place)));
   } catch {

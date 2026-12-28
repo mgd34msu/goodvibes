@@ -1,4 +1,6 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, statSync, type Stats } from 'node:fs';
+import {
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, statSync, symlinkSync, watch, type FSWatcher, type Stats,
+} from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { removeTreeSync } from './fs-safety.ts';
@@ -46,6 +48,19 @@ export function realPath(path: string): string {
   return resolveRealOrParent(path);
 }
 
+/** `watch` of `node:fs` for a folder with any name. Of a link, Bun takes what the link says as it is, so the link is only needed for a moment. */
+export function watchFolder(folder: string, options: { readonly recursive?: boolean }, heard: (event: string, name: string | null) => void): FSWatcher {
+  if (isReadRightByBun(folder)) return watch(folder, { persistent: false, ...options }, heard);
+  const place = mkdtempSync(join(tmpdir(), 'gv-watch-'));
+  const link = join(place, 'folder');
+  try {
+    symlinkSync(resolve(folder), link);
+    return watch(link, { persistent: false, ...options }, heard);
+  } finally {
+    removeTreeSync(place);
+  }
+}
+
 export function resolveRealOrParent(p: string, hops = 0): string {
   if (hops > 32) {
     throw tooManyLinks(p);
@@ -57,7 +72,7 @@ export function resolveRealOrParent(p: string, hops = 0): string {
   } else {
     let baseCwd: string;
     try {
-      baseCwd = realpathSync(process.cwd());
+      baseCwd = realPath(process.cwd());
     } catch {
       baseCwd = process.cwd();
     }

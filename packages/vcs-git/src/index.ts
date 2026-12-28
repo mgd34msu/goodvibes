@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
@@ -13,6 +13,7 @@ import {
   openFolder,
   openOrMakeFolder,
   Pace,
+  realPath,
   removeIfUnfinished,
   removeInPlace,
   removeTreeSync,
@@ -277,7 +278,7 @@ function resolveRepoCommonGitDir(repoRoot: string): string | undefined {
   try {
     const layout = discoverRepoLayout(repoRoot);
     const dir = layout.commonDir ?? layout.gitDir;
-    return dir ? realpathSync(dir) : undefined;
+    return dir ? realPath(dir) : undefined;
   } catch {
     return undefined;
   }
@@ -287,7 +288,7 @@ function worktreeAdminDir(worktreePath: string, expectedCommonGitDir?: string): 
   try {
     const wtSt = lstatSync(worktreePath);
     if (wtSt.isSymbolicLink() || !wtSt.isDirectory()) return null;
-    const realWorktreePath = realpathSync(worktreePath);
+    const realWorktreePath = realPath(worktreePath);
 
     const dotGit = join(realWorktreePath, '.git');
     const dotGitContent = readRegularSmallWorktreeFile(dotGit);
@@ -308,9 +309,9 @@ function worktreeAdminDir(worktreePath: string, expectedCommonGitDir?: string): 
     const commonSt = lstatSync(commonGitDir);
     if (commonSt.isSymbolicLink() || !commonSt.isDirectory()) return null;
 
-    const realAdminDir = assertSafeWorkspaceDir(realpathSync(candidateAdminDir), 'worktree admin directory');
-    const realWorktreesDir = realpathSync(worktreesDir);
-    const realCommonGitDir = realpathSync(commonGitDir);
+    const realAdminDir = assertSafeWorkspaceDir(realPath(candidateAdminDir), 'worktree admin directory');
+    const realWorktreesDir = realPath(worktreesDir);
+    const realCommonGitDir = realPath(commonGitDir);
     if (dirname(realAdminDir) !== realWorktreesDir || dirname(realWorktreesDir) !== realCommonGitDir) {
       return null;
     }
@@ -320,7 +321,7 @@ function worktreeAdminDir(worktreePath: string, expectedCommonGitDir?: string): 
       return null;
     }
     if (expectedCommonGitDir !== undefined) {
-      const realExpectedCommon = realpathSync(expectedCommonGitDir);
+      const realExpectedCommon = realPath(expectedCommonGitDir);
       if (realCommonGitDir !== realExpectedCommon) {
         return null;
       }
@@ -331,7 +332,7 @@ function worktreeAdminDir(worktreePath: string, expectedCommonGitDir?: string): 
     const commonDirContent = readRegularSmallWorktreeFile(commonDirPath);
     if (commonDirContent === null) return null;
     const commonRel = parseStrictGitPointerPath(commonDirContent, undefined, 'commondir file', commonDirPath);
-    if (realpathSync(resolve(realAdminDir, commonRel)) !== realCommonGitDir) {
+    if (realPath(resolve(realAdminDir, commonRel)) !== realCommonGitDir) {
       return null;
     }
 
@@ -339,7 +340,7 @@ function worktreeAdminDir(worktreePath: string, expectedCommonGitDir?: string): 
     const backGitdirContent = readRegularSmallWorktreeFile(backGitdirPath);
     if (backGitdirContent === null) return null;
     const backTarget = parseStrictGitPointerPath(backGitdirContent, undefined, 'worktree gitdir back-pointer', backGitdirPath);
-    if (realpathSync(resolve(realAdminDir, backTarget)) !== realpathSync(dotGit)) {
+    if (realPath(resolve(realAdminDir, backTarget)) !== realPath(dotGit)) {
       return null;
     }
 
@@ -354,7 +355,7 @@ function worktreeAdminDirInCommonDir(worktreePath: string, commonGitDir: string 
   if (!commonGitDir) return null;
   let realTarget: string;
   try {
-    realTarget = realpathSync(worktreePath);
+    realTarget = realPath(worktreePath);
   } catch {
     realTarget = resolve(worktreePath);
   }
@@ -379,7 +380,7 @@ function worktreeAdminDirInCommonDir(worktreePath: string, commonGitDir: string 
       const resolvedGitFile = resolve(adminDir, rawBack);
       const backWorktreeDir = dirname(resolvedGitFile);
       let realBackWorktreeDir = backWorktreeDir;
-      try { realBackWorktreeDir = realpathSync(backWorktreeDir); } catch { /* may be partially deleted */ }
+      try { realBackWorktreeDir = realPath(backWorktreeDir); } catch { /* may be partially deleted */ }
       if (realBackWorktreeDir === realTarget || backWorktreeDir === realTarget) {
         return adminDir;
       }

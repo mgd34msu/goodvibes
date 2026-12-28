@@ -1,6 +1,6 @@
 import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   chmodPrivateFile,
@@ -8,6 +8,7 @@ import {
   fillMessageIndex,
   giveMessageIndexUp,
   keepMessageIndex,
+  realPath,
   UNINDEXED_ROWS,
   withReason,
 } from '@goodvibes/sandbox';
@@ -3468,7 +3469,7 @@ function normalizeWorkspaceTrustPath(rawPath: string): string {
   const resolved = resolve(trimmed);
   let canonical = resolved;
   try {
-    canonical = realpathSync(resolved);
+    canonical = realPath(resolved);
   } catch {
     // Walk up until an existing ancestor resolves through symlinks (e.g. macOS `/var` -> `/private/var`)
     // so non-existent subdirectories under a symlinked parent match their canonical trusted root.
@@ -3483,7 +3484,7 @@ function normalizeWorkspaceTrustPath(rawPath: string): string {
       tail.unshift(basename(cursor));
       cursor = parent;
       try {
-        const realAncestor = realpathSync(cursor);
+        const realAncestor = realPath(cursor);
         canonical = join(realAncestor, ...tail);
         break;
       } catch {

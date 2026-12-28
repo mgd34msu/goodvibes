@@ -8,7 +8,6 @@ import {
   openSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   renameSync,
   symlinkSync,
   writeFileSync,
@@ -26,6 +25,7 @@ import { isPiecedTogether } from './git-settings-pieces.ts';
 import { openFolder, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
 import { ASIDE } from './mount-helper.ts';
 import type { Mount } from './mounts.ts';
+import { realPath } from './paths.ts';
 import { FolderRights, giveBackMode, openForOwner, OWNER, removeIfPossible } from './rights.ts';
 import { whileUnopened } from './while-unopened.ts';
 import { isUnchanged, settledStats, type Submodule } from './worktree-git.ts';
@@ -416,7 +416,7 @@ export class GitSettingsCopy {
     this.remove();
     try {
       mkdirSync(this.folder, { mode: 0o700 });
-      symlinkSync(realpathSync(this.file), this.copy);
+      symlinkSync(realPath(this.file), this.copy);
       writeFileSync(`${this.folder}.of`, this.file, { mode: 0o600 });
       return true;
     } catch {
@@ -665,7 +665,7 @@ export class GitSettingsCopy {
         const folder = openFolder(dirname(pointer));
         try {
           const line = readOpened(folder.open(basename(pointer), TO_READ)).text.toString().trimEnd();
-          if (line !== `gitdir: ${join(realpathSync(this.folder), 'worktrees', name)}`) continue;
+          if (line !== `gitdir: ${join(realPath(this.folder), 'worktrees', name)}`) continue;
           writeWholeIn(folder, basename(pointer), Buffer.from(`gitdir: ${join(all, name)}\n`));
         } finally {
           folder.close();

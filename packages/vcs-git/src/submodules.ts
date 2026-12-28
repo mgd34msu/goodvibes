@@ -1,6 +1,6 @@
-import { existsSync, lstatSync, readdirSync, realpathSync, type Dirent } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
-import { makeWorkFolder, removeTreeSync } from '@goodvibes/sandbox';
+import { makeWorkFolder, realPath, removeTreeSync } from '@goodvibes/sandbox';
 import { copyIndex, folderOf, listAllGit, listChangedFiles, listGit, look, nameText, placeOf, readGit } from './file-names.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import { execHardenedGit, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
@@ -119,7 +119,7 @@ export async function countCommitsOnlyHere(
 async function inspectOne(folder: string, path: string, c: VcsContainmentOptions | undefined): Promise<SubmoduleWork[]> {
   let names: string[];
   try {
-    if (!lstatSync(folder).isDirectory() || realpathSync.native(folder) !== folder) {
+    if (!lstatSync(folder).isDirectory() || realPath(folder) !== folder) {
       return [{ ...NOTHING, path, problem: `The submodule "${path}" is not a folder of its own any more` }];
     }
     names = readdirSync(folder);
@@ -214,9 +214,9 @@ export async function findWorkNotInStatus(folder: string, containment?: VcsConta
   // A linked worktree has its own part of the Git folder, which goes with it. The Git folders of its submodules are in there.
   if (adminDir === undefined || commonDir === undefined || commonDir === adminDir) return found;
   const modules = join(adminDir, 'modules');
-  const looked = new Set(all.flatMap(({ gitDir }) => gitDir === undefined ? [] : [realpathSync(gitDir)]));
+  const looked = new Set(all.flatMap(({ gitDir }) => gitDir === undefined ? [] : [realPath(gitDir)]));
   for (const gitDir of gitDirsBelow(modules)) {
-    if (looked.has(realpathSync(gitDir)) || commitsItCameWith(gitDir).onlyThose) continue;
+    if (looked.has(realPath(gitDir)) || commitsItCameWith(gitDir).onlyThose) continue;
     const path = gitDir.slice(modules.length + 1).replaceAll('/modules/', '/');
     if (work.some((submodule) => submodule.path === path)) continue;
     work.push({ ...NOTHING, path, problem: `The submodule "${path}" is not checked out any more, and its Git folder ${gitDir} can hold commits that were never pushed` });

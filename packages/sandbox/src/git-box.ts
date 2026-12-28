@@ -5,7 +5,7 @@
  * as `writes`. Every reply waits for several such runs, so this has to take next to no time: the sandbox of the commands
  * takes several times as long as Git itself.
  */
-import { closeSync, existsSync, fstatSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname } from 'node:path';
 import { detectBubblewrapPath, detectLandlockBackend, detectSeatbeltPath, runBackendSyncProbe } from './backends.ts';
@@ -14,7 +14,7 @@ import { detectLandlockHelper } from './landlock-helper.ts';
 import { sandboxNameOf } from './mac-families.ts';
 import { withCheckedMounts } from './mount-check.ts';
 import { callsForLandlock, mountArgs, PERL, type Mount } from './mounts.ts';
-import { isPathAtOrInside, macPathVariants, resolveRealOrParent } from './paths.ts';
+import { isPathAtOrInside, macPathVariants, realPath, resolveRealOrParent } from './paths.ts';
 import { serviceName } from './process-start.ts';
 import { escapeSbplString, MAC_SYSTEM_FOLDERS } from './seatbelt.ts';
 
@@ -125,7 +125,7 @@ export function missingLinks(links: readonly string[], isShown: (path: string) =
   return links.flatMap((path) => {
     if (isShown(path) || LINUX_FOLDERS.some((folder) => isPathAtOrInside(path, folder))) return [];
     try {
-      return [{ kind: 'symlink' as const, source: realpathSync(path), path }];
+      return [{ kind: 'symlink' as const, source: realPath(path), path }];
     } catch {
       return [];
     }
@@ -167,7 +167,7 @@ function findSystemFolders(): readonly string[] {
   const there = (process.platform === 'darwin' ? MAC_SYSTEM_FOLDERS : LINUX_FOLDERS).filter((path) => existsSync(path));
   const git = Bun.which('git');
   const home = resolveRealOrParent(process.env['HOME']?.trim() || homedir());
-  const more = (git === null ? [] : [git, realpathSync(git)]).filter((path) => !there.some((folder) => isPathAtOrInside(path, folder))).map((path) => {
+  const more = (git === null ? [] : [git, realPath(git)]).filter((path) => !there.some((folder) => isPathAtOrInside(path, folder))).map((path) => {
     const folder = dirname(dirname(path));
     // In `~/.local` and in the home folder itself there is more than programs.
     return isPathAtOrInside(home, folder) || dirname(folder) === home ? dirname(path) : folder;
@@ -212,7 +212,7 @@ function findLauncher(): Launcher | null {
   const isGood = (start: Launcher): boolean => {
     try {
       // With a folder that is held, for not every computer lets a program look at what another one has open.
-      const { cmd, ended } = start(['git', '--version'], '/', { reads: [realpathSync('/usr')], writes: [] });
+      const { cmd, ended } = start(['git', '--version'], '/', { reads: [realPath('/usr')], writes: [] });
       try {
         return runBackendSyncProbe(cmd, { stdout: 'ignore', stderr: 'ignore' }).exitCode === 0;
       } finally {

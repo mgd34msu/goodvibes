@@ -5,9 +5,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { isRefused, refusalOf, whyNotLoaded, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { RefusalCode } from '@goodvibes/contracts';
-import { askingInTurn, isPasskeyMissing, type Asker } from './asking-in-turn.ts';
+import { askingInTurn, isPasskeyMissing, sayingAwaited, type Asker } from './asking-in-turn.ts';
 import { isRpcNotFound } from './rpc-helpers.ts';
-import { isStepUpCancelledError, isStepUpRequiredError, quietly, unwrapStepUpRawClient } from './step-up-rpc.ts';
+import { isStepUpCancelledError, isStepUpRequiredError, unwrapStepUpRawClient } from './step-up-rpc.ts';
 import { useIsShown, useOnChange } from './use-on-change.ts';
 import { usePagedList, type PagedList } from './use-paged-list.ts';
 
@@ -23,12 +23,15 @@ export interface Reading {
   readonly code?: RefusalCode | undefined;
   /** Why it waits for a press; `closed` when the person closed the question for the passkey. */
   readonly waits?: 'unread' | 'changed' | 'unsure' | 'more' | 'search' | 'closed' | undefined;
+  /** It is being read, and this is what the person has to do so that the answer comes, such as to unlock 1Password. */
+  readonly awaits?: string | undefined;
 }
 
 /** By what was read; missing for what has not been answered yet. */
 export type Readings = Readonly<Record<string, Reading | undefined>>;
 
 export const READ: Reading = { isShown: true };
+const READ_NOT_YET: Reading = { isShown: false };
 
 /** Whether it is known, so that "there is none" is true. */
 export const isRead = (reading: Reading | undefined): boolean => reading?.isShown === true && reading.problem === undefined;
@@ -49,8 +52,15 @@ export function readingAfter(before: Reading | undefined, err: unknown, isChange
       code: refusalOf(err),
     };
   }
-  if (!isShown) return before?.waits ? before : { isShown, waits: 'unread' };
+  if (!isShown) return { isShown, waits: before?.waits ?? 'unread' };
   return { isShown, waits: isChanged || before?.waits === 'changed' ? 'changed' : 'unsure' };
+}
+
+/** While it is read: with what the answer waits for, or as it was when it waits for nothing any more. */
+export function readingWhile(before: Reading | undefined, awaits: string | undefined): Reading | undefined {
+  const { awaits: _no, ...known } = before ?? READ_NOT_YET;
+  if (awaits !== undefined) return { ...known, awaits };
+  return known.isShown || known.problem !== undefined || known.waits !== undefined ? known : undefined;
 }
 
 /** `isByPerson` for a press, which may ask for the passkey; `isChanged` when it is known that something changed. */
@@ -128,8 +138,11 @@ export function useReadings(client: GoodVibesClient | null): {
     now.isAsked = isByPerson;
     const turn = now.begun;
     const isNewest = (): boolean => host.current === at && turn >= now.taken;
+    const from = sayingAwaited(isByPerson ? askingInTurn(client, () => { now.isDue = false; }) : unwrapStepUpRawClient(client), (awaits) => {
+      if (host.current === at && now.begun === turn) setReadings((all) => ({ ...all, [part]: readingWhile(all[part], awaits) }));
+    });
     try {
-      const isTaken = await work(isByPerson ? askingInTurn(client, () => { now.isDue = false; }) : unwrapStepUpRawClient(client), isNewest);
+      const isTaken = await work(from, isNewest);
       if (isTaken !== false && isNewest() && (isTaken === true || now.begun === turn)) {
         now.taken = turn;
         end(part, undefined, false);
@@ -231,8 +244,11 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
   const list = usePagedList<T, A>(
     client,
     async (from, page) => {
-      const { asker } = now;
-      const answer = await readPage(asker ? (method, params, options) => asker.call(method, params, options) : quietly(from), page);
+      const { asker = unwrapStepUpRawClient(from), turn } = now;
+      const { call } = sayingAwaited(asker, (awaits) => {
+        if (now.client === from && now.turn === turn) setReading((before) => readingWhile(before, awaits));
+      });
+      const answer = await readPage(call, page);
       if (now.client === from) setReading(READ);
       return answer;
     },

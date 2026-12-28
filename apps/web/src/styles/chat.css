@@ -445,6 +445,9 @@ pre.gv-reply-note {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  /* What is asked stands in the lines it was written in */
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
 }
 
 .gv-approval-head { display: flex; align-items: center; justify-content: space-between; }

@@ -1,5 +1,5 @@
 /** The user's machines as a group: which there are, how they reach each other, and letting one in, connecting it or taking it out. */
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Server } from 'lucide-react';
 import { typedSecret } from '@goodvibes/contracts';
 import {
@@ -20,12 +20,10 @@ import {
   leaveMachineGroup,
   letMachineIn,
   letOthersReach,
-  LONGEST_MACHINE_NAME,
   MACHINE_GROUP_MODULE,
   MACHINE_GROUP_WORDS as WORDS,
   machineLine,
   makeNewJoinKey,
-  newNameFor,
   readGroupOfAnother,
   readMachines,
   removeEnteredByHand,
@@ -51,7 +49,8 @@ import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct, type Act } from '../lib/use-act.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
-import { AS_TYPED, Field, WARNING } from './FormField.tsx';
+import { AS_TYPED, Field, Form, WARNING } from './FormField.tsx';
+import { NewName } from './NewName.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -110,21 +109,6 @@ function JoinKeyField({ value, onText }: { readonly value: string; readonly onTe
     <Field label={WORDS.joinKey}>
       <SecretInput className="gv-input gv-mono" autoComplete="new-password" value={value} onText={onText} />
     </Field>
-  );
-}
-
-function Form({ onSubmit, children }: { readonly onSubmit: () => void; readonly children: ReactNode }) {
-  return (
-    <form
-      className="gv-dest-stack"
-      style={{ gap: 8 }}
-      onSubmit={(event: FormEvent) => {
-        event.preventDefault();
-        onSubmit();
-      }}
-    >
-      {children}
-    </form>
   );
 }
 
@@ -331,15 +315,14 @@ function MachineRow({ machine, worker, isOff, onConnect, onDisconnect, onWork, o
         </span>
       </div>
       {newName !== undefined && (
-        <Form onSubmit={() => { if (!isOff) void onRename(newName).then((isDone) => { if (isDone) setNewName(undefined); }); }}>
-          <Field label={newNameFor(name)} help={WORDS.aboutName}>
-            <span className="gv-row">
-              <input className="gv-input" style={{ flex: 1, minWidth: 0 }} autoFocus maxLength={LONGEST_MACHINE_NAME} value={newName} onChange={(event) => setNewName(event.target.value)} />
-              <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff}>Save</button>
-              <button type="button" className="gv-btn" onClick={() => setNewName(undefined)}>Leave it</button>
-            </span>
-          </Field>
-        </Form>
+        <NewName
+          of={name}
+          help={WORDS.aboutName}
+          typed={newName}
+          isOff={isOff}
+          onType={setNewName}
+          onSave={() => void onRename(newName).then((isDone) => { if (isDone) setNewName(undefined); })}
+        />
       )}
       {worker && (
         <label className="gv-row" style={SMALL}>

@@ -114,7 +114,7 @@ export class ChatChanges {
    * that is there gets them with `exchange`; one that is not there yet has them as soon as it is. With `stop` it throws at
    * the next piece.
    */
-  async store(sessionId: string, messages: readonly MessageRecord[], more: Iterable<void> = [], stop?: AbortSignal): Promise<void> {
+  async store(sessionId: string, messages: Iterable<MessageRecord>, more: Iterable<void> = [], stop?: AbortSignal): Promise<void> {
     const { db, storeMessage } = this;
     const owner = isThere(db, sessionId) ? asideOf(sessionId) : sessionId;
     const note = (): void => this.note(sessionId);

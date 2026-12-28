@@ -1,4 +1,4 @@
-import { inferRouteKindFromUrl } from '@goodvibes/client-runtime';
+import { inferRouteKindFromUrl, type ClientRuntimeState } from '@goodvibes/client-runtime';
 import {
   emptyHost,
   findHostByName,
@@ -109,19 +109,23 @@ function mapSummaryToModalEntry(h: CliHostSummary): HostModalEntry {
   };
 }
 
-export async function loadHostsForModal(tui: TuiSessionState): Promise<{
+interface LoadedHosts {
   readonly hosts: HostModalEntry[];
   readonly powerSummary?: string | undefined;
-}> {
-  if (tui.deps.listHosts) {
-    const res = await tui.deps.listHosts().catch(() => null);
-    if (res) {
-      return {
-        hosts: res.hosts.map(mapSummaryToModalEntry),
-        ...(res.powerSummary ? { powerSummary: res.powerSummary } : {}),
-      };
-    }
-  }
+}
+
+/** What the service tells. Nothing when it can't. */
+async function askForHosts(tui: TuiSessionState): Promise<LoadedHosts | undefined> {
+  const res = await tui.deps.listHosts?.().catch(() => undefined);
+  return res && {
+    hosts: res.hosts.map(mapSummaryToModalEntry),
+    ...(res.powerSummary ? { powerSummary: res.powerSummary } : {}),
+  };
+}
+
+export async function loadHostsForModal(tui: TuiSessionState): Promise<LoadedHosts> {
+  const loaded = await askForHosts(tui);
+  if (loaded) return loaded;
   const activeRoute = tui.client.getActiveRoute?.();
   const activeWsUrl = activeRoute?.url ?? 'ws://127.0.0.1:4878/ws';
   const activeHttpUrl = activeRoute?.httpBaseUrl ?? activeWsUrl;
@@ -195,6 +199,49 @@ export async function openHostsWorkspaceModal(
   actions.renderNow();
 }
 
+/** Puts what was loaded into the open list. The host that is chosen stays chosen when it stands elsewhere now. */
+function showHosts(wm: HostsScreen, { hosts, powerSummary }: LoadedHosts): void {
+  const chosen = filterHostModalEntries(wm.hosts, wm.query)[wm.selectedIndex]?.id;
+  wm.hosts = hosts;
+  wm.powerSummary = powerSummary;
+  const shown = filterHostModalEntries(hosts, wm.query);
+  const now = shown.findIndex(({ id }) => id === chosen);
+  wm.selectedIndex = now >= 0 ? now : Math.max(0, Math.min(shown.length - 1, wm.selectedIndex));
+  if (!hosts.some(({ id }) => id === wm.confirmRemoveId)) wm.confirmRemoveId = undefined;
+}
+
+/** The lists that are being read, and whether something changed since that began. */
+const underWay = new WeakMap<HostsScreen, { isDue: boolean }>();
+
+/** The open list shows it when a computer is linked, or comes into the group or leaves it. */
+export function followHosts(
+  tui: TuiSessionState,
+  { renderNow }: Pick<TuiSessionActions, 'renderNow'>,
+  { listChanges: now }: ClientRuntimeState,
+  { listChanges: before }: ClientRuntimeState,
+): void {
+  const wm = tui.activeWorkspaceModal;
+  if (wm?.kind !== 'hosts' || (now?.machines === before?.machines && now?.linkedComputers === before?.linkedComputers)) return;
+  const running = underWay.get(wm);
+  if (running) running.isDue = true;
+  else void readHostsAgain(tui, renderNow, wm);
+}
+
+async function readHostsAgain(tui: TuiSessionState, renderNow: () => void, wm: HostsScreen): Promise<void> {
+  const reading = { isDue: true };
+  underWay.set(wm, reading);
+  const { hostGen } = tui;
+  const isShown = (): boolean => !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm;
+  while (reading.isDue && isShown()) {
+    reading.isDue = false;
+    const loaded = await askForHosts(tui);
+    if (!loaded || !isShown()) continue;
+    showHosts(wm, loaded);
+    renderNow();
+  }
+  underWay.delete(wm);
+}
+
 function refreshHostsIntoModal(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -205,10 +252,7 @@ function refreshHostsIntoModal(
   return loadHostsForModal(tui)
     .then((loaded) => {
       if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-      wm.hosts = loaded.hosts;
-      wm.powerSummary = loaded.powerSummary;
-      const filtered = filterHostModalEntries(wm.hosts, wm.query);
-      wm.selectedIndex = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex)) : 0;
+      showHosts(wm, loaded);
       const problem = savedHostsProblem(tui.dataDir);
       wm.statusNotice = problem === undefined ? doneNotice(notice ?? 'Loaded the hosts again') : failedNotice(problem);
       actions.renderNow();

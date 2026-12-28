@@ -4,11 +4,12 @@
  */
 import { readdirSync, readFileSync } from 'node:fs';
 import { lstat, readdir, readFile, readlink } from 'node:fs/promises';
+import { openFileOf } from './left-on-mac.ts';
 import { lockLimitsOf, NO_LIMIT, numberOf } from './lock-limit.ts';
-import { familiesOf, isFamilyKnown } from './mac-families.ts';
+import { doubtfulOf, familiesOf, isFamilyKnown, noteFollowed } from './mac-families.ts';
 import { childrenOnMac, sessionOnMac } from './mac-processes.ts';
 import { HELPER } from './mount-helper.ts';
-import { openFileIn, openFileOf } from './open-file.ts';
+import { openFileIn } from './open-file.ts';
 import { ensurePrivateSafeTmpCwd } from './paths.ts';
 import { STUCK_AFTER_MS } from './progress.ts';
 import { runContained } from './spawn.ts';
@@ -170,6 +171,8 @@ export async function readProcesses(): Promise<SeenProcess[]> {
  */
 export async function readUntold(id: string, startedSince: number): Promise<SeenProcess[]> {
   if (process.platform !== 'darwin' || isFamilyKnown(id)) return [];
+  const doubtful = doubtfulOf(id);
+  if (doubtful) return doubtful.length > 0 ? readMac(doubtful, false) : [];
   const [shown, bare] = await Promise.all([readMac(undefined), readMac(undefined, false)]);
   const commands = new Map(bare.map(({ pid, variables }) => [pid, variables]));
   return shown.filter(({ pid, parentPid, startedAt, variables }) =>
@@ -209,11 +212,15 @@ export interface SeenWithHolders {
   readonly holders: Holders;
 }
 
-/** Every process of this user, and which of them were started by the programs with these ids, also without their variables. */
-export async function readWithHolders(ids: readonly string[]): Promise<SeenWithHolders> {
+/**
+ * Every process of this user, and which of them the programs with these ids have started, also those without their variables.
+ * `areEnding`: whether those programs end now, with everything they have started.
+ */
+export async function readWithHolders(ids: readonly string[], areEnding = true): Promise<SeenWithHolders> {
   if (ids.length === 0) return { seen: await readProcesses(), holders: new Map() };
   if (process.platform === 'darwin') {
     const [seen, holders] = await Promise.all([readProcesses(), holdersOnMac(ids).catch((): Holders => new Map())]);
+    await noteFollowed(ids, areEnding);
     const known = (id: string): number[] =>
       seen.filter((one) => holders.get(id)?.has(one.pid) || hasVariable(one, 'GOODVIBES_\\w+_ID', id)).map(({ pid }) => pid);
     return { seen, holders: familiesOf(ids, seen, known) };

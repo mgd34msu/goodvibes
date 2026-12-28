@@ -1,12 +1,13 @@
 import { RPC_RESEND_WITHIN_MS, STOPPED_CODE, type CallFate, type RpcOutcome } from '@goodvibes/contracts/rpc-parts';
 import type { LargerMessages } from '@goodvibes/relay-protocol';
-import { LostAnswerError, NotReachedError, StoppedWaitingError } from './not-reached.ts';
+import { LostAnswerError, NotReachedError, StoppedLoadingError, StoppedWaitingError } from './not-reached.ts';
+import { onlyReads } from './reading-methods.ts';
 import { GoodVibesRpcError, newIdempotencyKey, type GoodVibesRpcCallOptions } from './rpc-error.ts';
 import { begunCallId, canGoOn, sendingTimeMs } from './rpc-post.ts';
 
 /** How long an answer may take before the service is asked whether it is still at it, which is then asked again and again. */
 const LOOK_AFTER_MS = 10_000;
-/** The first time, when somebody waits to know that it has begun. */
+/** The first time, for what the person has to do so that it goes on, and when somebody waits to know that it has begun. */
 const LOOK_SOON_MS = 1_000;
 /** How long the service waits for the end of a call before it says that it is still under way. */
 const FOLLOW_MS = 20_000;
@@ -40,6 +41,8 @@ export interface WaitingCall {
   readonly since: number;
   /** Whether the service can stop it. Otherwise only the waiting for it can end. */
   readonly canStop: boolean;
+  /** What the person has to do so that it goes on, as a sentence. */
+  readonly awaits?: string | undefined;
 }
 
 /** What a call needs of its client. */
@@ -167,6 +170,7 @@ export async function callUntilAnswered(
     if (wasSent) void callUntilAnswered(line, 'calls.stop', { callId }, { isShown: true }, true).catch(() => {});
   };
   let work: WorkSeen = 'not known';
+  let awaits: string | undefined;
   /** The person stopped the call, and the service was told. How the call ends then is still waited for. */
   let isStopping = false;
   let isListed = false;
@@ -186,7 +190,7 @@ export async function callUntilAnswered(
       return undefined;
     }
     const goesOn = !isStopping && work === 'goes on' && line.connection() !== null;
-    const reason = new StoppedWaitingError(
+    const reason = onlyReads(method) ? new StoppedLoadingError() : new StoppedWaitingError(
       isStopping ? 'It is not known yet whether the work has stopped.' : goesOn ? 'The work goes on.' : 'It is not known whether this was done.',
     );
     // The service isn't told: by now it might be able to stop it, and the control said that it goes on.
@@ -199,17 +203,21 @@ export async function callUntilAnswered(
     if (options.isShown) return;
     isListed = true;
     const canStop = seen === 'can stop' && !isStopping;
-    line.onWaiting({ callId, method, since, canStop }, () => {
+    line.onWaiting({ callId, method, since, canStop, awaits }, () => {
       if (!canStop) return stopWaiting();
       void askToStop();
       return undefined;
     });
   };
-  const onRunning = (canStop: boolean): void => {
+  /** `isSoon`: it does not take long yet, and is only listed when nobody else says what it waits for. */
+  const onRunning = (fate: CallFate & { readonly state: 'running' }, isSoon = false): void => {
     onMoved();
     unseenMs = stopwatch();
+    if (awaits !== fate.awaits) options.onAwaited?.(fate.awaits);
+    ({ awaits } = fate);
+    if (isSoon && (awaits === undefined || options.onAwaited)) return;
     options.onRunning?.();
-    showWaiting(canStop ? 'can stop' : 'goes on');
+    showWaiting(fate.canStop ? 'can stop' : 'goes on');
   };
 
   /** Runs `work` with a signal of its own, which also aborts with the call. */
@@ -309,6 +317,17 @@ export async function callUntilAnswered(
     /** How often in a row the call had ended without anything of its answer coming in. */
     let absences = 0;
     let lookAfterMs = options.onRunning ? LOOK_SOON_MS : LOOK_AFTER_MS;
+    if (connection !== null && !options.onRunning && (options.onAwaited || !options.isShown)) {
+      const first = await within(answer, LOOK_SOON_MS);
+      if (first !== LATER) return first.result;
+      const askedAt = performance.now();
+      const longAfterMs = LOOK_AFTER_MS - LOOK_SOON_MS;
+      // While a large one leaves, the question would only wait behind it
+      const soon = hasMoved ? undefined : await Promise.race([answer, within(ask({ ...question, waitMs: 0 }).catch(() => undefined), longAfterMs)]);
+      if (typeof soon === 'object' && soon && 'result' in soon) return soon.result;
+      if (soon !== LATER && soon?.state === 'running') onRunning(soon, true);
+      lookAfterMs = Math.max(0, longAfterMs - (performance.now() - askedAt));
+    }
     for (let canTell = true; ;) {
       const first = await within(answer, lookAfterMs);
       if (first !== LATER) return first.result;
@@ -339,7 +358,7 @@ export async function callUntilAnswered(
       } else if (fate?.state === 'done' && !isNotKept(fate.outcome)) {
         return resultOf(fate.outcome);
       } else if (fate?.state === 'running') {
-        onRunning(fate.canStop);
+        onRunning(fate);
       } else if (fate) {
         // It has ended, and its answer may be on its way: what is small gets here before what is large
         const larger = line.larger();
@@ -382,7 +401,7 @@ export async function callUntilAnswered(
             if (repeatable || (fate && (fate.canRepeat || fate.knowsForMs > unseenMs()))) return undefined;
             throw new LostAnswerError(failure);
           }
-          onRunning(fate.canStop);
+          onRunning(fate);
         }
       } catch (err) {
         if (signal.aborted) throw signal.reason;

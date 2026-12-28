@@ -7,6 +7,7 @@ import {
   assertSafePublicHttpsUrl,
   doInSteps,
   isDiskFull,
+  piecesOfBody,
   pinnedHttpRequestAnyAddress,
   readServerAddress,
   removeTree,
@@ -161,7 +162,7 @@ async function downloadBundle(
     if (!resp.ok) throw await whyNotGiven(resp, from.hostname, 'plugin');
     try {
       bundle.expect(Number(resp.headers.get('content-length')) || 0);
-      for await (const piece of resp.body ?? []) await doInSteps(bundle.add(piece));
+      if (resp.body) for await (const piece of piecesOfBody(resp.body)) await doInSteps(bundle.add(piece));
     } catch (err) {
       await resp.body?.cancel().catch(() => {});
       throw err;

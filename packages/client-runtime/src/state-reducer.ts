@@ -835,9 +835,9 @@ function putInReply(state: ClientRuntimeState, sessionId: string, part: MessageP
   };
 }
 
-function upsertById<T extends { readonly id: string }>(list: readonly T[], item: T): T[] {
+function upsertById<T extends { readonly id: string }>(list: readonly T[], item: T, comes: 'first' | 'last' = 'first'): T[] {
   const idx = list.findIndex((x) => x.id === item.id);
-  if (idx === -1) return [item, ...list];
+  if (idx === -1) return comes === 'last' ? [...list, item] : [item, ...list];
   const copy = [...list];
   copy[idx] = item;
   return copy;
@@ -1645,7 +1645,8 @@ export function applySessionEvent(
     case 'approval.requested':
       return {
         ...state,
-        approvals: upsertById(state.approvals, ev.approval),
+        // The one that has waited longest comes first, as the service lists them
+        approvals: upsertById(state.approvals, ev.approval, 'last'),
         // Only a card of the running turn holds the session, as the daemon keeps it.
         sessions: changeSession(state.sessions, ev.approval.sessionId, (s) => (s.activeTurnId !== ev.approval.turnId || isAtRest(s) ? s
           : { ...s, status: 'waiting_approval', updatedAt: effectiveTs })),

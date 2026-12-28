@@ -13,9 +13,20 @@ import { TypedText } from './TypedText.tsx';
 const LOADED_KEY = 'gv_loaded_build';
 const LOOK_EVERY_MS = 1_000;
 
+const HIDDEN_TAB = '[data-tab][style*="display: none"]';
+
+/** The title of the page in sight that this one lies behind. Missing when the whole tab they are on is hidden. */
+function inFrontOf(panel: Element): string | undefined {
+  const place = panel.closest(HIDDEN_TAB)?.parentElement;
+  if (!place || place.closest(HIDDEN_TAB)) return undefined;
+  return [...place.children].find((tab) => tab.matches(`[data-title]:not(${HIDDEN_TAB})`))?.getAttribute('data-title') ?? undefined;
+}
+
 const nameOf = (panel: Element): string => {
   const name = !(panel instanceof HTMLIFrameElement) ? 'the terminal' : panel.title ? `“${panel.title}”` : 'a page';
-  return panel.getClientRects().length > 0 ? name : `${name} on another ${panel.closest('.gv-inspector') ? 'tab of the side panel' : 'page'}`;
+  if (panel.getClientRects().length > 0) return name;
+  const inFront = inFrontOf(panel);
+  return inFront === undefined ? `${name} on another ${panel.closest('.gv-inspector') ? 'tab of the side panel' : 'page'}` : `${name} behind “${inFront}”`;
 };
 const namesOf = (panels: readonly Element[]): readonly string[] => [...new Set(panels.map(nameOf))];
 const listed = (names: readonly string[]): string => new Intl.ListFormat('en').format(names);

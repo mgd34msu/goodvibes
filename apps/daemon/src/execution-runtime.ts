@@ -20,6 +20,7 @@ import { sessionFolder } from '@goodvibes/sandbox';
 import {
   createPythonPtcTool,
   createRequestUserSecretTool,
+  describeCall,
   PythonPtcKernelManager,
   SecretPrompts,
 } from '@goodvibes/tools-core';
@@ -302,6 +303,10 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         ...(req.targetPaths !== undefined ? { targetPaths: req.targetPaths } : {}),
         temporaryFolders: req.temporaryFolders,
         ...(rawInputObj !== undefined ? { rawInput: rawInputObj } : {}),
+        describe: (input) => {
+          const tool = daemon.tools.get(req.toolName, req.sessionId);
+          return tool && describeCall(tool, input, req);
+        },
         ownsItsInput: req.ownsItsInput,
         ...(ptcUnverifiable !== undefined ? { rawCommandUnverifiable: ptcUnverifiable } : {}),
         ...(ptcParty ? { turnInputParty: ptcParty } : {}),

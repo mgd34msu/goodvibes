@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   RPC_RESEND_WITHIN_MS,
   STOPPED_CODE,
@@ -53,6 +54,8 @@ function roughSize(value: unknown, limit: number): number {
 class RunningCall implements RpcCall {
   private controller: AbortController | undefined;
   private isTooLate = false;
+  /** One for each time that it waits now. */
+  private readonly awaited = new Set<{ readonly awaits: string }>();
   readonly goesThrough = (): void => { this.isTooLate = true; };
 
   constructor(readonly hasId: boolean) {}
@@ -72,7 +75,24 @@ class RunningCall implements RpcCall {
     this.controller?.abort(new Error('Stopped'));
     return true;
   }
+
+  get awaits(): string | undefined {
+    for (const { awaits } of this.awaited) return awaits;
+    return undefined;
+  }
+
+  note(awaits: string): () => void {
+    const noted = { awaits };
+    this.awaited.add(noted);
+    return () => { this.awaited.delete(noted); };
+  }
 }
+
+/** The call that is worked on, for what it waits for far below its handler. */
+const underWork = new AsyncLocalStorage<RunningCall>();
+
+/** Says to the client of the call that is worked on what the person has to do so that it goes on, until the function it gives is called. */
+export const noteAwaited = (awaits: string | undefined): (() => void) | undefined => (awaits === undefined ? undefined : underWork.getStore()?.note(awaits));
 
 interface CallUnderWay {
   readonly call: RunningCall;
@@ -106,7 +126,7 @@ export class CallBook {
     const id = `${scope}\0${callId}`;
     const known = this.running.get(id)?.outcome ?? this.ended.get(id)?.outcome;
     if (known) return Promise.resolve(known);
-    const underWay: CallUnderWay = { call, outcome: work(call), isFetched: false };
+    const underWay: CallUnderWay = { call, outcome: underWork.run(call, () => work(call)), isFetched: false };
     this.running.set(id, underWay);
     const end = (result: RpcOutcome | undefined): void => {
       call.goesThrough();
@@ -136,7 +156,7 @@ export class CallBook {
       const later = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), waitMs); });
       const outcome = await Promise.race([running.outcome, later]);
       clearTimeout(timer);
-      if (!outcome) return { state: 'running', canStop: running.call.canStop };
+      if (!outcome) return { state: 'running', canStop: running.call.canStop, awaits: running.call.awaits };
       this.running.delete(id);
       return { state: 'done', outcome };
     }

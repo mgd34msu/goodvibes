@@ -1,5 +1,5 @@
 /** Reaching this computer through a relay: its address, whether it is on, and the codes devices connect with. */
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Radio } from 'lucide-react';
 import {
   aboutEndingCode, endRelayCode, makeRelayCode, readRelay, RELAY_WORDS, saveRelayAddress, turnRelay,
@@ -17,11 +17,13 @@ import { ShownOnce } from './ShownOnce.tsx';
 
 const SMALL = { fontSize: 12 } as const;
 
-export function RelayAccess({ client, call, isConnected, devices, onNotify }: {
+export function RelayAccess({ client, call, isConnected, changes, devices, onNotify }: {
   readonly client: GoodVibesClient | null;
   /** Asks for the passkey when the host wants that. */
   readonly call: ProgramRpcCall;
   readonly isConnected: boolean;
+  /** Another number whenever the relay answered or went away, or its address, its switch or a code for it changed. */
+  readonly changes: number | undefined;
   /** Those that are paired. */
   readonly devices: ReadonlyArray<{ readonly id: string; readonly name: string }>;
   readonly onNotify: Notify;
@@ -45,7 +47,6 @@ export function RelayAccess({ client, call, isConnected, devices, onNotify }: {
   const isOff = isBusy || !isConnected;
   const address = (typed ?? status?.relayUrl ?? '').trim();
   const isOn = status?.enabled === true;
-  const isThere = status?.status === 'registered';
 
   const read = (why: WhyRead): Promise<void> => load('relay', async (from, isNewest) => {
     const now = await readRelay((method, params) => from.call(method, params));
@@ -54,15 +55,7 @@ export function RelayAccess({ client, call, isConnected, devices, onNotify }: {
     setCodes(now.codes);
     return true;
   }, why);
-  // The codes of a device end with it.
-  useReadingByItself(client, isConnected, devices.map(({ id }) => id).join(), (why) => void read(why));
-
-  // The relay answers or goes away at any time.
-  useEffect(() => {
-    if (!isOn || !isConnected) return undefined;
-    const timer = setInterval(() => void read({}), isThere ? 5_000 : 2_000);
-    return () => clearInterval(timer);
-  }, [isOn, isThere, isConnected, client]);
+  useReadingByItself(client, isConnected, changes, (why) => void read(why));
 
   const save = async (): Promise<string> => {
     await saveRelayAddress(call, address);

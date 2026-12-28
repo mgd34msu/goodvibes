@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, Cost, DriverId, DriverStatusRecord, OptionValue, PermissionMode, ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
+import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, Cost, DescribeCall, DriverId, DriverStatusRecord, OptionValue, PermissionMode, ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
 import { fileSizeText, firstChars, HISTORY_AS_TEXT, lastChars } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import { IncomingMessage, type RoomFor, type TooLargeMessage } from '@goodvibes/sandbox';
@@ -185,6 +185,8 @@ export interface DriverApprovalRequest {
   readonly kind?: 'command' | 'file-change' | 'permissions' | 'tool' | undefined;
   readonly acpKind?: string | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
+  /** For the input that a hook has made of `rawInput`. */
+  readonly describe?: DescribeCall | undefined;
   /** The tool is one of a plugin, so what its input means is up to that. */
   readonly ownsItsInput?: boolean | undefined;
   readonly unverifiableReason?: string | undefined;

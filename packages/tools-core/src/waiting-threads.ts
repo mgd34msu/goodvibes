@@ -3,7 +3,7 @@
  * every thread that has ended, so one that is done with its script waits for the next one.
  */
 import { unrefTimer } from '@goodvibes/contracts';
-import { endThread, startThread } from '@goodvibes/sandbox';
+import { endThread, keepGoingFor, startThread } from '@goodvibes/sandbox';
 
 /** One thread of each kind waits for as long as GoodVibes runs. The others, from scripts that ran side by side, wait this long. */
 const IDLE_MS = 10 * 60_000;
@@ -34,7 +34,7 @@ export function takeThread(file: string | URL): Worker {
   }
   forget(last.worker);
   clearTimeout(last.end);
-  last.worker.ref();
+  keepGoingFor(last.worker, true);
   return last.worker;
 }
 
@@ -48,7 +48,7 @@ export function giveBackThread(worker: Worker): void {
     void endThread(worker);
   };
   // A thread that waits is no reason for the program to go on.
-  worker.unref();
+  keepGoingFor(worker, false);
   const end = setTimeout(() => {
     if (waiting.filter((one) => one.file === file).length === 1) return;
     forget(worker);

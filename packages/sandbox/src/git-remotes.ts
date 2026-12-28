@@ -101,15 +101,34 @@ function isItsOwn(file: string): boolean {
   }
 }
 
-/** What `.lfsconfig` says about that, a file of the project. While Git still puts the files there, it can be missing, and only the commit has it. */
-export function inLfsConfig(worktree: string, gitDir: string, stored: Shared): readonly string[] {
+/** By the commit, which is always the same. */
+const inCommits = new Map<string, readonly string[]>();
+
+/**
+ * What `.lfsconfig` says about that, a file of the project. While Git still puts the files there, it can be missing, and only the commit
+ * has it. `head` is the one that the repository is at, if that is known.
+ */
+export function inLfsConfig(worktree: string, gitDir: string, stored: Shared, head: string | undefined): readonly string[] {
   const file = join(worktree, '.lfsconfig');
   if (isItsOwn(file)) return valuesOf(file, OF_FILES);
-  const listed = askGitWithin(gitDir, stored, 'config', '--blob', 'HEAD:.lfsconfig', '-z', '--list')?.split('\0') ?? [];
-  return listed.flatMap((entry) => {
+  const before = head === undefined ? undefined : inCommits.get(head);
+  if (before) return before;
+  const commit = head ?? 'HEAD';
+  const names = askGitWithin(gitDir, stored, 'ls-tree', '--name-only', commit, '.lfsconfig');
+  const listed = names ? askGitWithin(gitDir, stored, 'config', '--blob', `${commit}:.lfsconfig`, '-z', '--list') : names;
+  const found = (listed ?? '').split('\0').flatMap((entry) => {
     const cut = entry.indexOf('\n');
     return cut > 0 && OF_FILES.test(entry.slice(0, cut)) ? [entry.slice(cut + 1)] : [];
   });
+  if (head !== undefined && listed !== null) inCommits.set(head, found);
+  return found;
+}
+
+/** Whether Git LFS goes to a server for each of these addresses, by what the person says about them. It also takes files out of a folder. */
+export function leadToServers(folder: string, addresses: readonly string[]): boolean {
+  if (addresses.length === 0) return true;
+  const names = otherNames(folder);
+  return addresses.every((address) => readServerAddress(whereTo(address, names)) !== undefined && readServerAddress(whereTo(address, names, true)) !== undefined);
 }
 
 /** The address of a submodule that begins with `./` or `../` goes on from that of the repository it belongs to. */

@@ -1,8 +1,8 @@
-import { firstChars, lastChars, MAX_ATTACHMENT_BASE64_CHARS, type ToolOutput } from '@goodvibes/contracts';
+import { firstChars, lastChars, MAX_ATTACHMENT_BASE64_CHARS, type CallDescription, type DescribeCall, type ToolOutput } from '@goodvibes/contracts';
 import { DENIED_BY_YOU, type DriverMcpCall, type DriverTurnCallbacks } from '@goodvibes/driver-core';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { parseToolInput, toolAttachments, toolFailureText, withFileIds, type CoreToolDefinition, type ReadImage, type ToolRegistry } from '@goodvibes/tools-core';
+import { describeCall, parseToolInput, toolAttachments, toolFailureText, withFileIds, type CoreToolDefinition, type ReadImage, type ToolRegistry } from '@goodvibes/tools-core';
 import { withCompletionRepairContext } from './retry.ts';
 import { AdmittedLanes, planToolBatch, runBounded, toolCallLane } from './tool-batch.ts';
 import type { ConversationMessage, ParsedLlmResponse } from './wire-shared.ts';
@@ -392,7 +392,9 @@ export async function executeToolCallRound(
                 readonly additionalContext?: string | undefined;
                 readonly isolateNetwork?: boolean | undefined;
               }
-              const judge = async (input: unknown, { label, command, targetPaths, placesThere, temporaryFolders }: ReturnType<CoreToolDefinition['describeActivity']>): Promise<ApprovalOutcome> => {
+              const judge = async (
+                input: unknown, { label, command, targetPaths, placesThere, temporaryFolders }: CallDescription, describe?: DescribeCall,
+              ): Promise<ApprovalOutcome> => {
                 const approvalReq = {
                   callId: item.callId,
                   toolName: tool.name,
@@ -405,6 +407,7 @@ export async function executeToolCallRound(
                   rawInput: (input && typeof input === 'object' && !Array.isArray(input))
                     ? (input as Record<string, unknown>)
                     : undefined,
+                  describe,
                   ownsItsInput: tool.ownsItsInput,
                   signal,
                 };
@@ -432,7 +435,8 @@ export async function executeToolCallRound(
               };
               let approvalOutcome: ApprovalOutcome = { approved: false };
               try {
-                approvalOutcome = await judge(data, desc);
+                approvalOutcome = await judge(data, desc, (changed) =>
+                  describeCall(tool, changed, { sessionId, workspaceRoot: cwd, additionalWorkspaceRoots, signal }));
               } catch (approvalErr) {
                 if (signal.aborted) {
                   safeOnToolResult(item.callId, 'cancelled', undefined, 'Turn aborted');

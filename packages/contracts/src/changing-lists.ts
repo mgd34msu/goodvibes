@@ -28,6 +28,10 @@ export const CHANGING_LISTS = [
   'linkedComputers',
   /** Those that are paired: one is added, gets another name, or is removed. */
   'devices',
+  /** One is made or removed, or ends with its device. Also when they are asked for. */
+  'passkeys',
+  /** The one this computer is reached through: which it is, how that stands, and the codes for it. */
+  'relay',
   /** The keys other programs reach GoodVibes with: one is made, gets another in its place, or is ended. */
   'accessKeys',
   /** The addresses of the user's own web server that GoodVibes may be opened at. */

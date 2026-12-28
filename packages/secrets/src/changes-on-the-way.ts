@@ -8,14 +8,16 @@ export type ChangedEntries<Entry> = ReadonlyMap<string, Entry | undefined>;
 /** Saves what belongs to the changes, and calls `put` in between, which puts them into the file. */
 export type Together = (put: () => void) => void;
 
+type Settling = ReturnType<typeof Promise.withResolvers<void>>;
+
 export interface ChangeOnTheWay<Entry> {
   readonly entries: ChangedEntries<Entry>;
   /** With it nobody is answered with the changes before they are in the file, and they get into it by themselves. */
   readonly together?: Together | undefined;
   /** Whether they got into the file. */
-  readonly placed: PromiseWithResolvers<void>;
+  readonly placed: Settling;
   /** The same, once a power cut can't undo it any more. */
-  readonly kept: PromiseWithResolvers<void>;
+  readonly kept: Settling;
 }
 
 interface Follower {
@@ -26,6 +28,8 @@ interface Follower {
 /** Changes to the stored keys that get into the file one after the other while the service does other things. */
 export class ChangesOnTheWay<Entry> {
   private readonly waiting: ChangeOnTheWay<Entry>[] = [];
+  /** One for each change until all is done that belongs to it. */
+  private readonly underWay = new Set<Promise<void>>();
   private readonly followers = new AsyncLocalStorage<Follower>();
   private isWriting = false;
 
@@ -34,19 +38,34 @@ export class ChangesOnTheWay<Entry> {
     private readonly write: () => Promise<void>,
     /** Hears of a change that nobody waits for and that could not be saved. */
     private readonly onLost: (error: unknown) => void,
+    /** Does what follows once a change is saved. `isFollowed`: whoever made it waits for that. */
+    private readonly onSaved: (entries: ChangedEntries<Entry>, isFollowed: boolean) => Promise<void> | undefined,
   ) {}
 
   add(entries: ChangedEntries<Entry>, together?: Together): ChangeOnTheWay<Entry> {
     const change = { entries, together, placed: Promise.withResolvers<void>(), kept: Promise.withResolvers<void>() };
-    change.placed.promise.catch(() => {});
     const follower = this.followers.getStore();
-    // Whoever saves something together with it is told by `placed`.
-    if (together) follower?.kept.push(change.kept.promise.catch(() => {}));
-    else if (follower && !follower.isOver) follower.kept.push(change.kept.promise);
-    else change.kept.promise.catch(this.onLost);
+    const isFollowed = follower !== undefined && !follower.isOver;
+    const saved = this.savedWith(change, isFollowed);
+    if (isFollowed) follower.kept.push(saved);
+    else saved.catch(this.onLost);
+    this.underWay.add(saved);
+    const end = (): void => { this.underWay.delete(saved); };
+    saved.then(end, end);
     this.waiting.push(change);
     if (!this.isWriting) void this.writeAll();
     return change;
+  }
+
+  private async savedWith({ entries, together, placed, kept }: ChangeOnTheWay<Entry>, isFollowed: boolean): Promise<void> {
+    try {
+      await Promise.all([placed.promise, kept.promise]);
+    } catch (err) {
+      // Whoever saves something together with it is told by `placed`.
+      if (together) return;
+      throw err;
+    }
+    await this.onSaved(entries, isFollowed);
   }
 
   /** Those that get into the file next, in one go. */
@@ -87,7 +106,7 @@ export class ChangesOnTheWay<Entry> {
 
   /** Until none is on the way any more. */
   async allWritten(): Promise<void> {
-    while (this.waiting.length > 0) await this.waiting.at(-1)!.kept.promise.catch(() => {});
+    while (this.underWay.size > 0) await Promise.allSettled(this.underWay);
   }
 
   private async writeAll(): Promise<void> {

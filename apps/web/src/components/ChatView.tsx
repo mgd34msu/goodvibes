@@ -586,7 +586,8 @@ export function ChatView(props: {
     }
     return undefined;
   };
-  const isSearching = searchOpen && searchQuery.trim() !== '';
+  const searchedWords = searchOpen ? searchQuery.trim().toLowerCase() : '';
+  const isSearching = searchedWords !== '';
   useKeptPlace('chat.place', () => ({ chat: activeSessionId, ...scroll.place() }));
   const [isAtPlace, setIsAtPlace] = useState(false);
   const was = isAtPlace ? undefined : placeBefore<{ readonly chat?: string; readonly id?: string; readonly top?: number; readonly nth?: number }>('chat.place');
@@ -603,10 +604,12 @@ export function ChatView(props: {
     messages,
     olderCount,
     wantsAll: isSearching || (placeToFind !== undefined && !isPlaceLoaded),
+    search: searchedWords,
     scrollRef: scroll.boxRef,
     isAtEnd: scroll.isAtEnd,
     onError: notifyRpcErr,
   });
+  const isSearchCut = isSearching && olderCount > 0 && history.hasStopped;
 
   const isTurnActive = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
   const askedElsewhere = askedElsewhereLine(rights, activeSession);
@@ -692,7 +695,6 @@ export function ChatView(props: {
   );
 
   // In-chat search matches + O(1) lookup Set
-  const searchedWords = searchOpen ? searchQuery.trim().toLowerCase() : '';
   const search = useMemo(() => searchFor(searchedWords), [searchedWords]);
   const searchMatches = useMemo(() => search(messages), [search, messages]);
   const searchMatchSet = useMemo(() => new Set(searchMatches), [searchMatches]);
@@ -1507,13 +1509,13 @@ export function ChatView(props: {
             </div>
           )}
           {searchOpen && (
-            <div className="gv-row" data-chat-search="true" style={{ flex: 1 }}>
+            <div className="gv-row-wrap" data-chat-search="true" style={{ flex: 1 }}>
               <Search size={13} />
               <input
                 autoFocus
                 className="gv-input"
                 aria-label="Search in this chat"
-                style={{ flex: 1, maxWidth: 280 }}
+                style={{ flex: '1 1 160px', maxWidth: 280 }}
                 placeholder="Search in this chat"
                 value={searchQuery}
                 onChange={(e) => { setSearchQuery(e.target.value); setSearchCursor(0); setSearchCount((n) => n + 1); }}
@@ -1524,9 +1526,13 @@ export function ChatView(props: {
               <span className="gv-muted" style={{ fontSize: 12 }}>
                 {searchMatches.length > 0
                   ? `${(searchCursor % searchMatches.length) + 1}/${searchMatches.length}`
-                  : isSearching && history.isLoading ? '' : '0 matches'}
+                  : isSearching && !history.isLoading && '0 matches'}
                 {isSearching && history.isLoading && ' Searching earlier messages…'}
+                {isSearchCut && '. Earlier messages were not searched.'}
               </span>
+              {isSearchCut && (
+                <button type="button" className="gv-btn" onClick={() => void history.load()}>Try again</button>
+              )}
               {searchMatches.length > 1 && (
                 <button type="button" className="gv-btn" onClick={findNext}>Next</button>
               )}

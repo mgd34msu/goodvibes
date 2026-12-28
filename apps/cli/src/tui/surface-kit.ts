@@ -579,6 +579,24 @@ export const titleRoom = ({ l, r }: Pick<ModalFrameLayout, 'l' | 'r'>, options: 
   Math.max(1, r - escWidth(options) - l - 2)
 );
 
+/** So much of the last part of a heading is shown before the parts in front of it get more than their first letters. */
+const LAST_PART_WIDTH = 40;
+const CUT_PART_WIDTH = 4;
+
+/** The parts of a heading as they fit. The last one says where one is, so the ones in front of it are cut first, and then left out. */
+function headingParts(parts: readonly string[], room: number): readonly string[] {
+  const widths = parts.map(getDisplayWidth);
+  const last = widths.length - 1;
+  let over = widths.reduce((sum, width, at) => sum + (at === last ? Math.min(width, LAST_PART_WIDTH) : width + 3), 0) - room;
+  const cutParts = parts.map((part, at) => {
+    const width = widths[at] ?? 0;
+    const cut = at === last ? 0 : Math.max(0, Math.min(over, width - CUT_PART_WIDTH));
+    over -= cut;
+    return cut === 0 ? part : clipText(part, width - cut);
+  });
+  return over > 0 ? parts.slice(-1) : cutParts;
+}
+
 export function beginModal(screenW: number, screenH: number, options: ModalOptions): ModalFrame {
   const t = resolveKitTokens(options.tokens, options.isLight);
   const layout = computeModalFrameLayout(screenW, screenH, options);
@@ -599,8 +617,9 @@ export function beginModal(screenW: number, screenH: number, options: ModalOptio
   const escW = escWidth(options);
   let tx = l;
   tx = canvas.gradFg(tx, titleRow, '✦', capFrom, capTo);
-  tx = canvas.put(tx + 1, titleRow, clipText(options.title, titleRoom(layout, options)), { fg: t.text, bold: true });
-  for (const crumb of options.crumbs ?? []) {
+  const [title = '', ...crumbs] = headingParts([options.title, ...(options.crumbs ?? [])], titleRoom(layout, options));
+  tx = canvas.put(tx + 1, titleRow, clipText(title, titleRoom(layout, options)), { fg: t.text, bold: true });
+  for (const crumb of crumbs) {
     if (tx + 4 > r - escW) break;
     canvas.put(tx + 1, titleRow, '›', { fg: t.textFaint });
     tx = canvas.put(tx + 3, titleRow, clipText(crumb, Math.max(1, r - escW - tx - 3)), { fg: t.textMuted });
@@ -819,11 +838,14 @@ export function drawRow(
     canvas.put(markX, y, row.mark, { fg: sel ? ink : (row.markFg ?? t.brand), bold: sel });
   }
 
+  const room = x1 - x0 + 1;
+  const labelW = row.spans?.length ? row.spans.reduce((sum, { text }) => sum + getDisplayWidth(text), 0) : getDisplayWidth(row.label ?? '');
+  // What stands at the right gets the room that the name leaves, or half of the row where both are long
   const right = row.typed
-    ? typedText(row.typed.text, Math.max(8, x1 - x0 - 1 - getDisplayWidth(row.label ?? '')), row.typed.cursor, '▏')
-    : row.right;
+    ? typedText(row.typed.text, Math.max(8, room - 2 - labelW), row.typed.cursor, '▏')
+    : row.right && clipText(row.right, Math.max(1, Math.floor(room / 2), room - 2 - labelW));
   const rightW = right ? getDisplayWidth(right) + 2 : 0;
-  const labelBudget = Math.max(4, x1 - x0 + 1 - rightW);
+  const labelBudget = Math.max(4, room - rightW);
   const baseFg = sel
     ? ink
     : row.danger
@@ -857,7 +879,7 @@ export function drawRow(
   }
 
   if (right) {
-    canvas.right(x1, y, clipText(right, Math.max(1, x1 - x0 + 1)), {
+    canvas.right(x1, y, clipText(right, Math.max(1, room)), {
       fg: sel ? ink : (row.rightFg ?? t.textFaint),
       bold: false,
     });

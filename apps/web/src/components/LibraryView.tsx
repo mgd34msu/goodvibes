@@ -30,10 +30,12 @@ import {
   BookmarkRows,
   KnowledgeNodeOptions,
   KnowledgeNodeRows,
+  LeftOutSkills,
   MemoryRows,
   NODE_PREVIEW_CHARS,
   type BookmarkItem,
   type KnowledgeNode,
+  type LeftOutSkill,
   type MemoryItem,
 } from './LibraryLists.tsx';
 import { ListEnd } from './ListEnd.tsx';
@@ -109,8 +111,8 @@ export function LibraryView(props: {
   const tab = pageFor(state.rights, TAB_CALLS, wantedTab);
 
   /** The search whose similar memories were asked for with a press. What is only typed is looked for by its words, which asks no model. */
-  const [similarTo, setSimilarTo] = useState('');
-  const similarToRef = useRef('');
+  const [similarTo, setSimilarTo] = usePlaceState('typed.memory.similarTo', '');
+  const similarToRef = useRef(similarTo);
   const lookForSimilar = (query: string): void => {
     similarToRef.current = query;
     setSimilarTo(query);
@@ -136,6 +138,7 @@ export function LibraryView(props: {
   const [linkRelation, setLinkRelation] = useState('relates to');
 
   const [skills, setSkills] = useState<SkillItem[]>([]);
+  const [leftOutSkills, setLeftOutSkills] = useState<readonly LeftOutSkill[]>([]);
   const [skillPreview, setSkillPreview] = usePlaceState<{ id: string; name: string; content: string } | null>('skills.preview', null);
   const [historySkillId, setHistorySkillId] = usePlaceState<string | null>('skills.history', null);
 
@@ -211,7 +214,7 @@ export function LibraryView(props: {
     return { items: res.memories, total: res.total ?? res.memories.length, about: { similarTo: isSimilar ? query : '' } };
   });
   const memoryList = memories.list;
-  const isSearchingSimilar = similarTo !== '' && memoryList.about?.similarTo !== similarTo && isRead(memories.reading) && !memories.reading?.waits;
+  const isSearchingSimilar = similarTo !== '' && similarTo === memoryList.query.trim() && memoryList.about?.similarTo !== similarTo && isRead(memories.reading) && !memories.reading?.waits;
   const entries = useListReading<KnowledgeNode>(client, isConnected && tab === 'knowledge', news.knowledge, async (call, page) => {
     const res = await call('knowledge.list', { ...page, bodyChars: NODE_PREVIEW_CHARS }) as { readonly nodes: readonly KnowledgeNode[]; readonly total: number };
     return { items: res.nodes, total: res.total };
@@ -265,6 +268,7 @@ export function LibraryView(props: {
       setNodeTitles([]);
       setOpenedEntries([]);
       setSkills([]);
+      setLeftOutSkills([]);
       setSkillPreview(null);
       setHistorySkillId(null);
       setTemplates([]);
@@ -284,9 +288,10 @@ export function LibraryView(props: {
     return load('skills', async (from, isNewest) => {
       await from.call('skills.discover', project ? { projectRoot: project } : {});
       if (!isWanted(isNewest)) return false;
-      const res = await from.call<{ skills: SkillItem[] }>('skills.list', project ? { project } : {});
+      const res = await from.call<{ skills: SkillItem[]; leftOut?: readonly LeftOutSkill[] }>('skills.list', project ? { project } : {});
       if (!isWanted(isNewest)) return false;
       setSkills(res.skills ?? []);
+      setLeftOutSkills(res.leftOut ?? []);
       return true;
     }, why);
   };
@@ -523,7 +528,8 @@ export function LibraryView(props: {
                     aria-label="Search the memories"
                     value={memoryList.query}
                     onChange={(e) => {
-                      lookForSimilar('');
+                      // The same words are put back after the page was loaded again
+                      if (e.target.value.trim() !== similarTo) lookForSimilar('');
                       memoryList.setQuery(e.target.value);
                     }}
                   />
@@ -840,6 +846,7 @@ export function LibraryView(props: {
                     );
                   })
                 )}
+                <LeftOutSkills entries={leftOutSkills} />
               </div>
               {skillPreview && (
                 <div className="gv-card">

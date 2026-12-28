@@ -15,7 +15,8 @@
     overflow-y: auto;
   }
   #root:has(> .gv-shell.sidebar-collapsed) ~ .gv-toast-stack { --gv-left: var(--sidebar-width-collapsed); }
-  #root:not([inert]):has(> .gv-shell > .gv-inspector) ~ .gv-toast-stack { --gv-right: var(--inspector-width); }
+  /* A closed one is still there, unseen */
+  #root:not([inert]):has(> .gv-shell > .gv-tab-content:not([style*='none']) > .gv-inspector) ~ .gv-toast-stack { --gv-right: var(--inspector-width); }
   #root[inert] ~ .gv-toast-stack { bottom: 16px !important; }
 
   /* What lies under them can be scrolled clear of them */

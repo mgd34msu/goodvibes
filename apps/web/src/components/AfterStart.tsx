@@ -27,7 +27,7 @@ function WaitingCalls({ store, onNotify }: { readonly store: ClientStore; readon
     return () => clearInterval(timer);
   }, [isRunning]);
   return waitingWork(calls?.filter(({ callId }) => !hidden.includes(callId))).map((work) => (
-    <div key={work.name} className="gv-toast info" role="group" aria-label={work.name || 'Still working'}>
+    <div key={work.awaits ?? work.name} className="gv-toast info" role="group" aria-label={work.name || 'Still working'}>
       <span>{waitingLine(work, 'connected', now)}</span>
       <span className="gv-row">
         <button

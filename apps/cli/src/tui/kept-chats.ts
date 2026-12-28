@@ -41,18 +41,13 @@ export function forgetKept({ files, foldStore, live, draftImages }: KeptChats, g
   return sessionIds;
 }
 
-/** Deletes what is kept of all chats of a service, and the mails that were written there. `sessionIds` are those that are known to be of it. */
-export function forgetKeptOfService(kept: KeptChats, service: string, sessionIds: readonly string[] = []): readonly string[] {
-  const gone = [...keptOfChats(kept).filter((one) => one.service === service), ...sessionIds.map((sessionId) => ({ sessionId, service }))];
-  kept.files.order(() => kept.live.forgetService(service));
-  kept.unsentMails.forgetService(service);
-  return forgetKept(kept, gone);
-}
-
-/** Another computer has removed this one. Nothing of its chats and mails stays here, whether or not a window is open. */
+/** A service is gone for good, with its chats and mails. What was typed for them goes as well. */
 export async function forgetServiceHere(dataDir: string, service: string): Promise<void> {
   const nothing = { draft: { text: '', cursor: 0, pasteBlocks: [] }, unanswered: [], service };
   const kept = openKeptChats(dataDir, () => nothing);
-  forgetKeptOfService(kept, service);
+  const gone = keptOfChats(kept).filter((one) => one.service === service);
+  kept.files.order(() => kept.live.forgetService(service));
+  kept.unsentMails.forgetService(service);
+  forgetKept(kept, gone);
   await kept.files.soFar();
 }

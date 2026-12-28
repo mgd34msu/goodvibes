@@ -19,10 +19,14 @@ const HARNESS_COMMAND_INPUT_KEYS: ReadonlySet<string> = new Set([
 
 /**
  * The field of a tool of GoodVibes that holds details for somebody else, under the names that one has for them. What is
- * called `command` or `args` there is no shell command: a remote control in Home Assistant is sent one, for example.
+ * called `command` or `args` there is no shell command: a remote control in Home Assistant is sent one, for example, and
+ * a script can have a variable of that name.
  */
 const FIELD_OF_DETAILS: ReadonlyMap<string, string> = new Map([
   ['ha_call_service', 'data'],
+  ['python_ptc', 'bindings'],
+  ['repl', 'bindings'],
+  ['workflows_run', 'inputs'],
 ]);
 
 /**

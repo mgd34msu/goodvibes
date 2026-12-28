@@ -226,7 +226,8 @@ async function blocksOfPart(archive: Archive, { type, target }: Relation, hasDat
       return blocks;
     }
     case 'diagramData': return diagramBlocks(await archive.text(target), linksOf(await relationsOf(archive, target)));
-    case 'aFChunk': return [{ kind: 'paragraph', text: `[A part of this text is a file of its own in the document, "${target}", which is not read here.]` }];
+    // Few files have one, and it takes much to read a page of the web.
+    case 'aFChunk': return (await import('./embedded.ts')).embeddedBlocks(archive, target);
     default: return [];
   }
 }
@@ -235,9 +236,10 @@ async function blocksOfPart(archive: Archive, { type, target }: Relation, hasDat
 export async function drawnIn(archive: Archive, relations: ReadonlyMap<string, Relation>, hasData = true): Promise<Map<string, readonly DocxBlock[]>> {
   const drawn = new Map<string, readonly DocxBlock[]>();
   for (const [id, relation] of relations) {
-    const blocks = await blocksOfPart(archive, relation, hasData).catch((err: unknown): readonly DocxBlock[] => {
+    const blocks = await archive.keepsOnly(() => blocksOfPart(archive, relation, hasData)).catch((err: unknown): readonly DocxBlock[] => {
       archive.throwIfAborted();
-      return [{ kind: 'paragraph', text: `[A drawing here can't be read. ${err instanceof Error ? err.message : String(err)}]` }];
+      const what = relation.type === 'aFChunk' ? `The document "${relation.target}", which stands here,` : 'A drawing here';
+      return [{ kind: 'paragraph', text: `[${what} can't be read. ${err instanceof Error ? err.message : String(err)}]` }];
     });
     if (blocks.length > 0) drawn.set(id, blocks);
   }

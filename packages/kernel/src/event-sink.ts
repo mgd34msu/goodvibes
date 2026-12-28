@@ -84,6 +84,7 @@ import {
   type CodemodeJournalEntry,
   type CodemodeRunRecord,
   type CodemodeRunStatus,
+  type CopiedHome,
   type DriverId,
   type DriverStatusRecord,
   type EventEnvelope,
@@ -315,6 +316,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private previewTargets: PreviewTargetRecord[] = [];
   private driverStatuses: DriverStatusRecord[] = [];
   private failedModules: FailedModule[] = [];
+  private copiedHome: CopiedHome | undefined;
   private endsAfter: string | undefined;
   readonly serviceId: string | undefined;
   readonly computerName: () => string | undefined;
@@ -1118,6 +1120,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.failedModules = modules;
   }
 
+  setCopiedHome(copiedHome: CopiedHome | undefined): void {
+    this.copiedHome = copiedHome;
+  }
+
   /** GoodVibes was told to end, and still works until something is over: for what it waits, as a sentence. */
   setEndsAfter(waitsFor: string): void {
     this.endsAfter = waitsFor;
@@ -1834,6 +1840,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'settings.program_accounts':
       case 'settings.driver_statuses':
       case 'settings.failed_modules':
+      case 'settings.copied_home':
       case 'service.ending':
         break;
     }
@@ -2962,6 +2969,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       approvals: this.listApprovals(true),
       secretPrompts: [...this.openSecretPrompts.values()],
       failedModules: this.failedModules,
+      copiedHome: this.copiedHome,
       endsAfter: this.endsAfter,
       fleet: [...agentRows(this.listFleetNodes())],
       previews: this.previewTargets,
@@ -3126,6 +3134,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         previews: this.previewTargets,
         secretPrompts: [...this.openSecretPrompts.values()],
         failedModules: this.failedModules,
+        copiedHome: this.copiedHome,
         endsAfter: this.endsAfter,
       };
     } catch (err) {

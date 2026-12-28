@@ -3,17 +3,22 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { readHistory, readHistoryByDomain, type BrowserEntry, type BrowserProfile } from '@goodvibes/browser-history';
 import type { JudgmentPort, JudgmentResult, Questions } from '@goodvibes/judgment';
 import { HASHED_EMBEDDING_PROVIDER, type EmbeddingProvider } from '@goodvibes/tools-core';
 import {
   buildTurnKnowledgeInjection,
   createKnowledgeModule,
   KnowledgeGraphStore,
-  readBrowserProfileEntries,
   TurnInjectionHistory,
-  withLockedSqliteCopy,
 } from './index.ts';
 import type { SavedTask } from './saved-tasks.ts';
+
+/** The pages of a profile, the newest first. One that is also a bookmark comes once. */
+async function pagesOf(profile: BrowserProfile, { limit, sinceMs }: { readonly limit?: number; readonly sinceMs?: number } = {}): Promise<BrowserEntry[]> {
+  const { parts } = await readHistoryByDomain([profile], { newest: limit, sinceMs, most: Infinity });
+  return [...parts].flat().flatMap(({ top }) => top).sort((a, b) => b.lastVisitAt - a.lastVisitAt);
+}
 
 describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, and turn injection', () => {
   test('hybridSearch indexes nodes and resolves entity aliases cleanly', async () => {
@@ -113,7 +118,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
       );
       cdb.close();
 
-      const chromeEntries = readBrowserProfileEntries({
+      const chromeEntries = await pagesOf({
         id: 'chrome-default',
         browser: 'Chrome',
         family: 'chromium',
@@ -432,18 +437,16 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
     }
   });
 
-  test('browser-history enforces copy/read caps, symlink refusal, Firefox moz_bookmarks, Safari Bookmarks.plist, and win32 discovery', () => {
+  test('a browser history that cannot be read is named with the reason, and Firefox moz_bookmarks and Safari Bookmarks.plist are read', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-bh-parity-'));
     try {
-      // 1. Bounded copy & symlink protection
-      const bigFile = join(dir, 'big.sqlite');
-      writeFileSync(bigFile, Buffer.alloc(4096, 65));
-      expect(() => withLockedSqliteCopy(bigFile, () => true, 1024)).toThrow(/exceeds maximum allowed size/i);
-      const symPath = join(dir, 'sym.sqlite');
-      symlinkSync(bigFile, symPath);
-      expect(() => withLockedSqliteCopy(symPath, () => true)).toThrow();
+      // 1. A damaged file
+      const damaged = join(dir, 'damaged.sqlite');
+      writeFileSync(damaged, Buffer.alloc(4096, 65));
+      expect(await readHistory({ id: 'chrome:x', browser: 'Chrome', family: 'chromium', profile: 'x', historyDbPath: damaged }, { limit: 10 }))
+        .toEqual({ items: [], total: 0, notRead: [{ path: damaged, reason: 'it is damaged' }] });
 
-      // 2. Firefox moz_bookmarks extraction
+      // 2. Firefox moz_bookmarks extraction, from a profile that a link leads to
       const ffPath = join(dir, 'places.sqlite');
       const ffDb = new Database(ffPath);
       ffDb.exec(`
@@ -461,18 +464,20 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
         nowMicros,
       );
       ffDb.close();
+      const linked = join(dir, 'linked profile');
+      symlinkSync(dir, linked);
 
-      const ffEntries = readBrowserProfileEntries({
+      const ffEntries = await pagesOf({
         id: 'firefox:default',
         browser: 'Firefox',
         family: 'firefox',
         profile: 'default',
-        historyDbPath: ffPath,
+        historyDbPath: join(linked, 'places.sqlite'),
       });
       expect(ffEntries.some((e) => e.url === 'https://mozilla.org/docs?token=stripme')).toBe(true);
       expect(ffEntries.some((e) => e.title === 'Saved MDN Bookmark')).toBe(true);
 
-      // 3. Safari Bookmarks.plist (XML plist) + bounded file cap
+      // 3. Safari Bookmarks.plist (XML plist)
       const safariPlist = join(dir, 'Bookmarks.plist');
       writeFileSync(safariPlist, `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
@@ -488,7 +493,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
   </array>
 </dict>
 </plist>`);
-      const safariEntries = readBrowserProfileEntries({
+      const safariEntries = await pagesOf({
         id: 'safari:default',
         browser: 'Safari',
         family: 'safari',
@@ -499,15 +504,6 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
       expect(safariEntries[0]!.url).toBe('https://webkit.org/blog?auth=strip');
       expect(safariEntries[0]!.title).toBe('WebKit Blog');
       expect(safariEntries[0]!.source).toBe('bookmark');
-
-      // Oversized bookmarks file skipped cleanly
-      expect(readBrowserProfileEntries({
-        id: 'safari:default',
-        browser: 'Safari',
-        family: 'safari',
-        profile: 'Default',
-        bookmarksPath: safariPlist,
-      }, { maxFileBytes: 16 })).toHaveLength(0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -690,7 +686,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
   </array>
 </dict>
 </plist>`);
-      const parsedEntries = readBrowserProfileEntries({
+      const parsedEntries = await pagesOf({
         id: 'safari:evil',
         browser: 'Safari',
         family: 'safari',
@@ -1210,7 +1206,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
 </dict>
 </plist>`,
       );
-      const xmlEntries = readBrowserProfileEntries(
+      const xmlEntries = await pagesOf(
         {
           id: 'safari:xml-r5',
           browser: 'safari',
@@ -1263,7 +1259,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
       const bplistPath = join(dir, 'Bookmarks-odd-utf16.plist');
       writeFileSync(bplistPath, Buffer.concat([bodyBuf, offsets, trailer]));
 
-      const bplistEntries = readBrowserProfileEntries(
+      const bplistEntries = await pagesOf(
         {
           id: 'safari:bplist-r5',
           browser: 'safari',
@@ -1608,7 +1604,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
     }
   });
 
-  test('Round-7 audit regression: readBrowserProfileEntries filters bookmarks by sinceMs before limit and defaults undated bookmarks to 0', () => {
+  test('Round-7 audit regression: a history filters bookmarks by sinceMs before limit and defaults undated bookmarks to 0', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-browser-r7-'));
     try {
       const tOld = Date.parse('2025-01-10T00:00:00Z');
@@ -1658,7 +1654,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
       };
 
       // Full sync with tight limit=3: fresh bookmark + 2 recent visits MUST win; undated bookmarks MUST NOT evict them!
-      const chromeFullTight = readBrowserProfileEntries(chromeProfile, { limit: 3 });
+      const chromeFullTight = await pagesOf(chromeProfile, { limit: 3 });
       expect(chromeFullTight.map((e) => e.url)).toEqual([
         'https://fresh-chrome.example.com/',
         'https://recent-two.example.com/',
@@ -1666,13 +1662,13 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
       ]);
 
       // Full sync with larger limit includes undated bookmarks cleanly at tail with lastVisitAt === 0
-      const chromeFullAll = readBrowserProfileEntries(chromeProfile, { limit: 10 });
+      const chromeFullAll = await pagesOf(chromeProfile, { limit: 10 });
       const undatedChrome = chromeFullAll.filter((e) => e.url.includes('undated-'));
       expect(undatedChrome).toHaveLength(2);
       expect(undatedChrome.every((e) => e.lastVisitAt === 0)).toBe(true);
 
       // Incremental sync (sinceMs=cutoff, limit=1 on bookmarks-only): old + undated bookmarks MUST NOT consume limit slot!
-      const chromeInc = readBrowserProfileEntries(
+      const chromeInc = await pagesOf(
         { ...chromeProfile, historyDbPath: undefined },
         { limit: 1, sinceMs: cutoff },
       );
@@ -1740,7 +1736,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
       };
 
       // Full sync with tight limit=4: fresh bookmarks + recent visits MUST win over undated bookmarks
-      const safariFullTight = readBrowserProfileEntries(safariProfile, { limit: 4 });
+      const safariFullTight = await pagesOf(safariProfile, { limit: 4 });
       expect(safariFullTight.map((e) => e.url)).toEqual([
         'https://safari-fresh-iso.example.com/',
         'https://safari-fresh-real.example.com/',
@@ -1749,13 +1745,13 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
       ]);
 
       // Full sync includes undated Safari bookmarks with lastVisitAt === 0
-      const safariFullAll = readBrowserProfileEntries(safariProfile, { limit: 10 });
+      const safariFullAll = await pagesOf(safariProfile, { limit: 10 });
       const undatedSafari = safariFullAll.filter((e) => e.url.includes('safari-undated-'));
       expect(undatedSafari).toHaveLength(2);
       expect(undatedSafari.every((e) => e.lastVisitAt === 0)).toBe(true);
 
       // Incremental sync (sinceMs=cutoff, limit=2 on bookmarks-only): old + undated bookmarks do NOT consume limit slots
-      const safariInc = readBrowserProfileEntries(
+      const safariInc = await pagesOf(
         { ...safariProfile, historyDbPath: undefined },
         { limit: 2, sinceMs: cutoff },
       );
@@ -1786,9 +1782,9 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
         profile: 'default',
         historyDbPath: ffPath,
       };
-      const ffFull = readBrowserProfileEntries(ffProfile, { limit: 10 });
+      const ffFull = await pagesOf(ffProfile, { limit: 10 });
       expect(ffFull.find((e) => e.url === 'https://ff-undated.example.com/')?.lastVisitAt).toBe(0);
-      const ffInc = readBrowserProfileEntries(ffProfile, { limit: 10, sinceMs: cutoff });
+      const ffInc = await pagesOf(ffProfile, { limit: 10, sinceMs: cutoff });
       expect(ffInc.map((e) => e.url)).toEqual(['https://ff-fresh.example.com/']);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -1902,7 +1898,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
     }
   });
 
-  test('regression: browser-history openSync uses O_NONBLOCK so FIFO traps at Bookmarks, History, and -wal sidecars never hang', () => {
+  test('regression: browser-history openSync uses O_NONBLOCK so FIFO traps at Bookmarks, History, and -wal sidecars never hang', async () => {
     const mkfifoPath = Bun.which('mkfifo');
     if (!mkfifoPath) return;
 
@@ -1913,17 +1909,19 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
       expect(Bun.spawnSync([mkfifoPath, fifoBookmarks]).exitCode).toBe(0);
       expect(Bun.spawnSync([mkfifoPath, fifoHistory]).exitCode).toBe(0);
 
-      // 1. Direct FIFO at History and Bookmarks must fail fast (non-regular file) and never block the event loop
-      expect(() => withLockedSqliteCopy(fifoHistory, () => 'unreachable')).toThrow(/non-regular file/i);
-      const entries = readBrowserProfileEntries({
+      // 1. Direct FIFO at History and Bookmarks must fail fast and never wait for somebody to write into it
+      expect(await readHistory({
         id: 'chrome:fifo',
         browser: 'Chrome',
         family: 'chromium',
         profile: 'Default',
         historyDbPath: fifoHistory,
         bookmarksPath: fifoBookmarks,
+      }, { limit: 10 })).toEqual({
+        items: [],
+        total: 0,
+        notRead: [{ path: fifoHistory, reason: 'it is no file' }, { path: fifoBookmarks, reason: 'it is no file' }],
       });
-      expect(entries).toEqual([]);
 
       // 2. Real SQLite DB with a FIFO at its `-wal` sidecar must skip the FIFO sidecar cleanly without hanging
       const realDbPath = join(dir, 'RealHistory');
@@ -1941,7 +1939,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
       }
       expect(Bun.spawnSync([mkfifoPath, `${realDbPath}-wal`]).exitCode).toBe(0);
 
-      const loaded = readBrowserProfileEntries({
+      const loaded = await pagesOf({
         id: 'chrome:real-with-fifo-wal',
         browser: 'Chrome',
         family: 'chromium',
@@ -2158,7 +2156,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
     }
   });
 
-  test('regression: parseBplist00 bounds self-referencing cycles and rejects invalid intMarker / 0x1f exponents', () => {
+  test('regression: a binary plist with self-referencing cycles or invalid intMarker / 0x1f exponents is read as far as it goes', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r8-bplist-'));
     try {
       const buildBplist = (objects: readonly Buffer[], topObject = 0): Buffer => {
@@ -2190,7 +2188,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
       const selfArrayPath = join(dir, 'self-array.plist');
       writeFileSync(selfArrayPath, buildBplist([selfArray], 0));
 
-      const selfArrayEntries = readBrowserProfileEntries({
+      const selfArrayEntries = await pagesOf({
         id: 'safari:r8-self-array',
         browser: 'Safari',
         family: 'safari',
@@ -2209,7 +2207,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
       const selfDictPath = join(dir, 'self-dict.plist');
       writeFileSync(selfDictPath, buildBplist([selfDict], 0));
 
-      const selfDictEntries = readBrowserProfileEntries({
+      const selfDictEntries = await pagesOf({
         id: 'safari:r8-self-dict',
         browser: 'Safari',
         family: 'safari',
@@ -2249,7 +2247,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
       const badMarkerPath = join(dir, 'bad-intmarker.plist');
       writeFileSync(badMarkerPath, buildBplist(objs, 0));
 
-      const entries = readBrowserProfileEntries({
+      const entries = await pagesOf({
         id: 'safari:r8-bad-intmarker',
         browser: 'Safari',
         family: 'safari',
@@ -2265,7 +2263,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
     }
   });
 
-  test('regression: parseBplist00 enforces cumulative MAX_BPLIST_STRING_BYTES (32 MiB) on 2-level UTF-16BE DAG without multi-GB allocation', () => {
+  test('regression: a binary plist whose 2-level DAG names one large text 160,000 times takes no gigabytes, and the bookmark after it is found', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r9-bplist-'));
     try {
       const buildBplist32 = (objects: readonly Buffer[], topObject = 0): Buffer => {
@@ -2349,7 +2347,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
       ];
       const okPath = join(dir, 'utf16-ok.plist');
       writeFileSync(okPath, buildBplist32(okObjs, 0));
-      const okEntries = readBrowserProfileEntries({
+      const okEntries = await pagesOf({
         id: 'safari:r9-utf16-ok',
         browser: 'Safari',
         family: 'safari',
@@ -2363,10 +2361,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
       // 2. Crafted 2-level DAG bomb:
       //    - obj 4: single 256 KiB UTF-16BE string (131,072 code units = 262,144 bytes)
       //    - obj 3: array of 400 refs to obj 4
-      //    - obj 2: array of 400 refs to obj 3  => 160,000 refs = 40 GiB if unbounded (while < 200,000 node cap!)
-      //    - After 'Bomb' (4 bytes) + 127 x 262,144 = 33,292,292 bytes, the 128th DAG ref hits the 32 MiB cap.
-      //    - 'Pad' (3 bytes) + 131,068 UTF-16BE units (262,136 bytes) brings cumulative bytes to 33,554,431 (1 byte left),
-      //      so the trailing 'Children' bookmark cannot decode under the 32 MiB cap (proving the cap actually triggered!).
+      //    - obj 2: array of 400 refs to obj 3  => 160,000 refs = 40 GiB if each were read anew
       const bigUtf16 = utf16BeObj('A'.repeat(131_072));
       const padUtf16 = utf16BeObj('B'.repeat(131_068));
       const level1Arr = arrayOfRef(4, 400);
@@ -2386,23 +2381,22 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
         asciiObj('WebBookmarkType'),
         asciiObj('WebBookmarkTypeLeaf'),
         asciiObj('URLString'),
-        utf16BeObj('https://after-budget.example/should-not-decode'),
+        utf16BeObj('https://after-bomb.example/found'),
       ];
       const dagBuf = buildBplist32(dagObjs, 0);
-      // Confirm crafted file itself is tiny (~525 KiB, well under 16 MiB file cap)
+      // Confirm crafted file itself is tiny (~525 KiB)
       expect(dagBuf.length).toBeLessThan(600 * 1024);
       const dagPath = join(dir, 'utf16-dag-bomb.plist');
       writeFileSync(dagPath, dagBuf);
 
-      const dagEntries = readBrowserProfileEntries({
+      const dagEntries = await pagesOf({
         id: 'safari:r9-utf16-dag',
         browser: 'Safari',
         family: 'safari',
         profile: 'default',
         bookmarksPath: dagPath,
       });
-      // Budget cap triggered at 32 MiB -> trailing bookmark returns undefined -> [] without multi-GB allocation
-      expect(dagEntries).toEqual([]);
+      expect(dagEntries.map(({ url }) => url)).toEqual(['https://after-bomb.example/found']);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -2656,74 +2650,41 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
     }
   });
 
-  test('4 regression: withLockedSqliteCopy copies -wal/-shm as a coupled pair before main DB and aborts -shm when -wal fails or is absent', () => {
+  test('4 regression: the history of an open browser is read with what is only in its -wal so far, without following a link there or a stale -shm', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r19-4-wal-'));
+    const TABLE = 'CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER)';
+    const titlesIn = async (path: string): Promise<string[]> =>
+      (await pagesOf({ id: 'chrome:x', browser: 'Chrome', family: 'chromium', profile: 'x', historyDbPath: path })).map(({ title }) => title);
     try {
-      // 1. Live WAL DB with uncheckpointed row residing in -wal: copied cleanly as a coupled pair
+      // 1. The browser keeps its database locked, and the latest page is only in -wal
       const walDbPath = join(dir, 'live.sqlite');
       const liveDb = new Database(walDbPath);
       try {
-        liveDb.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
-        liveDb.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)');
-        liveDb.query('INSERT INTO items VALUES (?, ?)').run(1, 'from-wal-frame');
+        liveDb.exec('PRAGMA locking_mode = EXCLUSIVE; PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
+        liveDb.exec(TABLE);
+        liveDb.query('INSERT INTO urls VALUES (1, ?, ?, 1, 1)').run('https://example.com/latest', 'from-wal-frame');
         expect(existsSync(`${walDbPath}-wal`)).toBe(true);
-
-        const snap = withLockedSqliteCopy(walDbPath, (copy) => {
-          const rows = copy.query<{ id: number; label: string }, []>('SELECT id, label FROM items').all();
-          return {
-            rows,
-            hasWalCopy: existsSync(`${copy.filename}-wal`),
-            hasShmCopy: existsSync(`${copy.filename}-shm`),
-          };
-        });
-        expect(snap.rows).toEqual([{ id: 1, label: 'from-wal-frame' }]);
-        expect(snap.hasWalCopy).toBe(true);
+        expect(await titlesIn(walDbPath)).toEqual(['from-wal-frame']);
       } finally {
         liveDb.close();
       }
 
-      // 2. When -wal copy fails (symlink refused by O_NOFOLLOW) while -shm is a regular file,
-      //    -shm MUST be aborted so no orphaned -shm is copied alongside the main DB.
-      const brokenWalDbPath = join(dir, 'broken-wal.sqlite');
-      const seeded = new Database(brokenWalDbPath);
-      try {
-        seeded.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)');
-        seeded.query('INSERT INTO items VALUES (?, ?)').run(2, 'main-only-row');
-      } finally {
-        seeded.close();
-      }
+      // 2. -wal is a link, 3. there is only a stale -shm
       const decoyTarget = join(dir, 'decoy.bin');
       writeFileSync(decoyTarget, 'decoy-wal-bytes');
-      symlinkSync(decoyTarget, `${brokenWalDbPath}-wal`);
-      writeFileSync(`${brokenWalDbPath}-shm`, Buffer.alloc(32, 0x41));
-
-      const abortedShmSnap = withLockedSqliteCopy(brokenWalDbPath, (copy) => ({
-        rows: copy.query<{ id: number; label: string }, []>('SELECT id, label FROM items').all(),
-        hasWalCopy: existsSync(`${copy.filename}-wal`),
-        hasShmCopy: existsSync(`${copy.filename}-shm`),
-      }));
-      expect(abortedShmSnap.rows).toEqual([{ id: 2, label: 'main-only-row' }]);
-      expect(abortedShmSnap.hasWalCopy).toBe(false);
-      expect(abortedShmSnap.hasShmCopy).toBe(false);
-
-      // 3. When -wal is absent but a stale -shm exists, -shm is NOT copied either
-      const shmOnlyDbPath = join(dir, 'shm-only.sqlite');
-      const seeded2 = new Database(shmOnlyDbPath);
-      try {
-        seeded2.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)');
-        seeded2.query('INSERT INTO items VALUES (?, ?)').run(3, 'no-wal-row');
-      } finally {
-        seeded2.close();
+      for (const name of ['broken-wal', 'shm-only']) {
+        const path = join(dir, `${name}.sqlite`);
+        const seeded = new Database(path);
+        try {
+          seeded.exec(TABLE);
+          seeded.query('INSERT INTO urls VALUES (1, ?, ?, 1, 1)').run('https://example.com/main', name);
+        } finally {
+          seeded.close();
+        }
+        if (name === 'broken-wal') symlinkSync(decoyTarget, `${path}-wal`);
+        writeFileSync(`${path}-shm`, Buffer.alloc(32, 0x41));
+        expect(await titlesIn(path)).toEqual([name]);
       }
-      writeFileSync(`${shmOnlyDbPath}-shm`, Buffer.alloc(32, 0x42));
-      const noWalSnap = withLockedSqliteCopy(shmOnlyDbPath, (copy) => ({
-        rows: copy.query<{ id: number; label: string }, []>('SELECT id, label FROM items').all(),
-        hasWalCopy: existsSync(`${copy.filename}-wal`),
-        hasShmCopy: existsSync(`${copy.filename}-shm`),
-      }));
-      expect(noWalSnap.rows).toEqual([{ id: 3, label: 'no-wal-row' }]);
-      expect(noWalSnap.hasWalCopy).toBe(false);
-      expect(noWalSnap.hasShmCopy).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

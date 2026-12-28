@@ -2,8 +2,8 @@
 import { firstChars, isCalledAfter, ownNameBeside, unrefTimer } from '@goodvibes/contracts';
 import { GoodVibesClient } from './client.ts';
 import { askWhyRefused, DeviceRemovedError } from './device-removed.ts';
-import { isLoopbackHostName, normalizeDaemonWsUrl, sameEndpointUrl, whyNobodyThere, whyNotOverRelay } from './host-address.ts';
-import { whyNotDone } from './not-reached.ts';
+import { isLoopbackHostName, normalizeDaemonWsUrl, sameEndpointUrl, whyNobodyThere } from './host-address.ts';
+import { NotReachedError, RELAY_BROKE, SignInRefusedError, SOMETHING_ELSE, StillStartingError, whyNotDone } from './not-reached.ts';
 import { PairingRefusedError, refusedCode } from './pairing-refused.ts';
 import { parseRelayPairingPayload } from './relay-client.ts';
 import { redeemPairingCodeOverRelay } from './relay-pair-redeem.ts';
@@ -86,7 +86,7 @@ async function redeemDirectly(address: string, code: string, device: Device, sig
   });
   const said = await response.json().catch(() => undefined) as
     { readonly ok?: boolean; readonly bearerToken?: string; readonly message?: string; readonly device?: { readonly id?: string } } | undefined;
-  if (typeof said?.ok !== 'boolean') throw new Error('Something else than GoodVibes answers at this address.');
+  if (typeof said?.ok !== 'boolean') throw new Error(`${SOMETHING_ELSE}.`);
   if (!said.ok || !said.bearerToken) throw refusedCode(response.status, said.message);
   return { token: said.bearerToken, deviceId: said.device?.id };
 }
@@ -136,11 +136,15 @@ export const withOwnName = <Host extends SavedHost>(host: Host, computerName: st
     : undefined;
 
 export async function accessWith(host: SavedHost, key: HostKey | undefined): Promise<HostAccess> {
-  const address = isOverRelayOnly(host) ? null : normalizeDaemonWsUrl(host.url);
-  const relay = key?.relay ? await parseRelayPairingPayload(key.relay) : undefined;
+  // The key keeps the text for a relay that was taken out of the form
+  const relay = host.relayUrl && key?.relay ? await parseRelayPairingPayload(key.relay) : undefined;
+  const isForRelay = host.routeTier === 'relay';
+  // Its own address is no relay. It is left out only when the relay was chosen and there is one.
+  const address = isOverRelayOnly(host) || (isForRelay && relay) ? null : normalizeDaemonWsUrl(host.url);
+  const kind = isForRelay ? wayTo(host.url) : host.routeTier;
   return {
     routes: [
-      ...(address ? [{ id: host.id, kind: host.routeTier, url: address.wsUrl, httpBaseUrl: address.httpBaseUrl, label: host.label, primary: true }] : []),
+      ...(address ? [{ id: host.id, kind, url: address.wsUrl, httpBaseUrl: address.httpBaseUrl, label: host.label, primary: true }] : []),
       ...(relay
         ? [{
             id: `${host.id}:relay`,
@@ -177,7 +181,7 @@ export async function connectOrFail(client: GoodVibesClient, hostId: string): Pr
     await new Promise<void>((resolve, reject) => {
       stopListening = client.subscribeState(({ connection, lastError, isRemoved, serviceId }) => {
         if (isRemoved) reject(new DeviceRemovedError(serviceId));
-        else if (connection === 'reconnecting' || (connection === 'disconnected' && lastError)) reject(new Error(lastError || 'Host connection failed'));
+        else if (connection === 'reconnecting' || (connection === 'disconnected' && lastError)) reject(lastError ?? new NotReachedError());
       });
       timer = setTimeout(() => {
         answerWithin.set(hostId, Math.min(withinMs * 2, LONGEST_ANSWER_MS));
@@ -201,16 +205,16 @@ export async function whyNoConnection(err: unknown, host: NamedHost, { routes, t
   const said = err instanceof Error ? err : new Error(String(err));
   if (said instanceof HostNotPairedError || said instanceof NoAnswerError) return said;
   if (said instanceof DeviceRemovedError) return refused(said);
-  if (routes.length === 0 || /\b401\b|unauthorized|relay-code-revoked/i.test(said.message)) return refused();
+  if (routes.length === 0 || said instanceof SignInRefusedError) return refused();
+  /** The reason alone, for a line that says already that the host can't be reached. */
+  const reasonOr = (otherwise: string): Error => (said instanceof NotReachedError ? new Error(said.why ?? otherwise, { cause: said }) : said);
   const address = routes.find(({ kind }) => kind !== 'relay')?.httpBaseUrl;
-  if (address === undefined) {
-    const why = whyNotOverRelay(said.message);
-    return why === said.message ? said : new Error(why, { cause: said });
-  }
+  if (address === undefined) return reasonOr(RELAY_BROKE);
   try {
     const { status, removal } = await askWhyRefused(fetch, address, token, AbortSignal.timeout(ANSWER_WITHIN_MS));
     if (status === 401) return refused(removal);
-    return status >= 500 ? new Error(`its address answers with HTTP ${status}`, { cause: err }) : said;
+    if (status >= 500 && !(said instanceof StillStartingError)) return new Error("GoodVibes doesn't answer at its address", { cause: err });
+    return reasonOr('its address answers, but lets no connection through');
   } catch (reason) {
     return new Error(whyNobodyThere(reason), { cause: err });
   }
@@ -256,20 +260,25 @@ function wayTo(url: string): RouteKind {
   return kind === 'loopback' ? 'ssh' : kind;
 }
 
-/** What a host in the form is reached over, as far as it can be told by now. */
-export const reachedOver = ({ url, relayUrl, routeTier }: TypedHost): RouteKind | undefined =>
-  routeTier ?? (url.trim() ? wayTo(url.trim()) : relayUrl.trim() ? 'relay' : undefined);
+/** What a host in the form is reached over by its address, as far as it can be told by now. */
+export const wayByAddress = ({ url, relayUrl }: Pick<TypedHost, 'url' | 'relayUrl'>): RouteKind | undefined =>
+  url.trim() ? wayTo(url.trim()) : relayUrl.trim() ? 'relay' : undefined;
 
-/** A host the way it is changed in the form. */
-export const typedHostOf = (host: SavedHost): TypedHost => ({
-  id: host.id,
-  label: host.label,
-  url: isOverRelayOnly(host) ? '' : host.url,
-  relayUrl: host.relayUrl ?? '',
-  routeTier: host.routeTier,
-  isDefault: host.isDefault === true,
-  pairingCode: '',
-});
+/** What a host in the form is reached over, as far as it can be told by now. */
+export const reachedOver = (typed: TypedHost): RouteKind | undefined => typed.routeTier ?? wayByAddress(typed);
+
+/** A host the way it is changed in the form. What it is reached over follows a new address, unless another way was chosen. */
+export function typedHostOf(host: SavedHost): TypedHost {
+  const where = { url: isOverRelayOnly(host) ? '' : host.url, relayUrl: host.relayUrl ?? '' };
+  return {
+    id: host.id,
+    label: host.label,
+    ...where,
+    routeTier: host.routeTier === wayByAddress(where) ? undefined : host.routeTier,
+    isDefault: host.isDefault === true,
+    pairingCode: '',
+  };
+}
 
 /** What a way to a host is called on the screen. */
 export function formatRouteTierBadge(tier: RouteKind): string {

@@ -63,6 +63,7 @@ import {
 import { withNamedGits } from './git-command.ts';
 import type { GitPush } from './git-reports.ts';
 import type { GitSettingsCopy } from './git-settings.ts';
+import { withKeptFolders } from './kept-folders.ts';
 import { closedInWorktree } from './kept-worktree.ts';
 import { tmpOnMac } from './mac-tmp.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
@@ -200,7 +201,26 @@ function onlyOnce(finish: () => readonly string[]): () => readonly string[] {
  * resource limits (Linux cgroup v2 `systemd-run --user --scope`).
  * Shared by `runContained` and long-running background commands.
  */
-export function wrapContainedCommand(
+export function wrapContainedCommand(...given: Parameters<typeof wrapCommand>): WrappedCommand {
+  const [, { settingsFolder }] = given;
+  const { prepared, end } = withKeptFolders(() => wrapCommand(...given), settingsFolder === undefined ? [] : [settingsFolder]);
+  if (prepared.containmentStatus !== 'active') {
+    end();
+    return prepared;
+  }
+  return {
+    ...prepared,
+    release: onlyOnce(() => {
+      try {
+        return prepared.release?.() ?? [];
+      } finally {
+        end();
+      }
+    }),
+  };
+}
+
+function wrapCommand(
   argv: readonly string[],
   options: {
     readonly cwd: string;
@@ -1509,7 +1529,8 @@ export function wrapContainedCommand(
     const hasSecondFolders = (isOfSession || isAlone) && !options.noOtherPrograms;
     const writableGitFolders = hasSecondFolders ? repositories.filter((git) => git.writable) : [];
     const withSubmodules = hasHelper ? gitFolders.filter((git) => git.submoduleAt) : [];
-    const gitCopies = writableGitFolders.length > 0 || (hasSecondFolders && together.length > 0) || withSubmodules.length > 0 || (worktrees && !options.noOtherPrograms) ? StandInFolders.open(rawHome, []) : null;
+    const gitCopies = (isAlone && !options.noOtherPrograms) || writableGitFolders.length > 0 || (hasSecondFolders && together.length > 0) || withSubmodules.length > 0 || (worktrees && !options.noOtherPrograms)
+      ? StandInFolders.open(rawHome, []) : null;
     const check = worktrees && !options.noOtherPrograms
       ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother }) => (isOfAnother || (seatbelt && isOwn) ? 'all' : seatbelt ? 'settings' : 'nothing'), Boolean(seatbelt))
       : null;
@@ -1535,7 +1556,7 @@ export function wrapContainedCommand(
     })), hasSecondFolders ? together : [], gitSettingsFile, openSettings, isAlone);
     const script = ownGit || !needsSettings ? null : gitThatFindsSettings(rawHome, gitSettingsFile, { real: join(realCwd, '.git'), top: realCwd }, openSettings, ownSettings?.beside);
     const otherGit = ownGit ?? (script === null ? undefined : { folder: script, readable: [script], writable: [], env: {}, pushes: [] });
-    const closedGit = gitForClosedFiles(rawHome, closedFiles, !otherGit ? 'real' : ownGit && isAlone ? 'alone' : 'own');
+    const closedGit = gitForClosedFiles(rawHome, closedFiles, !otherGit ? 'real' : ownGit && isAlone ? 'alone' : 'own', isAlone);
     const firstGit = closedGit === null
       ? otherGit
       : { folder: closedGit, writable: [], env: {}, pushes: [], ...otherGit, readable: [...(otherGit?.readable ?? []), closedGit] };
@@ -1666,6 +1687,11 @@ export function wrapContainedCommand(
           ...closedTrees,
         ],
         helper: landlockHelper,
+        beside: isAlone && !options.noOtherPrograms
+          ? (rights) => gitCopies?.helpBesideClosed(
+              rawHome, rights, new Set([...gitFolders, ...submodules].map((git) => git.path)), namedGit === undefined ? [] : [...new Set([namedGit, ...(otherGit ? [otherGit.folder] : [])])],
+            ) ?? null
+          : undefined,
         // What a Git can't change in its own folder is told by `git-steps.ts`.
         tellFolders: ({ held, ...more }) => {
           notToChange.push({ ...more, held: new Map([...held].filter(([folder]) => !gitFolders.some((git) => isPathAtOrInside(folder, git.path)))) });

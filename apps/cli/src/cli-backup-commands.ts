@@ -304,12 +304,14 @@ function progressLine(write: ((text: string) => void) | undefined): { readonly s
   let shown = '';
   let shownAt = 0;
   return {
-    show: (step, done, all) => {
+    show: (step, done, all, of) => {
       const now = performance.now();
       if (!write || (shown === step && now - shownAt < PROGRESS_EVERY_MS)) return;
       shown = step;
       shownAt = now;
-      const share = all ? `: ${Math.min(100, Math.floor(((done ?? 0) / all) * 100))}% of ${sizeText(all)}` : undefined;
+      const share = all
+        ? `: ${Math.min(100, Math.floor(((done ?? 0) / all) * 100))}% of ${of === 'messages' ? `${all.toLocaleString('en-US')} messages` : sizeText(all)}`
+        : undefined;
       write(`\r\x1b[K${step}${share ?? (done === undefined ? '…' : `: ${sizeText(done)}`)}`);
     },
     end: () => {
@@ -429,7 +431,12 @@ function formatImportText(res: ImportEncryptedHomeBackupResult): string {
     `  Databases:           ${res.restoredDatabases.join(', ') || 'none'}`,
     `  Files:               ${res.restoredFiles.length}`,
     `  Keys and passwords:  ${res.secretsImported}`,
-    ...(res.mode === 'clone' ? ['  Paired devices:      none taken over, since the other computer goes on. Pair them with this one again'] : []),
+    ...(res.mode === 'clone'
+      ? [
+          '  Paired devices:      none taken over, since the other computer goes on. Pair them with this one again',
+          '  On both computers:   Schedules, watches and chat listeners that are on run here too. The app says so and has a button that stops them here',
+        ]
+      : []),
     ...formatLeftOut(res.leftOut),
     '  Work under way:      What was at work, due or still to be sent when the backup was made does not go on by itself, and says so where you see it',
     '',

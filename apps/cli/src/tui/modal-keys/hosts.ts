@@ -8,6 +8,8 @@ import {
   normalizeDaemonWsUrl,
   reachedOver,
   typedHostOf,
+  wayByAddress,
+  type TypedHost,
 } from '@goodvibes/client-runtime/hosts';
 import {
   loadSavedHostProfiles,
@@ -62,8 +64,18 @@ export function leaveHostForm(wm: HostsScreen): void {
   wm.mode = 'browse';
   wm.formField = 0;
   // What was typed for a new one is there again when the form opens.
-  wm.form = wm.form.id === undefined ? { ...wm.form, pairingCode: '' } : emptyHost();
+  wm.form = wm.form.id === undefined ? { ...wm.form, pairingCode: '' } : wm.newHost ?? emptyHost();
+  wm.newHost = undefined;
   wm.isWanted = undefined;
+  wm.statusNotice = undefined;
+}
+
+/** Opens the form for a saved host, on one of its rows. */
+function openSavedHost(wm: HostsScreen, host: TypedHost, field: HostField): void {
+  if (wm.form.id === undefined) wm.newHost = { ...wm.form, pairingCode: '' };
+  wm.mode = 'form';
+  wm.form = host;
+  wm.formField = field;
   wm.statusNotice = undefined;
 }
 
@@ -231,7 +243,7 @@ function submitHostForm(
         return;
       }
       const isWanted = wm.isWanted === true;
-      wm.form = emptyHost();
+      if (wm.form.id === undefined) wm.form = emptyHost();
       leaveHostForm(wm);
       if (isWanted) triggerSwitchToHost(tui, actions, wm, { ...host, active: false });
       else void refreshHostsIntoModal(tui, actions, wm, notice);
@@ -304,9 +316,7 @@ function triggerSwitchToHost(
       const msg = err instanceof Error ? err.message : String(err);
       if (tui.activeWorkspaceModal === wm) {
         if (err instanceof HostNotPairedError && wm.mode === 'browse') {
-          wm.mode = 'form';
-          wm.form = hostToPair(loadSavedHostProfiles(tui.dataDir), err);
-          wm.formField = 5;
+          openSavedHost(wm, hostToPair(loadSavedHostProfiles(tui.dataDir), err), 5);
           wm.isWanted = true;
         }
         wm.statusNotice = failedNotice(msg);
@@ -340,7 +350,9 @@ export function handleHostsModalKey(
       const isBack = nav === 'move-left';
       const over = reachedOver(wm.form);
       const idx = over ? HOST_ROUTE_TIERS.indexOf(over) : isBack ? 0 : -1;
-      wm.form = { ...wm.form, routeTier: HOST_ROUTE_TIERS[(idx + (isBack ? HOST_ROUTE_TIERS.length - 1 : 1)) % HOST_ROUTE_TIERS.length]! };
+      const chosen = HOST_ROUTE_TIERS[(idx + (isBack ? HOST_ROUTE_TIERS.length - 1 : 1)) % HOST_ROUTE_TIERS.length]!;
+      // With the one the address tells, it follows the address again.
+      wm.form = { ...wm.form, routeTier: chosen === wayByAddress(wm.form) ? undefined : chosen };
       actions.renderNow();
       return;
     }
@@ -418,6 +430,15 @@ export function handleHostsModalKey(
     wm.mode = 'form';
     wm.formField = 0;
     wm.statusNotice = undefined;
+    actions.renderNow();
+    return;
+  }
+  if (ev.ctrl && ev.name === 'e') {
+    const target = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
+    if (!target) return;
+    const saved = loadSavedHostProfiles(tui.dataDir).find(({ id }) => id === target.id);
+    if (saved) openSavedHost(wm, typedHostOf(saved), 0);
+    else wm.statusNotice = failedNotice(`Only a host you added yourself can be changed. GoodVibes found "${sanitizeDisplayText(target.label)}" by itself.`);
     actions.renderNow();
     return;
   }

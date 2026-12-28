@@ -1,13 +1,15 @@
 /** What a viewer shows of a PDF: a part of a page as a picture, and where the words stand on it. Loaded only by the worker that does it. */
 import type { PDFiumDocument, PDFiumPage } from '@hyzyla/pdfium';
 import type { PdfPagePart, PdfWords } from './pdf.ts';
-import { opened, wholePage } from './pdf-reader.ts';
+import { FARTHEST, opened, wholePage } from './pdf-reader.ts';
 import { plainPng } from './picture-decoders.ts';
 import type { Picture } from './pictures.ts';
 
 const JPEG_QUALITY = 85;
-/** More than any screen shows. */
+/** More than any screen shows of a page. */
 const MAX_PIXELS = 40_000_000;
+/** No JPEG is wider or higher. */
+const MAX_SIDE = 65_535;
 /** What an ordinary sheet has, for a page that does not say its size. */
 const SHEET = [612, 792] as const;
 /** An answer with many pages ends after the page with which it has so many letters. */
@@ -61,8 +63,37 @@ export async function pageSizesOfPdf(bytes: Uint8Array): Promise<Array<readonly 
   });
 }
 
-/** A part of a page as a picture. Fails when the page cannot be drawn. */
-export async function pictureOfPart(bytes: Uint8Array, { page: number, width: pageWidth, part }: PdfPagePart): Promise<Picture> {
+/** How many pixels a page has, and which of them are drawn. */
+interface Drawing {
+  readonly pageWidth: number;
+  readonly pageHeight: number;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/** The same part of the page in fewer pixels, when so many cannot be drawn. */
+function drawable(asked: Drawing): Drawing {
+  const { pageWidth, pageHeight, x, y, width, height } = asked;
+  const farthest = Math.max(x, pageWidth - x, y, pageHeight - y);
+  const scale = Math.min(1, FARTHEST / farthest, MAX_SIDE / Math.max(width, height), Math.sqrt(MAX_PIXELS / (width * height)));
+  const smaller = (side: number): number => Math.max(1, Math.round(side * scale));
+  return {
+    pageWidth: smaller(pageWidth),
+    pageHeight: smaller(pageHeight),
+    x: Math.round(x * scale),
+    y: Math.round(y * scale),
+    width: smaller(width),
+    height: smaller(height),
+  };
+}
+
+/**
+ * A part of a page as a picture. It has fewer pixels than asked for when so many cannot be drawn, and shows the same.
+ * Fails when the page cannot be drawn.
+ */
+export async function pictureOfPart(bytes: Uint8Array, { page: number, width: askedWidth, part }: PdfPagePart): Promise<Picture> {
   const document = await opened(bytes);
   const pdfium = moduleOf(document);
   if (number > document.getPageCount()) throw new Error('It has no such page.');
@@ -71,12 +102,14 @@ export async function pictureOfPart(bytes: Uint8Array, { page: number, width: pa
   const handle = handleOf(page);
   const { originalWidth, originalHeight } = page.getOriginalSize();
   if (!(originalWidth > 0 && originalHeight > 0)) throw new Error('This page is damaged.');
-  const pageHeight = Math.max(1, Math.round(pageWidth * originalHeight / originalWidth));
-  const { x, y, width, height } = part ?? { x: 0, y: 0, width: pageWidth, height: pageHeight };
+  const askedHeight = Math.max(1, Math.round(askedWidth * originalHeight / originalWidth));
+  const { pageWidth, pageHeight, x, y, width, height } = drawable({
+    pageWidth: askedWidth, pageHeight: askedHeight, ...(part ?? { x: 0, y: 0, width: askedWidth, height: askedHeight }),
+  });
   pdfium._FORM_OnAfterLoadPage(handle, form);
   const size = width * height * 4;
-  const pixels = width * height > MAX_PIXELS ? 0 : pdfium.wasmExports.malloc(size);
-  if (pixels === 0) throw new Error('This page is too large.');
+  const pixels = pdfium.wasmExports.malloc(size);
+  if (pixels === 0) throw new Error('This file is too large.');
   const bitmap = pdfium._FPDFBitmap_CreateEx(width, height, RGBA, pixels, width * 4);
   pdfium._FPDFBitmap_FillRect(bitmap, 0, 0, width, height, WHITE);
   pdfium._FPDF_RenderPageBitmap(bitmap, handle, -x, -y, pageWidth, pageHeight, 0, WITH_NOTES | RED_FIRST);

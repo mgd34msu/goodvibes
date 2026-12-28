@@ -1,5 +1,7 @@
 import { z } from 'zod';
+import { notReadText } from '@goodvibes/browser-history';
 import { chatsOf, defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import type { HistoryAnswer } from './controller-secrets.ts';
 import { BrowserController } from './controller.ts';
 import { describeActionReport } from './opened-tabs.ts';
 import { PageBoxOpenError } from './page-box.ts';
@@ -12,6 +14,18 @@ const savedName = z.string().trim().min(1).describe('The name of a password or a
 function given(text: string | undefined): string {
   if (text === undefined) throw new Error('Nothing was typed: give the text, or as `saved` the name of a saved password.');
   return text;
+}
+
+/** What the agent reads of a part of a history. */
+function describeHistory({ items, total, next, notRead }: HistoryAnswer, offset: number): { readonly output: string; readonly detail: string } {
+  const all = total.toLocaleString('en-US');
+  const place = items.length > 0
+    ? `Entries ${offset + 1}-${offset + items.length} of ${all}, the newest first.${next === undefined ? '' : ` The next ones: offset ${next}.`}`
+    : total > 0 ? `No more entries, there are ${all}.` : notRead.length > 0 ? '' : 'No matching history items.';
+  return {
+    output: [notReadText(notRead), place, ...items.map(({ title, url, source }) => `- ${title} (${url}) [${source}]`)].filter(Boolean).join('\n'),
+    detail: items.length < total ? `${items.length} of ${all} entries` : total === 1 ? '1 entry' : `${all} entries`,
+  };
 }
 
 export function createBrowserModule(
@@ -303,18 +317,19 @@ export function createBrowserModule(
       ctx.registerRpc({
         method: 'browser.history.read',
         riskClass: 'admin',
-        description: 'Read history & bookmarks from a local browser profile via locked-DB copy (taints session)',
+        description: 'Read the history and the bookmarks of a local browser profile, the newest first, also while the browser is open (taints session)',
         inputSchema: z.object({
           profileId: z.string().min(1),
           limit: z.number().int().min(1).max(500).optional(),
+          offset: z.number().int().nonnegative().optional(),
           sinceMs: z.number().int().nonnegative().optional(),
           domain: z.string().min(1).optional(),
           sessionId: z.string().trim().min(1).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const ctrl = assertActive();
           const sid = chats.ofCall(p.sessionId);
-          return ctrl.readHistory(p.profileId, { ...p, sessionId: sid });
+          return ctrl.readHistory(p.profileId, { ...p, sessionId: sid, signal: call?.signal });
         },
       });
       ctx.registerRpc({
@@ -481,21 +496,23 @@ export function createBrowserModule(
       });
       ctx.registerTool?.({
         name: 'browser_history_read',
-        description: 'Read history entries from a local browser profile (records untrusted exposure on the session).',
+        description: 'Read the history and the bookmarks of a local browser profile, the newest first (records untrusted exposure on the session). '
+          + 'The answer says how many there are; offset goes on after those already seen.',
         riskClass: 'admin',
         inputSchema: z.object({
-          profileId: z.string().min(1),
+          profileId: z.string().min(1).describe('Such as "chrome:Default". For one that doesn\'t exist the answer names those that do.'),
           limit: z.number().int().min(1).max(100).optional(),
-          domain: z.string().min(1).optional(),
+          offset: z.number().int().nonnegative().optional(),
+          domain: z.string().min(1).optional().describe('Only its pages and those of the domains below it'),
         }),
         activityLabel: (i) => `Reading browser history (${(i as { profileId?: string }).profileId ?? ''})`,
         execute: async (input, toolCtx) => {
           const resolved = resolveToolSession(toolCtx);
           if (!resolved.ok) return { output: resolved.output, isError: true };
-          const p = input as { profileId: string; limit?: number; domain?: string };
-          const res = resolved.ctrl.readHistory(p.profileId, { limit: p.limit ?? 30, domain: p.domain, sessionId: resolved.sessionId });
-          const lines = res.items.map((it) => `- ${it.title} (${it.url}) [${it.source}]`);
-          return { output: lines.join('\n') || 'No matching history items.', detail: `${res.items.length} entries` };
+          const { profileId, limit = 30, offset = 0, domain } = input as { profileId: string; limit?: number; offset?: number; domain?: string };
+          return describeHistory(await resolved.ctrl.readHistory(profileId, {
+            limit, offset, domain, sessionId: resolved.sessionId, signal: toolCtx.signal,
+          }), offset);
         },
       });
     },

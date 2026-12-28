@@ -1209,7 +1209,7 @@ export async function handleExtendedSubcommand(input: {
         const unsubState = client.subscribeState(({ connection, isRemoved, lastError }) => {
           if (done) return;
           if (isRemoved) {
-            complain(lastError ?? 'The connection to GoodVibes was lost while watching.', 'disconnected');
+            complain(lastError?.message ?? 'The connection to GoodVibes was lost while watching.', 'disconnected');
             endWatch(3);
           } else if (connection === 'connected') {
             if (isAway) scheduleRefresh();

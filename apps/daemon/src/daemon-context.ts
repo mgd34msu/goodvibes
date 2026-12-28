@@ -82,6 +82,7 @@ import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type { McpKeyChange, McpVariableChange } from './mcp-keys.ts';
 import type { PageContexts } from './mcp-pages.ts';
 import type { Connections } from './connections.ts';
+import type { CopiedHomeState } from './copied-home.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import type { DriverStatuses } from './driver-statuses.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
@@ -114,6 +115,7 @@ import type { RunningHooks } from './running-hooks.ts';
 import type { ServiceStart } from './service-start.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 import type { SharedChats } from './shared-chats.ts';
+import type { TailscaleOrigins } from './tailscale-origins.ts';
 import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
 import type { SessionWaits } from './session-waits.ts';
@@ -553,6 +555,7 @@ export interface DaemonContext {
   readonly pty: PtyManager;
   readonly previewPipes: PreviewPipes;
   readonly runningHooks: RunningHooks;
+  readonly copiedHome: CopiedHomeState;
   readonly exposure: ExposureTracker;
   /** What the pages of MCP tools want the agent to know. */
   readonly pageContexts: PageContexts;
@@ -565,6 +568,8 @@ export interface DaemonContext {
   // Live mutable service handles & runtime collections
   readonly live: DaemonLiveServices;
   readonly auth: DaemonAuthManager;
+  /** Not where GoodVibes may not be reached from other devices. */
+  readonly tailscaleOrigins?: TailscaleOrigins | undefined;
   readonly containment: WorkspaceContainmentTools;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly idleDriverSessions: IdleDriverSessions;
@@ -709,8 +714,6 @@ export interface DaemonContext {
    * `stop` ends the start.
    */
   whenMcpServerIsUp: (id: string, stop?: AbortSignal) => Promise<McpConnectResult>;
-  /** Settles once a server that ended is up again, or can't be started. */
-  whenMcpServerRunsAgain: (id: string, signal?: AbortSignal) => Promise<void>;
   /**
    * Connects a saved server anew. After a change its old connection is given up also when that fails.
    * With `waitsForStart: false` it doesn't wait for one that has to be started.
@@ -722,7 +725,10 @@ export interface DaemonContext {
   ) => Promise<McpReconnectResult>;
   /** Deletes the sign-in of a server and connects it again without one. */
   signOutOfMcpServer: (id: string) => Promise<{ readonly afterCalls?: true | undefined }>;
-  /** A request that a call makes: a change of the server waits for it, and it waits for a change that is to come. */
+  /**
+   * A request that a call makes: a change of the server waits for it, and it waits for a change that is to come. When the
+   * server is gone it waits for one try to start it again, and says why that failed.
+   */
   useMcpServer: <T>(
     id: string,
     work: (client: McpClientEntry['client']) => Promise<T>,

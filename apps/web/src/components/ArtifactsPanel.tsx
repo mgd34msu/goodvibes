@@ -16,6 +16,7 @@ import { saveFile } from '../lib/save-file.ts';
 import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';
 import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
+import { KeyName } from './KeyName.tsx';
 import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
 
 const DocumentArtifactViewer = lazy(() =>
@@ -253,7 +254,7 @@ export function ArtifactsPanel(props: {
             {isLoading && <span className="gv-muted">Looking through earlier messages…</span>}
           </div>
           <div className="gv-row">
-            <kbd className="gv-kbd">Esc</kbd>
+            <KeyName>Esc</KeyName>
             <button type="button" className="gv-icon-btn" aria-label="Close the files of this chat" onClick={onClose}><X size={16} /></button>
           </div>
         </div>
@@ -270,6 +271,7 @@ export function ArtifactsPanel(props: {
                   key={art.id}
                   type="button"
                   className={`gv-nav-item ${active?.id === art.id ? 'active' : ''}`}
+                  aria-current={active?.id === art.id ? 'true' : undefined}
                   data-row={art.id}
                   onClick={() => setSelectedId(art.id)}
                 >

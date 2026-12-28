@@ -113,6 +113,17 @@ async function listPlace(file: FileParts): Promise<{ readonly from: number; read
   return { from, to: from + length };
 }
 
+/** Told how many characters more stay in memory; throws when that is too much. */
+export type Keeps = (chars: number) => void;
+
+/** What a text takes besides its characters, about. */
+const TEXT_ITSELF = 16;
+
+function charsIn(value: unknown): number {
+  if (typeof value === 'string') return value.length + TEXT_ITSELF;
+  return typeof value === 'object' && value !== null ? Object.values(value).reduce<number>((sum, inner) => sum + charsIn(inner), TEXT_ITSELF) : 0;
+}
+
 export interface ArchiveOptions {
   /** Unpacking for a thread that can be ended. Browsers can do it themselves. */
   readonly inflate?: Inflate | undefined;
@@ -120,6 +131,17 @@ export interface ArchiveOptions {
   readonly signal?: AbortSignal | undefined;
   /** Waited for after each piece that is unpacked, so that a page can go on meanwhile. */
   readonly pause?: (() => Promise<void> | undefined) | undefined;
+  readonly keeps?: Keeps | undefined;
+}
+
+/** Far more archives than there are in each other, or in all, in any real document. One can also hold itself. */
+const DEEPEST_ARCHIVE = 10;
+const MOST_ARCHIVES = 100_000;
+
+/** Where an archive stands. `all`: how many were opened in the outermost one so far, and what is kept in memory of them. */
+interface ArchivePlace {
+  readonly depth: number;
+  readonly all: { opened: number; kept: number };
 }
 
 /** What is in an archive, by the names of the files. Folders are not listed. */
@@ -128,9 +150,10 @@ export class Archive {
     private readonly file: FileParts,
     private readonly entries: ReadonlyMap<string, Entry>,
     private readonly options: ArchiveOptions,
+    private readonly stands: ArchivePlace,
   ) {}
 
-  static async open(file: FileParts, options: ArchiveOptions = {}): Promise<Archive> {
+  static async open(file: FileParts, options: ArchiveOptions = {}, stands: ArchivePlace = { depth: 0, all: { opened: 0, kept: 0 } }): Promise<Archive> {
     const { from, to } = await listPlace(file);
     const bytes = await file.part(from, to);
     const view = viewOf(bytes);
@@ -161,12 +184,51 @@ export class Archive {
       if (key === '' || key.endsWith('/') || key.split('/').includes('..')) continue;
       entries.set(key, { name, method, at: place, packedBytes });
     }
-    return new Archive(file, entries, options);
+    return new Archive(file, entries, options, stands);
+  }
+
+  /** Opens an archive that stands in this one. */
+  async inner(bytes: Uint8Array): Promise<Archive> {
+    const { depth, all } = this.stands;
+    all.opened += 1;
+    if (depth >= DEEPEST_ARCHIVE || all.opened > MOST_ARCHIVES) throw new DamagedDocument('Too many documents stand in each other to be real.');
+    return Archive.open(partsOf(bytes), this.options, { depth: depth + 1, all });
   }
 
   /** Throws once the reading is to end. */
   throwIfAborted(): void {
     this.options.signal?.throwIfAborted();
+  }
+
+  /** To be called from time to time, so that everything else can go on meanwhile. */
+  async rest(): Promise<void> {
+    await this.options.pause?.();
+    this.throwIfAborted();
+  }
+
+  /** To be told of what was read and stays in memory: itself, or how many characters it takes. */
+  keeps(what: unknown): void {
+    const { keeps } = this.options;
+    if (!keeps) return;
+    const chars = typeof what === 'number' ? what : charsIn(what);
+    this.stands.all.kept += chars;
+    keeps(chars);
+  }
+
+  /** Does something of which only the result stays in memory, and nothing when it fails. */
+  async keepsOnly<T>(work: () => Promise<T>): Promise<T> {
+    const { all } = this.stands;
+    const before = all.kept;
+    const letGo = (): void => this.keeps(before - all.kept);
+    try {
+      const result = await work();
+      letGo();
+      this.keeps(result);
+      return result;
+    } catch (err) {
+      letGo();
+      throw err;
+    }
   }
 
   has(name: string): boolean {
@@ -187,24 +249,54 @@ export class Archive {
     for (; from < end; from += PACKED_PIECE) yield this.file.part(from, Math.min(end, from + PACKED_PIECE));
   }
 
-  /** The text of one file, piece by piece; none when it is not there. */
-  async *pieces(name: string): AsyncGenerator<string> {
+  /** One file, unpacked piece by piece; nothing when it is not there. */
+  private async *unpacked(name: string): AsyncGenerator<Uint8Array> {
     const entry = this.entries.get(keyOf(name));
     if (!entry) return;
     if (entry.method !== 0 && entry.method !== DEFLATED) throw new DamagedDocument(`"${entry.name}" in the file is packed in a way that is not read here.`);
-    const { inflate = inflated, signal, pause } = this.options;
-    const decoder = new TextDecoder();
+    const { inflate = inflated, signal } = this.options;
     const packed = this.packed(entry);
     try {
       for await (const piece of entry.method === DEFLATED ? inflate(packed) : packed) {
-        await pause?.();
-        signal?.throwIfAborted();
-        yield decoder.decode(piece, { stream: true });
+        await this.rest();
+        yield piece;
       }
     } catch (err) {
       throw err instanceof DamagedDocument || signal?.aborted ? err : new DamagedDocument(`The file is damaged: "${entry.name}" can't be unpacked.`);
     }
+  }
+
+  /** The text of one file, piece by piece; none when it is not there. */
+  async *pieces(name: string): AsyncGenerator<string> {
+    if (!this.has(name)) return;
+    const decoder = new TextDecoder();
+    for await (const piece of this.unpacked(name)) yield decoder.decode(piece, { stream: true });
     yield decoder.decode();
+  }
+
+  /** The beginning of one file, by which its kind can be told; empty when it is not there. */
+  async head(name: string): Promise<Uint8Array> {
+    for await (const piece of this.unpacked(name)) if (piece.length > 0) return piece;
+    return new Uint8Array();
+  }
+
+  /** The whole of one file; empty when it is not there. */
+  async bytes(name: string): Promise<Uint8Array> {
+    const pieces: Uint8Array[] = [];
+    let length = 0;
+    for await (const piece of this.unpacked(name)) {
+      // Two of them take as much as a character.
+      this.keeps(piece.length / 2);
+      pieces.push(piece);
+      length += piece.length;
+    }
+    const bytes = new Uint8Array(length);
+    let at = 0;
+    for (const piece of pieces) {
+      bytes.set(piece, at);
+      at += piece.length;
+    }
+    return bytes;
   }
 
   /** The whole text of one of the small files; empty when it is not there. */

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { MessageRecord } from '@goodvibes/contracts';
+import { drawPart, HELD, partsIn, undrawnAround } from './late-parts.tsx';
 
 /** A chat with more messages than this draws only the rows around the ones in sight. */
 const DRAW_ALL_UP_TO = 40;
@@ -29,12 +30,12 @@ export interface ChatScroll {
   readonly isAtEnd: () => boolean;
   readonly onScroll: () => void;
   readonly onClick: () => void;
-  /** Goes to a message, and in it to the place where `text` stands. With `top` it stands that far below the upper edge. */
-  readonly goTo: (id: string, text: string, top?: number) => void;
+  /** Goes to a message, and in it to the place where `text` stands. With `top` it, or its part `nth`, stands that far below the upper edge. */
+  readonly goTo: (id: string, text: string, top?: number, nth?: number) => void;
   /** Goes to the end, and stays there. */
   readonly toEnd: () => void;
-  /** The topmost message in sight, for `goTo`. None at the end of the chat. */
-  readonly place: () => { readonly id: string; readonly top: number } | undefined;
+  /** The topmost message in sight, for `goTo`, and which of its parts that is when it is very long. None at the end of the chat. */
+  readonly place: () => { readonly id: string; readonly top: number; readonly nth?: number } | undefined;
 }
 
 function isInSight(row: HTMLElement | null | undefined, box: DOMRect): boolean {
@@ -53,8 +54,8 @@ function leaveToBrowser(box: HTMLElement, isLeft: boolean): void {
   box.style.overflowAnchor = isLeft ? '' : 'none';
 }
 
-/** Where `text` stands in a row, also when it goes over several elements, as in code. */
-function placeOfText(row: HTMLElement, text: string): DOMRect | undefined {
+/** Where `text` stands in a row, also when it goes over several elements, as in code. In a part that isn't drawn yet it will stand elsewhere. */
+function placeOfText(row: HTMLElement, text: string): { readonly place: DOMRect | undefined; readonly undrawn: HTMLElement | undefined } | undefined {
   const nodes: { readonly node: Text; readonly at: number }[] = [];
   let all = '';
   const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
@@ -68,11 +69,13 @@ function placeOfText(row: HTMLElement, text: string): DOMRect | undefined {
   const first = from < 0 ? undefined : nodes.findLast(({ at }) => at <= from);
   const last = nodes.findLast(({ at }) => at < to);
   if (!first || !last) return undefined;
+  const undrawn = undrawnAround(first.node) ?? undrawnAround(last.node);
+  if (undrawn) return { place: undefined, undrawn };
   const range = document.createRange();
   range.setStart(first.node, Math.min(from - first.at, first.node.length));
   range.setEnd(last.node, Math.min(to - last.at, last.node.length));
   const place = range.getBoundingClientRect();
-  return place.height > 0 ? place : undefined;
+  return { place: place.height > 0 ? place : undefined, undrawn: undefined };
 }
 
 /** Older messages put before the first one move the places along. */
@@ -122,7 +125,15 @@ export function useChatScroll(params: {
   const seenWidthRef = useRef(0);
   const heightsRef = useRef<Map<string, number>>(new Map());
   const gapRef = useRef(0);
-  const wantedRef = useRef<{ readonly id: string; readonly text?: string; readonly top?: number | undefined } | null>(null);
+  const wantedRef = useRef<{
+    readonly id: string;
+    readonly text?: string;
+    readonly top?: number | undefined;
+    readonly nth?: number | undefined;
+    /** The part of the message it leads to, which had to be drawn first. */
+    readonly part?: HTMLElement;
+  } | null>(null);
+  const drawnFrameRef = useRef<number | null>(null);
   const placeRef = useRef<{ readonly id: string; readonly top: number } | null>(null);
   const frameRef = useRef<number | null>(null);
   const shownRef = useRef<{ readonly sessionId: string | undefined; readonly messages: readonly MessageRecord[]; readonly thinking: unknown; readonly drawn: MessageWindow }>(
@@ -185,17 +196,32 @@ export function useChatScroll(params: {
     if (standsRef.current === 'end') {
       if (!clickedRef.current?.hasOpened) box.scrollTop = box.scrollHeight;
     } else if (wanted && row) {
-      wantedRef.current = null;
-      const view = box.getBoundingClientRect();
-      const place = (wanted.text ? placeOfText(row, wanted.text) : undefined) ?? row.getBoundingClientRect();
-      const above = wanted.top ?? (wanted.text && place.height < view.height ? (view.height - place.height) / 2 : 0);
-      box.scrollTop += place.top - view.top - above;
+      const part = wanted.part?.isConnected ? wanted.part : wanted.nth === undefined ? undefined : partsIn(row)[wanted.nth];
+      const found = wanted.text ? placeOfText(part ?? row, wanted.text) : undefined;
+      const undrawn = found?.undrawn ?? undrawnAround(part);
+      if (undrawn) {
+        wantedRef.current = { ...wanted, part: undrawn };
+        // Not here, where React may be drawing already
+        drawnFrameRef.current ??= requestAnimationFrame(() => {
+          drawnFrameRef.current = null;
+          if (wantedRef.current?.part) drawPart(wantedRef.current.part);
+          settleRef.current();
+        });
+      } else {
+        wantedRef.current = null;
+        const view = box.getBoundingClientRect();
+        const place = found?.place ?? (part ?? row).getBoundingClientRect();
+        const above = wanted.top ?? (wanted.text && place.height < view.height ? (view.height - place.height) / 2 : 0);
+        box.scrollTop += place.top - view.top - above;
+      }
     }
     // On the way to a row that is not drawn yet the box still stands where it was.
     if (standsRef.current === 'away' && !wantedRef.current && box.scrollHeight - box.scrollTop - box.clientHeight < NEAR_END_PX) standsRef.current = 'near';
     leaveToBrowser(box, standsRef.current !== 'end');
     seenRef.current = { top: box.scrollTop, height: box.scrollHeight, view: box.clientHeight };
   }, [look, rowsRef]);
+  const settleRef = useRef(settle);
+  settleRef.current = settle;
 
   // Not every browser puts the box back when the chat is shown again after another page
   useLayoutEffect(() => {
@@ -241,12 +267,22 @@ export function useChatScroll(params: {
     });
     watch.observe(box);
     watch.observe(content);
-    return () => watch.disconnect();
+    // A part above was drawn: nobody has scrolled.
+    const onHeld = (event: Event): void => {
+      if (event instanceof CustomEvent) seenRef.current = { ...seenRef.current, top: seenRef.current.top + Number(event.detail) };
+    };
+    box.addEventListener(HELD, onHeld);
+    return () => {
+      watch.disconnect();
+      box.removeEventListener(HELD, onHeld);
+    };
   }, [settle]);
 
   useEffect(() => () => {
-    if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
-    frameRef.current = null;
+    for (const ref of [frameRef, drawnFrameRef]) {
+      if (ref.current !== null) cancelAnimationFrame(ref.current);
+      ref.current = null;
+    }
   }, []);
 
   /** Draws the rows around the ones a person scrolled to. */
@@ -294,15 +330,19 @@ export function useChatScroll(params: {
       if (!box || standsRef.current === 'end') return undefined;
       const id = messages[firstInSight(messages, box, rowsRef.current)]?.id;
       const row = id === undefined ? undefined : rowsRef.current[id];
-      return id === undefined || !row ? undefined : { id, top: row.getBoundingClientRect().top - box.getBoundingClientRect().top };
+      if (id === undefined || !row) return undefined;
+      const view = box.getBoundingClientRect();
+      const parts = partsIn(row);
+      const nth = parts.findIndex((part) => isInSight(part, view));
+      return { id, top: (parts[nth] ?? row).getBoundingClientRect().top - view.top, ...(nth < 0 ? {} : { nth }) };
     },
-    goTo: (id, text, top) => {
+    goTo: (id, text, top, nth) => {
       const at = messages.findIndex((m) => m.id === id);
       if (at < 0) return;
       const start = Math.max(0, at - ROWS_AHEAD);
       draw(at >= drawn.start && at < drawn.end ? drawn : { start, end: Math.min(messages.length, start + DRAWN_ROWS) });
       standsRef.current = 'away';
-      wantedRef.current = { id, text, top };
+      wantedRef.current = { id, text, top, nth };
       settle();
     },
     toEnd: () => {

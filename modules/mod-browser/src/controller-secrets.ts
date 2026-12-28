@@ -1,12 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { findBrowserProfiles, readHistory, type BrowserProfile, type HistoryPart } from '@goodvibes/browser-history';
 import { firstChars } from '@goodvibes/contracts';
 import type { BrowserControllerHost } from './controller-host.ts';
-import {
-  discoverLocalBrowserProfiles,
-  readLocalBrowserHistory,
-  type BrowserHistoryItem,
-  type BrowserHistoryProfile,
-} from './history-readers.ts';
 import { isFrameSeen, markCardFrame } from './frames.ts';
 import {
   executeSecretFillBatch,
@@ -482,32 +477,44 @@ export function snapshotImpl(
     };
   }
 
-export function discoverHistoryProfilesImpl(homeDir?: string, platform?: NodeJS.Platform): BrowserHistoryProfile[] {
-    return discoverLocalBrowserProfiles(homeDir, platform);
-  }
+export interface HistoryRequest {
+  /** 100 when it isn't given. */
+  readonly limit?: number | undefined;
+  /** How many of the newest to pass over. */
+  readonly offset?: number | undefined;
+  readonly sinceMs?: number | undefined;
+  readonly domain?: string | undefined;
+  readonly sessionId?: string | undefined;
+  readonly homeDir?: string | undefined;
+  readonly platform?: NodeJS.Platform | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
 
-export function readHistoryImpl(
+export interface HistoryAnswer extends HistoryPart {
+  readonly profile: BrowserProfile;
+  /** The `offset` of the ones that come next. */
+  readonly next?: number | undefined;
+}
+
+export async function readHistoryImpl(
   host: BrowserControllerHost,
-  
-    profileId: string,
-    options?: {
-      readonly limit?: number | undefined;
-      readonly sinceMs?: number | undefined;
-      readonly domain?: string | undefined;
-      readonly sessionId?: string | undefined;
-      readonly homeDir?: string | undefined;
-      readonly platform?: NodeJS.Platform | undefined;
-    },
-  ): { readonly profile: BrowserHistoryProfile; readonly items: readonly BrowserHistoryItem[] } {
-    const normalizedSessionId = options?.sessionId?.trim() || undefined;
-    const profiles = discoverLocalBrowserProfiles(options?.homeDir, options?.platform);
-    const profile = profiles.find((p) => p.id === profileId);
-    if (!profile) throw new Error(`Unknown browser history profile: "${profileId}"`);
-    const items = readLocalBrowserHistory(profile, options);
-    // Reading browser history exposes the session to untrusted external webpage titles/URLs
-    if (normalizedSessionId && items.length > 0) {
-      const allHistory = items.map((it) => `${it.title} ${it.url}`).join('\n');
-      host.recordBrowserExposure(normalizedSessionId, `browser-history:${profile.id}`, allHistory);
-    }
-    return { profile, items };
+  ownFolder: string | undefined,
+  profileId: string,
+  { limit = 100, offset = 0, sinceMs, domain, sessionId, homeDir, platform, signal }: HistoryRequest = {},
+): Promise<HistoryAnswer> {
+  const profiles = findBrowserProfiles(homeDir, platform);
+  const profile = profiles.find(({ id }) => id === profileId);
+  if (!profile) {
+    throw new Error(profiles.length === 0
+      ? 'There is no history of a browser on this computer.'
+      : `There is no browser profile "${profileId}". There are: ${profiles.map(({ id }) => id).join(', ')}.`);
   }
+  const { items, total, notRead } = await readHistory(profile, { ownFolder, signal, offset, limit, sinceMs, domain, includeHidden: true });
+  // Reading browser history exposes the session to untrusted external webpage titles/URLs
+  const reader = sessionId?.trim();
+  if (reader && items.length > 0) {
+    host.recordBrowserExposure(reader, `browser-history:${profile.id}`, items.map(({ title, url }) => `${title} ${url}`).join('\n'));
+  }
+  const next = offset + items.length;
+  return { profile, items, total, ...(items.length > 0 && next < total ? { next } : {}), notRead };
+}

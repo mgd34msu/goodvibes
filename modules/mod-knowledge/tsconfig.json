@@ -9,6 +9,9 @@
   ],
   "references": [
     {
+      "path": "../../packages/browser-history"
+    },
+    {
       "path": "../../packages/contracts"
     },
     {
@@ -19,9 +22,6 @@
     },
     {
       "path": "../../packages/policy"
-    },
-    {
-      "path": "../../packages/redaction"
     },
     {
       "path": "../../packages/sandbox"

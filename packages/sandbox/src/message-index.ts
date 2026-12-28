@@ -21,9 +21,9 @@ export const NO_CHAT = '~';
 const indexedText = (column: string): string =>
   `CASE WHEN LENGTH(${column}) > ${MAX_INDEXED_CHARS} THEN ${LONG_MESSAGE} ELSE ${column} END`;
 
-/** SQL that says of a new or changed message whether its words go into the index at once. */
-const IS_FOR_INDEX = `new.delivery_state != 'streaming' AND substr(new.session_id, 1, 1) != '${NO_CHAT}'
-    AND NOT EXISTS (SELECT 1 FROM runtime_meta WHERE key = '${LEFT_OUT}' || new.session_id AND value_int < new.rowid)`;
+/** SQL that says of a message whether its words are in the index, or go into it at once when it is new or changed. */
+const isForIndex = (message: string): string => `${message}.delivery_state != 'streaming' AND substr(${message}.session_id, 1, 1) != '${NO_CHAT}'
+    AND NOT EXISTS (SELECT 1 FROM runtime_meta WHERE key = '${LEFT_OUT}' || ${message}.session_id AND value_int < ${message}.rowid)`;
 
 /** SQL for the messages whose words the index doesn't hold, newest first: those being written now, those left out for now, and very long ones. */
 export const UNINDEXED_ROWS = `SELECT rowid AS row FROM messages WHERE delivery_state = 'streaming' UNION
@@ -48,14 +48,14 @@ const INDEX_AND_TRIGGERS = `
   ${WITHOUT_TRIGGERS}
   CREATE TRIGGER trg_messages_fts_ai
   AFTER INSERT ON messages
-  WHEN ${IS_FOR_INDEX}
+  WHEN ${isForIndex('new')}
   BEGIN
     INSERT OR REPLACE INTO messages_fts(rowid, content, session_id, message_id)
     VALUES (new.rowid, ${indexedText('new.content')}, new.session_id, new.id);
   END;
   CREATE TRIGGER trg_messages_fts_au
   AFTER UPDATE OF content, delivery_state ON messages
-  WHEN ${IS_FOR_INDEX}
+  WHEN ${isForIndex('new')}
   BEGIN
     DELETE FROM messages_fts WHERE rowid = old.rowid;
     INSERT OR REPLACE INTO messages_fts(rowid, content, session_id, message_id)
@@ -120,11 +120,14 @@ export function* takeIntoIndex(db: Database, sessionId: string): Generator<void>
 }
 
 /** Makes the index anew at once, with every message there is. */
-export function renewMessageIndex(db: Database): void {
+export function renewMessageIndex(db: Database, onProgress?: (done: number, all: number) => void): void {
   db.transaction(() => {
-    beginAnew(db);
-    db.exec(ADD_MESSAGES);
-    noteFilled(db);
+    const { all } = db.query<{ all: number }, []>('SELECT COUNT(*) AS "all" FROM messages').get()!;
+    let done = 0;
+    for (const _ of fillMessageIndex(db)) {
+      onProgress?.(done, all);
+      done += 1;
+    }
   })();
 }
 
@@ -146,10 +149,26 @@ export function giveMessageIndexUp(db: Database): void {
   runStatements(db, `${WITHOUT_TRIGGERS} DELETE FROM runtime_meta WHERE key = ${FILLED};`);
 }
 
+const isFilled = (db: Database): boolean =>
+  hasTable(db, 'messages_fts') && db.query(`SELECT 1 FROM runtime_meta WHERE key = ${FILLED} AND value_int = 1`).get() !== null;
+
+/**
+ * Whether the index in a copy of a database can stay as it is: it holds every message, and under the numbers they have in the
+ * copy. SQLite may number the rows of a table anew there, but never in another order.
+ */
+export function isMessageIndexWhole(db: Database): boolean {
+  if (!hasTable(db, 'runtime_meta') || !isFilled(db)) return false;
+  return db.query(`
+    SELECT 1 FROM (SELECT id FROM messages_fts_docsize EXCEPT SELECT rowid FROM messages)
+    UNION ALL
+    SELECT 1 FROM messages m WHERE m.rowid IN (SELECT rowid FROM messages EXCEPT SELECT id FROM messages_fts_docsize) AND ${isForIndex('m')}
+    LIMIT 1
+  `).get() === null;
+}
+
 /** Has the index kept up from now on. False when it doesn't hold all messages and has to be filled first. */
 export function keepMessageIndex(db: Database): boolean {
-  const isFilled = hasTable(db, 'messages_fts') && db.query(`SELECT 1 FROM runtime_meta WHERE key = ${FILLED} AND value_int = 1`).get() !== null;
-  if (isFilled) {
+  if (isFilled(db)) {
     runStatements(db, INDEX_AND_TRIGGERS);
   } else if (db.query('SELECT 1 FROM messages LIMIT 1').get() === null) {
     renewMessageIndex(db);

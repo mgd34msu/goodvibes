@@ -2,7 +2,6 @@ import { Suspense, useEffect, useRef, useState } from 'react';
 import { Activity, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, Sparkles, Trash2, Upload, Volume2, X } from 'lucide-react';
 import {
   listNotices,
-  nameOfProgram,
   programState,
   ruleLine,
   SPEECH_WORDS,
@@ -16,7 +15,6 @@ import {
 } from '@goodvibes/client-runtime';
 import {
   deletedKeyNote,
-  DRIVER_IDS,
   KEEPS_CONVERSATIONS,
   mayCall,
   PERMISSION_MODE_MEANINGS,
@@ -59,10 +57,12 @@ import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PairDevice } from './PairDevice.tsx';
 import { ProgramSetupLine, useProgramSetups } from './ProgramSetup.tsx';
 import { ProgramAccounts } from './ProgramAccounts.tsx';
+import { ProgramChoice } from './ProgramChoice.tsx';
 import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProviderForm } from './ProviderForm.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import {
+  COPIED_HOME_SEARCH,
   SETTINGS_SEARCH_INDEX,
   SETTINGS_SECTION_META,
   sectionMetaFor,
@@ -109,7 +109,6 @@ const exposuresOf = (sessionId: string): string => `exposures:${sessionId}`;
 const READ_AT = new Intl.DateTimeFormat([], { dateStyle: 'medium', timeStyle: 'short' });
 /** A command or an address without a blank wraps, so that what stands beside it stays in the row. */
 const LONG_TEXT = { minWidth: 0, overflowWrap: 'anywhere' } as const;
-const PROGRAM_CHOICES = DRIVER_IDS.map((id) => <option key={id} value={id}>{nameOfProgram(id)}</option>);
 const PROVIDERS_WITH_A_PROGRAM = [['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['meta', 'Meta'], ['google', 'Google']] as const;
 
 export function SettingsModal(props: {
@@ -520,7 +519,7 @@ export function SettingsModal(props: {
   );
 
   const activeMeta = sectionMeta[section];
-  const searchable = SETTINGS_SEARCH_INDEX.filter((entry) => hasSettings(rights, entry.section));
+  const searchable = [...SETTINGS_SEARCH_INDEX, ...(state.copiedHome ? [COPIED_HOME_SEARCH] : [])].filter((entry) => hasSettings(rights, entry.section));
 
   const settingsBackdrop = (
     <div ref={backdropRef} className="gv-modal-backdrop gv-settings-backdrop" onClick={onClose}>
@@ -563,6 +562,7 @@ export function SettingsModal(props: {
                   key={id}
                   type="button"
                   className={`gv-nav-item ${section === id ? 'active' : ''}`}
+                  aria-current={section === id ? 'page' : undefined}
                   style={q && !hasSearchHit ? { opacity: 0.45 } : undefined}
                   onClick={() => setSection(id)}
                 >
@@ -609,6 +609,7 @@ export function SettingsModal(props: {
                       key={e.title}
                       type="button"
                       className={`gv-btn ${section === e.section ? 'gv-btn-accent' : ''}`}
+                      aria-current={section === e.section ? 'page' : undefined}
                       onClick={() => setSection(e.section)}
                     >
                       {sectionMeta[e.section] === SETTINGS_SECTION_META[e.section] ? e.title : sectionMeta[e.section].title}
@@ -631,6 +632,7 @@ export function SettingsModal(props: {
                           key={t}
                           type="button"
                           className={`gv-segmented-btn ${theme === t ? 'active' : ''}`}
+                          aria-pressed={theme === t}
                           onClick={() => onChangeTheme(t)}
                         >
                           {t[0]!.toUpperCase() + t.slice(1)}
@@ -662,8 +664,8 @@ export function SettingsModal(props: {
                   <strong>Spacing, motion and chats</strong>
                   <div className="gv-row-wrap">
                     <div className="gv-segmented" role="group" aria-label="Spacing">
-                      <button type="button" className={`gv-segmented-btn ${density === 'comfortable' ? 'active' : ''}`} onClick={() => onChangeDensity('comfortable')}>Comfortable</button>
-                      <button type="button" className={`gv-segmented-btn ${density === 'compact' ? 'active' : ''}`} onClick={() => onChangeDensity('compact')}>Compact</button>
+                      <button type="button" className={`gv-segmented-btn ${density === 'comfortable' ? 'active' : ''}`} aria-pressed={density === 'comfortable'} onClick={() => onChangeDensity('comfortable')}>Comfortable</button>
+                      <button type="button" className={`gv-segmented-btn ${density === 'compact' ? 'active' : ''}`} aria-pressed={density === 'compact'} onClick={() => onChangeDensity('compact')}>Compact</button>
                     </div>
                     <label className="gv-check-label">
                       <input type="checkbox" checked={reducedMotion} onChange={(e) => onChangeReducedMotion(e.target.checked)} />
@@ -692,22 +694,21 @@ export function SettingsModal(props: {
                 <div className="gv-card">
                   <strong>Program for new chats</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>The one you choose in a chat becomes this one.</div>
-                  <select
-                    aria-label="Program for new chats"
-                    className="gv-select"
+                  <ProgramChoice
+                    label="Program for new chats"
+                    client={client}
+                    programs={state.drivers}
                     value={state.defaultDriver}
-                    disabled={!client || state.connection !== 'connected'}
-                    onChange={(e) => {
+                    isOff={!client || state.connection !== 'connected'}
+                    onChange={(driverId) => {
                       const reqClient = client;
                       if (!reqClient || state.connection !== 'connected') return;
                       const reqHostGen = hostGenRef.current;
-                      void callWithStepUp('drivers.setDefault', { driverId: e.target.value as DriverId }).catch((err) => {
+                      void callWithStepUp('drivers.setDefault', { driverId }).catch((err) => {
                         if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                       });
                     }}
-                  >
-                    {PROGRAM_CHOICES}
-                  </select>
+                  />
                 </div>
 
                 <div className="gv-card">
@@ -718,22 +719,21 @@ export function SettingsModal(props: {
                   {PROVIDERS_WITH_A_PROGRAM.map(([prov, name]) => (
                     <div key={prov} className="gv-row-between">
                       <span>{name}</span>
-                      <select
-                        aria-label={`Program for ${name}`}
-                        className="gv-select"
+                      <ProgramChoice
+                        label={`Program for ${name}`}
+                        client={client}
+                        programs={state.drivers}
                         value={state.providerDrivers[prov] ?? 'native'}
-                        disabled={!client || state.connection !== 'connected'}
-                        onChange={(e) => {
+                        isOff={!client || state.connection !== 'connected'}
+                        onChange={(driverId) => {
                           const reqClient = client;
                           if (!reqClient || state.connection !== 'connected') return;
                           const reqHostGen = hostGenRef.current;
-                          void callWithStepUp('drivers.setProvider', { provider: prov, driverId: e.target.value as DriverId }).catch((err) => {
+                          void callWithStepUp('drivers.setProvider', { provider: prov, driverId }).catch((err) => {
                             if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                           });
                         }}
-                      >
-                        {PROGRAM_CHOICES}
-                      </select>
+                      />
                     </div>
                   ))}
                 </div>
@@ -848,7 +848,7 @@ export function SettingsModal(props: {
                 <div className="gv-card">
                   <div className="gv-row-between">
                     <strong>Default Reasoning Effort</strong>
-                    <select className="gv-select" value={reasoningEffort} onChange={(e) => onChangeReasoningEffort(e.target.value as ReasoningChoice)}>
+                    <select className="gv-select" aria-label="Default reasoning effort" value={reasoningEffort} onChange={(e) => onChangeReasoningEffort(e.target.value as ReasoningChoice)}>
                       {REASONING_CHOICES.map((e) => <option key={e} value={e}>{e === 'auto' ? 'auto (up to the model)' : e}</option>)}
                     </select>
                   </div>
@@ -1449,6 +1449,7 @@ export function SettingsModal(props: {
                   connected={state.connection === 'connected'}
                   sessions={state.sessions}
                   undelivered={state.listChanges?.undelivered}
+                  copiedHome={state.copiedHome}
                   onNotify={onNotify}
                 />
               </Suspense>

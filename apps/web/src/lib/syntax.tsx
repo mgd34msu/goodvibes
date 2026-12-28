@@ -1,15 +1,90 @@
 import type { ReactNode } from 'react';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, WrapText } from 'lucide-react';
+import { firstChars } from '@goodvibes/contracts';
 import { safeCopyText } from './copy-text.ts';
 import {
   highlightCodeLines,
   highlightCodeLinesAsync,
   normalizeLanguage,
   type HighlightLinesResult,
+  type HighlightToken,
 } from './highlight.ts';
+import { LateParts, type LatePart } from './late-parts.tsx';
 
 const STREAMING_HIGHLIGHT_IDLE_MS = 120;
+/** How high a line of code is, unless it goes on in the next one. */
+export const CODE_LINE_PX = 13 * 1.55;
+/** Code with more than this is drawn part by part. */
+const WHOLE_LINES = 1_000;
+const WHOLE_CHARS = 30_000;
+const PART_LINES = 100;
+const PART_CHARS = 10_000;
+
+interface CodeRow {
+  /** None where a line goes on that is too long for one row. */
+  readonly number: number | undefined;
+  readonly tokens: readonly HighlightToken[];
+}
+
+const lengthOf = (tokens: readonly HighlightToken[]): number => tokens.reduce((chars, { text }) => chars + text.length, 0);
+
+function codeRow({ number, tokens }: CodeRow, key: number, hasNumbers: boolean): ReactNode {
+  return (
+    <div key={key} className="gv-code-line">
+      {hasNumbers && <span className="gv-code-ln">{number}</span>}
+      <span className="gv-code-content">
+        {tokens.length === 0 ? ' ' : tokens.map(({ className, text }, i) => <span key={i} className={className}>{text}</span>)}
+      </span>
+    </div>
+  );
+}
+
+const CodeRows = memo(function CodeRows({ rows, hasNumbers }: { readonly rows: readonly CodeRow[]; readonly hasNumbers: boolean }) {
+  return rows.map((row, i) => codeRow(row, i, hasNumbers));
+});
+
+/** The rows of long code in parts. A line of many thousand characters without colors goes on in the next row. */
+function codeParts(lines: HighlightLinesResult['lines'], isWrapped: boolean): readonly LatePart[] {
+  const parts: LatePart[] = [];
+  let rows: CodeRow[] = [];
+  let chars = 0;
+  let from = 0;
+  const endPart = (): void => {
+    if (rows.length === 0) return;
+    const own = rows;
+    const high = isWrapped ? own.reduce((sum, { tokens }) => sum + Math.max(1, Math.ceil(lengthOf(tokens) / 80)), 0) : own.length;
+    parts.push({
+      key: from,
+      text: own.map(({ tokens }) => tokens.map(({ text }) => text).join('')).join('\n'),
+      height: high * CODE_LINE_PX,
+      goesOn: true,
+      content: <CodeRows rows={own} hasNumbers={lines.length > 3} />,
+    });
+    from += own.length;
+    rows = [];
+    chars = 0;
+  };
+  const addRow = (row: CodeRow, length: number): void => {
+    if (rows.length === PART_LINES || (rows.length > 0 && chars + length > PART_CHARS)) endPart();
+    rows.push(row);
+    chars += length;
+  };
+  lines.forEach((tokens, i) => {
+    const plain = tokens.length === 1 && !tokens[0]!.className ? tokens[0]!.text : '';
+    if (plain.length <= PART_CHARS) {
+      addRow({ number: i + 1, tokens }, lengthOf(tokens));
+      return;
+    }
+    for (let at = 0; at < plain.length;) {
+      const text = firstChars(plain.slice(at, at + PART_CHARS), PART_CHARS - 1);
+      addRow({ number: at === 0 ? i + 1 : undefined, tokens: [{ text }] }, text.length);
+      at += text.length;
+    }
+  });
+  endPart();
+  return parts;
+}
 
 export const HighlightedCodeBlock = memo(function HighlightedCodeBlock(props: {
   readonly code: string;
@@ -53,6 +128,10 @@ export const HighlightedCodeBlock = memo(function HighlightedCodeBlock(props: {
   }, [code, language, autoDetect, deferHighlight]);
 
   const highlighted = asyncResult && asyncResult.key === cacheKey ? asyncResult.value : syncResult;
+  const late = useMemo(
+    () => (code.length > WHOLE_CHARS || highlighted.lines.length > WHOLE_LINES ? codeParts(highlighted.lines, wrap) : undefined),
+    [code, highlighted.lines, wrap],
+  );
 
   useEffect(() => {
     const needsAsync = Boolean(deferHighlight || syncResult.pending);
@@ -103,6 +182,7 @@ export const HighlightedCodeBlock = memo(function HighlightedCodeBlock(props: {
             type="button"
             className={`gv-icon-btn ${wrap ? 'active' : ''}`}
             title="Toggle line wrap"
+            aria-pressed={wrap}
             onClick={() => setWrap((w) => !w)}
           >
             <WrapText size={13} />
@@ -120,20 +200,8 @@ export const HighlightedCodeBlock = memo(function HighlightedCodeBlock(props: {
       </div>
       <pre className={`gv-codeblock-pre ${wrap ? 'wrap' : ''}`}>
         <code className={`hljs language-${highlighted.language}`}>
-          {highlighted.lines.map((tokens, lineIdx) => (
-            <div key={lineIdx} className="gv-code-line">
-              {highlighted.lines.length > 3 && <span className="gv-code-ln">{lineIdx + 1}</span>}
-              <span className="gv-code-content">
-                {tokens.length === 0 ? ' ' : tokens.map((tok, tokIdx) =>
-                  tok.className ? (
-                    <span key={tokIdx} className={tok.className}>{tok.text}</span>
-                  ) : (
-                    <span key={tokIdx}>{tok.text}</span>
-                  ),
-                )}
-              </span>
-            </div>
-          ))}
+          {late ? <LateParts parts={late} isGrowing={deferHighlight} />
+            : highlighted.lines.map((tokens, i) => codeRow({ number: i + 1, tokens }, i, highlighted.lines.length > 3))}
         </code>
       </pre>
     </div>

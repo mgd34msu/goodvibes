@@ -1,7 +1,7 @@
 /** The text of an Office file as Markdown, for a model that cannot open the file itself. It comes piece by piece. */
-import { Archive, DamagedDocument, type FileParts } from './archive.ts';
-import type { DocxBlock } from './blocks.ts';
-import { noteText, pptxSlides, WordFile, Workbook, type OfficeKind, type OfficeOptions, type PptxSlide, type SheetRow } from './office.ts';
+import { Archive, DamagedDocument, type ArchiveOptions, type FileParts } from './archive.ts';
+import { blockText, type DocxBlock } from './blocks.ts';
+import { noteText, pptxSlides, WordFile, Workbook, type OfficeKind, type PptxSlide, type SheetRow } from './office.ts';
 
 /** The first rows of a sheet say how wide its table is. */
 const FIRST_ROWS = 1_000;
@@ -72,10 +72,7 @@ class SheetText {
   }
 }
 
-function docxText(block: Exclude<DocxBlock, { readonly kind: 'table' }>): string {
-  if (block.kind === 'heading') return `${'#'.repeat(block.level)} ${block.text}`;
-  return block.listLevel === undefined ? block.text : `${'  '.repeat(block.listLevel)}- ${block.text}`;
-}
+const docxText = (block: DocxBlock): string => (block.kind === 'heading' ? `${'#'.repeat(block.level)} ` : '') + blockText(block);
 
 /** Rising numbers, those in a row as "2-5". */
 function rangesOf(numbers: readonly number[]): string {
@@ -89,7 +86,7 @@ function rangesOf(numbers: readonly number[]): string {
 }
 
 /** All that a file says. Throws when it is not what its name says or holds no text; when it is damaged further on, that stands at the end. */
-export async function* officeTextPieces(kind: OfficeKind, file: FileParts, options: OfficeOptions = {}): AsyncGenerator<string> {
+export async function* officeTextPieces(kind: OfficeKind, file: FileParts, options: ArchiveOptions = {}): AsyncGenerator<string> {
   let hasBegun = false;
   /** Sections have an empty line between them. */
   const section = (text: string): string => {
@@ -103,7 +100,7 @@ export async function* officeTextPieces(kind: OfficeKind, file: FileParts, optio
   try {
     const archive = await Archive.open(file, options);
     if (kind === 'docx') {
-      const word = await WordFile.open(archive, options.keeps);
+      const word = await WordFile.open(archive);
       /** The first rows of a table say how wide it is. */
       let width = 0;
       for await (const block of word.blocks()) {
@@ -117,7 +114,7 @@ export async function* officeTextPieces(kind: OfficeKind, file: FileParts, optio
       }
       for await (const note of word.notes()) yield section(noteText(note));
     } else if (kind === 'xlsx') {
-      const workbook = await Workbook.open(archive, options.keeps);
+      const workbook = await Workbook.open(archive);
       for (const [i, name] of workbook.names().entries()) {
         const table = new SheetText();
         let isNamed = false;

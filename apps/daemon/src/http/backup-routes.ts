@@ -18,7 +18,7 @@ import {
 import type { DaemonContext } from '../daemon-context.ts';
 import { PASSKEY_NOT_CHECKED, PASSKEYS_ARE_OFF, RELAY_KEY_IS_NEW } from '../passkey-gate.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
-import type { HttpRequestHelpers } from './shared.ts';
+import { NOT_ITS_ADDRESS, type HttpRequestHelpers } from './shared.ts';
 
 const MAX_BACKUP_EXPORT_BODY_BYTES = 16 * 1024;
 
@@ -243,7 +243,7 @@ export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHan
     }
 
     if (!isAllowedForRequest(authRes.viaCookie)) {
-      return withCors(jsonNoStore({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, 403));
+      return withCors(jsonNoStore({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, 403));
     }
 
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);

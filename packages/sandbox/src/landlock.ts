@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
 import { ContainmentUnavailableError } from './backends.ts';
+import type { HelpBeside, RightsBeside } from './beside-closed.ts';
 import { browserHome, WITHOUT_NAMESPACES } from './browser-home.ts';
 import { BUN_SCRIPTS, type BunLists, listsForBun, TAKES_LIBRARY } from './bun-lists.ts';
 import type { ForGit } from './git-box.ts';
@@ -160,9 +161,33 @@ const LANDLOCK_BUN_LAUNCHER = [
   '    libc.close(above);',
   '  }',
   '};',
+  '// What the command is to make beside something closed comes from here, with its rights (see "beside-closed.ts").',
+  'const fillStore = ({ at, files, folders, pipes }) => {',
+  '  const { i32, u32, ptr: name } = FFIType;',
+  '  const { openat, mkdirat, mkfifoat } = dlopen(libName, {',
+  '    openat: { args: [i32, name, i32, u32], returns: i32 }, mkdirat: { args: [i32, name, u32], returns: i32 }, mkfifoat: { args: [i32, name, u32], returns: i32 },',
+  '  }).symbols;',
+  '  const own = libc.open(Buffer.from(at + "\\0"), OPEN_FLAGS);',
+  '  if (own < 0) return;',
+  '  const fill = (kind, count, rights, make) => {',
+  '    for (let i = 0; i < count; i += 1) {',
+  '      const entry = Buffer.from(kind + i + "\\0");',
+  '      const fd = make(entry);',
+  '      if (fd < 0) return;',
+  '      addRule(fd, rights, kind + i);',
+  '      libc.close(fd);',
+  '    }',
+  '  };',
+  '  fill("f", files, RW_FILE, (entry) => openat(own, entry, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | O_CLOEXEC, 0o600));',
+  '  fill("d", folders, RW_DIR, (entry) => (mkdirat(own, entry, 0o700) === 0 ? openat(own, entry, OPEN_FLAGS, 0) : -1));',
+  '  fill("p", pipes, RW_FILE, (entry) => (mkfifoat(own, entry, 0o600) === 0 ? openat(own, entry, OPEN_FLAGS, 0) : -1));',
+  '  libc.close(own);',
+  '};',
+  'if (cfg.store) fillStore(cfg.store);',
   'addPaths(cfg.ro, false);',
   'addPaths(cfg.rw, true);',
   'addPaths(cfg.pipes, false, PIPES);',
+  'addPaths(cfg.list, false, 1n << 3n);',
   'if (cfg.inside) addInside(cfg.inside);',
   '// It was started in this folder by its name, which may have led to another one.',
   'const isMissed = [cfg.ro, cfg.rw].some((paths) => paths?.includes(cfg.cwd)) && !given.has(cfg.cwd);',
@@ -373,6 +398,8 @@ export function buildLandlockWrappedCommand(
     readonly questions?: ReadonlyMap<string, string> | undefined;
     /** Does what Landlock can't allow. Without it, nothing can be made, deleted or renamed beside something closed. */
     readonly helper?: LandlockHelper | null | undefined;
+    /** Without `helper`: has it done by a library instead, for the programs that load one (see `beside-closed.ts`). Null if there is none. */
+    readonly beside?: ((rights: RightsBeside) => HelpBeside | null) | undefined;
     /** Without `helper`: gets the folders in which that is so. */
     readonly tellFolders?: ((folders: FoldersNotToChange) => void) | undefined;
     /** Only with `helper`: Git folders that are open although they lie in a closed one, except for what is fixed in them. */
@@ -681,6 +708,8 @@ export function buildLandlockWrappedCommand(
       return;
     }
     hold(held, worktrees, rootDir, [...effectiveRoExclusions, ...expandedDenied.filter((d) => !isWorktreeExemptProductHome(d, rootDir, isV4Wt))]);
+    // Such as a Git folder in a project with a closed file: what comes there from outside can be read as well.
+    if (!options.helper && !denied.hasOneIn(rootDir)) roSet.add(rootDir);
     // Landlock rules are strictly union-additive along the path hierarchy: when a writable root
     // contains a sensitive path or nested read-only root, grant RW only to non-excluded sibling
     // subtrees (recursing down intermediate directories containing excluded descendants).
@@ -789,18 +818,41 @@ export function buildLandlockWrappedCommand(
     ofSubmodules: openInAll((options.submodules ?? []).filter(({ project, path }) => isOpen(project) || isOpen(path))),
   };
   const takesLibrary = TAKES_LIBRARY.test(basename([...(options.before ?? []), ...effectiveArgv][0] ?? ''));
-  const config = (bun: BunLists | null = null, hasSubmodules = true): string => JSON.stringify({
-    ro: [...roSet, ...(bun?.readable ?? [])],
-    rw: [...rwSet],
-    inside: [...inside.ofCommand, ...(hasSubmodules ? inside.ofSubmodules : [])],
-    pipes: options.forGit?.pipes ?? [],
-    ...(options.isCheckedCwd ? { cwd: realCwd } : {}),
-    abi: options.abiVersion,
-    tmpdir: tmpTarget,
-    env: { GIT_CONFIG_GLOBAL: globalGitSettings, ...forBrowsers(), ...options.gitCommand?.env, ...(bun && takesLibrary ? { GV_BUN: bun.place } : {}) },
-    ...(options.gitCommand ? { first: options.gitCommand.folder } : {}),
-    ...(!bun ? {} : takesLibrary ? { preload: bun.library } : { beforeBun: join(bun.place, BUN_SCRIPTS) }),
-  });
+  const canReadAll = (folder: string): boolean => isInOneOf(folder, roSet) || isInOneOf(folder, rwSet);
+  let foldersClosed: FolderSet | undefined;
+  /**
+   * Folders with something closed in them that a command may list. It learns what a closed file in there is called, as with
+   * Bubblewrap, but never what is in a closed folder: that would come with it.
+   */
+  const listed = (): readonly string[] => {
+    const isFile = (path: string): boolean => {
+      const st = lstatSync(path, { throwIfNoEntry: false });
+      return st ? !st.isDirectory() : expandLandlockTargets(relocatedEnvEntries.flatMap((entry) => (entry.kind === 'file' ? [entry.path] : []))).includes(path);
+    };
+    return [...new Set([...held.keys(), ...readInPart])]
+      .filter((folder) => !canReadAll(folder) && !(foldersClosed ??= new FolderSet(expandedDenied.filter((path) => !isFile(path)))).hasOneIn(folder));
+  };
+  const config = (bun: BunLists | null = null, hasSubmodules = true, beside: HelpBeside | null = null): string => {
+    const libraries = [...(beside ? [beside.library] : []), ...(bun && takesLibrary ? [bun.library] : [])];
+    return JSON.stringify({
+      ro: [...roSet, ...(bun?.readable ?? []), ...(beside?.readable ?? [])],
+      rw: [...rwSet, ...(beside?.writable ?? [])],
+      list: listed(),
+      ...(beside?.store ? { store: beside.store } : {}),
+      inside: [...inside.ofCommand, ...(hasSubmodules ? inside.ofSubmodules : [])],
+      pipes: options.forGit?.pipes ?? [],
+      ...(options.isCheckedCwd ? { cwd: realCwd } : {}),
+      abi: options.abiVersion,
+      tmpdir: tmpTarget,
+      env: {
+        GIT_CONFIG_GLOBAL: globalGitSettings, ...forBrowsers(), ...options.gitCommand?.env,
+        ...(beside ? { GV_BESIDE: beside.text } : {}), ...(bun && takesLibrary ? { GV_BUN: bun.place } : {}),
+      },
+      ...(options.gitCommand ? { first: options.gitCommand.folder } : {}),
+      ...(libraries.length > 0 ? { preload: libraries.join(':') } : {}),
+      ...(bun && !takesLibrary ? { beforeBun: join(bun.place, BUN_SCRIPTS) } : {}),
+    });
+  };
   const grantGitFoldersInFixed = (): void => {
     for (const git of options.gitFoldersInFixed ?? []) {
       if (isSafeLandlockExtra(git.path, true)) grantGitFolder(git.path, git.fixed);
@@ -819,7 +871,8 @@ export function buildLandlockWrappedCommand(
     grantRo(folder, false);
     for (const path of rwSet) if (!readable.has(path)) roSet.delete(path);
   }
-  const canList = (folder: string): boolean => isInOneOf(folder, roSet) || isInOneOf(folder, rwSet);
+  const listedToo = new Set(options.helper ? [] : listed());
+  const canList = (folder: string): boolean => canReadAll(folder) || isInOneOf(folder, listedToo);
   /** The folders above each one of the command that have to be listed in another way, and whether they are closed: then only the way through them may be seen. */
   const foldersAbove = (): readonly { readonly folder: string; readonly above: readonly { readonly at: string; readonly isClosed: boolean }[] }[] => {
     const seen = new Set<string>();
@@ -901,9 +954,13 @@ export function buildLandlockWrappedCommand(
     ];
     return landlockArgs(options.helper, list, [...(options.before ?? []), ...effectiveArgv]);
   }
-  configs.push(config(listsForIt()));
-  options.gitCommand?.setRights?.({ held, writable: rwSet });
-  options.tellFolders?.({ held, canList, cwd: realCwd, home: realHome });
+  const seen: Held = new Map();
+  for (const folder of readInPart) if (!held.has(folder)) hold(seen, new Map(), folder, expandedDenied);
+  const above = new Set(options.beside ? foldersAbove().flatMap((one) => one.above.filter(({ isClosed }) => !isClosed).map(({ at }) => at)) : []);
+  const beside = options.beside?.({ held, writable: rwSet, seen, above }) ?? null;
+  configs.push(config(listsForIt(), true, beside));
+  options.gitCommand?.setRights?.({ held, writable: rwSet }, beside?.library ?? null);
+  options.tellFolders?.({ held, canList, cwd: realCwd, home: realHome, isHelped: beside !== null });
   const all = configs.at(-1) ?? '';
   // Without a file, a command that writes to the folders of the person or of submodules gets an error.
   const configJson = Buffer.byteLength(all) < MAX_CONFIG_BYTES

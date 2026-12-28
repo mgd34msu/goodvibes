@@ -3,6 +3,7 @@ import {
   WS_READY_STATE_CLOSING,
   resolveWebSocketCtor,
 } from './mobile-adapter.ts';
+import { NotReachedError, RELAY_BROKE } from './not-reached.ts';
 import {
   validateClientRelayUrl,
   type ClientRelayDialOptions,
@@ -366,18 +367,37 @@ export class ClientRelayTunnel extends RelayTunnelSession implements RelayTunnel
   }
 }
 
+const NOT_AT_RELAY = "it isn't connected to its relay right now";
+const RELAY_IS_BUSY = 'its relay has too much to do right now';
+/** What a person reads when no line over a relay comes about for one of these reasons. */
+const REASONS: ReadonlyMap<string | undefined, string> = new Map([
+  ['daemon-offline', NOT_AT_RELAY],
+  ['daemon-disconnected', NOT_AT_RELAY],
+  ['daemon-stopped', NOT_AT_RELAY],
+  ['daemon-closed', NOT_AT_RELAY],
+  ['daemon-replaced', NOT_AT_RELAY],
+  ['pipe-limit', RELAY_IS_BUSY],
+  ['capacity', RELAY_IS_BUSY],
+  ['rate-limited', RELAY_IS_BUSY],
+  ['protocol-version', "the version of its relay doesn't fit this GoodVibes"],
+  ['handshake-timeout', "it hasn't answered over its relay"],
+]);
+
 /** Opens the relay WebSocket, performs the authenticated Noise-NK handshake, and returns a live `ClientRelayTunnel`. */
 export async function dialRelayTunnel(options: ClientRelayDialOptions, signal?: AbortSignal): Promise<RelayTunnelConnection> {
   const validatedRelayUrl = validateClientRelayUrl(options.relayUrl, {
     allowInsecureWs: options.allowInsecureWs,
   }).toString();
-  const socket = options.socketFactory
-    ? await options.socketFactory(validatedRelayUrl, signal)
-    : await openWebSocketRelaySocket(validatedRelayUrl, {
+  const socket = await (options.socketFactory
+    ? options.socketFactory(validatedRelayUrl, signal)
+    : openWebSocketRelaySocket(validatedRelayUrl, {
         allowInsecureWs: options.allowInsecureWs,
         webSocketImpl: options.webSocketImpl,
         signal,
-      });
+      })
+  ).catch((err: unknown) => {
+    throw signal?.aborted ? err : new NotReachedError(err, 'there is no connection to its relay');
+  });
   if (signal?.aborted) {
     socket.close(1000, 'aborted');
     throw new Error('Relay tunnel dial aborted');
@@ -404,8 +424,9 @@ export async function dialRelayTunnel(options: ClientRelayDialOptions, signal?: 
   try {
     await tunnel.connect(signal);
   } catch (err) {
+    const { closedFor } = tunnel;
     tunnel.close('handshake-failed');
-    throw err;
+    throw signal?.aborted ? err : new NotReachedError(err, REASONS.get(closedFor) ?? RELAY_BROKE);
   }
   return tunnel;
 }

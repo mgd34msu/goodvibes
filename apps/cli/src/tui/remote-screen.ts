@@ -14,6 +14,7 @@ import {
   makePairingCode,
   makeRelayCode,
   PAIRING_WORDS,
+  readDeviceAddresses,
   readLentDevices,
   readPairedDevices,
   readRelay,
@@ -220,11 +221,11 @@ class RemoteScreen extends PagesScreen<Page> {
     unrefTimer(this.relayTimer);
   }
 
-  /** The one at Cloudflare, when there is one: other devices reach it from everywhere. */
+  /** This app may have it at one that only this computer can open. */
   private async findAddress(): Promise<void> {
     const before = this.address;
-    const { value } = await this.client.call<{ value?: unknown }>('settings.get', { key: 'remote.cloudflareHostname' }).catch(() => ({ value: undefined }));
-    if (typeof value === 'string' && value && this.address === before) this.keepingRows(() => { this.address = `https://${value}`; });
+    const [best] = await readDeviceAddresses(this.call, before).catch(() => []);
+    if (best !== undefined && this.address === before) this.keepingRows(() => { this.address = best; });
   }
 
   private change(doing: string, act: () => Promise<string>): void {

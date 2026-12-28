@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Pencil, Plus, Server, Trash2, X } from 'lucide-react';
-import type { ConnectionState, EnvironmentPoolRecord, MultiEnvironmentConnectionPool, RouteKind } from '@goodvibes/client-runtime';
+import type { ConnectionState, EnvironmentPoolRecord, MultiEnvironmentConnectionPool, NotConnectedError, RouteKind } from '@goodvibes/client-runtime';
 import {
   emptyHost,
   formatRouteTierBadge,
@@ -8,6 +8,7 @@ import {
   HostNotPairedError,
   isOverRelayOnly,
   typedHostOf,
+  wayByAddress,
   whyNoConnection,
   whyNotOpen,
   type SavedHost,
@@ -51,7 +52,7 @@ export interface DesktopHostsProps {
   readonly environments: readonly EnvironmentPoolRecord[];
   readonly activeEnvId: string;
   readonly connection: ConnectionState;
-  readonly lastError: string | undefined;
+  readonly lastError: NotConnectedError | undefined;
   /** What is open, as in the address of the page: `session/<id>`, `work`. */
   readonly shows: string;
   readonly onSwitchEnvironment: (envId: string) => void;
@@ -185,7 +186,7 @@ export function DesktopHosts(props: DesktopHostsProps) {
     const ask = async (): Promise<void> => {
       if (isAsking) return;
       isAsking = true;
-      const said = new Error(latest.current.lastError || 'the connection is gone');
+      const said = latest.current.lastError ?? new Error('the connection is gone');
       const why = await accessOf(hostAway).then((access) => whyNoConnection(said, hostAway, access)).catch((err: unknown) => err);
       isAsking = false;
       if (!isOver) setAway({ text: whyNotOpen(quotedHost(hostAway), why), needsCode: why instanceof HostNotPairedError });
@@ -291,6 +292,7 @@ function HostDialog({ form, onClose, onSaved }: {
       setSaving(false);
     }
   };
+  const told = wayByAddress(typed);
   const isKnown = typed.id !== undefined;
   const title = isKnown ? `Host ${quotedHost(typed)}` : 'New Host';
 
@@ -345,7 +347,7 @@ function HostDialog({ form, onClose, onSaved }: {
         </Field>
         <Field name="Reached Over">
           <select className="gv-select" value={typed.routeTier ?? ''} onChange={({ target }) => change({ routeTier: WAYS.find((way) => way === target.value) })}>
-            <option value="">By its address</option>
+            <option value="">{told ? `By its address (${formatRouteTierBadge(told)})` : 'By its address'}</option>
             {WAYS.map((way) => <option key={way} value={way}>{formatRouteTierBadge(way)}</option>)}
           </select>
         </Field>

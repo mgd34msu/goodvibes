@@ -1,7 +1,8 @@
 import { accessSync, constants, existsSync, readdirSync, utimesSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { closedGitSettings, folderWith, hashOf, inBytes, keptIn, quoted, systemHooksPath } from './git-identity.ts';
+import { closedGitSettings, hashOf, inBytes, keptIn, quoted, systemHooksPath } from './git-identity.ts';
+import { folderWith } from './kept-folders.ts';
 import { hasSeparateSettings, hooksPathOf, settledStamp, type Submodule } from './worktree-git.ts';
 
 /**
@@ -304,7 +305,8 @@ export function gitThatFindsSettings(home: string, settings: string, repository:
   const filesIn = (own: string, hooks: HooksThatFindGit): readonly OwnFile[] => [...hooks.files, ...lfsThatFindsGit(own), ['git', `#!/bin/sh
 # Git, for a command of GoodVibes.
 ${hooks.first}${find}gv_rest=$PATH:
-gv_git=
+gv_git=\${GV_GIT-}
+unset GV_GIT
 while [ -z "$gv_git" ] && [ -n "$gv_rest" ]; do
   gv_git=\${gv_rest%%:*}/git
   gv_rest=\${gv_rest#*:}

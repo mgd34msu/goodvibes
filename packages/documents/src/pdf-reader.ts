@@ -23,9 +23,33 @@ interface Pdfium {
   _FPDF_SaveAsCopy(document: number, writer: number, flags: number): number;
 }
 
+/** A line can begin and end so many pixels away from the picture. */
+export const FARTHEST = 1_000_000;
+
+/** A number as it stands in a WebAssembly program. */
+function numberInProgram(value: number): Buffer {
+  const bytes = Buffer.from([0x43, 0, 0, 0, 0]);
+  bytes.writeFloatLE(value, 1);
+  return bytes;
+}
+
+/**
+ * PDFium 3.0.1 pulls each point of a line that is more than 32,000 pixels away from the picture nearer, so that on an
+ * enlarged plan a slanted line goes another way. It can count much farther. The number stands in it only for that.
+ */
+function seeingFar(program: ArrayBuffer): ArrayBuffer {
+  const bytes = Buffer.from(program);
+  for (const side of [1, -1]) {
+    const near = numberInProgram(side * 32_000);
+    const far = numberInProgram(side * FARTHEST);
+    for (let at = bytes.indexOf(near); at >= 0; at = bytes.indexOf(near, at)) bytes.set(far, at);
+  }
+  return program;
+}
+
 export async function opened(bytes: Uint8Array): Promise<PDFiumDocument> {
   const { PDFiumLibrary } = await import('@hyzyla/pdfium');
-  const library = await PDFiumLibrary.init({ wasmBinary: await partOfProgram(pdfiumWasm) });
+  const library = await PDFiumLibrary.init({ wasmBinary: seeingFar(await partOfProgram(pdfiumWasm)) });
   try {
     return await library.loadDocument(bytes);
   } catch (err) {

@@ -572,11 +572,18 @@ fn ask_pages(app: &tauri::AppHandle, script: impl Fn(usize) -> String) -> Vec<St
     answers
 }
 
-/// Has the page in each window keep what is typed and open there for the window that takes its place.
+/// Has the page in each window keep what is typed and open there for the window that takes its place. A long text goes into
+/// the database of the browser, which takes a moment. Whoever asks again to start again no longer waits for that.
 fn keep_pages(app: &tauri::AppHandle) {
+    static IS_WAITING: AtomicBool = AtomicBool::new(false);
     ask_pages(app, |nth| {
         format!("window.dispatchEvent(new CustomEvent('goodvibes:app-ends', {{ detail: {nth} }}))")
     });
+    let is_again = IS_WAITING.swap(true, Ordering::AcqRel);
+    let is_keeping = || ask_pages(app, |_| "window.goodvibesKeeps === true".to_string()).iter().any(|answer| answer == "true");
+    while !is_again && is_keeping() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// Whether a page still sends a file. One that was loaded anew in the middle of it can leave the first pieces behind.

@@ -186,8 +186,8 @@ export function CalendarEvents({ client, isConnected, own, changes, news, accoun
           <button type="button" className="gv-btn" aria-label="Month before" onClick={() => setMonthOffset((o) => o - 1)}>←</button>
           <button type="button" className="gv-btn" onClick={() => setMonthOffset(0)}>Today</button>
           <button type="button" className="gv-btn" aria-label="Month after" onClick={() => setMonthOffset((o) => o + 1)}>→</button>
-          <button type="button" className={`gv-btn ${view === 'month' ? 'gv-btn-accent' : ''}`} onClick={() => setView('month')}>Month</button>
-          <button type="button" className={`gv-btn ${view === 'agenda' ? 'gv-btn-accent' : ''}`} onClick={() => setView('agenda')}>Agenda</button>
+          <button type="button" className={`gv-btn ${view === 'month' ? 'gv-btn-accent' : ''}`} aria-pressed={view === 'month'} onClick={() => setView('month')}>Month</button>
+          <button type="button" className={`gv-btn ${view === 'agenda' ? 'gv-btn-accent' : ''}`} aria-pressed={view === 'agenda'} onClick={() => setView('agenda')}>Agenda</button>
           <button type="button" className="gv-btn" disabled={file?.isReading} onClick={() => { if (client) void saveCalendarFile(client, onNotify); }}>Export as .ics File</button>
         </div>
       </div>

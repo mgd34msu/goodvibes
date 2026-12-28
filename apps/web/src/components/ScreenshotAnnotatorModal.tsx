@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPoi
 import { ArrowUpRight, Check, Pencil, RotateCcw, Square, Trash2, X } from 'lucide-react';
 import { fileSizeText } from '@goodvibes/contracts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { KeyName } from './KeyName.tsx';
 
 export type AnnotatorTool = 'pen' | 'rect' | 'arrow';
 
@@ -241,7 +242,7 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
             <span className="gv-pill gv-mono">{fileSizeText(screenshot.size)}</span>
           </div>
           <div className="gv-row" style={{ gap: 6 }}>
-            <kbd className="gv-kbd">Esc</kbd>
+            <KeyName>Esc</KeyName>
             <button
               type="button"
               className="gv-icon-btn"
@@ -259,6 +260,7 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
               <button
                 type="button"
                 className={`gv-segmented-btn ${tool === 'pen' ? 'active' : ''}`}
+                aria-pressed={tool === 'pen'}
                 onClick={() => setTool('pen')}
               >
                 <Pencil size={13} /> Line
@@ -266,6 +268,7 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
               <button
                 type="button"
                 className={`gv-segmented-btn ${tool === 'rect' ? 'active' : ''}`}
+                aria-pressed={tool === 'rect'}
                 onClick={() => setTool('rect')}
               >
                 <Square size={13} /> Box
@@ -273,6 +276,7 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
               <button
                 type="button"
                 className={`gv-segmented-btn ${tool === 'arrow' ? 'active' : ''}`}
+                aria-pressed={tool === 'arrow'}
                 onClick={() => setTool('arrow')}
               >
                 <ArrowUpRight size={13} /> Arrow
@@ -286,6 +290,7 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
                   type="button"
                   aria-label={swatch.label}
                   title={swatch.label}
+                  aria-pressed={color === swatch.value}
                   onClick={() => setColor(swatch.value)}
                   style={{
                     width: 20,
@@ -306,6 +311,7 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
                   key={w}
                   type="button"
                   className={`gv-segmented-btn ${strokeWidth === w ? 'active' : ''}`}
+                  aria-pressed={strokeWidth === w}
                   onClick={() => setStrokeWidth(w)}
                 >
                   {w}px

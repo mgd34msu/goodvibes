@@ -1,7 +1,9 @@
 /** The agents at work and the machines they can work on, as every app lists them. */
 import type { FleetNodeRecord } from '@goodvibes/contracts';
 import { agentRowId, isAtWork } from '@goodvibes/contracts/fleet-rows';
+import type { GoodVibesClient } from './client.ts';
 import type { ProgramRpcCall } from './program-models.ts';
+import { isNotInstalled, notInstalled } from './program-state.ts';
 import { newIdempotencyKey } from './rpc-error.ts';
 import { fleetNodeStatus } from './state-lines.ts';
 import { getOwn, type ClientRuntimeState } from './state-reducer.ts';
@@ -130,21 +132,36 @@ const needsOf = ({ needs }: NewAgent): string[] => needs.split(',').map((need) =
 /** Whether it matters where it runs. */
 export const isPlaced = (agent: NewAgent): boolean => agent.machineId !== '' || needsOf(agent).length > 0;
 
-/** What `delegate.spawn` takes. Without other machines nothing is said of them. */
-export function newAgentRequest(agent: NewAgent, chat: { readonly projectId: string; readonly sessionId?: string | null | undefined }, hasMachines: boolean): Record<string, unknown> {
+/**
+ * Starts an agent beside a chat. Gives the service's reason when it runs here although another machine was wanted.
+ * Without other machines nothing is said of them.
+ */
+export async function startAgent(
+  client: Pick<GoodVibesClient, 'call' | 'getState' | 'refreshDrivers'>,
+  agent: NewAgent,
+  chat: { readonly projectId: string; readonly sessionId?: string | null | undefined },
+  hasMachines: boolean,
+): Promise<string | undefined> {
+  const { driverId, machineId } = agent;
+  const mayWorkElsewhere = hasMachines && isPlaced(agent);
+  const isMissing = (): boolean => isNotInstalled(client.getState().drivers, driverId);
+  // It can have been installed since the service last looked.
+  if (isMissing()) await client.refreshDrivers();
+  if (isMissing() && !mayWorkElsewhere) throw new Error(notInstalled(driverId));
   const needs = needsOf(agent);
-  return {
+  const { whyHere } = await client.call<{ readonly whyHere?: string }>('delegate.spawn', {
     projectId: chat.projectId,
     ...(chat.sessionId ? { parentSessionId: chat.sessionId } : {}),
     title: agent.title.trim(),
     prompt: agent.task.trim(),
-    driverId: agent.driverId,
-    ...(hasMachines && isPlaced(agent) ? {
+    driverId,
+    ...(mayWorkElsewhere ? {
       placement: {
-        ...(agent.machineId ? { nodeId: agent.machineId } : {}),
+        ...(machineId ? { nodeId: machineId } : {}),
         ...(needs.length > 0 ? { requiredCapabilities: needs } : {}),
-        fallbackLocal: agent.canRunHere,
+        fallbackLocal: agent.canRunHere && !isMissing(),
       },
     } : {}),
-  };
+  });
+  return whyHere;
 }

@@ -277,7 +277,8 @@ function stampIn(folder: HeldFolder, name: string): string {
   }
 }
 
-function readOpened(fd: number): FileNow {
+/** Reads a file that was just opened, and closes it. */
+export function readOpened(fd: number): FileNow {
   try {
     const st = fstatSync(fd, { bigint: true });
     if (!st.isFile()) throw new Error('that is no settings file');

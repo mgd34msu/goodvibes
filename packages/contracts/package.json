@@ -28,6 +28,10 @@
       "types": "./src/connections.ts",
       "default": "./src/connections.ts"
     },
+    "./copied-home": {
+      "types": "./src/copied-home.ts",
+      "default": "./src/copied-home.ts"
+    },
     "./decision-model": {
       "types": "./src/decision-model.ts",
       "default": "./src/decision-model.ts"
@@ -47,6 +51,10 @@
     "./file-size": {
       "types": "./src/file-size.ts",
       "default": "./src/file-size.ts"
+    },
+    "./file-text": {
+      "types": "./src/file-text.ts",
+      "default": "./src/file-text.ts"
     },
     "./fleet-rows": {
       "types": "./src/fleet-rows.ts",

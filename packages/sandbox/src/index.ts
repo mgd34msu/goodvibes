@@ -59,6 +59,7 @@ export { WrittenFolders } from './written-folders.ts';
 export { freeMemory, hasRoomForText, LONGEST_TEXT, roomForGrowing } from './free-memory.ts';
 export { fetchPublicFile, piecesOfBody } from './public-file.ts';
 export { lookUpName, untilNameIsKnown } from './name-lookup.ts';
+export { ANY_ADDRESS, isForOthers, networkHosts } from './own-network.ts';
 export { askerAt, reasonGiven, serviceRefusal, waitSaid } from './service-refusal.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { KeptThread } from './kept-thread.ts';
@@ -68,11 +69,13 @@ export { bytesMoved, Progress, STUCK_AFTER_MS, Unanswered, waitsForDisk } from '
 export { canCloneIn, cloneFile } from './clone-file.ts';
 export { exchangePaths } from './exchange-paths.ts';
 export { writeOut } from './write-out.ts';
+export { syncTree } from './sync-tree.ts';
 export { freeSpaceIn, freeText, isDiskFull, liesInMemory, roomAndWhy, sizeText, waitsForRoom, whyDiskFull, whyNoRoom, withReason } from './free-space.ts';
 export { runStatements } from './sql-statements.ts';
 export {
   fillMessageIndex,
   giveMessageIndexUp,
+  isMessageIndexWhole,
   keepMessageIndex,
   leaveOutOfIndex,
   leftOutOfIndex,
@@ -226,7 +229,7 @@ export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-fi
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 export { isGitDir } from './git-dir.ts';
 export { folderOfGitFolder, gitFoldersToShow, isGitFolderOf, isOwnWorktreeSetting, isTrustedFolder, setTrustedFolderCheck } from './worktree-git.ts';
-export { canLeaveOutFiles, makeCommonFolder, planGitFilters, runGitAlsoOutsideSparse, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
+export { canLeaveOutFiles, makeCommonFolder, planGitFilters, runGitAlsoOutsideSparse, usesFilters, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
 export {
   CommitHookRun, endGit, findCommitHooks, hookLabel, HooksUnderWay, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
 } from './git-hooks.ts';
@@ -239,7 +242,7 @@ export { isMacKeychainUnlocked } from './mac-keychain.ts';
 export { findTailscale, TAILSCALE_ENV, TAILSCALE_IN_MAC_APP } from './tailscale-program.ts';
 export { inSessionOnMac, programOnMac } from './mac-processes.ts';
 export { isProcessRunning, lockHolder, processName } from './process-start.ts';
-export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, inBytes, isWithoutSystemGitSettings, lineFor, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
+export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, inBytes, isWithoutSystemGitSettings, keepGitSettings, lineFor, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
 export { inOneLine, noSignIn, ONLY_WHERE_TRUSTED, refusedSignIn, type AsPerson } from './git-as-person.ts';
 export { personIn } from './git-ways.ts';
 export { readServerAddress } from './git-remotes.ts';

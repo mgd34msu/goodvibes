@@ -14,6 +14,7 @@ import {
   notAllowed,
   PLUGIN_LOGGED,
   PROGRAM_NAMES,
+  SCHEDULES_AND_WATCHERS,
   unrefTimer,
   type DriverId,
   type ProjectRecord,
@@ -127,6 +128,7 @@ import { ChannelReplies } from './channel-replies.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
 import { commandFolder } from './command-folder.ts';
 import { Connections } from './connections.ts';
+import { CopiedHomeState } from './copied-home.ts';
 import { DecisionModel } from './decision-model.ts';
 import { letGoOfFormerAccounts, takeOverSecretsOfNamedAccounts } from './former-accounts.ts';
 import { FormerKeys } from './former-keys.ts';
@@ -762,6 +764,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       onListChanged: (list) => {
         if (live.daemonStopped) return;
+        if (list === 'watchers') copiedHome.changed();
         const event = { type: 'list.updated', list };
         const named = list === 'machines' ? { ...event, computerName: sink.computerName() } : event;
         cleanupRefs.auth?.broadcastCustomEvent((principal) => (mayKnowComputer(principal) ? named : event));
@@ -845,6 +848,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       sink.setFailedModules(failedModules);
       auth.broadcastCustomEvent({ type: 'settings.failed_modules', failedModules }, { adminOnly: true });
     });
+    const copiedHome = new CopiedHomeState(sink, (state) => {
+      if (live.daemonStopped) return;
+      sink.setCopiedHome(state);
+      auth.broadcastCustomEvent({ type: 'settings.copied_home', ...(state ? { copiedHome: state } : {}) }, { adminOnly: true });
+    });
     const activePreviewTunnels = new Set<PreviewTunnelSession>();
     cleanupRefs.activePreviewTunnels = activePreviewTunnels;
     const activeTurnPowerReasons = new Map<string, string>();
@@ -888,6 +896,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     let daemonCtxRef: DaemonContext | undefined;
     const getBoundPort = (): number => cleanupRefs.servers[0]?.port ?? requestedPort;
+    const tailscaleOrigins = managedPolicy?.limits?.allowRemoteAccess === false ? undefined : new TailscaleOrigins(() => new Set(
+      // The desktop app has its page at `tauri.localhost`, where the service doesn't listen
+      [...ownBrowserOrigins(getBoundPort(), host)].filter((one) => !one.endsWith('//tauri.localhost')),
+    ));
     const auth = createDaemonAuthManager({
       host,
       requestedPort,
@@ -903,12 +915,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       getRelayReachabilityController: () => live.relayReachabilityController,
       getBoundPort,
       isDaemonStopped: () => live.daemonStopped,
-      ...(managedPolicy?.limits?.allowRemoteAccess === false ? {} : {
-        // The desktop app has its page at `tauri.localhost`, where the service doesn't listen
-        tailscaleOrigins: new TailscaleOrigins(() => new Set(
-          [...ownBrowserOrigins(getBoundPort(), host)].filter((one) => !one.endsWith('//tauri.localhost')),
-        )),
-      }),
+      tailscaleOrigins,
       isShareLinkActive: (id) => daemonCtxRef?.shareAndRooms?.isShareLinkActive(id) ?? false,
       onSignedOut: (isGone) => { live.mailFiles?.forget(isGone); },
       shareSignIns: {
@@ -1249,6 +1256,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     subscribeSetting('plugins.devHotReload', (newValue) => {
       pluginHost.setDevHotReload(newValue === true);
     });
+    subscribeSetting(SCHEDULES_AND_WATCHERS.key, copiedHome.changed);
 
     let fleetRef: FleetCoordinator | null = null;
     const sessionScopeLookup: SessionScopeLookup = {
@@ -1727,6 +1735,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       pty,
       previewPipes,
       runningHooks,
+      copiedHome,
       exposure,
       pageContexts: new PageContexts(),
       askedReplies: new Map(),
@@ -1736,6 +1745,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       updates,
       live,
       auth,
+      tailscaleOrigins,
       containment,
       activeDriverSessions,
       idleDriverSessions,
@@ -1843,7 +1853,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       handleChannelInbound: (msg) => channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: false }),
       connectAndPersistMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       whenMcpServerIsUp: async (id, stop) => mcpManager.whenMcpServerIsUp(id, stop),
-      whenMcpServerRunsAgain: async (id, signal) => mcpManager.whenMcpServerRunsAgain(id, signal),
       reconnectMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       signOutOfMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       useMcpServer: async (id, work, options) => mcpManager.useMcpServer(id, work, options),
@@ -2008,6 +2017,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       });
       // Not every module writes down the updates of its tables.
       keptDatabases?.takeOver(sink.db);
+      copiedHome.begin();
 
       // The packs hold rules, which count from the first call. Plugins run code of their own and MCP servers are
       // other programs, so the service comes up without them; whoever needs one of them waits for it.

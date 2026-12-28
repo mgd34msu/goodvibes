@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { createInitialClientState, parseContractCriteria } from '@goodvibes/client-runtime';
+import { createInitialClientState, parseContractCriteria, SignInRefusedError } from '@goodvibes/client-runtime';
 import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
 import { highlightCodeLines, highlightCodeLinesAsync } from '../lib/highlight.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';
@@ -12,7 +12,7 @@ import {
   type ContractAttemptView,
 } from './AttemptComparison.tsx';
 import { AutonomySlider } from './AutonomySlider.tsx';
-import { BranchCompareDrawer, DEFAULT_VISIBLE_DIFF_ROWS, collectBranchLineage } from './BranchCompareDrawer.tsx';
+import { BranchCompareDrawer, collectBranchLineage } from './BranchCompareDrawer.tsx';
 import { ChatView } from './ChatView.tsx';
 import {
   CompactionRestoreCard,
@@ -385,7 +385,7 @@ describe('component parity & defect regression proofs', () => {
     expect(dismissedHtml).toBe('');
   });
 
-  test('BranchCompareDrawer collects multi-hop lineage and avoids all-deleted diff with single branch', () => {
+  test('BranchCompareDrawer collects multi-hop lineage and says so where there is no branch', () => {
     const mkSession = (id: string, parentSessionId?: string): SessionRecord => ({
       id,
       projectId: 'p1',
@@ -406,11 +406,7 @@ describe('component parity & defect regression proofs', () => {
 
     const lineage = collectBranchLineage(c, [a, b, c, cousin, unrelated]);
     expect(lineage.map((s) => s.id).sort()).toEqual(['A', 'B', 'C', 'D']);
-    expect(DEFAULT_VISIBLE_DIFF_ROWS).toBe(800);
 
-    const msgs: MessageRecord[] = [
-      { id: 'm1', sessionId: 'A', role: 'user', content: 'Hello', deliveryState: 'sent', createdAt: 1, updatedAt: 1 },
-    ];
     const singleBranchHtml = renderToStaticMarkup(
       <BranchCompareDrawer
         open={true}
@@ -419,13 +415,11 @@ describe('component parity & defect regression proofs', () => {
         client={null}
         activeCwd="."
         activeSession={a}
-        activeMessages={msgs}
         branchSiblings={[a]}
         onNotify={noop}
       />,
     );
     expect(singleBranchHtml).toContain('This chat has no branches yet.');
-    expect(singleBranchHtml).not.toContain('- [user] Hello');
   });
 
   test('CompactionRestoreCard computes percentage saved, renders handoff summary, and disables restore during active turn', () => {
@@ -525,12 +519,12 @@ describe('component parity & defect regression proofs', () => {
     const authGateHtml = renderToStaticMarkup(
       <ConnectionGate
         connection="disconnected"
-        lastError="SSE connection failed (401)"
+        lastError={new SignInRefusedError(new Error('The event stream was answered with HTTP 401'))}
         onReconnect={noop}
       />,
     );
     expect(authGateHtml).toContain('You are not signed in');
-    expect(authGateHtml).not.toContain('SSE connection failed (401)');
+    expect(authGateHtml).not.toContain('HTTP 401');
   });
 
   test('ChatView and WorkView render honest network isolation warnings and never show Offline when networkIsolationUnavailable is true', () => {

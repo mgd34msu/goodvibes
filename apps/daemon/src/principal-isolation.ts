@@ -657,10 +657,10 @@ export async function sanitizeSnapshotForPrincipal(
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
 ): Promise<ShellSnapshot> {
-  const { secretPrompts: _secretPrompts, failedModules, endsAfter, computerName, ...rest } = snap;
+  const { secretPrompts: _secretPrompts, failedModules, copiedHome, endsAfter, computerName, ...rest } = snap;
   let out: typeof snap = isOwnerPrincipal(principal) ? snap : {
     ...rest,
-    ...(isAdminPrincipal(principal) ? { failedModules, endsAfter } : {}),
+    ...(isAdminPrincipal(principal) ? { failedModules, copiedHome, endsAfter } : {}),
     ...(mayKnowComputer(principal) ? { computerName } : {}),
   };
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
@@ -884,6 +884,7 @@ export function sanitizeEventEnvelopeForPrincipal(
     case 'settings.program_servers':
     case 'settings.program_accounts':
     case 'settings.failed_modules':
+    case 'settings.copied_home':
     case 'service.ending':
       return null;
     case 'fleet.upserted': {

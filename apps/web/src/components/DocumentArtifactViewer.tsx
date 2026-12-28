@@ -1,7 +1,7 @@
 import { Suspense, useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, FileText } from 'lucide-react';
 import { whyNotDone } from '@goodvibes/client-runtime';
-import { noteText, type OfficeKind, type ParsedDocxDocument, type PptxSlide } from '@goodvibes/documents';
+import { blockText, noteText, type OfficeKind, type ParsedDocxDocument, type PptxSlide } from '@goodvibes/documents';
 import type { DocumentArtifactKind } from '../lib/document-kind.ts';
 import { readDocument, type ParsedDocumentArtifact } from '../lib/document-parsers.ts';
 import { decodeBase64Bytes } from '../lib/file-bytes.ts';
@@ -115,7 +115,7 @@ function WordText({ blocks, notes }: Pick<ParsedDocxDocument, 'blocks' | 'notes'
           return <h4 key={idx} style={{ margin: '6px 0 2px', fontSize: Math.max(13, 18 - block.level) }}>{block.text}</h4>;
         }
         if (block.kind === 'table') return <WordTable key={idx} rows={block.rows} />;
-        if (block.kind === 'paragraph') return <p key={idx} style={WORD_PARAGRAPH}>{block.text}</p>;
+        if (block.kind === 'paragraph') return <p key={idx} style={WORD_PARAGRAPH}>{blockText(block)}</p>;
         return <p key={idx} className="gv-muted" style={WORD_PARAGRAPH}>{noteText(block)}</p>;
       })}
       {end}
@@ -236,6 +236,7 @@ function OfficeDocument({ id, kind, dataBase64OrUri, file, stored, preParsed }: 
                   key={`${sheet.name}_${idx}`}
                   type="button"
                   className={`gv-btn ${idx === clampedSheetIdx ? 'gv-btn-accent' : ''}`}
+                  aria-pressed={idx === clampedSheetIdx}
                   onClick={() => setSheetIdx(idx)}
                 >
                   {sheet.name}

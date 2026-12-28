@@ -88,7 +88,7 @@ The menu also opens **Purchases**, which shows [what the agent buys](autonomy-an
 ### More Slash Commands
 
 - **Chats & Replies**: `/new`, `/clear`, `/switch` (`/resume`), `/rename`, `/delete`, `/fork`, `/tree`, `/undo`, `/redo`, `/retry`, `/rewind`, `/steer`, `/queue`, `/copy`, `/export`, `/search`
-- **Agents & Other Computers**: `/fleet`, `/agent`, `/delegate`, `/hosts` (`/host`: [the computers GoodVibes runs on](web-desktop-and-remote.md#other-computers-hosts): go to another one, add or remove one, or choose where the terminal app opens)
+- **Agents & Other Computers**: `/fleet`, `/agent`, `/delegate`, `/hosts` (`/host`: [the computers GoodVibes runs on](web-desktop-and-remote.md#other-computers-hosts): go to another one, add, change or remove one, or choose where the terminal app opens)
 - **Workspace & Checkpoints**: `/checkpoint [create|list|restore <id>]`, `/rollback <checkpointId>`, `/worktrees`
 - **Permissions & Secrets**: `/approve <id>`, `/deny <id>`, `/secret` (sensitive arguments are automatically redacted from command history)
 - **Plugins & System**: `/panels` (`/panel`: open and use the pages plugins bring along), `/reload` (read plugins and lists again), `/tailscale`, `/bug`, `/status`, `/update` ([update GoodVibes](installation.md#updating); `/update check` only shows the installed and the newest version), `/quit` (`/exit`)

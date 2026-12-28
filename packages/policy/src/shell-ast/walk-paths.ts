@@ -1479,6 +1479,12 @@ export function collectProgramSameCommandWrites<TWord extends FetchArgWordLike>(
   }
 }
 
+type PlainForm = (script: string, cwd: string | undefined) => string;
+let plainForm: PlainForm = (script) => script;
+/** `plain-command.ts` makes the plain form. It is built on this folder, so it says so itself. */
+export const makesPlainForm = (make: PlainForm): void => { plainForm = make; };
+export const inPlainForm: PlainForm = (script, cwd) => plainForm(script, cwd);
+
 export function createPathWalkHelpers(ctx: WalkContext) {
   const { homeDir, readScripts, maxScriptBytes, visitor, visitedScripts, activeScripts, binaryExecutables, allAssignments, noteUnread, noteTooDeep } = ctx;
   const walkText = (text: string, state: WalkState, depth: number, pipedStdin = false): void =>
@@ -2173,6 +2179,10 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       noteTooDeep(DOES_TOO_MUCH);
       return;
     }
+    // One that is read into this shell finds the functions and aliases of what stands before it. Exported functions, start files and
+    // programs from other folders can do something else with a text, and so can what takes the output.
+    const isInPlainForm = ctx.options.scriptsInPlainForm === true && !propagateCwd
+      && !state.outputTaken && !state.exportedFunctions && state.bashEnvWords.length === 0 && !state.pathMutated;
     if (propagateCwd) {
       // Sourced files (`.` / `source`) MUST re-execute on every sequential invocation (e.g. after a subshell)
       // to propagate `cwd` changes; guard only against active cyclic recursion!
@@ -2182,7 +2192,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         return;
       }
     } else {
-      const visitKey = `${resolved}\0${state.cwd}\0${state.cwdOpaque ? '1' : '0'}\0${pipedStdin ? '1' : '0'}\0${state.mutations}\0${state.envRevision}\0${forceShell ? '1' : '0'}\0${forcedLanguage ?? ''}`;
+      const visitKey = `${resolved}\0${state.cwd}\0${state.cwdOpaque ? '1' : '0'}\0${pipedStdin ? '1' : '0'}\0${state.mutations}\0${state.envRevision}\0${forceShell ? '1' : '0'}\0${isInPlainForm ? '1' : '0'}\0${forcedLanguage ?? ''}`;
       const isVisited = visitedScripts.has(visitKey);
       // Where it finds another folder for temporary files than the time before, it is looked at again.
       if (isVisited && Boolean(visitedScripts.get(visitKey)?.()) === Boolean(knownFolders?.())) return;
@@ -2218,7 +2228,8 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         const scriptChild = propagateCwd ? state : cloneChildProcessState(state);
         const script = knownFolders && withTemporaryFolders(readRes.content, knownFolders);
         ctx.knownFolders = script?.known;
-        walkText(script?.text ?? readRes.content, scriptChild, depth + 1, pipedStdin);
+        const text = script?.text ?? readRes.content;
+        walkText(isInPlainForm ? plainForm(text, state.cwdOpaque ? undefined : state.cwd) : text, scriptChild, depth + 1, pipedStdin);
         if (!propagateCwd) {
           mergeFilesystemWrites(state, scriptChild);
         } else {

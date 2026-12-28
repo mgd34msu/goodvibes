@@ -56,6 +56,7 @@ export {
   otherReadings,
   parseShellWord,
   tokenizeShell,
+  type Comment,
   type ShellToken,
   type ShellWord,
 } from './word-parser.ts';

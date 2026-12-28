@@ -49,6 +49,16 @@ export function stringifyExactly(value: unknown, space?: number): string | undef
   return JSON.stringify(value, (_key, item: unknown) => (typeof item === 'bigint' ? longFromBigInt(item) : item), space);
 }
 
+/**
+ * For `JSON.stringify`: `parseJsonExactly` gives the same JavaScript number again. A large one would come back as a long
+ * number otherwise, whose last digits nobody has written.
+ */
+export function numberForJson(value: number): unknown {
+  if (typeof rawJson !== 'function') return value;
+  if (Object.is(value, -0)) return rawJson('-0');
+  return Number.isInteger(value) && !Number.isSafeInteger(value) ? rawJson(value.toExponential()) : value;
+}
+
 const isLong = (value: unknown): value is LongNumber | bigint => typeof value === 'bigint' || isLongNumber(value);
 
 /** An array or a plain object: what JSON can hold and what is searched for numbers. */

@@ -1,6 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
+import { refusal } from '@goodvibes/contracts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
+  UnreadableAnswerError,
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
   assertSafeServiceBaseUrlResolved,
@@ -24,6 +26,7 @@ import {
   assertValidTunnelIngressHostname,
   assertValidWorkerName,
   cleanString,
+  nameNeeded,
   normalizeHostname,
   shownAddress,
   shownHostname,
@@ -270,14 +273,14 @@ export function validateTunnelIngressService(rawService: string): string {
   const service = cleanString(rawService);
   if (!service) {
     throw new CloudflareControlPlaneError(
-      'Tunnel ingress rule must specify a service target',
+      'Enter the address that the name leads to, such as http://127.0.0.1:3000.',
       'CLOUDFLARE_INVALID_INGRESS',
       400,
     );
   }
   if (/[\x00-\x1f\x7f]/.test(service)) {
     throw new CloudflareControlPlaneError(
-      'Control characters are not allowed in ingress.service',
+      'The address the tunnel leads to has a sign in it that can\'t be seen. Type it anew.',
       'CLOUDFLARE_INVALID_INGRESS',
       400,
     );
@@ -291,7 +294,7 @@ export function validateTunnelIngressService(rawService: string): string {
     parsed = new URL(service);
   } catch {
     throw new CloudflareControlPlaneError(
-      `Invalid tunnel ingress service target "${redactLocalText(service)}"`,
+      `A tunnel can't lead to "${redactLocalText(service)}". An address for it looks like http://127.0.0.1:3000.`,
       'CLOUDFLARE_INVALID_INGRESS',
       400,
     );
@@ -312,7 +315,7 @@ export function validateTunnelIngressService(rawService: string): string {
   if (ALLOWED_NON_HTTP_INGRESS_PROTOCOLS.has(parsed.protocol)) {
     if (/[\\?#\s]/.test(service)) {
       throw new CloudflareControlPlaneError(
-        'Backslashes, query parameters, fragments, and whitespace are not allowed in non-HTTP ingress.service',
+        'The address the tunnel leads to has a space, a \\, a ? or a # in it. Leave it out with everything behind it.',
         'CLOUDFLARE_INVALID_INGRESS',
         400,
       );
@@ -333,14 +336,14 @@ export function validateTunnelIngressService(rawService: string): string {
     }
     if (!parsed.hostname) {
       throw new CloudflareControlPlaneError(
-        `Tunnel ingress service "${redactLocalText(service)}" must specify a host`,
+        `In "${redactLocalText(service)}" the name or the address of the computer is missing.`,
         'CLOUDFLARE_INVALID_INGRESS',
         400,
       );
     }
     if (parsed.hostname.includes('%')) {
       throw new CloudflareControlPlaneError(
-        `Percent-encoded characters are not allowed in ingress.service host: ${redactLocalText(parsed.hostname)}`,
+        `The name of the computer the tunnel leads to has a % in it: ${redactLocalText(parsed.hostname)}. Write it without.`,
         'CLOUDFLARE_INVALID_INGRESS',
         400,
       );
@@ -359,7 +362,7 @@ export function validateTunnelIngressService(rawService: string): string {
   }
 
   throw new CloudflareControlPlaneError(
-    `Unsupported tunnel ingress service scheme "${redactLocalText(parsed.protocol)}"`,
+    `A tunnel can't lead to an address that begins with ${redactLocalText(parsed.protocol)}. It can begin with http, https, tcp, ssh, rdp, ws or wss.`,
     'CLOUDFLARE_INVALID_INGRESS',
     400,
   );
@@ -458,6 +461,9 @@ interface CloudflareEnvelope {
   };
 }
 
+const LED_ELSEWHERE = 'What answers for Cloudflare here sends GoodVibes on to another address. GoodVibes does not follow, because the key would go there too. '
+  + 'Your network may want you to sign in first: open a page in the browser, then try again.';
+
 /** What GoodVibes can make at Cloudflare and tells a person about by its name. */
 const NAMED_THINGS = /^\/(?:user\/tokens|accounts\/[^/]+\/(?:cfd_tunnel|access\/apps|access\/service_tokens|storage\/kv\/namespaces|queues|secrets_store\/stores)(?:\/[^/]+)?)$/;
 
@@ -500,7 +506,7 @@ export class CloudflareApiClient {
   ) {
     const cleanedToken = cleanString(token);
     if (!cleanedToken) {
-      throw new CloudflareControlPlaneError('CLOUDFLARE_API_TOKEN is not configured', 'CLOUDFLARE_TOKEN_MISSING', 400);
+      throw new CloudflareControlPlaneError('GoodVibes has no key for Cloudflare yet.', 'CLOUDFLARE_TOKEN_MISSING', 400);
     }
     this.token = cleanedToken;
     this.baseUrl = validatePinnedCloudflareApiBaseUrl(options?.baseUrl);
@@ -574,7 +580,7 @@ export class CloudflareApiClient {
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         throw new CloudflareControlPlaneError(
-          `Cloudflare API refused unexpected HTTP ${resp.status} redirect`,
+          LED_ELSEWHERE,
           'CLOUDFLARE_REDIRECT_BLOCKED',
           502,
         );
@@ -586,23 +592,20 @@ export class CloudflareApiClient {
         try {
           parsed = JSON.parse(rawText);
         } catch {
-          if (!resp.ok) {
-            throw new CloudflareControlPlaneError(`Cloudflare API error: HTTP ${resp.status}`, 'CLOUDFLARE_API_ERROR', resp.status);
-          }
-          throw new CloudflareControlPlaneError('Cloudflare API returned malformed JSON', 'CLOUDFLARE_MALFORMED_RESPONSE', 502);
+          if (!resp.ok) throw new CloudflareControlPlaneError(refusal('Cloudflare', resp.status).message, 'CLOUDFLARE_API_ERROR', resp.status);
+          throw new UnreadableAnswerError('Cloudflare', rawText);
         }
       }
 
       const envelope = (parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}) as CloudflareEnvelope;
       if (!resp.ok || envelope.success === false) {
-        const msg = Array.isArray(envelope.errors)
-          ? envelope.errors
-              .map((e) => (e && typeof e === 'object' && typeof e.message === 'string' ? e.message : ''))
-              .filter(Boolean)
-              .join('; ') || `HTTP ${resp.status}`
-          : `HTTP ${resp.status}`;
+        const said = (Array.isArray(envelope.errors) ? envelope.errors : [])
+          .map((e) => (e && typeof e === 'object' && typeof e.message === 'string' ? e.message : ''))
+          .filter(Boolean)
+          .join('; ');
         const errorStatus = !resp.ok && resp.status >= 400 ? resp.status : 502;
-        throw new CloudflareControlPlaneError(`Cloudflare API error: ${msg}`, resp.ok ? 'CLOUDFLARE_REFUSED' : 'CLOUDFLARE_API_ERROR', errorStatus);
+        const { message } = resp.ok ? refusal('Cloudflare', 400, said || 'it did not say why.') : refusal('Cloudflare', resp.status, said);
+        throw new CloudflareControlPlaneError(message, resp.ok ? 'CLOUDFLARE_REFUSED' : 'CLOUDFLARE_API_ERROR', errorStatus);
       }
 
       const rawResult = envelope.result ?? {};
@@ -627,7 +630,8 @@ export class CloudflareApiClient {
         throw new CloudflareUnansweredError(`${safeMsg}. It may have been done there all the same: look before you try again.`, safeMsg);
       }
       if (method !== 'GET' && (resp?.ok || mayHaveArrived(err))) {
-        throw new CloudflareUnansweredError(redactLocalText(whyServiceFailed(err, true), secrets), safeMsg);
+        const said = err instanceof UnreadableAnswerError ? redactLocalText(err.what, secrets) : safeMsg;
+        throw new CloudflareUnansweredError(redactLocalText(whyServiceFailed(err, true), secrets), said);
       }
       throw new CloudflareControlPlaneError(safeMsg, 'CLOUDFLARE_REQUEST_FAILED', 502);
     }
@@ -729,7 +733,7 @@ export class CloudflareApiClient {
   }): Promise<CloudflareCreatedUserToken> {
     const name = cleanString(input.name);
     if (!name || name.length > 120) {
-      throw new CloudflareControlPlaneError('Invalid Cloudflare API token name', 'CLOUDFLARE_INVALID_TOKEN_NAME', 400);
+      throw nameNeeded('A key', 120, 'CLOUDFLARE_INVALID_TOKEN_NAME');
     }
     const r = await this.request<{
       id?: string;
@@ -869,7 +873,7 @@ export class CloudflareApiClient {
     const accountId = assertCloudflareSlug(input.accountId, 'accountId');
     const name = cleanString(input.name);
     if (!name || name.length > 100) {
-      throw new CloudflareControlPlaneError('Invalid Cloudflare tunnel name', 'CLOUDFLARE_INVALID_TUNNEL_NAME', 400);
+      throw nameNeeded('A tunnel', 100, 'CLOUDFLARE_INVALID_TUNNEL_NAME');
     }
     const r = await this.request<{ id?: string; name?: string; status?: string; created_at?: string }>(
       `/accounts/${accountId}/cfd_tunnel`,
@@ -1044,7 +1048,7 @@ export class CloudflareApiClient {
     });
     const cleaned = typeof token === 'string' ? token.trim() : '';
     if (!cleaned) {
-      throw new CloudflareControlPlaneError('Cloudflare returned an empty tunnel token', 'CLOUDFLARE_TUNNEL_TOKEN_EMPTY', 502);
+      throw new CloudflareControlPlaneError('Cloudflare did not give out the key of the tunnel. Try again later.','CLOUDFLARE_TUNNEL_TOKEN_EMPTY', 502);
     }
     return cleaned;
   }
@@ -1178,7 +1182,7 @@ export class CloudflareApiClient {
     const app = await this.request<RawAccessApp>(`/accounts/${accId}/access/apps/${aId}`, { preserveSecretsInResult: true });
     if (!app.type) {
       throw new CloudflareControlPlaneError(
-        'Cloudflare did not return the whole Access application, so it was left as it is',
+        'Cloudflare sent only a part of what the sign-in is set to, so it was left as it is. Try again later.',
         'CLOUDFLARE_MALFORMED_RESPONSE',
         502,
       );
@@ -1204,7 +1208,7 @@ export class CloudflareApiClient {
     const aId = assertCloudflareSlug(appId, 'appId');
     const name = changes.name !== undefined ? cleanString(changes.name) : undefined;
     if (name !== undefined && (!name || name.length > 128)) {
-      throw new CloudflareControlPlaneError('Invalid Access application name', 'CLOUDFLARE_ACCESS_APP_INVALID', 400);
+      throw nameNeeded('A sign-in at Cloudflare', 128, 'CLOUDFLARE_ACCESS_APP_INVALID');
     }
     const domain = changes.domain !== undefined ? assertValidHostname(changes.domain) : undefined;
     const app = await this.readRawAccessApplication(accId, aId);
@@ -1266,7 +1270,7 @@ export class CloudflareApiClient {
     const domain = assertValidHostname(input.domain);
     const name = cleanString(input.name);
     if (!name || name.length > 128) {
-      throw new CloudflareControlPlaneError('Invalid Access application name', 'CLOUDFLARE_ACCESS_APP_INVALID', 400);
+      throw nameNeeded('A sign-in at Cloudflare', 128, 'CLOUDFLARE_ACCESS_APP_INVALID');
     }
     const app = await this.request<{
       id?: string;
@@ -1304,7 +1308,7 @@ export class CloudflareApiClient {
     const domain = assertValidHostname(input.domain);
     const name = cleanString(input.name);
     if (!name || name.length > 128) {
-      throw new CloudflareControlPlaneError('Invalid Access application name', 'CLOUDFLARE_ACCESS_APP_INVALID', 400);
+      throw nameNeeded('A sign-in at Cloudflare', 128, 'CLOUDFLARE_ACCESS_APP_INVALID');
     }
     const app = await this.request<{
       id?: string;
@@ -1409,7 +1413,7 @@ export class CloudflareApiClient {
     );
     if (!p.name || !p.decision || !Array.isArray(p.include)) {
       throw new CloudflareControlPlaneError(
-        'Cloudflare did not return the whole Access policy, so it was left as it is',
+        'Cloudflare sent only a part of who gets in, so it was left as it is. Try again later.',
         'CLOUDFLARE_MALFORMED_RESPONSE',
         502,
       );
@@ -1524,7 +1528,7 @@ export class CloudflareApiClient {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const name = cleanString(input.name);
     if (!name || name.length > 128) {
-      throw new CloudflareControlPlaneError('Invalid Access service token name', 'CLOUDFLARE_ACCESS_TOKEN_INVALID', 400);
+      throw nameNeeded('A service token', 128, 'CLOUDFLARE_ACCESS_TOKEN_INVALID');
     }
     const st = await this.request<{
       id?: string;
@@ -1645,7 +1649,7 @@ export class CloudflareApiClient {
     const id = assertCloudflareSlug(accountId, 'accountId');
     const cleaned = cleanString(title);
     if (!cleaned || cleaned.length > 128) {
-      throw new CloudflareControlPlaneError('Invalid KV namespace title', 'CLOUDFLARE_KV_INVALID', 400);
+      throw nameNeeded('A KV namespace', 128, 'CLOUDFLARE_KV_INVALID');
     }
     const ns = await this.request<{ id?: string; title?: string }>(`/accounts/${id}/storage/kv/namespaces`, {
       method: 'POST',
@@ -1723,7 +1727,7 @@ export class CloudflareApiClient {
     const id = assertCloudflareSlug(accountId, 'accountId');
     const cleaned = cleanString(name);
     if (!cleaned || cleaned.length > 128) {
-      throw new CloudflareControlPlaneError('Invalid Secrets Store name', 'CLOUDFLARE_SECRETS_STORE_INVALID', 400);
+      throw nameNeeded('A Secrets Store', 128, 'CLOUDFLARE_SECRETS_STORE_INVALID');
     }
     const s = await this.request<{ id?: string; name?: string }>(`/accounts/${id}/secrets_store/stores`, {
       method: 'POST',

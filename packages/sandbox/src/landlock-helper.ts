@@ -1253,14 +1253,18 @@ sub copy {
   my ($at, $got) = (pack 'q', 0);
   1 while ($got = syscall($n{copy_file_range}, $from, $at, $to, 0, 1 << 30, 0)) > 0;
   my $error = $got < 0 ? $! + 0 : 0;
+  give_facts($path, $about);
+  syscall($n{close}, $to);
+  return $error;
+}
+sub give_facts {
+  my ($path, $about) = @_;
   my ($group, $mode) = unpack 'x24 L S', $about;
   chown -1, $group, $path;
   chmod $mode & 07777, $path;
   # Seconds and their parts.
   my $times = pack 'q4', map { unpack "x$_ q L", $about } 64, 112;
-  syscall($n{utimensat}, $to, 0, $times, 0);
-  syscall($n{close}, $to);
-  return $error;
+  syscall($n{utimensat}, -100, $path, $times, 0);
 }
 # When there is nothing left in the store: a program that isn't running gets a file of its own again.
 sub take_back {
@@ -1350,15 +1354,14 @@ sub move {
   }
   return if $is_closed || $is_closed_to || !$f && !$g;
   if (!$f || !$g) {
-    # The rights of a folder stay behind when something leaves it. A file is opened here then, but another folder can't be
-    # looked after with all that is in it. Told that it is another disk, programs copy.
+    # The rights of a folder stay behind when something leaves it. A file is opened here then.
     return 18 if $flags & 2;
     if ($f) {
       ($to, $to_dir) = in_writable($to_folder, $to_at) or return 18;
       $g = {};
     } else {
       ($from, $dir) = in_writable($folder, $at) or return 18;
-      return 18 if -d "$dir/$from";
+      return move_folder("$dir/$from", $g, $to, $to_dir, $flags) if !-l "$dir/$from" && -d _;
       $f = {};
     }
   }
@@ -1376,6 +1379,54 @@ sub move {
   if ($g->{is_copy} && $to eq 'config' && !$error) { $written{$g->{path}} = $g; save_settings() }
   look_where() if !$error && -d $path_to;
   return $error;
+}
+
+sub move_folder {
+  my ($path, $g, $to, $to_dir, $flags) = @_;
+  my $path_to = "$to_dir/$to";
+  return 18 if $g->{in_trees} || $g->{is_copy};
+  my $is_there = lstat $path_to;
+  if ($is_there) {
+    return 17 if $flags & 1;
+    return 20 unless -d _;
+    if (!is_own($g, $to, $to_dir)) { tell_taken($g, $to); return }
+    return 39 if has_some($path_to);
+  }
+  return 0 if fill_folder($path, $g, $to, $to_dir, $is_there);
+  # Then it is looked after with all that is in it, as a new one is when there is nothing left in the store.
+  claim($g, $to, id_of($path)) or return 5;
+  my $error = rename_with($path, $path_to, $flags & 0xffffffff);
+  look_where() unless $error;
+  return $error;
+}
+# A folder from the store takes the name, or an empty one there that has rights, and gets all that is in the other one.
+sub fill_folder {
+  my ($path, $g, $to, $to_dir, $is_there) = @_;
+  my ($path_to, @s) = ("$to_dir/$to", lstat $path);
+  my $id = $is_there && id_of($path_to);
+  return if $is_there && !(defined $id && ($given{$id} || $there{$id}) && is_plain($path_to));
+  my $open = syscall($n{openat}, -100, $path, 0x280000 | $n{nofollow}, 0);
+  return if $open < 0;
+  push @opened, $open;
+  my $about = about($open);
+  return if !defined $about || ($s[2] & 0700) != 0700 || $s[0] != (stat $to_dir)[0] || !is_plain($path);
+  return unless $is_there || !(take('d', 0700, $g, $to, $to_dir) // 1);
+  my @moved;
+  until (rmdir $path) {
+    my $is_stuck = $! != 39;
+    opendir my $all, $path or $is_stuck = 1;
+    for ($is_stuck ? () : grep { !/\A\.\.?\z/ } readdir $all) {
+      my $error = rename_with("$path/$_", "$path_to/$_", 1);
+      push @moved, $_ unless $error;
+      last if $is_stuck = $error && $error != 2;
+    }
+    next unless $is_stuck;
+    rename_with("$path_to/$_", "$path/$_", 1) for @moved;
+    $is_there || defined remove_folder($path_to) || rmdir $path_to;
+    return;
+  }
+  give_facts($path_to, $about);
+  return 1;
 }
 
 # Everything is done in the folders themselves here, and nothing can be said of a call before its folder is open.
@@ -1428,7 +1479,18 @@ sub make_link {
   my ($f, $from, $dir, $is_closed) = place_of($folder, $at);
   my ($g, $to, $to_dir, $is_closed_to) = place_of($to_folder, $to_at);
   return if $is_closed || $is_closed_to || !$f && !$g || $g && no_more_there($g);
-  return 18 unless $f && $g;
+  if (!$f || !$g) {
+    # The other one is a folder that the command has all rights to, as with a file that is moved.
+    return 18 if ($f || $g)->{is_copy};
+    if ($f) {
+      return if no_more_there($f);
+      ($to, $to_dir) = in_writable($to_folder, $to_at) or return 18;
+      $g = {};
+    } else {
+      ($from, $dir) = in_writable($folder, $at) or return 18;
+      $f = {};
+    }
+  }
   my ($path, $path_to) = ("$dir/$from", "$to_dir/$to");
   my $is_own = is_own($f, $from, $dir);
   return 2 unless defined $is_own;

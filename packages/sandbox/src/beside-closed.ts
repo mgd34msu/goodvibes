@@ -98,7 +98,11 @@ const ALWAYS = (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0) | 0o20000
 /** That has been seen to. */
 const SEEN_TO = constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
 
-const failed = (name: 'EEXIST' | 'ENOENT' | 'EXDEV', errno: number): Error => Object.assign(new Error(name), { errno });
+const FOLDER_TO_READ = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0) | ALWAYS;
+/** What is moved from one folder to another before others get their turn. */
+const MOVED_AT_ONCE = 100;
+
+const failed = (name: 'EEXIST' | 'ENOENT' | 'ENOTDIR' | 'ENOTEMPTY' | 'EXDEV', errno: number): Error => Object.assign(new Error(name), { errno });
 const isTaken = (): Error => failed('EEXIST', 17);
 
 const withEnd = (letters: string): Buffer => bytesOf(`${letters}\0`);
@@ -385,7 +389,14 @@ export class BesideClosed {
         case 'rename': {
           const to = at(second);
           if (!to || to.closed) return null;
-          if (what === 'rename') return this.rename(place, to, flags);
+          if (what === 'rename') {
+            const from = statOf(place.at);
+            if (!from) throw failed('ENOENT', 2);
+            // What the command may do in such a folder comes from the one it lies in, and would stay behind there.
+            const isMoved = from.isDirectory() && place.folder.rights === 'given' && to.folder.rights !== 'given' && (flags & ~ONLY_IF_FREE) === 0;
+            if (isMoved) return (later = this.moveFolder(place, from, to, flags));
+            return this.rename(place, from, to, flags);
+          }
           linkSync(bytesOf(place.at), bytesOf(to.at));
           return true;
         }
@@ -623,14 +634,56 @@ export class BesideClosed {
     return true;
   }
 
-  private rename(from: Place, to: Place, flags: number): true | null {
-    const what = statOf(from.at);
-    if (!what) throw failed('ENOENT', 2);
-    // What the command may do in such a folder comes from the one it lies in, and stays behind there. Told that it is another
-    // drive, programs copy it.
-    if (what.isDirectory() && from.folder.rights === 'given' && to.folder.rights !== 'given') throw failed('EXDEV', 18);
+  /**
+   * A folder from the store takes the name, or an empty one there that has rights, and gets all that is in the other one. Where
+   * that can't be, everything in it is asked for, as in a new one when there is nothing left in the store.
+   */
+  private async moveFolder(from: Place, what: BigIntStats, to: Place, flags: number): Promise<true | null> {
+    const old = statOf(to.at);
+    if (old && flags === ONLY_IF_FREE) throw isTaken();
+    if (old && !old.isDirectory()) throw failed('ENOTDIR', 20);
+    if (old && readdirSync(bytesOf(to.at)).length > 0) throw failed('ENOTEMPTY', 39);
+    if ((what.mode & 0o700n) !== 0o700n) return this.rename(from, what, to, flags);
+    const source = openSync(bytesOf(from.at), FOLDER_TO_READ);
+    let made: number | undefined;
+    try {
+      if (diskOf(source) !== diskOf(to.folder.fd)) throw failed('EXDEV', 18);
+      if (!(old ? this.hasRights(to, old) : this.take('d', to, 0o700))) return this.rename(from, what, to, flags);
+      made = openSync(bytesOf(to.at), FOLDER_TO_READ);
+      const moved: Buffer[] = [];
+      try {
+        carryWhole(source, made, what);
+        while (!isRemoved(from.at)) {
+          for (const name of readdirSync(`/proc/self/fd/${source}`, 'latin1')) {
+            const text = withEnd(name);
+            if (renameIfFree(source, text, made, text)) moved.push(text);
+            else if (statOf(`/proc/self/fd/${source}/${name}`)) throw failed('EXDEV', 18);
+            if (moved.length % MOVED_AT_ONCE === 0) await new Promise((resolve) => { setImmediate(resolve); });
+          }
+        }
+      } catch {
+        // One of the folders in it that is closed to its owner can't go to another folder.
+        for (const text of moved) renameIfFree(made, text, source, text);
+        if (!old && isRemoved(to.at)) this.forget(fstatSync(made, { bigint: true }));
+        return this.rename(from, what, to, flags);
+      }
+      // Its content has just changed, which is not what a program finds that has moved it.
+      carryWhole(source, made, what);
+      return true;
+    } finally {
+      closeSync(source);
+      if (made !== undefined) closeSync(made);
+    }
+  }
+
+  /** Whether the command can do everything in this folder, which lies in one that has something closed in it. */
+  private hasRights({ folder, name }: Place, what: BigIntStats): boolean {
     const id = idOf(what);
-    if (from.folder.rights === 'held' && this.rights.writable.has(join(from.folder.path, textOf(from.name))) && !this.made.has(id)) this.keeping.add(id);
+    return this.keeping.has(id) || (folder.rights === 'held' && this.rights.writable.has(join(folder.path, textOf(name))) && !this.made.has(id));
+  }
+
+  private rename(from: Place, what: BigIntStats, to: Place, flags: number): true | null {
+    if (this.hasRights(from, what)) this.keeping.add(idOf(what));
     if (flags === 0) {
       const old = statOf(to.at);
       renameSync(bytesOf(from.at), bytesOf(to.at));
@@ -723,6 +776,17 @@ const isName = (name: string): boolean => name !== '' && name !== '.' && name !=
 const plain = (name: string): string => name.normalize('NFKD').toLowerCase();
 
 const idOf = ({ dev, ino }: BigIntStats): string => `${dev}:${ino}`;
+
+/** Removes a folder. False if there is something in it. */
+function isRemoved(letters: string): boolean {
+  try {
+    rmdirSync(bytesOf(letters));
+    return true;
+  } catch (err) {
+    if (errorNumber(err) === 39) return false;
+    throw err;
+  }
+}
 
 function openHere(path: string): number {
   if (!lstatSync(path, { throwIfNoEntry: false })) throw failed('ENOENT', 2);

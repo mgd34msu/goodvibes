@@ -120,14 +120,18 @@ export class EditedFile {
     const other = breakAt?.(start) ?? '\n';
     const before = content.slice(from, to);
     // The lines that were there, with the line breaks they had.
-    const own = new Map<string, string>();
-    let lineStart = 0;
-    for (const { 0: lineBreak, index } of before.matchAll(hasReturns ? /\r\n?|\n/g : /\r?\n/g)) {
-      own.set(before.slice(lineStart, index), lineBreak);
-      lineStart = index + lineBreak.length;
+    const own = before.includes('\n') || (hasReturns && before.includes('\r')) ? new Map<string, string>() : undefined;
+    if (own) {
+      let lineStart = 0;
+      for (const { 0: lineBreak, index } of before.matchAll(hasReturns ? /\r\n?|\n/g : /\r?\n/g)) {
+        own.set(before.slice(lineStart, index), lineBreak);
+        lineStart = index + lineBreak.length;
+      }
+      own.set(before.slice(lineStart), breakAt?.(to) ?? '\n');
     }
-    if (lineStart > 0) own.set(before.slice(lineStart), breakAt?.(to) ?? '\n');
-    const withBreak = (line: string): string => line + (line.endsWith('\r') ? '\n' : own.get(line) ?? other);
-    return { start, end, text: lines.map((line, i) => (i < lines.length - 1 ? withBreak(line) : line)).join('') };
+    // What the first line has in front that stays the same.
+    const front = text.slice(text.lastIndexOf('\n', first - 1) + 1, first);
+    const withBreak = (line: string, i: number): string => line + (line.endsWith('\r') ? '\n' : own?.get(i === 0 ? front + line : line) ?? other);
+    return { start, end, text: lines.map((line, i) => (i < lines.length - 1 ? withBreak(line, i) : line)).join('') };
   }
 }

@@ -93,7 +93,6 @@ export interface McpWorkspaceServerEntry extends McpServerStanding {
   readonly status: 'connected' | 'reconnecting' | 'offline';
   readonly toolCount: number;
   readonly target: string;
-  readonly lastError?: string | undefined;
   /** New and changed tools, not used before the user says so. */
   readonly changedTools?: readonly string[] | undefined;
   readonly variables?: readonly McpServerVariable[] | undefined;
@@ -233,7 +232,8 @@ export function buildMcpWorkspaceModal(input: {
   const whatToPress = isElsewhere ? CANCEL_ELSEWHERE : isForSignIn
     ?`Press Enter to sign in${isForKey ? ', or Ctrl+E to give it a key' : ''}.`
     : isForKey ? `Press Enter to give it ${focused?.needsKey === 'refused' ? 'another' : 'a'} key.` : 'Press Ctrl+X to sign out.';
-  const nextLine = focused && mcpServerNextLine(focused);
+  const next = focused && mcpServerNextLine(focused);
+  const nextLine = next && sanitizeModalInput(next);
   const leftOutLine = mcpLeftOutToolsLine(focused?.leftOutTools);
   const lastError = isFocusedStarting ? undefined : focused?.lastError;
   const frame = beginModal(input.cols, input.rows, {

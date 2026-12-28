@@ -20,6 +20,7 @@ import { useActiveClientStore } from '../lib/client-store.ts';
 import { safeCopyText } from '../lib/copy-text.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-kind.ts';
 import { lazy } from '../lib/lazy-part.ts';
+import { linesIn } from '../lib/lines-in.ts';
 import type { OwnTurnPlace } from '../lib/own-turns.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { inOrder, thinkingLine, wordsOf } from '../lib/reply-order.ts';
@@ -466,7 +467,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
             data-kept
             className="gv-input"
             aria-label="Your message"
-            rows={3}
+            rows={linesIn(editingText, 3, 12)}
             value={editingText}
             readOnly={branchActionBusy}
             onChange={(e) => onChangeEditingText(m, e.target.value)}

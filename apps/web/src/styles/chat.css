@@ -21,7 +21,7 @@
 }
 
 .gv-chat-root[data-state='new'] .gv-chat-scroll {
-  flex: 0 1 auto;
+  flex: 0 1000 auto;
   overflow-y: visible;
   padding-bottom: 20px;
 }
@@ -422,8 +422,8 @@ pre.gv-reply-note {
 
 /* Approvals & Queued Follow-ups (v3 left-accented cards) */
 .gv-approval-tray {
-  /* On a small screen it gives way before the message box is pushed out below */
-  flex: 0 1 auto;
+  /* On a small screen it gives way before the message box does */
+  flex: 0 1000 auto;
   min-height: 88px;
   padding: 8px 24px 0;
   display: flex;
@@ -453,6 +453,10 @@ pre.gv-reply-note {
 .gv-approval-head { display: flex; align-items: center; justify-content: space-between; }
 
 .gv-queued-tray {
+  flex: 0 1000 auto;
+  min-height: 64px;
+  max-height: min(36vh, 320px);
+  overflow-y: auto;
   max-width: var(--reading-width);
   width: 100%;
   margin: 0 auto 10px;
@@ -477,6 +481,9 @@ pre.gv-reply-note {
 
 /* Floating Rounded Composer (v3 chat-composer.css) */
 .gv-composer-wrap {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   padding: 8px 24px 18px;
   background: transparent;
   border-top: 0;
@@ -525,8 +532,11 @@ pre.gv-reply-note {
   white-space: pre;
 }
 
+.gv-composer-wrap > :not(.gv-composer) { flex: none; }
+
 .gv-composer {
   position: relative;
+  min-height: 0;
   max-width: var(--reading-width);
   width: 100%;
   margin: 0 auto;
@@ -545,9 +555,11 @@ pre.gv-reply-note {
   box-shadow: 0 0 0 1px var(--accent);
 }
 
+/* It grows with what is written, as far as the buttons below it stay on the page */
 .gv-composer textarea {
   width: 100%;
-  min-height: 28px;
+  field-sizing: content;
+  min-height: 56px;
   max-height: 200px;
   resize: none;
   border: 0;
@@ -558,10 +570,6 @@ pre.gv-reply-note {
   line-height: 24px;
   outline: none;
   padding: 2px 2px 6px 0;
-}
-
-.gv-chat-root[data-state='new'] .gv-composer textarea {
-  min-height: 48px;
 }
 
 .gv-composer textarea::placeholder {

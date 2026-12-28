@@ -97,6 +97,7 @@ import {
   useSessionList,
   useSessionMessages,
 } from '../lib/client-store.ts';
+import { keepFrameWhole } from '../lib/composer-frame.ts';
 import { captureDesktopScreenshot } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, noteAnswered, settleSending, useDraft, type DraftFile, type Edited, type Sending } from '../lib/drafts.ts';
@@ -104,6 +105,7 @@ import { blobAsBase64 } from '../lib/file-bytes.ts';
 import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
 import { hasSignedOutSince } from '../lib/kept-drafts.ts';
 import { lazy, loadPart } from '../lib/lazy-part.ts';
+import { linesIn } from '../lib/lines-in.ts';
 import { intoView, keepFocus, rowId } from '../lib/list-over-box.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
@@ -1983,7 +1985,7 @@ export function ChatView(props: {
                       style={{ flex: 1 }}
                       aria-label={`Queued message ${idx + 1}`}
                       enterKeyHint="enter"
-                      rows={Math.min(changed.split('\n').length, 6)}
+                      rows={linesIn(changed, 1, 6)}
                       value={changed}
                       onChange={(e) => setEdited(item.id, { text: e.target.value, isQueued: true, createdAt: item.createdAt })}
                       onKeyDown={(e) => {
@@ -2074,7 +2076,7 @@ export function ChatView(props: {
           </div>
         )}
         {isSending && <MessagesOnTheWay sending={draft.sending} files={draft.onTheWay} />}
-        <div className="gv-composer">
+        <div ref={keepFrameWhole} className="gv-composer">
           {(slashMatches.length > 0 || arePluginCommandsMissing) && (
             <div id={listId} className="gv-slash-popup" role="listbox" aria-label="Slash commands" onMouseDown={keepFocus}>
               {slashMatches.map((item, i) => (
@@ -2155,6 +2157,7 @@ export function ChatView(props: {
             aria-controls={markedRow && listId}
             aria-activedescendant={markedRow}
             className={offeredText !== undefined ? 'gv-suggested' : undefined}
+            rows={linesIn(composer, 2, 8)}
             enterKeyHint="enter"
             placeholder={
               isTurnActive

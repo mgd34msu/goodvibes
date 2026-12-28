@@ -1,42 +1,19 @@
 /** Reads the pages of a TIFF. Others undo the compression; what the numbers mean is worked out here. */
 import { logLuvBytes } from './log-luv.ts';
 import { checkSize, KeptPixels, ofUnknownKind, UnreadablePicture, type Pixels } from './pixels.ts';
+import { cameraPicture, type CameraPicture } from './tiff-camera.ts';
+import { BLACK_IS_ZERO, BY_PALETTE, byteMaker, CMYK, isLab, labByteMaker, LOG_L, LOG_LUV, numbersOfColour, RGB, toRgb, YCBCR } from './tiff-colours.ts';
 import {
-  BLACK_IS_ZERO,
-  BY_PALETTE,
-  byteMaker,
-  CMYK,
-  coloursOf,
-  inksOf,
-  isLab,
-  labByteMaker,
-  LOG_L,
-  LOG_LUV,
-  numbersOfColour,
-  RGB,
-  toRgb,
-  YCBCR,
-  type Ink,
-} from './tiff-colours.ts';
-import {
-  BITS,
   COMPRESSION,
   EXTRA_SAMPLES,
   first,
   HEIGHT,
-  INK_COUNT,
-  INKS,
   KIND,
   ORIENTATION,
   pagesIn,
   PALETTE,
   partsOf,
-  PLANES,
-  PREDICTOR,
   ROWS_PER_STRIP,
-  SAMPLE_FORMAT,
-  SAMPLES,
-  SUBSAMPLING,
   tag,
   TILE_HEIGHT,
   TILE_WIDTH,
@@ -45,24 +22,20 @@ import {
   type Part,
 } from './tiff-entries.ts';
 import { readJpeg } from './tiff-jpegs.ts';
-import { FLOAT, isNumberKnown, kindRead, numbersOf, type Differences, type NumberKind, type Numbers, type PictureSamples } from './tiff-numbers.ts';
+import { meaningOf, whyUnknown } from './tiff-meaning.ts';
+import { FLOAT, kindRead, numbersOf, type NumberKind, type Numbers, type PictureSamples } from './tiff-numbers.ts';
 import { isPhotoPart, OLD_JPEG, pictureReaderOf, PICTURES, wholeOlderJpeg } from './tiff-pictures.ts';
-import { OF_BYTES, PLAIN, PREDICTABLE, unpackerOf, type Utif } from './tiff-unpack.ts';
+import { developed, isRaw } from './tiff-raw.ts';
+import { PLAIN, unpackerOf, type Utif } from './tiff-unpack.ts';
 
-export interface TiffPage {
+interface ReadPage {
   readonly pixels: Pixels;
   readonly isPhoto: boolean;
   /** As `turned` takes it. */
   readonly orientation: number;
 }
 
-const DIFFERENCES: Readonly<Record<number, Differences>> = {
-  2: { isOfBytes: false, distance: 1 }, 34_892: { isOfBytes: false, distance: 2 }, 34_893: { isOfBytes: false, distance: 4 },
-  3: { isOfBytes: true, distance: 1 }, 34_894: { isOfBytes: true, distance: 2 }, 34_895: { isOfBytes: true, distance: 4 },
-};
-
-/** As the light fell on its cells, each of which sees one colour, and with all of them for each pixel. */
-const CAMERA: ReadonlySet<number> = new Set([32_803, 34_892]);
+export type TiffPage = ReadPage | CameraPicture;
 
 const damaged = (): UnreadablePicture => new UnreadablePicture('It is damaged.');
 
@@ -123,65 +96,14 @@ function fillShared({ from, to, width, rgba }: Lines, { x, columns, units, units
   }
 }
 
-/** What a page says about its numbers. */
-interface Meaning {
-  readonly compression: number;
-  readonly colours: number;
-  readonly samples: number;
-  /** What each number of a pixel is. */
-  readonly kinds: readonly NumberKind[];
-  /** The number for how they were made smaller. */
-  readonly predictor: number;
-  /** Whether each number of a pixel has parts of its own. */
-  readonly isApart: boolean;
-  /** How many pixels share the numbers for the colour. */
-  readonly across: number;
-  readonly down: number;
-  /** What it is printed with, when it isn't only the usual four. */
-  readonly inks: readonly Ink[] | undefined;
-}
-
-function meaningOf(page: Page): Meaning {
-  const compression = first(page, COMPRESSION, PLAIN);
-  const samples = first(page, SAMPLES, 1);
-  const colours = coloursOf(page);
-  const [across = 2, down = 2] = colours === YCBCR ? tag(page, SUBSAMPLING) ?? [] : [1, 1];
-  const predictor = PREDICTABLE.has(compression) ? first(page, PREDICTOR, 1) : 1;
-  const bits = tag(page, BITS) ?? [1];
-  // Differences of bytes are only for numbers with a point. Some programs don't say more.
-  const formats = tag(page, SAMPLE_FORMAT) ?? [DIFFERENCES[predictor]?.isOfBytes ? FLOAT : 1];
-  const inkCount = first(page, INK_COUNT, samples - (tag(page, EXTRA_SAMPLES)?.length ?? 0));
-  return {
-    compression,
-    colours,
-    samples,
-    kinds: Array.from({ length: Math.min(samples, 0xffff) }, (_, i) => ({ bits: bits[i] ?? bits[0]!, format: formats[i] ?? formats[0]! })),
-    predictor,
-    isApart: samples > 1 && first(page, PLANES, 1) === 2,
-    across: Math.max(1, across),
-    down: Math.max(1, down),
-    inks: colours === CMYK && first(page, INKS, 1) !== 1 ? inksOf(page, Math.min(samples, Math.max(1, inkCount))) : undefined,
-  };
-}
-
-/** Why a page can't be read, so that it goes after "It is"; `undefined` when it can. */
-function whyUnknown({ compression, colours, samples, kinds, predictor }: Meaning): string | undefined {
-  if (!OF_BYTES.has(compression) && !PICTURES.has(compression)) return `compressed in an unusual way (number ${compression})`;
-  if (numbersOfColour(colours, samples) === undefined) return CAMERA.has(colours) ? 'the raw picture of a camera' : `in unusual colours (number ${colours})`;
-  if (predictor !== 1 && !DIFFERENCES[predictor]) return `compressed in an unusual way (predictor ${predictor})`;
-  const unknown = kinds.find((kind) => !isNumberKnown(kind));
-  return unknown && !PICTURES.has(compression) ? `made of an unusual kind of numbers with ${unknown.bits} bits` : undefined;
-}
-
 async function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page, maxSide: number): Promise<Pixels> {
   checkSize(first(page, WIDTH, 0), first(page, HEIGHT, 0), 0);
   const meaning = meaningOf(page);
-  const { compression, colours, samples, kinds, isApart, across, down, inks } = meaning;
+  const { compression, colours, samples, kinds, differences, isApart, across, down, inks } = meaning;
   const why = whyUnknown(meaning);
   if (why !== undefined) throw ofUnknownKind(why);
   const [kind] = kinds;
   if (!kind) throw damaged();
-  const differences = DIFFERENCES[meaning.predictor];
   const isPicture = PICTURES.has(compression);
   const isEven = kinds.every(({ bits, format }) => bits === kind.bits && format === kind.format);
   const needed = inks?.length ?? numbersOfColour(colours, samples)!;
@@ -395,10 +317,14 @@ async function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page, m
 /** The pages. Each is read only when it is asked for, since one can be large, and fails without the others when it can't be read. */
 export function tiffPages(utif: Utif, bytes: Uint8Array, maxSide: number): ReadonlyArray<() => Promise<TiffPage>> {
   const file = new Uint8Array(bytes);
-  const pictures = pagesIn(new DataView(file.buffer)).pages.filter((page) => tag(page, WIDTH) && tag(page, HEIGHT));
+  const all = pagesIn(new DataView(file.buffer));
+  const ofCamera = cameraPicture(utif, file, all, maxSide, (page) => pixelsOf(utif, file, page, maxSide));
+  if (ofCamera) return [ofCamera];
+  const pictures = all.pages.filter((page) => tag(page, WIDTH) && tag(page, HEIGHT));
   // The file can hold small copies of its pages, and masks for them.
   const pages = pictures.filter((page) => (first(page, KIND, 0) & 5) === 0);
   return (pages.length > 0 ? pages : pictures).map((page) => async () => {
+    if (isRaw(page)) return { pixels: await developed(utif, file, page, page, maxSide), isPhoto: true, orientation: first(page, ORIENTATION, 1) };
     // Some programs leave out what is empty.
     const { start, size } = partsOf(page, tag(page, TILE_WIDTH) !== undefined, file.length).find((part) => part.size > 0) ?? { start: 0, size: 0 };
     return {

@@ -8,8 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { removeIfPossible } from './rights.ts';
 
-/** With room for what goes before a text. */
-const LONGEST_ARGUMENT_BYTES = 120_000;
+/** With room for what goes before a text. The program that runs the commands of a chat with `--ssh` goes by it as well. */
+export const LONGEST_ARGUMENT_BYTES = 120_000;
 
 const isLong = (text: string): boolean => text.length > LONGEST_ARGUMENT_BYTES / 3 && Buffer.byteLength(text) > LONGEST_ARGUMENT_BYTES;
 

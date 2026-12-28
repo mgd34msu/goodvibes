@@ -14,6 +14,7 @@ import { ScriptClock } from '../script-clock.ts';
 import { askScriptThread, QUICK_CHARS } from '../script-thread.ts';
 import { keepScriptFiles } from '../tool-files.ts';
 import { readToolInput } from '../tool-input.ts';
+import { giveBackThread, takeThread } from '../waiting-threads.ts';
 import {
   canonicalJsonStringify,
   CodemodeReplayDivergenceError,
@@ -40,7 +41,6 @@ import {
   type CodemodeToolCaller,
   type CodemodeToolDescriptor,
 } from './sandbox-worker.ts';
-import { giveBackThread, takeThread } from './script-threads.ts';
 import { StoredValues } from './stored-values.ts';
 import { transpileCodemodeTypeScript } from './transpile.ts';
 

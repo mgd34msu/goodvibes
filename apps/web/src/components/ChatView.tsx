@@ -103,7 +103,7 @@ import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, no
 import { blobAsBase64 } from '../lib/file-bytes.ts';
 import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
 import { hasSignedOutSince } from '../lib/kept-drafts.ts';
-import { lazy, loadPart } from '../lib/lazy-part.ts';
+import { lazy, loadPart, useIsPartMissing } from '../lib/lazy-part.ts';
 import { intoView, keepFocus, rowId } from '../lib/list-over-box.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
@@ -119,7 +119,7 @@ import { mayDoEverything } from '../lib/rights.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { saveFile } from '../lib/save-file.ts';
-import { MOD_KEY } from '../lib/shortcut-registry.ts';
+import { keyLetter, MOD_KEY } from '../lib/shortcut-registry.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { isTouchEnter, useTouch, useWithKey } from '../lib/touch-keyboard.ts';
 import {
@@ -138,7 +138,7 @@ import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
 import { ConversationTotal } from './ConversationTotal.tsx';
 import { DeletedPaths } from './DeletedPaths.tsx';
-import type { ListKeys } from './FileMentionList.tsx';
+import type { EarlyKey, ListKeys } from './FileMentionList.tsx';
 import { ImportButton } from './ImportButton.tsx';
 import { ImportNote } from './ImportNote.tsx';
 import type { InspectorTab } from './InspectorPanels.tsx';
@@ -545,6 +545,7 @@ export function ChatView(props: {
     const onKey = (e: KeyboardEvent): void => {
       const action = evaluateChatSearchKeydown({
         key: e.key,
+        code: e.code,
         ctrlKey: e.ctrlKey,
         metaKey: e.metaKey,
         altKey: e.altKey,
@@ -897,7 +898,7 @@ export function ChatView(props: {
       }
       const cardVisible = hotkeyCardObservedVisibleRef.current && liveRectVisible;
       const decision = evaluateApprovalHotkey({
-        key: e.key,
+        key: keyLetter(e),
         keyCode: e.keyCode,
         repeat: e.repeat,
         isComposing: e.isComposing,
@@ -951,6 +952,11 @@ export function ChatView(props: {
   const markedRow = markedCommand ? rowId(listId, markedCommand.command) : fileRow;
 
   const mention = useBegunMention(composer, setComposer);
+  const isPartMissing = useIsPartMissing();
+  const isNamingFile = mention.begun !== undefined && !!client && connection === 'connected'
+    && slashMatches.length === 0 && closedListAt !== composer && !isPartMissing;
+  const [earlyKey, setEarlyKey] = useState<EarlyKey>();
+  useEffect(() => { setEarlyKey(undefined); }, [composer, mention.begun, activeSessionId, isNamingFile]);
 
   const ingestFiles = async (fileList: FileList | readonly File[]): Promise<void> => {
     const next: DraftFile[] = [];
@@ -2109,9 +2115,24 @@ export function ChatView(props: {
             </div>
           )}
 
-          {mention.begun !== undefined && client && connection === 'connected' && slashMatches.length === 0 && closedListAt !== composer && (
-            <Suspense fallback={null}>
-              <FileMentionList id={listId} client={client} folder={activeCwd || '.'} begun={mention.begun} keys={mentionKeys} onRow={setFileRow} onPick={mention.insert} onSend={() => void handleSend()} />
+          {isNamingFile && client && mention.begun !== undefined && (
+            <Suspense
+              fallback={earlyKey && (
+                <div className="gv-slash-popup"><div className="gv-muted" role="status" style={{ fontSize: 12, padding: '7px 10px' }}>Looking through the project…</div></div>
+              )}
+            >
+              <FileMentionList
+                id={listId}
+                client={client}
+                folder={activeCwd || '.'}
+                begun={mention.begun}
+                keys={mentionKeys}
+                early={earlyKey}
+                onEarly={setEarlyKey}
+                onRow={setFileRow}
+                onPick={mention.insert}
+                onSend={() => void handleSend()}
+              />
             </Suspense>
           )}
 
@@ -2191,11 +2212,17 @@ export function ChatView(props: {
                 else setComposer((c) => (c.trimStart().startsWith('/') ? '' : c));
                 return;
               }
-              if (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && mentionKeys.current?.(e.key)) {
-                e.preventDefault();
-                e.stopPropagation();
-                if (e.key === 'Escape') setClosedListAt(composer);
-                return;
+              if (isNamingFile && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                const keys = mentionKeys.current;
+                // The list can be on its way itself.
+                const isEarly = !keys && (e.key === 'Enter' || e.key === 'Tab');
+                if (isEarly) setEarlyKey({ key: e.key, begun: mention.begun });
+                if (isEarly || (keys ? keys(e.key) : earlyKey !== undefined && e.key === 'Escape')) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (e.key === 'Escape') setClosedListAt(composer);
+                  return;
+                }
               }
               if (slashMatches.length > 0) {
                 if (e.key === 'ArrowDown') {

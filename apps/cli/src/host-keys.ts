@@ -10,14 +10,14 @@ const VARIABLE = 'env:';
 /** How the names begin that pairing stores a key under. */
 const KEY_OF_HOSTS = 'host.';
 
-/** The vault of this computer. The service may have it open too. */
-export async function openVault(dataDir: string): Promise<EncryptedSecretsStore> {
+/** The vault of this computer. The service may have it open too. With `writesAside` nothing else in this program waits while it is written. */
+export async function openVault(dataDir: string, { writesAside = false } = {}): Promise<EncryptedSecretsStore> {
   const [{ EncryptedSecretsStore }, { createContainedKeychainRunner }] = await Promise.all([
     import('@goodvibes/secrets'),
     import('@goodvibes/sandbox'),
   ]);
   try {
-    return await EncryptedSecretsStore.open(dataDir, { leaveKeyInPlace: true, keychainRunner: createContainedKeychainRunner() });
+    return await EncryptedSecretsStore.open(dataDir, { leaveKeyInPlace: true, keychainRunner: createContainedKeychainRunner(), writesAside });
   } catch (err) {
     throw await withWayOut(err, dataDir);
   }

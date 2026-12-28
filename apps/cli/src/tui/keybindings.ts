@@ -88,7 +88,7 @@ export function parseKeyText(raw: string): KeyCombo | null {
   const keyParts: string[] = [];
   for (const tok of tokens) {
     if (tok === 'ctrl' || tok === 'control') ctrl = true;
-    else if (tok === 'alt' || tok === 'meta' || tok === 'opt') alt = true;
+    else if (tok === 'alt' || tok === 'meta' || tok === 'opt' || tok === 'option') alt = true;
     else if (tok === 'shift') shift = true;
     else if (tok === 'enter') keyParts.push('return');
     else if (tok === 'esc') keyParts.push('escape');
@@ -104,10 +104,18 @@ export function parseKeyText(raw: string): KeyCombo | null {
   };
 }
 
+const isOverSsh = Boolean(process.env['SSH_CONNECTION'] || process.env['SSH_TTY']);
+/** iTerm, which only runs on a Mac, says its name to the other computer too. */
+const isMacKeyboard = isOverSsh ? process.env['LC_TERMINAL'] === 'iTerm2' : process.platform === 'darwin';
+/** What the Alt key is called on the keyboard in front of the person. */
+export const ALT_KEY = isMacKeyboard ? 'Option' : 'Alt';
+/** Over SSH nothing else tells which keyboard that is. The lists of the keys say then what the key is called on a Mac. */
+export const isKeyboardUnknown = isOverSsh && !isMacKeyboard;
+
 export function formatKeyCombo(combo: KeyCombo): string {
   const parts: string[] = [];
   if (combo.ctrl) parts.push('Ctrl');
-  if (combo.alt) parts.push('Alt');
+  if (combo.alt) parts.push(ALT_KEY);
   if (combo.shift) parts.push('Shift');
   const k = combo.key === 'return' ? 'Enter' : combo.key === 'escape' ? 'Esc' : combo.key.length === 1 ? combo.key.toUpperCase() : combo.key;
   parts.push(k);

@@ -4,7 +4,7 @@
  */
 import { controlOf, FIELD, isForAnother, watchPlaces } from './click-place.ts';
 import { NOTICES_ID } from './modal-stack-state.ts';
-import { messageField } from './notice-place.ts';
+import { notePlaceOfN } from './shortcut-registry.ts';
 
 /** A key that comes this soon after something new was meant for what stood there before. The letters that answer a question wait as long. */
 export const APPROVAL_HOTKEY_GRACE_MS = 600;
@@ -55,10 +55,10 @@ function noteChoice(control: Element | null): void {
 
 /** Whether the last key was one that ends what is typed into a field. */
 export const hasEndedTyping = (): boolean => lastKey === 'Enter' || lastKey === 'Escape';
-/** A shortcut was pressed. It ends that too: who makes a new chat goes on typing there. */
-export function noteShortcut(): void {
-  lastKey = 'Escape';
-}
+
+let isTouched = false;
+/** Whether the last press was one of a finger or a pen on the screen. The keys of a keyboard on the screen don't end that. */
+export const wasTouched = (): boolean => isTouched;
 
 /** The focus went somewhere by itself, or something new stands under it. */
 export function noteNewPlace(): void {
@@ -71,51 +71,13 @@ const isWriting = (target: EventTarget | null, key: string): boolean =>
   || (target instanceof HTMLElement && target.isContentEditable)
   || (key === ' ' && target instanceof HTMLInputElement && !/^(?:checkbox|radio|button|submit|reset|file|color|range)$/.test(target.type));
 
-/** What stood where a letter was begun since the last key. */
-let beganOver: string | undefined;
-/** The same for the key that is just being pressed: Safari can begin the letter before it tells of the key. */
-let beganBefore: string | undefined;
-let mark = '';
-let isWithoutKeys: HTMLElement | null = null;
-
-/**
- * Option+N on a Mac also begins a letter, with the mark `˜` in the field. When it is a shortcut here, the field loses the
- * keyboard until the next key goes down or up: then no mark gets into it, and the system forgets the letter.
- */
-export function dropBegunLetter(): void {
-  const field = document.activeElement;
-  if (!(field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement)) return;
-  const { value } = field;
-  const end = field.selectionStart ?? 0;
-  const start = end - mark.length;
-  const over = beganBefore;
-  const isMarked = over !== undefined && mark !== '' && value.slice(0, end).endsWith(mark);
-  // On a Mac, WebKit gives up a letter that it has begun when something else is selected.
-  if (isMarked) field.select();
-  field.blur();
-  isWithoutKeys = field;
-  if (!isMarked) return;
-  field.setRangeText(value.slice(0, start) + over + value.slice(end), 0, field.value.length);
-  field.setSelectionRange(start, start + over.length);
-  field.dispatchEvent(new Event('input', { bubbles: true }));
-}
-
-function giveKeysBack(): void {
-  if (!isWithoutKeys) return;
-  // The field can have gone with its page.
-  const field = isWithoutKeys.isConnected ? isWithoutKeys : messageField();
-  isWithoutKeys = null;
-  if (document.activeElement === document.body) field?.focus({ preventScroll: true });
-}
-
 function onKeyDown(event: KeyboardEvent): void {
   const { key, repeat, target } = event;
-  beganBefore = beganOver;
-  beganOver = undefined;
+  notePlaceOfN(event);
   if (!repeat) {
     lastKey = key;
+    if (event.code) isTouched = false;
     countPress(false);
-    giveKeysBack();
   }
   if (key !== 'Enter' && key !== ' ' && key !== 'Escape') return;
   const isNew = performance.now() - movedAt < APPROVAL_HOTKEY_GRACE_MS;
@@ -148,17 +110,14 @@ function onClick(event: MouseEvent): void {
 export function onePress(): void {
   watchPlaces();
   window.addEventListener('keydown', onKeyDown, true);
+  window.addEventListener('pointerdown', ({ pointerType }) => { isTouched = pointerType !== 'mouse'; }, true);
   window.addEventListener('click', onClick, true);
   window.addEventListener('input', ({ target }) => {
     changesAt(target).count += 1;
     if (target) typedAt.set(target, performance.now());
   }, true);
-  window.addEventListener('compositionstart', ({ data }) => { beganOver = data; mark = ''; }, true);
-  window.addEventListener('compositionupdate', ({ data }) => { mark = data; }, true);
   // The space bar presses a button when it is let go.
   window.addEventListener('keyup', (event) => {
-    beganOver = undefined;
-    giveKeysBack();
     if (event.key === ' ' && isTaken) event.preventDefault();
   }, true);
 }

@@ -123,6 +123,9 @@ function pageOf(headers: Headers): string | null {
   return referer && !isFromElsewhere && URL.canParse(referer) ? new URL(referer).origin : null;
 }
 
+/** Where there are no files of the web app. */
+const NO_FILES = /^\/(?:api(?:\/|$)|v1(?:\/|$)|mcp|a2a|(?:ws|health|\.well-known\/agent\.json)$)/;
+
 /** The files of the web app whose names change with every build. */
 const HASHED_ASSET_RE = /^assets\/.+-[A-Za-z0-9_-]{3,}\.(?:js|mjs|css|woff2|png|svg|webp|jpg|jpeg|wasm|map)$/i;
 
@@ -614,20 +617,18 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     if (pluginWebhookResp) {
       return pluginWebhookResp;
     }
-    // Never swallow unknown `/api/*`, `/mcp*`, `/v1/*`, or `/a2a*` routes with SPA HTML fallback
-    if (
-      url.pathname.startsWith('/api/')
-      || url.pathname === '/api'
-      || url.pathname.startsWith('/mcp')
-      || url.pathname.startsWith('/v1/')
-      || url.pathname === '/v1'
-      || url.pathname.startsWith('/a2a')
-    ) {
+    // An unknown one of these never gets the web app instead
+    if (NO_FILES.test(url.pathname)) {
       return withCors(Response.json({ ok: false, code: 'NOT_FOUND', message: `Unknown API route: ${url.pathname}` }, { status: 404 }));
     }
     return serveWebDistStatic(req, httpCtx, url, isRelayedContext)
       .then((page) => page ?? new Response('Not Found', { status: 404 }));
   };
+
+  /** Whether a request can only be for a file of the web app: nothing that does something is there. */
+  const isForFile = (method: string, pathname: string): boolean => (
+    (method === 'GET' || method === 'HEAD') && !NO_FILES.test(pathname) && !registry.matchHttpRoute(method, pathname)
+  );
 
   /** A device that was removed is told so, whatever it tries. */
   const answerRequest: DaemonHttpRouter['handleHttpRequest'] = (req, httpCtx) => {
@@ -638,8 +639,11 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       headers.delete('content-type');
       return Response.json(deviceRemovedAnswer(daemon.sink.serviceId), { status: 401, headers });
     };
-    const looked = daemon.auth.lookAtTailscale(pageOf(req.headers), MCP_PATHS.has(new URL(req.url).pathname) ? req.headers.get('host') : null);
-    const answer = looked ? looked.then(() => handleHttpRequest(req, httpCtx)) : handleHttpRequest(req, httpCtx);
+    const { pathname } = new URL(req.url);
+    // Everybody gets the files, whatever address the page is at.
+    const looked = isForFile(req.method, pathname) ? undefined
+      : daemon.auth.lookAtTailscale(pageOf(req.headers), MCP_PATHS.has(pathname) ? req.headers.get('host') : null);
+    const answer =looked ? looked.then(() => handleHttpRequest(req, httpCtx)) : handleHttpRequest(req, httpCtx);
     return answer instanceof Promise ? answer.then(orRemoved) : orRemoved(answer);
   };
 

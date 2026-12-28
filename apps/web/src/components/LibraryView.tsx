@@ -111,8 +111,8 @@ export function LibraryView(props: {
   const tab = pageFor(state.rights, TAB_CALLS, wantedTab);
 
   /** The search whose similar memories were asked for with a press. What is only typed is looked for by its words, which asks no model. */
-  const [similarTo, setSimilarTo] = useState('');
-  const similarToRef = useRef('');
+  const [similarTo, setSimilarTo] = usePlaceState('typed.memory.similarTo', '');
+  const similarToRef = useRef(similarTo);
   const lookForSimilar = (query: string): void => {
     similarToRef.current = query;
     setSimilarTo(query);
@@ -214,7 +214,7 @@ export function LibraryView(props: {
     return { items: res.memories, total: res.total ?? res.memories.length, about: { similarTo: isSimilar ? query : '' } };
   });
   const memoryList = memories.list;
-  const isSearchingSimilar = similarTo !== '' && memoryList.about?.similarTo !== similarTo && isRead(memories.reading) && !memories.reading?.waits;
+  const isSearchingSimilar = similarTo !== '' && similarTo === memoryList.query.trim() && memoryList.about?.similarTo !== similarTo && isRead(memories.reading) && !memories.reading?.waits;
   const entries = useListReading<KnowledgeNode>(client, isConnected && tab === 'knowledge', news.knowledge, async (call, page) => {
     const res = await call('knowledge.list', { ...page, bodyChars: NODE_PREVIEW_CHARS }) as { readonly nodes: readonly KnowledgeNode[]; readonly total: number };
     return { items: res.nodes, total: res.total };
@@ -528,7 +528,8 @@ export function LibraryView(props: {
                     aria-label="Search the memories"
                     value={memoryList.query}
                     onChange={(e) => {
-                      lookForSimilar('');
+                      // The same words are put back after the page was loaded again
+                      if (e.target.value.trim() !== similarTo) lookForSimilar('');
                       memoryList.setQuery(e.target.value);
                     }}
                   />

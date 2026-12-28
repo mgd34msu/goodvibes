@@ -382,6 +382,10 @@ class CalendarScreen extends PagesScreen<Page> {
     return page.at === 'form' && page.event !== undefined && !Bun.deepEquals(eventDraft(page.event), this.draft);
   }
 
+  protected override drop(page: Page): void {
+    if (page.at === 'new-feed') this.feed = NEW_FEED;
+  }
+
   protected view(page: Page): View {
     switch (page.at) {
       case 'month': return this.monthView();

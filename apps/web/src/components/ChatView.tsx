@@ -1503,13 +1503,13 @@ export function ChatView(props: {
             </div>
           )}
           {searchOpen && (
-            <div className="gv-row" data-chat-search="true" style={{ flex: 1 }}>
+            <div className="gv-row-wrap" data-chat-search="true" style={{ flex: 1 }}>
               <Search size={13} />
               <input
                 autoFocus
                 className="gv-input"
                 aria-label="Search in this chat"
-                style={{ flex: 1, maxWidth: 280 }}
+                style={{ flex: '1 1 160px', maxWidth: 280 }}
                 placeholder="Search in this chat"
                 value={searchQuery}
                 onChange={(e) => { setSearchQuery(e.target.value); setSearchCursor(0); setSearchCount((n) => n + 1); }}

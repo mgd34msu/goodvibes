@@ -183,6 +183,10 @@ export function startingCalls(message: {
   return calls;
 }
 
+/** A call as it stands in its message now: one still running in a reply that has ended never gets a result. */
+export const callIn = ({ deliveryState }: Pick<MessageRecord, 'deliveryState'>, call: ToolActivitySummary): ToolActivitySummary =>
+  (call.status === 'running' && deliveryState !== 'streaming' ? { ...call, status: 'cancelled' } : call);
+
 /** Whether a message is no reply, and only holds what was started in a session that had none yet. */
 export const holdsOnlyStarted = (message: {
   readonly role: string;

@@ -16,6 +16,7 @@ import {
 import { formatElapsed, progressText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { PROGRAM_NAMES, type AttachmentRecord, type FileInMessage, type MessageRecord, type OutputInMessage, type SessionNote, type ToolActivitySummary } from '@goodvibes/contracts';
 import { sentParts } from '@goodvibes/contracts/message-files';
+import { callIn } from '@goodvibes/contracts/message-parts';
 import { useActiveClientStore } from '../lib/client-store.ts';
 import { safeCopyText } from '../lib/copy-text.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-kind.ts';
@@ -286,7 +287,9 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
   const isStreaming = m.deliveryState === 'streaming';
   /** The outside program that wrote it. */
   const program = !m.driverId || m.driverId === 'native' ? undefined : m.driverId === 'acp' ? 'ACP agent' : PROGRAM_NAMES[m.driverId];
-  const items = useMemo(() => (m.role === 'user' ? [] : inOrder(m, content)), [m, content]);
+  const items = useMemo(() => (
+    m.role === 'user' ? [] : inOrder({ ...m, tools: m.tools?.map((call) => callIn(m, call)) }, content)
+  ), [m, content]);
   const words = (): string => (m.role === 'user' ? displayContent : wordsOf(m, content));
 
   const actionButtons = (

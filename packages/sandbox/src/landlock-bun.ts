@@ -441,6 +441,27 @@ const beginHeld = (f) => {
 const lookWhere = () => { folderAt = new Map([...known.values()].map((f) => [readlink("/proc/self/fd/" + f.open), f])); };
 // Whether something came after the command had begun. Not every disk says when.
 const isNew = ({ second, part }) => second === 0n || second > began[0] || second === began[0] && part >= began[1];
+// The folders that lay in the ones to look after when the command began, and haven't changed since: these have rights. One that
+// comes later can be older than the command, as those from the store of another session are.
+const there = new Set();
+const noteThere = () => {
+  const [names, about] = [Buffer.allocUnsafe(65536), Buffer.alloc(256)];
+  for (const f of held.filter((one) => !one.own && !one.inTrees)) {
+    const open = call("open", f.path, 0x80000 | n.directory);
+    if (open < 0) continue;
+    for (let got; (got = call("getdents64", open, names, names.length)) > 0;) {
+      for (let at = 0; at < got; at += names.readUInt16LE(at + 16)) {
+        // Not every disk says what is a folder.
+        if (names[at + 18] !== 4 && names[at + 18] !== 0) continue;
+        const path = f.path + "/" + names.toString("latin1", at + 19, names.indexOf(0, at + 19));
+        if (!does("statx", -100, path, 0x1100, 0x981, about) || (about.readUInt16LE(28) & 0o170000) !== 0o040000) continue;
+        const its = { second: about.readBigInt64LE(96), part: about.readUInt32LE(104) };
+        if (!isNew(its)) there.add(about.readBigUInt64LE(32) + "." + about.readBigInt64LE(80) + "." + about.readUInt32LE(88));
+      }
+    }
+    call("close", open);
+  }
+};
 // A folder somewhere in one that is looked after. If it came there after the command had begun, it has no rights of its own,
 // and is looked after as well. changed is what the command wants to change in it.
 const adopt = (path, changed) => {
@@ -459,7 +480,7 @@ const adopt = (path, changed) => {
       if (given.has(its.id)) return;
       if (!isOwn({ f, name, dir: "/proc/self/fd/" + f.open })) { if (changed) tellTaken(f, name, changed); return; }
       if (f.inTrees) return adoptInTrees(f, path);
-      if (!f.module && !isNew(its)) return;
+      if (!f.module && !isNew(its) && there.has(its.id)) return;
     }
     lookAfter(openExactly(path), { never: new Map(), isUnread: f.isUnread || Boolean(f.own), isNew: true, module: f.module });
     return folderAt.get(path);
@@ -1263,6 +1284,8 @@ const sameOpen = (number) => {
   return open;
 };
 
+// Meanwhile the command is given its rights.
+noteThere();
 {
   const [control, text] = [Buffer.alloc(24), Buffer.alloc(65536)];
   const got = call("recvmsg", said, messageWith(text, control), 0x40000000);

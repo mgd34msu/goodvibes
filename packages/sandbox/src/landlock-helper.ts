@@ -134,6 +134,8 @@ syswrite $tell_done, pack 'l', $command;
 my ($listener, $calls, $asker, $request, $elsewhere, $folder_name, $has_worktrees, %untold, %known, %folder_at, %above, %given, %written, @terminals, @opened) = (-1);
 # Told when somebody opens a file that is just being cleared.
 $SIG{IO} = 'IGNORE';
+# Meanwhile the command is given its rights.
+note_there();
 {
   my ($text, $control) = ("\0" x 65536, "\0" x 24);
   my $parts = pack 'P Q', $text, 65536;
@@ -556,6 +558,31 @@ sub is_new {
   my (undef, $second, $part) = split /\./, $_[0];
   return !$second || $second > $began[0] || $second == $began[0] && $part >= $began[1];
 }
+# The folders that lay in the ones to look after when the command began, and haven't changed since: these have rights. One that
+# comes later can be older than the command, as those from the store of another session are.
+my %there;
+sub note_there {
+  for my $path (map { $_->{own} || $_->{in_trees} ? () : $_->{path} } @held) {
+    my $open = syscall($n{openat}, -100, $path, 0x80000 | $n{directory}, 0);
+    next if $open < 0;
+    my ($names, $about, $got) = ("\0" x 65536, "\0" x 256);
+    while (($got = syscall($n{getdents64}, $open, $names, 65536)) > 0) {
+      for (my $at = 0; $at < $got;) {
+        my ($length, $kind) = unpack "x$at x16 S C", $names;
+        # Not every disk says what is a folder.
+        if ($kind == 4 || !$kind) {
+          my $its = "$path/" . unpack 'x' . ($at + 19) . ' Z*', $names;
+          if (syscall($n{statx}, -100, $its, 0x1100, 0x981, $about) == 0) {
+            my ($mode, $number, $second, $part, $changed, $its_part) = unpack 'x28 S x2 Q x40 q L x4 q L', $about;
+            $there{"$number.$second.$part"} = 1 if ($mode & 0170000) == 0040000 && ($changed < $began[0] || $changed == $began[0] && $its_part < $began[1]);
+          }
+        }
+        $at += $length;
+      }
+    }
+    syscall($n{close}, $open);
+  }
+}
 # A folder somewhere in one that is looked after. If it came there after the command had begun, it has no rights of its own,
 # and is looked after as well. $changed is what the command wants to change in it.
 sub adopt {
@@ -574,7 +601,7 @@ sub adopt {
       return if $given{$id};
       if (!is_own($f, $name, "/proc/self/fd/$f->{open}")) { tell_taken($f, $name, $changed) if $changed; return }
       return adopt_in_trees($f, $path) if $f->{in_trees};
-      return unless $f->{module} || is_new($id);
+      return unless $f->{module} || is_new($id) || !$there{$id};
     }
     look_after(open_exactly($path), { never => {}, unread => $f->{unread} || $f->{own}, new => 1, module => $f->{module} });
     return $folder_at{$path};

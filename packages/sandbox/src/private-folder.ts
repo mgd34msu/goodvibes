@@ -9,8 +9,8 @@ import { untilSandboxIsKnown } from './spawn.ts';
 
 /** What runs in a sandbox for one run of Git sees the same `/tmp`: what `sessionFolder` makes under the path of its private folder. */
 const temporaryPlace = (folder: string): [name: string, dataDir: string] => [join(basename(dirname(folder)), basename(folder)), dirname(dirname(folder))];
-/** In the private folder: which process Git is. */
-const GIT_NOTE = 'git';
+/** In the private folder: which process Git is. What starts the filters keeps files of its own beside it. */
+const GIT_NOTE = 'git-process';
 
 /** The folders of the runs of Git there are now, and the ones that are being deleted. */
 const inUse = new Set<string>();

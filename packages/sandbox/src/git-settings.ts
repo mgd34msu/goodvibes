@@ -490,7 +490,8 @@ export class GitSettingsCopy {
       Buffer.alloc(Math.max(longer.length - kept.length, others.length > 0 ? 1 : 0), '\n'),
       Buffer.from(others.flatMap((key) => (now.get(key) ?? []).map((value) => lineFor(key, value))).join('')),
     ]);
-    this.unseen = this.refused;
+    // One that the command has taken out itself is no loss. Git does that to `core.worktree` of a submodule, and sets it again.
+    this.unseen = this.refused.filter((key) => now.has(key) || !known.has(key));
     const stamp = isAsKnown ? this.putInCopy(text, copy.stamp) : null;
     if (stamp === null) {
       if (!isAsKnown) this.givenAside.push(real.text);

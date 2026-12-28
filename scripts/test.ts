@@ -187,6 +187,7 @@ if (refused > 0) {
 // Per-file isolated worker pool with temp HOME + network-block preload
 const preloadPath = resolve('scripts/test-network-guard.ts');
 const workers = Math.max(1, Math.min(files.length, Math.max(1, availableParallelism() - 1)));
+/** A file is ended when no test of it has ended for so long, which is a test that hangs. How long it takes in all depends on the computer. */
 const DEFAULT_FILE_TIMEOUT_MS = 90_000;
 const parsedTimeoutEnv = process.env['GOODVIBES_TEST_FILE_TIMEOUT_MS']
   ? Number.parseInt(process.env['GOODVIBES_TEST_FILE_TIMEOUT_MS'], 10)
@@ -195,6 +196,9 @@ const fileTimeoutMs = Number.isFinite(parsedTimeoutEnv) && parsedTimeoutEnv > 0
   ? parsedTimeoutEnv
   : DEFAULT_FILE_TIMEOUT_MS;
 
+/** Bun writes one of these with each test that has ended. */
+const TEST_ENDED = /\((?:pass|fail)\)/g;
+
 const POST_EXIT_STREAM_IDLE_MS = 1_000;
 const POST_EXIT_STREAM_MAX_MS = 5_000;
 
@@ -202,11 +206,13 @@ const drainStreamBounded = async (
   stream: ReadableStream<Uint8Array> | null,
   exitedPromise: Promise<number>,
   onTimeoutRegister: (cancelFn: () => void) => void,
+  onTestEnded: () => void,
 ): Promise<string> => {
   if (!stream) return '';
   const reader = stream.getReader();
   const decoder = new TextDecoder('utf-8');
   let output = '';
+  const ended = new RegExp(TEST_ENDED);
   let finished = false;
   let processExited = false;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -234,7 +240,10 @@ const drainStreamBounded = async (
       const { value, done } = await reader.read();
       if (done) break;
       if (value) {
+        // A mark can be cut in two by the end of a piece
+        ended.lastIndex = Math.max(0, output.length - 5);
         output += decoder.decode(value, { stream: true });
+        if (ended.test(output)) onTestEnded();
         if (processExited) armPostExitIdleTimer();
       }
     }
@@ -343,6 +352,9 @@ const runWorker = async (): Promise<void> => {
         }
       }, fileTimeoutMs);
       unrefTimer(timeoutTimer);
+      const onTestEnded = (): void => {
+        if (!timedOut) timeoutTimer.refresh();
+      };
       const markExited = (): void => {
         exited = true;
         if (killTimer) {
@@ -353,8 +365,8 @@ const runWorker = async (): Promise<void> => {
       void proc.exited.then(markExited, markExited);
       try {
         const [stdout, stderr, exitCode] = await Promise.all([
-          drainStreamBounded(proc.stdout, proc.exited, registerStreamCancel),
-          drainStreamBounded(proc.stderr, proc.exited, registerStreamCancel),
+          drainStreamBounded(proc.stdout, proc.exited, registerStreamCancel, onTestEnded),
+          drainStreamBounded(proc.stderr, proc.exited, registerStreamCancel, onTestEnded),
           proc.exited,
         ]);
         const combined = `${stdout}${stderr}`;
@@ -400,7 +412,7 @@ for (const r of results) {
   } else {
     failed += 1;
     if (r.timedOut) {
-      console.error(`\n--- TIMEOUT ${r.file} (>${fileTimeoutMs}ms) ---\n${r.output}`);
+      console.error(`\n--- TIMEOUT ${r.file} (no test ended for ${fileTimeoutMs}ms) ---\n${r.output}`);
     } else {
       const reason = zeroTestsViolation
         ? 'ran 0 tests'

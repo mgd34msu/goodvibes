@@ -955,6 +955,8 @@ export class SessionEngine {
       readonly messageId?: string | undefined;
       /** Only in an idle session: the message it comes after, or null for none. All that was there since is taken out in the same step. */
       readonly after?: string | null | undefined;
+      /** It goes on with work that was cut off. Only kept when its turn begins at once. */
+      readonly continuation?: TurnContinuation | undefined;
     },
   ): {
     readonly queued: boolean;
@@ -998,7 +1000,7 @@ export class SessionEngine {
       undefined,
       explicitOwnerTurn,
       options?.attachments,
-      undefined,
+      options?.continuation,
       undefined,
       options?.messageId,
       beganByItself,

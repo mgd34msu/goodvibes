@@ -1,10 +1,10 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { ProjectRecord, SessionRecord } from '@goodvibes/contracts';
-import { assertWithinWorkspace, removeTree } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, realPath, removeTree } from '@goodvibes/sandbox';
 import {
   commitsHere,
   execHardenedGit,
@@ -128,7 +128,7 @@ export const PreparedSchema = z.object({
 export type Prepared = z.infer<typeof PreparedSchema>;
 
 const real = (path: string): string => {
-  try { return realpathSync(path); } catch { return resolve(path); }
+  try { return realPath(path); } catch { return resolve(path); }
 };
 
 /** The path of `folder` below `top`, empty when it is `top`, undefined when it is elsewhere. */

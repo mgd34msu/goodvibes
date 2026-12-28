@@ -1,4 +1,4 @@
-import { closeSync, existsSync, lstatSync, read, realpathSync, type Stats } from 'node:fs';
+import { closeSync, existsSync, lstatSync, read, type Stats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
@@ -11,6 +11,7 @@ import {
   openOrMakeFolder,
   piecesOfBody,
   pinnedHttpRequestAnyAddress,
+  realPath,
   requestUntilSilent,
   resolveSafePublicDestination,
   runContained,
@@ -193,7 +194,7 @@ export function resolvePluginWorkspacePath(
     throw new Error('Plugin path must reference a file or subdirectory inside the workspace.');
   }
   const safeRoot = assertSafeWorkspaceDir(workspaceRoot, 'plugin workspace root');
-  const canonicalRoot = realpathSync(safeRoot);
+  const canonicalRoot = realPath(safeRoot);
   const candidate = trimmed === '' || trimmed === '.' ? canonicalRoot : trimmed;
 
   // Walk raw lexical components from canonicalRoot BEFORE `..` collapse when `rejectSymlinks` is enabled
@@ -325,7 +326,7 @@ export function resolveConfinedInstallDir(ecosystemDir: string, rawInstallDir: s
   try {
     const rootStat = lstatSync(bundlesRoot);
     if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return undefined;
-    bundlesRootReal = realpathSync(bundlesRoot);
+    bundlesRootReal = realPath(bundlesRoot);
   } catch {
     return undefined;
   }
@@ -335,7 +336,7 @@ export function resolveConfinedInstallDir(ecosystemDir: string, rawInstallDir: s
   try {
     const st = lstatSync(candidate);
     if (st.isSymbolicLink() || !st.isDirectory()) return undefined;
-    const candidateReal = realpathSync(candidate);
+    const candidateReal = realPath(candidate);
     if (escapesDir(bundlesRootReal, candidateReal)) return undefined;
     return candidateReal;
   } catch {
@@ -638,7 +639,7 @@ export function filterPluginListDirEntries(
   safeDirFull: string,
   entries: readonly string[],
 ): readonly string[] {
-  const canonicalRoot = realpathSync(assertSafeWorkspaceDir(workspaceRoot, 'plugin workspace root'));
+  const canonicalRoot = realPath(assertSafeWorkspaceDir(workspaceRoot, 'plugin workspace root'));
   return entries.filter((entry) => {
     if (typeof entry !== 'string' || !entry || entry.includes('\0')) return false;
     const normEntry = entry.replaceAll('\\', '/');

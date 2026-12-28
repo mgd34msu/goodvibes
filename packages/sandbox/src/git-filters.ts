@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, existsSync, openSync, readdirSync, readSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, openSync, readdirSync, readSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
@@ -16,7 +16,7 @@ import { JOINING, mergeScript } from './git-merges.ts';
 import { questionsAbout } from './git-questions.ts';
 import { makeRelay, relayed, relayProgram, settingsForPerson, withOwnPrograms, type GitRelay, type RelayPlaces } from './git-relay.ts';
 import { prepareSignIn, type GitSignIn, type SignInSource } from './git-sign-in.ts';
-import { isPathAtOrInside } from './paths.ts';
+import { isPathAtOrInside, realPath } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
 import { outOfSight, temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
@@ -271,7 +271,7 @@ function locateProgram(command: string, path: string | undefined): FilterProgram
   const program = isAbsolute(word) ? (existsSync(word) ? word : null) : find(word);
   if (!program) return { command, shown: [], missing: word };
   if (/^\/(?:usr|bin|sbin|opt|nix\/store)\//.test(program)) return { command, shown: [], found: program };
-  const real = realpathSync(program);
+  const real = realPath(program);
   if (!isProgramFile(real)) return { command, shown: [], found: program };
   for (const candidate of [program, real]) {
     const environment = pythonEnvironment(candidate);

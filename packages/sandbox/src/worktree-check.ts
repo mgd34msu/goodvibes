@@ -1,4 +1,4 @@
-import { closeSync, constants, fchmodSync, fstatSync, lstatSync, readdirSync, readFileSync, realpathSync, type Stats } from 'node:fs';
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, readdirSync, readFileSync, type Stats } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { shortTitle } from '@goodvibes/contracts';
 import { freeMemory } from './free-memory.ts';
@@ -6,7 +6,7 @@ import { readStart } from './fs-safety.ts';
 import { MEMORY_SHARE } from './git-settings.ts';
 import { openFolder, openInPlace, writeAllSync, type HeldFolder } from './held-folder.ts';
 import { KeptWorktree } from './kept-worktree.ts';
-import { isInOneOf, isPathAtOrInside, isStandInContentPath } from './paths.ts';
+import { isInOneOf, isPathAtOrInside, isStandInContentPath, realPath } from './paths.ts';
 import { FolderRights, giveBackMode, isRefused, openForOwner, OWNER, setMode } from './rights.ts';
 import { hasChanged, oncePerList, submoduleNow, worktreesOf, type GitFolder, type Submodule, type SubmoduleThen } from './worktree-git.ts';
 
@@ -198,13 +198,13 @@ const changeOf = (path: string): number => orNull(() => lstatSync(path).ctimeMs)
 /** Where the `.git` of the files is, as the folder of a worktree says. */
 const pointerIn = (folder: string, text: Text | null | undefined): string | null => {
   const [, path] = /^([^\n]*\/\.git)\n?$/.exec(plain(text) ?? '') ?? [];
-  return path === undefined ? null : orNull(() => join(realpathSync(dirname(resolve(folder, bytesOf(path).toString()))), '.git'));
+  return path === undefined ? null : orNull(() => join(realPath(dirname(resolve(folder, bytesOf(path).toString()))), '.git'));
 };
 
 /** The folder that such a `.git` leads to. */
 const ledTo = (pointer: string): string | null => orNull(() => {
   const [, path] = /^gitdir: ([^\n]+)\n?$/.exec(plain(textOf(pointer)) ?? '') ?? [];
-  return path === undefined ? null : realpathSync(resolve(dirname(pointer), bytesOf(path).toString()));
+  return path === undefined ? null : realPath(resolve(dirname(pointer), bytesOf(path).toString()));
 });
 
 /** Whether it leads there, or can't be read any more. That it is gone, as after `git worktree move`, is something else. */
@@ -408,7 +408,7 @@ export class WorktreeCheck {
       let names: readonly string[] = [];
       this.attempt(parent, () => {
         if (isLast) this.worktrees.rights.giveBackOne(parent);
-        names = numberOf(parent) && realpathSync(parent) === parent ? readdirSync(parent) : [];
+        names = numberOf(parent) && realPath(parent) === parent ? readdirSync(parent) : [];
       });
       let back: readonly string[] = [];
       this.attempt(parent, () => {

@@ -3,7 +3,7 @@
  * Resume reaches that machine as soon as it can be reached, and what is still to come is shown until then.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { firstChars, ownTurnName, unrefTimer, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
+import { firstChars, ownTurnName, RefusedError, unrefTimer, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { failedThere, heldBackThere, lostThere, stillComes, unlinkedThere } from '@goodvibes/contracts/agent-elsewhere';
 import type { FleetControlVerb, FleetProcessNode } from '@goodvibes/fleet';
 import type {
@@ -432,7 +432,13 @@ export class JobsElsewhere {
     if (!step) return;
     const text = this.stepText(frame.result, step.context);
     if (frame.ok) step.resolve(text);
-    else step.reject(new Error(frame.error ?? 'The step failed there.'));
+    else step.reject(this.stepFailed(frame));
+  }
+
+  /** Why a step failed there. One that was given up there is not tried again here either. */
+  stepFailed({ result, error = 'The step failed there.' }: { readonly result?: unknown; readonly error?: string | undefined }): Error {
+    const isGivenUp = typeof result === 'object' && result !== null && 'isGivenUp' in result && result.isGivenUp === true;
+    return isGivenUp ? new RefusedError('STEP_GIVEN_UP', error) : new Error(error);
   }
 
   /** What a step has written. The steps after it go on from what it has read there. */

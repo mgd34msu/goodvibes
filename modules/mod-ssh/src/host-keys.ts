@@ -3,12 +3,12 @@
  * person knows from their terminal is known here too, and the other way round.
  */
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
 import { ipAddressOf } from '@goodvibes/contracts/ssh-names';
 import type { SshHostKey, SshKey } from '@goodvibes/contracts/ssh-runs';
-import { ensurePrivateSafeTmpCwd, runContained, writeAllSync } from '@goodvibes/sandbox';
+import { ensurePrivateSafeTmpCwd, realPath, runContained, writeAllSync } from '@goodvibes/sandbox';
 import { inOption, NO_WAY_THERE, reasonIn, runSsh, takeText, type SshRunner, type SshTarget } from './commands.ts';
 
 interface KnownKey extends SshKey {
@@ -155,7 +155,7 @@ export class HostKeys {
     if (other) throw new Error(`The key of ${host} stands in ${other.file}, line ${other.line}, where only the administrator of this computer can remove it.`);
     for (const file of new Set(known.map((one) => one.file))) {
       // ssh-keygen replaces the file, so it gets the one that a link leads to.
-      await runContained(['ssh-keygen', '-R', knownAs, '-f', realpathSync(file)], { cwd: ensurePrivateSafeTmpCwd('goodvibes-ssh') });
+      await runContained(['ssh-keygen', '-R', knownAs, '-f', realPath(file)], { cwd: ensurePrivateSafeTmpCwd('goodvibes-ssh') });
     }
     const [left] = trusted(await this.known(knownAs));
     if (left) throw new Error(`The key of ${host} could not be removed from ${left.file}, line ${left.line}.`);

@@ -1,7 +1,8 @@
-import { constants, existsSync, readlinkSync, realpathSync } from 'node:fs';
+import { constants, existsSync, readlinkSync } from 'node:fs';
 import { runBackendSyncProbe } from './backends.ts';
 import { MAY_WRITE, REST_IN_GIT } from './git-folder-calls.ts';
 import { BUN_HELPER, BUN_START, HELPER, PERL_HELPER, PERL_WATCHER } from './mount-helper.ts';
+import { realPath } from './paths.ts';
 
 /** One thing a command sees in its sandbox. */
 export interface Mount {
@@ -221,7 +222,7 @@ export const PERL = '/usr/bin/perl';
 
 const realPathOf = (path: string): string | null => {
   try {
-    return realpathSync(path);
+    return realPath(path);
   } catch {
     return null;
   }

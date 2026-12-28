@@ -422,7 +422,7 @@ describe('Workstream 1: Data-Loss, Reliability & ACP Agent Selection', () => {
       expect(res2.ok).toBe(true);
       expect(res2.output).toContain('worktree=');
       expect(res2.output).toContain('branch=gv/subagent-');
-      const child2Id = res2.summary!;
+      const child2Id = /^Spawned child session (\S+)/.exec(res2.output)![1]!;
 
       const wait2 = await waitTool.execute({ childSessionId: child2Id, timeoutMs: 10_000 }, toolCtx);
       expect(wait2.ok).toBe(true);

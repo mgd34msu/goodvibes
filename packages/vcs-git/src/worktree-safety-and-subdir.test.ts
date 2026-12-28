@@ -50,6 +50,29 @@ describe('resolveGitRepoRoot & inspectWorktreeSafety', () => {
     }
   });
 
+  test('in a folder "two\\ects", a checkpoint and a rewind leave the project "two/ects" beside it alone', async () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'gv-vcs-backslash-')));
+    const repo = join(base, 'two\\ects');
+    const other = join(base, 'two', 'ects');
+    try {
+      mkdirSync(repo);
+      mkdirSync(other, { recursive: true });
+      await initRepo(repo);
+      await initRepo(other);
+      writeFileSync(join(repo, 'README.md'), 'my work\n');
+      writeFileSync(join(other, 'README.md'), 'work of the other project\n');
+
+      expect(await resolveGitRepoRoot(repo)).toBe(repo);
+      const checkpoint = await createHiddenCheckpoint({ cwd: repo, sessionId: 'sess-backslash', turnNumber: 1 });
+      writeFileSync(join(repo, 'README.md'), 'changed since\n');
+      await restoreHiddenCheckpoint({ cwd: repo, checkpoint });
+      expect(readFileSync(join(repo, 'README.md'), 'utf8')).toBe('my work\n');
+      expect(readFileSync(join(other, 'README.md'), 'utf8')).toBe('work of the other project\n');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   test('in a folder of a larger repository, status, revert, commit and rewind leave everything outside it alone', async () => {
     const base = mkdtempSync(join(tmpdir(), 'gv-vcs-folder-'));
     const repo = join(base, 'monorepo');

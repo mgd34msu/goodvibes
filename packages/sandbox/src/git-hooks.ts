@@ -1,5 +1,5 @@
 import {
-  accessSync, closeSync, constants, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync,
+  accessSync, closeSync, constants, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
@@ -10,7 +10,7 @@ import { GIT_FOLDER_VARIABLE } from './git-finds-settings.ts';
 import { explainHookName, UNKNOWN_TO_GIT } from './git-identity.ts';
 import { questionsAbout } from './git-questions.ts';
 import { heard, NOT_HANDED_DOWN, relayedHook, SHELLS_AROUND_HEARD, type GitRelay } from './git-relay.ts';
-import { isPathAtOrInside } from './paths.ts';
+import { isPathAtOrInside, realPath } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
 import { foldersOfPerson, temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
@@ -130,15 +130,15 @@ function commandInSandbox(
     const path = (bare ?? inDouble ?? inSingle ?? '').replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/)/, home);
     if (SYSTEM_PATH.test(path)) return word;
     try {
-      const real = realpathSync(path);
+      const real = realPath(path);
       if (isShown(real) && isShown(path)) return word;
       outside.add(real);
       if (isShown(path)) return word;
       let place = real;
       if (!statSync(real).isDirectory()) {
         // Beside a program there may be files that it needs. The home folder is never shown for that.
-        const isTooMuch = (folder: string): boolean => isPathAtOrInside(realpathSync(home), folder);
-        const folder = realpathSync(dirname(path));
+        const isTooMuch = (folder: string): boolean => isPathAtOrInside(realPath(home), folder);
+        const folder = realPath(dirname(path));
         if (!isTooMuch(folder)) place = join(folder, basename(path));
         for (const file of new Set([place, real])) {
           const beside = pythonEnvironment(file) ?? dirname(file);
@@ -305,7 +305,7 @@ export class CommitHookRun extends HooksUnderWay {
       this.indexFolder = ownFolder.makeShared('index');
       const asking = ownFolder.makeShared('asking');
       this.sessionFolder = ownFolder.makeSessionFolder();
-      const inSight = [worktree, gitFolder, ...foldersOfPerson(realpathSync(homeFolder()))];
+      const inSight = [worktree, gitFolder, ...foldersOfPerson(realPath(homeFolder()))];
       const isShown = (path: string): boolean => inSight.some((folder) => isPathAtOrInside(path, folder));
       const shown = new Set<string>();
       const language = process.env['LANGUAGE'];
@@ -346,9 +346,9 @@ export class CommitHookRun extends HooksUnderWay {
       inSandbox = `${text}${args}`;
       outside = needed;
     } else {
-      const folder = isAbsolute(input.hooks.folder) ? realpathSync(input.hooks.folder) : input.hooks.folder;
+      const folder = isAbsolute(input.hooks.folder) ? realPath(input.hooks.folder) : input.hooks.folder;
       const file = join(folder, program.at);
-      const real = realpathSync(isAbsolute(file) ? file : join(worktree, file));
+      const real = realPath(isAbsolute(file) ? file : join(worktree, file));
       argv = [isAbsolute(file) ? file : `./${file}`];
       inSandbox = 'exec "$0" "$@"';
       outside = [...(isAbsolute(folder) ? [folder] : []), real];

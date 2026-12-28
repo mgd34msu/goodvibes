@@ -1,9 +1,10 @@
-import { closeSync, constants, lchmodSync, lstatSync, openSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
+import { closeSync, constants, lchmodSync, lstatSync, openSync, readlinkSync, type Stats } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { setWholeMode } from './carry-over.ts';
 import { removeTreeSync } from './fs-safety.ts';
 import { openFolder } from './held-folder.ts';
+import { realPath } from './paths.ts';
 
 /**
  * A command can take its own rights on a folder away (`chmod 000 .git`), and they are GoodVibes' rights as well. What
@@ -245,7 +246,7 @@ export function removeIfPossible(path: string): boolean {
 
 function removeLocked(path: string): boolean {
   try {
-    const folder = openFolder(realpathSync(dirname(path)));
+    const folder = openFolder(realPath(dirname(path)));
     try {
       folder.removeNow(basename(path), 'evenLocked');
       return true;

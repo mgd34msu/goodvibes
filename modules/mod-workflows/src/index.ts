@@ -31,7 +31,7 @@ import { MOD_WORKFLOWS_MIGRATIONS } from './migrations.ts';
 import { MOD_WORKFLOWS_OWNED_TABLES, publishWorkflowRunEvent } from './events.ts';
 import {
   executePlacedWorkflowStep,
-  isStepLostError,
+  isNotTriedAgain,
   WorkflowStepPlacementSchema,
   type WorkflowRemoteNodeAssignment,
   type WorkflowRemoteStepExecutor,
@@ -1959,7 +1959,7 @@ export class WorkflowEngine {
           } catch (err) {
             lastError = err instanceof Error ? err.message : String(err);
             if (controller.signal.aborted) { skipCancelled(); return; }
-            if (isStepLostError(err)) break;
+            if (isNotTriedAgain(err)) break;
             if (attempt < maxAttempts) {
               // This try is over: after a restart the next one begins, instead of this one going on.
               sessionId = undefined;

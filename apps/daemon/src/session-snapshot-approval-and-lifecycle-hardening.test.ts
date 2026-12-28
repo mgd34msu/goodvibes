@@ -719,7 +719,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     expect(timeline.indexOf('start:2')).toBeGreaterThan(timeline.indexOf('stop-exit:1'));
   });
 
-  test('fleet.kill + fleet.clean before async turn cancellation settles keeps session terminated and never auto-drains queued turns', async () => {
+  test('a chat that GoodVibes itself ends stays ended, also when it leaves the list before its reply has stopped, and sends nothing that waits', async () => {
     const dataDir = makeTempDir('gv-kill-clean-data-');
     const wsDir = makeTempDir('gv-kill-clean-ws-');
 
@@ -773,7 +773,8 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     expect((await rpc(daemon.url, daemon.token, 'turn.send', { sessionId: sess.id, content: 'queued-must-not-drain' })).ok).toBe(true);
 
     // Kill the session node, run fleet.clean, and even force-remove the session node BEFORE Turn 1 unwinds!
-    expect((await rpc(daemon.url, daemon.token, 'fleet.kill', { nodeId: `session:${sess.id}` })).ok).toBe(true);
+    // Not over `fleet.kill`, which is a Stop of the user: after that, what waits is sent.
+    expect(await daemon.fleet.killNodeAsync(`session:${sess.id}`)).toBeDefined();
     const cleanRes = await rpc<{ cleaned: number }>(daemon.url, daemon.token, 'fleet.clean', {});
     expect(cleanRes.ok).toBe(true);
     // Explicitly remove the session node to prove the daemon's `isSessionTerminated` predicate

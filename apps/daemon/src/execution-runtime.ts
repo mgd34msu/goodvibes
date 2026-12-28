@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import {
   unrefTimer,
@@ -16,7 +16,7 @@ import {
   resolveEffectiveHarnessRiskClass,
 } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
-import { sessionFolder } from '@goodvibes/sandbox';
+import { realPath, sessionFolder } from '@goodvibes/sandbox';
 import {
   createPythonPtcTool,
   createRequestUserSecretTool,
@@ -77,7 +77,7 @@ export function isExecutionReservedHttpPath(rawPath: string): boolean {
 function canonicalizePathSafe(p: string): string {
   const abs = resolve(p);
   try {
-    return realpathSync(abs);
+    return realPath(abs);
   } catch {
     return abs;
   }

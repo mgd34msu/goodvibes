@@ -841,7 +841,26 @@ export class GoodVibesClient {
       ? { ...idempotencyKeyOrOptions, timeoutMs: idempotencyKeyOrOptions.timeoutMs ?? timeoutMs }
       : { idempotencyKey: idempotencyKeyOrOptions, timeoutMs };
     if (this.options.showsFiles) this.lateFiles.keep(params);
-    return this.callUntilAnswered<TResult>(method, params, callOptions, callOptions.isRepeatable ?? callOptions.idempotencyKey !== undefined);
+    const epoch = this.sourceEpoch;
+    const gaps = t.state.resyncEpoch;
+    const answer = await this.callUntilAnswered<TResult>(method, params, callOptions, callOptions.isRepeatable ?? callOptions.idempotencyKey !== undefined);
+    if (method === 'session.create' && !t.closed && this.sourceEpoch === epoch && t.state.resyncEpoch === gaps) {
+      this.markNewSessionLoaded(answer);
+    }
+    return answer;
+  }
+
+  /** A new chat is empty, and what comes into it is told from its beginning on, so there is nothing to load. */
+  private markNewSessionLoaded(created: unknown): void {
+    const { id: sessionId } = created as { readonly id: string };
+    const { state } = this.transport;
+    if (getOwn(state.loadedSessions, sessionId)) return;
+    this.openedSessions.add(sessionId);
+    this.setState({
+      ...state,
+      messagesBySession: setOwnRecordEntry(state.messagesBySession, sessionId, getOwn(state.messagesBySession, sessionId) ?? []),
+      loadedSessions: setOwnRecordEntry(state.loadedSessions ?? {}, sessionId, true as const),
+    });
   }
 
   /**

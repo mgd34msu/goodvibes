@@ -705,6 +705,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           sessionId: ctx.sessionId,
           ...(title ? { title } : {}),
         });
+        await ctx.client.loadSessionDetail(forked.id).catch(() => {});
         ctx.setSessionId(forked.id);
         ctx.refreshStatus?.();
         ctx.write(`You are in the new chat "${sanitizeDisplayText(forked.title)}" (${sanitizeDisplayText(forked.id)}).\n`);

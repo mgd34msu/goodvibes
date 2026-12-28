@@ -150,6 +150,7 @@ class CalendarScreen extends PagesScreen<Page> {
   readonly name = 'Calendar';
   private month: Month = { first: thisMonth(), days: [] };
   private calendars: Calendars | undefined;
+  /** Why they could not be loaded. */
   private calendarsProblem: string | undefined;
   private owner: { readonly email?: string | undefined; readonly problem?: string | undefined } = {};
   /** What is filled in for an event, and the event it belongs to. */
@@ -590,10 +591,11 @@ class CalendarScreen extends PagesScreen<Page> {
     const feeds = (calendars?.feeds ?? []).map((feed): Row => ({ id: feed.id, label: feed.label, ...standing(feed), run: () => this.open({ at: 'feed', feed }) }));
     return {
       title: 'Other calendars and feeds',
-      lines: problem === undefined
-        ? calendars ? [] : [{ text: 'Loading…' }]
-        : [{ text: whyNotDone('The calendars could not be loaded', problem), isWarning: true }],
+      lines: problem !== undefined
+        ? [{ text: whyNotDone('These calendars could not be loaded', problem), isWarning: true }]
+        : calendars ? [] : [{ text: 'Loading…' }],
       rows: [
+        ...(problem === undefined ? [] : [{ id: 'again', label: 'Try again', run: () => void this.loadCalendars() }]),
         {
           id: 'new-account',
           label: 'Connect a calendar',

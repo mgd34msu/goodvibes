@@ -51,6 +51,7 @@ const startOf = (again: MailAccount | undefined): MailAccountDraft => (again ? m
 class MailboxesScreen extends PagesScreen<Page> {
   readonly name = 'Mail';
   private mailboxes: MailAccounts | undefined;
+  /** Why they could not be loaded. */
   private problem: string | undefined;
   private draft: MailAccountDraft = EMPTY_MAIL_ACCOUNT;
   private awaited: readonly AwaitedMail[] = [];
@@ -167,14 +168,15 @@ class MailboxesScreen extends PagesScreen<Page> {
   }
 
   private listView(): View {
-    const { mailboxes, problem } = this;
-    const { accounts = [], configuredSender } = mailboxes ?? {};
+    const { problem } = this;
+    const { accounts = [], configuredSender } = this.mailboxes ?? {};
     return {
       title: 'Mailboxes',
-      lines: problem === undefined
-        ? mailboxes ? [] : [{ text: 'Loading…' }]
-        : [{ text: whyNotDone('The mailboxes could not be loaded', problem), isWarning: true }],
+      lines: problem !== undefined
+        ? [{ text: whyNotDone('The mailboxes could not be loaded', problem), isWarning: true }]
+        : this.mailboxes ? [] : [{ text: 'Loading…' }],
       rows: [
+        ...(problem === undefined ? [] : [{ id: 'again', label: 'Try again', run: () => void this.load() }]),
         { id: 'new', label: 'Connect a mailbox', run: () => this.openForm() },
         ...(configuredSender
           ? [{

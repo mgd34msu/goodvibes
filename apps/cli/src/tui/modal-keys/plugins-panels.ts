@@ -29,6 +29,7 @@ import {
   getPanelKey,
   TRUST_TIERS,
   type PluginBundleSummaryEntry,
+  type PluginManagerListItem,
   type PluginModalEntry,
   type PluginPanelModalEntry,
   type PluginStatusRow,
@@ -332,6 +333,12 @@ export async function openPanelsWorkspaceModal(
   }
 }
 
+/** A plugin and a bundle may have the same id. */
+const nameOfItem = (item: PluginManagerListItem): string => {
+  const { id, kind = 'plugin' } = item.entryKind === 'plugin' ? item.plugin : item.bundle;
+  return `${item.entryKind} ${kind} ${id}`;
+};
+
 function showPluginRows(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -339,10 +346,13 @@ function showPluginRows(
   plugins: readonly PluginModalEntry[],
   bundles: readonly PluginBundleSummaryEntry[],
 ): void {
+  const selected = filterPluginManagerItems(wm.plugins, wm.bundles, wm.query)[wm.selectedIndex];
   wm.plugins = [...plugins];
   wm.bundles = [...bundles];
   const items = filterPluginManagerItems(wm.plugins, wm.bundles, wm.query);
-  wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, items.length - 1));
+  // Another one that comes or goes above the selected row moves it.
+  const at = selected ? items.findIndex((item) => nameOfItem(item) === nameOfItem(selected)) : -1;
+  wm.selectedIndex = at >= 0 ? at : Math.max(0, Math.min(wm.selectedIndex, items.length - 1));
   followSelectedLog(tui, actions, wm);
   actions.renderNow();
 }

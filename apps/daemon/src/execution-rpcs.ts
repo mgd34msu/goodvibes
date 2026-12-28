@@ -4,8 +4,11 @@ import { z } from 'zod';
 import {
   CHAT_IS_CLOSED,
   MAY_ONLY,
+  messagesBefore,
   noSuchChat,
+  noSuchMessage,
   notAllowed,
+  pathTo,
   PUBLIC_AGENTS_URL,
   RefusedError,
   shownMessage,
@@ -410,33 +413,23 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const sess = sink.getSession(p.sessionId);
       if (!sess) throw noSuchChat();
 
-      const tree = sink.getSessionTree(p.sessionId);
-      const targetLeafId = p.leafMessageId?.trim() || tree.activeLeafId;
-      if (!targetLeafId) {
-        throw new Error(`Session "${p.sessionId}" has no messages to summarize`);
-      }
-      const targetNode = tree.nodes.find((n) => n.message.id === targetLeafId);
-      if (!targetNode) {
-        throw new Error(`Leaf message "${targetLeafId}" not found in session "${p.sessionId}"`);
-      }
-      const branchId = p.branchId?.trim() || targetNode.branchId || 'main';
+      const { nodes } = sink.getSessionTree(p.sessionId);
+      const named = p.branchId?.trim();
+      // Without a message it is the branch that was named, or the one the chat shows.
+      const targetLeafId = p.leafMessageId?.trim()
+        || (named ? nodes.findLast((n) => (n.branchId ?? 'main') === named)?.message.id : undefined)
+        || sink.lastMessage(p.sessionId)?.id;
+      if (!targetLeafId) throw new Error('This chat has no messages yet.');
+      const targetNode = nodes.find((n) => n.message.id === targetLeafId);
+      if (!targetNode) throw noSuchMessage();
+      const branchId = named || targetNode.branchId || 'main';
 
       let summaryText: string;
       if (typeof p.summary === 'string' && p.summary.trim().length > 0) {
         summaryText = p.summary.trim();
       } else {
-        // Walk from targetLeafId to root to gather messages on this branch
-        const byId = new Map(tree.nodes.map((n) => [n.message.id, n]));
-        const chain: MessageRecord[] = [];
-        let cur: typeof targetNode | undefined = targetNode;
-        const seen = new Set<string>();
-        while (cur && !seen.has(cur.message.id)) {
-          seen.add(cur.message.id);
-          chain.push(cur.message);
-          cur = cur.parentId ? byId.get(cur.parentId) : undefined;
-        }
-        chain.reverse();
-        summaryText = buildAutoBranchSummary(chain);
+        const byId = new Map(nodes.map(({ message }) => [message.id, message]));
+        summaryText = buildAutoBranchSummary(pathTo(targetLeafId, messagesBefore(nodes)).flatMap((id) => byId.get(id) ?? []));
       }
 
       const saved = sink.saveBranchSummary({

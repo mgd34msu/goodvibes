@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { GitBranch } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { whyNotIdle, type BranchSummaryRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
+import { messagesBefore, pathTo, whyNotIdle, type BranchSummaryRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { shownMessage, whoWrote } from '@goodvibes/contracts/message-files';
 import { isUpToDate, useReadings } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -48,30 +48,13 @@ export const messagesAsOf = ({ status, updatedAt }: SessionRecord): number => (s
 /** The branches, the one that was used last first, and the messages of the one that is shown, oldest first. */
 export function branchesOf({ activeLeafId, nodes, summaries }: ChatTree): { readonly branches: readonly Branch[]; readonly shown: readonly TreeMessage[] } {
   const byId = new Map(nodes.map(({ message }) => [message.id, { ...message, content: shownMessage(message) }]));
-  const parentOf = new Map<string, string>();
+  const before = messagesBefore(nodes);
   const children = new Map<string, number>();
-  let before: string | undefined;
-  for (const { message: { id }, parentId, branchId } of nodes) {
-    // A chat from before there were branches is one row of messages that don't name the one before.
-    const parent = parentId ?? (branchId ? undefined : before);
-    if (parent !== undefined && byId.has(parent)) {
-      parentOf.set(id, parent);
-      children.set(parent, (children.get(parent) ?? 0) + 1);
-    }
-    if (!branchId) before = id;
-  }
-  const pathTo = (end: string): TreeMessage[] => {
-    const path = new Map<string, TreeMessage>();
-    for (let id: string | undefined = end; id !== undefined && !path.has(id); id = parentOf.get(id)) {
-      const message = byId.get(id);
-      if (!message) break;
-      path.set(id, message);
-    }
-    return [...path.values()].reverse();
-  };
+  for (const id of before.values()) children.set(id, (children.get(id) ?? 0) + 1);
+  const messagesTo = (end: string): TreeMessage[] => pathTo(end, before).flatMap((id) => byId.get(id) ?? []);
   const branches = nodes.flatMap(({ message }): Branch[] => {
     if (children.has(message.id)) return [];
-    const path = pathTo(message.id);
+    const path = messagesTo(message.id);
     const split = path.findLastIndex(({ id }) => (children.get(id) ?? 0) > 1);
     return [{
       end: message,
@@ -80,7 +63,7 @@ export function branchesOf({ activeLeafId, nodes, summaries }: ChatTree): { read
       summary: summaries.findLast(({ leafMessageId }) => leafMessageId === message.id)?.summary,
     }];
   }).sort((a, b) => b.end.createdAt - a.end.createdAt);
-  return { branches, shown: activeLeafId ? pathTo(activeLeafId) : [...byId.values()] };
+  return { branches, shown: activeLeafId ? messagesTo(activeLeafId) : [...byId.values()] };
 }
 
 export function ChatBranches({ client, call, isConnected, session, onNotify }: {

@@ -283,6 +283,8 @@ export interface McpServerStanding extends McpServerSignIn {
   /** It is being started, or tried with changed settings while it is connected. */
   readonly isStarting?: boolean | undefined;
   readonly nextRetryAt?: number | undefined;
+  /** Why it is not connected; while it is being started, why it was not before that. */
+  readonly lastError?: string | undefined;
   readonly afterCalls?: McpServerAfterCalls | undefined;
   /** It was stopped, but a program of it is still there: why, as a sentence. */
   readonly notEnded?: string | undefined;
@@ -317,13 +319,17 @@ export function mcpServerStateLabel(server: McpServerStanding): string {
   return mcpServerNeedLabel(server) ?? (isConnected ? 'connected' : 'not connected');
 }
 
-/** What it does next by itself, and what is still left of it, as one line; nothing when that is nothing. */
+/**
+ * What it does next by itself, and what is still left of it, as one line; nothing when that is nothing. While it is tried
+ * again, which can take minutes, it says what went wrong before.
+ */
 export function mcpServerNextLine(server: McpServerStanding): string | undefined {
-  const { isStarting, nextRetryAt, afterCalls, notEnded } = server;
+  const { isStarting, nextRetryAt, lastError, afterCalls, notEnded } = server;
   const next = (): string | undefined => {
     if (afterCalls) return mcpServerAfterCallsLine(afterCalls);
     if (isMcpServerConnected(server)) return isStarting ? 'Is starting anew. Until then it works as before.' : undefined;
-    return nextRetryAt !== undefined && !isStarting ? 'GoodVibes tries again by itself.' : undefined;
+    if (isStarting) return lastError && `Last error: ${lastError}`;
+    return nextRetryAt !== undefined ? 'GoodVibes tries again by itself.' : undefined;
   };
   return [notEnded, next()].filter(Boolean).join(' ') || undefined;
 }

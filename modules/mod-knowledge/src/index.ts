@@ -2,6 +2,13 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  findBrowserProfiles,
+  readHistoryByDomain,
+  type BrowserEntry,
+  type DomainPages,
+  type NotRead,
+} from '@goodvibes/browser-history';
+import {
   defineModule,
   firstChars,
   foldSearchText,
@@ -42,12 +49,6 @@ import {
   entityAliasBattery,
   scopeSelectionBattery,
 } from './batteries.ts';
-import {
-  discoverBrowserProfiles,
-  readBrowserProfileEntries,
-  type BrowserHistoryEntry,
-  type DiscoveredBrowserProfile,
-} from './browser-history.ts';
 import { isUntrustedKnowledgeSpace } from './turn-injection.ts';
 
 export interface KnowledgeNode {
@@ -285,6 +286,24 @@ interface TitledNote {
  */
 const sameTitleKey = ({ space, title, writtenBy }: TitledNote): string =>
   `${space}::${isUntrustedKnowledgeSpace(space) || isByOther(writtenBy) ? 'untrusted' : 'owner'}::${title.trim().toLowerCase()}`;
+
+/** So many pages of a domain are named in the note about it. */
+const NAMED_PAGES = 15;
+
+export interface IngestedHistory {
+  ingestedDomains: number;
+  /** The pages. */
+  ingestedEntries: number;
+  readonly nodeIds: string[];
+  readonly space: string;
+}
+
+/** Notes from a browser's history are always kept in a space that is not trusted, whatever name is asked for: anyone can have written those titles and links. */
+function newlyIngested(space = ''): IngestedHistory {
+  const asked = space.trim().toLowerCase();
+  const kept = asked === '' || asked === 'browser-history' ? 'browser-history' : asked.startsWith('browser-history:') ? asked : `browser-history:${toSlug(asked)}`;
+  return { ingestedDomains: 0, ingestedEntries: 0, nodeIds: [], space: kept };
+}
 
 /** So many notes are deleted in a few milliseconds. */
 const DELETED_AT_ONCE = 25;
@@ -899,43 +918,58 @@ export class KnowledgeGraphStore {
   // Browser History & Bookmarks Ingestion
   // -------------------------------------------------------------------------
 
-  ingestBrowserEntries(
-    entries: readonly BrowserHistoryEntry[],
-    space = 'browser-history',
-  ): { readonly ingestedDomains: number; readonly ingestedEntries: number; readonly nodeIds: readonly string[]; readonly space: string } {
-    // Pin all browser-history ingestion strictly inside an untrusted `browser-history` namespace
-    // so external webpage titles/URLs can never enter owner-trusted `default`/`global`/`project:*` spaces.
-    const trimmedSpace = space.trim().toLowerCase();
-    const safeSpace = trimmedSpace === '' || trimmedSpace === 'browser-history'
-      ? 'browser-history'
-      : trimmedSpace.startsWith('browser-history:')
-        ? trimmedSpace
-        : `browser-history:${toSlug(trimmedSpace)}`;
-    const byDomain = new Map<string, BrowserHistoryEntry[]>();
+  ingestBrowserEntries(entries: readonly BrowserEntry[], space?: string): IngestedHistory {
+    const byDomain = new Map<string, BrowserEntry[]>();
     for (const entry of entries) {
-      const list = byDomain.get(entry.domain) ?? [];
-      list.push(entry);
-      byDomain.set(entry.domain, list);
+      const pages = byDomain.get(entry.domain);
+      if (pages) pages.push(entry);
+      else byDomain.set(entry.domain, [entry]);
     }
-    const nodeIds: string[] = [];
-    for (const [domain, items] of byDomain.entries()) {
-      const top = items
-        .sort((a, b) => b.visitCount - a.visitCount || b.lastVisitAt - a.lastVisitAt)
-        .slice(0, 15);
-      const body = top
-        .map((it) => `- ${it.title} (${it.url}) — ${it.visitCount} visit(s), ${it.source}/${it.browser}`)
-        .join('\n');
-      const title = `Browser History: ${domain}`;
-      const node = this.upsertNode({
-        space: safeSpace,
-        slug: this.slugForTitle(safeSpace, title, `domain-${domain}`),
-        title,
-        body,
-        sourceUri: top[0]?.url,
-      });
-      nodeIds.push(node.id);
+    const ingested = newlyIngested(space);
+    const domains = Array.from(byDomain, ([domain, pages]): DomainPages => ({
+      domain,
+      pages: pages.length,
+      top: pages.sort((a, b) => b.visitCount - a.visitCount || b.lastVisitAt - a.lastVisitAt).slice(0, NAMED_PAGES),
+    }));
+    for (const _ of this.keepDomains([domains], ingested)) { /* to its end */ }
+    return ingested;
+  }
+
+  /** Keeps a note about each domain, some at a time with everything else going on in between. With `stop` the rest is left out. */
+  async ingestDomains(parts: Iterable<readonly DomainPages[]>, space?: string, stop?: AbortSignal): Promise<IngestedHistory> {
+    const ingested = newlyIngested(space);
+    await this.writeInSteps(this.keepDomains(parts, ingested, stop));
+    if (stop?.aborted) {
+      if (ingested.ingestedDomains === 0) stop.throwIfAborted();
+      throw new StoppedError(`Stopped after the notes about ${ingested.ingestedDomains.toLocaleString('en-US')} sites.`);
     }
-    return { ingestedDomains: byDomain.size, ingestedEntries: entries.length, nodeIds, space: safeSpace };
+    return ingested;
+  }
+
+  private *keepDomains(parts: Iterable<readonly DomainPages[]>, ingested: IngestedHistory, stop?: AbortSignal): Generator<void> {
+    for (const some of parts) {
+      yield;
+      for (const one of some) {
+        if (stop?.aborted) return;
+        ingested.nodeIds.push(this.keepDomain(ingested.space, one));
+        ingested.ingestedDomains += 1;
+        ingested.ingestedEntries += one.pages;
+        yield;
+      }
+    }
+  }
+
+  /** The ID of the note about a domain. One that says all this already stays as it is, with its vectors. */
+  private keepDomain(space: string, { domain, pages, top }: DomainPages): string {
+    const title = `Browser History: ${domain}`;
+    const slug = this.slugForTitle(space, title, `domain-${domain}`);
+    const lines = top.map((it) => `- ${it.title} (${it.url}) — ${it.visitCount} visit(s), ${it.source}/${it.browser}`);
+    const body = [...(pages > top.length ? [`The ${top.length} most visited of ${pages.toLocaleString('en-US')} pages:`] : []), ...lines].join('\n');
+    const sourceUri = top[0]?.url;
+    const same = this.db.query<{ id: string }, [string, string, string, string, string | null]>(
+      'SELECT id FROM mod_knowledge_nodes WHERE space = ? AND slug = ? AND title = ? AND body = ? AND source_uri IS ? AND written_by IS NULL',
+    ).get(space, slug, title, body, sourceUri ?? null);
+    return same?.id ?? this.upsertNode({ space, slug, title, body, sourceUri }).id;
   }
 
   /** Hands over the tasks that agents saved here before they could use the board, once. When `put` throws, all stay. */
@@ -1377,6 +1411,8 @@ export function createKnowledgeModule(
     readonly writeLarge?: ((write: () => void) => void) | undefined;
     readonly writeInSteps?: WriteInSteps | undefined;
     readonly readApart?: ReadApart | undefined;
+    /** For what of a browser's history has to be copied to be read. */
+    readonly historyFolder?: string | undefined;
   },
 ): GoodVibesModule {
   let store: KnowledgeGraphStore | null = null;
@@ -1664,38 +1700,36 @@ export function createKnowledgeModule(
           if (isDeviceCaller()) {
             throw new Error('Refused knowledge.browserHistory.discover: paired device cannot access owner-private browser history.');
           }
-          return { profiles: discoverBrowserProfiles() };
+          return { profiles: findBrowserProfiles() };
         },
       });
       ctx.registerRpc({
         method: 'knowledge.browserHistory.ingest',
         riskClass: 'admin',
-        description: 'Safely copy and ingest local browser history & bookmarks into knowledge nodes',
+        description: 'Keep a knowledge node about each site in the local browser history & bookmarks: of all pages, or of the newest limitPerProfile of each profile',
         inputSchema: z.object({
           profileIds: z.array(z.string().min(1).max(256)).max(32).optional(),
-          limitPerProfile: z.number().int().positive().max(1000).optional(),
+          limitPerProfile: z.number().int().positive().optional(),
           sinceMs: z.number().int().nonnegative().optional(),
           space: z.string().trim().min(1).max(MAX_KNOWLEDGE_SPACE_CHARS).optional(),
         }).optional(),
-        handler: async (p) => {
+        handler: async (p, call): Promise<IngestedHistory & { readonly profilesScanned: number; readonly notRead: readonly NotRead[] }> => {
           const activeStore = assertActive();
           if (isDeviceCaller()) {
             throw new Error('Refused knowledge.browserHistory.ingest: paired device cannot ingest owner-private browser history.');
           }
-          const all: DiscoveredBrowserProfile[] = discoverBrowserProfiles();
-          const selected = p?.profileIds && p.profileIds.length > 0
-            ? all.filter((prof) => p.profileIds!.includes(prof.id))
-            : all;
-          const entries: BrowserHistoryEntry[] = [];
-          for (const prof of selected) {
-            entries.push(...readBrowserProfileEntries(prof, {
-              limit: p?.limitPerProfile ?? 150,
-              sinceMs: p?.sinceMs,
-            }));
-          }
+          const { signal } = activeDisposeController;
+          const stop = call ? AbortSignal.any([signal, call.signal]) : signal;
+          const asked = p?.profileIds ?? [];
+          const profiles = findBrowserProfiles().filter(({ id }) => asked.length === 0 || asked.includes(id));
+          const { parts, notRead } = await readHistoryByDomain(profiles, {
+            ownFolder: options?.historyFolder, signal: stop, sinceMs: p?.sinceMs, newest: p?.limitPerProfile, most: NAMED_PAGES,
+          });
+          const isRead = (path: string | undefined): boolean => notRead.every((one) => one.path !== path);
           return {
-            profilesScanned: selected.length,
-            ...activeStore.ingestBrowserEntries(entries, p?.space ?? 'browser-history'),
+            profilesScanned: profiles.filter(({ historyDbPath, bookmarksPath }) => isRead(historyDbPath ?? bookmarksPath)).length,
+            ...await activeStore.ingestDomains(parts, p?.space, stop),
+            notRead,
           };
         },
       });
@@ -2029,5 +2063,4 @@ export function createKnowledgeModule(
 }
 
 export * from './batteries.ts';
-export * from './browser-history.ts';
 export * from './turn-injection.ts';

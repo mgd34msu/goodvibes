@@ -42,7 +42,6 @@ interface McpServer extends McpServerStanding {
   readonly transport: string;
   /** The folder of the only project that gets its tools. */
   readonly project?: string | undefined;
-  readonly lastError?: string | undefined;
   readonly changedTools?: readonly string[] | undefined;
   /** Its address or its command, without the secrets in it. */
   readonly target?: string | undefined;
@@ -325,7 +324,7 @@ export function McpServers({ client, call, isConnected, changes, projects, activ
                   {lastError && !isSigningIn(server) && !isStarting && (
                     <div style={{ ...SMALL, color: 'var(--gv-danger, #f87171)', overflowWrap: 'anywhere' }}>{lastError}</div>
                   )}
-                  {nextLine && <div className="gv-muted" role="status" style={SMALL}>{nextLine}</div>}
+                  {nextLine && <div className="gv-muted" role="status" style={{ ...SMALL, overflowWrap: 'anywhere' }}>{nextLine}</div>}
                   {leftOutLine && <div className="gv-muted" style={{ ...SMALL, overflowWrap: 'anywhere' }}>{leftOutLine}</div>}
                   {changedTools && (
                     <div className="gv-muted" style={SMALL}>

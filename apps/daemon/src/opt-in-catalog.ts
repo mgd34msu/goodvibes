@@ -734,6 +734,7 @@ export function createDefaultOptInCatalog(deps: {
       load: loader,
     };
   };
+  const historyFolder = deps.dataDir === undefined ? undefined : join(deps.dataDir, 'cache', 'browser-history');
   const areSchedulesAndWatchersOn = (): boolean => isSwitchOn(SCHEDULES_AND_WATCHERS, deps.readSetting?.(SCHEDULES_AND_WATCHERS.key));
 
   return [
@@ -793,6 +794,7 @@ export function createDefaultOptInCatalog(deps: {
         writeLarge: deps.writeLarge,
         writeInSteps: deps.writeInSteps,
         readApart: deps.readApart,
+        historyFolder,
       });
     }),
     entry('mod-schedules', async () => {
@@ -1011,6 +1013,7 @@ export function createDefaultOptInCatalog(deps: {
         cardFieldGuard,
         startBrowserWhenNeeded: true,
         isNeverRun: deps.isProgramNeverRun,
+        historyFolder,
       }), {
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),

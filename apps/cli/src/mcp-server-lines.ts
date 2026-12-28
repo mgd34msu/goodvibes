@@ -18,7 +18,6 @@ export interface ListedMcpServer extends McpServerStanding {
   readonly transport: string;
   readonly project?: string | undefined;
   readonly toolCount: number;
-  readonly lastError?: string | undefined;
 }
 
 export function mcpServerListText(servers: readonly ListedMcpServer[]): string {
@@ -29,7 +28,7 @@ export function mcpServerListText(servers: readonly ListedMcpServer[]): string {
     return [
       `  ${sanitizeDisplayText(s.id)} (${s.transport === 'stdio' ? 'program' : 'address'}) [${mcpServerStateLabel(s)}] · ${toolCountText(s.toolCount)} · ${sanitizeDisplayText(s.project ?? 'all projects')}`,
       ...(s.lastError && !s.isStarting ? [`    error: ${sanitizeDisplayText(s.lastError)}`] : []),
-      ...(next ? [`    ${next}`] : []),
+      ...(next ? [`    ${sanitizeDisplayText(next)}`] : []),
       ...(leftOut ? [`    ${sanitizeDisplayText(leftOut)}`] : []),
     ];
   });

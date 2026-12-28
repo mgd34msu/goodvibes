@@ -66,9 +66,10 @@ function writeOut(text: string, folders: TemporaryFolders): WrittenOut {
   const written = writeOutParsed(text, parsed, folders);
   if (parsed.endsOtherwise !== 'in bash') return written;
   // A here-document in it ends elsewhere in bash. There the same has to come of it.
-  const others = otherReadings(text, parsed, false).map((other) => writeOut(other, folders));
-  const after = otherReadings(written.text, parsed, false);
-  if (others.length !== after.length || others.some((other, i) => other.text !== after[i])) return { text, isHandedOn: false };
+  const before = otherReadings(text, parsed, false);
+  const others = before.texts.map((other) => writeOut(other, folders));
+  const { texts: after, isCut } = otherReadings(written.text, parsed, false);
+  if (before.isCut || isCut || others.length !== after.length || others.some((other, i) => other.text !== after[i])) return { text, isHandedOn: false };
   return { text: written.text, isHandedOn: written.isHandedOn && others.every(({ isHandedOn }) => isHandedOn) };
 }
 

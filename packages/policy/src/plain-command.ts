@@ -17,7 +17,9 @@ import { braceValues } from './shell-ast/brace-values.ts';
 import { findDollarParenClose } from './shell-ast/delimiters.ts';
 import { parseCommandASTBounded, type CommandNode, type ShellNode } from './shell-ast/parser.ts';
 import { withTemporaryFolders, type KnownFolders, type TemporaryFolders } from './shell-ast/temporary-folder.ts';
-import { otherReadings, parseShellWord, type ShellWord } from './shell-ast/word-parser.ts';
+import { makesPlainForm } from './shell-ast/walk-paths.ts';
+import { ITSELF, NAMES_ITSELF_RE, takenNames, wordsIn } from './shell-ast/where-output-goes.ts';
+import { otherReadings, parseShellWord, type Comment, type ShellWord } from './shell-ast/word-parser.ts';
 
 interface Reading {
   readonly text: string;
@@ -37,6 +39,8 @@ interface Reading {
   asWritten: boolean;
   /** How many characters of values can still be put in, for this text and those in it together. */
   readonly room: { left: number };
+  /** Whether something takes what the function of this name prints. */
+  readonly isTaken: (name: string) => boolean;
 }
 
 /** Variables that hold each other several times would come to a text without an end. One that comes to more is read as it is written. */
@@ -45,13 +49,14 @@ const MAX_PUT_IN_CHARS = 200_000;
 /** A value that is the same with quotes around it and without. */
 const PLAIN_VALUE_RE = /^[\w@%+=:,./-]+$/;
 const REDEFINES: ReadonlySet<string> = new Set(['alias', 'enable', 'eval', 'exec']);
-/** Without a variable, a here-document or one of these programs nothing in a command is replaced, so it isn't parsed for it. */
-const REPLACEABLE_RE = /\$|<<|\b(?:git|gh|glab|pytest|vitest|jest|mocha|bun\s+test|[ef]?grep|rg|ag|echo|printf|xargs)\b/;
+/** Without a variable, a here-document, a comment or one of these programs nothing in a command is replaced, so it isn't parsed for it. */
+const REPLACEABLE_RE = /\$|<<|(?<![^\s;&|()])#|\b(?:git|gh|glab|pytest|vitest|jest|mocha|bun\s+test|[ef]?grep|rg|ag|echo|printf|xargs)\b/;
 
 export function plainCommand(command: string, cwd: string | undefined): string {
   const home = process.env['HOME']?.trim() || homedir();
   return readText(command, cwd, new Map(PLAIN_VALUE_RE.test(home) ? [['HOME', home]] : []), 0, { left: MAX_PUT_IN_CHARS });
 }
+makesPlainForm(plainCommand);
 
 /** The request with its one command in plain form. */
 export const plainRequest = (req: PolicyRequest): PolicyRequest =>
@@ -111,13 +116,13 @@ function readParts(command: string, cwd: string | undefined, values: ReadonlyMap
   const asWritten: Plain = { text: command, inner: [] };
   const parsed = depth > 4 || !REPLACEABLE_RE.test(command) ? undefined : parseCommandASTBounded(command);
   if (!parsed?.ok || !parsed.ast) return asWritten;
-  const own = readParsed(asWritten, parsed.ast, parsed.text, cwd, values, depth, room);
+  const { ast, text: read, comments } = parsed;
+  const own = readParsed(asWritten, { ast, text: read, comments }, cwd, values, depth, room);
   if (parsed.endsOtherwise !== 'in bash') return own;
   // A line of a commit message can be the end of the here-document for bash. It is only text when every shell has it in one.
-  const { ast } = parsed;
-  const others = otherReadings(command, parsed, false).filter((other) => runsAnythingElse(other, ast))
-    .map((other) => readParts(other, cwd, values, depth, { ...room }));
-  if (others.some(({ text }) => text !== own.text)) return asWritten;
+  const { texts, isCut } = otherReadings(command, parsed, false);
+  const others = texts.filter((other) => runsAnythingElse(other, ast)).map((other) => readParts(other, cwd, values, depth, { ...room }));
+  if (isCut || others.some(({ text }) => text !== own.text)) return asWritten;
   return { text: own.text, inner: [...new Set([own, ...others].flatMap(({ inner }) => inner))] };
 }
 
@@ -148,17 +153,11 @@ const hasUnreadable = ({ raw, substitutions }: ShellWord): boolean => substituti
   return read.ok ? read.ast !== null && wordsIn(read.ast).some(hasUnreadable) : read.reason === 'truncated';
 });
 
-function wordsIn(node: ShellNode): readonly ShellWord[] {
-  if (node.kind === 'pipeline') return node.commands.flatMap(wordsIn);
-  if (node.kind === 'list') return node.items.flatMap((item) => wordsIn(item.node));
-  const own = node.redirects.map(({ target }) => target);
-  if (node.kind === 'command') return [...own, ...node.assignments, ...node.words];
-  return [...own, ...(node.kind === 'compound' ? [...node.headerWords ?? [], ...node.body.flatMap(wordsIn)] : wordsIn(node.body))];
-}
-
 function readParsed(
-  asWritten: Plain, ast: ShellNode, text: string, cwd: string | undefined, values: ReadonlyMap<string, string>, depth: number, room: Reading['room'],
+  asWritten: Plain, { ast, text, comments }: { readonly ast: ShellNode; readonly text: string; readonly comments: readonly Comment[] },
+  cwd: string | undefined, values: ReadonlyMap<string, string>, depth: number, room: Reading['room'],
 ): Plain {
+  let isTaken: ((name: string) => boolean) | undefined;
   const words = { text, named: new Map<string, number>() };
   const r: Reading = {
     ...words,
@@ -170,9 +169,12 @@ function readParsed(
     cwd: timesNamed('PWD', words) === 0 ? cwd : undefined,
     asWritten: false,
     room,
+    isTaken: (name) => (isTaken ??= takenNames(ast, text))(name),
   };
+  if (NAMES_ITSELF_RE.test(text) && r.isTaken(ITSELF)) return asWritten;
   readNode(ast, r, false);
   const edits = [
+    ...comments.map(({ at, end }) => ({ at, raw: text.slice(at, end), put: '' })),
     ...Array.from(r.edits, ([word, put]) => ({ at: word.at ?? -1, raw: word.raw, put })),
     ...r.bodies.map(({ at, raw }) => ({ at, raw, put: 'x\n' })),
   ].sort((a, b) => a.at - b.at);
@@ -211,6 +213,9 @@ function scoped(r: Reading, read: () => void): void {
   r.values = before;
 }
 
+/** What these are given is read here. A function of that name can do something else with it. */
+const READ_BY_NAME_RE = /^(?:git|gh|glab|bun|npx|bunx|pytest|vitest|jest|mocha|[ef]?grep|rg|ag|echo|printf|cat|xargs|cd|pushd|popd|export|env|source|\.|read|date|pwd|seq|find|fd|ls|sort|uniq|head|tail|column|cut|less|more|nl|tee|tr|wc)$/;
+
 /** `piped`: what the command prints goes to another program. */
 function readNode(node: ShellNode, r: Reading, piped: boolean): void {
   if (node.kind === 'command') {
@@ -236,9 +241,10 @@ function readNode(node: ShellNode, r: Reading, piped: boolean): void {
       readNode(part, r, goesOn);
     }));
   } else if (node.kind === 'compound') {
-    if (node.keyword === 'function') r.asWritten = true;
+    const { name } = node;
+    if (node.keyword === 'function' && (name === undefined || READ_BY_NAME_RE.test(name))) r.asWritten = true;
     if (/\b(?:cd|pushd|popd)\b/.test(r.text)) r.cwd = undefined;
-    const goesOn = piped || node.redirects.length > 0;
+    const goesOn = piped || node.redirects.length > 0 || (node.keyword === 'function' && r.isTaken(name ?? ''));
     scoped(r, () => {
       if (node.keyword === 'for') readLoopHeader(node.headerWords ?? [], r);
       for (const part of node.body) scoped(r, () => readNode(part, r, goesOn));
@@ -384,9 +390,38 @@ function readArguments(node: CommandNode, words: readonly ShellWord[], r: Readin
   }
   if (piped || !printsOnlyText(node, r)) return;
   if (program === 'echo' || (program === 'printf' && raw(1) !== '-v')) {
-    for (const word of words.slice(1)) if (!parseShellWord(now(word, r)).built) put(word, 'x', r);
+    for (const word of words.slice(1)) put(word, parseShellWord(now(word, r)).built ? withoutText(now(word, r)) : 'x', r);
   }
   setBodyAside(node, words, r);
+}
+
+/** A text in double quotes with its variables and commands, and `x` for all else in it. */
+function withoutText(raw: string): string {
+  if (!/^"[^]*"$/.test(raw) || raw.includes('`') || raw.includes('$[')) return raw;
+  let out = '"';
+  for (let at = 1; at < raw.length - 1;) {
+    if (raw[at] === '\\') {
+      at += 2;
+    } else if (raw[at] === '"') {
+      return raw;
+    } else if (raw[at] === '$' && raw[at + 1] === '(') {
+      const close = findDollarParenClose(raw, at + 1);
+      if (close < 0) return raw;
+      out += raw.slice(at, close + 1);
+      at = close + 1;
+      continue;
+    } else if (raw[at] === '$') {
+      const [name] = /^\$(?:\{[\w@*#?!-]+\}|\w+|[@*#?!-])/.exec(raw.slice(at, at + 200)) ?? [];
+      if (name === undefined) return raw;
+      out += name;
+      at += name.length;
+      continue;
+    } else {
+      at += 1;
+    }
+    if (!out.endsWith('x ')) out += 'x ';
+  }
+  return `${out.trimEnd()}"`;
 }
 
 /** Put `x` for the value of each option that `takes` accepts: `-m text`, `--message=text`. */
@@ -469,18 +504,21 @@ function printsOnlyText(node: CommandNode, r: Reading): boolean {
   });
 }
 
-/** Put `x` for a here-document that is a message, or that `cat` only shows or writes to a file. */
+/** Put `x` for a here-document or a `<<<` text that is a message, or that `cat` only shows or writes to a file. */
 function setBodyAside(node: CommandNode, words: readonly ShellWord[], r: Reading): void {
-  const target = node.redirects.find(({ operator }) => /<<-?$/.test(operator))?.target;
+  const { operator, target } = node.redirects.find((redirect) => redirect.operator.includes('<<')) ?? {};
+  const isWord = operator?.endsWith('<<<');
   const body = target?.quotedHeredocBodies?.[0] ?? target?.heredocBodies?.[0];
-  if (target?.at === undefined || body === undefined || (!target.quotedHeredocBodies && /\$\(|`/.test(body))) return;
+  if (!target || (!isWord && (target.at === undefined || body === undefined || (!target.quotedHeredocBodies && /\$\(|`/.test(body))))) return;
   const texts = words.map((word) => now(word, r));
   const takesText = texts[0] === 'cat'
     ? texts.length === 1
     : /^(?:git|gh|glab)$/.test(texts[0] ?? '')
       && texts.some((text, i) => /^(?:-F|--(?:file|body-file|notes-file)=)-$/.test(text)
         || (/^(?:-F|--(?:file|body-file|notes-file))$/.test(text) && texts[i + 1] === '-'));
-  if (takesText) r.bodies.push({ at: r.text.indexOf(`\n${body}`, target.at) + 1, raw: body });
+  if (!takesText) return;
+  if (isWord) setAside(target, r);
+  else r.bodies.push({ at: r.text.indexOf(`\n${body}`, target.at) + 1, raw: body! });
 }
 
 /** Whether a pipe hands on names of files in this project, as git, `find` and the search programs list them. */

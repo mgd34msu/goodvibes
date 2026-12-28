@@ -1149,6 +1149,8 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   private readonly outsideAnswers = new Map<string, OutsideAnswer>();
   /** Hears when `outsideKey` would say something else of a key than it did, and whether that is because the key was given. */
   onOutsideKey: ((isGiven: boolean) => void) | undefined;
+  /** Hears that somebody waits for a password manager (`by`), and gives what is called once that one has answered. */
+  onAwaiting: ((by: string) => (() => void) | undefined) | undefined;
   /** Hears when a name comes to those that are stored or goes from them. Another value under the same name changes nothing in the list. */
   onListChanged: (() => void) | undefined;
   private readonly externalRefCacheTtlMs: number;
@@ -1690,6 +1692,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     this.inFlightExternalRefs.clear();
     this.outsideAnswers.clear();
     this.onOutsideKey = undefined;
+    this.onAwaiting = undefined;
   }
 
   private isKeychainUsable(): boolean {
@@ -2964,6 +2967,21 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     return this.dereferenceExternalRefSync(this.get(refOrEnvKey), false, 1, new Set([trimmedInput]));
   }
 
+  /** For somebody who waits for the answer. */
+  private async awaitExternalRef(
+    scheme: string,
+    ref: string,
+    resolver: ExternalSecretRefResolver,
+    options?: ResolveRefAsyncOptions,
+  ): Promise<string | undefined> {
+    const answered = this.onAwaiting?.(managerOf(scheme));
+    try {
+      return await this.resolveExternalRefWithCache(scheme, ref, resolver, options);
+    } finally {
+      answered?.();
+    }
+  }
+
   private async resolveExternalRefWithCache(
     scheme: string,
     ref: string,
@@ -3146,7 +3164,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       }
       return value;
     }
-    return this.resolveExternalRefWithCache(scheme, trimmed, resolver, options);
+    return this.awaitExternalRef(scheme, trimmed, resolver, options);
   }
 
   /**
@@ -3313,7 +3331,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       }
       const externalResolver = this.externalRefResolvers.get(scheme);
       if (!externalResolver) return undefined;
-      return this.resolveExternalRefWithCache(scheme, trimmedInput, externalResolver, options);
+      return this.awaitExternalRef(scheme, trimmedInput, externalResolver, options);
     }
     const envVal = Object.hasOwn(env, refOrEnvKey) ? env[refOrEnvKey] : undefined;
     const envRaw = typeof envVal === 'string' ? envVal.trim() : '';

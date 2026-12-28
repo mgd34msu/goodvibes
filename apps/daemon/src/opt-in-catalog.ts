@@ -26,7 +26,7 @@ import {
 import { BOARD_WITHOUT_PROJECT } from '@goodvibes/contracts/board';
 import { GitHubForgeService } from '@goodvibes/forge-github';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
-import type { ReadApart } from '@goodvibes/kernel';
+import { noteAwaited, type ReadApart } from '@goodvibes/kernel';
 import type { BrowserController, SavedTexts } from '@goodvibes/mod-browser';
 import type { ChannelInboundMessage, ChannelManager } from '@goodvibes/mod-channels';
 import type { ForgejoService } from '@goodvibes/forge-forgejo';
@@ -1815,7 +1815,20 @@ export function createDefaultOptInCatalog(deps: {
       return {
         manifest: inner.manifest,
         setup: async (ctx: ModuleContext) => {
-          await inner.setup(ctx);
+          await inner.setup({
+            ...ctx,
+            registerRpc: (reg) => ctx.registerRpc({
+              ...reg,
+              handler: async (input, call) => {
+                const answered = noteAwaited('1Password has not answered yet. Unlock it if it is locked.');
+                try {
+                  return await reg.handler(input, call);
+                } finally {
+                  answered?.();
+                }
+              },
+            }),
+          });
           void Promise.resolve(deps.secretsStore?.warmExternalRefsAsync?.(undefined, process.env)).catch(() => {}).then(() => {
             deps.onOnePasswordReady?.();
           });

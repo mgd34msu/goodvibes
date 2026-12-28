@@ -61,34 +61,46 @@ const NAMES: readonly (readonly [string, string])[] = [
   ['workflows.', 'workflow'],
 ];
 
-/** All calls for the same thing. */
+/** All calls for the same thing, or all that wait until the person has done the same. */
 export interface WaitingWork {
+  /** What is worked on, or all of it with commas in between. */
   readonly name: string;
   readonly since: number;
   /** Whether the work can be stopped. Otherwise only the waiting for it can end. */
   readonly canStop: boolean;
   readonly callIds: readonly string[];
+  /** What the person has to do so that it goes on, as a sentence. */
+  readonly awaits?: string | undefined;
 }
 
 export function waitingWork(calls: readonly WaitingCall[] = []): readonly WaitingWork[] {
-  const byName = new Map<string, WaitingWork>();
-  for (const { method, since, canStop, callId } of calls) {
+  const work = new Map<string, WaitingWork & { readonly names: readonly string[] }>();
+  for (const { method, since, canStop, callId, awaits } of calls) {
     const name = NAMES.find(([start]) => method.startsWith(start))?.[1] ?? '';
-    const known = byName.get(name);
-    byName.set(name, {
-      name,
+    const key = awaits ?? `\0${name}`;
+    const known = work.get(key);
+    const names = [...new Set([...(known?.names ?? []), ...(name ? [name] : [])])];
+    work.set(key, {
+      names,
+      name: names.join(', '),
       since: Math.min(since, known?.since ?? since),
       canStop: canStop && known?.canStop !== false,
       callIds: [...(known?.callIds ?? []), callId],
+      awaits,
     });
   }
-  return [...byName.values()];
+  return [...work.values()];
 }
 
-export function waitingLine({ name, since }: WaitingWork, connection: ClientRuntimeState['connection'], now = Date.now()): string {
-  const state = connection === 'connected' ? 'Still working' : 'No connection, waiting for the answer';
-  return `${state}${name && `: ${name}`} · ${formatRunning(now - since)}`;
+/** How it stands with it. Without a connection it isn't known what it waits for. */
+export function waitingState({ name, awaits }: WaitingWork, connection: ClientRuntimeState['connection']): string {
+  if (connection !== 'connected') return `No connection, waiting for the answer${name && `: ${name}`}`;
+  if (awaits === undefined) return `Still working${name && `: ${name}`}`;
+  return awaits.startsWith(name) ? awaits : `${awaits} Needed for: ${name}`;
 }
+
+export const waitingLine = (work: WaitingWork, connection: ClientRuntimeState['connection'], now = Date.now()): string =>
+  `${waitingState(work, connection)} · ${formatRunning(now - work.since)}`;
 
 /** GoodVibes was told to end, and still works until something is over. */
 export const endingLine = ({ endsAfter }: Pick<ClientRuntimeState, 'endsAfter'>): string | undefined => endsAfter && `GoodVibes is ending. ${endsAfter}`;

@@ -120,7 +120,7 @@ A message that a channel did not take is kept, with the reason. Both apps list t
 | `mod-peer-links` | `@goodvibes/mod-peer-links` | Links between your machines, each with an upper permission level for the sessions started or handed over through it |
 | `mod-cluster` | `@goodvibes/mod-cluster` | Multi-machine daemon mesh, group crypto, leader election, CRDT authority replication, and capability job dispatch |
 | `mod-power` | `@goodvibes/mod-power` | OS sleep inhibition and battery/AC awareness |
-| `secrets-1password` | `@goodvibes/secrets-1password` | 1Password CLI (`op`) external secret reference resolver (`op://`) |
+| `secrets-1password` | `@goodvibes/secrets-1password` | 1Password CLI (`op`) external secret reference resolver (`op://`). While 1Password has not given a key yet, whatever needs it says so, and goes on by itself once you unlock it. |
 
 ---
 

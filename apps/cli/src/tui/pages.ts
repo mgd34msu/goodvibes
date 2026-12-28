@@ -460,6 +460,7 @@ export interface Field {
 /** What such a screen has in common with the others: only its pages and where it leads back to are its own. */
 export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<Page, unknown>> implements PagesModal {
   readonly kind = 'pages';
+  private readonly openedAt = Date.now();
 
   constructor(tui: TuiSessionState, renderNow: () => void, first: Page) {
     super(tui, renderNow, { path: [{ page: first, selectedIndex: 0 }], selectedIndex: 0, search: '' });
@@ -571,7 +572,13 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   }
 
   onScreen(): PagesOnScreen {
-    return pagesOnScreen(this.screen, this.view(this.page));
+    return pagesOnScreen(this.screen, this.sayingAwaited(this.view(this.page)));
+  }
+
+  /** What has not come yet may wait for the person, such as for 1Password to be unlocked. That says more than that it is loading. */
+  private sayingAwaited(view: View<unknown>): View<unknown> {
+    const awaits = this.client.getState().waitingCalls?.find((call) => call.awaits !== undefined && call.since >= this.openedAt)?.awaits;
+    return awaits === undefined ? view : { ...view, lines: view.lines.map((line) => (line.text === 'Loading…' ? { ...line, text: awaits } : line)) };
   }
 
   press(ev: ModalKeyEvent, nav: ModalNav): void {

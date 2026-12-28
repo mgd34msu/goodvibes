@@ -9,6 +9,7 @@ import {
   DriverIdSchema,
   firstChars,
   isSwitchOn,
+  keyHoldReason,
   LOOK_FOR_UPDATES,
   MAY_ONLY,
   notAllowed,
@@ -35,6 +36,7 @@ import {
   EventSink,
   KernelWsHub,
   ModuleRegistry,
+  noteAwaited,
   SessionEngine,
   sweepStaleWebSocketOutboxes,
   whyItWaits,
@@ -1381,6 +1383,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isOneGiven ||= isGiven;
       outsideKeys.changed();
     };
+    secrets.onAwaiting = (by) => noteAwaited(keyHoldReason({ why: 'awaited', by }));
     const connections = nativeDriver && new Connections({
       path: join(dataDir, 'providers.json'),
       secrets,

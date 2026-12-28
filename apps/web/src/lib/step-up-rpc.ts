@@ -63,6 +63,7 @@ export interface StepUpClientCallOptions {
   readonly stepUpAssertion?: string | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly isShown?: boolean | undefined;
+  readonly onAwaited?: ((awaits: string | undefined) => void) | undefined;
 }
 
 export type StepUpRpcClient = Pick<GoodVibesClient, 'call'> & {
@@ -81,6 +82,7 @@ export interface CallRpcWithStepUpOptions {
   readonly signal?: AbortSignal | undefined;
   readonly isShown?: boolean | undefined;
   readonly onRunning?: (() => void) | undefined;
+  readonly onAwaited?: ((awaits: string | undefined) => void) | undefined;
 }
 
 export type StepUpAssertionPayload = string | WebAuthnStepUpAssertionPayload;
@@ -426,6 +428,7 @@ export async function callRpcWithStepUp<TResult = unknown>(
     ...(options?.signal ? { signal: options.signal } : {}),
     ...(options?.isShown ? { isShown: true } : {}),
     ...(options?.onRunning ? { onRunning: options.onRunning } : {}),
+    ...(options?.onAwaited ? { onAwaited: options.onAwaited } : {}),
   };
   if (!stepUpAssertion) {
     return Object.keys(callOptions).length > 0
@@ -517,6 +520,7 @@ export function createStepUpAwareClientProxy(
       ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
       ...(optsObj?.signal ? { signal: optsObj.signal } : {}),
       ...(optsObj?.isShown ? { isShown: true } : {}),
+      ...(optsObj?.onAwaited ? { onAwaited: optsObj.onAwaited } : {}),
     };
     const existingAssertion = typeof optsObj?.stepUpAssertion === 'string' && optsObj.stepUpAssertion.trim().length > 0
       ? optsObj.stepUpAssertion.trim()

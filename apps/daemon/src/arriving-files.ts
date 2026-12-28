@@ -7,13 +7,14 @@ import { createReadStream } from 'node:fs';
 import { appendFile, mkdir, open, readdir, realpath, rm, stat, statfs } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MAX_ATTACHMENT_BYTES, noRoomFor, standsInMessage, type AttachmentRecord } from '@goodvibes/contracts';
+import { STREAM_FILES_CHARS } from '@goodvibes/contracts/rpc-parts';
 import { mediaTypeOf } from '@goodvibes/documents/picture-types';
 import { unfinishedPath } from '@goodvibes/documents/whole-files';
 import { freeSpaceIn } from '@goodvibes/sandbox';
 import { beginningOfFile, bytesOfFile, type KeptFile } from '@goodvibes/tools-core';
 import { attachmentFilesDir, isPictureOrPdf, placeForCommands } from './attachment-files.ts';
 import { withKeyedLock } from './auth-principals.ts';
-import { heldFilePath, keepWholeFile, seenFilePath } from './seen-files.ts';
+import { base64Chars, heldFilePath, keepWholeFile, seenFilePath } from './seen-files.ts';
 
 const PREFIX = 'arriving-';
 /** A file whose rest has not come for so long is given up. Its sender begins anew. */
@@ -156,28 +157,33 @@ export async function attachFromDisk(
   path: string,
   others: readonly AttachmentRecord[],
 ): Promise<AttachmentRecord> {
-  if (standsInMessage(file.sizeBytes, others)) {
+  const isInMessage = standsInMessage(file.sizeBytes, others);
+  if (isInMessage && charsOf(others) + base64Chars(file.sizeBytes) <= STREAM_FILES_CHARS) {
     const bytes = await bytesOfFile(path, 0, file.sizeBytes);
     return { ...file, sizeBytes: bytes.length, dataBase64: bytes.toString('base64') };
   }
   const { path: loose, storedAs, sizeBytes } = await writeLoose(dataDir, file.name, piecesOfFile(path), file.sizeBytes);
   keepWholeFile(dataDir, sessionId, loose, storedAs);
-  return { ...file, sizeBytes, storedAs };
+  return { ...file, sizeBytes, storedAs, ...(isInMessage ? { keptBeside: true } : {}) };
+}
+
+const charsOf = (files: readonly AttachmentRecord[]): number => files.reduce((sum, { dataBase64 = '' }) => sum + dataBase64.length, 0);
+
+function* piecesOf(bytes: Uint8Array): Generator<Uint8Array> {
+  for (let at = 0; at < bytes.length; at += PIECE_BYTES) yield bytes.subarray(at, at + PIECE_BYTES);
 }
 
 /** Keeps what a tool brought with the session, a large file as one that a message names. */
 export async function keepToolFile(dataDir: string, sessionId: string, name: string, bytes: Buffer): Promise<KeptFile> {
   if (bytes.length <= MAX_ATTACHMENT_BYTES) return { path: await placeForCommands(dataDir, sessionId, name, bytes) };
-  const pieces = function* (): Generator<Uint8Array> {
-    for (let at = 0; at < bytes.length; at += PIECE_BYTES) yield bytes.subarray(at, at + PIECE_BYTES);
-  };
-  const { path: loose, storedAs } = await writeLoose(dataDir, name, pieces(), bytes.length);
+  const { path: loose, storedAs } = await writeLoose(dataDir, name, piecesOf(bytes), bytes.length);
   keepWholeFile(dataDir, sessionId, loose, storedAs);
   return { path: await placeForCommands(dataDir, sessionId, name, { storedAs }), storedAs };
 }
 
 /**
- * The files of a message as they are kept: with the size and the kind that those really have which came in pieces.
+ * The files of a message as they are kept: with the size and the kind that those really have which came in pieces, and
+ * beside the message what would make it large. A message is written several times, and everybody waits for each of them.
  * @param isFromAnywhere whether a file may be one that only another session has, as when a message is sent again in a branch
  */
 export async function storedFiles(
@@ -186,12 +192,26 @@ export async function storedFiles(
   files: readonly AttachmentRecord[] | undefined,
   isFromAnywhere: boolean,
 ): Promise<AttachmentRecord[] | undefined> {
-  return files && Promise.all(files.map(async (file) => {
-    if (file.storedAs === undefined) return file;
+  let left = STREAM_FILES_CHARS;
+  return files && Promise.all(files.map(async ({ keptBeside, ...file }) => {
+    if (file.storedAs === undefined) {
+      const { dataBase64, ...about } = file;
+      if (dataBase64 === undefined) return file;
+      if (dataBase64.length <= left) {
+        left -= dataBase64.length;
+        return file;
+      }
+      const bytes = Buffer.from(dataBase64, 'base64');
+      const { path: loose, storedAs } = await writeLoose(dataDir, file.name, piecesOf(bytes), bytes.length);
+      keepWholeFile(dataDir, sessionId, loose, storedAs);
+      return { ...about, storedAs, keptBeside: true };
+    }
     const path = (isFromAnywhere ? heldFilePath : seenFilePath)(dataDir, sessionId, file.storedAs);
     if (path === undefined) throw new Error(`"${file.name}" is not here any more. Attach it once more.`);
     const { dataBase64: _none, ...rest } = file;
     const { head, sizeBytes } = beginningOfFile(await realpath(path));
+    // From an earlier message that is sent again
+    if (keptBeside && sizeBytes <= MAX_ATTACHMENT_BYTES) return { ...rest, keptBeside };
     const kind = mediaTypeOf(head) ?? (/\.pdf$/i.test(file.name) && head.includes('%PDF-') ? 'application/pdf' : undefined);
     return { ...rest, sizeBytes, mimeType: kind ?? (isPictureOrPdf(file) ? 'application/octet-stream' : file.mimeType) };
   }));

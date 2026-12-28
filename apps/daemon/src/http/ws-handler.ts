@@ -47,6 +47,7 @@ import {
   createPreviewTunnelSession,
   hasPreviewTunnelScope,
 } from '../preview-tunnel.ts';
+import { eventWithContents } from '../seen-files.ts';
 import { TextsOnce } from '../texts-once.ts';
 import { createWsRevalidationCache } from '../ws-auth-cache.ts';
 import { HeldNotes, type Note } from './held-notes.ts';
@@ -488,6 +489,7 @@ export function createBunWebsocketHandler(
           outbox.goByReads();
         },
         loadsFilesLater: ws.data.loadsFilesLater,
+        withContents: (envelope, room) => eventWithContents(daemon.dataDir, envelope, room),
         keepsTexts: ws.data.wantsTextsOnce,
         ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
         ...(principal.sessionId ? { sessionId: principal.sessionId } : {}),

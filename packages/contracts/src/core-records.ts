@@ -62,7 +62,9 @@ export const AttachmentRecordSchema = z.object({
    * the service keeps it with the session's files.
    */
   storedAs: z.string().regex(/^[0-9a-f]{64}$/).optional(),
-  path: z.string().max(4096).optional(),
+  /** For everybody else the file stands in the message (`dataBase64`): only the service keeps it beside that, under `storedAs`. */
+  keptBeside: z.boolean().optional(),
+  path:z.string().max(4096).optional(),
   /** A file with the text of an Office document. */
   textPath: z.string().max(4096).optional(),
   /** The attached file itself, when `path` is a picture made of it. */

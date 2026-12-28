@@ -83,7 +83,7 @@ function withFilesInside(node: OlderNode, contents: ReadonlyMap<string, string>)
   const inside = <T extends Pick<MessageRecord, 'attachments'>>(message: T): T => (message.attachments
     ? {
         ...message,
-        attachments: message.attachments.flatMap(({ storedAs, ...file }) => {
+        attachments: message.attachments.flatMap(({ storedAs, keptBeside: _own, ...file }) => {
           if (storedAs === undefined) return [file];
           const dataBase64 = contents.get(storedAs);
           return dataBase64 === undefined ? [] : [{ ...file, dataBase64 }];

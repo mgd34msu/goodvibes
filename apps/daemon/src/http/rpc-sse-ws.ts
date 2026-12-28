@@ -64,6 +64,7 @@ import { CleanedReplies } from '../cleaned-replies.ts';
 import type { DaemonContext } from '../daemon-context.ts';
 import { MCP_RESTART_WAIT_MS } from '../mcp-manager.ts';
 import { tellingQuestions } from '../questions-of-work.ts';
+import { eventWithContents } from '../seen-files.ts';
 import { TextsOnce } from '../texts-once.ts';
 import { HeldNotes, type Note } from './held-notes.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
@@ -901,7 +902,9 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             for (const one of envelopes) {
               const { seq } = one;
               const envelope = textsOnce?.inPlaceOf(one) ?? one;
-              const data = eventJson(filesLater ? eventWithFilesUpTo(envelope, STREAM_FILES_CHARS) : envelope);
+              const data = eventJson(filesLater
+                ? eventWithFilesUpTo(eventWithContents(dataDir, envelope, STREAM_FILES_CHARS), STREAM_FILES_CHARS)
+                : eventWithContents(dataDir, envelope));
               const head = `event: event\n${seq > 0 ? `id: ${seq}\n` : ''}data: `;
               if (isOlderClient && seq > 0 && isLongerThan(data, OLDER_CLIENT_LINE_CHARS)) {
                 // It starts over behind the event, and loads the conversation it shows anew

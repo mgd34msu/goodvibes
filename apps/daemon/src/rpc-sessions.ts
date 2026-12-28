@@ -34,6 +34,7 @@ import {
   withFilesUpTo,
   withValue,
   type AttachmentRecord,
+  type HasFiles,
   type CheckpointRecord,
   type DriverId,
   type ModuleContext,
@@ -116,7 +117,7 @@ import { goneChats } from './gone-chats.ts';
 import { applyArrivedSecurity } from './handoff-security.ts';
 import { withMentionedFiles, type MentionedFilesOptions, type MessageToSend } from './mentioned-files.ts';
 import { isEditInSummary, storedConversation, withFileTexts } from './model-conversation.ts';
-import { linkSeenFiles } from './seen-files.ts';
+import { linkSeenFiles, withContent, withContents } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './other-computer.ts';
@@ -199,8 +200,22 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     assertPrincipalCanAccessSession(caller, sink.getSession(sessionId));
   };
 
+  /** Messages with the contents of their files that the client wants with them: without a wish, of all. */
+  const withFiles = async <T extends HasFiles>(
+    sessionId: string,
+    messages: readonly T[],
+    { filesLater, filesUpTo = filesLater ? STREAM_FILES_CHARS : undefined }: { readonly filesLater?: boolean | undefined; readonly filesUpTo?: number | undefined },
+  ): Promise<T[]> => {
+    const shown: T[] = [];
+    for (const message of messages) {
+      const whole = await withContents(dataDir, sessionId, message, filesUpTo);
+      shown.push(filesUpTo === undefined ? whole : withFilesUpTo(whole, filesUpTo));
+    }
+    return shown;
+  };
+
   /** How much a model of GoodVibes' own agent takes, in tokens. */
-  const windowOf = (model: string | undefined): number | undefined => nativeDriver?.contextWindows.resolve(model ?? 'default').tokens;
+  const windowOf =(model: string | undefined): number | undefined => nativeDriver?.contextWindows.resolve(model ?? 'default').tokens;
 
   /** What the user writes, with the files that it names with an `@`. Those who don't have the folder themselves get nothing out of it. */
   const withFilesNamed = async (session: SessionRecord, content: string, attachments: readonly AttachmentRecord[] = []): Promise<MessageToSend> => {
@@ -909,7 +924,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
-      const room = p.filesUpTo ?? (p.filesLater ? STREAM_FILES_CHARS : Infinity);
       const detail = await sink.getSessionDetailAsync(
         p.sessionId,
         p.maxChars !== undefined ? { maxChars: p.maxChars, before: p.before } : undefined,
@@ -927,8 +941,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const shown = await doInSteps(sanitizeSessionDetailForPrincipal(
         {
           ...detail,
-          messages: detail.messages.map((message) => withFilesUpTo(message, room)),
-          queued: detail.queued.map((item) => withFilesUpTo(item, room)),
+          messages: await withFiles(p.sessionId, detail.messages, p),
+          queued: await withFiles(p.sessionId, detail.queued, p),
           ...(suggestion ? { suggestion } : {}),
           ...(activity ? { activity } : {}),
           ...(wait ? {
@@ -983,7 +997,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertSessionScope(p.sessionId);
       const message = sink.getMessage(p.messageId);
       if (message?.sessionId !== p.sessionId) throw new Error(`This session has no such message: ${p.messageId}`);
-      const reply = { cursor: sink.getCurrentSeq(), message: withFilesUpTo(message, p.filesUpTo ?? (p.filesLater ? STREAM_FILES_CHARS : Infinity)) };
+      const cursor = sink.getCurrentSeq();
+      const [whole = message] = await withFiles(p.sessionId, [message], p);
+      const reply = { cursor, message: whole };
       const shown = await doInSteps(sanitizeReplyForPrincipal(reply, requestPrincipalStorage.getStore(), buildExportRedactionContext()));
       return p.held ? withoutHeld(shown, p.held) : shown;
     },
@@ -1014,7 +1030,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const file = message?.sessionId === p.sessionId ? message.attachments?.find((a) => a.id === p.fileId) : undefined;
       if (file === undefined || (file.dataBase64 === undefined && file.storedAs === undefined)) throw new Error(`This message has no such file: ${p.fileId}`);
       // As it is, for everybody: a file with something cut out of its bytes is broken.
-      return file.dataBase64 === undefined ? readPiece(dataDir, p.sessionId, file, p.offset ?? 0) : { dataBase64: file.dataBase64 };
+      const { dataBase64 } = p.offset ? file : await withContent(dataDir, p.sessionId, file);
+      return dataBase64 === undefined ? readPiece(dataDir, p.sessionId, file, p.offset ?? 0) : { dataBase64 };
     },
   });
 

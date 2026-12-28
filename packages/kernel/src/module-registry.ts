@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { ZodIssue } from 'zod';
 import type {
   CallFate,
   ChangingList,
@@ -80,6 +81,13 @@ const IDEMPOTENCY_SENSITIVE_VALUE_RE =
   /\bgv(?:dev|cont|pair|tok|sess)?_[A-Za-z0-9_-]{8,}|"(?:token|accessToken|refreshToken|deviceToken|companionToken|continuationToken|sessionToken|pairingCode|oneTimeCode|code|secret|password|apiKey|privateKey|authorization|cookie|credential|credentials)"\s*:/i;
 
 const MAX_IDEMPOTENCY_RESPONSE_BYTES = 64 * 1024;
+
+/** What is wrong with a call, for the person who filled in the fields. */
+const problemsIn = (issues: readonly ZodIssue[]): string => issues.map((issue) => {
+  const name = issue.path.join('.') || 'root';
+  const isTooLong = issue.code === 'too_big' && issue.type === 'string' && issue.message.startsWith('String must');
+  return isTooLong ? `"${name}" can have ${issue.maximum} characters at most` : `${name}: ${issue.message}`;
+}).join('; ');
 
 /** Whether a call with a key is done only once. The others take in or give out secrets, and nothing is kept of them. */
 function isDoneOncePerKey(method: string): boolean {
@@ -948,7 +956,7 @@ export class ModuleRegistry {
       return {
         ok: false,
         code: 'INVALID_PARAMS',
-        message: parsed.error.issues.map((i) => `${i.path.join('.') || 'root'}: ${i.message}`).join('; '),
+        message: problemsIn(parsed.error.issues),
         status: 400,
       };
     }

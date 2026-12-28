@@ -27,7 +27,7 @@ import {
   pathsOfProfile,
   pathEntryLstat,
   remembered,
-  resolveRealOrParent,
+  realPlaceOf,
   SEATBELT_ALLOWED_HOME_TOOLCHAINS,
 } from './paths.ts';
 import { serviceName } from './process-start.ts';
@@ -311,7 +311,7 @@ export function buildSeatbeltRules(
   const cwdVariants = [...new Set([...macPathVariants(lexicalCwd), ...macPathVariants(realCwd)])];
   const lexicalHome = homeDir ? resolve(homeDir) : '';
   // The same places come up again and again below.
-  const realOf = remembering(new Map(), (path) => resolveRealOrParent(path));
+  const realOf = remembering(new Map(), (path) => realPlaceOf(path));
   const knownOnDisk = new Map<string, string>();
   const realHome = homeDir ? realOf(homeDir) : '';
   const homeRoots = [...new Set([lexicalHome, realHome].filter(Boolean))];

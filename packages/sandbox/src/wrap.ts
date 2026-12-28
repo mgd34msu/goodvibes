@@ -58,8 +58,8 @@ import {
   pathsOfProfile,
   remembered,
   rememberedEntries,
+  realPlaceOf,
   rememberedRealPaths,
-  resolveRealOrParent as readRealPath,
 } from './paths.ts';
 import { doAtOnce, doInSteps, type Steps } from './pace.ts';
 import { withNamedGits } from './git-command.ts';
@@ -331,7 +331,7 @@ function wrapCommand(
   const seatbelt = !bwrap && wantSandbox ? detectSeatbeltPath() : null;
   const landlock = !bwrap && !seatbelt && wantSandbox ? detectLandlockBackend() : null;
   const landlockHelper = landlock ? detectLandlockHelper(landlock.abiVersion) : null;
-  const ownProgram = options.isOwnBun && IS_COMPILED ? readRealPath(process.execPath) : undefined;
+  const ownProgram = options.isOwnBun && IS_COMPILED ? realPlaceOf(process.execPath) : undefined;
   const onHost = options.isOwnBun ? throughOwnBun(argv, process.execPath) : [...argv];
 
   if (needsBoundary && !bwrap && !seatbelt && !landlock) {
@@ -355,7 +355,7 @@ function wrapCommand(
     carryOverNewFiles();
     // The same paths are asked for again and again while one command is prepared.
     const pathEntryLstat = rememberedEntries();
-    const resolveRealOrParent = seatbelt ? remembered(readRealPath) : rememberedRealPaths(pathEntryLstat);
+    const resolveRealOrParent = seatbelt ? remembered(realPlaceOf) : rememberedRealPaths(pathEntryLstat);
     const realCwd = assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
     if (options.isCheckedCwd && realCwd !== options.cwd) throw leadsElsewhere(options.cwd);
     assertLeadsWhereAdded(options.cwd, realCwd, true);

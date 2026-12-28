@@ -291,7 +291,7 @@ describe('ssh live policy and context', () => {
     // 3. Mid-session `/rules add deny ssh.exec` blocks all subsequent `!!cmd` immediately
     stdinStream.write('/rules add deny ssh.exec\n');
     await waitForPromptCount(5);
-    expect(stripAnsi(stdoutBuf)).toContain('ssh.exec is denied in this folder from now on.');
+    expect(stripAnsi(stdoutBuf)).toMatch(/ssh\.exec is denied in the project \S+ from now on\./);
 
     const outBeforeRuleDeny = stdoutBuf.length;
     const errBeforeRuleDeny = stderrBuf.length;

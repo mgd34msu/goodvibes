@@ -3,6 +3,7 @@ import { Activity, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, Refresh
 import {
   listNotices,
   programState,
+  projectPlace,
   ruleLine,
   SPEECH_WORDS,
   speechServiceName,
@@ -989,8 +990,8 @@ export function SettingsModal(props: {
                     <Field label="Tool">
                       <input {...AS_TYPED} className="gv-input" style={{ width: 130 }} placeholder="exec" value={ruleTool} onChange={(e) => setRuleTool(e.target.value)} />
                     </Field>
-                    <select aria-label="Where the rule counts" className="gv-select" value={ruleScope} onChange={(e) => setRuleScope(e.target.value as 'always' | 'workspace' | 'session')}>
-                      <option value="workspace">in this project</option>
+                    <select aria-label="Where the rule counts" className="gv-select" style={{ maxWidth: '100%' }} value={ruleScope} onChange={(e) => setRuleScope(e.target.value as 'always' | 'workspace' | 'session')}>
+                      <option value="workspace">{activeCwd === '.' ? 'in one project' : projectPlace(activeCwd, state)}</option>
                       <option value="always">everywhere</option>
                       <option value="session">in this chat</option>
                     </select>
@@ -1048,14 +1049,14 @@ export function SettingsModal(props: {
                     rules.map((r) => (
                       <div key={r.id} className="gv-row-between" data-row={r.id} style={{ fontSize: 12 }}>
                         <span style={LONG_TEXT}>
-                          {r.action === 'deny' ? 'Refuse' : 'Allow'} <code>{r.toolName}</code>: {ruleLine(r)}
+                          {r.action === 'deny' ? 'Refuse' : 'Allow'} <code>{r.toolName}</code>: {ruleLine(r, state)}
                         </span>
                         <button
                           type="button"
                           className="gv-btn gv-btn-danger"
                           onClick={() => setConfirmSecurityAction({
                             title: 'Remove this rule?',
-                            message: `${r.action === 'deny' ? 'Refuse' : 'Allow'} ${r.toolName}: ${ruleLine(r)}. Without the rule, the autonomy level decides.`,
+                            message: `${r.action === 'deny' ? 'Refuse' : 'Allow'} ${r.toolName}: ${ruleLine(r, state)}. Without the rule, the autonomy level decides.`,
                             confirmLabel: 'Remove the rule',
                             run: async () => {
                               const reqClient = client;

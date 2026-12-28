@@ -3,6 +3,7 @@ import { classifyTurnFailure } from '@goodvibes/client-runtime/turn-failure';
 import { failureInWords } from '@goodvibes/contracts';
 import { plainLines } from './ansi-sanitize.ts';
 import { stringToLine, type Line, type WayOn } from './cell-grid.ts';
+import { wrapLines } from './surface-kit.ts';
 import { ansiWrap, getThemeTokens, hexToFgSgr, type TuiThemePalette } from './themes.ts';
 import type { TranscriptRow } from './wrap-cache.ts';
 
@@ -40,14 +41,19 @@ function waysOn({ reason, isOfProgram, canRetry, isLimited }: FailedReply): Read
 
 export function failedReplyRows(reply: FailedReply, theme: TuiThemePalette, isPlain: boolean, cols: number): readonly TranscriptRow[] {
   const tokens = isPlain || !theme.accent ? undefined : getThemeTokens(theme);
-  const row = (text: string, way?: WayOn): Line => {
-    const line = stringToLine(`${INDENT}${text}`, { width: cols, chrome: true, padChrome: true });
-    if (line[0]) line[0].offers = { replyId: reply.id, way, reason: reply.reason };
-    return line;
-  };
   const faint = tokens ? hexToFgSgr(tokens.textFaint) : '';
   const link = tokens ? `${hexToFgSgr(tokens.info)}\x1b[4m` : '';
   const error = tokens ? hexToFgSgr(tokens.error, { bold: true }) : '';
+  /** Only its first row can be selected where a text takes several. */
+  const rowsOf = (text: string, way?: WayOn): Line[] => {
+    const mark = way ? '→ ' : '';
+    return wrapLines(text, Math.max(8, cols - INDENT.length - mark.length)).map((part, at) => {
+      const painted = way ? `${at === 0 ? ansiWrap(faint, '→') : ' '} ${ansiWrap(link, part)}` : ansiWrap(faint, part);
+      const line = stringToLine(`${INDENT}${painted}`, { width: cols, chrome: true, padChrome: true });
+      if (line[0]) line[0].offers = { replyId: reply.id, way: at === 0 ? way : undefined, reason: reply.reason };
+      return line;
+    });
+  };
   const ways = waysOn(reply);
   // What a program said last keeps its lines.
   const [reason = '', ...more] = plainLines(failureInWords(reply.reason)).filter((line) => line.trim());
@@ -55,8 +61,8 @@ export function failedReplyRows(reply: FailedReply, theme: TuiThemePalette, isPl
     '',
     `  ${ansiWrap(error, `✕ ${reason.trim()}`)}`,
     ...more.map((line) => `    ${ansiWrap(error, line)}`),
-    ...ways.map(([way, label]) => row(`${ansiWrap(faint, '→')} ${ansiWrap(link, label)}`, way)),
-    ...(ways.length > 0 ? [row(ansiWrap(faint, `Click ${ways.length > 1 ? 'one' : 'it'}, or press ${reply.key} and Enter`))] : []),
+    ...ways.flatMap(([way, label]) => rowsOf(label, way)),
+    ...(ways.length > 0 ? rowsOf(`Click ${ways.length > 1 ? 'one' : 'it'}, or press ${reply.key} and Enter`) : []),
     '',
   ];
 }

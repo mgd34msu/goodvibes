@@ -487,9 +487,9 @@ export function streamJsonLine(env: EventEnvelope, omitAccumulated: boolean): st
 }
 
 /** What became of a chat in which nothing goes on any more. Only a move to another computer closes one. */
-function endOfChat(event: EventEnvelope['event']): string | undefined {
-  if (event.type === 'session.deleted') return 'The chat was deleted';
-  return event.type === 'session.updated' && event.session.status === 'closed' ? 'The chat was moved to another computer' : undefined;
+function endOfChat(event: EventEnvelope['event']): 'was deleted' | 'was moved to another computer' | undefined {
+  if (event.type === 'session.deleted') return 'was deleted';
+  return event.type === 'session.updated' && event.session.status === 'closed' ? 'was moved to another computer' : undefined;
 }
 
 export function classifyTurnFailureStopReason(errorMessage: string): HeadlessStopReason {
@@ -1167,7 +1167,7 @@ export async function executeHeadlessRun(
           endCancelled('', 'The message was deleted while it waited, so the agent never got it.');
         } else {
           const end = endOfChat(env.event);
-          if (end) endCancelled('', `${end} before the message had its turn.`);
+          if (end) endCancelled('', `The chat ${end} before the message had its turn.`);
         }
         return;
       }
@@ -1192,7 +1192,7 @@ export async function executeHeadlessRun(
 
       const end = endOfChat(env.event);
       if (end) {
-        endCancelled(replySoFar(), `${end} before the answer was done.`);
+        endCancelled(replySoFar(), `The chat ${end} before the answer was done.`);
         return;
       }
 
@@ -1445,7 +1445,10 @@ export async function executeHeadlessRun(
         return;
       }
       if (!env.sessionId || !trackedChildSessions.has(env.sessionId)) return;
-      if (env.event.type === 'approval.requested' || env.event.type === 'approval.resolved') {
+      const end = endOfChat(env.event);
+      if (end) {
+        if (runningChildSessions.has(env.sessionId)) childEnded(env.sessionId, end);
+      } else if (env.event.type === 'approval.requested' || env.event.type === 'approval.resolved') {
         handleChildApprovalEvent(env);
       } else if (env.event.type === 'turn.usage') {
         const childTurnId = extractEventTurnId(env.event);
@@ -1469,8 +1472,6 @@ export async function executeHeadlessRun(
         if (!env.event.isSteered && !env.event.isPaused) childEnded(env.sessionId, 'was stopped');
       } else if (env.event.type === 'turn.failed') {
         childEnded(env.sessionId, `failed: ${env.event.error}`, true);
-      } else if (env.event.type === 'session.deleted') {
-        if (runningChildSessions.has(env.sessionId)) childEnded(env.sessionId, 'was deleted');
       } else if (env.event.type === 'session.updated') {
         trackedChildSessions.set(env.sessionId, env.event.session.title);
       }

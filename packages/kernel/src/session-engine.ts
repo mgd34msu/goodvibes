@@ -63,7 +63,7 @@ import {
 } from '@goodvibes/policy';
 import { readTurnContinuation, type CommitEntry, type CutOffTurn, type EventSink, type OutboxLine, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
 import { branchLeftOf } from './lost-parents.ts';
-import { copyContextEdits, copyTurns, keysOfTurns } from './model-conversation.ts';
+import { copyContextEdits, copyTurns, keysOfTurns, withNewName, type Renamed } from './model-conversation.ts';
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 import { GO_ON_AFTER_PAUSE, PausedTurns } from './paused-turns.ts';
 import { withNothingHidden, withUnseenNamed } from './shown-question.ts';
@@ -2511,6 +2511,8 @@ export class SessionEngine {
       readonly branchName?: string | undefined;
       /** Then there is no copy, and what was stored for it is deleted. */
       readonly stop?: AbortSignal | undefined;
+      /** Gives the copy what it has for itself, before it is there, and says what has another name in its texts because of that. */
+      readonly furnish?: ((sessionId: string) => Promise<Renamed | undefined>) | undefined;
     },
   ): Promise<SessionRecord> {
     const { sink } = this;
@@ -2565,18 +2567,21 @@ export class SessionEngine {
       const afterMessageId = note.afterMessageId && idMap.get(note.afterMessageId);
       return note.afterMessageId && !afterMessageId ? [] : [{ ...note, sessionId: forked.id, afterMessageId }];
     });
+    const renamed = copied.length > 0 ? await options?.furnish?.(forked.id) : undefined;
     await sink.chatChanges.during(forked.id, async () => {
-      await sink.chatChanges.store(forked.id, copied, (function* () {
-        yield* copyTurns(sink.db, sourceSessionId, forked.id, ofTurns, idMap);
-        for (const note of notes) yield sink.storeNote(note);
+      await sink.chatChanges.store(forked.id, (function* () {
+        for (const message of copied) yield withNewName(message, renamed);
+      })(), (function* () {
+        yield* copyTurns(sink.db, sourceSessionId, forked.id, ofTurns, idMap, renamed);
+        for (const note of notes) yield sink.storeNote(withNewName(note, renamed));
       })(), options?.stop);
       options?.stop?.throwIfAborted();
       if (!sink.getSession(sourceSessionId)) throw noSuchChat();
       const overrides = this.getSessionOverrides(sourceSessionId);
       sink.importSessions({ sessions: [{ session: forked }] }, () => {
         if (copied.length > 0) {
-          copyContextEdits(sink.db, sourceSessionId, forked.id, idMap);
-          copyToolMemory(sink.db, sourceSessionId, forked.id);
+          copyContextEdits(sink.db, sourceSessionId, forked.id, idMap, renamed);
+          copyToolMemory(sink.db, sourceSessionId, forked.id, renamed);
         }
         // Propagate security sessionOverrides (including monotonic turnInputParty pin & permissionMode), untrusted-content exposure AND retained taint ledger
         if (overrides && Object.keys(overrides).length > 0) sink.setSetting(`session.overrides.${forked.id}`, overrides);

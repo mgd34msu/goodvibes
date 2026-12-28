@@ -152,8 +152,10 @@ function checkAsWritten(
   isOnAnotherMachine = false,
 ) {
   const read = readForNeverRun(plain, workspaceRoot, rawInput, knownFolders);
+  const { builtIn, atWorst } = builtInNeverRun(plain, workspaceRoot, rawInput, knownFolders, read);
   const withValues: WithValues = {
     command,
+    atWorst,
     // On another machine a command begins in the home folder.
     startsIn: isOnAnotherMachine ? [homeFolder()] : read.walkedByCwd.map(({ cwd }) => cwd),
     readsScripts: read.readScripts && !isOnAnotherMachine,
@@ -168,19 +170,24 @@ function checkAsWritten(
     const isAsWritten = plain === command && !knownFolders && !names;
     return checkOwnNeverRun(own, isAsWritten ? read : readForNeverRun(command, workspaceRoot, rawInput, undefined, names), workspaceRoot);
   };
-  return { builtIn: builtInNeverRun(plain, workspaceRoot, rawInput, knownFolders, read), withValues, checkOwn };
+  return { builtIn, withValues, checkOwn };
 }
 
-/** What a script only prints or looks for isn't something it does. So before it is refused, it is read like a typed command. */
+/**
+ * What a script only prints or looks for isn't something it does. So before it is refused, it is read like a typed command.
+ * `atWorst` is what it could be, by the values that come into it.
+ */
 function builtInNeverRun(
   plain: string,
   workspaceRoot: string | undefined,
   rawInput: Readonly<Record<string, unknown>> | undefined,
   knownFolders: KnownFolders | undefined,
   read = readForNeverRun(plain, workspaceRoot, rawInput, knownFolders),
-): string | undefined {
-  return checkBuiltInNeverRun(read)
-    && checkBuiltInNeverRun(readForNeverRun(plain, workspaceRoot, rawInput, knownFolders, undefined, true));
+): { readonly builtIn?: string | undefined; readonly atWorst?: string | undefined } {
+  if (!checkBuiltInNeverRun(read)) return {};
+  const inPlainForm = readForNeverRun(plain, workspaceRoot, rawInput, knownFolders, undefined, true);
+  const atWorst = checkBuiltInNeverRun(inPlainForm);
+  return atWorst === undefined ? {} : { builtIn: checkBuiltInNeverRun(read, true) && checkBuiltInNeverRun(inPlainForm, true), atWorst };
 }
 
 const homeFolder = (): string => process.env['HOME']?.trim() || homedir();
@@ -240,14 +247,15 @@ function readForNeverRun(
   return { cmdCandidates, allPrograms, walkedByCwd, codeSnippets, astUnread, leftOut, readScripts, scriptsInPlainForm };
 }
 
-function checkBuiltInNeverRun(read: NeverRunReading): string | undefined {
+/** With `onlyAsWritten` nothing is said of words that a value comes into. */
+function checkBuiltInNeverRun(read: NeverRunReading, onlyAsWritten = false): string | undefined {
   const { cmdCandidates, allPrograms, walkedByCwd, astUnread, readScripts, scriptsInPlainForm } = read;
   if (cmdCandidates.length === 0 && allPrograms.length === 0) return undefined;
   for (const { cwd, programs, assignments } of walkedByCwd) {
-    if (hasCatastrophicRmInPrograms(programs, cwd, assignments) || cmdCandidates.some((c) => hasCatastrophicRm(c, cwd))) {
+    if (hasCatastrophicRmInPrograms(programs, cwd, assignments, onlyAsWritten) || cmdCandidates.some((c) => hasCatastrophicRm(c, cwd))) {
       return neverRunAtAll('deleting the whole system or your home folder');
     }
-    const catastrophicSysOp = hasCatastrophicSystemOpInPrograms(programs, cwd, assignments);
+    const catastrophicSysOp = hasCatastrophicSystemOpInPrograms(programs, cwd, assignments, onlyAsWritten);
     if (catastrophicSysOp) {
       return neverRunAtAll(catastrophicSysOp);
     }
@@ -282,12 +290,12 @@ function checkBuiltInNeverRun(read: NeverRunReading): string | undefined {
       recoveryBudget -= 1;
       const subWalked = walkShellCommand(trimmedSub, { cwd: baseCwd, readScripts, scriptsInPlainForm });
       if (
-        hasCatastrophicRmInPrograms(subWalked.programs, baseCwd, subWalked.assignments)
+        hasCatastrophicRmInPrograms(subWalked.programs, baseCwd, subWalked.assignments, onlyAsWritten)
         || hasCatastrophicRm(trimmedSub, baseCwd)
       ) {
         return neverRunAtAll('deleting the whole system or your home folder');
       }
-      const subSysOp = hasCatastrophicSystemOpInPrograms(subWalked.programs, baseCwd, subWalked.assignments);
+      const subSysOp = hasCatastrophicSystemOpInPrograms(subWalked.programs, baseCwd, subWalked.assignments, onlyAsWritten);
       if (subSysOp) {
         return neverRunAtAll(subSysOp);
       }
@@ -589,6 +597,8 @@ const LONGEST_SCRIPT = 4 * 1024 * 1024;
  */
 interface WithValues {
   readonly command: string;
+  /** What it could be by the values that come into it. It only counts where the command isn't read to its end. */
+  readonly atWorst: string | undefined;
   readonly startsIn: readonly string[];
   readonly readsScripts: boolean;
   /** Something in it can't be read as it is written. */
@@ -703,22 +713,28 @@ export function readToItsEnd({ command: others, folders, before }: LongCheck, me
 }
 
 /** What was found is looked at each time: where its paths lead can have changed. */
-function checkFound({ command, knownFolders }: WithValues, { found, isWhole }: CarriedOut, onWork?: (steps: number) => void): string | undefined {
+function checkFound(
+  { command, atWorst, knownFolders }: WithValues,
+  { found, isWhole, areScriptsWhole }: CarriedOut,
+  onWork?: (steps: number) => void,
+): string | undefined {
   const everything = neverRunAtAll('deleting the whole system or your home folder');
-  const check = (text: string, cwd: string): string | undefined => {
+  const check = (text: string, cwd: string, isUnfollowed: boolean): string | undefined => {
     onWork?.(text.length / CHARS_CHECKED_A_STEP);
     const plain = plainCommand(text, cwd);
-    return builtInNeverRun(plain, cwd, undefined, knownFolders)
+    const never = builtInNeverRun(plain, cwd, undefined, knownFolders);
+    return (isUnfollowed ? never.atWorst : never.builtIn)
       ?? (findDeletions({ commands: [text], inlineCode: [], cwd }).refused === everything ? everything : undefined);
   };
-  for (const { commands, cwd } of found) {
-    if (check(commands.join('\n'), cwd) === undefined) continue;
+  for (const { commands, cwd, isUnfollowed } of found) {
+    if (check(commands.join('\n'), cwd, isUnfollowed) === undefined) continue;
     // It has to be one of them by itself, not what two of them would come to in one text.
     for (const each of commands) {
-      const reason = check(each, cwd);
+      const reason = check(each, cwd, isUnfollowed);
       if (reason !== undefined) return reason;
     }
   }
+  if (atWorst && !(isWhole && areScriptsWhole)) return atWorst;
   return isWhole || !canDelete(command)
     ? undefined
     : 'This command does too much to be checked to its end for what is never run. Do it in smaller parts.';
@@ -1263,7 +1279,7 @@ async function decideByRules(
           }, unrecoverable);
           if (answer) return answer;
         }
-        const catastrophicSysOp = hasCatastrophicSystemOpInPrograms(walked.programs, cwd, walked.assignments);
+        const catastrophicSysOp = hasCatastrophicSystemOpInPrograms(walked.programs, cwd, walked.assignments, true);
         if (catastrophicSysOp) {
           const answer = held({
             action: 'ask',

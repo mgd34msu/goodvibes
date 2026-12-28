@@ -1643,8 +1643,8 @@ export function expandShellAssignedVars(
         if (!resolvedConcrete) {
           hasUnresolvedVar = true;
           // In POSIX/Bash, an unset variable without a non-empty fallback expands to empty string
-          // (e.g. `/dev/s${UNSET}da` -> `/dev/sda`, `.en${UNSET}v` -> `.env`).
-          if (op !== ':' || !/^[-=]./s.test(opArg ?? '')) pushRep('');
+          // (e.g. `/dev/s${UNSET}da` -> `/dev/sda`, `.en${UNSET}v` -> `.env`). With `?` nothing is run then.
+          if (!/^:?(?:[-=].|\?)/s.test(`${op ?? ''}${opArg ?? ''}`)) pushRep('');
         }
         if (replacements.length > 0) {
           const prefix = cand.slice(0, matchStart);

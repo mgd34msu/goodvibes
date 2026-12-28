@@ -32,6 +32,7 @@ import {
   type ShellWord,
   type WalkedProgram,
 } from './shell-ast/index.ts';
+import { UNKNOWN_WORD } from './shell-ast/possible-texts.ts';
 import { remembered } from './shell-ast/remembered.ts';
 import { resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
 
@@ -411,11 +412,15 @@ function isWordStrictlySingleTokenQuoted(word: ShellWord | undefined): boolean {
   return true;
 }
 
+/** Stands for a word that a value comes into. */
+const SOME_WORD = 'gv-word';
+
 function expandProgramArgCandidates(
   prog: WalkedProgram,
   assignedMap: ReadonlyMap<string, readonly string[]>,
   homeDir: string,
   cwd: string,
+  onlyAsWritten = false,
 ): {
   readonly combos: readonly (readonly ExpandedArgToken[])[];
   readonly truncated: boolean;
@@ -433,8 +438,8 @@ function expandProgramArgCandidates(
   if (!anyBuilt) {
     const single: ExpandedArgToken[] = prog.args.map((tok, idx) => ({
       value: tok,
-      built: false,
-      unresolved: false,
+      built: tok === UNKNOWN_WORD,
+      unresolved: tok === UNKNOWN_WORD,
       canSplit: false,
       argIdx: idx,
       ...(prog.words[idx + 1]?.hasUnquotedGlob ? { hasUnquotedGlob: prog.words[idx + 1]!.raw } : {}),
@@ -454,6 +459,10 @@ function expandProgramArgCandidates(
     let choices: ExpandedArgToken[][];
     if (!built) {
       choices = [[{ value: tok, built: false, unresolved: false, canSplit: false, argIdx: idx, ...globFlag }]];
+    } else if (onlyAsWritten) {
+      // A variable that nothing sets can be an option as well.
+      const isOpen = expandShellAssignedVars(tok, assignedMap, homeDir, cwd).hasUnresolvedVar;
+      choices = [[{ value: SOME_WORD, built: isOpen, unresolved: isOpen, canSplit: false, argIdx: idx }]];
     } else {
       const exp = expandShellAssignedVars(tok, assignedMap, homeDir, cwd);
       const unresolved =
@@ -529,16 +538,21 @@ function eachOnce(programs: readonly WalkedProgram[]): readonly WalkedProgram[] 
   });
 }
 
+/**
+ * With `onlyAsWritten` nothing is said of words that a value comes into. Without it such a word counts as all that its names are set to
+ * anywhere, and as the worst it can be where that isn't known.
+ */
 export function hasCatastrophicRmInPrograms(
   programs: readonly WalkedProgram[],
   defaultCwd: string,
   assignments: readonly string[] = [],
+  onlyAsWritten = false,
 ): boolean {
   const homeDir = process.env['HOME']?.trim() || homedir();
   const assignedMap = buildShellAssignedVarMap(collectCombinedShellAssignments(assignments, programs), process.env);
   for (const prog of eachOnce(programs.filter(({ program }) => program === 'rm'))) {
     const cwd = prog.cwd || defaultCwd;
-    const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd);
+    const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd, onlyAsWritten);
     for (const combo of expanded.truncated ? [expanded.all] : expanded.combos) {
       let hasRecursive = false;
       const unresolvedPreDashArgIndices: number[] = [];
@@ -595,6 +609,7 @@ export function hasCatastrophicRmInPrograms(
       }
       if (
         prog.cwdOpaque === true
+        && !onlyAsWritten
         && hasRecursive
         && targets.some((t) => {
           const cleaned = (withoutUnknownValues(t.value) ?? '*').trim().replace(/^["']|["']$/g, '');
@@ -697,7 +712,7 @@ function isRawBlockDeviceTarget(rawTarget: string, cwd: string): boolean {
     return true;
   }
   const matchesBlockDevice = (target: string): boolean => {
-    if (RAW_BLOCK_DEVICE_PATH_RE.test(target)) return true;
+    if (RAW_BLOCK_DEVICE_PATH_RE.test(target) || target.startsWith(`/dev/${UNKNOWN_WORD}`)) return true;
     if (target.startsWith('/dev/') && /[@+!*?]\(/.test(target)) {
       return true;
     }
@@ -1003,12 +1018,12 @@ export function namesNothingBig([first = '', ...args]: readonly string[], cwd: s
     CATASTROPHIC_FIND_SYSTEM_DIRS.has(resolve(from, path)) || CATASTROPHIC_FIND_SYSTEM_DIRS.has(resolvePathFollowSymlinks(from, path));
   switch (first.slice(first.lastIndexOf('/') + 1).toLowerCase()) {
     case 'rm': return !words.some(isRootOrHome);
-    case 'chmod': return !words.some((word) => /^-.*R|^--rec|^[*?[]/.test(word)) || !words.some(isRootOrHome);
+    case 'chmod': return !words.some((word) => word === UNKNOWN_WORD || /^-.*R|^--rec|^[*?[]/.test(word)) || !words.some(isRootOrHome);
     case 'tee': return !words.some((word) => isRawBlockDeviceTarget(word, cwd));
     case 'dd': return !words.some((word) => word.startsWith('of=') && isRawBlockDeviceTarget(word.slice(3), cwd));
     case 'find': {
       if (words.some((word) => GLOB_IN_FRONT_RE.test(word))) return false;
-      const action = words.findIndex((word) => FIND_ACTION_RE.test(word));
+      const action = words.findIndex((word) => word === UNKNOWN_WORD || FIND_ACTION_RE.test(word));
       return action < 0 || !['.', ...words].some((word, i) =>
         isRootOrHome(word) || isSystemFolder(word, cwd) || /^\/.*[*?[]/.test(word) || (i > action + 1 && WHOLE_FOLDER_RE.test(word)));
     }
@@ -1020,13 +1035,18 @@ export function namesNothingBig([first = '', ...args]: readonly string[], cwd: s
   }
 }
 
+/** `onlyAsWritten` as for `hasCatastrophicRmInPrograms`. */
 export function hasCatastrophicSystemOpInPrograms(
   programs: readonly WalkedProgram[],
   defaultCwd: string,
   assignments: readonly string[] = [],
+  onlyAsWritten = false,
 ): string | undefined {
   const homeDir = process.env['HOME']?.trim() || homedir();
   const assignedMap = buildShellAssignedVarMap(collectCombinedShellAssignments(assignments, programs), process.env);
+  /** A device whose name is a variable that nothing sets. */
+  const isUnnamedDevice = (target: string): boolean =>
+    /^["']?\/dev\/["']?\$/.test(target) && expandShellAssignedVars(target, assignedMap, homeDir, defaultCwd).hasUnresolvedVar;
   for (const prog of eachOnce(programs)) {
     const p = prog.program;
     const cwd = prog.cwd || defaultCwd;
@@ -1037,13 +1057,18 @@ export function hasCatastrophicSystemOpInPrograms(
         op === '>' || op === '>>' || op === '>|' || op === '&>' || op === '&>>' || op === '<>'
         || (op === '>&' && !REDIRECT_FD_PREFIX_RE.test(r.operator) && !/^(?:\d+-?|-)$/.test(r.target.value));
       if (isFileWrite) {
-        if (isRawBlockDeviceTargetOrDynamic(r.target.value, r.target.built, cwd, homeDir, assignedMap)) {
+        const { value, built } = r.target;
+        if (onlyAsWritten && built ? isUnnamedDevice(value) : isRawBlockDeviceTargetOrDynamic(value, built, cwd, homeDir, assignedMap)) {
           return 'writing straight onto a disk';
         }
       }
     }
+    if (onlyAsWritten && (p === 'tee' || p === 'dd')) {
+      const isOne = (arg: string): boolean => (p === 'tee' ? isUnnamedDevice(arg) : arg.startsWith('of=') && isUnnamedDevice(arg.slice(3)));
+      if (prog.args.some((arg, i) => prog.words[i + 1]?.built && isOne(arg))) return `writing straight onto a disk (${p})`;
+    }
     if (p === 'chmod') {
-      const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd);
+      const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd, onlyAsWritten);
       if (expanded.truncated) {
         return 'taking away the rights to the whole system or to your home folder (chmod)';
       }
@@ -1126,7 +1151,7 @@ export function hasCatastrophicSystemOpInPrograms(
           if (!isRef && posList.length >= 2) {
             const modeArg = posList[0]!;
             const modeKind = isCatastrophicChmodMode(modeArg.value);
-            const modeIsDynamic = modeArg.built && (() => {
+            const modeIsDynamic = modeArg.built && (modeArg.value === SOME_WORD || modeArg.value === UNKNOWN_WORD || (() => {
               const modeExp = expandShellAssignedVars(modeArg.value, assignedMap, homeDir, cwd);
               return (
                 modeExp.truncated
@@ -1135,7 +1160,7 @@ export function hasCatastrophicSystemOpInPrograms(
                 || modeExp.hasUnsupportedExpansion
                 || modeExp.values.some((m) => m.includes('$') || m.includes('`') || isCatastrophicChmodMode(m) !== null)
               );
-            })();
+            })());
             if (
               (modeKind || modeIsDynamic)
               && posList.slice(1).some((t) => targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap, false))
@@ -1168,7 +1193,7 @@ export function hasCatastrophicSystemOpInPrograms(
       }
     }
     if (p === 'tee') {
-      const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd);
+      const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd, onlyAsWritten);
       if (expanded.truncated) {
         for (let ti = 0; ti < prog.args.length; ti += 1) {
           const rawArg = prog.args[ti]!;
@@ -1233,7 +1258,7 @@ export function hasCatastrophicSystemOpInPrograms(
         }
         return false;
       };
-      const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd);
+      const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd, onlyAsWritten);
       if (expanded.truncated) {
         for (let di = 0; di < prog.args.length; di += 1) {
           if (checkDdOperand(prog.args[di]!, Boolean(prog.words[di + 1]?.built), true)) {
@@ -1273,7 +1298,7 @@ export function hasCatastrophicSystemOpInPrograms(
         taskset: new Set(['-c', '--cpu-list']),
         chrt: new Set(['-p']),
       };
-      const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd);
+      const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd, onlyAsWritten);
       if (expanded.truncated) {
         return 'deleting the files of the whole system, of a system folder or of your home folder (find)';
       }
@@ -1446,7 +1471,7 @@ export function hasCatastrophicSystemOpInPrograms(
               return 'deleting the files of the whole system, of a system folder or of your home folder (find)';
             }
             const cleaned = sp.value.trim().replace(/^["']|["']$/g, '');
-            if (prog.cwdOpaque === true && WHOLE_FOLDER_RE.test(withoutUnknownValues(cleaned) ?? '.')) {
+            if (prog.cwdOpaque === true && !onlyAsWritten && WHOLE_FOLDER_RE.test(withoutUnknownValues(cleaned) ?? '.')) {
               return 'deleting all files of a folder that is only known when the command runs (find)';
             }
             const spExpanded = expandShellAssignedVars(cleaned, assignedMap, homeDir, cwd);

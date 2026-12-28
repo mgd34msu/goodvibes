@@ -16,6 +16,8 @@ export const ALL_WAYS: Ways = new Map();
 /** Stands in a text for something that can't be known, and for the same without quotes, which can come to any number of words. */
 export const UNKNOWN = '\uE000';
 export const UNKNOWN_WORDS = '\uE001';
+/** What is written for it in a command that is checked. */
+export const UNKNOWN_WORD = 'gv-unknown';
 /** In a place that stands for whole words: between two of them, and one with nothing in it. */
 export const BREAK = '\uE002';
 export const EMPTY = '\uE003';

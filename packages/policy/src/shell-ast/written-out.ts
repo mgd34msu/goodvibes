@@ -40,6 +40,7 @@ import {
   PLACES_RE,
   PossibleTexts,
   UNKNOWN,
+  UNKNOWN_WORD,
   UNKNOWN_WORDS,
   UNSET,
   asItem,
@@ -60,6 +61,7 @@ import { printsNothing } from './silent-programs.ts';
 import { AUTOSSH_VALUE_FLAG_CHARS, SSH_VALUE_FLAG_CHARS, consumeSshClusteredFlag } from './ssh-recipients.ts';
 import { sumIn, type Sum } from './sums.ts';
 import { otherReadings, tokenizeShell, type ShellWord } from './word-parser.ts';
+import { WRAPPER_SPECS } from './wrapper-specs.ts';
 import { IS_ARRAY, NAMES_OF_TEXTS, World, changedBetween, countOf, kindAndSize, kindOnly, namesOf, type Before, type Names, type Otherwise, type Variable } from './world.ts';
 
 export interface Surroundings {
@@ -79,12 +81,16 @@ export interface WrittenOut {
   /** Few enough to be read as one text. */
   readonly commands: readonly string[];
   readonly cwd: string;
+  /** Something in them is given to a program that isn't followed, so that it has to be looked at for the worst it can be. */
+  readonly isUnfollowed: boolean;
 }
 
 export interface CarriedOut {
   readonly found: readonly WrittenOut[];
   /** Whether nothing of the command itself was left unread. */
   readonly isWhole: boolean;
+  /** And nothing of the scripts it runs. */
+  readonly areScriptsWhole: boolean;
 }
 
 /**
@@ -148,7 +154,6 @@ const KEPT_FROM = 1_000;
 const LONG_FILE = 4_096;
 
 const UNKNOWN_SOURCE = '${__gv_unknown__}';
-const UNKNOWN_WORD = 'gv-unknown';
 const UNKNOWN_FOLDER = `/${UNKNOWN_WORD}`.repeat(8);
 /** These characters without quotes are more than themselves. In a text they stand as a mark then. */
 const LIVE = '*?[]~';
@@ -195,12 +200,15 @@ const IN_FRONT = new Set([
 ]);
 /** They start a program elsewhere, with other folders and variables. */
 const ELSEWHERE = new Set(['docker', 'podman', 'nerdctl', 'kubectl', 'oc', 'lxc', 'incus', 'chroot', 'arch-chroot', 'nsenter', 'machinectl', 'distrobox', 'toolbox', 'docker-compose', 'adb']);
-const CARRIES_OUT_TEXT = new Set([...SHELLS, ...REMOTE_SHELLS, 'eval', 'source', '.', 'xargs']);
+/** What stands behind their `-c` or `-S` is carried out. */
+const GIVES_A_SHELL = new Set(['su', 'runuser', 'sg', 'flock', 'script', 'env']);
+const ONLY_IN_A_SHELL = new Set(['eval', 'source', '.']);
+const CARRIES_OUT_TEXT = new Set([...SHELLS, ...REMOTE_SHELLS, ...ONLY_IN_A_SHELL, 'xargs']);
 const DECLARES = new Set(['export', 'declare', 'typeset', 'local', 'readonly']);
 /** What stands behind these is read in another way than behind a program that nothing is known about. */
 const OWN_WAYS = new Set([
   ...IN_FRONT, ...ELSEWHERE, ...CARRIES_OUT_TEXT, ...DECLARES,
-  'command', 'builtin', 'exec', 'nohup', 'setsid', 'trap', 'alias', 'unset', 'set', 'shift', 'read', 'mapfile', 'readarray', 'cd', 'pushd', 'which', 'type',
+  'command', 'builtin', 'exec', 'nohup', 'setsid', 'trap', 'alias', 'unset', 'set', 'shift', 'read', 'mapfile', 'readarray', 'cd', 'pushd', 'popd', 'which', 'type',
 ]);
 const HAS_ITS_OWN_WAY_RE = new RegExp(`(?<![\\w./-])(?:${[...OWN_WAYS].map((name) => name.replaceAll('.', '\\.')).join('|')})(?![\\w./-])`);
 /** Nothing can be written there, whatever is in it. */
@@ -213,7 +221,7 @@ const MOST_LOOKED_AT = 256;
 const MAKES_TEXT_RE = /base64|\$\{!/;
 const NAME_GOES_ON_RE = /\$\{?\w*[\uE100-\uEFFF]/;
 /** What stands behind it holds for what comes later. */
-const SETS_RE = /(?:^|[\s\uE002;&|("'])(?:[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=|(?:set|read|cd|pushd|for|mapfile|readarray|export|declare|local|typeset|readonly|printf)[\s\uE002])/;
+const SETS_RE = /(?:^|[\s\uE002;&|("'])(?:[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=|(?:set|read|cd|pushd|for|mapfile|readarray|export|declare|local|typeset|readonly|printf)[\s\uE002]|popd(?![\w./-]))/;
 const PRINTS_RE = /(?:^|[\s\uE002;&|("'/])(?:echo|printf|xargs|which|type|pwd|dirname|basename)(?=$|[\s\uE002;&|)"'])/;
 const RUNS_FILES_RE = /(?:^|[\s\uE002;&|("'/])(?:(?:ba|da|z|k|mk|a|ya|fi)?sh|source|\.)(?=$|[\s\uE002;&|)"'])/;
 const WORDS_RE = /[^\s\uE002\uE003;&|()<>"'`$={}]+/g;
@@ -507,6 +515,10 @@ function hasLists(pattern: string): boolean {
 const MOST_LISTS_WITHIN = 32;
 /** Under this name stands whether that setting is on: `1` or `0`. */
 const EXTENDED = '__gv_extglob__';
+/** The folders that `pushd` put aside, the last one first, each in its line. */
+const PILE = '__gv_folders__';
+const MOST_PILED = 9;
+const below = (pile: string): string => pile.slice(pile.indexOf('\n') + 1);
 
 /**
  * What stands in brackets, read from behind the first one on, and where it ends. Nothing when no bracket closes it, `unknown` when it
@@ -719,6 +731,7 @@ function bigFoldersFor(home: string): RegExp {
 class Reader {
   /** The commands that a value has come into, or that stand before what can't be read, by the folder they run in. */
   readonly found = new Map<string, Set<string>>();
+  readonly unfollowed = new Map<string, Set<string>>();
   /** Something was left out that wasn't read before. */
   isCut = false;
   protected readonly texts = new PossibleTexts(this);
@@ -1827,7 +1840,9 @@ class Reader {
         if (number === '' || number === '1') output = { path: '', isAdded: false, place: target };
       } else if (op !== '<&' && !op.startsWith('<<')) {
         const path = this.value(target.raw, world);
-        if (this.texts.canMatter(path)) this.note([':'], world, { op, path });
+        const folder = path.startsWith('/') ? '' : this.known(this.get(world, 'PWD') ?? '');
+        const whole = folder.includes('/dev') ? this.putTogether([folder, '/', path]) : path;
+        if (this.texts.canMatter(whole)) this.note([':'], world, { op, path: whole });
         const own = this.plain(path);
         if ((number === '' || number === '1') && !IS_STDOUT_RE.test(own)) output = { path: KEEPS_NOTHING_RE.test(own) ? '' : own, isAdded: op.includes('>>'), place: target };
       }
@@ -2043,8 +2058,9 @@ class Reader {
       case 'exit':
       case 'break':
       case 'continue': return world;
-      case 'cd':
-      case 'pushd': this.changeFolder(args, world); return world;
+      case 'cd': this.changeFolder(args, world); return world;
+      case 'pushd': this.pushFolder(args, world); return world;
+      case 'popd': this.popFolder(world); return world;
       case 'echo': {
         let from = 0;
         for (; from < args.length; from += 1) {
@@ -2102,10 +2118,16 @@ class Reader {
     }
     if (SHELLS.has(base)) return this.shell(args, world);
     if (REMOTE_SHELLS.has(base)) return this.remote(base, args, world);
-    const isStarter = IN_FRONT.has(base) || ELSEWHERE.has(base);
-    const at = isStarter ? args.findIndex((arg) => this.carriesOutText(arg)) : -1;
+    const isStarter = IN_FRONT.has(base) || ELSEWHERE.has(base) || Object.hasOwn(WRAPPER_SPECS, base);
+    const text = isStarter ? this.textFor(base, args) : undefined;
+    const at = isStarter && text === undefined
+      ? args.findIndex((arg, i) => this.carriesOutText(arg, base === 'time') || this.isScriptHere(arg, args[i - 1], base, world)) : -1;
     if (hasPlaces(args[at] ?? '')) return this.cleared(name, args, at, world, again);
-    if (!QUIET.has(base)) this.note([name, ...args], world);
+    if (!QUIET.has(base)) {
+      this.note([name, ...args], world);
+      if (text === undefined && (base === 'find' || !(base in DOES_IT_ITSELF))) this.noteUnfollowed([name, ...at < 0 ? args : args.slice(0, at)], world);
+    }
+    if (text !== undefined) return this.child(world, world.copy(), (inside) => this.text(text, inside, this.isPut));
     if (isStarter) {
       if (at < 0) return printsNothing(name, args) ? world : this.say(world, undefined);
       if (ELSEWHERE.has(base)) return this.elsewhere(world, (inside) => this.run(args.slice(at), inside, false));
@@ -2122,10 +2144,63 @@ class Reader {
     })));
   }
 
-  private carriesOutText(arg: string): boolean {
+  /** The text that such a program has a shell carry out, as in `su -c '…'`. */
+  private textFor(program: string, args: readonly string[]): string | undefined {
+    const { commandFlags, valueFlags } = WRAPPER_SPECS[program] ?? {};
+    if (program === 'watch') {
+      let at = 0;
+      while (/^-./.test(args[at] ?? '')) {
+        if (/^(?:-x|--exec)$/.test(args[at]!)) return undefined;
+        at += valueFlags?.has(args[at]!) ? 2 : 1;
+      }
+      return at < args.length ? this.textOf(args.slice(at)) : undefined;
+    }
+    if (!commandFlags || !GIVES_A_SHELL.has(program)) return undefined;
+    const short = program === 'env' ? /^-[0iv]*S([^]+)?$/ : /^-[aefFlmnopPquvx]*c([^]+)?$/;
+    for (const [i, arg] of args.entries()) {
+      const isShort = short.exec(arg);
+      if (isShort) return isShort[1] ?? args[i + 1];
+      const [, option = '', joint] = /^(--[\w-]+)(?:=([^]*))?$/.exec(arg) ?? [];
+      if (commandFlags.has(option)) return joint ?? args[i + 1];
+      // From here on it can be the program itself with what belongs to it.
+      if (program === 'env' && !arg.startsWith('-') && !arg.includes('=')) return undefined;
+    }
+    return undefined;
+  }
+
+  /** What is given to a program that isn't followed is judged by itself, with the values that are put in only there. */
+  private noteUnfollowed(words: readonly string[], world: World): void {
+    const isOne = (text: string): boolean => /[$`]/.test(text) && this.texts.canMatter(text);
+    const input = CARRIES_OUT_INPUT.has(programOf(words[0] ?? '')) && isOne(world.input ?? '') ? this.known(world.input ?? '') : '';
+    if (this.isSpent || (input === '' && !words.some(isOne))) return;
+    const names = new Set([...`${joined(words)} ${input}`.matchAll(/\$\{?([A-Za-z_]\w*)/g)].map(([, name = '']) => name));
+    const values = [...names].flatMap((name) => {
+      const value = this.get(world, name);
+      return value === undefined ? [] : [`${name}=${this.known(value)}`];
+    });
+    const parts = [joined(values.length > 0 ? ['env', ...values, ...words] : words), this.known(this.get(world, 'PWD') ?? UNKNOWN), input];
+    for (const text of parts.some(hasPlaces) ? this.texts.textsThatMatter(parts.join(BETWEEN), world.ways) : [parts.join(BETWEEN)]) {
+      if (this.isSpent) return;
+      const [own = '', cwd = '', read = ''] = text.split(BETWEEN);
+      const command = `${wordsOf(own).map(writtenWord).join(' ')}${read === '' ? '' : ` <<< ${writtenWord(read.replace(/\n$/, ''), 1)}`}`;
+      this.spend(1, command.length);
+      this.keep(command, isUnknown(cwd) ? UNKNOWN_FOLDER : cwd, this.unfollowed);
+    }
+  }
+
+  /** Whether that is a script that a program such as `timeout` starts. */
+  private isScriptHere(arg: string, before: string | undefined, program: string, world: World): boolean {
+    if (hasPlaces(arg) || !arg.includes('/') || ELSEWHERE.has(program)) return false;
+    if ((program === 'find' || program === 'fd') && !/^(?:-exec|-execdir|-ok|-okdir|-x|-X|--exec|--exec-batch)$/.test(before ?? '')) return false;
+    const folder = this.known(this.get(world, 'PWD') ?? UNKNOWN);
+    return (arg.startsWith('/') || !hasPlaces(folder)) && this.scriptIn(this.plain(arg), folder) !== undefined;
+  }
+
+  /** `isShell`: what stands there can also be something that only a shell itself does. */
+  private carriesOutText(arg: string, isShell: boolean): boolean {
     const isOne = (word: string): boolean => {
       const own = plain(word);
-      return CARRIES_OUT_TEXT.has(own.slice(own.lastIndexOf('/') + 1));
+      return (isShell || !ONLY_IN_A_SHELL.has(own)) && CARRIES_OUT_TEXT.has(own.slice(own.lastIndexOf('/') + 1));
     };
     if (!hasPlaces(arg)) return isOne(arg);
     let count = 0;
@@ -2246,9 +2321,9 @@ class Reader {
     })];
   }
 
-  private keep(command: string, cwd: string): void {
-    const commands = this.found.get(cwd) ?? new Set();
-    this.found.set(cwd, commands);
+  private keep(command: string, cwd: string, among = this.found): void {
+    const commands = among.get(cwd) ?? new Set();
+    among.set(cwd, commands);
     if (commands.has(command)) return;
     commands.add(command);
     this.spend(STEPS_A_CHECK);
@@ -2313,7 +2388,7 @@ class Reader {
 
   /** Whether it is certain that a name without a value holds nothing. Elsewhere it can have one that isn't known here. */
   private isNowhere(name: string, world: World): boolean {
-    return NAME_RE.test(name) && !world.isElsewhere && !world.variables.get(name) && this.namesSet.isNowhere(name);
+    return NAME_RE.test(name) && !world.isElsewhere && !world.variables.get(name) && this.namesSet.isNowhere(name, !this.isAsAWhole);
   }
 
   /** A script by its path: one that this command wrote before, or one that is there. */
@@ -2480,19 +2555,62 @@ class Reader {
 
   private changeFolder(args: readonly string[], world: World): void {
     const target = args.find((arg) => !/^-(?:[LPen@]+|-)$/.test(arg)) ?? LIVE_TILDE;
-    if (this.isPut) world.isFolderFromValue = true;
+    const isBack = target === '-';
+    if (this.isPut || isBack) world.isFolderFromValue = true;
     const from = this.known(this.get(world, 'PWD') ?? UNKNOWN);
     const home = this.known(this.get(world, 'HOME') ?? UNKNOWN);
-    const folder = this.texts.together([target, from, home], world.ways, ([given = '', before = '', own = '']) => {
+    // Where it was before this command nobody has said: that can be the home folder.
+    const last = isBack ? this.known(this.get(world, 'OLDPWD') ?? home, home) : '';
+    const folder = this.texts.together([isBack ? last : target, from, home], world.ways, ([given = '', before = '', own = '']) => {
       const to = isList(target) ? wordsOf(given)[0] ?? LIVE_TILDE : given;
       // No such option: it goes nowhere.
       if (/^-./.test(to)) return before;
       const path = plain(to.startsWith(LIVE_TILDE) ? `${own}${to.slice(1)}` : to);
-      return path === '-' || isUnknown(path) || (isUnknown(before) && !path.startsWith('/')) ? UNKNOWN : posix.resolve(before, path);
+      return isUnknown(path) || (isUnknown(before) && !path.startsWith('/')) ? UNKNOWN : posix.resolve(before, path);
     });
+    this.goTo(folder, from, world);
+  }
+
+  private goTo(given: string, from: string, world: World): void {
+    const folder = this.texts.together([given, from], world.ways, ([to = '', before = '']) => to || before);
     // From there each path is looked at anew, and every round of a loop can lead further down.
     this.spend(0, 4 * folder.length);
-    if (folder !== from) this.set(world, 'PWD', '0', folder);
+    if (folder === from) return;
+    this.set(world, 'OLDPWD', '0', from);
+    this.set(world, 'PWD', '0', folder);
+  }
+
+  /** `pushd` keeps where it was on a pile, and `popd` goes back there. Without a folder the two on top change places. */
+  private pushFolder(args: readonly string[], world: World): void {
+    const from = this.known(this.get(world, 'PWD') ?? UNKNOWN);
+    const pile = this.pileIn(world);
+    if (args.some((arg) => !/^-./.test(arg))) this.changeFolder(args, world);
+    else {
+      world.isFolderFromValue = true;
+      this.goTo(this.top(pile), from, world);
+    }
+    const more = this.putTogether([from, '\n', args.length === 0 ? this.texts.over(pile, 'below', below) : pile]);
+    this.setPile(world, this.texts.over(more, 'pile', (text) => text.split('\n').slice(0, MOST_PILED).join('\n')));
+  }
+
+  private popFolder(world: World): void {
+    const pile = this.pileIn(world);
+    if (pile === '') return;
+    world.isFolderFromValue = true;
+    this.goTo(this.top(pile), this.known(this.get(world, 'PWD') ?? UNKNOWN), world);
+    this.setPile(world, this.texts.over(pile, 'below', below));
+  }
+
+  private top(pile: string): string {
+    return this.texts.over(pile, 'top', (text) => text.slice(0, Math.max(0, text.indexOf('\n'))));
+  }
+
+  private pileIn(world: World): string {
+    return this.known(world.variables.get(PILE)?.items.get('0') ?? '', '');
+  }
+
+  private setPile(world: World, pile: string): void {
+    this.put(world, PILE, { items: new Map([['0', pile]]), isExported: false });
   }
 
   private setOptions(args: readonly string[], world: World): World {
@@ -3304,6 +3422,13 @@ class Reader {
       if (values && part) {
         const start = Math.max(0, Number(part[1]) - (place === undefined ? 1 : 0));
         values = this.sliced(values, start, part[2] === undefined ? undefined : start + Number(part[2]), world);
+      } else if (values && /^:?[-=?]/.test(rest)) {
+        // What stands behind it only counts where there is nothing in all of them.
+        const isColon = rest.startsWith(':');
+        if (values.every((value) => isList(value) || value === UNKNOWN_WORDS || (isColon && this.texts.canBeEmpty(value)))) {
+          const other = rest.startsWith('?', Number(isColon)) ? UNKNOWN : this.value(rest.slice(isColon ? 2 : 1), world, isQuoted ? 'text' : 'value');
+          values = values.every((value) => value === '') ? [other] : [...values, this.texts.either(this.texts.meeting(), ['', other])];
+        }
       } else if (values && rest) {
         const change = (value: string): string => this.changed(value, rest, world, isQuoted) ?? UNKNOWN;
         values = values.map((value) => (isList(value) ? this.texts.mapped(value, world.ways, (text) => joined(wordsOf(text).map(change)), true) : change(value)));
@@ -3339,7 +3464,7 @@ class Reader {
       else if (names !== name) value = this.withEach(names, world, (each) => (each === name ? byName(this.valueOf(world, name, '0') ?? UNSET) : each));
     }
     // For `${X-…}` and the like that it isn't set is enough.
-    if (value === undefined && prefix === '' && names === name && !/^:?[-=?]/.test(rest) && this.isNowhere(name, world)) {
+    if (value === undefined && prefix === '' && !/^:?[-=?]/.test(rest) && this.isNowhere(place === undefined && NAME_RE.test(name) ? this.nameOf(world, name) : name, world)) {
       if (/^:?\+/.test(rest)) rest = '';
       value = '';
     }
@@ -3347,7 +3472,15 @@ class Reader {
       put(value === undefined || this.texts.isMany(value) || this.gistsIn(value) > 0 ? undefined : this.texts.mapped(value, world.ways, (text) => (isUnknown(text) || text === UNSET ? UNSET : String(text.length))));
       return;
     }
-    const result = rest ? this.changed(value === UNSET ? undefined : value, rest, world, isQuoted) : value;
+    const as = (how: string): string | undefined => this.changed(value === UNSET ? undefined : value, how, world, isQuoted);
+    let result = rest ? as(rest) : value;
+    // Where nothing stands in a list it came as empty, but without the colon that makes a difference.
+    if (/^[-=+?]/.test(rest) && prefix === '' && (place !== undefined || /^[1-9]/.test(name)) && value !== undefined && this.texts.canBeEmpty(value)) {
+      const { args } = world;
+      const isMissing = place === undefined && args !== undefined && Number(name) > args.length && !args.some((arg) => isList(arg) || arg === UNKNOWN_WORDS);
+      const missing = as(`:${rest}`);
+      result = isMissing || result === missing ? missing : result === undefined || missing === undefined ? undefined : this.texts.either(this.texts.meeting(), [result, missing]);
+    }
     if (/^:?=/.test(rest) && result !== undefined && NAME_RE.test(name)) this.set(world, name, '0', result);
     put(result);
   }
@@ -3371,7 +3504,8 @@ class Reader {
     const instead = /^(:?)([-=+?])/.exec(rest);
     if (instead) {
       const [head, colon, kind] = instead;
-      if (kind === '?') return value;
+      // Nothing behind it is run then.
+      if (kind === '?') return value === undefined || colon === '' ? value : orNothing(this.texts.mapped(value, world.ways, (text) => (text === '' ? UNSET : text)));
       if (value !== undefined && !this.texts.canBeEmpty(value)) return kind === '+' ? this.value(rest.slice(head.length), world, isQuoted ? 'text' : 'value') : value;
       if (value === '' && colon === '' && kind !== '+') return value;
       if (value === '' && colon === ':' && kind === '+') return '';
@@ -3959,13 +4093,19 @@ class AllAtOnce extends Reader {
 /** What a command comes to where that isn't seen in it as it is written. With `all`, what is seen in it as well. */
 export function writtenOut(command: string, around: Surroundings, all = false): CarriedOut {
   const found = new Map<string, Set<string>>();
+  const unfollowed = new Map<string, Set<string>>();
+  const addAll = (to: Map<string, Set<string>>, from: ReadonlyMap<string, ReadonlySet<string>>): void => {
+    for (const [cwd, commands] of from) to.set(cwd, new Set([...to.get(cwd) ?? [], ...commands]));
+  };
   let isWhole = true;
+  let areScriptsWhole = true;
   const parsed: Parsed = new Map();
   for (const folder of new Set(around.startsIn)) {
     /** Whether it was read to its end that way. */
     const isReadBy = (reader: Reader): boolean => {
       reader.carryOut(withoutMarks(command), folder, all);
-      for (const [cwd, commands] of reader.found) found.set(cwd, new Set([...found.get(cwd) ?? [], ...commands]));
+      addAll(found, reader.found);
+      addAll(unfollowed, reader.unfollowed);
       return !reader.isCut;
     };
     const inSteps = new Reader(around, parsed, command.length);
@@ -3973,15 +4113,13 @@ export function writtenOut(command: string, around: Surroundings, all = false): 
     // A script does what it does: no command is made of the words in it that isn't there.
     const byItself = { ...around, script: () => undefined };
     // Nobody can hand in a script in smaller parts, so one that is too much is judged by what was found in it until then.
-    if (inSteps.hasScripts) isReadBy(new AllAtOnce(around, parsed, command.length, false));
+    if (inSteps.hasScripts) areScriptsWhole = isReadBy(new AllAtOnce(around, parsed, command.length, false)) && areScriptsWhole;
     if (!inSteps.hasScripts || !isReadBy(new Reader(byItself, parsed, command.length))) isWhole = isReadBy(new AllAtOnce(byItself, parsed, command.length, true)) && isWhole;
   }
-  return {
-    found: [...found].flatMap(([cwd, all]) => {
-      const commands = [...all];
-      return Array.from({ length: Math.ceil(commands.length / COMMANDS_TOGETHER) }, (_, i) =>
-        ({ commands: commands.slice(i * COMMANDS_TOGETHER, (i + 1) * COMMANDS_TOGETHER), cwd }));
-    }),
-    isWhole,
-  };
+  const inParts = (from: ReadonlyMap<string, ReadonlySet<string>>, isUnfollowed: boolean): WrittenOut[] => [...from].flatMap(([cwd, all]) => {
+    const commands = [...all];
+    return Array.from({ length: Math.ceil(commands.length / COMMANDS_TOGETHER) }, (_, i) =>
+      ({ commands: commands.slice(i * COMMANDS_TOGETHER, (i + 1) * COMMANDS_TOGETHER), cwd, isUnfollowed }));
+  });
+  return { found: [...inParts(found, false), ...inParts(unfollowed, true)], isWhole, areScriptsWhole };
 }

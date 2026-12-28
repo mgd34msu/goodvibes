@@ -3,7 +3,7 @@
  * checked each time by itself, such as `rm -rf` or a folder with keys in it.
  */
 
-import { lstatSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import type { RiskClass } from '@goodvibes/contracts';
 import { rest } from '@goodvibes/sandbox';
@@ -36,17 +36,20 @@ function whyPrefixIsTooWide(prefix: string): string | undefined {
   return 'such commands can do too much, so each one is checked by itself';
 }
 
-const isFile = (path: string): boolean => {
+/** What to add to the path of a rule for something it is about: nothing for a file, a name for a folder, and either where nothing is there yet. */
+function usesOf(path: string): readonly string[] {
   try {
-    return lstatSync(path, { throwIfNoEntry: false })?.isFile() === true;
+    const found = statSync(path, { throwIfNoEntry: false });
+    if (found) return [found.isDirectory() ? '/x' : ''];
   } catch {
-    return false;
+    // It can't be looked at
   }
-};
+  return ['', '/x'];
+}
 
 /** Why each use is checked below High. The reasons on a card name one file or command, so they don't fit here. */
 function onlyAtHigh({ reachesProduct }: PolicyDecision, isAboutCommands: boolean): string {
-  const each = isAboutCommands ? 'each command' : 'each change there';
+  const each = isAboutCommands ? 'each command' : 'each use';
   const why = reachesProduct ? "it can change GoodVibes' own files"
     : isAboutCommands ? 'it can do a lot of harm or use a file with passwords or keys'
     : 'such files hold passwords or keys, or run by themselves later';
@@ -70,9 +73,8 @@ async function findOut(rule: RememberedRule, riskClass: RiskClass | undefined): 
   // What a program of your own does stands in its file, which can change.
   if (prefix && /^\S*\//.test(prefix)) return undefined;
 
-  // The rest is found out with the check itself: once for just that, and once for something that has more to it.
-  const isOfFile = !prefix && pathPrefix !== undefined && isFile(pathPrefix);
-  const requests = (isOfFile ? [''] : ['', prefix ? ' x' : '/x']).map((more): PolicyRequest => {
+  // The rest is found out with the check itself, for a command also with something behind it.
+  const requests = (prefix ? ['', ' x'] : usesOf(pathPrefix ?? '')).map((more): PolicyRequest => {
     const path = pathPrefix && `${pathPrefix}${prefix ? '/x' : more}`;
     const command = prefix && `${prefix}${more}${path ? ` ${path}` : ''}`;
     return {
@@ -93,8 +95,8 @@ async function findOut(rule: RememberedRule, riskClass: RiskClass | undefined): 
     return Promise.all(requests.map((request) => gate.evaluate({ ...request, ...level })));
   };
   const atLow = await check({});
-  const last = atLow.at(-1);
-  if (!last || atLow.some(({ action }) => action === 'allow')) return undefined;
+  const last = atLow.findLast(({ action }) => action !== 'allow');
+  if (!last || (prefix && atLow.some(({ action }) => action === 'allow'))) return undefined;
   if (last.action === 'deny') return never('such commands are never run, at any level');
   const atHigh = await check({ mode: 'jev-decides', autonomyLevel: 'high' });
   // At High, what only reads is allowed without the rule as well.

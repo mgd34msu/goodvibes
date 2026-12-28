@@ -1,10 +1,10 @@
 import { lstatSync, readdirSync, watch, type FSWatcher } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
-import { escapesRelative } from '@goodvibes/sandbox';
+import { doInSteps, escapesRelative } from '@goodvibes/sandbox';
 import { listInstalledBundles, type InstalledBundleReceipt } from './bundles.ts';
 import { resolveConfinedInstallDir } from './confinement.ts';
-import { computePluginDirectorySnapshot, PluginTrustStore } from './trust.ts';
+import { PluginTrustStore, snapshotInSteps } from './trust.ts';
 
 export const DEFAULT_DEV_HOT_RELOAD_DEBOUNCE_MS = 250;
 
@@ -202,7 +202,7 @@ export class DevPluginHotReloadWatcher {
     unrefTimer(this.debounceTimer);
   }
 
-  private refreshLimitedDevTrust(changedIds: readonly string[]): void {
+  private async refreshLimitedDevTrust(changedIds: readonly string[]): Promise<void> {
     const trustStore = new PluginTrustStore(this.trustStorePath);
     for (const pluginId of changedIds) {
       const installDir = this.installDirByPlugin.get(pluginId);
@@ -212,9 +212,12 @@ export class DevPluginHotReloadWatcher {
       // NEVER escalate 'untrusted' plugins and NEVER silently re-bind high-risk 'trusted' plugins!
       if (!existing || existing.tier !== 'limited') continue;
       try {
-        const snapshot = computePluginDirectorySnapshot(installDir);
+        const snapshot = await doInSteps(snapshotInSteps(installDir));
         // Verify install directory hasn't moved before re-binding the limited snapshot digest
-        if (existing.boundDir && existing.boundDir !== snapshot.rootRealpath) {
+        if (
+          trustStore.getTrust(pluginId, 'plugin')?.tier !== 'limited'
+          || (existing.boundDir && existing.boundDir !== snapshot.rootRealpath)
+        ) {
           continue;
         }
         trustStore.setTrust(pluginId, 'limited', {
@@ -244,7 +247,7 @@ export class DevPluginHotReloadWatcher {
 
     this.reloadInFlight = true;
     try {
-      this.refreshLimitedDevTrust(changedIds);
+      await this.refreshLimitedDevTrust(changedIds);
       await this.onTriggerReload(changedIds);
     } catch (err) {
       this.onLog?.(

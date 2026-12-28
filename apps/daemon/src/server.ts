@@ -13,10 +13,12 @@ import {
   MAY_ONLY,
   notAllowed,
   PLUGIN_LOGGED,
+  PLUGIN_STATUS,
   PROGRAM_NAMES,
   SCHEDULES_AND_WATCHERS,
   unrefTimer,
   type DriverId,
+  type PluginStep,
   type ProjectRecord,
   type SessionRecord,
 } from '@goodvibes/contracts';
@@ -1092,13 +1094,16 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         });
       },
       onPluginSettled: (pluginId) => {
-        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'loaded', pluginId, timestamp: clockNow() });
+        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'loaded' satisfies PluginStep, pluginId, timestamp: clockNow() });
       },
       onPluginWaits: (pluginId) => {
-        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'loading', pluginId, timestamp: clockNow() });
+        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'loading' satisfies PluginStep, pluginId, timestamp: clockNow() });
       },
       onPluginEnded: (pluginId) => {
-        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'ended', pluginId, timestamp: clockNow() });
+        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'ended' satisfies PluginStep, pluginId, timestamp: clockNow() });
+      },
+      onPluginStatus: (plugin) => {
+        auth.broadcastCustomEvent({ type: PLUGIN_STATUS, plugin, timestamp: clockNow() }, { adminOnly: true });
       },
       onNewLogLine: (pluginId) => {
         auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId, timestamp: clockNow() }, { adminOnly: true });

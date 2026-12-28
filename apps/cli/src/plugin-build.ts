@@ -1,4 +1,5 @@
 import {
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -23,13 +24,11 @@ import {
   createBundleCapabilityGuard,
   isStyleSheetImport,
   MAX_MANIFEST_BYTES,
-  MAX_PLUGIN_BYTES,
   parseHookPackBundleFromDir,
   parsePolicyPackBundleFromDir,
   parseSkillBundleFromDir,
   pickStricterMinRuntimeVersion,
   planBundleActivation,
-  pluginTooLarge,
   readRegularFileNoFollow,
   STYLE_SHEET_FILE_TYPES,
   StyleSheetAddresses,
@@ -165,8 +164,8 @@ function assertNoSymlinksOrNodeModules(rootDir: string): void {
 }
 
 /**
- * What the service does with a plugin before it runs, for `validate`, `sign` and `build`: the folder has no links and is
- * not too large, what the entry reaches is free of macros and can be bundled, and the sandbox takes the result.
+ * What the service does with a plugin before it runs, for `validate`, `sign` and `build`: the folder has no links,
+ * what the entry reaches is free of macros and can be bundled, and the sandbox takes the result.
  */
 export async function validatePluginDirectoryBundleAndLimits(
   pluginDir: string,
@@ -568,7 +567,7 @@ function packageRulesFor(srcReal: string, nodeModulesReal: string, folder: strin
     const path = join(dir, 'package.json');
     if (!existsSync(path)) continue;
     const { browser, imports } = JSON.parse(
-      readRegularFileNoFollow(assertConfinedPluginBuildPath(srcReal, path, true), MAX_PLUGIN_BYTES).toString('utf8'),
+      readRegularFileNoFollow(assertConfinedPluginBuildPath(srcReal, path, true)).toString('utf8'),
     ) as { readonly browser?: unknown; readonly imports?: unknown };
     if (isRecord(browser) || isRecord(imports)) return { dir, browser: isRecord(browser) ? browser : {}, imports };
   }
@@ -718,7 +717,7 @@ function resolveConfinedBareImport(
         throw new Error(`Plugin build refused package.json escaping package "${pkgName}"`);
       }
       const rawPkg = JSON.parse(
-        readRegularFileNoFollow(pkgJsonReal, MAX_PLUGIN_BYTES).toString('utf8'),
+        readRegularFileNoFollow(pkgJsonReal).toString('utf8'),
       ) as Record<string, unknown>;
       const subpathKey = subpath ? `./${subpath}` : '.';
       const exportRes = resolvePackageJsonExport(rawPkg['exports'], subpathKey);
@@ -881,8 +880,7 @@ async function buildPluginInto(
           continue;
         }
         totalCopiedBytes += lst.size;
-        if (totalCopiedBytes > MAX_PLUGIN_BYTES) throw pluginTooLarge(rel, totalCopiedBytes);
-        writeFileSync(destAbs, readRegularFileNoFollow(full, MAX_PLUGIN_BYTES));
+        copyFileSync(full, destAbs);
       }
     };
     copyNonCodeDir(srcReal);
@@ -1084,7 +1082,7 @@ async function buildPluginInto(
                     }
                     assertNotNativeAddonSpecifier(found);
                     if (!usedFile) return takenInstead(found, found) ?? { path: toVirtualPath(found), namespace: CONFINED_PLUGIN_BUILD_NS };
-                    return styleSheetAddresses.take(found, usedFile.fragment, () => readRegularFileNoFollow(found, MAX_PLUGIN_BYTES));
+                    return styleSheetAddresses.take(found, usedFile.fragment, () => readRegularFileNoFollow(found));
                   }
                 }
                 if (!bundleNpm) {
@@ -1124,7 +1122,7 @@ async function buildPluginInto(
                 assertNotNativeAddonSpecifier(safeReal);
                 const ext = extname(safeReal).toLowerCase();
                 const loader = buildLoaderForExt(ext);
-                const bytes = readRegularFileNoFollow(safeReal, MAX_PLUGIN_BYTES);
+                const bytes = readRegularFileNoFollow(safeReal);
                 const source = bytes.toString('utf8');
                 if (AST_CHECK_EXTENSIONS.has(ext)) {
                   const relPosix = relative(srcReal, safeReal).split(sep).join('/');

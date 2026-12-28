@@ -385,6 +385,7 @@ const runHookCommandWithStdin: HookCommandRunnerFn = async (command, stdinPayloa
     stdin: 'pipe',
     stdout: 'pipe',
     stderr: 'pipe',
+    hasOutputsByName: true,
     sandboxPolicy: 'contain',
     boundary: options.boundary ?? 'host-allowed',
     sessionFolder: options.sessionFolder,

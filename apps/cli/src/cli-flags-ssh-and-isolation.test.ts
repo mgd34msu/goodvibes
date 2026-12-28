@@ -1,14 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import {
-  closeSync,
-  existsSync,
-  mkdtempSync,
-  openSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-  writeSync,
-} from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
@@ -16,7 +7,6 @@ import { createInitialClientState } from '@goodvibes/client-runtime';
 import { parseCliArgs } from './cli-args.ts';
 import { readLiveDiscovery } from './cli-daemon-bootstrap.ts';
 import { executeHeadlessRun } from './cli-headless.ts';
-import { repinMcpServerOffline } from './cli-mcp-commands.ts';
 import { runCli } from './cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands, executeWriteQuit, type SlashCommandContext } from './commands.ts';
 import { NativeConversationIntakeJournal, validateIntakeBinding } from './intake-journal.ts';
@@ -168,35 +158,6 @@ describe('SSH Isolation, Env Scrubbing, Remote Read Pagination & Lock Safety (M7
     outputs.length = 0;
     await map.get('hosts')!.run(['wss://peer.example:4878/ws'], localCtx);
     expect(outputs[0]).toContain('To go to another host');
-  });
-
-  test('M10: repinMcpServerOffline respects exclusive mcp-tool-pins.json.lock file', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-pin-lock-'));
-    try {
-      const pinPath = join(dir, 'mcp-tool-pins.json');
-      writeFileSync(pinPath, JSON.stringify({
-        version: 1,
-        servers: {
-          'alpha::http://127.0.0.1:1': { updatedAt: new Date().toISOString(), tools: { ping: 'abc' } },
-          'beta::http://127.0.0.1:2': { updatedAt: new Date().toISOString(), tools: { pong: 'def' } },
-        },
-      }), 'utf8');
-
-      // Hold a fresh lockfile so repinMcpServerOffline does NOT race unlocked
-      const lockPath = `${pinPath}.lock`;
-      const fd = openSync(lockPath, 'wx', 0o600);
-      writeSync(fd, `${process.pid}\n`);
-      closeSync(fd);
-
-      expect(() => repinMcpServerOffline(dir, 'alpha')).toThrow(/Timed out acquiring MCP tool pin lock/);
-      rmSync(lockPath, { force: true });
-
-      const res = repinMcpServerOffline(dir, 'alpha');
-      expect(res.clearedKeys).toEqual(['alpha::http://127.0.0.1:1']);
-      expect(res.remainingServers).toBe(1);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 
   test('M11: a file on another computer is read to its end, however long it is', async () => {

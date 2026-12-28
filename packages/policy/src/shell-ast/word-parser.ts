@@ -88,6 +88,14 @@ export type ShellToken =
 /** Characters that mean nothing but themselves within a word, wherever in it they stand. */
 const PLAIN_CHARS_RE = /[\w@%+:.,/=~^#-]+/y;
 const PLAIN_WORD_RE = /^[\w@%+:.,/=~^#-]*$/;
+/** The same within double quotes. */
+const PLAIN_IN_QUOTES_RE = /[^"\\$`]+/y;
+
+/** Where the plain characters from there on end, within double quotes. */
+function endOfPlain(text: string, from: number): number {
+  PLAIN_IN_QUOTES_RE.lastIndex = from;
+  return PLAIN_IN_QUOTES_RE.test(text) ? PLAIN_IN_QUOTES_RE.lastIndex : from;
+}
 
 /**
  * Unquote a single raw shell word, preserving whether the shell builds it dynamically
@@ -298,8 +306,9 @@ export function parseShellWord(raw: string): ShellWord {
             continue;
           }
         }
-        value += dch;
-        i += 1;
+        const end = endOfPlain(raw, i + 1);
+        value += raw.slice(i, end);
+        i = end;
       }
       if (i < raw.length && raw[i] === '"') i += 1;
       continue;
@@ -1402,7 +1411,7 @@ function readTokens(rawInput: string, maxTokens: number): ShellTokens & { readon
             const close = findBacktickClose(input, i + 1);
             if (close < 0) { truncated = true; i = input.length; } else { i = close + 1; }
           } else {
-            i += 1;
+            i = endOfPlain(input, i + 1);
           }
         }
         if (i < input.length) i += 1;

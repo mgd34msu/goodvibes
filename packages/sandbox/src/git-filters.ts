@@ -22,7 +22,7 @@ import { outOfSight, temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
 import { untilSandboxIsKnown } from './spawn.ts';
 import { withinLimit } from './within-limit.ts';
-import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
+import { wrapContainedCommand } from './wrap.ts';
 
 /**
  * Filters are the programs Git passes files through on their way in and out of a repository: git-crypt, Git LFS and
@@ -93,16 +93,17 @@ export interface GitFilterPlan {
   readonly programs: readonly string[];
   /** Whether Git as a whole has to run without network because of the filters. */
   readonly closeNetwork: boolean;
-  /** When Git as a whole runs in the sandbox: what the filters need there, see `wrapContainedCommand`. */
+  /** When Git as a whole runs in the sandbox: what the filters need there, see `wrapContainedCommand`, and what it lies in. */
   readonly sessionFolder?: string | undefined;
+  readonly ownFolder?: PrivateFolder | undefined;
   /** What starts the filters and the hooks, if there are any and the sandbox of Git isn't theirs. Its `env` is in `env`. */
   readonly relay?: GitRelay | undefined;
   /** What gets the contents that are missing. Its `flags` are in `flags`. */
   readonly contents?: ContentsFetch | undefined;
   /** What signs Git in. Its `flags` are in `flags`. */
   readonly signIn?: GitSignIn | undefined;
-  /** To be told once Git runs. */
-  readonly begun: (pid: number) => void;
+  /** To be told once Git runs. `id` is what all that it starts is known by. */
+  readonly begun: (pid: number, id?: string) => void;
   /** Call it once Git has ended, and also when it could not be started: it clears up after the sandboxes of the filters. */
   readonly finish: () => void;
   /** What Git said, in plain words when it was a filter that failed. */
@@ -278,19 +279,20 @@ function locateProgram(command: string, path: string | undefined): FilterProgram
 
 /** A script that starts the filter in the sandbox. */
 function sandboxedScript(
+  place: PrivateFolder,
   key: 'clean' | 'smudge' | 'process',
   program: FilterProgram,
   worktree: string,
   commonDir: string,
   isolateNetwork: boolean,
   sessionFolder: string,
-): Pick<WrappedCommand, 'release' | 'keepFor'> & { readonly script: string } {
+): string {
   const temp = detectBubblewrapPath() ? '/tmp' : temporaryPath(sessionFolder);
   // Git puts the quoted name of the file where %f stands. Here it goes in as the first argument of the shell.
   const command = key === 'process'
     ? program.command
     : program.command.replace(/%([%f])/g, (_all, c: string) => (c === 'f' ? '"$1"' : '%'));
-  const wrapped = wrapContainedCommand(['/bin/sh', '-c', `export TMPDIR=${quote(temp)}; ${command}`, 'sh'], {
+  const { before, command: start } = place.start(wrapContainedCommand(['/bin/sh', '-c', `export TMPDIR=${quote(temp)}; ${command}`, 'sh'], {
     cwd: worktree,
     boundary: 'required',
     isolateNetwork,
@@ -299,9 +301,9 @@ function sandboxedScript(
     extraRoBinds: outOfSight(program.shown),
     privateTmpDir: join(sessionFolder, 'tmp'),
     sessionFolder,
-  });
-  const script = `exec ${wrapped.cmd.map(quote).join(' ')} "$@"\n`;
-  return { script, release: wrapped.release, keepFor: wrapped.keepFor };
+    thoseLeft: place.forThoseLeft(),
+  }));
+  return `${before}exec ${start} "$@"\n`;
 }
 
 function explainFailure(stderr: string, reasons: ReadonlyMap<string, string>): string {
@@ -345,11 +347,9 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
   const isForRelay = relay !== undefined && (folder !== undefined || own !== undefined || relay.hooks !== undefined || mergePrograms.length > 0);
   if (!source && !signsIn && !isForRelay) return plan;
   let place = folder;
-  let merges: ReturnType<typeof mergeScript> | undefined;
   let lfs: LfsSandbox | undefined;
   const finish = (): void => {
     try {
-      for (const note of merges?.release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
       lfs?.finish();
     } finally {
       if (place !== folder) place?.remove();
@@ -369,8 +369,8 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
       gitDir: input.worktree === undefined ? gitDir : commonDir,
     }, plan.flags, input.env);
     if (made?.joins && worktree !== undefined) {
-      merges = mergeScript(mergePrograms, { ...made.joins, worktree, sessionFolder: plan.sessionFolder ?? place.makeSessionFolder() });
-      writeFileSync(join(path, 'join'), Buffer.from(merges.script, 'latin1'), { flag: 'wx', mode: 0o600 });
+      const script = mergeScript(place, mergePrograms, { ...made.joins, worktree, sessionFolder: plan.sessionFolder ?? place.makeSessionFolder() });
+      writeFileSync(join(path, 'join'), Buffer.from(script, 'latin1'), { flag: 'wx', mode: 0o600 });
     }
     const forLfs = relay?.forLfs;
     const lfsFilters = own === undefined || !forLfs ? new Map<string, string>() : forLfs.settings.lfsFilters;
@@ -383,11 +383,10 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
         shared: forLfs.shared,
       });
     }
-    const begun = (pid: number): void => {
-      place?.begun(pid);
-      merges?.keepFor?.(pid);
+    const begun = (pid: number, id?: string): void => {
+      place?.begun(pid, id);
       lfs?.begun(pid);
-      plan.begun(pid);
+      if (place !== folder) plan.begun(pid, id);
     };
     const explain = (stderr: string): string => plan.explain(own === undefined ? stderr : withOwnPrograms(stderr, own));
     return {
@@ -431,8 +430,6 @@ async function planFilters(input: GitFilterInput): Promise<PlannedFilters> {
 
   let flags: string[] = [...input.safetyFlags];
   const programs = new Set<string>();
-  const releases: NonNullable<WrappedCommand['release']>[] = [];
-  const keeps: NonNullable<WrappedCommand['keepFor']>[] = [];
   const reasons = new Map<string, string>();
   const set = (name: string, key: FilterKey, value: string): void => {
     flags.push('-c', `filter.${name}.${key}=${value}`);
@@ -523,10 +520,7 @@ export GIT_WORK_TREE=${quote(worktree)}
             for (const shown of outOfSight(program.shown)) programs.add(shown);
             started = detectBubblewrapPath() ? `export TMPDIR=/tmp; ${program.command}` : program.command;
           } else {
-            const { script, release, keepFor } = sandboxedScript(key, program, worktree, commonDir, isolateNetwork, sessionFolder);
-            if (release) releases.push(release);
-            if (keepFor) keeps.push(keepFor);
-            started = await inFile(key, script);
+            started = await inFile(key, sandboxedScript(ownFolder, key, program, worktree, commonDir, isolateNetwork, sessionFolder));
           }
         } catch (err) {
           reasons.set(def.name, err instanceof ContainmentUnavailableError
@@ -546,17 +540,9 @@ export GIT_WORK_TREE=${quote(worktree)}
     programs: [...programs],
     closeNetwork: contained && isolateNetwork,
     sessionFolder,
-    begun: (pid) => {
-      ownFolder?.begun(pid);
-      for (const keepFor of keeps) keepFor(pid);
-    },
-    finish: () => {
-      try {
-        for (const note of releases.splice(0).flatMap((release) => release())) console.warn(`[goodvibes:sandbox] ${note}`);
-      } finally {
-        ownFolder?.remove();
-      }
-    },
+    ownFolder,
+    begun: (pid, id) => ownFolder?.begun(pid, id, contained),
+    finish: () => ownFolder?.remove(),
     explain: (stderr) => explainFailure(none.explain(stderr), reasons),
   };
   return { plan, folder: ownFolder, isAnyOutside, lfs };

@@ -1,20 +1,6 @@
 import { Database } from 'bun:sqlite';
-import { randomUUID } from 'node:crypto';
-import {
-  closeSync,
-  existsSync,
-  fstatSync,
-  linkSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-  writeSync,
-} from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { isRefused, isUnknownMethod, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
@@ -34,7 +20,7 @@ import {
   loadManagedPolicy,
   type ManagedPolicy,
 } from '@goodvibes/policy';
-import { endSignals, hasOsContainmentBackend, letCommandsFinish, markWhatIsStarted } from '@goodvibes/sandbox';
+import { endSignals, hasOsContainmentBackend, letCommandsFinish, markWhatIsStarted, writeFileAtomic } from '@goodvibes/sandbox';
 import { createBuiltinCoreTools, McpStdioServer, stopAllBackgroundProcesses, tooLargeAnswer, ToolRegistry } from '@goodvibes/tools-core';
 import { emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import {
@@ -68,219 +54,51 @@ export interface OfflineMcpRepinResult {
 
 const VALID_MCP_SERVER_NAME_RE = /^[A-Za-z0-9._@-]{1,128}$/;
 
-const PIN_LOCK_TIMEOUT_MS = 2_000;
-const PIN_LOCK_STALE_MS = 30_000;
-const PIN_SYNC_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
-
-/**
- * Matches `McpToolPinStore`'s exclusive lockfile protocol (`${pinFilePath}.lock`, `wx` 0o600)
- * with inode-verified stale-lock reclamation and release so concurrent lock holders can never
- * unlink each other's freshly acquired lock.
- */
-function withExclusiveMcpPinLockSync<T>(lockPath: string, fn: () => T): T {
-  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  const reclaimPath = `${lockPath}.reclaim`;
-  const deadline = Date.now() + PIN_LOCK_TIMEOUT_MS;
-  let ownedDev = -1;
-  let ownedIno = -1;
-  let acquired = false;
-
-  const tryReclaimStaleLock = (): void => {
-    let initialSt: ReturnType<typeof lstatSync>;
-    try {
-      initialSt = lstatSync(lockPath);
-    } catch {
-      return;
-    }
-    if (Date.now() - initialSt.mtimeMs <= PIN_LOCK_STALE_MS) return;
-
-    let reclaimFd: number | undefined;
-    try {
-      reclaimFd = openSync(reclaimPath, 'wx', 0o600);
-    } catch (rErr) {
-      if ((rErr as NodeJS.ErrnoException).code !== 'EEXIST') return;
-      try {
-        const rst = lstatSync(reclaimPath);
-        if (Date.now() - rst.mtimeMs > PIN_LOCK_STALE_MS) {
-          const gateTombstone = `${reclaimPath}.stale.${process.pid}.${randomUUID()}`;
-          renameSync(reclaimPath, gateTombstone);
-          try {
-            const movedGate = lstatSync(gateTombstone);
-            if (movedGate.dev === rst.dev && movedGate.ino === rst.ino) {
-              unlinkSync(gateTombstone);
-            } else {
-              try { linkSync(gateTombstone, reclaimPath); } catch { /* ignore */ }
-              try { unlinkSync(gateTombstone); } catch { /* ignore */ }
-            }
-          } catch { /* ignore */ }
-        }
-      } catch { /* ignore */ }
-      return;
-    }
-
-    const reclaimSt = fstatSync(reclaimFd);
-    try {
-      const currentSt = lstatSync(lockPath);
-      if (
-        currentSt.dev === initialSt.dev
-        && currentSt.ino === initialSt.ino
-        && Date.now() - currentSt.mtimeMs > PIN_LOCK_STALE_MS
-      ) {
-        const tombstone = `${lockPath}.stale.${process.pid}.${randomUUID()}`;
-        renameSync(lockPath, tombstone);
-        try {
-          const moved = lstatSync(tombstone);
-          if (moved.dev === currentSt.dev && moved.ino === currentSt.ino) {
-            unlinkSync(tombstone);
-          } else {
-            try { linkSync(tombstone, lockPath); } catch { /* ignore */ }
-            try { unlinkSync(tombstone); } catch { /* ignore */ }
-          }
-        } catch { /* ignore */ }
-      }
-    } catch {
-      // Lock disappeared or changed concurrently
-    } finally {
-      try {
-        const curReclaim = lstatSync(reclaimPath);
-        if (curReclaim.dev === reclaimSt.dev && curReclaim.ino === reclaimSt.ino) {
-          unlinkSync(reclaimPath);
-        }
-      } catch { /* ignore */ }
-      try { closeSync(reclaimFd); } catch { /* ignore */ }
-    }
-  };
-
-  while (true) {
-    try {
-      const fd = openSync(lockPath, 'wx', 0o600);
-      try {
-        const st = fstatSync(fd);
-        ownedDev = st.dev;
-        ownedIno = st.ino;
-        writeSync(fd, `${process.pid}\n`);
-      } finally {
-        closeSync(fd);
-      }
-      acquired = true;
-      break;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'EEXIST') throw err;
-      tryReclaimStaleLock();
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out acquiring MCP tool pin lock "${lockPath}".`);
-      }
-      Atomics.wait(PIN_SYNC_SLEEP_BUF, 0, 0, 5);
-    }
-  }
+/** What is saved of the tools of `serverName` (`<serverName>` or `<serverName>::*`) goes; of a damaged file nothing does. */
+function clearPins(pinFilePath: string, serverName: string): { readonly cleared: readonly string[]; readonly remaining: number } {
+  let parsed: unknown;
   try {
-    return fn();
-  } finally {
-    if (acquired) {
-      try {
-        const curSt = lstatSync(lockPath);
-        if (curSt.dev === ownedDev && curSt.ino === ownedIno) {
-          unlinkSync(lockPath);
-        }
-      } catch { /* ignore */ }
-    }
+    parsed = JSON.parse(readFileSync(pinFilePath, 'utf8'));
+  } catch (err) {
+    throw new Error(
+      `The list of the tools you know of your MCP servers is damaged, so nothing was changed: ${pinFilePath} (${err instanceof Error ? err.message : String(err)})`,
+    );
   }
+  if (
+    !parsed
+    || typeof parsed !== 'object'
+    || Array.isArray(parsed)
+    || (parsed as { version?: unknown }).version !== 1
+    || typeof (parsed as { servers?: unknown }).servers !== 'object'
+    || (parsed as { servers?: unknown }).servers === null
+    || Array.isArray((parsed as { servers?: unknown }).servers)
+  ) {
+    throw new Error(`The list of the tools you know of your MCP servers is damaged, so nothing was changed: ${pinFilePath}`);
+  }
+
+  const nextServers = Object.create(null) as Record<string, unknown>;
+  const cleared: string[] = [];
+  for (const [k, v] of Object.entries((parsed as { servers: Record<string, unknown> }).servers)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (k === serverName || k.startsWith(`${serverName}::`)) cleared.push(k);
+    else nextServers[k] = v;
+  }
+  if (cleared.length > 0) writeFileAtomic(pinFilePath, `${JSON.stringify({ version: 1, servers: nextServers }, null, 2)}\n`, { mode: 0o600 });
+  return { cleared, remaining: Object.keys(nextServers).length };
 }
 
 /**
- * Offline update of `mcp-tool-pins.json` (`0o600`, atomic temp write + rename under the shared
- * `mcp-tool-pins.json.lock` lock used by `McpToolPinStore`) and `mcp_servers.expected_digest`
- * in `goodvibes.db` under `acquireHomeSingleWriterLock(dataDir)`.
- * Fails closed on corrupt/invalid JSON (never silently wipes a corrupt pin file).
- * Clears pinned entries for `<serverName>` (keys matching `<serverName>` or `<serverName>::*`)
- * and clears non-explicit persisted SQLite digests so the next daemon connection re-pins fresh schemas cleanly.
+ * Without a service: forgets the tools that `mcp-tool-pins.json` and `mcp_servers.expected_digest` in `goodvibes.db` know of a
+ * server, so that the next connection takes them as they are then. The lock of the home keeps a service from starting meanwhile.
  */
 export function repinMcpServerOffline(dataDir: string, serverName: string): OfflineMcpRepinResult {
   const pinFilePath = join(dataDir, 'mcp-tool-pins.json');
   const dbPath = join(dataDir, 'goodvibes.db');
   const homeLock = acquireHomeSingleWriterLock(dataDir);
   try {
-    let clearedKeys: string[] = [];
-    let remainingServers = 0;
-
-    if (existsSync(pinFilePath)) {
-      const pinRes = withExclusiveMcpPinLockSync(`${pinFilePath}.lock`, () => {
-        if (!existsSync(pinFilePath)) {
-          return { cleared: [] as string[], remaining: 0 };
-        }
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(readFileSync(pinFilePath, 'utf8'));
-        } catch (err) {
-          throw new Error(
-            `The list of the tools you know of your MCP servers is damaged, so nothing was changed: ${pinFilePath} (${err instanceof Error ? err.message : String(err)})`,
-          );
-        }
-        if (
-          !parsed
-          || typeof parsed !== 'object'
-          || Array.isArray(parsed)
-          || (parsed as { version?: unknown }).version !== 1
-          || typeof (parsed as { servers?: unknown }).servers !== 'object'
-          || (parsed as { servers?: unknown }).servers === null
-          || Array.isArray((parsed as { servers?: unknown }).servers)
-        ) {
-          throw new Error(`The list of the tools you know of your MCP servers is damaged, so nothing was changed: ${pinFilePath}`);
-        }
-
-        const rawServers = (parsed as { servers: Record<string, unknown> }).servers;
-        const nextServers = Object.create(null) as Record<string, unknown>;
-        const cleared: string[] = [];
-        const prefix = `${serverName}::`;
-
-        for (const [k, v] of Object.entries(rawServers)) {
-          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-          if (k === serverName || k.startsWith(prefix)) {
-            cleared.push(k);
-          } else {
-            nextServers[k] = v;
-          }
-        }
-
-        if (cleared.length > 0) {
-          const pinParent = dirname(pinFilePath);
-          try {
-            const parentSt = lstatSync(pinParent);
-            if (parentSt.isSymbolicLink() || !parentSt.isDirectory()) {
-              throw new Error(`Refusing symlink or non-directory MCP pin dir at "${pinParent}".`);
-            }
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-          }
-          mkdirSync(pinParent, { recursive: true, mode: 0o700 });
-          try {
-            const targetSt = lstatSync(pinFilePath);
-            if (targetSt.isSymbolicLink() || targetSt.isDirectory()) {
-              throw new Error(`Refusing to overwrite symlink or directory at "${pinFilePath}".`);
-            }
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-          }
-          const tmp = `${pinFilePath}.tmp.${process.pid}.${randomUUID()}`;
-          try {
-            writeFileSync(
-              tmp,
-              `${JSON.stringify({ version: 1, servers: nextServers }, null, 2)}\n`,
-              { mode: 0o600, flag: 'wx' },
-            );
-            renameSync(tmp, pinFilePath);
-          } catch (writeErr) {
-            try { unlinkSync(tmp); } catch { /* ignore cleanup error */ }
-            throw writeErr;
-          }
-        }
-
-        return { cleared, remaining: Object.keys(nextServers).length };
-      });
-      clearedKeys = pinRes.cleared;
-      remainingServers = pinRes.remaining;
-    }
+    const { cleared: clearedKeys, remaining: remainingServers } = existsSync(pinFilePath)
+      ? clearPins(pinFilePath, serverName)
+      : { cleared: [], remaining: 0 };
 
     let clearedDbDigest = false;
     if (existsSync(dbPath)) {

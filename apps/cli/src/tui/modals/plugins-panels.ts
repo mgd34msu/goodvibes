@@ -5,6 +5,7 @@ import {
   endsCode,
   firstChars,
   hasMoreRows,
+  NEWER_ONE_DOWN,
   NOTHING_SHOWN,
   pluginLoadAction,
   pluginStateLabel,
@@ -60,6 +61,16 @@ export interface PluginModalEntry {
   readonly providerCount?: number | undefined;
   readonly channelCount?: number | undefined;
   readonly capabilities?: readonly string[] | undefined;
+}
+
+/** One as the service tells of it. */
+export interface PluginStatusRow extends Pick<PluginModalEntry, 'id' | 'kind' | 'name' | 'version' | 'state' | 'trustTier' | 'reason' | 'olderRuns' | 'capabilities'> {
+  readonly tools?: readonly string[] | undefined;
+  readonly commands?: readonly string[] | undefined;
+  readonly panels?: readonly string[] | undefined;
+  readonly hooks?: readonly string[] | undefined;
+  readonly providers?: readonly string[] | undefined;
+  readonly channels?: readonly string[] | undefined;
 }
 
 export interface PluginBundleSummaryEntry {
@@ -135,9 +146,13 @@ export function filterPluginManagerItems(
   return out;
 }
 
-function pluginStatusGlyph(state: string, tokens: TuiThemeTokens): { readonly mark: string; readonly fg: string } {
+/** Its state, and of an older version that runs, that the newer one doesn't. */
+const stateOf = ({ state, olderRuns }: PluginModalEntry): string =>
+  sanitizeDisplayText(`${pluginStateLabel(state)}${olderRuns ? ` · ${NEWER_ONE_DOWN}` : ''}`);
+
+function pluginStatusGlyph({ state, olderRuns }: PluginModalEntry, tokens: TuiThemeTokens): { readonly mark: string; readonly fg: string } {
   const lower = state.toLowerCase();
-  if (lower === 'active' || lower === 'loaded') return { mark: '●', fg: tokens.success };
+  if (lower === 'active' || lower === 'loaded') return { mark: '●', fg: olderRuns ? tokens.warning : tokens.success };
   if (lower === 'quarantined') return { mark: '▲', fg: tokens.warning };
   if (lower === 'error' || lower === 'failed') return { mark: '✕', fg: tokens.error };
   return { mark: '○', fg: tokens.textFaint };
@@ -179,7 +194,7 @@ export function buildPluginsManagerModal(input: {
     return st === 'active' || st === 'loaded';
   }).length;
 
-  const loadAction = focused?.entryKind === 'plugin' ? pluginLoadAction(focused.plugin) : undefined;
+  const loadAction = focused?.entryKind === 'plugin' ? pluginLoadAction(focused.plugin.state) : undefined;
   const trustChoice = input.confirmAction?.kind === 'trust' ? input.confirmAction : undefined;
   const hints: KitHint[] = input.confirmAction
     ? trustChoice
@@ -230,12 +245,12 @@ export function buildPluginsManagerModal(input: {
         const safeId = sanitizeDisplayText(p.id);
         const safeVer = p.version ? `@${sanitizeDisplayText(p.version)}` : '';
         const safeTier = sanitizeDisplayText(p.trustTier);
-        const glyph = pluginStatusGlyph(p.state, tokens);
+        const glyph = pluginStatusGlyph(p, tokens);
         rows.push({
           mark: glyph.mark,
           markFg: glyph.fg,
           label: `${safeId}${safeVer}`,
-          desc: sanitizeDisplayText(pluginStateLabel(p.state)),
+          desc: stateOf(p),
           right: safeTier,
           rightFg: trustTierColor(safeTier, tokens),
           selected: idx === clamped,
@@ -301,7 +316,7 @@ export function buildPluginsManagerModal(input: {
         text: `${safeId}${pl.version ? `@${sanitizeDisplayText(pl.version)}` : ''} · ${safeTier}`,
         style: { fg: trustTierColor(safeTier, tokens) },
       });
-      lines.push({ text: `State: ${sanitizeDisplayText(pluginStateLabel(pl.state))}`, style: { fg: pluginStatusGlyph(pl.state, tokens).fg } });
+      lines.push({ text: `State: ${stateOf(pl)}`, style: { fg: pluginStatusGlyph(pl, tokens).fg } });
       if (pl.reason) {
         lines.push({ text: sanitizeDisplayText(pl.reason), style: { fg: tokens.warning } });
       }

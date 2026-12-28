@@ -3,6 +3,8 @@
  * used by both `product-reach-cli-exec-rules.ts` and `destructive-unrecoverable.ts`.
  */
 
+import { remembered } from './shell-ast/remembered.ts';
+
 export const SQLITE_SAFE_DISPLAY_DOT_CMDS: ReadonlySet<string> = new Set([
   '.tables', '.schema', '.headers', '.mode', '.width', '.nullvalue', '.separator',
   '.databases', '.indexes', '.show', '.version', '.help', '.quit', '.q', '.exit',
@@ -87,11 +89,29 @@ function matchDollarQuoteTag(sql: string, start: number): string | undefined {
   return undefined;
 }
 
+/** What stands within quotes and can neither end them nor escape anything. */
+const WITHIN_SINGLE_RE = /[^'\\]+/y;
+const WITHIN_DOUBLE_RE = /[^"\\]+/y;
+const WITHIN_BACKTICKS_RE = /[^`]+/y;
+const WITHIN_BRACKETS_RE = /[^\]]+/y;
+/** What begins neither quotes nor a comment, unless it is an `E` right before a quote. */
+const OUTSIDE_RE = /[^'"`[$#/*-]+/y;
+
 function scanSqlWithOptions(sql: string, opts: SqlStripOptions): string {
   const n = sql.length;
   const out: string[] = [];
   let i = 0;
   let openMysqlCond = 0;
+  /** Where that ends which begins with the character at `i`. A long text would take far longer one by one. */
+  const endOf = (rest: RegExp): number => {
+    rest.lastIndex = i + 1;
+    return rest.test(sql) ? rest.lastIndex : i + 1;
+  };
+  const goWithin = (rest: RegExp): void => {
+    const end = endOf(rest);
+    if (!opts.stripQuotedContents) out.push(sql.slice(i, end));
+    i = end;
+  };
 
   while (i < n) {
     const ch = sql[i]!;
@@ -123,8 +143,7 @@ function scanSqlWithOptions(sql: string, opts: SqlStripOptions): string {
           out.push("'");
           break;
         }
-        if (!opts.stripQuotedContents) out.push(sc);
-        i += 1;
+        goWithin(WITHIN_SINGLE_RE);
       }
       continue;
     }
@@ -150,8 +169,7 @@ function scanSqlWithOptions(sql: string, opts: SqlStripOptions): string {
           out.push("'");
           break;
         }
-        if (!opts.stripQuotedContents) out.push(sc);
-        i += 1;
+        goWithin(WITHIN_SINGLE_RE);
       }
       continue;
     }
@@ -177,8 +195,7 @@ function scanSqlWithOptions(sql: string, opts: SqlStripOptions): string {
           out.push('"');
           break;
         }
-        if (!opts.stripQuotedContents) out.push(sc);
-        i += 1;
+        goWithin(WITHIN_DOUBLE_RE);
       }
       continue;
     }
@@ -199,8 +216,7 @@ function scanSqlWithOptions(sql: string, opts: SqlStripOptions): string {
           out.push('`');
           break;
         }
-        if (!opts.stripQuotedContents) out.push(sc);
-        i += 1;
+        goWithin(WITHIN_BACKTICKS_RE);
       }
       continue;
     }
@@ -221,8 +237,7 @@ function scanSqlWithOptions(sql: string, opts: SqlStripOptions): string {
           out.push(']');
           break;
         }
-        if (!opts.stripQuotedContents) out.push(sc);
-        i += 1;
+        goWithin(WITHIN_BRACKETS_RE);
       }
       continue;
     }
@@ -301,8 +316,10 @@ function scanSqlWithOptions(sql: string, opts: SqlStripOptions): string {
       continue;
     }
 
-    out.push(ch);
-    i += 1;
+    let end = endOf(OUTSIDE_RE);
+    if (opts.nested && end > i + 1 && sql[end] === "'" && /[Ee]/.test(sql[end - 1]!)) end -= 1;
+    out.push(sql.slice(i, end));
+    i = end;
   }
 
   return out.join('');
@@ -342,7 +359,9 @@ export function stripSqlCommentsBothModes(sql: string): {
 }
 
 /** Deduplicated SQL variants (raw + flat + flat-backslash + backtick/bracket identifier modes + nested). */
-export function stripSqlCommentsVariants(sql: string): readonly string[] {
+export const stripSqlCommentsVariants = (sql: string): readonly string[] => remembered('SQL without comments', sql, () => variantsOf(sql));
+
+function variantsOf(sql: string): readonly string[] {
   const { flat, flatBackslash, nested } = stripSqlCommentsBothModes(sql);
   const seen = new Set<string>([sql, flat, flatBackslash, nested]);
   const hasBacktick = sql.includes('`');

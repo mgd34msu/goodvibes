@@ -292,15 +292,21 @@ async function isDeleted(line: MailLine, draft: string): Promise<boolean> {
 async function attachToDraft(line: MailLine, draft: string, file: OutgoingFile): Promise<void> {
   const { filename, contentType, sizeBytes: total } = file;
   const what = `"${filename}"`;
+  let refused: Error | undefined;
   if (total < OUTLOOK_WHOLE_BYTES) {
     const resp = await line.ask(`${draft}/attachments`, post(asAttachment(file), line.signal));
-    if (!resp.ok) throw await refusal('Outlook', what, resp);
-    return letGo(resp);
+    if (resp.ok) return letGo(resp);
+    refused = await refusal('Outlook', what, resp);
+    // Written as text, a file just below that size can be more than Outlook takes in one request.
+    if (resp.status !== 413) throw refused;
   }
   const start = await line.ask(`${draft}/attachments/createUploadSession`, post({
     AttachmentItem: { attachmentType: 'file', name: filename, contentType, size: total },
   }, line.signal));
-  if (!start.ok) throw await refusal('Outlook', what, start);
+  if (!start.ok) {
+    const inPieces = await refusal('Outlook', what, start);
+    throw refused ?? inPieces;
+  }
   const { uploadUrl } = (await readBoundedJsonStrict(start, 256 * 1024, 'Outlook')) as { uploadUrl?: unknown };
   if (typeof uploadUrl !== 'string') throw new Error(`Outlook did not say where ${what} goes`);
   const last = await uploadInPieces({

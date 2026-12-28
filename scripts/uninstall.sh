@@ -96,6 +96,18 @@ canonicalize() {
   printf '%s\n' "${path%/}${rest}"
 }
 
+# The same for a folder by its full path, in a way that GoodVibes can follow when it checks this script for its agent.
+canonical_folder() {
+  local folder
+  if [ -d "$1" ]; then
+    folder="$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P)" || return 1
+    printf '%s\n' "${folder%/}"
+  else
+    folder="$(canonical_folder "$(dirname -- "$1")")" || return 1
+    printf '%s\n' "${folder}/$(basename -- "$1")"
+  fi
+}
+
 has() {
   local wanted="$1" one
   shift
@@ -512,7 +524,7 @@ remove_programs() {
   local folder="$1" name kept home=""
   if [ -n "${HOME:-}" ]; then home="$(canonicalize "${HOME}")"; fi
   if [ -n "${home}" ] && [ "${folder}" = "${home}/.goodvibes/v4/runtime" ] && [ ! -L "${HOME}/.goodvibes/v4/runtime" ]; then
-    rm -rf -- "${folder}"
+    rm -rf -- "${home}/.goodvibes/v4/runtime"
   else
     # Anything else in a folder that a person has chosen is theirs.
     for name in ${NAMES}; do rm -f -- "${folder}/${name}" "${folder}/${name}.previous" "${folder}/${name}.previous.version"; done
@@ -557,7 +569,7 @@ find_state() {
     echo "Refusing to purge symbolic link: ${DATA_DIR}" >&2
     exit 2
   fi
-  if ! STATE_DIR="$(canonicalize "${DATA_DIR}")"; then
+  if ! STATE_DIR="$(canonical_folder "${DATA_DIR}")"; then
     echo "Refusing to purge: unable to canonicalize path safely." >&2
     exit 2
   fi

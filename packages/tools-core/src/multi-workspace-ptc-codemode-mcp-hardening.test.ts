@@ -427,6 +427,43 @@ describe('Codemode cross-session replay isolation, Promise.all serialization & g
     expect(entries[1]!.taintEntriesJson).toBeUndefined();
   });
 
+  test('commands that a script starts at once run in the order of the calls, and what it reads after them is what they have written', async () => {
+    const registry = new ToolRegistry();
+    let written = '';
+    const readers: (() => void)[] = [];
+    const add = (name: string, riskClass: 'read' | 'exec', work: (n: number) => Promise<string>): void => {
+      const tool: CoreToolDefinition<{ n: number }> = {
+        name,
+        riskClass,
+        description: name,
+        inputSchema: z.object({ n: z.number() }),
+        describeActivity: () => ({ label: name }),
+        execute: async ({ n }) => ({ ok: true, output: await work(n) }),
+      };
+      registry.register(tool as CoreToolDefinition);
+    };
+    add('run', 'exec', async (n) => {
+      const before = written;
+      // Any other call that doesn't wait has its turn here
+      for (let turn = 0; turn < 50; turn += 1) await new Promise((goOn) => { setImmediate(goOn); });
+      written = `${before}+${n}`;
+      return written;
+    });
+    add('look', 'read', async () => {
+      // Over only once both of them are here
+      await new Promise<void>((goOn) => {
+        readers.push(goOn);
+        if (readers.length === 2) for (const go of readers) go();
+      });
+      return written;
+    });
+    const [codemode] = createCodemodeTools({ registry });
+    const res = await codemode!.execute({
+      code: `return (await Promise.all([tools.run({ n: 1 }), tools.run({ n: 2 }), tools.look({ n: 0 }), tools.look({ n: 0 }), tools.run({ n: 3 })])).join(' ');`,
+    }, { sessionId: 'sess-cm-order', workspaceRoot: makeTempDir('gv-cm-order-'), signal: new AbortController().signal });
+    expect(res.output).toBe('+1 +1+2 +1+2 +1+2 +1+2+3');
+  });
+
   test('codemode_generate_images passes prompt and output on as they are, propagates abort signal, and records exposure/taint', async () => {
     const ws = makeTempDir('gv-cm-img-');
     const secret = ['img', 'canary', 'fixture', '554433'].join('-');

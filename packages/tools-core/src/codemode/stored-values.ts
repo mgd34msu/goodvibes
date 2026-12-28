@@ -1,5 +1,5 @@
 /** What the scripts of a chat keep with `store()`. */
-import { isLongNumber, parseJsonExactly } from '@goodvibes/redaction';
+import { isLongNumber, numberForJson, parseJsonExactly } from '@goodvibes/redaction';
 import type { ChatMemory, ItemToKeep } from '../chat-memory.ts';
 import { FORBIDDEN_DUMP_KEYS } from '../quickjs-values.ts';
 import { CODEMODE_MAX_STORE_KEYS, CODEMODE_MAX_STORE_TOTAL_BYTES } from './sandbox-worker.ts';
@@ -10,7 +10,8 @@ const ODD = [undefined, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_IN
 
 function marked(value: unknown): unknown {
   if (typeof value === 'string') return value.startsWith(MARK) ? `${MARK}${value}` : value;
-  if (value !== undefined && (typeof value !== 'number' || Number.isFinite(value))) return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return numberForJson(value);
+  if (value !== undefined && typeof value !== 'number') return value;
   return `${MARK}${ODD.findIndex((one) => Object.is(one, value))}`;
 }
 

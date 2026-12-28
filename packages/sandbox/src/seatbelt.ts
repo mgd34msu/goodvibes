@@ -30,6 +30,7 @@ import {
   resolveRealOrParent,
   SEATBELT_ALLOWED_HOME_TOOLCHAINS,
 } from './paths.ts';
+import { serviceName } from './process-start.ts';
 import type { KnownWorktree } from './worktree-check.ts';
 import { closedNamesIn, type Submodule } from './worktree-git.ts';
 
@@ -720,7 +721,7 @@ export function buildSeatbeltRules(
           'com.apple.mDNSResponder',
         ]
       : []),
-    ...(extra?.id ? [sandboxNameOf(extra.id)] : []),
+    ...(extra?.id ? [sandboxNameOf(extra.id), sandboxNameOf(serviceName())] : []),
   ];
   const machLookupExpr = machLookupAllowNames.map((n) => `(global-name "${n}")`).join(' ');
   /** Programs look at every folder above one to find its real path. */

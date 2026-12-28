@@ -3,15 +3,15 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
+import { readHistoryByDomain } from '@goodvibes/browser-history';
 import {
   createKnowledgeModule,
   KnowledgeGraphStore,
-  readBrowserProfileEntries,
 } from './index.ts';
 import { isUntrustedKnowledgeSpace } from './turn-injection.ts';
 
 describe('mod-knowledge browser history links and untrusted bare-space isolation', () => {
-  test('H-5: all 6 browser readers give links and titles whole', () => {
+  test('H-5: all 6 browser readers give links and titles whole', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-know-h5-'));
     const db = new Database(':memory:');
     try {
@@ -97,18 +97,18 @@ describe('mod-knowledge browser history links and untrusted bare-space isolation
 </dict></plist>`,
       );
 
-      const allEntries = [
-        ...readBrowserProfileEntries({ id: 'c', browser: 'Chrome', family: 'chromium', profile: 'Default', historyDbPath: cHist, bookmarksPath: cBm }),
-        ...readBrowserProfileEntries({ id: 'f', browser: 'Firefox', family: 'firefox', profile: 'default', historyDbPath: ffHist }),
-        ...readBrowserProfileEntries({ id: 's', browser: 'Safari', family: 'safari', profile: 'Default', historyDbPath: sHist, bookmarksPath: sBm }),
-      ];
-      expect(allEntries.length).toBeGreaterThanOrEqual(5);
+      const { parts, notRead } = await readHistoryByDomain([
+        { id: 'c', browser: 'Chrome', family: 'chromium', profile: 'Default', historyDbPath: cHist, bookmarksPath: cBm },
+        { id: 'f', browser: 'Firefox', family: 'firefox', profile: 'default', historyDbPath: ffHist },
+        { id: 's', browser: 'Safari', family: 'safari', profile: 'Default', historyDbPath: sHist, bookmarksPath: sBm },
+      ], { most: 15 });
+      expect(notRead).toEqual([]);
 
       const store = new KnowledgeGraphStore(db);
-      store.ingestBrowserEntries(allEntries, 'browser-history');
+      expect(await store.ingestDomains(parts, 'browser-history')).toMatchObject({ ingestedDomains: 4, ingestedEntries: 6 });
 
       const rows = db.query<{ title: string; body: string }, []>('SELECT title, body FROM mod_knowledge_nodes').all();
-      const serialized = JSON.stringify({ allEntries, rows });
+      const serialized = JSON.stringify(rows);
       for (const part of [
         'cb?code=SYNTH_CH_URL',
         'cb?code=SYNTH_CH_TITLE&state=st1#cfrag',

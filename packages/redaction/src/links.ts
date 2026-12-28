@@ -14,9 +14,8 @@ export function dropLinkTracking(link: string): string {
 
 /** The address of a web page from a browser's history or bookmarks, and the site it belongs to. Null for anything else. */
 export function readHistoryUrl(rawUrl: string): { readonly url: string; readonly domain: string } | null {
-  if (!URL.canParse(rawUrl.trim())) return null;
   // The form browsers store in their history: a page that is also a bookmark is found to be the same one
-  const page = new URL(rawUrl.trim());
-  if (page.protocol !== 'http:' && page.protocol !== 'https:') return null;
+  const page = URL.parse(rawUrl.trim());
+  if (page?.protocol !== 'http:' && page?.protocol !== 'https:') return null;
   return { url: page.href, domain: page.hostname };
 }

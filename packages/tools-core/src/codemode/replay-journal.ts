@@ -270,7 +270,7 @@ export interface CodemodeReplayController {
 }
 
 /**
- * Prepare a deterministic recording/replay controller for a `codemode` execution. Calls run side by side: `seq` is the
+ * Prepare a deterministic recording/replay controller for a `codemode` execution. Calls can run side by side: `seq` is the
  * number of a call in the order in which the script makes them, and `createdAt` rises with each answer it gets. A call that
  * a crash has cut off has no entry.
  * - Fresh run: creates a `codemode_runs` record and journals every tool result + exposure/taint delta.

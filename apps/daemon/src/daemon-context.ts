@@ -714,8 +714,6 @@ export interface DaemonContext {
    * `stop` ends the start.
    */
   whenMcpServerIsUp: (id: string, stop?: AbortSignal) => Promise<McpConnectResult>;
-  /** Settles once a server that ended is up again, or can't be started. */
-  whenMcpServerRunsAgain: (id: string, signal?: AbortSignal) => Promise<void>;
   /**
    * Connects a saved server anew. After a change its old connection is given up also when that fails.
    * With `waitsForStart: false` it doesn't wait for one that has to be started.
@@ -727,7 +725,10 @@ export interface DaemonContext {
   ) => Promise<McpReconnectResult>;
   /** Deletes the sign-in of a server and connects it again without one. */
   signOutOfMcpServer: (id: string) => Promise<{ readonly afterCalls?: true | undefined }>;
-  /** A request that a call makes: a change of the server waits for it, and it waits for a change that is to come. */
+  /**
+   * A request that a call makes: a change of the server waits for it, and it waits for a change that is to come. When the
+   * server is gone it waits for one try to start it again, and says why that failed.
+   */
   useMcpServer: <T>(
     id: string,
     work: (client: McpClientEntry['client']) => Promise<T>,

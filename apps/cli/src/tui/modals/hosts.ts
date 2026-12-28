@@ -124,7 +124,10 @@ export function buildHostsModal(input: {
       ] as const
     : input.confirmRemoveId
       ? [['y/⏎', 'confirm remove'], ['n/esc', 'cancel']] as const
-      : [['↑↓', 'move'], ['⏎', 'switch'], ['ctrl+n', 'add'], ['ctrl+d', 'remove'], ['ctrl+r', 'refresh'], ['esc', 'close']] as const;
+      : [
+          ['↑↓', 'move'], ['⏎', 'switch'], ['ctrl+n', 'add'], ...(focused?.saved ? [['ctrl+e', 'edit']] as const : []),
+          ['ctrl+d', 'remove'], ['ctrl+r', 'refresh'], ['esc', 'close'],
+        ] as const;
 
   const activeHost = input.hosts.find((h) => h.active);
   const sub = activeHost
@@ -282,7 +285,7 @@ export function buildHostsModal(input: {
               { text: `Reached over: ${formatRouteTierBadge(focused.routeTier)}`, style: { fg: tokens.textMuted } },
               { text: `State: ${stateOf(focused)}`, style: { fg: focused.powerState === 'online' ? tokens.success : tokens.warning } },
               { text: `Connection: ${sanitizeModalInput(focused.connection)}`, style: { fg: tokens.textFaint } },
-              ...(focused.saved ? [{ text: 'You added it. Ctrl+D removes it.', style: { fg: tokens.textFaint } }] : []),
+              ...(focused.saved ? [{ text: 'You added it. Ctrl+E changes it, Ctrl+D removes it.', style: { fg: tokens.textFaint } }] : []),
               ...(focused.saved ? [{ text: pairingLine(focused), style: { fg: tokens.textFaint } }] : []),
               ...(input.powerSummary ? [{ text: '' }, { text: sanitizeModalInput(input.powerSummary), style: { fg: tokens.textFaint } }] : []),
             ]

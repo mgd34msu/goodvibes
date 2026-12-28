@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { createConnection } from 'node:net';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, type PreviewTargetRecord, type SessionEvent } from '@goodvibes/contracts';
 import {
@@ -56,7 +57,7 @@ export function parseProcNetTcpListenerDetails(content: string): DetectedListene
   const byPort = new Map<number, '127.0.0.1' | '[::1]'>();
   const lines = content.split('\n').slice(1);
   for (const line of lines) {
-    const cols = line.trim().split(/\s+/);
+    const cols = line.trim().split(/\s+/, 4);
     if (cols.length < 4) continue;
     const localAddr = cols[1] ?? '';
     const state = cols[3] ?? '';
@@ -119,6 +120,62 @@ export function parseCrossPlatformListeners(output: string): number[] {
   return parseCrossPlatformListenerDetails(output).map((d) => d.port);
 }
 
+const readTable = (path: string): Promise<string | undefined> => readFile(path, 'utf8').catch((err: NodeJS.ErrnoException) => {
+  // Without IPv6 there is no table for it.
+  if (err.code === 'ENOENT') return undefined;
+  throw err;
+});
+
+/** What listens at this computer's own addresses, as the system lists it. Undefined when it doesn't say. */
+async function listenersHere(): Promise<readonly DetectedListener[] | undefined> {
+  try {
+    if (process.platform === 'linux') {
+      const tables = await Promise.all([readTable('/proc/net/tcp'), readTable('/proc/net/tcp6')]);
+      const there = tables.filter((table) => table !== undefined);
+      if (there.length > 0) return there.flatMap(parseProcNetTcpListenerDetails);
+    }
+    const res = await runContained(['lsof', '-iTCP', '-sTCP:LISTEN', '-P', '-n'], {
+      cwd: ensurePrivateSafeTmpCwd('goodvibes-preview'),
+      timeoutMs: 4_000,
+      maxOutputBytes: 128 * 1024,
+    });
+    return res.exitCode !== 0 || res.timedOut || res.aborted || res.truncated ? undefined : parseCrossPlatformListenerDetails(res.stdout);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Inside one computer the system itself takes a connection, at once, however busy the program is. */
+const TAKEN_WITHIN_MS = 1_000;
+
+function takesConnections(host: string, port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = createConnection({ host, port });
+    const end = (isTaken: boolean): void => {
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(isTaken);
+    };
+    const timer = setTimeout(() => end(false), TAKEN_WITHIN_MS);
+    socket.on('connect', () => end(true));
+    socket.on('error', () => end(false));
+  });
+}
+
+/**
+ * Whether something listens where a preview was registered. Only what the system doesn't list is tried with a connection: a
+ * server of another user on macOS isn't in there, nor is a port that a rule of the firewall leads into a container.
+ */
+async function isRunning({ url, port }: Pick<PreviewTargetRecord, 'url' | 'port'>, listeners: readonly DetectedListener[] = []): Promise<boolean> {
+  const host = normalizePreviewLoopbackHost(new URL(url).hostname) ?? 'localhost';
+  if (listeners.some((one) => one.port === port && (host === 'localhost' || host === one.host))) return true;
+  const addresses = host === 'localhost' ? ['127.0.0.1', '::1'] : [host.replace(/^\[|\]$/g, '')];
+  return (await Promise.all(addresses.map((address) => takesConnections(address, port)))).includes(true);
+}
+
+/** GoodVibes has found it by its port, and nobody has registered it. */
+const isFoundByPort = ({ id }: Pick<PreviewTargetRecord, 'id'>): boolean => id.startsWith('prev_port_');
+
 export const COMMON_DEV_PORTS: ReadonlySet<number> = new Set([
   3000, 3001, 3002, 3003, 3004, 3005, 3008, 3010,
   4000, 4001, 4173, 4174, 4175, 4200, 4321,
@@ -140,8 +197,6 @@ export interface PreviewScanOptions {
   readonly allowedPorts?: readonly number[] | undefined;
   /** When true, accept any listening unprivileged port (1024-65535) not in `excludePorts`. */
   readonly includeAllUnprivileged?: boolean | undefined;
-  /** Optional override for `/proc/net/tcp*` contents (useful for deterministic testing). */
-  readonly procNetSources?: readonly string[] | undefined;
 }
 
 export interface PreviewRegistryOptions {
@@ -150,6 +205,8 @@ export interface PreviewRegistryOptions {
   readonly isOwnPort?: ((port: number) => boolean) | undefined;
   /** Optional DNS lookup function passed through to `@goodvibes/sandbox` destination validation. */
   readonly dnsLookupFn?: DnsLookupFn | undefined;
+  /** What listens here, in place of what the system says. */
+  readonly readListeners?: typeof listenersHere | undefined;
 }
 
 export class PreviewRegistry {
@@ -157,6 +214,8 @@ export class PreviewRegistry {
   private readonly maxTargets: number;
   private readonly isOwnPort: (port: number) => boolean;
   private readonly dnsLookupFn: DnsLookupFn | undefined;
+  private readonly readListeners: typeof listenersHere;
+  private looking: Promise<PreviewTargetRecord[]> | undefined;
 
   constructor(
     private readonly emitEvent?: (event: SessionEvent) => void,
@@ -165,6 +224,7 @@ export class PreviewRegistry {
     this.maxTargets = Math.max(1, options?.maxTargets ?? DEFAULT_MAX_PREVIEW_TARGETS);
     this.isOwnPort = options?.isOwnPort ?? (() => false);
     this.dnsLookupFn = options?.dnsLookupFn;
+    this.readListeners = options?.readListeners ?? listenersHere;
   }
 
   private validateAndNormalizeTarget(input: {
@@ -247,16 +307,17 @@ export class PreviewRegistry {
       readonly title: string;
       readonly projectId: string | undefined;
     },
+    alive: boolean,
   ): PreviewTargetRecord {
     const existing = this.findTargetByHostPort(validated.normalizedHost, validated.port);
-    if (existing) {
+    if (existing && !isFoundByPort(existing)) {
       const updated: PreviewTargetRecord = {
         ...existing,
         projectId: validated.projectId ?? existing.projectId,
         url: validated.normalizedUrl,
         port: validated.port,
         title: validated.title,
-        alive: true,
+        alive,
         detectedAt: Date.now(),
       };
       this.targets.set(existing.id, updated);
@@ -264,17 +325,19 @@ export class PreviewRegistry {
       return updated;
     }
 
+    // One that was found takes its new name and path from here, and stays when it ends like every registered one.
+    if (existing) this.targets.delete(existing.id);
     if (this.targets.size >= this.maxTargets) {
       throw new Error(`Maximum preview targets (${this.maxTargets}) reached; remove an existing preview first.`);
     }
     const id = `prev_${randomUUID().slice(0, 8)}`;
     const record: PreviewTargetRecord = {
       id,
-      projectId: validated.projectId ?? 'default',
+      projectId: validated.projectId ?? existing?.projectId ?? 'default',
       url: validated.normalizedUrl,
       port: validated.port,
       title: validated.title,
-      alive: true,
+      alive,
       detectedAt: Date.now(),
     };
     this.targets.set(id, record);
@@ -282,9 +345,10 @@ export class PreviewRegistry {
     return record;
   }
 
+  /** It counts as running until somebody looks. */
   register(input: { readonly projectId?: string | undefined; readonly url: string; readonly port: number; readonly title: string }): PreviewTargetRecord {
     const validated = this.validateAndNormalizeTarget(input);
-    return this.upsertValidatedTarget(validated);
+    return this.upsertValidatedTarget(validated, true);
   }
 
   /**
@@ -326,7 +390,8 @@ export class PreviewRegistry {
         throw new Error(`Preview URL resolved to non-loopback address "${addr}"`);
       }
     }
-    return this.upsertValidatedTarget(validated);
+    const alive = await isRunning({ url: validated.normalizedUrl, port: validated.port }, await this.readListeners());
+    return this.upsertValidatedTarget(validated, alive);
   }
 
   remove(id: string): boolean {
@@ -341,11 +406,12 @@ export class PreviewRegistry {
     return [...this.targets.values()];
   }
 
-  private applyDetectedPorts(detected: ReadonlyMap<number, '127.0.0.1' | '[::1]'>, projectId: string): PreviewTargetRecord[] {
+  /** Whether something has changed by it. */
+  private applyDetectedPorts(detected: ReadonlyMap<number, '127.0.0.1' | '[::1]'>, projectId: string): boolean {
     let changed = false;
     // Remove stale auto-detected ports that stopped listening
     for (const [id, target] of this.targets.entries()) {
-      if (id.startsWith('prev_port_') && !detected.has(target.port)) {
+      if (isFoundByPort(target) && !detected.has(target.port)) {
         this.targets.delete(id);
         changed = true;
       }
@@ -366,7 +432,7 @@ export class PreviewRegistry {
         };
         this.targets.set(record.id, record);
         changed = true;
-      } else if (existing && existing.id.startsWith('prev_port_') && existing.url !== nextUrl) {
+      } else if (existing && isFoundByPort(existing) && existing.url !== nextUrl) {
         this.targets.set(existing.id, {
           ...existing,
           url: nextUrl,
@@ -375,11 +441,7 @@ export class PreviewRegistry {
         changed = true;
       }
     }
-    const list = this.list();
-    if (changed) {
-      this.emitEvent?.({ type: 'preview.updated', targets: list });
-    }
-    return list;
+    return changed;
   }
 
   private isAcceptedDevPort(port: number, exclude: ReadonlySet<number>, options?: PreviewScanOptions): boolean {
@@ -404,72 +466,34 @@ export class PreviewRegistry {
     }
   }
 
-  scanLocalDevPorts(
-    excludePorts: readonly number[] = [],
-    projectId = 'default',
-    options?: Omit<PreviewScanOptions, 'excludePorts' | 'projectId'>,
-  ): PreviewTargetRecord[] {
-    const normalizedProjectId = projectId.trim().slice(0, MAX_PREVIEW_PROJECT_ID_LENGTH) || 'default';
-    const exclude = new Set(excludePorts);
-    const detected = new Map<number, '127.0.0.1' | '[::1]'>();
-    const scanOpts: PreviewScanOptions = { ...options, excludePorts, projectId: normalizedProjectId };
-    if (options?.procNetSources) {
-      for (const content of options.procNetSources) {
-        for (const listener of parseProcNetTcpListenerDetails(content)) {
-          this.mergeDetectedListener(detected, listener, exclude, scanOpts);
-        }
-      }
-    } else {
-      let readableSources = 0;
-      let hadReadFailure = false;
-      for (const file of ['/proc/net/tcp', '/proc/net/tcp6']) {
-        if (!existsSync(file)) continue;
-        try {
-          const content = readFileSync(file, 'utf8');
-          readableSources += 1;
-          for (const listener of parseProcNetTcpListenerDetails(content)) {
-            this.mergeDetectedListener(detected, listener, exclude, scanOpts);
-          }
-        } catch {
-          hadReadFailure = true;
-        }
-      }
-      if (hadReadFailure || readableSources === 0) {
-        return this.list();
-      }
+  /** Looks for dev servers, and whether those that were registered still run. All that has changed is told at once. */
+  async scan(options: PreviewScanOptions = {}): Promise<PreviewTargetRecord[]> {
+    const registered = this.list().filter((target) => !isFoundByPort(target));
+    const listeners = await this.readListeners();
+    const running = await Promise.all(registered.map((target) => isRunning(target, listeners)));
+    let changed = false;
+    for (const [i, target] of registered.entries()) {
+      const alive = running[i] === true;
+      // When it was registered again meanwhile, this is older than what is known of it.
+      if (alive === target.alive || this.targets.get(target.id) !== target) continue;
+      this.targets.set(target.id, { ...target, alive });
+      changed = true;
     }
-    return this.applyDetectedPorts(detected, normalizedProjectId);
+    if (listeners) {
+      const exclude = new Set(options.excludePorts);
+      const detected = new Map<number, '127.0.0.1' | '[::1]'>();
+      for (const listener of listeners) this.mergeDetectedListener(detected, listener, exclude, options);
+      const projectId = options.projectId?.trim().slice(0, MAX_PREVIEW_PROJECT_ID_LENGTH) || 'default';
+      changed = this.applyDetectedPorts(detected, projectId) || changed;
+    }
+    const list = this.list();
+    if (changed) this.emitEvent?.({ type: 'preview.updated', targets: list });
+    return list;
   }
 
-  async scanLocalDevPortsAsync(
-    excludePorts: readonly number[] = [],
-    projectId = 'default',
-    options?: Omit<PreviewScanOptions, 'excludePorts' | 'projectId'>,
-  ): Promise<PreviewTargetRecord[]> {
-    const normalizedProjectId = projectId.trim().slice(0, MAX_PREVIEW_PROJECT_ID_LENGTH) || 'default';
-    if (options?.procNetSources || (process.platform === 'linux' && existsSync('/proc/net/tcp'))) {
-      return this.scanLocalDevPorts(excludePorts, normalizedProjectId, options);
-    }
-    const exclude = new Set(excludePorts);
-    const detected = new Map<number, '127.0.0.1' | '[::1]'>();
-    const scanOpts: PreviewScanOptions = { ...options, excludePorts, projectId: normalizedProjectId };
-    try {
-      const cmd = ['lsof', '-iTCP', '-sTCP:LISTEN', '-P', '-n'];
-      const res = await runContained(cmd, {
-        cwd: ensurePrivateSafeTmpCwd('goodvibes-preview'),
-        timeoutMs: 4_000,
-        maxOutputBytes: 128 * 1024,
-      });
-      if (res.exitCode !== 0 || res.timedOut || res.aborted || res.truncated) {
-        return this.list();
-      }
-      for (const listener of parseCrossPlatformListenerDetails(res.stdout)) {
-        this.mergeDetectedListener(detected, listener, exclude, scanOpts);
-      }
-    } catch {
-      return this.list();
-    }
-    return this.applyDetectedPorts(detected, normalizedProjectId);
+  /** The list as it is now. All who ask at the same time share one look. */
+  current(): Promise<PreviewTargetRecord[]> {
+    return this.looking ??= this.scan().finally(() => { this.looking = undefined; });
   }
 }
 
@@ -514,9 +538,9 @@ export function createPreviewModule(registry: PreviewRegistry, { open, openPlace
       ctx.registerRpc({
         method: 'preview.list',
         riskClass: 'read',
-        description: 'List active live preview targets',
+        description: 'List the dev servers that run on this computer, and whether the ones that were registered run',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ targets: registry.list() }),
+        handler: async () => ({ targets: await registry.current() }),
       });
       ctx.registerRpc({
         method: 'preview.open',
@@ -557,7 +581,7 @@ export function createPreviewModule(registry: PreviewRegistry, { open, openPlace
           excludePorts: z.array(z.number().int().min(1).max(65535)).max(1024).optional(),
           projectId: z.string().trim().min(1).max(MAX_PREVIEW_PROJECT_ID_LENGTH).optional(),
         }).optional(),
-        handler: async (p) => ({ targets: await registry.scanLocalDevPortsAsync(p?.excludePorts ?? [], p?.projectId) }),
+        handler: async (p) => ({ targets: await registry.scan(p) }),
       });
       ctx.registerRpc({
         method: 'preview.register',

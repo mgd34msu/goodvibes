@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
+import { readHistory } from '@goodvibes/browser-history';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import {
@@ -11,7 +12,6 @@ import {
   DefaultCardFieldGuard,
   ManagedChromiumManager,
   placesOrder,
-  readLocalBrowserHistory,
 } from './index.ts';
 import {
   buildControlSnapshot,
@@ -572,7 +572,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
     expect(guard.redact('Save 10% off — total $742.00', 's1', 'p1')).toBe('Save 10% off — total $742.00');
   });
 
-  test('H-4 & L-1: all history readers give links and titles whole and decode Safari XML entities', () => {
+  test('H-4 & L-1: all history readers give links and titles whole and decode Safari XML entities', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-hist-h4-l1-'));
     try {
       // Chromium history + bookmarks
@@ -607,14 +607,14 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
         },
       }));
 
-      const chromeItems = readLocalBrowserHistory({
+      const { items: chromeItems } = await readHistory({
         id: 'chrome-default',
         browser: 'Chrome',
         family: 'chromium',
         profile: 'Default',
         historyDbPath: chromeHistPath,
         bookmarksPath: chromeBmPath,
-      });
+      }, { limit: 100 });
       expect(chromeItems.length).toBe(3);
       expect(chromeItems.map((i) => [i.url, i.title]).sort()).toEqual([
         ['https://app.example.test/oauth/callback?code=SYNTH_CHROME_URL', 'https://app.example.test/oauth/callback?code=SYNTH_CHROME_TITLE&state=st1#frag1'],
@@ -640,13 +640,13 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
         ffTs,
       );
       fdb.close();
-      const ffItems = readLocalBrowserHistory({
+      const { items: ffItems } = await readHistory({
         id: 'ff-default',
         browser: 'Firefox',
         family: 'firefox',
         profile: 'default',
         historyDbPath: ffPath,
-      });
+      }, { limit: 100 });
       expect(ffItems.length).toBe(2);
       for (const whole of ['sid=SYNTH_FF_URL', 'sid=SYNTH_FF_HIST_TITLE&otp=849201#fffrag', 'key=SYNTH_FF_BM_TITLE#ffbmfrag']) {
         expect(JSON.stringify(ffItems)).toContain(whole);
@@ -675,14 +675,14 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
   <key>URLString</key><string>https://example.test/path?a=1&amp;b=2&amp;token=SYNTH_PLIST_SECRET</string>
 </dict></plist>`,
       );
-      const safariItems = readLocalBrowserHistory({
+      const { items: safariItems } = await readHistory({
         id: 'safari-default',
         browser: 'Safari',
         family: 'safari',
         profile: 'Default',
         historyDbPath: safariHistPath,
         bookmarksPath: safariBmPath,
-      });
+      }, { limit: 100 });
       expect(safariItems.length).toBe(2);
       const safariHist = safariItems.find((i) => i.source === 'history')!;
       expect(safariHist).toMatchObject({
@@ -932,7 +932,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
     }
   });
 
-  test('placesOrder avoids false refusals on 3-letter words and readLocalBrowserHistory domain filter paginates past non-matching search/spoof URLs across Chromium, Firefox, and Safari', () => {
+  test('placesOrder avoids false refusals on 3-letter words and the pages of a domain are found among newer search/spoof URLs across Chromium, Firefox, and Safari', async () => {
     // 1. placesOrder functional precision
     for (const benign of ['Buy new', 'Pay FAQ', 'Buy art', 'Buy car', 'Buy top 10', 'Purchase our guide']) {
       expect(placesOrder({ name: benign, role: 'link' })).toBe(false);
@@ -984,7 +984,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
       );
       cdb.close();
 
-      const cItems = readLocalBrowserHistory(
+      const { items: cItems } = await readHistory(
         { id: 'c-dom', browser: 'Chrome', family: 'chromium', profile: 'Default', historyDbPath: cPath },
         { domain: 'example.com', limit: 5, includeBookmarks: false },
       );
@@ -1010,7 +1010,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
       );
       fdb.close();
 
-      const fItems = readLocalBrowserHistory(
+      const { items: fItems } = await readHistory(
         { id: 'f-dom', browser: 'Firefox', family: 'firefox', profile: 'default', historyDbPath: fPath },
         { domain: 'example.com', limit: 5, includeBookmarks: false },
       );
@@ -1042,7 +1042,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
       );
       sdb.close();
 
-      const sItems = readLocalBrowserHistory(
+      const { items: sItems } = await readHistory(
         { id: 's-dom', browser: 'Safari', family: 'safari', profile: 'Default', historyDbPath: sPath },
         { domain: 'example.com', limit: 5, includeBookmarks: false },
       );
@@ -1337,7 +1337,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
     expect(postDisposeTool.output).toMatch(/disposed/i);
   });
 
-  test('stale ManagedChromiumManager launch generation failing debugPort pre-check does not clobber active status, DefaultCardFieldGuard scopes CVV by pageId, deep SPA selectors ascend past 8 levels, and readLocalBrowserHistory applies sinceMs consistently to Chromium/Safari bookmarks', async () => {
+  test('stale ManagedChromiumManager launch generation failing debugPort pre-check does not clobber active status, DefaultCardFieldGuard scopes CVV by pageId, deep SPA selectors ascend past 8 levels, and sinceMs counts for Chromium/Safari bookmarks as well', async () => {
     // 1. DefaultCardFieldGuard scopes 3-4 digit CVV redaction to the armed pageId when sessionId is undefined
     const guard = new DefaultCardFieldGuard();
     const pan = ['4111', '1111', '1111', '9999'].join('');
@@ -1512,9 +1512,9 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
         }),
         'utf8',
       );
-      const chromeRes = readLocalBrowserHistory(
+      const { items: chromeRes } = await readHistory(
         { id: 'c-since', browser: 'Chrome', family: 'chromium', profile: 'Default', bookmarksPath: chromeBookmarks },
-        { sinceMs: nowMs - 60_000, includeBookmarks: true },
+        { sinceMs: nowMs - 60_000, limit: 100 },
       );
       expect(chromeRes.map((i) => i.url)).toEqual(['https://dated.example.test/b']);
 
@@ -1524,14 +1524,14 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
         '<plist><dict><key>URLString</key><string>https://safari-undated.example.test/x</string></dict></plist>',
         'utf8',
       );
-      const safariWithSince = readLocalBrowserHistory(
+      const { items: safariWithSince } = await readHistory(
         { id: 's-since', browser: 'Safari', family: 'safari', profile: 'Default', bookmarksPath: safariBookmarks },
-        { sinceMs: nowMs - 60_000, includeBookmarks: true },
+        { sinceMs: nowMs - 60_000, limit: 100 },
       );
       expect(safariWithSince).toEqual([]);
-      const safariWithoutSince = readLocalBrowserHistory(
+      const { items: safariWithoutSince } = await readHistory(
         { id: 's-all', browser: 'Safari', family: 'safari', profile: 'Default', bookmarksPath: safariBookmarks },
-        { includeBookmarks: true },
+        { limit: 100 },
       );
       expect(safariWithoutSince.map((i) => i.url)).toEqual(['https://safari-undated.example.test/x']);
     } finally {

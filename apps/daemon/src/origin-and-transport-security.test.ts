@@ -274,7 +274,7 @@ describe('origin and transport security', () => {
         value: { openai: 'claude-code' },
       });
       expect(badVendor.ok).toBe(false);
-      expect(badVendor.message ?? '').toMatch(/Refused to map/i);
+      expect(badVendor.message ?? '').toMatch(/can't use the models of/);
 
       const badVendor2 = await callRpc(daemon.url, daemon.token, 'settings.set', {
         key: 'drivers.providers',

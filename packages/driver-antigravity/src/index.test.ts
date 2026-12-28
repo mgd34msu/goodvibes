@@ -147,7 +147,7 @@ describe('driver-antigravity (local stub unit tests ONLY — never live agy)', (
           { method: 'session/set_config_option', params: { sessionId: 'agy-stub', configId: 'model', value: 'gemini-2.5-pro' } },
           { method: 'session/set_config_option', params: { sessionId: 'agy-stub', configId: 'model', value: 'gemini-2.5-pro' } },
         ]);
-        await expect(session.setModel!('openai/gpt-5')).rejects.toThrow(/Refused to route/);
+        await expect(session.setModel!('openai/gpt-5')).rejects.toThrow(/can't use the model/);
         await session.stop();
       }
     } finally {

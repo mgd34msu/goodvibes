@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { firstChars, PROGRAM_NAMES, programEnded, signInNeededText, type ApprovalQuestion, type AttachmentRecord, type DriverId, type DriverStatusRecord, type RiskClass } from '@goodvibes/contracts';
+import { firstChars, PROGRAM_NAMES, programBusy, programClosed, programEnded, programStopping, signInNeededText, type ApprovalQuestion, type AttachmentRecord, type DriverId, type DriverStatusRecord, type RiskClass } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { TurnInputParty } from '@goodvibes/policy';
 import {
@@ -842,7 +842,7 @@ export class AcpAgentDriver implements AgentDriver {
     const goneError = (stage: 'session' | 'prompt'): Error =>
       disconnected && !closed && !stopping
         ? failure ?? new AcpHostError(stage, programEnded(this.displayName, stderrRing.tail()))
-        : new AcpHostError(stage, `ACP session "${sessionOpts.sessionId}" is closed`);
+        : new AcpHostError(stage, programClosed(this.displayName));
 
     const writeMsg = (payload: Record<string, unknown>): { readonly ok: true } | { readonly ok: false; readonly error: Error } => {
       if (closed || disconnected) return { ok: false, error: goneError('session') };
@@ -1955,7 +1955,7 @@ export class AcpAgentDriver implements AgentDriver {
       sendTurn: async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal, own?: AcpOwnReply): Promise<DriverTurnResult> => {
         if (!own && (closed || stopping || disconnected)) throw goneError('prompt');
         if (turnInFlight) {
-          throw new AcpHostError('prompt', `ACP session "${sessionOpts.sessionId}" already has a turn in flight`);
+          throw new AcpHostError('prompt', programBusy(this.displayName));
         }
         if (!own && sessionOpts.maxTurns !== undefined && sessionOpts.maxTurns > 0 && turnsCompleted >= sessionOpts.maxTurns) {
           throw new AcpHostError('prompt', `ACP session "${sessionOpts.sessionId}" reached maxTurns (${sessionOpts.maxTurns})`);
@@ -1972,7 +1972,7 @@ export class AcpAgentDriver implements AgentDriver {
           }
           if (closed || stopping || disconnected) throw goneError('prompt');
           if (turnInFlight) {
-            throw new AcpHostError('prompt', `ACP session "${sessionOpts.sessionId}" already has a turn in flight`);
+            throw new AcpHostError('prompt', programBusy(this.displayName));
           }
         }
         turnInFlight = true;
@@ -2334,10 +2334,7 @@ export class AcpAgentDriver implements AgentDriver {
       steer: async (prompt: string, attachments?: readonly AttachmentRecord[]) => {
         if (closed || stopping || disconnected) throw goneError('prompt');
         if (pendingAbortedPrompts > 0) {
-          throw new AcpHostError(
-            'prompt',
-            `Cannot steer ACP session "${sessionOpts.sessionId}" while aborted turn is draining`,
-          );
+          throw new AcpHostError('prompt', programStopping(this.displayName));
         }
         if (!turnInFlight) {
           throw new SteerNotPossibleError(`Cannot steer ACP session "${sessionOpts.sessionId}": no active turn in flight`);
@@ -2420,7 +2417,7 @@ export class AcpAgentDriver implements AgentDriver {
           for (const p of pending.values()) {
             if (p.timer) clearTimeout(p.timer);
             p.onSettle?.();
-            p.reject(new AcpHostError('session', `ACP session "${sessionOpts.sessionId}" stopped`));
+            p.reject(new AcpHostError('session', programClosed(this.displayName)));
           }
           pending.clear();
         })();

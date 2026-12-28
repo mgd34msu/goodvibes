@@ -6,6 +6,8 @@
 import {
   firstChars,
   ownTurnName,
+  programBusy,
+  programClosed,
   type ApprovalAnswer,
   type ApprovalQuestion,
   type AttachmentRecord,
@@ -545,7 +547,7 @@ class OpenCodeV2Conversation implements DriverSession {
 
   async sendTurn(prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> {
     this.assertOpen();
-    if (this.turn) throw new Error(`OpenCode session "${this.sessionId}" already has a turn in flight`);
+    if (this.turn) throw new Error(programBusy('OpenCode'));
     if (signal.aborted) return { content: '', cancelled: true };
     const { maxTurns } = this.input.sessionOpts;
     if (maxTurns !== undefined && maxTurns > 0 && this.completedTurns >= maxTurns) {
@@ -555,7 +557,7 @@ class OpenCodeV2Conversation implements DriverSession {
   }
 
   async showOwnTurn(callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> {
-    if (this.turn) throw new Error(`OpenCode session "${this.sessionId}" already has a turn in flight`);
+    if (this.turn) throw new Error(programBusy('OpenCode'));
     const own = this.ownReply;
     if (!own || signal.aborted) return { content: '', cancelled: signal.aborted };
     return this.runTurn(callbacks, signal, async (turn) => {
@@ -917,7 +919,7 @@ class OpenCodeV2Conversation implements DriverSession {
 
   private assertOpen(): void {
     this.input.assertServerAlive();
-    if (!this.isAlive()) throw new Error(`OpenCode session "${this.sessionId}" is already closed`);
+    if (!this.isAlive()) throw new Error(programClosed('OpenCode'));
   }
 
   // --- Between and beside messages ---------------------------------------------------------------

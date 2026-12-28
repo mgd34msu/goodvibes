@@ -448,6 +448,8 @@ interface SyncedDraft {
 
 export type SavedDraft = EmailMessageRecord & Pick<SyncedDraft, 'earlierCopyStaysBecause'> & {
   readonly syncedMailbox?: string;
+  /** Why the draft is stored here only, and not in the mailbox of its account. */
+  readonly notInMailboxBecause?: string;
   /** The draft it was to replace says something else by now. It is still there, and this is another one. */
   readonly draftStays?: true;
   /** The names of files it was to have, and that are nowhere here any more. */
@@ -1734,16 +1736,16 @@ export class EmailService {
   }
 
   private async syncSaved(draft: SavedDraft, input: MailWithFilesToKeep): Promise<SavedDraft> {
-    const effectiveAccountId = input.accountId ?? draft.accountId;
-    if (input.syncRemote !== false && effectiveAccountId && effectiveAccountId !== 'default') {
-      const account = this.accounts.getAccount(effectiveAccountId);
-      const creds = account ? await this.accounts.readCredentialsAsync(effectiveAccountId) : null;
-      if (account?.provider === 'imap-smtp' && account.imapHost && creds?.username && creds.password) {
-        const { mailbox, earlierCopyStaysBecause } = await this.syncDraftToImap(draft.id, effectiveAccountId);
-        return { ...draft, syncedMailbox: mailbox, ...(earlierCopyStaysBecause !== undefined ? { earlierCopyStaysBecause } : {}) };
-      }
+    const accountId = input.accountId ?? draft.accountId ?? 'default';
+    const account = input.syncRemote === false || accountId === 'default' ? null : this.accounts.getAccount(accountId);
+    if (account?.provider !== 'imap-smtp' || !account.imapHost) return draft;
+    try {
+      const { mailbox, earlierCopyStaysBecause } = await this.syncDraftToImap(draft.id, accountId);
+      return { ...draft, syncedMailbox: mailbox, ...(earlierCopyStaysBecause !== undefined ? { earlierCopyStaysBecause } : {}) };
+    } catch (err) {
+      // Whoever is told that saving failed saves again, and has the draft twice
+      return { ...draft, notInMailboxBecause: err instanceof Error ? err.message : String(err) };
     }
-    return draft;
   }
 
   /** Takes a mail out of the database. What it leaves goes with `letGoOf` when that is done. */

@@ -55,7 +55,7 @@ export class Closing {
     this.write(`\r${text}\n`);
   }
 
-  private readonly onSignal =(signal: NodeJS.Signals): void => {
+  private readonly onSignal = (signal: NodeJS.Signals): void => {
     const isKey = signal === 'SIGINT';
     this.isLineOpen ||= isKey;
     if (!this.isAgo(this.since)) return;

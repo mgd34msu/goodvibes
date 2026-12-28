@@ -61,6 +61,18 @@ function validateHeadlessSchemaOutput(
   return null;
 }
 
+/**
+ * What a run gives of a reply that was written in `parts`: all of it. With `--schema`, the last part where only that one
+ * fits: an agent that was paused or told something may begin its JSON anew.
+ */
+function answerOf(parts: readonly string[], schema: Record<string, unknown> | undefined): { readonly content: string; readonly schemaError?: string } {
+  const content = parts.filter(Boolean).join('\n\n');
+  const schemaError = schema && content.trim() ? validateHeadlessSchemaOutput(content, schema) : null;
+  if (!schema || !schemaError) return { content };
+  const last = parts.at(-1) ?? '';
+  return validateHeadlessSchemaOutput(last, schema) ? { content, schemaError } : { content: last };
+}
+
 export interface HeadlessIntakePrepReady {
   readonly kind: 'ready';
   readonly intakeJournal: NativeConversationIntakeJournal;
@@ -705,8 +717,8 @@ export async function executeHeadlessRun(
     let sendResolved = false;
     let targetTurnId: string | undefined;
     let queuedMessageId: string | undefined;
-    /** What the reply said each time before the user paused it elsewhere. */
-    const beforePause: string[] = [];
+    /** What the reply said each time before the user paused it elsewhere, or sent the agent an instruction. */
+    const earlierParts: string[] = [];
     /** The turn that a pause cut off, until another one goes on with it. */
     let pausedTurnId: string | undefined;
     /** What has come of the turn that runs. */
@@ -714,7 +726,7 @@ export async function executeHeadlessRun(
     /** The next text goes on after one that was cut off, so it does not follow it on the same line. */
     let isAfterCut = false;
     /** The whole reply, with this as its last part. */
-    const wholeReply = (last: string): string => [...beforePause, last].filter(Boolean).join('\n\n');
+    const wholeReply = (last: string): string => answerOf([...earlierParts, last], undefined).content;
     let modelTurnsObserved = 0;
     const activeToolWave = new Set<string>();
     const settledToolCalls = new Set<string>();
@@ -1291,7 +1303,7 @@ export async function executeHeadlessRun(
         }
         answerByFlag(env.event.approval);
       } else if (env.event.type === 'turn.completed') {
-        const finalContent = wholeReply(env.event.content ?? '');
+        const { content: finalContent, schemaError } = answerOf([...earlierParts, env.event.content ?? ''], parsedSchemaObj);
         const failEarly = (stopReason: HeadlessStopReason, msg: string, content?: string): void => {
           finishAfterCancellingChildren(exitCodeForStopReason(stopReason), () => {
             if (parsed.output === 'json' || parsed.output === 'stream-json') {
@@ -1305,12 +1317,9 @@ export async function executeHeadlessRun(
           failEarly('empty_response', 'Model returned an empty response');
           return;
         }
-        if (parsedSchemaObj) {
-          const schemaErr = validateHeadlessSchemaOutput(finalContent, parsedSchemaObj);
-          if (schemaErr) {
-            failEarly('schema_error', schemaErr, finalContent);
-            return;
-          }
+        if (schemaError) {
+          failEarly('schema_error', schemaError, finalContent);
+          return;
         }
         if (runningChildSessions.size > 0) {
           // Reconcile running children against live state and handle any pending child approvals
@@ -1344,10 +1353,8 @@ export async function executeHeadlessRun(
         endWithReply(finalContent);
       } else if (env.event.type === 'turn.cancelled' && (env.event.isSteered || env.event.isPaused)) {
         // Stopped for an instruction sent from elsewhere, or paused there, it goes on in the next turn.
-        if (env.event.isPaused) {
-          beforePause.push(env.event.partialContent);
-          pausedTurnId = env.event.turnId;
-        }
+        earlierParts.push(env.event.partialContent);
+        if (env.event.isPaused) pausedTurnId = env.event.turnId;
         written = '';
         isAfterCut = true;
         targetTurnId = queuedMessageId = undefined;

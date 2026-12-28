@@ -1,5 +1,5 @@
 /** What stands under a reply that failed: why, and a row for each thing that can be done about it. */
-import { classifyTurnFailure } from '@goodvibes/client-runtime/turn-failure';
+import { classifyTurnFailure, type ClassifiedTurnFailure } from '@goodvibes/client-runtime/turn-failure';
 import { failureInWords } from '@goodvibes/contracts';
 import { plainLines } from './ansi-sanitize.ts';
 import { stringToLine, type Line, type WayOn } from './cell-grid.ts';
@@ -23,8 +23,7 @@ export interface FailedReply {
 /** Below the text of the reason. */
 const INDENT = ' '.repeat(7);
 
-function waysOn({ reason, isOfProgram, canRetry, isLimited }: FailedReply): ReadonlyArray<readonly [way: WayOn, label: string]> {
-  const failure = classifyTurnFailure(reason);
+function waysOn({ isOfProgram, canRetry, isLimited }: FailedReply, failure: ClassifiedTurnFailure): ReadonlyArray<readonly [way: WayOn, label: string]> {
   const inTheChat = [
     ...(failure.canRetry && canRetry ? [['retry', 'Try again'] as const] : []),
     ...(failure.canSwitchModel ? [['model', 'Choose another model'] as const] : []),
@@ -54,13 +53,15 @@ export function failedReplyRows(reply: FailedReply, theme: TuiThemePalette, isPl
       return line;
     });
   };
-  const ways = waysOn(reply);
+  const failure = classifyTurnFailure(reply.reason);
+  const ways = waysOn(reply, failure);
   // What a program said last keeps its lines.
   const [reason = '', ...more] = plainLines(failureInWords(reply.reason)).filter((line) => line.trim());
   return [
     '',
     `  ${ansiWrap(error, `✕ ${reason.trim()}`)}`,
     ...more.map((line) => `    ${ansiWrap(error, line)}`),
+    ...(failure.beforeRetry && ways.some(([way]) => way === 'retry') ? rowsOf(failure.beforeRetry) : []),
     ...ways.flatMap(([way, label]) => rowsOf(label, way)),
     ...(ways.length > 0 ? rowsOf(`Click ${ways.length > 1 ? 'one' : 'it'}, or press ${reply.key} and Enter`) : []),
     '',

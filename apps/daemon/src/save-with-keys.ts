@@ -1,25 +1,15 @@
 import type { Database } from 'bun:sqlite';
+import type { SecretChanges } from '@goodvibes/contracts';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 
-/**
- * Saves keys and what belongs to them in the database, both or neither. `saveKeys` returns what puts the former ones
- * back, as `setAll` of the store does.
- */
-export function saveWithKeys(db: Database, saveRest: () => void, saveKeys: () => () => void): void {
-  let putBack: (() => void) | undefined;
-  try {
+/** Saves keys and what belongs to them in the database, both or neither. */
+export function saveWithKeys(db: Database, secrets: Pick<EncryptedSecretsStore, 'save'>, keys: SecretChanges, saveRest: () => void): Promise<void> {
+  return secrets.save(keys, (put) => {
     db.transaction(() => {
       saveRest();
-      putBack = saveKeys();
+      put();
     })();
-  } catch (err) {
-    try {
-      putBack?.();
-    } catch {
-      // What went wrong first is what the person has to know.
-    }
-    throw err;
-  }
+  });
 }
 
 /** For the start: the address of Home Assistant stood in a table up to 4.4 and is put beside its token here. */

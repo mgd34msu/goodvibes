@@ -1,9 +1,10 @@
-import { accessSync, constants } from 'node:fs';
+import { accessSync, constants, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeWorkFolder, removeTreeSync } from '@goodvibes/sandbox';
+import { isClosed } from './closed-places.ts';
 import { copyIndex, joinNames, listAllGit, listGit, look, nameText, placeOf } from './file-names.ts';
 import { discoverRepoLayout } from './hardening.ts';
-import { execHardenedGit, type GitExecOptions } from './index.ts';
+import { execHardenedGit, isGitContained, type GitExecOptions } from './index.ts';
 
 export interface LineCount {
   readonly added: number;
@@ -132,12 +133,13 @@ export async function readDiffWithin(
   return { text: texts.join(''), isCut };
 }
 
-/** The changed files in the folder that can't be read, by the names that `listGit` gives. */
+/** The changed files in the folder that can't be read, by the names that `listGit` gives. In the sandbox of commands, Git can't read what is closed to them. */
 async function listUnreadable(cwd: string, options: GitExecOptions): Promise<string[]> {
   const changed = await listAllGit(cwd, ['diff-files', '--relative', '--name-only', '--ignore-submodules=all', '--diff-filter=u', '-z'], options);
   return changed.filter((name) => {
     const path = placeOf(cwd, name);
     if (!look(path)?.isFile()) return false;
+    if (isGitContained(options) && isClosed(join(realpathSync(cwd), nameText(name)))) return true;
     try {
       accessSync(path, constants.R_OK);
       return false;

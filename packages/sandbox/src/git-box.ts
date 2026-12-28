@@ -46,6 +46,8 @@ export interface ForGit {
   readonly pipes?: readonly string[] | undefined;
   /** Links that it goes through to something it is shown. */
   readonly links?: readonly string[] | undefined;
+  /** It makes no files in the project. So nothing stands where a closed file is missing, which Git would take for a new one. */
+  readonly makesNoFiles?: boolean | undefined;
 }
 
 export interface BoxedGit {
@@ -172,6 +174,9 @@ function findSystemFolders(): readonly string[] {
   });
   return (systemFolders = [...new Set([...there, ...more])]);
 }
+
+/** What is in sight there without being given. */
+export const shownInEveryBox = (): readonly string[] => findSystemFolders();
 
 type Launcher = (argv: readonly string[], cwd: string, reach: GitReach) => Omit<BoxedGit, 'env'>;
 

@@ -1,9 +1,10 @@
 /** A program GoodVibes has started, with everything that program has started. */
 import { randomUUID } from 'node:crypto';
 import { unrefTimer } from '@goodvibes/contracts';
+import { openFileOf } from './left-on-mac.ts';
 import { canGiveNumbers, numberOf, startWithNumber } from './lock-limit.ts';
-import { noteFamily } from './mac-families.ts';
-import { forgetOpenFile, openFileOf, startWithOpenFile } from './open-file.ts';
+import { noteFamily, startFollowed } from './mac-families.ts';
+import { forgetOpenFile, startWithOpenFile } from './open-file.ts';
 import {
   argumentsOf, canReadProcesses, hasVariable, helpsInBun, lookAt, numbersBelow, readWithHolders, saysItHelps, withChildren, type SeenProcess,
   type SeenWithHolders,
@@ -35,12 +36,13 @@ const idIn = (mark: ProgramMark): string | undefined => Object.values(mark)[0];
 /**
  * Starts a command with its mark, at once; `start` gets the descriptors that go to it beside the others. A program can lose
  * its variables, and on macOS the system hides those of its own programs. So it carries something else too: a number, or
- * where that can't be, an open file.
+ * where that can't be, an open file. On macOS a sandbox says of all in it whose they are; without one the program is followed.
  */
-export function startMarked<T extends { readonly pid: number }>(mark: ProgramMark, start: (descriptors: readonly number[]) => T): T {
+export function startMarked<T extends { readonly pid: number }>(mark: ProgramMark, isInSandbox: boolean, start: (descriptors: readonly number[]) => T): T {
   const id = idIn(mark);
   if (id === undefined) return start([]);
-  const started = canGiveNumbers() ? startWithNumber(id, () => start([])) : startWithOpenFile(id, start);
+  if (canGiveNumbers()) return startWithNumber(id, () => start([]));
+  const started = startWithOpenFile(id, (descriptors) => (isInSandbox ? start(descriptors) : startFollowed(id, () => start(descriptors))));
   noteFamily(id, [started.pid]);
   return started;
 }

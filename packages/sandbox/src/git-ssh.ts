@@ -2,6 +2,8 @@
  * The SSH of the person, as their Git starts it, but nobody is there to be asked for anything. A key that isn't known yet for a server
  * is refused, and never accepted for them.
  */
+import { createHash } from 'node:crypto';
+import { hostname, userInfo } from 'node:os';
 import { askAsPerson } from './git-access.ts';
 import { ONLY_WHERE_TRUSTED } from './git-as-person.ts';
 import { addressOf, readServerAddress, repositoriesFor, type ServerRepository } from './git-remotes.ts';
@@ -103,10 +105,19 @@ export const placeOverSsh = (repository: ServerRepository, signal?: AbortSignal)
   const value = (name: string): string | undefined => new RegExp(`^${name} (.+)$`, 'm').exec(said)?.[1];
   const [host, port, keyName] = [value('hostname') ?? named, value('port') ?? given ?? '22', value('hostkeyalias')];
   const isByOther = value('proxycommand') !== undefined || value('proxyjump') !== undefined;
+  const user = value('user') ?? repository.user;
+  const [here, own, jumps] = [hostname(), userInfo(), value('proxyjump') ?? ''];
   const way: SshWay = {
-    host, port, isByOther, user: value('user') ?? repository.user,
-    keyNames: keyName !== undefined ? [keyName] : port === '22' ? [host] : [`[${host}]:${port}`, host],
-    keyFiles: ['userknownhostsfile', 'globalknownhostsfile'].flatMap((name) => value(name)?.split(' ') ?? []),
+    host, port, isByOther, user,
+    known: {
+      names: keyName !== undefined ? [keyName] : port === '22' ? [host] : [`[${host}]:${port}`, host],
+      files: ['userknownhostsfile', 'globalknownhostsfile'].flatMap((name) => value(name)?.split(' ') ?? []),
+      command: value('knownhostscommand'),
+      tokens: {
+        C: createHash('sha1').update([here, host, port, user ?? own.username, jumps].join('')).digest('hex'),
+        d: own.homedir, h: host, i: String(own.uid), j: jumps, k: keyName ?? named, L: here.replace(/\..*$/, ''), l: here, n: named, p: port, r: user ?? own.username, u: own.username,
+      },
+    },
   };
   return { host, port, isByOther, folder: await folderBehind(repository.path, way, ask, signal) };
 });

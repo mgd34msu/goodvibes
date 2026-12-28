@@ -44,6 +44,7 @@ export {
   removeTreeSync,
   syncDirectoryBestEffort,
   verifyHomeCustody,
+  writeFileAside,
   writeFileAtomic,
 } from './fs-safety.ts';
 export { carryOver, carryWhole } from './carry-over.ts';
@@ -229,13 +230,14 @@ export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-fi
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 export { isGitDir } from './git-dir.ts';
 export { folderOfGitFolder, gitFoldersToShow, isGitFolderOf, isOwnWorktreeSetting, isTrustedFolder, setTrustedFolderCheck } from './worktree-git.ts';
-export { canLeaveOutFiles, makeCommonFolder, planGitFilters, runGitAlsoOutsideSparse, usesFilters, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
+export { canLeaveOutFiles, makeCommonFolder, planGitFilters, runGitAlsoOutsideSparse, usesFilters, type ForLfs, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
 export {
   CommitHookRun, endGit, findCommitHooks, hookLabel, HooksUnderWay, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
 } from './git-hooks.ts';
 export { JOINING } from './git-merges.ts';
 export { boxGit, canGitWriteInSandbox, hasGitBox, type BoxedGit, type ForGit, type GitReach } from './git-box.ts';
-export { thatStays } from './git-relay.ts';
+export { ownTransfers } from './git-lfs.ts';
+export { betweenFolders, thatStays } from './git-relay.ts';
 export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './own-bun.ts';
 export { inDataFolder, isInWorkFolder, isOwnPlace, makeWorkFolder, PrivateFolder } from './private-folder.ts';
 export { isMacKeychainUnlocked } from './mac-keychain.ts';

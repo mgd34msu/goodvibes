@@ -7,8 +7,10 @@ import { goOnIn } from '../lib/kept-focus.ts';
  * starts them anew then, so it asks the service nothing meanwhile and is read again when it comes back. `useOnChange` is for
  * what must not happen just because the tab is opened again.
  */
-export function Tab({ id, shown, children }: {
+export function Tab({ id, title, shown, children }: {
   readonly id: string;
+  /** Of a page that others lie behind, for the notice that names those. */
+  readonly title?: string | undefined;
   /** The tab that is open now. */
   readonly shown: string | undefined;
   /** Only looked at while it is open. */
@@ -24,7 +26,7 @@ export function Tab({ id, shown, children }: {
   if (content.current === undefined) return null;
   return (
     <Activity mode={isShown ? 'visible' : 'hidden'}>
-      <div ref={box} className="gv-tab-content" data-tab={id}>{content.current}</div>
+      <div ref={box} className="gv-tab-content" data-tab={id} data-title={title}>{content.current}</div>
     </Activity>
   );
 }

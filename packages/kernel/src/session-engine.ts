@@ -23,6 +23,7 @@ import {
   type AutonomyLevel,
   type CheckpointRecord,
   type Cost,
+  type DescribeCall,
   type DriverId,
   type FleetNodeRecord,
   type MessageRecord,
@@ -63,7 +64,7 @@ import {
 } from '@goodvibes/policy';
 import { readTurnContinuation, type CommitEntry, type CutOffTurn, type EventSink, type OutboxLine, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
 import { branchLeftOf } from './lost-parents.ts';
-import { copyContextEdits, copyTurns, keysOfTurns } from './model-conversation.ts';
+import { copyContextEdits, copyTurns, keysOfTurns, withNewName, type Renamed } from './model-conversation.ts';
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 import { GO_ON_AFTER_PAUSE, PausedTurns } from './paused-turns.ts';
 import { withNothingHidden, withUnseenNamed } from './shown-question.ts';
@@ -1874,6 +1875,8 @@ export class SessionEngine {
     readonly placesThere?: ReadonlyMap<string, string> | undefined;
     readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
     readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
+    /** For the input that a hook has made of `rawInput`. */
+    readonly describe?: DescribeCall | undefined;
     readonly ownsItsInput?: boolean | undefined;
     readonly rawCommandUnverifiable?: string | undefined;
     readonly turnInputParty?: TurnInputParty | undefined;
@@ -1931,6 +1934,8 @@ export class SessionEngine {
     let effectiveCommand = input.command;
     let effectiveSummary = input.summary;
     let effectiveTargetPaths = input.targetPaths;
+    let { placesThere, temporaryFolders } = input;
+    let isCallOnCard = true;
     let effectiveOutgoingFields = input.outgoingFields;
     let effectiveExactMatchFields = input.exactMatchFields;
     let effectiveStripQuotedFields = input.stripQuotedFields;
@@ -1976,12 +1981,21 @@ export class SessionEngine {
         }
         if (hookRes.updatedInput) {
           effectiveRawInput = { ...(effectiveRawInput ?? {}), ...hookRes.updatedInput };
+          const isAnother = !isDeepStrictEqual(effectiveRawInput, input.rawInput);
+          const described = isAnother ? await input.describe?.(effectiveRawInput) : undefined;
+          const ownSummary = hookRes.updatedInput['summary'];
+          isCallOnCard = !isAnother || (described !== undefined && typeof ownSummary !== 'string');
+          if (described) {
+            ({ label: effectiveSummary, command: effectiveCommand, targetPaths: effectiveTargetPaths, placesThere, temporaryFolders } = described);
+            const shown = this.activeToolMeta.get(metaKey)?.shown;
+            if (shown) this.emitToolCall(input.sessionId, input.turnId, { ...shown, label: described.label, detail: described.detail });
+          }
           if (typeof hookRes.updatedInput['command'] === 'string') {
-            effectiveCommand = hookRes.updatedInput['command'];
+            effectiveCommand = described?.command ?? hookRes.updatedInput['command'];
           }
           recordToolExecMeta();
-          if (typeof hookRes.updatedInput['summary'] === 'string') {
-            effectiveSummary = hookRes.updatedInput['summary'];
+          if (typeof ownSummary === 'string') {
+            effectiveSummary = ownSummary;
           }
           const rewrittenPaths: string[] = [];
           for (const k of ['path', 'filePath', 'file_path', 'targetPath', 'target_path', 'cwd'] as const) {
@@ -2062,8 +2076,8 @@ export class SessionEngine {
       summary: effectiveSummary,
       command: effectiveCommand,
       targetPaths: effectiveTargetPaths,
-      placesThere: input.placesThere,
-      temporaryFolders: input.temporaryFolders,
+      placesThere,
+      temporaryFolders,
       rawInput: effectiveRawInput,
       ownsItsInput: input.ownsItsInput,
       rawCommandUnverifiable: input.rawCommandUnverifiable,
@@ -2244,8 +2258,7 @@ export class SessionEngine {
         ? (grantedNetworkOnce ? 'Approved once with network by owner.' : 'Approved by owner.')
         : outcome.answered ? 'The user denied this.' : OVER_BEFORE_ANSWER,
       ...(!outcome.approved && outcome.answered ? { deniedByUser: true } : {}),
-      // The card names what was asked for, not what a hook made of it.
-      ...(outcome.approved && !outcome.inAdvance && isDeepStrictEqual(effectiveRawInput, input.rawInput) ? { confirmedByUser: true } : {}),
+      ...(outcome.approved && !outcome.inAdvance && isCallOnCard ? { confirmedByUser: true } : {}),
       ...hookExtras,
       ...(grantedNetworkOnce
         ? { isolateNetwork: false, allowNetworkOnce: true }
@@ -2511,6 +2524,8 @@ export class SessionEngine {
       readonly branchName?: string | undefined;
       /** Then there is no copy, and what was stored for it is deleted. */
       readonly stop?: AbortSignal | undefined;
+      /** Gives the copy what it has for itself, before it is there, and says what has another name in its texts because of that. */
+      readonly furnish?: ((sessionId: string) => Promise<Renamed | undefined>) | undefined;
     },
   ): Promise<SessionRecord> {
     const { sink } = this;
@@ -2565,18 +2580,21 @@ export class SessionEngine {
       const afterMessageId = note.afterMessageId && idMap.get(note.afterMessageId);
       return note.afterMessageId && !afterMessageId ? [] : [{ ...note, sessionId: forked.id, afterMessageId }];
     });
+    const renamed = copied.length > 0 ? await options?.furnish?.(forked.id) : undefined;
     await sink.chatChanges.during(forked.id, async () => {
-      await sink.chatChanges.store(forked.id, copied, (function* () {
-        yield* copyTurns(sink.db, sourceSessionId, forked.id, ofTurns, idMap);
-        for (const note of notes) yield sink.storeNote(note);
+      await sink.chatChanges.store(forked.id, (function* () {
+        for (const message of copied) yield withNewName(message, renamed);
+      })(), (function* () {
+        yield* copyTurns(sink.db, sourceSessionId, forked.id, ofTurns, idMap, renamed);
+        for (const note of notes) yield sink.storeNote(withNewName(note, renamed));
       })(), options?.stop);
       options?.stop?.throwIfAborted();
       if (!sink.getSession(sourceSessionId)) throw noSuchChat();
       const overrides = this.getSessionOverrides(sourceSessionId);
       sink.importSessions({ sessions: [{ session: forked }] }, () => {
         if (copied.length > 0) {
-          copyContextEdits(sink.db, sourceSessionId, forked.id, idMap);
-          copyToolMemory(sink.db, sourceSessionId, forked.id);
+          copyContextEdits(sink.db, sourceSessionId, forked.id, idMap, renamed);
+          copyToolMemory(sink.db, sourceSessionId, forked.id, renamed);
         }
         // Propagate security sessionOverrides (including monotonic turnInputParty pin & permissionMode), untrusted-content exposure AND retained taint ledger
         if (overrides && Object.keys(overrides).length > 0) sink.setSetting(`session.overrides.${forked.id}`, overrides);

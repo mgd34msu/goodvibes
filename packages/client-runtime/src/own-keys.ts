@@ -1,5 +1,6 @@
 /** The person's own passkeys, and the keys other programs reach this computer's GoodVibes with, as both apps show and end them. */
 import type { ProgramRpcCall } from './program-models.ts';
+import type { PairedDevice } from './remote-access.ts';
 
 export interface Passkey {
   readonly credentialId: string;
@@ -25,6 +26,7 @@ export interface AccessKey {
 
 export const PASSKEY_WORDS = {
   about: 'With one, a device can only change something here after you have confirmed it with your finger, your face or the PIN of that device.',
+  letMake: 'Let it make a passkey',
   needsOne: 'Make a passkey first, then choose when it is asked for.',
   needsOneThere: 'First make a passkey on the computer GoodVibes runs on, then choose when it is asked for. One made on a paired device only confirms what is changed from that device.',
 } as const;
@@ -51,6 +53,13 @@ export const passkeyLine = ({ createdAt, deviceId }: Passkey): string =>
 
 export async function readPasskeys(call: ProgramRpcCall): Promise<readonly Passkey[]> {
   return passkeysOf(await call('stepup.credentials.list', {}) as PasskeyList);
+}
+
+/** A paired device can make one only once it is let, or within half an hour after it was paired by the owner. */
+export async function letMakePasskey(call: ProgramRpcCall, { id, name, scopes }: Pick<PairedDevice, 'id' | 'name' | 'scopes'>): Promise<string> {
+  await call('stepup.registration.offer', { deviceId: id });
+  // One without full rights has no page for the other devices
+  return `"${name}" can make a passkey within the next half hour. Open GoodVibes on it, and there Places, ${scopes.includes('admin') ? 'Remote Access' : 'Phone'}.`;
 }
 
 export async function removePasskey(call: ProgramRpcCall, { credentialId, label }: Passkey): Promise<string> {

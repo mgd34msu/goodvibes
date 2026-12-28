@@ -572,13 +572,16 @@ export class RemoteAccessService {
     if (scopes.length === 0) throw new Error('Pairing code must specify at least one scope');
     const scopesKey = [...scopes].sort().join('\0');
     const mintedBy = input.mintedBy?.trim() || undefined;
+    // Only the owner can let a device make a passkey
+    const offers: readonly HandoffOfferKind[] = mintedBy === undefined ? ['passkey'] : [];
     return this.db.transaction(() => {
       const mintedTx = this.createPairingCodeTx({
         scopes,
         scopesKey,
-        offersKey: '',
+        offersKey: offers.join('\0'),
         ttlMs: input.ttlMs ?? 300_000,
         mintedBy,
+        offers,
         now,
       });
       const handoffUrl = `${safeBaseUrl.replace(/\/+$/, '')}/#pair=${encodeURIComponent(mintedTx.offer.code)}`;
@@ -1664,6 +1667,7 @@ export function createRemoteAccessModule(
         'relay.codes.revoke',
         'relay.reachability.status',
         'relay.reachability.probe',
+        'stepup.registration.offer',
         'stepup.registration.begin',
         'stepup.registration.complete',
         'stepup.credentials.register',
@@ -1992,6 +1996,19 @@ export function createRemoteAccessModule(
           timeoutMs: p.timeoutMs,
           getExtraSecrets: options?.getExtraSecrets,
         }),
+      });
+      ctx.registerRpc({
+        method: 'stepup.registration.offer',
+        riskClass: 'admin',
+        description: 'Let a paired device make one passkey of its own within the next half hour',
+        inputSchema: z.object({ deviceId: z.string().trim().min(1) }),
+        handler: async ({ deviceId }) => {
+          assertOwnerOnly();
+          assertNonContinuationCaller();
+          const svc = getService();
+          if (!svc.getDeviceScopes(deviceId).active) throw new Error(NOT_PAIRED_ANY_MORE);
+          return { expiresAt: svc.stepUp.createRegistrationOffer(deviceId).expiresAt };
+        },
       });
       ctx.registerRpc({
         method: 'stepup.registration.begin',

@@ -26,13 +26,15 @@ const isWhen = (value: unknown): value is When => typeof value === 'string' && O
 
 const SMALL = { fontSize: 12 } as const;
 
-export function Passkeys({ client, call, isConnected, isPaired, devices, onNotify }: {
+export function Passkeys({ client, call, isConnected, isPaired, mayChoose = true, devices, onNotify }: {
   readonly client: GoodVibesClient | null;
   /** Asks for the passkey when the host wants that. */
   readonly call: ProgramRpcCall;
   readonly isConnected: boolean;
   /** Whether this is a paired device: it sees only its own passkeys, and one it makes counts only here. */
   readonly isPaired: boolean;
+  /** Whether it may say when the passkey is asked for. */
+  readonly mayChoose?: boolean | undefined;
   /** The IDs of the paired devices: a passkey made on one ends with it. */
   readonly devices: string;
   readonly onNotify: Notify;
@@ -66,7 +68,7 @@ export function Passkeys({ client, call, isConnected, isPaired, devices, onNotif
   }, why);
   useReadingByItself(client, isConnected, devices, (why) => {
     void readPasskeys(why);
-    void readWhen(why);
+    if (mayChoose) void readWhen(why);
   });
 
   const askWhen = (next: When): Promise<boolean> => act(async () => {
@@ -86,19 +88,21 @@ export function Passkeys({ client, call, isConnected, isPaired, devices, onNotif
     <div className="gv-card" data-testid="passkeys">
       <strong className="gv-row"><Fingerprint size={13} /> Passkeys</strong>
       <div className="gv-muted" style={SMALL}>{PASSKEY_WORDS.about}</div>
-      <Field label="Ask for it">
-        <select
-          className="gv-select"
-          data-testid="stepup-scope-select"
-          disabled={isBusy || !isRead(readings['when'])}
-          value={when}
-          onChange={(event) => { if (isWhen(event.target.value)) void askWhen(event.target.value); }}
-        >
-          {Object.entries(WHEN).map(([value, words]) => <option key={value} value={value}>{words}</option>)}
-        </select>
-      </Field>
+      {mayChoose && (
+        <Field label="Ask for it">
+          <select
+            className="gv-select"
+            data-testid="stepup-scope-select"
+            disabled={isBusy || !isRead(readings['when'])}
+            value={when}
+            onChange={(event) => { if (isWhen(event.target.value)) void askWhen(event.target.value); }}
+          >
+            {Object.entries(WHEN).map(([value, words]) => <option key={value} value={value}>{words}</option>)}
+          </select>
+        </Field>
+      )}
       {readings['when'] && <ReadingLine reading={readings['when']} what="The rules for the passkey" onLoad={() => void readWhen({ isByPerson: true })} />}
-      {isRead(reading) && !mayAsk && when === 'off' && (
+      {mayChoose && isRead(reading) && !mayAsk && when === 'off' && (
         <div className="gv-muted" style={SMALL}>{passkeys.length > 0 || isPaired ? PASSKEY_WORDS.needsOneThere : PASSKEY_WORDS.needsOne}</div>
       )}
       <ReadingLine reading={reading} what="Your passkeys" onLoad={() => void readPasskeys({ isByPerson: true })} />

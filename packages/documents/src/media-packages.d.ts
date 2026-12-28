@@ -19,6 +19,11 @@ declare module '@jsquash/avif/codec/dec/avif_dec.wasm' {
   export default path;
 }
 
+declare module 'jxl-oxide-wasm/module.wasm' {
+  const path: string;
+  export default path;
+}
+
 declare module 'libheif-js/libheif-wasm/libheif.js' {
   /** The functions of the library itself. All numbers but sizes and kinds are addresses in its memory; `problem` is where it writes what went wrong. */
   export interface Heif {

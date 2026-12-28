@@ -1,18 +1,17 @@
-/** Whether a name is that of a time zone, such as `Europe/Berlin`. A bare offset such as `+02:00` is not. */
-export function isTimeZone(name: string): boolean {
-  if (!/^[A-Za-z]/.test(name)) return false;
+/** Whether times can go by it: the name of a time zone, such as `Europe/Berlin`, or how far one is from UTC, such as `+02:00`. */
+export function isTimeZone(zone: string): boolean {
   try {
-    new Intl.DateTimeFormat('en-US', { timeZone: name });
+    new Intl.DateTimeFormat('en-US', { timeZone: zone });
     return true;
   } catch {
     return false;
   }
 }
 
-/** The zone this computer's clock is in. */
+/** The zone this computer's clock is in, always by its name. */
 export function computerTimeZone(): string {
   const zone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
-  return isTimeZone(zone) ? zone : 'UTC';
+  return /^[A-Za-z]/.test(zone) && isTimeZone(zone) ? zone : 'UTC';
 }
 
 /** The user's time zone: the one in their profile, else that of this computer. */

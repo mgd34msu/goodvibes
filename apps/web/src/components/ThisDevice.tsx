@@ -53,7 +53,7 @@ export function ThisDevice({ onNotify }: { readonly onNotify: Notify }) {
     ['GoodVibes as an app', pwa.installed ? 'installed' : pwa.canInstall ? 'can be installed' : 'open in the browser'],
     ['Connection to the network', pwa.online ? 'online' : 'offline'],
     ['Address with https://', abilities.isSecure ? 'yes' : 'no'],
-    ['Opens without a connection', pwa.swState === 'active' || pwa.swState === 'update-ready' ? 'yes' : 'no'],
+    ['Opens without a connection', pwa.swState === 'active' ? 'yes' : 'no'],
     ['Notifications', abilities.push ? NOTIFICATIONS[abilities.notifications] : 'not possible'],
     ['Camera', can(abilities.camera)],
     ['Listening for the wake word', can(abilities.speechRecognition)],

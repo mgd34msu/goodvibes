@@ -84,11 +84,16 @@ export interface Part {
 }
 
 /**
- * For each of the sockets every process of this user that has it open, and how many processes there are. What it can't look into
- * doesn't count. The part goes by the number of the process, so that each belongs to one, whichever moment a thread lists them.
+ * For each of the sockets every process of this user that has it open, those it can't look into, and how many processes there are.
+ * The part goes by the number of the process, so that each belongs to one, whichever moment a thread lists them.
  */
-function linuxHolders(inodes: ReadonlySet<string>, part: Part): { readonly holders: ReadonlyMap<string, ReadonlySet<number>>; readonly processes: number } {
+function linuxHolders(inodes: ReadonlySet<string>, part: Part): {
+  readonly holders: ReadonlyMap<string, ReadonlySet<number>>;
+  readonly closed: readonly number[];
+  readonly processes: number;
+} {
   const holders = new Map([...inodes].map((inode) => [inode, new Set<number>()]));
+  const closed: number[] = [];
   const pids = readdirSync('/proc').filter((name) => /^\d+$/.test(name));
   for (const pid of holders.size === 0 ? [] : pids) {
     if (Number(pid) % part.of !== part.at) continue;
@@ -96,6 +101,7 @@ function linuxHolders(inodes: ReadonlySet<string>, part: Part): { readonly holde
     try {
       files = readdirSync(`/proc/${pid}/fd`);
     } catch {
+      closed.push(Number(pid));
       continue;
     }
     for (const file of files) {
@@ -108,7 +114,35 @@ function linuxHolders(inodes: ReadonlySet<string>, part: Part): { readonly holde
       if (target.startsWith('socket:[')) holders.get(target.slice(8, -1))?.add(Number(pid));
     }
   }
-  return { holders, processes: pids.length };
+  return { holders, closed, processes: pids.length };
+}
+
+/** Which of the user's processes don't show what they have open. */
+export interface Hidden {
+  /** One of the SSH service, through which a browser on another computer comes in. It was the administrator's at first, so the system hides it. */
+  readonly isSshThere: boolean;
+  /** One that the service has started. */
+  readonly isOwnThere: boolean;
+}
+
+const NOTHING_HIDDEN: Hidden = { isSshThere: false, isOwnThere: false };
+const SSH_SERVICE_RE = /^Name:\t(?:sshd|sshd-session)$/m;
+
+function hiddenAmong(closed: readonly number[], isUsers: (pid: number) => boolean): Hidden {
+  const usersRe = new RegExp(`^Uid:.*\\t${process.getuid?.() ?? -1}(?:\\t|$)`, 'm');
+  let { isSshThere, isOwnThere } = NOTHING_HIDDEN;
+  for (const pid of closed) {
+    let status: string;
+    try {
+      status = readFileSync(`/proc/${pid}/status`, 'utf8');
+    } catch {
+      continue;
+    }
+    if (!usersRe.test(status)) continue;
+    if (!isUsers(pid)) isOwnThere = true;
+    else if (SSH_SERVICE_RE.test(status)) isSshThere = true;
+  }
+  return { isSshThere, isOwnThere };
 }
 
 /** The process and those above it, as far as the system shows them. */
@@ -144,9 +178,11 @@ export interface HolderOptions {
   readonly darwinProcess?: ProcessLookup | undefined;
 }
 
-function isUsersOnLinux(pid: number, isInTerminal: boolean, service: number, marking: Marking | null): boolean {
+function isUsersOnLinux(pid: number, line: ReadonlyMap<number, ProcessFacts>, isInTerminal: boolean, service: number, marking: Marking | null): boolean {
+  // Where nothing can be marked, as in some containers, only the parents tell.
+  if (!marking) return isInTerminal || !line.has(service);
   const limit = lockLimit(pid);
-  if (!marking || limit === undefined) return false;
+  if (limit === undefined) return false;
   if (isInTerminal) return limit === lockLimit(service);
   return limit === null || limit === marking.around;
 }
@@ -157,7 +193,7 @@ function isUsersOnDarwin(line: ReadonlyMap<number, ProcessFacts>, isInTerminal: 
   const [top, facts] = [...line].at(-1)!;
   const servicesLine = [...withParents(service, about)];
   const job = servicesLine[0]?.[1].job;
-  if (facts.job === undefined || job === undefined) return false;
+  if (facts.job === undefined || job === undefined) return true;
   // In the service's own job is what it has started and what has lost its parents, but also the app that started the service.
   return facts.job !== job || servicesLine.at(-1)?.[0] === top;
 }
@@ -173,25 +209,29 @@ function isUsersProgram(pid: number, terminals: readonly number[], options: Hold
   const line = withParents(pid, about);
   if (line.size === 0) return false;
   const isInTerminal = [...line].some(([at, { session }]) => terminals.includes(at) || terminals.includes(session));
-  return isDarwin ? isUsersOnDarwin(line, isInTerminal, service, about) : isUsersOnLinux(pid, isInTerminal, service, options.marking);
+  return isDarwin ? isUsersOnDarwin(line, isInTerminal, service, about) : isUsersOnLinux(pid, line, isInTerminal, service, options.marking);
 }
 
 /**
  * For each connection who holds its other end. It goes through the processes once, however many connections there are.
- * Linux: also how many processes there are.
+ * Linux: also how many processes there are, and which can't be looked into when nobody was found for one of the connections.
  */
-export function holdersOf(connections: readonly HeldConnection[], options: HolderOptions): { readonly holders: Holder[]; readonly processes: number } {
+export function holdersOf(connections: readonly HeldConnection[], options: HolderOptions): {
+  readonly holders: Holder[];
+  readonly processes: number;
+  readonly hidden: Hidden;
+} {
   const whose = (pids: ReadonlySet<number>, terminals: readonly number[]): Holder => {
     if (pids.size === 0) return 'none';
     return [...pids].every((pid) => isUsersProgram(pid, terminals, options)) ? 'users' : 'others';
   };
   if (isOnDarwin(options)) {
-    return { holders: connections.map(({ sockets, terminals }) => whose(new Set(sockets.flatMap(({ ownerPid }) => ownerPid ?? [])), terminals)), processes: 0 };
+    const holders = connections.map(({ sockets, terminals }) => whose(new Set(sockets.flatMap(({ ownerPid }) => ownerPid ?? [])), terminals));
+    return { holders, processes: 0, hidden: NOTHING_HIDDEN };
   }
   const asked = connections.map(({ sockets, terminals }) => ({ inodes: sockets.flatMap(({ inode }) => inode ?? []), terminals }));
-  const { holders, processes } = linuxHolders(new Set(asked.flatMap(({ inodes }) => inodes)), options.part ?? { at: 0, of: 1 });
-  return {
-    holders: asked.map(({ inodes, terminals }) => whose(new Set(inodes.flatMap((inode) => [...holders.get(inode) ?? []])), terminals)),
-    processes,
-  };
+  const { holders: pids, closed, processes } = linuxHolders(new Set(asked.flatMap(({ inodes }) => inodes)), options.part ?? { at: 0, of: 1 });
+  const holders = asked.map(({ inodes, terminals }) => whose(new Set(inodes.flatMap((inode) => [...pids.get(inode) ?? []])), terminals));
+  const unfound = asked.find(({ inodes }, i) => inodes.length > 0 && holders[i] === 'none');
+  return { holders, processes, hidden: unfound ? hiddenAmong(closed, (pid) => isUsersProgram(pid, unfound.terminals, options)) : NOTHING_HIDDEN };
 }

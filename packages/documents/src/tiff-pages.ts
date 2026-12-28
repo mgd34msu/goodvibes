@@ -45,7 +45,7 @@ import {
   type Part,
 } from './tiff-entries.ts';
 import { readJpeg } from './tiff-jpegs.ts';
-import { FLOAT, isNumberKnown, kindRead, numbersOf, type Differences, type NumberKind, type Numbers } from './tiff-numbers.ts';
+import { FLOAT, isNumberKnown, kindRead, numbersOf, type Differences, type NumberKind, type Numbers, type PictureSamples } from './tiff-numbers.ts';
 import { isPhotoPart, OLD_JPEG, pictureReaderOf, PICTURES, wholeOlderJpeg } from './tiff-pictures.ts';
 import { OF_BYTES, PLAIN, PREDICTABLE, unpackerOf, type Utif } from './tiff-unpack.ts';
 
@@ -61,7 +61,6 @@ const DIFFERENCES: Readonly<Record<number, Differences>> = {
   3: { isOfBytes: true, distance: 1 }, 34_894: { isOfBytes: true, distance: 2 }, 34_895: { isOfBytes: true, distance: 4 },
 };
 
-const OTHER_COMPRESSIONS: Readonly<Record<number, string>> = { 34_712: 'JPEG 2000', 34_887: 'LERC', 50_002: 'JPEG XL', 52_546: 'JPEG XL' };
 /** As the light fell on its cells, each of which sees one colour, and with all of them for each pixel. */
 const CAMERA: ReadonlySet<number> = new Set([32_803, 34_892]);
 
@@ -167,10 +166,7 @@ function meaningOf(page: Page): Meaning {
 
 /** Why a page can't be read, so that it goes after "It is"; `undefined` when it can. */
 function whyUnknown({ compression, colours, samples, kinds, predictor }: Meaning): string | undefined {
-  if (!OF_BYTES.has(compression) && !PICTURES.has(compression)) {
-    const name = OTHER_COMPRESSIONS[compression];
-    return name ? `compressed with ${name}` : `compressed in an unusual way (number ${compression})`;
-  }
+  if (!OF_BYTES.has(compression) && !PICTURES.has(compression)) return `compressed in an unusual way (number ${compression})`;
   if (numbersOfColour(colours, samples) === undefined) return CAMERA.has(colours) ? 'the raw picture of a camera' : `in unusual colours (number ${colours})`;
   if (predictor !== 1 && !DIFFERENCES[predictor]) return `compressed in an unusual way (predictor ${predictor})`;
   const unknown = kinds.find((kind) => !isNumberKnown(kind));
@@ -243,6 +239,8 @@ async function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page, m
     const firstLine = Math.floor(from / part.down);
     const numbers = part.numbers(firstLine, Math.ceil(to / part.down));
     const count = inks?.length ?? numbersOfColour(meant, samples) ?? 0;
+    // A part that is a picture of its own can leave out how much of it is seen.
+    if (seen && !isApart && alpha >= part.used) for (let at = x; at < seen.length; at += width) seen.fill(255, at, at + columns);
     for (let nth = 0; nth < part.used; nth += 1) {
       const sample = plane + nth;
       const kind = kinds[nth % kinds.length]!;
@@ -283,7 +281,7 @@ async function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page, m
     const smallWidth = canBeSmaller ? Math.ceil(partWidth / across) : partWidth;
     const smallLines = canBeSmaller ? Math.ceil(lines / down) : lines;
     if (isPicture) {
-      const picture = whole ?? await pictureOf(part, smallWidth, smallLines, isApart ? plane : undefined);
+      const picture: PictureSamples = whole ?? await pictureOf(part, smallWidth, smallLines, isApart ? plane : undefined);
       const isSmaller = canBeSmaller && (picture.width < partWidth || picture.height < lines);
       const share = isSmaller ? { across, down } : { across: 1, down: 1 };
       if (picture.width < Math.ceil(columns / share.across) || picture.height < Math.ceil(shownLines / share.down)) throw damaged();
@@ -401,7 +399,8 @@ export function tiffPages(utif: Utif, bytes: Uint8Array, maxSide: number): Reado
   // The file can hold small copies of its pages, and masks for them.
   const pages = pictures.filter((page) => (first(page, KIND, 0) & 5) === 0);
   return (pages.length > 0 ? pages : pictures).map((page) => async () => {
-    const [{ start, size } = { start: 0, size: 0 }] = partsOf(page, tag(page, TILE_WIDTH) !== undefined, file.length);
+    // Some programs leave out what is empty.
+    const { start, size } = partsOf(page, tag(page, TILE_WIDTH) !== undefined, file.length).find((part) => part.size > 0) ?? { start: 0, size: 0 };
     return {
       pixels: await pixelsOf(utif, file, page, maxSide),
       isPhoto: isPhotoPart(first(page, COMPRESSION, PLAIN), file.subarray(start, start + size)),

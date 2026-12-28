@@ -941,12 +941,11 @@ export class PythonPtcKernelManager {
     }
 
     const wsRoots = resolveWorkspaceRoots(ctx);
-    const activity = tool.describeActivity(parsed.data, {
+    const activity = await call.begin(tool, () => tool.describeActivity(parsed.data, {
       sessionId: ctx.sessionId,
       workspaceRoot: ctx.workspaceRoot,
       additionalWorkspaceRoots: wsRoots.additionalRoots,
-    });
-    await call.begin(tool, activity.targetPaths);
+    }));
     const preCtx = this.withLiveContainment(ctx);
     const containment = resolveToolContainment(preCtx);
     const mode: PermissionMode =
@@ -1050,7 +1049,7 @@ export function createPythonPtcTool(
     name: 'python_ptc',
     riskClass: 'exec',
     description:
-      'Execute Python 3 code in a persistent per-session contained kernel with policy-gated host tool callbacks (`call_tool(name, args)` / `tools.<name>(...)`). Threads can call tools side by side. When variables of earlier scripts are gone, the output says so.',
+      'Execute Python 3 code in a persistent per-session contained kernel with policy-gated host tool callbacks (`call_tool(name, args)` / `tools.<name>(...)`). Threads can call tools: those that only read and changes of different files run side by side, commands and all others one after the other. When variables of earlier scripts are gone, the output says so.',
     inputSchema: z.object({
       code: z.string().min(1).describe('Python 3 source code to run in the persistent session kernel'),
       bindings: z.record(z.unknown()).optional().describe('Optional JSON bindings injected into the kernel namespace'),

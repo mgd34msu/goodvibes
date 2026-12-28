@@ -3,6 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { findBrowserProfiles, readHistory } from '@goodvibes/browser-history';
 import type { ModuleContext } from '@goodvibes/contracts';
 import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import {
@@ -16,17 +17,14 @@ import {
   buildChromiumLaunchArgs,
   buildControlSnapshot,
   createBrowserModule,
-  decodeChromiumTransition,
   diagnoseLaunchFailure,
   diagnoseProvisionFailure,
-  discoverLocalBrowserProfiles,
   evaluateCdpInterceptedRequest,
   executeSecretFillBatch,
   isFormSubmittingAction,
   keyCanSubmit,
   ORDER_SUBMIT_REFUSAL_FIX,
   placesOrder,
-  readLocalBrowserHistory,
   type BrowserFetchLike,
   type SecretFillDriver,
 } from './index.ts';
@@ -175,7 +173,7 @@ describe('mod-browser', () => {
     expect(provDiag.cause).toBe('disk_or_permissions');
   });
 
-  test('local browser history reader discovers Chromium & Firefox profiles, gives links whole, and records taint', () => {
+  test('local browser history reader discovers Chromium & Firefox profiles, gives links whole, and records taint', async () => {
     const fakeHome = mkdtempSync(join(tmpdir(), 'gv-hist-test-'));
     try {
       // Chromium profile with History SQLite + Bookmarks JSON
@@ -189,7 +187,7 @@ describe('mod-browser', () => {
         'INSERT INTO urls (id, url, title, visit_count, last_visit_time) VALUES (1, ?, ?, 5, ?)',
         ['https://alice:pw@docs.example.test/guide?token=secret123&page=2#sec', 'Docs Guide', chromeUs],
       );
-      chromeDb.run('INSERT INTO visits (id, url, visit_time, transition) VALUES (1, 1, ?, 1)', [chromeUs]);
+      chromeDb.run('INSERT INTO visits (id, url, visit_time, transition) VALUES (1, 1, ?, ?)', [chromeUs, 0x10000001]);
       chromeDb.close();
 
       writeFileSync(join(chromeDefault, 'Bookmarks'), JSON.stringify({
@@ -222,21 +220,20 @@ describe('mod-browser', () => {
       );
       ffDb.close();
 
-      const profiles = discoverLocalBrowserProfiles(fakeHome, 'linux');
+      const profiles = findBrowserProfiles(fakeHome, 'linux');
       expect(profiles.length).toBe(2);
 
       const chromeProfile = profiles.find((p) => p.family === 'chromium')!;
       const ffProfile = profiles.find((p) => p.family === 'firefox')!;
 
-      const chromeItems = readLocalBrowserHistory(chromeProfile, { limit: 20 });
-      const ffItems = readLocalBrowserHistory(ffProfile, { limit: 20 });
+      const { items: chromeItems } = await readHistory(chromeProfile, { limit: 20 });
+      const { items: ffItems } = await readHistory(ffProfile, { limit: 20 });
       const items = [...chromeItems, ...ffItems];
       expect(items.length).toBe(4);
 
       const docs = items.find((i) => i.domain === 'docs.example.test');
       expect(docs?.url).toBe('https://alice:pw@docs.example.test/guide?token=secret123&page=2#sec');
       expect(docs?.transition).toBe('typed');
-      expect(decodeChromiumTransition(0x10000001)).toBe('typed');
 
       const bmk = chromeItems.find((i) => i.source === 'bookmark');
       expect(bmk?.url).toBe('https://api.example.test/ref?api_key=abc&v=1');
@@ -247,14 +244,14 @@ describe('mod-browser', () => {
       expect(ffBmk?.url).toBe('https://bookmarks.mozilla.test/docs');
       expect(ffBmk?.title).toBe('FF Saved Docs');
 
-      const ff = items.find((i) => i.browser === 'Firefox');
+      const ff = items.find((i) => i.browser === 'Firefox' && i.source === 'history');
       expect(ff?.url).toBe('https://mozilla.example.test/news?session=a1b2c3d4e5f6a7b8&topic=rust');
 
       // Verify BrowserController records untrusted exposure + taint when reading history
       const exposure = new ExposureTracker();
       const taintLedger = new UntrustedContentLedger();
       const ctrl = new BrowserController(exposure, undefined, { taintLedger });
-      const read = ctrl.readHistory(chromeProfile.id, {
+      const read = await ctrl.readHistory(chromeProfile.id, {
         sessionId: 'sess-hist',
         homeDir: fakeHome,
         platform: 'linux',
@@ -1341,7 +1338,7 @@ describe('mod-browser', () => {
 
       const profiles = ctrl.discoverHistoryProfiles(tmpHome, 'linux');
       expect(profiles.length).toBeGreaterThan(0);
-      const hist = ctrl.readHistory(profiles[0]!.id, {
+      const hist = await ctrl.readHistory(profiles[0]!.id, {
         homeDir: tmpHome,
         platform: 'linux',
         limit: 25,
@@ -2919,7 +2916,7 @@ exec tail -f /dev/null
     }
   });
 
-  test('R13 Closure Audit: 3-char non-digit guard redaction, HTML5 <button form> & <input type=image> submit detection, and SQL domain/sinceMs pre-filtering in readLocalBrowserHistory', async () => {
+  test('R13 Closure Audit: 3-char non-digit guard redaction, HTML5 <button form> & <input type=image> submit detection, and the domain and the time asked of a browser history', async () => {
     // --- Finding 3 [P1]: 3-char non-digit secrets armed in DefaultCardFieldGuard ---
     const guard = new DefaultCardFieldGuard();
     guard.arm('sess-r13', 'pg-r13', ['A1B', '1/9', '742', 'xy']);
@@ -3116,7 +3113,7 @@ exec tail -f /dev/null
       cdpServer.stop(true);
     }
 
-    // --- Finding 7 [P2]: readLocalBrowserHistory pushes SQL domain LIKE + sinceMs filters before LIMIT ---
+    // --- Finding 7 [P2]: a domain and a time are looked for in the whole history, not only in its newest pages ---
     const dir = mkdtempSync(join(tmpdir(), 'gv-r13-hist-'));
     try {
       const CHROME_OFFSET_MS = 11_644_473_600_000;
@@ -3186,7 +3183,7 @@ exec tail -f /dev/null
         }
         cdb.close();
 
-        const res = readLocalBrowserHistory(
+        const { items: res } = await readHistory(
           { id: 'chrome:test', browser: 'Chrome', family: 'chromium', profile: 'Default', historyDbPath: chromeDbPath },
           { limit: 5, domain: 'target.test', sinceMs },
         );
@@ -3194,7 +3191,7 @@ exec tail -f /dev/null
         if (withVisits) {
           expect(res[0]?.transition).toBe('typed');
         }
-        const wildRes = readLocalBrowserHistory(
+        const { items: wildRes } = await readHistory(
           { id: 'chrome:test', browser: 'Chrome', family: 'chromium', profile: 'Default', historyDbPath: chromeDbPath },
           { limit: 5, domain: 'a_b.test', sinceMs },
         );
@@ -3246,7 +3243,7 @@ exec tail -f /dev/null
       );
       fdb.close();
 
-      const ffRes = readLocalBrowserHistory(
+      const { items: ffRes } = await readHistory(
         { id: 'firefox:test', browser: 'Firefox', family: 'firefox', profile: 'default', historyDbPath: ffDbPath },
         { limit: 5, domain: 'target.test', sinceMs, includeBookmarks: true },
       );
@@ -3287,7 +3284,7 @@ exec tail -f /dev/null
       );
       sdb.close();
 
-      const safariRes = readLocalBrowserHistory(
+      const { items: safariRes } = await readHistory(
         { id: 'safari:default', browser: 'Safari', family: 'safari', profile: 'default', historyDbPath: safariDbPath },
         { limit: 5, domain: 'target.test', sinceMs },
       );
@@ -3297,7 +3294,7 @@ exec tail -f /dev/null
     }
   });
 
-  test('CSSOM cssEscapeIdent fallback and Chromium bookmark date_last_used="0" fallback', () => {
+  test('CSSOM cssEscapeIdent fallback and Chromium bookmark date_last_used="0" fallback', async () => {
     // --- Finding 7 [P2]: COLLECT_CONTROLS_CDP_SCRIPT cssEscapeIdent handles leading digits, -<digit>, and '-' ---
     const extractEscaper = (useNativeCss: boolean): ((v: string) => string) => {
       const fnMatch = /function cssEscapeIdent\(val\)\s*\{[\s\S]*?\n  \}/.exec(COLLECT_CONTROLS_CDP_SCRIPT);
@@ -3340,7 +3337,7 @@ exec tail -f /dev/null
           },
         },
       }));
-      const items = readLocalBrowserHistory(
+      const { items } = await readHistory(
         { id: 'chrome:r14', browser: 'Chrome', family: 'chromium', profile: 'Default', bookmarksPath },
         { includeBookmarks: true, limit: 10 },
       );

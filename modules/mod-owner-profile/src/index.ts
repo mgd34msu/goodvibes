@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir, userInfo } from 'node:os';
 import { z } from 'zod';
 import {
-  chatsOf, defineModule, type GoodVibesModule, isTimeZone, MOD_OWNER_PROFILE_DDL, type ModuleContext, textPiece, unrefTimer,
+  chatsOf, defineModule, type GoodVibesModule, isTimeZone, MOD_OWNER_PROFILE_DDL, type ModuleContext, textPiece, unrefTimer, userTimeZone,
 } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactExportText } from '@goodvibes/redaction';
@@ -18,10 +18,20 @@ export interface OwnerProfile {
   readonly displayName?: string | undefined;
   readonly email?: string | undefined;
   readonly phone?: string | undefined;
+  /** As the owner wrote it. It can be words such as "Berlin in summer, Lisbon in winter", which only the agent understands. */
   readonly timezone?: string | undefined;
   readonly aliases: readonly string[];
   readonly updatedAt: number;
 }
+
+/** The profile as the apps show it. */
+export interface ShownOwnerProfile extends OwnerProfile {
+  /** The time zone that schedules, dates and spending limits go by, when none can be read from `timezone`. */
+  readonly clockZone?: string | undefined;
+}
+
+const shownProfile = (profile: OwnerProfile): ShownOwnerProfile =>
+  profile.timezone !== undefined && !isTimeZone(profile.timezone) ? { ...profile, clockZone: userTimeZone(profile.timezone) } : profile;
 
 export interface OwnerProfileNote {
   readonly id: string;
@@ -578,9 +588,6 @@ export class OwnerProfileStore {
     const email = field(input.email, stored?.email);
     const phone = field(input.phone, stored?.phone);
     const timezone = field(input.timezone, stored?.timezone);
-    if (input.timezone !== undefined && timezone !== undefined && !isTimeZone(timezone)) {
-      throw new Error('There is no such time zone. Write the time zone like Europe/Berlin.');
-    }
     const aliases = input.aliases === undefined
       ? [...(stored?.aliases ?? [])]
       : [...new Set(input.aliases.map((a) => a.trim()).filter(Boolean))];
@@ -1036,7 +1043,10 @@ export function createOwnerProfileModule(
         riskClass: 'admin',
         description: 'Read owner profile',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ profile: getStore().get() }),
+        handler: async () => {
+          const profile = getStore().get();
+          return { profile: profile && shownProfile(profile) };
+        },
       });
       ctx.registerRpc({
         method: 'owner.update',
@@ -1050,7 +1060,7 @@ export function createOwnerProfileModule(
           aliases: z.array(z.string()).optional(),
           sessionId: z.string().trim().min(1).optional(),
         }),
-        handler: async (p) => getStore().update(p),
+        handler: async (p) => shownProfile(getStore().update(p)),
       });
       ctx.registerRpc({
         method: 'owner.notes.add',

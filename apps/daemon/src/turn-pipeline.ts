@@ -1227,8 +1227,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const repaired = await tools.prepareArguments(toolName, args, { judgmentPort: ctx.judgmentPort, signal: ctx.signal });
           const parsed = readToolInput(tool.inputSchema, repaired.args);
           const { additionalWorkspaceRoots } = ctx;
-          const desc = tool.describeActivity(parsed, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot, additionalWorkspaceRoots });
-          await call.begin(tool, desc.targetPaths);
+          const desc = await call.begin(tool, () =>
+            tool.describeActivity(parsed, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot, additionalWorkspaceRoots }));
           const sess = sink.getSession(ctx.sessionId);
           const rawInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
             ? (parsed as Record<string, unknown>)

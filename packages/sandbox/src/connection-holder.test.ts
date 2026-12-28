@@ -26,6 +26,10 @@ const HOLDS = ['/bin/bash', '-c', `exec 3<>/dev/tcp/127.0.0.1/${port}; read -r _
 /** A new session, no parent, no environment. */
 const LEAVES = 'use POSIX; fork and exit; POSIX::setsid(); fork and exit; %ENV = (); exec @ARGV';
 
+/** Linux: the system hides what it has open, as it does with the process of the SSH service that a tunnel comes in through. */
+const HIDES = 'use IO::Socket::INET; $0 = $ARGV[1]; my $prctl = `uname -m` =~ /x86/ ? 157 : 167; syscall($prctl, 4, 0, 0, 0, 0);'
+  + ' my $s = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => $ARGV[0]); <$s>';
+
 /** The connection that `start` brings about. */
 async function connectionOf(start: () => unknown): Promise<Omit<AskedConnection, 'terminals'>> {
   nextConnection = Promise.withResolvers<Socket>();
@@ -44,6 +48,9 @@ const run = (...cmd: string[]) => Bun.spawn(cmd, { stdin: 'ignore', stdout: 'ign
 test('only a program that the service did not start is one of the user', async () => {
   // Started before the service begins its work, like what the user has running.
   const before = await connectionOf(() => run(...HOLDS));
+  const hides = (name: string) => connectionOf(() => run('/usr/bin/perl', '-e', HIDES, String(port), name));
+  const isLinux = process.platform === 'linux';
+  const tunnel = isLinux ? await hides('sshd-session') : undefined;
   markWhatIsStarted(dataDir);
   const other = run('/usr/bin/tail', '-f', '/dev/null');
   try {
@@ -62,6 +69,12 @@ test('only a program that the service did not start is one of the user', async (
   expect(await isUsers(() => run(...HOLDS))).toBe(false);
   expect(await isUsers(() => run('/usr/bin/perl', '-e', LEAVES, ...HOLDS))).toBe(false);
   expect(await isUsers(() => accepted.push(connect(port, '127.0.0.1')))).toBe(false);
+
+  if (tunnel) {
+    expect(await isUsersConnection({ ...tunnel, terminals: [] })).toBe(true);
+    await hides('curl');
+    expect(await isUsersConnection({ ...tunnel, terminals: [] })).toBe(true);
+  }
 
   // What runs in a terminal the user has opened is theirs, also when its parent has ended.
   let terminal = 0;
@@ -95,7 +108,7 @@ test('macOS: the numbers of the jobs tell what the service has started', () => {
     { marking: null, service, darwinProcess: (pid) => processes.get(pid) ?? null },
   ).holders.map((holder) => holder === 'users');
   // The curl in 300 came in through SSH, as a browser on another computer does through a tunnel.
-  expect(areUsers([200, 103, 104, 300])).toEqual([true, true, true, true]);
-  expect(areUsers([100, 101, 102, 400, 999, undefined])).toEqual(Array<boolean>(6).fill(false));
+  expect(areUsers([200, 103, 104, 300, 400])).toEqual(Array<boolean>(5).fill(true));
+  expect(areUsers([100, 101, 102, 999, undefined])).toEqual(Array<boolean>(5).fill(false));
   expect(areUsers([502, 503], 501)).toEqual([true, false]);
 });

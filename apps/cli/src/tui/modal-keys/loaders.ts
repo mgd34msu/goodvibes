@@ -72,7 +72,6 @@ interface RpcMcpServer extends McpServerStanding {
   readonly transport?: string | undefined;
   readonly toolCount?: number | undefined;
   readonly target?: string | undefined;
-  readonly lastError?: string | undefined;
   readonly changedTools?: readonly string[] | undefined;
   readonly variables?: readonly McpServerVariable[] | undefined;
 }

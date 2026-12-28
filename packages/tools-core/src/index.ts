@@ -394,6 +394,8 @@ export interface CoreToolDefinition<TInput = unknown> {
    * `placesThere`: which of the paths, and of the folders above them, stand for another place on another computer.
    * `temporaryFolders`: what the command finds in TMPDIR, TEMP and TMP, an empty text for one that isn't set. Nothing where that
    * isn't known.
+   * `amongOthers`: for the calls that a script makes at once, what the class and the paths don't say. `alone`: what it does
+   * depends on all that was done before it. `waits`: it is over once another agent has done its work.
    */
   describeActivity(input: TInput, context?: ToolActivityContext): {
     readonly label: string;
@@ -402,6 +404,7 @@ export interface CoreToolDefinition<TInput = unknown> {
     readonly targetPaths?: readonly string[] | undefined;
     readonly placesThere?: ReadonlyMap<string, string> | undefined;
     readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
+    readonly amongOthers?: 'alone' | 'waits' | undefined;
   };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
 }
@@ -896,6 +899,7 @@ export function createBuiltinCoreTools(options?: {
         label: `Undoing edit${target ? ` on ${target}` : ''}`,
         detail: target,
         ...(target ? { targetPaths: [target] } : {}),
+        amongOthers: 'alone',
       };
     },
     execute: (input, ctx) => keptEdits.inTurn(ctx.sessionId, async (): Promise<ToolRunOutput> => {
@@ -1257,7 +1261,7 @@ export function createBuiltinCoreTools(options?: {
       })).optional(),
     }),
     describeActivity(input) {
-      return { label: input.action === 'set' ? 'Updating the plan' : 'Reading the plan' };
+      return input.action === 'set' ? { label: 'Updating the plan', amongOthers: 'alone' } : { label: 'Reading the plan' };
     },
     async execute(input, ctx) {
       if (input.action === 'set') {
@@ -1640,7 +1644,7 @@ export function createBuiltinCoreTools(options?: {
       timeoutMs: z.number().int().positive().optional().describe('Stop waiting after this many milliseconds; the subagent goes on. Without it the call waits until the subagent is done'),
     }),
     describeActivity(input) {
-      return { label: `Awaiting subagent ${input.childSessionId.slice(0, 12)}`, detail: input.childSessionId };
+      return { label: `Awaiting subagent ${input.childSessionId.slice(0, 12)}`, detail: input.childSessionId, amongOthers: 'waits' };
     },
     async execute(input, ctx) {
       if (!options?.onDelegateWait) {

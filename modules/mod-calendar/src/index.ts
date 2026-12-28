@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  chatsOf, defineModule, firstChars, hasToLookLike, HeldKeys, notEncrypted, notEntered, onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead,
+  chatsOf, computerTimeZone, defineModule, firstChars, hasToLookLike, HeldKeys, notEncrypted, notEntered, onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead,
   placesFor, SignInNeededError, userTimeZone, whyNotRead, type GoodVibesModule, type KeyLookUp, type OutsideKey, type RpcMethodRegistration,
 } from '@goodvibes/contracts';
 import { ChangeNotice, runSchemaMigrations } from '@goodvibes/kernel';
@@ -1522,9 +1522,13 @@ export class CalendarStore {
     return saved.present ? saved : this.lookupEnvDetailedAsync(key);
   }
 
-  /** The owner's time zone: the one in their profile, else that of this computer. */
+  /**
+   * The owner's time zone: the one in their profile, else that of this computer. Always one with a name, because a
+   * calendar file names the zone of its events: a mere `+02:00` there is none that other calendars know.
+   */
   localTimeZone(): string {
-    return userTimeZone(this.options?.getTimeZone?.());
+    const zone = userTimeZone(this.options?.getTimeZone?.());
+    return isValidIanaTimeZone(zone) ? zone : computerTimeZone();
   }
 
   private mapRow(r: CalendarEventRow): CalendarEventRecord {

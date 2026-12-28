@@ -52,6 +52,10 @@
       "types": "./src/file-size.ts",
       "default": "./src/file-size.ts"
     },
+    "./file-text": {
+      "types": "./src/file-text.ts",
+      "default": "./src/file-text.ts"
+    },
     "./fleet-rows": {
       "types": "./src/fleet-rows.ts",
       "default": "./src/fleet-rows.ts"

@@ -183,37 +183,58 @@ export async function pixelsIn(picture: Uint8Array): Promise<Pixels> {
   const image = new Bun.Image(picture, { ...ANY_SIZE, autoOrient: false });
   const said = await image.metadata();
   checkSize(said.width, said.height, said.width * said.height * PASSED_BYTES);
-  const png = await image.png({ compressionLevel: 0 }).buffer();
+  const { width, height, perPixel, lines } = pngLines(await image.png({ compressionLevel: 0 }).buffer());
+  const isColour = perPixel > 2;
+  const hasAlpha = perPixel % 2 === 0;
+  const rgba = new Uint8Array(width * height * 4);
+  let to = 0;
+  for (const line of lines) {
+    for (let at = 0; at < line.length; at += perPixel, to += 4) {
+      rgba[to] = line[at]!;
+      rgba[to + 1] = line[isColour ? at + 1 : at]!;
+      rgba[to + 2] = line[isColour ? at + 2 : at]!;
+      rgba[to + 3] = hasAlpha ? line[at + perPixel - 1]! : 255;
+    }
+  }
+  return { width, height, rgba };
+}
+
+export interface PngLines {
+  readonly width: number;
+  readonly height: number;
+  /** One for gray and three for colours, and one more for how much is seen. */
+  readonly perPixel: number;
+  /** Those of a number, 8 or 16. */
+  readonly bits: number;
+  /** The bytes of its lines, from the first to the last. A number of 16 bits begins with the highest ones. */
+  readonly lines: Iterable<Uint8Array>;
+}
+
+/** What is in a PNG that a program made for us: without a palette, and with its lines in their order. */
+export function pngLines(png: Buffer): PngLines {
   const width = png.readUInt32BE(16);
   const height = png.readUInt32BE(20);
-  const isColour = (png[25]! & 2) !== 0;
-  const hasAlpha = (png[25]! & 4) !== 0;
-  const size = (isColour ? 3 : 1) + (hasAlpha ? 1 : 0);
+  const bits = png[24]!;
+  const perPixel = ((png[25]! & 2) !== 0 ? 3 : 1) + ((png[25]! & 4) !== 0 ? 1 : 0);
   const packed: Buffer[] = [];
   for (let at = 8; at + 8 <= png.length;) {
     const end = at + 8 + png.readUInt32BE(at);
     if (png.toString('latin1', at + 4, at + 8) === 'IDAT') packed.push(png.subarray(at + 8, end));
     at = end + 4;
   }
+  const size = perPixel * (bits / 8);
   const lineSize = width * size;
-  const lines = inflateSync(Buffer.concat(packed), { maxOutputLength: (lineSize + 1) * height });
-  const rgba = new Uint8Array(width * height * 4);
-  let above: Uint8Array = new Uint8Array(lineSize);
-  for (let y = 0; y < height; y += 1) {
-    const from = y * (lineSize + 1);
-    const line = lines.subarray(from + 1, from + 1 + lineSize);
-    undoFilter(line, above, size, lines[from]!);
-    above = line;
-    for (let x = 0; x < width; x += 1) {
-      const to = (y * width + x) * 4;
-      const at = x * size;
-      rgba[to] = line[at]!;
-      rgba[to + 1] = line[isColour ? at + 1 : at]!;
-      rgba[to + 2] = line[isColour ? at + 2 : at]!;
-      rgba[to + 3] = hasAlpha ? line[at + size - 1]! : 255;
+  const all = inflateSync(Buffer.concat(packed), { maxOutputLength: (lineSize + 1) * height });
+  const lines = function* (): Generator<Uint8Array> {
+    let above: Uint8Array = new Uint8Array(lineSize);
+    for (let from = 0; from < all.length; from += lineSize + 1) {
+      const line = all.subarray(from + 1, from + 1 + lineSize);
+      undoFilter(line, above, size, all[from]!);
+      above = line;
+      yield line;
     }
-  }
-  return { width, height, rgba };
+  };
+  return { width, height, perPixel, bits, lines: lines() };
 }
 
 /** Adds to the bytes of a line what its neighbours let expect: the pixel before, the one above, both, or whichever of three is nearest. */

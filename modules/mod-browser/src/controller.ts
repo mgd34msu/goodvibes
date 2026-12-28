@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { findBrowserProfiles, type BrowserProfile } from '@goodvibes/browser-history';
 import { notEntered, SignInNeededError } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker } from '@goodvibes/policy';
@@ -44,14 +45,14 @@ import {
 } from './controller-lifecycle.ts';
 import {
   cookiesImpl,
-  discoverHistoryProfilesImpl,
   evaluateImpl,
   fillSecretBatchImpl,
   readHistoryImpl,
   screenshotImpl,
   snapshotImpl,
+  type HistoryAnswer,
+  type HistoryRequest,
 } from './controller-secrets.ts';
-import type { BrowserHistoryItem, BrowserHistoryProfile } from './history-readers.ts';
 import { buttonKind, checkoutAsks, hasField, markPaymentCheckoutAction, type CheckoutAsk } from './order-submission.ts';
 import {
   DefaultCardFieldGuard,
@@ -115,6 +116,7 @@ export class BrowserController {
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
   private readonly allowPageWebSockets: boolean;
   private readonly startBrowserWhenNeeded: boolean;
+  private readonly historyFolder?: string | undefined;
   private browserStartFailure: { readonly reason: string; readonly at: number } | null = null;
 
   constructor(
@@ -134,9 +136,12 @@ export class BrowserController {
       readonly isNeverRun?: ((command: string) => boolean) | undefined;
       /** Start the managed Chromium, with a profile of its own, when a page is opened and no browser is there yet. */
       readonly startBrowserWhenNeeded?: boolean | undefined;
+      /** For what of a browser's history has to be copied to be read. */
+      readonly historyFolder?: string | undefined;
     },
   ) {
     this.startBrowserWhenNeeded = Boolean(options?.startBrowserWhenNeeded);
+    this.historyFolder = options?.historyFolder;
     const rawCdp = options?.cdpBaseUrl ?? process.env['GOODVIBES_BROWSER_CDP_URL'];
     this.configuredCdpBaseUrl = rawCdp?.trim() ? assertSafeServiceBaseUrl(rawCdp, 'GOODVIBES_BROWSER_CDP_URL') : undefined;
     this.savedTexts = options?.savedTexts;
@@ -1087,22 +1092,12 @@ export class BrowserController {
     return snapshotImpl(this.getHost(), pageId, readerSessionId);
   }
 
-  discoverHistoryProfiles(homeDir?: string, platform?: NodeJS.Platform): BrowserHistoryProfile[] {
-    return discoverHistoryProfilesImpl(homeDir, platform);
+  discoverHistoryProfiles(homeDir?: string, platform?: NodeJS.Platform): BrowserProfile[] {
+    return findBrowserProfiles(homeDir, platform);
   }
 
-  readHistory(
-    profileId: string,
-    options?: {
-      readonly limit?: number | undefined;
-      readonly sinceMs?: number | undefined;
-      readonly domain?: string | undefined;
-      readonly sessionId?: string | undefined;
-      readonly homeDir?: string | undefined;
-      readonly platform?: NodeJS.Platform | undefined;
-    },
-  ): { readonly profile: BrowserHistoryProfile; readonly items: readonly BrowserHistoryItem[] } {
-    return readHistoryImpl(this.getHost(), profileId, options);
+  async readHistory(profileId: string, request?: HistoryRequest): Promise<HistoryAnswer> {
+    return readHistoryImpl(this.getHost(), this.historyFolder, profileId, request);
   }
 
   list(sessionId?: string): BrowserPageSession[] {

@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import type { ModuleContext, PreviewTargetRecord, RiskClass, RpcMethodRegistration, SessionEvent } from '@goodvibes/contracts';
-import { createPreviewModule, parseCrossPlatformListeners, parseProcNetTcpListeners, PreviewRegistry } from './index.ts';
+import {
+  createPreviewModule, parseCrossPlatformListeners, parseProcNetTcpListenerDetails, parseProcNetTcpListeners, PreviewRegistry, type DetectedListener,
+} from './index.ts';
 
 describe('preview', () => {
   test('parses loopback IPv4, IPv6, and dual-stack ::ffff:127.0.0.1 TCP_LISTEN sockets', () => {
@@ -62,33 +64,28 @@ describe('preview', () => {
     expect(() => reg.register({ url: 'http://127.0.0.1:3002', port: 3002, title: 'Three' })).toThrow(/Maximum preview targets/i);
   });
 
-  test('scanLocalDevPortsAsync detects custom ports and evicts stale auto-detected targets', async () => {
-    const reg = new PreviewRegistry();
-    // Register a manual target that should NOT be evicted by port scan
-    reg.register({ url: 'http://127.0.0.1:3000', port: 3000, title: 'Manual' });
+  test('a dev server that has ended leaves the list, and a registered one says that it does not run', async () => {
+    // Nothing listens at the port of a server that has ended.
+    const ended = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response() });
+    const port = ended.port!;
+    await ended.stop(true);
 
-    const proc1 = [
-      'sl local rem st',
-      '0: 0000000000000000FFFF00000100007F:1435 00000000000000000000000000000000:0000 0A', // 5173
-      '1: 0100007F:270F 00000000:0000 0A', // 9999 (custom dev port)
-    ].join('\n');
+    const head = 'sl local rem st';
+    const vite = '0: 0000000000000000FFFF00000100007F:1435 00000000000000000000000000000000:0000 0A'; // 5173
+    const custom = '1: 0100007F:270F 00000000:0000 0A'; // 9999, no usual port of dev servers
+    const registered = `2: 0100007F:${port.toString(16).padStart(4, '0')} 00000000:0000 0A`;
+    let table = [head, vite, custom, registered];
+    const reg = new PreviewRegistry(undefined, { readListeners: async () => parseProcNetTcpListenerDetails(table.join('\n')) });
+    reg.register({ url: `http://127.0.0.1:${port}`, port, title: 'Registered' });
 
-    const first = await reg.scanLocalDevPortsAsync([], 'proj-1', {
-      procNetSources: [proc1],
-      allowedPorts: [9999],
-    });
-    expect(first.map((t) => t.port).sort((a, b) => a - b)).toEqual([3000, 5173, 9999]);
-
-    // Port 5173 stops listening -> auto-detected prev_port_5173 is evicted, manual :3000 remains
-    const proc2 = [
-      'sl local rem st',
-      '1: 0100007F:270F 00000000:0000 0A', // only 9999 remains
-    ].join('\n');
-    const second = await reg.scanLocalDevPortsAsync([], 'proj-1', {
-      procNetSources: [proc2],
-      allowedPorts: [9999],
-    });
-    expect(second.map((t) => t.port).sort((a, b) => a - b)).toEqual([3000, 9999]);
+    const seen = async (): Promise<Record<number, boolean>> => (
+      Object.fromEntries((await reg.scan({ projectId: 'proj-1', allowedPorts: [9999] })).map((t) => [t.port, t.alive]))
+    );
+    expect(await seen()).toEqual({ 5173: true, 9999: true, [port]: true });
+    table = [head, custom];
+    expect(await seen()).toEqual({ 9999: true, [port]: false });
+    table = [head, vite, custom, registered];
+    expect(await seen()).toEqual({ 5173: true, 9999: true, [port]: true });
   });
 });
 
@@ -126,6 +123,7 @@ function mountPreviewModule(registry: PreviewRegistry): Map<string, PreviewRpcRu
 describe('createPreviewModule RPC surface', () => {
   test('preview.list, preview.register, and preview.remove handle full lifecycle, upsert, events, and validation', async () => {
     const emitted: SessionEvent[] = [];
+    let listeners: readonly DetectedListener[] = [];
     const registry = new PreviewRegistry(
       (ev) => {
         emitted.push(ev);
@@ -137,6 +135,7 @@ describe('createPreviewModule RPC surface', () => {
           if (hostname === 'localhost') return [{ address: '127.0.0.1' }];
           return [{ address: '127.0.0.1' }];
         },
+        readListeners: async () => listeners,
       },
     );
     const rpcs = mountPreviewModule(registry);
@@ -151,6 +150,7 @@ describe('createPreviewModule RPC surface', () => {
     expect(await rpcs.get('preview.list')!.invoke({})).toEqual({ targets: [] });
 
     // 2. preview.register registers IPv4 loopback, localhost (DNS-verified), and IPv6 loopback
+    listeners = [{ host: '127.0.0.1', port: 3000 }, { host: '127.0.0.1', port: 5173 }];
     const reg1 = (await rpcs.get('preview.register')!.invoke({
       projectId: 'proj-alpha',
       url: 'http://127.0.0.1:5173/app',
@@ -211,6 +211,7 @@ describe('createPreviewModule RPC surface', () => {
     expect(removedFirst.targets.map((t) => t.id)).toEqual([reg2.id]);
 
     // After removing one slot, IPv6 loopback registration succeeds
+    listeners = [{ host: '127.0.0.1', port: 3000 }, { host: '[::1]', port: 4173 }];
     const regV6 = (await rpcs.get('preview.register')!.invoke({
       url: 'http://[::1]:4173',
       port: 4173,
@@ -249,6 +250,7 @@ describe('createPreviewModule RPC surface', () => {
   test('preview.register rejects DNS rebinding when localhost resolves to a non-loopback IP', async () => {
     const registry = new PreviewRegistry(undefined, {
       dnsLookupFn: async () => [{ address: '93.184.216.34' }],
+      readListeners: async () => [],
     });
     const rpcs = mountPreviewModule(registry);
     await expect(

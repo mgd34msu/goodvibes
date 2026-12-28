@@ -1,5 +1,6 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { noteNeeded, ownPlace } from './kept-folders.ts';
 
 /**
  * The person's own settings for Git are closed to commands, which are told others (`gitIdentityFolder`). This is a copy of
@@ -45,7 +46,7 @@ function fill(folder: string, source: string | null): Copy {
   return { folder, state: stateOf(folder) };
 }
 
-/** The same folder again if that is possible. A command can have closed it, or made a folder in it. */
+/** The same folder again if that is possible. A command can have closed it, or made a folder in it, and it goes when it isn't needed for long. */
 function fillAgain(copy: Copy, source: string | null): Copy | undefined {
   try {
     return isUnchanged(copy) ? copy : fill(copy.folder, source);
@@ -56,7 +57,7 @@ function fillAgain(copy: Copy, source: string | null): Copy | undefined {
 
 /** `source` is the folder of `gitIdentityFolder`, or null if that has nothing to tell. Null when a copy can't be written. */
 export function globalSettings(source: string | null, sessionFolder: string): GlobalSettings | null {
-  const beside = join(sessionFolder, 'git');
+  const beside = ownPlace(join(sessionFolder, 'git'));
   const key = `${beside}\0${source ?? ''}`;
   const ready = free.get(key) ?? [];
   free.set(key, ready);
@@ -71,6 +72,7 @@ export function globalSettings(source: string | null, sessionFolder: string): Gl
     }
   }
   const own = copy;
+  noteNeeded(own.folder);
   return {
     folder: own.folder,
     beside,

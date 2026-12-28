@@ -1,10 +1,12 @@
 /** What a Word, Excel or PowerPoint file says, without its looks. Of a long one it comes piece by piece. */
-import { Archive, DamagedDocument, elementsOf, holdsNothing, LONGEST_PART, partsOf, type ArchiveOptions } from './archive.ts';
+import { Archive, DamagedDocument, elementsOf, holdsNothing, LONGEST_PART, partsOf, type ArchiveOptions, type Keeps } from './archive.ts';
 import { blockText, BlockReader, linesOf, noteMark, type BlockOptions, type DocxBlock, type Remark } from './blocks.ts';
 import { drawnIn } from './drawings.ts';
 import { shownTarget, targetOfFormula, withAddress } from './links.ts';
 import { numberStyle, shownNumber, type NumberStyle } from './numbers.ts';
 import { linksOf, mainPart, partsInOrder, relationsOf, targetsOf, type Relation } from './parts.ts';
+import { marksFor, placeMarks, type Place, type PlaceMarks, type SlideMarks } from './slide-numbers.ts';
+import { WordStyles } from './word-styles.ts';
 import { attribute, decodeXmlEntities, elementsIn, isOn, readXml, relationId, rootTag, withoutRawTexts, XmlReader } from './xml.ts';
 
 export type OfficeKind = 'docx' | 'xlsx' | 'pptx';
@@ -41,25 +43,10 @@ export interface ParsedPptxDocument {
   readonly slides: readonly PptxSlide[];
 }
 
-/** Told how many characters more stay in memory; throws when that is too much. */
-export type Keeps = (chars: number) => void;
-
-export interface OfficeOptions extends ArchiveOptions {
-  readonly keeps?: Keeps | undefined;
-}
-
-/** What a text takes besides its characters, about. */
-const TEXT_ITSELF = 16;
-
-function charsIn(value: unknown): number {
-  if (typeof value === 'string') return value.length + TEXT_ITSELF;
-  return typeof value === 'object' && value !== null ? Object.values(value).reduce<number>((sum, inner) => sum + charsIn(inner), TEXT_ITSELF) : 0;
-}
-
-async function allOf<T>(some: AsyncIterable<T>, keeps: Keeps | undefined): Promise<readonly T[]> {
+async function allOf<T>(some: AsyncIterable<T>, archive: Archive): Promise<readonly T[]> {
   const all: T[] = [];
   for await (const one of some) {
-    keeps?.(charsIn(one));
+    archive.keeps(one);
     all.push(one);
   }
   return all;
@@ -86,14 +73,14 @@ async function* readOf<T>(archive: Archive, path: string, reader: BlockReader, t
 }
 
 /** What the paragraphs, tables, charts and so on in a part say that is read as a whole. */
-async function blocksIn(archive: Archive, path: string, relations: ReadonlyMap<string, Relation>, options: BlockOptions = {}): Promise<{ readonly blocks: readonly DocxBlock[]; readonly root: string }> {
+async function blocksIn(archive: Archive, path: string, relations: ReadonlyMap<string, Relation>, options: BlockOptions = {}): Promise<{ readonly blocks: readonly DocxBlock[]; readonly xml: string }> {
   const xml = await archive.text(path);
-  const reader = new BlockReader({ drawn: await drawnIn(archive, relations), links: linksOf(relations), ...options });
+  const reader = new BlockReader({ drawn: options.drawn ?? await drawnIn(archive, relations), links: linksOf(relations), ...options });
   readXml(xml, reader);
-  return { blocks: reader.blocks, root: rootTag(xml) };
+  return { blocks: reader.blocks, xml };
 }
 
-/** What is noted in a part, such as comments, each in an element with one of these names. */
+/** What is noted in a part of Excel or PowerPoint, such as comments, each in an element with one of these names. */
 async function remarksIn(archive: Archive, path: string, names: readonly string[]): Promise<readonly Remark[]> {
   const reader = new BlockReader({ remarks: names, links: linksOf(await relationsOf(archive, path)) });
   readXml(await archive.text(path), reader);
@@ -113,35 +100,59 @@ export class WordFile {
     private readonly archive: Archive,
     private readonly main: string,
     private readonly relations: ReadonlyMap<string, Relation>,
+    private readonly styles: WordStyles,
     drawn: Map<string, readonly DocxBlock[]>,
   ) {
-    this.reader = new BlockReader({ drawn, links: linksOf(relations), inParts: true });
+    this.reader = new BlockReader({ drawn, links: linksOf(relations), starts: styles.starts, inParts: true });
   }
 
-  static async open(archive: Archive, keeps?: Keeps): Promise<WordFile> {
+  static async open(archive: Archive): Promise<WordFile> {
     const main = await mainPart(archive, 'word/document.xml');
     if (!archive.has(main)) throw new DamagedDocument('The file is damaged: its text is missing.');
     const relations = await relationsOf(archive, main);
-    const drawn = await drawnIn(archive, relations);
-    keeps?.(charsIn([...drawn.values()]));
-    return new WordFile(archive, main, relations, drawn);
+    return new WordFile(archive, main, relations, await WordStyles.of(archive, relations), await drawnIn(archive, relations));
   }
 
   /** The headings, paragraphs and tables, in their order. A long table comes in parts. */
-  blocks(): AsyncGenerator<DocxBlock> {
-    return readOf(this.archive, this.main, this.reader, () => this.reader.blocks.splice(0));
+  async *blocks(): AsyncGenerator<DocxBlock> {
+    yield* readOf(this.archive, this.main, this.reader, () => this.reader.blocks.splice(0));
+    const { problem } = this.styles;
+    if (problem !== undefined) yield { kind: 'paragraph', text: `[The numbers of its lists and headings can be missing here. ${problem}]` };
+  }
+
+  /** All of them, each table as a whole. */
+  async allBlocks(): Promise<readonly DocxBlock[]> {
+    const blocks: DocxBlock[] = [];
+    /** Those of the last table. */
+    let rows: Array<readonly string[]> = [];
+    for await (const block of this.blocks()) {
+      this.archive.keeps(block);
+      if (block.kind === 'table') {
+        if (block.goesOn) {
+          for (const row of block.rows) rows.push(row);
+          continue;
+        }
+        rows = [...block.rows];
+      }
+      blocks.push(block.kind === 'table' ? { kind: 'table', rows } : block);
+    }
+    return blocks;
+  }
+
+  allNotes(): Promise<readonly DocxNote[]> {
+    return allOf(this.notes(), this.archive);
   }
 
   /** Its headers and footers, each different one once, then the footnotes, endnotes and comments. */
   async *notes(): AsyncGenerator<DocxNote> {
-    const { archive, relations } = this;
+    const { archive, relations, styles: { starts } } = this;
     const [settings] = targetsOf(relations, 'settings');
     const [evenPages] = settings === undefined || this.reader.onEvenPages.size === 0 ? [] : elementsIn(await archive.text(settings), 'evenAndOddHeaders');
     const said = new Set<string>();
     for (const id of [...this.reader.onPages, ...(evenPages && isOn(evenPages.tag) ? this.reader.onEvenPages : [])]) {
       const { type: kind, target } = relations.get(id) ?? {};
       if ((kind !== 'header' && kind !== 'footer') || target === undefined) continue;
-      const text = linesOf((await blocksIn(archive, target, await relationsOf(archive, target))).blocks);
+      const text = linesOf((await blocksIn(archive, target, await relationsOf(archive, target), { starts })).blocks);
       if (text === '' || said.has(`${kind} ${text}`)) continue;
       said.add(`${kind} ${text}`);
       yield { kind, id: '', text };
@@ -149,7 +160,8 @@ export class WordFile {
     for (const kind of ['footnote', 'endnote', 'comment'] as const) {
       const [path] = targetsOf(relations, `${kind}s`);
       if (path === undefined) continue;
-      const reader = new BlockReader({ remarks: [kind], links: linksOf(await relationsOf(archive, path)) });
+      const targets = await relationsOf(archive, path);
+      const reader = new BlockReader({ remarks: [kind], drawn: await drawnIn(archive, targets), links: linksOf(targets), starts });
       for await (const { tag, text } of readOf(archive, path, reader, () => reader.takeRemarks())) {
         // The line above the footnotes is stored as one of them.
         if (text === '' || /separator|continuationNotice/i.test(attribute(tag, 'type') ?? '')) continue;
@@ -164,24 +176,9 @@ export function noteText({ kind, id, author, text }: DocxNote): string {
   return `${mark}: ${author ? `${author}: ` : ''}${text}`;
 }
 
-export async function parseDocxDocument(bytes: Uint8Array, options: OfficeOptions = {}): Promise<ParsedDocxDocument> {
-  const { keeps } = options;
-  const file = await WordFile.open(await Archive.open(partsOf(bytes), options), keeps);
-  const blocks: DocxBlock[] = [];
-  /** Those of the last table. */
-  let rows: Array<readonly string[]> = [];
-  for await (const block of file.blocks()) {
-    keeps?.(charsIn(block));
-    if (block.kind === 'table') {
-      if (block.goesOn) {
-        for (const row of block.rows) rows.push(row);
-        continue;
-      }
-      rows = [...block.rows];
-    }
-    blocks.push(block.kind === 'table' ? { kind: 'table', rows } : block);
-  }
-  return { kind: 'docx', blocks, notes: await allOf(file.notes(), keeps) };
+export async function parseDocxDocument(bytes: Uint8Array, options: ArchiveOptions = {}): Promise<ParsedDocxDocument> {
+  const file = await WordFile.open(await Archive.open(partsOf(bytes), options));
+  return { kind: 'docx', blocks: await file.allBlocks(), notes: await file.allNotes() };
 }
 
 // --- Excel -----------------------------------------------------------------------------------------
@@ -349,8 +346,7 @@ export class Workbook {
     private readonly startsIn1904: boolean,
   ) {}
 
-  /** `keeps` is told of the texts that all sheets share. */
-  static async open(archive: Archive, keeps?: Keeps): Promise<Workbook> {
+  static async open(archive: Archive): Promise<Workbook> {
     const main = await mainPart(archive, 'xl/workbook.xml');
     const relations = await relationsOf(archive, main);
     const said = elementsIn(await archive.text(main), 'sheet', 'workbookPr');
@@ -366,7 +362,7 @@ export class Workbook {
     const shared: string[] = [];
     for await (const elements of elementsOf(archive.pieces(partNamed('sharedStrings', 'xl/sharedStrings.xml')), 'si')) {
       const texts = elements.map(cellText);
-      keeps?.(charsIn(texts));
+      archive.keeps(texts);
       // As they are, each would keep the whole piece it comes from in memory.
       for (const text of texts.join('\0').split('\0', texts.length)) shared.push(text);
     }
@@ -589,9 +585,10 @@ export interface ParsedXlsxDocument {
 }
 
 /** Reads the sheets one after the other. What there is so far comes out after each piece, always with the same rows. */
-export async function* readXlsx(bytes: Uint8Array, options: OfficeOptions = {}): AsyncGenerator<ParsedXlsxDocument> {
+export async function* readXlsx(bytes: Uint8Array, options: ArchiveOptions = {}): AsyncGenerator<ParsedXlsxDocument> {
   const { keeps, signal } = options;
-  const workbook = await Workbook.open(await Archive.open(partsOf(bytes), options), keeps);
+  const archive = await Archive.open(partsOf(bytes), options);
+  const workbook = await Workbook.open(archive);
   const sheets = workbook.names().map((name) => ({ name, rows: new SheetRows(keeps), beside: [] as readonly string[] }));
   const soFar = (more: Pick<ParsedXlsxDocument, 'reading' | 'problem'>): ParsedXlsxDocument =>
     ({ kind: 'xlsx', sheets, hasMissingResults: workbook.hasMissingResults, ...more });
@@ -602,7 +599,7 @@ export async function* readXlsx(bytes: Uint8Array, options: OfficeOptions = {}):
         yield soFar({ reading });
       }
       sheet.beside = await workbook.beside(reading);
-      keeps?.(charsIn(sheet.beside));
+      archive.keeps(sheet.beside);
     }
   } catch (err) {
     signal?.throwIfAborted();
@@ -617,12 +614,14 @@ export async function* readXlsx(bytes: Uint8Array, options: OfficeOptions = {}):
 /** What the slides of a kind have in common. */
 interface Layout {
   readonly texts: readonly string[];
-  /** The layout of the layout, unless it stays hidden. */
+  readonly marks: PlaceMarks;
+  /** The layout of the layout. */
   readonly master: string | undefined;
+  readonly showsMaster: boolean;
 }
 
 const textsOfBlocks = (blocks: readonly DocxBlock[]): readonly string[] => blocks.map(blockText).filter(Boolean);
-const showsMaster = (root: string): boolean => !/^(?:0|false|off)$/.test(attribute(root, 'showMasterSp') ?? '');
+const showsMaster = (xml: string): boolean => !/^(?:0|false|off)$/.test(attribute(rootTag(xml), 'showMasterSp') ?? '');
 
 class Slides {
   private readonly layouts = new Map<string, Layout>();
@@ -633,13 +632,17 @@ class Slides {
   async read(path: string, index: number): Promise<PptxSlide> {
     const { archive } = this;
     const relations = await relationsOf(archive, path);
-    const { blocks, root } = await blocksIn(archive, path, relations);
+    const [layoutPath] = targetsOf(relations, 'slideLayout');
+    const layout = layoutPath === undefined ? undefined : await this.layout(layoutPath);
+    const master = layout?.master === undefined ? undefined : await this.layout(layout.master);
+    const marks = (place: Place): SlideMarks => marksFor(place, layout?.marks, master?.marks);
+    const { blocks, xml } = await blocksIn(archive, path, relations, { marks });
     const paragraphs = [...textsOfBlocks(blocks)];
     // Where a picture goes is no title, unless there is nothing else.
     const [title] = paragraphs.splice(Math.max(0, paragraphs.findIndex((text) => !/^<\S+[.:/@]\S*>$/.test(text))), 1);
     const notes: string[] = [];
     // The page of notes also holds the number of the slide and the date. Not every program marks the notes as such.
-    const shape = (all: readonly DocxBlock[], place: string | undefined): readonly DocxBlock[] => (place === 'sldNum' || place === 'dt' ? [] : all);
+    const shape = (all: readonly DocxBlock[], place: Place | undefined): readonly DocxBlock[] => (place?.type === 'sldNum' || place?.type === 'dt' ? [] : all);
     for (const target of targetsOf(relations, 'notesSlide')) notes.push(...textsOfBlocks((await blocksIn(archive, target, await relationsOf(archive, target), { shape })).blocks));
     const comments: string[] = [];
     for (const target of targetsOf(relations, 'comments')) {
@@ -648,11 +651,10 @@ class Slides {
         comments.push(remarkLine(name === 'reply' ? 'Answer' : 'Comment', authors.get(attribute(tag, 'authorId') ?? ''), text));
       }
     }
-    const [layout] = targetsOf(relations, 'slideLayout');
-    const background = layout !== undefined && showsMaster(root) ? await this.behind(layout) : [];
+    const background = !layout || !showsMaster(xml) ? [] : [...layout.texts, ...(layout.showsMaster ? master?.texts ?? [] : [])];
     return {
       index,
-      ...(title === undefined ? {} : { title }),
+      ...(title === undefined ? {} : { title: title.trim() }),
       paragraphs,
       ...(notes.length > 0 ? { notes } : {}),
       ...(comments.length > 0 ? { comments } : {}),
@@ -670,17 +672,14 @@ class Slides {
     return names;
   }
 
-  /** What a layout and its master show on each slide. Their places for a title and the like only say what belongs there. */
-  private async behind(path: string): Promise<readonly string[]> {
-    const { texts, master } = this.layouts.get(path) ?? await this.layout(path);
-    return master === undefined ? texts : [...texts, ...(this.layouts.get(master) ?? await this.layout(master)).texts];
-  }
-
+  /** What a layout, or the master of one, shows on each slide. Its places for a title and the like only say what belongs there. */
   private async layout(path: string): Promise<Layout> {
-    const shape = (blocks: readonly DocxBlock[], place: string | undefined): readonly DocxBlock[] => (place === undefined ? blocks : []);
+    const known = this.layouts.get(path);
+    if (known) return known;
+    const shape = (blocks: readonly DocxBlock[], place: Place | undefined): readonly DocxBlock[] => (place === undefined ? blocks : []);
     const relations = await relationsOf(this.archive, path);
-    const { blocks, root } = await blocksIn(this.archive, path, relations, { shape });
-    const layout = { texts: textsOfBlocks(blocks), master: showsMaster(root) ? targetsOf(relations, 'slideMaster')[0] : undefined };
+    const { blocks, xml } = await blocksIn(this.archive, path, relations, { shape });
+    const layout = { texts: textsOfBlocks(blocks), marks: placeMarks(xml), master: targetsOf(relations, 'slideMaster')[0], showsMaster: showsMaster(xml) };
     this.layouts.set(path, layout);
     return layout;
   }
@@ -697,6 +696,7 @@ export async function* pptxSlides(archive: Archive): AsyncGenerator<PptxSlide> {
   for (const [i, path] of paths.entries()) yield slides.read(path, i + 1);
 }
 
-export async function parsePptxDocument(bytes: Uint8Array, options: OfficeOptions = {}): Promise<ParsedPptxDocument> {
-  return { kind: 'pptx', slides: await allOf(pptxSlides(await Archive.open(partsOf(bytes), options)), options.keeps) };
+export async function parsePptxDocument(bytes: Uint8Array, options: ArchiveOptions = {}): Promise<ParsedPptxDocument> {
+  const archive = await Archive.open(partsOf(bytes), options);
+  return { kind: 'pptx', slides: await allOf(pptxSlides(archive), archive) };
 }

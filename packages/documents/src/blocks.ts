@@ -2,12 +2,14 @@
 import { DamagedDocument, LONGEST_PART } from './archive.ts';
 import { FormulaText } from './formula.ts';
 import { shownTarget, targetOfField, withAddress } from './links.ts';
+import { levelNamed, markIn, placeIn, SlideNumbers, type Place, type SlideMark, type SlideMarks } from './slide-numbers.ts';
 import { inFont, symbolText } from './symbols.ts';
 import { attribute, isOn, relationId, type XmlHandler } from './xml.ts';
 
 export type DocxBlock =
   | { readonly kind: 'heading'; readonly level: number; readonly text: string }
-  | { readonly kind: 'paragraph'; readonly text: string; readonly listLevel?: number | undefined }
+  /** `number`: what stands before one of a list, such as `3.2` or `a)`; missing where that is only a sign. */
+  | { readonly kind: 'paragraph'; readonly text: string; readonly listLevel?: number | undefined; readonly number?: string | undefined }
   /** `goesOn`: more rows of the table before. */
   | { readonly kind: 'table'; readonly rows: readonly (readonly string[])[]; readonly goesOn?: boolean | undefined };
 
@@ -18,7 +20,7 @@ export function noteMark(kind: string, id: string): string {
 /** What a block says, where it can only be text. */
 export function blockText(block: DocxBlock): string {
   if (block.kind === 'table') return block.rows.map((cells) => (cells.some(Boolean) ? cells.join(' | ') : '')).filter(Boolean).join('\n');
-  return block.kind === 'paragraph' && block.listLevel !== undefined ? `${'  '.repeat(block.listLevel)}- ${block.text}` : block.text;
+  return block.kind === 'paragraph' && block.listLevel !== undefined ? `${'  '.repeat(block.listLevel)}${block.number ?? '-'} ${block.text}` : block.text;
 }
 
 export const linesOf = (blocks: readonly DocxBlock[]): string => blocks.map(blockText).filter(Boolean).join('\n');
@@ -31,13 +33,36 @@ export interface Remark {
   readonly text: string;
 }
 
+/** What is set on a paragraph of Word itself, as far as it says how the paragraph begins. */
+export interface ParagraphSettings {
+  style?: string | undefined;
+  outline?: number | undefined;
+  numId?: string | undefined;
+  level?: number | undefined;
+  /** Its end was deleted, so that it is a part of the next one. */
+  isJoined?: boolean | undefined;
+}
+
+export interface ParagraphStart {
+  readonly heading?: number | undefined;
+  readonly listLevel?: number | undefined;
+  readonly number?: string | undefined;
+}
+
+/** Says of the paragraphs of one text, each in its turn, how they begin. */
+export type Starts = (paragraph: ParagraphSettings) => ParagraphStart;
+
 export interface BlockOptions {
+  /** For Word: begins to count the lists in a text of its own. */
+  readonly starts?: (() => Starts) | undefined;
+  /** For PowerPoint: how the paragraphs begin in a shape that is the place for something. */
+  readonly marks?: ((place: Place) => SlideMarks) | undefined;
   /** What charts and the like say, by the ids with which the text refers to them. Each is taken out where it stands. */
   readonly drawn?: Map<string, readonly DocxBlock[]> | undefined;
   /** Where the links go, by the ids with which the text refers to them. */
   readonly links?: ReadonlyMap<string, string> | undefined;
-  /** What to take of a shape. `place`: what it is the place for, such as the title; none when it is a shape of its own. */
-  readonly shape?: ((blocks: readonly DocxBlock[], place: string | undefined) => readonly DocxBlock[]) | undefined;
+  /** What to take of a shape. It has no `place` when it is one of its own. */
+  readonly shape?: ((blocks: readonly DocxBlock[], place: Place | undefined) => readonly DocxBlock[]) | undefined;
   /** The names of the elements that hold a remark. */
   readonly remarks?: readonly string[] | undefined;
   /** A long table is handed out in parts while it is read. */
@@ -66,8 +91,11 @@ interface Paragraph {
   link?: { readonly to: Link; readonly words: string } | undefined;
   /** The last thing in its text is an address. */
   endsInAddress?: boolean | undefined;
-  heading?: number | undefined;
-  listLevel?: number | undefined;
+  /** What Word says of it. */
+  readonly settings: ParagraphSettings;
+  /** Its level in PowerPoint, and how it begins there. */
+  level: number;
+  mark?: SlideMark | undefined;
   /** The text boxes that hang on it, and what else has no place in a line. */
   readonly behind: DocxBlock[];
 }
@@ -94,7 +122,7 @@ interface Cell {
 
 interface Shape {
   readonly kind: 'shape';
-  place?: string | undefined;
+  place?: Place | undefined;
   /** Where a click on it goes. */
   address?: string | undefined;
   readonly blocks: DocxBlock[];
@@ -146,6 +174,9 @@ const LONGEST_CODE = 100_000;
 
 const LETTER = /^[\p{L}\p{N}]/u;
 
+/** Lists have nine levels, from 0 on. */
+const levelIn = (tag: string, name: string): number => Math.min(8, Math.max(0, Math.trunc(Number(attribute(tag, name))) || 0));
+
 const linkTo = (address: string | undefined): Link | undefined => (address === undefined ? undefined : { address, hasText: false, isOver: false });
 
 /** What a shape says, with the address where a click on it goes. */
@@ -192,8 +223,21 @@ export class BlockReader implements XmlHandler {
   /** A section has the headers and footers of the one before where it names none. */
   private readonly pages = { default: new Map<string, string>(), first: new Map<string, string>(), even: new Map<string, string>() };
   private hasFirstPage = false;
+  /** Of the text that is being read, and of those around it. A text box counts for itself. */
+  private readonly starts: Starts[] = [];
+  /** The paragraph whose settings are being read. */
+  private inSettings: Paragraph | undefined;
+  /** For the text of the shape or cell that is being read in a drawing, and the level of which its settings are being read. */
+  private slideNumbers: SlideNumbers | undefined;
+  private slideLevel: number | undefined;
 
-  constructor(private readonly options: BlockOptions = {}) {}
+  constructor(private readonly options: BlockOptions = {}) {
+    this.countAnew();
+  }
+
+  private countAnew(): void {
+    if (this.options.starts) this.starts.push(this.options.starts());
+  }
 
   get wantsText(): boolean {
     return this.openTexts > 0 || this.coded !== undefined || this.frames.at(-1)?.name === 'text';
@@ -207,7 +251,10 @@ export class BlockReader implements XmlHandler {
   }
 
   open(name: string, tag: string): boolean | void {
-    if (LEFT_OUT.has(name)) return false;
+    if (LEFT_OUT.has(name)) {
+      if (this.inSettings && (name === 'del' || name === 'moveFrom')) this.inSettings.settings.isJoined = true;
+      return false;
+    }
     if (name === 't') this.openTexts += 1;
     if (this.formula) {
       this.formula.held += OPEN_CHARS;
@@ -218,6 +265,9 @@ export class BlockReader implements XmlHandler {
     if (this.options.remarks?.includes(name)) {
       const remark: OpenRemark = { kind: 'remark', name, tag, lines: [], isOver: false };
       this.remarks.push(remark);
+      // Each counts for itself.
+      this.starts.length = 0;
+      this.countAnew();
       return this.begin(name, remark);
     }
     const around = this.frames.at(-1)?.it;
@@ -226,7 +276,16 @@ export class BlockReader implements XmlHandler {
       case 't': return;
       case 'r': case 'fld': this.font = ''; this.lettersLink = undefined; return;
       // The comments of Excel and PowerPoint stand in a `text`.
-      case 'p': case 'text': return this.begin(name, { kind: 'paragraph', text: '', behind: [] });
+      case 'p': case 'text': return this.begin(name, { kind: 'paragraph', text: '', settings: {}, level: 0, behind: [] });
+      case 'pPr':
+        if (around?.kind !== 'paragraph') return;
+        this.inSettings = around;
+        around.level = levelIn(tag, 'lvl');
+        return;
+      case 'txbxContent': return this.countAnew();
+      case 'txBody':
+        this.slideNumbers = new SlideNumbers(around?.kind === 'shape' && around.place ? this.options.marks?.(around.place) ?? [] : []);
+        return;
       case 'tbl': return this.begin(name, { kind: 'table', rows: [], goesOn: false });
       case 'tr': return this.begin(name, { kind: 'row', table: around?.kind === 'table' ? around : undefined, cells: [] });
       case 'tc': return this.begin(name, { kind: 'cell', row: around?.kind === 'row' ? around : undefined, lines: [], columns: 1 });
@@ -304,17 +363,19 @@ export class BlockReader implements XmlHandler {
 
   private settingOf(holder: Holder, name: string, tag: string): void {
     if (holder.kind === 'paragraph') {
-      if (name === 'pStyle') {
-        const heading = /^(?:Heading|Title)(\d)?$/i.exec(attribute(tag, 'val') ?? '');
-        if (heading) holder.heading = Math.min(6, Math.max(1, Number(heading[1] ?? 1)));
-      } else if (name === 'numPr') holder.listLevel = 0;
-      else if (name === 'ilvl') holder.listLevel = Math.min(8, Number(attribute(tag, 'val')) || 0);
-      else if (name === 'numId' && attribute(tag, 'val') === '0') holder.listLevel = undefined;
-    } else if (holder.kind === 'cell') {
-      if (name === 'gridSpan') holder.columns = Math.min(MOST_CELL_COLUMNS, Math.max(1, Number(attribute(tag, 'val')) || 1));
-    } else if (holder.kind === 'shape') {
-      if (name === 'ph') holder.place = attribute(tag, 'type') ?? 'obj';
+      if (holder !== this.inSettings) return;
+      const { settings } = holder;
+      if (name === 'pStyle') settings.style = attribute(tag, 'val');
+      else if (name === 'outlineLvl') settings.outline = Number(attribute(tag, 'val'));
+      else if (name === 'ilvl') settings.level = levelIn(tag, 'val');
+      else if (name === 'numId') settings.numId = attribute(tag, 'val');
+      else holder.mark ??= markIn(name, tag);
+      return;
     }
+    if (holder.kind === 'cell' && name === 'gridSpan') holder.columns = Math.min(MOST_CELL_COLUMNS, Math.max(1, Number(attribute(tag, 'val')) || 1));
+    else if (holder.kind === 'shape' && name === 'ph') holder.place = placeIn(tag);
+    else if (levelNamed(name) !== undefined) this.slideLevel = levelNamed(name);
+    else if (this.slideNumbers && this.slideLevel !== undefined) this.slideNumbers.own[this.slideLevel] ??= markIn(name, tag);
   }
 
   close(name: string): void {
@@ -330,6 +391,12 @@ export class BlockReader implements XmlHandler {
       this.closeLast();
     } else if (name === 'sectPr') {
       this.endSection();
+    } else if (name === 'pPr') {
+      this.inSettings = undefined;
+    } else if (name === 'txBody') {
+      this.slideNumbers = undefined;
+    } else if (name === 'txbxContent') {
+      if (this.starts.length > 1) this.starts.pop();
     } else if (name === 'instrText') {
       this.coded = undefined;
     } else if (name === 'docPr' || name === 'cNvPr') {
@@ -465,6 +532,17 @@ export class BlockReader implements XmlHandler {
     else holder.lines.push(blockText(block));
   }
 
+  private putParagraph(paragraph: Paragraph): void {
+    const text = paragraph.text.trim();
+    const onSlide = this.slideNumbers?.next(paragraph.level, paragraph.mark, text === '');
+    const { heading, listLevel, number }: ParagraphStart = this.starts.at(-1)?.(paragraph.settings) ?? (onSlide === undefined ? {} : { listLevel: paragraph.level, number: onSlide });
+    // It counts even when it says nothing.
+    if (text === '') return;
+    if (this.frames.length > 0) this.hold(number?.length ?? 0);
+    if (heading !== undefined) this.put({ kind: 'heading', level: heading, text: number === undefined ? text : `${number} ${text}` });
+    else this.put({ kind: 'paragraph', text, ...(listLevel === undefined ? {} : { listLevel }), ...(number === undefined ? {} : { number }) });
+  }
+
   /** Hands out the rows of a table that are over. */
   private putRows(table: Table): void {
     if (table.rows.length === 0) return;
@@ -485,8 +563,7 @@ export class BlockReader implements XmlHandler {
       case 'paragraph': {
         this.endLink(it);
         this.lettersLink = undefined;
-        const text = it.text.trim();
-        this.put(it.heading === undefined ? { kind: 'paragraph', text, ...(it.listLevel === undefined ? {} : { listLevel: it.listLevel }) } : { kind: 'heading', level: it.heading, text });
+        this.putParagraph(it);
         for (const block of it.behind) this.put(block);
         break;
       }

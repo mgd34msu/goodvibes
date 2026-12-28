@@ -322,6 +322,7 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     actions: [
       { id: 'hosts.switch', label: 'Go on with the selected host', defaultBindings: ['enter'] },
       { id: 'hosts.add', label: 'Add a host', defaultBindings: ['ctrl+n'] },
+      { id: 'hosts.edit', label: 'Change a host you added', defaultBindings: ['ctrl+e'] },
       { id: 'hosts.delete', label: 'Remove a host you added', defaultBindings: ['ctrl+d', 'delete'] },
       { id: 'hosts.refresh', label: 'Load the hosts again', defaultBindings: ['ctrl+r'] },
       { id: 'hosts.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },

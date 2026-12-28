@@ -360,10 +360,10 @@ export function gitSettingsCover(home: string, settings: string | null, all = ke
 }
 
 /** The places of the person's own settings, which are closed to commands: by their names, and where links there lead. */
-export function closedGitSettings(home: string): ReadonlySet<string> {
+export function closedGitSettings(home: string, realPathOf = resolveRealOrParent): ReadonlySet<string> {
   return new Set(gitSettingsFiles(home).flatMap((file) => {
     try {
-      return [file, resolveRealOrParent(file)];
+      return [file, realPathOf(file)];
     } catch {
       return [file]; // A link that leads to itself
     }
@@ -602,6 +602,8 @@ const usualList = (kind: ListKind, home: string): string => join(process.env['XD
 
 /** A folder with a copy of this list in its folder `git`. Null when there is nothing in it, or it is where no command can read it. */
 function keptList(kind: ListKind, named: string, home: string): string | null {
+  // Few people have one, and to fail at it takes longer.
+  if (!existsSync(named)) return null;
   let fd: number | undefined;
   try {
     const path = resolveRealOrParent(named);

@@ -301,12 +301,11 @@ function wrapCommand(
   const wantSandbox = Boolean(options.useBubblewrap || needsBoundary);
   const { forGit } = options;
   assertIsFolder(options.cwd);
-  if (wantSandbox) {
-    assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
-  }
   const bwrap = wantSandbox ? detectBubblewrapPath() : null;
   const seatbelt = !bwrap && wantSandbox ? detectSeatbeltPath() : null;
   const landlock = !bwrap && !seatbelt && wantSandbox ? detectLandlockBackend() : null;
+  // Where there is a sandbox, this comes later.
+  if (wantSandbox && !bwrap && !seatbelt && !landlock) assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
   const landlockHelper = landlock ? detectLandlockHelper(landlock.abiVersion) : null;
   const ownProgram = options.isOwnBun && IS_COMPILED ? readRealPath(process.execPath) : undefined;
   const onHost = options.isOwnBun ? throughOwnBun(argv, process.execPath) : [...argv];
@@ -1350,7 +1349,7 @@ function wrapCommand(
       const ownSettings = sessionFolder && settingsAreCovered && !forGit?.settings ? globalSettings(gitIdentity, sessionFolder) : null;
       const settingsForGit = forGit?.settings ?? (gitIdentity || ownSettings ? join(GIT_SETTINGS_AT, '0') : null);
       const settingsCover = settingsAreCovered && realHome !== '' ? gitSettingsCover(realHome, settingsForGit) : null;
-      const closedSettings = settingsCover === null ? new Set<string>() : closedGitSettings(realHome);
+      const closedSettings = settingsCover === null ? new Set<string>() : closedGitSettings(realHome, resolveRealOrParent);
       const covers = mountsOf([...postRwRoBinds, ...sensitiveCovers]).map((mount) => {
         if (mount.source !== '/dev/null') return mount;
         const source = closedSettings.has(mount.path) ? settingsCover : null;

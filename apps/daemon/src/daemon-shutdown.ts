@@ -302,7 +302,10 @@ export function createDaemonStopper(deps: {
         try { entry.close(); } catch { /* ignore */ }
       }
       try { auth.activeRelayCodeWsEntries.clear(); } catch { /* ignore */ }
-      try { auth.activeLiveWsClients.clear(); } catch { /* ignore */ }
+      for (const client of [...auth.activeLiveWsClients]) {
+        try { client.closeAtTheEnd(); } catch { /* ignore */ }
+      }
+      auth.activeLiveWsClients.clear();
       try { autoUpdater.stop(); } catch { /* ignore */ }
       try { unsubRuntimeEvents(); } catch { /* ignore */ }
       for (const sse of [...auth.activeSseClients]) {

@@ -462,6 +462,8 @@ export interface ActiveLiveWsClient {
   readonly getPrincipal: () => AuthPrincipal | undefined;
   readonly revalidatePrincipal?: (() => AuthPrincipal | null) | undefined;
   readonly sendCustomEvent: (envelope: Readonly<Record<string, unknown>>) => boolean;
+  /** GoodVibes ends. Who only listens would hear nothing of it otherwise, for as long as the process is there. */
+  readonly closeAtTheEnd: () => void;
 }
 
 /** A socket on which an app carries connections for previews. */

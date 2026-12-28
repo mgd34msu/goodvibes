@@ -1087,6 +1087,12 @@ export function createDaemonFleetCoordinator(deps: {
         void idleDriverSessions.closeOf(node.sessionId);
       }
     },
+    onChatStoppedByUser: (sessionId) => {
+      if (sink.listQueued(sessionId).length === 0) return;
+      // What waits goes out as after any other Stop: now, or once the reply that was stopped has ended.
+      fleet.clearSessionTerminated(sessionId);
+      engine.drainSessionQueue(sessionId);
+    },
     onPauseNode: (node) => {
       if (!node.sessionId || pausedFleetSessions.has(node.sessionId)) return;
       pausedFleetSessions.add(node.sessionId);

@@ -535,7 +535,7 @@ export async function performPluginReload(
 
   const oneAfterTheOther = function* (): Generator<InstalledBundleReceipt> {
     for (const receipt of installed) {
-      const wasLoading = ctx.statuses.get(receipt.id)?.state === 'loading';
+      const before = ctx.statuses.get(receipt.id)?.state;
       let isOver = false;
       try {
         yield receipt;
@@ -544,7 +544,8 @@ export async function performPluginReload(
         // One that goes on beside the others tells it itself when it is up.
         if (!ctx.beside.has(receipt.id)) {
           const wasReplaced = ctx.replacing.delete(receipt.id);
-          if (wasReplaced || (wasLoading && isOver)) ctx.callbacks.onPluginSettled?.(receipt.id);
+          const hasComeUp = before !== 'active' && ctx.statuses.get(receipt.id)?.state === 'active';
+          if (wasReplaced || (isOver && (before === 'loading' || hasComeUp))) ctx.callbacks.onPluginSettled?.(receipt.id);
         }
       }
     }

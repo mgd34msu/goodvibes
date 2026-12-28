@@ -380,6 +380,8 @@ export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks, P
   readonly getConfig?: ((pluginId: string, key: string) => unknown) | undefined;
   /** An instance has ended, or did not come up. What it showed goes with it. */
   readonly onPluginUnloaded?: ((pluginId: string, reason?: string) => void) | undefined;
+  /** One is in another state than before, for example when it begins and when it is up, or has other tools. */
+  readonly onPluginStatus?: ((status: PluginRuntimeStatus) => void) | undefined;
   /** One that is being loaded waits for an answer of the user, or doesn't any more. */
   readonly onPluginWaits?: ((pluginId: string) => void) | undefined;
   /** One that ran doesn't run any more: it was unloaded, blocked or removed. */

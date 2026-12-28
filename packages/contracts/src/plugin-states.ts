@@ -26,6 +26,31 @@ export function pluginStateSentence(name: string, state: string | undefined, rea
   return `"${name}" ${isWhole ? '' : 'is '}${pluginStateLabel(state)}${reason ? `: ${reason}` : '.'}`;
 }
 
+interface PluginRow {
+  readonly id: string;
+  readonly kind?: string | undefined;
+}
+
+/** The event with the status of one as it is now, whenever that is another one. */
+export const PLUGIN_STATUS = 'plugin.status';
+/** Reasons of `plugin.changed` for one whose status comes in that event. */
+export type PluginStep = 'loading' | 'loaded' | 'ended';
+const STEPS: ReadonlySet<unknown> = new Set<PluginStep>(['loading', 'loaded', 'ended']);
+
+/** What an event says about a list of plugins: which row is another one now, or that the list has to be read again. */
+export function pluginRowIn<T extends PluginRow>(event: { readonly type: string }): T | 'read' | undefined {
+  const { type, reason, plugin } = event as { readonly type: string; readonly reason?: string; readonly plugin?: T };
+  if (type === PLUGIN_STATUS) return plugin;
+  return type === 'plugin.changed' && !STEPS.has(reason) ? 'read' : undefined;
+}
+
+/** The list with this row as it is now. A plugin and a skill may have the same id. */
+export function withPluginRow<T extends PluginRow>(rows: readonly T[], row: T): T[] {
+  const { id, kind = 'plugin' } = row;
+  const at = rows.findIndex((one) => one.id === id && (one.kind ?? 'plugin') === kind);
+  return at < 0 ? [...rows, row] : rows.with(at, row);
+}
+
 /** What the owner can do with one now. One that is held back runs only once its reason is gone. */
 export function pluginLoadAction(state: string | undefined): 'load' | 'stop' | undefined {
   if (state === 'disabled' || state === 'error') return 'load';

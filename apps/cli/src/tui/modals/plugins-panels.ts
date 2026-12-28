@@ -63,6 +63,16 @@ export interface PluginModalEntry {
   readonly capabilities?: readonly string[] | undefined;
 }
 
+/** One as the service tells of it. */
+export interface PluginStatusRow extends Pick<PluginModalEntry, 'id' | 'kind' | 'name' | 'version' | 'state' | 'trustTier' | 'reason' | 'olderRuns' | 'capabilities'> {
+  readonly tools?: readonly string[] | undefined;
+  readonly commands?: readonly string[] | undefined;
+  readonly panels?: readonly string[] | undefined;
+  readonly hooks?: readonly string[] | undefined;
+  readonly providers?: readonly string[] | undefined;
+  readonly channels?: readonly string[] | undefined;
+}
+
 export interface PluginBundleSummaryEntry {
   readonly id: string;
   readonly version: string;

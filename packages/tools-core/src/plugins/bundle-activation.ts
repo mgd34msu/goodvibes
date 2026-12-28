@@ -30,6 +30,7 @@ import {
 import { forgetRan, keptVersion, noteRuns, type PluginPlaces } from './ran-last.ts';
 import { nearForms, pathFits, slashesOfCall, someFits, type FitSteps } from './rule-paths.ts';
 import { isBundleAllowedByPolicy, normalizeAllowedPluginsSet } from './status-mappers.ts';
+import { ToldMap } from './told-map.ts';
 import {
   capturePluginDirectorySnapshot,
   checkMinRuntimeVersion,
@@ -669,6 +670,7 @@ export interface BundleActivationLoaderOptions {
   readonly runtimeVersion?: string | undefined;
   /** Unloaded by the owner, as `kind:id`; they are not loaded. */
   readonly unwanted?: ReadonlySet<string> | undefined;
+  readonly onStatusChange?: (() => void) | undefined;
   readonly callbacks?: BundleActivationCallbacks | undefined;
 }
 
@@ -1274,7 +1276,7 @@ export class BundleActivationLoader {
   private readonly activeBundles = new Map<string, ActiveBundleRecord>();
   /** Of the packs that don't run, the version that ran last, when it ended only because other files took its place. */
   private readonly ranLast = new Map<string, ActiveBundleRecord>();
-  private readonly statuses = new Map<string, BundleRuntimeStatusEntry>();
+  private readonly statuses: Map<string, BundleRuntimeStatusEntry>;
   private pendingOp: Promise<void> = Promise.resolve();
   private disposed = false;
 
@@ -1286,6 +1288,7 @@ export class BundleActivationLoader {
     this.runtimeVersion = options.runtimeVersion ?? DEFAULT_PLUGIN_RUNTIME_VERSION;
     this.unwanted = options.unwanted;
     this.callbacks = options.callbacks ?? {};
+    this.statuses = new ToldMap(options.onStatusChange ?? (() => {}));
   }
 
   private serialize<T>(fn: () => Promise<T>): Promise<T> {

@@ -69,6 +69,7 @@ import {
   type PluginCapability,
   type PluginTrustTier,
 } from './trust.ts';
+import { ToldMap } from './told-map.ts';
 import { ValuesInMemory } from './values-in-memory.ts';
 import { getActivePluginWorkspaceRoot } from './workspace-context.ts';
 
@@ -93,7 +94,10 @@ export class PluginRuntimeHost {
   private readonly bundleLoader: BundleActivationLoader;
 
   private readonly activePlugins = new Map<string, ActivePluginRecord>();
-  private readonly statuses = new Map<string, PluginRuntimeStatus>();
+  private readonly statuses = new ToldMap<PluginRuntimeStatus>(() => this.tellStatuses());
+  /** What was told of each of them last. */
+  private told: ReadonlyMap<string, string> = new Map();
+  private isTelling = false;
   /** Of the plugins that a start loads. */
   private readonly capabilitiesToCome = new Map<string, readonly PluginCapability[]>();
   /** Unloaded by the owner, as `kind:id`. They stay so until they are loaded again. */
@@ -136,6 +140,7 @@ export class PluginRuntimeHost {
       allowThirdPartyPlugins: this.allowThirdPartyPlugins,
       allowUnverifiedTrusted: this.allowUnverifiedTrusted,
       unwanted: this.unwanted,
+      onStatusChange: () => this.tellStatuses(),
       ...(options.allowedPlugins !== undefined ? { allowedPlugins: options.allowedPlugins } : {}),
       ...(this.runtimeVersion !== undefined ? { runtimeVersion: this.runtimeVersion } : {}),
       callbacks: {
@@ -274,6 +279,24 @@ export class PluginRuntimeHost {
       }),
     );
     this.tellEnded([pluginId]);
+  }
+
+  /** Tells of each whose status is another one now, once for all that changes at the same time. */
+  private tellStatuses(): void {
+    const { onPluginStatus } = this.callbacks;
+    if (!onPluginStatus || this.isTelling) return;
+    this.isTelling = true;
+    queueMicrotask(() => {
+      this.isTelling = false;
+      if (this.disposed) return;
+      const before = this.told;
+      const statuses = this.getStatus().map((status) => ({ status, key: `${status.kind}:${status.id}`, text: JSON.stringify(status) }));
+      this.told = new Map(statuses.map(({ key, text }) => [key, text]));
+      for (const { status, key, text } of statuses) {
+        if (before.get(key) === text) continue;
+        try { onPluginStatus(status); } catch { /* best-effort */ }
+      }
+    });
   }
 
   /** Tells which of these plugins, which ran, don't run any more. */

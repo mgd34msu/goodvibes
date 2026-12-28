@@ -52,6 +52,8 @@ export interface LongFrameOptions {
   readonly fencingEpoch?: number | undefined;
   /** Whoever sends it does so again after a lost link. */
   readonly isKept?: true | undefined;
+  /** It has time until the machine says that it takes parts. */
+  readonly hasTime?: true | undefined;
   /** Called when it turns out later that the machine does not take it. */
   readonly onRefused?: ((err: FrameRefusedError) => void) | undefined;
   /** Called when the machine has a long one, or one of any length was given to the line for an earlier version. */
@@ -115,7 +117,7 @@ export class LongFrames {
     const text = pack(frame);
     const takesParts = this.takeParts.get(nodeId);
     const isWhole = text.length <= SHORT_FRAME_CHARS || takesParts === false
-      || (takesParts === undefined && jsonBytes(frame) <= this.maxWholeBytes);
+      || (takesParts === undefined && !options.hasTime && jsonBytes(frame) <= this.maxWholeBytes);
     if (isWhole) {
       this.sendAsWhole(group, frame, nodeId, options);
       return;

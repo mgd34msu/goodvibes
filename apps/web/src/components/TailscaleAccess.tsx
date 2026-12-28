@@ -6,7 +6,7 @@ import {
   type TailscaleNetwork, type TailscaleOpening, type TailscaleOpenings,
 } from '@goodvibes/client-runtime/tailscale';
 import { safeCopyText } from '../lib/copy-text.ts';
-import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, isRead, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
@@ -14,6 +14,7 @@ import { Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
+import { WebLink } from './WebLink.tsx';
 
 const SMALL = { fontSize: 12 } as const;
 const ANYWHERE = { minWidth: 0, overflowWrap: 'anywhere' } as const;
@@ -123,7 +124,7 @@ export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenP
         {open.map((opening) => (
           <div key={opening.address} className="gv-row-between" data-row={opening.address} style={SMALL}>
             <div style={ANYWHERE}>
-              {/^https?:/.test(opening.address) ? <a href={opening.address} target="_blank" rel="noreferrer">{opening.address}</a> : opening.address}
+              {/^https?:/.test(opening.address) ? <WebLink href={opening.address}>{opening.address}</WebLink> : opening.address}
               {opening.leadsTo && <div className="gv-muted">Leads to {opening.leadsTo}</div>}
               {opening.isPublic && <div>{WORDS.isPublic}</div>}
             </div>
@@ -136,7 +137,7 @@ export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenP
       </form>
       <div className="gv-card">
         <strong>Your Tailscale Devices{countOf(peers.length)}</strong>
-        {isRead(reading) && peers.length === 0 && <div className="gv-muted" style={SMALL}>{WORDS.noDevices}</div>}
+        {isUpToDate(reading) && peers.length === 0 && <div className="gv-muted" style={SMALL}>{WORDS.noDevices}</div>}
         {peers.map((device) => (
           <div key={device.id} className="gv-row-between" data-row={device.id} style={SMALL}>
             <span style={ANYWHERE}>{tailscaleDeviceName(device)}</span>

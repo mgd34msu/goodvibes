@@ -25,7 +25,7 @@ import {
 } from '@goodvibes/contracts';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import { placeBefore, useKeptPlace } from '../lib/page-place.ts';
-import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useTypedPlace } from '../lib/typed-place.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -287,7 +287,7 @@ export function McpServers({ client, call, isConnected, changes, projects, activ
       <div className="gv-card">
         <strong>MCP Servers{reading?.isShown ? ` (${servers.length})` : ''}</strong>
         <ReadingLine reading={reading} what="The MCP servers" onLoad={() => void readServers({ isByPerson: true })} />
-        {isRead(reading) && servers.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>None is added yet.</div>}
+        {isUpToDate(reading) && servers.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>None is added yet.</div>}
         {rowsOf(listed).map((server) => {
           const { id, changedTools, lastError } = server;
           const nextLine = mcpServerNextLine(server);

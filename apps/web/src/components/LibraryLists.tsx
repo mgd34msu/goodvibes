@@ -1,10 +1,8 @@
 import { memo } from 'react';
 import { Trash2 } from 'lucide-react';
-import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { ListParts } from './ListParts.tsx';
 
 export interface KnowledgeNode { readonly id: string; readonly title: string; readonly body: string; readonly revision: number }
-export interface BookmarkItem { readonly id: string; readonly title: string; readonly url: string; readonly tags: readonly string[] }
 
 export interface MemoryItem { readonly id: string; readonly scope: string; readonly title: string; readonly content: string; readonly tags: readonly string[] }
 
@@ -93,29 +91,4 @@ export const KnowledgeNodeOptions = memo(function KnowledgeNodeOptions({ titles 
   readonly titles: ReadonlyArray<{ readonly id: string; readonly title: string }>;
 }) {
   return titles.map((n) => <KnowledgeNodeOption key={n.id} id={n.id} title={n.title} />);
-});
-
-const BookmarkRow = memo(function BookmarkRow({ bookmark: b, onDelete }: {
-  readonly bookmark: BookmarkItem;
-  readonly onDelete: (bookmark: BookmarkItem) => void;
-}) {
-  return (
-    <div className="gv-row-between" data-row={b.id}>
-      <button type="button" className="gv-nav-item" style={{ minWidth: 0 }} title={b.url} onClick={() => void openExternalUrl(b.url)}>
-        {/* However long the link is, it leaves the title its room */}
-        <span className="gv-truncate" style={{ flex: 'none', maxWidth: '65%' }}>{b.title}</span>
-        <span className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{b.url}</span>
-      </button>
-      <button type="button" className="gv-icon-btn" title="Delete bookmark" aria-label={`Delete bookmark ${b.title}`} onClick={() => onDelete(b)}>
-        <Trash2 size={13} />
-      </button>
-    </div>
-  );
-});
-
-export const BookmarkRows = memo(function BookmarkRows({ bookmarks, onDelete }: {
-  readonly bookmarks: readonly BookmarkItem[];
-  readonly onDelete: (bookmark: BookmarkItem) => void;
-}) {
-  return <ListParts rows={bookmarks}>{(b) => <BookmarkRow bookmark={b} onDelete={onDelete} />}</ListParts>;
 });

@@ -1331,6 +1331,7 @@ describe('L13: Mutation list/panel refreshes across AutomationView and PersonalV
             client={client}
             state={EMPTY_STATE}
             activeCwd="/tmp/repo"
+            onOpenChat={noop}
             onNotify={noop}
           />,
         );

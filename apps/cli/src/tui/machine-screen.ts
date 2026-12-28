@@ -1,5 +1,6 @@
 /** The user's machines as a group, as pages of the terminal app: which there are, letting one in, connecting it or taking it out. */
 import {
+  ABOUT_ACCESS_TOKEN,
   aboutAnswer,
   aboutNoGroup,
   aboutOlder,
@@ -30,6 +31,9 @@ import {
   renameMachine,
   requestToJoin,
   stopBeingReachable,
+  storeAccessToken,
+  tokenFieldOf,
+  tokenLine,
   typedPort,
   unreachableLine,
   whyNotDone,
@@ -218,13 +222,16 @@ class MachineScreen extends PagesScreen<Page> {
     const said = problem === undefined ? [] : [{ text: whyNotDone('This could not be loaded', problem), isWarning: true }];
     if (!machines) return { title: '', lines: problem === undefined ? [{ text: 'Loading…' }] : said, rows: again };
     const { group } = machines;
-    const strangers = enteredByHand(machines).map((stranger): Row => ({
-      id: `stranger:${stranger.id}`,
-      label: `Remove "${stranger.label}" from the list`,
-      isDanger: true,
-      decides: true,
-      run: () => this.change(`Removing "${stranger.label}"`, () => removeEnteredByHand(this.call, stranger)),
-    }));
+    const strangers = enteredByHand(machines).flatMap((stranger): Row[] => [
+      { id: `token:${stranger.id}`, label: `${tokenFieldOf(stranger)}…`, detail: tokenLine(stranger), run: () => this.enterToken(stranger) },
+      {
+        id: `stranger:${stranger.id}`,
+        label: `Remove "${stranger.label}" from the list`,
+        isDanger: true,
+        decides: true,
+        run: () => this.change(`Removing "${stranger.label}"`, () => removeEnteredByHand(this.call, stranger)),
+      },
+    ]);
     const unreachable = unreachableLine(group);
     const lines = [
       ...said,
@@ -273,6 +280,21 @@ class MachineScreen extends PagesScreen<Page> {
         ...headed(WORDS.enteredByHand, strangers),
       ],
     };
+  }
+
+  private enterToken(machine: WorkingMachine): void {
+    this.edit({
+      label: tokenFieldOf(machine),
+      help: ABOUT_ACCESS_TOKEN,
+      before: '',
+      enter: 'store it',
+      isHidden: true,
+      save: (_, text) => {
+        if (!text.trim()) return;
+        this.screen.editor = undefined;
+        this.change('Storing it', () => storeAccessToken(this.call, machine, text));
+      },
+    });
   }
 
   private openForOthers(page: Page): void {

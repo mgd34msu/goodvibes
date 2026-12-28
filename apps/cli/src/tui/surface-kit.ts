@@ -89,6 +89,8 @@ export const MODAL_MARK_INSET = 2;
 export const INSET_PAD_X = 2;
 const HINT_GAP = 3;
 const HINT_RIGHT_RESERVE = 14;
+/** With fewer rows than these, a window has no room for empty ones. */
+const LOW_SCREEN_ROWS = 14;
 
 function parseHex(hex: string): [number, number, number] {
   const clean = hex.startsWith('#') ? hex.slice(1) : hex;
@@ -546,15 +548,18 @@ export function computeModalFrameLayout(
   const { w, h } = geometry;
   const l = Math.min(MODAL_PAD_X, Math.max(1, Math.floor((w - 6) / 2)));
   const r = Math.max(l, w - l - 1);
-  const titleRow = 2;
+  // In a low terminal the rows that are empty otherwise, and all but the first hints, give way to what the window shows.
+  const isLow = clampTerminalDimension(screenH, 1) < LOW_SCREEN_ROWS;
+  const titleRow = isLow ? 1 : 2;
   const hints = options.hints ?? [];
   const innerW = Math.max(0, r - l + 1);
-  const hintBudget = innerW >= 60 ? innerW - HINT_RIGHT_RESERVE : innerW;
-  const hintRows = hints.length > 0 ? layoutHintRows(hints, Math.max(10, hintBudget), options.mostHintRows ?? (h >= 14 ? 3 : 2)) : [];
-  const lastHintRow = h - 1;
+  const hintBudget = isLow || innerW >= 60 ? innerW - HINT_RIGHT_RESERVE : innerW;
+  const mostHintRows = isLow ? (h >= 10 ? 2 : 1) : options.mostHintRows ?? (h >= 14 ? 3 : 2);
+  const hintRows = hints.length > 0 ? layoutHintRows(hints, Math.max(10, hintBudget), mostHintRows) : [];
+  const lastHintRow = isLow ? h : h - 1;
   const hintTop = hintRows.length > 0 ? Math.max(titleRow + 1, lastHintRow - hintRows.length + 1) : lastHintRow;
-  const bottom = Math.min(lastHintRow, hintRows.length > 0 ? hintTop - 2 : lastHintRow);
-  const top = titleRow + 2;
+  const bottom = Math.min(lastHintRow, hintRows.length > 0 ? hintTop - (isLow ? 1 : 2) : lastHintRow);
+  const top = titleRow + (isLow ? 1 : 2);
   const canvasHeight = h + 2;
   const innerWidth = Math.max(0, Math.min(w - l, r - l + 1));
   const bodyHeight = Math.max(0, Math.min(canvasHeight - 1 - top, bottom - top + 1));
@@ -665,7 +670,8 @@ export function finishModal(frame: ModalFrame): SurfaceLayer & { readonly hitTar
     const lastRow = frame.hintRows.length > 0 ? frame.hintTop + frame.hintRows.length - 1 : frame.hintTop;
     const fits = frame.hintRows.length === 0 || frame.r - width + 1 > lastEnd + 2;
     const targetRow = fits ? lastRow : Math.max(frame.top, frame.hintTop - 1);
-    if (targetRow > 0 && targetRow <= maxInteriorY) {
+    // In a low terminal there is no empty row above the hints, only the list.
+    if (targetRow > 0 && targetRow <= maxInteriorY && (fits || targetRow > frame.bottom)) {
       frame.canvas.right(frame.r, targetRow, rightText, { fg: t.textFaint });
     }
   }
@@ -918,14 +924,22 @@ export function drawList(canvas: SurfaceCanvas, opts: KitList): KitListResult {
   let start = 0;
   if (opts.rows.length > capacity && selIdx >= 0) {
     start = Math.max(0, Math.min(opts.rows.length - capacity, selIdx - Math.floor(capacity / 2)));
-    // Keep preceding section header visible when selection sits immediately beneath it
-    if (start > 0 && opts.rows[start - 1]?.header !== undefined && selIdx === start) {
-      start -= 1;
-    }
   }
   const end = Math.min(opts.rows.length, start + capacity);
   let y = opts.top;
   let rendered = 0;
+  // The first row on the screen may belong to a group that begins further up: its heading stands there instead. With more than
+  // one row on the screen, the selected one is below it.
+  const heading = start > 0 && start < selIdx && opts.rows[start]?.header === undefined
+    ? opts.rows.findLast(({ header }, at) => at < start && header !== undefined)
+    : undefined;
+  if (heading) {
+    start += 1;
+    if (opts.rows[start]?.header === undefined) {
+      y += drawRow(canvas, y, heading, opts.x0, opts.x1);
+      rendered += 1;
+    }
+  }
   for (let i = start; i < end && y <= safeBottom; i += 1) {
     const used = drawRow(canvas, y, opts.rows[i]!, opts.x0, opts.x1);
     y += used;

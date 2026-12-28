@@ -59,7 +59,7 @@ import {
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from '../commands.ts';
-import { hasCommand, hasMenuRow, hasScreen, hasSetting } from '../limited-rights.ts';
+import { hasCommand, hasMenuRow, hasScreen, hasSetting, NOT_OVER_SSH } from '../limited-rights.ts';
 import {
   isBesidePluginPrompt,
   parsePluginPromptAnswer,
@@ -105,7 +105,7 @@ import { loadConversationTotal } from './conversation-total.ts';
 import { DATES_ENTRY } from './date-reminders.ts';
 import { DECISION_MODEL_ENTRY, decisionModelEntry, refreshDecisionModel } from './decision-model-screen.ts';
 import type { EnteredLine, LineKind } from './entered-lines.ts';
-import { endLeftSearch, firstRow, followSessions, searchMessages, sessionEntries, type SessionsModal } from './found-chats.ts';
+import { chatScreens, endLeftSearch, firstRow, followSessions, searchMessages, sessionEntries, type SessionsModal } from './found-chats.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { showVersions, versionEntries } from './goodvibes-update.ts';
 import { openImportScreen } from './import-screen.ts';
@@ -237,6 +237,7 @@ import { openFleetScreen } from './fleet-screen.ts';
 import { openForgeScreen } from './forge-screen.ts';
 import { openHomeScreen } from './home-screen.ts';
 import { openJiraScreen } from './jira-screen.ts';
+import { openLinearScreen } from './linear-screen.ts';
 import { openLinkedScreen } from './linked-screen.ts';
 import { openMachineScreen } from './machine-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
@@ -1053,51 +1054,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       });
   };
 
-
-  const SSH_DISABLED_WORKSPACE_MODALS: ReadonlySet<WorkspaceModalKind> = new Set([
-    'changes',
-    'mcp',
-    'modules',
-    'plugins',
-    'checkpoints',
-    'worktrees',
-    'memory',
-    'knowledge',
-    'skills',
-    'hooks',
-    'workflows',
-    'schedules',
-    'channels',
-    'templates',
-    'browser',
-    'ssh',
-    'cluster',
-    'forges',
-    'jira',
-    'board',
-    'proposals',
-    'triggers',
-    'remote',
-    'linked',
-    'chat-handover',
-    'rooms',
-    'tailscale',
-    'measurements',
-    'outbox',
-    'copied-home',
-    'speech',
-    'keys',
-    'work',
-    'mail',
-    'calendar',
-    'dates',
-    'check-ins',
-    'about-you',
-    'home',
-    'purchases',
-    'import',
-  ]);
-
   /** Asks for what a screen shows, and keeps why one of the answers is missing: by its setting or its row. */
   const reader = () => {
     const notRead = new Map<string, string>();
@@ -1159,7 +1115,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const buildWorkspaceModal = async (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions, before?: ActiveWorkspaceModal): Promise<void> => {
     if (tui.closed) return;
     tui.keybindings.cancelLeader();
-    if (tui.deps.sshActive && SSH_DISABLED_WORKSPACE_MODALS.has(kind)) {
+    if (tui.deps.sshActive && NOT_OVER_SSH.has(kind)) {
       setTransientStatus('This is about the computer here, and with --ssh you work on the other one only');
       renderNow();
       return;
@@ -1239,6 +1195,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const list: SessionsModal = {
         kind: 'sessions',
         sessions: sessionEntries(tui.client.getState()),
+        screens: chatScreens(tui.client.getState(), tui.deps.sshActive === true),
         query: opts?.initialQuery ?? '',
         selectedIndex: 0,
       };
@@ -1296,6 +1253,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'cluster') { openMachineScreen(tui, actions); return; }
     if (kind === 'forges') { openForgeScreen(tui, actions); return; }
     if (kind === 'jira') { openJiraScreen(tui, actions); return; }
+    if (kind === 'linear') { openLinearScreen(tui, actions); return; }
     if (kind === 'board') { openBoardScreen(tui, actions); return; }
     if (kind === 'proposals') { openProposalScreen(tui, actions); return; }
     if (kind === 'triggers') { openTriggerScreen(tui, actions); return; }
@@ -2591,6 +2549,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:bookmarks', label: 'Bookmarks (/bookmarks)', category: 'Screen', detail: 'The replies and pieces of code you saved' },
       { id: '__modal:forges', label: 'Pull Requests and Issues', category: 'Screen', detail: 'At GitHub, GitLab, Forgejo, Bitbucket and Azure DevOps: read, review and open them' },
       { id: '__modal:jira', label: 'Issues on Jira', category: 'Screen', detail: 'Your open issues, a search through all of them, and new ones of any type' },
+      { id: '__modal:linear', label: 'Issues on Linear', category: 'Screen', detail: 'The issues of all teams or of one, and new ones' },
       { id: '__modal:board', label: 'Board', category: 'Screen', detail: 'What is to be done, being done and finished: put work on it, move it, sort in new things' },
       { id: '__modal:proposals', label: 'Proposed Skills', category: 'Screen', detail: 'What GoodVibes would like to remember as a skill: read it, take it or turn it down' },
       { id: '__modal:triggers', label: 'Triggers', category: 'Screen', detail: 'What starts by itself when something happens: see and stop what runs, and what it did' },
@@ -2600,7 +2559,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:check-ins', label: 'Check-ins', category: 'Screen', detail: 'A journal of your days: write down how you are, read what you wrote before' },
       { id: '__modal:about-you', label: 'About You', category: 'Screen', detail: 'Your name, email address and time zone, and the notes about you' },
       { id: '__modal:home', label: 'Home Assistant', category: 'Screen', detail: 'The devices in your home by their rooms, with switches' },
-      { id: '__modal:purchases', label: 'Purchases', category: 'Screen', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it, with your shipping addresses and limits for shops' },
+      { id: '__modal:purchases', label: 'Purchases', category: 'Screen', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it, with your cards, shipping addresses and limits for shops' },
       { id: '__modal:mcp', label: 'MCP Servers (/mcp)', category: 'Screen', detail: 'Servers that bring tools along: add, change and remove them, and sign in' },
       { id: '__modal:sessions', label: 'Chats (/sessions)', category: 'Screen', detail: 'Open another chat, or begin a new one' },
       { id: '__modal:chat-handover', label: 'Move or Save a Chat', category: 'Screen', detail: 'Move it to GoodVibes on another computer, save it as a file, or take in one from a file' },
@@ -2665,6 +2624,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:keys') { await openWorkspaceModal('keys'); return; }
     if (picked.id === '__modal:forges') { await openWorkspaceModal('forges'); return; }
     if (picked.id === '__modal:jira') { await openWorkspaceModal('jira'); return; }
+    if (picked.id === '__modal:linear') { await openWorkspaceModal('linear'); return; }
     if (picked.id === '__modal:board') { await openWorkspaceModal('board'); return; }
     if (picked.id === '__modal:proposals') { await openWorkspaceModal('proposals'); return; }
     if (picked.id === '__modal:triggers') { await openWorkspaceModal('triggers'); return; }

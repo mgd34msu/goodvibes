@@ -21,7 +21,7 @@ import {
   type RunningHooksAnswer,
 } from '@goodvibes/contracts/hook-runs';
 import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isRead, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, isUpToDate, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { quietly } from '../lib/step-up-rpc.ts';
 import { useTypedPlace } from '../lib/typed-place.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
@@ -235,7 +235,7 @@ export function HooksPanel({ client, isConnected, changes, onNotify, onModuleOff
       <div className="gv-card">
         <strong>Hooks{countOf(hooks.length)}</strong>
         <ReadingLine reading={reading} what="Your hooks" onLoad={() => void load({ isByPerson: true })} />
-        {isRead(reading) && hooks.length === 0 && <div className="gv-muted">There are no hooks yet.</div>}
+        {isUpToDate(reading) && hooks.length === 0 && <div className="gv-muted">There are no hooks yet.</div>}
         {hooks.map((h) => (
           <div key={h.id} className="gv-row-between" data-row={h.id}>
             <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>

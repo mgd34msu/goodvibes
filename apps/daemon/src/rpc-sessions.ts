@@ -920,6 +920,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const suggestion = nextMessages.after(p.sessionId, detail.messages.at(-1)?.id);
       const activity = programActivities.of(p.sessionId);
+      const wait = detail.session.status === 'suspended' ? sink.getActiveSuspension(p.sessionId) : undefined;
       const shown = await doInSteps(sanitizeSessionDetailForPrincipal(
         {
           ...detail,
@@ -927,6 +928,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           queued: detail.queued.map((item) => withFilesUpTo(item, room)),
           ...(suggestion ? { suggestion } : {}),
           ...(activity ? { activity } : {}),
+          ...(wait ? {
+            wait: {
+              suspensionId: wait.id,
+              reason: wait.reason,
+              ...(wait.wakeAt !== undefined ? { wakeAt: wait.wakeAt } : {}),
+              ...(wait.signalName !== undefined ? { signalName: wait.signalName } : {}),
+              suspendedAt: wait.createdAt,
+            },
+          } : {}),
           // Part of the settings, which these callers do not see.
           ...(isRestrictedDevicePrincipal(caller) ? {} : {
             programServers: [...programServers.list()],

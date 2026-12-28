@@ -5,6 +5,7 @@ import {
   chatsOf, computerTimeZone, defineModule, firstChars, hasToLookLike, HeldKeys, notEncrypted, notEntered, onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead,
   placesFor, SignInNeededError, userTimeZone, whyNotRead, type GoodVibesModule, type KeyLookUp, type OutsideKey, type RpcMethodRegistration,
 } from '@goodvibes/contracts';
+import type { PiecedText } from '@goodvibes/contracts/long-json';
 import { ChangeNotice, runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CALENDAR_MIGRATIONS } from './migrations.ts';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
@@ -302,6 +303,8 @@ const AGENT_NOTES_CHARS = 8_000;
 const MIN_AGENT_NOTE_CHARS = 80;
 /** How many stored events are looked at in one go for whether their calendar still has them. */
 const ROWS_AT_A_STRETCH = 200;
+/** So much of the notes of stored events is read in one go, which takes a few milliseconds. */
+const NOTE_BYTES_AT_A_STRETCH = 1024 * 1024;
 /** How many events go in one go. Each is taken out of every index as well. */
 const ROWS_REMOVED_AT_A_STRETCH = 20;
 /** A year of a busy calendar, with every date of its series. */
@@ -2216,7 +2219,7 @@ export class CalendarStore {
    */
   async exportIcs(
     fromIso: string, toIso: string, calendarId?: string, sessionId?: string, signal?: AbortSignal,
-  ): Promise<{ readonly ics: string; readonly notRead: readonly NotRead[] }> {
+  ): Promise<{ readonly ics: string | PiecedText; readonly notRead: readonly NotRead[] }> {
     const from = parseStrictIso(fromIso, 'fromIso');
     const to = parseStrictIso(toIso, 'toIso');
     if (to.ms < from.ms) throw new Error('Calendar range toIso cannot precede fromIso');
@@ -2250,17 +2253,38 @@ export class CalendarStore {
   private *eventsOfFile(whole: readonly WholeCalendar[], calendarId: string | undefined): Generator<FileEvent, void, undefined> {
     for (const { events } of whole) yield* events;
     const idPrefixes = new Set(whole.map(({ idPrefix }) => idPrefix));
+    for (const row of this.storedRows(calendarId ?? null)) {
+      const isRead = row.untrusted_external === 1 && idPrefixes.has(/^(?:gcal|msgraph)_[0-9a-f]+_/.exec(row.id)?.[0] ?? '');
+      if (!isRead) yield this.mapRow(row);
+    }
+  }
+
+  /** All that are stored, so many at a time as are read in a moment: the notes of one event can be as long as a book. */
+  private *storedRows(calendarId: string | null): Generator<CalendarEventRow, void, undefined> {
+    const sizes = this.db.query<{ readonly position: number; readonly bytes: number }, [number, string | null, number]>(
+      `SELECT rowid AS position, IFNULL(OCTET_LENGTH(notes), 0) AS bytes FROM mod_calendar_events
+        WHERE rowid > ?1 AND (?2 IS NULL OR calendar_id = ?2) ORDER BY rowid LIMIT ?3`,
+    );
+    const stretch = this.db.query<CalendarEventRow, [number, number, string | null]>(
+      'SELECT * FROM mod_calendar_events WHERE rowid > ?1 AND rowid <= ?2 AND (?3 IS NULL OR calendar_id = ?3) ORDER BY rowid',
+    );
     let last = 0;
     for (;;) {
-      const rows = this.db.query<CalendarEventRow & { readonly position: number }, [number, string | null, number]>(
-        'SELECT rowid AS position, * FROM mod_calendar_events WHERE rowid > ?1 AND (?2 IS NULL OR calendar_id = ?2) ORDER BY rowid LIMIT ?3',
-      ).all(last, calendarId ?? null, ROWS_AT_A_STRETCH);
-      for (const row of rows) {
-        const isRead = row.untrusted_external === 1 && idPrefixes.has(/^(?:gcal|msgraph)_[0-9a-f]+_/.exec(row.id)?.[0] ?? '');
-        if (!isRead) yield this.mapRow(row);
+      const next = sizes.all(last, calendarId, ROWS_AT_A_STRETCH);
+      let bytes = 0;
+      let to = last;
+      for (const { position, bytes: more } of next) {
+        if (bytes > 0 && bytes + more > NOTE_BYTES_AT_A_STRETCH) {
+          yield* stretch.all(last, to, calendarId);
+          last = to;
+          bytes = 0;
+        }
+        bytes += more;
+        to = position;
       }
-      if (rows.length < ROWS_AT_A_STRETCH) return;
-      last = rows.at(-1)!.position;
+      yield* stretch.all(last, to, calendarId);
+      last = to;
+      if (next.length < ROWS_AT_A_STRETCH) return;
     }
   }
 

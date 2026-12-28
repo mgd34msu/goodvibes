@@ -398,6 +398,7 @@ describe('AutomationView non-blocking workflows.start and Watchers pause/resume'
             state={state}
             activeCwd="/repo"
             initialTab="workflows"
+            onOpenChat={() => {}}
             onNotify={(msg, tone) => notifications.push({ msg, tone })}
           />,
         );
@@ -461,6 +462,7 @@ describe('AutomationView non-blocking workflows.start and Watchers pause/resume'
             state={state}
             activeCwd="/repo"
             initialTab="watchers"
+            onOpenChat={() => {}}
             onNotify={(msg, tone) => notifications.push({ msg, tone })}
           />,
         );

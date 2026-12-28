@@ -1,5 +1,6 @@
 /** Writes events as a calendar file (RFC 5545). */
-import { inSlices, type Slice } from './ics-parts.ts';
+import { PiecedText } from '@goodvibes/contracts/long-json';
+import { CHARS_JOINED, inSlices, type Slice } from './ics-parts.ts';
 import type { CalendarEventRecord } from './index.ts';
 import { clockAsUtcMs, clockToMs, isValidIanaTimeZone, utcToZonedWallClock } from './timezone.ts';
 import { timeZoneLines } from './zone-rules.ts';
@@ -12,29 +13,23 @@ export interface FileEvent extends CalendarEventRecord {
   readonly ruleLines?: readonly string[] | undefined;
 }
 
+const isWithinCharacter = (byte: number | undefined): boolean => byte !== undefined && (byte & 0xc0) === 0x80;
+
 /**
  * Fold an RFC 5545 content line at 75 UTF-8 octets without splitting multi-byte codepoints.
  */
 export function foldIcsLine(line: string): string {
   if (Buffer.byteLength(line, 'utf8') <= 75) return line;
+  const bytes = Buffer.from(line, 'utf8');
   const out: string[] = [];
-  let current = '';
-  let currentBytes = 0;
-  let maxBytes = 75;
-  for (const ch of line) {
-    const chBytes = Buffer.byteLength(ch, 'utf8');
-    if (currentBytes + chBytes > maxBytes && current.length > 0) {
-      out.push(current);
-      current = ` ${ch}`;
-      currentBytes = 1 + chBytes;
-      maxBytes = 75;
-    } else {
-      current += ch;
-      currentBytes += chBytes;
-    }
+  // Every further line begins with a space, which counts too
+  for (let from = 0, room = 75; from < bytes.length; room = 74) {
+    let to = Math.min(from + room, bytes.length);
+    while (isWithinCharacter(bytes[to])) to -= 1;
+    out.push(bytes.toString('utf8', from, to));
+    from = to;
   }
-  if (current) out.push(current);
-  return out.join('\r\n');
+  return out.join('\r\n ');
 }
 
 const stripCtl = (s: string): string => s.replace(/[\r\n\0]+/g, '');
@@ -57,9 +52,30 @@ function zoneOf({ allDay, timeZone, startIso, endIso, rrule, ruleLines, rdates }
   return isClear ? zone : undefined;
 }
 
+/** Whether a text can't be cut here, which is between the two halves of a character or of a line break. */
+const isInOne = (text: string, at: number): boolean =>
+  /^(?:[\ud800-\udbff][\udc00-\udfff]|\r\n)$/.test(text.slice(at - 1, at + 1));
+
+/** A line of any length as `foldIcsLine` folds it, written a part at a time. */
+function* longLine(name: string, text: string): Generator<string, void, undefined> {
+  let left = `${name}:`;
+  for (let from = 0; from < text.length;) {
+    let to = Math.min(from + CHARS_JOINED, text.length);
+    if (isInOne(text, to)) to += 1;
+    const folded = foldIcsLine(left + esc(text.slice(from, to)));
+    // The last row goes on with the next part. The space it begins with stays
+    const lastRow = folded.lastIndexOf('\r\n') + 2;
+    yield folded.slice(0, lastRow);
+    left = folded.slice(lastRow);
+    from = to;
+  }
+  yield left;
+}
+
 class IcsFile {
-  /** Of the event that is being written. */
-  private readonly lines: string[] = [];
+  private readonly file = new PiecedText();
+  /** What has been written since the last piece of the file. */
+  private held = '';
   private readonly stamp = `DTSTAMP:${fmtUtc(new Date().toISOString())}`;
   /** The zones that are named, each with the first time in it. */
   private readonly zones = new Map<string, number>();
@@ -69,8 +85,31 @@ class IcsFile {
     this.series = new Map(events.filter((e) => !e.recurrenceId).map((e) => [e.id, e]));
   }
 
+  private put(line: string): void {
+    this.held += `${line}\r\n`;
+  }
+
   private fold(line: string): void {
-    this.lines.push(foldIcsLine(line));
+    this.put(foldIcsLine(line));
+  }
+
+  private *text(name: string, text: string): Generator<void, void, undefined> {
+    if (text.length <= CHARS_JOINED) {
+      this.fold(`${name}:${esc(text)}`);
+      return;
+    }
+    for (const part of longLine(name, text)) {
+      this.held += part;
+      this.givePiece();
+      yield;
+    }
+    this.put('');
+  }
+
+  private givePiece(): void {
+    if (this.held.length < CHARS_JOINED) return;
+    this.file.add(this.held);
+    this.held = '';
   }
 
   private names(zone: string, iso: string): void {
@@ -84,8 +123,9 @@ class IcsFile {
     return `;TZID=${zone}:${isos.map((iso) => fmtZoned(iso, zone)).join(',')}`;
   }
 
-  private add(e: FileEvent): void {
-    this.lines.push('BEGIN:VEVENT', this.stamp);
+  private *add(e: FileEvent): Generator<void, void, undefined> {
+    this.put('BEGIN:VEVENT');
+    this.put(this.stamp);
     const baseIdForUid = !e.remoteUid && e.recurrenceId && e.id.includes('@')
       ? e.id.slice(0, e.id.lastIndexOf('@'))
       : e.id;
@@ -96,21 +136,21 @@ class IcsFile {
     if (e.recurrenceId) {
       // The date it replaces is one of its series, which may be all day when this event is not, and the other way round.
       const series = this.series.get(e.id.slice(0, e.id.lastIndexOf('@'))) ?? e;
-      if (series.allDay) this.lines.push(`RECURRENCE-ID;VALUE=DATE:${fmtDate(Date.parse(e.recurrenceId))}`);
+      if (series.allDay) this.put(`RECURRENCE-ID;VALUE=DATE:${fmtDate(Date.parse(e.recurrenceId))}`);
       else this.fold(`RECURRENCE-ID${this.at([e.recurrenceId], zoneOf(series))}`);
     }
     const zone = zoneOf(e);
     if (e.allDay) {
-      this.lines.push(`DTSTART;VALUE=DATE:${fmtDate(Date.parse(e.startIso))}`);
-      this.lines.push(`DTEND;VALUE=DATE:${fmtDate(Date.parse(e.endIso) + 1000)}`);
+      this.put(`DTSTART;VALUE=DATE:${fmtDate(Date.parse(e.startIso))}`);
+      this.put(`DTEND;VALUE=DATE:${fmtDate(Date.parse(e.endIso) + 1000)}`);
     } else {
       this.fold(`DTSTART${this.at([e.startIso], zone)}`);
       this.fold(`DTEND${this.at([e.endIso], zone)}`);
     }
-    this.fold(`SUMMARY:${esc(e.title)}`);
-    if (e.cancelled) this.lines.push('STATUS:CANCELLED');
-    if (e.location) this.fold(`LOCATION:${esc(e.location)}`);
-    if (e.notes) this.fold(`DESCRIPTION:${esc(e.notes)}`);
+    yield* this.text('SUMMARY', e.title);
+    if (e.cancelled) this.put('STATUS:CANCELLED');
+    if (e.location) yield* this.text('LOCATION', e.location);
+    if (e.notes) yield* this.text('DESCRIPTION', e.notes);
     if (e.rrule && !e.rrule.endsWith(CUT_RULE)) this.fold(`RRULE:${stripCtl(e.rrule)}`);
     for (const line of e.ruleLines ?? []) {
       const named = /^[A-Z]+;(?:[^:]*;)?TZID=([^;:]+)/.exec(line)?.[1];
@@ -130,24 +170,26 @@ class IcsFile {
       }
       this.fold(`ATTENDEE${cn};PARTSTAT=${att.status}:mailto:${stripCtl(att.email)}`);
     }
-    this.lines.push('END:VEVENT');
+    this.put('END:VEVENT');
   }
 
   /** Writes a little each time it is asked for more. */
-  *write(): Generator<void, string, undefined> {
-    const parts: string[] = [];
-    const take = (): void => { parts.push(this.lines.splice(0).join('\r\n')); };
+  *write(): Generator<void, PiecedText, undefined> {
     for (const event of this.events) {
-      this.add(event);
-      take();
+      yield* this.add(event);
+      this.givePiece();
       yield;
     }
+    this.put('END:VCALENDAR');
+    this.file.add(this.held);
+    // Which zones there are is known only now
     const head = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//GoodVibes//v4 Calendar//EN'];
     for (const [zone, fromMs] of this.zones) {
       head.push(...timeZoneLines(zone, fromMs));
       yield;
     }
-    return [...head, ...parts, 'END:VCALENDAR', ''].join('\r\n');
+    this.file.addBefore([...head, ''].join('\r\n'));
+    return this.file;
   }
 }
 
@@ -156,18 +198,18 @@ export function exportEventsToIcs(events: readonly FileEvent[]): string {
   const writing = new IcsFile(events).write();
   for (;;) {
     const { done, value } = writing.next();
-    if (done) return value;
+    if (done) return value.toString();
   }
 }
 
-/** The same for a calendar of any size, some milliseconds at a time. */
-export async function writeIcs(events: readonly FileEvent[], slice: Slice): Promise<string> {
+/** The same for a calendar of any size, some milliseconds at a time. A long file is handed on in pieces: putting it together would hold up everything else. */
+export async function writeIcs(events: readonly FileEvent[], slice: Slice): Promise<string | PiecedText> {
   const writing = new IcsFile(events).write();
-  let text = '';
+  let file = new PiecedText();
   await inSlices(() => {
     const { done, value } = writing.next();
-    if (done) text = value;
+    if (done) file = value;
     return !done;
   }, slice);
-  return text;
+  return file.isLong ? file : file.toString();
 }

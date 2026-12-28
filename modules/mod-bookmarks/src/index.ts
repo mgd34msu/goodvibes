@@ -32,6 +32,15 @@ export interface BookmarkRecord {
   readonly createdAt: number;
 }
 
+export interface BookmarkChanges {
+  readonly url?: string | undefined;
+  readonly title?: string | undefined;
+  /** An empty one is taken away. */
+  readonly notes?: string | undefined;
+  /** All of them, also those that stay. */
+  readonly tags?: readonly string[] | undefined;
+}
+
 const MAX_BOOKMARK_LIST_ROWS = 1_000;
 /** So many are read and compared at once by a search. */
 const COMPARED_AT_ONCE = 100;
@@ -62,6 +71,14 @@ function linkToKeep(raw: string): string {
   return dropLinkTracking(trimmed.replace(/[\t\r\n]+/g, ''));
 }
 
+function titleToKeep(raw: string): string {
+  const title = raw.trim();
+  if (!title) throw new Error('The bookmark needs a title.');
+  return title;
+}
+
+const tagsToKeep = (tags: readonly string[]): string[] => [...new Set(tags.map((tag) => tag.trim().toLowerCase()).filter(Boolean))];
+
 function parseTagsJson(raw: string): string[] {
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -85,7 +102,7 @@ function isFoundBy(bookmark: BookmarkRecord, searches: readonly (readonly string
 }
 
 export class BookmarkStore {
-  /** Called when a bookmark comes or goes. */
+  /** Called when a bookmark comes, goes or is changed. */
   onListChanged: (() => void) | undefined;
   /** Which chats may use the bookmarks. */
   readonly chats: ReturnType<typeof chatsOf>;
@@ -131,16 +148,30 @@ export class BookmarkStore {
     this.chats.ofCall(input.sessionId);
     const id = `bm_${randomUUID().slice(0, 10)}`;
     const url = linkToKeep(input.url);
-    const title = input.title.trim();
-    if (!title) throw new Error('The bookmark needs a title.');
+    const title = titleToKeep(input.title);
     const notes = input.notes?.trim();
-    const tags = [...new Set((input.tags ?? []).map((tag) => tag.trim().toLowerCase()).filter(Boolean))];
+    const tags = tagsToKeep(input.tags ?? []);
     const createdAt = Date.now();
     this.db.query(
       'INSERT INTO mod_bookmarks (id, url, title, notes, tags_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
     ).run(id, url, title, notes ?? null, JSON.stringify(tags), createdAt);
     this.onListChanged?.();
     return { id, url, title, ...(notes !== undefined ? { notes } : {}), tags, createdAt };
+  }
+
+  /** Changes what is given and leaves the rest as it is, also its place in the list. */
+  update(id: string, changes: BookmarkChanges, sessionId?: string): BookmarkRecord {
+    this.chats.ofCall(sessionId);
+    const before = this.get(id);
+    if (!before) throw new Error('This bookmark is no longer there.');
+    const url = changes.url === undefined ? before.url : linkToKeep(changes.url);
+    const title = changes.title === undefined ? before.title : titleToKeep(changes.title);
+    const notes = changes.notes === undefined ? before.notes : changes.notes.trim();
+    const tags = changes.tags === undefined ? before.tags : tagsToKeep(changes.tags);
+    this.db.query('UPDATE mod_bookmarks SET url = ?, title = ?, notes = ?, tags_json = ? WHERE id = ?')
+      .run(url, title, notes || null, JSON.stringify(tags), id);
+    this.onListChanged?.();
+    return { id, url, title, ...(notes ? { notes } : {}), tags, createdAt: before.createdAt };
   }
 
   /** The last saved first. */
@@ -274,7 +305,7 @@ export function createBookmarksModule(
       version: '4.4.0',
       kind: 'tool-pack',
       description: 'Tagged research & reference bookmarks',
-      capabilities: ['bookmarks.save', 'bookmarks.list', 'bookmarks.search', 'bookmarks.delete'],
+      capabilities: ['bookmarks.save', 'bookmarks.update', 'bookmarks.list', 'bookmarks.search', 'bookmarks.delete'],
     },
     setup(ctx) {
       const storageNs = ctx.getStorageNamespace?.();
@@ -306,6 +337,20 @@ export function createBookmarksModule(
           const sessionId = chats.ofCall(p.sessionId);
           return assertActive().save({ ...p, ...(sessionId !== undefined ? { sessionId } : {}) });
         },
+      });
+      ctx.registerRpc({
+        method: 'bookmarks.update',
+        riskClass: 'admin',
+        description: 'Change the address, title, note or tags of a bookmark',
+        inputSchema: z.object({
+          id: z.string().min(1).max(128),
+          url: z.string().optional(),
+          title: z.string().optional(),
+          notes: z.string().optional(),
+          tags: z.array(z.string()).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async ({ id, sessionId, ...changes }) => assertActive().update(id, changes, sessionId),
       });
       ctx.registerRpc({
         method: 'bookmarks.list',

@@ -736,7 +736,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const tools = new ToolRegistry((sessionId) => projectFolderOf(sink, sessionId), (sessionId) => sessionFolder(sessionId, dataDir));
     const registeredOutboxKinds = new Set<string>();
     const registeredModuleHttpRoutes = new Set<string>();
-    const registry = new ModuleRegistry(sink, {
+    const registry: ModuleRegistry = new ModuleRegistry(sink, {
       toolBridge: {
         hasTool: (name) => tools.get(name) !== undefined,
         registerTool: (tool) => tools.registerModuleTool({ ...tool, execute: (input, ctx) => secrets.following(() => tool.execute(input, ctx)) }),
@@ -914,6 +914,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       browserSessionTtlMs: options.browserSessionTtlMs ?? (12 * 60 * 60 * 1000),
       sink,
       policy,
+      policyOf: (method) => registry.policyOf(method),
       getHub: () => live.hub,
       getRemoteAccessService: () => live.remoteAccessService,
       getCloudflareService: () => live.cloudflareService,

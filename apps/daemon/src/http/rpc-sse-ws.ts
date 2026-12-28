@@ -63,6 +63,7 @@ import {
 import { CleanedReplies } from '../cleaned-replies.ts';
 import type { DaemonContext } from '../daemon-context.ts';
 import { MCP_RESTART_WAIT_MS } from '../mcp-manager.ts';
+import { tellingQuestions } from '../questions-of-work.ts';
 import { TextsOnce } from '../texts-once.ts';
 import { HeldNotes, type Note } from './held-notes.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
@@ -76,7 +77,7 @@ import {
   type HttpRouterState,
 } from './shared.ts';
 import { SharedEvents } from './shared-events.ts';
-import { AnswerPortions } from './unsent.ts';
+import { AnswerPortions, heldForSlowClient } from './unsent.ts';
 import { createBunWebsocketHandler } from './ws-handler.ts';
 
 /** So much of the event stream is made before its reader takes it. */
@@ -121,21 +122,24 @@ function* partsOf(head: string, json: string | LongJson): Generator<string> {
   yield '\n\n';
 }
 
-/** What came of a call. With a very long text in it, such as a calendar file, it goes out piece by piece, and nothing else waits for all of it. */
-function answerWith(res: RpcOutcome): Response {
+/**
+ * What came of a call. With a very long text in it, such as a calendar file, it goes out piece by piece as the client reads it,
+ * and nothing else waits for all of it.
+ */
+function answerWith(res: RpcOutcome, httpCtx: HttpRequestContext): Response {
   const status = res.ok ? 200 : res.status;
   if (!hasLongText(res)) return Response.json(res, { status });
   const pieces = new LongJson(res)[Symbol.iterator]();
   const encoder = new TextEncoder();
   const pace = new Pace();
-  return new Response(new ReadableStream<Uint8Array>({
+  return heldForSlowClient(new Response(new ReadableStream<Uint8Array>({
     pull: async (controller) => {
       if (pace.isDue()) await pace.rest();
       const { done, value } = pieces.next();
       if (done) controller.close();
       else controller.enqueue(encoder.encode(value));
     },
-  }), { status, headers: { 'content-type': 'application/json;charset=utf-8' } });
+  }), { status, headers: { 'content-type': 'application/json;charset=utf-8' } }), httpCtx);
 }
 
 export interface RpcSseWsHandlers {
@@ -1358,8 +1362,11 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
                     principalScope,
                     callId,
                   );
+                  if (methodName !== 'workflows.executeStep') return invoke();
                   // A step run for another machine ends when that machine drops the request, unless it can ask after it by its name.
-                  return methodName === 'workflows.executeStep' && !callId ? stepCallStorage.run({ signal: req.signal }, invoke) : invoke();
+                  return callId
+                    ? tellingQuestions(daemon, (isAsking) => registry.tellAsking(principalScope, callId, isAsking), invoke)
+                    : stepCallStorage.run({ signal: req.signal }, invoke);
                 }),
               ),
             ),
@@ -1376,7 +1383,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         });
         if (registry.letGoOfCall(principalScope, callId, tellEnd)) return withCors(Response.json({ ok: true }, { status: ANSWER_LATER_STATUS }));
       }
-      return withCors(answerWith(await work));
+      return withCors(answerWith(await work, httpCtx));
     })();
   };
 

@@ -2,12 +2,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import {
-  connectHome, HOME_ACTION_HELP, HOME_STAYS_HELP, HOME_TOKEN_HELP, homeAccessProblem, homeActionProblem, homeDevices, homeHeading, loadHomeRooms, loadHomeStates,
+  connectHome, HOME_ACTION_HELP, HOME_DETAILS_HELP, HOME_STAYS_HELP, HOME_TOKEN_HELP, homeAccessProblem, homeActionProblem, homeDevices, homeHeading, loadHomeRooms, loadHomeStates,
   nextHomeReading, NO_HOME_ACCESS, NO_HOME_ACTION, runHomeAction, switchHomeDevice, whyNotDone, withNewStates,
   type GoodVibesClient, type HomeAccess, type HomeDevice, type HomeRooms, type HomeStates,
 } from '@goodvibes/client-runtime';
 import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
@@ -153,7 +153,7 @@ export function HomePage({ client, isConnected, onNotify, onModuleOff }: {
         <strong>Devices</strong>
         <ReadingLine reading={readings['devices']} what="The devices" onLoad={() => void readDevices({ isByPerson: true })} />
         {!isConfigured && <div className="gv-muted" style={SMALL}>GoodVibes doesn't know yet where Home Assistant is.</div>}
-        {isConfigured && isRead(readings['devices']) && states.length === 0 && <div className="gv-muted" style={SMALL}>Home Assistant knows no devices.</div>}
+        {isConfigured && isUpToDate(readings['devices']) && states.length === 0 && <div className="gv-muted" style={SMALL}>Home Assistant knows no devices.</div>}
         {isConfigured && states.length > 0 && roomsProblem && <Problem text={whyNotDone('Shown without their rooms', roomsProblem).replace(/\.$/, '')} />}
         {states.length > 0 && (
           <input
@@ -195,6 +195,10 @@ export function HomePage({ client, isConnected, onNotify, onModuleOff }: {
             <input
               className="gv-input" placeholder="Device, such as scene.evening" aria-label="Device of the action" autoCapitalize="off" spellCheck={false}
               value={action.device} onChange={(e) => setAction({ ...action, device: e.target.value })}
+            />
+            <textarea
+              className="gv-input" rows={3} placeholder={`Details, if it needs any. ${HOME_DETAILS_HELP}`} aria-label="Details of the action" autoCapitalize="off" spellCheck={false}
+              value={action.details ?? ''} onChange={(e) => setAction({ ...action, details: e.target.value })}
             />
             <Problem text={action.action.trim() ? actionProblem : undefined} />
             <button type="button" className="gv-btn gv-btn-accent" disabled={isWorking || actionProblem !== undefined} onClick={() => void act()}>Run Action</button>

@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { Check, Sparkles, Trash2, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { reachOfMemory } from '../lib/memory-words.ts';
-import { countOf, isRead, useListReading, type WhyRead } from '../lib/readings.ts';
+import { countOf, isUpToDate, useListReading, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
@@ -170,9 +170,9 @@ export function ConsolidationReceipts({ client, isConnected, changes, onChanged,
       )}
 
       {/* Both come from the same answer of the service, so one line says it for both */}
-      <ReadingLine reading={isRead(past.reading) && !past.reading?.waits ? open.reading : past.reading} what="The memories to decide on and the past runs" onLoad={() => void load({ isByPerson: true })} />
+      <ReadingLine reading={isUpToDate(past.reading) ? open.reading : past.reading} what="The memories to decide on and the past runs" onLoad={() => void load({ isByPerson: true })} />
       {receipts.items.length === 0 ? (
-        isRead(past.reading) && (
+        isUpToDate(past.reading) && (
           <div className="gv-muted" style={{ fontSize: 12 }}>
             It has not run yet. It finds memories that repeat or contradict each other, and old ones.
           </div>

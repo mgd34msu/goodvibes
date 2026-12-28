@@ -1,6 +1,7 @@
 /** The list of sessions. Those whose messages hold the typed words come page by page, while the list is scrolled. */
 import { foundText, placeChat, searchChats, searchProblem, whyNotDone, type ClientRuntimeState } from '@goodvibes/client-runtime';
 import { unrefTimer, type FoundChat } from '@goodvibes/contracts';
+import { opensHere } from '../limited-rights.ts';
 import { CHAT_SCREENS, filterSessionModalEntries, type ChatScreen, type SessionModalEntry } from './modals.ts';
 import { failure } from './modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -9,7 +10,7 @@ const PAGE = 50;
 const TYPING_PAUSE_MS = 150;
 
 export type SessionsModal = Extract<ActiveWorkspaceModal, { kind: 'sessions' }>;
-type Shown = Pick<SessionsModal, 'sessions' | 'query' | 'found' | 'isArchive'>;
+type Shown = Pick<SessionsModal, 'sessions' | 'query' | 'found' | 'isArchive' | 'screens'>;
 type Actions = Pick<TuiSessionActions, 'renderNow'>;
 
 export interface FoundInMessages {
@@ -23,9 +24,9 @@ export interface FoundInMessages {
   readonly ending: AbortController;
 }
 
-type Known = Pick<ClientRuntimeState, 'sessions' | 'loadedSessions' | 'olderMessagesBySession' | 'messagesBySession'>;
+type Known = Pick<ClientRuntimeState, 'sessions' | 'loadedSessions' | 'olderMessagesBySession' | 'messagesBySession' | 'rights'>;
 
-export const sessionEntries = ({ sessions, loadedSessions, olderMessagesBySession, messagesBySession }: Known): SessionModalEntry[] =>
+export const sessionEntries = ({ sessions, loadedSessions, olderMessagesBySession, messagesBySession }: Omit<Known, 'rights'>): SessionModalEntry[] =>
   sessions.map((s) => ({
     id: s.id,
     title: s.title,
@@ -40,14 +41,35 @@ export const sessionEntries = ({ sessions, loadedSessions, olderMessagesBySessio
     updatedAt: s.updatedAt,
   }));
 
+/** The screens about chats that open on this connection. */
+export const chatScreens = ({ rights }: Pick<ClientRuntimeState, 'rights'>, isOverSsh: boolean): readonly ChatScreen[] =>
+  CHAT_SCREENS.filter((kind) => opensHere(rights, isOverSsh, kind));
+
 /** Shows in the open list what was made, renamed, moved up or deleted since. The selection stays on its session. */
-export function followSessions({ activeWorkspaceModal: wm }: Pick<TuiSessionState, 'activeWorkspaceModal'>, now: Known, before: Known): void {
-  if (wm?.kind !== 'sessions' || now.sessions === before.sessions) return;
+export function followSessions(tui: Pick<TuiSessionState, 'activeWorkspaceModal' | 'deps'>, now: Known, before: Known): void {
+  const wm = tui.activeWorkspaceModal;
+  if (wm?.kind === 'sessions' && (now.sessions !== before.sessions || now.rights !== before.rights)) showNow(tui, wm, now);
+}
+
+function showNow(tui: Pick<TuiSessionState, 'deps'>, wm: SessionsModal, now: Known): void {
   const selected = rowId(listRows(wm)[wm.selectedIndex]);
   wm.sessions = sessionEntries(now);
+  wm.screens = chatScreens(now, tui.deps.sshActive === true);
   const rows = listRows(wm);
   const at = rows.findIndex((row) => rowId(row) === selected);
   wm.selectedIndex = at >= 0 ? at : Math.max(0, Math.min(wm.selectedIndex, rows.length - 1));
+}
+
+/** Goes back to the list from the page of a chat. */
+export function showListAgain(tui: TuiSessionState, actions: Actions, wm: SessionsModal): void {
+  showNow(tui, wm, tui.client.getState());
+  tui.activeWorkspaceModal = wm;
+  // Its search was ended when the page came up.
+  if (wm.query.trim()) {
+    wm.found = undefined;
+    searchMessages(tui, actions, wm);
+  }
+  actions.renderNow();
 }
 
 export type ListRow = SessionModalEntry | ChatScreen;
@@ -55,15 +77,14 @@ export type ListRow = SessionModalEntry | ChatScreen;
 const rowId = (row: ListRow | undefined): string | undefined => (typeof row === 'string' ? row : row?.id);
 
 /** The rows above the chats, each of which leads to another screen. They are there as long as nothing is searched for. */
-export const screenRows = ({ query }: Pick<Shown, 'query'>): readonly ChatScreen[] => (query.trim() === '' ? CHAT_SCREENS : []);
+export const screenRows = ({ query, screens }: Pick<Shown, 'query' | 'screens'>): readonly ChatScreen[] => (query.trim() === '' ? screens : []);
 
 /** What can be chosen in the list. */
 export const listRows = (wm: Shown): readonly ListRow[] => [...screenRows(wm), ...shownSessions(wm)];
 
 /** Which row is selected at first: the open chat, or with a search what fits best. */
 export function firstRow(wm: Shown, openSessionId: string): number {
-  const above = screenRows(wm).length;
-  return above > 0 ? Math.max(above, listRows(wm).findIndex((row) => rowId(row) === openSessionId)) : 0;
+  return wm.query.trim() === '' ? Math.max(wm.screens.length, listRows(wm).findIndex((row) => rowId(row) === openSessionId)) : 0;
 }
 
 /** How many archived chats there are, as long as the list can show them instead of the others. */

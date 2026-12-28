@@ -10,14 +10,17 @@ import {
   isStopping,
   keptOfDeleted,
   PluginRows,
+  replyToStop,
   stopWaitingLabel,
   suggestedNextMessage,
   waitingLine,
   waitingWork,
+  waitText,
   whyNotDone,
   type GoodVibesClient,
   type MailOnServer,
   type ModelLists,
+  type SessionSuspensionSummary,
 } from '@goodvibes/client-runtime';
 import type { TypedHost } from '@goodvibes/client-runtime/hosts';
 import { failedAtTheEnd } from '@goodvibes/client-runtime/turn-failure';
@@ -106,6 +109,7 @@ import { forgetKept, keptOfChats, openKeptChats, type KeptChats } from './kept-c
 import type { EnteredMessage, UnsentText } from './live-draft.ts';
 import type { EditedMcpServer, McpForm } from './mcp-form.ts';
 import { keyOfAction } from './modal-key-contexts.ts';
+import { howToChoose, offeredRows } from './offered-rows.ts';
 import { JUST_SHOWN_MS, OnePress, RowsOnScreen } from './one-press.ts';
 import type {
   ChangedFileEntry,
@@ -134,6 +138,7 @@ import type {
   ProviderOAuthModalState,
   ProgramSignInView,
   ResourceInspectorItem,
+  ChatScreen,
   SessionModalEntry,
   SettingsModalEntry,
   SubscriptionAuthKind,
@@ -391,6 +396,8 @@ export type ActiveWorkspaceModal =
       sessions: SessionModalEntry[];
       /** The archived ones are shown instead of the others. */
       isArchive?: boolean | undefined;
+      /** What the rows above the chats lead to. */
+      screens: readonly ChatScreen[];
       query: string;
       selectedIndex: number;
       /** The chats whose messages hold the words of the search. */
@@ -873,6 +880,8 @@ export interface TuiSessionState extends KeptChats {
   dismissedSuggestion: string | undefined;
   /** The failed reply that is being tried again, until that has begun. */
   retriedReply: string | undefined;
+  /** The wait the person has ended, until the chat goes on. */
+  endedWait: string | undefined;
   /** So many lines are changing which messages the chat shows, and say it themselves. */
   sayingItself: number;
   /** The usage history as the machines last gave it, also while its screen is closed. */
@@ -1191,6 +1200,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     questionProgress: new Map(),
     dismissedSuggestion: undefined,
     retriedReply: undefined,
+    endedWait: undefined,
     sayingItself: 0,
     usage: new UsageHistories(),
     dateReminders: new DateReminders(),
@@ -1351,7 +1361,7 @@ export function shownWaiting(s: TuiSessionState): WaitingLine | undefined {
 
 /** Stops the running reply or, between two replies, what the program goes on with. */
 export function stopActiveSession(s: TuiSessionState, setTransientStatus: (msg: string) => void): void {
-  void s.client.call('turn.cancel', { sessionId: s.activeSessionId }).catch((err: unknown) => {
+  void s.client.call('turn.cancel', replyToStop(s.activeSessionId, getActiveSession(s).activeTurnId)).catch((err: unknown) => {
     setTransientStatus(sanitizeDisplayText(whyNotDone('The reply could not be stopped', err)));
   });
   // Another program can take some seconds, which the line above the composer shows.
@@ -2099,14 +2109,29 @@ function replyToMendNow(s: TuiSessionState): string | undefined {
   return s.entered.some(({ sessionId }) => sessionId === s.activeSessionId) ? undefined : failed.id;
 }
 
+/** What the open chat waits for now, unless the person has just let it go on. */
+function openWait(s: TuiSessionState): SessionSuspensionSummary | undefined {
+  const wait = getActiveSession(s).status === 'suspended' ? s.client.getState().suspendedBySession?.[s.activeSessionId] : undefined;
+  return wait?.suspensionId === s.endedWait ? undefined : wait;
+}
+
+/** The rows at the end of a chat that waits, with which it goes on at once. */
+function waitRows(s: TuiSessionState, { theme, cols }: TurnTreePaintContext): readonly Line[] {
+  const wait = openWait(s);
+  if (!wait) return [];
+  const rowsOf = offeredRows({ replyId: wait.suspensionId, reason: waitText(wait) }, { theme, isPlain: s.deps.noColor, cols });
+  return [...rowsOf('Go on now', 'go-on'), ...rowsOf(howToChoose(1, keyOfAction(s.keybindings, 'work-tree.focus', 'Alt+Up')))];
+}
+
 function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows: readonly TranscriptRow[]; readonly hiding: readonly HidingGroup[] } {
   const hiding: HidingGroup[] = [];
   const failedReply = replyToMendNow(s);
+  const wayOn = waitRows(s, ctx);
   const canSelect = (row: TranscriptRow): row is Line =>
     isLine(row) && (row[0]?.opens ?? row[0]?.folds ?? row[0]?.offers?.way ?? row[0]?.file) !== undefined;
   const mayHaveLinks = (row: TranscriptRow): boolean => (isRowGroup(row) ? row.links().length > 0 || row.hidesLinks() : canSelect(row));
   s.blockStarts = undefined;
-  if (!s.transcriptBlocks.some((b) => b.kind === 'tree') && !s.transcriptLines.some(mayHaveLinks)) {
+  if (wayOn.length === 0 && !s.transcriptBlocks.some((b) => b.kind === 'tree') && !s.transcriptLines.some(mayHaveLinks)) {
     s.cachedWorkTree = { lines: [], blocks: [] };
     return { rows: s.transcriptLines, hiding };
   }
@@ -2199,6 +2224,10 @@ function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows:
       ...(b.moreRow !== undefined ? { moreRow: numbers[b.moreRow]! } : {}),
     }));
     for (const b of links.length > 0 ? [...own, ...links].sort((x, y) => x.startRow - y.startRow) : own) treeBlocks.push(b);
+  }
+  for (const row of wayOn) {
+    if (canSelect(row)) pushSelectable(row);
+    else rows.push(row);
   }
   s.cachedWorkTree = { lines: treeLines, blocks: treeBlocks };
   s.blockStarts = starts;
@@ -2462,6 +2491,11 @@ export function showNote(
   if (/\S/.test(text)) keepNote(s, { sessionId, id, text, tone: isError ? 'error' : 'plain' });
 }
 
+/** Says what the open chat waits for, once for each wait. */
+export function tellOfWait(s: TuiSessionState, wait = openWait(s)): void {
+  if (wait) showNote(s, sanitizeDisplayText(waitText(wait)), false, `wait:${wait.suspensionId}`);
+}
+
 function putCommand(s: TuiSessionState, running: RunningCommand, text: string, hasEnded: boolean): void {
   const lines = textRows(s, text);
   putBlock(
@@ -2542,6 +2576,8 @@ export function hydrateSessionTranscript(s: TuiSessionState): void {
     if (m === newest && !hasEnded(m)) s.turnStartedAt = m.createdAt;
     showNotes(m.id);
   }
+  // It may have begun while no terminal showed the chat.
+  tellOfWait(s);
   showRunningCommand(s);
   showPluginQuestion(s);
 }

@@ -1087,13 +1087,23 @@ export interface StderrRingBuffer {
 /** What has room in a text that `sanitizeDriverErrorText` cuts at its end. */
 export const SHORT_TAIL_CHARS = 400;
 
+/** The lines as a terminal shows them in the end: a progress bar writes its line again and again. A return at an end may belong to the line's end. */
+function linesAsTheyStand(text: string): string {
+  if (!text.includes('\r')) return text;
+  return text.split('\n').map((line) => {
+    const written = line.split('\r').findLast((part) => Bun.stripANSI(part).trim() !== '') ?? '';
+    return line.endsWith('\r') ? `${written}\r` : written;
+  }).join('\n');
+}
+
 export function createStderrRingBuffer(maxChars = 2048): StderrRingBuffer {
   let buf = '';
   let isCut = false;
   return {
     append(text: string): void {
       if (!text) return;
-      buf += text;
+      const lineStart = buf.lastIndexOf('\n') + 1;
+      buf = buf.slice(0, lineStart) + linesAsTheyStand(buf.slice(lineStart) + text);
       if (buf.length > maxChars) {
         buf = lastChars(buf, maxChars);
         isCut = true;
@@ -1102,7 +1112,7 @@ export function createStderrRingBuffer(maxChars = 2048): StderrRingBuffer {
     tail(most = maxChars): string {
       const kept = lastChars(buf, most);
       const lines = isCut || kept.length < buf.length ? kept.slice(kept.indexOf('\n') + 1).trim() : '';
-      return Bun.stripANSI(lines || kept).trim();
+      return Bun.stripANSI(lines || kept).replaceAll('\r', '').trim();
     },
   };
 }

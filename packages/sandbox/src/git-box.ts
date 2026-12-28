@@ -11,9 +11,11 @@ import { dirname } from 'node:path';
 import { detectBubblewrapPath, detectLandlockBackend, detectSeatbeltPath, runBackendSyncProbe } from './backends.ts';
 import { openPlace } from './held-folder.ts';
 import { detectLandlockHelper } from './landlock-helper.ts';
+import { sandboxNameOf } from './mac-families.ts';
 import { withCheckedMounts } from './mount-check.ts';
 import { callsForLandlock, mountArgs, PERL, type Mount } from './mounts.ts';
 import { isPathAtOrInside, macPathVariants, resolveRealOrParent } from './paths.ts';
+import { serviceName } from './process-start.ts';
 import { escapeSbplString, MAC_SYSTEM_FOLDERS } from './seatbelt.ts';
 
 /** What one run of Git reaches, by real paths. */
@@ -146,6 +148,8 @@ function seatbeltProfile(reads: readonly string[], writes: readonly string[], pi
   const inAll = (paths: readonly string[]): string => paths.flatMap(macPathVariants).map((path) => `(subpath "${escapeSbplString(path)}")`).join(' ');
   return [
     '(version 1)', '(allow default)', '(deny file-read* file-write*)', '(allow file-read-metadata)',
+    // Only to find it, see `runningFrom`.
+    `(deny mach-lookup (global-name "${sandboxNameOf(serviceName())}"))`,
     `(allow file-read* (literal "/") ${inAll([...MAC_SYSTEM_FOLDERS, ...reads, ...writes])})`,
     `(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper")${writes.length > 0 ? ` ${inAll(writes)}` : ''})`,
     ...(pipes.length > 0 ? [`(allow file-write-data ${inAll(pipes)})`] : []),

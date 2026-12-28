@@ -29,6 +29,7 @@ import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type Git
 import { LaterGitFolders } from './git-later.ts';
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy, SHOWN_AT, type AfterLook } from './git-settings.ts';
+import { PROGRAMS } from './git-in-submodules.ts';
 import { finishSave, isNoteOfSave } from './git-settings-file.ts';
 import { GitSteps, STEPS } from './git-steps.ts';
 import { GIVES_GROUP, openOrMakeFolder } from './held-folder.ts';
@@ -1173,7 +1174,7 @@ export class StandInFolders {
     this.laterGitFolders?.remove();
     // What the command has left running still asks there. Once that has ended, the rest is removed.
     const isAsked = this.besideClosed?.isOver === false;
-    for (const name of [GIT_COMMAND_FOLDER, STEPS, SETTINGS_PLACES, ...(isAsked ? [] : [BESIDE])]) removeIfPossible(join(this.dir, name));
+    for (const name of [GIT_COMMAND_FOLDER, PROGRAMS, STEPS, SETTINGS_PLACES, ...(isAsked ? [] : [BESIDE])]) removeIfPossible(join(this.dir, name));
     HelperQuestions.remove(this.dir);
     for (const folder of this.folders) {
       this.clearMountPoints(folder);

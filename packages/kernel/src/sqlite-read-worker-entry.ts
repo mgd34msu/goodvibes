@@ -22,7 +22,7 @@ import {
   type SessionWorkspaceRoot,
   type TurnUsage,
 } from '@goodvibes/contracts';
-import { UNINDEXED_ROWS } from '@goodvibes/sandbox';
+import { doAtOnce, UNINDEXED_ROWS } from '@goodvibes/sandbox';
 import { readApprovalExtra } from './approval-extra.ts';
 import { findChats, foundTexts } from './chat-search.ts';
 import { ownLevelsOf, SELECT_SESSIONS } from './own-level.ts';
@@ -39,7 +39,7 @@ import {
 } from './session-tree-and-durable.ts';
 import { withTranscript } from './transcript.ts';
 import { tornTexts } from './torn-texts.ts';
-import { readCurrentSeqFromDb } from './event-retention.ts';
+import { archiveLines, readCurrentSeqFromDb } from './event-retention.ts';
 import { readEventsSince } from './events-since.ts';
 import {
   buildFts5MatchQuery,
@@ -618,6 +618,10 @@ if (isWorkerRuntime) {
           if (match) makeWordsTable(db, match.index);
           const rows = queryAllFinalize<{ readonly text?: string }>(db, sql, paramsOf(db, req.query));
           workerPostMessage({ kind: 'rows', id: req.id, ok: true, text: rowsAsText(rowsHolding<object>(rows, holding)) });
+          break;
+        }
+        case 'archiveLines': {
+          workerPostMessage({ kind: 'archiveLines', id: req.id, ok: true, text: doAtOnce(archiveLines(db, req.seqs, req.secretValues)) });
           break;
         }
         case 'tornTexts': {

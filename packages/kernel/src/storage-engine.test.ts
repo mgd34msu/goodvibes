@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { EventEnvelope, WsServerFrame } from '@goodvibes/contracts';
@@ -741,7 +741,7 @@ describe('Storage Engine: migrations, WAL read worker, retention, and vacuum', (
         const archivesRoot = join(dir, 'archives');
         sink.setRetentionPolicy({ maxEvents: 1_000, archiveEnabled: true });
         // Ensure archivesRoot exists before placing symlink inside it
-        sink.runEventRetentionPass();
+        await sink.runEventRetentionPass();
         const escapeLink = join(archivesRoot, 'escape-link');
         if (!existsSync(archivesRoot)) {
           // create via a quick pass or mkdir
@@ -833,7 +833,7 @@ describe('Storage Engine: migrations, WAL read worker, retention, and vacuum', (
         sink.db.query('UPDATE events SET ts = ?').run(thirtyDaysAgo);
 
         const seqBeforePass = sink.getCurrentSeq();
-        const pass1 = sink.runEventRetentionPass({ nowMs: now });
+        const pass1 = await sink.runEventRetentionPass({ nowMs: now });
         expect(pass1.prunedCount).toBeGreaterThan(0);
         expect(pass1.archivedCount).toBe(pass1.prunedCount);
         expect(pass1.skippedActiveTurnCount).toBeGreaterThanOrEqual(2);
@@ -898,6 +898,18 @@ describe('Storage Engine: migrations, WAL read worker, retention, and vacuum', (
           },
         ]);
 
+        // A chat that begins to answer while its events are being archived keeps them all
+        sink.db.query('UPDATE events SET ts = ?').run(thirtyDaysAgo);
+        const eventCount = (): number => sink.db.query<{ cnt: number }, []>('SELECT COUNT(*) AS cnt FROM events').get()?.cnt ?? 0;
+        const countBefore = eventCount();
+        const overtaken = sink.runEventRetentionPass({ nowMs: now });
+        const secondTurn = { sessionId: activeTurnSess.id, turnId: 'active_turn_2', assistantMessageId: 'a_act_2' };
+        sink.commit([{ sessionId: activeTurnSess.id, event: { type: 'turn.started', ...secondTurn, userMessageId: 'u_act_2', driverId: 'native' } }]);
+        expect(await overtaken).toMatchObject({ prunedCount: 0, archivedCount: 0 });
+        expect(eventCount()).toBe(countBefore + 1);
+        expect(readdirSync(join(dir, 'archives', 'events'))).toHaveLength(1);
+        sink.commit([{ sessionId: activeTurnSess.id, event: { type: 'turn.completed', ...secondTurn, content: 'done' } }]);
+
         // Also test chunking: insert 1,150 events in a single batch and backdate everything
         const batch = Array.from({ length: 1_150 }, () => ({
           sessionId: idleSess.id,
@@ -915,13 +927,13 @@ describe('Storage Engine: migrations, WAL read worker, retention, and vacuum', (
         expect(highWaterSeq).toBeGreaterThan(seqBeforePass + 1_100);
 
         // First chunked pass MUST prune at most 1,000 rows
-        const chunk1 = sink.runEventRetentionPass({ nowMs: now });
+        const chunk1 = await sink.runEventRetentionPass({ nowMs: now });
         expect(chunk1.prunedCount).toBe(1_000);
 
         // Drain remaining rows until events table is completely empty
         let safety = 0;
         while ((sink.db.query<{ cnt: number }, []>('SELECT COUNT(*) AS cnt FROM events').get()?.cnt ?? 0) > 0 && safety < 10) {
-          sink.runEventRetentionPass({ nowMs: now });
+          await sink.runEventRetentionPass({ nowMs: now });
           safety += 1;
         }
         expect(sink.db.query<{ cnt: number }, []>('SELECT COUNT(*) AS cnt FROM events').get()?.cnt).toBe(0);

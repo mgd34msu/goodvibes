@@ -21,7 +21,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { FolderByPath, removeDeep, writeWholeIn } from './held-folder.ts';
 import { doAtOnce, doInSteps } from './pace.ts';
 import { realPath } from './paths.ts';
-import { unfinishedName } from './unfinished-files.ts';
+import { folderListeners, unfinishedName } from './unfinished-files.ts';
 
 /** Best-effort directory fsync so atomic renames survive power loss. */
 export function syncDirectoryBestEffort(dirPath: string): void {
@@ -271,10 +271,11 @@ export function writeFileAtomic(
  */
 export async function writeFileAside(
   filePath: string,
-  content: string,
+  content: string | Uint8Array,
   { mode = 0o600, place = (put) => { put(); } }: { readonly mode?: number | undefined; readonly place?: ((put: () => void) => void) | undefined } = {},
 ): Promise<void> {
   const folder = dirname(filePath);
+  for (const hear of folderListeners) hear(folder);
   const unfinished = join(folder, unfinishedName(basename(filePath)));
   try {
     const file = await open(unfinished, 'wx', 0o600);

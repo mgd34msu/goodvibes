@@ -1,8 +1,12 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { buffer } from 'node:stream/consumers';
+import { pipeline } from 'node:stream/promises';
+import { createGzip } from 'node:zlib';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
-import { assertWithinWorkspace, ensurePrivateDir, writeFileAtomic } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, doInSteps, ensurePrivateDir, writeFileAside } from '@goodvibes/sandbox';
 import { storedEvent } from './stored-events.ts';
 
 export const DEFAULT_EVENT_RETENTION_MAX_EVENTS = 25_000;
@@ -26,6 +30,10 @@ export interface EventRetentionPassOptions {
   readonly maxRows?: number | undefined;
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly secretValues?: readonly string[] | undefined;
+  /** Reads the lines of `archiveLines` in another thread. Without it, or when it fails, they are read here in small steps. */
+  readonly readLines?: ((seqs: readonly number[], secretValues: readonly string[]) => Promise<string>) | undefined;
+  /** Whether the database was closed while the archive was being written, or is about to be. */
+  readonly isClosed?: (() => boolean) | undefined;
 }
 
 export interface EventRetentionPassResult {
@@ -190,22 +198,11 @@ interface EventArchiveRow {
   readonly payload_json: string;
 }
 
-function collectSecretValues(opts?: EventRetentionPassOptions): readonly string[] | undefined {
-  const fromProvider = opts?.secretValuesProvider?.() ?? [];
-  const fromOpts = opts?.secretValues ?? [];
-  if (fromProvider.length === 0 && fromOpts.length === 0) return undefined;
-  const deduped = new Set<string>();
-  for (const val of fromProvider) {
-    if (val.length > 0) deduped.add(val);
-  }
-  for (const val of fromOpts) {
-    if (val.length > 0) deduped.add(val);
-  }
-  return deduped.size > 0 ? [...deduped] : undefined;
-}
+const collectSecretValues = (opts?: EventRetentionPassOptions): readonly string[] =>
+  [...new Set([...opts?.secretValuesProvider?.() ?? [], ...opts?.secretValues ?? []])].filter((value) => value.length > 0);
 
-function formatRedactedArchiveLine(db: Database, row: EventArchiveRow, secretValues?: readonly string[]): string {
-  const redactionCtx = secretValues && secretValues.length > 0 ? { secretValues } : {};
+function formatRedactedArchiveLine(db: Database, row: EventArchiveRow, secretValues: readonly string[]): string {
+  const redactionCtx = secretValues.length > 0 ? { secretValues } : {};
   let parsedEvent: unknown;
   try {
     parsedEvent = redactValue(storedEvent(db, row.payload_json), 'local', redactionCtx);
@@ -223,10 +220,61 @@ function formatRedactedArchiveLine(db: Database, row: EventArchiveRow, secretVal
   return JSON.stringify(record);
 }
 
+/** What the archive holds of these events, a line for each, cleaned. An event is a step. */
+export function* archiveLines(db: Database, seqs: readonly number[], secretValues: readonly string[]): Generator<void, string> {
+  const statement = db.prepare<EventArchiveRow, [number]>('SELECT seq, event_id, ts, session_id, type, payload_json FROM events WHERE seq = ?');
+  let lines = '';
+  try {
+    for (const seq of seqs) {
+      const row = statement.get(seq);
+      if (row) lines += `${formatRedactedArchiveLine(db, row, secretValues)}\n`;
+      yield;
+    }
+  } finally {
+    statement.finalize();
+  }
+  return lines;
+}
+
+/** So many events are read in one go. The thread does it in some 20 ms, and a search that waits for it goes on after them. */
+const EVENTS_READ_AT_ONCE = 100;
+
+/** Writes the archive of these events. It is on the disk when this ends, and everything else goes on meanwhile. */
+async function writeArchive(db: Database, seqs: readonly number[], policy: EventRetentionPolicy, opts: EventRetentionPassOptions | undefined, nowMs: number): Promise<string> {
+  if (!opts?.dataDir) {
+    throw new Error('Cannot archive events without a filesystem dataDir');
+  }
+  const targetDir = resolveContainedArchiveDir(opts.dataDir, policy.archiveDir);
+  ensurePrivateDir(targetDir);
+  const secretValues = collectSecretValues(opts);
+  const read = async (some: readonly number[]): Promise<string> => {
+    try {
+      if (opts.readLines) return await opts.readLines(some, secretValues);
+    } catch (err) {
+      if (opts.isClosed?.()) throw err;
+    }
+    return doInSteps(archiveLines(db, some, secretValues));
+  };
+  const parts = async function* (): AsyncGenerator<string> {
+    for (let at = 0; at < seqs.length; at += EVENTS_READ_AT_ONCE) yield await read(seqs.slice(at, at + EVENTS_READ_AT_ONCE));
+  };
+  const gzip = createGzip();
+  const [packed] = await Promise.all([buffer(gzip), pipeline(parts, gzip)]);
+  const filename = `events-${seqs[0]}-${seqs.at(-1)}-${nowMs}-${randomUUID().slice(0, 8)}.jsonl.gz`;
+  const file = assertWithinWorkspace(targetDir, join(targetDir, filename));
+  await writeFileAside(file, packed);
+  return file;
+}
+
 const ACTIVE_SESSION_SQL_PREDICATE = `(
   session_id IN (SELECT id FROM sessions WHERE active_turn_id IS NOT NULL)
   OR session_id IN (SELECT DISTINCT session_id FROM messages WHERE delivery_state = 'streaming')
 )`;
+
+/** The oldest event of all chats that are answering now. */
+const oldestActiveSeq = (db: Database): number | null => db.query<{ min_seq: number | null }, []>(
+  `SELECT MIN(seq) AS min_seq FROM events WHERE session_id IS NOT NULL AND ${ACTIVE_SESSION_SQL_PREDICATE}`,
+).get()?.min_seq ?? null;
 
 /**
  * Execute one bounded chunked retention pass (at most 1,000 rows per pass).
@@ -234,17 +282,19 @@ const ACTIVE_SESSION_SQL_PREDICATE = `(
  * Safety invariants:
  * - NEVER prunes or archives events belonging to any session with an active turn
  *   (`sessions.active_turn_id IS NOT NULL`) or a streaming message (`messages.delivery_state = 'streaming'`).
- * - When archival is enabled, redacts with `redactLocalText` + `redactValue`, compresses via
- *   `Bun.gzipSync`, and atomically writes `0600` `.jsonl.gz` inside `0700` `dataDir/archives/`
- *   BEFORE deleting rows from SQLite.
+ * - When archival is enabled, redacts with `redactLocalText` + `redactValue` and writes a `0600` `.jsonl.gz`
+ *   inside `0700` `dataDir/archives/`. Rows are deleted from SQLite only once that file is on the disk, so
+ *   nothing is lost whenever the power goes. Everybody else goes on while it is written, and a chat that begins
+ *   to answer meanwhile keeps its events: the archive is dropped then, and a later pass writes it anew.
+ *   Without archival all is done when this returns its promise.
  * - Persists `last_event_seq` and `archived_through_seq` in `runtime_meta` in the same deletion
  *   transaction so cursor monotonicity and gap detection remain exact even when `events` becomes empty.
  */
-export function runEventRetentionPass(
+export async function runEventRetentionPass(
   db: Database,
   policy: EventRetentionPolicy,
   opts?: EventRetentionPassOptions,
-): EventRetentionPassResult {
+): Promise<EventRetentionPassResult> {
   const nowMs = opts?.nowMs ?? Date.now();
   const maxRows = Math.max(
     1,
@@ -286,56 +336,44 @@ export function runEventRetentionPass(
 
   // Preserve a strictly contiguous archived prefix: never prune/archive events at or past
   // the oldest active-turn event so `archived_through_seq` never overtakes live-turn rows.
-  const minActiveRow = db.query<{ min_seq: number | null }, []>(
-    `SELECT MIN(seq) AS min_seq FROM events WHERE session_id IS NOT NULL AND ${ACTIVE_SESSION_SQL_PREDICATE}`,
-  ).get();
-  const minActiveSeq = minActiveRow?.min_seq ?? null;
+  const minActiveSeq = oldestActiveSeq(db);
 
   const activeBarrierWhere = minActiveSeq !== null ? ' AND seq < ?' : '';
   const candidateParams = minActiveSeq !== null
     ? [...cutoffParams, minActiveSeq, maxRows]
     : [...cutoffParams, maxRows];
 
-  const candidates = db.query<EventArchiveRow, number[]>(
-    `SELECT seq, event_id, ts, session_id, type, payload_json
+  const seqs = db.query<{ seq: number }, number[]>(
+    `SELECT seq
      FROM events
      WHERE ${cutoffWhere}${activeBarrierWhere}
        AND (session_id IS NULL OR NOT ${ACTIVE_SESSION_SQL_PREDICATE})
      ORDER BY seq ASC
      LIMIT ?`,
-  ).all(...candidateParams);
+  ).all(...candidateParams).map(({ seq }) => seq);
 
-  if (candidates.length === 0) {
-    return {
-      prunedCount: 0,
-      archivedCount: 0,
-      archivedThroughSeq: currentArchivedThrough,
-      skippedActiveTurnCount,
-    };
-  }
+  const maxDeletedSeq = seqs.at(-1);
+  const nothingPruned: EventRetentionPassResult = {
+    prunedCount: 0,
+    archivedCount: 0,
+    archivedThroughSeq: currentArchivedThrough,
+    skippedActiveTurnCount,
+  };
+  if (maxDeletedSeq === undefined) return nothingPruned;
 
-  const minSeq = candidates[0]!.seq;
-  const maxDeletedSeq = candidates[candidates.length - 1]!.seq;
   let archiveFile: string | undefined;
-
   if (policy.archiveEnabled) {
-    if (!opts?.dataDir) {
-      throw new Error('Cannot archive events without a filesystem dataDir');
+    archiveFile = await writeArchive(db, seqs, policy, opts, nowMs);
+    if (opts?.isClosed?.() || (oldestActiveSeq(db) ?? Infinity) <= maxDeletedSeq) {
+      await rm(archiveFile, { force: true });
+      return nothingPruned;
     }
-    const targetDir = resolveContainedArchiveDir(opts.dataDir, policy.archiveDir);
-    ensurePrivateDir(targetDir);
-    const secretValues = collectSecretValues(opts);
-    const jsonl = `${candidates.map((row) => formatRedactedArchiveLine(db, row, secretValues)).join('\n')}\n`;
-    const compressed = Bun.gzipSync(Buffer.from(jsonl, 'utf8'));
-    const filename = `events-${minSeq}-${maxDeletedSeq}-${nowMs}-${randomUUID().slice(0, 8)}.jsonl.gz`;
-    archiveFile = assertWithinWorkspace(targetDir, join(targetDir, filename));
-    writeFileAtomic(archiveFile, compressed, { mode: 0o600, ensurePrivateParent: true });
   }
 
   const nextArchivedThrough = db.transaction(() => {
     const deleteStmt = db.query('DELETE FROM events WHERE seq = ?');
-    for (const row of candidates) {
-      deleteStmt.run(row.seq);
+    for (const seq of seqs) {
+      deleteStmt.run(seq);
     }
     persistLastEventSeqInTx(db, Math.max(currentSeq, maxDeletedSeq), nowMs);
     persistArchivedThroughSeqInTx(db, maxDeletedSeq, nowMs);
@@ -343,8 +381,8 @@ export function runEventRetentionPass(
   })();
 
   return {
-    prunedCount: candidates.length,
-    archivedCount: policy.archiveEnabled ? candidates.length : 0,
+    prunedCount: seqs.length,
+    archivedCount: policy.archiveEnabled ? seqs.length : 0,
     archivedThroughSeq: nextArchivedThrough,
     ...(archiveFile !== undefined ? { archiveFile } : {}),
     skippedActiveTurnCount,

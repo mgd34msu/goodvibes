@@ -76,7 +76,7 @@ describe('mod-triggers bus cursor monotonicity across event archival', () => {
         archiveEnabled: true,
       });
 
-      const pass = sink.runEventRetentionPass({ nowMs: Date.now() });
+      const pass = await sink.runEventRetentionPass({ nowMs: Date.now() });
       expect(pass.prunedCount).toBe(5);
       expect(pass.archivedCount).toBe(5);
       expect(pass.archivedThroughSeq).toBe(highWaterSeq);

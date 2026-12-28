@@ -242,7 +242,7 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.name}|${JSON.stringify([page, rest])}|${diff ? keyOf(diff) : ''}`;
     }
     case 'contract-change':
-      return `${base}|${JSON.stringify(contractChangeOnScreen(wm))}`;
+      return `${base}|${JSON.stringify(contractChangeOnScreen(s, wm))}`;
     case 'program-server':
       return `${base}|${wm.selectedIndex}|${JSON.stringify([wm.server, programServerOnScreen(s, wm).known, wm.programSignIn, wm.signInElsewhere])}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
     case 'permissions': {
@@ -498,7 +498,7 @@ function buildWorkspaceModalLayerUncached(
   }
   if (wm.kind === 'contract-change') {
     const name = 'Work Contract';
-    const layer = buildPagesModal({ name, cols, rows, ...contractChangeOnScreen(wm), isLight, tokens });
+    const layer = buildPagesModal({ name, cols, rows, ...contractChangeOnScreen(s, wm), isLight, tokens });
     return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'program-server') {

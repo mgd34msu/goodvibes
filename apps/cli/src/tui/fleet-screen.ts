@@ -3,9 +3,13 @@ import {
   AGENT_WORDS,
   elsewhereLine,
   fleetNodeStatus,
+  isNotInstalled,
   isRefused,
   isUnknownMethod,
   nameOfProgram,
+  notInstalled,
+  programInList,
+  stateInList,
   stateWords,
   whyNotDone,
   whyNotLoaded,
@@ -18,8 +22,8 @@ import {
   isPlaced,
   listedAgents,
   NEW_AGENT,
-  newAgentRequest,
   otherMachinesOf,
+  startAgent,
   tellAgent,
   type ListedMachines,
   type NewAgent,
@@ -209,6 +213,7 @@ class FleetScreen extends PagesScreen<Page> {
 
   private newView(): View {
     const { draft, machines, machinesProblem } = this;
+    const { drivers } = this.client.getState();
     return {
       title: 'New agent beside this chat',
       lines: machinesProblem === undefined ? [] : [{ text: whyNotDone('Your other machines could not be loaded', machinesProblem), isWarning: true }],
@@ -216,8 +221,8 @@ class FleetScreen extends PagesScreen<Page> {
         this.field({ id: 'title', label: 'Title', value: draft.title }, (title) => this.fill({ title })),
         this.field({ id: 'task', label: 'What it is to do', value: draft.task, isLong: true }, (task) => this.fill({ task })),
         {
-          id: 'program', label: 'Program', detail: nameOfProgram(draft.driverId),
-          run: () => this.open({ at: 'program' }, DRIVER_IDS.findIndex((id) => id === draft.driverId)),
+          id: 'program', label: 'Program', detail: programInList(drivers, draft.driverId, this.mayWorkElsewhere()),
+          run: () => this.openPrograms(),
         },
         ...(machines.length === 0 ? [] : [
           {
@@ -227,7 +232,7 @@ class FleetScreen extends PagesScreen<Page> {
           this.field({
             id: 'needs', label: 'What its machine needs', value: draft.needs, whenEmpty: 'nothing', help: 'Such as gpu. Several are divided by commas.',
           }, (needs) => this.fill({ needs })),
-          ...(isPlaced(draft) ? [{
+          ...(isPlaced(draft) && !isNotInstalled(drivers, draft.driverId) ? [{
             id: 'here', label: 'If no such machine is free', detail: draft.canRunHere ? 'it runs here' : 'it does not start',
             run: () => this.keepingRows(() => this.fill({ canRunHere: !draft.canRunHere })),
           }] : []),
@@ -238,11 +243,32 @@ class FleetScreen extends PagesScreen<Page> {
     };
   }
 
+  private mayWorkElsewhere(): boolean {
+    return this.machines.length > 0 && isPlaced(this.draft);
+  }
+
+  private openPrograms(): void {
+    this.open({ at: 'program' }, DRIVER_IDS.findIndex((id) => id === this.draft.driverId));
+    // What is known of them stands there already.
+    void this.client.openDrivers().catch(() => {});
+  }
+
   private programView(): View {
+    const { drivers } = this.client.getState();
+    const mayWorkElsewhere = this.mayWorkElsewhere();
     return {
       title: 'Program of the new agent',
       lines: [],
-      rows: DRIVER_IDS.map((driverId) => ({ id: driverId, label: nameOfProgram(driverId), run: () => this.choose({ driverId }) })),
+      rows: DRIVER_IDS.map((driverId) => {
+        const isMissing = !mayWorkElsewhere && isNotInstalled(drivers, driverId);
+        return {
+          id: driverId,
+          label: nameOfProgram(driverId),
+          right: stateInList(drivers, driverId, mayWorkElsewhere),
+          isMuted: isMissing,
+          run: () => (isMissing ? this.say(notInstalled(driverId)) : this.choose({ driverId })),
+        };
+      }),
     };
   }
 
@@ -270,7 +296,7 @@ class FleetScreen extends PagesScreen<Page> {
     }
     const { projectId, id: sessionId } = getActiveSession(this.tui);
     this.work('Starting the new agent', async () => {
-      const { whyHere } = await this.call('delegate.spawn', newAgentRequest(draft, { projectId, sessionId }, this.machines.length > 0)) as { readonly whyHere?: string };
+      const whyHere = await startAgent(this.client, draft, { projectId, sessionId }, this.machines.length > 0);
       if (!this.isOver() && this.page.at === 'new') this.back();
       return whyHere ?? 'The new agent has started.';
     });

@@ -19,6 +19,7 @@ import { applyPwaUpdate, promptPwaInstall, usePwaState } from '../lib/pwa.ts';
 import { mayDoEverything, type Rights } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { MOD_KEY } from '../lib/shortcut-registry.ts';
+import { useWithKey } from '../lib/touch-keyboard.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
 const AutonomySlider = lazy(() =>
@@ -69,6 +70,7 @@ export function AppTopbar(props: AppTopbarProps) {
     onNotify,
   } = props;
   const pwa = usePwaState();
+  const withKey = useWithKey();
   const title = destination === 'chat'
     ? (activeSession?.title ?? 'GoodVibes')
     : destination[0]!.toUpperCase() + destination.slice(1);
@@ -79,7 +81,7 @@ export function AppTopbar(props: AppTopbarProps) {
         <button
           type="button"
           className="gv-icon-btn"
-          title={`Toggle sidebar (${MOD_KEY}+B)`}
+          title={withKey('Toggle sidebar', `${MOD_KEY}+B`)}
           aria-label="Toggle sidebar"
           onClick={onToggleSidebar}
         >
@@ -148,7 +150,7 @@ export function AppTopbar(props: AppTopbarProps) {
         <button
           type="button"
           className="gv-icon-btn gv-topbar-secondary"
-          title={`Search and actions (${MOD_KEY}+K)`}
+          title={withKey('Search and actions', `${MOD_KEY}+K`)}
           aria-label="Search and actions"
           onClick={onOpenPalette}
         >
@@ -157,7 +159,7 @@ export function AppTopbar(props: AppTopbarProps) {
         <button
           type="button"
           className="gv-icon-btn gv-topbar-secondary"
-          title={`Files of this chat (${MOD_KEY}+Shift+A)`}
+          title={withKey('Files of this chat', `${MOD_KEY}+Shift+A`)}
           aria-label="Files of this chat"
           onClick={onOpenArtifacts}
         >
@@ -190,7 +192,7 @@ export function AppTopbar(props: AppTopbarProps) {
         <button
           type="button"
           className={`gv-icon-btn ${inspectorOpen ? 'active' : ''}`}
-          title={`Side panel (${MOD_KEY}+J)`}
+          title={withKey('Side panel', `${MOD_KEY}+J`)}
           aria-label="Side panel"
           aria-pressed={inspectorOpen}
           onClick={onToggleInspector}

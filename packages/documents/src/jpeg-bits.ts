@@ -19,6 +19,14 @@ export function codesOf(lengths: Uint8Array, values: Uint8Array): Uint16Array {
   return codes;
 }
 
+/** Where the next part begins that can be read on its own. */
+export function nextRestart(bytes: Uint8Array, at: number): number {
+  let from = bytes.indexOf(0xff, at);
+  while (from !== -1 && (bytes[from + 1] === 0 || bytes[from + 1] === 0xff)) from = bytes.indexOf(0xff, from + 1);
+  if (from === -1 || ((bytes[from + 1] ?? 0) & 0xf8) !== 0xd0) throw damaged();
+  return from + 2;
+}
+
 export class JpegBits {
   private held = 0;
   private heldBits = 0;

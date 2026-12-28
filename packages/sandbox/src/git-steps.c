@@ -8,6 +8,8 @@
  * A new file can only be opened by a second name, in a folder where the command may write, and so can one that is there
  * already. A link with the name of the question leads to it. GV_STEPS and this library are taken out of the environment
  * before Git starts, and only a Git that it starts itself gets them again.
+ *
+ * For a Git that this can't be loaded into, the file is a program too (`git-steps-watch.h`).
  */
 #include "asking.h"
 
@@ -62,6 +64,17 @@ static int instead(long result, const char *what, unsigned mode, const char *fir
   return finish(answer == NO ? result : answer);
 }
 
+/* The second name of a file that is open now, and the link to it. They go before Git looks at the file, because that changes one of its times. */
+static void take_second_name(const char *link) {
+  char to[MOST];
+  long length = call(READLINKAT, HERE, (long)link, (long)to, MOST - 1, 0);
+  if (length > 0) {
+    to[length] = 0;
+    call(UNLINKAT, HERE, (long)to, 0, 0, 0);
+  }
+  call(UNLINKAT, HERE, (long)link, 0, 0, 0);
+}
+
 SHOWN int open(const char *path, int flags, unsigned mode) {
   long result = call(OPENAT, HERE, (long)path, flags, mode, 0);
   if (!is_refused(result) || !(flags & (MAKE | ONLY_WRITE | BOTH))) return finish(result);
@@ -69,16 +82,9 @@ SHOWN int open(const char *path, int flags, unsigned mode) {
   unsigned number = next();
   long answer = ask(!(flags & MAKE) ? "there" : flags & IF_NEW ? "new" : "file", number, mode, path, 0, 0);
   if (answer) return finish(answer == NO ? result : answer);
-  char to[MOST];
   add_place(second, number, ".new");
   long fd = call(OPENAT, HERE, (long)second, flags & ~(MAKE | IF_NEW), 0, 0);
-  /* The second name goes before Git looks at the file, because that changes one of its times. */
-  long length = call(READLINKAT, HERE, (long)second, (long)to, MOST - 1, 0);
-  if (length > 0) {
-    to[length] = 0;
-    call(UNLINKAT, HERE, (long)to, 0, 0, 0);
-  }
-  call(UNLINKAT, HERE, (long)second, 0, 0, 0);
+  take_second_name(second);
   return finish(fd);
 }
 ALSO(open64, open);
@@ -150,3 +156,5 @@ ALSO(gv_next_mkdir, mkdir);
 ALSO(gv_next_symlink, symlink);
 ALSO(gv_next_rename, rename);
 ALSO(gv_next_execve, execve);
+
+#include "git-steps-watch.h"

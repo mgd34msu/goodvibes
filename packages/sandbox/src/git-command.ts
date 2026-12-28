@@ -7,7 +7,7 @@ import { lineFor } from './git-identity.ts';
 import type { LaterGitFolders } from './git-later.ts';
 import { ASKS, BY_NAME, calledAs, type Gate, REPORTS, type GitPush, type GitReports, type GitWatcher } from './git-reports.ts';
 import { askGit, askGitIn, GitSettingsCopy, readFileAt } from './git-settings.ts';
-import { STEPS_VARIABLE, type GitSteps, type LandlockRights } from './git-steps.ts';
+import { BY_VARIABLE, STEPS_VARIABLE, type GitSteps, type LandlockRights } from './git-steps.ts';
 import { openFolder, type HeldFolder } from './held-folder.ts';
 import { moveBeside, moveBetween, savedBeside } from './move-entry.ts';
 import { isPathEqual } from './paths.ts';
@@ -481,8 +481,8 @@ const ONLY_READ_BRANCHES = 'status | log | show | diff | cherry | rev-list | for
 /** Commands that read or save what belongs to a branch. */
 const ABOUT_BRANCHES = 'push | fetch | pull | branch | switch | checkout | status | log | show | diff | merge | cherry | rev-list | for-each-ref';
 
-/** Runs the real one as it was called. */
-const AS_CALLED = 'exec "$gv_git" "$@"';
+/** Runs the real one as it was called. With Landlock alone it may have to be started by the library of `git-steps.ts`. */
+const AS_CALLED = `exec \${${BY_VARIABLE}:+"$${BY_VARIABLE}"} "$gv_git" "$@"`;
 
 /** Which commands use the second folder. The others run as they were called. */
 const USES = `case $gv_name in
@@ -769,6 +769,7 @@ ${FIND_COMMAND}${TELL}${hooks?.lines ?? ''}case \${GIT_COMMON_DIR-} in
   ?*) exec "$gv_git" "$@" ;;
 esac
 gv_how=
+${BY_VARIABLE}=
 ${isAlone ? `${USES_ALONE}
 case $gv_how in
   # Nothing has to be known about what only reads.

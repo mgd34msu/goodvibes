@@ -69,11 +69,13 @@ export { bytesMoved, Progress, STUCK_AFTER_MS, Unanswered, waitsForDisk } from '
 export { canCloneIn, cloneFile } from './clone-file.ts';
 export { exchangePaths } from './exchange-paths.ts';
 export { writeOut } from './write-out.ts';
+export { syncTree } from './sync-tree.ts';
 export { freeSpaceIn, freeText, isDiskFull, liesInMemory, roomAndWhy, sizeText, waitsForRoom, whyDiskFull, whyNoRoom, withReason } from './free-space.ts';
 export { runStatements } from './sql-statements.ts';
 export {
   fillMessageIndex,
   giveMessageIndexUp,
+  isMessageIndexWhole,
   keepMessageIndex,
   leaveOutOfIndex,
   leftOutOfIndex,
@@ -240,7 +242,7 @@ export { isMacKeychainUnlocked } from './mac-keychain.ts';
 export { findTailscale, TAILSCALE_ENV, TAILSCALE_IN_MAC_APP } from './tailscale-program.ts';
 export { inSessionOnMac, programOnMac } from './mac-processes.ts';
 export { isProcessRunning, lockHolder, processName } from './process-start.ts';
-export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, inBytes, isWithoutSystemGitSettings, lineFor, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
+export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, inBytes, isWithoutSystemGitSettings, keepGitSettings, lineFor, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
 export { inOneLine, noSignIn, ONLY_WHERE_TRUSTED, refusedSignIn, type AsPerson } from './git-as-person.ts';
 export { personIn } from './git-ways.ts';
 export { readServerAddress } from './git-remotes.ts';

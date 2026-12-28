@@ -16,8 +16,8 @@ import { whyDiskFull } from './free-space.ts';
 import { syncDirectoryBestEffort } from './fs-safety.ts';
 import { openFolder, putWholeIn, TO_READ, type HeldFolder } from './held-folder.ts';
 import { Pace } from './pace.ts';
-import { inDataFolder, serviceName } from './private-folder.ts';
-import { isProcessRunning } from './process-start.ts';
+import { inDataFolder } from './private-folder.ts';
+import { isProcessRunning, serviceName } from './process-start.ts';
 
 const [readSome, writeSome, syncFile] = [promisify(read), promisify(write), promisify(fsync)];
 

@@ -12,7 +12,7 @@ import {
   type ContractAttemptView,
 } from './AttemptComparison.tsx';
 import { AutonomySlider } from './AutonomySlider.tsx';
-import { BranchCompareDrawer, DEFAULT_VISIBLE_DIFF_ROWS, collectBranchLineage } from './BranchCompareDrawer.tsx';
+import { BranchCompareDrawer, collectBranchLineage } from './BranchCompareDrawer.tsx';
 import { ChatView } from './ChatView.tsx';
 import {
   CompactionRestoreCard,
@@ -385,7 +385,7 @@ describe('component parity & defect regression proofs', () => {
     expect(dismissedHtml).toBe('');
   });
 
-  test('BranchCompareDrawer collects multi-hop lineage and avoids all-deleted diff with single branch', () => {
+  test('BranchCompareDrawer collects multi-hop lineage and says so where there is no branch', () => {
     const mkSession = (id: string, parentSessionId?: string): SessionRecord => ({
       id,
       projectId: 'p1',
@@ -406,11 +406,7 @@ describe('component parity & defect regression proofs', () => {
 
     const lineage = collectBranchLineage(c, [a, b, c, cousin, unrelated]);
     expect(lineage.map((s) => s.id).sort()).toEqual(['A', 'B', 'C', 'D']);
-    expect(DEFAULT_VISIBLE_DIFF_ROWS).toBe(800);
 
-    const msgs: MessageRecord[] = [
-      { id: 'm1', sessionId: 'A', role: 'user', content: 'Hello', deliveryState: 'sent', createdAt: 1, updatedAt: 1 },
-    ];
     const singleBranchHtml = renderToStaticMarkup(
       <BranchCompareDrawer
         open={true}
@@ -419,13 +415,11 @@ describe('component parity & defect regression proofs', () => {
         client={null}
         activeCwd="."
         activeSession={a}
-        activeMessages={msgs}
         branchSiblings={[a]}
         onNotify={noop}
       />,
     );
     expect(singleBranchHtml).toContain('This chat has no branches yet.');
-    expect(singleBranchHtml).not.toContain('- [user] Hello');
   });
 
   test('CompactionRestoreCard computes percentage saved, renders handoff summary, and disables restore during active turn', () => {

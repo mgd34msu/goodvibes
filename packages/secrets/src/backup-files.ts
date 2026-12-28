@@ -8,6 +8,9 @@ import { freeSpaceIn, freeText, isDiskFull, isMakerRunning, liesInMemory, remove
 import { assertNotSymlinkIfExists } from './backup-archive.ts';
 import { processOfStage, stageFolderName } from './backup-content.ts';
 
+/** What is being done now, and how many bytes of how many are done where that is known. With `of` it is so many of something else. */
+export type BackupProgress = (step: string, done?: number, all?: number, of?: 'messages') => void;
+
 const UNFINISHED_FILE = /^unfinished-backup-(\d+)-[0-9a-f]+\.gvbackup$/;
 
 /** What this process is working with now. Everything else that has its number is left from a former one. */

@@ -6,6 +6,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import type { ClientRuntimeState, EnvironmentPoolRecord } from '@goodvibes/client-runtime';
+import { KeyName } from '../components/KeyName.tsx';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
 import { hasSettings, type Rights } from '../lib/rights.ts';
 import { MOD_KEY } from '../lib/shortcut-registry.ts';
@@ -67,7 +68,7 @@ export function AppAccountMenu(props: AppAccountMenuProps) {
         }}
       >
         <span className="gv-row"><Settings size={14} /> Settings</span>
-        <kbd className="gv-kbd">{MOD_KEY} ,</kbd>
+        <KeyName>{`${MOD_KEY} ,`}</KeyName>
       </button>
       {hasSettings(rights, 'remote') && (
         <button
@@ -92,7 +93,7 @@ export function AppAccountMenu(props: AppAccountMenuProps) {
         }}
       >
         <span className="gv-row"><Keyboard size={14} /> Keyboard shortcuts</span>
-        <kbd className="gv-kbd">?</kbd>
+        <KeyName>?</KeyName>
       </button>
 
       <div className="gv-account-menu-divider" />

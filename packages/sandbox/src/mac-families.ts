@@ -18,6 +18,12 @@ export function runningIn(id: string, known: readonly number[] = []): readonly n
   return still.length > 0 ? still : ownOnMac().filter(isIn);
 }
 
+/**
+ * What runs in any sandbox of the GoodVibes with this `serviceName`. The rules for a command allow it nothing but some names, and this is
+ * one of them. The rules for GoodVibes' own Git allow everything but this name.
+ */
+export const runningFrom = (service: string): readonly number[] => ownOnMac().filter((pid) => mayLookFor(pid) !== mayLookFor(pid, sandboxNameOf(service)));
+
 /** By the id of a program, the numbers of all that has been seen of it. They stay known when a process has ended. */
 const families = new Map<string, Set<bigint>>();
 /** Those whose sandbox was recognised. Whatever they start is in it. */

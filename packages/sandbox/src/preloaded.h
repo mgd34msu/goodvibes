@@ -9,7 +9,8 @@
  *     -Wl,--build-id=none -Wl,-Bsymbolic -Wl,-z,noexecstack -Wl,-s -o git-steps-x64.so git-steps.c
  *
  * where `-Bsymbolic` keeps a library that calls its own `open` from calling the one of a program instead. And the same with
- * `--target=aarch64-linux-gnu -mno-outline-atomics` and `-o git-steps-arm64.so`.
+ * `--target=aarch64-linux-gnu -mno-outline-atomics` and `-o git-steps-arm64.so`. The two of `git-steps.c`, which are programs as
+ * well, need `-Wl,-e,start` before the `-o`.
  */
 typedef unsigned long size;
 
@@ -129,12 +130,9 @@ static inline int is_on(const char *all, const char *name, char *to, const char 
 /* The path of this library, from the environment. */
 static const char *own;
 
-/*
- * Takes the variable that `start` begins with out of the environment, and this library too. Not every C library has set
- * `environ` before anything of the program runs, and not every one gives the third value then.
- */
-static inline void take_out(char **given, const char *start, const char **into) {
-  char **from = environ ? environ : given, **to = from;
+/* Takes the variable that `start` begins with out of these, and this library too. */
+static inline void take_out_of(char **from, const char *start, const char **into) {
+  char **to = from;
   for (; *from; from++) {
     char *value;
     if ((value = after(*from, start))) { *into = value; continue; }
@@ -149,3 +147,9 @@ static inline void take_out(char **given, const char *start, const char **into) 
   }
   *to = 0;
 }
+
+/*
+ * The same for the environment of this program. Not every C library has set `environ` before anything of the program runs, and
+ * not every one gives the third value then.
+ */
+static inline void take_out(char **given, const char *start, const char **into) { take_out_of(environ ? environ : given, start, into); }

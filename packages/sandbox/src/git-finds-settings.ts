@@ -1,7 +1,8 @@
 import { accessSync, constants, existsSync, readdirSync, utimesSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { closedGitSettings, folderWith, hashOf, inBytes, keptIn, quoted, systemHooksPath } from './git-identity.ts';
+import { closedGitSettings, hashOf, inBytes, keptIn, quoted, systemHooksPath } from './git-identity.ts';
+import { folderWith } from './kept-folders.ts';
 import { hasSeparateSettings, hooksPathOf, settledStamp, type Submodule } from './worktree-git.ts';
 
 /**

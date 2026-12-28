@@ -20,6 +20,7 @@ import {
   describeLeftAlone,
   elsewhereLine,
   fleetNodeStatus,
+  isNotInstalled,
   nameOfProgram,
   stateWords,
   type ClientRuntimeState,
@@ -27,8 +28,10 @@ import {
   type ProgramRpcCall,
   type RestoreAnswer,
 } from '@goodvibes/client-runtime';
-import { agentsInOrder, controlAgent, endedAgents, isOnlyWatched, listedAgents, newAgentRequest, tellAgent } from '@goodvibes/client-runtime/agents-at-work';
-import { DRIVER_IDS, firstChars, isAtWork, isBranchName, mayCall, shortTitle, toBranchName, type DriverId, type FleetNodeRecord, type StageResult } from '@goodvibes/contracts';
+import {
+  agentsInOrder, controlAgent, endedAgents, isOnlyWatched, isPlaced, listedAgents, startAgent, tellAgent, type NewAgent,
+} from '@goodvibes/client-runtime/agents-at-work';
+import { firstChars, isAtWork, isBranchName, mayCall, shortTitle, toBranchName, type DriverId, type FleetNodeRecord, type StageResult } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { resolveClientAuthToken } from '../lib/auth-token.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
@@ -56,6 +59,7 @@ import { usePlaceState } from '../lib/page-place.ts';
 import { hasInspectorTab, mayDoEverything } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
+import { useDevServers } from '../lib/use-dev-servers.ts';
 import { useNearPreview } from '../lib/use-near-preview.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
@@ -69,6 +73,7 @@ import { McpServerPages } from './McpServerPages.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { PreviewFromElsewhere } from './PreviewFromElsewhere.tsx';
 import { FramedPreview } from './PreviewPage.tsx';
+import { ProgramChoice } from './ProgramChoice.tsx';
 import { RemoveWorktreeDialog, type WorktreeToRemove } from './RemoveWorktreeDialog.tsx';
 import { Tab } from './Tab.tsx';
 import type { PluginPanelDangerRequest } from './PluginPanelRenderer.tsx';
@@ -198,6 +203,11 @@ export function InspectorPanels(props: {
   const [delegateRequiredCaps, setDelegateRequiredCaps] = useState('');
   const [delegateFallbackLocal, setDelegateFallbackLocal] = usePlaceState('typed.fleet.mayRunHere', true);
   const otherMachines = useOtherMachines(client, state.connection === 'connected', state.listChanges?.machines, activeTab === 'fleet');
+  const newAgent: NewAgent = {
+    title: delegateTitle, task: delegatePrompt, driverId: delegateDriver,
+    machineId: delegateTargetNodeId, needs: delegateRequiredCaps, canRunHere: delegateFallbackLocal,
+  };
+  const isNewAgentPlaced = otherMachines.machines.length > 0 && isPlaced(newAgent);
   const [spawningDelegate, setSpawningDelegate] = useState(false);
   const spawningDelegateRef = useRef(false);
   const [confirmStopFleetNode, setConfirmStopFleetNode] = useState<{ readonly nodeId: string; readonly label: string } | null>(null);
@@ -240,8 +250,6 @@ export function InspectorPanels(props: {
   const [confirmKillPty, setConfirmKillPty] = useState<{ readonly ptyId: string; readonly label: string } | null>(null);
 
   // Live Preview state
-  const [look, setLook] = useState<'running' | 'done' | 'failed'>('running');
-  const lookRef = useRef(0);
   const [selectedPreviewUrl, setSelectedPreviewUrl] = usePlaceState('preview.server', '');
   const [previewNonce, setPreviewNonce] = useState(0);
   const [shownPreviewAddress, setShownPreviewAddress] = useState<string>();
@@ -464,22 +472,7 @@ export function InspectorPanels(props: {
     };
   }, [activeTab, activeCwd, isConnected, client]);
 
-  /** Looks for dev servers. Those found come with the state. */
-  const lookForServers = useCallback(async (from: Pick<GoodVibesClient, 'call'>): Promise<void> => {
-    const isLast = ++lookRef.current;
-    setLook('running');
-    let ended: typeof look = 'failed';
-    try {
-      await from.call('preview.scan', {});
-      ended = 'done';
-    } finally {
-      if (isLast === lookRef.current) setLook(ended);
-    }
-  }, []);
-  useEffect(() => {
-    // Opening the page doesn't ask for a passkey, the page says then that it hasn't looked. "Look Again" asks for it.
-    if (activeTab === 'preview' && state.connection === 'connected') void lookForServers(unwrapStepUpRawClient(client)).catch(() => {});
-  }, [activeTab, client, lookForServers, state.connection]);
+  const devServers = useDevServers({ client, known: state.previews, chosenUrl: selectedPreviewUrl, isShown: activeTab === 'preview', isConnected });
 
   const pluginPanels = usePluginPanels({
     client,
@@ -689,8 +682,7 @@ export function InspectorPanels(props: {
       });
   };
   const checkpoints = activeSessionId ? (state.checkpointsBySession[activeSessionId] ?? []) : [];
-  const safePreviews = state.previews.filter((p) => /^https?:\/\//i.test(p.url));
-  const currentPreview = safePreviews.find((p) => p.url === selectedPreviewUrl) ?? safePreviews[0];
+  const currentPreview = devServers.current;
   const currentPreviewTarget = currentPreview ? extractPreviewTargetPort(currentPreview.url) : null;
   const isNearPreview = useNearPreview(client, activeTab === 'preview' && currentPreview !== undefined, state.connection === 'connected');
   const resolvedPreview = currentPreview && isNearPreview !== undefined ? resolvePreviewTunnelUrl(client, currentPreview.url, isNearPreview) : null;
@@ -1005,7 +997,7 @@ export function InspectorPanels(props: {
                     value={delegateRequiredCaps}
                     onChange={(e) => setDelegateRequiredCaps(e.target.value)}
                   />
-                  {(delegateTargetNodeId || delegateRequiredCaps.trim()) && (
+                  {isNewAgentPlaced && !isNotInstalled(state.drivers, delegateDriver) && (
                     <label className="gv-check-label" style={{ fontSize: 11 }}>
                       <input
                         type="checkbox"
@@ -1019,14 +1011,15 @@ export function InspectorPanels(props: {
                 </div>
               )}
               <div className="gv-row-between">
-                <select
-                  className="gv-select"
-                  aria-label="Program of the new agent"
+                <ProgramChoice
+                  label="Program of the new agent"
+                  client={client}
+                  programs={state.drivers}
+                  startsHere={!isNewAgentPlaced}
+                  mayWorkElsewhere={isNewAgentPlaced}
                   value={delegateDriver}
-                  onChange={(e) => setDelegateDriver(e.target.value as DriverId)}
-                >
-                  {DRIVER_IDS.map((id) => <option key={id} value={id}>{nameOfProgram(id)}</option>)}
-                </select>
+                  onChange={setDelegateDriver}
+                />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -1039,14 +1032,9 @@ export function InspectorPanels(props: {
                     setSpawningDelegate(true);
                     const emptied = emptiedSince();
                     try {
-                      const { whyHere } = await reqClient.call<{ whyHere?: string }>('delegate.spawn', newAgentRequest({
-                        title: delegateTitle,
-                        task: delegatePrompt,
-                        driverId: delegateDriver,
-                        machineId: delegateTargetNodeId,
-                        needs: delegateRequiredCaps,
-                        canRunHere: delegateFallbackLocal,
-                      }, { projectId: activeProjectId, sessionId: activeSessionId }, otherMachines.machines.length > 0));
+                      const whyHere = await startAgent(
+                        reqClient, newAgent, { projectId: activeProjectId, sessionId: activeSessionId }, otherMachines.machines.length > 0,
+                      );
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setDelegateTitle(emptied(delegateTitle));
                       setDelegatePrompt(emptied(delegatePrompt));
@@ -1389,7 +1377,7 @@ export function InspectorPanels(props: {
                   onClick={() => {
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
-                    void lookForServers(reqClient).catch((e: unknown) => {
+                    void devServers.lookAgain().catch((e: unknown) => {
                       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(e);
                     });
                   }}
@@ -1399,12 +1387,12 @@ export function InspectorPanels(props: {
               </div>
             </div>
 
-            {safePreviews.length === 0 ? (
+            {!devServers.servers?.length ? (
               <div className="gv-card gv-muted">
-                {state.connection !== 'connected' ? 'Not connected. Dev servers are shown as soon as the connection is there.'
-                  : look === 'running' ? 'Looking for dev servers…'
-                    : look === 'failed' ? 'GoodVibes hasn’t looked for dev servers. Press “Look Again”.'
-                      : 'No dev server runs at the moment. Start one, then press “Look Again”.'}
+                {!isConnected ? 'Not connected. Dev servers are shown as soon as the connection is there.'
+                  : devServers.isFailed ? 'GoodVibes couldn’t look for dev servers. It tries again by itself.'
+                    : devServers.servers === undefined ? 'Looking for dev servers…'
+                      : 'No dev server runs at the moment. One that starts is shown here by itself.'}
               </div>
             ) : (
               <>
@@ -1417,11 +1405,12 @@ export function InspectorPanels(props: {
                     value={currentPreview?.url ?? ''}
                     onChange={(e) => {
                       setSelectedPreviewUrl(e.target.value);
+                      devServers.choose(e.target.value);
                       if (tunnelHandleRef.current) closePreviewTunnel();
                     }}
                   >
-                    {safePreviews.map((p) => (
-                      <option key={p.id} value={p.url}>{p.title} ({p.url})</option>
+                    {devServers.servers.map((p) => (
+                      <option key={p.id} value={p.url}>{p.title}{p.alive ? '' : ', not running'} ({p.url})</option>
                     ))}
                   </select>
                   {currentPreview && currentPreviewTarget && resolvedPreview?.mode === 'direct' && (
@@ -1445,7 +1434,10 @@ export function InspectorPanels(props: {
                     className="gv-icon-btn"
                     title="Load the page again"
                     aria-label="Load the page again"
-                    onClick={() => setPreviewNonce((n) => n + 1)}
+                    onClick={() => {
+                      devServers.leavePage();
+                      setPreviewNonce((n) => n + 1);
+                    }}
                   >
                     <RefreshCw size={14} />
                   </button>
@@ -1532,10 +1524,15 @@ export function InspectorPanels(props: {
                     )}
                   </div>
                 )}
-                {currentPreview && !resolvedPreview && (
+                {currentPreview?.alive === false && (
+                  <div className="gv-card gv-muted" role="status">
+                    {devServers.hasPage ? 'This dev server has ended. Its last page is still shown.' : 'This dev server isn’t running. Its page opens here once it runs.'}
+                  </div>
+                )}
+                {devServers.hasPage && !resolvedPreview && (
                   <div className="gv-card gv-muted" role="status">{isConnected ? 'Opening the preview…' : 'The preview opens as soon as the connection is there.'}</div>
                 )}
-                {currentPreview && resolvedPreview && (
+                {currentPreview && devServers.hasPage && resolvedPreview && (
                   resolvedPreview.mode !== 'direct' ? (
                     <PreviewFromElsewhere
                       key={`${resolvedPreview.mode} ${resolvedPreview.url}`}

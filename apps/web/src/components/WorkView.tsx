@@ -36,6 +36,7 @@ import { ContractTasks, type TaskChange } from './ContractTasks.tsx';
 import { DeletedPaths } from './DeletedPaths.tsx';
 import { ListParts } from './ListParts.tsx';
 import { OutboxList } from './OutboxList.tsx';
+import { ProgramChoice } from './ProgramChoice.tsx';
 import { Tab } from './Tab.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
@@ -591,21 +592,21 @@ export function WorkView(props: {
                       {CANDIDATE_COUNTS.map((count) => <option key={count} value={count}>{count} attempts</option>)}
                     </select>
                     {Array.from({ length: bestOfCount }, (_, idx) => (
-                      <select
+                      <ProgramChoice
                         key={idx}
-                        aria-label={`Program for attempt ${idx + 1}`}
-                        className="gv-select"
+                        label={`Program for attempt ${idx + 1}`}
+                        client={client}
+                        programs={state.drivers}
+                        ids={CANDIDATE_DRIVERS}
+                        startsHere
+                        prefix={`${idx + 1}: `}
                         value={bestOfDrivers[idx] ?? 'native'}
-                        onChange={(e) => {
+                        onChange={(driver) => {
                           const next = [...bestOfDrivers];
-                          next[idx] = CANDIDATE_DRIVERS.find((driver) => driver === e.target.value) ?? 'native';
+                          next[idx] = driver;
                           setBestOfDrivers(next);
                         }}
-                      >
-                        {CANDIDATE_DRIVERS.map((drv) => (
-                          <option key={drv} value={drv}>{idx + 1}: {nameOfProgram(drv)}</option>
-                        ))}
-                      </select>
+                      />
                     ))}
                     <button
                       type="button"

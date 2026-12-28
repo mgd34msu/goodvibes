@@ -1,7 +1,7 @@
 /** Rooms: one conversation that several agents are asked from, each with its name. */
 import { useEffect, useState } from 'react';
 import { MessageSquare, Plus, Users } from 'lucide-react';
-import { nameOfProgram, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
+import { isNotInstalled, nameOfProgram, type ClientRuntimeState, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import {
   ABOUT_ROOMS,
   addAgentTo,
@@ -22,7 +22,7 @@ import {
   writeInRoom,
   type RoomPage,
 } from '@goodvibes/client-runtime/rooms';
-import { DRIVER_IDS, type DriverId, type ProjectRecord, type RoomRecord } from '@goodvibes/contracts';
+import type { DriverId, ProjectRecord, RoomRecord } from '@goodvibes/contracts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { isRead, useListReading, useReadings, type WhyRead } from '../lib/readings.ts';
@@ -31,6 +31,7 @@ import type { Notify } from '../lib/use-client-calls.ts';
 import { Field } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
+import { ProgramChoice } from './ProgramChoice.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { Tab } from './Tab.tsx';
 
@@ -42,6 +43,7 @@ interface RoomsProps {
   /** Counts up with everything that happens in a room. */
   readonly changes: number | undefined;
   readonly projects: readonly ProjectRecord[];
+  readonly drivers: ClientRuntimeState['drivers'];
   /** The project of the open chat. The agents of a new room work there. */
   readonly projectId: string | undefined;
   readonly onSelectSession?: ((sessionId: string) => void) | undefined;
@@ -131,7 +133,7 @@ export function Rooms(props: RoomsProps) {
   );
 }
 
-function Room({ client, call, isConnected, changes, projects, onSelectSession, onNotify, roomId }: RoomsProps & { readonly roomId: string }) {
+function Room({ client, call, isConnected, changes, projects, drivers, onSelectSession, onNotify, roomId }: RoomsProps & { readonly roomId: string }) {
   const [page, setPage] = useState<RoomPage>();
   const [text, setText] = useState('');
   const [newAgent, setNewAgent] = usePlaceState<DriverId | undefined>(`typed.rooms.agent ${roomId}`, undefined);
@@ -153,7 +155,7 @@ function Room({ client, call, isConnected, changes, projects, onSelectSession, o
   const { room, agentChats = {}, messages = [], hasOlder = false } = page ?? {};
   const agents = room ? agentsIn(room) : [];
   const programs = room ? programsToAdd(room) : [];
-  const program = programs.find((id) => id === newAgent) ?? programs[0];
+  const program = programs.find((id) => id === newAgent) ?? programs.find((id) => !isNotInstalled(drivers, id)) ?? programs[0];
   const worksIn = agentsWorkIn(projects, room?.projectId);
 
   const change = (run: () => Promise<string> | ReturnType<typeof writeInRoom>): Promise<boolean> => act(async () => {
@@ -198,9 +200,7 @@ function Room({ client, call, isConnected, changes, projects, onSelectSession, o
           })}
           {program !== undefined && (
             <div className="gv-row-wrap">
-              <select className="gv-select" aria-label="Agent to add to this room" value={program} onChange={(event) => setNewAgent(DRIVER_IDS.find((id) => id === event.target.value))}>
-                {programs.map((id) => <option key={id} value={id}>{nameOfProgram(id)}</option>)}
-              </select>
+              <ProgramChoice label="Agent to add to this room" client={client} programs={drivers} ids={programs} value={program} onChange={setNewAgent} />
               <button
                 type="button"
                 className="gv-btn"

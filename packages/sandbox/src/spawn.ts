@@ -32,6 +32,7 @@ import type { ForGit } from './git-box.ts';
 import { listenForPushes } from './git-pushes.ts';
 import type { GitPush } from './git-reports.ts';
 import { openGitServers, type GitServers, type GitServersFor } from './git-servers.ts';
+import { isEnding } from './let-finish.ts';
 import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
 import { startExpendable, watchMemory } from './memory-shortage.ts';
@@ -39,7 +40,7 @@ import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace
 import { Progress, STUCK_AFTER_MS } from './progress.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { removeIfPossible } from './rights.ts';
-import { temporaryPath } from './session-folder.ts';
+import { removeWithContents, temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
 import { hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
 import { QuestionToGit, withAnswers } from './worktree-git.ts';
@@ -395,6 +396,13 @@ export async function readStreamBounded(
   return { text: new TextDecoder().decode(combined), truncated };
 }
 
+/** Deletes the temporary folder of a program that has ended, which can have left thousands of files in it: everything else goes on. */
+export async function removeTemporary(folder: string): Promise<void> {
+  // Then nothing else has to go on, and nothing would finish it any more.
+  if (isEnding()) removeIfPossible(folder);
+  else await removeWithContents(folder).catch(() => {});
+}
+
 const startEarlySandbox = (cmd: readonly string[]): EarlyProcess =>
   startExpendable(() => Bun.spawn([...cmd], { cwd: '/', env: {}, stdio: ['pipe', 'pipe', 'pipe'], detached: true }));
 
@@ -614,7 +622,7 @@ export async function runContained(
     servers?.end();
     callOffLimit?.();
     if (onAbort) options.signal?.removeEventListener('abort', onAbort);
-    if (madeTmpDir) removeIfPossible(madeTmpDir);
+    if (madeTmpDir) await removeTemporary(madeTmpDir);
   }
 }
 
@@ -901,7 +909,7 @@ export function spawnContainedProcess(
       exitedContainedProcesses.add(handle);
       hasFinished(mark);
       for (const note of release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
-      if (madeTmpDir) removeIfPossible(madeTmpDir);
+      return madeTmpDir && removeTemporary(madeTmpDir);
     });
 
     handle = {

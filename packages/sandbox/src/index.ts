@@ -297,6 +297,7 @@ export {
   launchDetachedCommand,
   readPieces,
   readStreamBounded,
+  removeTemporary,
   detectWhatConfines,
   isSandboxBeingTried,
   runContained,

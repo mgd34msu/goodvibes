@@ -23,7 +23,7 @@ import {
   type PluginTrustTier,
   resolveCapabilityManifest,
 } from './trust.ts';
-import { finishSwaps, swapNames } from './bundle-swap.ts';
+import { finishSwaps, keptName, swapNames } from './bundle-swap.ts';
 import type { PinnedBundleSource } from './signed-catalog.ts';
 export {
   computeEd25519SpkiFingerprint,
@@ -577,6 +577,8 @@ function ensureConfinedRealDirectory(
   return { abs, real };
 }
 
+const trustFileBeside = (ecosystemDir: string): string => join(dirname(resolve(ecosystemDir)), 'plugin-trust.json');
+
 export function installVerifiedBundle(params: {
   readonly unpacked: UnpackedBundle;
   readonly source: PinnedBundleSource;
@@ -594,7 +596,11 @@ export function installVerifiedBundle(params: {
   const bundlesRoot = bundlesRootDir.abs;
   const installDir = join(bundlesRoot, `${m.kind}-${m.id}`);
   finishSwaps(ecosystemRoot.abs);
-  const names = swapNames(`${m.kind}-${m.id}`);
+  // When the one in place ran last, it runs again if this one doesn't start. One that is kept already is that one.
+  const keptDir = join(bundlesRoot, keptName(`${m.kind}-${m.id}`));
+  const trust = new PluginTrustStore(trustFileBeside(ecosystemRoot.abs)).getTrust(m.id, m.kind);
+  const isKept = trust?.ranLast !== undefined && trust.ranLast.contentDigest === trust.contentDigest && !existsSync(keptDir);
+  const names = swapNames(`${m.kind}-${m.id}`, isKept);
   const stageDir = join(bundlesRoot, names.stage);
   const backupDir = join(bundlesRoot, names.before);
 
@@ -704,7 +710,8 @@ export function installVerifiedBundle(params: {
       throw swapErr;
     }
     if (hadExisting && existsSync(backupDir)) {
-      removeTreeSync(backupDir);
+      if (isKept) renameSync(backupDir, keptDir);
+      else removeTreeSync(backupDir);
     }
     return receipt;
   } catch (err) {
@@ -842,9 +849,8 @@ export function uninstallBundle(
   if (explicitTrustStore) {
     explicitTrustStore.revoke(match.id, match.kind);
   } else {
-    const resolvedEco = resolve(ecosystemDir);
-    if (basename(resolvedEco) === 'ecosystem') {
-      const siblingTrustPath = join(dirname(resolvedEco), 'plugin-trust.json');
+    if (basename(resolve(ecosystemDir)) === 'ecosystem') {
+      const siblingTrustPath = trustFileBeside(ecosystemDir);
       try {
         const trustLst = lstatSync(siblingTrustPath);
         if (!trustLst.isSymbolicLink() && trustLst.isFile()) {
@@ -891,6 +897,7 @@ export function uninstallBundle(
     }
   }
   if (removed) removeTreeSync(removed);
+  removeTreeSync(join(bundlesRoot, keptName(`${match.kind}-${match.id}`)));
   return true;
 }
 

@@ -20,6 +20,7 @@ import {
 } from './host-dispatch.ts';
 import {
   endPlugin,
+  forgetPlugin,
   performPluginReload,
   performUnloadPlugin,
   unregisterActiveSynchronously,
@@ -103,7 +104,7 @@ export class PluginRuntimeHost {
   private readonly beside: PluginHostLifecycleContext['beside'] = new Map();
   private readonly replacing = new Map<string, readonly string[]>();
   private readonly saving = new Map<ActivePluginRecord, Promise<void>>();
-  private readonly ranLast = new Map<string, ActivePluginRecord>();
+  private readonly ranLast: PluginHostLifecycleContext['ranLast'] = new Map();
   private readonly valuesInMemory = new ValuesInMemory();
   private readonly hostEventListeners = new Map<string, Set<PluginHostEventListener>>();
   private readonly eventDepthStore = new AsyncLocalStorage<number>();
@@ -259,6 +260,7 @@ export class PluginRuntimeHost {
       return;
     }
     this.activePlugins.delete(pluginId);
+    forgetPlugin(this.internalCtx, pluginId);
     unregisterActiveSynchronously(this.internalCtx, active, reason);
     this.statuses.set(
       pluginId,
@@ -371,7 +373,7 @@ export class PluginRuntimeHost {
       if (id !== undefined && !isNamed(key, id)) continue;
       for (const again of this.comingBack) again.delete(key);
       const pluginId = pluginIdOf(key);
-      if (pluginId !== undefined) this.ranLast.delete(pluginId);
+      if (pluginId !== undefined) forgetPlugin(this.internalCtx, pluginId);
       // One that is blocked doesn't run, and says why.
       if (state === 'quarantined' || state === 'disabled') continue;
       this.unwanted.add(key);

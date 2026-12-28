@@ -928,6 +928,22 @@ export interface PluginTrustRecord {
   readonly operatorConfirmed?: boolean | undefined;
   readonly boundDir?: string | undefined;
   readonly contentDigest?: string | undefined;
+  /** Not there when its trust was taken away, or when it was stopped or broke down by itself. */
+  readonly ranLast?: RanLastTrust | undefined;
+}
+
+/** The version that ran last, and what it could do. `ran-last.ts` keeps its files when another one is installed over it. */
+export interface RanLastTrust {
+  readonly tier: 'limited' | 'trusted';
+  readonly contentDigest: string;
+}
+
+function ranLastIn(value: unknown): RanLastTrust | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const { tier, contentDigest } = value as Record<string, unknown>;
+  return (tier === 'limited' || tier === 'trusted') && typeof contentDigest === 'string' && SHA256_DIGEST_RE.test(contentDigest)
+    ? { tier, contentDigest }
+    : undefined;
 }
 
 export interface ResolvedPluginTrust {
@@ -961,6 +977,15 @@ export function resolveEffectiveRuntimeTrustTier(
 interface TrustFileShape {
   readonly version: 1;
   readonly plugins: Record<string, PluginTrustRecord>;
+}
+
+/** The record of one with its key. An older one can be there without its kind. */
+function recordIn({ plugins }: TrustFileShape, id: string, kind: string | undefined): readonly [string, PluginTrustRecord] | undefined {
+  for (const key of [trustRecordKey(id, kind), id]) {
+    const record = Object.hasOwn(plugins, key) ? plugins[key] : undefined;
+    if (record && (key !== id || !kind || !legacyRecordBelongsToOtherKind(record, kind, id))) return [key, record];
+  }
+  return undefined;
 }
 
 /**
@@ -1011,6 +1036,7 @@ export class PluginTrustStore {
             if (sigFp !== undefined && (typeof sigFp !== 'string' || sigFp.trim().length === 0)) continue;
             const sigAlg = rec['signatureAlgorithm'];
             if (sigAlg !== undefined && sigAlg !== 'ed25519-v1') continue;
+            const ranLast = ranLastIn(rec['ranLast']);
 
             cleanPlugins[k] = {
               pluginName,
@@ -1024,6 +1050,7 @@ export class PluginTrustStore {
               ...(operatorConfirmed !== undefined ? { operatorConfirmed } : {}),
               ...(boundDir !== undefined ? { boundDir } : {}),
               ...(contentDigest !== undefined ? { contentDigest } : {}),
+              ...(ranLast ? { ranLast } : {}),
             };
           }
           return { version: 1, plugins: cleanPlugins };
@@ -1164,6 +1191,7 @@ export class PluginTrustStore {
     if (!storageKey || FORBIDDEN_PROTO_KEYS.has(storageKey)) {
       throw new Error(`Invalid plugin name: "${pluginName}"`);
     }
+    const ranLast = tier === 'untrusted' ? undefined : recordIn(data, split.id, effectiveKind)?.[1].ranLast;
     const record: PluginTrustRecord = {
       pluginName: split.id,
       ...(effectiveKind ? { kind: effectiveKind } : {}),
@@ -1175,6 +1203,7 @@ export class PluginTrustStore {
       ...(opts?.operatorConfirmed !== undefined ? { operatorConfirmed: opts.operatorConfirmed } : {}),
       ...(boundDir !== undefined ? { boundDir } : {}),
       ...(contentDigest !== undefined ? { contentDigest } : {}),
+      ...(ranLast ? { ranLast } : {}),
     };
     data.plugins[storageKey] = record;
     // Migrate/remove any legacy bare key belonging to this same kind so stale higher-tier
@@ -1193,19 +1222,7 @@ export class PluginTrustStore {
     const data = this.load();
     const split = splitQualifiedTrustName(pluginName);
     const effectiveKind = kind?.trim() || split.kind;
-    if (effectiveKind) {
-      const qualified = trustRecordKey(split.id, effectiveKind);
-      if (Object.hasOwn(data.plugins, qualified)) {
-        return data.plugins[qualified];
-      }
-      if (Object.hasOwn(data.plugins, split.id)) {
-        const legacy = data.plugins[split.id]!;
-        if (!legacyRecordBelongsToOtherKind(legacy, effectiveKind, split.id)) {
-          return legacy;
-        }
-      }
-      return undefined;
-    }
+    if (effectiveKind) return recordIn(data, split.id, effectiveKind)?.[1];
     const candidates = KNOWN_BUNDLE_TRUST_KINDS
       .map((k) => ({ kind: k, key: trustRecordKey(pluginName, k) }))
       .filter((entry) => Object.hasOwn(data.plugins, entry.key));
@@ -1217,6 +1234,17 @@ export class PluginTrustStore {
       return bare;
     }
     return candidates.length === 1 ? data.plugins[candidates[0]!.key] : undefined;
+  }
+
+  /** Notes which version runs, or with `undefined` that none is to run again when a newer one doesn't start. */
+  noteRan(id: string, kind: string, ranLast: RanLastTrust | undefined): void {
+    const data = this.load();
+    const [key, record] = recordIn(data, id, kind) ?? [];
+    if (key === undefined || !record) return;
+    if (record.ranLast?.tier === ranLast?.tier && record.ranLast?.contentDigest === ranLast?.contentDigest) return;
+    const { ranLast: _, ...others } = record;
+    data.plugins[key] = { ...others, ...(ranLast ? { ranLast } : {}) };
+    this.save(data);
   }
 
   revoke(pluginName: string, kind?: string): boolean {

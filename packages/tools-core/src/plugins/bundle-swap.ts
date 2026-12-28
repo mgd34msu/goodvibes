@@ -10,16 +10,19 @@ import { isLeftBehind, removeTreeSync } from '@goodvibes/sandbox';
 export interface SwapNames {
   /** The new folder, until it is whole. */
   readonly stage: string;
-  /** The folder before, until all of the new one is in its place. */
+  /** The folder before, until all of the new one is in its place. One that is kept has the name of `keptName` in front. */
   readonly before: string;
   /** The new receipt. It is written when the new folder is whole, and has this name until that is in its place. */
   readonly receipt: string;
 }
 
+/** The folder with the files of the version that ran last, until a newer one has started (`ran-last.ts`). */
+export const keptName = (plugin: string): string => `.ran-last-${plugin}`;
+
 /** What an installation calls its folders and its file. The plugin has its kind in front of its name. */
-export function swapNames(plugin: string): SwapNames {
+export function swapNames(plugin: string, isKept = false): SwapNames {
   const mark = `.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
-  return { stage: `.staging-${plugin}${mark}`, before: `.backup-${plugin}${mark}`, receipt: `${plugin}.json${mark}` };
+  return { stage: `.staging-${plugin}${mark}`, before: `${isKept ? keptName(plugin) : `.backup-${plugin}`}${mark}`, receipt: `${plugin}.json${mark}` };
 }
 
 /** Each of what is in a folder. One that can't be put right is tried again the next time. */
@@ -56,11 +59,20 @@ export function finishSwaps(ecosystemDir: string): void {
     else rmSync(left, { force: true });
   });
   forEachIn(bundles, (name) => {
+    const left = join(bundles, name);
     // The same versions named no process.
-    const [, kind, plugin, mark] = /^\.(staging|backup)-(.+?)(\.tmp\.\d+\.[0-9a-f]{12}|-[0-9a-f]{8}-[0-9a-f]{3})$/.exec(name) ?? [];
-    if (!plugin || (mark?.startsWith('.tmp.') && !isLeftBehind(join(bundles, name)))) return;
-    const isMissing = !existsSync(join(bundles, plugin)) && existsSync(join(receipts, `${plugin}.json`));
-    if (kind === 'backup' && isMissing) renameSync(join(bundles, name), join(bundles, plugin));
-    else removeTreeSync(join(bundles, name));
+    const [, kind, plugin, mark] = /^\.(staging|backup)-(.+?)(\.tmp\.\d+\.[0-9a-f]{12}|-[0-9a-f]{8}-[0-9a-f]{3})$/.exec(name)
+      ?? /^\.(ran-last)-(.+?)(\.tmp\.\d+\.[0-9a-f]{12})?$/.exec(name) ?? [];
+    if (!plugin || (mark?.startsWith('.tmp.') && !isLeftBehind(left))) return;
+    const isInstalled = existsSync(join(receipts, `${plugin}.json`));
+    if (kind !== 'staging' && mark && isInstalled && !existsSync(join(bundles, plugin))) {
+      renameSync(left, join(bundles, plugin));
+    } else if (kind === 'ran-last' && isInstalled) {
+      if (!mark) return;
+      if (existsSync(join(bundles, keptName(plugin)))) removeTreeSync(left);
+      else renameSync(left, join(bundles, keptName(plugin)));
+    } else {
+      removeTreeSync(left);
+    }
   });
 }

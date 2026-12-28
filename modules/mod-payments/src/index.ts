@@ -53,6 +53,9 @@ export interface TokenizedPaymentProfile {
   readonly createdAt: number;
 }
 
+/** A shop is the same one with and without it. */
+const withoutWww = (host: string): string => (host.startsWith('www.') && registrableDomain(host.slice(4)) ? host.slice(4) : host);
+
 /**
  * Payment containment store:
  * - Strictly refuses to store raw PANs (13-19 digit card numbers) or CVV/CVC codes in SQLite.
@@ -552,21 +555,35 @@ export class PaymentVaultStore {
     }));
   }
 
-  /** The user's rule for a shop with this card, the one with the highest amount when there are several. Goes by the shop's domain only, never by the name it gives itself. */
+  /**
+   * The user's rule for a shop with this card. The rule for its own address counts, with or without `www.`, then that of
+   * the nearest `*.` around it, and the highest amount of several for the same address. A rule for an address above it
+   * counts when it is lower. Goes by the shop's domain only, never by the name it gives itself.
+   */
   shopRule(merchantDomain: string, profileId: string): StandingMerchantRule | null {
-    const host = extractCanonicalHostname(merchantDomain);
-    if (!host || !registrableDomain(host)) return null;
-    let found: StandingMerchantRule | null = null;
+    const canonical = extractCanonicalHostname(merchantDomain);
+    if (!canonical || !registrableDomain(canonical)) return null;
+    const host = withoutWww(canonical);
+    let own: { readonly rule: StandingMerchantRule; readonly nearness: number } | undefined;
+    let above: StandingMerchantRule | undefined;
     for (const rule of this.listStandingRules()) {
       if (rule.profileId !== profileId) continue;
       if (!Number.isFinite(rule.maxAmountUsd) || rule.maxAmountUsd <= 0) continue;
       const pattern = rule.merchantPattern.trim().toLowerCase().replace(/\.$/, '');
-      const domain = pattern.startsWith('*.') ? pattern.slice(2) : pattern;
+      const isForAll = pattern.startsWith('*.');
+      const domain = isForAll ? pattern.slice(2) : withoutWww(pattern);
       if (!domain || !registrableDomain(domain)) continue;
-      const covers = host === domain || (pattern !== domain && host.endsWith(`.${domain}`));
-      if (covers && (!found || rule.maxAmountUsd > found.maxAmountUsd)) found = rule;
+      const isBelow = canonical.endsWith(`.${domain}`);
+      if (isForAll ? isBelow || canonical === domain : host === domain) {
+        const nearness = isForAll ? domain.length : Number.POSITIVE_INFINITY;
+        const isNearer = !own || nearness > own.nearness || (nearness === own.nearness && rule.maxAmountUsd > own.rule.maxAmountUsd);
+        if (isNearer) own = { rule, nearness };
+      } else if (isBelow && (!above || rule.maxAmountUsd < above.maxAmountUsd)) {
+        above = rule;
+      }
     }
-    return found;
+    if (own && (!above || own.rule.maxAmountUsd <= above.maxAmountUsd)) return own.rule;
+    return above ?? null;
   }
 
   deleteProfile(id: string): boolean {

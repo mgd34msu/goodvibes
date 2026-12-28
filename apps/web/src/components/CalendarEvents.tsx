@@ -1,9 +1,9 @@
 /** The calendar by months: the month that is shown, or the events of a year from it on, with the answers to invitations. */
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useEffect, useId, useRef, useState, type RefObject } from 'react';
 import { Pencil, Trash2 } from 'lucide-react';
 import {
   answeringAddress, answerInvitation, answerOf, CALENDAR_FILE, changingCalendar, deleteEvent, EVENT_ANSWERS, eventDaysInMonth, eventRepeats, eventWhen,
-  invitedLines, loadCalendarEvents, notInFileText, notReadText, repeatProblem,
+  invitedLines, loadCalendarEvents, notInFileText, notReadText, OWN_ADDRESS, repeatProblem,
   type CalendarEvent, type Calendars, type CalendarStretch, type EventAnswer, type EventDraft, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { Asker } from '../lib/asking-in-turn.ts';
@@ -58,7 +58,9 @@ function MonthGrid({ first, events }: { readonly first: Date; readonly events: r
   );
 }
 
-export function CalendarEvents({ client, isConnected, own, changes, news, accounts, onCalendars, onModuleOff, ownerEmail, onNotify }: {
+export function CalendarEvents({
+  client, isConnected, own, changes, news, accounts, onCalendars, onModuleOff, ownerEmail, ownerReading, onLoadOwner, onNotify,
+}: {
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
   readonly own: OwnChanges;
@@ -72,6 +74,9 @@ export function CalendarEvents({ client, isConnected, own, changes, news, accoun
   /** The calendar is switched off, which the page around says in the place of all this. */
   readonly onModuleOff: (err: unknown) => void;
   readonly ownerEmail: string;
+  /** How it stands with the person's own details, which `ownerEmail` comes from. */
+  readonly ownerReading: Reading | undefined;
+  readonly onLoadOwner: () => void;
   readonly onNotify: Notify;
 }) {
   const [view, setView] = usePlaceState<'agenda' | 'month'>('calendar.view', 'month');
@@ -81,6 +86,8 @@ export function CalendarEvents({ client, isConnected, own, changes, news, accoun
   const [drawn, setDrawn] = useState(LIST_PAGE_ROWS);
   /** The address to answer invitations with, when it is not to be found by itself. */
   const [typedAddress, setTypedAddress] = useState('');
+  const addressField = useRef<HTMLInputElement>(null);
+  const invitedId = useId();
   const [toDelete, setToDelete] = useState<CalendarEvent>();
   /** The event that is being changed, as it was when that began. */
   const [changing, setChanging] = usePlaceState<CalendarEvent | undefined>('typed.calendar.changing', undefined);
@@ -153,7 +160,15 @@ export function CalendarEvents({ client, isConnected, own, changes, news, accoun
   const rows = events.slice(0, drawn);
   const stretch = view === 'month' ? monthName(first) : `${monthName(first)} to ${monthName(new Date(after.getTime() - 1))}`;
 
-  const answer = (ev: CalendarEvent, address: string, status: EventAnswer, label: string): void => {
+  const invitation = events.find(isInvitation);
+  /** For every invitation there is one, or for none. */
+  const ownAddress = invitation && answeringAddress(invitation, accounts, ownerEmail);
+  const answer = (ev: CalendarEvent, address: string | undefined, status: EventAnswer, label: string): void => {
+    if (address === undefined) {
+      addressField.current?.focus();
+      onNotify(OWN_ADDRESS.first, 'info');
+      return;
+    }
     void run((c) => answerInvitation(changes.current(c), ev, address, status), () => onNotify(`Answered "${label}" to ${ev.title}`, 'success'));
   };
   const remove = (ev: CalendarEvent, scope?: 'date' | 'series'): void => {
@@ -199,15 +214,23 @@ export function CalendarEvents({ client, isConnected, own, changes, news, accoun
       )}
       {file && file.notRead.length > 0 && <div role="alert" style={WARNING}>{notInFileText(file.notRead)}</div>}
       {view === 'month' && <MonthGrid first={first} events={events} />}
-      {events.some(isInvitation) && (
-        <Field label="Answer invitations as" help={`Left empty: ${answeringAddress(events.find(isInvitation)!, accounts, ownerEmail)}`}>
-          <input
-            className="gv-input"
-            aria-label="Answer invitations as"
-            value={typedAddress}
-            onChange={(e) => setTypedAddress(e.target.value)}
-          />
-        </Field>
+      {invitation && (
+        <>
+          <Field label="Answer invitations as" help={ownAddress !== undefined ? `Left empty: ${ownAddress}` : ownerReading && OWN_ADDRESS.wanted}>
+            <input
+              ref={addressField}
+              className="gv-input"
+              aria-label="Answer invitations as"
+              list={invitedId}
+              value={typedAddress}
+              onChange={(e) => setTypedAddress(e.target.value)}
+            />
+          </Field>
+          <datalist id={invitedId}>
+            {ownAddress === undefined && [...new Set(events.flatMap(({ attendees = [] }) => attendees.map(({ email }) => email)))].map((email) => <option key={email} value={email} />)}
+          </datalist>
+          {ownerReading && !ownerReading.isOff && <ReadingLine reading={ownerReading} what="Your details" onLoad={onLoadOwner} />}
+        </>
       )}
       <ReadingLine reading={reading} what="The events" onLoad={() => void load()} />
       {isPartial && isRead(reading) && <ReadingLine reading={restReading} what="More events of this time" onLoad={() => void load()} />}

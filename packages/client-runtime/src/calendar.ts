@@ -105,20 +105,26 @@ export function invitedLines({ attendees = [] }: CalendarEvent): string[] {
   return attendees.map(({ name, email, status }) => `${name && name !== email ? `${name} (${email})` : email}: ${ANSWER_TEXTS[status]}`);
 }
 
-/** The address an invitation is answered with: one of the person's own, before all others one that is invited. */
-export function answeringAddress(ev: CalendarEvent, accounts: ReadonlyArray<Pick<CalendarAccount, 'id' | 'emailOrUser'>>, ownerEmail = ''): string {
+/** Said when GoodVibes knows no address of the person's own to answer an invitation with. */
+export const OWN_ADDRESS = {
+  wanted: 'Enter your own address, the one you were invited with. Saved under About You, it is used for every invitation.',
+  first: 'Enter your own address first, so that the answer is yours.',
+} as const;
+
+/** The address an invitation is answered with: one of the person's own, before all others one that is invited. Undefined when none is known. */
+export function answeringAddress(ev: CalendarEvent, accounts: ReadonlyArray<Pick<CalendarAccount, 'id' | 'emailOrUser'>>, ownerEmail = ''): string | undefined {
   const own = [
     ...accounts.filter(({ id }) => id === ev.accountId),
     ...accounts.filter(({ id }) => id !== ev.accountId),
     { emailOrUser: ownerEmail },
   ].map(({ emailOrUser }) => emailOrUser.trim()).filter(Boolean);
   const invited = ev.attendees?.map(({ email }) => email.trim()) ?? [];
-  return own.find((address) => invited.some((email) => email.toLowerCase() === address.toLowerCase())) ?? own[0] ?? invited[0] ?? '';
+  return own.find((address) => invited.some((email) => email.toLowerCase() === address.toLowerCase())) ?? own[0];
 }
 
-/** What someone has answered to an invitation. */
-export function answerOf({ attendees }: CalendarEvent, address: string): EventAnswer | 'NEEDS-ACTION' | undefined {
-  return attendees?.find(({ email }) => email.toLowerCase() === address.toLowerCase())?.status;
+/** What an address has answered to an invitation. */
+export function answerOf({ attendees }: CalendarEvent, address: string | undefined): EventAnswer | 'NEEDS-ACTION' | undefined {
+  return attendees?.find(({ email }) => email.toLowerCase() === address?.toLowerCase())?.status;
 }
 
 export async function answerInvitation(client: Caller, { id }: CalendarEvent, address: string, status: EventAnswer): Promise<void> {

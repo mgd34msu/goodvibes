@@ -96,6 +96,8 @@ export interface NativeIntakeJournalRecord {
   readonly command: IntakeCommandPayload;
   readonly state: NativeIntakeState;
   readonly sessionId?: string | undefined;
+  /** Its message in the chat. Missing until the service has taken it, and in what 4.4.0 wrote. */
+  readonly messageId?: string | undefined;
   readonly turnId?: string | undefined;
   readonly settled?: boolean | undefined;
   readonly stage?: NativeIntakeStage | undefined;
@@ -257,6 +259,7 @@ export function validateJournalRecord(raw: unknown): NativeIntakeJournalRecord {
   if (typeof rawState !== 'string' || !VALID_INTAKE_STATES.has(rawState as NativeIntakeState)) throw damaged(`state: ${String(rawState)}`);
 
   if (raw['sessionId'] !== undefined && !isValidIntakeIdentifier(raw['sessionId'])) throw damaged('sessionId');
+  if (raw['messageId'] !== undefined && !isValidIntakeIdentifier(raw['messageId'])) throw damaged('messageId');
   if (raw['turnId'] !== undefined && !isValidIntakeIdentifier(raw['turnId'])) throw damaged('turnId');
 
   let settled: boolean | undefined;
@@ -358,6 +361,7 @@ export function validateJournalRecord(raw: unknown): NativeIntakeJournalRecord {
     command,
     state: rawState as NativeIntakeState,
     ...(raw['sessionId'] !== undefined ? { sessionId: raw['sessionId'] } : {}),
+    ...(raw['messageId'] !== undefined ? { messageId: raw['messageId'] } : {}),
     ...(raw['turnId'] !== undefined ? { turnId: raw['turnId'] } : {}),
     ...(settled !== undefined ? { settled } : {}),
     ...(stage !== undefined ? { stage } : {}),

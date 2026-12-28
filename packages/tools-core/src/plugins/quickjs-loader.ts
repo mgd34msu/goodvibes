@@ -184,13 +184,15 @@ export async function loadLimitedPluginInSandbox(
     return undefined;
   };
 
+  const giveLogLine = (level: string, parts: readonly QuickJSHandle[]): void => {
+    let leftOut = 0;
+    const texts = parts.map((part) => textOfValue(vm.dumpForLog(part, (chars) => { leftOut += chars; })));
+    options.host?.log?.(level, texts.join(' '), leftOut);
+  };
+
   // What ordinary libraries expect to find besides the language itself
   const consoleObj = ctx.newObject();
-  for (const [name, level] of CONSOLE_LEVELS) {
-    vm.attachFn(consoleObj, name, (...args) => {
-      options.host?.log?.(level, args.map((arg) => textOfValue(vm.dumpVm(arg))).join(' '));
-    });
-  }
+  for (const [name, level] of CONSOLE_LEVELS) vm.attachFn(consoleObj, name, (...args) => giveLogLine(level, args));
   ctx.setProp(ctx.global, 'console', consoleObj);
   consoleObj.dispose();
   vm.attachFn(ctx.global, 'atob', (textH) => vm.toQuickJsValueNoThrow(atob(textH ? String(vm.dumpVm(textH)) : '')));
@@ -200,9 +202,7 @@ export async function loadLimitedPluginInSandbox(
   apiObj = ctx.newObject();
 
   vm.attachFn(apiObj, 'log', (levelH, msgH) => {
-    const level = levelH ? String(vm.dumpVm(levelH)) : 'info';
-    const msg = msgH ? textOfValue(vm.dumpVm(msgH)) : '';
-    options.host?.log?.(level, msg);
+    giveLogLine(levelH ? String(vm.dumpVm(levelH)) : 'info', msgH ? [msgH] : []);
   });
 
   vm.attachFn(apiObj, 'getConfig', (keyH) => {

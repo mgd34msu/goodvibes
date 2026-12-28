@@ -1,6 +1,6 @@
 /** The triggers as pages of the terminal app: what each one waits for and does, what runs for it now, with a way to stop it, and what it did before. */
 import { isUnknownMethod, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
-import { firstChars } from '@goodvibes/contracts';
+import { DATE_LANGUAGE, firstChars } from '@goodvibes/contracts';
 import {
   isFailedFiring,
   triggerEventText,
@@ -27,7 +27,7 @@ type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 
 const ROW_CHARS = 200;
 
-const timeText = (at: number): string => new Date(at).toLocaleString();
+const timeText = (at: number): string => new Date(at).toLocaleString(DATE_LANGUAGE);
 const nowText = ({ running = [], waiting = 0 }: ListedTrigger): string =>
   [running.length > 1 ? `${running.length} running` : running.length === 1 ? 'running' : '', waiting > 0 ? `${waiting} waiting` : ''].filter(Boolean).join(', ');
 

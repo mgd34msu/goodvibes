@@ -1,5 +1,5 @@
 /** Drawing a plugin's log: its last lines beside the list of plugins, and all of it on a page of its own, after what the plugin shows. */
-import type { PluginLog, PluginLogLine, PluginScreen, PluginText } from '@goodvibes/contracts';
+import { DATE_LANGUAGE, type PluginLog, type PluginLogLine, type PluginScreen, type PluginText } from '@goodvibes/contracts';
 import { sanitizeDisplayText, stripAllAnsi, withLinesAsTheyEnded } from '../ansi-sanitize.ts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
@@ -40,7 +40,7 @@ const TITLE = 'title';
 function writtenAt(timestamp: number): string {
   const at = new Date(timestamp);
   const time = at.toTimeString().slice(0, 8);
-  return at.toDateString() === new Date().toDateString() ? time : `${at.toLocaleDateString()} ${time}`;
+  return at.toDateString() === new Date().toDateString() ? time : `${at.toLocaleDateString(DATE_LANGUAGE)} ${time}`;
 }
 
 /** Changes with everything of a log that is drawn. */

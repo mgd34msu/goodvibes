@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import type { TurnOutcome } from '@goodvibes/contracts/rpc-parts';
 import type { AgentDriver, DriverSession } from '@goodvibes/driver-core';
 import { processName } from '@goodvibes/sandbox';
 import { parseCliArgs, runCli } from './cli.ts';
@@ -27,6 +28,8 @@ afterEach(() => {
   }
 });
 
+type FakeOutcome = Pick<TurnOutcome, 'state' | 'error'> & { readonly texts: readonly string[] };
+
 interface FakeSessionMessage {
   readonly role: string;
   readonly content: string;
@@ -37,7 +40,8 @@ interface FakeSessionMessage {
 interface R12ReconcileDaemon {
   readonly url: string;
   readonly sessionId: string;
-  readonly setMessages: (msgs: readonly FakeSessionMessage[]) => void;
+  /** The messages get the ids m0, m1 and so on. `outcomes` says what became of the replies to them. */
+  readonly setMessages: (msgs: readonly FakeSessionMessage[], outcomes?: Readonly<Record<string, FakeOutcome>>) => void;
   readonly getTurnSendCalls: () => number;
   readonly resetTurnSendCalls: () => void;
   readonly stop: () => void;
@@ -48,6 +52,7 @@ function startR12ReconcileDaemon(dataDir: string, wsDir: string): R12ReconcileDa
   const sessionId = 'sess-r12-reconcile';
   const now = Date.now();
   let messages: readonly FakeSessionMessage[] = [];
+  let outcomes: Readonly<Record<string, FakeOutcome>> = {};
   let turnSendCalls = 0;
 
   const baseSession = {
@@ -121,7 +126,12 @@ function startR12ReconcileDaemon(dataDir: string, wsDir: string): R12ReconcileDa
           return;
         }
         if (msg.method === 'session.detail') {
-          replyOk({ cursor: 2, session: baseSession, messages: [...messages], queued: [], checkpoints: [] });
+          replyOk({ cursor: 2, session: baseSession, messages: messages.map((message, i) => ({ id: `m${i}`, ...message })), queued: [], checkpoints: [] });
+          return;
+        }
+        if (msg.method === 'turn.outcome') {
+          const { texts, ...outcome } = outcomes[String(msg.params?.['messageId'])] ?? { state: 'gone', texts: [] };
+          replyOk({ ...outcome, replies: texts.map((content, i) => ({ turnId: `t${i}`, messageId: `r${i}`, content })) });
           return;
         }
         if (msg.method === 'turn.send') {
@@ -163,7 +173,7 @@ function startR12ReconcileDaemon(dataDir: string, wsDir: string): R12ReconcileDa
   return {
     url,
     sessionId,
-    setMessages: (next) => { messages = next; },
+    setMessages: (next, of = {}) => { messages = next; outcomes = of; },
     getTurnSendCalls: () => turnSendCalls,
     resetTurnSendCalls: () => { turnSendCalls = 0; },
     stop: () => { server.stop(true); },
@@ -202,7 +212,7 @@ function createNoopDriver(): AgentDriver {
 }
 
 describe('intake resume and inline picker', () => {
-  test('#1: --intake-resume refuses failed, cancelled, mismatched turnId, cross-user-boundary, and unsent captured records while succeeding on genuine delivered replies', async () => {
+  test('#1: --intake-resume tells of a failed, a stopped and a finished reply, knows none by a mismatched turnId or across a user boundary, and sends what was not sent', async () => {
     const dataDir = makeTmpDir('gv-r12-reconcile-data-');
     const wsDir = makeTmpDir('gv-r12-reconcile-ws-');
     const daemon = startR12ReconcileDaemon(dataDir, wsDir);
@@ -223,7 +233,7 @@ describe('intake resume and inline picker', () => {
     };
 
     try {
-      // (A) Failed assistant delivery (`deliveryState: 'failed'`) MUST NOT be reported as native-recorded
+      // (A) A reply that failed ends the run as it would have ended while it waited
       journal.save(binding, {
         command: { requestId: 'req-failed', inputId: 'inp-failed', text: 'deploy now' },
         state: 'turn',
@@ -233,7 +243,7 @@ describe('intake resume and inline picker', () => {
       daemon.setMessages([
         { role: 'user', content: 'deploy now', turnId: 'turn-failed-1' },
         { role: 'assistant', content: 'partial error output', turnId: 'turn-failed-1', deliveryState: 'failed' },
-      ]);
+      ], { m0: { state: 'failed', error: 'boom', texts: ['partial error output'] } });
       let outFailed = '';
       const codeFailed = await runCli({
         argv: ['run', '--intake-resume', '--output=json'],
@@ -242,13 +252,12 @@ describe('intake resume and inline picker', () => {
         stderr: () => {},
         standaloneDaemonOptions: { dataDir },
       });
-      expect(codeFailed).toBe(3);
-      expect(JSON.parse(outFailed)).toMatchObject({ ok: false, stopReason: 'native-unknown' });
+      expect(codeFailed).toBe(1);
+      expect(JSON.parse(outFailed)).toMatchObject({ ok: false, stopReason: 'error', content: 'partial error output', error: 'boom' });
       expect(daemon.getTurnSendCalls()).toBe(0);
-      expect(journal.get(binding)?.command.requestId).toBe('req-failed');
-      clearJournal();
+      expect(journal.get(binding)).toBeUndefined();
 
-      // (B) Cancelled assistant delivery (`deliveryState: 'cancelled'`) MUST NOT be reported as native-recorded
+      // (B) So does one that was stopped, with all that it had written before and after an instruction
       journal.save(binding, {
         command: { requestId: 'req-cancelled', inputId: 'inp-cancelled', text: 'deploy now' },
         state: 'turn',
@@ -258,7 +267,7 @@ describe('intake resume and inline picker', () => {
       daemon.setMessages([
         { role: 'user', content: 'deploy now', turnId: 'turn-cancel-1' },
         { role: 'assistant', content: 'cancelled fragment', turnId: 'turn-cancel-1', deliveryState: 'cancelled' },
-      ]);
+      ], { m0: { state: 'cancelled', texts: ['cancelled fragment', 'and more'] } });
       let outCancelled = '';
       const codeCancelled = await runCli({
         argv: ['run', '--intake-resume', '--output=json'],
@@ -267,11 +276,10 @@ describe('intake resume and inline picker', () => {
         stderr: () => {},
         standaloneDaemonOptions: { dataDir },
       });
-      expect(codeCancelled).toBe(3);
-      expect(JSON.parse(outCancelled)).toMatchObject({ ok: false, stopReason: 'native-unknown' });
+      expect(codeCancelled).toBe(130);
+      expect(JSON.parse(outCancelled)).toMatchObject({ ok: false, stopReason: 'cancelled', content: 'cancelled fragment\n\nand more' });
       expect(daemon.getTurnSendCalls()).toBe(0);
-      expect(journal.get(binding)?.command.requestId).toBe('req-cancelled');
-      clearJournal();
+      expect(journal.get(binding)).toBeUndefined();
 
       // (C) Mismatched `turnId`: prior-turn delivered reply with identical prompt text MUST NOT match!
       journal.save(binding, {
@@ -284,7 +292,7 @@ describe('intake resume and inline picker', () => {
         { role: 'user', content: 'same prompt text', turnId: 'turn-prior-1' },
         { role: 'assistant', content: 'prior turn delivered reply', turnId: 'turn-prior-1', deliveryState: 'sent' },
         { role: 'user', content: 'same prompt text', turnId: 'turn-current-2' },
-      ]);
+      ], { m0: { state: 'completed', texts: ['prior turn delivered reply'] } });
       let outWrongTurn = '';
       const codeWrongTurn = await runCli({
         argv: ['run', '--intake-resume', '--output=json'],
@@ -309,7 +317,7 @@ describe('intake resume and inline picker', () => {
         { role: 'user', content: 'first turn prompt' },
         { role: 'user', content: 'unrelated second prompt' },
         { role: 'assistant', content: 'reply to unrelated second prompt', deliveryState: 'sent' },
-      ]);
+      ], { m1: { state: 'completed', texts: ['reply to unrelated second prompt'] } });
       let outCrossTurn = '';
       const codeCrossTurn = await runCli({
         argv: ['run', '--intake-resume', '--output=json'],
@@ -361,9 +369,8 @@ describe('intake resume and inline picker', () => {
       }, null);
       daemon.setMessages([
         { role: 'user', content: 'confirmed turn prompt', turnId: 'turn-ok-7' },
-        { role: 'assistant', content: 'failed attempt', turnId: 'turn-ok-7', deliveryState: 'failed' },
         { role: 'assistant', content: 'confirmed delivered answer', turnId: 'turn-ok-7', deliveryState: 'sent' },
-      ]);
+      ], { m0: { state: 'completed', texts: ['confirmed delivered answer'] } });
       let outSentTurn = '';
       const codeSentTurn = await runCli({
         argv: ['run', '--intake-resume', '--output=json'],
@@ -393,7 +400,7 @@ describe('intake resume and inline picker', () => {
         { role: 'assistant', content: 'same-turn delivered answer', deliveryState: 'sent' },
         { role: 'user', content: 'later prompt' },
         { role: 'assistant', content: 'later answer', deliveryState: 'sent' },
-      ]);
+      ], { m0: { state: 'completed', texts: ['same-turn delivered answer'] }, m2: { state: 'completed', texts: ['later answer'] } });
       let outSameTurn = '';
       const codeSameTurn = await runCli({
         argv: ['run', '--intake-resume', '--output=json'],

@@ -46,6 +46,13 @@ const LABEL_WORDS: ReadonlyArray<readonly [prefix: string, doing: string, done: 
   ['Mapping ', 'Mapping', 'Mapped'],
   ['Setting ', 'Setting', 'Set'],
   ['Classifying ', 'Classifying', 'Classified'],
+  ['Codemode: ', 'Running code', 'Ran code'],
+  ['Python PTC: ', 'Running Python', 'Ran Python'],
+  ['REPL (javascript): ', 'Running JavaScript', 'Ran JavaScript'],
+  ['REPL (typescript): ', 'Running TypeScript', 'Ran TypeScript'],
+  ['REPL (python): ', 'Running Python', 'Ran Python'],
+  ['REPL (sql): ', 'Running SQL', 'Ran SQL'],
+  ['REPL (graphql): ', 'Checking GraphQL', 'Checked GraphQL'],
 ];
 
 /** Common tool names, spelled without `_`, `-` or capitals; the last word stands in when no argument is known. */
@@ -117,6 +124,8 @@ export function describeTool(toolName: string, label: string): ToolWords {
   }
   const mcp = /^MCP ([^:]+):(.+)$/.exec(text);
   if (mcp) return { doing: spellOut(mcp[2]!), done: spellOut(mcp[2]!), arg: mcp[1]! };
+  const plugin = /^Plugin ([^:]+): (.+)$/.exec(text);
+  if (plugin) return { doing: spellOut(plugin[2]!), done: spellOut(plugin[2]!), arg: `Plugin ${plugin[1]!}` };
   // These labels are whole sentences already.
   if (toolName === 'sandbox_warning' || toolName === 'wait' || /^(?:Invalid|Unknown|Blocked|Truncated) /.test(text)) return { doing: text, done: text, arg: '' };
 
@@ -125,7 +134,11 @@ export function describeTool(toolName: string, label: string): ToolWords {
   const name = bare ?? toolName;
   const known = TOOL_WORDS[toolKey(name)];
   const arg = bare !== undefined || text === toolName ? '' : text;
-  if (!known) return { doing: spellOut(name), done: spellOut(name), arg };
+  if (!known) {
+    const spelled = spellOut(name);
+    const hasName = arg.toLowerCase().startsWith(`${spelled.toLowerCase()} `);
+    return { doing: spelled, done: spelled, arg: hasName ? arg.slice(spelled.length + 1) : arg };
+  }
   const [doing, done, what] = known;
   const lower = arg.toLowerCase();
   const said = [doing, done].find((w) => lower.startsWith(`${w.toLowerCase()} `));

@@ -247,6 +247,7 @@ export interface SentByThread {
 export interface PluginWorkerLogLine {
   readonly level: string;
   readonly text: string;
+  readonly leftOut?: number | undefined;
 }
 
 export type WorkerToMainMessage =

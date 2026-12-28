@@ -320,6 +320,9 @@ const runWorker = async (): Promise<void> => {
           stderr: 'pipe',
           env: {
             ...cleanChildEnv,
+            // Dates look the same in the tests on every computer.
+            LC_ALL: undefined,
+            LC_TIME: 'C',
             HOME: sandboxHome,
             TMPDIR: sandboxTmp,
             TMP: sandboxTmp,

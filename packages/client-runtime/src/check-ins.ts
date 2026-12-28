@@ -1,4 +1,5 @@
 /** Check-ins, a journal of the person's days: how the apps load and save them. */
+import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
 import type { ProgramRpcCall } from './program-models.ts';
 
 export const CHECK_INS_MODULE = 'mod-checkins';
@@ -34,6 +35,6 @@ export async function deleteCheckIn(call: ProgramRpcCall, { id }: Pick<CheckIn, 
   return (await call('checkins.delete', { id }) as { readonly deleted: boolean }).deleted;
 }
 
-const TIME = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+const TIME = new Intl.DateTimeFormat(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' });
 
 export const checkInTime = ({ createdAt }: Pick<CheckIn, 'createdAt'>): string => TIME.format(createdAt);

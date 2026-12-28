@@ -319,7 +319,7 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
 
     const opts = msg.options;
     const hostCallbacks: BridgedPluginHostCallbacks = {
-      log: (level, text) => giveLogLine({ level, text }),
+      log: (level, text, leftOut) => giveLogLine({ level, text, leftOut }),
       getConfig: (key) => callMainSync({ op: 'getConfig', key }),
       ...(opts.hasHostFsRead
         ? {

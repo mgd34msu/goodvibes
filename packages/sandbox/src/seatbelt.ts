@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
 import { HEADLESS_PROFILES } from './browser-home.ts';
+import { ancestorChain } from './fs-safety.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
 import { sandboxNameOf } from './mac-families.ts';
@@ -727,6 +728,8 @@ export function buildSeatbeltRules(
   /** Programs look at every folder above one to find its real path. */
   const wayTo = (escaped: string): string =>
     `(allow file-read-metadata ${[1, 2, 3, 4].map((up) => `(literal "${resolve(escaped, '../'.repeat(up))}")`).join(' ')})`;
+  /** Bun lists every folder above the one it is in, and runs no script when it may not. That tells the names in them and nothing else. */
+  const above = [...new Set([...cwdVariants, ...ownFolderVariants].flatMap((folder) => ancestorChain(dirname(folder))))].map(escapeSbplString);
 
   const rules = [
     '(version 1)',
@@ -749,7 +752,9 @@ export function buildSeatbeltRules(
     '(allow pseudo-tty)',
     '(allow system-fsctl)',
     '(allow system-sched)',
-    '(allow signal (target same-sandbox))',
+    // Each command has a sandbox of its own, and there is no rule for those of a session. A later one has to end what an earlier one has
+    // left running, such as a server that holds a port.
+    '(allow signal)',
     '(allow file-ioctl)',
     '(allow file-map-executable)',
     '(allow user-preference-read)',
@@ -759,6 +764,7 @@ export function buildSeatbeltRules(
     '(allow file-read-metadata)',
     `(allow file-read* ${readAllowExpr})`,
     ...productHomeDenyReadRules,
+    `(allow file-read-metadata file-read-data ${above.map((p) => `(literal "${p}")`).join(' ')})`,
     ...worktreeReadCarveOut,
     // Git takes a worktree for left over when it can't see that its files are there, and deletes what it keeps for it. This
     // file only says where that is.

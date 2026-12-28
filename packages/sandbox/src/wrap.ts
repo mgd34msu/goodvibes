@@ -1405,7 +1405,7 @@ function wrapCommand(
           return [source, ...[...others, ...byNamedHome].filter((at) => isInOneOf(at, seenCovers) || !hasUncoveredSymlinkAncestor(at))]
             .map((at) => ({ kind, source, path: at }));
         }));
-      const variables: Record<string, string> = ownHome ? {} : { ...browserHome('/tmp') };
+      const variables: Record<string, string> = ownHome ? {} : { ...browserHome('/tmp', rawHome, sessionFolder && join(sessionFolder, 'tmp')) };
 
       const withSubmodules = new Set(boundGitFolders.flatMap((git) => (git.submoduleAt ? [git.path] : [])));
       // Before Linux 5.9, all there is to know about a submodule is in the list, so the helper asks for nothing but to save settings.
@@ -1681,7 +1681,7 @@ function wrapCommand(
             ...args,
             '--',
             ...seatbeltStart(options.isCheckedCwd ? realCwd : undefined, {
-              GIT_CONFIG_GLOBAL: gitSettingsFile, ...(ownHome ? {} : browserHome(effectivePrivateTmpDir)), ...gitCommand?.env, ...inTmp?.env,
+              GIT_CONFIG_GLOBAL: gitSettingsFile, ...(ownHome ? {} : browserHome(effectivePrivateTmpDir, rawHome, effectivePrivateTmpDir)), ...gitCommand?.env, ...inTmp?.env,
             }, gitCommand?.folder, seatbeltRoFiles),
             ...start,
             ...command,

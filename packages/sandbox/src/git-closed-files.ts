@@ -183,8 +183,8 @@ gv_change() (
 gv_names=$(gv_list H '')
 [ -n "$gv_names" ] || exec "$gv_git" "$@"
 ${next?.isAlone ? `if [ -n "$gv_writes" ] && [ -z "\${GV_FROM-}" ]; then
-  # In the place where the other one has Git work.
-  [ -z "$gv_dir$gv_tree" ] || exec "$gv_git" "$@"
+  # In the place where the other one has Git work. Git names its repository to what it starts, but what is named in the command stays.
+  [ "$gv_dir$gv_tree" = "\${GIT_DIR-}\${GIT_WORK_TREE-}" ] || exec "$gv_git" "$@"
   export GV_FROM="$PWD" GV_FIRST="$gv_first"
   exec "$gv_git" -C "$gv_at" -c 'alias.goodvibes-with-index=!cd "$GV_FROM" && "$GV_FIRST/git"' goodvibes-with-index "$@"
 fi

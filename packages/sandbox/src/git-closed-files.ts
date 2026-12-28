@@ -64,13 +64,16 @@ gv_path=
 while [ -n "$gv_rest" ]; do
   gv_one=\${gv_rest%%:*}
   gv_rest=\${gv_rest#*:}
-  # The one that comes next must not find this one again.
-  [ ! "$gv_one/git" -ef "$0" ] || continue
+  # The one that comes next must not find this one again, and one that comes before it can have started this one.
+  if [ "$gv_one/git" -ef "$0" ]; then
+    gv_git=
+    continue
+  fi
   gv_path=$gv_path:$gv_one
   [ -n "$gv_git" ] || [ ! -f "$gv_one/git" ] || [ ! -x "$gv_one/git" ] || gv_git=$gv_one/git
 done
 PATH=\${gv_path#:}
-${called === null ? '' : '# A Git without this starts this one again (see "starting.h").\nexport GV_STARTED=1\n'}${next === null ? 'gv_git=${GV_GIT:-$gv_git}\nunset GV_GIT\n' : ''}if [ -z "$gv_git" ]; then
+${called === null ? '' : '# A Git without this starts this one again (see "starting.h").\nexport GV_STARTED=1\n'}${next === null ? 'gv_git=${GV_GIT:-$gv_git}\nunset GV_GIT\n' : `gv_git=${inShell(join(next.folder, 'git'))}\n`}if [ -z "$gv_git" ]; then
   echo 'git: not found' >&2
   exit 127
 fi

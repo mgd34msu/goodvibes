@@ -963,6 +963,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       // Clear any stray partial line (e.g. from Ctrl+P) BEFORE detaching readline's stdin keypress listeners
       try { rl.write(null, { ctrl: true, name: 'u' }); } catch { /* ignore */ }
+      // That draws the prompt anew, and what comes up now would begin beside it.
+      if (process.stdout.isTTY) process.stdout.write('\r\x1b[J');
       rl.pause();
       const savedKeypress = process.stdin.isTTY
         ? (process.stdin.rawListeners('keypress') as Array<(...args: unknown[]) => void>)

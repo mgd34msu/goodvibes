@@ -109,7 +109,7 @@ interface ProfileRow {
 }
 
 const SWITCHED_OFF = 'The channels were switched off meanwhile, or GoodVibes stopped.';
-const PROFILE_COLUMNS ='id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, account_code, created_at';
+const PROFILE_COLUMNS = 'id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, account_code, created_at';
 
 export interface ChannelInboundMessage extends Said {
   readonly id: string;

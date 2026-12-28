@@ -1061,7 +1061,7 @@ export const withoutOwnSignIns = (flags: readonly string[], folder: string): rea
 ];
 
 /** What is wrong with such a setting, and what helps. */
-export const explainWay =(way: WayToServer): string =>
+export const explainWay = (way: WayToServer): string =>
   `"${way.name}" in "${way.file}" says ${SAYS[way.about]}. A command of an agent can have written that, so GoodVibes only takes it from your own settings. `
   + `If it is right, put it there too, with the same value: git config --global ${/^[\w./:-]+$/.test(way.name) ? way.name : `'${way.name.replace(/'/g, `'\\''`)}'`} <value>`;
 

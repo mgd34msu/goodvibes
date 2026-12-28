@@ -216,7 +216,7 @@ const MOD_PAYMENTS_CHECKOUT_V4_DDL = `
   ALTER TABLE mod_payment_windows ADD COLUMN card_went_to TEXT;
 `;
 
-const WINDOW_ADDITIVE_COLS:readonly (readonly [string, string])[] = [
+const WINDOW_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
   ['amount_usd', 'REAL NOT NULL DEFAULT 0'],
   ['fx_rate_to_usd', 'REAL'],
   ['verification_id', 'TEXT'],

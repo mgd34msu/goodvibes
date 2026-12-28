@@ -2391,7 +2391,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } }),
       }),
     );
-    const ping =(sid: string): Promise<Response> => ttlHandler.handle(
+    const ping = (sid: string): Promise<Response> => ttlHandler.handle(
       new Request('http://127.0.0.1:4321/mcp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },

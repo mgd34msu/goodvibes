@@ -22,7 +22,7 @@ const WORDS_CHARS = 200;
 export const jsonFrom = async (service: string, resp: Response): Promise<unknown> =>
   jsonOfNeededAnswer(await readFittingText(resp, `The answer of ${service}`), service);
 
-export const KIND_NAMES:Readonly<Record<string, string>> = {
+export const KIND_NAMES: Readonly<Record<string, string>> = {
   telegram: 'Telegram',
   slack: 'Slack',
   discord: 'Discord',

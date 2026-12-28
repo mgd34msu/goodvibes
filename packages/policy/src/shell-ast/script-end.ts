@@ -2,7 +2,7 @@
  * Where a script ends: at an `exit`, or an `exec` with a program, that it comes to in any case. What stands behind that is often the
  * packed contents of an installer. Only what ends it for certain counts: otherwise what stands behind it is carried out.
  */
-import type { ListNode,parseCommandASTBounded, ShellNode, ShellRedirect } from './parser.ts';
+import type { ListNode, parseCommandASTBounded, ShellNode, ShellRedirect } from './parser.ts';
 
 /** With one of these it can go on behind them. */
 const GOES_ON_RE = /\bexecfail\b|\benable\s+-\w*n|\balias\s[^\n]*\b(?:exit|exec)=|\b(?:exit|exec)\s*\(|\bfunction\s+(?:exit|exec)\b/;

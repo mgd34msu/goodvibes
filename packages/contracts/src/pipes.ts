@@ -199,7 +199,7 @@ export class Pipes {
   private isOver = false;
 
   /** `opened` hears where a connection that the other side opens is to lead, and has set its `events` when it returns. */
-  constructor(private readonly send: (part: Uint8Array<ArrayBuffer>) => void,private readonly opened?: (pipe: Pipe, to: string) => void) {}
+  constructor(private readonly send: (part: Uint8Array<ArrayBuffer>) => void, private readonly opened?: (pipe: Pipe, to: string) => void) {}
 
   open(to: string, events: PipeEvents): Pipe {
     if (this.isOver) throw new PipeBrokenError();

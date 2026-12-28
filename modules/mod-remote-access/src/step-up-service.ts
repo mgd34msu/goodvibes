@@ -228,7 +228,7 @@ const NEXT_ACTION_GUIDANCE: Readonly<Record<StepUpNextAction, string>> = {
 
 export const PASSKEY_NOT_OVER_RELAY = 'A passkey can\'t be added over a relay. Add it on the computer GoodVibes runs on, or from its own network.';
 const PASSKEY_BEGUN_ELSEWHERE = 'This passkey was begun on another device. Add it from the start here.';
-const PASSKEY_UNKNOWN ='That passkey isn\'t one you have added to GoodVibes, or it was removed.';
+const PASSKEY_UNKNOWN = 'That passkey isn\'t one you have added to GoodVibes, or it was removed.';
 const UNREADABLE = 'what the browser sent for it can\'t be read';
 const BEHIND = 'GoodVibes knows of a later use of it than the passkey does, so there may be a copy of it. Remove it and add a new one';
 const OTHER_ADDRESS = 'it is for another address than the one GoodVibes is opened at';

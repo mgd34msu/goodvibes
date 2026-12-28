@@ -219,7 +219,7 @@ const UNPAID = /insufficient_quota|billing|out of credits|credit balance|payment
 /** With the day when that is not today. */
 function clockText(time: number): string {
   const at = new Date(time);
-  return at.toDateString() === new Date().toDateString() ? at.toLocaleTimeString(DATE_LANGUAGE, { timeStyle: 'medium' }) : at.toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' });
+  return at.toDateString() === new Date().toDateString() ? at.toLocaleTimeString(DATE_LANGUAGE, { timeStyle: 'medium' }) : at.toLocaleString(DATE_LANGUAGE, { dateStyle: 'medium', timeStyle: 'short' });
 }
 
 export const breakText = ({ until, why }: EmbeddingBreak): string => `The embedding provider takes no more until ${clockText(until)}: ${why}.`;

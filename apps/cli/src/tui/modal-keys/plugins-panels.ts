@@ -332,7 +332,6 @@ export async function openPanelsWorkspaceModal(
   }
 }
 
-/** Reads the open list again. What it showed stays when that fails; the reason is the answer. */
 function showPluginRows(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -348,6 +347,7 @@ function showPluginRows(
   actions.renderNow();
 }
 
+/** Reads the open list again. What it showed stays when that fails; the reason is the answer. */
 export async function refreshActivePluginModal(
   tui: TuiSessionState,
   actions: TuiSessionActions,

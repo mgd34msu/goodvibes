@@ -1108,7 +1108,7 @@ export interface ExposureEntry {
 }
 
 /** Stands before the address, which can be longer than there is room for. */
-const whatAndWhen = ({ surface, at }: ExposureEntry): string => `${surface}, ${new Date(at).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' })}`;
+const whatAndWhen = ({ surface, at }: ExposureEntry): string => `${surface}, ${new Date(at).toLocaleString(DATE_LANGUAGE, { dateStyle: 'medium', timeStyle: 'short' })}`;
 
 export function buildPermissionsModal(input: {
   readonly tab: PermissionsTab;

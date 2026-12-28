@@ -56,7 +56,7 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 
 const SWITCHED_OFF = 'The hooks were switched off meanwhile, or GoodVibes stopped.';
 const STOPPED_BEFORE = 'The reply was stopped, or the hooks were switched off, before this hook began.';
-const HTTP_TIMED_OUT ='HTTP hook request timed out';
+const HTTP_TIMED_OUT = 'HTTP hook request timed out';
 
 const timeoutMsOf = (seconds: number): number => Math.min(MAX_TIMER_MS, Math.ceil(seconds * 1_000));
 

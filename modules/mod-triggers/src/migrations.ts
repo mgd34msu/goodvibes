@@ -91,7 +91,7 @@ const withBackslashesKept = (expr: string): string => expr.replace(QUOTED_CONDIT
 
 const CONDITIONS_SQL = "SELECT id, extractor_json AS json FROM mod_triggers WHERE extractor_json LIKE '%select(%' AND instr(extractor_json, char(92)) > 0";
 
-export const MOD_TRIGGERS_MIGRATIONS:readonly SchemaMigrationSpec[] = [
+export const MOD_TRIGGERS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
     name: 'mod_triggers_v1_baseline',

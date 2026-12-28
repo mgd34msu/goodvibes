@@ -1048,7 +1048,7 @@ export class CloudflareApiClient {
     });
     const cleaned = typeof token === 'string' ? token.trim() : '';
     if (!cleaned) {
-      throw new CloudflareControlPlaneError('Cloudflare did not give out the key of the tunnel. Try again later.','CLOUDFLARE_TUNNEL_TOKEN_EMPTY', 502);
+      throw new CloudflareControlPlaneError('Cloudflare did not give out the key of the tunnel. Try again later.', 'CLOUDFLARE_TUNNEL_TOKEN_EMPTY', 502);
     }
     return cleaned;
   }

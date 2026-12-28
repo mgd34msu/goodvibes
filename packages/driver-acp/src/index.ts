@@ -1313,7 +1313,7 @@ export class AcpAgentDriver implements AgentDriver {
     /** When the last turn was over. */
     let turnEndedAt = Date.now();
     /** What a helper runs isn't reported by itself. */
-    const noteHelper =({ callId, readRan }: AcpHelper): void => {
+    const noteHelper = ({ callId, readRan }: AcpHelper): void => {
       shell.note(callId, { readRan }, activeToolCalls.get(callId)?.startedAt);
     };
     const showHelper = (helper: AcpHelper): void => {

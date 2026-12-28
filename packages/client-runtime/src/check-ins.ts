@@ -35,6 +35,6 @@ export async function deleteCheckIn(call: ProgramRpcCall, { id }: Pick<CheckIn, 
   return (await call('checkins.delete', { id }) as { readonly deleted: boolean }).deleted;
 }
 
-const TIME = new Intl.DateTimeFormat(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' });
+const TIME = new Intl.DateTimeFormat(DATE_LANGUAGE, { dateStyle: 'medium', timeStyle: 'short' });
 
 export const checkInTime = ({ createdAt }: Pick<CheckIn, 'createdAt'>): string => TIME.format(createdAt);

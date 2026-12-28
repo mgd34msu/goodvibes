@@ -334,7 +334,7 @@ export class ShellReader {
       }
       const word = this.readWord();
       this.isLine = isLine;
-      const isPlain =word.segments.length === 1 && !word.segments[0]!.isQuoted;
+      const isPlain = word.segments.length === 1 && !word.segments[0]!.isQuoted;
       if (isPlain && /^[<>]/.test(text.slice(this.at, this.at + 1)) && /^\d+$/.test(word.value.text)) {
         // `2>&1`, `0<file`
         this.readRedirection(/^[01]$/.test(word.value.text) ? command : { words: [] });

@@ -403,7 +403,7 @@ class RoomScreen extends PagesScreen<Page> {
   private messageView(message: RoomMessage, written: { readonly text: string }): View {
     const { content, createdAt } = message;
     return {
-      title: `${inRow(writerOf(message))}, ${new Date(createdAt).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' })}`,
+      title: `${inRow(writerOf(message))}, ${new Date(createdAt).toLocaleString(DATE_LANGUAGE, { dateStyle: 'medium', timeStyle: 'short' })}`,
       lines: [],
       rows: [{ id: 'copy', label: 'Copy it', run: () => copyText(this.tui, content, 'the message', (notice) => this.say(notice)) }],
       written,

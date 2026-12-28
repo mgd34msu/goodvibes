@@ -123,7 +123,7 @@ const DATA_CENTER: BitbucketKind = {
   checks: (_, commit) => ({ path: `/rest/build-status/1.0/commits/${commit}`, query: { limit: '100' } }),
 };
 
-const BITBUCKET_ORG ='https://api.bitbucket.org/2.0';
+const BITBUCKET_ORG = 'https://api.bitbucket.org/2.0';
 
 /**
  * Takes an address as it stands in the browser, and the one for programs as well. Behind `/2.0` answers what

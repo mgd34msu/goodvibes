@@ -439,7 +439,7 @@ async function readResourceInspector(
             ...(n.body ? [n.body, ''] : []),
             ...(n.aliases?.length ? [`Also called ${n.aliases.join(', ')}`] : []),
             ...(n.links ?? []).map(({ title, relation, direction }) => (direction === 'outgoing' ? `${relation.replaceAll('_', ' ')} ${title}` : `${title} ${relation.replaceAll('_', ' ')} this`)),
-            `${n.revision > 1 ? `Version ${n.revision}, changed` : 'Saved'} ${new Date(n.updatedAt).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' })}${n.writtenBy && n.writtenBy !== 'owner' ? ` by ${n.writtenBy}` : ''}`,
+            `${n.revision > 1 ? `Version ${n.revision}, changed` : 'Saved'} ${new Date(n.updatedAt).toLocaleString(DATE_LANGUAGE, { dateStyle: 'medium', timeStyle: 'short' })}${n.writtenBy && n.writtenBy !== 'owner' ? ` by ${n.writtenBy}` : ''}`,
             ...(n.sourceUri ? [`From ${n.sourceUri}`] : []),
             `ID: ${n.id}`,
             'Press Ctrl+D to delete this entry.',

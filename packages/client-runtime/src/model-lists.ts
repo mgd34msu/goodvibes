@@ -23,7 +23,7 @@ export interface ModelLists {
 
 const asSentence = (text: string): string => (/[.!?…]$/.test(text) ? text : `${text}.`);
 
-const dayAndTime = (at: number): string => new Date(at).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' });
+const dayAndTime = (at: number): string => new Date(at).toLocaleString(DATE_LANGUAGE, { dateStyle: 'medium', timeStyle: 'short' });
 
 /** For each provider whose list could not be read: why, and what is shown in its place. */
 export function listNotices({ reports = [] }: ModelLists): Readonly<Record<string, string>> {

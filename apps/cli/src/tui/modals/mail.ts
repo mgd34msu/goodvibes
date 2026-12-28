@@ -172,9 +172,9 @@ function openedHints(screen: MailScreen, opened: OpenedMail, size: ScreenSize): 
 }
 
 // Kept, because a list of thousands is made anew for every key press
-const TIME = new Intl.DateTimeFormat(DATE_LANGUAGE,{ hour: 'numeric', minute: '2-digit' });
-const DAY = new Intl.DateTimeFormat(DATE_LANGUAGE,{ day: 'numeric', month: 'short' });
-const DAY_AND_YEAR = new Intl.DateTimeFormat(DATE_LANGUAGE,{ day: 'numeric', month: 'short', year: 'numeric' });
+const TIME = new Intl.DateTimeFormat(DATE_LANGUAGE, { hour: 'numeric', minute: '2-digit' });
+const DAY = new Intl.DateTimeFormat(DATE_LANGUAGE, { day: 'numeric', month: 'short' });
+const DAY_AND_YEAR = new Intl.DateTimeFormat(DATE_LANGUAGE, { day: 'numeric', month: 'short', year: 'numeric' });
 
 export function dayOrTime(at: number): string {
   const date = new Date(at);
@@ -203,7 +203,7 @@ function openedParts(screen: MailScreen, opened: OpenedMail, { cols, rows }: Dra
   const head = shownFile ? [] : [
     ...(clipText(subject, titleRoom(layout)) === subject ? [] : firstLines(`Subject: ${subject}`, layout.innerWidth, 8)),
     ...addressLines(mail, layout.innerWidth).lines,
-    ...wrapLines(new Date(mail.receivedAt).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' }), layout.innerWidth),
+    ...wrapLines(new Date(mail.receivedAt).toLocaleString(DATE_LANGUAGE, { dateStyle: 'medium', timeStyle: 'short' }), layout.innerWidth),
     ...mailRemarks(mail).flatMap((remark) => firstLines(oneLine(remark), layout.innerWidth, 8)),
   ];
   const choices = openedRows(screen, opened, { cols, rows });

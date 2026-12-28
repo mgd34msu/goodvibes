@@ -81,7 +81,7 @@ const MOD_CI_WATCH_V7_DDL = `
   );
 `;
 
-const CI_WATCH_ADDITIVE_COLS:readonly (readonly [string, string])[] = [
+const CI_WATCH_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
   ['forge', "TEXT NOT NULL DEFAULT 'github'"],
   ['project_id', 'TEXT'],
   ['last_job_log_excerpt', 'TEXT'],

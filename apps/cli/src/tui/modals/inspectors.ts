@@ -225,7 +225,7 @@ export function buildCompactionModal(input: {
         return {
           mark: e.trigger === 'manual' ? '◆' : '●',
           markFg: e.trigger === 'manual' ? tokens.brand : tokens.accent,
-          label: `${new Date(e.createdAt).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'short', timeStyle: 'short' })} · ${e.beforeMessages} → ${e.afterMessages} messages`,
+          label: `${new Date(e.createdAt).toLocaleString(DATE_LANGUAGE, { dateStyle: 'short', timeStyle: 'short' })} · ${e.beforeMessages} → ${e.afterMessages} messages`,
           right: [savingsPct > 0 ? `-${savingsPct}%` : 'not shorter', gradeStr].filter(Boolean).join(' · '),
           rightFg: savingsPct >= 30 ? tokens.success : tokens.textMuted,
           selected: idx === clamped,

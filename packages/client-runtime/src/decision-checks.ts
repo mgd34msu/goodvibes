@@ -105,7 +105,7 @@ export function measuredLine({ target, calibrationRecord: record }: MeasuredMode
   if (target === null) return 'No decision model is set.';
   if (record === null) return `${target.model} at ${target.endpoint} was not measured on this computer.`;
   const kinds = record.decisions.length === 1 ? 'one kind' : `${record.decisions.length} kinds`;
-  const day = new Date(record.at).toLocaleDateString(DATE_LANGUAGE,{ dateStyle: 'medium' });
+  const day = new Date(record.at).toLocaleDateString(DATE_LANGUAGE, { dateStyle: 'medium' });
   const isFine = record.decisions.every(({ passed }) => passed);
   return `${target.model} was measured on ${day} with ${kinds} of decisions. ${isFine ? 'It was right often enough in all of them.' : 'It was not right often enough in:'}`;
 }

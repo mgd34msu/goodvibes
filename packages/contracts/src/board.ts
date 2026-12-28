@@ -64,7 +64,7 @@ export const TAKEN_BY_USER = 'You';
 /** Who has a card now, or nothing when it is free. */
 export function cardTakenLine({ hasActiveLease, leaseOwner, leaseExpiresAt }: BoardCard): string | undefined {
   if (!hasActiveLease || !leaseOwner) return undefined;
-  const until = leaseExpiresAt === null ? '' : ` until ${new Date(leaseExpiresAt).toLocaleTimeString(DATE_LANGUAGE,{ hour: '2-digit', minute: '2-digit' })}`;
+  const until = leaseExpiresAt === null ? '' : ` until ${new Date(leaseExpiresAt).toLocaleTimeString(DATE_LANGUAGE, { hour: '2-digit', minute: '2-digit' })}`;
   return `Taken by ${leaseOwner === TAKEN_BY_USER ? 'you' : leaseOwner}${until}`;
 }
 

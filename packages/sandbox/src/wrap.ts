@@ -1367,7 +1367,7 @@ function wrapCommand(
         }
       }
 
-      const protectedPaths = [...coveredSensitiveTargets,...postRwRoBindPaths, ...effectiveNonexistentNestedRoPaths, ...closedInGit, ...replacedGits.flatMap((git) => git.links), ...placesOnDisks]
+      const protectedPaths = [...coveredSensitiveTargets, ...postRwRoBindPaths, ...effectiveNonexistentNestedRoPaths, ...closedInGit, ...replacedGits.flatMap((git) => git.links), ...placesOnDisks]
         .filter((path) => !notThereYet.has(path));
       const helper = standIns ? mountHelper : null;
       const gitViews = helper?.canMake ? boundGitFolders.map(gitFolderView) : [];

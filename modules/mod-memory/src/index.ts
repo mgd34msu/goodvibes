@@ -217,7 +217,7 @@ type MemoryStanding = Pick<MemoryRecord, 'id' | 'confidence' | 'reviewState' | '
 type StandingRow = Pick<RawMemoryRow, 'id' | 'confidence' | 'review_state' | 'valid_from' | 'valid_until' | 'updated_at'>;
 type TextsRow = Pick<RawMemoryRow, 'title' | 'content' | 'tags_json'>;
 const SWITCHED_OFF = 'The memory was switched off meanwhile, or GoodVibes stopped.';
-const STANDING_COLUMNS ='m.id, m.confidence, m.review_state, m.valid_from, m.valid_until, m.updated_at';
+const STANDING_COLUMNS = 'm.id, m.confidence, m.review_state, m.valid_from, m.valid_until, m.updated_at';
 const TEXT_COLUMNS = 'm.title, m.content, m.tags_json';
 
 function standingOf(r: StandingRow): MemoryStanding {

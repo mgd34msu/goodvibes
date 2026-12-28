@@ -95,7 +95,7 @@ export const DEFAULT_PAIRING_SCOPES = ['session:read', 'session:write', 'admin']
 
 const NOT_PAIRED_ANY_MORE = 'This device isn\'t paired any more. Pair it again on the computer GoodVibes runs on.';
 const CODE_OF_REMOVED_DEVICE = 'The device this pairing code was made on was removed. Make a new one.';
-const OWN_RELAY_CODES ='A paired device only has to do with its own codes for the relay, and those of devices it pairs.';
+const OWN_RELAY_CODES = 'A paired device only has to do with its own codes for the relay, and those of devices it pairs.';
 
 /** The reason that stands with a pairing which the device ended itself. */
 export const SIGNED_OUT = 'signed out';

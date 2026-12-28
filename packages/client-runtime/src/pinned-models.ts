@@ -8,4 +8,4 @@ export const withPin = ({ pinned, recent }: PinnedModels, model: string, isPinne
 export const pinModel = (client: Pick<GoodVibesClient, 'call'>, model: string, isPinned: boolean): Promise<PinnedModels> =>
   client.call<PinnedModels>('models.pin', { models: [model], pinned: isPinned }, { isRepeatable: true });
 
-export const notPinned =(model: string, isPinned: boolean): string => `${model} could not be ${isPinned ? 'pinned' : 'unpinned'}`;
+export const notPinned = (model: string, isPinned: boolean): string => `${model} could not be ${isPinned ? 'pinned' : 'unpinned'}`;

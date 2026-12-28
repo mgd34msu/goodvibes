@@ -44,7 +44,7 @@ export const notTaken = (reason: string): string => `The work of this attempt ca
 
 // What is wrong with the worktree of an attempt. It stands in the chat of the attempt too.
 export const BRANCH_NOT_KNOWN = 'Its worktree or the branch of it is not known.';
-export const NO_REPOSITORY ='Its worktree is not a Git repository any more.';
+export const NO_REPOSITORY = 'Its worktree is not a Git repository any more.';
 export const NO_COMMIT = 'Its worktree has no commit yet.';
 export const WORKTREES_OFF = 'It worked in a worktree, and worktrees can\'t be used here.';
 export const NOT_COMMITTED = 'Its worktree has changes that are not committed. Commit them on its branch first.';
@@ -65,4 +65,4 @@ export const noHash = (path: string): string => `The hash expected for "${path}"
 export const twoHashes = (path: string): string => `Two different hashes are expected for "${path}".`;
 export const hashWithoutFile = (path: string): string => `A hash is expected for "${path}", but it is not among the files that are checked.`;
 
-export const gitFailed =(what: string, detail: string): string => `Git can't ${what}: ${detail}`;
+export const gitFailed = (what: string, detail: string): string => `Git can't ${what}: ${detail}`;

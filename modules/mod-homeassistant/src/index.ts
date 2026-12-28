@@ -69,7 +69,7 @@ export type HaFetchLike = (input: string | URL | Request, init?: RequestInit) =>
 const httpsNeeded = (host: string): string => `The address of Home Assistant has to begin with https:// because ${host} is on the internet.`;
 
 const SWITCHED_OFF = 'Home Assistant was switched off in GoodVibes meanwhile, or GoodVibes stopped.';
-const NO_TOKEN_IN_IT ='That is not a token of Home Assistant. Make one there in your profile, under Security.';
+const NO_TOKEN_IN_IT = 'That is not a token of Home Assistant. Make one there in your profile, under Security.';
 
 /** Nobody entered where Home Assistant is, or the token for it. */
 class NotConfiguredError extends Error {

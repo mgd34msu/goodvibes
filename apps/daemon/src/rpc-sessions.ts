@@ -138,7 +138,7 @@ const ALWAYS_FITS_BYTES = 64 * 1024;
 /** What GoodVibes sends of a session by `session.receiveHandoff`, in the versions that do so. */
 const SENT_BY_OLDER_MESSAGES = 200;
 const SENT_BY_OLDER_DIFF_CHARS = 64 * 1024;
-const ONLY_FOR_THE_CHAT ='From here you can allow this once or for this chat, but not for more.';
+const ONLY_FOR_THE_CHAT = 'From here you can allow this once or for this chat, but not for more.';
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
   const {

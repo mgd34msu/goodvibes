@@ -117,7 +117,7 @@ const STATES: Readonly<Record<string, string>> = {
 
 const CAN_BE_CANCELLED: ReadonlySet<string> = new Set(['pending_approval', 'awaiting_security_code', 'approved', 'filling', 'filled']);
 
-const clockTime = (at: number): string => new Date(at).toLocaleTimeString(DATE_LANGUAGE,{ hour: 'numeric', minute: '2-digit' });
+const clockTime = (at: number): string => new Date(at).toLocaleTimeString(DATE_LANGUAGE, { hour: 'numeric', minute: '2-digit' });
 
 export const waitsForUser = ({ state }: Pick<Purchase, 'state'>): boolean => state === 'pending_approval';
 

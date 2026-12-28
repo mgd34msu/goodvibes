@@ -121,7 +121,7 @@ const MOD_KNOWLEDGE_V6_PIECES_SQL = `
   ALTER TABLE mod_knowledge_vectors_by_piece RENAME TO mod_knowledge_vectors;
 `;
 
-export const MOD_KNOWLEDGE_MIGRATIONS:readonly SchemaMigrationSpec[] = [
+export const MOD_KNOWLEDGE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
     name: 'mod_knowledge_v1_baseline',

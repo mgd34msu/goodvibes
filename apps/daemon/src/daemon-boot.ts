@@ -35,7 +35,7 @@ import {
 } from '@goodvibes/driver-native';
 import { FleetCoordinator, takesNoMessages, type FleetRemoteControlHandler } from '@goodvibes/fleet';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
-import { isAcpAgentAllowed, notInManagedPolicy, type ExposureTracker,type ManagedPolicy, type PolicyGate } from '@goodvibes/policy';
+import { isAcpAgentAllowed, notInManagedPolicy, type ExposureTracker, type ManagedPolicy, type PolicyGate } from '@goodvibes/policy';
 import { assertSafeServiceBaseUrl, realPath } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import {

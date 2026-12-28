@@ -396,7 +396,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   if (state.agentPaneOpen) {
     try {
       const nodes = await agentsNow(activeClient);
-      writeInline(renderAgentCockpitPane(true, nodes.filter(isAtWork),{ approvals: snapshot.approvals, theme: getEffectiveTheme() }));
+      writeInline(renderAgentCockpitPane(true, nodes.filter(isAtWork), { approvals: snapshot.approvals, theme: getEffectiveTheme() }));
     } catch (err) {
       state.agentPaneOpen = false;
       writeInlineErr(failedLine(AGENTS_NOT_READ, err));
@@ -2107,7 +2107,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         state.agentPaneOpen = !state.agentPaneOpen;
         void agentsNow(activeClient)
           .then((nodes) => {
-            writeInline(`\n${renderAgentCockpitPane(state.agentPaneOpen, nodes.filter(isAtWork),{ approvals: activeClient.getState().approvals, theme: getEffectiveTheme() })}`);
+            writeInline(`\n${renderAgentCockpitPane(state.agentPaneOpen, nodes.filter(isAtWork), { approvals: activeClient.getState().approvals, theme: getEffectiveTheme() })}`);
             safePrompt();
           })
           .catch((err: unknown) => {

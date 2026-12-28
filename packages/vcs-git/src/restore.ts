@@ -9,7 +9,7 @@ import { closedNamesIn } from './git-runs.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import { HeldFiles } from './held-files.ts';
 import {
-  pickContainment,SingleRepoRestoreRollbackError, type KeepSafetyCheckpoints, type RollbackSyncResult,
+  pickContainment, SingleRepoRestoreRollbackError, type KeepSafetyCheckpoints, type RollbackSyncResult,
   type VcsContainmentOptions,
 } from './index.ts';
 import { createFolderLookup, createNestedRepositoryLookup, entriesOf, findRepositoriesBelow } from './nested-repositories.ts';

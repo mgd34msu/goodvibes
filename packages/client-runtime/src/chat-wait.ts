@@ -12,7 +12,7 @@ export function waitText({ reason, signalName, wakeAt }: Partial<SessionSuspensi
   return [
     what ? `This chat waits: ${what}.` : 'This chat waits.',
     ...(signalName ? [`It goes on with the signal "${signalName}".`] : []),
-    ...(wakeAt ? [`It goes on by itself at ${new Date(wakeAt).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' })}.`] : []),
+    ...(wakeAt ? [`It goes on by itself at ${new Date(wakeAt).toLocaleString(DATE_LANGUAGE, { dateStyle: 'medium', timeStyle: 'short' })}.`] : []),
   ].join(' ');
 }
 

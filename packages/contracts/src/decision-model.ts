@@ -10,7 +10,7 @@ export const DECISIONS_KEPT_DAYS = 30;
 export const DECISIONS_ARE_KEPT = `Decisions are kept for ${DECISIONS_KEPT_DAYS} days, those you allowed or refused yourself for good.`;
 
 /** How a server is asked for a decision. */
-export const DECISION_FORMATS= ['decision', 'laya', 'openai'] as const;
+export const DECISION_FORMATS = ['decision', 'laya', 'openai'] as const;
 export type DecisionFormat = (typeof DECISION_FORMATS)[number];
 
 export const DECISION_FORMAT_NAMES: Readonly<Record<DecisionFormat, string>> = {

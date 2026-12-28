@@ -470,7 +470,7 @@ export function WorkView(props: {
   const loadPicked = useCallback(() => onPicked.current(), []);
 
   const selectedContract = contracts.find((c) => c.id === selectedContractId);
-  const isSelectedOver =selectedContract !== undefined && isContractOver(selectedContract);
+  const isSelectedOver = selectedContract !== undefined && isContractOver(selectedContract);
   const projectId = activeProjectId ?? state.projects[0]?.id ?? 'default';
 
   return (

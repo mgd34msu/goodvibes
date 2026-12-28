@@ -165,7 +165,7 @@ class ForgeScreen extends PagesScreen<Page> {
 
   private readList(shown: Repository, { label, readPage }: ForgeList): Rows {
     const call = this.callFor(shown.forge);
-    return new ServiceList(label,(cursor) => readPage(call, shown.name, cursor), (change) => this.keepingRows(change));
+    return new ServiceList(label, (cursor) => readPage(call, shown.name, cursor), (change) => this.keepingRows(change));
   }
 
   private read(shown: Repository): void {

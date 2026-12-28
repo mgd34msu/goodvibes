@@ -202,7 +202,7 @@ const GiftYearSchema = z.number().int().min(1000).max(9999);
 const toJudge = (title: string, notes: string) => ({ title: firstChars(title, 512), notes: firstChars(notes, 16_384) });
 
 const SWITCHED_OFF = 'The important dates were switched off meanwhile, or GoodVibes stopped.';
-const DELETED_DATE ='This date was deleted in the meantime. Add it as a new one if you still need it.';
+const DELETED_DATE = 'This date was deleted in the meantime. Add it as a new one if you still need it.';
 const DELETED_GIFT = 'This gift was deleted in the meantime. Add it as a new one if you still need it.';
 const DELETED_PLAN = 'This plan was deleted in the meantime. Add it as a new one if you still need it.';
 

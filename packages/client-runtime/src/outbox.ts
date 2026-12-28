@@ -72,7 +72,7 @@ export function outboxRowName({ kind, payload }: OutboxRow): string {
 export function outboxRowAbout({ attempts, deadLetteredAt }: OutboxRow, chat: string | undefined): string {
   return [
     ...(chat ? [`in "${chat}"`] : []),
-    ...(deadLetteredAt ? [`given up ${new Date(deadLetteredAt).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' })}`] : []),
+    ...(deadLetteredAt ? [`given up ${new Date(deadLetteredAt).toLocaleString(DATE_LANGUAGE, { dateStyle: 'medium', timeStyle: 'short' })}`] : []),
     `tried ${attempts === 1 ? 'once' : `${attempts} times`}`,
   ].join(', ');
 }

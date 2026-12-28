@@ -86,7 +86,7 @@ interface Made {
   readonly what: string;
 }
 
-const since = ({ createdAt }: PairedDevice): string => (createdAt === undefined ? '' : `Since ${new Date(createdAt).toLocaleDateString(DATE_LANGUAGE,{ dateStyle: 'medium' })}. `);
+const since = ({ createdAt }: PairedDevice): string => (createdAt === undefined ? '' : `Since ${new Date(createdAt).toLocaleDateString(DATE_LANGUAGE, { dateStyle: 'medium' })}. `);
 
 /** The page of a key that was ended or replaced meanwhile, also in another window. */
 const ended = (title: string): View => ({ title, lines: [{ text: ACCESS_KEY_WORDS.ended, isWarning: true }], rows: [] });
@@ -436,7 +436,7 @@ class RemoteScreen extends PagesScreen<Page> {
     if (this.isEnded(key)) return ended(key.surface);
     return {
       title: `Key for ${key.surface}`,
-      lines: [{ text: `Made ${new Date(key.createdAt).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' })}.` }],
+      lines: [{ text: `Made ${new Date(key.createdAt).toLocaleString(DATE_LANGUAGE, { dateStyle: 'medium', timeStyle: 'short' })}.` }],
       rows: [
         { id: 'new', label: 'Make a new key in its place', isDanger: true, run: () => this.open({ at: 'newKey', key }) },
         { id: 'end', label: 'End it', isDanger: true, run: () => this.open({ at: 'endKey', key }) },

@@ -39,7 +39,7 @@ const NO_ROOM = 'No room';
 const PAUSE_MS = 10_000;
 
 const POINT_IN_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d/;
-const TIME = new Intl.DateTimeFormat(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' });
+const TIME = new Intl.DateTimeFormat(DATE_LANGUAGE, { dateStyle: 'medium', timeStyle: 'short' });
 
 const textOf = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
 

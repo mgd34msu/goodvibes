@@ -41,7 +41,7 @@ export const ACCESS_KEY_WORDS = {
   shownEnded: 'The key that was shown here no longer works.',
 } as const;
 
-export const sinceDay = (at: number): string => `since ${new Date(at).toLocaleDateString(DATE_LANGUAGE,{ dateStyle: 'medium' })}`;
+export const sinceDay = (at: number): string => `since ${new Date(at).toLocaleDateString(DATE_LANGUAGE, { dateStyle: 'medium' })}`;
 
 export const aboutRemovingPasskey = ({ label }: Passkey): string => `"${label}" no longer confirms anything here. The browser it was made in may still offer it.`;
 export const aboutEndingAccessKey = ({ surface }: AccessKey, isReplaced: boolean): string => `${surface} is signed out at once${isReplaced ? ', until it is given the new key' : ''}.`;

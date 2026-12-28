@@ -140,7 +140,7 @@ export function readListedPrice(model: Readonly<Record<string, unknown>>): Liste
 }
 
 /** Who makes a model, by the beginning of its `modelKey`, as the list names the providers. */
-export const MAKER_LINES:ReadonlyArray<readonly [name: RegExp, providers: readonly string[]]> = [
+export const MAKER_LINES: ReadonlyArray<readonly [name: RegExp, providers: readonly string[]]> = [
   [/^claude-/u, ['anthropic']],
   [/^(?:gpt-|chatgpt-|codex-|o\d)/u, ['openai']],
   [/^(?:gemini-|gemma-)/u, ['google']],

@@ -26,7 +26,7 @@ export interface ReplyTokens {
   readonly cached?: number | undefined;
 }
 
-export type OwnReplyStatus ='queued' | 'running' | 'completed' | 'failed' | 'canceled';
+export type OwnReplyStatus = 'queued' | 'running' | 'completed' | 'failed' | 'canceled';
 
 /** The instruction a reply was stopped for, first in the queue unless the user has taken it out. What a program goes on with by itself is none. */
 export function instructionAfter(

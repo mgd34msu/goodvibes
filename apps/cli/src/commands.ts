@@ -991,7 +991,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(_args, ctx) {
         const nodes = await agentsNow(ctx.client);
         const open = ctx.toggleAgentPane();
-        ctx.write(renderAgentCockpitPane(open, nodes.filter(isAtWork),{ approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
+        ctx.write(renderAgentCockpitPane(open, nodes.filter(isAtWork), { approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
       },
     }),
     defineCommand({
@@ -1007,7 +1007,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const nodes = await agentsNow(ctx.client, { includeBackground });
-        ctx.write(renderAgentCockpitPane(true, includeBackground ? nodes : nodes.filter(isAtWork),{ approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
+        ctx.write(renderAgentCockpitPane(true, includeBackground ? nodes : nodes.filter(isAtWork), { approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
       },
     }),
     defineCommand({
@@ -1381,7 +1381,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         ctx.write(`This chat has read from outside (${exposures.length}):\n`);
         for (const e of exposures) {
-          ctx.write(`  - [${sanitizeDisplayText(e.surface)}] ${sanitizeDisplayText(e.origin)} (${new Date(e.at).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' })})\n`);
+          ctx.write(`  - [${sanitizeDisplayText(e.surface)}] ${sanitizeDisplayText(e.origin)} (${new Date(e.at).toLocaleString(DATE_LANGUAGE, { dateStyle: 'medium', timeStyle: 'short' })})\n`);
         }
         ctx.write('`/exposure clear` empties the list.\n');
       },

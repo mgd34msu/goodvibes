@@ -525,7 +525,7 @@ export function helperStart(
       begin: told([listed]),
       tell: (env, lastWord) => {
         const all = Object.entries({ ...env, ...variables });
-        return told([listed, watching, cwd, lastWord, filter,String(all.length), ...all.flat(), ...argv]);
+        return told([listed, watching, cwd, lastWord, filter, String(all.length), ...all.flat(), ...argv]);
       },
     },
   };

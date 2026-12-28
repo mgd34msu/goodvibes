@@ -31,7 +31,7 @@ const MOD_EMAIL_V1_DDL = `
   CREATE INDEX IF NOT EXISTS idx_email_attachments_email ON mod_email_attachments(email_id);
 `;
 export const SWITCHED_OFF = 'Email was switched off in GoodVibes meanwhile, or GoodVibes stopped.';
-const EMAIL_ADDITIVE_COLS:readonly (readonly [string, string])[] = [
+const EMAIL_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
   ['account_id', 'TEXT'], ['thread_id', 'TEXT'], ['message_id', 'TEXT'],
   ['in_reply_to', 'TEXT'], ['references_hdr', 'TEXT'], ['uid', 'INTEGER'],
   ['flags_json', 'TEXT'], ['triage_status', 'TEXT'],

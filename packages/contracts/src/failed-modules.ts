@@ -13,7 +13,7 @@ export function switchedOffText({ name }: Pick<FailedModule, 'name'>): string {
   return `The module "${name}" is switched off.`;
 }
 
-export const START_AGAIN ='Switch it off, or off and on again to try once more.';
+export const START_AGAIN = 'Switch it off, or off and on again to try once more.';
 
 /** `modules.list` has one that did not start as not enabled. For the user it is on, and can be switched off. */
 export function isSwitchedOn({ enabled, bootError }: { readonly enabled: boolean; readonly bootError?: string | undefined }): boolean {

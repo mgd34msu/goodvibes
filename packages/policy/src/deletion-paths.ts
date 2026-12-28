@@ -40,7 +40,7 @@ export interface DeletionRequest {
 const DELETERS: ReadonlySet<string> = new Set(['rm', 'rmdir', 'unlink', 'shred']);
 const SHRED_VALUE_OPTIONS_RE = /^(?:-n|-s|--iterations|--size|--random-source)$/;
 const GIT_CLEAN_VALUE_OPTIONS_RE = /^(?:-[a-df-z]*e|--e[a-z]*)$/i;
-const GIT_VALUE_OPTIONS:ReadonlySet<string> = new Set(['-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--exec-path']);
+const GIT_VALUE_OPTIONS: ReadonlySet<string> = new Set(['-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--exec-path']);
 const CONTAINER_PROGRAMS: ReadonlySet<string> = new Set(['docker', 'podman', 'nerdctl', 'kubectl']);
 const SHELLS: ReadonlySet<string> = new Set(['sh', 'bash', 'zsh', 'dash', 'ash', 'ksh']);
 /** `uv run python …`: these run the program named after `run`. */

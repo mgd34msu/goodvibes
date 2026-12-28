@@ -139,7 +139,7 @@ export {
 } from './env.ts';
 export { containedTmpFolder, remainsEnded, spawnExternalProgram, type ExternalProgramOptions } from './spawn-program.ts';
 export { stopLeftoverPrograms } from './program-ledger.ts';
-export { endWholeProgram, markForProgram,PROGRAM_STOP_GRACE_MS, type NotEnded } from './program-remains.ts';
+export { endWholeProgram, markForProgram, PROGRAM_STOP_GRACE_MS, type NotEnded } from './program-remains.ts';
 export { AFTER_A_CRASH, endRestOfUnit, freeEndedUnit, programsInEndingUnit } from './unit-remains.ts';
 export { hasServerRunning, noteMessage, workForSession } from './session-programs.ts';
 export {

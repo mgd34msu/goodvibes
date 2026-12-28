@@ -258,7 +258,7 @@ const CARRIES_OUT_INPUT = new Set([
   'osascript', 'pwsh', 'powershell', 'tclsh', 'wish', 'r', 'rscript', 'julia', 'groovy', 'elixir', 'erl', 'guile', 'racket', 'swift',
 ]);
 const AS_A_SHELL_RE = /^(?:-[a-zA-Z]*[si]|--shell|--login)$/;
-const STARTS_ITSELF_RE =/:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/;
+const STARTS_ITSELF_RE = /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/;
 const NAME_RE = /^[A-Za-z_]\w*$/;
 /** A variable, or one entry of it. */
 const ENTRY_RE = /^([A-Za-z_]\w*)(?:\[([^]+)\])?$/;

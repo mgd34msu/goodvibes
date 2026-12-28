@@ -608,7 +608,7 @@ const PAINTERS: Readonly<Record<ToolBody['kind'], (body: ToolBody, width: number
   thinking: paintThinking,
 };
 
-const paintedBodies = new WeakMap<ToolBody,{ readonly look: string; readonly parses: number; readonly painted: PaintedBody }>();
+const paintedBodies = new WeakMap<ToolBody, {readonly look: string; readonly parses: number; readonly painted: PaintedBody }>();
 
 /** An opened call's rows, `width` columns wide: its first lines, or all of them. Painted again only when it would look different. */
 export function paintToolBody(body: ToolBody, width: number, whole: boolean, look: CodeLook): PaintedBody {

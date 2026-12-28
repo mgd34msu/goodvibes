@@ -55,7 +55,7 @@ function validateServePath(path: string): string {
 }
 
 const NO_ANSWER = 'Tailscale did not answer.';
-const NOT_UNDERSTOOD ='GoodVibes does not understand the answer of Tailscale.';
+const NOT_UNDERSTOOD = 'GoodVibes does not understand the answer of Tailscale.';
 const FUNNEL_NOT_UNDERSTOOD = `${NOT_UNDERSTOOD} So it is not certain that only your own network would reach GoodVibes, and nothing was changed.`;
 
 const isPort = (port: number): boolean => Number.isInteger(port) && port >= 1 && port <= 65535;

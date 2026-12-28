@@ -23,7 +23,7 @@ export function useOtherMachines(client: GoodVibesClient | null, isConnected: bo
   const [found, setFound] = useState<{ readonly client: GoodVibesClient | null; readonly machines: readonly OtherMachine[] }>();
   const { readings, read } = useReadings(client);
   const isEverythingHere = mayDoEverything(useRights());
-  const load =(why?: WhyRead): void => {
+  const load = (why?: WhyRead): void => {
     void read<ListedMachines>('machines', 'cluster.listNodes', {}, (listed) => setFound({ client, machines: otherMachinesOf(listed) }), why);
   };
   useReadingByItself(client, isConnected && isWanted && isEverythingHere, changes, load);

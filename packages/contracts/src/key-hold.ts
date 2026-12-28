@@ -15,7 +15,7 @@ export type KeyHold =
 export function keyHoldLine(hold: KeyHold): string {
   switch (hold.why) {
     case 'refused': return 'refused';
-    case 'waiting': return `rate limited until ${new Date(hold.until).toLocaleTimeString(DATE_LANGUAGE,{ hour: '2-digit', minute: '2-digit' })}`;
+    case 'waiting': return `rate limited until ${new Date(hold.until).toLocaleTimeString(DATE_LANGUAGE, { hour: '2-digit', minute: '2-digit' })}`;
     case 'awaited': return `waiting for ${hold.by}`;
     case 'not-given': return `not given by ${hold.by}`;
   }

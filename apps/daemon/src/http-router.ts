@@ -649,7 +649,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     // Everybody gets the files, whatever address the page is at.
     const looked = isForFile(req.method, pathname) ? undefined
       : daemon.auth.lookAtTailscale(pageOf(req.headers), MCP_PATHS.has(pathname) ? req.headers.get('host') : null);
-    const answer =looked ? looked.then(() => handleHttpRequest(req, httpCtx)) : handleHttpRequest(req, httpCtx);
+    const answer = looked ? looked.then(() => handleHttpRequest(req, httpCtx)) : handleHttpRequest(req, httpCtx);
     return answer instanceof Promise ? answer.then(orRemoved) : orRemoved(answer);
   };
 

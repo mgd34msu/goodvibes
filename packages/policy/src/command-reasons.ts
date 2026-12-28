@@ -100,7 +100,7 @@ export const writesUnknown = (command: string): string => `Where "${command}" wr
 export const namedByServer = (spot: string, command: string): string => (
   `"${spot}" in "${command}" lets the server choose which files it writes.`);
 
-export const runsUnseen =(command: string): string => `"${command}" can run commands that GoodVibes doesn't see.`;
+export const runsUnseen = (command: string): string => `"${command}" can run commands that GoodVibes doesn't see.`;
 
 export const reachesThisComputer = (spot: string, command: string): string => (
   `"${command}" connects to this computer itself ("${spot}").`);

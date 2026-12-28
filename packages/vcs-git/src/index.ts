@@ -552,7 +552,7 @@ export async function folderInRepository(cwd: string, containment?: VcsContainme
     const folder = relative(worktreeRoot, assertSafeWorkspaceDir(cwd, 'git working directory'));
     return folder && `${folder}/`;
   }
-  const res =await git(cwd, ['rev-parse', '--show-prefix'], pickContainment(containment));
+  const res = await git(cwd, ['rev-parse', '--show-prefix'], pickContainment(containment));
   if (!res.ok || res.truncated) {
     throw new Error(`git could not find the repository of this folder: ${res.stderr.trim() || res.stdout.trim()}`);
   }

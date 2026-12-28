@@ -86,7 +86,7 @@ export function daysText(days: readonly number[]): string {
 }
 
 /** A clock time as the reader's country writes it. */
-const hourText = (hour: number, minute: number): string => new Date(2000, 0, 1, hour, minute).toLocaleTimeString(DATE_LANGUAGE,{ timeStyle: 'short' });
+const hourText = (hour: number, minute: number): string => new Date(2000, 0, 1, hour, minute).toLocaleTimeString(DATE_LANGUAGE, { timeStyle: 'short' });
 
 /** The numbers of a part of a cron line that is a list of them; none for any other part. */
 function numbersIn(part: string, least: number, most: number): readonly number[] | undefined {

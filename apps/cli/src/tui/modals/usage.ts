@@ -259,7 +259,7 @@ export function usageLines(screen: UsageScreen): readonly UsageLine[] {
         ...(sessionId ? { opens: { sessionId, machineId } } : {}),
         details: [
           title(name),
-          { text: `${usage.names.get(program) ?? program}, ${new Date(lastAt).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' })}`, tone: 'muted' },
+          { text: `${usage.names.get(program) ?? program}, ${new Date(lastAt).toLocaleString(DATE_LANGUAGE, { dateStyle: 'medium', timeStyle: 'short' })}`, tone: 'muted' },
           ...(folder ? [{ text: folder, tone: 'muted' as const }] : []),
           ...figureDetails(figures),
         ],

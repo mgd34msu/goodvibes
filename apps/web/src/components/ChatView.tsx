@@ -119,7 +119,7 @@ import { mayDoEverything } from '../lib/rights.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { saveFile } from '../lib/save-file.ts';
-import { MOD_KEY } from '../lib/shortcut-registry.ts';
+import { keyLetter, MOD_KEY } from '../lib/shortcut-registry.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { isTouchEnter, useTouch, useWithKey } from '../lib/touch-keyboard.ts';
 import {
@@ -545,6 +545,7 @@ export function ChatView(props: {
     const onKey = (e: KeyboardEvent): void => {
       const action = evaluateChatSearchKeydown({
         key: e.key,
+        code: e.code,
         ctrlKey: e.ctrlKey,
         metaKey: e.metaKey,
         altKey: e.altKey,
@@ -895,7 +896,7 @@ export function ChatView(props: {
       }
       const cardVisible = hotkeyCardObservedVisibleRef.current && liveRectVisible;
       const decision = evaluateApprovalHotkey({
-        key: e.key,
+        key: keyLetter(e),
         keyCode: e.keyCode,
         repeat: e.repeat,
         isComposing: e.isComposing,

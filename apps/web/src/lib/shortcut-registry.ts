@@ -35,8 +35,27 @@ export interface ShortcutCollision {
 
 export const TERMINAL_SURFACE_SELECTOR = '.gv-xterm-host, [data-terminal-surface="true"]';
 
+/** A letter of another alphabet than ours, or a sign that such keyboards have in the place of a letter. */
+const OTHER_LETTER = /^(?!\p{Script=Latin})[\p{L}\p{M}]/u;
+
+/**
+ * The letter that a shortcut means with this key, wherever a keyboard has it. A Russian, Greek or Arabic one writes its own
+ * letters and has ours in the places of an American keyboard.
+ */
+export function keyLetter({ key, code = '', shiftKey }: Pick<ShortcutKeyInput, 'key' | 'code' | 'shiftKey'>): string {
+  // The question mark of Arabic, Persian and Urdu
+  if (key === '؟') return '?';
+  // The key of W writes ' on a Hebrew keyboard, and on no other
+  if (OTHER_LETTER.test(key) || (key === "'" && code === 'KeyW')) {
+    if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
+    if (code === 'Comma') return ',';
+    if (code === 'Slash' && shiftKey) return '?';
+  }
+  return key.toLowerCase();
+}
+
 /** Also an iPhone or iPad: their browsers name the Mac too, and their keyboards have the same keys. */
-const isMac = typeof navigator !== 'undefined' && /Mac/.test(navigator.userAgent);
+export const isMac = typeof navigator !== 'undefined' && /Mac/.test(navigator.userAgent);
 /** What the key of `mod` is called on this device. In a terminal it is Ctrl everywhere. */
 export const MOD_KEY = isMac ? 'Cmd' : 'Ctrl';
 /** What the key of `alt` is called on this device. */
@@ -230,10 +249,9 @@ const isOptionKey = (key: string): boolean => key === 'Dead' || key > '\x7f';
 
 export function matchesShortcutChord(input: ShortcutKeyInput, chord: ShortcutChord): boolean {
   const targetKey = chord.key.toLowerCase();
-  // Otherwise the letter counts, wherever a keyboard has it.
-  const isKey = chord.alt && isOptionKey(input.key)
+  const isKey = chord.alt && isMac && isOptionKey(input.key)
     ? input.code === `Key${targetKey.toUpperCase()}`
-    : input.key.toLowerCase() === targetKey;
+    : keyLetter(input) === targetKey;
   if (!isKey) return false;
 
   const hasMod = input.ctrlKey || input.metaKey;

@@ -812,7 +812,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
       expect(master?.attendees?.find((a) => a.email === 'jane@example.test')?.status).toBe('ACCEPTED');
 
       // exportIcs across the 4-day range MUST emit only ONE RRULE (raw master) + the RECURRENCE-ID override!
-      const { ics: exported } = await store1.exportIcs('2026-06-01T00:00:00Z', '2026-06-05T00:00:00Z', 'work');
+      const exported = String((await store1.exportIcs('2026-06-01T00:00:00Z', '2026-06-05T00:00:00Z', 'work')).ics);
       const rruleCount = (exported.match(/^RRULE:/gm) ?? []).length;
       const veventCount = (exported.match(/^BEGIN:VEVENT$/gm) ?? []).length;
       expect(rruleCount).toBe(1);

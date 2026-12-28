@@ -20,6 +20,7 @@ import { readStart } from './fs-safety.ts';
 import { boxGit, hasGitBox, type GitReach } from './git-box.ts';
 import { lineFor } from './git-identity.ts';
 import { NOT_EMPTY, sameStart, SettingsWrite } from './git-settings-file.ts';
+import { isPiecedTogether } from './git-settings-pieces.ts';
 import { openFolder, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
 import { ASIDE } from './mount-helper.ts';
 import type { Mount } from './mounts.ts';
@@ -44,7 +45,8 @@ export type Settings = Map<string, readonly (string | null)[]>;
 type Variables = Readonly<Record<string, string>>;
 
 function answerOf(cmd: readonly string[], env: Variables = {}): Uint8Array | null {
-  const all = { PATH: process.env['PATH'] ?? '/usr/bin:/bin', HOME: '/', ...env };
+  // Whatever it is asked, Git gives up when the settings of the computer are broken, and none of this is about them.
+  const all = { PATH: process.env['PATH'] ?? '/usr/bin:/bin', HOME: '/', GIT_CONFIG_NOSYSTEM: '1', ...env };
   const res = runBackendSyncProbe(['env', '-i', ...Object.entries(all).map(([name, value]) => `${name}=${value}`), ...cmd], { stdout: 'pipe', stderr: 'ignore' });
   return res.exitCode === 0 ? res.stdout : null;
 }
@@ -319,6 +321,8 @@ export class GitSettingsCopy {
   private refused: readonly string[] = [];
   /** Those of them that a program may have taken out of the copy because it didn't see them (see `lookAndPutRealFirst`). */
   private unseen: readonly string[] = [];
+  /** What the command has set at some moment is neither in the copy nor saved (see `settingsBeside`). */
+  private isOneLost = false;
   private isShown = false;
   /** The permissions of the real file before the command. */
   private mode: number | undefined;
@@ -341,15 +345,21 @@ export class GitSettingsCopy {
   static leftIn(dir: string): readonly GitSettingsCopy[] {
     return readdirSync(dir).flatMap((name) => {
       const [, index] = /^git-(\d+)$/.exec(name) ?? [];
+      if (!index) return [];
+      let file = '';
       try {
-        const left = index ? [new GitSettingsCopy(dir, Number(index), readFileSync(join(dir, `${name}.of`), 'utf8'))] : [];
-        for (const copy of left) copy.isShown = true;
-        return left;
+        file = readFileSync(join(dir, `${name}.of`), 'utf8');
       } catch (err) {
-        // The command never started.
-        if (err instanceof Error && 'code' in err && err.code === 'ENOENT') removeIfPossible(join(dir, name));
+        if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) return [];
+      }
+      const left = new GitSettingsCopy(dir, Number(index), file);
+      if (file === '') {
+        // GoodVibes was ended before it had written there whose settings these are, so the command never started.
+        left.remove();
         return [];
       }
+      left.isShown = true;
+      return [left];
     });
   }
 
@@ -403,6 +413,7 @@ export class GitSettingsCopy {
     this.givenAside = [];
     this.refused = [];
     this.unseen = [];
+    this.isOneLost = false;
     this.real = real;
     this.copyStamp = stampOf(this.copy);
   }
@@ -523,6 +534,7 @@ export class GitSettingsCopy {
       notes.push(`The new settings for Git in ${this.file} could not be saved: ${isLocked ? `${this.file}.lock is there, so another program is changing them` : err instanceof Error ? err.message : String(err)}.`);
       this.copyStamp = null;
     }
+    if (this.isOneLost) notes.push(`Another program changed ${this.file} at the same moment as the command, so something that the command set there was lost. Try it again.`);
     if (this.refused.length > 0) {
       const others = this.refused.length - NAMED_SETTINGS;
       const names = this.refused.slice(0, NAMED_SETTINGS).join(', ') + (others > 0 ? ` and ${others.toLocaleString('en-US')} more` : '');
@@ -640,15 +652,16 @@ export class GitSettingsCopy {
     if (stamp !== null && stamp === this.copyStamp) return;
     const now = readFileAt(this.copy);
     // At once: while Git is asked below, others can change it again.
-    const changed = this.isAsKnown() ? undefined : this.readReal().text;
+    const changed = this.isAsKnown() ? undefined : this.readReal();
     if (this.storeAsItIs(now.text)) {
       this.copyStamp = now.stamp;
       this.last = undefined;
       return;
     }
     const known = this.known ?? this.beginWith(settingsIn(`${this.folder}.before`));
-    const settings = this.last?.stamp === now.stamp ? this.last.settings : this.settingsOf(now.text);
-    if (changed) this.leaveToOthers(known, settings, now.text, changed);
+    const settings = this.last?.stamp === now.stamp ? this.last.settings : changed ? this.settingsBeside(now, changed) : this.settingsOf(now.text);
+    if (settings === undefined) return;
+    if (changed) this.leaveToOthers(known, settings, now.text, changed.text);
     this.last = { ...now, settings };
     const { saved, refused } = sortChanges(known, settings, (branch) => this.hasBranch(branch));
     if (saved.size > 0) {
@@ -671,6 +684,30 @@ export class GitSettingsCopy {
     return settingsIn(next);
   }
 
+  /**
+   * The settings in the copy when others have changed the real ones meanwhile. When a Git of the command has put it together out of
+   * both of them, the copy goes back to what it was before that, with what others have set, and there is nothing to be saved.
+   */
+  private settingsBeside(now: FileNow, changed: FileNow): Settings | undefined {
+    let settings: Settings | undefined;
+    let fault: unknown;
+    try {
+      settings = this.settingsOf(now.text);
+    } catch (err) {
+      fault = err;
+    }
+    // Git makes a new file. One that is written in its place can be half there.
+    const isNewFile = this.copyStamp?.split(':', 2).join() !== now.stamp.split(':', 2).join();
+    const isWhole = !isNewFile || (settings !== undefined && !isPiecedTogether(now.text, this.last?.text ?? readFileSync(`${this.folder}.before`), changed.text));
+    if (!isWhole) {
+      if (!this.beginAgain(changed, now.stamp)) throw new Error('a program is changing them');
+      this.isOneLost = true;
+      return undefined;
+    }
+    if (settings === undefined) throw fault;
+    return settings;
+  }
+
   private beginWith(settings: Settings): Settings {
     this.known = settings;
     this.began = new Map(settings);
@@ -684,10 +721,15 @@ export class GitSettingsCopy {
    */
   private leaveToOthers(known: Settings, now: Settings, text: Buffer, changed: Buffer): void {
     let hasRead = false;
+    const isOfCommand = (key: string): boolean => this.last !== undefined && !sameValues(this.last.settings.get(key), known.get(key));
     for (const read of [...this.givenAside, changed]) {
       const real = this.settingsOf(read);
       for (const key of differing(real, known)) {
-        if (!sameValues(real.get(key), now.get(key))) continue;
+        if (!sameValues(real.get(key), now.get(key))) {
+          // Others have changed it more than once, and the command has read what it was in between.
+          if (sameValues(now.get(key), known.get(key)) || ofBranch(key) || isOfCommand(key)) continue;
+          put(now, key, real.get(key));
+        }
         put(known, key, real.get(key));
         hasRead = true;
       }
@@ -781,16 +823,38 @@ export class GitSettingsCopy {
     const stamp = stampOf(this.file);
     // A program that has emptied the copy is about to write it anew.
     if (stamp === null || stamp === this.real?.stamp || this.last?.text.length === 0) return;
-    const real = this.readReal();
-    const fresh = this.putInCopy(real.text, this.copyStamp);
-    if (fresh === null) return;
+    this.beginAgain(this.readReal(), this.copyStamp);
+  }
+
+  /**
+   * Lets the copy, which has this stamp, hold the real settings anew. What the command has set that isn't saved stays, behind them.
+   * Returns false when a program of the command has the lock, or has changed it.
+   */
+  private beginAgain(real: FileNow, stamp: string | null): boolean {
+    const { known, last } = this;
+    const own = known && last ? differing(known, last.settings).map((key) => [key, last.settings.get(key) ?? []] as const) : [];
+    const [before, text] = own.length > 0 ? [this.settingsOf(real.text), this.withOwn(real.text, own)] : [undefined, real.text];
+    const settings = before && this.settingsOf(text);
+    const fresh = this.putInCopy(text, stamp);
+    if (fresh === null) return false;
     this.noteBefore(real.text);
     this.known = undefined;
-    this.last = undefined;
+    if (before) this.beginWith(before);
+    this.last = settings && { text, stamp: fresh, settings };
     this.givenAside = [];
     this.unseen = this.refused;
     this.copyStamp = fresh;
     this.real = real;
+    return true;
+  }
+
+  private withOwn(text: Buffer, own: ReadonlyArray<readonly [key: string, values: readonly (string | null)[]]>): Buffer {
+    const next = `${this.folder}.next`;
+    writeFileSync(next, text, { mode: 0o600 });
+    for (const [key] of own) askGit('config', '--file', next, '--unset-all', key);
+    const kept = readFileSync(next);
+    const isEnded = kept.length === 0 || kept[kept.length - 1] === NEW_LINE;
+    return Buffer.concat([kept, Buffer.from(`${isEnded ? '' : '\n'}${own.flatMap(([key, values]) => values.map((value) => lineFor(key, value))).join('')}`)]);
   }
 
   private hasBranch(name: string): boolean {

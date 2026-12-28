@@ -14,7 +14,9 @@ import {
   newIdempotencyKey,
   limitedLine,
   parseContractCriteria,
+  projectPlace,
   readWholeList,
+  ruleLine,
   searchChats,
   sendToChannel,
   stateWords,
@@ -26,6 +28,7 @@ import {
   type GoodVibesClient,
   type ProgramRpcCall,
   type RestoreAnswer,
+  type SavedRule,
 } from '@goodvibes/client-runtime';
 import { HostNotPairedError, hostToPair } from '@goodvibes/client-runtime/hosts';
 import type { TailscaleState } from '@goodvibes/client-runtime/tailscale';
@@ -1322,12 +1325,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             await ctx.openWorkspaceModal('permissions', { initialTab: 'never-run' });
             return;
           }
-          const res = await ctx.client.call<{ patterns: Array<{ id: string; pattern: string; label?: string }> }>('permissions.neverRun.list', {});
-          for (const p of res.patterns) ctx.write(`  ${sanitizeDisplayText(p.id)}  ${sanitizeDisplayText(p.pattern)}${p.label ? ` (${sanitizeDisplayText(p.label)})` : ''}\n`);
+          const res = await ctx.client.call<{ patterns: Array<{ id: string; pattern: string; note?: string }> }>('permissions.neverRun.list', {});
+          for (const p of res.patterns) ctx.write(`  ${sanitizeDisplayText(p.id)}  ${sanitizeDisplayText(p.pattern)}${p.note ? ` (${sanitizeDisplayText(p.note)})` : ''}\n`);
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {
-          await ctx.openWorkspaceModal('permissions', { initialTab: 'rules' });
+          await ctx.openWorkspaceModal('permissions');
           return;
         }
         const st = ctx.client.getState();
@@ -1390,18 +1393,18 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             toolName: args[2],
             ...(scope === 'workspace' ? { workspaceRoot: ctx.cwd } : {}),
           });
-          ctx.write(`${sanitizeDisplayText(args[2])} is ${args[1] === 'allow' ? 'allowed' : 'denied'} ${scope === 'always' ? 'everywhere' : 'in this folder'} from now on.\n`);
+          const place = scope === 'always' ? 'everywhere' : projectPlace(ctx.cwd, ctx.client.getState());
+          ctx.write(`${sanitizeDisplayText(args[2])} is ${args[1] === 'allow' ? 'allowed' : 'denied'} ${sanitizeDisplayText(place)} from now on.\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('permissions', { initialTab: 'rules' });
           return;
         }
-        const res = await ctx.client.call<{ rules: Array<{ id: string; toolName: string; action: string; scope: string; commandPrefix?: string; pathPrefix?: string; covers?: string; host?: string }> }>('permissions.rules.list', {});
+        const res = await ctx.client.call<{ rules: Array<SavedRule & { readonly id: string; readonly toolName: string; readonly action: string }> }>('permissions.rules.list', {});
         if (res.rules.length === 0) { ctx.write('There are no rules yet.\n'); return; }
         for (const r of res.rules) {
-          const about = r.host === undefined ? r.commandPrefix ?? r.pathPrefix ?? r.covers : r.covers;
-          ctx.write(`  ${sanitizeDisplayText(r.id)}  ${sanitizeDisplayText(r.action).padEnd(5)} ${sanitizeDisplayText(r.toolName)} (${sanitizeDisplayText(r.scope)})${about ? ` ${sanitizeDisplayText(about)}` : ''}\n`);
+          ctx.write(`  ${sanitizeDisplayText(r.id)}  ${sanitizeDisplayText(r.action).padEnd(5)} ${sanitizeDisplayText(r.toolName)}: ${sanitizeDisplayText([ruleLine(r, ctx.client.getState()), r.remark].filter(Boolean).join('. '))}\n`);
         }
       },
     }),

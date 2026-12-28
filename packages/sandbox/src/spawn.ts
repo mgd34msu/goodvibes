@@ -32,14 +32,16 @@ import type { ForGit } from './git-box.ts';
 import { listenForPushes } from './git-pushes.ts';
 import type { GitPush } from './git-reports.ts';
 import { openGitServers, type GitServers, type GitServersFor } from './git-servers.ts';
+import { ReadsAfterEnd, readOn, type RestOfStream } from './left-running.ts';
+import { isEnding as isGoodVibesEnding } from './let-finish.ts';
 import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
-import { LongOutput, type WholeOutput } from './long-output.ts';
+import { LongOutput, type OutputPlace, type WholeOutput } from './long-output.ts';
 import { startExpendable, watchMemory } from './memory-shortage.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn, type OwnProfile } from './paths.ts';
 import { Progress, STUCK_AFTER_MS } from './progress.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { removeIfPossible } from './rights.ts';
-import { temporaryPath } from './session-folder.ts';
+import { removeWithContents, temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
 import { hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
 import { QuestionToGit, withAnswers } from './worktree-git.ts';
@@ -185,6 +187,12 @@ export interface ContainedRunOptions {
   readonly onOutput?: ((piece: Uint8Array) => Promise<void> | void) | undefined;
   /** The same for what it writes as errors, and `stderr`. */
   readonly onErrorOutput?: ((piece: Uint8Array) => Promise<void> | void) | undefined;
+  /**
+   * The result doesn't wait for what the command leaves running with the same outputs. What that writes later goes into a file in
+   * this folder, and `newFileNotes` says so. It is that of `longOutput` where there is one. Without both, for a program that
+   * GoodVibes reads itself, everything is waited for.
+   */
+  readonly laterOutput?: { readonly folder?: string | undefined } | undefined;
   /** What the command reads. Nothing without it. */
   readonly input?: Uint8Array | undefined;
   readonly signal?: AbortSignal | undefined;
@@ -222,8 +230,8 @@ export interface ContainedRunResult {
   readonly containmentStatus?: 'active' | 'unavailable' | 'host' | undefined;
   readonly containmentWarning?: string | undefined;
   /**
-   * What to know about files the command newly made in the home folder, such as a name that was already taken, and about errors
-   * that come from what is closed to it.
+   * What to know about files the command newly made in the home folder, such as a name that was already taken, about errors that
+   * come from what is closed to it, and about what it has left running.
    */
   readonly newFileNotes?: readonly string[] | undefined;
   /** With `pushesOf`, what every Git of the command has pushed, a moment later. */
@@ -260,14 +268,16 @@ async function passOver(reader: { read(): Promise<{ readonly done?: boolean | un
 
 /**
  * Hands on everything that comes until the end, or until `killSignal`. With `endMark` everything before that, see `StartAround`:
- * something that the program has left running can keep the stream open for as long as it runs.
+ * something that the program has left running can keep the stream open for as long as it runs. With `ended` everything that was
+ * written until that settles, and what is returned then reads on, see `ReadsAfterEnd`.
  */
 export async function readPieces(
   stream: ReadableStream<Uint8Array>,
   take: (piece: Uint8Array) => Promise<void> | void,
   killSignal?: AbortSignal,
   endMark?: string,
-): Promise<void> {
+  ended?: Promise<unknown>,
+): Promise<RestOfStream | undefined> {
   const reader = stream.getReader();
   const onKill = (): void => {
     void reader.cancel().catch(() => {});
@@ -277,9 +287,22 @@ export async function readPieces(
   const mark = endMark === undefined ? undefined : Buffer.from(endMark);
   let held = Buffer.alloc(0);
   let isOver = false;
+  const reads = ended && new ReadsAfterEnd(ended);
+  let rest: RestOfStream | undefined;
   try {
     while (!isOver) {
-      const { value, done } = await reader.read();
+      const next = reader.read();
+      if (reads && !(await reads.isOfCommand(next))) {
+        rest = async (takeRest) => {
+          try {
+            for (let one = await next; !one.done; one = await reader.read()) if (one.value) await takeRest(one.value);
+          } catch {
+            // It has ended.
+          }
+        };
+        break;
+      }
+      const { value, done } = await next;
       if (done) break;
       if (!value) continue;
       if (!mark) {
@@ -296,10 +319,12 @@ export async function readPieces(
   } catch {
     // Stream cancelled during forced termination
   } finally {
+    reads?.stop();
     killSignal?.removeEventListener('abort', onKill);
     if (isOver) void passOver(reader);
-    else reader.releaseLock();
+    else if (!rest) reader.releaseLock();
   }
+  return rest;
 }
 
 export async function readStreamBounded(
@@ -308,30 +333,35 @@ export async function readStreamBounded(
   killSignal?: AbortSignal,
   /** Gets the pieces instead, all of them. */
   onPiece?: (piece: Uint8Array) => Promise<void> | void,
-  /** As for `readPieces`. */
+  /** Both as for `readPieces`, which gives the `rest`. */
   endMark?: string,
-): Promise<{ text: string; truncated: boolean }> {
+  ended?: Promise<unknown>,
+): Promise<{ text: string; truncated: boolean; rest?: RestOfStream | undefined }> {
   if (!stream) return { text: '', truncated: false };
-  if (onPiece) {
-    await readPieces(stream, onPiece, killSignal, endMark);
-    return { text: '', truncated: false };
-  }
+  if (onPiece) return { text: '', truncated: false, rest: await readPieces(stream, onPiece, killSignal, endMark, ended) };
   const chunks: Uint8Array[] = [];
   let total = 0;
   let truncated = false;
-  await readPieces(stream, (piece) => {
+  const rest = await readPieces(stream, (piece) => {
     const kept = piece.subarray(0, maxBytes - total);
     if (kept.byteLength > 0) chunks.push(kept);
     total += kept.byteLength;
     if (kept.byteLength < piece.byteLength) truncated = true;
-  }, killSignal, endMark);
+  }, killSignal, endMark, ended);
   const combined = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
     combined.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return { text: new TextDecoder().decode(combined), truncated };
+  return { text: new TextDecoder().decode(combined), truncated, rest };
+}
+
+/** Deletes the temporary folder of a program that has ended, which can have left thousands of files in it: everything else goes on. */
+export async function removeTemporary(folder: string): Promise<void> {
+  // Then nothing else has to go on, and nothing would finish it any more.
+  if (isGoodVibesEnding()) removeIfPossible(folder);
+  else await removeWithContents(folder).catch(() => {});
 }
 
 const startEarlySandbox = (cmd: readonly string[]): EarlyProcess =>
@@ -506,17 +536,18 @@ export async function runContained(
     }
     options.onStart?.(proc.pid);
 
-    const { longOutput } = options;
+    const { longOutput, laterOutput = longOutput } = options;
+    const endedByItself = laterOutput && proc.exited.then(() => (isEnding ? new Promise<void>(() => {}) : undefined));
+    const placeIn = (folder: string | undefined): OutputPlace | undefined => (folder === undefined ? undefined : { folder, shownAs: sandboxedWithBwrap ? '/tmp' : folder });
     const readOutput = async (
       stream: ReadableStream<Uint8Array>,
       onPiece: ((piece: Uint8Array) => Promise<void> | void) | undefined,
-    ): Promise<{ text: string; truncated: boolean; whole?: WholeOutput | undefined }> => {
-      if (!longOutput || onPiece) return readStreamBounded(stream, maxBytes, readerKillController.signal, onPiece, options.endMark);
-      const { shown, folder } = longOutput;
-      const output = new LongOutput(shown, folder === undefined ? undefined : { folder, shownAs: sandboxedWithBwrap ? '/tmp' : folder });
-      await readPieces(stream, (piece) => output.add(piece), readerKillController.signal, options.endMark);
+    ): Promise<{ text: string; truncated: boolean; whole?: WholeOutput | undefined; rest?: RestOfStream | undefined }> => {
+      if (!longOutput || onPiece) return readStreamBounded(stream, maxBytes, readerKillController.signal, onPiece, options.endMark, endedByItself);
+      const output = new LongOutput(longOutput.shown, placeIn(longOutput.folder));
+      const rest = await readPieces(stream, (piece) => output.add(piece), readerKillController.signal, options.endMark, endedByItself);
       await output.finish();
-      return { text: output.text(), truncated: output.whole !== undefined, whole: output.whole };
+      return { text: output.text(), truncated: output.whole !== undefined, whole: output.whole, rest };
     };
     const [stdoutRes, stderrRes, exitCode] = await Promise.all([
       readOutput(proc.stdout, options.onOutput),
@@ -524,7 +555,12 @@ export async function runContained(
       proc.exited,
     ]);
     const said = `${stdoutRes.text}\n${stderrRes.text}`;
-    const newFileNotes = [...(release?.() ?? []), ...(wrapped.explain?.(said) ?? []), ...(servers?.notes(said) ?? [])];
+    const newFileNotes = [...((await wrapped.releaseInSteps?.()) ?? []), ...(wrapped.explain?.(said) ?? []), ...(servers?.notes(said) ?? [])];
+    const rests = [stdoutRes.rest, stderrRes.rest].filter((rest) => rest !== undefined);
+    if (rests.length > 0) {
+      const words = readOn(rests, isEnding ? undefined : placeIn(laterOutput?.folder));
+      if (!isEnding) newFileNotes.push(await words);
+    }
     const pushes = hearPushes?.();
     hearPushes = undefined;
     return {
@@ -551,7 +587,7 @@ export async function runContained(
     servers?.end();
     callOffLimit?.();
     if (onAbort) options.signal?.removeEventListener('abort', onAbort);
-    if (madeTmpDir) removeIfPossible(madeTmpDir);
+    if (madeTmpDir) await removeTemporary(madeTmpDir);
   }
 }
 
@@ -833,12 +869,12 @@ export function spawnContainedProcess(
     let procExited = false;
     const isProcExited = (): boolean => procExited || proc.exitCode !== null || proc.signalCode !== null;
     let handle!: ContainedProcessHandle;
-    const exited = proc.exited.finally(() => {
+    const exited = proc.exited.finally(async () => {
       procExited = true;
       exitedContainedProcesses.add(handle);
       hasFinished(mark);
-      for (const note of release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
-      if (madeTmpDir) removeIfPossible(madeTmpDir);
+      for (const note of (await wrapped.releaseInSteps?.()) ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
+      if (madeTmpDir) await removeTemporary(madeTmpDir);
     });
 
     handle = {

@@ -2,7 +2,7 @@
  * Commands on the other machine of an `--ssh` session, as a part of the Python program there: they run until they are
  * done or stopped, with their output as it comes, and are ended with everything they have started. For Python 3.6 on.
  */
-import { shownOutput } from '@goodvibes/sandbox';
+import { LONGEST_ARGUMENT_BYTES, shownOutput } from '@goodvibes/sandbox';
 
 export const PYTHON_SSH_COMMANDS = String.raw`
 COMMANDS = {}
@@ -356,10 +356,18 @@ class LongOutput:
       "path": self.path if self.in_file else None,
     }
 
+def forget_script(path):
+  try:
+    if path:
+      os.unlink(path)
+  except OSError:
+    pass
+
 def run_command(rid, params):
   entry = COMMANDS[rid]
   outputs = []
   proc = None
+  script = None
   try:
     cwd = check_gv_path(params.get("cwd", "."))
     seconds = None
@@ -377,10 +385,23 @@ def run_command(rid, params):
     is_streamed = bool(params.get("stream", False))
     env = scrub_env(params.get("env"))
     env["GOODVIBES_COMMAND"] = mark_of(RUN_ID, rid)
+    words = ["/bin/sh", "-c", params.get("command", "")]
+    # Linux starts no program with a word of 128 KB or more. The input stays free for the programs in the command.
+    if len(os.fsencode(words[2])) > ${LONGEST_ARGUMENT_BYTES}:
+      folder = OUTPUTS["folder"]
+      try:
+        if folder:
+          os.makedirs(folder, mode=0o700, exist_ok=True)
+      except OSError:
+        folder = None
+      descriptor, script = tempfile.mkstemp(prefix="command-", suffix=".sh", dir=folder)
+      with os.fdopen(descriptor, "wb") as out:
+        out.write(os.fsencode(words[2]))
+      words = ["/bin/sh", script]
     held = open_file_of(rid)
     try:
       proc = subprocess.Popen(
-        ["/bin/sh", "-c", params.get("command", "")],
+        words,
         cwd=cwd,
         env=env,
         stdin=subprocess.DEVNULL,
@@ -447,6 +468,8 @@ def run_command(rid, params):
         break
     for output in outputs:
       output.close()
+    forget_script(script)
+    script = None
     code = proc.poll()
     result = {
       "exitCode": 128 - code if code is not None and code < 0 else code,
@@ -481,6 +504,7 @@ def run_command(rid, params):
     COMMANDS.pop(rid, None)
     for output in outputs:
       output.close()
+    forget_script(script)
     if proc:
       proc.stdout.close()
       proc.stderr.close()

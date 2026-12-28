@@ -463,7 +463,7 @@ describe('@goodvibes/sandbox', () => {
       });
       expect(sbProfile).not.toContain('"/run"');
       expect(sbProfile).not.toContain('"/var/log"');
-      expect(sbProfile).not.toContain('"/home"');
+      expect(sbProfile).not.toContain('(subpath "/home")');
     } finally {
       rmSync(work, { recursive: true, force: true });
     }

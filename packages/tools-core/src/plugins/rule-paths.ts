@@ -6,10 +6,13 @@
 import { homedir } from 'node:os';
 import { isAbsolute, posix, relative, resolve } from 'node:path';
 import { normalizeCandidatePath } from '@goodvibes/policy';
-import { foldCase, isCaseInsensitivePlatform, isPathAtOrInside, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { foldCase, isCaseInsensitivePlatform, isPathAtOrInside, isWindowsStylePath, resolvePathThroughSymlinks, withSlashes } from '@goodvibes/sandbox';
 
 const homeFolder = (): string => process.env['HOME']?.trim() || homedir();
-const withSlashes = (path: string): string => path.replaceAll('\\', '/');
+/** A rule can be written on Windows, whatever computer it counts on. */
+const slashesOfRule = (text: string): string => text.replaceAll('\\', '/');
+/** The path of a call in slashes. Everywhere but on Windows a name can hold a backslash: `src\pay.ts` is one file then. */
+export const slashesOfCall = (path: string): string => (isWindowsStylePath(path) ? path.replaceAll('\\', '/') : withSlashes(path));
 const sameCase = (path: string): string => (isCaseInsensitivePlatform() ? foldCase(path) : path);
 
 function followed(path: string): string {
@@ -31,7 +34,7 @@ function formsOf(written: string, folders: readonly string[]): PathForms {
   const named = folders[0] !== undefined || isAbsolute(written)
     ? normalizeCandidatePath(written, folders[0] ?? '/', homeFolder())
     : null;
-  if (named === null) return { near: [written, posix.normalize(withSlashes(written))], full: [] };
+  if (named === null) return { near: [written, posix.normalize(slashesOfCall(written))], full: [] };
   const near = new Set([written]);
   const full = new Set([named, followed(named)]);
   for (const path of full) {
@@ -84,7 +87,7 @@ export function pathFits(
       const named = resolve(text.replace(/^~(?=$|\/)/, homeFolder()));
       return yield* fitsOne(full, new Set([named, followed(named)]), asExpected);
     }
-    const named = posix.normalize(withSlashes(text));
+    const named = posix.normalize(slashesOfRule(text));
     // `**/` also stands for no folder at all.
     return yield* fitsOne(near, new Set([named, named.replaceAll('**/', '')]), asExpected);
   }

@@ -28,10 +28,15 @@ export class ToolMemory {
     } catch { /* The database is damaged, which is said elsewhere. */ }
   }
 
-  /** In the order in which it came. A later value of a name stays in its place. */
-  list(sessionId: string, kind: string): Item[] {
-    return this.db.query<Item, [string, string]>('SELECT name, value FROM tool_memory WHERE session_id = ? AND kind = ? ORDER BY rowid')
-      .all(sessionId, kind);
+  /** All of it, or what has names that begin like this, in the order in which it came. A later value of a name stays in its place. */
+  list(sessionId: string, kind: string, beginning = ''): Item[] {
+    if (beginning === '') {
+      return this.db.query<Item, [string, string]>('SELECT name, value FROM tool_memory WHERE session_id = ? AND kind = ? ORDER BY rowid')
+        .all(sessionId, kind);
+    }
+    return this.db.query<Item, [string, string, string]>(`
+      SELECT name, value FROM tool_memory WHERE session_id = ?1 AND kind = ?2 AND name >= ?3 AND name < ?3 || char(0x10ffff) ORDER BY +rowid
+    `).all(sessionId, kind, beginning);
   }
 
   /** What came last of all whose names begin like this. */

@@ -25,14 +25,23 @@ type Setting =
   | { readonly file: string; readonly condition: string | null }
   | { readonly fault: string };
 
-/** Git's own parser reads the files. It gets no environment that could lead it elsewhere. */
-const runConfig = (args: readonly string[], cwd: string, env: readonly string[]): { readonly bytes?: Buffer; readonly fault?: string } => {
+/** What Git exits with when it doesn't know a command or an option. */
+export const UNKNOWN_TO_GIT = 129;
+
+const WITHOUT_SYSTEM = 'GIT_CONFIG_NOSYSTEM=1';
+
+/**
+ * Git's own parser reads the files. It gets no environment that could lead it elsewhere. It looks into the settings of the computer
+ * even when it is only asked about one file, and tells nothing when they are broken.
+ */
+const runConfig = (args: readonly string[], cwd: string, env: readonly string[]): { readonly bytes?: Buffer; readonly fault?: string; readonly isUnknown?: boolean } => {
   try {
+    const own = args[0] === '--file' ? [...env, WITHOUT_SYSTEM] : env;
     const res = runBackendSyncProbe(
-      ['env', '-i', `PATH=${process.env['PATH'] ?? '/usr/bin:/bin'}`, ...env, 'git', '-C', cwd, 'config', ...args],
+      ['env', '-i', `PATH=${process.env['PATH'] ?? '/usr/bin:/bin'}`, ...own, 'git', '-C', cwd, 'config', ...args],
       { stdout: 'pipe', stderr: 'pipe' },
     );
-    return res.exitCode === 0 ? { bytes: Buffer.from(res.stdout) } : { fault: Buffer.from(res.stderr ?? []).toString().trim() };
+    return res.exitCode === 0 ? { bytes: Buffer.from(res.stdout) } : { fault: Buffer.from(res.stderr ?? []).toString().trim(), isUnknown: res.exitCode === UNKNOWN_TO_GIT };
   } catch (err) {
     return { fault: err instanceof Error ? err.message : String(err) };
   }
@@ -411,30 +420,61 @@ export function lineFor(key: string, value: string | null): string {
 /** Keys and values byte for byte, each byte as one character. */
 type EverySetting = ReadonlyArray<{ readonly key: string; readonly value: string | null }>;
 /** By their folder. */
-const lastEvery = new Map<string, { readonly at: number; readonly settings: EverySetting }>();
+const lastEvery = new Map<string, { readonly at: number; readonly settings: EverySetting; readonly isWithoutSystem: boolean }>();
 
 /**
  * All that the person and the computer have set for Git in a folder, also under a condition. Passwords can be among it, so it is only
  * for what reaches a server for the person. It is read again after a minute, and after `forgetGitSettings`.
  */
-export function everyGitSetting(folder: string): EverySetting {
+export const everyGitSetting = (folder: string): EverySetting => readEveryGitSetting(folder).settings;
+
+/** Whether Git gives up on the settings of the computer in this folder, so that it can only work without them. */
+export function isSystemGitSettingsBroken(folder: string): boolean {
+  try {
+    return readEveryGitSetting(folder).isWithoutSystem;
+  } catch {
+    // It is others that are broken.
+    return false;
+  }
+}
+
+function readEveryGitSetting(folder: string): { readonly settings: EverySetting; readonly isWithoutSystem: boolean } {
   for (const [known, { at }] of lastEvery) if (Math.abs(Date.now() - at) >= 60_000) lastEvery.delete(known);
   const before = lastEvery.get(folder);
-  if (before) return before.settings;
-  const env = ['HOME', 'XDG_CONFIG_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM']
-    .flatMap((name) => (process.env[name] ? [`${name}=${process.env[name]}`] : name === 'HOME' ? [`HOME=${homedir()}`] : []));
-  const { bytes, fault } = runConfig(['--show-scope', '--includes', '-z', '--list'], folder, env);
-  if (!bytes) throw new Error(`Git can't read the settings: ${fault}`);
-  const fields = bytes.toString('latin1').split('\0');
-  const settings = fields.flatMap((entry, i) => {
-    if (i % 2 === 0 || !/^(?:system|global)$/.test(fields[i - 1]!)) return [];
+  if (before) return before;
+  const { entries, isWithoutSystem } = listSettings(folder);
+  const settings = entries.flatMap((entry) => {
     const cut = entry.indexOf('\n');
     const key = cut < 0 ? entry : entry.slice(0, cut);
     // What they include is listed as well.
-    return /^include(?:if)?\./.test(key) ? [] : [{ key, value: cut < 0 ? null : entry.slice(cut + 1) }];
+    return key === '' || /^include(?:if)?\./.test(key) ? [] : [{ key, value: cut < 0 ? null : entry.slice(cut + 1) }];
   });
-  lastEvery.set(folder, { at: Date.now(), settings });
-  return settings;
+  const read = { at: Date.now(), settings, isWithoutSystem };
+  lastEvery.set(folder, read);
+  return read;
+}
+
+/** The settings of the computer and the person as Git lists them. */
+function listSettings(folder: string): { readonly entries: readonly string[]; readonly isWithoutSystem: boolean } {
+  const env = ['HOME', 'XDG_CONFIG_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM']
+    .flatMap((name) => (process.env[name] ? [`${name}=${process.env[name]}`] : name === 'HOME' ? [`HOME=${homedir()}`] : []));
+  const list = ['--includes', '-z', '--list'];
+  const { bytes: all, fault, isUnknown } = runConfig(['--show-scope', ...list], folder, env);
+  if (!isUnknown) {
+    const bytes = all ?? runConfig(['--show-scope', ...list], folder, [...env, WITHOUT_SYSTEM]).bytes;
+    if (!bytes) throw new Error(`Git can't read the settings: ${fault}`);
+    const fields = bytes.toString('latin1').split('\0');
+    return { entries: fields.filter((_, i) => i % 2 === 1 && /^(?:system|global)$/.test(fields[i - 1]!)), isWithoutSystem: all === undefined };
+  }
+  // Git before 2.26 doesn't say whose they are, and with `--global` it reads only one of the two files.
+  const ofPerson = gitSettingsFiles(process.env['HOME']?.trim() || homedir()).filter((file) => existsSync(file)).map((file) => {
+    const { bytes, fault: reason } = runConfig(['--file', file, ...list], folder, env);
+    if (!bytes) throw new Error(`Git can't read the settings: ${reason}`);
+    return bytes;
+  });
+  const ofComputer = isWithoutSystemGitSettings(process.env) ? undefined : runConfig(['--system', ...list], folder, env).bytes;
+  // It isn't there in most cases, and then Git can go without it as well.
+  return { entries: [ofComputer, ...ofPerson].flatMap((bytes) => bytes?.toString('latin1').split('\0') ?? []), isWithoutSystem: !ofComputer };
 }
 
 const filesOfOthers = new Map<string, { readonly stamp: string; readonly settings: EverySetting }>();

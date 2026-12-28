@@ -1695,11 +1695,10 @@ export function App() {
           )))}
         </main>
 
-        {inspectorOpen && clientRef.current && (
+        <Tab key={`panel ${hostMountKey}`} id="panel" shown={inspectorOpen && clientRef.current ? 'panel' : undefined}>
           <Suspense fallback={<aside className="gv-inspector"><div className="gv-lazy-fallback">Loading the Side Panel…</div></aside>}>
             {withState((state) => (
               <InspectorPanels
-                key={hostMountKey}
                 client={clientRef.current!}
                 hostId={activeEnvId}
                 state={state}
@@ -1728,7 +1727,7 @@ export function App() {
               />
             ))}
           </Suspense>
-        )}
+        </Tab>
       </div>
 
       {settingsOpen && (

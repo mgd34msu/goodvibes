@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AppWindow,
   ExternalLink,
@@ -43,6 +43,8 @@ import { emptiedSince } from '../lib/typed-text.ts';
 import { fenced } from '../lib/fenced.ts';
 import { folderCommits } from '../lib/folder-commits.ts';
 import { useFollowing } from '../lib/following.ts';
+import { FramesOpen } from '../lib/frames-open.ts';
+import { goOnIn } from '../lib/kept-focus.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import {
   buildPreviewTunnelWsUrl,
@@ -61,6 +63,7 @@ import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { useDevServers } from '../lib/use-dev-servers.ts';
 import { useNearPreview } from '../lib/use-near-preview.ts';
+import { useIsShown, useIsThere, useOnChange } from '../lib/use-on-change.ts';
 import { useTypedFor } from '../lib/typed-for.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
@@ -192,7 +195,7 @@ export function InspectorPanels(props: {
   // Fleet state
   const [showBgServices, setShowBgServices] = usePlaceState('fleet.services', false);
   const [showEnded, setShowEnded] = usePlaceState('fleet.ended', false);
-  const [fleetSteerById, setFleetSteerById] = useState<Record<string, string>>({});
+  const [fleetSteerById, setFleetSteerById] = usePlaceState<Record<string, string>>('typed.fleet.messages', {});
   const [steeringNodeIds, setSteeringNodeIds] = useState<Record<string, boolean>>({});
   const steeringNodeIdsRef = useRef<Set<string>>(new Set());
   const [fleetControlBusyById, setFleetControlBusyById] = useState<Record<string, 'pause' | 'resume'>>({});
@@ -292,7 +295,12 @@ export function InspectorPanels(props: {
     setTunnelError(null);
   };
 
-  const mountedRef = useRef(true);
+  const isThere = useIsThere(() => {
+    panelHostGenRef.current += 1;
+    gitReqGenRef.current += 1;
+  });
+  /** What is read again when the panel is opened need not be read while it is closed. */
+  const isShown = useIsShown();
   const prevClientRef = useRef<GoodVibesClient>(client);
   const activeClientRef = useRef<GoodVibesClient>(client);
   activeClientRef.current = client;
@@ -304,15 +312,28 @@ export function InspectorPanels(props: {
   const clientHostKey = clientHostKeyRef.current.key;
   const hostChangedSinceEffect = prevClientRef.current !== client;
   const isCurrentHost = (reqClient: GoodVibesClient, reqHostGen: number): boolean =>
-    mountedRef.current && activeClientRef.current === reqClient && panelHostGenRef.current === reqHostGen;
+    isThere.current && activeClientRef.current === reqClient && panelHostGenRef.current === reqHostGen;
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      panelHostGenRef.current += 1;
-      gitReqGenRef.current += 1;
-    };
+  /**
+   * Whether the panel is open. While it is closed, what is typed and chosen in it stays. Its terminal, its previews and the
+   * pages framed in it end, so that a new version isn't held up by them.
+   */
+  const [isOpen, setOpen] = useState(true);
+  useLayoutEffect(() => {
+    setOpen(true);
+    return () => setOpen(false);
+  }, []);
+  useEffect(() => () => {
+    // A question ends with the panel
+    setConfirmStopFleetNode(null);
+    setConfirmRevertFilePath(null);
+    setConfirmRevertHunk(null);
+    setConfirmRemoveWorktree(null);
+    setConfirmRestoreCheckpoint(null);
+    setConfirmKillPty(null);
+    setConfirmPluginAction(null);
+    // The keyboard goes back to the page
+    goOnIn(document.querySelector('.gv-main'));
   }, []);
 
   useEffect(() => {
@@ -353,11 +374,7 @@ export function InspectorPanels(props: {
       setConfirmRemoveWorktree(null);
       setConfirmRestoreCheckpoint(null);
     }
-    return () => {
-      tunnelGenRef.current += 1;
-      tunnelHandleRef.current?.close(1000, 'Inspector host changed or unmounted');
-      tunnelHandleRef.current = null;
-    };
+    return closePreviewTunnel;
   }, [client]);
 
   // Reset workspace-scoped destructive confirmations and stale Git/PR state whenever activeCwd changes (M2).
@@ -381,6 +398,7 @@ export function InspectorPanels(props: {
   }, [selectedPluginPanelKey]);
 
   const readGit = async (mode: 'head' | 'unstaged' | 'staged', isByItself: boolean): Promise<void> => {
+    if (!isShown.current) return;
     const reqCwd = activeCwd;
     if (!reqCwd) {
       setGitStatus(null);
@@ -476,7 +494,7 @@ export function InspectorPanels(props: {
     };
   }, [activeTab, activeCwd, isConnected, client]);
 
-  const devServers = useDevServers({ client, known: state.previews, chosenUrl: selectedPreviewUrl, isShown: activeTab === 'preview', isConnected });
+  const devServers = useDevServers({ client, known: state.previews, chosenUrl: selectedPreviewUrl, isShown: isOpen && activeTab === 'preview', isConnected });
 
   const pluginPanels = usePluginPanels({
     client,
@@ -506,15 +524,15 @@ export function InspectorPanels(props: {
   const gitChangesRef = useRef(gitChanges);
   gitChangesRef.current = gitChanges;
   const [drawnFiles, setDrawnFiles] = useState(LIST_PAGE_ROWS);
-  useEffect(() => setDrawnFiles(LIST_PAGE_ROWS), [activeCwd, diffMode]);
+  useOnChange([activeCwd, diffMode], () => setDrawnFiles(LIST_PAGE_ROWS));
   /** The files that did not fit in with the others and were asked for by themselves. */
   const [loadedFiles, setLoadedFiles] = useState<ReadonlyMap<string, ChangedFile>>(new Map());
   /** Their paths, also while the answer is still on its way. */
   const askedFilesRef = useRef(new Set<string>());
-  useEffect(() => {
+  useOnChange([client, activeCwd, gitChanges?.mode], () => {
     askedFilesRef.current.clear();
     setLoadedFiles(new Map());
-  }, [client, activeCwd, gitChanges?.mode]);
+  });
   const refreshGitRef = useRef(refreshGit);
   refreshGitRef.current = refreshGit;
   const onSendToChatRef = useRef(onSendToChat);
@@ -958,6 +976,7 @@ export function InspectorPanels(props: {
                         }}
                       >
                         <input
+                          data-kept
                           className="gv-input"
                           style={{ flex: '1 1 215px', minWidth: 0, fontSize: 12 }}
                           aria-label={`Message to ${node.label}`}
@@ -974,7 +993,7 @@ export function InspectorPanels(props: {
                 ))
             )}
 
-            <div className="gv-card">
+            <div className="gv-card" data-kept>
               <strong>New Agent Beside This Chat</strong>
               <input
                 className="gv-input"
@@ -1231,6 +1250,7 @@ export function InspectorPanels(props: {
               {isEverythingHere && (
                 <div className="gv-row-wrap">
                   <input
+                    data-kept
                     className="gv-input"
                     style={{ flex: '1 1 220px', minWidth: 0 }}
                     aria-label="Name of the new branch"
@@ -1318,7 +1338,7 @@ export function InspectorPanels(props: {
           </>
         )}</Tab>
 
-        {activeTab === 'terminal' && (
+        {isOpen && activeTab === 'terminal' && (
           <>
             <div className="gv-row-wrap">
               {mayCall(rights, 'pty.create') && (
@@ -1363,7 +1383,7 @@ export function InspectorPanels(props: {
           </>
         )}
 
-        {activeTab === 'preview' && (
+        {isOpen && activeTab === 'preview' && (
           <>
             <div className="gv-row-between">
               <strong>Preview</strong>
@@ -1567,7 +1587,7 @@ export function InspectorPanels(props: {
           </>
         )}
 
-        <Tab id="plugins" shown={activeTab}>{activeTab === 'plugins' && (
+        <FramesOpen.Provider value={isOpen}><Tab id="plugins" shown={activeTab}>{activeTab === 'plugins' && (
           <>
             <div className="gv-row-between">
               <strong>Panels of Plugins{pluginPanels.panels ? ` (${pluginPanels.panels.length})` : ''}</strong>
@@ -1637,7 +1657,7 @@ export function InspectorPanels(props: {
               httpBaseUrl={normalizeHttpBaseUrl(client.getActiveRoute?.()?.httpBaseUrl ?? client.getActiveRoute?.()?.url ?? '') || undefined}
             />
           </>
-        )}</Tab>
+        )}</Tab></FramesOpen.Provider>
 
         <Tab id="ops" shown={activeTab}>
           <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>

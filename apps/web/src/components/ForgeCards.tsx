@@ -419,6 +419,7 @@ function ReviewForm({ name, forge, number, isBegun, typed, type, onSend, onNotif
   };
   return (
     <form
+      data-kept
       className="gv-dest-stack"
       style={{ gap: 6 }}
       data-testid="forge-review-form"
@@ -488,6 +489,7 @@ function PullRequestForm({ name, forge, typed, type, from, into, onSend, onNotif
   );
   return (
     <form
+      data-kept
       className="gv-dest-stack"
       style={{ gap: 6 }}
       data-testid="forge-new-pull-request"

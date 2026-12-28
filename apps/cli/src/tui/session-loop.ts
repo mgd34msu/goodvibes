@@ -2481,7 +2481,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         line.modeOverride = mode;
         if (isOnScreen()) screenHooks.setModeOverride(mode);
       },
-      setAutonomyLevel: (level, mode) => screenHooks.setAutonomyLevel(level, isOnScreen() ? mode : undefined),
+      setAutonomyLevel: (level, mode) => { if (isOnScreen()) screenHooks.setAutonomyLevel(level, mode); },
       clearTranscript: () => { if (isOnScreen()) screenHooks.clearTranscript(); },
     };
   };

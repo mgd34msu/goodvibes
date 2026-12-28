@@ -440,7 +440,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
     }
   });
 
-  test('custom hostFetch/hostExec callbacks reject unconsumed secret-ref handles and receive confinement options', async () => {
+  test('custom hostFetch/hostExec callbacks receive confinement options', async () => {
     const { root, ecosystemDir, trustStorePath } = setupEcosystem();
     const workspaceRoot = join(root, 'workspace');
     mkdirSync(workspaceRoot, { recursive: true });
@@ -466,9 +466,6 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
               api.registerCommand('run-ok', 'Run safe command', async () => {
                 const res = await api.exec('echo', ['hello']);
                 return res.stdout;
-              });
-              api.registerCommand('run-secret-arg', 'Try leaking secret-ref in exec args', async () => {
-                return await api.exec('echo', ['secret-ref:12345678-1234-1234-1234-123456789abc']);
               });
             };
           `,
@@ -497,13 +494,6 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
               api.registerCommand('run-full', 'Run full-cap command', async () => {
                 const res = await api.exec('echo', ['full']);
                 return res.stdout;
-              });
-              api.registerCommand('fetch-secret-header', 'Try leaking secret-ref in fetch header', async () => {
-                return await api.fetch('https://example.com/api', {
-                  method: 'POST',
-                  headers: { Authorization: 'Bearer secret-ref:12345678-1234-1234-1234-123456789abc' },
-                  body: 'ok',
-                });
               });
               api.registerCommand('fetch-ok', 'Run safe fetch', async () => {
                 const res = await api.fetch('https://example.com/ok');
@@ -570,15 +560,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
         requireOsContainment: false,
       });
 
-      // 3. Unconsumed secret-ref in hostExec args is rejected BEFORE callbacks.hostExec is invoked
-      await expect(host.invokeCommand('run-secret-arg', '')).rejects.toThrow(/secret-ref/i);
-      expect(recordedExecOpts).toHaveLength(2);
-
-      // 4. Unconsumed secret-ref in hostFetch headers is rejected BEFORE callbacks.hostFetch is invoked
-      await expect(host.invokeCommand('fetch-secret-header', '')).rejects.toThrow(/secret-ref/i);
-      expect(hostFetchCalls).toBe(0);
-
-      // 5. Clean hostFetch call succeeds
+      // 3. hostFetch call succeeds
       const resFetchOk = await host.invokeCommand('fetch-ok', '');
       expect(resFetchOk.result).toBe('fetched-ok');
       expect(hostFetchCalls).toBe(1);
@@ -805,7 +787,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
     }
   });
 
-  test('custom callbacks.hostFetch enforces SSRF, domain allowlist, HTTP method allowlist, header stripping, and secret-ref rejection', async () => {
+  test('custom callbacks.hostFetch enforces SSRF, domain allowlist, HTTP method allowlist, and header stripping', async () => {
     const { root, ecosystemDir, trustStorePath } = setupEcosystem();
     const workspaceRoot = join(root, 'workspace');
     mkdirSync(workspaceRoot, { recursive: true });
@@ -885,27 +867,9 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
         ).rejects.toThrow(/method/i);
       }
 
-      // 4. Secret-ref in URL, forbidden Authorization header, or body rejected BEFORE callbacks.hostFetch
-      const ref = 'secret-ref:12345678-1234-1234-1234-123456789abc';
-      await expect(
-        host.invokeCommand('fetch-url', JSON.stringify({ url: `https://api.example.com/${ref}` })),
-      ).rejects.toThrow(/secret-ref/i);
-      await expect(
-        host.invokeCommand('fetch-url', JSON.stringify({
-          url: 'https://api.example.com/x',
-          init: { method: 'POST', headers: { Authorization: `Bearer ${ref}` }, body: 'ok' },
-        })),
-      ).rejects.toThrow(/secret-ref/i);
-      await expect(
-        host.invokeCommand('fetch-url', JSON.stringify({
-          url: 'https://api.example.com/x',
-          init: { method: 'POST', body: `leak=${ref}` },
-        })),
-      ).rejects.toThrow(/secret-ref/i);
-
       expect(received).toHaveLength(0);
 
-      // 5. Safe public URL on allowed domain passes through with normalized method, stripped sensitive/hop-by-hop/CRLF headers, and its own timeoutMs
+      // 4. Safe public URL on allowed domain passes through with normalized method, stripped sensitive/hop-by-hop/CRLF headers, and its own timeoutMs
       const okRes = await host.invokeCommand(
         'fetch-url',
         JSON.stringify({

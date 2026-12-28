@@ -98,7 +98,6 @@ import {
 import { readToolList, type RawMcpTool, type ToolList } from './mcp/listed-tools.ts';
 import { readMcpResource, readMcpToolResult, type McpToolResult } from './mcp/tool-result.ts';
 import { describeMcpProgress, paceProgress, type CallProgress } from './mcp/progress.ts';
-import { assertNoUnconsumedSecretRefs } from './secret-ref-store.ts';
 
 export {
   buildMcpToolInfos,
@@ -840,14 +839,11 @@ function buildCoreTools(
       ...(uiResourceUri !== undefined ? { uiResourceUri } : {}),
       ...(isForPagesOnly ? { isForPagesOnly } : {}),
       describeActivity: () => ({ label: `MCP ${serverId}:${t.name}`, detail: t.name }),
-      execute: async (input, ctx) => {
-        assertNoUnconsumedSecretRefs(input, `MCP tool "${serverId}:${t.name}" arguments`);
-        return askServer(serverId, ctx, async () => {
-          const answer = await callTool(t.name, input, ctx);
-          ctx.passMcpResult?.(answer);
-          return readMcpToolResult(t.name, answer, ctx);
-        });
-      },
+      execute: async (input, ctx) => askServer(serverId, ctx, async () => {
+        const answer = await callTool(t.name, input, ctx);
+        ctx.passMcpResult?.(answer);
+        return readMcpToolResult(t.name, answer, ctx);
+      }),
     };
   });
 }
@@ -890,10 +886,7 @@ function buildResourceReader(
     description: `Read a file or another resource of the MCP server "${serverId}" by its address, such as one that a tool of this server links to.`,
     inputSchema: addressInput,
     describeActivity: ({ address }) => ({ label: `Reading ${address} from MCP server ${serverId}`, detail: address }),
-    execute: async ({ address }, ctx) => {
-      assertNoUnconsumedSecretRefs(address, `the address for MCP server "${serverId}"`);
-      return askServer(serverId, ctx, async () => readMcpResource(address, await read(address, ctx), ctx));
-    },
+    execute: async ({ address }, ctx) => askServer(serverId, ctx, async () => readMcpResource(address, await read(address, ctx), ctx)),
   };
   return reader as CoreToolDefinition;
 }

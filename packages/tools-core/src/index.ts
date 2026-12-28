@@ -137,12 +137,8 @@ export * from './code-index/store.ts';
 export * from './code-index/multi-root.ts';
 export * from './code-index/entry-vectors.ts';
 export { wordsInText } from './code-index/text-pieces.ts';
-import {
-  assertNoUnconsumedSecretRefs,
-  createRequestUserSecretTool,
-  type OneUseSecretRefStore,
-} from './secret-ref-store.ts';
-export * from './secret-ref-store.ts';
+import { createRequestUserSecretTool, type SecretPrompts } from './secret-prompts.ts';
+export * from './secret-prompts.ts';
 export { paceProgress } from './mcp/progress.ts';
 export * from './mcp/protocol.ts';
 export * from './mcp/oauth-discovery.ts';
@@ -635,7 +631,7 @@ export function createBuiltinCoreTools(options?: {
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
   readonly readAttachment?: ((sessionId: string, idAndName: string, signal: AbortSignal | undefined) => Promise<AttachedFile | undefined>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
-  readonly secretRefStore?: OneUseSecretRefStore | undefined;
+  readonly secretPrompts?: SecretPrompts | undefined;
   /** Whether somebody wants to hear of a command that starts now, once it has ended. */
   readonly whoWatches?: (() => ((command: EndedCommand) => void) | undefined) | undefined;
   /** All the tools that the agent of a session has. */
@@ -646,7 +642,7 @@ export function createBuiltinCoreTools(options?: {
   const fetchImpl = options?.fetchImpl ?? fetch;
   const dnsLookupFn = options?.dnsLookupFn;
   const runContainedFn = options?.runContainedImpl ?? runContained;
-  const unresolvedSecretRefRe = /^(?:(?:Bearer|Basic|Token)\s+)?(?:(?:op|secret|goodvibes):\/\/|secret-ref:)/i;
+  const unresolvedSecretRefRe = /^(?:(?:Bearer|Basic|Token)\s+)?(?:op|secret|goodvibes):\/\//i;
   const sanitizeSecretCandidate = (raw: string | undefined): string | undefined => {
     if (typeof raw !== 'string') return undefined;
     const trimmed = raw.trim();
@@ -1020,7 +1016,6 @@ export function createBuiltinCoreTools(options?: {
       };
     },
     async execute(input, ctx) {
-      assertNoUnconsumedSecretRefs(input, 'exec tool input');
       const wsRoots = resolveWorkspaceRoots(ctx);
       const cwd = input.cwd
         ? assertWithinAnyWorkspace(wsRoots.allRoots, input.cwd).resolvedPath
@@ -1166,7 +1161,6 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Fetching ${input.url}`, detail: input.url };
     },
     async execute(input, ctx) {
-      assertNoUnconsumedSecretRefs(input, 'fetch tool input');
       const limit = input.timeoutMs === undefined ? undefined : AbortSignal.timeout(input.timeoutMs);
       const signal = limit ? AbortSignal.any([ctx.signal, limit]) : ctx.signal;
       const progress = ctx.onProgress && paceProgress(ctx.onProgress);
@@ -1211,7 +1205,6 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Searching web: ${firstChars(input.query, 64)}`, detail: input.query };
     },
     async execute(input, ctx) {
-      assertNoUnconsumedSecretRefs(input, 'web_search tool input');
       const limit = input.maxResults ?? 6;
       const { kind, service } = searchServiceFor(lookupSecret, input.query, limit);
       const cacheKey = `${kind}::${input.query.toLowerCase()}::${limit}`;
@@ -1417,7 +1410,6 @@ export function createBuiltinCoreTools(options?: {
       }
       const cmd = input.command?.trim();
       if (!cmd) return { ok: false, output: '', error: 'command is required when action="start"' };
-      assertNoUnconsumedSecretRefs(input, 'bg_exec tool input');
       const containment = resolveToolContainment(ctx, {
         requireSandbox: input.requireSandbox,
         isolateNetwork: input.isolateNetwork,
@@ -1699,8 +1691,8 @@ export function createBuiltinCoreTools(options?: {
     delegateTool as CoreToolDefinition,
     delegateWaitTool as CoreToolDefinition,
   ];
-  if (options?.secretRefStore) {
-    coreTools.push(createRequestUserSecretTool(options.secretRefStore) as CoreToolDefinition);
+  if (options?.secretPrompts) {
+    coreTools.push(createRequestUserSecretTool(options.secretPrompts) as CoreToolDefinition);
   }
   return coreTools;
 }

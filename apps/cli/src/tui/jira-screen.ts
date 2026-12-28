@@ -53,7 +53,7 @@ const JIRA_MODULE = 'tracker-jira';
 
 class JiraScreen extends PagesScreen<Page> {
   readonly name = 'Issues on Jira';
-  private searched = '';
+  private lookedFor = '';
   private list: ServiceList<JiraIssue>;
   /** What stands above that list. */
   private above: { readonly note?: string | undefined } = {};
@@ -89,11 +89,11 @@ class JiraScreen extends PagesScreen<Page> {
   );
 
   private readList(): ServiceList<JiraIssue> {
-    const search = jiraSearchFor(this.searched);
+    const search = jiraSearchFor(this.lookedFor);
     const above: { note?: string | undefined } = {};
     this.above = above;
     return new ServiceList(
-      this.searched ? 'Issues found' : 'Your open issues',
+      this.lookedFor ? 'Issues found' : 'Your open issues',
       async (cursor) => {
         const page = await readJiraIssues(this.ask, search, cursor);
         if (cursor === '') above.note = page.note;
@@ -104,7 +104,7 @@ class JiraScreen extends PagesScreen<Page> {
   }
 
   private look(searched: string): void {
-    this.searched = searched.trim();
+    this.lookedFor = searched.trim();
     this.list = this.readList();
     this.renderNow();
   }
@@ -176,7 +176,7 @@ class JiraScreen extends PagesScreen<Page> {
   }
 
   private startView(): View<unknown> {
-    const { list, searched } = this;
+    const { list, lookedFor: searched } = this;
     const needsSignIn = list.failure?.code === 'SIGN_IN_NEEDED';
     const signIn: Row<unknown> = { id: 'signIn', label: 'Sign-in…', run: () => this.open({ at: 'signIn' }) };
     return {
@@ -205,7 +205,7 @@ class JiraScreen extends PagesScreen<Page> {
     this.edit({
       label: 'Search for issues on Jira',
       help: 'Words, the key of an issue as ENG-12, or JQL.',
-      before: this.searched,
+      before: this.lookedFor,
       enter: 'search',
       save: (_, text) => {
         this.screen.editor = undefined;
@@ -403,7 +403,7 @@ class JiraScreen extends PagesScreen<Page> {
       });
       // What was typed since then stays.
       if (this.typed === typed) this.fillIn({ title: '', values: undefined });
-      this.look(this.searched);
+      this.look(this.lookedFor);
       if (!this.isOver() && this.page === page) this.back();
       return `Created the issue ${key}`;
     });
@@ -434,7 +434,7 @@ class JiraScreen extends PagesScreen<Page> {
     this.work('Saving', async () => {
       const note = await storeKeys(this.call, jiraSignInOf(signIn));
       if (this.signIn === signIn) this.signIn = {};
-      this.look(this.searched);
+      this.look(this.lookedFor);
       this.readTypes();
       if (!this.isOver() && this.page === page) this.back();
       return note ? `Saved the sign-in for Jira. ${note}` : 'Saved the sign-in for Jira';

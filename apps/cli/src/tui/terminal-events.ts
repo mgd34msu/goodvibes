@@ -109,7 +109,7 @@ import {
 import { openMessageFile, saveMessageFile } from './message-files.ts';
 import { withBlockText } from './tool-outputs.ts';
 import { handleUsageHit } from './usage-screen.ts';
-import type { PaintedWorkTreeBlock, WorkTreeKeyAction } from './work-tree.ts';
+import { TREE_KEYS_HINT, type PaintedWorkTreeBlock, type WorkTreeKeyAction } from './work-tree.ts';
 
 const APPROVAL_SCOPE_CONFIRM_MS = 5_000;
 
@@ -149,8 +149,6 @@ async function pasteFromClipboard(tui: TuiSessionState, actions: TuiSessionActio
   }
   actions.renderNow();
 }
-
-const TREE_KEYS_HINT = 'Row selected · ↑↓ move · ←→ fold · n next problem · s save · b bookmark · esc back';
 
 /** Open a table's Markdown file, or show the table in the app where no file can be opened in front of the person. */
 function openFullTable(tui: TuiSessionState, actions: TuiSessionActions, table: FullTable): void {

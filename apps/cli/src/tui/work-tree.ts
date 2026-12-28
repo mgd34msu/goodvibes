@@ -400,6 +400,9 @@ export function layoutLaneGraph(events: readonly LaneEvent[], palette: readonly 
 
 export const GUTTER_X = 3;
 
+/** Said below the chat when a row was selected, as long as one is. */
+export const TREE_KEYS_HINT = 'Row selected · ↑↓ move · ←→ fold · n next problem · s save · b bookmark · esc back';
+
 export interface PaintedWorkTreeBlock {
   readonly id: string;
   readonly kind: 'turn' | 'lane' | 'bead' | 'table' | 'code' | 'way' | 'file';

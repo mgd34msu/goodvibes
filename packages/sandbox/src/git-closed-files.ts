@@ -49,12 +49,14 @@ export function closedAmongFiles(closed: Iterable<string>, isThere: (path: strin
 }
 
 /**
- * `next`: what comes after it on `PATH`. `own` is another `git` of GoodVibes. `alone` is one as well, for a command that can make nothing
- * in the folder of a repository: only where that one has Git work is there an index that can be replaced.
+ * Another `git` of GoodVibes, which this one starts instead of the real one. `isAlone`: for a command that can make nothing in the
+ * folder of a repository. Only where that one has Git work is there an index that can be replaced.
  */
-export type NextGit = 'real' | 'own' | 'alone';
+export interface NextGit { readonly folder: string; readonly isAlone: boolean }
 
-const script = (closed: ReadonlyMap<string, readonly string[]>, next: NextGit, ownTmp: string | undefined): string => `#!/bin/sh
+interface Called { readonly tmp?: string | undefined }
+
+const script = (closed: ReadonlyMap<string, readonly string[]>, next: NextGit | null, called: Called | null): string => `#!/bin/sh
 # Git, for a command of GoodVibes. Files in Git that are closed to commands stay as they are, as if nothing had changed there.
 gv_rest=$PATH:
 gv_git=
@@ -68,7 +70,7 @@ while [ -n "$gv_rest" ]; do
   [ -n "$gv_git" ] || [ ! -f "$gv_one/git" ] || [ ! -x "$gv_one/git" ] || gv_git=$gv_one/git
 done
 PATH=\${gv_path#:}
-${ownTmp === undefined ? '' : '# A Git without this starts this one again (see "beside-closed.c").\nexport GV_STARTED=1\n'}${next === 'real' ? 'gv_git=${GV_GIT:-$gv_git}\nunset GV_GIT\n' : ''}if [ -z "$gv_git" ]; then
+${called === null ? '' : '# A Git without this starts this one again (see "starting.h").\nexport GV_STARTED=1\n'}${next === null ? 'gv_git=${GV_GIT:-$gv_git}\nunset GV_GIT\n' : ''}if [ -z "$gv_git" ]; then
   echo 'git: not found' >&2
   exit 127
 fi
@@ -177,7 +179,7 @@ gv_change() (
 )
 gv_names=$(gv_list H '')
 [ -n "$gv_names" ] || exec "$gv_git" "$@"
-${next === 'alone' ? `if [ -n "$gv_writes" ] && [ -z "\${GV_FROM-}" ]; then
+${next?.isAlone ? `if [ -n "$gv_writes" ] && [ -z "\${GV_FROM-}" ]; then
   # In the place where the other one has Git work.
   [ -z "$gv_dir$gv_tree" ] || exec "$gv_git" "$@"
   export GV_FROM="$PWD" GV_FIRST="$gv_first"
@@ -205,8 +207,8 @@ gv_as_called() {
   gv_end
   exec "$gv_git" "$@"
 }
-${ownTmp === undefined ? '' : `# The programs that start this can have taken the variable away, and /tmp is closed.
-[ -n "\${TMPDIR-}" ] || export TMPDIR=${inShell(ownTmp)}
+${called?.tmp === undefined ? '' : `# The programs that start this can have taken the variable away, and /tmp is closed.
+[ -n "\${TMPDIR-}" ] || export TMPDIR=${inShell(called.tmp)}
 `}gv_own=$(mktemp -d "\${TMPDIR:-/tmp}/gv-git.XXXXXX") || gv_as_called "$@"
 gv_copy=$gv_own/index
 # What has another date than the index has to be looked at again, so it keeps its own.
@@ -226,7 +228,7 @@ else
 fi
 [ -z "$gv_now" ] || printf '%s\\n' "$gv_now" | tr '\\n' '\\0' | gv_change --skip-worktree --stdin 2>/dev/null || gv_as_called "$@"
 cp -p "$gv_copy" "$gv_own/marked" || gv_as_called "$@"
-${next === 'real' ? `case $gv_name in
+${next === null ? `case $gv_name in
   add | commit | pull | reset | rm | stash) ;;
   *)
     gv_hooks=$(gv_ask rev-parse --git-path hooks)
@@ -289,14 +291,12 @@ exit "$gv_code"
 `;
 
 /**
- * The folder with this `git`, which stays for later. Null when there is no such file, or it can't be written. `ownTmp` is the
- * temporary folder of the command where Landlock is alone.
+ * The folder with this `git`, which stays for later. Null when there is no such file, or it can't be written. `called`: that a Git
+ * which is called by its full path starts this one, and the temporary folder for one without the variables of the command, if
+ * that isn't `/tmp`.
  */
-export function gitForClosedFiles(home: string, closed: ReadonlyMap<string, readonly string[]>, next: NextGit, ownTmp?: string): string | null {
+export function gitForClosedFiles(home: string, closed: ReadonlyMap<string, readonly string[]>, next: NextGit | null, called: Called | null): string | null {
   if (closed.size === 0) return null;
-  const text = script(closed, next, ownTmp);
+  const text = script(closed, next, called);
   return keptFolder(home, `closed-${hashOf(text)}`, [['git', text, 0o700]]);
 }
-
-/** What starts a command so that it finds the programs of a folder first. */
-export const withFirst = (folder: string): readonly string[] => ['/bin/sh', '-c', 'PATH=$1:$PATH; shift; exec "$@"', 'sh', folder];

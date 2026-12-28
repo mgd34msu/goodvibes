@@ -15,6 +15,7 @@ import {
   matchLongOpt,
   type FetchArgWordLike,
 } from './shell-ast/fetch-write-flags.ts';
+import { remembered } from './shell-ast/remembered.ts';
 import { SSH_VALUE_FLAG_CHARS } from './shell-ast/ssh-recipients.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import { collectProgramSameCommandWrites, resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
@@ -1779,82 +1780,109 @@ function pathReachesHomes(
     candidateInputs.push(trimmed);
   }
 
-  for (const candidateInput of candidateInputs) {
-    if (GOODVIBES_HOME_VAR_RE.test(candidateInput) || PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(candidateInput, gvHomes))) {
+  const about = { raw, baseDir, homeDir, enclosingAncestorCounts, isBuilt, failClosedOnDynamicBase };
+  return candidateInputs.some((input) => (input.length < LONG_INPUT ? inputReachesHomes(input, gvHomes, about) : longInputReachesHomes(input, gvHomes, about)));
+}
+
+interface AboutInput {
+  /** The word as it is written, which the input is a value of. */
+  readonly raw: string;
+  readonly baseDir: string;
+  readonly homeDir: string;
+  readonly enclosingAncestorCounts: boolean;
+  readonly isBuilt: boolean | undefined;
+  readonly failClosedOnDynamicBase: boolean;
+}
+
+/** No path is as long, but the value of a variable can be, and it can be used again and again. */
+const LONG_INPUT = 4_096;
+
+function longInputReachesHomes(input: string, gvHomes: StateHomes, about: AboutInput): boolean {
+  const known = remembered('long inputs', '', () => new WeakMap<StateHomes, Map<string, Map<string, boolean>>>());
+  const ofHomes = known.get(gvHomes) ?? new Map<string, Map<string, boolean>>();
+  known.set(gvHomes, ofHomes);
+  const ofInput = ofHomes.get(input) ?? new Map<string, boolean>();
+  ofHomes.set(input, ofInput);
+  const key = JSON.stringify(about);
+  const reaches = ofInput.get(key) ?? inputReachesHomes(input, gvHomes, about);
+  ofInput.set(key, reaches);
+  return reaches;
+}
+
+function inputReachesHomes(
+  input: string, gvHomes: StateHomes, { raw, baseDir, homeDir, enclosingAncestorCounts, isBuilt, failClosedOnDynamicBase }: AboutInput,
+): boolean {
+  if (GOODVIBES_HOME_VAR_RE.test(input) || PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(input, gvHomes))) {
+    return true;
+  }
+  const variants = expandShellBraces(input, baseDir, gvHomes, raw);
+  if (variants === null) {
+    const looksPathLike =
+      input.includes('/')
+      || input.includes('\\')
+      || input.startsWith('~')
+      || input.includes('$')
+      || HARNESS_DOT_DOT_SEGMENT_RE.test(input);
+    return looksPathLike || pathTouchesOrContainsHome(baseDir, gvHomes, true);
+  }
+
+  for (const variant of variants) {
+    const decoded = decodeFileUriStrict(variant.trim());
+    if (decoded === null) return true;
+    if (decoded.length === 0) continue;
+    const substituted = substituteShellHomeVars(decoded, homeDir);
+    if (substituted === null) return true;
+    const text = expandLeadingTildeWithoutResolve(substituted, homeDir);
+    if (text === null) return true;
+    if (PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(text, gvHomes))) return true;
+
+    const metaRe = isBuilt === false ? SHELL_GLOB_ONLY_RE : SHELL_GLOB_OR_VAR_RE;
+    const metaMatch = metaRe.exec(text);
+    if (metaMatch) {
+      const rawPrefix = text.slice(0, metaMatch.index);
+      const rawSuffix = text.slice(metaMatch.index);
+      if (/(?:^|[/=:])~/.test(rawSuffix)) return true;
+      // An unresolved variable or command substitution at index 0 can expand to any absolute or `~` path
+      // outside `baseDir` (e.g. `cat "$(printf ...)"`, `cat "$UNKNOWN/v4/config.json"`).
+      if (
+        failClosedOnDynamicBase
+        && rawPrefix.length === 0
+        && (metaMatch[0] === '$' || metaMatch[0] === '`')
+      ) {
+        return true;
+      }
+      let prefixDir: string;
+      let followedPrefixDir: string;
+      if (rawPrefix.length === 0) {
+        prefixDir = resolve(baseDir);
+        followedPrefixDir = resolvePathFollowSymlinks('/', baseDir);
+      } else if (rawPrefix.endsWith('/') || rawPrefix.endsWith(sep)) {
+        prefixDir = resolve(baseDir, rawPrefix);
+        followedPrefixDir = resolvePathFollowSymlinks(baseDir, rawPrefix);
+      } else {
+        prefixDir = dirname(resolve(baseDir, `${rawPrefix}x`));
+        followedPrefixDir = dirname(resolvePathFollowSymlinks(baseDir, `${rawPrefix}x`));
+      }
+      const upCount = countGlobParentSegments(text, metaMatch.index);
+      for (let step = 0; step < upCount; step += 1) {
+        prefixDir = dirname(prefixDir);
+        followedPrefixDir = dirname(followedPrefixDir);
+      }
+      if (
+        pathTouchesOrContainsHome(prefixDir, gvHomes, true)
+        || (followedPrefixDir !== prefixDir && pathTouchesOrContainsHome(followedPrefixDir, gvHomes, true))
+      ) {
+        return true;
+      }
+    }
+
+    const norm = isAbsolute(text) ? resolve(text) : resolve(baseDir, text);
+    if (pathTouchesOrContainsHome(norm, gvHomes, enclosingAncestorCounts)) {
       return true;
     }
-    const variants = expandShellBraces(candidateInput, baseDir, gvHomes, raw);
-    if (variants === null) {
-      const looksPathLike =
-        candidateInput.includes('/')
-        || candidateInput.includes('\\')
-        || candidateInput.startsWith('~')
-        || candidateInput.includes('$')
-        || HARNESS_DOT_DOT_SEGMENT_RE.test(candidateInput);
-      if (looksPathLike || pathTouchesOrContainsHome(baseDir, gvHomes, true)) {
-        return true;
-      }
-      continue;
-    }
-
-    for (const variant of variants) {
-      const decoded = decodeFileUriStrict(variant.trim());
-      if (decoded === null) return true;
-      if (decoded.length === 0) continue;
-      const substituted = substituteShellHomeVars(decoded, homeDir);
-      if (substituted === null) return true;
-      const text = expandLeadingTildeWithoutResolve(substituted, homeDir);
-      if (text === null) return true;
-      if (PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(text, gvHomes))) return true;
-
-      const metaRe = isBuilt === false ? SHELL_GLOB_ONLY_RE : SHELL_GLOB_OR_VAR_RE;
-      const metaMatch = metaRe.exec(text);
-      if (metaMatch) {
-        const rawPrefix = text.slice(0, metaMatch.index);
-        const rawSuffix = text.slice(metaMatch.index);
-        if (/(?:^|[/=:])~/.test(rawSuffix)) return true;
-        // An unresolved variable or command substitution at index 0 can expand to any absolute or `~` path
-        // outside `baseDir` (e.g. `cat "$(printf ...)"`, `cat "$UNKNOWN/v4/config.json"`).
-        if (
-          failClosedOnDynamicBase
-          && rawPrefix.length === 0
-          && (metaMatch[0] === '$' || metaMatch[0] === '`')
-        ) {
-          return true;
-        }
-        let prefixDir: string;
-        let followedPrefixDir: string;
-        if (rawPrefix.length === 0) {
-          prefixDir = resolve(baseDir);
-          followedPrefixDir = resolvePathFollowSymlinks('/', baseDir);
-        } else if (rawPrefix.endsWith('/') || rawPrefix.endsWith(sep)) {
-          prefixDir = resolve(baseDir, rawPrefix);
-          followedPrefixDir = resolvePathFollowSymlinks(baseDir, rawPrefix);
-        } else {
-          prefixDir = dirname(resolve(baseDir, `${rawPrefix}x`));
-          followedPrefixDir = dirname(resolvePathFollowSymlinks(baseDir, `${rawPrefix}x`));
-        }
-        const upCount = countGlobParentSegments(text, metaMatch.index);
-        for (let step = 0; step < upCount; step += 1) {
-          prefixDir = dirname(prefixDir);
-          followedPrefixDir = dirname(followedPrefixDir);
-        }
-        if (
-          pathTouchesOrContainsHome(prefixDir, gvHomes, true)
-          || (followedPrefixDir !== prefixDir && pathTouchesOrContainsHome(followedPrefixDir, gvHomes, true))
-        ) {
-          return true;
-        }
-      }
-
-      const norm = isAbsolute(text) ? resolve(text) : resolve(baseDir, text);
-      if (pathTouchesOrContainsHome(norm, gvHomes, enclosingAncestorCounts)) {
-        return true;
-      }
-      const followed = resolvePathFollowSymlinks(baseDir, text);
-      if (followed !== norm && pathTouchesOrContainsHome(followed, gvHomes, enclosingAncestorCounts)) {
-        return true;
-      }
+    const followed = resolvePathFollowSymlinks(baseDir, text);
+    if (followed !== norm && pathTouchesOrContainsHome(followed, gvHomes, enclosingAncestorCounts)) {
+      return true;
     }
   }
   return false;

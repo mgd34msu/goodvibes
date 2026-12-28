@@ -390,6 +390,7 @@ const CHANGES = {
   linkedComputers: ({ listChanges }: ClientRuntimeState) => listChanges?.['linkedComputers'],
   devices: ({ listChanges }: ClientRuntimeState) => listChanges?.['devices'],
   passkeys: ({ listChanges }: ClientRuntimeState) => listChanges?.['passkeys'],
+  relay: ({ listChanges }: ClientRuntimeState) => listChanges?.['relay'],
   accessKeys: ({ listChanges }: ClientRuntimeState) => listChanges?.['accessKeys'],
   allowedOrigins: ({ listChanges }: ClientRuntimeState) => listChanges?.['allowedOrigins'],
   sshHosts: ({ listChanges }: ClientRuntimeState) => listChanges?.['sshHosts'],

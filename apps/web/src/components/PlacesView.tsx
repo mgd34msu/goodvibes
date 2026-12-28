@@ -123,6 +123,7 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
           {...part}
           changes={state.listChanges?.devices}
           passkeyChanges={state.listChanges?.passkeys}
+          relayChanges={state.listChanges?.relay}
           addressChanges={state.listChanges?.allowedOrigins}
           accessKeyChanges={state.listChanges?.accessKeys}
           savedKeyChanges={state.listChanges?.savedKeys}

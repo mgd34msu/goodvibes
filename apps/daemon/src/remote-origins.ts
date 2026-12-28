@@ -11,6 +11,8 @@ export const LISTS_OF_SETTINGS: ReadonlyMap<string, ChangingList> = new Map<stri
   [ALLOWED_ORIGINS_SETTING, 'allowedOrigins'],
   ['remote.stepUpScope', 'passkeys'],
   ['remote.requireStepUpForMutations', 'passkeys'],
+  ['remote.relayEnabled', 'relay'],
+  ['remote.relayUrl', 'relay'],
 ]);
 
 type Settings = Pick<EventSink, 'getSetting'>;

@@ -539,6 +539,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
         };
       })(),
     });
+    controller.onStatusChange(() => registry.listChanged('relay'));
     return controller;
   };
 

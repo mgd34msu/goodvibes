@@ -42,7 +42,7 @@ import { isPathAtOrInside, isStandInContentPath, listStandInRoots, remembered } 
 import { isProcessRunning, processName } from './process-start.ts';
 import { FolderRights, giveBackMode, modeOf, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode, whileOpen } from './rights.ts';
 import { MADE, removeMadeFolders, RULES } from './seatbelt-start.ts';
-import { openWorktrees, rightsOfWorktrees, WorktreeCheck } from './worktree-check.ts';
+import { openWorktrees, rightsOfWorktrees, withoutPointer, WorktreeCheck } from './worktree-check.ts';
 import { closedNamesIn, type GitFolder, settingsFileOf, type Submodule, worktreesOf } from './worktree-git.ts';
 
 /**
@@ -91,9 +91,10 @@ const LIST_NAME = 'folders.json';
 const KEPT_NAME = 'mounts';
 /** What the worktrees of a repository were like when the command started. */
 const WORKTREES_NAME = 'worktrees.json';
-/** The links that were in its Git folder then. */
 /** The permissions in worktrees, where a helper decides about everything else. */
 const WORKTREE_RIGHTS_NAME = 'worktree-rights.json';
+/** What goes from its Git folder when the command has ended. */
+const POINTERS_NAME = 'pointers.json';
 /** The empty folders that were made for the command in the Git folders of submodules. */
 const IN_SUBMODULES_NAME = 'in-submodules.json';
 /** Names the process that goes on with the folders when GoodVibes is killed. */
@@ -334,6 +335,8 @@ export class StandInFolders {
   /** Those of submodules, which come to the others as soon as a Git needs them. */
   private laterGitFolders: LaterGitFolders | undefined;
   private worktrees: WorktreeCheck | undefined;
+  /** See `takeAwayAtEnd`. */
+  private pointers: readonly string[] = [];
   private questions: HelperQuestions | undefined;
   /** For the submodules that were asked about: the permissions of their worktrees at that moment, by the folder with those. */
   private readonly rightsLater = new Map<string, FolderRights>();
@@ -479,6 +482,7 @@ export class StandInFolders {
       for (const { submoduleAt } of withSubmodules) {
         const submodule = submoduleAt?.(path);
         if (!submodule) continue;
+        this.takeAwayAtEnd([...this.pointers, ...submodule.missing]);
         const trees = worktreesOf(submodule);
         if (!this.rightsLater.has(trees)) this.rightsLater.set(trees, rightsOfWorktrees([trees]));
         return tell(submodule, isOfSession ? this.settingsLater(settingsFileOf(submodule)) : undefined);
@@ -590,6 +594,12 @@ export class StandInFolders {
   watchWorktrees(check: WorktreeCheck): void {
     this.worktrees = check;
     this.write(WORKTREES_NAME, check.toText());
+  }
+
+  /** What would lead Git to another repository, and goes when the command has ended. After a crash, the next start does that. */
+  takeAwayAtEnd(pointers: readonly string[]): void {
+    this.pointers = [...new Set(pointers)];
+    if (this.pointers.length > 0) this.write(POINTERS_NAME, JSON.stringify(this.pointers));
   }
 
   /**
@@ -942,15 +952,21 @@ export class StandInFolders {
     removeIfPossible(join(this.dir, USER_NAME));
     if (running.delete(this)) this.look();
     // The worktrees first: a command that has closed a Git folder has closed it to the others as well.
-    const finishAll = (all: readonly ({ readonly finish: () => readonly string[] } | undefined)[]): readonly string[] => all.flatMap((each) => {
+    const finishAll = (all: readonly ({ readonly finish: () => Iterable<string> } | undefined)[]): readonly string[] => all.flatMap((each) => {
       try {
-        return each?.finish() ?? [];
+        return [...(each?.finish() ?? [])];
       } catch (err) {
         return [`Not all that this command has done with Git could be saved (${messageOf(err)}).`];
       }
     });
     this.besideClosed?.finish(() => this.remove());
-    const notes: string[] = [...opened.notes, ...finishAll([this.worktrees, this.gitReports, this.gitSteps])];
+    // It can be in a folder of the command's own as well, from where it would come back.
+    const pointers = this.pointers.map((pointer) => ({
+      finish: () => new Set([...this.folders.filter(({ target }) => target === dirname(pointer)).map(({ path }) => join(path, basename(pointer))), pointer].flatMap((path) => withoutPointer(path, pointer))),
+    }));
+    const notes: string[] = [...opened.notes, ...finishAll([...pointers, this.worktrees, this.gitReports, this.gitSteps])];
+    if (this.pointers.length > 0) this.forget(POINTERS_NAME);
+    this.pointers = [];
     // The reports can have been about a submodule that had no second folder yet.
     notes.push(...finishAll([...this.gitFolders, ...this.gitSettings, this.laterGitFolders]));
     this.gitReports = this.gitSteps = undefined;
@@ -1244,12 +1260,24 @@ export class StandInFolders {
     left.worktrees = WorktreeCheck.abandoned(join(dir, WORKTREES_NAME), goesOn);
     if (!left.worktrees) removeIfPossible(join(dir, WORKTREES_NAME));
     removeIfPossible(join(dir, WORKTREE_RIGHTS_NAME));
+    left.pointers = pointersIn(join(dir, POINTERS_NAME));
+    if (left.pointers.length === 0) removeIfPossible(join(dir, POINTERS_NAME));
     left.laterGitFolders = LaterGitFolders.abandoned(join(dir, IN_SUBMODULES_NAME));
     if (!left.laterGitFolders) removeIfPossible(join(dir, IN_SUBMODULES_NAME));
     left.gitSettings = gitSettings;
     left.gitFolders = [...gitFolders];
     left.gitReports = new GitReports(dir, left.gitSettings);
     return left;
+  }
+}
+
+/** Only what `takeAwayAtEnd` can have noted: a command can't write there, but a crash can leave half of it. */
+function pointersIn(file: string): readonly string[] {
+  try {
+    const noted: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    return Array.isArray(noted) ? noted.filter((path): path is string => typeof path === 'string' && basename(path) === 'commondir') : [];
+  } catch {
+    return [];
   }
 }
 

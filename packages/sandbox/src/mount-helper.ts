@@ -86,8 +86,8 @@ sub leads_elsewhere { print STDERR "goodvibes: \"$_[0]\" leads somewhere else by
  *
  * - In a folder of the project, only what is there is protected.
  * - The command writes to the Git folder itself: `free`. New settings for Git go to the copy that the command has of the old
- *   ones (`take_settings`). What isn't there and has to stay so, nothing can get as its new name,
- *   and if the command makes it all the same, it is deleted (`missing`, `take_from_command`). `first`: if another program puts another
+ *   ones (`take_settings`). What isn't there for a worktree that the command can't change, nothing can get as its new name, and if
+ *   the command makes it all the same, it is deleted (`missing`, `take_from_command`). `first`: if another program puts another
  *   folder in the place of that one, the new one is `fixed`.
  *
  * It is the same with submodules, wherever they are: there can be thousands, too many for a folder of the command's own each.
@@ -714,9 +714,20 @@ sub hand_over {
 }
 
 sub rename_with { return syscall($n{renameat2}, -100, $_[0], -100, $_[1], $_[2]) == 0 ? 0 : $! + 0 }
+# Whether Git would go by settings in a "config.worktree" as well from now on. That is not saved, so what it says there would count
+# for this command alone, but the files that "git sparse-checkout" takes away by it would stay away.
+sub begins_with_more { return sets_more($_[0]) && !sets_more($_[1]) }
+sub sets_more {
+  sysopen my $in, $_[0], $n{nofollow} | 04000 or return 0;
+  return 0 unless -f $in;
+  local $/;
+  return (<$in> // '') =~ /^\s*(?:\[[^\]\n]*\]\s*)?worktreeconfig\b(?!\s*=\s*(?:false|no|off|0)\b)/im;
+}
 # Puts a file in the place of the copy of Git's settings, which can be on another disk than the repository.
 sub rename_to_copy {
   my ($from, $to) = @_;
+  # 30: read-only.
+  return 30 if $to =~ m{/config\z} && begins_with_more($from, $to);
   my $error = rename_with($from, $to, 0);
   return $error if $error != 18;
   # Never through a link: this process gets further than the command.
@@ -1075,8 +1086,8 @@ sub read_changes {
 my ($has_rest, $has_older_calls);
 sub read_rest {
   $has_rest++ or eval <<'END_OF_REST' . '; 1' or print STDERR $@;
-# Something the command has made in a Git folder under a name that leads Git elsewhere. Before Linux 5.9, nothing can keep it
-# from that. So that it isn't there again and again, the command can only read the folder from then on.
+# Something the command has made for a worktree that it can't change: Git would go by it there. Before Linux 5.9, nothing can keep
+# it from that. So that it isn't there again and again, the command can only read the folder of that worktree from then on.
 sub take_from_command {
   my ($c, $at) = @_;
   my ($above, $name) = cut($at);
@@ -1087,14 +1098,12 @@ sub take_from_command {
   my $is_done = unlink($path) || rmdir $path;
   my ($folder) = cut($c->{path});
   my $seen = "$view$folder";
-  # 30: read-only.
-  my $is_shut = syscall($n{faccessat}, -100, $seen, 2) != 0 && $! == 30 || show($in, $folder, 1);
+  # 30: read-only. The Git folder itself stays open: commits need it.
+  my $is_shut = $folder =~ m{/worktrees/[^/]+\z} && (syscall($n{faccessat}, -100, $seen, 2) != 0 && $! == 30 || show($in, $folder, 1));
   $is_done ||= delete_whole($in, $name);
   syscall($n{close}, $in);
   return if !$is_done || $c->{is_told}++;
-  tell_kept("$c->{path} was deleted: " . ($name eq 'commondir' ? 'it would lead Git to another repository.'
-    : $name eq 'config.worktree' ? q{a command can't make settings of its own there.} : 'it belongs to another worktree of the repository.')
-    . ($is_shut ? " This command can only read $folder from now on." : ''));
+  tell_kept("$c->{path} was deleted: it belongs to another worktree of the repository." . ($is_shut ? " This command can only read $folder from now on." : ''));
 }
 sub delete_whole {
   my ($in, $name) = @_;
@@ -1537,6 +1546,7 @@ sub save_settings {
   # One from an earlier command, or of another program.
   return take_settings($f->{copy}, entry_in($f, $from)) unless !(mark($here) // 1) && -f _;
   return 17 if is_late($here, $to);
+  return 30 if begins_with_more($here, $to);
   return $! + 0 unless link $here, "$to.lock";
   my $error = rename("$to.lock", $to) ? 0 : $! + 0;
   if ($error) { unlink "$to.lock"; return $error }
@@ -1554,6 +1564,7 @@ sub take_settings {
   return 18 unless -f $in;
   my $to = "$copy->{real}/config";
   return 17 if is_late($source, $to);
+  return 30 if begins_with_more($source, $to);
   my $done = copy_file($in, "$to.lock") && rename "$to.lock", $to;
   my $error = $done ? 0 : $! + 0;
   # 17: a Git of the command has the lock.
@@ -2313,8 +2324,17 @@ const handOver = (id, open, flags) => {
 };
 
 const renameWith = (from, to, flags) => (does("renameat2", -100, from, -100, to, flags) ? 0 : error);
+/**
+ * Whether Git would go by settings in a "config.worktree" as well from now on. That is not saved, so what it says there would count
+ * for this command alone, but the files that "git sparse-checkout" takes away by it would stay away.
+ */
+const beginsWithMore = (from, to) => setsMore(from) && !setsMore(to);
+const setsMore = (path) =>
+  Boolean(lstat(path)?.isFile) && /^\s*(?:\[[^\]\n]*\]\s*)?worktreeconfig\b(?!\s*=\s*(?:false|no|off|0)\b)/im.test(readText(path) ?? "");
 /** Puts a file in the place of the copy of Git's settings, which can be on another disk than the repository. */
 const renameToCopy = (from, to) => {
+  // 30: read-only.
+  if (to.endsWith("/config") && beginsWithMore(from, to)) return 30;
   const result = renameWith(from, to, 0);
   if (result !== 18) return result;
   // Never through a link: this process gets further than the command.
@@ -2739,8 +2759,8 @@ const coverAgain = (cover, isAgain) => {
   else call("close", open);
   closeWay(way);
 };
-// Something the command has made in a Git folder under a name that leads Git elsewhere. Before Linux 5.9, nothing can keep it
-// from that. So that it isn't there again and again, the command can only read the folder from then on.
+// Something the command has made for a worktree that it can't change: Git would go by it there. Before Linux 5.9, nothing can keep
+// it from that. So that it isn't there again and again, the command can only read the folder of that worktree from then on.
 const takeFromCommand = (cover, at) => {
   const [above, name] = cut(at);
   const folder = openExactly(above);
@@ -2749,15 +2769,13 @@ const takeFromCommand = (cover, at) => {
   if (!lstat(path)) { call("close", folder); return; }
   let isDone = takeMark(path);
   const [seen] = cut(cover.path);
-  // 30: read-only.
-  const isShut = (!does("faccessat", -100, view + seen, 2) && error === 30) || show(folder, seen, true);
+  // 30: read-only. The Git folder itself stays open: commits need it.
+  const isShut = /\/worktrees\/[^/]+$/.test(seen) && ((!does("faccessat", -100, view + seen, 2) && error === 30) || show(folder, seen, true));
   isDone ||= deleteWhole(path);
   call("close", folder);
   if (!isDone || cover.isTold) return;
   cover.isTold = true;
-  tellKept(cover.path + " was deleted: " + (name === "commondir" ? "it would lead Git to another repository."
-    : name === "config.worktree" ? "a command can't make settings of its own there." : "it belongs to another worktree of the repository.")
-    + (isShut ? " This command can only read " + seen + " from now on." : ""));
+  tellKept(cover.path + " was deleted: it belongs to another worktree of the repository." + (isShut ?" This command can only read " + seen + " from now on." : ""));
 };
 const deleteWhole = (path) => {
   if (takeMark(path) || error === 2) return true;
@@ -3251,6 +3269,7 @@ const saveSettings = (f, from) => {
   // One from an earlier command, or of another program.
   if (mark(here) !== false || !lstat(here)?.isFile) return takeSettings(f.copy, entryIn([f, from], false));
   if (isLate(here, to)) return 17;
+  if (beginsWithMore(here, to)) return 30;
   if (!does("linkat", -100, here, -100, to + ".lock", 0)) return error;
   const result = renameWith(to + ".lock", to, 0);
   if (result) { call("unlink", to + ".lock"); return result; }
@@ -3264,6 +3283,7 @@ const takeSettings = (copy, source) => {
   if (source === null) return 18;
   const to = copy.real + "/config";
   if (isLate(source, to)) return 17;
+  if (beginsWithMore(source, to)) return 30;
   // Never through a link: this process gets further than the command.
   const input = call("open", source, n.nofollow | 0x80800, 0);
   if (input < 0) return error;

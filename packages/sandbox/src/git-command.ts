@@ -101,8 +101,8 @@ const LINKED = '.linked';
 const TREES = '.trees';
 /** The same: the names of the folders that were missing in the real one, for the next start if GoodVibes ends before the command. */
 const MADE_IN_REAL = '.made';
-/** In the folder of a linked worktree: where it belongs, and its own settings. */
-const CLOSED_IN_LINKED: ReadonlySet<string> = new Set(['commondir', 'gitdir', 'config.worktree', 'locked']);
+/** In the folder of a linked worktree: where it belongs. */
+const CLOSED_IN_LINKED: ReadonlySet<string> = new Set(['commondir', 'gitdir', 'locked']);
 
 const quoted = (text: string): string => `'${text.replaceAll("'", `'\\''`)}'`;
 

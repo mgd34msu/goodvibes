@@ -8,6 +8,7 @@ import type {
 import { cutAnew, jsonOf, JsonReader } from '@goodvibes/contracts/long-json';
 import type { LargerMessages } from '@goodvibes/relay-protocol';
 import type { DeviceRemovedError } from './device-removed.ts';
+import { isLoopbackHostName } from './host-address.ts';
 import { inSteps } from './in-steps.ts';
 import { WS_READY_STATE_OPEN } from './mobile-adapter.ts';
 import { NotReachedError } from './not-reached.ts';
@@ -396,8 +397,13 @@ export function detachRelayTunnel(ctx: ClientTransportContext, reason: string): 
   }
 }
 
+/** On this computer a try costs nothing, and the service is there again soon after it was restarted. */
+const isOnlyHere = (ctx: ClientTransportContext): boolean =>
+  ctx.routeSelector.getRoutes(ctx.environmentId).every(({ kind, url }) =>
+    kind !== 'relay' && URL.canParse(url) && isLoopbackHostName(new URL(url).hostname));
+
 export function computeReconnectDelayMs(ctx: ClientTransportContext): number {
-  const maxDelay = ctx.options.maxReconnectDelayMs ?? 10_000;
+  const maxDelay = ctx.options.maxReconnectDelayMs ?? (isOnlyHere(ctx) ? 1_000 : 10_000);
   const base = Math.min(maxDelay, 250 * 2 ** Math.min(ctx.reconnectAttempt, 6));
   const jitter = Math.floor(Math.random() * Math.max(25, Math.floor(base * 0.25)));
   return Math.min(maxDelay, base + jitter);

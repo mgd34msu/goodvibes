@@ -60,6 +60,7 @@ import {
   rememberedRealPaths,
   resolveRealOrParent as readRealPath,
 } from './paths.ts';
+import { doAtOnce, doInSteps, type Steps } from './pace.ts';
 import { withNamedGits } from './git-command.ts';
 import type { GitPush } from './git-reports.ts';
 import type { GitSettingsCopy } from './git-settings.ts';
@@ -124,6 +125,11 @@ export interface WrappedCommand {
    * home folder in their place for good, and returns what is worth telling about them.
    */
   readonly release?: (() => readonly string[]) | undefined;
+  /**
+   * The same with everything else going on meanwhile, for whoever can wait: a large file can go to another disk. What is short is done
+   * before this returns its promise. Whichever of the two is called first does it, and the other one nothing.
+   */
+  readonly releaseInSteps?: (() => Promise<readonly string[]>) | undefined;
   /** What is worth telling about what the command has said, such as an error that comes from what is closed to it. */
   readonly explain?: ((said: string) => readonly string[]) | undefined;
   /** For a command that goes on when GoodVibes is killed: the process that has to end before its folders are cleared. */
@@ -134,10 +140,15 @@ export interface WrappedCommand {
   readonly id?: string | undefined;
 }
 
+/** The same with what is to be done in the end written as work in steps. */
+interface PreparedCommand extends Omit<WrappedCommand, 'release' | 'releaseInSteps'> {
+  readonly finish?: (() => Steps<readonly string[]>) | undefined;
+}
+
 function applyPostWrapResourceLimits(
-  given: Omit<WrappedCommand, 'resourceLimitsApplied' | 'processesAbove'> & { readonly processesAbove?: number },
+  given: Omit<PreparedCommand, 'resourceLimitsApplied' | 'processesAbove'> & { readonly processesAbove?: number },
   resourceLimits?: ContainmentResourceLimits,
-): WrappedCommand {
+): PreparedCommand {
   const result = { processesAbove: 0, ...given };
   if (!resourceLimits || !hasActiveResourceLimits(resourceLimits)) {
     return result;
@@ -186,12 +197,22 @@ const inOwnSession = (argv: readonly string[]): readonly string[] => {
 };
 
 /** What a command leaves to do is done once: its folders may be another command's afterwards. */
-function onlyOnce(finish: () => readonly string[]): () => readonly string[] {
-  let isDone = false;
-  return () => {
-    if (isDone) return [];
-    isDone = true;
+function onlyOnce(finish: () => Steps<readonly string[]>): Required<Pick<WrappedCommand, 'release' | 'releaseInSteps'>> {
+  let isBegun = false;
+  const begin = (): Steps<readonly string[]> | null => {
+    if (isBegun) return null;
+    isBegun = true;
     return finish();
+  };
+  return {
+    release: () => {
+      const work = begin();
+      return work ? doAtOnce(work) : [];
+    },
+    releaseInSteps: async () => {
+      const work = begin();
+      return work ? doInSteps(work) : [];
+    },
   };
 }
 
@@ -204,15 +225,16 @@ function onlyOnce(finish: () => readonly string[]): () => readonly string[] {
 export function wrapContainedCommand(...given: Parameters<typeof wrapCommand>): WrappedCommand {
   const [, { settingsFolder }] = given;
   const { prepared, end } = withKeptFolders(() => wrapCommand(...given), settingsFolder === undefined ? [] : [settingsFolder]);
+  const { finish, ...command } = prepared;
   if (prepared.containmentStatus !== 'active') {
     end();
-    return prepared;
+    return command;
   }
   return {
-    ...prepared,
-    release: onlyOnce(() => {
+    ...command,
+    ...onlyOnce(function* () {
       try {
-        return prepared.release?.() ?? [];
+        return finish ? yield* finish() : [];
       } finally {
         end();
       }
@@ -284,7 +306,7 @@ function wrapCommand(
     /** For `askGitBeforehand`: goes only as far as it may have to ask Git something, and wraps nothing. */
     readonly isOnlyToAsk?: boolean | undefined;
   },
-): WrappedCommand {
+): PreparedCommand {
   const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
   const wantSandbox = Boolean(options.useBubblewrap || needsBoundary);
   const { forGit } = options;
@@ -1466,10 +1488,10 @@ function wrapCommand(
         {
           ...(standIns || check || lfsHooks || ownSettings
             ? {
-                release: onlyOnce(() => {
+                finish: function* () {
                   if (worktrees && !check && !options.noOtherPrograms) openWorktrees(worktrees.folders, worktrees.rights);
-                  return [...(standIns ? [standIns] : [check]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(ownSettings?.release() ?? [])];
-                }),
+                  return [...(standIns ? yield* standIns.finishInSteps() : check?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(ownSettings?.release() ?? [])];
+                },
                 keepFor: (pid: number) => standIns?.keepFor(pid),
               }
             : {}),
@@ -1576,10 +1598,10 @@ function wrapCommand(
     const release = {
       ...(gitCopies || shared || check || lfsHooks || ownSettings || decided.length > 0
         ? {
-            release: onlyOnce(() => {
+            finish: function* (): Steps<readonly string[]> {
               openWorktrees(decided, rightsBefore);
-              return [...(gitCopies ? [gitCopies] : [check]).flatMap((each) => each?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(ownSettings?.release() ?? []), ...(shared ? noteOnTaken(shared) : [])];
-            }),
+              return [...(gitCopies ? yield* gitCopies.finishInSteps() : check?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(ownSettings?.release() ?? []), ...(shared ? noteOnTaken(shared) : [])];
+            },
           }
         : {}),
       ...(gitCopies ? { keepFor: (pid: number) => gitCopies.keepFor(pid) } : {}),
@@ -1652,11 +1674,11 @@ function wrapCommand(
             ...command,
           ],
           ...release,
-          release: onlyOnce(() => {
+          finish: function* () {
             end();
             endInTmp?.();
-            return release.release?.() ?? [];
-          }),
+            return release.finish ? yield* release.finish() : [];
+          },
           ...(inTmp ? { explain: (said: string) => [...(release.explain?.(said) ?? []), ...inTmp.explain(said)] } : {}),
           id,
           sandboxedWithBwrap: false,

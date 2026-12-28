@@ -1534,7 +1534,7 @@ export function createBuiltinCoreTools(options?: {
         if (drainGraceTimer) unrefTimer(drainGraceTimer);
         // Many can end at the same moment.
         if (!rec.stopping) await rest();
-        const notes = [...(code !== 0 && hasRunOut() ? [OUT_OF_MEMORY] : []), ...(release?.() ?? [])];
+        const notes = [...(code !== 0 && hasRunOut() ? [OUT_OF_MEMORY] : []), ...((await wrapped.releaseInSteps?.()) ?? [])];
         if (tell) {
           const { sessionId, command: text, cwd: started, startedAt } = rec;
           void Promise.resolve(hearPushes?.()).then((pushes) => tell({ sessionId, text, folder: started, startedAt, isDone: code === 0, isBackground: true, pushes }));

@@ -524,7 +524,7 @@ export async function runContained(
       proc.exited,
     ]);
     const said = `${stdoutRes.text}\n${stderrRes.text}`;
-    const newFileNotes = [...(release?.() ?? []), ...(wrapped.explain?.(said) ?? []), ...(servers?.notes(said) ?? [])];
+    const newFileNotes = [...((await wrapped.releaseInSteps?.()) ?? []),...(wrapped.explain?.(said) ?? []), ...(servers?.notes(said) ?? [])];
     const pushes = hearPushes?.();
     hearPushes = undefined;
     return {
@@ -833,11 +833,11 @@ export function spawnContainedProcess(
     let procExited = false;
     const isProcExited = (): boolean => procExited || proc.exitCode !== null || proc.signalCode !== null;
     let handle!: ContainedProcessHandle;
-    const exited = proc.exited.finally(() => {
+    const exited = proc.exited.finally(async () => {
       procExited = true;
       exitedContainedProcesses.add(handle);
       hasFinished(mark);
-      for (const note of release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
+      for (const note of (await wrapped.releaseInSteps?.()) ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
       if (madeTmpDir) removeIfPossible(madeTmpDir);
     });
 

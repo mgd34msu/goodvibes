@@ -55,7 +55,7 @@ export function keyLetter({ key, code = '', shiftKey }: Pick<ShortcutKeyInput, '
 }
 
 /** Also an iPhone or iPad: their browsers name the Mac too, and their keyboards have the same keys. */
-export const isMac = typeof navigator !== 'undefined' && /Mac/.test(navigator.userAgent);
+const isMac = typeof navigator !== 'undefined' && /Mac/.test(navigator.userAgent);
 /** What the key of `mod` is called on this device. In a terminal it is Ctrl everywhere. */
 export const MOD_KEY = isMac ? 'Cmd' : 'Ctrl';
 /** What the key of `alt` is called on this device. */
@@ -92,8 +92,8 @@ export const SHORTCUT_REGISTRY: readonly ShortcutSpec[] = [
     scope: 'global',
     chords: [{ key: 'n', alt: true }],
     displayKeys: `${ALT_KEY} + N`,
-    description: 'New chat',
-    allowInEditable: true,
+    description: isMac ? 'New chat. In a text field, it types a sign such as ~ or ñ' : 'New chat',
+    allowInEditable: !isMac,
     allowInTerminal: false,
   },
   {
@@ -244,14 +244,20 @@ export function findShortcutCollisions(
   return collisions;
 }
 
-/** With Option held, a key of a Mac writes a sign of its own, such as `ń` or `‘`, or the beginning of one: `Dead`. */
-const isOptionKey = (key: string): boolean => key === 'Dead' || key > '\x7f';
+/**
+ * With Option held, a key of a Mac writes a sign of its own, such as `ń` or `‘`, or the beginning of one: `Dead`. So the place
+ * of the N counts there. It is another one on a Dvorak or Colemak keyboard, and known once an N was typed.
+ */
+let placeOfN = 'KeyN';
+
+/** To be told of every key. */
+export function notePlaceOfN({ key, code, ctrlKey, metaKey, altKey }: ShortcutKeyInput): void {
+  if (/^n$/i.test(key) && code && !ctrlKey && !metaKey && !altKey) placeOfN = code;
+}
 
 export function matchesShortcutChord(input: ShortcutKeyInput, chord: ShortcutChord): boolean {
   const targetKey = chord.key.toLowerCase();
-  const isKey = chord.alt && isMac && isOptionKey(input.key)
-    ? input.code === `Key${targetKey.toUpperCase()}`
-    : keyLetter(input) === targetKey;
+  const isKey = isMac && chord.alt && targetKey === 'n' ? input.code === placeOfN : keyLetter(input) === targetKey;
   if (!isKey) return false;
 
   const hasMod = input.ctrlKey || input.metaKey;

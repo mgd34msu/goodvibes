@@ -63,6 +63,7 @@ import {
 import { withNamedGits } from './git-command.ts';
 import type { GitPush } from './git-reports.ts';
 import type { GitSettingsCopy } from './git-settings.ts';
+import { withKeptFolders } from './kept-folders.ts';
 import { closedInWorktree } from './kept-worktree.ts';
 import { tmpOnMac } from './mac-tmp.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
@@ -200,7 +201,26 @@ function onlyOnce(finish: () => readonly string[]): () => readonly string[] {
  * resource limits (Linux cgroup v2 `systemd-run --user --scope`).
  * Shared by `runContained` and long-running background commands.
  */
-export function wrapContainedCommand(
+export function wrapContainedCommand(...given: Parameters<typeof wrapCommand>): WrappedCommand {
+  const [, { settingsFolder }] = given;
+  const { prepared, end } = withKeptFolders(() => wrapCommand(...given), settingsFolder === undefined ? [] : [settingsFolder]);
+  if (prepared.containmentStatus !== 'active') {
+    end();
+    return prepared;
+  }
+  return {
+    ...prepared,
+    release: onlyOnce(() => {
+      try {
+        return prepared.release?.() ?? [];
+      } finally {
+        end();
+      }
+    }),
+  };
+}
+
+function wrapCommand(
   argv: readonly string[],
   options: {
     readonly cwd: string;

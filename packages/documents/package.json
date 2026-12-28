@@ -46,6 +46,7 @@
   },
   "dependencies": {
     "@goodvibes/client-runtime": "workspace:*",
+    "@goodvibes/contracts": "workspace:*",
     "@goodvibes/sandbox": "workspace:*",
     "@hyzyla/pdfium": "3.0.1",
     "@jsquash/avif": "2.1.1",

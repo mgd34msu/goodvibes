@@ -3,7 +3,8 @@ import { dirname, join } from 'node:path';
 import forArm64 from './bun-lists-arm64.so' with { type: 'file' };
 import forX64 from './bun-lists-x64.so' with { type: 'file' };
 import { inShell } from './git-finds-settings.ts';
-import { folderWith, hashOf, keptIn } from './git-identity.ts';
+import { hashOf, keptIn } from './git-identity.ts';
+import { folderWith, ownPlace } from './kept-folders.ts';
 import { keptLibrary, libraryFor } from './preloaded.ts';
 import { removeWithContents, showWay } from './session-folder.ts';
 
@@ -153,8 +154,9 @@ export function listsForBun(home: string, session: string | undefined, folders: 
   const kept = keptIn(home);
   const library = kept === null ? null : keptLibrary(home, 'bun-lists', libraryFor(forX64, forArm64));
   if (kept === null || library === null) return null;
-  const own = join(dirname(kept), 'bun-lists');
-  const all = session ?? folderFor(own, projects[0] ?? home);
+  // The lists are the same for every process of GoodVibes.
+  const own = join(dirname(dirname(kept)), 'bun-lists');
+  const all = ownPlace(join(session ?? folderFor(own, projects[0] ?? home), 'bun'));
   const root = join(own, 'folders');
   const readable: string[] = [];
   for (const folder of folders) {

@@ -1,13 +1,12 @@
 import { createHash } from 'node:crypto';
-import {
-  closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, type Stats,
-} from 'node:fs';
+import { closeSync, existsSync, fstatSync, readFileSync, statSync, type Stats } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { changesLfs, insteadOfFilter, isLfsFilter } from './command-filters.ts';
 import { relayed, relayedMerge, relayProgram } from './git-relay.ts';
 import { openInPlace } from './held-folder.ts';
+import { folderWith, keepFolders, noteNeeded, ownPlace } from './kept-folders.ts';
 import { isPathAtOrInside, listStandInRoots, resolveRealOrParent } from './paths.ts';
 import { placesClosedToCommands } from './project-places.ts';
 
@@ -502,7 +501,10 @@ export interface GitSettings {
   readonly lfsStorage: string | undefined;
 }
 
-let lastSettings: { readonly home: string; readonly stamps: ReadonlyMap<string, string>; readonly settings: GitSettings } | undefined;
+let lastSettings: { readonly home: string; readonly stamps: ReadonlyMap<string, string>; readonly settings: GitSettings; readonly end: () => void } | undefined;
+
+/** For as long as something works with them: the person can change theirs meanwhile. */
+export const keepGitSettings = ({ folders, filters }: GitSettings): (() => void) => keepFolders(filters === null ? folders : [...folders, filters]);
 
 /**
  * Git goes wherever a path in the project leads, so it could store whatever it can read there. That is why it doesn't get
@@ -565,7 +567,8 @@ export function gitSettings(home = process.env['HOME']?.trim() || homedir()): Gi
     file: join(folder, '0'), withoutFilters: join(folder, 'without-0'), withoutPrograms: join(folder, 'plain-0'), folders: [folder, ...folders], ignoreLists,
     filters, lfsFilters, mergePrograms, lfsStorage,
   };
-  lastSettings = { home, stamps: stamps.set(join(folder, '0'), stampAt(join(folder, '0'))), settings };
+  lastSettings?.end();
+  lastSettings = { home, stamps: stamps.set(join(folder, '0'), stampAt(join(folder, '0'))), settings, end: keepGitSettings(settings) };
   return settings;
 }
 
@@ -579,36 +582,13 @@ export const hashOf = (content: string | Uint8Array): string => createHash('sha2
 /** Where all of `keptFolder` are. */
 export function keptIn(home: string): string | null {
   const root = listStandInRoots(home)[0];
-  return root ? join(dirname(root), 'git-identity') : null;
+  return root ? ownPlace(join(dirname(root), 'git-identity')) : null;
 }
 
-type KeptFiles = ReadonlyArray<readonly [path: string, content: string | Uint8Array | (() => Uint8Array), mode?: number]>;
-
-/** A folder with these files that stays for later. The name is another one for every other content. */
-export function keptFolder(home: string, name: string, files: KeptFiles): string | null {
+/** `folderWith` in GoodVibes' own data. */
+export function keptFolder(home: string, name: string, files: Parameters<typeof folderWith>[2]): string | null {
   const all = keptIn(home);
   return all === null ? null : folderWith(all, name, files);
-}
-
-/** The same in the folder `all`. */
-export function folderWith(all: string, name: string, files: KeptFiles): string | null {
-  const folder = join(all, name);
-  const isThere = (): boolean => files.every(([path]) => existsSync(join(folder, path)));
-  if (isThere()) return folder;
-  let fresh = '';
-  try {
-    mkdirSync(all, { recursive: true, mode: 0o700 });
-    fresh = mkdtempSync(join(all, 'new-'));
-    for (const [path, content, mode = 0o600] of files) {
-      mkdirSync(dirname(join(fresh, path)), { recursive: true, mode: 0o700 });
-      writeFileSync(join(fresh, path), typeof content === 'function' ? content() : content, { mode });
-    }
-    renameSync(fresh, folder);
-    return folder;
-  } catch {
-    if (fresh) rmSync(fresh, { recursive: true, force: true });
-    return isThere() ? folder : null;
-  }
 }
 
 /** Git takes no longer list either. */
@@ -630,7 +610,10 @@ function keptList(kind: ListKind, named: string, home: string): string | null {
     if (!list.isFile() || list.size === 0 || list.size > MOST_LIST_BYTES) return null;
     const [key, stamp] = [`${kind}\0${path}`, stampOf(list)];
     const before = listsKept.get(key);
-    if (before?.stamp === stamp && (before.folder === null || existsSync(before.folder))) return before.folder;
+    if (before?.stamp === stamp && (before.folder === null || existsSync(before.folder))) {
+      if (before.folder !== null) noteNeeded(before.folder);
+      return before.folder;
+    }
     if (placesClosedToCommands().some((place) => isPathAtOrInside(path, place))) return null;
     const content = readFileSync(fd);
     const folder = keptFolder(home, `${kind === 'ignore' ? 'ignored' : kind}-${hashOf(content)}`, [[`git/${kind}`, content]]);

@@ -10,6 +10,7 @@ import { collectIssuedTokenSpans, collectSecurityCodeSpans, collectUrlLoginSpans
 import { Identity } from './identity.ts';
 import { findKnownValues, readableAddress } from './known-values.ts';
 import { hidePasswordsInList } from './lists.ts';
+import { collectPairSpans } from './pairs.ts';
 import { headerReferenceEnd, isEmptyContent } from './references.ts';
 import { readSentence } from './sentences.ts';
 import { ShellCode } from './shell-code.ts';
@@ -379,6 +380,7 @@ function findSecretSpans(text: string, secretValues: readonly string[], reading:
     add(false, (out) => {
       collectFieldSpans(scan, out);
       collectStatementSpans(scan, out);
+      collectPairSpans(text, out);
     });
     collectCommandSpans(scan, patternSpans, code);
     if (reading !== 'command') collectShellSpansInLines(text, patternSpans);

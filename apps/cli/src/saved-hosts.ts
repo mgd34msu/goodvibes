@@ -35,8 +35,13 @@ const storeIn = (dataDir: string): HostStore<SavedHostProfile> => {
 export const saveHostHere = (dataDir: string, typed: TypedHost, signal?: AbortSignal): Promise<SavedHostProfile> =>
   saveTypedHost(storeIn(dataDir), typed, signal);
 
-/** Removes a host together with its key. `isForgotten` says whether the other computer could be told to forget this one, if it was paired. */
-export async function removeSavedHost(dataDir: string, id: string): Promise<{ readonly isForgotten?: Promise<boolean> }> {
+/**
+ * Removes a host together with its key. `isForgotten` says whether the other computer could be told to forget this one, if it was paired.
+ * @param isInUse The terminal is on it. Taking back the pairing would end that, so `staysPaired` says that it is left.
+ */
+export async function removeSavedHost(
+  dataDir: string, id: string, isInUse = false,
+): Promise<{ readonly isForgotten?: Promise<boolean>; readonly staysPaired?: boolean }> {
   const saved = loadSavedHostProfiles(dataDir);
   const host = saved.find((one) => one.id === id);
   if (!host) return {};
@@ -44,5 +49,6 @@ export async function removeSavedHost(dataDir: string, id: string): Promise<{ re
   removeSavedHostProfile(dataDir, id);
   if (saved.some((one) => one !== host && one.tokenRef === host.tokenRef)) return {};
   await deleteHostKey(dataDir, host);
-  return key?.deviceId ? { isForgotten: takeBackPairing(host, key) } : {};
+  if (!key?.deviceId) return {};
+  return isInUse ? { staysPaired: true } : { isForgotten: takeBackPairing(host, key) };
 }

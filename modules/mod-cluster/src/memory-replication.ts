@@ -90,11 +90,21 @@ export interface MemoryReplicationBridgeTelemetry {
   readonly lastRejectionReason: string | null;
 }
 
+export interface IngestedMemories {
+  readonly senderId: string;
+  readonly acceptedEntries: number;
+  readonly acceptedTombstones: number;
+  readonly rejected: number;
+  readonly errors: readonly string[];
+}
+
 export interface MemoryReplicationBridgeOptions {
   readonly store: ReplicableMemoryStorePort;
   readonly localNodeId: string;
   readonly allowedScopes?: readonly ReplicableMemoryScope[] | undefined;
   readonly nowFn?: (() => number) | undefined;
+  /** Sends a message of any length so that everything else gets past it. Without it, all of the message goes at once. */
+  readonly send?: ((frame: MemoryDeltaFrame, targetPeer: string | '*') => void) | undefined;
 }
 
 const FORBIDDEN_VECTOR_KEYS: ReadonlySet<string> = new Set([
@@ -266,6 +276,8 @@ export class MemoryReplicationBridge {
   private readonly allowedScopes: readonly ReplicableMemoryScope[];
   private readonly nowFn: () => number;
   private readonly chunkAssembler: MeshFrameChunkAssembler;
+  private readonly send: MemoryReplicationBridgeOptions['send'];
+  private onIngested: ((result: IngestedMemories) => void) | undefined;
   private lastPublishedLamportRev = 0;
 
   private publishedEntries = 0;
@@ -281,6 +293,7 @@ export class MemoryReplicationBridge {
     this.allowedScopes = options.allowedScopes ? [...options.allowedScopes] : ['global', 'project'];
     this.nowFn = options.nowFn ?? (() => Date.now());
     this.chunkAssembler = new MeshFrameChunkAssembler(this.nowFn);
+    this.send = options.send;
   }
 
   getTelemetry(): MemoryReplicationBridgeTelemetry {
@@ -308,8 +321,6 @@ export class MemoryReplicationBridge {
     },
   ): {
     readonly sent: boolean;
-    readonly chunked: boolean;
-    readonly envelopesSent: number;
     readonly exportedEntries: number;
     readonly exportedTombstones: number;
     readonly rejectedOutbound: number;
@@ -352,8 +363,6 @@ export class MemoryReplicationBridge {
     if (safeEntries.length === 0 && safeTombstones.length === 0) {
       return {
         sent: false,
-        chunked: false,
-        envelopesSent: 0,
         exportedEntries: 0,
         exportedTombstones: 0,
         rejectedOutbound,
@@ -361,7 +370,7 @@ export class MemoryReplicationBridge {
       };
     }
 
-    let [chunked, envelopesSent] = [false, 0];
+    const targetPeer = options?.targetPeer ?? '*';
     for (const [i, entries] of inMessages(safeEntries).entries()) {
       const frame: MemoryDeltaFrame = {
         kind: 'memory.delta',
@@ -371,11 +380,8 @@ export class MemoryReplicationBridge {
         tombstones: i === 0 ? safeTombstones : [],
         sentAt: this.nowFn(),
       };
-      const sendRes = sendMeshExecutionFrame(group, frame, options?.targetPeer ?? '*', {
-        forceChunk: options?.forceChunk,
-      });
-      chunked ||= sendRes.chunked;
-      envelopesSent += sendRes.envelopesSent;
+      if (this.send) this.send(frame, targetPeer);
+      else sendMeshExecutionFrame(group, frame, targetPeer, { forceChunk: options?.forceChunk });
     }
     this.lastPublishedLamportRev = Math.max(this.lastPublishedLamportRev, batch.maxLamportRev);
     this.publishedEntries += safeEntries.length;
@@ -383,8 +389,6 @@ export class MemoryReplicationBridge {
 
     return {
       sent: true,
-      chunked,
-      envelopesSent,
       exportedEntries: safeEntries.length,
       exportedTombstones: safeTombstones.length,
       rejectedOutbound,
@@ -499,16 +503,8 @@ export class MemoryReplicationBridge {
   /**
    * Attach to a `ClusterGroupRuntime` to receive encrypted direct and chunked `memory.delta` frames.
    */
-  attachToGroup(
-    group: MeshEnvelopeSenderPort,
-    onIngested?: (result: {
-      readonly senderId: string;
-      readonly acceptedEntries: number;
-      readonly acceptedTombstones: number;
-      readonly rejected: number;
-      readonly errors: readonly string[];
-    }) => void,
-  ): () => void {
+  attachToGroup(group: MeshEnvelopeSenderPort, onIngested?: (result: IngestedMemories) => void): () => void {
+    this.onIngested = onIngested;
     return group.onEnvelope((env) => {
       if (env.kind === MESH_EXECUTION_CHUNK_KIND) {
         const frameKind =
@@ -520,16 +516,7 @@ export class MemoryReplicationBridge {
         }
         const chunkRes = this.chunkAssembler.ingest(env.senderId, env.payload);
         if (chunkRes.status === 'complete' && chunkRes.frame.kind === 'memory.delta') {
-          void this.ingestDeltaFrame(env.senderId, chunkRes.frame)
-            .then((res) => {
-              onIngested?.({ senderId: env.senderId, ...res });
-            })
-            .catch((err) => {
-              const reason = err instanceof Error ? err.message : String(err);
-              this.rejectedEntries += 1;
-              this.lastRejectionReason = reason;
-              onIngested?.({ senderId: env.senderId, acceptedEntries: 0, acceptedTombstones: 0, rejected: 1, errors: [reason] });
-            });
+          this.receive(env.senderId, chunkRes.frame);
         } else if (chunkRes.status === 'rejected') {
           this.rejectedEntries += 1;
           this.lastRejectionReason = chunkRes.reason;
@@ -537,17 +524,22 @@ export class MemoryReplicationBridge {
         return;
       }
       if (env.kind === 'memory.delta' && env.payload && typeof env.payload === 'object' && !Array.isArray(env.payload)) {
-        void this.ingestDeltaFrame(env.senderId, env.payload as MemoryDeltaFrame)
-          .then((res) => {
-            onIngested?.({ senderId: env.senderId, ...res });
-          })
-          .catch((err) => {
-            const reason = err instanceof Error ? err.message : String(err);
-            this.rejectedEntries += 1;
-            this.lastRejectionReason = reason;
-            onIngested?.({ senderId: env.senderId, acceptedEntries: 0, acceptedTombstones: 0, rejected: 1, errors: [reason] });
-          });
+        this.receive(env.senderId, env.payload as MemoryDeltaFrame);
       }
     });
+  }
+
+  /** Takes the memories another machine sends. */
+  receive(senderId: string, frame: MemoryDeltaFrame): void {
+    void this.ingestDeltaFrame(senderId, frame)
+      .then((res) => {
+        this.onIngested?.({ senderId, ...res });
+      })
+      .catch((err) => {
+        const reason = err instanceof Error ? err.message : String(err);
+        this.rejectedEntries += 1;
+        this.lastRejectionReason = reason;
+        this.onIngested?.({ senderId, acceptedEntries: 0, acceptedTombstones: 0, rejected: 1, errors: [reason] });
+      });
   }
 }

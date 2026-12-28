@@ -316,13 +316,23 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       ingestReplicatedTombstone: (tombstone) =>
         memoryRt.ingestReplicatedTombstone(daemon.sink.db, tombstone),
     };
+    const service = clusterService;
     memoryBridge = new clusterRt.MemoryReplicationBridge({
       store: storePort,
       localNodeId,
       allowedScopes: ['global', 'project'],
       nowFn: daemon.clockNow,
+      send: (frame, targetPeer) => {
+        for (const peerId of targetPeer === '*' ? service.getMeshStatus().connectedPeers : [targetPeer]) {
+          try {
+            jobLeaseManager?.sendBeside(service.group, frame, peerId);
+          } catch {
+            // It runs an earlier version, which takes none that is that long. The other machines get it.
+          }
+        }
+      },
     });
-    const unsubMem = memoryBridge.attachToGroup(clusterService.group);
+    const unsubMem = memoryBridge.attachToGroup(service.group);
     detachFns.push(unsubMem);
   };
 
@@ -496,6 +506,10 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     };
     detachFns.push(sessionReplication.attachToGroup(svc.group, takeReadTexts));
     leases.onLongFrame = (senderId, frame) => {
+      if (frame.kind === 'memory.delta') {
+        memoryBridge?.receive(senderId, frame);
+        return;
+      }
       if (frame.kind !== 'session.delta') {
         takeClaim(senderId, frame);
         return;

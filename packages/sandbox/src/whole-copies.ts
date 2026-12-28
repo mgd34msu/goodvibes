@@ -8,13 +8,13 @@
  */
 const PERL_COPY = String.raw`
 sub copy_whole {
-  my ($in, $path) = @_;
+  my ($in, $path, $mode) = @_;
   # Before it is read, which changes the first of its times.
   my $times = times_of('/proc/self/fd/' . fileno($in), 0) // return 0;
   sysopen(my $out, $path, 0301, 0600) or return 0;
   # Where both are parts of one disk, the two can share what is in them (FICLONE).
   ioctl($out, 0x40049409, fileno($in) + 0) || copy_parts($in, $out) or return 0;
-  give_rest($in, $out);
+  give_rest($in, $out, $mode);
   syscall($n{utimensat}, fileno $out, 0, $times, 0);
   return close $out;
 }
@@ -57,12 +57,13 @@ sub copy_parts {
   }
   return truncate $out, (stat $in)[7];
 }
+# $was: the permissions it had before it was opened for this. Nobody can read the attributes of what is closed.
 sub give_rest {
-  my ($in, $out) = @_;
+  my ($in, $out, $was) = @_;
   my ($list, $names, @s) = ('system.posix_acl_access', "\0" x 65536, stat $in);
   substr($names, 0, 1) = "\0";
   my @made = stat $out;
-  my $mode = $s[2] & ($s[4] == $made[4] ? 07777 : 03777);
+  my $mode = ($was // $s[2]) & ($s[4] == $made[4] ? 07777 : 03777);
   my $has_group = $s[5] == $made[5] || chown -1, $s[5], $out;
   $mode = $mode & 0700 | $mode & 07 & $mode >> 3 unless $has_group;
   my $length = syscall($n{flistxattr}, fileno $in, $names, 65536);
@@ -95,6 +96,9 @@ END_OF_COPY
 sub copy_file { read_copying(); return copy_whole(@_) }
 # The first one is where the link leads.
 sub copy_link { read_copying(); return copy_whole_link(@_) }
+# For a folder: when it was read and changed, and then all that its copy gets once everything is in it.
+sub moments { read_copying(); return times_of($_[0], 0) }
+sub copy_rights { my ($in, $out, $times, $mode) = @_; give_rest($in, $out, $mode); return syscall($n{utimensat}, fileno $out, 0, $times, 0) == 0 }
 `;
 
 /** The same for a helper in JavaScript, sub by sub. `s` is what `stat` has said of the first file, which is closed then. */

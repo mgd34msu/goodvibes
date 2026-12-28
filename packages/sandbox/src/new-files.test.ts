@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { detectBubblewrapPath, runContained, sessionFolder, StandInFolders, wrapContainedCommand } from './index.ts';
+import { detectBubblewrapPath, doAtOnce, runContained, sessionFolder, StandInFolders, wrapContainedCommand } from './index.ts';
 import { openFolder } from './held-folder.ts';
 import { shownArgs } from './mounts.testing.ts';
 import { detectMountHelper } from './mounts.ts';
@@ -210,7 +210,7 @@ describe('new files of a command whose folder is the home folder', () => {
     const [from, to] = [openFolder(join(home, 'made')), openFolder(home)];
     try {
       // GoodVibes has looked before, and nothing was there.
-      const move = (name: string, as = name): boolean => moveBetween(from, name, to, lstatSync(join(home, 'made', name)), as);
+      const move = (name: string, as = name): boolean => doAtOnce(moveBetween(from, name, to, lstatSync(join(home, 'made', name)), as));
       expect([move('taken.txt'), move('taken.txt', 'folder'), move('folder'), move('folder', 'taken.txt')]).toEqual([false, false, false, false]);
       expect([text('taken.txt'), text('made/taken.txt'), existsSync(join(home, 'made', 'folder'))]).toEqual(['mine', 'late', true]);
       expect([move('taken.txt', 'free.txt'), move('folder', 'free'), text('free.txt'), readdirSync(join(home, 'made'))]).toEqual([true, true, 'late', []]);

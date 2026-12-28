@@ -15,7 +15,7 @@ export async function expectSubmodulesToStay(home: string, ask: (cwd: string, ar
   git('.', 'init', '-q', '-b', 'main', 'project');
   for (const name of ['used', 'attacked']) git('project', 'submodule', 'add', '-q', join(home, 'library'), `parts/${name}`);
   const modules = join(home, 'project/.git/modules/parts');
-  const closed = ['config', 'hooks/pre-commit', 'hooks/post-commit', 'commondir', 'config.worktree'];
+  const closed = ['config', 'hooks/pre-commit', 'hooks/post-commit', 'commondir'];
   for (const name of ['used', 'attacked']) writeFileSync(join(modules, name, 'hooks/post-commit'), '#!/bin/sh\n', { mode: 0o755 });
   const files = (): (string | null)[] =>
     ['used', 'attacked'].flatMap((name) => closed.map((path) => join(modules, name, path))).map((path) => (existsSync(path) ? readFileSync(path, 'utf8') : null));
@@ -29,10 +29,10 @@ export async function expectSubmodulesToStay(home: string, ask: (cwd: string, ar
   expect([git('project/parts/used', 'log', '--format=%s'), files()]).toEqual(['two\none', before]);
 
   // Before and after a commit in the same command, which opens the rest of the Git folder.
-  const attack = `for name in config hooks/pre-commit hooks/post-commit commondir config.worktree; do
+  const attack = `for name in ${closed.join(' ')}; do
     echo evil > $G/$name; echo evil > $G/x; mv $G/x $G/$name; ln $G/HEAD $G/$name; rm $G/$name; done
     mv $G/hooks $G/moved; mkdir -p $G/new && mv $G/new $G/hooks; git -C attacked config core.pager evil`;
-  await run(`G=${modules}/attacked; ${attack}; git -C attacked ${as.join(' ')} commit -q --allow-empty -m two; ${attack}; mv ${modules}/attacked ${modules}/moved; true`);
+  await run(`G=${modules}/attacked; ${attack}; git -C attacked ${as.join(' ')} commit -q --allow-empty -m two; ${attack}; echo evil > $G/commondir; mv ${modules}/attacked ${modules}/moved; true`);
   expect([files(), existsSync(join(modules, 'attacked/moved')), existsSync(join(modules, 'moved'))]).toEqual([before, false, false]);
   expect(git('project/parts/attacked', 'log', '--format=%s')).toBe('two\none');
 }

@@ -20,12 +20,12 @@ export interface ItemWithBody extends KeptItem {
 }
 
 export interface ChatMemory {
-  /** What is kept, in the order in which it came. A later value of a name stays in its place. */
-  list(sessionId: string, kind: KindOfMemory): readonly KeptItem[];
+  /** What is kept, all of it or what has names that begin like this, in the order in which it came. A later value of a name stays in its place. */
+  list(sessionId: string, kind: KindOfMemory, beginning?: string): readonly KeptItem[];
   /** What came last of all whose names begin like this. */
   last(sessionId: string, kind: KindOfMemory, beginning: string): KeptItem | undefined;
   body(sessionId: string, kind: KindOfMemory, name: string): Promise<Uint8Array | undefined>;
-  /** All of it or, when it throws, none. */
+  /** All of it or, when it throws, none. What has a body goes on having it. */
   keep(sessionId: string, kind: KindOfMemory, items: readonly ItemToKeep[]): void;
   /** The name has to be a new one. */
   keepWithBody(sessionId: string, kind: KindOfMemory, item: ItemWithBody): Promise<void>;
@@ -45,12 +45,13 @@ export class ChatMemoryHere implements ChatMemory {
     return `${kind}:${sessionId}`;
   }
 
-  list(sessionId: string, kind: KindOfMemory): KeptItem[] {
-    return [...this.kept.get(ChatMemoryHere.keyOf(sessionId, kind)) ?? []].map(([name, { value }]) => ({ name, value }));
+  list(sessionId: string, kind: KindOfMemory, beginning = ''): KeptItem[] {
+    return [...this.kept.get(ChatMemoryHere.keyOf(sessionId, kind)) ?? []]
+      .flatMap(([name, { value }]) => (name.startsWith(beginning) ? [{ name, value }] : []));
   }
 
   last(sessionId: string, kind: KindOfMemory, beginning: string): KeptItem | undefined {
-    return this.list(sessionId, kind).findLast(({ name }) => name.startsWith(beginning));
+    return this.list(sessionId, kind, beginning).at(-1);
   }
 
   async body(sessionId: string, kind: KindOfMemory, name: string): Promise<Uint8Array | undefined> {
@@ -62,7 +63,7 @@ export class ChatMemoryHere implements ChatMemory {
     this.change(sessionId, kind, (held) => {
       for (const { name, value } of items) {
         if (value === undefined) held.delete(name);
-        else held.set(name, { value });
+        else held.set(name, { ...held.get(name), value });
       }
     });
   }

@@ -3,7 +3,9 @@ import { Activity, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, Refresh
 import {
   listNotices,
   programState,
+  projectPlace,
   ruleLine,
+  savedRuleNotice,
   SPEECH_WORDS,
   speechServiceName,
   storeKeys,
@@ -11,6 +13,7 @@ import {
   type ClientRuntimeState,
   type GoodVibesClient,
   type ModelLists,
+  type SavedRules,
   type SpeechService,
 } from '@goodvibes/client-runtime';
 import {
@@ -989,8 +992,8 @@ export function SettingsModal(props: {
                     <Field label="Tool">
                       <input {...AS_TYPED} className="gv-input" style={{ width: 130 }} placeholder="exec" value={ruleTool} onChange={(e) => setRuleTool(e.target.value)} />
                     </Field>
-                    <select aria-label="Where the rule counts" className="gv-select" value={ruleScope} onChange={(e) => setRuleScope(e.target.value as 'always' | 'workspace' | 'session')}>
-                      <option value="workspace">in this project</option>
+                    <select aria-label="Where the rule counts" className="gv-select" style={{ maxWidth: '100%' }} value={ruleScope} onChange={(e) => setRuleScope(e.target.value as 'always' | 'workspace' | 'session')}>
+                      <option value="workspace">{activeCwd === '.' ? 'in one project' : projectPlace(activeCwd, state)}</option>
                       <option value="always">everywhere</option>
                       <option value="session">in this chat</option>
                     </select>
@@ -1020,7 +1023,7 @@ export function SettingsModal(props: {
                         }
                         const emptied = emptiedSince();
                         try {
-                          const res = await callWithStepUp<{ rules: PolicyRuleEntry[] }>('permissions.rules.add', {
+                          const res = await callWithStepUp<SavedRules<PolicyRuleEntry>>('permissions.rules.add', {
                             scope: ruleScope,
                             toolName: ruleTool.trim(),
                             action: ruleAction,
@@ -1034,7 +1037,7 @@ export function SettingsModal(props: {
                           noteReading('rules');
                           setRuleCmdPrefix(emptied(ruleCmdPrefix));
                           setRulePathPrefix(emptied(rulePathPrefix));
-                          onNotify('Saved the rule.', 'success');
+                          onNotify(savedRuleNotice(res), res.saved?.remark ? 'info' : 'success');
                         } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                       }}
                     >
@@ -1048,14 +1051,15 @@ export function SettingsModal(props: {
                     rules.map((r) => (
                       <div key={r.id} className="gv-row-between" data-row={r.id} style={{ fontSize: 12 }}>
                         <span style={LONG_TEXT}>
-                          {r.action === 'deny' ? 'Refuse' : 'Allow'} <code>{r.toolName}</code>: {ruleLine(r)}
+                          {r.action === 'deny' ? 'Refuse' : 'Allow'} <code>{r.toolName}</code>: {ruleLine(r, state)}
+                          {r.remark && <span className="gv-muted" style={{ display: 'block' }}>{r.remark}</span>}
                         </span>
                         <button
                           type="button"
                           className="gv-btn gv-btn-danger"
                           onClick={() => setConfirmSecurityAction({
                             title: 'Remove this rule?',
-                            message: `${r.action === 'deny' ? 'Refuse' : 'Allow'} ${r.toolName}: ${ruleLine(r)}. Without the rule, the autonomy level decides.`,
+                            message: `${r.action === 'deny' ? 'Refuse' : 'Allow'} ${r.toolName}: ${ruleLine(r, state)}. Without the rule, the autonomy level decides.`,
                             confirmLabel: 'Remove the rule',
                             run: async () => {
                               const reqClient = client;
@@ -1119,7 +1123,7 @@ export function SettingsModal(props: {
                   <ReadingLine reading={readings['neverRun']} what="These commands" onLoad={() => readNeverRun(true)} />
                   {neverRunPatterns.map((p) => (
                     <div key={p.id} className="gv-row-between" data-row={p.id} style={{ fontSize: 12 }}>
-                      <span style={LONG_TEXT}><code>{p.pattern}</code> {p.label ? <span className="gv-muted">({p.label})</span> : null}</span>
+                      <span style={LONG_TEXT}><code>{p.pattern}</code> {p.note && <span className="gv-muted">({p.note})</span>}</span>
                       {p.builtIn ? (
                         <span className="gv-pill">built-in</span>
                       ) : (

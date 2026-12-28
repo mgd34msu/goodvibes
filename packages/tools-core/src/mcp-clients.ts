@@ -1106,14 +1106,14 @@ export class McpStdioPluginClient extends McpClientBase {
       }))));
       const { pid, exited } = proc;
       /** Only when nothing is left that uses these: what was killed does nothing any more. */
-      const tidyUp = (): Promise<void> => {
-        for (const note of release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
+      const tidyUp = (notes: readonly string[] = []): Promise<void> => {
+        for (const note of notes) console.warn(`[goodvibes:sandbox] ${note}`);
         return removeTmpDir();
       };
       const closeInput = (): void => { try { inputOf(proc.stdin).end?.(); } catch { /* ignore */ } };
       this.endProgram = async () => {
         // When GoodVibes itself ends, it has as long as it goes on working.
-        const told = letFinish({ proc, sandboxedWithBwrap, processesAbove, mark, onEnd: () => void tidyUp() });
+        const told = letFinish({ proc, sandboxedWithBwrap, processesAbove, mark, onEnd: () => void tidyUp(release?.()) });
         if (told) return told.then(closeInput);
         closeInput();
         const left = await endWholeProgram(
@@ -1124,7 +1124,7 @@ export class McpStdioPluginClient extends McpClientBase {
           STOP_GRACE_MS,
         );
         if (left) this.config.onLeft?.(left);
-        await tidyUp();
+        await tidyUp(await wrapped.releaseInSteps?.());
       };
     } catch (err) {
       release?.();

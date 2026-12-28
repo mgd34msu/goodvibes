@@ -64,6 +64,7 @@ import {
   resolveCandidateWorkingDirs,
   unquoteShellRuleWord,
 } from './command-expansion.ts';
+import { withoutHarmlessCode } from './harmless-code.ts';
 import { detectRunByItselfMutation } from './run-by-itself-mutation.ts';
 import {
   checkInlineCodeAgainstCustomNeverRun,
@@ -185,6 +186,8 @@ function builtInNeverRun(
   read = readForNeverRun(plain, workspaceRoot, rawInput, knownFolders),
 ): { readonly builtIn?: string | undefined; readonly atWorst?: string | undefined } {
   if (!checkBuiltInNeverRun(read)) return {};
+  const withoutCode = withoutHarmlessCode(plain);
+  if (withoutCode !== plain) return builtInNeverRun(withoutCode, workspaceRoot, rawInput, knownFolders);
   const inPlainForm = readForNeverRun(plain, workspaceRoot, rawInput, knownFolders, undefined, true);
   const atWorst = checkBuiltInNeverRun(inPlainForm);
   return atWorst === undefined ? {} : { builtIn: checkBuiltInNeverRun(read, true) && checkBuiltInNeverRun(inPlainForm, true), atWorst };
@@ -953,7 +956,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   }
 
   if (unnamedDeletion) return unnamedDeletion;
-  const request = { req, deletions, effectiveRiskClass, allRawCommands, cmdCandidates, candidateCwds, writtenOut, inPlainForm, knownFolders };
+  const request = { req, deletions, effectiveRiskClass, allRawCommands, cmdCandidates, candidateCwds, inPlainForm, knownFolders };
   return aside.run(() => decideByRules(ctx, request, aside));
 }
 
@@ -966,7 +969,6 @@ interface ReadRequest {
   readonly cmdCandidates: readonly string[];
   readonly candidateCwds: readonly string[];
   /** With the temporary folders in it, and that in plain form. */
-  readonly writtenOut: PolicyRequest;
   readonly inPlainForm: PolicyRequest;
   readonly knownFolders: KnownFolders | undefined;
 }
@@ -978,7 +980,7 @@ async function decideByRules(
   aside: Aside,
   otherNames?: ReadonlyMap<string, readonly string[]>,
 ): Promise<PolicyDecision> {
-  const { req, deletions, effectiveRiskClass, allRawCommands, cmdCandidates, candidateCwds, writtenOut, inPlainForm, knownFolders } = request;
+  const { req, deletions, effectiveRiskClass, allRawCommands, cmdCandidates, candidateCwds, inPlainForm: plainReq, knownFolders } = request;
   const hasShellCommands = allRawCommands.length > 0;
 
   // 0b. Explicit remembered & policy-pack DENY rules MUST run BEFORE Step 0e (`reachesProductPastGate` -> `ask`)
@@ -1040,7 +1042,6 @@ async function decideByRules(
     return undefined;
   };
 
-  const plainReq = req.mode === 'plan' ? writtenOut : inPlainForm;
   const readAsWritten = plainReq === req;
   const plainCommands = readAsWritten
     ? allRawCommands

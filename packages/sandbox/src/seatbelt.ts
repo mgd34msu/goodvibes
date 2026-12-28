@@ -167,7 +167,7 @@ const socketRules = (what: 'allow' | 'deny', folders: readonly string[]): readon
  * What can be closed of the worktrees of a repository, apart from the command's own one, before it is known what the command
  * does with them (see `worktree-check.ts` for the rest). Of one whose files the command can't change, only what Git writes
  * there from another worktree is open: when a branch gets another name, old history is cleared, or it is locked. `HEAD` can't
- * be closed for that, so `KeptWorktree` looks after what is in it. Of the others, the settings stay as they are, but can be
+ * be closed for that, so `KeptWorktree` looks after what is in it. Of the others, `commondir` stays as it is, but can be
  * deleted together with the worktree.
  */
 function worktreeRules(worktrees: readonly KnownWorktree[]): readonly string[] {
@@ -179,8 +179,8 @@ function worktreeRules(worktrees: readonly KnownWorktree[]): readonly string[] {
           `(allow file-write* (literal "${path}/HEAD") (literal "${path}/HEAD.lock") (literal "${path}/locked") (subpath "${path}/logs") (subpath "${path}/refs"))`,
           `(deny file-write-unlink (literal "${path}/logs") (literal "${path}/refs"))`,
         ]
-      : ['create', 'data'].map((what) => `(deny file-write-${what} (literal "${path}/commondir") (literal "${path}/config.worktree"))`)))),
-    ...denyInAnySpelling(others.flatMap(({ folder, isOfAnother }) => (isOfAnother ? [] : ['commondir', 'config.worktree'].map((name) => join(folder, name)))), 'file-write-create'),
+      : ['create', 'data'].map((what) => `(deny file-write-${what} (literal "${path}/commondir"))`)))),
+    ...denyInAnySpelling(others.flatMap(({ folder, isOfAnother }) => (isOfAnother ? [] : [join(folder, 'commondir')])), 'file-write-create'),
   ];
 }
 

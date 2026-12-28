@@ -1,19 +1,4 @@
-export interface CardExpiry {
-  readonly expMonth: number;
-  readonly expYear: number;
-}
-
-export const NO_EXPIRY: CardExpiry = { expMonth: 0, expYear: 0 };
-
-/** True once a month and a year are chosen that haven't passed. */
-export function isCurrentExpiry({ expMonth, expYear }: CardExpiry): boolean {
-  const now = new Date();
-  return expMonth > 0 && (expYear > now.getFullYear() || (expYear === now.getFullYear() && expMonth > now.getMonth()));
-}
-
-export function formatExpiry({ expMonth, expYear }: CardExpiry): string {
-  return `${String(expMonth).padStart(2, '0')}/${String(expYear).slice(-2)}`;
-}
+import { isCurrentExpiry, type CardExpiry } from '@goodvibes/client-runtime';
 
 /** The expiry date as it stands on the card. */
 export function CardExpiryFields(props: {

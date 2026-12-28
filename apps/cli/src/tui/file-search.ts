@@ -40,6 +40,10 @@ function wantedFiles(s: TuiSessionState): (Wanted & { /** As it stands there. */
 const isSame = (one: Wanted | undefined, other: Wanted | undefined): boolean =>
   one?.host === other?.host && one?.folder === other?.folder && one?.query === other?.query;
 
+/** Whether the files are there. While the project is still looked through, the file can be one that isn't found yet. */
+const isAnswered = (found: Found | undefined, wanted: Wanted): boolean =>
+  isSame(found, wanted) && !(found?.isListing && found.files.length === 0);
+
 /** The list got longer or was made anew. The selection stays on its file. */
 function replaceList(s: TuiSessionState, found: Found): void {
   const selected = s.slashSelectionMoved ? s.fileSearch.found?.files[s.slashCompletionIndex] : undefined;
@@ -80,7 +84,9 @@ export function lookForFiles(s: TuiSessionState, actions: Actions): void {
     await ask(1, true);
     const whole = await ask(Math.min(LARGEST_PAGE, Math.max(PAGE, fileSearch.found?.files.length ?? 0)));
     if (stop.signal.aborted) return;
-    replaceList(s, { ...whole, ...wanted });
+    // The service can have begun to look anew, which isn't waited for
+    replaceList(s, { ...whole, ...wanted, isListing: false });
+    pickAsPressed(s, actions);
     actions.renderNow();
   })().catch((err: unknown) => {
     if (stop.signal.aborted) return;
@@ -134,7 +140,7 @@ function pickFrom(s: TuiSessionState, key: 'tab' | 'return', begun: string, acti
 function pickAsPressed(s: TuiSessionState, actions: Actions): void {
   const { pick, found } = s.fileSearch;
   const wanted = wantedFiles(s);
-  if (!pick || !wanted || !isSame(found, wanted)) return;
+  if (!pick || !wanted || !isAnswered(found, wanted)) return;
   s.fileSearch.pick = undefined;
   if (pick.text !== s.composer.getDisplayText() || pick.cursor !== s.composer.getCursor()) return;
   if (!pickFrom(s, pick.key, wanted.begun, actions) && pick.key === 'return') actions.submitComposer();
@@ -147,7 +153,7 @@ function pickAsPressed(s: TuiSessionState, actions: Actions): void {
 export function pickFile(s: TuiSessionState, key: 'tab' | 'return', actions: Actions): boolean {
   const wanted = wantedFiles(s);
   if (!wanted) return false;
-  if (isSame(s.fileSearch.found, wanted)) return pickFrom(s, key, wanted.begun, actions);
+  if (isAnswered(s.fileSearch.found, wanted)) return pickFrom(s, key, wanted.begun, actions);
   s.fileSearch.pick = { key, text: s.composer.getDisplayText(), cursor: s.composer.getCursor() };
   actions.renderNow();
   return true;

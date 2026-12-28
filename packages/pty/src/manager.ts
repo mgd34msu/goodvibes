@@ -626,9 +626,12 @@ export class PtyManager {
 
     // Without a size: many programs would keep to it, whatever size the window gets later. A real terminal tells them its own.
     const terminalEnv = { TERM: 'xterm-256color', COLUMNS: undefined, LINES: undefined };
+    // A shell gets the width all the same, and keeps it up to date: a program whose output goes into another one or into a
+    // file can't ask the terminal. The price is that some programs that fill the screen follow only the height while they run.
+    const shellEnv = { ...terminalEnv, COLUMNS: String(cols) };
     const env: Record<string, string | undefined> = program
       ? { ...program.env, ...terminalEnv }
-      : buildSafePtyEnv(process.env, { ...(isNonAdminCaller ? {} : sshAgentFor(wrapped.containmentStatus)), ...terminalEnv }, this.secretValuesProvider?.());
+      : buildSafePtyEnv(process.env, { ...(isNonAdminCaller ? {} : sshAgentFor(wrapped.containmentStatus)), ...shellEnv }, this.secretValuesProvider?.());
     const pipeEnv = { ...env, COLUMNS: String(cols), LINES: String(rows) };
 
     // An escape sequence cut off at the end of a stream stays in its state and is never sent on.

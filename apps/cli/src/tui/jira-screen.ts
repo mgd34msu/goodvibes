@@ -6,7 +6,6 @@ import {
   jiraSearchFor,
   jiraSignInOf,
   jiraTypeOf,
-  keyFieldHelp,
   loadsByItself,
   readJiraIssues,
   readNamesInEnvironment,
@@ -18,10 +17,10 @@ import {
   type NewJiraIssue,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
-import { firstChars, typedSecret } from '@goodvibes/contracts';
+import { firstChars } from '@goodvibes/contracts';
 import { withModule } from './modal-keys/loaders.ts';
 import { failedNotice } from './modals/notice.ts';
-import { copyText, headed, openInBrowser } from './page-parts.ts';
+import { headed, issuePage, ROW_CHARS, signInRows } from './page-parts.ts';
 import { READ_AHEAD } from './paged-rows.ts';
 import { PagesScreen, type ChangeKind, type Row, type View } from './pages.ts';
 import { failureOf, ServiceList, warned, type Failure } from './service-list.ts';
@@ -37,7 +36,6 @@ interface TypesOfProject {
 }
 
 const JIRA_MODULE = 'tracker-jira';
-const ROW_CHARS = 200;
 
 class JiraScreen extends PagesScreen<Page> {
   readonly name = 'Issues on Jira';
@@ -121,7 +119,10 @@ class JiraScreen extends PagesScreen<Page> {
   protected view(page: Page): View<unknown> {
     switch (page.at) {
       case 'start': return this.startView();
-      case 'item': return this.itemView(page.item);
+      case 'item': {
+        const { key, summary: title, status: state, url } = page.item;
+        return issuePage(this.tui, { key, title, state, url }, (notice) => this.say(notice));
+      }
       case 'new': return this.newView();
       case 'types': return this.typesView();
       case 'signIn': return this.signInView();
@@ -162,18 +163,6 @@ class JiraScreen extends PagesScreen<Page> {
         this.look(text);
       },
     });
-  }
-
-  private itemView({ key, summary, status, url }: JiraIssue): View<unknown> {
-    const say = (notice: string): void => this.say(notice);
-    return {
-      title: `${key} ${firstChars(summary, ROW_CHARS)}`,
-      lines: [{ text: status }, ...(url ? [{ text: url }] : [])],
-      rows: url ? [
-        { id: 'browse', label: 'Open it in the browser', run: () => openInBrowser(this.tui, url, say) },
-        { id: 'copy', label: 'Copy its address', run: () => copyText(this.tui, url, 'the address', say) },
-      ] : [{ id: 'copy', label: 'Copy its key', run: () => copyText(this.tui, key, 'the key', say) }],
-    };
   }
 
   private fillIn(part: Partial<NewJiraIssue>): void {
@@ -265,17 +254,15 @@ class JiraScreen extends PagesScreen<Page> {
   }
 
   private signInView(): View<unknown> {
-    const { signIn } = this;
     return {
       title: 'Sign-in for Jira',
       lines: [{ text: 'What is left empty stays as it is stored.' }],
       rows: [
-        ...JIRA_SIGN_IN.map((field) => {
-          const { key, label, isSecret = false } = field;
-          return this.field(
-            { id: key, label, value: signIn[key] ?? '', help: keyFieldHelp(field, this.inEnvironment), whenEmpty: 'not changed', isSecret },
-            (text) => { this.signIn = { ...this.signIn, [key]: isSecret ? typedSecret(text) : text }; },
-          );
+        ...signInRows(JIRA_SIGN_IN, {
+          typed: this.signIn,
+          inEnvironment: this.inEnvironment,
+          field: (field, save) => this.field(field, save),
+          fill: (part) => { this.signIn = { ...this.signIn, ...part }; },
         }),
         { id: 'save', label: 'Save', decides: true, run: () => this.saveSignIn() },
       ],

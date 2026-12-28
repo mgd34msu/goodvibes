@@ -2,6 +2,7 @@
  * The screen "Import conversations", as every client shows it: the conversations of all programs in one
  * list, newest first, read page by page from each program by itself.
  */
+import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
 import {
   UNTITLED_CONVERSATION,
   type ConversationImport,
@@ -96,7 +97,7 @@ export function lastUsedText(at: number | undefined, now = Date.now()): string {
   if (minutes < 60) return `${minutes} min ago`;
   if (minutes < 24 * 60) return `${Math.round(minutes / 60)} h ago`;
   const days = Math.round(minutes / 1_440);
-  return days < 14 ? `${days} ${days === 1 ? 'day' : 'days'} ago` : new Date(at).toLocaleDateString();
+  return days < 14 ? `${days} ${days === 1 ? 'day' : 'days'} ago` : new Date(at).toLocaleDateString(DATE_LANGUAGE);
 }
 
 const reasonOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));

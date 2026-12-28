@@ -1725,7 +1725,8 @@ export class SessionEngine {
   } {
     const sess = this.sink.getSession(sessionId);
     const existingFleetNode = this.sink.listFleetNodes().find((n) => n.id === `session:${sessionId}`);
-    const isTerminated = Boolean(this.isSessionTerminated?.(sessionId)) || existingFleetNode?.status === 'done';
+    // Whoever knows it says so: a chat that was stopped and has a message since goes on, although its entry is still done.
+    const isTerminated = this.isSessionTerminated ? this.isSessionTerminated(sessionId) : existingFleetNode?.status === 'done';
     const preservePausedWaiting = !isTerminated && (
       Boolean(this.isSessionPaused?.(sessionId))
       || (preserveWaitingWithoutApprovals && existingFleetNode?.status === 'waiting' && this.sink.listApprovals(true).every((a) => a.sessionId !== sessionId))

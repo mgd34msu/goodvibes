@@ -1,4 +1,5 @@
 /** What GoodVibes measures, sent to a program of the person's own or saved as a file, as both apps offer it. */
+import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
 import type { ProgramRpcCall } from './program-models.ts';
 
 export const MEASURING_MODULE = 'mod-observe';
@@ -13,6 +14,8 @@ export interface SendingStatus {
   readonly droppedTotal: number;
   readonly lastExportAt?: number | undefined;
   readonly lastError?: string | undefined;
+  /** The kind that the program takes when it doesn't take the other one. */
+  readonly takesOnly?: 'metrics' | 'traces' | undefined;
   readonly hasKey?: boolean | undefined;
 }
 
@@ -85,14 +88,16 @@ export async function sendNow(call: ProgramRpcCall): Promise<{ readonly status: 
   };
 }
 
-export function sentLine({ queuedItems, exportedTotal, failedTotal, droppedTotal, lastExportAt }: SendingStatus): string {
-  return `${[
+export function sentLine({ queuedItems, exportedTotal, failedTotal, droppedTotal, lastExportAt, takesOnly }: SendingStatus): string {
+  const counts = `${[
     `${exportedTotal} sent since the start`,
     `${queuedItems} waiting`,
     ...(failedTotal > 0 ? [`${failedTotal} failed`] : []),
     ...(droppedTotal > 0 ? [`${droppedTotal} left out because too many were waiting`] : []),
-    ...(lastExportAt ? [`the last one at ${new Date(lastExportAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`] : []),
+    ...(lastExportAt ? [`the last one at ${new Date(lastExportAt).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' })}`] : []),
   ].join(', ')}.`;
+  if (takesOnly === undefined) return counts;
+  return `The program takes only ${takesOnly}, so no ${takesOnly === 'metrics' ? 'traces' : 'metrics'} are kept for it. ${counts}`;
 }
 
 export const lastTryLine = (error: string): string => `The last try failed: ${error}`;

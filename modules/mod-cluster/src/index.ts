@@ -743,11 +743,14 @@ export class ClusterService {
     return nodes.find(({ id }) => id === entered.id) ?? nodes.find(({ endpoint }) => endpoint === entered.endpoint) ?? entered;
   }
 
-  /** Those that take work or could. One that was just turned off still counts as there for a minute, but isn't connected. */
-  listMachines(staleAfterMs?: number): (ClusterNodeRecord & { readonly isConnected?: boolean })[] {
+  /**
+   * Those that take work or could. One that was just turned off still counts as there for a minute, but isn't connected.
+   * One that was entered by hand takes only workflow steps, and only with its access token.
+   */
+  listMachines(staleAfterMs?: number): (ClusterNodeRecord & { readonly isConnected?: boolean; readonly hasToken?: boolean })[] {
     const others = this.otherMembers();
     return this.coordinator.listNodes(staleAfterMs).map((node) => (
-      others.has(node.id) ? { ...node, isConnected: this.isPeerReachableOnMesh(node.id) } : node
+      others.has(node.id) ? { ...node, isConnected: this.isPeerReachableOnMesh(node.id) } : { ...node, hasToken: this.workers.hasToken(node.id) }
     ));
   }
 

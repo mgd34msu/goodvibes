@@ -14,6 +14,9 @@ import {
 
 type SendRequest = ReturnType<typeof requestsToOther>;
 
+/** How long a machine may take to say that it is there, before the step goes elsewhere. */
+const THERE_WITHIN_MS = 5_000;
+
 /** Asked before every request: its address can be corrected, and it can be removed, while a call to it is under way. */
 type FindNode = () => ClusterNodeRecord | undefined;
 
@@ -52,6 +55,18 @@ function lineTo(find: FindNode): SendRequest {
   };
 }
 
+/** Whether that machine is there. One that was entered by hand doesn't say so by itself. */
+export async function isThere(find: FindNode, signal: AbortSignal | undefined): Promise<boolean> {
+  const limit = AbortSignal.timeout(THERE_WITHIN_MS);
+  try {
+    const { ok, body } = await lineTo(find)('/health', { signal: signal ? AbortSignal.any([signal, limit]) : limit });
+    await body?.cancel();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Calls a method there and returns its result. It may take any time, also behind a proxy that cuts long requests: the
  * answer is asked for again until it is there.
@@ -69,12 +84,14 @@ export async function postToWorker(request: {
   readonly silenceMs: number;
   /** Hears when nothing is heard of it any more, and when something is again. */
   readonly onConnection?: ((isThere: boolean) => void) | undefined;
+  /** Hears when it waits for an answer of the user there, and when it has that. */
+  readonly onAsking?: ((isAsking: boolean) => void) | undefined;
   /** The error for a request that never got through, so that another machine can take it. */
   readonly unreached: (err: unknown) => Error;
   /** The error for one that did, and of which nobody knows what has become. */
   readonly lost: () => Error;
 }): Promise<unknown> {
-  const { find, label, token, method, params, signal, named, silenceMs, onConnection, unreached, lost } = request;
+  const { find, label, token, method, params, signal, named, silenceMs, onConnection, onAsking, unreached, lost } = request;
   try {
     return await callOtherService(lineTo(find), {
       method,
@@ -84,6 +101,7 @@ export async function postToWorker(request: {
       named,
       silenceMs,
       onConnection,
+      onAsking,
       mayHaveArrived: mayBeThere,
       isHopeless: (err) => err instanceof TooLargeError || err instanceof NotListedError,
     });

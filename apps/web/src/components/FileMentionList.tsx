@@ -83,7 +83,8 @@ export function FileMentionList({ id, client, folder, begun, keys, early, onEarl
           const part = await ask({ offset: all.next, limit: MOST_AT_ONCE }, here);
           all = { ...part, files: [...all.files, ...part.files] };
         }
-        show(all);
+        // The service can have begun to look anew, which isn't waited for
+        show({ ...all, isListing: false });
       }).catch((err: unknown) => {
         if (here.signal.aborted) return;
         // A device without the right to it just has no list.

@@ -24,6 +24,7 @@ import {
   type MessagingChannel,
   type UndeliveredMessage,
 } from '@goodvibes/client-runtime';
+import { DATE_LANGUAGE } from '@goodvibes/contracts';
 import { openChannelSignIn, openNewChannel, signInOfChannel } from './channel-form.ts';
 import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
 import {
@@ -412,7 +413,7 @@ function waitingView<Message extends { readonly id: string; readonly text: strin
   };
 }
 
-const writtenAt = (at: number): string => new Date(at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+const writtenAt = (at: number): string => new Date(at).toLocaleString(DATE_LANGUAGE,{ dateStyle: 'medium', timeStyle: 'short' });
 
 const doneView = (title: string): View => ({ title, lines: [{ text: 'This message is no longer waiting.' }], rows: [] });
 

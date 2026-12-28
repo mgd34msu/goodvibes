@@ -20,13 +20,13 @@ export function stopWaiting(client: WaitingClient): boolean {
   return waitingCalls.length > 0;
 }
 
-/** What `asked` gives, or undefined as soon as the connection is gone or GoodVibes takes long for something. */
-export async function answerSoon<T>(client: Pick<WaitingClient, 'getState' | 'subscribeState'>, asked: Promise<T>): Promise<T | undefined> {
+/** What `asked` gives, or undefined as soon as the connection is gone or GoodVibes takes long for something, or only for `method`. */
+export async function answerSoon<T>(client: Pick<WaitingClient, 'getState' | 'subscribeState'>, asked: Promise<T>, method?: string): Promise<T | undefined> {
   let stopLooking = (): void => {};
   const isLate = new Promise<undefined>((resolve) => {
     const look = (): void => {
-      const { connection, waitingCalls } = client.getState();
-      if (connection !== 'connected' || waitingCalls) resolve(undefined);
+      const { connection, waitingCalls = [] } = client.getState();
+      if (connection !== 'connected' || waitingCalls.some((call) => method === undefined || call.method === method)) resolve(undefined);
     };
     stopLooking = client.subscribeState(look);
     look();
@@ -65,7 +65,7 @@ export const LONG_MS = 1_000;
 export async function doStoppably<T>(work: (stop: AbortSignal) => Promise<T>, onLong: () => void): Promise<T> {
   const stopped = new AbortController();
   const stop = (signal: NodeJS.Signals): void => {
-    if (signal === 'SIGINT') endAsInterrupted();
+    endAsInterrupted(signal);
     stopped.abort(new StoppedCallError());
   };
   const signals = endSignals();

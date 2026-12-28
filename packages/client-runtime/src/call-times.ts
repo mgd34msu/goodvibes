@@ -1,4 +1,5 @@
 import type { ToolActivitySummary } from '@goodvibes/contracts';
+import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
 
 const twoDigits = (n: number): string => String(n).padStart(2, '0');
 
@@ -25,6 +26,6 @@ export function progressText({ progress, progressSince }: Pick<ToolActivitySumma
   if (!progress || progressSince === undefined) return progress ?? '';
   const since = new Date(progressSince);
   const isToday = since.toDateString() === now.toDateString();
-  const time = since.toLocaleString([], { ...(isToday ? {} : { month: 'short', day: 'numeric' }), hour: '2-digit', minute: '2-digit' });
+  const time = since.toLocaleString(DATE_LANGUAGE,{ ...(isToday ? {} : { month: 'short', day: 'numeric' }), hour: '2-digit', minute: '2-digit' });
   return `${progress} since ${time}`;
 }

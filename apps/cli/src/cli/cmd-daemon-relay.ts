@@ -7,7 +7,6 @@ import type {
   ShellSnapshot,
 } from '@goodvibes/contracts';
 import type { RunningDaemon, ServiceStart } from '@goodvibes/daemon';
-import { removeTreeSync } from '@goodvibes/sandbox';
 import { emitUsageError, type ParsedCliArgs } from '../cli-args.ts';
 import {
   bootstrapDaemonConnection,
@@ -19,6 +18,7 @@ import {
 } from '../cli-daemon-bootstrap.ts';
 import { createSwitchableGoodVibesClient } from '../cli-hosts.ts';
 import { beginTheEnd, CommandClient } from '../command-client.ts';
+import { removePassingFolder } from '../passing-services.ts';
 import { stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 
@@ -366,6 +366,6 @@ export async function cleanupCliDaemonSession(
   try {
     if (embeddedDaemon) await embeddedDaemon.stop();
   } finally {
-    if (ephemeralStandaloneDir) removeTreeSync(ephemeralStandaloneDir);
+    if (ephemeralStandaloneDir) removePassingFolder(ephemeralStandaloneDir);
   }
 }

@@ -79,7 +79,7 @@ function unavailableMessage(reason: JudgmentFailureReason | undefined, status: n
     : reason === 'unreachable' ? 'could not be reached'
     : reason === 'no-credential' ? 'has no key' : undefined;
   if (what === undefined) return DECISION_MODELS_UNAVAILABLE_NOTICE;
-  const next = reason === 'no-credential' ? 'Add one under Settings → Permissions → Decision model.'
+  const next = reason === 'no-credential' ? 'Add one in the settings, under Decision model.'
     : reason === 'unreachable' ? 'Check that it is running and that its address is right.'
     : 'Try again in a moment.';
   return targets === 1 ? `The decision model's server ${what}. ${next}` : `None of the ${targets} decision models answered. The server of the last one ${what}. ${next}`;

@@ -8,6 +8,7 @@ import type {
 import { cutAnew, jsonOf, JsonReader } from '@goodvibes/contracts/long-json';
 import type { LargerMessages } from '@goodvibes/relay-protocol';
 import type { DeviceRemovedError } from './device-removed.ts';
+import { isLoopbackHostName } from './host-address.ts';
 import { inSteps } from './in-steps.ts';
 import { WS_READY_STATE_OPEN } from './mobile-adapter.ts';
 import { NotReachedError } from './not-reached.ts';
@@ -86,7 +87,15 @@ export interface GoodVibesClientOptions extends ShareSignInOptions {
   readonly textsOnce?: boolean | undefined;
   readonly heartbeatIntervalMs?: number | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
+  /** For event streams in place of `fetchImpl`, where several pages share one connection for them. */
+  readonly eventStreams?: EventStreams | undefined;
   readonly webSocketImpl?: typeof WebSocket | undefined;
+}
+
+export interface EventStreams {
+  readonly open: (url: string, init: RequestInit) => Promise<Response>;
+  /** Calls `move` when an open stream is to be opened once more, because the connection is another one now. Returns what ends that. */
+  readonly onMove: (move: () => void) => () => void;
 }
 
 /** With what the client adds by itself. */
@@ -295,7 +304,7 @@ export function buildRelativeSsePath(
 }
 
 /**
- * What was sent on it before the socket opened has come as soon as something comes that was sent later: an event after
+ * What was sent on it before the newer connection opened has come as soon as something comes that was sent later: an event after
  * `afterSeq`, or the second of the signs of life that the service gives every 20 seconds.
  */
 export interface OldStream {
@@ -343,7 +352,7 @@ export interface ClientTransportContext {
    * other one brings them too. Those with a number and the pieces of an answer are recognised without it.
    */
   readonly cameOnce: { both: boolean; readonly eventIds: Set<string> };
-  /** The event stream that a socket took over from, while something without a number may still be on its way there. */
+  /** The event stream that a socket or a newer stream took over from, while something without a number may still be on its way there. */
   oldStream: OldStream | null;
   setState(next: ClientRuntimeState): void;
   isRouteAllowedForCredentials(route: ClientRoute | null): boolean;
@@ -398,8 +407,13 @@ export function detachRelayTunnel(ctx: ClientTransportContext, reason: string): 
   }
 }
 
+/** On this computer a try costs nothing, and the service is there again soon after it was restarted. */
+const isOnlyHere = (ctx: ClientTransportContext): boolean =>
+  ctx.routeSelector.getRoutes(ctx.environmentId).every(({ kind, url }) =>
+    kind !== 'relay' && URL.canParse(url) && isLoopbackHostName(new URL(url).hostname));
+
 export function computeReconnectDelayMs(ctx: ClientTransportContext): number {
-  const maxDelay = ctx.options.maxReconnectDelayMs ?? 10_000;
+  const maxDelay = ctx.options.maxReconnectDelayMs ?? (isOnlyHere(ctx) ? 1_000 : 10_000);
   const base = Math.min(maxDelay, 250 * 2 ** Math.min(ctx.reconnectAttempt, 6));
   const jitter = Math.floor(Math.random() * Math.max(25, Math.floor(base * 0.25)));
   return Math.min(maxDelay, base + jitter);

@@ -302,6 +302,10 @@ export function createDaemonStopper(deps: {
         try { entry.close(); } catch { /* ignore */ }
       }
       try { auth.activeRelayCodeWsEntries.clear(); } catch { /* ignore */ }
+      // The rest signed in with the key of the service, as the terminal app does
+      for (const client of [...auth.activeLiveWsClients]) {
+        try { client.close(); } catch { /* ignore */ }
+      }
       try { auth.activeLiveWsClients.clear(); } catch { /* ignore */ }
       try { autoUpdater.stop(); } catch { /* ignore */ }
       try { unsubRuntimeEvents(); } catch { /* ignore */ }

@@ -550,7 +550,7 @@ export async function fillCard(params: {
       reason: 'Refused card fill: stored card material is missing or incomplete for this profile.',
     };
   }
-  const enterCvv = `Tell the user to enter it once in the Personal screen, under Payments, in the CVV field at ${params.cardName ? `the card ${params.cardName}` : 'this card'}; it is stored with the card. Then fill the card in again.`;
+  const enterCvv = `Tell the user to enter it once at ${params.cardName ? `the card ${params.cardName}` : 'this card'}, in the web app under Personal, Payments or in the terminal app under Purchases in the menu, Cards; it is stored with the card. Then fill the card in again.`;
   if (selectors.securityCode && !material.securityCode) {
     return {
       ok: false,

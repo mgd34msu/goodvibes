@@ -375,6 +375,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   /** The same for logs, traces and support bundles, where the names of the user's own servers can be read. */
   readonly getSecretsForLogs?: (() => readonly string[]) | undefined;
+  /** The same for what the user reads: only what is secret in the addresses of their servers is among them. */
+  readonly getSecretsBesidesServers?: (() => readonly string[]) | undefined;
   readonly onScheduleDue?: ((schedule: ScheduleRecord, ctx?: ScheduleRunContext) => Promise<void> | void) | undefined;
   readonly onSchedulesReady?: ((schedules: ScheduleSwitches | null) => void) | undefined;
   readonly onSchedulesChanged?: (() => void) | undefined;
@@ -1202,7 +1204,7 @@ export function createDefaultOptInCatalog(deps: {
         const service = new VoiceService(
           fetch,
           process.env,
-          deps.getExtraSecrets,
+          deps.getSecretsBesidesServers,
           undefined,
           undefined,
           vaultSecretResolver,

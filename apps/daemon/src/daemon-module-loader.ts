@@ -600,6 +600,7 @@ export function populateOptInCatalog(deps: {
     },
     getExtraSecrets: () => secretValuesProvider(),
     getSecretsForLogs: () => secrets.withServersShown(secretValuesProvider()),
+    getSecretsBesidesServers: () => secrets.withoutServers(secretValuesProvider()),
     sharedCardRedactor,
     optInRuntimes: live.optInRuntimes,
     onBrowserReady: (ctrl) => { live.activeBrowserHandle = ctrl; },

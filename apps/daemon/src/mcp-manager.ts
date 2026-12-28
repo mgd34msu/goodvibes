@@ -475,8 +475,9 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   } = daemon;
   const mcpServerStates: Map<string, McpServerConnectionState> =
     daemon.mcpServerStates ?? new Map<string, McpServerConnectionState>();
+  /** An MCP server can run at an address that is entered for another service too, such as Home Assistant's. */
   const getSecretValues = (): readonly string[] =>
-    typeof daemon.secretValuesProvider === 'function' ? daemon.secretValuesProvider() : [];
+    typeof daemon.secretValuesProvider === 'function' ? secrets.withoutServers(daemon.secretValuesProvider()) : [];
   const rawBaseDelay = daemon.options?.mcpReconnectBaseDelayMs;
   const rawMaxDelay = daemon.options?.mcpReconnectMaxDelayMs;
   const reconnectBaseDelayMs =

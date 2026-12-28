@@ -32,6 +32,7 @@ import {
   isFullAccessLevel,
   isListedModel,
   KnownTurns,
+  LEFT_RUNNING,
   sessionAutonomyLevel,
   readTaskList,
   ShellCommands,
@@ -617,7 +618,7 @@ export class MuseAgentDriver implements AgentDriver {
         left.add(id);
         shell.leave(id);
         if (kind !== 'subagent') ownReplies.leave(id, kind, label);
-        if (!isStopped) safeInvokeCallback(() => { turn.callbacks.onToolResult(id, 'done', 'Still running in the background'); });
+        if (!isStopped) safeInvokeCallback(() => { turn.callbacks.onToolResult(id, LEFT_RUNNING.status, LEFT_RUNNING.detail); });
       }
       openSteps.clear();
     };

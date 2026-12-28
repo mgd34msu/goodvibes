@@ -806,7 +806,7 @@ export function WorkView(props: {
       )}</Tab>
 
       <Tab id="automation" shown={subTab}>
-        <AutomationView client={client} hostId={hostId} state={state} activeProjectId={activeProjectId} activeCwd={activeCwd ?? '.'} onNotify={onNotify} />
+        <AutomationView client={client} hostId={hostId} state={state} activeProjectId={activeProjectId} activeCwd={activeCwd ?? '.'} onOpenChat={selectChat} onNotify={onNotify} />
       </Tab>
 
       <Tab id="approvals" shown={subTab}>{subTab === 'approvals' && (

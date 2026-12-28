@@ -1,4 +1,4 @@
-import { GoodVibesClient, isRefused, nameOfProgram, type ClientAccess } from '@goodvibes/client-runtime';
+import { GoodVibesClient, isRefused, nameOfProgram, type ClientAccess, type GoodVibesClientOptions } from '@goodvibes/client-runtime';
 import { connectOrFail } from '@goodvibes/client-runtime/hosts';
 import type {
   AutonomyLevel,
@@ -18,8 +18,8 @@ import {
   runningService,
 } from '../cli-daemon-bootstrap.ts';
 import { createSwitchableGoodVibesClient } from '../cli-hosts.ts';
+import { beginTheEnd, CommandClient } from '../command-client.ts';
 import { stripAllAnsi } from '../tui/ansi-sanitize.ts';
-import { noteWaitingCommand } from '../waiting-note.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 
 export interface TransientSessionOverridesRestore {
@@ -230,7 +230,7 @@ export async function connectCliDaemonSession(input: {
       return live ? { wsUrl: live.wsUrl, token: live.token } : null;
     };
   }
-  const rawClient = new GoodVibesClient({
+  const clientOptions: GoodVibesClientOptions = {
     wsUrl,
     ...(derivedHttpBaseUrl ? { httpBaseUrl: derivedHttpBaseUrl } : {}),
     token,
@@ -240,11 +240,12 @@ export async function connectCliDaemonSession(input: {
     compact: true,
     // `goodvibes run` hands on what comes in, with all of it
     ...(isLongLivedClient ? { showsFiles: false } : {}),
-  });
-  const switchableClient = createSwitchableGoodVibesClient(rawClient);
+  };
+  const switchableClient = createSwitchableGoodVibesClient(
+    isLongLivedClient ? new GoodVibesClient(clientOptions) : new CommandClient(clientOptions, input.errOut),
+  );
   const activeClient = switchableClient.client;
   lifecycle.client = activeClient;
-  if (!isLongLivedClient) noteWaitingCommand(activeClient, input.errOut);
   await activeClient.connect();
   const snapshot = await activeClient.call<ShellSnapshot>('shell.snapshot', {});
 
@@ -313,6 +314,7 @@ export async function cleanupCliDaemonSession(
     priorConfigToRestore,
     transientRuleIds,
   } = lifecycle;
+  beginTheEnd();
 
   const hasTransientCleanup =
     transientRuleIds.length > 0

@@ -5,7 +5,7 @@ import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSy
 import { networkInterfaces, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
-import { GoodVibesClient, nameOfProgram } from '@goodvibes/client-runtime';
+import { nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   isThisComputer,
@@ -46,8 +46,8 @@ import {
 } from '@goodvibes/policy';
 import { createContainedKeychainRunner, endSignals, keepLauncher, launchDetachedCommand, removeTreeSync } from '@goodvibes/sandbox';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
+import { CommandClient } from './command-client.ts';
 import { withWayOut } from './host-keys.ts';
-import { noteWaitingCommand } from './waiting-note.ts';
 
 export interface DiscoveryFile {
   readonly pid?: number | undefined;
@@ -1636,7 +1636,7 @@ export async function bootstrapDaemonConnection(input: {
 
 /**
  * Connect to the running daemon (or an embedded daemon when configured), execute one or more RPCs within a single shared session, and disconnect cleanly.
- * `errOut` gets a line for what takes long, which Ctrl+C stops then.
+ * Ctrl+C stops what is asked for. `errOut` gets a line when that takes long.
  */
 export async function withDaemonRpcSession<T>(
   input: {
@@ -1660,8 +1660,7 @@ export async function withDaemonRpcSession<T>(
     dataDir,
     standaloneDaemonOptions,
   });
-  const client = new GoodVibesClient({ wsUrl: conn.wsUrl, token: conn.token, reconnect: reconnect ?? false, compact: true });
-  noteWaitingCommand(client, errOut);
+  const client = new CommandClient({ wsUrl: conn.wsUrl, token: conn.token, reconnect: reconnect ?? false, compact: true }, errOut);
   try {
     await client.connect();
     return await fn(<R>(method: string, params: Record<string, unknown>) => client.call<R>(method, params));

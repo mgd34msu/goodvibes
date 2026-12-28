@@ -80,6 +80,11 @@ export interface GoodVibesRpcCallOptions {
   readonly isShown?: boolean | undefined;
   /** The service says that it works on the call. It is asked when the answer isn't there after a second. */
   readonly onRunning?: (() => void) | undefined;
+  /**
+   * Gets what ends the call from its first moment on. The service stops the work, and the call says how it ended then; where
+   * that can't be stopped, only the waiting ends. It gives false when the call was over already.
+   */
+  readonly onBegun?: ((end: () => Promise<boolean>) => void) | undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

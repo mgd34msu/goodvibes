@@ -439,6 +439,7 @@ const rewind = (
 ): Promise<UndoRewindResult> => sayingItself(ctx, async () => {
   const { sessionId, client } = ctx;
   const res = await client.call<UndoRewindResult>('session.rewind', { sessionId, ...to }, { idempotencyKey: newIdempotencyKey() });
+  if (res.onlyFiles) return res;
   onDone();
   await client.loadSessionDetail(sessionId);
   return res;
@@ -784,7 +785,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           { ...backToBefore(msgs, turn.start), restoreWorkspace: filesStay === undefined },
           () => { if (undone) ctx.takenBack?.add(ctx.sessionId, undone); },
         );
-        ctx.write(`${formatUndoSummary(res, filesStay)}${undone ? ' /redo sends it again.' : ''}\n${formatLeftAlone(res)}`);
+        ctx.write(`${formatUndoSummary(res, filesStay)}${undone && !res.onlyFiles ? ' /redo sends it again.' : ''}\n${formatLeftAlone(res)}`);
       },
     }),
     defineCommand({

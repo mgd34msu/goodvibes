@@ -121,6 +121,8 @@ export function formatMultiRepoCheckpointList(checkpoints: readonly CheckpointRe
  * @param whyFilesStay unset when the files were to be put back too
  */
 export function formatUndoSummary(res: UndoRewindResult, whyFilesStay: string | undefined): string {
+  // The line below it says why the chat stayed.
+  if (res.onlyFiles) return 'The files are back as they were before your last message.';
   const undone = `Your last message was taken back (${messageCount(res.removedMessages)} in all).`;
   if (whyFilesStay) return `${undone} ${whyFilesStay}, so files stayed as they are.`;
   // The line below it says which files stayed, and why.

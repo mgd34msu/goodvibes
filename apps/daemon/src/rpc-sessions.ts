@@ -109,9 +109,10 @@ import { addPiece, attachFromDisk, readPiece, storedFiles } from './arriving-fil
 import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.ts';
 import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
 import { changeLevelOf } from './chat-level.ts';
-import { goBackInChat, type PutBackOptions } from './checkpoint-with-chat.ts';
+import { goBackInChat, whyOnlyFiles, type PutBackOptions } from './checkpoint-with-chat.ts';
 import { cleanValue } from './clean-messages.ts';
 import { NOT_KEPT, stateOf, storeSummary, summariesOf, summaryCalled, undoSummaries } from './conversation-summary.ts';
+import type { TurnFilesBack } from './execution-runtime.ts';
 import { findCleanedChats } from './found-chats.ts';
 import { goneChats } from './gone-chats.ts';
 import { applyArrivedSecurity } from './handoff-security.ts';
@@ -732,7 +733,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
    */
   const readyToRewind = async (
     { sessionId, upToMessageId, restoreWorkspace }: { readonly sessionId: string; readonly upToMessageId: string | null; readonly restoreWorkspace?: boolean | undefined },
-  ) => {
+  ): Promise<(TurnFilesBack & { readonly onlyFiles?: string }) | undefined> => {
     const caller = requestPrincipalStorage.getStore();
     if (restoreWorkspace === true && caller && !isAdminPrincipal(caller)) throw notAllowed(whyNot(caller));
     const targetSession = sink.getSession(sessionId);
@@ -751,12 +752,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     // What a program or the agent still has of the conversation is not what stands there from now on
     await daemon.execution?.onSessionRewind(sessionId);
     await evictCachedDriver(sessionId);
-    if (live.daemonStopped || sink.isClosed()) {
-      throw new Error('GoodVibes is stopping.');
-    }
-    if (!sink.getSession(sessionId)) {
-      throw new Error('This chat was deleted meanwhile.');
-    }
+    const isEnding = live.daemonStopped || sink.isClosed();
+    const onlyFiles = whyOnlyFiles(sink, sessionId, isEnding);
+    if (onlyFiles && restored?.workspaceRestored) return { ...restored, onlyFiles };
+    if (isEnding) throw new Error('GoodVibes is stopping.');
+    if (onlyFiles) throw new Error(`${onlyFiles}.`);
     return restored;
   };
 
@@ -776,8 +776,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const { sessionId, upToMessageId = null, restoreWorkspace } = p;
-      return engine.whileNoTurnBegins(sessionId, () => readyToRewind({ sessionId, upToMessageId, restoreWorkspace }), (restored) => (
-        { ok: true, removedMessages: engine.takeBackTo(sessionId, upToMessageId), workspaceRestored: false, ...restored }));
+      return engine.whileNoTurnBegins(sessionId, () => readyToRewind({ sessionId, upToMessageId, restoreWorkspace }), (restored) => ({
+        ok: true,
+        removedMessages: restored?.onlyFiles ? 0 : engine.takeBackTo(sessionId, upToMessageId),
+        workspaceRestored: false,
+        ...restored,
+      }));
     }),
   });
 
@@ -1261,8 +1265,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         return { ...send(copy.id), session: sanitizeSessionRecordForPrincipal(copy, caller, buildExportRedactionContext()) };
       }
       const { sessionId, restoreWorkspace } = p;
-      return engine.whileNoTurnBegins(sessionId, () => readyToRewind({ sessionId, upToMessageId, restoreWorkspace }), (restored) => (
-        { ...send(sessionId, upToMessageId), ...(restored ? { restored } : {}) }));
+      return engine.whileNoTurnBegins(sessionId, () => readyToRewind({ sessionId, upToMessageId, restoreWorkspace }), (restored) => {
+        // The message did not go out, so this is one that failed, unlike a chat that only goes back.
+        if (restored?.onlyFiles) {
+          throw new Error(`The files are back as they were before this message, but it was not sent. ${live.daemonStopped || sink.isClosed()
+            ? 'GoodVibes is stopping. Send it once more when it runs again.' : 'This chat was deleted meanwhile.'}`);
+        }
+        return { ...send(sessionId, upToMessageId), ...(restored ? { restored } : {}) };
+      });
     }, p.inCopy ? call?.signal : undefined),
   });
 

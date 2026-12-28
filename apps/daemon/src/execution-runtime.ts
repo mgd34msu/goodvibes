@@ -105,6 +105,19 @@ export interface SessionWorkspaceResolution {
   readonly attachedRoots: readonly SessionWorkspaceRoot[];
 }
 
+/** What became of the files when they were to go back to where they were before a turn. */
+export interface TurnFilesBack {
+  readonly workspaceRestored: boolean;
+  /** The folders that stay as they are since Git no longer has their checkpoint. */
+  readonly gone?: readonly string[] | undefined;
+  /** What the restore left alone because it is, or belongs to, another repository inside the project. */
+  readonly leftAlone?: readonly string[] | undefined;
+  /** What stays since it can have been there at the checkpoint, which does not hold it. */
+  readonly notRemoved?: readonly string[] | undefined;
+  /** What was left as it is since it can't be read. */
+  readonly unreadable?: readonly string[] | undefined;
+}
+
 export interface DaemonExecutionRuntime {
   readonly acpRegistry: DynamicAcpRegistry;
   readonly secretPrompts: SecretPrompts;
@@ -122,17 +135,7 @@ export interface DaemonExecutionRuntime {
   readonly restoreTurnCheckpoints: (input: {
     readonly sessionId: string;
     readonly firstRemovedTurnId: string;
-  }) => Promise<{
-    readonly workspaceRestored: boolean;
-    /** The folders that stay as they are since Git no longer has their checkpoint. */
-    readonly gone?: readonly string[] | undefined;
-    /** What the restore left alone because it is, or belongs to, another repository inside the project. */
-    readonly leftAlone?: readonly string[] | undefined;
-    /** What stays since it can have been there at the checkpoint, which does not hold it. */
-    readonly notRemoved?: readonly string[] | undefined;
-    /** What was left as it is since it can't be read. */
-    readonly unreadable?: readonly string[] | undefined;
-  }>;
+  }) => Promise<TurnFilesBack>;
   readonly cleanupSessionResources: (
     sessionId: string,
     existingBeforeDelete: SessionRecord | undefined,

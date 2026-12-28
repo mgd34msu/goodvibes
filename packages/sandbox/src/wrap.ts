@@ -1100,7 +1100,7 @@ function wrapCommand(
       }
       // Before Linux 5.9, nobody can make a file for the command in a Git folder that is read-only for it. So wherever something
       // is closed in one, the command has a folder of its own in its place there, too.
-      const foldersWithClosed = (git: GitFolder): readonly string[] => [...new Set(closedByMounts(git).map((path) => dirname(path)))].filter((folder) => pathEntryLstat(folder));
+      const foldersWithClosed = (git: GitFolder): readonly string[] => [...new Set([...closedByMounts(git), ...git.links].map((path) => dirname(path)))].filter((folder) => pathEntryLstat(folder));
       const replacedGits = helperForGit?.canMove && !helperForGit.canMake && StandInFolders.areUsable(rawHome)
         ? boundGitFolders.filter((git) => StandInFolders.canLinkTo(rawHome, git.path) && foldersWithClosed(git).every(isOpenFolder)) : [];
       const isGitBound = boundGitFolders.length > 0 || boundSubmodules.length > 0;
@@ -1337,7 +1337,7 @@ function wrapCommand(
         }
       }
 
-      const protectedPaths = [...coveredSensitiveTargets,...postRwRoBindPaths, ...effectiveNonexistentNestedRoPaths, ...closedInGit]
+      const protectedPaths = [...coveredSensitiveTargets,...postRwRoBindPaths, ...effectiveNonexistentNestedRoPaths, ...closedInGit, ...replacedGits.flatMap((git) => git.links)]
         .filter((path) => !notThereYet.has(path));
       const helper = standIns ? mountHelper : null;
       const gitViews = helper?.canMake ? boundGitFolders.map(gitFolderView) : [];
@@ -1652,6 +1652,7 @@ function wrapCommand(
       const { args, end } = startSeatbelt(rawHome, buildSeatbeltRules(realCwd, Boolean(options.isolateNetwork), rawHome, effectivePrivateTmpDir, {
         id,
         extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.flatMap((git) => (git.writable ? closedIn(git) : []))],
+        closedLinks: gitFolders.flatMap((git) => git.links),
         extraRwBinds: options.extraRwBinds,
         submodules,
         worktrees: worktrees?.all,
@@ -1718,6 +1719,7 @@ function wrapCommand(
           ...repositories.flatMap((git) => (landlockHelper ? (git.isInFixed ? [] : closedIn(git)) : [...git.fixed, ...(git.rebase ? [git.rebase] : [])].filter((path) => dirname(path) === git.path))),
           ...closedTrees,
         ],
+        closedLinks: repositories.flatMap((git) => (landlockHelper && git.isInFixed ? [] : git.links)),
         helper: landlockHelper,
         beside: isAlone && !options.noOtherPrograms
           ? (rights) => gitCopies?.helpBesideClosed(
@@ -1729,7 +1731,7 @@ function wrapCommand(
           notToChange.push({ ...more, held: new Map([...held].filter(([folder]) => !gitFolders.some((git) => isPathAtOrInside(folder, git.path)))) });
         },
         worktrees: new Map(landlockHelper ? gitFolders.filter((git) => git.writable).map((git) => [worktreesOf(git), ownWorktreeIn(git)] as const) : []),
-        gitFoldersInFixed: repositories.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: [...closedIn(git), ...closedTrees] }] : [])),
+        gitFoldersInFixed: repositories.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: [...closedIn(git), ...git.links, ...closedTrees] }] : [])),
         submodules: landlockHelper ? undefined : together,
         gitCommand,
         gitSettings,

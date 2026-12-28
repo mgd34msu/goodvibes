@@ -315,7 +315,7 @@ function openInAll(submodules: readonly Submodule[]): readonly (OpenInside & { r
 /** For `GitSteps`: what is closed in the Git folder of a submodule, and what isn't. `hasWorktrees`: its folder for these was there when the command started. */
 export function rightsInSubmodule(git: Submodule, hasWorktrees: boolean): LandlockRights {
   const held: Held = new Map();
-  hold(held, new Map(), git.path, closedIn(git));
+  hold(held, new Map(), git.path, [...closedIn(git), ...git.links]);
   if (!hasWorktrees) hold(held, new Map(), worktreesOf(git), []);
   const { folders, files } = openInside(git);
   return { held, writable: new Set([...folders, ...files].filter((name) => hasWorktrees || name !== 'worktrees').map((name) => join(git.path, name))) };
@@ -329,7 +329,7 @@ export function submoduleLines(git: GitFolder, settings: string | undefined): st
   const held: Held = new Map();
   const trees = worktreesOf(git);
   const worktrees = new Map([[trees, '']]);
-  const closed = closedIn(git);
+  const closed = [...closedIn(git), ...git.links];
   hold(held, worktrees, git.path, closed);
   for (const path of closed) {
     for (let on = dirname(path); isPathStrictlyInside(on, git.path); on = dirname(on)) if (existsSync(on)) hold(held, worktrees, on, closed);
@@ -359,6 +359,8 @@ export function buildLandlockWrappedCommand(
     readonly isolateNetwork?: boolean | undefined;
     readonly privateTmpDir?: string | undefined;
     readonly extraRoBinds?: readonly string[] | undefined;
+    /** Links in real folders that stay as they are, whatever is done with what they lead to. */
+    readonly closedLinks?: readonly string[] | undefined;
     readonly extraRwBinds?: readonly string[] | undefined;
     readonly readOnlyCwd?: boolean | undefined;
     readonly homeDir?: string | undefined;
@@ -643,6 +645,7 @@ export function buildLandlockWrappedCommand(
       partlyClosed.push(realRo);
     }
   }
+  safeExtraRoPaths.push(...options.closedLinks ?? []);
   const cwdIsReadOnly =
     Boolean(options.readOnlyCwd)
     || safeExtraRoPaths.some((ro) => isPathAtOrInside(realCwd, ro));

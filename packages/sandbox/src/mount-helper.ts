@@ -1016,6 +1016,8 @@ sub place_of {
   # The command itself does what it wants there, except that it gives nothing one of these names.
   my $is_for_copy = $found && $found->{copy} && $is_target && $name eq 'config';
   $is_refused = $found->{never}{$name} if $found && ($found->{free} || $found->{locks}) && !$is_for_copy;
+  # Nothing is mounted on a link, so only this keeps it there.
+  $is_refused = 2 if $is_refused && -l "$dir/$name";
   return if $found && $found->{free} && !$is_for_copy;
   if (!$found && @with_trees && @s) {
     my $seen = (ord $path == 47 ? '' : readlink($start) // '') . $above;
@@ -1060,7 +1062,7 @@ sub trees_around {
 }
 sub remove {
   my ($folder, $at, $flags) = @_;
-  my ($f, $name) = place_of($folder, $at) or return;
+  my ($f, $name) = place_of($folder, $at) or return +($is_refused || 0) == 2 ? 30 : undef;
   return remove_there($f, $name, $flags);
 }
 sub make_file {
@@ -1430,6 +1432,7 @@ sub move {
   my ($folder, $at, $to_folder, $to_at, $flags) = @_;
   @asked = ();
   my ($f, $from, $is_closed) = place_of($folder, $at);
+  return 30 if ($is_refused || 0) == 2;
   return unless $f || $has_own || $has_free || @with_trees;
   my ($g, $to, $is_closed_to) = place_of($to_folder, $to_at, !$flags);
   # 30: as if the folder was read-only, which it is on newer kernels.
@@ -2957,9 +2960,9 @@ const isElsewhere = (number, given) => {
   return !seen.includes("/worktrees/") || !treesAround(seen);
 };
 // With isTarget, something is to be renamed to that: also to new settings for Git. isRefused is about the last one asked for.
-let isRefused = false;
+let [isRefused, isLinkRefused] = [false, false];
 const placeOf = (given, at, isTarget = false) => {
-  isRefused = false;
+  isRefused = isLinkRefused = false;
   const path = textAt(at)?.replace(/\/+$/, "");
   if (path === undefined) return null;
   const cut = path.lastIndexOf("/");
@@ -2985,6 +2988,8 @@ const placeOf = (given, at, isTarget = false) => {
   // The command itself does what it wants there, except that it gives nothing one of these names.
   const isForCopy = Boolean(f?.copy) && isTarget && name === "config";
   isRefused = Boolean(f?.isFree || f?.hasLocks) && f.never.has(name) && !isForCopy;
+  // Nothing is mounted on a link, so only this keeps it there.
+  isLinkRefused = isRefused && Boolean(lstat(dir + "/" + name)?.isLink);
   if (f?.isFree && !isForCopy) return null;
   if (!f && s && withTrees.length) {
     const seen = (isWhole ? "" : readlink(start) ?? "") + above;
@@ -3215,7 +3220,7 @@ const dropOther = (real, own) => {
 
 const remove = (folder, at, flags) => {
   const found = placeOf(folder, at);
-  if (!found) return;
+  if (!found) return isLinkRefused ? 30 : undefined;
   const [f, name] = found;
   if (f.inTrees) { const answer = removeInTree(f, name, Boolean(flags & 0x200)); if (answer !== undefined) return answer; }
   const [path, here] = [f.real + "/" + name, f.at + "/" + name];
@@ -3254,6 +3259,7 @@ const allStays = (f, isReal) => {
 const move = (folder, at, toFolder, toAt, flags) => {
   asked = [];
   const found = placeOf(folder, at);
+  if (isLinkRefused) return 30;
   if (!found && !hasOwn && !hasFree && !withTrees.length) return;
   const foundTo = placeOf(toFolder, toAt, !flags);
   // 30: as if the folder was read-only, which it is on newer kernels.

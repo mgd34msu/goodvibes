@@ -792,8 +792,8 @@ export class StandInFolders {
     for (const [name, to] of Object.entries(folder.links)) {
       const path = join(folder.path, name);
       if (!isKept(name)) symlinkSync(to, path);
-      // What the command does with a link, it does with the real one.
-      this.carried.set(path, { kind: 'link', to });
+      // What the command does with a link, it does with the real one, unless that is protected.
+      if (!folder.hidden.includes(name)) this.carried.set(path, { kind: 'link', to });
     }
   }
 
@@ -1014,7 +1014,12 @@ export class StandInFolders {
       this.removePart(folder);
       removeIfPossible(join(folder.path, HELPER_NAME));
       const kept = new Set([...folder.covered, HELPER_NAME]);
+      const isOwnEntry = (name: string): boolean => {
+        const path = join(folder.path, name);
+        return isMountPoint(path) || (Object.hasOwn(folder.links, name) && linkTargetOrNull(path) === folder.links[name]);
+      };
       for (const rel of folder.hidden) {
+        if (Object.hasOwn(folder.links, rel) && isOwnEntry(rel)) continue;
         try {
           if (removeProtected(folder.path, rel)) notes.push(`${join(folder.target, rel)} is protected and was not saved.`);
         } catch (err) {
@@ -1024,10 +1029,6 @@ export class StandInFolders {
         }
       }
       if (this.key === null) this.clearMountPoints(folder);
-      const isOwnEntry = (name: string): boolean => {
-        const path = join(folder.path, name);
-        return isMountPoint(path) || (Object.hasOwn(folder.links, name) && linkTargetOrNull(path) === folder.links[name]);
-      };
       const names = namesIn(folder.path).filter((name) => !kept.has(name) && !isOwnEntry(name));
       if (names.length > 0) {
         const note = (part?: string): void => {

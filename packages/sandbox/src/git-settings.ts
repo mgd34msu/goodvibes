@@ -344,7 +344,7 @@ export class GitSettingsCopy {
       const [, index] = /^git-(\d+)$/.exec(name) ?? [];
       try {
         const left = index ? [new GitSettingsCopy(dir, Number(index), readFileSync(join(dir, `${name}.of`), 'utf8'))] : [];
-        for (const copy of left) copy.isShown = true;
+        for (const copy of left) copy.isShown = !copy.isBehindLink();
         return left;
       } catch (err) {
         // The command never started.
@@ -369,6 +369,27 @@ export class GitSettingsCopy {
     this.isShown = true;
     return true;
   }
+
+  /**
+   * The same for a folder that a Git is told in place of the real one. Where the real settings are behind a link, they are as open to
+   * the command as without it, so that is what such a Git finds, and there is nothing to save.
+   */
+  prepareForGit(): boolean {
+    if (!this.isBehindLink()) return this.prepare();
+    [this.isShown, this.real] = [false, undefined];
+    this.remove();
+    try {
+      mkdirSync(this.folder, { mode: 0o700 });
+      symlinkSync(realpathSync(this.file), this.copy);
+      writeFileSync(`${this.folder}.of`, this.file, { mode: 0o600 });
+      return true;
+    } catch {
+      this.remove();
+      return false;
+    }
+  }
+
+  private readonly isBehindLink = (): boolean => lstatSync(this.file, { throwIfNoEntry: false })?.isSymbolicLink() === true;
 
   /** What shows it to a command, once it is prepared. */
   mounts(): readonly Mount[] {
@@ -540,7 +561,9 @@ export class GitSettingsCopy {
 
   /** Throws while the command has closed them, or a folder on the way: then Git doesn't find anything there. */
   checkIsOpen(): void {
-    this.inRealFolder((folder) => closeSync(folder.open(basename(this.file), TO_READ)));
+    this.inRealFolder((folder) => {
+      if (!this.isBehindLink()) closeSync(folder.open(basename(this.file), TO_READ));
+    });
   }
 
   /**

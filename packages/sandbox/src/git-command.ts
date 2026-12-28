@@ -173,7 +173,7 @@ export class GitFolderCopy {
 
   /** `isAlone`: nothing can be made in the real folder itself, so what isn't a folder there is a copy here. */
   begin(isAlone: boolean): boolean {
-    if (!this.settings.prepare()) return false;
+    if (!this.settings.prepareForGit()) return false;
     writeFileSync(`${this.folder}.never`, this.never.join('\n'), { mode: 0o600 });
     const real = openFolder(this.real);
     let names: readonly string[];

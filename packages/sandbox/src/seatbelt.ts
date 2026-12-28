@@ -267,6 +267,8 @@ export function buildSeatbeltRules(
   privateTmpDir?: string | undefined,
   extra?: {
     readonly extraRoBinds?: readonly string[] | undefined;
+    /** Links in real folders that stay as they are, whatever is done with what they lead to. */
+    readonly closedLinks?: readonly string[] | undefined;
     readonly extraRwBinds?: readonly string[] | undefined;
     /** Their Git folders are open to the command, except for what is closed in them, although they lie in one of `extraRoBinds`. */
     readonly submodules?: readonly Submodule[] | undefined;
@@ -618,7 +620,7 @@ export function buildSeatbeltRules(
   // Explicitly deny writes to every read-only bind (and to cwd when cwdIsReadOnly) AFTER
   // `(allow file-write* ...)` so nested read-only roots inside writable roots are never writable
   // under Apple SBPL's last-matching-rule-wins semantics.
-  const roWriteDenyTargets = new Set<string>(extraRoVariants);
+  const roWriteDenyTargets = new Set<string>([...extraRoVariants, ...(extra?.closedLinks ?? []).flatMap((link) => macPathVariants(link))]);
   // In a folder that the command sees anyway, something closed may lie in one of them. The rest of it has to stay read-only all
   // the same.
   const closedToRead = expandSeatbeltTargets(deniedHomeTargets);

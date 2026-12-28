@@ -121,6 +121,7 @@ The **desktop app** has a list of its own under **Hosts** in its settings, where
   - `all-remote`: from every other device, however it is connected.
   - A paired device can make one of its own within half an hour after it was paired, and later when you choose **Let it make a passkey** beside it, under **Remote Access** on the computer GoodVibes runs on. A device without full rights has its passkeys under **Places → Phone**.
   - The last two can be chosen once there is a passkey made on the computer GoodVibes runs on, so that you don't lock yourself out. One made on a paired device only confirms what is changed from that device.
+  - A passkey works at the address of the page it was made at, also when that page reaches the computer over a relay.
   - What you change for several machines at once, such as a model's price, asks for the passkey of each machine that needs one. The question names the machine when it isn't the open one.
   - Only something you press or send brings up the question for your passkey. A list that needs it says so when its page opens, and a button there loads it. **Show more** at the end of a long one brings the next entries.
   - One change asks for it once, and the page then shows what has become of it without another question.

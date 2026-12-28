@@ -9,7 +9,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import {
   afterAskingGit, assertSafeWorkspaceDir, boxGit, buildSanitizedEnv, canGitWriteInSandbox, endGit, forgetGitSettings, gitFoldersToShow, gitSettings, hasGitBox, hasOsContainmentBackend,
-  isGitDir, isInWorkFolder, isOwnPlace, isPathAtOrInside, isV4GoodVibesWorktreePath, JOINING, leadsElsewhere, makeWorkFolder, matchesForbiddenSystemPath,
+  isGitDir, isInWorkFolder, isOwnPlace, isPathAtOrInside, isV4GoodVibesWorktreePath, JOINING, keepGitSettings, leadsElsewhere, makeWorkFolder, matchesForbiddenSystemPath,
   openGitServers, planGitFilters, PrivateFolder, readStreamBounded, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit,
   type GitFilterPlan, type GitServers, type GitSettings, untilSandboxIsKnown, usesFilters,
 } from '@goodvibes/sandbox';
@@ -467,6 +467,7 @@ async function runGitOnce(
   };
   let res: GitExecResult | undefined;
   let said: string | undefined;
+  const endSettings = settings && keepGitSettings(settings);
   try {
     res = await (!settings ? runAsItIs(run, args, needs)
       : keeper === 'box' || keeper === 'project' ? runInBox(run, settings, keeper === 'box' ? needs ?? READS : undefined)
@@ -476,6 +477,7 @@ async function runGitOnce(
       res = { ...res, stderr: signInTo ? explainSignIn(safeCwd, res.stderr, filters.signIn, repository.ways) : explainFilters(safeCwd, res.stderr, repository, filters.reasons?.()) };
     }
   } finally {
+    endSettings?.();
     servers?.end();
     const { commonDir = repository.layout.gitDir } = repository.layout;
     const { contents: fetch } = filters;

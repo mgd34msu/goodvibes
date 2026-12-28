@@ -21,7 +21,7 @@ import {
 } from './batteries/gate.ts';
 import { linkHostBattery } from './batteries/security.ts';
 import type { PolicyRequest } from './index.ts';
-import { decodeStrictBase64Command, extractCommandCandidatesFromRawInput } from './product-reach-paths.ts';
+import { extractCommandCandidatesFromRawInput } from './product-reach-paths.ts';
 
 /**
  * Asks the decision model everything about an action in one request.
@@ -469,15 +469,28 @@ const STANDS_FOR_ALL = /\$\$\$(?=[A-Z_]|[^\w$]|$)/g;
 /** With this in its place it is read as the name of a variable, as `$ARG` is. */
 const AS_VARIABLE = '$GV_ALL_';
 
-/** A command that is given encoded. The model could read it, and it gets the command itself as well. */
-const ENCODED_COMMAND = /"cmd_base64":"([^"\\]+)"/g;
+/** A command or a text that is given encoded, such as `replace_base64` of an edit. The model could read it. */
+const ENCODED_FIELD = /"(\w{0,80}base64)":"([^"]+)"/gi;
+const IS_COMMAND = /^(?:cmd|command|script)_?base64$/i;
 
-function maskEncodedCommands(inputJson: string, secretValues: readonly string[]): string {
-  return inputJson.replace(ENCODED_COMMAND, (field, encoded: string) => {
-    const command = decodeStrictBase64Command(encoded);
-    if (command === null) return field;
-    const masked = redactForModel(command, secretValues, true);
-    return masked === command ? field : `"cmd_base64":"${Buffer.from(masked).toString('base64')}"`;
+/** The text that is encoded, and how. Undefined for what isn't text, such as a picture. */
+function decodeText(encoded: string): { readonly text: string; readonly encoding: 'utf8' | 'latin1' } | undefined {
+  // Line ends are allowed in it, and stand as `\n` in JSON.
+  const compact = encoded.replace(/\\[nrt]|\s/g, '');
+  if (compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) return undefined;
+  const bytes = Buffer.from(compact, 'base64');
+  const text = bytes.toString('utf8');
+  if (!text.includes('\uFFFD') || Buffer.from(text).equals(bytes)) return { text, encoding: 'utf8' };
+  return bytes.includes(0) ? undefined : { text: bytes.toString('latin1'), encoding: 'latin1' };
+}
+
+function maskEncodedFields(inputJson: string, mask: (text: string, isCommand: boolean) => string): string {
+  return inputJson.replace(ENCODED_FIELD, (field, name: string, encoded: string) => {
+    const decoded = decodeText(encoded);
+    if (decoded === undefined) return field;
+    const { text, encoding } = decoded;
+    const masked = mask(text, IS_COMMAND.test(name));
+    return masked === text ? field : `"${name}":"${Buffer.from(masked, encoding).toString('base64')}"`;
   });
 }
 
@@ -494,6 +507,9 @@ interface InputForModel {
  * syntax.
  */
 export function inputForModel(inputJson: string, secretValues: readonly string[], isBySyntax = false): InputForModel | undefined {
+  /** Masks a text in which `$$$` may stand for something else. */
+  const readingAll = (text: string, mask: (text: string) => string): string =>
+    isBySyntax ? mask(text.replace(STANDS_FOR_ALL, () => AS_VARIABLE)).replaceAll(AS_VARIABLE, () => '$$$') : mask(text);
   try {
     const input = parseJsonExactly(isBySyntax ? inputJson.replace(STANDS_FOR_ALL, () => AS_VARIABLE) : inputJson);
     const fields = maskSensitiveFields(input, secretValues);
@@ -501,9 +517,18 @@ export function inputForModel(inputJson: string, secretValues: readonly string[]
       const text = JSON.stringify(redactValue(fields, tier, { secretValues }));
       return isBySyntax ? text.replaceAll(AS_VARIABLE, () => '$$$') : text;
     };
+    /** As the same text would be masked that isn't encoded. */
+    const maskText = (text: string): string => {
+      try {
+        return String(redactValue(maskSensitiveFields(text, secretValues), 'model', { secretValues }));
+      } catch (err) {
+        if (err instanceof RangeError) return '[nested too deeply to be shown]';
+        throw err;
+      }
+    };
     return {
       holdsSecret: () => masked('local') !== inputJson,
-      text: () => maskEncodedCommands(masked('model'), secretValues),
+      text: () => maskEncodedFields(masked('model'), (text, isCommand) => (isCommand ? redactForModel(text, secretValues, true) : readingAll(text, maskText))),
     };
   } catch (err) {
     if (err instanceof RangeError) return undefined;

@@ -8,6 +8,7 @@ import { firstChars } from '@goodvibes/contracts';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { deletionsInCode } from './code-deletions.ts';
+import { commandsStartedBy } from './commands-in-code.ts';
 import { isCatastrophicRmTargetPath } from './destructive-ops.ts';
 import { inspectInlineCode } from './inline-code-inspection.ts';
 import { neverRunAtAll } from './policy-types.ts';
@@ -49,6 +50,8 @@ const INTERPRETER_RE = /^(?:python[\d.]*|node|bun|perl|ruby|php)$/;
 /** Most commands delete nothing: this keeps them from being read a second time. */
 const mayDelete = (text: string): boolean =>
   text.includes("$'") || /rm|unlink|shred|delete|remove|clean/.test(text.replace(/['"\\\r\n]/g, ''));
+/** What runs in these can have another root folder, or none of it is run. */
+const OTHER_ROOT_RE = /\b(?:\w*chroot|bwrap|proot|firejail|unshare|nsenter|systemd-(?:run|nspawn))\b|\b(?:ba|z|da|k)?sh\s+-\w*n/;
 /** For what couldn't be read to its end. */
 const NAMES_DELETER_RE = /(?<![\w-])(?:rm|rmdir|unlink|shred)(?![\w-])|-delete\b|\bclean\b/;
 
@@ -214,8 +217,18 @@ export function findDeletions(req: DeletionRequest): Deletions {
     }
   };
 
+  /** Whether a command that code starts deletes the root or home folder itself, and nothing else can be meant. */
+  const deletesEverything = (command: string): boolean => {
+    if (OTHER_ROOT_RE.test(command)) return false;
+    const places = new Set(['/', fullPath('/', homeDir, homeDir), resolvePathFollowSymlinks('/', homeDir)]);
+    return walkShellCommand(command, { cwd: '/', readScripts: false }).programs.some((prog) =>
+      prog.program === 'rm' && prog.args.some((arg) => /^(?:-[^-]*[rR]|--r)/.test(arg)) && operandsOf(prog, 0).some(({ value, word }) =>
+        (/^~\/*$/.test(word?.raw ?? '') || (value.startsWith('/') && !unnamed({ value, word }))) && places.has(fullPath('/', value, homeDir))));
+  };
+
   const readCode = ({ language, code }: Code, startsIn: string, isFolderKnown: boolean): void => {
     if (!mayDelete(code)) return;
+    if (/\brm\b/.test(code) && commandsStartedBy(code, language, homeDir).some((command) => /\brm\b/.test(command) && deletesEverything(command))) refused ??= ROOT_OR_HOME;
     const { found, folder } = deletionsInCode(code, language);
     const cwd = resolve(startsIn, folder ?? '');
     const isKnown = folder !== null && (isFolderKnown || isAbsolute(folder ?? ''));

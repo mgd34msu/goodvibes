@@ -30,7 +30,7 @@ interface Quoted {
   readonly quote: string;
 }
 
-interface Source {
+export interface Source {
   readonly language: Language;
   readonly code: string;
   /** The code with its texts and comments blanked out, every other character at its own place. */
@@ -74,7 +74,7 @@ const DELETER_RE = /^(?:\S*\/)?(?:rm|rmdir|unlink|shred)$/;
 const DELETING_COMMAND_RE = /(?:rm|rmdir|unlink|shred|clean)(?=\s|$)(?<=(?:^|[;&|(\n]|\b(?:sudo|xargs|exec)[ \t])[ \t]*(?:-\S+[ \t]+)*(?:\S*\/)?(?:rm|rmdir|unlink|shred|git[ \t]+(?:rm|clean)))|\s-delete\b/;
 
 /** Thrown when `left` is used up. */
-class TooMuch extends Error {}
+export class TooMuch extends Error {}
 
 export function deletionsInCode(code: string, languageName: string): CodeDeletions {
   const language = LANGUAGES[languageName];
@@ -96,7 +96,7 @@ function goThrough(source: Source, chars: number): void {
   if (source.left < 0) throw new TooMuch();
 }
 
-function readSource(code: string, language: Language): Source {
+export function readSource(code: string, language: Language): Source {
   const texts: Quoted[] = [];
   let bare = '';
   let kept = 0;
@@ -202,7 +202,7 @@ const closingOf = ({ closed }: Brackets, open: number, length: number): number =
   closed.get(open) ?? Math.min(length, open + MAX_UNCLOSED_LENGTH);
 
 /** The bracket around the place `from`, or the one that closes just before it. */
-function openingBefore({ places, around }: Brackets, from: number): number | undefined {
+export function openingBefore({ places, around }: Brackets, from: number): number | undefined {
   let low = 0;
   let high = places.length;
   while (low < high) {
@@ -215,7 +215,7 @@ function openingBefore({ places, around }: Brackets, from: number): number | und
 }
 
 /** What stands before the dot that ends at `end`: `pathlib.Path('x')`, `require('fs').promises`. */
-function receiverBefore(source: Source, end: number): string {
+export function receiverBefore(source: Source, end: number): string {
   const { bare, code, brackets } = source;
   let at = end;
   while (at > 0 && /\s/.test(bare[at - 1]!)) at -= 1;
@@ -235,7 +235,7 @@ function receiverBefore(source: Source, end: number): string {
 }
 
 /** What a call is given, or undefined when the name is not called. Perl and Ruby also call without brackets. */
-function argumentsAt(source: Source, from: number): string[] | undefined {
+export function argumentsAt(source: Source, from: number): string[] | undefined {
   const { bare, code, language, brackets } = source;
   const split = (start: number, end: number): string[] => {
     goThrough(source, end - start);
@@ -256,7 +256,7 @@ function argumentsAt(source: Source, from: number): string[] | undefined {
 }
 
 /** Whether the language puts something into a text while the code runs. */
-function isFilledIn(raw: string, language: Language): boolean {
+export function isFilledIn(raw: string, language: Language): boolean {
   if (language === 'python') return /^[rRbB]?[fF]/.test(raw) && raw.includes('{');
   if (language === 'javascript') return raw.startsWith('`') && raw.includes('${');
   if (raw.startsWith("'")) return false;

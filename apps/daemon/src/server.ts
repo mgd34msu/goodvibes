@@ -215,7 +215,7 @@ import { mayKnowComputer } from './principal-isolation.ts';
 import { ProjectPlaces } from './project-places.ts';
 import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
-import { ALLOWED_ORIGINS_SETTING } from './remote-origins.ts';
+import { LISTS_OF_SETTINGS } from './remote-origins.ts';
 import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
@@ -1250,7 +1250,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       }
       if (key === 'modules.enabled') bootRollback.noteRunningModules();
       if (isOfPinnedModels(key)) pinnedModelsNotice.changed();
-      if (key === ALLOWED_ORIGINS_SETTING) registry.listChanged('allowedOrigins');
+      const list = LISTS_OF_SETTINGS.get(key);
+      if (list) registry.listChanged(list);
       const subs = settingSubscribers.get(key);
       if (!subs) return;
       for (const cb of [...subs]) {

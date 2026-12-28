@@ -230,6 +230,8 @@ export class RemoteAccessService {
     this.companionTokens.onRevoked((ev) => {
       this.stepUp.revokeCredentialsForDevice(ev.deviceId);
     });
+    // What another computer of the user's knows ends devices, and with them what is theirs, in one step
+    this.authority.onChange(() => this.stepUp.passkeyChanges.look());
   }
 
   /**
@@ -1699,6 +1701,7 @@ export function createRemoteAccessModule(
       // The open pages say that this is switched off, until they read the devices again
       tellOfDevices();
       svc.companionTokens.onListChanged = () => ctx.listChanged?.('accessKeys');
+      svc.stepUp.passkeyChanges.onListChanged = () => ctx.listChanged?.('passkeys');
       if (onDeviceRevoked) {
         unsubRevoked = svc.authority.onRevoked((ev) => {
           for (const deviceId of ev.deviceIds) {

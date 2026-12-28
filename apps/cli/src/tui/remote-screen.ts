@@ -154,6 +154,7 @@ class RemoteScreen extends PagesScreen<Page> {
 
   override onChanges(kind?: ChangeKind): void {
     if (kind === undefined || kind === 'devices') this.loadAll();
+    else if (kind === 'passkeys') void this.loadPasskeys();
     else if (kind === 'accessKeys') void this.loadKeys();
     else if (kind === 'allowedOrigins') void this.loadAddresses();
   }
@@ -304,7 +305,7 @@ class RemoteScreen extends PagesScreen<Page> {
         label: 'Remove it',
         back: () => this.back(),
         act: () => this.change('Removing it', async () => {
-          const said = await removePasskey(this.call, page.passkey);
+          const { said } = await removePasskey(this.call, page.passkey);
           this.toList('passkeys');
           return said;
         }),

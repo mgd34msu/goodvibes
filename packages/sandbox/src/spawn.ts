@@ -524,7 +524,7 @@ export async function runContained(
 
     const mark = options.exactEnv ? {} : markForCommand({ ...wrapped, id: wrapped.id ?? options.id });
     const keys = options.exactEnv || options.replaceEnv ? {} : sshAgentFor(containmentStatus);
-    const start = (out: OutputEnd, err: OutputEnd) => startMarked(mark, (descriptors) => Bun.spawn(cmd, {
+    const start = (out: OutputEnd, err: OutputEnd) => startMarked(mark, containmentStatus === 'active', (descriptors) => Bun.spawn(cmd, {
       cwd,
       env: { ...keys, ...env, ...mark },
       stdio: [options.input ?? 'ignore', out, err, ...descriptors],
@@ -894,13 +894,13 @@ export function spawnContainedProcess(
     const mark = useSandbox && !options.exactEnv ? markForCommand({ ...wrapped, id: wrapped.id ?? options.id }) : {};
     const keys = useSandbox && !options.exactEnv ? sshAgentFor(wrapped.containmentStatus) : {};
     const start = (stdout: OutputEnd | 'ignore', stderr: OutputEnd | 'ignore') => startIn(safeCwd, () => startExpendable(() => (launcher
-      ? startMarked(launcher.mark, (descriptors) => Bun.spawn([...launcher.argv, ...wrapped.cmd], {
+      ? startMarked(launcher.mark, false, (descriptors) => Bun.spawn([...launcher.argv, ...wrapped.cmd], {
           cwd: safeCwd,
           env: cleanEnv,
           stdio: [options.stdin ?? 'pipe', stdout, stderr, 'pipe', ...descriptors],
           detached: true,
         }))
-      : startMarked(mark, (descriptors) => Bun.spawn([...(options.around ?? []), ...wrapped.cmd], {
+      : startMarked(mark, wrapped.containmentStatus === 'active', (descriptors) => Bun.spawn([...(options.around ?? []), ...wrapped.cmd], {
           cwd: safeCwd,
           env: { ...keys, ...cleanEnv, ...mark },
           stdio: [options.stdin ?? 'pipe', stdout, stderr, ...descriptors],

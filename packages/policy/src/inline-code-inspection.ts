@@ -5,6 +5,7 @@
  */
 
 import { basename } from 'node:path';
+import { argumentsIn, closingBracket, findCodeEnds, trimmed, type CodeEnds, type Span } from './code-ends.ts';
 import {
   isPlainRecord,
   lineHasOrderedMatch,
@@ -248,31 +249,6 @@ export function readStringLiteral(src: string, start: number): ParsedLiteralResu
   return null;
 }
 
-function skipWs(src: string, idx: number): number {
-  let i = idx;
-  while (i < src.length && /\s/.test(src[i]!)) i += 1;
-  return i;
-}
-
-function findMatchingDelim(src: string, openIdx: number, openChar: string, closeChar: string): number {
-  let depth = 1;
-  let i = openIdx + 1;
-  while (i < src.length && depth > 0) {
-    const ch = src[i]!;
-    if (ch === "'" || ch === '"' || ch === '`') {
-      const lit = readStringLiteral(src, i);
-      if (lit) {
-        i = lit.endIndex;
-        continue;
-      }
-    }
-    if (ch === openChar) depth += 1;
-    else if (ch === closeChar) depth -= 1;
-    i += 1;
-  }
-  return depth === 0 ? i - 1 : -1;
-}
-
 export function splitTopLevelArgs(argText: string): string[] {
   const parts: string[] = [];
   let start = 0;
@@ -312,104 +288,128 @@ type ResolvedExpr =
   | { readonly kind: 'dynamic' };
 
 interface LocalBindings {
-  readonly strings: ReadonlyMap<string, string>;
-  readonly lists: ReadonlyMap<string, readonly string[]>;
+  readonly strings: Map<string, string>;
+  readonly lists: Map<string, readonly string[]>;
+  /** Variables that hold each other several times would come to a text without an end. Behind this many characters it is left off. */
+  readonly longest: number;
+  /** The variables of which something was left off. */
+  readonly cut: Set<string>;
+  /** Whether something was left off since it was set to false. */
+  wasCut: boolean;
 }
 
-function resolveInlineExpr(rawExpr: string, bindings: LocalBindings, depth = 0): ResolvedExpr {
-  if (depth > 6) return { kind: 'dynamic' };
-  const expr = rawExpr.trim();
-  if (!expr) return { kind: 'dynamic' };
+const MAX_PUT_TOGETHER_CHARS = 200_000;
 
-  // Recognize common home directory expressions in Python (`os.path.expanduser('~')`, `Path.home()`, `os.environ['HOME']`, `os.getenv('HOME')`)
-  if (/^(?:[A-Za-z_]\w*\.)?home\s*\(\s*\)$/.test(expr)) {
-    return { kind: 'string', value: '~' };
-  }
-  const expandUserMatch = /^(?:[A-Za-z_]\w*\.)*expanduser\s*\(([\s\S]*)\)$/.exec(expr);
-  if (expandUserMatch?.[1]) {
-    const inner = resolveInlineExpr(expandUserMatch[1], bindings, depth + 1);
+// Common ways to name the home folder in Python: `Path.home()`, `os.path.expanduser('~')`, `os.getenv('HOME')`, `os.environ['HOME']`.
+const HOME_CALL_RE = /(?:[A-Za-z_]\w*\.)?home\s*\(\s*\)/y;
+const EXPAND_USER_RE = /(?:[A-Za-z_]\w*\.)*expanduser\s*\(/y;
+const HOME_VARIABLE_RE = /(?:[A-Za-z_]\w*\.)?(?:getenv\s*\(\s*['"]HOME['"]\s*(?:,[^)]*)?\)|environ(?:\.get)?\s*[[(]\s*['"]HOME['"]\s*(?:,[^)\]]*)?[\])])/y;
+/** `Path('/...')`, `str(...)` and `shlex.split(...)` only wrap what they are given. */
+const WRAPS_RE = /(?:[A-Za-z_]\w*\.)*(?:Path|PurePath|PurePosixPath|PosixPath|str|shlex\.split|split)\s*\(/y;
+const TEXT_PREFIX_RE = /[rRuUbBfF]{0,2}/y;
+const NAME_RE = /[A-Za-z_]\w*/y;
+const SPACE_RE = /\s*/y;
+const NAMED_ARGUMENT_RE = /([A-Za-z_]\w*)\s*=(?!=)\s*/y;
+
+/** Where the pattern ends that begins at `at`, or -1 when it doesn't begin there. */
+function endOf(re: RegExp, code: string, at: number): number {
+  re.lastIndex = at;
+  return re.test(code) ? re.lastIndex : -1;
+}
+
+function resolveInlineExpr(ends: CodeEnds, span: Span, bindings: LocalBindings, depth = 0): ResolvedExpr {
+  const { code, textEnds } = ends;
+  const { start, end } = trimmed(ends, span);
+  if (depth > 6 || start === end) return { kind: 'dynamic' };
+  const cut = (text: string): string => {
+    if (text.length <= bindings.longest) return text;
+    bindings.wasCut = true;
+    return text.slice(0, bindings.longest);
+  };
+  const givenTo = (call: RegExp): Span | undefined => {
+    const from = endOf(call, code, start);
+    return from > 0 && from < end - 1 && code[end - 1] === ')' ? { start: from, end: end - 1 } : undefined;
+  };
+
+  if (endOf(HOME_CALL_RE, code, start) === end) return { kind: 'string', value: '~' };
+  const expanded = givenTo(EXPAND_USER_RE);
+  if (expanded) {
+    const inner = resolveInlineExpr(ends, expanded, bindings, depth + 1);
     if (inner.kind === 'string') return inner;
   }
-  if (/^(?:[A-Za-z_]\w*\.)?(?:getenv\s*\(\s*['"]HOME['"]\s*(?:,[^)]*)?\)|environ(?:\.get)?\s*[[(]\s*['"]HOME['"]\s*(?:,[^)\]]*)?[\])])$/.test(expr)) {
-    return { kind: 'string', value: '$HOME' };
-  }
-  // Unwrap `Path('/...')` / `PurePath('/...')` / `str(...)` / `shlex.split(...)`
-  const unwrapCallMatch = /^(?:(?:[A-Za-z_]\w*\.)*(?:Path|PurePath|PurePosixPath|PosixPath|str|shlex\.split|split))\s*\(([\s\S]*)\)$/.exec(expr);
-  if (unwrapCallMatch?.[1]) {
-    const args = splitTopLevelArgs(unwrapCallMatch[1]);
-    if (args.length === 1) {
-      return resolveInlineExpr(args[0]!, bindings, depth + 1);
-    }
-    if (args.length > 1) {
-      const resolvedParts: string[] = [];
-      for (const a of args) {
-        const r = resolveInlineExpr(a, bindings, depth + 1);
-        if (r.kind !== 'string') return { kind: 'dynamic' };
-        resolvedParts.push(r.value);
+  if (endOf(HOME_VARIABLE_RE, code, start) === end) return { kind: 'string', value: '$HOME' };
+
+  /** The texts of all parts, or nothing when one of them isn't known. */
+  const allOf = (parts: readonly Span[]): string[] | undefined => {
+    const texts: string[] = [];
+    let length = 0;
+    for (const part of parts) {
+      const found = resolveInlineExpr(ends, part, bindings, depth + 1);
+      if (found.kind !== 'string') return undefined;
+      if (length > bindings.longest) {
+        bindings.wasCut = true;
+        break;
       }
-      return { kind: 'string', value: resolvedParts.join('/') };
+      texts.push(found.value);
+      length += found.value.length;
+    }
+    return texts;
+  };
+  const wrapped = givenTo(WRAPS_RE);
+  if (wrapped) {
+    const args = argumentsIn(ends, wrapped);
+    if (args.length === 1) return resolveInlineExpr(ends, args[0]!, bindings, depth + 1);
+    if (args.length > 1) {
+      const parts = allOf(args);
+      return parts ? { kind: 'string', value: cut(parts.join('/')) } : { kind: 'dynamic' };
     }
   }
 
   // List or tuple literal `[a, b, c]` or `(a, b, c)`
-  if (
-    (expr.startsWith('[') && expr.endsWith(']'))
-    || (expr.startsWith('(') && expr.endsWith(')'))
-  ) {
-    const closeIdx = findMatchingDelim(expr, 0, expr[0]!, expr[0] === '[' ? ']' : ')');
-    if (closeIdx === expr.length - 1) {
-      const inner = expr.slice(1, -1).trim();
-      if (!inner) return { kind: 'list', items: [] };
-      // Single parenthesized expression `(expr)` without comma -> unwrap as scalar/list
-      const elems = splitTopLevelArgs(inner);
-      if (expr.startsWith('(') && elems.length === 1 && !inner.endsWith(',')) {
-        return resolveInlineExpr(elems[0]!, bindings, depth + 1);
-      }
-      const items: string[] = [];
-      for (const el of elems) {
-        const res = resolveInlineExpr(el, bindings, depth + 1);
-        if (res.kind !== 'string') return { kind: 'dynamic' };
-        items.push(res.value);
-      }
-      return { kind: 'list', items };
+  if ((code[start] === '[' || code[start] === '(') && closingBracket(ends, start) === end - 1) {
+    const inner = trimmed(ends, { start: start + 1, end: end - 1 });
+    const elems = argumentsIn(ends, inner);
+    // Single parenthesized expression `(expr)` without comma -> unwrap as scalar/list
+    if (code[start] === '(' && elems.length === 1 && code[inner.end - 1] !== ',') {
+      return resolveInlineExpr(ends, elems[0]!, bindings, depth + 1);
     }
+    const items = allOf(elems);
+    return items ? { kind: 'list', items } : { kind: 'dynamic' };
   }
 
   // Sequence of string literals and/or string variables joined by `+` or Python adjacent string literals
-  let pos = 0;
+  let pos = start;
   let combined = '';
   let sawAny = false;
-  while (pos < expr.length) {
-    pos = skipWs(expr, pos);
-    if (pos >= expr.length) break;
-    const lit = readStringLiteral(expr, pos);
+  while (pos < end) {
+    const textEnd = textEnds[endOf(TEXT_PREFIX_RE, code, pos)]!;
+    const lit = textEnd > 0 && textEnd <= end ? readStringLiteral(code, pos) : null;
     if (lit) {
-      combined += lit.value;
+      combined = cut(combined + lit.value);
       sawAny = true;
-      pos = skipWs(expr, lit.endIndex);
-      if (pos < expr.length && expr[pos] === '+') {
-        pos += 1;
-      }
+      pos = endOf(SPACE_RE, code, lit.endIndex);
+      if (pos < end && code[pos] === '+') pos = endOf(SPACE_RE, code, pos + 1);
       continue;
     }
-    const identMatch = /^[A-Za-z_][A-Za-z0-9_]*/.exec(expr.slice(pos));
-    if (identMatch) {
-      const name = identMatch[0]!;
-      const afterIdent = skipWs(expr, pos + name.length);
-      if (!sawAny && afterIdent >= expr.length) {
+    const nameEnd = endOf(NAME_RE, code, pos);
+    if (nameEnd > 0) {
+      const name = code.slice(pos, nameEnd);
+      const afterName = endOf(SPACE_RE, code, nameEnd);
+      if (bindings.cut.has(name)) bindings.wasCut = true;
+      if (!sawAny && afterName >= end) {
         const boundList = bindings.lists.get(name);
         if (boundList) return { kind: 'list', items: boundList };
       }
       const boundStr = bindings.strings.get(name);
       if (boundStr !== undefined) {
-        combined += boundStr;
+        combined = cut(combined + boundStr);
         sawAny = true;
-        pos = afterIdent;
-        if (pos < expr.length && expr[pos] === '+') {
-          pos += 1;
+        pos = afterName;
+        if (pos < end && code[pos] === '+') {
+          pos = endOf(SPACE_RE, code, pos + 1);
           continue;
         }
-        if (pos >= expr.length) break;
+        if (pos >= end) break;
       }
     }
     return { kind: 'dynamic' };
@@ -420,6 +420,7 @@ function resolveInlineExpr(rawExpr: string, bindings: LocalBindings, depth = 0):
 function collectLocalBindings(code: string): LocalBindings {
   const strings = new Map<string, string>();
   const lists = new Map<string, readonly string[]>();
+  const bindings: LocalBindings = { strings, lists, longest: Math.max(MAX_PUT_TOGETHER_CHARS, code.length), cut: new Set(), wasCut: false };
   const lines = code.split(/\r?\n/);
   for (const rawLine of lines) {
     const line = rawLine.trim();
@@ -427,8 +428,10 @@ function collectLocalBindings(code: string): LocalBindings {
     const assignMatch = /^(?:(?:const|let|var)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^=][\s\S]*?);?$/.exec(line);
     if (!assignMatch?.[1] || !assignMatch[2]) continue;
     const name = assignMatch[1];
-    const rhs = assignMatch[2].trim();
-    const resolved = resolveInlineExpr(rhs, { strings, lists });
+    const resolved = resolveInlineExpr(findCodeEnds(assignMatch[2]), { start: 0, end: assignMatch[2].length }, bindings);
+    if (bindings.wasCut) bindings.cut.add(name);
+    else if (resolved.kind !== 'dynamic') bindings.cut.delete(name);
+    bindings.wasCut = false;
     if (resolved.kind === 'string') {
       strings.set(name, resolved.value);
       lists.delete(name);
@@ -437,7 +440,7 @@ function collectLocalBindings(code: string): LocalBindings {
       strings.delete(name);
     }
   }
-  return { strings, lists };
+  return bindings;
 }
 
 interface ImportAliases {
@@ -486,30 +489,43 @@ function collectImportAliases(code: string): ImportAliases {
   return { moduleAliases, directExecFns, directRmtreeFns };
 }
 
-function stripKwargPrefix(arg: string): { readonly name?: string; readonly expr: string } {
-  const eqMatch = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([\s\S]+)$/.exec(arg);
-  if (eqMatch?.[1] && eqMatch[2] && !eqMatch[2].startsWith('=')) {
-    return { name: eqMatch[1], expr: eqMatch[2].trim() };
-  }
-  return { expr: arg };
+/** What a call is given at one place, without the name in front: `shell=True`. */
+function stripKwargPrefix(code: string, { start, end }: Span): { readonly name?: string; readonly expr: Span } {
+  NAMED_ARGUMENT_RE.lastIndex = start;
+  const name = NAMED_ARGUMENT_RE.exec(code)?.[1];
+  const from = NAMED_ARGUMENT_RE.lastIndex;
+  return name !== undefined && from < end && code[from] !== '=' ? { name, expr: { start: from, end } } : { expr: { start, end } };
 }
 
-function extractStringLiteralsFromSlice(slice: string): string[] {
-  const out: string[] = [];
-  let i = 0;
-  while (i < slice.length) {
-    const ch = slice[i]!;
-    if (ch === "'" || ch === '"' || ch === '`') {
-      const lit = readStringLiteral(slice, i);
-      if (lit) {
-        if (lit.value.trim().length > 0) out.push(lit.value.trim());
-        i = lit.endIndex;
-        continue;
-      }
+/**
+ * Each text in quotes in a part of the code. `readTo` says for each place how far it has been read from there: a call in a call
+ * has none that the outer one didn't have.
+ */
+function textsIn({ code, textEnds }: CodeEnds, { start, end }: Span, readTo: Int32Array): string[] {
+  const texts: string[] = [];
+  let at = start;
+  while (at < end && readTo[at]! < end) {
+    readTo[at] = end;
+    const textEnd = textEnds[at]!;
+    if (textEnd > 0 && textEnd <= end) {
+      const text = readStringLiteral(code, at)?.value.trim();
+      if (text) texts.push(text);
+      at = textEnd;
+    } else {
+      at += 1;
     }
-    i += 1;
   }
-  return out;
+  return texts;
+}
+
+/** The names in front of an opening bracket, `os.path.join` in three parts. */
+function calleeBefore(code: string, open: number): readonly string[] {
+  let end = open;
+  while (end > 0 && /\s/.test(code[end - 1]!)) end -= 1;
+  let from = end;
+  while (from > 0 && /[\w.]/.test(code[from - 1]!)) from -= 1;
+  const names = code.slice(from, end).split('.');
+  return names.slice(names.findLastIndex((name) => !/^[A-Za-z_]\w*$/.test(name)) + 1);
 }
 
 export interface InlineCodeInspectionResult {
@@ -536,29 +552,50 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
   const forms = decoded !== code ? [code, decoded] : [code];
 
   for (const src of forms) {
-    const bindings = collectLocalBindings(src);
     const aliases = collectImportAliases(src);
+    let read: { readonly ends: CodeEnds; readonly bindings: LocalBindings; readonly textsReadTo: Int32Array; readonly targetsReadTo: Int32Array } | undefined;
 
-    // Scan function/method calls in linear O(N) time
-    const callHeadRe = /\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*\(/g;
-    let m: RegExpExecArray | null;
-    while ((m = callHeadRe.exec(src)) !== null) {
-      const fullCallee = m[1]!;
-      const openIdx = m.index + m[0].length - 1;
-      const closeIdx = findMatchingDelim(src, openIdx, '(', ')');
+    for (let openIdx = src.indexOf('('); openIdx >= 0; openIdx = src.indexOf('(', openIdx + 1)) {
+      const parts = calleeBefore(src, openIdx);
+      const methodName = parts.at(-1);
+      if (methodName === undefined) continue;
+      const resolvedPrefix = parts.length > 1 ? (aliases.moduleAliases.get(parts[0]!) ?? parts[0]!) : undefined;
+      const isBare = parts.length === 1;
+
+      const isToolCall = isBare && methodName === 'call_tool';
+      const isRmtree = isBare ? aliases.directRmtreeFns.has(methodName) : resolvedPrefix === 'shutil' && methodName === 'rmtree';
+      const isOpen = methodName === 'open' && (isBare || resolvedPrefix === 'os');
+      const isWrite = methodName === 'writeFileSync' || methodName === 'writeFile' || (resolvedPrefix === 'Bun' && methodName === 'write');
+      const isPythonExec = isBare
+        ? aliases.directExecFns.has(methodName)
+        : PYTHON_EXEC_MODULES.has(resolvedPrefix!) && PYTHON_EXEC_METHOD_NAMES.has(methodName);
+      const isJsExec = isBare
+        ? JS_EXEC_BARE_CALLS.has(methodName)
+        : JS_EXEC_MODULES.has(resolvedPrefix!) && (JS_EXEC_BARE_CALLS.has(methodName) || methodName === 'Command');
+      if (!isToolCall && !isRmtree && !isOpen && !isWrite && !isPythonExec && !isJsExec) continue;
+
+      read ??= {
+        ends: findCodeEnds(src),
+        bindings: collectLocalBindings(src),
+        textsReadTo: new Int32Array(src.length),
+        targetsReadTo: new Int32Array(src.length),
+      };
+      const { ends, bindings, textsReadTo, targetsReadTo } = read;
+      const closeIdx = closingBracket(ends, openIdx);
       if (closeIdx < 0) continue;
-      const argSlice = src.slice(openIdx + 1, closeIdx);
-      const rawArgs = splitTopLevelArgs(argSlice);
-
-      const parts = fullCallee.split('.');
-      const methodName = parts[parts.length - 1]!;
-      const rawPrefix = parts.length > 1 ? parts[0]! : undefined;
-      const resolvedPrefix = rawPrefix ? (aliases.moduleAliases.get(rawPrefix) ?? rawPrefix) : undefined;
+      const given: Span = { start: openIdx + 1, end: closeIdx };
+      const parsedArgs = argumentsIn(ends, given).map((arg) => stripKwargPrefix(src, arg));
+      if (parsedArgs.length === 0) continue;
+      const resolve = (span: Span): ResolvedExpr => {
+        bindings.wasCut = false;
+        const resolved = resolveInlineExpr(ends, span, bindings);
+        if (bindings.wasCut) hasDynamicShellExec = true;
+        return resolved;
+      };
 
       // 1. `call_tool("<MODEL_NEVER>", ...)` inside python_ptc
-      if (fullCallee === 'call_tool' && rawArgs.length > 0) {
-        const firstArg = stripKwargPrefix(rawArgs[0]!).expr;
-        const resolved = resolveInlineExpr(firstArg, bindings);
+      if (isToolCall) {
+        const resolved = resolve(parsedArgs[0]!.expr);
         if (resolved.kind === 'string' && matchesModelNeverName(resolved.value)) {
           modelNeverCalls.add(resolved.value);
         }
@@ -566,20 +603,15 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
       }
 
       // 2. `shutil.rmtree(<target>)` / aliased `rmtree(<target>)`
-      const isRmtree =
-        (resolvedPrefix === 'shutil' && methodName === 'rmtree')
-        || (parts.length === 1 && aliases.directRmtreeFns.has(methodName));
-      if (isRmtree && rawArgs.length > 0) {
-        const targetArg = rawArgs
-          .map(stripKwargPrefix)
-          .find((a) => a.name === undefined || a.name === 'path')?.expr;
+      if (isRmtree) {
+        const targetArg = parsedArgs.find((a) => a.name === undefined || a.name === 'path')?.expr;
         if (targetArg) {
-          const resolved = resolveInlineExpr(targetArg, bindings);
+          const resolved = resolve(targetArg);
           if (resolved.kind === 'string' && resolved.value.trim()) {
             commands.add(`rm -rf ${shellQuoteArgv([resolved.value.trim()])}`);
           } else {
             // Check literal fragments inside dynamic rmtree call
-            for (const lit of extractStringLiteralsFromSlice(targetArg)) {
+            for (const lit of textsIn(ends, targetArg, targetsReadTo)) {
               commands.add(`rm -rf ${shellQuoteArgv([lit])}`);
             }
           }
@@ -588,51 +620,23 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
       }
 
       // 3. Direct raw block device writes (`open('/dev/sda', 'wb')`, `os.open('/dev/sda', ...)`, `fs.writeFileSync('/dev/sda', ...)`, `Bun.write('/dev/sda', ...)`)
-      if (
-        (fullCallee === 'open' || (resolvedPrefix === 'os' && methodName === 'open'))
-        && rawArgs.length > 0
-      ) {
-        const pathExpr = stripKwargPrefix(rawArgs[0]!).expr;
-        const resolvedPath = resolveInlineExpr(pathExpr, bindings);
-        const modeArg = rawArgs.length > 1 ? stripKwargPrefix(rawArgs[1]!).expr : undefined;
-        const isWriteMode =
-          modeArg === undefined
-            ? false
-            : fullCallee === 'open'
-              ? /['"][^'"]*[wa+x][^'"]*['"]/.test(modeArg)
-              : /O_WRONLY|O_RDWR|O_APPEND|O_TRUNC|O_CREAT/.test(modeArg);
-        if (isWriteMode && resolvedPath.kind === 'string' && RAW_BLOCK_DEV_RE.test(resolvedPath.value)) {
-          directNeverRunReasons.add(neverRunAtAll('writing straight onto a disk'));
-        }
-        continue;
-      }
-      if (
-        (methodName === 'writeFileSync' || methodName === 'writeFile' || (resolvedPrefix === 'Bun' && methodName === 'write'))
-        && rawArgs.length > 0
-      ) {
-        const resolvedPath = resolveInlineExpr(stripKwargPrefix(rawArgs[0]!).expr, bindings);
-        if (resolvedPath.kind === 'string' && RAW_BLOCK_DEV_RE.test(resolvedPath.value)) {
-          directNeverRunReasons.add(neverRunAtAll('writing straight onto a disk'));
-        }
+      if (isOpen || isWrite) {
+        const path = resolve(parsedArgs[0]!.expr);
+        if (path.kind !== 'string' || !RAW_BLOCK_DEV_RE.test(path.value)) continue;
+        const modeArg = parsedArgs[1]?.expr;
+        const mode = modeArg ? src.slice(modeArg.start, modeArg.end) : '';
+        const isWriteMode = isWrite || (isBare
+          ? mode.split(/['"]/).slice(1, -1).some((text) => /[wa+x]/.test(text))
+          : /O_WRONLY|O_RDWR|O_APPEND|O_TRUNC|O_CREAT/.test(mode));
+        if (isWriteMode) directNeverRunReasons.add(neverRunAtAll('writing straight onto a disk'));
         continue;
       }
 
       // 4. Shell / process execution calls
-      const isPythonExec =
-        (resolvedPrefix !== undefined && PYTHON_EXEC_MODULES.has(resolvedPrefix) && PYTHON_EXEC_METHOD_NAMES.has(methodName))
-        || (parts.length === 1 && aliases.directExecFns.has(methodName));
-      const isJsExec =
-        (resolvedPrefix !== undefined && JS_EXEC_MODULES.has(resolvedPrefix) && (JS_EXEC_BARE_CALLS.has(methodName) || methodName === 'Command'))
-        || (parts.length === 1 && JS_EXEC_BARE_CALLS.has(methodName));
-
-      if (!isPythonExec && !isJsExec) continue;
-      if (rawArgs.length === 0) continue;
-
-      const parsedArgs = rawArgs.map(stripKwargPrefix);
       const positional = parsedArgs.filter((a) => a.name === undefined).map((a) => a.expr);
       const argsKw = parsedArgs.find((a) => a.name === 'args')?.expr;
 
-      const recordResolvedCmd = (res: ResolvedExpr, fallbackSlice: string): void => {
+      const recordResolvedCmd = (res: ResolvedExpr, fallback: Span): void => {
         if (res.kind === 'string') {
           if (res.value.trim()) commands.add(res.value.trim());
           return;
@@ -642,16 +646,16 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
           return;
         }
         hasDynamicShellExec = true;
-        for (const lit of extractStringLiteralsFromSlice(fallbackSlice)) {
+        for (const lit of textsIn(ends, fallback, textsReadTo)) {
           commands.add(lit);
         }
       };
 
       if (isPythonExec && /^spawn[lv]/.test(methodName) && positional.length >= 2) {
         // os.spawnl(mode, file, arg0, arg1...) / os.spawnv(mode, file, args)
-        const fileRes = resolveInlineExpr(positional[1]!, bindings);
+        const fileRes = resolve(positional[1]!);
         if (methodName.startsWith('spawnv') && positional.length >= 3) {
-          const argvRes = resolveInlineExpr(positional[2]!, bindings);
+          const argvRes = resolve(positional[2]!);
           if (argvRes.kind === 'list' && argvRes.items.length > 0) {
             const cmdArgv =
               fileRes.kind === 'string' && basename(argvRes.items[0]!) !== basename(fileRes.value)
@@ -659,7 +663,7 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
                 : argvRes.items;
             commands.add(shellQuoteArgv(cmdArgv));
           } else {
-            recordResolvedCmd(fileRes, argSlice);
+            recordResolvedCmd(fileRes, given);
             hasDynamicShellExec = true;
           }
         } else {
@@ -668,7 +672,7 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
           if (fileRes.kind === 'string') partsResolved.push(fileRes.value);
           // positional[2] is argv[0]; skip duplicate argv[0] if it matches file basename
           for (let pi = 2; pi < positional.length && ok; pi += 1) {
-            const pr = resolveInlineExpr(positional[pi]!, bindings);
+            const pr = resolve(positional[pi]!);
             if (pr.kind !== 'string') {
               ok = false;
               break;
@@ -682,16 +686,16 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
             commands.add(shellQuoteArgv(partsResolved));
           } else {
             hasDynamicShellExec = true;
-            for (const lit of extractStringLiteralsFromSlice(argSlice)) commands.add(lit);
+            for (const lit of textsIn(ends, given, textsReadTo)) commands.add(lit);
           }
         }
         continue;
       }
 
       if (isPythonExec && /^exec[lv]/.test(methodName) && positional.length >= 1) {
-        const fileRes = resolveInlineExpr(positional[0]!, bindings);
+        const fileRes = resolve(positional[0]!);
         if (methodName.startsWith('execv') && positional.length >= 2) {
-          const argvRes = resolveInlineExpr(positional[1]!, bindings);
+          const argvRes = resolve(positional[1]!);
           if (argvRes.kind === 'list' && argvRes.items.length > 0) {
             const cmdArgv =
               fileRes.kind === 'string' && basename(argvRes.items[0]!) !== basename(fileRes.value)
@@ -699,7 +703,7 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
                 : argvRes.items;
             commands.add(shellQuoteArgv(cmdArgv));
           } else {
-            recordResolvedCmd(fileRes, argSlice);
+            recordResolvedCmd(fileRes, given);
             hasDynamicShellExec = true;
           }
         } else {
@@ -707,7 +711,7 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
           let ok = fileRes.kind === 'string';
           if (fileRes.kind === 'string') partsResolved.push(fileRes.value);
           for (let pi = 1; pi < positional.length && ok; pi += 1) {
-            const pr = resolveInlineExpr(positional[pi]!, bindings);
+            const pr = resolve(positional[pi]!);
             if (pr.kind !== 'string') {
               ok = false;
               break;
@@ -721,7 +725,7 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
             commands.add(shellQuoteArgv(partsResolved));
           } else {
             hasDynamicShellExec = true;
-            for (const lit of extractStringLiteralsFromSlice(argSlice)) commands.add(lit);
+            for (const lit of textsIn(ends, given, textsReadTo)) commands.add(lit);
           }
         }
         continue;
@@ -730,22 +734,22 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
       if (isJsExec && (methodName === 'spawn' || methodName === 'spawnSync' || methodName === 'execFile' || methodName === 'execFileSync')) {
         const first = positional[0];
         if (first) {
-          const firstRes = resolveInlineExpr(first, bindings);
+          const firstRes = resolve(first);
           if (firstRes.kind === 'list') {
-            recordResolvedCmd(firstRes, argSlice);
+            recordResolvedCmd(firstRes, given);
           } else if (firstRes.kind === 'string') {
             const second = positional[1];
-            const secondRes = second ? resolveInlineExpr(second, bindings) : undefined;
+            const secondRes = second ? resolve(second) : undefined;
             if (secondRes && secondRes.kind === 'list') {
               commands.add(shellQuoteArgv([firstRes.value, ...secondRes.items]));
-            } else if (second && second.trim().startsWith('[')) {
+            } else if (second && src[second.start] === '[') {
               hasDynamicShellExec = true;
               commands.add(firstRes.value);
             } else {
               commands.add(firstRes.value);
             }
           } else {
-            recordResolvedCmd(firstRes, argSlice);
+            recordResolvedCmd(firstRes, given);
           }
         }
         continue;
@@ -753,14 +757,12 @@ export function inspectInlineCode(code: string): InlineCodeInspectionResult {
 
       const targetExpr = argsKw ?? positional[0];
       if (targetExpr) {
-        const resolved = resolveInlineExpr(targetExpr, bindings);
-        recordResolvedCmd(resolved, targetExpr);
+        recordResolvedCmd(resolve(targetExpr), targetExpr);
       }
     }
 
     // 5. Path('/dev/sda').write_bytes(...) / .write_text(...)
-    const pathWriteDevRe = /\b(?:Path|PurePath|PosixPath)\s*\(\s*['"]([^'"]+)['"]\s*\)\s*\.\s*write_(?:bytes|text)\s*\(/g;
-    while ((m = pathWriteDevRe.exec(src)) !== null) {
+    for (const m of src.matchAll(/\b(?:Path|PurePath|PosixPath)\s*\(\s*['"]([^'"]+)['"]\s*\)\s*\.\s*write_(?:bytes|text)\s*\(/g)) {
       if (RAW_BLOCK_DEV_RE.test(m[1]!)) {
         directNeverRunReasons.add(neverRunAtAll('writing straight onto a disk'));
       }

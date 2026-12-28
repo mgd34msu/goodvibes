@@ -629,7 +629,7 @@ export class HomeAssistantClient {
     if (DISALLOWED_INTERNAL_HA_REF_RE.test(trimmed)) throw this.notRead(key);
     if (ALLOWED_OP_HA_REF_RE.test(trimmed)) {
       const resolver = this.options?.secretResolverAsync ?? this.options?.vaultSecretResolverAsync;
-      const resolved = (await resolver?.(trimmed))?.trim();
+      const resolved = (await resolver?.(trimmed).catch(() => undefined))?.trim();
       if (!resolved || unresolvedRe.test(resolved)) throw this.notRead(key);
       return resolved;
     }

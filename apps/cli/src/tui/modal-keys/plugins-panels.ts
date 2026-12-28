@@ -5,8 +5,10 @@ import {
   panelWithRows,
   pluginLoadAction,
   pluginMessageIn,
+  pluginRowIn,
   pluginStateSentence,
   programCommandSummary,
+  withPluginRow,
   type PanelRowsAnswer,
   type PanelRowsRequest,
   type ProgramCommands,
@@ -27,6 +29,7 @@ import {
   type PluginBundleSummaryEntry,
   type PluginModalEntry,
   type PluginPanelModalEntry,
+  type PluginStatusRow,
   type PluginTrustChoice,
 } from '../modals/plugins-panels.ts';
 import { followSelectedLog, handleLogKey, openLog } from '../plugin-log.ts';
@@ -43,74 +46,15 @@ import { listStep, type ModalKeyEvent, type ModalNav } from './loaders.ts';
 
 type PanelsModal = Extract<ActiveWorkspaceModal, { kind: 'panels' }>;
 
-function parsePluginsStatusPayload(res: Record<string, unknown> | null | undefined): PluginModalEntry[] {
-  const rawPlugins = res && Array.isArray(res['plugins']) ? (res['plugins'] as unknown[]) : [];
-  const surfaces = res && typeof res['surfaces'] === 'object' && res['surfaces'] !== null
-    ? (res['surfaces'] as Record<string, unknown>)
-    : undefined;
-  const countByPlugin = (field: string): Map<string, number> => {
-    const counts = new Map<string, number>();
-    const arr = surfaces && Array.isArray(surfaces[field]) ? (surfaces[field] as unknown[]) : [];
-    for (const item of arr) {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-      const pid = (item as Record<string, unknown>)['pluginId'];
-      if (typeof pid === 'string' && pid.trim()) {
-        counts.set(pid.trim(), (counts.get(pid.trim()) ?? 0) + 1);
-      }
-    }
-    return counts;
-  };
-  const toolCounts = countByPlugin('tools');
-  const cmdCounts = countByPlugin('commands');
-  const panelCounts = countByPlugin('panels');
-  const hookCounts = countByPlugin('hooks');
-  const providerCounts = countByPlugin('providers');
-  const channelCounts = countByPlugin('channels');
-
-  const out: PluginModalEntry[] = [];
-  for (const item of rawPlugins) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    const id = typeof rec['id'] === 'string' && rec['id'].trim()
-      ? rec['id'].trim()
-      : typeof rec['name'] === 'string' && rec['name'].trim()
-        ? rec['name'].trim()
-        : '';
-    if (!id) continue;
-    const name = typeof rec['name'] === 'string' && rec['name'].trim() ? rec['name'].trim() : id;
-    const version = typeof rec['version'] === 'string' && rec['version'].trim() ? rec['version'].trim() : undefined;
-    const state = typeof rec['state'] === 'string' && rec['state'].trim()
-      ? rec['state'].trim()
-      : typeof rec['status'] === 'string' && rec['status'].trim()
-        ? rec['status'].trim()
-        : 'loaded';
-    const trustTier = typeof rec['trustTier'] === 'string' && rec['trustTier'].trim()
-      ? rec['trustTier'].trim()
-      : 'untrusted';
-    const reason = typeof rec['reason'] === 'string' && rec['reason'].trim() ? rec['reason'].trim() : undefined;
-    const capabilities = Array.isArray(rec['capabilities'])
-      ? rec['capabilities'].filter((c): c is string => typeof c === 'string')
-      : undefined;
-    out.push({
-      id,
-      ...(typeof rec['kind'] === 'string' ? { kind: rec['kind'] } : {}),
-      name,
-      ...(version ? { version } : {}),
-      state,
-      trustTier,
-      ...(reason ? { reason } : {}),
-      ...(rec['olderRuns'] === true ? { olderRuns: true } : {}),
-      toolCount: toolCounts.get(id) ?? 0,
-      commandCount: cmdCounts.get(id) ?? 0,
-      panelCount: panelCounts.get(id) ?? 0,
-      hookCount: hookCounts.get(id) ?? 0,
-      providerCount: providerCounts.get(id) ?? 0,
-      channelCount: channelCounts.get(id) ?? 0,
-      ...(capabilities ? { capabilities } : {}),
-    });
-  }
-  return out;
-}
+const entryOf = ({ tools, commands, panels, hooks, providers, channels, ...row }: PluginStatusRow): PluginModalEntry => ({
+  ...row,
+  toolCount: tools?.length,
+  commandCount: commands?.length,
+  panelCount: panels?.length,
+  hookCount: hooks?.length,
+  providerCount: providers?.length,
+  channelCount: channels?.length,
+});
 
 /** The installed bundles with the trust they have now; what is noted at the install says "untrusted" for ever. */
 async function loadBundleSummaries(tui: TuiSessionState): Promise<PluginBundleSummaryEntry[]> {
@@ -187,14 +131,16 @@ export async function loadPluginsAndBundles(tui: TuiSessionState): Promise<{
   const failed = (what: string) => (err: unknown): undefined => {
     problems.push(failure(whyNotLoaded(err), `${what} could not be loaded`));
   };
-  const [statusRes, bundles] = await Promise.all([
-    tui.client
-      .call<Record<string, unknown>>('plugins.status', {})
-      .catch(() => tui.client.call<Record<string, unknown>>('plugins.list', {}))
-      .catch(failed('The plugins')),
+  const [rows, bundles] = await Promise.all([
+    tui.pluginRows.read(async () => {
+      const { plugins } = await tui.client
+        .call<{ readonly plugins?: readonly PluginStatusRow[] }>('plugins.status', {})
+        .catch(() => tui.client.call<{ readonly plugins?: readonly PluginStatusRow[] }>('plugins.list', {}));
+      return plugins ?? [];
+    }).catch(failed('The plugins')),
     loadBundleSummaries(tui).catch(failed('The bundles')),
   ]);
-  return { plugins: parsePluginsStatusPayload(statusRes), bundles: bundles ?? [], problem: problems[0] };
+  return { plugins: (rows ?? []).map(entryOf), bundles: bundles ?? [], problem: problems[0] };
 }
 
 async function loadPanelsList(tui: TuiSessionState): Promise<{
@@ -386,6 +332,21 @@ export async function openPanelsWorkspaceModal(
 }
 
 /** Reads the open list again. What it showed stays when that fails; the reason is the answer. */
+function showPluginRows(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'plugins' }>,
+  plugins: readonly PluginModalEntry[],
+  bundles: readonly PluginBundleSummaryEntry[],
+): void {
+  wm.plugins = [...plugins];
+  wm.bundles = [...bundles];
+  const items = filterPluginManagerItems(wm.plugins, wm.bundles, wm.query);
+  wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, items.length - 1));
+  followSelectedLog(tui, actions, wm);
+  actions.renderNow();
+}
+
 export async function refreshActivePluginModal(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -397,13 +358,7 @@ export async function refreshActivePluginModal(
     const data = await loadPluginsAndBundles(tui);
     if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
     if (data.problem) return data.problem;
-    wm.plugins = [...data.plugins];
-    wm.bundles = [...data.bundles];
-    const items = filterPluginManagerItems(wm.plugins, wm.bundles, wm.query);
-    if (items.length === 0) wm.selectedIndex = 0;
-    else if (wm.selectedIndex >= items.length) wm.selectedIndex = items.length - 1;
-    followSelectedLog(tui, actions, wm);
-    actions.renderNow();
+    showPluginRows(tui, actions, wm, data.plugins, data.bundles);
     return;
   }
   if (wm.kind === 'panels') {
@@ -613,9 +568,11 @@ function handlePluginListKey(
         const summary = summarizePluginsReloadResponse(res);
         await actions.refreshPluginCommands?.();
         if (tui.activeWorkspaceModal !== wm) return;
-        wm.statusNotice = summary.failedCount > 0
-          ? failedNotice(summary.failedCount === 1 ? 'One plugin could not be loaded. It says why.' : `${summary.failedCount} plugins could not be loaded. Each says why.`)
-          : doneNotice('Loaded the plugins again');
+        const failed = [
+          summary.failedCount === 1 ? 'One plugin could not be loaded. It says why.' : summary.failedCount > 0 ? `${summary.failedCount} plugins could not be loaded. Each says why.` : '',
+          summary.newerDown,
+        ].filter(Boolean).join(' ');
+        wm.statusNotice = failed ? failedNotice(failed) : doneNotice('Loaded the plugins again');
         const problem = await refreshActivePluginModal(tui, actions);
         if (!problem || tui.closed || tui.activeWorkspaceModal !== wm) return;
         wm.statusNotice = problem;
@@ -630,7 +587,7 @@ function handlePluginListKey(
   }
   if (ev.ctrl && ev.name === 'd') {
     const plugin = focused?.entryKind === 'plugin' ? focused.plugin : undefined;
-    const action = plugin && pluginLoadAction(plugin);
+    const action = plugin && pluginLoadAction(plugin.state);
     if (!plugin) {
       wm.statusNotice = 'Select a plugin first. A bundle by itself does not run.';
     } else if (action === 'load') {
@@ -934,10 +891,23 @@ export function handlePluginDaemonEvent(
   event: { readonly type: string },
   noteId?: string,
 ): boolean {
+  const row = pluginRowIn<PluginStatusRow>(event);
+  if (row && row !== 'read') {
+    tui.pluginRows.tell(row);
+    const wm = tui.activeWorkspaceModal;
+    if (wm?.kind === 'plugins') {
+      showPluginRows(tui, actions, wm, withPluginRow(wm.plugins, entryOf(row)), wm.bundles.map((bundle) => (
+        bundle.id === row.id && bundle.kind === (row.kind ?? 'plugin')
+          ? { ...bundle, quarantined: row.state === 'quarantined', reason: row.reason }
+          : bundle
+      )));
+    }
+    return true;
+  }
   if (event.type === 'plugin.changed') {
     void actions.refreshPluginCommands?.();
     void actions.refreshOpenModelList?.();
-    void refreshActivePluginModal(tui, actions);
+    if (row === 'read' || tui.activeWorkspaceModal?.kind !== 'plugins') void refreshActivePluginModal(tui, actions);
     actions.renderNow();
     return true;
   }

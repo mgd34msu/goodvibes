@@ -1,10 +1,90 @@
 import { mkdirSync, readFileSync, rmdirSync } from 'node:fs';
+import { mkdir, rmdir } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { GIT_COMMAND_FOLDER, GitFolderCopy } from './git-command.ts';
 import { folderOfCopy, GitSettingsCopy } from './git-settings.ts';
 import { openFolder } from './held-folder.ts';
 import { removeIfPossible } from './rights.ts';
 import { closedNamesIn, type Submodule } from './worktree-git.ts';
+
+/** So many at once, while everything else goes on. */
+const AT_ONCE = 50;
+
+/**
+ * Folders for the second Git folders of submodules, still empty, in the folder of a command. Landlock gives a command no right to
+ * one that comes later, so there is one for each submodule from the start. To make a thousand of them and to take them away again
+ * takes longer than most commands, so both is done while nobody waits: they are made for the next command as soon as the last one
+ * has ended.
+ */
+export class EmptyGitFolders {
+  /** The numbers of those that are there. */
+  private readonly there = new Set<number>();
+  /** Whether all are there that were to be made ahead. */
+  isReady = false;
+
+  constructor(readonly dir: string) {}
+
+  get isEmpty(): boolean {
+    return this.there.size === 0;
+  }
+
+  /** Makes those that are missing. */
+  make(numbers: readonly number[]): void {
+    for (const index of numbers) {
+      if (this.there.has(index)) continue;
+      mkdirSync(folderOfCopy(this.dir, index), { mode: 0o700 });
+      this.there.add(index);
+    }
+  }
+
+  /** From now on, this one is somebody else's. */
+  give(index: number): void {
+    this.there.delete(index);
+  }
+
+  /** Makes them for the next command. */
+  async makeAhead(numbers: readonly number[]): Promise<void> {
+    await mkdir(this.dir, { recursive: true, mode: 0o700 });
+    await this.inSteps(numbers, async (index) => {
+      await mkdir(folderOfCopy(this.dir, index), { mode: 0o700 });
+      this.there.add(index);
+    });
+    this.isReady = true;
+  }
+
+  /** A command can have put something into one. */
+  async remove(): Promise<void> {
+    await this.inSteps([...this.there], async (index) => {
+      await rmdir(folderOfCopy(this.dir, index)).catch(() => this.removeNow(index));
+      this.there.delete(index);
+    });
+  }
+
+  /** Those with a lower number than this, or all. */
+  removeAtOnce(below = Infinity): void {
+    for (const index of this.there) {
+      if (index >= below) continue;
+      this.removeNow(index);
+      this.there.delete(index);
+    }
+  }
+
+  private removeNow(index: number): void {
+    const folder = folderOfCopy(this.dir, index);
+    try {
+      rmdirSync(folder);
+    } catch {
+      removeIfPossible(folder);
+    }
+  }
+
+  private async inSteps(numbers: readonly number[], act: (index: number) => Promise<void>): Promise<void> {
+    for (let i = 0; i < numbers.length; i += AT_ONCE) {
+      const failed = (await Promise.allSettled(numbers.slice(i, i + AT_ONCE).map(act))).find((one) => one.status === 'rejected');
+      if (failed) throw failed.reason;
+    }
+  }
+}
 
 /**
  * The second folders (see `git-command.ts`) of submodules. A repository can have thousands, and to make one for each before every
@@ -23,13 +103,14 @@ export class LaterGitFolders {
 
   /**
    * `first`: the number of the first one. `alone`: Landlock gives a command no right to a folder that comes later. So they are there
-   * from the start then (`begin`), still empty, and in each submodule the folders with these names.
+   * from the start then (`begin`), still `empty`, and in each submodule the folders with these names.
    */
   constructor(
     private readonly dir: string,
     submodules: readonly Submodule[],
     first: number,
     private readonly alone: readonly string[] | null,
+    private readonly empty: EmptyGitFolders,
     private readonly onNew: (copy: GitFolderCopy, git: Submodule) => void,
   ) {
     this.all = new Map(submodules.map((git, i) => [git.path, { git, index: first + i }]));
@@ -45,7 +126,7 @@ export class LaterGitFolders {
     try {
       const noted: unknown = JSON.parse(readFileSync(file, 'utf8'));
       if (!Array.isArray(noted)) return undefined;
-      const left = new LaterGitFolders(dirname(file), [], 0, null, () => {});
+      const left = new LaterGitFolders(dirname(file), [], 0, null, new EmptyGitFolders(dirname(file)), () => {});
       left.needed = noted.flatMap((one: unknown) => {
         const [real, name]: readonly unknown[] = Array.isArray(one) ? one : [];
         return typeof real === 'string' && typeof name === 'string' ? [[real, name] as const] : [];
@@ -57,8 +138,7 @@ export class LaterGitFolders {
   }
 
   begin(): void {
-    if (this.alone === null) return;
-    for (const { index } of this.all.values()) mkdirSync(folderOfCopy(this.dir, index), { mode: 0o700 });
+    this.empty.make(this.numbers);
     this.needed = this.needed.filter(([real, name]) => this.makeIn(real, name));
   }
 
@@ -78,9 +158,14 @@ export class LaterGitFolders {
     }
   }
 
-  /** The names of those that are there from the start, in the folder of the command. */
+  /** The numbers of those that are there from the start. */
+  get numbers(): readonly number[] {
+    return this.alone === null ? [] : [...this.all.values()].map(({ index }) => index);
+  }
+
+  /** Their names in the folder of the command. */
   get names(): readonly string[] {
-    return this.alone === null ? [] : [...this.all.values()].map(({ index }) => basename(folderOfCopy(this.dir, index)));
+    return this.numbers.map((index) => basename(folderOfCopy(this.dir, index)));
   }
 
   /** The Git folders of the repositories that these submodules belong to. */
@@ -117,8 +202,10 @@ export class LaterGitFolders {
       // The command has put something there before, or closed the submodule. Its Git gets the error of the real folder.
     }
     this.made.set(real, isThere ? copy : null);
-    if (isThere) this.onNew(copy, git);
-    else {
+    if (isThere) {
+      this.empty.give(index);
+      this.onNew(copy, git);
+    } else {
       copy.files?.leave();
       copy.settings.remove();
     }
@@ -150,19 +237,5 @@ export class LaterGitFolders {
       }
     }
     return [];
-  }
-
-  /** Takes the empty ones away. What has become of the others is known by `GitFolderCopy`. */
-  remove(): void {
-    if (this.alone === null) return;
-    for (const [real, { index }] of this.all) {
-      if (this.made.get(real)) continue;
-      const folder = folderOfCopy(this.dir, index);
-      try {
-        rmdirSync(folder);
-      } catch {
-        removeIfPossible(folder);
-      }
-    }
   }
 }

@@ -23,8 +23,12 @@ import { otherReadings, parseShellWord, type Comment, type ShellWord } from './s
 
 interface Reading {
   readonly text: string;
-  /** Each word that stands without a `$`, and how often. */
+  /** How often a word stands without a `$`, for each that was asked for. With `''` in it every word was counted. */
   readonly named: Map<string, number>;
+  /** Files, and whether their names stand only once in the text. */
+  readonly namedOnce: Map<string, boolean>;
+  /** Whether it goes to another folder anywhere. */
+  readonly changesFolder: () => boolean;
   /** What stands in the place of a word. */
   readonly edits: Map<ShellWord, string>;
   /** Here-documents that are only text. */
@@ -53,7 +57,8 @@ const MAX_PUT_IN_CHARS = 200_000;
 const PLAIN_VALUE_RE = /^[\w@%+=:,./-]+$/;
 const REDEFINES: ReadonlySet<string> = new Set(['alias', 'enable', 'eval', 'exec']);
 /** Without a variable, a here-document, a comment or one of these programs nothing in a command is replaced, so it isn't parsed for it. */
-const REPLACEABLE_RE = /\$|<<|(?<![^\s;&|()])[#[]|\b(?:git|gh|glab|pytest|vitest|jest|mocha|bun\s+test|[ef]?grep|rg|ag|echo|printf|xargs|test|case|curl|wget|jq|notify-send|logger|(?:ba|da|z)?sh)\b/;
+const canReplace = (command: string): boolean => command.includes('$') || command.includes('<<') || REPLACEABLE_RE.test(command);
+const REPLACEABLE_RE = /(?<![^\s;&|()])[#[]|\b(?:git|gh|glab|pytest|vitest|jest|mocha|bun\s+test|[ef]?grep|rg|ag|echo|printf|xargs|test|case|curl|wget|jq|notify-send|logger|(?:ba|da|z)?sh)\b/;
 
 export function plainCommand(command: string, cwd: string | undefined): string {
   const home = process.env['HOME']?.trim() || homedir();
@@ -117,7 +122,7 @@ function readText(...given: Parameters<typeof readParts>): string {
 
 function readParts(command: string, cwd: string | undefined, values: ReadonlyMap<string, string>, depth: number, room: Reading['room']): Plain {
   const asWritten: Plain = { text: command, inner: [] };
-  const parsed = depth > 4 || !REPLACEABLE_RE.test(command) ? undefined : parseCommandASTBounded(command);
+  const parsed = depth > 4 || !canReplace(command) ? undefined : parseCommandASTBounded(command);
   if (!parsed?.ok || !parsed.ast) return asWritten;
   const { ast, text: read, comments } = parsed;
   const own = readParsed(asWritten, { ast, text: read, comments }, cwd, values, depth, room);
@@ -161,9 +166,12 @@ function readParsed(
   cwd: string | undefined, values: ReadonlyMap<string, string>, depth: number, room: Reading['room'],
 ): Plain {
   let isTaken: ((name: string) => boolean) | undefined;
+  let changesFolder: boolean | undefined;
   const words = { text, named: new Map<string, number>() };
   const r: Reading = {
     ...words,
+    namedOnce: new Map(),
+    changesFolder: () => (changesFolder ??= /\b(?:cd|pushd|popd)\b/.test(text)),
     edits: new Map(),
     bodies: [],
     inner: [],
@@ -196,13 +204,25 @@ function readParsed(
 }
 
 const NAMED_RE = /(?<![\w${])[A-Za-z_]\w*/g;
+/** So many names are each looked for by themselves. That is far quicker than to count all words. */
+const FEW_NAMES = 16;
 
 /** How often a command names a variable other than to use its value: to set it, to `read` into it, to unset it. */
-function timesNamed(name: string, r: Pick<Reading, 'text' | 'named'>): number {
-  if (r.named.size === 0) {
-    for (const [word] of r.text.matchAll(NAMED_RE)) r.named.set(word, (r.named.get(word) ?? 0) + 1);
+function timesNamed(name: string, { text, named }: Pick<Reading, 'text' | 'named'>): number {
+  const known = named.get(name);
+  if (known !== undefined || named.has('')) return known ?? 0;
+  if (named.size >= FEW_NAMES) {
+    named.clear();
+    for (const [word] of text.matchAll(NAMED_RE)) named.set(word, (named.get(word) ?? 0) + 1);
+    named.set('', 0);
+    return named.get(name) ?? 0;
   }
-  return r.named.get(name) ?? 0;
+  let times = 0;
+  for (let at = text.indexOf(name); at >= 0 && name !== ''; at = text.indexOf(name, at + name.length)) {
+    if (!/[\w${]/.test(text[at - 1] ?? '') && !/\w/.test(text[at + name.length] ?? '')) times += 1;
+  }
+  named.set(name, times);
+  return times;
 }
 
 const now = (word: ShellWord, r: Reading): string => r.edits.get(word) ?? word.raw;
@@ -248,7 +268,7 @@ function readNode(node: ShellNode, r: Reading, piped: boolean): void {
   } else if (node.kind === 'compound') {
     const { name } = node;
     if (node.keyword === 'function' && (name === undefined || READ_BY_NAME_RE.test(name))) r.asWritten = true;
-    if (/\b(?:cd|pushd|popd)\b/.test(r.text)) r.cwd = undefined;
+    if (r.changesFolder()) r.cwd = undefined;
     if (node.keyword === '[[' || node.keyword === 'case') setSentencesAside(node.headerWords ?? [], r);
     const goesOn = piped || node.redirects.length > 0 || (node.keyword === 'function' && r.isTaken(name ?? ''));
     scoped(r, () => {
@@ -448,7 +468,16 @@ const leavesItText = (node: CommandNode, r: Reading): boolean =>
   onlyShows(node, (name) => r.functions.has(name)) && printsOnlyText(node, r)
   && (node.words[0]?.raw !== 'tee' || node.words.slice(1).every(({ raw }) => raw.startsWith('-') || isNamedOnce(raw, r)));
 
-const isNamedOnce = (file: string, r: Reading): boolean => file.startsWith('/dev/') || r.text.split(basename(file)).length === 2;
+const isNamedOnce = (file: string, r: Reading): boolean => file.startsWith('/dev/') || standsOnce(basename(file), r);
+
+function standsOnce(name: string, { text, namedOnce }: Reading): boolean {
+  const known = namedOnce.get(name);
+  if (known !== undefined) return known;
+  const at = text.indexOf(name);
+  const isOnce = at >= 0 && text.indexOf(name, at + name.length) < 0;
+  namedOnce.set(name, isOnce);
+  return isOnce;
+}
 
 /** A text in double quotes with its variables and commands, and `x` for all else in it. */
 function withoutText(raw: string): string {
@@ -557,7 +586,7 @@ function printsOnlyText(node: CommandNode, r: Reading): boolean {
     const file = now(target, r);
     if (operator.endsWith('>&')) return /^[12]$/.test(file);
     return /^(?:1|2|&)?>>?$/.test(operator) && /^[\w./-]+$/.test(file)
-      && (file === '/dev/null' || r.text.split(basename(file)).length === 2);
+      && (file === '/dev/null' || standsOnce(basename(file), r));
   });
 }
 

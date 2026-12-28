@@ -51,6 +51,7 @@ import {
 import { braceValues, hasBraces, namesFor } from './shell-ast/brace-values.ts';
 import { isOnlyWildcards } from './shell-ast/braces-and-globs.ts';
 import { parseCommandASTBounded } from './shell-ast/parser.ts';
+import { isInHaste, remembered } from './shell-ast/remembered.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import { inPlainForm, resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
 import { takenNames } from './shell-ast/where-output-goes.ts';
@@ -327,11 +328,16 @@ export function expandShellCommandCandidates(
   rawInput?: Readonly<Record<string, unknown>>,
   scriptsInPlainForm = false,
 ): string[] {
+  const { dirs, hasExplicitWorkingDir } = resolveCandidateWorkingDirs(workspaceRoot, rawInput);
+  const readScripts = Boolean(workspaceRoot) || hasExplicitWorkingDir;
+  return [...remembered(`candidates ${JSON.stringify([dirs, readScripts, scriptsInPlainForm, isInHaste()])}`, command, () =>
+    candidatesIn(command, dirs, readScripts, scriptsInPlainForm))];
+}
+
+function candidatesIn(command: string, candidateCwds: readonly string[], readScripts: boolean, scriptsInPlainForm: boolean): readonly string[] {
   const candidates = new Set<string>();
   const inspectedScripts = new Set<string>();
   const queue: string[] = [command.trim()];
-  const { dirs: candidateCwds, hasExplicitWorkingDir } = resolveCandidateWorkingDirs(workspaceRoot, rawInput);
-  const readScripts = Boolean(workspaceRoot) || hasExplicitWorkingDir;
   let isTaken: ((name: string) => boolean) | undefined;
 
   // 1. Run POSIX Shell AST walker across every candidate working directory (`workspaceRoot` + `rawInput` workingDirs)
@@ -577,6 +583,7 @@ const SENSITIVE_GLOB_SINGLE_SEGMENTS: readonly string[] = [
   '.zsh_history', '.python_history', '.node_repl_history', '.psql_history', '.mysql_history',
   '.password-store', '.yarnrc', '.yarnrc.yml', 'goodvibes.db', 'decisions.db', 'daemon.json', 'secrets.enc', 'secrets.key', 'backups',
 ];
+const SENSITIVE_WITHOUT_DOT = SENSITIVE_GLOB_SINGLE_SEGMENTS.filter((name) => !name.startsWith('.'));
 const SENSITIVE_GLOB_SEGMENT_PAIRS: readonly (readonly string[])[] = [
   ['.git', 'hooks'],
   ['.git', 'config'],
@@ -623,7 +630,8 @@ const SENSITIVE_KEY_EXTENSIONS: readonly string[] = ['pem', 'key', 'p12', 'pfx',
 function segmentMatchesSensitiveGlob(seg: string): boolean {
   if (isOnlyWildcards(seg)) return false;
   for (const globSeg of extglobSegmentToConservativeGlobs(seg)) {
-    if (SENSITIVE_GLOB_SINGLE_SEGMENTS.some((target) => posixGlobMatchesSensitiveSegment(globSeg, target))) {
+    // A dot in front has to be written out.
+    if ((globSeg.startsWith('.') ? SENSITIVE_GLOB_SINGLE_SEGMENTS : SENSITIVE_WITHOUT_DOT).some((target) => posixGlobMatchesSensitiveSegment(globSeg, target))) {
       return true;
     }
     const dotIdx = globSeg.lastIndexOf('.');
@@ -637,6 +645,27 @@ function segmentMatchesSensitiveGlob(seg: string): boolean {
   return false;
 }
 
+/** The first word of each of them, with all that begin with it. */
+const SENSITIVE_GLOB_RUNS = [...new Set(SENSITIVE_GLOB_SEGMENT_PAIRS.map(([first = '']) => first))]
+  .map((first) => [first, SENSITIVE_GLOB_SEGMENT_PAIRS.filter((run) => run[0] === first)] as const);
+
+/** A whole command can come here, with as many segments as it has slashes. */
+function segmentsMatchSensitiveGlob(segs: readonly string[]): boolean {
+  if ([...new Set(segs)].some(segmentMatchesSensitiveGlob)) return true;
+  const isNamed = (globs: readonly string[], word: string): boolean => globs.some((glob) => posixGlobMatchesSensitiveSegment(glob, word));
+  return segs.some((seg, at) => {
+    const globs = extglobSegmentToConservativeGlobs(seg);
+    for (const [first, runs] of SENSITIVE_GLOB_RUNS) {
+      if (!isNamed(globs, first)) continue;
+      for (const run of runs) {
+        const found = segs.slice(at, at + run.length);
+        if (found.length === run.length && !found.every(isOnlyWildcards) && run.every((word, i) => isNamed(extglobSegmentToConservativeGlobs(found[i]!), word))) return true;
+      }
+    }
+    return false;
+  });
+}
+
 /** Whose numbers count in a very long range. */
 const SENSITIVE_NAMES: readonly string[] = SENSITIVE_KEY_EXTENSIONS.map((kind) => `.${kind}`);
 
@@ -647,31 +676,20 @@ function withBracesWrittenOut(text: string): readonly string[] {
   return truncated ? text.split(/\s+/).flatMap((word) => (hasBraces(word) ? braceValues(word, { names: SENSITIVE_NAMES }).values : [word])) : values;
 }
 
-export function pathMatchesSensitivePattern(asWritten: string): boolean {
+/** Longer than any path. A command can come here too, more than once. */
+const LONGER_THAN_A_PATH = 4_096;
+
+export const pathMatchesSensitivePattern = (asWritten: string): boolean =>
+  (asWritten.length > LONGER_THAN_A_PATH ? remembered('protected name in', asWritten, () => namesSensitive(asWritten)) : namesSensitive(asWritten));
+
+function namesSensitive(asWritten: string): boolean {
   const rawPath = inPlainLetters(asWritten);
   const isSensitive = (path: string): boolean => SENSITIVE_PATH_RE.test(path) || (path.includes('\\') && SENSITIVE_PATH_RE.test(path.replaceAll('\\', '/')));
   if (isSensitive(rawPath)) return true;
   for (const variant of withBracesWrittenOut(rawPath)) {
     if (variant !== rawPath && isSensitive(variant)) return true;
     if (/[*?[]/.test(variant) || /[@+!*?]\(/.test(variant)) {
-      const segs = variant.replaceAll('\\', '/').split('/').filter((s) => s.length > 0 && s !== '.');
-      for (const seg of segs) {
-        if (segmentMatchesSensitiveGlob(seg)) {
-          return true;
-        }
-      }
-      for (const run of SENSITIVE_GLOB_SEGMENT_PAIRS) {
-        for (let at = 0; at + run.length <= segs.length; at += 1) {
-          if (
-            !segs.slice(at, at + run.length).every(isOnlyWildcards)
-            && run.every((word, offset) =>
-              extglobSegmentToConservativeGlobs(segs[at + offset]!).some((g) => posixGlobMatchesSensitiveSegment(g, word)),
-            )
-          ) {
-            return true;
-          }
-        }
-      }
+      if (segmentsMatchSensitiveGlob(variant.replaceAll('\\', '/').split('/').filter((s) => s.length > 0 && s !== '.'))) return true;
     }
   }
   return false;
@@ -729,7 +747,11 @@ export function expandCommandPathsForSensitiveCheck(
   }
   const out = new Set<string>();
   const names = [...SENSITIVE_NAMES, ...ofRules];
+  /** What was looked at by now, with the folder. The value of a variable can be long, and used again and again. */
+  const seen = new Set<string>();
+  const isNew = (what: 'path' | 'argument', text: string, cwd: string): boolean => seen.size < seen.add(`${what}\0${cwd}\0${text}`).size;
   const addPath = (raw: string, cwd: string, assignedMap: ReadonlyMap<string, readonly string[]>): void => {
+    if (!isNew('path', raw, cwd)) return;
     const varExp = expandShellAssignedVars(raw, assignedMap, homeDir, cwd);
     const expandedInputs = [...new Set([raw, ...varExp.values])];
     for (const candidateInput of expandedInputs) {
@@ -757,6 +779,7 @@ export function expandCommandPathsForSensitiveCheck(
         collectCombinedShellAssignments(walked.assignments, walked.programs),
         process.env,
       );
+      seen.clear();
       if (cmd.includes('{') && cmd.includes('}')) {
         for (const rawTok of cmd.trim().split(/\s+/)) {
           if (rawTok.includes('{') && rawTok.includes('}')) {
@@ -773,7 +796,7 @@ export function expandCommandPathsForSensitiveCheck(
           addPath(prog.rawProgram, cwd, assignedMap);
         }
         for (const arg of prog.args) {
-          if (!arg) continue;
+          if (!arg || !isNew('argument', arg, cwd)) continue;
           const argCands = arg.includes('$')
             ? [...new Set([arg, ...expandShellAssignedVars(arg, assignedMap, homeDir, cwd).values])]
             : [arg];

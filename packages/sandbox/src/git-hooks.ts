@@ -9,13 +9,13 @@ import { pythonEnvironment } from './git-filters.ts';
 import { GIT_FOLDER_VARIABLE } from './git-finds-settings.ts';
 import { explainHookName, UNKNOWN_TO_GIT } from './git-identity.ts';
 import { questionsAbout } from './git-questions.ts';
-import { NOT_HANDED_DOWN, relayedHook, type GitRelay } from './git-relay.ts';
+import { heard, NOT_HANDED_DOWN, relayedHook, SHELLS_AROUND_HEARD, type GitRelay } from './git-relay.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
 import { foldersOfPerson, temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
 import { unrefTimer } from './spawn.ts';
-import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
+import { wrapContainedCommand } from './wrap.ts';
 
 const homeFolder = (): string => process.env['HOME']?.trim() || homedir();
 
@@ -256,6 +256,7 @@ export class HooksUnderWay {
     const all = listProcesses();
     // In a sandbox the script knows itself by another number. The system names it after its file, cut to 15 letters.
     let level = nearestFrom(all, this.pid, (one) => one.pid === Number(script) || one.name === name.slice(0, 15));
+    for (let shells = 0; shells < SHELLS_AROUND_HEARD; shells += 1) level = below(all, level);
     const hook: SeenProcess[] = [];
     while (level.length > 0) {
       level = below(all, level);
@@ -289,16 +290,16 @@ export class CommitHookRun extends HooksUnderWay {
   readonly readable: readonly string[];
   /** What the hooks of this commit see as `/tmp`, as for a session. With it they see all that an agent's commands see. */
   readonly sessionFolder: string;
-  private readonly releases: NonNullable<WrappedCommand['release']>[] = [];
-  private readonly keepFor: NonNullable<WrappedCommand['keepFor']>[] = [];
+  private readonly isContained: boolean;
 
   static async prepare(input: CommitHookInput): Promise<CommitHookRun> {
     return new CommitHookRun(input, await PrivateFolder.make('commit-hooks'));
   }
 
-  private constructor(input: CommitHookInput, private readonly ownFolder: PrivateFolder) {
+  private constructor(input: CommitHookInput, readonly ownFolder: PrivateFolder) {
     const { hooks, worktree, gitFolder, contained } = input;
     super(ownFolder.path, hooks.programs);
+    this.isContained = contained;
     try {
       if (contained) this.folder = ownFolder.makeShared('hooks');
       this.indexFolder = ownFolder.makeShared('index');
@@ -372,21 +373,21 @@ export class CommitHookRun extends HooksUnderWay {
         forGit: { reads: [], writes: [this.indexFolder] },
         privateTmpDir: join(this.sessionFolder, 'tmp'),
         sessionFolder: this.sessionFolder,
+        thoseLeft: this.ownFolder.forThoseLeft(),
       });
-      if (wrapped.release) this.releases.push(wrapped.release);
-      if (wrapped.keepFor) this.keepFor.push(wrapped.keepFor);
-      if (wrapped.containmentStatus === 'active') {
-        command = wrapped.cmd.map(quote).join(' ');
-      }
+      const started = this.ownFolder.start(wrapped);
+      if (wrapped.containmentStatus === 'active') command = `${started.before}${started.command}`;
     }
     const at = (entry: string): string => quote(join(this.folder, entry));
-    // The hook writes into a file: a program it leaves running would keep a pipe open, and the commit waiting. `running`
-    // is written before the look at `stop`, so that `stop()` either finds the hook or keeps it from starting.
-    return `code=130
+    // `running` is written before the look at `stop`, so that `stop()` either finds the hook or keeps it from starting.
+    return `hook() {
+${command} "$@"
+}
+code=130
 echo "$$ ${program.at} ${i}" > ${at('running')}
 if [ ! -e ${at('stop')} ]; then
-${command} "$@" > ${at(`${i}.out`)} 2>&1
-code=$?
+code=${heard('hook "$@"', { into: `> ${at(`${i}.out`)}`, code: at(`${i}.end`) })}
+: "\${code:=137}"
 fi
 [ ! -e ${at('stop')} ] || code=130
 echo "$code" > ${at(`${i}.code`)}
@@ -396,17 +397,15 @@ rm -f ${at('running')}
 `;
   }
 
-  /** To be told once Git runs. */
-  begun(pid: number, relay?: GitRelay): void {
+  /** To be told once Git runs. `id` is what all that it starts is known by. */
+  begun(pid: number, relay?: GitRelay, id?: string): void {
     this.pid = pid;
     this.relay = relay;
-    this.ownFolder.begun(pid);
-    for (const keepFor of this.keepFor) keepFor(pid);
+    this.ownFolder.begun(pid, id, this.isContained);
   }
 
   override finish(): void {
     super.finish();
-    for (const note of this.releases.splice(0).flatMap((release) => release())) console.warn(`[goodvibes:sandbox] ${note}`);
     this.ownFolder.remove();
   }
 }

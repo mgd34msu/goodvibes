@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
 import { writeFileAtomic } from '@goodvibes/sandbox';
 
 /**
@@ -55,51 +54,6 @@ function defineOwnDataProperty(target: Record<string, unknown>, key: string, val
 }
 
 const MAX_CANONICAL_JSON_DEPTH = 64;
-const PIN_LOCK_TIMEOUT_MS = 2_000;
-const PIN_LOCK_STALE_MS = 30_000;
-const SYNC_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
-
-function withExclusivePinLockSync<T>(lockPath: string, fn: () => T): T {
-  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  const deadline = Date.now() + PIN_LOCK_TIMEOUT_MS;
-  let acquired = false;
-  while (true) {
-    try {
-      const fd = openSync(lockPath, 'wx', 0o600);
-      try {
-        writeSync(fd, `${process.pid}\n`);
-      } finally {
-        closeSync(fd);
-      }
-      acquired = true;
-      break;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'EEXIST') throw err;
-      try {
-        const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > PIN_LOCK_STALE_MS) {
-          try { unlinkSync(lockPath); } catch { /* raced with another cleaner */ }
-          continue;
-        }
-      } catch {
-        // Lock disappeared between open and stat; retry immediately
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out acquiring MCP tool pin lock "${lockPath}".`);
-      }
-      Atomics.wait(SYNC_SLEEP_BUF, 0, 0, 5);
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    if (acquired) {
-      try { unlinkSync(lockPath); } catch { /* ignore */ }
-    }
-  }
-}
 
 /** Whether `canonicalToolSchemaHash` can't go through all of a tool's description. */
 export function isNestedTooDeeply(tool: PinnableMcpTool): boolean {
@@ -228,6 +182,7 @@ export interface McpServerPinSnapshot {
   readonly tools?: Readonly<Record<string, string>> | undefined;
 }
 
+/** Whoever writes here holds the lock of the home: the running service, or a command when none runs. */
 export class McpToolPinStore {
   constructor(readonly filePath: string) {}
 
@@ -311,42 +266,40 @@ export class McpToolPinStore {
       currentHashes.set(tool.name, canonicalToolSchemaHash(tool));
     }
 
-    return withExclusivePinLockSync(`${this.filePath}.lock`, () => {
-      const data = this.load();
-      const rawKey = `${serverName}::${endpoint}`;
-      const existing = data.servers.get(key) ?? (rawKey !== key ? data.servers.get(rawKey) : undefined);
-      if (!existing) {
-        data.servers.set(key, { updatedAt: new Date().toISOString(), allPages: true, tools: currentHashes });
-        this.save(data);
-        return { status: 'auto-pinned', serverKey: key, drifted: [], pinnedCount: currentHashes.size };
-      }
+    const data = this.load();
+    const rawKey = `${serverName}::${endpoint}`;
+    const existing = data.servers.get(key) ?? (rawKey !== key ? data.servers.get(rawKey) : undefined);
+    if (!existing) {
+      data.servers.set(key, { updatedAt: new Date().toISOString(), allPages: true, tools: currentHashes });
+      this.save(data);
+      return { status: 'auto-pinned', serverKey: key, drifted: [], pinnedCount: currentHashes.size };
+    }
 
-      // The tools of the other pages are not new when an older version made the pins: it did not read them.
-      const neverRead = new Set(existing.allPages ? [] : tools.slice(onFirstPage).map((tool) => tool.name));
-      const drifted: McpToolDriftItem[] = [];
-      for (const [toolName, actualHash] of currentHashes) {
-        const expectedHash = existing.tools.get(toolName);
-        if (expectedHash === undefined) {
-          if (!neverRead.has(toolName)) drifted.push({ toolName, expectedHash: 'unpinned-new-tool', actualHash });
-        } else if (expectedHash !== actualHash) {
-          drifted.push({ toolName, expectedHash, actualHash });
-        }
+    // The tools of the other pages are not new when an older version made the pins: it did not read them.
+    const neverRead = new Set(existing.allPages ? [] : tools.slice(onFirstPage).map((tool) => tool.name));
+    const drifted: McpToolDriftItem[] = [];
+    for (const [toolName, actualHash] of currentHashes) {
+      const expectedHash = existing.tools.get(toolName);
+      if (expectedHash === undefined) {
+        if (!neverRead.has(toolName)) drifted.push({ toolName, expectedHash: 'unpinned-new-tool', actualHash });
+      } else if (expectedHash !== actualHash) {
+        drifted.push({ toolName, expectedHash, actualHash });
       }
-      if (drifted.length === 0 && !existing.allPages) {
-        data.servers.set(key, {
-          updatedAt: new Date().toISOString(),
-          allPages: true,
-          tools: new Map([...existing.tools, ...currentHashes]),
-        });
-        this.save(data);
-      }
-      return {
-        status: drifted.length === 0 ? 'verified' : 'drifted',
-        serverKey: key,
-        drifted,
-        pinnedCount: existing.tools.size,
-      };
-    });
+    }
+    if (drifted.length === 0 && !existing.allPages) {
+      data.servers.set(key, {
+        updatedAt: new Date().toISOString(),
+        allPages: true,
+        tools: new Map([...existing.tools, ...currentHashes]),
+      });
+      this.save(data);
+    }
+    return {
+      status: drifted.length === 0 ? 'verified' : 'drifted',
+      serverKey: key,
+      drifted,
+      pinnedCount: existing.tools.size,
+    };
   }
 
   repinServerToolSchemas(serverName: string, endpoint: string, tools: readonly PinnableMcpTool[]): McpToolPinCheckResult {
@@ -361,64 +314,52 @@ export class McpToolPinStore {
       }
       hashes.set(tool.name, canonicalToolSchemaHash(tool));
     }
-    return withExclusivePinLockSync(`${this.filePath}.lock`, () => {
-      const data = this.load();
-      data.servers.set(key, { updatedAt: new Date().toISOString(), allPages: true, tools: hashes });
-      this.save(data);
-      return { status: 'verified', serverKey: key, drifted: [], pinnedCount: hashes.size };
-    });
+    const data = this.load();
+    data.servers.set(key, { updatedAt: new Date().toISOString(), allPages: true, tools: hashes });
+    this.save(data);
+    return { status: 'verified', serverKey: key, drifted: [], pinnedCount: hashes.size };
   }
 
-  /**
-   * Capture a point-in-time snapshot of a single server's pin entry under the exclusive lock
-   * so callers (e.g. `mcp.repin` rollback) can restore it atomically without clobbering sibling servers.
-   */
+  /** What is saved of one server, for `restoreServerPin`. */
   snapshotServerPin(serverName: string, endpoint: string): McpServerPinSnapshot {
     const key = pinServerKey(serverName, endpoint);
-    return withExclusivePinLockSync(`${this.filePath}.lock`, () => {
-      const data = this.load();
-      const rawKey = `${serverName}::${endpoint}`;
-      const existing = data.servers.get(key) ?? (rawKey !== key ? data.servers.get(rawKey) : undefined);
-      if (!existing) {
-        return { serverKey: key, existed: false };
-      }
-      const toolsObj = Object.create(null) as Record<string, string>;
-      for (const [toolName, hash] of existing.tools) {
-        defineOwnDataProperty(toolsObj, toolName, hash);
-      }
-      return {
-        serverKey: key,
-        existed: true,
-        updatedAt: existing.updatedAt,
-        allPages: existing.allPages,
-        tools: toolsObj,
-      };
-    });
+    const data = this.load();
+    const rawKey = `${serverName}::${endpoint}`;
+    const existing = data.servers.get(key) ?? (rawKey !== key ? data.servers.get(rawKey) : undefined);
+    if (!existing) {
+      return { serverKey: key, existed: false };
+    }
+    const toolsObj = Object.create(null) as Record<string, string>;
+    for (const [toolName, hash] of existing.tools) {
+      defineOwnDataProperty(toolsObj, toolName, hash);
+    }
+    return {
+      serverKey: key,
+      existed: true,
+      updatedAt: existing.updatedAt,
+      allPages: existing.allPages,
+      tools: toolsObj,
+    };
   }
 
-  /**
-   * Atomically restore (or remove) a single server's pin entry under the exclusive lock
-   * using `writeFileAtomic`, preserving concurrent writes for all other servers.
-   */
+  /** Puts one server back as it was. What was saved of the others meanwhile stays. */
   restoreServerPin(snapshot: McpServerPinSnapshot): void {
-    withExclusivePinLockSync(`${this.filePath}.lock`, () => {
-      const data = this.load();
-      if (!snapshot.existed) {
-        if (!data.servers.delete(snapshot.serverKey)) return;
-      } else {
-        const restoredTools = new Map<string, string>();
-        if (snapshot.tools) {
-          for (const [toolName, hash] of Object.entries(snapshot.tools)) {
-            if (typeof hash === 'string') restoredTools.set(toolName, hash);
-          }
+    const data = this.load();
+    if (!snapshot.existed) {
+      if (!data.servers.delete(snapshot.serverKey)) return;
+    } else {
+      const restoredTools = new Map<string, string>();
+      if (snapshot.tools) {
+        for (const [toolName, hash] of Object.entries(snapshot.tools)) {
+          if (typeof hash === 'string') restoredTools.set(toolName, hash);
         }
-        data.servers.set(snapshot.serverKey, {
-          updatedAt: snapshot.updatedAt ?? new Date().toISOString(),
-          allPages: snapshot.allPages,
-          tools: restoredTools,
-        });
       }
-      this.save(data);
-    });
+      data.servers.set(snapshot.serverKey, {
+        updatedAt: snapshot.updatedAt ?? new Date().toISOString(),
+        allPages: snapshot.allPages,
+        tools: restoredTools,
+      });
+    }
+    this.save(data);
   }
 }

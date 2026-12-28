@@ -13,11 +13,13 @@ import { unrefTimer } from '@goodvibes/contracts';
 import { MostAtOnce, NOT_NEEDED_AFTER_MS } from './at-once.ts';
 import { isEnding } from './let-finish.ts';
 import type { EarlyStart } from './mounts.ts';
+import type { OutputEnd, WithOutputs } from './output-pipes.ts';
 
-export type EarlyProcess = Bun.Subprocess<'pipe', 'pipe', 'pipe'>;
+type Sandbox = Bun.Subprocess<'pipe', OutputEnd, OutputEnd>;
+export type EarlyProcess = WithOutputs<Sandbox>;
 
 interface Waiting {
-  readonly proc: EarlyProcess;
+  readonly started: EarlyProcess;
   readonly early: EarlyStart;
   /** Every mount of the computer when it started. */
   readonly mounts: string;
@@ -49,7 +51,7 @@ function isPassedOn(mounts: string): boolean {
 let passedOn = { mounts: '', is: false };
 
 /** Bun only says later that a process has ended. */
-function isRunning({ pid, exitCode }: EarlyProcess): boolean {
+function isRunning({ proc: { pid, exitCode } }: EarlyProcess): boolean {
   if (exitCode !== null) return false;
   try {
     return !/\) [XZ] /.test(readFileSync(`/proc/${pid}/stat`, 'latin1'));
@@ -64,7 +66,7 @@ const isFor = ({ early }: Waiting, cmd: readonly string[]): boolean => early.cmd
 function letGo(one: Waiting): void {
   waiting.delete(one);
   clearTimeout(one.timer);
-  void Promise.resolve(one.proc.stdin.end()).catch(() => {});
+  void Promise.resolve(one.started.proc.stdin.end()).catch(() => {});
 }
 
 /** A sandbox that waits, with the command in it from now on, if one fits. For `lastWord` see `EarlyStart`. */
@@ -76,12 +78,13 @@ export function useEarlySandbox(early: EarlyStart, cwd: string, env: Readonly<Re
   const mounts = mountsNow();
   // Best is one that has the mounts of this command ready.
   for (const one of fitting.sort((a, b) => Number(b.early.list === early.list) - Number(a.early.list === early.list))) {
-    const isUsable = mounts === one.mounts && isRunning(one.proc);
-    if (isUsable) void Promise.resolve(one.proc.stdin.write(early.tell(env, lastWord))).catch(() => {});
+    const { proc } = one.started;
+    const isUsable = mounts === one.mounts && isRunning(one.started);
+    if (isUsable) void Promise.resolve(proc.stdin.write(early.tell(env, lastWord))).catch(() => {});
     letGo(one);
     if (!isUsable) continue;
-    one.proc.ref();
-    return one.proc;
+    proc.ref();
+    return one.started;
   }
   return undefined;
 }
@@ -104,7 +107,7 @@ export function prepareEarlySandbox(early: EarlyStart, start: ((cmd: readonly st
 
 function prepare(early: EarlyStart, start: (cmd: readonly string[]) => EarlyProcess): void {
   if (isEnding()) return;
-  for (const one of waiting) if (!isRunning(one.proc)) letGo(one);
+  for (const one of waiting) if (!isRunning(one.started)) letGo(one);
   if (waiting.size >= most.lately - running) {
     // One without a network, say, is of no use to the commands that have one. Where there are both, about as many wait for each.
     const others = [...waiting].filter((one) => !isFor(one, early.cmd));
@@ -115,11 +118,12 @@ function prepare(early: EarlyStart, start: (cmd: readonly string[]) => EarlyProc
     const mounts = mountsNow();
     if (mounts !== passedOn.mounts) passedOn = { mounts, is: isPassedOn(mounts) };
     if (!passedOn.is) return;
-    const proc = start(early.cmd);
+    const started = start(early.cmd);
+    const { proc } = started;
     void Promise.resolve(proc.stdin.write(early.begin)).catch(() => {});
     void Promise.resolve(proc.stdin.flush()).catch(() => {});
     proc.unref();
-    const one: Waiting = { proc, early, mounts, timer: setTimeout(() => letGo(one), NOT_NEEDED_AFTER_MS) };
+    const one: Waiting = { started, early, mounts, timer: setTimeout(() => letGo(one), NOT_NEEDED_AFTER_MS) };
     unrefTimer(one.timer);
     waiting.add(one);
   } catch {

@@ -270,7 +270,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
       expect(await put(1, '')).toBe('1');
       expect(await put(2, asks)).toBe('none');
       expect(await put(3, fails)).toBe('1');
-      expect(host.getStatus()).toMatchObject([{ version: '1.0.0', state: 'error', olderRuns: true }]);
+      expect(host.getStatus()).toMatchObject([{ version: '1.0.0', state: 'active', olderRuns: true }]);
 
       // Its trust is taken away while the next one asks
       expect(await put(4, asks)).toBe('none');

@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { StoppedCallError, whyNotDone } from '@goodvibes/client-runtime';
 import { panelWithRows, pluginStateLabel, pluginStateSentence, type PanelRowsAnswer, type PanelTablePart } from '@goodvibes/contracts';
 import { acquireHomeSingleWriterLock } from '@goodvibes/kernel';
-import { loadManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
+import { loadManagedPolicy, notInManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import type { DnsLookupFn, pinnedHttpRequestAnyAddress } from '@goodvibes/sandbox';
 import {
   type BundleKind,
@@ -545,11 +545,11 @@ export async function handlePluginSubcommand(input: {
 
   const enforceThirdPartyPluginsAllowed = (pluginId?: string): number | null => {
     if (managedPolicy?.limits?.allowThirdPartyPlugins === false) {
-      return emitError(`The managed policy of this computer (${managedPolicy.organization}) allows no plugins.`, 1, 'managed_policy_refusal');
+      return emitError(notInManagedPolicy(managedPolicy, 'any plugins'), 1, 'managed_policy_refusal');
     }
     if (pluginId && managedPolicy?.lockedSettings && (Object.hasOwn(managedPolicy.lockedSettings, 'plugins.allowed') || Object.hasOwn(managedPolicy.lockedSettings, 'plugins.allowlist'))) {
       const rawAllowlist = managedPolicy.lockedSettings['plugins.allowed'] ?? managedPolicy.lockedSettings['plugins.allowlist'];
-      const denyAllowlist = () => emitError(`The managed policy of this computer (${managedPolicy.organization}) does not allow the plugin "${pluginId}".`, 1, 'managed_policy_refusal');
+      const denyAllowlist = () => emitError(notInManagedPolicy(managedPolicy, `the plugin "${pluginId}"`), 1, 'managed_policy_refusal');
       if (!Array.isArray(rawAllowlist) || !rawAllowlist.every((entry): entry is string => typeof entry === 'string')) return denyAllowlist();
       const allowSet = new Set(rawAllowlist.map((entry) => entry.trim().toLowerCase()).filter((s) => s.length > 0));
       const { kind, bareId } = splitQualifiedTrustId(pluginId);

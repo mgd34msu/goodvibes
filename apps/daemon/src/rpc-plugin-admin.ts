@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { StoppedError, type ModuleContext } from '@goodvibes/contracts';
-import type { ManagedPolicy } from '@goodvibes/policy';
+import { notInManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import { removeTreeSync } from '@goodvibes/sandbox';
 import {
   computeEd25519SpkiFingerprint,
@@ -258,16 +258,12 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
   };
   const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
 
-  const assertThirdPartyPolicyAllows = (operation: string, pluginId?: string, kind?: string): void => {
+  const assertThirdPartyPolicyAllows = (pluginId?: string, kind?: string): void => {
     if (!allowThirdPartyPlugins || managedPolicy?.limits?.allowThirdPartyPlugins === false) {
-      throw new Error(
-        `Managed policy (${managedPolicy?.organization ?? 'enterprise'}) prohibits third-party plugins (${operation}).`,
-      );
+      throw new Error(notInManagedPolicy(managedPolicy, 'any plugins'));
     }
     if (pluginId !== undefined && !isPluginAllowedByAllowlist(pluginId, allowedPlugins, kind)) {
-      throw new Error(
-        `Managed policy (${managedPolicy?.organization ?? 'enterprise'}) plugins.allowed allowlist prohibits "${pluginId}" (${operation}).`,
-      );
+      throw new Error(notInManagedPolicy(managedPolicy, `"${pluginId}"`));
     }
   };
 
@@ -408,7 +404,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       minSequence: z.number().int().min(1).optional(),
     }),
     handler: async (p, call) => {
-      assertThirdPartyPolicyAllows('plugins.catalog.browse');
+      assertThirdPartyPolicyAllows();
 
       let rawParsed: unknown;
       if (p.rawIndex !== undefined) {
@@ -489,7 +485,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       previewOnly: z.boolean().optional(),
     }),
     handler: async (p, call) => {
-      assertThirdPartyPolicyAllows('plugins.bundles.install');
+      assertThirdPartyPolicyAllows();
 
       let resolvedSource: PinnedBundleSource | undefined;
       let expectedBundleId = p.bundleId;
@@ -561,7 +557,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       }
 
       // Enforce managed policy plugins.allowed allowlist against the unpacked manifest ID/kind BEFORE writing to disk
-      assertThirdPartyPolicyAllows('plugins.bundles.install', unpacked.manifest.id, unpacked.manifest.kind);
+      assertThirdPartyPolicyAllows(unpacked.manifest.id, unpacked.manifest.kind);
 
       // Verify Ed25519 manifest signature when requested, when catalog pins manifestPubkeyFingerprint, or when publicKeyPem is provided
       let manifestSignatureVerified = false;
@@ -748,7 +744,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       const effectiveKind = installed?.kind ?? p.kind ?? split.kind;
 
       if (p.tier !== 'untrusted') {
-        assertThirdPartyPolicyAllows(`plugins.trust.set(${p.tier})`, split.bareId, effectiveKind);
+        assertThirdPartyPolicyAllows(split.bareId, effectiveKind);
         if (!installed) {
           throw new Error(`Cannot grant "${p.tier}" trust: bundle "${p.id}" is not installed.`);
         }

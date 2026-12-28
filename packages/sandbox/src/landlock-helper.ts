@@ -134,6 +134,8 @@ syswrite $tell_done, pack 'l', $command;
 my ($listener, $calls, $asker, $request, $elsewhere, $folder_name, $has_worktrees, %untold, %known, %folder_at, %above, %given, %written, @terminals, @opened) = (-1);
 # Told when somebody opens a file that is just being cleared.
 $SIG{IO} = 'IGNORE';
+# Meanwhile the command is given its rights.
+note_there();
 {
   my ($text, $control) = ("\0" x 65536, "\0" x 24);
   my $parts = pack 'P Q', $text, 65536;
@@ -556,6 +558,31 @@ sub is_new {
   my (undef, $second, $part) = split /\./, $_[0];
   return !$second || $second > $began[0] || $second == $began[0] && $part >= $began[1];
 }
+# The folders that lay in the ones to look after when the command began, and haven't changed since: these have rights. One that
+# comes later can be older than the command, as those from the store of another session are.
+my %there;
+sub note_there {
+  for my $path (map { $_->{own} || $_->{in_trees} ? () : $_->{path} } @held) {
+    my $open = syscall($n{openat}, -100, $path, 0x80000 | $n{directory}, 0);
+    next if $open < 0;
+    my ($names, $about, $got) = ("\0" x 65536, "\0" x 256);
+    while (($got = syscall($n{getdents64}, $open, $names, 65536)) > 0) {
+      for (my $at = 0; $at < $got;) {
+        my ($length, $kind) = unpack "x$at x16 S C", $names;
+        # Not every disk says what is a folder.
+        if ($kind == 4 || !$kind) {
+          my $its = "$path/" . unpack 'x' . ($at + 19) . ' Z*', $names;
+          if (syscall($n{statx}, -100, $its, 0x1100, 0x981, $about) == 0) {
+            my ($mode, $number, $second, $part, $changed, $its_part) = unpack 'x28 S x2 Q x40 q L x4 q L', $about;
+            $there{"$number.$second.$part"} = 1 if ($mode & 0170000) == 0040000 && ($changed < $began[0] || $changed == $began[0] && $its_part < $began[1]);
+          }
+        }
+        $at += $length;
+      }
+    }
+    syscall($n{close}, $open);
+  }
+}
 # A folder somewhere in one that is looked after. If it came there after the command had begun, it has no rights of its own,
 # and is looked after as well. $changed is what the command wants to change in it.
 sub adopt {
@@ -569,11 +596,12 @@ sub adopt {
     if (!$f->{new}) {
       my $name = substr $top, $cut + 1;
       if ($f->{never}{$name}) { return $changed && $f->{asks} && $name eq 'modules' ? adopt_module($f, $path, $changed) : undef }
-      my $id = id_of($top) // return;
+      my $id = id_of($top);
+      if (!defined $id) { $is_gone = 1; return }
       return if $given{$id};
       if (!is_own($f, $name, "/proc/self/fd/$f->{open}")) { tell_taken($f, $name, $changed) if $changed; return }
       return adopt_in_trees($f, $path) if $f->{in_trees};
-      return unless $f->{module} || is_new($id);
+      return unless $f->{module} || is_new($id) || !$there{$id};
     }
     look_after(open_exactly($path), { never => {}, unread => $f->{unread} || $f->{own}, new => 1, module => $f->{module} });
     return $folder_at{$path};
@@ -993,6 +1021,18 @@ sub refer {
   push @opened, $open;
   return $open;
 }
+# Whether another thing may be in the place of the one just looked up by now, because a program has replaced it meanwhile. Then
+# the path is looked up once more. $was is what it led to before: a deleted file that is still open leads to itself.
+my $is_gone;
+sub is_replaced {
+  my ($open, $was) = @_;
+  return 0 unless $is_gone;
+  $is_gone = 0;
+  my $is = (id_of($open) // '') . ' ' . (readlink("/proc/self/fd/$open") // '');
+  return 0 if $is eq $$was;
+  $$was = $is;
+  return 1;
+}
 # The folder that something open lies directly in, if it is one to look after and the command may use it, with its name there.
 sub place_of_open {
   my ($open, $changes) = @_;
@@ -1006,7 +1046,7 @@ sub place_of_open {
   # A deleted one has another path than the one it had.
   my $dir = "/proc/self/fd/$f->{open}";
   my $is = id_of($open) // return;
-  return if $is ne (id_of("$dir/$name") // '');
+  if ($is ne (id_of("$dir/$name") // '')) { $is_gone = 1; return }
   return ($f, $name, $dir) if is_own($f, $name, $dir);
   tell_taken($f, $name) if $changes;
   return;
@@ -1022,23 +1062,28 @@ sub open_here {
   if (!defined $path) {
     # As long as nothing has come, only the folders are left.
     return unless $has_new || @terminals || $flags & (3 | $n{directory}) || $text =~ $folder_name || $has_worktrees && $text =~ m{/\.git\z};
-    my $which = refer($folder, $at, $flags, $text) // return;
-    $path = "/proc/self/fd/$which";
-    my @s = stat $path or return;
-    if (-d _) {
-      my $id = "$s[0] $s[1]";
-      return if $flags & 0103;
-      if (defined $above{$id}) { $path = $above{$id} if $above{$id} ne '' }
-      else {
-        my $f = $known{$id} || adopt(readlink($path) // '');
-        return unless $f && ($f->{unread} || $f->{own});
-      }
-    } elsif (-c _) { $path = terminal($which, @s) // return }
-    elsif (!-f _) { return }
-    elsif ($flags & 3 && (readlink($path) // '') =~ $of_process) { my $who = $1; return unless is_its_process($who); $sandbox = above_sandbox_of($who) }
-    elsif (defined(my $copy = settings_at($which, $flags & 3))) { $path = $copy }
-    elsif ($has_worktrees && !($flags & 3) && is_of_worktree(readlink($path) // '')) {}
-    else { return unless () = place_of_open($which, $flags & 3) }
+    my $was = '';
+    while (1) {
+      my $which = refer($folder, $at, $flags, $text) // return;
+      $path = "/proc/self/fd/$which";
+      my @s = stat $path or return;
+      if (-d _) {
+        my $id = "$s[0] $s[1]";
+        return if $flags & 0103;
+        if (defined $above{$id}) { $path = $above{$id} if $above{$id} ne '' }
+        else {
+          my $f = $known{$id} || adopt(readlink($path) // '');
+          if (!$f) { next if is_replaced($which, \$was); return }
+          return unless $f->{unread} || $f->{own};
+        }
+      } elsif (-c _) { $path = terminal($which, @s) // return }
+      elsif (!-f _) { return }
+      elsif ($flags & 3 && (readlink($path) // '') =~ $of_process) { my $who = $1; return unless is_its_process($who); $sandbox = above_sandbox_of($who) }
+      elsif (defined(my $copy = settings_at($which, $flags & 3))) { $path = $copy }
+      elsif ($has_worktrees && !($flags & 3) && is_of_worktree(readlink($path) // '')) {}
+      elsif (!(() = place_of_open($which, $flags & 3))) { next if is_replaced($which, \$was); return }
+      last;
+    }
   }
   my $how = $flags & ~($n{nofollow} | 0100) | 0x80100;
   my $open = defined $sandbox ? open_in_sandbox($sandbox, $path, $how) : syscall($n{openat}, -100, $path, $how, 0);
@@ -1129,11 +1174,15 @@ sub shorten {
   my $text = path_at($at) // return;
   my $path = lock_at(0xffffff9c, $text);
   if (!defined $path) {
-    my $open = refer(0xffffff9c, $at, 0, $text) // return;
-    $path = "/proc/self/fd/$open";
-    stat $path;
-    return unless -f _;
-    $path = settings_at($open, 1) // (place_of_open($open, 1) ? $path : return);
+    my $was = '';
+    while (!defined $path) {
+      my $open = refer(0xffffff9c, $at, 0, $text) // return;
+      my $which = "/proc/self/fd/$open";
+      stat $which;
+      return unless -f _;
+      $path = settings_at($open, 1) // (place_of_open($open, 1) ? $which : undef);
+      return unless defined $path || is_replaced($open, \$was);
+    }
   }
   return syscall($n{truncate}, $path, $length + 0) == 0 ? 0 : $! + 0;
 }
@@ -1144,8 +1193,12 @@ sub start_program {
   my ($folder, $at, $flags) = @_;
   save_settings() if %written;
   return unless $has_new;
-  my $open = refer($folder, $at, $flags & 0x100 ? $n{nofollow} : 0) // return;
-  my ($f, $name, $dir) = place_of_open($open, 1) or return;
+  my ($before, $open, $f, $name, $dir) = ('');
+  while (!$f) {
+    $open = refer($folder, $at, $flags & 0x100 ? $n{nofollow} : 0) // return;
+    ($f, $name, $dir) = place_of_open($open, 1);
+    return unless $f || is_replaced($open, \$before);
+  }
   my $about = about($open) // return;
   my ($links, $mode, $second, $part) = unpack 'x16 L x8 S x66 q L', $about;
   return if ($mode & 0170000) != 0100000 || !($mode & 0111) || $links != 1;

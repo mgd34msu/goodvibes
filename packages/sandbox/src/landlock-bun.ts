@@ -441,6 +441,27 @@ const beginHeld = (f) => {
 const lookWhere = () => { folderAt = new Map([...known.values()].map((f) => [readlink("/proc/self/fd/" + f.open), f])); };
 // Whether something came after the command had begun. Not every disk says when.
 const isNew = ({ second, part }) => second === 0n || second > began[0] || second === began[0] && part >= began[1];
+// The folders that lay in the ones to look after when the command began, and haven't changed since: these have rights. One that
+// comes later can be older than the command, as those from the store of another session are.
+const there = new Set();
+const noteThere = () => {
+  const [names, about] = [Buffer.allocUnsafe(65536), Buffer.alloc(256)];
+  for (const f of held.filter((one) => !one.own && !one.inTrees)) {
+    const open = call("open", f.path, 0x80000 | n.directory);
+    if (open < 0) continue;
+    for (let got; (got = call("getdents64", open, names, names.length)) > 0;) {
+      for (let at = 0; at < got; at += names.readUInt16LE(at + 16)) {
+        // Not every disk says what is a folder.
+        if (names[at + 18] !== 4 && names[at + 18] !== 0) continue;
+        const path = f.path + "/" + names.toString("latin1", at + 19, names.indexOf(0, at + 19));
+        if (!does("statx", -100, path, 0x1100, 0x981, about) || (about.readUInt16LE(28) & 0o170000) !== 0o040000) continue;
+        const its = { second: about.readBigInt64LE(96), part: about.readUInt32LE(104) };
+        if (!isNew(its)) there.add(about.readBigUInt64LE(32) + "." + about.readBigInt64LE(80) + "." + about.readUInt32LE(88));
+      }
+    }
+    call("close", open);
+  }
+};
 // A folder somewhere in one that is looked after. If it came there after the command had begun, it has no rights of its own,
 // and is looked after as well. changed is what the command wants to change in it.
 const adopt = (path, changed) => {
@@ -455,10 +476,11 @@ const adopt = (path, changed) => {
       const name = top.slice(cut + 1);
       if (f.never.has(name)) return changed && f.asks !== undefined && name === "modules" ? adoptModule(f, path, changed) : undefined;
       const its = idOf(top);
-      if (!its || given.has(its.id)) return;
+      if (!its) { isGone = true; return; }
+      if (given.has(its.id)) return;
       if (!isOwn({ f, name, dir: "/proc/self/fd/" + f.open })) { if (changed) tellTaken(f, name, changed); return; }
       if (f.inTrees) return adoptInTrees(f, path);
-      if (!f.module && !isNew(its)) return;
+      if (!f.module && !isNew(its) && there.has(its.id)) return;
     }
     lookAfter(openExactly(path), { never: new Map(), isUnread: f.isUnread || Boolean(f.own), isNew: true, module: f.module });
     return folderAt.get(path);
@@ -846,6 +868,17 @@ const refer = (folder, at, flags, text = textAt(at)) => {
   if (open >= 0) opened.push(open);
   return open;
 };
+// Whether another thing may be in the place of the one just looked up by now, because a program has replaced it meanwhile. Then
+// the path is looked up once more. before says what it led to before: a deleted file that is still open leads to itself.
+let isGone = false;
+const isReplaced = (open, before) => {
+  if (!isGone) return false;
+  isGone = false;
+  const is = (idOf(open)?.id ?? "") + " " + (readlink("/proc/self/fd/" + open) ?? "");
+  if (is === before.is) return false;
+  before.is = is;
+  return true;
+};
 // The folder that something open lies directly in, if it is one to look after and the command may use it, with its name there.
 const placeOfOpen = (open, isChanged) => {
   const real = readlink("/proc/self/fd/" + open) ?? "";
@@ -858,7 +891,8 @@ const placeOfOpen = (open, isChanged) => {
   // A deleted one has another path than the one it had.
   const found = { f, name, dir: "/proc/self/fd/" + f.open };
   const id = idOf(open)?.id;
-  if (id === undefined || idOf(found.dir + "/" + name)?.id !== id) return null;
+  if (id === undefined) return null;
+  if (idOf(found.dir + "/" + name)?.id !== id) { isGone = true; return null; }
   if (isOwn(found)) return found;
   if (isChanged) tellTaken(f, name);
   return null;
@@ -867,7 +901,7 @@ const placeOfOpen = (open, isChanged) => {
 // What the command has made there has no rights of its own, and neither has what another one has made since it began. And
 // Landlock can only let a folder be listed together with all that lies in it. So one that holds something closed is opened
 // here, and also the ones above it: Bun wants to see all of them.
-const openHere = (id, folder, at, flags) => {
+const openHere = (id, folder, at, flags, before = {}) => {
   const text = textAt(at);
   const lock = text && lockAt(folder, text);
   // As long as nothing has come, only the folders are left.
@@ -883,6 +917,7 @@ const openHere = (id, folder, at, flags) => {
     if (flags & 0o103) return;
     const which = folderKey(s);
     const f = folders.has(which) ? { isUnread: true } : known.get(which) ?? adopt(readlink(path));
+    if (!f && isReplaced(open, before)) return openHere(id, folder, at, flags, before);
     if (!f?.isUnread && !f?.own) return;
     path = folders.get(which) || path;
   } else if (s.device) {
@@ -893,7 +928,9 @@ const openHere = (id, folder, at, flags) => {
     sandbox = aboveSandboxOf(whose);
   } else if (!lock) {
     const copy = s.isFile ? settingsAt(open, flags & 3) : null;
-    if (!copy && (!s.isFile || !(hasWorktrees && !(flags & 3) && isOfWorktree(readlink(path) ?? "")) && !placeOfOpen(open, Boolean(flags & 3)))) return;
+    if (!copy && (!s.isFile || !(hasWorktrees && !(flags & 3) && isOfWorktree(readlink(path) ?? "")) && !placeOfOpen(open, Boolean(flags & 3)))) {
+      return s.isFile && isReplaced(open, before) ? openHere(id, folder, at, flags, before) : undefined;
+    }
     path = copy ?? path;
   }
   const how = flags & ~(n.nofollow | 0o100) | 0x80100;
@@ -968,11 +1005,11 @@ const createFile = (id, folder, at, flags, mode) => {
 const shorten = (at, length) => {
   const text = textAt(at);
   let path = text && lockAt(0xffffff9cn, text);
-  if (!path) {
+  for (const before = {}; !path;) {
     const open = refer(0xffffff9cn, at, 0, text);
     if (open < 0 || !stat("/proc/self/fd/" + open)?.isFile) return;
     path = settingsAt(open, true) ?? (placeOfOpen(open, true) ? "/proc/self/fd/" + open : null);
-    if (!path) return;
+    if (!path && !isReplaced(open, before)) return;
   }
   return does("truncate", path, length) ? 0 : error;
 };
@@ -982,9 +1019,14 @@ const shorten = (at, length) => {
 const startProgram = (folder, at, flags) => {
   if (writtenTo.size) saveSettings();
   if (!hasNew) return;
-  const which = refer(folder, at, flags & 0x100 ? n.nofollow : 0);
-  const { f, name, dir } = (which < 0 ? null : placeOfOpen(which, true)) ?? {};
-  const about = f ? aboutOpen(which) : null;
+  let [which, found] = [-1, null];
+  for (const before = {}; !found;) {
+    which = refer(folder, at, flags & 0x100 ? n.nofollow : 0);
+    found = which < 0 ? null : placeOfOpen(which, true);
+    if (!found && (which < 0 || !isReplaced(which, before))) return;
+  }
+  const { f, name, dir } = found;
+  const about = aboutOpen(which);
   if (!about) return;
   const mode = about.readUInt16LE(28);
   if ((mode & 0o170000) !== 0o100000 || !(mode & 0o111) || about.readUInt32LE(16) !== 1) return;
@@ -1242,6 +1284,8 @@ const sameOpen = (number) => {
   return open;
 };
 
+// Meanwhile the command is given its rights.
+noteThere();
 {
   const [control, text] = [Buffer.alloc(24), Buffer.alloc(65536)];
   const got = call("recvmsg", said, messageWith(text, control), 0x40000000);

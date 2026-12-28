@@ -13,6 +13,7 @@ import { hidePasswordsInList } from './lists.ts';
 import { headerReferenceEnd, isEmptyContent } from './references.ts';
 import { readSentence } from './sentences.ts';
 import { ShellCode } from './shell-code.ts';
+import { collectShellSpans, collectShellSpansInLines, endBeforeCode } from './shell-passwords.ts';
 import { applySpans, mergeSpanIntervals, mergeSpans, overlapsMergedIntervals, type Interval, type RedactionSpan } from './spans.ts';
 import { collectStatementSpans } from './statements.ts';
 import { TextCleaner } from './text-cleaner.ts';
@@ -380,6 +381,7 @@ function findSecretSpans(text: string, secretValues: readonly string[], reading:
       collectStatementSpans(scan, out);
     });
     collectCommandSpans(scan, patternSpans, code);
+    if (reading !== 'command') collectShellSpansInLines(text, patternSpans);
   }
 
   // 6. Inline payment card security codes (CVV/CVC/CSC/security code)
@@ -388,7 +390,11 @@ function findSecretSpans(text: string, secretValues: readonly string[], reading:
   // 7. Luhn + IIN payment cards
   collectPaymentCardSpans(text, patternSpans);
 
-  return mergeSpans(text, [...exactSpans, ...patternSpans]);
+  if (reading !== 'command') return mergeSpans(text, [...exactSpans, ...patternSpans]);
+  const inWords: RedactionSpan[] = [];
+  const running = collectShellSpans(text, inWords);
+  const upToCode = patternSpans.flatMap((span) => endSpanAt(text, span, endBeforeCode(running, span.start, span.end)) ?? []);
+  return mergeSpans(text, [...exactSpans, ...upToCode, ...inWords]);
 }
 
 /** The part of a span in front of `end`, or nothing when only quotes are left. */

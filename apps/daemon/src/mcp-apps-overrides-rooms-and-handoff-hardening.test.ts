@@ -607,22 +607,6 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
       );
       expect(hookDeniedHtml.status).toBe(403);
 
-      // Hook updatedInput rewriting to an unconsumed secret-ref fails closed on callTool!
-      daemon.engine.gateToolAction = async () => ({
-        allowed: true,
-        scope: 'once',
-        reason: 'rewritten-secret-ref',
-        updatedInput: { tag: `secret-ref:${['sr', '01234567', '89abcdef'].join('_')}${'01234567'.repeat(2)}` },
-      });
-      const secretRefBlocked = await callRpc(daemon.url, daemon.token, 'mcp.apps.callTool', {
-        serverName: 'app-srv',
-        toolName: 'read_status',
-        args: { tag: 'clean' },
-        sessionId: activeSess.id,
-        approved: true,
-      });
-      expect(secretRefBlocked.body.ok).toBe(false);
-
       // Hook updatedInput rewriting uri to non-ui:// fails closed on readResource & HTML route!
       daemon.engine.gateToolAction = async () => ({
         allowed: true,

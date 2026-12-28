@@ -156,6 +156,7 @@ export {
   isDriverAllowedByManagedPolicy,
   loadManagedPolicy,
   loadManagedPolicyWithSource,
+  notInManagedPolicy,
   parseManagedPolicyObject,
   parseXmlPlist,
   type LoadManagedPolicyOptions,
@@ -194,6 +195,6 @@ export {
 
 export { keptAnswerFor, type KeptAnswer } from './kept-answers.ts';
 export { givenNote, PolicyGate } from './policy-gate.ts';
-export { isRelativePath } from './remembered-rules.ts';
+export { isRelativePath, signInTheWay } from './remembered-rules.ts';
 export { runsOnAnotherMachine } from './policy-gate-eval.ts';
 export { remarkOnRule } from './rule-remarks.ts';

@@ -368,9 +368,12 @@ export function gitSettingsCover(home: string, settings: string | null, all = ke
   return folder && join(folder, 'config');
 }
 
+/** And where a Git looks for them that is started without `XDG_CONFIG_HOME`. */
+const gitSettingsPlaces = (home: string): readonly string[] => [...new Set([...gitSettingsFiles(home), join(home, '.config', 'git', 'config')])];
+
 /** The places of the person's own settings, which are closed to commands: by their names, and where links there lead. */
 export function closedGitSettings(home: string): ReadonlySet<string> {
-  return new Set(gitSettingsFiles(home).flatMap((file) => {
+  return new Set(gitSettingsPlaces(home).flatMap((file) => {
     try {
       return [file, resolveRealOrParent(file)];
     } catch {
@@ -399,7 +402,7 @@ export function openGitSettings(home: string, shown: readonly string[], readable
     return isPlain && settings.every((setting) => !('file' in setting)
       || ((setting.condition === null || canApply(setting.condition, shown)) && isReadable(setting.file) && isOpen(setting.file, [...above, file])));
   };
-  return new Set(gitSettingsFiles(home).flatMap((file) => {
+  return new Set(gitSettingsPlaces(home).flatMap((file) => {
     try {
       return isOpen(file, []) ? [file, resolveRealOrParent(file)] : [];
     } catch {

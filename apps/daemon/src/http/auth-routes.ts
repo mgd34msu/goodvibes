@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
+import { notInManagedPolicy } from '@goodvibes/policy';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
 import {
   hasRelayedHeader,
@@ -445,7 +446,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
       return withCors(Response.json({
         ok: false,
         code: 'MANAGED_POLICY_DENIED',
-        message: `Managed policy (${managedPolicy.organization}) prohibits remote access pairing.`,
+        message: notInManagedPolicy(managedPolicy, 'remote access'),
       }, { status: 403 }));
     }
     if (!live.remoteAccessService) {

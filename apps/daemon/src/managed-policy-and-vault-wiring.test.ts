@@ -141,7 +141,7 @@ describe('ManagedPolicy fail-closed wiring, containment propagation, and 1Passwo
           writeDiscoveryFile: false,
           managedPolicy: policy,
         }),
-      ).rejects.toThrow(/prohibits remote access.*non-loopback/i);
+      ).rejects.toThrow('The managed policy of this computer (Acme Lockdown) does not allow remote access.');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -333,14 +333,14 @@ describe('ManagedPolicy fail-closed wiring, containment propagation, and 1Passwo
         enabled: true,
       });
       expect(browserEnable.ok).toBe(false);
-      expect(browserEnable.message ?? '').toMatch(/prohibits local browser/i);
+      expect(browserEnable.message ?? '').toMatch(/does not allow the agent to use a browser/);
 
       const browserSetting = await callRpc(daemon.url, daemon.token, 'settings.set', {
         key: 'modules.enabled',
         value: ['mod-browser'],
       });
       expect(browserSetting.ok).toBe(false);
-      expect(browserSetting.message ?? '').toMatch(/prohibits local browser/i);
+      expect(browserSetting.message ?? '').toMatch(/does not allow the agent to use a browser/);
 
       // 5. allowRemoteAccess: false blocks mod-remote-access, remote.relayEnabled, and /api/pair/redeem
       const remoteEnable = await callRpc(daemon.url, daemon.token, 'modules.setEnabled', {
@@ -348,14 +348,14 @@ describe('ManagedPolicy fail-closed wiring, containment propagation, and 1Passwo
         enabled: true,
       });
       expect(remoteEnable.ok).toBe(false);
-      expect(remoteEnable.message ?? '').toMatch(/prohibits remote access/i);
+      expect(remoteEnable.message ?? '').toMatch(/does not allow remote access\./);
 
       const relaySetting = await callRpc(daemon.url, daemon.token, 'settings.set', {
         key: 'remote.relayEnabled',
         value: true,
       });
       expect(relaySetting.ok).toBe(false);
-      expect(relaySetting.message ?? '').toMatch(/prohibits remote access/i);
+      expect(relaySetting.message ?? '').toMatch(/does not allow remote access\./);
 
       const pairResp = await fetch(`${daemon.url}/api/pair/redeem`, {
         method: 'POST',
@@ -373,7 +373,7 @@ describe('ManagedPolicy fail-closed wiring, containment propagation, and 1Passwo
         enabled: true,
       });
       expect(pluginEnable.ok).toBe(false);
-      expect(pluginEnable.message ?? '').toMatch(/prohibits third-party plugins/i);
+      expect(pluginEnable.message ?? '').toMatch(/does not allow any plugins\./);
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });

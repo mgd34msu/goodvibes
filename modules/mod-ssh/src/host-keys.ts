@@ -4,6 +4,7 @@
  */
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
+import { networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
 import { ipAddressOf } from '@goodvibes/contracts/ssh-names';
 import type { SshHostKey, SshKey } from '@goodvibes/contracts/ssh-runs';
@@ -26,9 +27,19 @@ function assertNotRevoked(host: string, key: string, known: readonly KnownKey[])
   if (revoked) throw new Error(`${host} shows the key ${revoked.kind} ${revoked.fingerprint}, which is marked as revoked in ${revoked.file}, line ${revoked.line}. Nothing runs there while it has this key.`);
 }
 
+/** An address with the name of its network card, as ssh writes it, where it is given with the number of that card: fe80::1%2. */
+function withCardNamed(address: string): string {
+  const [, before, number] = /^(fe[89ab][\da-f]:.*%)(\d+)$/i.exec(address) ?? [];
+  if (before === undefined) return address;
+  const cards = networkInterfaces();
+  if (Object.hasOwn(cards, number ?? '')) return address;
+  const [name] = Object.entries(cards).find(([, all]) => all?.some((one) => one.family === 'IPv6' && one.scopeid === Number(number))) ?? [];
+  return name === undefined ? address : `${before}${name}`;
+}
+
 /** The name under which ssh keeps the key of a host. */
 export function nameInSsh(host: string, port: number): string {
-  const name = (ipAddressOf(host) ?? host).toLowerCase();
+  const name = withCardNamed(ipAddressOf(host) ?? host).toLowerCase();
   return port === 22 ? name : `[${name}]:${port}`;
 }
 

@@ -10,7 +10,7 @@ import { findClosedRepository, findIgnoredNow, findLeftOut, isReadable, makeRead
 import { hashSizeOf, NO_OWN_BYTES, storeAsTheyAre, storeOwnBytes, tryDisk, type OwnBytes, type Worktree } from './exact-files.ts';
 import { folderOf, isSafeName, listAllGit, listGit, look, nameText, placeOf, readGit, textName } from './file-names.ts';
 import { readFileSettings } from './file-settings.ts';
-import { closedNamesIn } from './git-runs.ts';
+import { closedNamesIn, missingClosedNamesIn } from './git-runs.ts';
 import { discoverRepoLayout, sharedGitFolder } from './hardening.ts';
 import { indexEntries, type HashSize } from './index-file.ts';
 import { execHardenedGit as git, pickContainment, readHeadCommit, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
@@ -164,8 +164,9 @@ export async function addAllFiles(
       },
     ));
   const closed = [...closedToCommands];
+  const missing = missingClosedNamesIn(top, c);
   const addOpen = async (names: readonly string[], known?: ReadonlyMap<string, string>): ReturnType<typeof git> => {
-    const result = await addWithout([...names, ...closed], known);
+    const result = await addWithout([...names, ...closed, ...missing], known);
     const folder = await findClosedRepository(top, result, c);
     // Git LFS can be set up and not installed, for example.
     const filter = options.exactFiles && !result.ok ? failedFilterIn(result.stderr) : undefined;

@@ -46,6 +46,8 @@ export interface ForGit {
   readonly pipes?: readonly string[] | undefined;
   /** Links that it goes through to something it is shown. */
   readonly links?: readonly string[] | undefined;
+  /** It makes no files in the project. So nothing stands where a closed file is missing, which Git would take for a new one. */
+  readonly makesNoFiles?: boolean | undefined;
 }
 
 export interface BoxedGit {

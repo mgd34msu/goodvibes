@@ -159,6 +159,16 @@ export function closedNamesIn(top: string): readonly string[] {
 }
 
 /**
+ * Closed files that this project does not have. Where other programs run with Git in the sandbox of commands, something
+ * stands in their place so that none of them makes one, and Git takes that for a new file.
+ */
+export function missingClosedNamesIn(top: string, options: VcsContainmentOptions): readonly string[] {
+  if (!isGitContained(options)) return [];
+  return closedPlaces().filter((place) => place !== top && isPathAtOrInside(place, top) && !look(place))
+    .map((place) => textName(relative(top, place)));
+}
+
+/**
  * What keeps a run of Git where it belongs.
  * - `policy`: the sandbox of the commands, and all that Git starts is in there as well.
  * - `commands`: the same sandbox, but filters and hooks run as they do without one, or in one of their own.

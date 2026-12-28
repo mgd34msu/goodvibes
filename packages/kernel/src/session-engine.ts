@@ -2178,6 +2178,7 @@ export class SessionEngine {
     const keep = keptAnswerFor(policyReq, {
       fixedRule: hookRequestedAsk || decision.reachesProduct === true || (decision.decidedBy === 'rule' && decision.hardBoundary === true),
       deletes: decision.deletes ?? [],
+      needsUser: this.policy.needsUser(policyReq),
     }, this.policy.hostOf(policyReq));
     const hasTaintFindings = Boolean(decision.taintFindings && decision.taintFindings.length > 0);
     const concreteOutgoingFields = (() => {

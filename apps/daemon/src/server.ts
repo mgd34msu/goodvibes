@@ -648,6 +648,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         revoke: (id) => sink.revokePermissionRule(id),
       },
       hostOf: (toolName, input) => tools.get(toolName)?.hostOf?.(input),
+      needsUser: (toolName, input) => tools.get(toolName)?.needsUser?.(input) === true,
     });
     for (const entry of savedNeverRun) {
       try {

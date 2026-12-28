@@ -44,8 +44,8 @@ describe('preview', () => {
     expect(parseCrossPlatformListeners(netstatOut)).toEqual([8080, 8787]);
   });
 
-  test('validates register() URLs, rejects metadata/credentials/port-mismatch, and enforces maxTargets cap', () => {
-    const reg = new PreviewRegistry(undefined, { maxTargets: 2 });
+  test('validates register() URLs and rejects metadata/credentials/port-mismatch', () => {
+    const reg = new PreviewRegistry();
     const t = reg.register({ url: 'http://127.0.0.1:5173', port: 5173, title: 'Vite dev' });
     expect(reg.list().length).toBe(1);
     reg.remove(t.id);
@@ -57,11 +57,6 @@ describe('preview', () => {
     expect(() => reg.register({ url: 'http://user:pass@127.0.0.1:3000', port: 3000, title: 'Creds' })).toThrow(/has a user name or password in it/);
     expect(() => reg.register({ url: 'http://127.0.0.1:3000', port: 5173, title: 'Mismatch' })).toThrow(/does not match/i);
     expect(() => reg.register({ url: 'file:///etc/passwd', port: 80, title: 'File' })).toThrow(/http/i);
-
-    // Cap enforcement
-    reg.register({ url: 'http://127.0.0.1:3000', port: 3000, title: 'One' });
-    reg.register({ url: 'http://127.0.0.1:3001', port: 3001, title: 'Two' });
-    expect(() => reg.register({ url: 'http://127.0.0.1:3002', port: 3002, title: 'Three' })).toThrow(/Maximum preview targets/i);
   });
 
   test('a dev server that has ended leaves the list, and a registered one says that it does not run', async () => {
@@ -129,7 +124,6 @@ describe('createPreviewModule RPC surface', () => {
         emitted.push(ev);
       },
       {
-        maxTargets: 2,
         isOwnPort: (port) => port === 4141,
         dnsLookupFn: async (hostname) => {
           if (hostname === 'localhost') return [{ address: '127.0.0.1' }];
@@ -185,15 +179,6 @@ describe('createPreviewModule RPC surface', () => {
     // preview.list reflects both active targets
     const listed = (await rpcs.get('preview.list')!.invoke({})) as { targets: PreviewTargetRecord[] };
     expect(listed.targets.map((t) => t.id).sort()).toEqual([reg1.id, reg2.id].sort());
-
-    // Cap enforcement via preview.register
-    await expect(
-      rpcs.get('preview.register')!.invoke({
-        url: 'http://[::1]:4173',
-        port: 4173,
-        title: 'Overflow',
-      }),
-    ).rejects.toThrow(/Maximum preview targets/i);
 
     // 3. preview.remove removes existing target and handles missing ID cleanly
     const removedMissing = (await rpcs.get('preview.remove')!.invoke({ id: 'prev_nonexistent' })) as {

@@ -122,6 +122,8 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
         <RemoteAccess
           {...part}
           changes={state.listChanges?.devices}
+          passkeyChanges={state.listChanges?.passkeys}
+          relayChanges={state.listChanges?.relay}
           addressChanges={state.listChanges?.allowedOrigins}
           accessKeyChanges={state.listChanges?.accessKeys}
           savedKeyChanges={state.listChanges?.savedKeys}
@@ -132,6 +134,7 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
         <PhoneNodeView
           {...part}
           changes={state.listChanges?.devices}
+          passkeyChanges={state.listChanges?.passkeys}
           executor={phoneExecutor}
           isPrimaryHost={connections.activeEnvironmentId === undefined || connections.activeEnvironmentId === 'default'}
         />

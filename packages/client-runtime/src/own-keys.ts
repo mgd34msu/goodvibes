@@ -62,9 +62,10 @@ export async function letMakePasskey(call: ProgramRpcCall, { id, name, scopes }:
   return `"${name}" can make a passkey within the next half hour. Open GoodVibes on it, and there Places, ${scopes.includes('admin') ? 'Remote Access' : 'Phone'}.`;
 }
 
-export async function removePasskey(call: ProgramRpcCall, { credentialId, label }: Passkey): Promise<string> {
-  await call('stepup.credentials.remove', { credentialId });
-  return `The passkey "${label}" is removed.`;
+/** `wasThere` is false when it was removed already, in another window. */
+export async function removePasskey(call: ProgramRpcCall, { credentialId, label }: Passkey): Promise<{ readonly said: string; readonly wasThere: boolean }> {
+  const { removed } = await call('stepup.credentials.remove', { credentialId }) as { readonly removed: boolean };
+  return { said: `The passkey "${label}" is removed.`, wasThere: removed };
 }
 
 export async function readAccessKeys(call: ProgramRpcCall): Promise<readonly AccessKey[]> {

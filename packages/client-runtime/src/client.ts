@@ -36,7 +36,7 @@ import {
 } from './client-transport.ts';
 import { DeviceRemovedError, removalSaidIn } from './device-removed.ts';
 import { LateFiles } from './late-files.ts';
-import { asNotConnected, NotReachedError } from './not-reached.ts';
+import { asNotConnected, NotReachedError, STOPPED_LOADING } from './not-reached.ts';
 import {
   loadRelayTunnel,
   relayDialer,
@@ -852,9 +852,10 @@ export class GoodVibesClient {
     return this.waitingCalls.get(callId)?.stop();
   }
 
-  /** The same for several calls that are shown as one. */
+  /** The same for several calls that are shown as one. It is said of one that does more than load, when there is one. */
   stopCalls(callIds: readonly string[]): string | undefined {
-    return callIds.map((callId) => this.stopCall(callId)).find((said) => said !== undefined);
+    const said = callIds.flatMap((callId) => this.stopCall(callId) ?? []);
+    return said.find((text) => text !== STOPPED_LOADING) ?? said[0];
   }
 
   private async callUntilAnswered<TResult>(

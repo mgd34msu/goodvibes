@@ -1,6 +1,6 @@
 /** Follows the programs that run without a sandbox on macOS, in a thread. */
 import { existsSync } from 'node:fs';
-import { endThread, startThread } from './busy-threads.ts';
+import { endThread, keepGoingFor, startThread } from './busy-threads.ts';
 import type { ForkAnswer, ForkMessage } from './fork-worker-entry.ts';
 import { begin, BEGUN, SENT, wake } from './mac-forks.ts';
 import { numbersOnMac } from './mac-processes.ts';
@@ -28,10 +28,10 @@ class ForkThread {
   constructor(onFailure: () => void) {
     this.worker = startThread(workerFile());
     // Only an answer is worth waiting for before the program ends.
-    this.worker.unref();
+    keepGoingFor(this.worker, false);
     this.worker.onmessage = ({ data }: MessageEvent<ForkAnswer>) => {
       this.asked.shift()?.(data);
-      if (this.asked.length === 0) this.worker.unref();
+      if (this.asked.length === 0) keepGoingFor(this.worker, false);
     };
     this.worker.onerror = ({ message }) => {
       onFailure();
@@ -77,7 +77,7 @@ class ForkThread {
     if (!ids.some((id) => this.programs.has(id))) return [];
     const { promise, resolve } = Promise.withResolvers<ForkAnswer>();
     this.asked.push(resolve);
-    this.worker.ref();
+    keepGoingFor(this.worker, true);
     this.send({ kind: 'running', ending: areEnding ? ids : [] });
     return promise;
   }

@@ -351,7 +351,7 @@ function ItemRow({ item: { name, title, state, url }, onReview }: { readonly ite
     <div className="gv-row-between">
       <button type="button" className="gv-nav-item" style={{ whiteSpace: 'normal', minWidth: 0 }} onClick={() => void openExternalUrl(url)}>
         <span style={{ overflowWrap: 'anywhere' }}>{name} {title}</span>
-        <span className="gv-pill" style={{ flex: 'none' }}>{state}</span>
+        <span className="gv-pill">{state}</span>
       </button>
       {onReview && <button type="button" className="gv-btn" style={{ flex: 'none' }} aria-label={`Review ${name}`} onClick={onReview}>Review</button>}
     </div>

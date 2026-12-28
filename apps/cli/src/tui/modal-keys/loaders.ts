@@ -444,7 +444,7 @@ async function readResourceInspector(
       const project = projectFolder(tui);
       // Files come and go without a word. When this fails, so does the list, and that one says why.
       await callAutoEnableRpc(tui, 'mod-skills', 'skills.discover', { projectRoot: project }).catch(() => {});
-      const res = await callAutoEnableRpc<{
+      interface SkillList {
         skills?: Array<{
           id: string;
           project?: string;
@@ -455,7 +455,8 @@ async function readResourceInspector(
           problem?: string;
         }>;
         leftOut?: ReadonlyArray<{ path: string; why: string }>;
-      }>(tui, 'mod-skills', 'skills.list', { project }).catch(otherwise({ skills: [] }));
+      }
+      const res = await callAutoEnableRpc<SkillList>(tui, 'mod-skills', 'skills.list', { project }).catch(otherwise<SkillList>({ skills: [] }));
       const list = Array.isArray(res?.skills) ? res.skills : [];
       const notUsed = (res?.leftOut ?? []).map(({ path, why }): ResourceInspectorItem => ({
         id: `not-used:${path}`,

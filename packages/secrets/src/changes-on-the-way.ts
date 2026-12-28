@@ -8,14 +8,16 @@ export type ChangedEntries<Entry> = ReadonlyMap<string, Entry | undefined>;
 /** Saves what belongs to the changes, and calls `put` in between, which puts them into the file. */
 export type Together = (put: () => void) => void;
 
+type Settling = ReturnType<typeof Promise.withResolvers<void>>;
+
 export interface ChangeOnTheWay<Entry> {
   readonly entries: ChangedEntries<Entry>;
   /** With it nobody is answered with the changes before they are in the file, and they get into it by themselves. */
   readonly together?: Together | undefined;
   /** Whether they got into the file. */
-  readonly placed: PromiseWithResolvers<void>;
+  readonly placed: Settling;
   /** The same, once a power cut can't undo it any more. */
-  readonly kept: PromiseWithResolvers<void>;
+  readonly kept: Settling;
 }
 
 interface Follower {

@@ -1,9 +1,19 @@
+import type { ChangingList } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
 import { isValidWildcardOriginPattern } from './ws-auth-cache.ts';
 
 export const TUNNEL_HOSTNAME_SETTING = 'remote.cloudflareHostname';
 /** The addresses of the person's own web server that passes GoodVibes on. */
 export const ALLOWED_ORIGINS_SETTING = 'remote.allowedOrigins';
+
+/** The settings of Remote Access that the open screens show together with a list, and are told of like a change of it. */
+export const LISTS_OF_SETTINGS: ReadonlyMap<string, ChangingList> = new Map<string, ChangingList>([
+  [ALLOWED_ORIGINS_SETTING, 'allowedOrigins'],
+  ['remote.stepUpScope', 'passkeys'],
+  ['remote.requireStepUpForMutations', 'passkeys'],
+  ['remote.relayEnabled', 'relay'],
+  ['remote.relayUrl', 'relay'],
+]);
 
 type Settings = Pick<EventSink, 'getSetting'>;
 

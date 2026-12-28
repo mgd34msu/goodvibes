@@ -91,6 +91,14 @@ export function useKeptPlace(name: string, now: () => unknown): void {
 /** What was open under `name` on the page before this one. */
 export const placeBefore = <T>(name: string): T | undefined => wasOpen.get(name) as T | undefined;
 
+const CHAT_KEY = 'gv_page_chat';
+/** The chat this window was at last. Of a page that a person loads again it is all that is kept of what was open. */
+export const chatBefore = (): string | undefined => safeGetSessionStorage(CHAT_KEY) ?? undefined;
+export function keepChat(id: string | undefined): void {
+  if (id === undefined) safeRemoveSessionStorage(CHAT_KEY);
+  else safeSetSessionStorage(CHAT_KEY, id);
+}
+
 /** As `useState` of React, for what is open on the page: the new page begins with it when this one is loaded again. */
 export function usePlaceState<T>(name: string, initial: T | (() => T)): [T, Dispatch<SetStateAction<T>>] {
   const [value, setValue] = useState<T>(() => placeBefore<T>(name) ?? (initial instanceof Function ? initial() : initial));
@@ -123,6 +131,7 @@ export function keepPage(): boolean | Promise<boolean> {
 /** After signing out, or for another computer: nothing of the page before comes back any more. */
 export function forgetPlace(): void {
   wasOpen.clear();
+  keepChat(undefined);
   void writePlace('');
   for (const one of storedIn(leftFor(''))) void shareText(leftFor(one), '');
   keeper.forget();
@@ -130,6 +139,7 @@ export function forgetPlace(): void {
 
 /** The page can't be drawn, perhaps because of what was open on it. The next one begins without that. */
 export function forgetOpen(): void {
+  keepChat(undefined);
   const kept = read();
   if (kept) void writePlace(JSON.stringify({ filled: kept['filled'], refused: kept['refused'] }));
 }

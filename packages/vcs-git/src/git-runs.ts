@@ -10,21 +10,22 @@ import { unrefTimer } from '@goodvibes/contracts';
 import {
   afterAskingGit, assertSafeWorkspaceDir, boxGit, buildSanitizedEnv, canGitWriteInSandbox, endGit, forgetGitSettings, gitFoldersToShow, gitSettings, hasGitBox, hasOsContainmentBackend,
   isGitDir, isInWorkFolder, isOwnPlace, isPathAtOrInside, isSystemGitSettingsBroken, isV4GoodVibesWorktreePath, JOINING, keepGitSettings, leadsElsewhere, makeWorkFolder, matchesForbiddenSystemPath,
-  openGitServers, planGitFilters, PrivateFolder, readStreamBounded, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit,
+  openGitServers, planGitFilters, PrivateFolder, readStreamBounded, removeTreeSync, runContained, spawnContainedProcess, thatStays, type ForGit, type ForLfs,
   type GitFilterPlan, type GitServers, type GitSettings, untilSandboxIsKnown, usesFilters,
 } from '@goodvibes/sandbox';
 import { closedPlaces, isClosed, isOpenToChanges } from './closed-places.ts';
 import { look, takeIndex, textName, type TakenIndex } from './file-names.ts';
 import {
-  buildHardenedGitArgs, buildHardenedGitEnv, commandIn, follow, GitHardeningError, leavesSubmodules, valuesFor, waysOfPerson, withoutOwnSignIns, withOwnSignIns,
+  buildHardenedGitArgs, buildHardenedGitEnv, commandIn, follow, GitHardeningError, leavesSubmodules, readHashSize, valuesFor, waysOfPerson, withoutOwnSignIns, withOwnSignIns,
   type DiscoveredRepoLayout, type PartialRepository, type RepositoryFilters,
 } from './hardening.ts';
 import { unquoteGitName } from './hunk-patch.ts';
 import type { GitExecOptions, VcsContainmentOptions } from './index.ts';
 import { clearLeftovers, clearUnfinishedContents } from './leftovers.ts';
 import { contentsFor, explainMissing, handOn, lacksContents, needsContents, whyNotFetched, type HandedOn } from './missing-contents.ts';
-import { settingsOutside } from './settings-outside.ts';
+import { addressesForLfs, settingsOutside } from './settings-outside.ts';
 import { explainFilters, explainSignIn, explainSsh, isOverSsh, personFor, signInFor } from './sign-in.ts';
+import { readHead } from './submodule-commits.ts';
 
 export interface GitExecResult {
   readonly ok: boolean;
@@ -288,6 +289,14 @@ function sharedWith({ gitDir, commonDir = gitDir }: DiscoveredRepoLayout, elsewh
   return { folders: [...elsewhere.map(({ real }) => real), ...realPathsThere(others).filter((path) => !isClosed(path))], links: [...links] };
 }
 
+const forLfs = (layout: DiscoveredRepoLayout, settings: GitSettings, elsewhere: readonly Elsewhere[]): ForLfs => ({
+  settings,
+  shared: () => sharedWith(layout, elsewhere),
+  addresses: () => addressesForLfs(layout),
+  headCommit: () => (layout.gitDir === undefined ? undefined : readHead(layout.gitDir, readHashSize(layout.gitDir, layout.commonDir))),
+  closed: closedPlaces,
+});
+
 /** What Git writes to for nearly every change. */
 const FOR_CHANGES = ['objects', 'refs', 'reftable', 'logs'];
 
@@ -444,7 +453,7 @@ async function runGitOnce(
       relay: {
         own: settings.filters ?? undefined, hooks: hookRun?.folder, mergePrograms: settings.mergePrograms,
         // No command works in a folder of the system, so none has put a link there, and there is no sandbox for it either.
-        ...(matchesForbiddenSystemPath(repository.layout.worktreeRoot ?? safeCwd) ? {} : { forLfs: { settings, shared: () => sharedWith(repository.layout, elsewhere) } }),
+        ...(matchesForbiddenSystemPath(repository.layout.worktreeRoot ?? safeCwd) ? {} : { forLfs: forLfs(repository.layout, settings, elsewhere) }),
       },
     } : {}),
     settingsOutside: () => settingsOutside(repository.layout, (settings ?? gitSettings()).lfsStorage),

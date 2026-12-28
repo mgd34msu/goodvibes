@@ -173,6 +173,9 @@ function findSystemFolders(): readonly string[] {
   return (systemFolders = [...new Set([...there, ...more])]);
 }
 
+/** What is in sight there without being given. */
+export const shownInEveryBox = (): readonly string[] => findSystemFolders();
+
 type Launcher = (argv: readonly string[], cwd: string, reach: GitReach) => Omit<BoxedGit, 'env'>;
 
 const throughLandlock = (start: (rules: readonly Rule[]) => readonly string[], known: readonly string[]): Launcher => (argv, _cwd, { reads, writes, ownReads = [], ownWrites = [], pipes = [], seesAll = false }) => {

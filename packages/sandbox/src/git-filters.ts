@@ -78,9 +78,8 @@ export interface GitFilterInput {
 }
 
 /** For Git LFS, when it is a filter of the person or of the computer: see `LfsSandbox`. */
-export interface ForLfs {
+export interface ForLfs extends Pick<LfsPlaces, 'shared' | 'addresses' | 'headCommit' | 'closed'> {
   readonly settings: Pick<GitSettings, 'lfsFilters' | 'withoutPrograms' | 'folders' | 'lfsStorage'>;
-  readonly shared: LfsPlaces['shared'];
 }
 
 export interface GitFilterPlan {
@@ -241,6 +240,8 @@ interface FilterProgram {
   /** The command with the place of its program written out, for the sandbox shows the program only there. */
   readonly command: string;
   readonly shown: readonly string[];
+  /** Where the program was found, which can be a link to it. */
+  readonly found?: string | undefined;
   /** The program was named and is nowhere on this computer. */
   readonly missing?: string | undefined;
 }
@@ -266,14 +267,14 @@ function locateProgram(command: string, path: string | undefined): FilterProgram
   if (word.includes('/') && !isAbsolute(word)) return { command, shown: [] };
   const program = isAbsolute(word) ? (existsSync(word) ? word : null) : find(word);
   if (!program) return { command, shown: [], missing: word };
-  if (/^\/(?:usr|bin|sbin|opt|nix\/store)\//.test(program)) return { command, shown: [] };
+  if (/^\/(?:usr|bin|sbin|opt|nix\/store)\//.test(program)) return { command, shown: [], found: program };
   const real = realpathSync(program);
-  if (!isProgramFile(real)) return { command, shown: [] };
+  if (!isProgramFile(real)) return { command, shown: [], found: program };
   for (const candidate of [program, real]) {
     const environment = pythonEnvironment(candidate);
-    if (environment) return { command: `${quote(candidate)}${rest}`, shown: [environment] };
+    if (environment) return { command: `${quote(candidate)}${rest}`, shown: [environment], found: program };
   }
-  return { command: `${quote(real)}${rest}`, shown: [real] };
+  return { command: `${quote(real)}${rest}`, shown: [real], found: program };
 }
 
 /** A script that starts the filter in the sandbox. */
@@ -379,8 +380,8 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
       lfs = new LfsSandbox(place, {
         worktree: worktree ?? commonDir, gitDir: input.worktree === undefined ? gitDir : commonDir, commonDir, common, settings: forLfs.settings, before: input.env,
         relay: { folder: made.folder, pipes: join(made.folder, 'pipes') },
-        programs: () => [...lfsFilters.values(), ...lfsOfSystem].flatMap((program) => locateProgram(program, input.env['PATH']).shown),
-        shared: forLfs.shared,
+        programs: () => [...new Set([...lfsFilters.values(), ...lfsOfSystem])].map((text) => ({ ...locateProgram(text, input.env['PATH']), text })),
+        shared: forLfs.shared, addresses: forLfs.addresses, headCommit: forLfs.headCommit, closed: forLfs.closed,
       });
     }
     const begun = (pid: number): void => {

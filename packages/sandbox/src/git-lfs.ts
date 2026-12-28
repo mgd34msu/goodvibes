@@ -6,17 +6,17 @@
  *
  * Git runs often, and seldom has a file for Git LFS. So the sandbox is made when Git asks for the first one, which waits for that.
  */
-import { closeSync, constants, mkdirSync, openSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, lstatSync, mkdirSync, openSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
-import { detectBubblewrapPath } from './backends.ts';
+import { detectBubblewrapPath, runBackendSyncProbe } from './backends.ts';
 import { buildSanitizedEnv } from './env.ts';
 import type { AsPerson } from './git-as-person.ts';
-import type { ForGit } from './git-box.ts';
+import { boxGit, hasGitBox, shownInEveryBox, type BoxedGit, type ForGit } from './git-box.ts';
 import { everyGitSetting, inBytes, lineFor, quoted, type GitSettings } from './git-identity.ts';
 import { FILES_HOST } from './git-over-http.ts';
 import { letRunAsPerson, makeRelay, NOT_HANDED_DOWN, RELAY_FOLDER, relayProgram } from './git-relay.ts';
-import { inLfsConfig } from './git-remotes.ts';
+import { inLfsConfig, leadToServers } from './git-remotes.ts';
 import { openGitServers, type GitServers } from './git-servers.ts';
 import type { Shared } from './git-settings.ts';
 import { makePipe } from './held-folder.ts';
@@ -39,11 +39,58 @@ export interface LfsPlaces {
   readonly before: Readonly<Record<string, string>>;
   /** Where that shell is asked for a program, see `makeRelay`. */
   readonly relay: { readonly folder: string; readonly pipes: string };
-  /** What the sandbox has to show besides, so that its program runs. */
-  readonly programs: () => readonly string[];
+  /** The commands that start it, each with what the sandbox has to show besides, so that its program runs. */
+  readonly programs: () => readonly LfsProgram[];
   /** Where this repository finds what isn't in its own folder, the files of Git LFS too. */
   readonly shared: () => Shared;
+  /**
+   * What the settings of the repository name as places for files to come from, and undefined when they have it keep files outside the Git
+   * folder, or go on in other files.
+   */
+  readonly addresses: () => readonly string[] | undefined;
+  /** The commit that the repository is at, where that is quickly found. */
+  readonly headCommit: () => string | undefined;
+  /** What commands can't read. */
+  readonly closed: () => readonly string[];
 }
+
+interface LfsProgram {
+  readonly text: string;
+  readonly shown: readonly string[];
+  /** Where its program was found, which can be a link to it. */
+  readonly found?: string | undefined;
+}
+
+/** Git LFS called by its own name, or as a command of Git. */
+const ITSELF = /^\s*((?:[^\s"'\\$`|&;<>()=*?[\]{}!#]*\/)?git-lfs|"[^"$`\\]*\/git-lfs"|git\s+lfs)\s+(?:filter-process|clean|smudge)(?=\s|$)/;
+/** Whether it runs with no more in sight than its own file and the folders of the computer. By what starts it, and which file that is. */
+const runsAlone = new Map<string, boolean>();
+
+/** What stands for Git LFS there can also be something that needs more to find the real one, so it is tried once. */
+function doesRunAlone({ text, shown, found }: LfsProgram, path: string): boolean {
+  const [, command] = ITSELF.exec(text) ?? [];
+  if (command === undefined || found === undefined) return false;
+  try {
+    const name = JSON.stringify([command, path, ...[found, ...shown].map((file) => [file, statSync(file).mtimeMs])]);
+    let does = runsAlone.get(name);
+    if (does === undefined) {
+      const { cmd, env, ended } = boxGit(['/bin/sh', '-c', `${command} version`], '/', { reads: shown, writes: [], links: [found] });
+      try {
+        const all = { PATH: path, HOME: process.env['HOME']?.trim() || homedir(), ...env };
+        const { exitCode, stdout } = runBackendSyncProbe(['env', '-i', ...Object.entries(all).map(([key, value]) => `${key}=${value}`), ...cmd], { stdout: 'pipe', stderr: 'ignore' });
+        does = exitCode === 0 && new TextDecoder().decode(stdout).startsWith('git-lfs/');
+      } finally {
+        ended();
+      }
+      runsAlone.set(name, does);
+    }
+    return does;
+  } catch {
+    return false;
+  }
+}
+
+const isRealFolder = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
 
 const [SCRIPT, ASKED, ANSWER, ACTIONS] = ['lfs', 'lfs-asked', 'lfs-answer', 'lfs-actions'];
 
@@ -174,7 +221,8 @@ function writeOwn(place: PrivateFolder, own: OwnSettings, settings: Pick<GitSett
     writeFileSync(join(place.path, name), Buffer.from(`${inTemporary(temporary)}${program}`, 'latin1'), { flag: 'wx', mode: 0o600 });
   }
   const file = join(place.makeShared('lfs-settings'), 'config');
-  writeFileSync(file, Buffer.from(`[include]\n\tpath = ${quoted(inBytes(settings.withoutPrograms))}\n${own.text}`, 'latin1'), { flag: 'wx', mode: 0o600 });
+  const text = [`[include]\n\tpath = ${quoted(inBytes(settings.withoutPrograms))}\n`, own.text].join('');
+  writeFileSync(file, Buffer.from(text, 'latin1'), { flag: 'wx', mode: 0o600 });
   return file;
 }
 
@@ -221,6 +269,7 @@ export class LfsSandbox {
   private isOver = false;
   private pid: number | undefined;
   private wrapped: WrappedCommand | undefined;
+  private boxed: BoxedGit | undefined;
   private servers: GitServers | undefined;
   private readonly stopListening: () => void;
 
@@ -263,11 +312,12 @@ export class LfsSandbox {
 
   /** Its first argument is the program, and the others are for that. */
   private async script(): Promise<string> {
-    const { place, places: { worktree, gitDir, commonDir, common, settings, before, relay, programs, shared } } = this;
+    const { place, places: { worktree, gitDir, commonDir, common, settings, before, relay, shared } } = this;
     // The sandbox could show it another repository.
     if (!isPathAtOrInside(gitDir, commonDir)) throw new Error('the Git folder of this repository is spread over several places.');
     const { folders, links } = shared();
-    const filesAt = inLfsConfig(worktree, gitDir, { folders: [commonDir, ...folders], links });
+    const programs = this.places.programs();
+    const filesAt = inLfsConfig(worktree, gitDir, { folders: [commonDir, ...folders], links }, this.places.headCommit());
     const actionsAt = place.makeShared(ACTIONS);
     const servers = await openGitServers({ folders: [worktree], mayPush: () => false, namesGit: true, isOwn: true, filesAt, actionsAt });
     this.servers = servers;
@@ -281,31 +331,65 @@ export class LfsSandbox {
     const temporary = join(storage ?? join(commonDir, 'lfs'), 'tmp');
     const file = writeOwn(place, own, settings, temporary);
     const folder = dirname(file);
-    const sessionFolder = place.makeSessionFolder();
-    const temp = detectBubblewrapPath() ? '/tmp' : temporaryPath(sessionFolder);
     const asks = own.programs.size > 0;
-    const start = [`export TMPDIR=${quote(temp)} TEMP=${quote(temp)} TMP=${quote(temp)}`, ...(asks ? [`mkdir -p -- ${quote(temporary)} 2>/dev/null`] : []), 'gv_program=$1', 'shift', 'eval "$gv_program"'];
-    const wrapped = this.wrapped = wrapContainedCommand(
-      ['/bin/sh', '-c', start.join('\n'), 'sh'],
-      {
-        cwd: worktree,
-        boundary: 'required',
-        extraRwBinds: [commonDir, ...openStorage(storage)],
-        // What is in sight already would be read-only as a mount of its own.
-        extraRoBinds: outOfSight([...programs(), ...folders]),
-        privateTmpDir: join(sessionFolder, 'tmp'),
-        sessionFolder,
-        serversFolder: servers.folder,
-        forGit: { settings: file, reads: [folder, common, ...settings.folders, ...(asks ? [relay.folder] : [])], writes: [], pipes: asks ? [relay.pipes] : [] },
-      },
-    );
-    if (this.pid !== undefined) wrapped.keepFor?.(this.pid);
+    const argvWith = (temp: string): readonly string[] => ['/bin/sh', '-c', [
+      `export TMPDIR=${quote(temp)} TEMP=${quote(temp)} TMP=${quote(temp)}`, ...(asks ? [`mkdir -p -- ${quote(temporary)} 2>/dev/null`] : []), 'gv_program=$1', 'shift', 'eval "$gv_program"',
+    ].join('\n'), 'sh'];
     const env: Record<string, string> = { ...buildSanitizedEnv(process.env), GIT_TERMINAL_PROMPT: '0' };
-    servers.addTo(env, wrapped);
+    const ownReads = [folder, common, ...settings.folders, ...(asks ? [relay.folder] : [])];
+    const pipes = asks ? [relay.pipes] : [];
+    const shown = [...programs.flatMap((program) => program.shown), ...folders];
+    let cmd: readonly string[];
+    if (storage === undefined && this.fitsInBox(programs, folders, filesAt, goesAlone)) {
+      const temp = place.makeShared('lfs-temporary');
+      const boxed = this.boxed = boxGit(argvWith(temp), worktree, {
+        reads: [...new Set([worktree, commonDir, ...shown])], writes: [join(commonDir, 'lfs')],
+        ownReads: [...ownReads, ...(servers.folder === undefined ? [] : [servers.folder])], ownWrites: [temp], pipes,
+        links: [...links, ...programs.flatMap(({ found }) => found ?? [])],
+      });
+      servers.addTo(env, { sandboxedWithBwrap: false, containmentStatus: 'active' });
+      Object.assign(env, { GIT_CONFIG_GLOBAL: file, ...boxed.env });
+      cmd = boxed.cmd;
+    } else {
+      const sessionFolder = place.makeSessionFolder();
+      const wrapped = this.wrapped = wrapContainedCommand(
+        argvWith(detectBubblewrapPath() ? '/tmp' : temporaryPath(sessionFolder)),
+        {
+          cwd: worktree,
+          boundary: 'required',
+          extraRwBinds: [commonDir, ...openStorage(storage)],
+          // What is in sight already would be read-only as a mount of its own.
+          extraRoBinds: outOfSight(shown),
+          privateTmpDir: join(sessionFolder, 'tmp'),
+          sessionFolder,
+          serversFolder: servers.folder,
+          forGit: { settings: file, reads: ownReads, writes: [], pipes },
+        },
+      );
+      if (this.pid !== undefined) wrapped.keepFor?.(this.pid);
+      servers.addTo(env, wrapped);
+      cmd = wrapped.cmd;
+    }
     Object.assign(env, { GIT_DIR: gitDir, GIT_COMMON_DIR: common, GIT_WORK_TREE: worktree, ...(asks ? { [RELAY_FOLDER]: relay.folder } : {}) });
     const gone = new Set([...NOT_HANDED_DOWN.split(' '), ...Object.keys(before).filter((name) => isName(name) && !(name in env))]);
     const given = Object.entries(env).filter(([name, value]) => isName(name) && name !== 'PATH' && (gone.has(name) || before[name] !== value));
-    return `unset ${[...gone].join(' ')}\nexport ${given.map(([name, value]) => `${name}=${quote(value)}`).join(' ')}\nexec ${wrapped.cmd.map(quote).join(' ')} "$@"\n`;
+    return `unset ${[...gone].join(' ')}\nexport ${given.map(([name, value]) => `${name}=${quote(value)}`).join(' ')}\nexec ${cmd.map(quote).join(' ')} "$@"\n`;
+  }
+
+  /**
+   * Whether the small sandbox of Git is enough, which takes a tenth of the time. It shows what it is given and nothing else, so nothing
+   * that commands can't read may lie in that, and Git LFS may need nothing more. No program of the repository gets in there: in the
+   * settings that Git LFS finds, GoodVibes has left them out.
+   */
+  private fitsInBox(programs: readonly LfsProgram[], folders: readonly string[], filesAt: readonly string[], goesAlone: boolean): boolean {
+    const { worktree, commonDir, before, addresses, closed } = this.places;
+    if (!hasGitBox() || !isRealFolder(join(commonDir, 'lfs'))) return false;
+    const named = addresses();
+    if (named === undefined) return false;
+    const all = [...named, ...filesAt];
+    if (goesAlone ? all.length > 0 : !leadToServers(worktree, all)) return false;
+    const seen = [worktree, commonDir, ...folders, ...shownInEveryBox()];
+    return !closed().some((path) => seen.some((folder) => isPathAtOrInside(path, folder))) && programs.every((program) => doesRunAlone(program, before['PATH'] ?? ''));
   }
 
   begun(pid: number): void {
@@ -325,6 +409,7 @@ export class LfsSandbox {
     this.stopListening();
     this.letGo();
     this.servers?.end();
+    this.boxed?.ended();
     for (const note of this.wrapped?.release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
   }
 }

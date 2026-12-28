@@ -660,6 +660,7 @@ async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean):
       stdin: input ? 'pipe' : 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
+      hasOutputsByName: true,
       sandboxPolicy: 'contain',
       boundary: isContainmentRequired(options) ? 'required' : 'host-allowed',
       noOtherPrograms: !isPolicy || !(filters.active || hookRun || programs),

@@ -12,11 +12,13 @@ import { readFileSync, statSync } from 'node:fs';
 import { unrefTimer } from '@goodvibes/contracts';
 import { isEnding } from './let-finish.ts';
 import type { EarlyStart } from './mounts.ts';
+import type { OutputEnd, WithOutputs } from './output-pipes.ts';
 
-export type EarlyProcess = Bun.Subprocess<'pipe', 'pipe', 'pipe'>;
+type Sandbox = Bun.Subprocess<'pipe', OutputEnd, OutputEnd>;
+export type EarlyProcess = WithOutputs<Sandbox>;
 
 interface Waiting {
-  readonly proc: EarlyProcess;
+  readonly started: EarlyProcess;
   readonly cmd: readonly string[];
   /** Every mount of the computer when it started. */
   readonly mounts: string;
@@ -42,7 +44,7 @@ function isPassedOn(mounts: string): boolean {
 }
 
 /** Bun only says later that a process has ended. */
-function isRunning({ pid, exitCode }: EarlyProcess): boolean {
+function isRunning({ proc: { pid, exitCode } }: EarlyProcess): boolean {
   if (exitCode !== null) return false;
   try {
     return !/\) [XZ] /.test(readFileSync(`/proc/${pid}/stat`, 'latin1'));
@@ -57,7 +59,7 @@ const isFor = (one: Waiting, cmd: readonly string[]): boolean => one.cmd.length 
 function letGo(one: Waiting): void {
   if (waiting === one) waiting = undefined;
   clearTimeout(one.timer);
-  void Promise.resolve(one.proc.stdin.end()).catch(() => {});
+  void Promise.resolve(one.started.proc.stdin.end()).catch(() => {});
 }
 
 /** The sandbox that waits, with the command in it from now on, if it fits. */
@@ -66,14 +68,15 @@ export function useEarlySandbox(early: EarlyStart, cwd: string, env: Readonly<Re
   if (!one || !isFor(one, early.cmd)) return undefined;
   // Without this folder, the usual start says so.
   if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return undefined;
-  if (!isRunning(one.proc) || mountsNow() !== one.mounts) {
+  if (!isRunning(one.started) || mountsNow() !== one.mounts) {
     letGo(one);
     return undefined;
   }
-  void Promise.resolve(one.proc.stdin.write(early.tell(env))).catch(() => {});
+  const { proc } = one.started;
+  void Promise.resolve(proc.stdin.write(early.tell(env))).catch(() => {});
   letGo(one);
-  one.proc.ref();
-  return one.proc;
+  proc.ref();
+  return one.started;
 }
 
 /** For when this command has ended. `start` starts a program whose input stays open. */
@@ -85,19 +88,20 @@ export function prepareEarlySandbox(early: EarlyStart, start: (cmd: readonly str
 }
 
 function prepare({ cmd, begin }: EarlyStart, start: (cmd: readonly string[]) => EarlyProcess): void {
-  if (waiting && isFor(waiting, cmd) && isRunning(waiting.proc)) return;
+  if (waiting && isFor(waiting, cmd) && isRunning(waiting.started)) return;
   // One without a network, say, would be of no use to the commands that have one.
   if (waiting) letGo(waiting);
   try {
     const mounts = mountsNow();
     if (!isPassedOn(mounts)) return;
-    const proc = start(cmd);
+    const started = start(cmd);
+    const { proc } = started;
     void Promise.resolve(proc.stdin.write(begin)).catch(() => {});
     void Promise.resolve(proc.stdin.flush()).catch(() => {});
     proc.unref();
-    const timer = setTimeout(() => { if (waiting?.proc === proc) letGo(waiting); }, NOT_NEEDED_AFTER_MS);
+    const timer = setTimeout(() => { if (waiting?.started === started) letGo(waiting); }, NOT_NEEDED_AFTER_MS);
     unrefTimer(timer);
-    waiting = { proc, cmd, mounts, timer };
+    waiting = { started, cmd, mounts, timer };
   } catch {
     // The next command starts without it.
   }

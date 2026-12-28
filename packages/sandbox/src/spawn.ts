@@ -37,6 +37,7 @@ import { isEnding as isGoodVibesEnding } from './let-finish.ts';
 import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
 import { LongOutput, type OutputPlace, type WholeOutput } from './long-output.ts';
 import { startExpendable, watchMemory } from './memory-shortage.ts';
+import { startWithOutputs, type OutputEnd } from './output-pipes.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn, type OwnProfile } from './paths.ts';
 import { Progress, STUCK_AFTER_MS } from './progress.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
@@ -365,7 +366,7 @@ export async function removeTemporary(folder: string): Promise<void> {
 }
 
 const startEarlySandbox = (cmd: readonly string[]): EarlyProcess =>
-  startExpendable(() => Bun.spawn([...cmd], { cwd: '/', env: {}, stdio: ['pipe', 'pipe', 'pipe'], detached: true }));
+  startWithOutputs((stdout, stderr) => startExpendable(() => Bun.spawn([...cmd], { cwd: '/', env: {}, stdio: ['pipe', stdout, stderr], detached: true })));
 
 /**
  * For whoever prepares a command for the sandbox and can wait. What Git has to be asked about the folders first, it is asked beside
@@ -494,16 +495,16 @@ export async function runContained(
     const hasRunOut = watchMemory();
     const mark = options.exactEnv ? {} : markForCommand(wrapped);
     const keys = options.exactEnv || options.replaceEnv ? {} : sshAgentFor(containmentStatus);
-    const start = () => startMarked(mark, (descriptors) => Bun.spawn(cmd, {
+    const start = (out: OutputEnd, err: OutputEnd) => startMarked(mark, (descriptors) => Bun.spawn(cmd, {
       cwd,
       env: { ...keys, ...env, ...mark },
-      stdio: [options.input ?? 'ignore', 'pipe', 'pipe', ...descriptors],
+      stdio: [options.input ?? 'ignore', out, err, ...descriptors],
       detached: true,
     }));
     // Only the agent's commands come one after the other.
     const early = options.sessionFolder && !options.input && !options.typedByUser ? wrapped.early : undefined;
-    const proc = (early && useEarlySandbox(early, cwd, { ...keys, ...env, ...mark }))
-      ?? startIn(cwd, () => (options.typedByUser ? start() : startExpendable(start)));
+    const { proc, stdout, stderr } = (early && useEarlySandbox(early, cwd, { ...keys, ...env, ...mark }))
+      ?? startWithOutputs((out, err) => startIn(cwd, () => (options.typedByUser ? start(out, err) : startExpendable(() => start(out, err)))));
     void proc.exited.finally(() => {
       hasFinished(mark);
       servers?.end();
@@ -550,8 +551,8 @@ export async function runContained(
       return { text: output.text(), truncated: output.whole !== undefined, whole: output.whole, rest };
     };
     const [stdoutRes, stderrRes, exitCode] = await Promise.all([
-      readOutput(proc.stdout, options.onOutput),
-      readOutput(proc.stderr, options.onErrorOutput),
+      readOutput(stdout, options.onOutput),
+      readOutput(stderr, options.onErrorOutput),
       proc.exited,
     ]);
     const said = `${stdoutRes.text}\n${stderrRes.text}`;
@@ -674,6 +675,8 @@ export interface ContainedProcessOptions {
   readonly stdin?: 'pipe' | 'ignore' | undefined;
   readonly stdout?: 'pipe' | 'ignore' | undefined;
   readonly stderr?: 'pipe' | 'ignore' | undefined;
+  /** For scripts of the person, which open their outputs by name too, see `startWithOutputs`. Both have to be read, or cancelled. */
+  readonly hasOutputsByName?: boolean | undefined;
   /** `'contain'` (default) wraps with OS `bwrap`/Seatbelt via `wrapContainedCommand`; `'host'` runs directly with sanitized env. */
   readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
   readonly boundary?: 'host-allowed' | 'required' | undefined;
@@ -848,19 +851,22 @@ export function spawnContainedProcess(
     // Whoever starts something on the host has its own way to end what that has started.
     const mark = useSandbox && !options.exactEnv ? markForCommand(wrapped) : {};
     const keys = useSandbox && !options.exactEnv ? sshAgentFor(wrapped.containmentStatus) : {};
-    const proc = startIn(safeCwd, () => startExpendable(() => (launcher
+    const start = (stdout: OutputEnd | 'ignore', stderr: OutputEnd | 'ignore') => startIn(safeCwd, () => startExpendable(() => (launcher
       ? startMarked(launcher.mark, (descriptors) => Bun.spawn([...launcher.argv, ...wrapped.cmd], {
           cwd: safeCwd,
           env: cleanEnv,
-          stdio: [options.stdin ?? 'pipe', options.stdout ?? 'pipe', options.stderr ?? 'pipe', 'pipe', ...descriptors],
+          stdio: [options.stdin ?? 'pipe', stdout, stderr, 'pipe', ...descriptors],
           detached: true,
         }))
       : startMarked(mark, (descriptors) => Bun.spawn([...(options.around ?? []), ...wrapped.cmd], {
           cwd: safeCwd,
           env: { ...keys, ...cleanEnv, ...mark },
-          stdio: [options.stdin ?? 'pipe', options.stdout ?? 'pipe', options.stderr ?? 'pipe', ...descriptors],
+          stdio: [options.stdin ?? 'pipe', stdout, stderr, ...descriptors],
           detached: true,
         })))));
+    const byName = options.hasOutputsByName ? startWithOutputs(start) : undefined;
+    const proc = byName?.proc ?? start(options.stdout ?? 'pipe', options.stderr ?? 'pipe');
+    const readable = (output: typeof proc.stdout): ReadableStream<Uint8Array> | undefined => (output instanceof ReadableStream ? output : undefined);
 
     const { sandboxedWithBwrap, processesAbove } = wrapped;
     // `launcher` stands above it too, but only without a sandbox.
@@ -880,8 +886,8 @@ export function spawnContainedProcess(
     handle = {
       pid: proc.pid,
       stdin: options.stdin === 'ignore' || !proc.stdin ? undefined : inputOf(proc.stdin),
-      stdout: options.stdout === 'ignore' ? undefined : proc.stdout,
-      stderr: options.stderr === 'ignore' ? undefined : proc.stderr,
+      stdout: byName?.stdout ?? readable(proc.stdout),
+      stderr: byName?.stderr ?? readable(proc.stderr),
       exited,
       sandboxBackend: wrapped.sandboxBackend,
       sandboxedWithBwrap: wrapped.sandboxedWithBwrap,

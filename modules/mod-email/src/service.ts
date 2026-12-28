@@ -509,6 +509,8 @@ export class EmailService {
   /** Why the last sync of a mailbox failed. */
   private readonly problems = new Map<string, string>();
   private readonly heldKeys = new HeldKeys((accountId) => this.keysOutside(accountId));
+  /** Those without which no mails come. The ones for sending don't keep them. */
+  private readonly heldKeysToRead = new HeldKeys((accountId) => this.keysOutside(accountId, true));
   private isPolling = false;
   private readonly inboundSyncs = new Map<string, SingleFlightEntry<InboundSync>>();
   /** Accounts whose stored mails without labels were put into the folders Gmail has them in, since this service started. */
@@ -659,32 +661,36 @@ export class EmailService {
     }
   }
 
-  /** Why no mails come from a mailbox: its keys are not here yet, or the last sync failed. `default` is the one set up in the settings. */
+  /**
+   * What is wrong with a mailbox: the keys to read it are not here yet, the last sync failed, or the keys to send are not
+   * here yet. `default` is the one set up in the settings.
+   */
   problemOf(accountId: string): string | undefined {
-    return this.heldKeys.awaited(accountId) ?? this.problems.get(accountId);
+    const awaited = this.heldKeys.awaited(accountId);
+    return this.heldKeysToRead.awaited(accountId) ?? this.problems.get(accountId) ?? awaited;
   }
 
   /** What is known of the keys of a mailbox that another password manager keeps. */
-  private keysOutside(accountId: string): readonly (OutsideKey | undefined)[] {
+  private keysOutside(accountId: string, isToRead = false): readonly (OutsideKey | undefined)[] {
     if (accountId !== 'default') return this.accounts.keysOutside(accountId);
     const { outsideKey, secretStore, env = process.env } = this.transport ?? {};
     const isAtGmail = secretStore?.has?.(GMAIL_KEY) || Boolean(env[GMAIL_KEY]?.trim());
-    return [...(isAtGmail ? [GMAIL_KEY] : SERVER_KEYS), 'SMTP_FROM'].map((key) => outsideKey?.(key));
+    return [...(isAtGmail ? [GMAIL_KEY] : SERVER_KEYS), 'SMTP_FROM'].map((key) => (isToRead && key.startsWith('SMTP_') ? undefined : outsideKey?.(key)));
   }
 
   /** Another password manager gave a key, or said why it doesn't: the lists show that, and mailboxes that failed without the key are asked again. */
   outsideKeysHeard(): void {
-    const changed = this.heldKeys.changed();
-    for (const { id, isGiven } of changed) {
+    const toRead = this.heldKeysToRead.changed();
+    for (const { id, isGiven } of toRead) {
       if (!isGiven || !this.problems.has(id)) continue;
       this.accountPollBackoff.delete(id);
       if (this.isPolling) void this.pollAccount(id);
     }
-    if (changed.length === 0) return;
+    if (this.heldKeys.changed().length + toRead.length === 0) return;
     // Older mails were not asked for without the key, and are now.
     for (const { key } of this.mailboxesOnServer()) {
       const accountId = this.accounts.getAccount(key)?.id ?? 'default';
-      if (changed.some(({ id }) => id === accountId)) this.older.answersAgain(key);
+      if (toRead.some(({ id }) => id === accountId)) this.older.answersAgain(key);
     }
     this.mailsChanged();
   }
@@ -2371,7 +2377,7 @@ export class EmailService {
   private async stepToOlder(key: string, wish: WalkWish, signal: AbortSignal): Promise<(Reached & { readonly kept: number }) | undefined> {
     const account = this.accounts.getAccount(key);
     // The older mails of the other mailboxes don't wait until another password manager has given a key. This one goes on when it has.
-    const awaited = this.heldKeys.awaited(account?.id ?? 'default');
+    const awaited = this.heldKeysToRead.awaited(account?.id ?? 'default');
     if (awaited !== undefined) throw new Error(awaited);
     const mailbox = account ? await this.mailboxOfAccount(account) : await this.defaultMailbox();
     if (mailbox?.key !== key) {

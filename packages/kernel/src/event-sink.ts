@@ -293,8 +293,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private readonly checkpointFullfsync: boolean;
   private integrityWarning: string | null = null;
   private isToBeChecked = false;
-  /** The run before did not close the file: it was not stopped, but crashed. */
-  readonly hasCrashedBefore: boolean;
   private runtimeEpoch = 0;
   private fts5Enabled = false;
   private retentionPolicy: EventRetentionPolicy;
@@ -400,8 +398,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.db.exec(`PRAGMA synchronous = ${this.synchronousMode};`);
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.initSchema();
-    this.hasCrashedBefore = dbAlreadyExists && !wasClosedAtTheEnd(this.db);
-    this.isToBeChecked = this.hasCrashedBefore;
+    this.isToBeChecked = dbAlreadyExists && !wasClosedAtTheEnd(this.db);
     this.bumpRuntimeEpoch();
     this.initFts5();
     const isRead = dbPath !== ':memory:' && this.journalMode === 'wal';

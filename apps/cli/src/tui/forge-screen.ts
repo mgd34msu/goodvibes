@@ -44,13 +44,15 @@ const ROW_CHARS = 200;
 
 const lower = (text: string): string => `${text.charAt(0).toLowerCase()}${text.slice(1)}`;
 
+const NO_REVIEW: { readonly verdict: Verdict; readonly text: string } = { verdict: 'COMMENT', text: '' };
+
 /** A repository that is looked at, with what was read of it and what is typed for it. */
 class Repository {
   lists: readonly Rows[] = [];
   checks: readonly ForgeCheck[] | undefined;
   checksFailure: Failure | undefined;
   typed: { readonly title: string; readonly from: string; readonly into: string; readonly description: string };
-  review: { readonly verdict: Verdict; readonly text: string } = { verdict: 'COMMENT', text: '' };
+  review = NO_REVIEW;
   signIn: Readonly<Record<string, string>>;
 
   constructor(
@@ -60,10 +62,19 @@ class Repository {
     readonly branch: string | undefined,
     /** Where it is, when a remote of the project leads to it. */
     readonly at: RemoteRepository | undefined,
-    from: string,
+    private readonly from: string,
   ) {
-    this.typed = { title: '', from, into: at?.mainBranch ?? 'main', description: '' };
-    this.signIn = this.isElsewhere && at ? { [forge.serverField]: at.server } : {};
+    this.typed = this.newPullRequest;
+    this.signIn = this.newSignIn;
+  }
+
+  /** What stands in the forms before somebody has typed there. */
+  get newPullRequest(): Repository['typed'] {
+    return { title: '', from: this.from, into: this.at?.mainBranch ?? 'main', description: '' };
+  }
+
+  get newSignIn(): Repository['signIn'] {
+    return this.isElsewhere && this.at ? { [this.forge.serverField]: this.at.server } : {};
   }
 
   /** It is on another server than the one GoodVibes is set up for. */
@@ -189,6 +200,12 @@ class ForgeScreen extends PagesScreen<Page> {
     return page.at === 'signIn' && page.shown.forge.signIn.some(({ key, isSecret }) => isSecret && page.shown.signIn[key]);
   }
 
+  protected override drop(page: Page): void {
+    if (page.at === 'new') page.shown.typed = page.shown.newPullRequest;
+    else if (page.at === 'review') page.shown.review = NO_REVIEW;
+    else if (page.at === 'signIn') page.shown.signIn = page.shown.newSignIn;
+  }
+
   protected view(page: Page): View {
     switch (page.at) {
       case 'start': return this.startView();
@@ -312,7 +329,15 @@ class ForgeScreen extends PagesScreen<Page> {
       rows: [
         { id: 'browse', label: 'Open it in the browser', run: () => this.browse(item.url) },
         { id: 'copy', label: 'Copy its address', run: () => copyText(this.tui, item.url, 'the address', (notice) => this.say(notice)) },
-        ...(canBeReviewed ? [{ id: 'review', label: 'Review it…', run: () => this.open({ at: 'review', shown, item, canBeReviewed }) }] : []),
+        ...(canBeReviewed ? [{
+          id: 'review',
+          label: 'Review it…',
+          run: () => {
+            // What was chosen for another one isn't for this one
+            shown.review = NO_REVIEW;
+            this.open({ at: 'review', shown, item, canBeReviewed });
+          },
+        }] : []),
       ],
     };
   }
@@ -347,7 +372,7 @@ class ForgeScreen extends PagesScreen<Page> {
     this.work('Sending your review', async () => {
       await this.sending(shown, () => sendReview(this.callFor(forge), name, { number: item.id, verdict: review.verdict, text: review.text.trim() }));
       // What was written since then stays.
-      if (shown.review === review) shown.review = { verdict: 'COMMENT', text: '' };
+      if (shown.review === review) shown.review = NO_REVIEW;
       if (!this.isOver() && this.page.at === 'review' && this.page.item === item) this.back();
       return `Your review of ${item.name} is on ${forge.name}`;
     });

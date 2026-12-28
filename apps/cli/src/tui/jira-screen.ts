@@ -111,6 +111,10 @@ class JiraScreen extends PagesScreen<Page> {
     return at === 'signIn' && JIRA_SIGN_IN.some(({ key, isSecret }) => isSecret && this.signIn[key]);
   }
 
+  protected override drop({ at }: Page): void {
+    if (at === 'signIn') this.signIn = {};
+  }
+
   protected view(page: Page): View<unknown> {
     switch (page.at) {
       case 'start': return this.startView();

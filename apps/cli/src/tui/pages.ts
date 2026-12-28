@@ -475,6 +475,9 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
     return false;
   }
 
+  /** The person has said twice that this is to be dropped. For a page that can be opened again while its screen is there. */
+  protected drop(_page: Page): void {}
+
   onChanges(_kind?: ChangeKind): void {}
 
   forgetAway(): void {
@@ -605,6 +608,7 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
       this.isDropping = true;
       this.say('Esc again drops what you filled in.');
     } else {
+      if (this.isDropping) this.drop(this.page);
       this.isDropping = false;
       this.back();
     }

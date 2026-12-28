@@ -1330,7 +1330,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {
-          await ctx.openWorkspaceModal('permissions', { initialTab: 'rules' });
+          await ctx.openWorkspaceModal('permissions');
           return;
         }
         const st = ctx.client.getState();

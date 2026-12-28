@@ -1,4 +1,5 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { flushSync } from 'react-dom';
 import { chooseReasoningEffort, deleteChatText, isRefused, newIdempotencyKey, replyToStop, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningChoice, SessionRecord } from '@goodvibes/contracts';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
@@ -24,9 +25,8 @@ import { lazy, loadPart, whenIdle } from './lib/lazy-part.ts';
 import { hasOpenModal } from './lib/modal-stack-state.ts';
 import type { Renamed } from './lib/new-names.ts';
 import { messageField } from './lib/notice-place.ts';
-import { dropBegunLetter, noteShortcut } from './lib/one-press.ts';
 import { OpenImport } from './lib/open-import.ts';
-import { forgetPlace, pageBefore, placeBefore, usePlaceState } from './lib/page-place.ts';
+import { chatBefore, forgetPlace, goOnFor, keepChat, pageBefore, placeBefore, usePlaceState } from './lib/page-place.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from './lib/permission-mode-guard.ts';
 import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
 import { resolvePushHostScope } from './lib/push-scope.ts';
@@ -40,6 +40,7 @@ import {
 import type { ShareRedeemSuccess } from './lib/share-redeem.ts';
 import { sayWhatIsShown } from './lib/shown-here.ts';
 import { isStepUpCancelledError } from './lib/step-up-rpc.ts';
+import { typeAhead } from './lib/type-ahead.ts';
 import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WayIn, type WorkSubTab } from './lib/work-deeplink.ts';
 import { AppTopbar } from './app/AppTopbar.tsx';
 import { ArtifactsPanelBridge, ClientStateBridge } from './app/ClientStoreBridge.tsx';
@@ -213,7 +214,7 @@ export function App() {
   const [focusApprovalId, setFocusApprovalId] = useState<string | undefined>(undefined);
   const [pendingApprovalAction, setPendingApprovalAction] = useState<PendingApprovalActionState | null>(null);
   const [confirmDenyApproval, setConfirmDenyApproval] = useState<ConfirmDenyApprovalState | null>(null);
-  const [activeSessionId, setActiveSessionId] = usePlaceState<string | undefined>('chat', undefined);
+  const [activeSessionId, setActiveSessionId] = usePlaceState<string | undefined>('chat', chatBefore);
   /** The session made here last, until the service was asked for it once. */
   const [freshSessionId, setFreshSessionId] = useState<string | undefined>(undefined);
   const [chatLoadError, setChatLoadError] = useState<string | null>(null);
@@ -345,7 +346,9 @@ export function App() {
     readonly isInitialBootstrapConnect: boolean;
     readonly nextEpoch: number;
     readonly envId: string;
+    readonly before: string | undefined;
   }): void => {
+    if (opts.before !== undefined) goOnFor(opts.before, opts.envId, true);
     setConfirmDeleteId(null);
     setPreservedWorktreeConfirm(null);
     setConfirmYoloPending(null);
@@ -370,8 +373,8 @@ export function App() {
     setConfirmDeleteId(null);
     setPreservedWorktreeConfirm(null);
     setConfirmYoloPending(null);
-    // A page that was just loaded again also comes here, when it is connected over a relay.
-    setActiveSessionId(placeBefore('chat'));
+    // A page that was just loaded again also comes here, when it is connected over a relay or had to sign in first.
+    setActiveSessionId(placeBefore('chat') ?? chatBefore());
     setSelectedProjectId(placeBefore('chats.project') ?? 'all');
     setFocusApprovalId(undefined);
     setPendingApprovalAction(null);
@@ -379,8 +382,8 @@ export function App() {
     resetPluginUiState();
   }, [resetPluginUiState]);
 
-  const onSwitchEnvironmentResetUi = useCallback((): void => {
-    forgetPlace();
+  const onSwitchEnvironmentResetUi = useCallback((before: string, next: string): void => {
+    goOnFor(before, next);
     setSettingsOpen(false);
     setConfirmDeleteId(null);
     setPreservedWorktreeConfirm(null);
@@ -474,6 +477,7 @@ export function App() {
   const isEverythingHere = mayDoEverything(rights);
   const destination = hasDestination(rights, wantedDestination) ? wantedDestination : 'chat';
   const lastError = useLastError(clientStore);
+  const addressRefusal = useClientStore(clientStore, (state) => state.addressRefusal);
   const sessions = useSessionList(clientStore);
   const projects = useProjectList(clientStore);
   const approvals = usePendingApprovals(clientStore);
@@ -578,6 +582,19 @@ export function App() {
   /** The page and the chat that are open now, for what asks after a wait. */
   const placeRef = useRef({ destination, activeSessionId });
   placeRef.current = { destination, activeSessionId };
+  const chatLeftRef = useRef(activeSessionId);
+  useEffect(() => {
+    keepChat(activeSessionId);
+    const left = chatLeftRef.current;
+    chatLeftRef.current = activeSessionId;
+    if (left === undefined || left === activeSessionId || !window.location.hash.includes(left)) return;
+    try {
+      // The link to the chat before would lead there again when the page is loaded again
+      window.history.replaceState(null, '', '#/chat');
+    } catch {
+      // Restricted history API
+    }
+  }, [activeSessionId]);
 
   // Sync destination with URL hash using pushState so browser Back/Forward works
   const navigate = useCallback((dest: Destination) => {
@@ -1008,17 +1025,25 @@ export function App() {
     const now = placeRef.current;
     if (now.activeSessionId !== askedAt.activeSessionId && now.activeSessionId !== id) return false;
     recentlyCreatedSessionRef.current = { id, hostEpoch: hostEpochRef.current };
-    setActiveSessionId(id);
-    if (now.destination !== askedAt.destination) return false;
-    navigate('chat');
-    return true;
+    const isShown = now.destination === askedAt.destination;
+    flushSync(() => {
+      setActiveSessionId(id);
+      if (isShown) navigate('chat');
+    });
+    return isShown;
   }, [navigate]);
 
-  const handleNewChat = useCallback(async (): Promise<void> => {
+  /** @param hasBegunSign see `typeAhead` */
+  const handleNewChat = useCallback(async (hasBegunSign = false): Promise<void> => {
     const client = clientRef.current;
     if (!client) return;
     const reqEpoch = hostEpochRef.current;
     const askedAt = placeRef.current;
+    const sentAt = performance.now();
+    const service = client.getState().serviceId;
+    const endTyping = typeAhead(hasBegunSign);
+    let madeId: string | undefined;
+    let isShown = false;
     try {
       let projectId = activeProject?.id;
       if (!projectId) {
@@ -1031,13 +1056,20 @@ export function App() {
         title: 'New chat',
         driverId: defaultDriver,
       }, { idempotencyKey: newIdempotencyKey() });
+      madeId = created.id;
       if (hostEpochRef.current !== reqEpoch || clientRef.current !== client) return;
       setFreshSessionId(created.id);
-      openMadeChat(created.id, askedAt);
+      isShown = openMadeChat(created.id, askedAt);
     } catch (err) {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
+    } finally {
+      const text = await endTyping(isShown);
+      if (text) {
+        const { putInBox } = await loadPart(() => import('./lib/drafts.ts'));
+        putInBox(madeId ?? askedAt.activeSessionId, activeEnvId, service, { text, failure: undefined, sentAt });
+      }
     }
-  }, [activeProject?.id, callWithStepUp, notify, defaultDriver, openMadeChat]);
+  }, [activeEnvId, activeProject?.id, callWithStepUp, notify, defaultDriver, openMadeChat]);
 
   const handleForkSession = useCallback(async (sessionId: string): Promise<void> => {
     const reqEpoch = hostEpochRef.current;
@@ -1160,8 +1192,6 @@ export function App() {
       if (action !== 'ignore' && action !== 'escape') {
         e.preventDefault();
         shortcutKeyRef.current = e.code;
-        noteShortcut();
-        if (e.key === 'Dead') dropBegunLetter();
         if (e.repeat) return;
       }
       if (action === 'palette') {
@@ -1173,7 +1203,7 @@ export function App() {
         return;
       }
       if (action === 'new_chat') {
-        void handleNewChat();
+        void handleNewChat(e.key === 'Dead');
         return;
       }
       if (action === 'artifacts') {
@@ -1566,6 +1596,8 @@ export function App() {
             </div>
           )}
 
+          {addressRefusal && <div className="gv-banner-warn" role="alert" style={{ margin: '8px 16px' }}>{addressRefusal}</div>}
+
           {/* For a host of the desktop app its own line says why it is away */}
           {((connection !== 'connected' && !activeEnvId.startsWith(HOST_ENV)) || pendingPair !== null || blockedExternalNotice !== undefined || activeStepUpPrompt !== null) && (
             <Suspense fallback={null}>
@@ -1679,7 +1711,7 @@ export function App() {
               initialTab={placesInitialTab}
               phoneExecutor={activePhoneExecutor}
               connections={{
-                poolEnvironments: machines,
+                machines,
                 activeEnvironmentId: activeEnvId,
                 others: machinesToAsk().filter(({ connection, isReachable }) => isReachable && connection !== activeEnvId),
                 onSelectEnvironment: handleSwitchPoolEnvironment,
@@ -1701,11 +1733,10 @@ export function App() {
           )))}
         </main>
 
-        {inspectorOpen && clientRef.current && (
+        <Tab key={`panel ${hostMountKey}`} id="panel" shown={inspectorOpen && clientRef.current ? 'panel' : undefined}>
           <Suspense fallback={<aside className="gv-inspector"><div className="gv-lazy-fallback">Loading the Side Panel…</div></aside>}>
             {withState((state) => (
               <InspectorPanels
-                key={hostMountKey}
                 client={clientRef.current!}
                 hostId={activeEnvId}
                 state={state}
@@ -1734,7 +1765,7 @@ export function App() {
               />
             ))}
           </Suspense>
-        )}
+        </Tab>
       </div>
 
       {settingsOpen && (

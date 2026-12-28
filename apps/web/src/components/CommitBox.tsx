@@ -68,6 +68,7 @@ export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAl
       </div>
       <div className="gv-row-wrap">
         <input
+          data-kept
           className="gv-input"
           style={{ flex: '1 1 150px', minWidth: 0 }}
           placeholder="What you changed"

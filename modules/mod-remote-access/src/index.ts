@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { hostname } from 'node:os';
 import { z } from 'zod';
-import { defineModule, MAY_ONLY, notAllowed, RefusedError, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, MAY_ONLY, notAllowed, RefusedError, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
 import { runStatements } from '@goodvibes/sandbox';
 import {
   canonicalNativePushEndpoint,
@@ -120,6 +120,7 @@ export class RemoteAccessService {
   readonly continuations: NativeContinuationStore;
   private readonly secretStore?: RelaySecretStorePort | undefined;
   private readonly notifier: PushNotifier;
+  private relayCodeTimer: ReturnType<typeof setTimeout> | undefined;
   private cachedVapidKeys: { readonly publicKeyBase64Url: string; readonly publicKeyPem: string; readonly privateKeyPem: string } | null = null;
   private readonly attemptCache = new Map<string, { readonly offer: PairingOffer; readonly scopesKey: string; readonly offersKey: string; readonly mintedBy?: string | undefined }>();
   private readonly handoffAttemptCache = new Map<string, {
@@ -230,6 +231,11 @@ export class RemoteAccessService {
     this.companionTokens.onRevoked((ev) => {
       this.stepUp.revokeCredentialsForDevice(ev.deviceId);
     });
+    // What another computer of the user's knows ends devices, and with them what is theirs, in one step
+    this.authority.onChange(() => {
+      this.stepUp.passkeyChanges.look();
+      this.relayCodes.changes.look();
+    });
   }
 
   /**
@@ -288,6 +294,7 @@ export class RemoteAccessService {
   }
 
   dispose(): void {
+    clearTimeout(this.relayCodeTimer);
     this.notifier.dispose();
     this.cachedVapidKeys = null;
     this.attemptCache.clear();
@@ -394,7 +401,7 @@ export class RemoteAccessService {
 
   /** Revoke any unredeemed `pair_...` relay codes whose underlying pairing code has expired. */
   revokeExpiredPairingRelayCodes(now = this.nowFn()): number {
-    return this.db.query(
+    const { changes } = this.db.query(
       `UPDATE mod_relay_codes
        SET revoked_at = ?
        WHERE revoked_at IS NULL
@@ -402,7 +409,23 @@ export class RemoteAccessService {
            SELECT id FROM mod_pairing_codes
            WHERE consumed_at IS NULL AND expires_at <= ?
          )`,
-    ).run(now, now).changes;
+    ).run(now, now);
+    if (changes > 0) this.relayCodes.changes.look();
+    return changes;
+  }
+
+  /** Ends the relay codes of new devices when their pairing codes are over, so that the open pages are told then too. */
+  endRelayCodesInTime(): void {
+    clearTimeout(this.relayCodeTimer);
+    const at = this.db.query<{ at: number | null }, []>(
+      `SELECT MIN(p.expires_at) AS at FROM mod_pairing_codes p JOIN mod_relay_codes r ON r.device_id = p.id
+       WHERE p.consumed_at IS NULL AND r.revoked_at IS NULL`,
+    ).get()?.at ?? undefined;
+    if (at === undefined) return;
+    this.relayCodeTimer = setTimeout(() => {
+      if (this.revokeExpiredPairingRelayCodes() === 0) this.endRelayCodesInTime();
+    }, Math.min(Math.max(at - this.nowFn(), 0), 3_600_000));
+    unrefTimer(this.relayCodeTimer);
   }
 
   /**
@@ -1699,6 +1722,12 @@ export function createRemoteAccessModule(
       // The open pages say that this is switched off, until they read the devices again
       tellOfDevices();
       svc.companionTokens.onListChanged = () => ctx.listChanged?.('accessKeys');
+      svc.stepUp.passkeyChanges.onListChanged = () => ctx.listChanged?.('passkeys');
+      svc.relayCodes.changes.onListChanged = () => {
+        ctx.listChanged?.('relay');
+        svc.endRelayCodesInTime();
+      };
+      svc.endRelayCodesInTime();
       if (onDeviceRevoked) {
         unsubRevoked = svc.authority.onRevoked((ev) => {
           for (const deviceId of ev.deviceIds) {

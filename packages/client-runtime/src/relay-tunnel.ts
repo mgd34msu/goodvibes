@@ -362,6 +362,7 @@ export class ClientRelayTunnel extends RelayTunnelSession implements RelayTunnel
     const sessionOpts: RelayTunnelSessionOptions = {
       ...options,
       clientLabel: 'ClientRelayTunnel',
+      page: globalThis.location?.origin,
     };
     super(socket, sessionOpts);
   }
@@ -383,21 +384,34 @@ const REASONS: ReadonlyMap<string | undefined, string> = new Map([
   ['handshake-timeout', "it hasn't answered over its relay"],
 ]);
 
+/**
+ * A relay that hangs never ends a line that was begun, so the line is begun anew after this time. For a slow one that is
+ * twice as long at the next try, until it was long enough.
+ */
+const OPENING_MS = 15_000;
+const openingTimes = new Map<string, number>();
+
 /** Opens the relay WebSocket, performs the authenticated Noise-NK handshake, and returns a live `ClientRelayTunnel`. */
 export async function dialRelayTunnel(options: ClientRelayDialOptions, signal?: AbortSignal): Promise<RelayTunnelConnection> {
   const validatedRelayUrl = validateClientRelayUrl(options.relayUrl, {
     allowInsecureWs: options.allowInsecureWs,
   }).toString();
+  const openingMs = openingTimes.get(validatedRelayUrl) ?? OPENING_MS;
+  const late = AbortSignal.timeout(openingMs);
+  const opening = signal ? AbortSignal.any([signal, late]) : late;
   const socket = await (options.socketFactory
-    ? options.socketFactory(validatedRelayUrl, signal)
+    ? options.socketFactory(validatedRelayUrl, opening)
     : openWebSocketRelaySocket(validatedRelayUrl, {
         allowInsecureWs: options.allowInsecureWs,
         webSocketImpl: options.webSocketImpl,
-        signal,
+        signal: opening,
       })
   ).catch((err: unknown) => {
-    throw signal?.aborted ? err : new NotReachedError(err, 'there is no connection to its relay');
+    if (signal?.aborted) throw err;
+    if (late.aborted) openingTimes.set(validatedRelayUrl, openingMs * 2);
+    throw new NotReachedError(err, 'there is no connection to its relay');
   });
+  openingTimes.delete(validatedRelayUrl);
   if (signal?.aborted) {
     socket.close(1000, 'aborted');
     throw new Error('Relay tunnel dial aborted');

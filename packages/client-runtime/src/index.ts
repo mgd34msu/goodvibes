@@ -16,6 +16,7 @@ export * from './channels.ts';
 export * from './sign-in-fields.ts';
 export * from './stored-keys.ts';
 export * from './speech-services.ts';
+export * from './key-company.ts';
 export * from './forges.ts';
 export * from './jira.ts';
 export * from './machine-group.ts';

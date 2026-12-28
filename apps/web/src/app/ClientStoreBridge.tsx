@@ -30,10 +30,11 @@ export function ArtifactsPanelBridge(props: {
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
   const messages = useSessionMessages(props.store, props.sessionId);
-  const { isLoading } = useOlderMessages({
+  const olderCount = useOlderMessageCount(props.store, props.sessionId);
+  const { isLoading, hasStopped, load } = useOlderMessages({
     client: props.store.getClient(),
     sessionId: props.sessionId,
-    olderCount: useOlderMessageCount(props.store, props.sessionId),
+    olderCount,
     wantsAll: true,
     onError: (err) => props.onNotify(errMsg(err), 'error'),
   });
@@ -44,6 +45,7 @@ export function ArtifactsPanelBridge(props: {
         client={props.store.getClient()}
         messages={messages}
         isLoading={isLoading}
+        onLoadRest={hasStopped && olderCount > 0 ? () => void load() : undefined}
         activeCwd={props.activeCwd}
         onClose={props.onClose}
         onNotify={props.onNotify}

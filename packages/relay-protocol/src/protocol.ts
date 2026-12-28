@@ -37,6 +37,8 @@ export const RELAY_VIA_HEADER = 'x-goodvibes-via-relay';
 export const RELAY_CODE_HEADER = 'x-goodvibes-relay-code';
 /** With a request: its answer may come in pieces, however large it is. Apps of 4.4.0 and older don't say so and get it in one message. */
 export const RELAY_IN_PIECES_HEADER = 'x-goodvibes-in-pieces';
+/** With a request: where the web app that sends it is open. No browser says so here, and a passkey belongs to the address it was made at. */
+export const RELAY_PAGE_HEADER = 'x-goodvibes-page';
 export const MAX_TUNNEL_FRAGMENTS = 65_536;
 export const MAX_CONCURRENT_FRAGMENT_STREAMS = 4;
 export const RELAY_FRAME_OVERHEAD_BYTES = 1024;

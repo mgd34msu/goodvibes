@@ -2,7 +2,7 @@
 import { stateWords } from '@goodvibes/client-runtime';
 import { WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, type WatchedCheck, type WatchEnd } from '@goodvibes/client-runtime/check-words';
 import { tailscaleText, type TailscaleState } from '@goodvibes/client-runtime/tailscale';
-import { firstChars, hookText, SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedHook, type ScheduleList } from '@goodvibes/contracts';
+import { compareNames, firstChars, hookText, SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedHook, type ScheduleList } from '@goodvibes/contracts';
 import { sshSignInText } from '@goodvibes/contracts/ssh-runs';
 import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
 import { sanitizeDisplayText as clean, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -188,7 +188,7 @@ export const sshHostLines = (hosts: readonly ListedSshHost[]): string =>
 export interface ListedMachine { readonly id: string; readonly label: string; readonly online: boolean; readonly draining: boolean }
 
 export const machineLines = (machines: readonly ListedMachine[]): string =>
-  linesOf(machines, 'No machine shares the work yet.', ({ id, label, online, draining }) => [
+  linesOf([...machines].sort((one, other) => compareNames(one.label, other.label)), 'No machine shares the work yet.', ({ id, label, online, draining }) => [
     id, `${label}: ${online ? 'can be reached' : "can't be reached"}${draining ? ', takes no work from the others' : ''}`,
   ]);
 

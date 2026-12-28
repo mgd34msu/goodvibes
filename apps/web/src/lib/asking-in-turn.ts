@@ -5,6 +5,13 @@ import { isStepUpCancelledError, isStepUpRequiredError, unwrapStepUpRawClient } 
 /** What a page needs of the client to read something. */
 export type Asker = Pick<GoodVibesClient, 'call'>;
 
+/** `from`, for a page that says in the place of the answer what the person has to do so that it comes, and nothing more once that is done. */
+export const sayingAwaited = (from: Asker, onAwaited: (awaits: string | undefined) => void): Asker => ({
+  call: <T>(...[method, params, options, timeoutMs]: Parameters<GoodVibesClient['call']>): Promise<T> => (
+    from.call<T>(method, params, { ...(typeof options === 'string' ? { idempotencyKey: options } : options), onAwaited }, timeoutMs)
+  ),
+});
+
 /** It needs the passkey, and nobody was asked for it or the person closed the question. */
 export const isPasskeyMissing = (err: unknown): boolean => isStepUpCancelledError(err) || isStepUpRequiredError(err);
 

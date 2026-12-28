@@ -8,6 +8,7 @@ import {
   providersWithoutList,
   whyNotDone,
   whyNotLoaded,
+  type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
@@ -83,7 +84,7 @@ import { Closing } from '../closing.ts';
 import { COPIED_HOME_ABOUT, COPIED_HOME_ENTRY } from '../copied-home.ts';
 import { withMentionedFiles } from '../mentioned-files.ts';
 import { promptsToPick, TypedHistory } from '../prompt-history.ts';
-import { SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
+import { rememberUnanswered, SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
 import { folderOfSessionHere } from '../session-folder.ts';
 import { usagePeriodOf } from '../usage-text.ts';
 import type { CommandView } from '../typed-command.ts';
@@ -94,6 +95,7 @@ import {
   draftOfSent, FILES_NOT_KEPT, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
 } from './composer.ts';
 import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
+import { doByItself } from './by-itself.ts';
 import { refreshChannels } from './channel-screen.ts';
 import { followHooks } from './hook-screen.ts';
 import { followList } from './follow-list.ts';
@@ -114,7 +116,7 @@ import {
   openHostsWorkspaceModal,
 } from './modal-key-handlers.ts';
 import { refreshChanges } from './modal-keys/changes-inspectors.ts';
-import { enterSwitchedHost } from './modal-keys/hosts.ts';
+import { enterSwitchedHost, followHosts } from './modal-keys/hosts.ts';
 import { keepMcpModalUpToDate, readMcpServers, reconcileProviderSelection, refreshMcpServers } from './modal-keys/loaders.ts';
 import { loadSetupModels } from './modal-keys/settings-modules.ts';
 import {
@@ -163,7 +165,7 @@ import { openProviderForm } from './provider-form.ts';
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
 import { copyEnded, copyToClipboard, followCopy, formatCopyReceipt } from './selection-clipboard.ts';
-import { isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
+import { followModuleSwitches, isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import { LEVEL_ROW, LEVEL_SETTING, showThinkingLevel, thinkingLevel } from './thinking-level.ts';
@@ -173,7 +175,6 @@ import {
   isTreeRunning,
   keepAllUnsent,
   keepDraft,
-  forgetSessionsOf,
   keepSessionView,
   noteEntered,
   noteUnsent,
@@ -247,6 +248,7 @@ import { openQueueScreen } from './queue-screen.ts';
 import { openTriggerScreen } from './trigger-screen.ts';
 import { openRemoteScreen } from './remote-screen.ts';
 import { openRoomScreen } from './room-screen.ts';
+import { openKeysScreen } from './keys-screen.ts';
 import { openSpeechScreen } from './speech-screen.ts';
 import { openTailscaleScreen } from './tailscale-screen.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
@@ -1084,6 +1086,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'outbox',
     'copied-home',
     'speech',
+    'keys',
     'work',
     'mail',
     'calendar',
@@ -1307,6 +1310,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'queue') { openQueueScreen(tui, actions); return; }
     if (kind === 'fleet') { openFleetScreen(tui, actions); return; }
     if (kind === 'speech') { openSpeechScreen(tui, actions); return; }
+    if (kind === 'keys') { openKeysScreen(tui, actions); return; }
     if (kind === 'purchases') { openPurchases(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
 
@@ -2612,6 +2616,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:tailscale', label: 'Tailscale', category: 'Screen', detail: 'Open GoodVibes to the devices of your Tailscale network, see what is open to them, and close it' },
       { id: '__modal:linked', label: 'Linked Computers', category: 'Screen', detail: 'Other computers with GoodVibes that chats can move to: link one, enter its token, end a link' },
       { id: '__modal:measurements', label: 'Measurements', category: 'Screen', detail: 'Send how long replies and tools took to a program of yours, or save it as a file' },
+      { id: '__modal:keys', label: 'Keys and Passwords', category: 'Screen', detail: 'What GoodVibes keeps encrypted: see the names, store one, replace or delete it' },
       { id: '__modal:speech', label: 'Speech Services', category: 'Screen', detail: 'What writes down speech and reads answers aloud: enter a key, choose the voice' },
       { id: '__modal:fleet', label: 'Fleet (/fleet)', category: 'Screen', detail: 'The agents at work: open the chat of one, pause or stop it, tell it something, start another one' },
       { id: '__modal:queue', label: 'Waiting to Be Sent (/queue)', category: 'Screen', detail: 'The messages of this chat that go out when the reply has ended: change or remove them' },
@@ -2657,6 +2662,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:outbox') { await openWorkspaceModal('outbox'); return; }
     if (picked.id === '__modal:copied-home') { await openWorkspaceModal('copied-home'); return; }
     if (picked.id === '__modal:speech') { await openWorkspaceModal('speech'); return; }
+    if (picked.id === '__modal:keys') { await openWorkspaceModal('keys'); return; }
     if (picked.id === '__modal:forges') { await openWorkspaceModal('forges'); return; }
     if (picked.id === '__modal:jira') { await openWorkspaceModal('jira'); return; }
     if (picked.id === '__modal:board') { await openWorkspaceModal('board'); return; }
@@ -2865,7 +2871,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   /** How messages that are on their way are shown in the conversation. */
   const shownAs = new WeakMap<EnteredLine, SentPrompt>();
   const takenBack = new WeakSet<EnteredLine>();
-  /** Those for a host that has removed this computer. */
+  /** Those for a host that has removed this computer. They are taken back by then, and what there is to say was said. */
   const givenUp = new WeakSet<EnteredLine>();
 
   /** What happens when a message can't be sent. */
@@ -2890,7 +2896,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         if (!tui.closed) scheduleRender();
       },
       onFailed: (err) => {
-        if (givenUp.has(line) || err instanceof DeviceRemovedError) return;
+        if (givenUp.has(line)) return;
         const { sessionId } = line;
         const isMessage = tui.entered.some((message) => message.line === line);
         // It is kept with what else is not sent.
@@ -2904,7 +2910,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         } else if (draft) {
           putBackCommand(sessionId, draft);
         }
-        if (tui.closed) return;
+        if (tui.closed || err instanceof DeviceRemovedError) return;
         if (err instanceof SendingStoppedError) {
           setTransientStatus('Stopped. The message was not sent.');
           return;
@@ -3213,7 +3219,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   let needsReconnectResync = false;
   let awaitingGapSnapshot = false;
 
-  const unsubState = tui.client.subscribeState((st) => {
+  /** The question is gone with the host that has removed this computer, so its answer would no longer be hidden. */
+  const dropSecretAnswer = (approvals: readonly ApprovalRecord[]): void => {
+    if (!tui.asked || tui.asked.wasWriting) return;
+    const card = approvals.find(({ id }) => id === tui.asked?.id);
+    if (card?.questions?.[tui.questionProgress.get(card.id)?.length ?? 0]?.secret) tui.composer.clear();
+  };
+
+  const followState = (st: ClientRuntimeState): void => {
     const prevState = prevObservedState;
     prevObservedState = st;
     if (st.connection !== 'connected') needsReconnectResync = true;
@@ -3239,16 +3252,21 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       void forgetDeletedSessions(tui);
     }
     dropArrivedDrafts(tui);
+    if (st.isRemoved && !prevState.isRemoved) dropSecretAnswer(prevState.approvals);
     if (st.approvals !== prevState.approvals || st.pluginScreen !== prevState.pluginScreen) noteAsked(tui);
-    if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
-    if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
-    if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
-    if (reconnectedNow || st.occasionChanges !== prevState.occasionChanges) tui.dateReminders.read(tui.client, renderNow);
+    const isSwitched = st.listChanges?.modules !== prevState.listChanges?.modules;
+    if (reconnectedNow || isSwitched || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
+    if (reconnectedNow || isSwitched || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
+    if (reconnectedNow || isSwitched || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
+    if (reconnectedNow || isSwitched || st.occasionChanges !== prevState.occasionChanges) tui.dateReminders.read(tui.client, renderNow);
+    // Without an answer the switches stay as they were.
+    if (reconnectedNow || isSwitched) followModuleSwitches(tui, renderNow).catch(() => {});
     tellPages(tui, reconnectedNow, st, prevState);
     followList(tui, actions, st, prevState);
+    followHosts(tui, actions, st, prevState);
     if (reconnectedNow || st.listChanges?.mcpServers !== prevState.listChanges?.mcpServers) void refreshMcpServers(tui, renderNow);
     followSessions(tui, st, prevState);
-    if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
+    if (reconnectedNow || isSwitched || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow || isSwitched ? undefined : prevState.fleet);
     if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);
     else if (st.listChanges?.models !== prevState.listChanges?.models) void refreshOpenModelList();
     if (reconnectedNow || st.listChanges?.pinnedModels !== prevState.listChanges?.pinnedModels) void followPinnedModels(tui, actions);
@@ -3265,17 +3283,22 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     syncSpinner();
     if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;
     scheduleRender('frame');
-  });
+  };
+  const unsubState = tui.client.subscribeState((st) => doByItself(() => followState(st)));
 
-  /** The host the window is on has removed this computer: nothing of it stays, and the window goes back to where it began. */
-  const leaveHost = async ({ serviceId = '', said, canGoBack }: RemovalByHost): Promise<void> => {
-    const sessionIds = prevObservedState.sessions.map(({ id }) => id);
-    for (const { line } of tui.entered) {
-      givenUp.add(line);
-      takenBack.add(line);
+  /**
+   * The host the window is on has removed this computer, and the window goes back to where it began. What was typed there and
+   * isn't sent stays with its chat, and is there again once this computer is paired with the host again.
+   */
+  const leaveHost = async ({ said, canGoBack }: RemovalByHost): Promise<void> => {
+    // One that is on its way gets no answer any more, so nobody here knows whether it has arrived
+    for (const { sessionId, unanswered } of tui.entered) if (unanswered) rememberUnanswered(tui.client, sessionId, unanswered);
+    for (let [next] = tui.entered; next; [next] = tui.entered) {
+      for (const line of takeBackEntered(tui, next.line, next.draft)) {
+        givenUp.add(line);
+        takenBack.add(line);
+      }
     }
-    tui.entered = [];
-    tui.composer.clear();
     tui.compositor.scrollToBottom();
     screenHooks.resetHostState();
     hydrateSessionTranscript(tui);
@@ -3288,7 +3311,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     } catch (err) {
       if (!tui.closed) showNote(tui, failureText(err), true);
     }
-    forgetSessionsOf(tui, serviceId, sessionIds);
     if (!tui.closed) renderNow();
   };
   /** What was said of hosts that the window isn't on. It is still to be read when the window goes to the default host. */
@@ -3296,15 +3318,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   deps.onRemovedByHost?.((removal) => {
     const say = (err: unknown): void => {
       if (tui.closed) return;
-      showNote(tui, `What was kept of its chats could not be deleted: ${failureText(err)}`, true);
+      showNote(tui, stripAllAnsi(whyNotDone('The key to it could not be deleted', err)), true);
       renderNow();
     };
     removal.isForgotten.catch(say);
     if (removal.wasOpen) {
-      void leaveHost(removal).catch(say);
+      void leaveHost(removal);
       return;
     }
-    if (removal.serviceId) forgetSessionsOf(tui, removal.serviceId);
     if (!removal.wasAsked || tui.closed) return;
     saidOfHosts.push(removal.said);
     sayAside(removal.said);

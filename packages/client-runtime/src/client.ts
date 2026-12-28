@@ -20,6 +20,7 @@ import {
   dialSseRoute,
   scheduleSseReconnect,
 } from './client-sse.ts';
+import { addressRefusalIn } from './address-refused.ts';
 import {
   adoptConnectedWebSocket,
   attachRelayTunnel,
@@ -36,7 +37,7 @@ import {
 } from './client-transport.ts';
 import { DeviceRemovedError, removalSaidIn } from './device-removed.ts';
 import { LateFiles } from './late-files.ts';
-import { asNotConnected, NotReachedError } from './not-reached.ts';
+import { asNotConnected, NotReachedError, STOPPED_LOADING } from './not-reached.ts';
 import {
   loadRelayTunnel,
   relayDialer,
@@ -180,7 +181,7 @@ export class GoodVibesClient {
     onWaiting: (call, stop) => {
       this.waitingCalls.set(call.callId, { call, stop });
       const shown = this.transport.state.waitingCalls?.find(({ callId }) => callId === call.callId);
-      if (shown?.canStop !== call.canStop) this.showWaitingCalls();
+      if (shown?.canStop !== call.canStop || shown.awaits !== call.awaits) this.showWaitingCalls();
     },
     onEnded: (callId) => {
       if (this.waitingCalls.delete(callId)) this.showWaitingCalls();
@@ -278,6 +279,7 @@ export class GoodVibesClient {
       getTokenForRoute: (route) => this.getTokenForRoute(route),
       applyAccess: (access) => this.applyAccess(access),
       endAsRemoved: (removal, connectGen) => this.endAsRemoved(removal, connectGen),
+      noteAddress: (refusal, connectGen) => this.noteAddress(refusal, connectGen),
       resolveCurrentWsUrl: () => this.resolveCurrentWsUrl(),
       resolveCurrentHttpBaseUrl: () => this.resolveCurrentHttpBaseUrl(),
       hasMultiRouteOrRelay: () => this.hasMultiRouteOrRelay(),
@@ -852,9 +854,10 @@ export class GoodVibesClient {
     return this.waitingCalls.get(callId)?.stop();
   }
 
-  /** The same for several calls that are shown as one. */
+  /** The same for several calls that are shown as one. It is said of one that does more than load, when there is one. */
   stopCalls(callIds: readonly string[]): string | undefined {
-    return callIds.map((callId) => this.stopCall(callId)).find((said) => said !== undefined);
+    const said = callIds.flatMap((callId) => this.stopCall(callId) ?? []);
+    return said.find((text) => text !== STOPPED_LOADING) ?? said[0];
   }
 
   private async callUntilAnswered<TResult>(
@@ -1039,6 +1042,7 @@ export class GoodVibesClient {
         this.endAsRemoved(removal, connectGen);
         throw removal;
       }
+      if (res.status < 500) this.noteAddress(addressRefusalIn(res.status, res.text), connectGen);
       if (hasEnded && res.status === ANSWER_LATER_STATUS) {
         await hasEnded;
         const fate = await this.sendRequest({
@@ -1651,6 +1655,16 @@ export class GoodVibesClient {
     // Of a connection that was replaced since, with another key it may be
     if (t.closed || t.disposed || t.connectGen !== connectGen) return;
     this.leaveService(message, { ...createInitialClientState(), serviceId, isRemoved: true, lastError: removal });
+  }
+
+  private noteAddress(refusal: string | undefined, connectGen: number): void {
+    const t = this.transport;
+    if (t.closed || t.disposed || t.connectGen !== connectGen || t.state.addressRefusal === refusal) return;
+    this.setState({ ...t.state, addressRefusal: refusal });
+    if (refusal !== undefined || t.state.connection !== 'connected') return;
+    // Nothing that was asked until now was answered. With a new connection every screen asks again.
+    cleanupActiveTransport(t, 'The address of the page was added');
+    scheduleReconnectAfterFailure(t, t.connectGen);
   }
 
   private signInToEnd(): SignInToEnd | undefined {

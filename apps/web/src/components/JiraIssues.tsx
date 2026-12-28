@@ -132,7 +132,7 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
           {({ key, summary, status, url }) => (
             <button type="button" className="gv-nav-item" style={{ whiteSpace: 'normal' }} disabled={!url} onClick={() => { if (url) void openExternalUrl(url); }}>
               <span style={{ overflowWrap: 'anywhere' }}><strong>{key}</strong> {summary}</span>
-              <span className="gv-pill" style={{ flex: 'none' }}>{status}</span>
+              <span className="gv-pill">{status}</span>
             </button>
           )}
         </ForgeListRows>

@@ -83,6 +83,8 @@ export interface ClientRuntimeState {
   readonly computerName?: string | undefined;
   /** This service has removed this device. Nothing of it is held here any more, and it isn't called again. */
   readonly isRemoved?: true | undefined;
+  /** What the service says to every call of a page at an address it doesn't answer pages at yet. The events come all the same. */
+  readonly addressRefusal?: string | undefined;
   /** What this device may do; missing while it may do everything. The apps show what it can use. */
   readonly rights?: LimitedRights | undefined;
   /** False until the service has sent its state for the first time, which is a moment after the connection is there. */
@@ -840,9 +842,9 @@ function putInReply(state: ClientRuntimeState, sessionId: string, part: MessageP
   };
 }
 
-function upsertById<T extends { readonly id: string }>(list: readonly T[], item: T): T[] {
+function upsertById<T extends { readonly id: string }>(list: readonly T[], item: T, comes: 'first' | 'last' = 'first'): T[] {
   const idx = list.findIndex((x) => x.id === item.id);
-  if (idx === -1) return [item, ...list];
+  if (idx === -1) return comes === 'last' ? [...list, item] : [item, ...list];
   const copy = [...list];
   copy[idx] = item;
   return copy;
@@ -1650,7 +1652,8 @@ export function applySessionEvent(
     case 'approval.requested':
       return {
         ...state,
-        approvals: upsertById(state.approvals, ev.approval),
+        // The one that has waited longest comes first, as the service lists them
+        approvals: upsertById(state.approvals, ev.approval, 'last'),
         // Only a card of the running turn holds the session, as the daemon keeps it.
         sessions: changeSession(state.sessions, ev.approval.sessionId, (s) => (s.activeTurnId !== ev.approval.turnId || isAtRest(s) ? s
           : { ...s, status: 'waiting_approval', updatedAt: effectiveTs })),

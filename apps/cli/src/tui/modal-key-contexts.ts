@@ -1,5 +1,7 @@
 import {
+  ALT_KEY,
   formatKeyCombo,
+  isKeyboardUnknown,
   KeybindingsManager,
   parseKeyText,
   type KeyContext,
@@ -458,13 +460,13 @@ export function buildTuiShortcutSections(kb?: KeybindingsManager): readonly Gene
   const kBookmarks = extractLeaderSuffix(mgr, 'modal.bookmarks', 'b', lp);
   const kMcp = extractLeaderSuffix(mgr, 'modal.mcp', 'p', lp);
   const kSetup = extractLeaderSuffix(mgr, 'modal.setup', 's', lp);
-  const kEditor = formatActionBinding(mgr, 'editor.open', `${lp} e / Alt+E`, lp);
+  const kEditor = formatActionBinding(mgr, 'editor.open', `${lp} e / ${ALT_KEY}+E`, lp);
   const kKillStart = formatActionFirst(mgr, 'composer.kill-to-start', 'Ctrl+U', lp);
-  const kKillLine = formatActionFirst(mgr, 'composer.kill-line', 'Alt+K', lp);
+  const kKillLine = formatActionFirst(mgr, 'composer.kill-line', `${ALT_KEY}+K`, lp);
   const kYank = formatActionFirst(mgr, 'composer.yank', 'Ctrl+Y', lp);
-  const kYankPop = formatActionFirst(mgr, 'composer.yank-pop', 'Alt+Y', lp);
+  const kYankPop = formatActionFirst(mgr, 'composer.yank-pop', `${ALT_KEY}+Y`, lp);
   const kPaste = formatActionFirst(mgr, 'composer.paste', 'Ctrl+V', lp);
-  const kWorkTree = formatActionFirst(mgr, 'work-tree.focus', 'Alt+Up', lp);
+  const kWorkTree = formatActionFirst(mgr, 'work-tree.focus', `${ALT_KEY}+Up`, lp);
   const kDelete = formatActionFirst(mgr, 'mcp.delete', 'Ctrl+D', lp);
 
   return [
@@ -494,6 +496,7 @@ export function buildTuiShortcutSections(kb?: KeybindingsManager): readonly Gene
         [`${kYank} / ${kYankPop}`, 'Put back / the one before'],
         [kPaste, 'Paste text or an image'],
         ['Ctrl+Z / Esc', 'Undo / stop the reply'],
+        ...(isKeyboardUnknown ? [['Alt', 'Option on a Mac']] as const : []),
       ],
     },
     {
@@ -539,7 +542,7 @@ export function buildTuiShortcutsHelpLines(kb?: KeybindingsManager): readonly st
   const kSearch = formatActionBinding(mgr, 'transcript.search', 'Ctrl+F', lp);
   const kMode = formatActionBinding(mgr, 'mode.cycle', 'Shift+Tab', lp);
   const kFleet = formatActionBinding(mgr, 'fleet.toggle', 'F2 / Ctrl+O', lp);
-  const kWorkTree = formatActionBinding(mgr, 'work-tree.focus', 'Alt+Up', lp);
+  const kWorkTree = formatActionBinding(mgr, 'work-tree.focus', `${ALT_KEY}+Up`, lp);
   const kEditor = extractLeaderSuffix(mgr, 'editor.open', 'e', lp);
   const kModels = extractLeaderSuffix(mgr, 'modal.models', 'm', lp);
   const kDiff = extractLeaderSuffix(mgr, 'modal.diff', 'd', lp);
@@ -548,11 +551,11 @@ export function buildTuiShortcutsHelpLines(kb?: KeybindingsManager): readonly st
   const kMcp = extractLeaderSuffix(mgr, 'modal.mcp', 'p', lp);
   const kSetup = extractLeaderSuffix(mgr, 'modal.setup', 's', lp);
   const kKillStart = formatActionFirst(mgr, 'composer.kill-to-start', 'Ctrl+U', lp);
-  const kKillLine = formatActionFirst(mgr, 'composer.kill-line', 'Alt+K', lp);
+  const kKillLine = formatActionFirst(mgr, 'composer.kill-line', `${ALT_KEY}+K`, lp);
   const kKillWordBack = formatActionFirst(mgr, 'composer.kill-word-back', 'Ctrl+W', lp);
-  const kKillWordFwd = formatActionFirst(mgr, 'composer.kill-word-forward', 'Alt+D', lp);
+  const kKillWordFwd = formatActionFirst(mgr, 'composer.kill-word-forward', `${ALT_KEY}+D`, lp);
   const kYank = formatActionFirst(mgr, 'composer.yank', 'Ctrl+Y', lp);
-  const kYankPop = formatActionFirst(mgr, 'composer.yank-pop', 'Alt+Y', lp);
+  const kYankPop = formatActionFirst(mgr, 'composer.yank-pop', `${ALT_KEY}+Y`, lp);
   const kPaste = formatActionFirst(mgr, 'composer.paste', 'Ctrl+V', lp);
   const kModalDel = formatActionFirst(mgr, 'mcp.delete', 'Ctrl+D', lp);
   const kApprOnce = formatActionFirst(mgr, 'approval.once', 'y', lp).toLowerCase();
@@ -574,13 +577,14 @@ export function buildTuiShortcutsHelpLines(kb?: KeybindingsManager): readonly st
     line(`${kModalDel} / Del`, 'Remove what is marked in a list'),
     line(`${kKillStart} / ${kKillLine}`, `Cut to the start or the end of the line (${kKillWordBack}/${kKillWordFwd} a word)`),
     line(`${kYank} / ${kYankPop}`, 'Put back what was cut, or what was cut before that (or redo)'),
-    line('Shift+Enter', 'Begin a new line in the message (or Alt+Enter / Ctrl+J)'),
+    line('Shift+Enter', `Begin a new line in the message (or ${ALT_KEY}+Enter / Ctrl+J)`),
     line('PageUp / PageDown', 'Scroll the chat (or mouse wheel · End goes to the bottom)'),
     line(`${kApprOnce}/${kApprSess}/${kApprWs}/${kApprAlways}/${kApprDeny} / ${kApprDetail}`, 'When you are asked: allow once / in this chat / in this folder / always, refuse, or see the details'),
     line(formatActionFirst(mgr, 'secret.field', 'Ctrl+S', lp), 'Type a secret the agent asks for, or go back to the message (when asked)'),
     line(kPaste, 'Paste text or an image'),
     line('Ctrl+Z', 'Undo in the message'),
     line('Esc / Ctrl+C', 'Close a screen, stop the reply, or leave GoodVibes'),
+    ...(isKeyboardUnknown ? [line('Alt', 'This is the Option key on a Mac')] : []),
   ];
   const width = Math.max(...lines.map(([combo]) => combo.length)) + 2;
   return lines.map(([combo, desc]) => `${combo.padEnd(width)}${desc}`);

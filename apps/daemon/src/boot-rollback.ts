@@ -17,6 +17,7 @@ import {
   withoutStart,
   withStart,
   writeLifecycle,
+  writeLifecycleAside,
   type LifecycleMarker,
 } from './lifecycle-marker.ts';
 import { logProblem } from './log-problem.ts';
@@ -1003,19 +1004,9 @@ export class BootRollbackCoordinator {
       return () => {};
     }
     let cancelled = false;
-    const timer = setTimeout(() => {
-      if (cancelled) return;
-      if (this.pendingHealthyTimer === timer) {
-        this.pendingHealthyTimer = null;
-      }
-      if (this.bootHealthyCommitted || this.supersededByUpgradeInstall) return;
-      try {
-        this.markBootHealthy();
-        onCommitted?.();
-      } catch {
-        // Best-effort marker commit; never crash a live daemon from an unref'd timer
-      }
-    }, delayMs);
+    const isWanted = (): boolean => this.pendingHealthyTimer === timer && !this.bootHealthyCommitted && !this.supersededByUpgradeInstall;
+    // Best-effort marker commit; never crash a live daemon from an unref'd timer
+    const timer = setTimeout(() => { void this.markBootHealthyAside(isWanted, onCommitted).catch(() => {}); }, delayMs);
     unrefTimer(timer);
     this.pendingHealthyTimer = timer;
     return () => {
@@ -1059,9 +1050,27 @@ export class BootRollbackCoordinator {
   /** Called once the daemon has cleanly bound its listener and remained healthy through its stability window. */
   markBootHealthy(): void {
     this.cancelPendingHealthyBootCommit();
-    const prev = this.readMarker();
+    this.writeMarker(this.healthyMarker(this.readMarker()));
+    this.nowHealthy();
+  }
+
+  /** The same while the service goes on, however long the drive takes. Something else can be noted meanwhile, also by another program. */
+  private async markBootHealthyAside(isWanted: () => boolean, onCommitted?: () => void): Promise<void> {
+    while (isWanted()) {
+      const marker = this.healthyMarker(this.readMarker());
+      await writeLifecycleAside(this.markerPath, marker, (put) => {
+        if (!isWanted() || JSON.stringify(this.healthyMarker(this.readMarker())) !== JSON.stringify(marker)) return;
+        put();
+        this.cancelPendingHealthyBootCommit();
+        this.nowHealthy();
+        onCommitted?.();
+      });
+    }
+  }
+
+  private healthyMarker(prev: LifecycleMarker): LifecycleMarker {
     const ranModules = this.runningModules ? this.runningModules() : prev.ranModules;
-    this.writeMarker({
+    return {
       version: this.currentVersion,
       lastStartedVersion: this.currentVersion,
       ...(ranModules !== undefined ? { ranModules } : {}),
@@ -1071,7 +1080,10 @@ export class BootRollbackCoordinator {
         ? { rejectedVersion: prev.rejectedVersion }
         : {}),
       receipts: prev.receipts,
-    });
+    };
+  }
+
+  private nowHealthy(): void {
     this.bootHealthyCommitted = true;
     // Nobody goes back from here, and a copy that another version has left is not of the data as this one goes on with it.
     for (const backup of this.allBackups()) backup.drop();

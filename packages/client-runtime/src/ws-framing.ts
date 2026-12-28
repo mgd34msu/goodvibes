@@ -351,6 +351,8 @@ export interface ClientTransportContext {
   applyAccess(access: ClientAccess): void;
   /** The service says that it removed this device, on the connection with this number. */
   endAsRemoved(removal: DeviceRemovedError, connectGen: number): void;
+  /** The service refuses the calls of this page for its address, and says this; undefined when it answered one. */
+  noteAddress(refusal: string | undefined, connectGen: number): void;
   resolveCurrentWsUrl(): string;
   resolveCurrentHttpBaseUrl(): string;
   hasMultiRouteOrRelay(): boolean;

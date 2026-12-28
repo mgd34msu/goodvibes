@@ -85,7 +85,9 @@ function move(): void {
   // Some browsers leave the focus on what is hidden
   if (now && now !== document.body && !(now === focused && isAway(focused))) return;
   if (!isAway(focused)) {
-    moveTo(focused);
+    // Its list has another order now, for example. Whoever was typing there goes on.
+    if (canTakeFocus(focused)) focused.focus();
+    if (document.activeElement !== focused) moveToPart(focused);
     return;
   }
   moveFrom();
@@ -116,9 +118,11 @@ function onChange(records: readonly MutationRecord[]): void {
     }
     for (const node of removedNodes) {
       if (!node.contains(gone) || !(target instanceof Element)) continue;
+      moveSoon();
+      // What only stands elsewhere now is still the place
+      if (node.isConnected) continue;
       place = { parent: target, next: nextSibling };
       gone = target;
-      moveSoon();
     }
   }
 }
@@ -139,6 +143,8 @@ export function keepFocus(): void {
   document.addEventListener('focusout', () => {
     const left = focused;
     setTimeout(() => {
+      // It loses the focus also when it only gets another place in its list, and has it again in a moment.
+      if (isMoving) return;
       // A click beside everything, for example.
       if (!left || left !== focused || isAway(left) || isDisabled(left) || document.activeElement === left) return;
       focused = null;

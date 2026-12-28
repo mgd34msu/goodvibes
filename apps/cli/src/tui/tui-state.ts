@@ -104,8 +104,8 @@ import { failedReplyRows } from './failure-card.ts';
 import { bringNear, farReply, FarReply, hasProblem, placeReplies, SCREENS_AROUND, type FarLook } from './far-replies.ts';
 import type { FoundInMessages } from './found-chats.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
-import { KeybindingsManager } from './keybindings.ts';
-import { forgetKept, forgetKeptOfService, keptOfChats, openKeptChats, type KeptChats } from './kept-chats.ts';
+import { ALT_KEY, KeybindingsManager } from './keybindings.ts';
+import { forgetKept, keptOfChats, openKeptChats, type KeptChats } from './kept-chats.ts';
 import type { EnteredMessage, UnsentText } from './live-draft.ts';
 import type { EditedMcpServer, McpForm } from './mcp-form.ts';
 import { keyOfAction } from './modal-key-contexts.ts';
@@ -1643,13 +1643,6 @@ export async function forgetDraft(s: TuiSessionState, sessionId: string): Promis
   } catch { /* the next start tries again */ }
 }
 
-/** Another computer has removed this one: nothing of its sessions stays. `sessionIds` are those that are known to be of it. */
-export function forgetSessionsOf(s: TuiSessionState, serviceId: string, sessionIds: readonly string[] = []): void {
-  const opened = [...s.openedOn].flatMap(([id, { service }]) => (service === serviceId ? [id] : []));
-  for (const id of opened) s.openedOn.delete(id);
-  forgetDrafts(s, forgetKeptOfService(s, serviceId, [...new Set([...sessionIds, ...opened])]));
-}
-
 /** Asks for the sessions that were deleted while no app was there to hear of it. */
 export async function forgetDeletedSessions(s: TuiSessionState): Promise<void> {
   try {
@@ -2437,7 +2430,7 @@ function drawReplyEnd(s: TuiSessionState, { endOf, end: { usage, state, error } 
       isOfProgram: programOf(getActiveSession(s)) !== undefined,
       canRetry: asked !== undefined && !asked.ownTurn,
       isLimited: s.client.getState().rights !== undefined,
-      key: keyOfAction(s.keybindings, 'work-tree.focus', 'Alt+Up'),
+      key: keyOfAction(s.keybindings, 'work-tree.focus', `${ALT_KEY}+Up`),
     }, theme, s.deps.noColor, s.getSize().cols);
   };
   const cost = usage && costText(usage);

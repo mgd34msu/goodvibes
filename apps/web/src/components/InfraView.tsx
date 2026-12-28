@@ -1,9 +1,10 @@
 /** The user's machines and what GoodVibes uses on them and around them, each on a page of its own. */
 import { Suspense } from 'react';
 import { Cloud, Globe, KeyRound, Link2, Mic, Network, Server, Terminal } from 'lucide-react';
-import type { ClientRuntimeState, EnvironmentPoolRecord } from '@goodvibes/client-runtime';
+import type { ClientRuntimeState } from '@goodvibes/client-runtime';
 import { lazy } from '../lib/lazy-part.ts';
 import { usePlaceState } from '../lib/page-place.ts';
+import type { Machine } from '../lib/pooled-machines.ts';
 import { pageFor, pagesFor, type PageCalls } from '../lib/rights.ts';
 import type { ScreenPart } from '../lib/use-client-calls.ts';
 import { useOnNew } from '../lib/use-on-change.ts';
@@ -46,7 +47,7 @@ const PAGE_CALLS: PageCalls<(typeof PAGES)[number][0]> = {
 
 /** The connections of this app, as the start page holds them. */
 export interface AppConnections {
-  readonly poolEnvironments: readonly EnvironmentPoolRecord[];
+  readonly machines: readonly Machine[];
   readonly activeEnvironmentId?: string | undefined;
   readonly others: readonly OtherMachine[];
   readonly onSelectEnvironment?: ((environmentId: string) => void) | undefined;
@@ -64,7 +65,7 @@ export function InfraView({ state, connections, asked, ...part }: ScreenPart & {
   useOnNew([asked?.seq], () => {
     if (asked) setPage(asked.page);
   });
-  const { poolEnvironments, activeEnvironmentId, others, onSelectEnvironment, onDisconnectEnvironment } = connections;
+  const { machines, activeEnvironmentId, others, onSelectEnvironment, onDisconnectEnvironment } = connections;
   return (
     <div className="gv-dest-stack">
       <div className="gv-row-wrap" role="group" aria-label="Machines and what is on them">
@@ -76,7 +77,7 @@ export function InfraView({ state, connections, asked, ...part }: ScreenPart & {
       </div>
       <Tab id="machines" shown={page}>
         <div className="gv-dest-grid">
-          <ConnectedHosts hosts={poolEnvironments} currentId={activeEnvironmentId} onSwitch={onSelectEnvironment} onDisconnect={onDisconnectEnvironment} />
+          <ConnectedHosts hosts={machines} currentId={activeEnvironmentId} onSwitch={onSelectEnvironment} onDisconnect={onDisconnectEnvironment} onNotify={part.onNotify} />
           <MachineGroup {...part} others={others} changes={state.listChanges?.['machines']} />
         </div>
       </Tab>

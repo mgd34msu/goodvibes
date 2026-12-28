@@ -47,6 +47,7 @@ import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { useSubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
 import { useWantedRow } from '../lib/use-wanted-row.ts';
@@ -248,8 +249,15 @@ export function SettingsModal(props: {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap({ open, backdropRef, dialogRef, portalTarget, layer: 'default', onEscape: onClose });
   useWantedRow(dialogRef, portalTarget ? props.initialRow : undefined);
+  const isSameHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
+    activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
   const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
-    mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+    mountedRef.current && isSameHost(reqClient, reqHostGen);
+  /** Says why a change failed, also when the settings were closed before the answer came: it would be taken for done. */
+  const tellFailed = (err: unknown, reqClient: GoodVibesClient | null, reqHostGen: number): void => {
+    const why = isStepUpCancelledError(err) ? (err as Error).cause : err;
+    if (why !== undefined && isSameHost(reqClient, reqHostGen)) onNotify(errMsg(why), 'error');
+  };
 
   const refreshProviders = async (): Promise<void> => {
     if (!client) return;
@@ -268,7 +276,7 @@ export function SettingsModal(props: {
     try {
       note = await storeKeys(callWithStepUp, changes);
     } catch (err) {
-      if (!isPast()) notifyRpcErr(err);
+      tellFailed(err, client, reqHostGen);
       return false;
     }
     if (isPast()) return false;
@@ -298,7 +306,7 @@ export function SettingsModal(props: {
       onNotify((inEnvironment && deletedKeyNote(inEnvironment, { deleted: false, inEnvironment: true })) || `Signed out of ${name}.`, 'info');
       await refreshProviders();
     } catch (err) {
-      if (isCurrentHost(client, reqHostGen)) notifyRpcErr(err);
+      tellFailed(err, client, reqHostGen);
     }
   };
 
@@ -484,10 +492,13 @@ export function SettingsModal(props: {
     await refreshProviders();
   });
 
-  // Again when one does not start, or was switched off or repaired somewhere else.
+  // Again when one does not start, or was switched on or off or repaired somewhere else.
   useEffect(() => {
     if (open && client && state.connection === 'connected' && mayCall(rights, 'modules.list')) readModules();
-  }, [open, client, state.connection, state.failedModules, rights]);
+  }, [open, client, state.connection, state.failedModules, state.listChanges?.modules, rights]);
+  useOnChange([state.listChanges?.modules], () => {
+    if (open && client && state.connection === 'connected' && hasVoice) readVoiceProviders();
+  });
 
   useEffect(() => {
     if (!open || state.connection !== 'connected' || !activeSessionId || !isEverythingHere) return;
@@ -708,7 +719,7 @@ export function SettingsModal(props: {
                       if (!reqClient || state.connection !== 'connected') return;
                       const reqHostGen = hostGenRef.current;
                       void callWithStepUp('drivers.setDefault', { driverId }).catch((err) => {
-                        if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                        tellFailed(err, reqClient, reqHostGen);
                       });
                     }}
                   />
@@ -733,7 +744,7 @@ export function SettingsModal(props: {
                           if (!reqClient || state.connection !== 'connected') return;
                           const reqHostGen = hostGenRef.current;
                           void callWithStepUp('drivers.setProvider', { provider: prov, driverId }).catch((err) => {
-                            if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                            tellFailed(err, reqClient, reqHostGen);
                           });
                         }}
                       />
@@ -789,7 +800,7 @@ export function SettingsModal(props: {
                             );
                           }
                         } catch (err) {
-                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                          tellFailed(err, reqClient, reqHostGen);
                         } finally {
                           if (isCurrentHost(reqClient, reqHostGen)) setSavingMaxToolRounds(false);
                         }
@@ -939,7 +950,7 @@ export function SettingsModal(props: {
                           onNotify(`Autonomy: ${level === 'yolo' ? 'YOLO!' : level}`, 'success');
                         }
                       } catch (err) {
-                        if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                        tellFailed(err, reqClient, reqHostGen);
                       }
                     }}
                   />
@@ -966,7 +977,7 @@ export function SettingsModal(props: {
                                 }
                               })
                               .catch((err) => {
-                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                                tellFailed(err, reqClient, reqHostGen);
                               });
                           },
                         });
@@ -1038,7 +1049,7 @@ export function SettingsModal(props: {
                           setRuleCmdPrefix(emptied(ruleCmdPrefix));
                           setRulePathPrefix(emptied(rulePathPrefix));
                           onNotify(savedRuleNotice(res), res.saved?.remark ? 'info' : 'success');
-                        } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
+                        } catch (err) { tellFailed(err, reqClient, reqHostGen); }
                       }}
                     >
                       <Plus size={12} /> Add
@@ -1070,7 +1081,7 @@ export function SettingsModal(props: {
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 setRules((now) => now.filter(({ id }) => id !== r.id));
                               } catch (err) {
-                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                                tellFailed(err, reqClient, reqHostGen);
                               }
                             },
                           })}
@@ -1114,7 +1125,7 @@ export function SettingsModal(props: {
                           setNeverRunInput(emptied(neverRunInput));
                           setNeverRunLabel(emptied(neverRunLabel));
                           onNotify('Added. Commands like this no longer run.', 'success');
-                        } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
+                        } catch (err) { tellFailed(err, reqClient, reqHostGen); }
                       }}
                     >
                       <Plus size={12} /> Add
@@ -1144,7 +1155,7 @@ export function SettingsModal(props: {
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 setNeverRunPatterns(res.patterns ?? []);
                                 noteReading('neverRun');
-                              } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
+                              } catch (err) { tellFailed(err, reqClient, reqHostGen); }
                             },
                           })}
                         >
@@ -1185,7 +1196,7 @@ export function SettingsModal(props: {
                                 noteReading(exposuresOf(targetSessionId));
                                 onNotify('Emptied the list.', 'success');
                               } catch (err) {
-                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                                tellFailed(err, reqClient, reqHostGen);
                               }
                             },
                           });
@@ -1238,10 +1249,8 @@ export function SettingsModal(props: {
                         try {
                           await callWithStepUp('settings.set', { key: SPEECH_LANGUAGE_SETTING, value: next });
                         } catch (err) {
-                          if (isCurrentHost(reqClient, reqHostGen)) {
-                            setVoiceLanguage(prev);
-                            notifyRpcErr(err);
-                          }
+                          if (isCurrentHost(reqClient, reqHostGen)) setVoiceLanguage(prev);
+                          tellFailed(err, reqClient, reqHostGen);
                         }
                       }}
                     >
@@ -1280,10 +1289,8 @@ export function SettingsModal(props: {
                         try {
                           await callWithStepUp('settings.set', { key: 'voice.ttsProvider', value: v });
                         } catch (err) {
-                          if (isCurrentHost(reqClient, reqHostGen)) {
-                            setVoicePrefProvider(prev);
-                            notifyRpcErr(err);
-                          }
+                          if (isCurrentHost(reqClient, reqHostGen)) setVoicePrefProvider(prev);
+                          tellFailed(err, reqClient, reqHostGen);
                         }
                       }}
                     >
@@ -1308,7 +1315,7 @@ export function SettingsModal(props: {
                         setSavingVoice(true);
                         try {
                           await callWithStepUp('settings.set', { key: 'voice.ttsProvider', value: nextProvider });
-                          if (!isCurrentHost(reqClient, reqHostGen)) return;
+                          if (!isSameHost(reqClient, reqHostGen)) return;
                           await callWithStepUp('settings.set', { key: 'voice.ttsVoice', value: nextVoice });
                           if (isCurrentHost(reqClient, reqHostGen)) {
                             setStoredVoiceName(nextVoice);
@@ -1316,7 +1323,7 @@ export function SettingsModal(props: {
                             onNotify('Saved the voice', 'success');
                           }
                         } catch (err) {
-                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                          tellFailed(err, reqClient, reqHostGen);
                         } finally {
                           if (isCurrentHost(reqClient, reqHostGen)) setSavingVoice(false);
                         }
@@ -1419,7 +1426,7 @@ export function SettingsModal(props: {
                             noteReading('modules');
                             onNotify(`${m.name} is ${checked ? 'on' : 'off'}.`, 'info');
                           } catch (err) {
-                            if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                            tellFailed(err, reqClient, reqHostGen);
                           }
                         }}
                       />
@@ -1495,7 +1502,7 @@ export function SettingsModal(props: {
                           setImportStatus(copied + moved);
                           onNotify('The import from GoodVibes 3 is done.', 'success');
                         } catch (err) {
-                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                          tellFailed(err, reqClient, reqHostGen);
                         }
                       }}
                     >
@@ -1565,7 +1572,7 @@ export function SettingsModal(props: {
             }
           })
           .catch((err) => {
-            if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+            tellFailed(err, reqClient, reqHostGen);
           });
       }}
     />

@@ -396,6 +396,11 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       onNotify(msg, 'error');
     }
   }, [onNotify]);
+  /** Says why a change failed, also when this was closed before the answer came: it would be taken for done. */
+  const tellFailed = (err: unknown, reqClient: GoodVibesClient): void => {
+    const why = isStepUpCancelledError(err) ? (err as Error).cause : err;
+    if (why !== undefined && activeClientRef.current === reqClient) notifyRpcErr(why);
+  };
 
   // Each of the three is read by itself; away from home each has its own press for the passkey.
   type Why = { readonly isByPerson?: boolean; readonly isChanged?: boolean };
@@ -450,7 +455,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         await refreshAll({ isChanged: true });
       }
     } catch (err) {
-      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+      tellFailed(err, reqClient);
     } finally {
       if (isCurrentHost(reqClient, reqHostGen)) {
         setBusyKey(null);
@@ -662,7 +667,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         parsed.valid ? 'success' : 'error',
       );
     } catch (err) {
-      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+      tellFailed(err, reqClient);
     } finally {
       if (isCurrentHost(reqClient, reqHostGen)) {
         setBusyKey(null);

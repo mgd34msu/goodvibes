@@ -636,7 +636,8 @@ export function ModelPicker(props: {
               <input
                 className="gv-input gv-mono"
                 style={{ flex: 1 }}
-                placeholder="Type a model as provider/model"
+                aria-label="Type a model as provider/model"
+                placeholder="Or type provider/model"
                 value={customModel}
                 onChange={(e) => setCustomModel(e.target.value)}
               />

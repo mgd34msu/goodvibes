@@ -35,16 +35,18 @@ function TokenOf({ link, isOff, onOpen, onStore }: {
   if (text === undefined) return <button type="button" className="gv-btn" disabled={isOff} onClick={() => show('')}>Enter its token…</button>;
   return (
     <form
-      className="gv-row"
+      className="gv-row-wrap"
       style={{ width: '100%' }}
       onSubmit={(event) => {
         event.preventDefault();
         if (text.trim() && !isOff) void onStore(text).then((isStored) => { if (isStored) show(undefined); });
       }}
     >
-      <SecretInput {...AS_TYPED} className="gv-input gv-mono" autoFocus autoComplete="new-password" aria-label={`Token that ${link.label} made for this computer`} value={text} onText={setText} />
-      <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !text.trim()}>Store it</button>
-      <button type="button" className="gv-btn" onClick={() => show(undefined)}>Leave it</button>
+      <SecretInput {...AS_TYPED} className="gv-input gv-mono" style={{ flex: '1 1 160px', minWidth: 0 }} autoFocus autoComplete="new-password" aria-label={`Token that ${link.label} made for this computer`} value={text} onText={setText} />
+      <span className="gv-row" style={{ flex: 'none' }}>
+        <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !text.trim()}>Store it</button>
+        <button type="button" className="gv-btn" onClick={() => show(undefined)}>Leave it</button>
+      </span>
     </form>
   );
 }

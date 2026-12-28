@@ -343,12 +343,10 @@ export async function workingFolder(dataDir: string, sessionId: string, name: st
 
 /** Opens the folder with the copies of a session. Undefined when there is none. */
 function heldCopies(dataDir: string, sessionId: string): HeldFolder | undefined {
-  let folder: HeldFolder | undefined;
   try {
-    folder = openFolder(realpathSync(cacheFolder()));
+    let folder = openFolder(realpathSync(cacheFolder()));
     for (const name of wayOf(dataDir, sessionId)) {
-      const above = folder;
-      folder = undefined;
+      const above: HeldFolder = folder;
       try {
         folder = above.folder(name);
       } finally {
@@ -372,10 +370,11 @@ const given = new Set<string>();
 export async function copyWorkingCopies(dataDir: string, from: string, to: string, signal?: AbortSignal): Promise<{ readonly from: string; readonly to: string } | undefined> {
   let original: HeldFolder | undefined;
   try {
-    original = heldCopies(dataDir, from);
-    if (!original || (await original.entries()).length === 0) return undefined;
+    const held = heldCopies(dataDir, from);
+    original = held;
+    if (!held || (await held.entries()).length === 0) return undefined;
     given.add(to);
-    await inFolder(wayOf(dataDir, to), (copies) => fill(copies, copies, original, signal, isUnfinished));
+    await inFolder(wayOf(dataDir, to), (copies) => fill(copies, copies, held, signal, isUnfinished));
     return { from: `/${wayOf(dataDir, from).join('/')}`, to: `/${wayOf(dataDir, to).join('/')}` };
   } catch (err) {
     await removeWorkingCopies(dataDir, to).catch(() => {});

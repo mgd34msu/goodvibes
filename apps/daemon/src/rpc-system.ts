@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -517,9 +516,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (isRelativeAllow && !workspaceRoot) {
         throw new Error('This rule needs the full path of the folder, because it doesn\'t belong to one project.');
       }
-      const id = `rule_${randomUUID()}`;
       const isKept = policy.remember({
-        id,
         scope: p.scope,
         toolName: p.toolName,
         action: p.action,
@@ -534,8 +531,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (!isKept) {
         throw new Error('This can\'t be allowed: it covers the whole project, your home folder or the system, or has a * or ? in it. Name one folder, such as src/.');
       }
+      const savedId = policy.listRules().at(-1)?.id;
       const rules = await rulesWithRemarks();
-      return { rules, saved: rules.find((rule) => rule.id === id) };
+      return { rules, saved: p.scope === 'once' ? undefined : rules.find(({ id }) => id === savedId) };
     },
   });
 

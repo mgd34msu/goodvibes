@@ -2,6 +2,7 @@ pub mod daemon;
 mod dictation;
 pub mod discovery;
 pub mod files;
+mod held_keys;
 pub mod hosts;
 pub mod installed;
 mod kept_dictations;
@@ -961,8 +962,14 @@ pub fn run() {
             let initial_hosts = read_desktop_hosts();
             let menu = build_app_menu(app.handle(), &initial_hosts, None)?;
             let _ = app.set_menu(menu);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            held_keys::watch();
             app.on_menu_event(|app_handle, event| {
                 let id = event.id().as_ref();
+                // The zoom goes on for as long as its keys are held
+                if !matches!(id, "zoom-in" | "zoom-out") {
+                    held_keys::spend();
+                }
                 if let Some(host_id) = id.strip_prefix(HOST_MENU_ITEM_PREFIX) {
                     choose_host(app_handle, host_id);
                     return;

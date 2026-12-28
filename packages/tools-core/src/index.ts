@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { FoundFile, ModuleToolRegistration, RiskClass, ToolOutput } from '@goodvibes/contracts';
+import type { CallDescription, FoundFile, ModuleToolRegistration, RiskClass, ToolOutput } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import {
@@ -82,6 +82,7 @@ import { createRepoMapTool } from './repo-map.ts';
 import { createGlobTool, createGrepTool } from './search-tools.ts';
 import { HEAD_BYTES, MAX_TEXT_READ_BYTES, showFile, wholeSize } from './shown-file.ts';
 import { fromColumn, linesOfText, rangeOf, showFolder, type ReadInput } from './text-lines.ts';
+import { parseToolInput } from './tool-input.ts';
 import { hashOf, type NotedChange } from './undo-change.ts';
 import { WebPages } from './web-page.ts';
 import { searchServiceFor, searchWeb } from './web-search.ts';
@@ -389,21 +390,10 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly beforeJudging?: ((input: unknown, signal: AbortSignal | undefined) => Promise<void>) | undefined;
   /**
    * Human-readable activity label shown live in WebUI/Desktop/CLI.
-   * `placesThere`: which of the paths, and of the folders above them, stand for another place on another computer.
-   * `temporaryFolders`: what the command finds in TMPDIR, TEMP and TMP, an empty text for one that isn't set. Nothing where that
-   * isn't known.
    * `amongOthers`: for the calls that a script makes at once, what the class and the paths don't say. `alone`: what it does
    * depends on all that was done before it. `waits`: it is over once another agent has done its work.
    */
-  describeActivity(input: TInput, context?: ToolActivityContext): {
-    readonly label: string;
-    readonly detail?: string | undefined;
-    readonly command?: string | undefined;
-    readonly targetPaths?: readonly string[] | undefined;
-    readonly placesThere?: ReadonlyMap<string, string> | undefined;
-    readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
-    readonly amongOthers?: 'alone' | 'waits' | undefined;
-  };
+  describeActivity(input: TInput, context?: ToolActivityContext): CallDescription & { readonly amongOthers?: 'alone' | 'waits' | undefined };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
 }
 
@@ -413,6 +403,20 @@ export interface ToolActivityContext {
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   /** Where a path leads that goes through a link on another computer, as far as that is known. */
   readonly placeOf?: ((path: string) => string | undefined) | undefined;
+}
+
+/** Describes a call with another input, such as one that a hook has made of it. Nothing when the tool doesn't take that. */
+export async function describeCall(
+  tool: CoreToolDefinition, input: unknown, { signal, ...context }: ToolActivityContext & { readonly signal?: AbortSignal | undefined },
+): Promise<CallDescription | undefined> {
+  const parsed = parseToolInput(tool.inputSchema, input);
+  if (!parsed.success) return undefined;
+  await tool.beforeJudging?.(input, signal).catch(() => { /* the call itself says what is wrong */ });
+  try {
+    return tool.describeActivity(parsed.data, context);
+  } catch {
+    return undefined;
+  }
 }
 
 /** A call that changes a file. When its path goes through a link, the user is asked about the file that is really changed. */

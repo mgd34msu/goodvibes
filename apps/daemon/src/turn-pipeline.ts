@@ -63,6 +63,7 @@ import {
   createBuiltinCoreTools,
   createCodebaseTools,
   createCodemodeTools,
+  describeCall,
   EmbeddingProviderRegistry,
   readToolInput,
   toolAttachments,
@@ -1280,6 +1281,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             placesThere: desc.placesThere,
             temporaryFolders: desc.temporaryFolders,
             rawInput: rawInputObj,
+            describe: (input) => describeCall(tool, input, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot, additionalWorkspaceRoots, signal: ctx.signal }),
             ownsItsInput: tool.ownsItsInput,
             rawCommandUnverifiable: codemodeUnverifiable,
             ...(codemodeParty ? { turnInputParty: codemodeParty } : {}),
@@ -1320,7 +1322,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               judged: {
                 targetPaths: desc.targetPaths ?? [],
                 again: ({ label, ...found }) => call.judged(
-                  (cardTurn) => engine.gateToolAction({ ...asked, rawInput: called.input, summary: label, ...found, cardTurn }),
+                  (cardTurn) => engine.gateToolAction({ ...asked, rawInput: called.input, describe: undefined, summary: label, ...found, cardTurn }),
                 ),
               },
               ...(requireOsContainment ? { requireOsContainment: true } : {}),
@@ -2354,6 +2356,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               placesThere: req.placesThere,
               temporaryFolders: req.temporaryFolders,
               rawInput: effectiveRawInput,
+              describe: req.describe && (async (rawInput) => {
+                const described = await req.describe?.(rawInput);
+                if (!described) return undefined;
+                const { command, targetPaths = [] } = described;
+                const found = extractHarnessApprovalTargets({ ...req, command, rawInput, isOwnAgent: driver.id === 'native' });
+                return { ...described, command: command ?? found.primaryCommand, targetPaths: [...new Set([...targetPaths, ...found.targetPaths])] };
+              }),
               ownsItsInput: req.ownsItsInput,
               rawCommandUnverifiable: unverifiable,
               ...(turnGateParty ? { turnInputParty: turnGateParty } : {}),
@@ -3236,6 +3245,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       placesThere: desc.placesThere,
       temporaryFolders: desc.temporaryFolders,
       rawInput: parsedInputObj,
+      describe: (input) => describeCall(tool, input, {
+        sessionId: sess.id, workspaceRoot: project.path, additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots, signal: combinedSignal,
+      }),
       ownsItsInput: tool.ownsItsInput,
       rawCommandUnverifiable: wfUnverifiable,
       ...(wfGateParty ? { turnInputParty: wfGateParty } : {}),
@@ -3281,7 +3293,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         onProgress: (said, since) => engine.emitToolProgress(sess.id, turnId, callId, said, since),
         judged: {
           targetPaths: desc.targetPaths ?? [],
-          again: ({ label, ...found }) => engine.gateToolAction({ ...asked, rawInput: called.input, summary: label, ...found }),
+          again: ({ label, ...found }) => engine.gateToolAction({ ...asked, rawInput: called.input, describe: undefined, summary: label, ...found }),
         },
         exposure,
         taintLedger: policy.taintLedger,

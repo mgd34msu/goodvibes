@@ -23,6 +23,7 @@ import {
   type AutonomyLevel,
   type CheckpointRecord,
   type Cost,
+  type DescribeCall,
   type DriverId,
   type FleetNodeRecord,
   type MessageRecord,
@@ -1874,6 +1875,8 @@ export class SessionEngine {
     readonly placesThere?: ReadonlyMap<string, string> | undefined;
     readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
     readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
+    /** For the input that a hook has made of `rawInput`. */
+    readonly describe?: DescribeCall | undefined;
     readonly ownsItsInput?: boolean | undefined;
     readonly rawCommandUnverifiable?: string | undefined;
     readonly turnInputParty?: TurnInputParty | undefined;
@@ -1931,6 +1934,8 @@ export class SessionEngine {
     let effectiveCommand = input.command;
     let effectiveSummary = input.summary;
     let effectiveTargetPaths = input.targetPaths;
+    let { placesThere, temporaryFolders } = input;
+    let isCallOnCard = true;
     let effectiveOutgoingFields = input.outgoingFields;
     let effectiveExactMatchFields = input.exactMatchFields;
     let effectiveStripQuotedFields = input.stripQuotedFields;
@@ -1976,12 +1981,21 @@ export class SessionEngine {
         }
         if (hookRes.updatedInput) {
           effectiveRawInput = { ...(effectiveRawInput ?? {}), ...hookRes.updatedInput };
+          const isAnother = !isDeepStrictEqual(effectiveRawInput, input.rawInput);
+          const described = isAnother ? await input.describe?.(effectiveRawInput) : undefined;
+          const ownSummary = hookRes.updatedInput['summary'];
+          isCallOnCard = !isAnother || (described !== undefined && typeof ownSummary !== 'string');
+          if (described) {
+            ({ label: effectiveSummary, command: effectiveCommand, targetPaths: effectiveTargetPaths, placesThere, temporaryFolders } = described);
+            const shown = this.activeToolMeta.get(metaKey)?.shown;
+            if (shown) this.emitToolCall(input.sessionId, input.turnId, { ...shown, label: described.label, detail: described.detail });
+          }
           if (typeof hookRes.updatedInput['command'] === 'string') {
-            effectiveCommand = hookRes.updatedInput['command'];
+            effectiveCommand = described?.command ?? hookRes.updatedInput['command'];
           }
           recordToolExecMeta();
-          if (typeof hookRes.updatedInput['summary'] === 'string') {
-            effectiveSummary = hookRes.updatedInput['summary'];
+          if (typeof ownSummary === 'string') {
+            effectiveSummary = ownSummary;
           }
           const rewrittenPaths: string[] = [];
           for (const k of ['path', 'filePath', 'file_path', 'targetPath', 'target_path', 'cwd'] as const) {
@@ -2062,8 +2076,8 @@ export class SessionEngine {
       summary: effectiveSummary,
       command: effectiveCommand,
       targetPaths: effectiveTargetPaths,
-      placesThere: input.placesThere,
-      temporaryFolders: input.temporaryFolders,
+      placesThere,
+      temporaryFolders,
       rawInput: effectiveRawInput,
       ownsItsInput: input.ownsItsInput,
       rawCommandUnverifiable: input.rawCommandUnverifiable,
@@ -2244,8 +2258,7 @@ export class SessionEngine {
         ? (grantedNetworkOnce ? 'Approved once with network by owner.' : 'Approved by owner.')
         : outcome.answered ? 'The user denied this.' : OVER_BEFORE_ANSWER,
       ...(!outcome.approved && outcome.answered ? { deniedByUser: true } : {}),
-      // The card names what was asked for, not what a hook made of it.
-      ...(outcome.approved && !outcome.inAdvance && isDeepStrictEqual(effectiveRawInput, input.rawInput) ? { confirmedByUser: true } : {}),
+      ...(outcome.approved && !outcome.inAdvance && isCallOnCard ? { confirmedByUser: true } : {}),
       ...hookExtras,
       ...(grantedNetworkOnce
         ? { isolateNetwork: false, allowNetworkOnce: true }

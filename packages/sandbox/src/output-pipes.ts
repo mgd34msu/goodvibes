@@ -22,10 +22,12 @@ export interface WithOutputs<T> {
 const CLOSED_FOR_OTHERS = 0o2000000;
 const SET_FLAGS = 4;
 const DOES_NOT_WAIT = 0o4000;
+const HAS_NO_WRITER = 0x10;
 
 interface PipeCalls {
   readonly pipe2: (both: Int32Array, flags: number) => number;
   readonly fcntl: (fd: number, what: number, value: number) => number;
+  readonly poll: (all: Int32Array, count: number, waitMs: number) => number;
 }
 
 let calls: PipeCalls | null | undefined;
@@ -38,6 +40,7 @@ function pipeCalls(): PipeCalls | null {
       calls = dlopen(library, {
         pipe2: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
         fcntl: { args: [FFIType.i32, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+        poll: { args: [FFIType.ptr, FFIType.u64, FFIType.i32], returns: FFIType.i32 },
       }).symbols;
       break;
     } catch {
@@ -61,6 +64,16 @@ function makePipe(): Pipe | undefined {
   return { read, write };
 }
 
+/** Whether nobody has the other end open any more. */
+function hasNoWriter(fd: number): boolean {
+  // The number, and below what is asked and above what is answered in 16 bits each.
+  const asked = Int32Array.of(fd, 0);
+  return pipeCalls()?.poll(asked, 1, 0) === 1 && ((asked[1] ?? 0) >> 16 & HAS_NO_WRITER) !== 0;
+}
+
+/** Nothing to read is there yet, or no room to write. */
+const wouldWait = (err: unknown): boolean => err instanceof Error && 'code' in err && err.code === 'EAGAIN';
+
 /** As much as a pipe holds. */
 const room = new Uint8Array(64 * 1024);
 
@@ -70,26 +83,35 @@ function readBehind(before: Uint8Array, fd: number): Uint8Array | undefined {
   try {
     count = readSync(fd, room, before.byteLength, room.byteLength - before.byteLength, null);
   } catch (err) {
-    if (!(err instanceof Error) || !('code' in err) || err.code !== 'EAGAIN') throw err;
+    if (!wouldWait(err)) throw err;
     if (before.byteLength === 0) return undefined;
   }
   room.set(before);
   return room.slice(0, before.byteLength + count);
 }
 
-/** Lets whoever waits for something in this pipe go on. */
-function wake(fd: number): void {
+/** Writes something short into a pipe from the end where it is read. False when there is no room, and undefined when that can't be done. */
+function writeInto(fd: number, bytes: Uint8Array): boolean | undefined {
   try {
     const end = openSync(`/proc/self/fd/${fd}`, constants.O_WRONLY | constants.O_NONBLOCK);
     try {
-      writeSync(end, '\n');
+      writeSync(end, bytes);
+      return true;
     } finally {
       closeSync(end);
     }
-  } catch {
-    // It is full, so nobody waits.
+  } catch (err) {
+    return wouldWait(err) ? false : undefined;
   }
 }
+
+/**
+ * Puts a mark behind all that was written until now. With `ends`, nobody has the pipe open any more: it has none, and what is in there
+ * is all. With `full` there is no room yet for the mark, and undefined means that there can't be one.
+ */
+export type MarkBehind = (mark: Uint8Array) => 'marked' | 'ends' | 'full' | undefined;
+const marking = new WeakMap<ReadableStream<Uint8Array>, MarkBehind>();
+export const markerFor = (stream: ReadableStream<Uint8Array>): MarkBehind | undefined => marking.get(stream);
 
 /** For outputs that nobody has read to the end. */
 const unread = new FinalizationRegistry<() => void>((giveUp) => giveUp());
@@ -105,7 +127,8 @@ function readFrom(fd: number): ReadableStream<Uint8Array> {
   const giveUp = (): void => {
     if (isOver) return;
     isOver = true;
-    if (waits) wake(fd);
+    // Whoever waits goes on, and closes it then.
+    if (waits) writeInto(fd, Buffer.from('\n'));
     else closeSync(fd);
   };
   /** The next piece, empty at the end. */
@@ -141,6 +164,11 @@ function readFrom(fd: number): ReadableStream<Uint8Array> {
     cancel: giveUp,
   }, { highWaterMark: 0 });
   unread.register(stream, giveUp);
+  marking.set(stream, (mark) => {
+    if (isOver || hasNoWriter(fd)) return 'ends';
+    const isIn = writeInto(fd, mark);
+    return isIn === undefined ? undefined : isIn ? 'marked' : 'full';
+  });
   return stream;
 }
 

@@ -37,7 +37,7 @@ import { isEnding as isGoodVibesEnding } from './let-finish.ts';
 import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
 import { LongOutput, type OutputPlace, type WholeOutput } from './long-output.ts';
 import { startExpendable, watchMemory } from './memory-shortage.ts';
-import { startWithOutputs, type OutputEnd } from './output-pipes.ts';
+import { markerFor, startWithOutputs, type OutputEnd } from './output-pipes.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn, type OwnProfile } from './paths.ts';
 import { Progress, STUCK_AFTER_MS } from './progress.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
@@ -248,14 +248,17 @@ function definedEnv(env: Readonly<Record<string, string | undefined>> | undefine
   return out;
 }
 
-/** Whether `endMark` has come. Then `rest` is what stands before it, and otherwise all but what could be its beginning, which is `held`. */
-function splitAtMark(bytes: Buffer, endMark: Buffer): { readonly rest: Buffer; readonly held: Buffer; readonly isOver: boolean } {
+/**
+ * What stands before `endMark`, and `behind` it. Until it has come, that is undefined, and what could be the beginning of the mark is
+ * `held`.
+ */
+function splitAtMark(bytes: Buffer, endMark: Buffer): { readonly before: Buffer; readonly held: Buffer; readonly behind?: Buffer | undefined } {
   const at = bytes.indexOf(endMark);
-  if (at >= 0) return { rest: bytes.subarray(0, at), held: Buffer.alloc(0), isOver: true };
+  if (at >= 0) return { before: bytes.subarray(0, at), held: Buffer.alloc(0), behind: bytes.subarray(at + endMark.byteLength) };
   let length = Math.min(endMark.byteLength - 1, bytes.byteLength);
   while (length > 0 && !bytes.subarray(-length).equals(endMark.subarray(0, length))) length -= 1;
   const cut = bytes.byteLength - length;
-  return { rest: bytes.subarray(0, cut), held: bytes.subarray(cut), isOver: false };
+  return { before: bytes.subarray(0, cut), held: bytes.subarray(cut) };
 }
 
 /** Reads what nobody wants any more, for a program is ended when it writes into a pipe that nobody reads. */
@@ -285,36 +288,40 @@ export async function readPieces(
   };
   if (killSignal?.aborted) onKill();
   killSignal?.addEventListener('abort', onKill, { once: true });
-  const mark = endMark === undefined ? undefined : Buffer.from(endMark);
+  const givenMark = endMark === undefined ? undefined : Buffer.from(endMark);
   let held = Buffer.alloc(0);
   let isOver = false;
-  const reads = ended && new ReadsAfterEnd(ended);
+  const reads = ended && new ReadsAfterEnd(ended, givenMark ? undefined : markerFor(stream));
   let rest: RestOfStream | undefined;
+  const readRest = (first: () => ReturnType<typeof reader.read>, behind?: Buffer): RestOfStream => async (takeRest) => {
+    try {
+      if (behind && behind.byteLength > 0) await takeRest(behind);
+      for (let one = await first(); !one.done; one = await reader.read()) if (one.value) await takeRest(one.value);
+    } catch {
+      // It has ended.
+    }
+  };
   try {
     while (!isOver) {
       const next = reader.read();
       if (reads && !(await reads.isOfCommand(next))) {
-        rest = async (takeRest) => {
-          try {
-            for (let one = await next; !one.done; one = await reader.read()) if (one.value) await takeRest(one.value);
-          } catch {
-            // It has ended.
-          }
-        };
+        rest = readRest(() => next);
         break;
       }
       const { value, done } = await next;
       if (done) break;
       if (!value) continue;
+      const mark = givenMark ?? reads?.mark;
       if (!mark) {
         await take(value);
         continue;
       }
       const piece = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-      const parts = splitAtMark(held.byteLength > 0 ? Buffer.concat([held, piece]) : piece, mark);
-      ({ isOver } = parts);
-      held = Buffer.from(parts.held);
-      if (parts.rest.byteLength > 0) await take(parts.rest);
+      const { before, held: kept, behind } = splitAtMark(held.byteLength > 0 ? Buffer.concat([held, piece]) : piece, mark);
+      isOver = behind !== undefined;
+      held = Buffer.from(kept);
+      if (before.byteLength > 0) await take(before);
+      if (behind && !givenMark) rest = readRest(() => reader.read(), behind);
     }
     if (held.byteLength > 0) await take(held);
   } catch {
@@ -322,7 +329,7 @@ export async function readPieces(
   } finally {
     reads?.stop();
     killSignal?.removeEventListener('abort', onKill);
-    if (isOver) void passOver(reader);
+    if (isOver && !rest) void passOver(reader);
     else if (!rest) reader.releaseLock();
   }
   return rest;

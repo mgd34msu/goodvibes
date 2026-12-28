@@ -20,6 +20,7 @@ import {
   describeLeftAlone,
   elsewhereLine,
   fleetNodeStatus,
+  isNotInstalled,
   nameOfProgram,
   stateWords,
   type ClientRuntimeState,
@@ -27,8 +28,10 @@ import {
   type ProgramRpcCall,
   type RestoreAnswer,
 } from '@goodvibes/client-runtime';
-import { agentsInOrder, controlAgent, endedAgents, isOnlyWatched, listedAgents, newAgentRequest, tellAgent } from '@goodvibes/client-runtime/agents-at-work';
-import { DRIVER_IDS, firstChars, isAtWork, isBranchName, mayCall, shortTitle, toBranchName, type DriverId, type FleetNodeRecord, type StageResult } from '@goodvibes/contracts';
+import {
+  agentsInOrder, controlAgent, endedAgents, isOnlyWatched, isPlaced, listedAgents, startAgent, tellAgent, type NewAgent,
+} from '@goodvibes/client-runtime/agents-at-work';
+import { firstChars, isAtWork, isBranchName, mayCall, shortTitle, toBranchName, type DriverId, type FleetNodeRecord, type StageResult } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { resolveClientAuthToken } from '../lib/auth-token.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
@@ -69,6 +72,7 @@ import { McpServerPages } from './McpServerPages.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { PreviewFromElsewhere } from './PreviewFromElsewhere.tsx';
 import { FramedPreview } from './PreviewPage.tsx';
+import { ProgramChoice } from './ProgramChoice.tsx';
 import { RemoveWorktreeDialog, type WorktreeToRemove } from './RemoveWorktreeDialog.tsx';
 import { Tab } from './Tab.tsx';
 import type { PluginPanelDangerRequest } from './PluginPanelRenderer.tsx';
@@ -198,6 +202,11 @@ export function InspectorPanels(props: {
   const [delegateRequiredCaps, setDelegateRequiredCaps] = useState('');
   const [delegateFallbackLocal, setDelegateFallbackLocal] = usePlaceState('typed.fleet.mayRunHere', true);
   const otherMachines = useOtherMachines(client, state.connection === 'connected', state.listChanges?.machines, activeTab === 'fleet');
+  const newAgent: NewAgent = {
+    title: delegateTitle, task: delegatePrompt, driverId: delegateDriver,
+    machineId: delegateTargetNodeId, needs: delegateRequiredCaps, canRunHere: delegateFallbackLocal,
+  };
+  const isNewAgentPlaced = otherMachines.machines.length > 0 && isPlaced(newAgent);
   const [spawningDelegate, setSpawningDelegate] = useState(false);
   const spawningDelegateRef = useRef(false);
   const [confirmStopFleetNode, setConfirmStopFleetNode] = useState<{ readonly nodeId: string; readonly label: string } | null>(null);
@@ -1005,7 +1014,7 @@ export function InspectorPanels(props: {
                     value={delegateRequiredCaps}
                     onChange={(e) => setDelegateRequiredCaps(e.target.value)}
                   />
-                  {(delegateTargetNodeId || delegateRequiredCaps.trim()) && (
+                  {isNewAgentPlaced && !isNotInstalled(state.drivers, delegateDriver) && (
                     <label className="gv-check-label" style={{ fontSize: 11 }}>
                       <input
                         type="checkbox"
@@ -1019,14 +1028,15 @@ export function InspectorPanels(props: {
                 </div>
               )}
               <div className="gv-row-between">
-                <select
-                  className="gv-select"
-                  aria-label="Program of the new agent"
+                <ProgramChoice
+                  label="Program of the new agent"
+                  client={client}
+                  programs={state.drivers}
+                  startsHere={!isNewAgentPlaced}
+                  mayWorkElsewhere={isNewAgentPlaced}
                   value={delegateDriver}
-                  onChange={(e) => setDelegateDriver(e.target.value as DriverId)}
-                >
-                  {DRIVER_IDS.map((id) => <option key={id} value={id}>{nameOfProgram(id)}</option>)}
-                </select>
+                  onChange={setDelegateDriver}
+                />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -1039,14 +1049,9 @@ export function InspectorPanels(props: {
                     setSpawningDelegate(true);
                     const emptied = emptiedSince();
                     try {
-                      const { whyHere } = await reqClient.call<{ whyHere?: string }>('delegate.spawn', newAgentRequest({
-                        title: delegateTitle,
-                        task: delegatePrompt,
-                        driverId: delegateDriver,
-                        machineId: delegateTargetNodeId,
-                        needs: delegateRequiredCaps,
-                        canRunHere: delegateFallbackLocal,
-                      }, { projectId: activeProjectId, sessionId: activeSessionId }, otherMachines.machines.length > 0));
+                      const whyHere = await startAgent(
+                        reqClient, newAgent, { projectId: activeProjectId, sessionId: activeSessionId }, otherMachines.machines.length > 0,
+                      );
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setDelegateTitle(emptied(delegateTitle));
                       setDelegatePrompt(emptied(delegatePrompt));

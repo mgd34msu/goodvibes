@@ -158,11 +158,19 @@ export function createPwaController(env?: PwaEnvironment): PwaController {
     if (env?.removeWindowListener) env.removeWindowListener(type, fn);
     else if (typeof window !== 'undefined') window.removeEventListener(type, fn);
   };
-  const doReload = (): void => {
-    keepPage();
+  let isLossKnown = false;
+  const loadAgain = async (): Promise<void> => {
+    await forgetStoredStartPage(getBasePath()).catch(() => undefined);
+    const isKept = keepPage();
+    // The page says what can't be kept. Whoever presses again after that loads it all the same.
+    if (isKept !== true && !(await isKept) && !isLossKnown) {
+      isLossKnown = true;
+      return;
+    }
     if (env?.reload) env.reload();
     else if (typeof window !== 'undefined') window.location.reload();
   };
+  let loading: Promise<void> | undefined;
 
   const computeSupported = (): boolean =>
     !isDesktop() && Boolean(getSwContainer()) && getProtocol().startsWith('http');
@@ -352,8 +360,8 @@ export function createPwaController(env?: PwaEnvironment): PwaController {
     },
     applyUpdate: async (say) => {
       if (isDesktop()) return restartDesktopApp(say);
-      await forgetStoredStartPage(getBasePath()).catch(() => undefined);
-      doReload();
+      loading ??= loadAgain().finally(() => { loading = undefined; });
+      await loading;
     },
   };
 }

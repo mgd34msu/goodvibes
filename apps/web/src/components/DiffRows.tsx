@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { firstChars } from '@goodvibes/contracts';
 
 /** Of more rows than this only those near the view are drawn: the page would stand still for thousands of them. */
@@ -23,13 +23,22 @@ export function DiffLine({ kind, text, sign = '' }: { readonly kind: string; rea
   );
 }
 
+/** So many rows stand above the one that is shown first. */
+const ROWS_BEFORE_START = 3;
+
 /** The rows of a change in a box that scrolls. `row` draws one of them, and `children` stand below them. */
-export function DiffRows({ count, maxHeight, row, children }: {
+export function DiffRows({ count, maxHeight, startAt = 0, row, children }: {
   readonly count: number;
-  readonly maxHeight?: number | undefined;
+  readonly maxHeight?: number | 'none' | undefined;
+  /** The row that is in view at first. */
+  readonly startAt?: number | undefined;
   readonly row: (at: number) => ReactNode;
   readonly children?: ReactNode;
 }) {
+  const box = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (box.current && startAt > ROWS_BEFORE_START) box.current.scrollTop = (startAt - ROWS_BEFORE_START) * ROW_PX;
+  }, []);
   const [firstNearView, setFirstNearView] = useState(0);
   const [isAllDrawn, setIsAllDrawn] = useState(false);
   const isInParts = !isAllDrawn && count > MOST_ROWS_DRAWN;
@@ -38,6 +47,7 @@ export function DiffRows({ count, maxHeight, row, children }: {
 
   return (
     <div
+      ref={box}
       className="gv-diff-body"
       style={maxHeight === undefined ? undefined : { maxHeight }}
       onScroll={isInParts ? (e) => {

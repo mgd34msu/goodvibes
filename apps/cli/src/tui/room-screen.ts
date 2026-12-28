@@ -1,5 +1,5 @@
 /** Rooms as pages of the terminal app: one conversation that several agents are asked from, who is in it, and what was written there. */
-import { loadsByItself, nameOfProgram, whyNotDone, whyNotLoaded, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { loadsByItself, nameOfProgram, stateInList, whyNotDone, whyNotLoaded, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   ABOUT_ROOMS,
   addAgentTo,
@@ -293,7 +293,7 @@ class RoomScreen extends PagesScreen<Page> {
           detail: agent.driverId && nameOfProgram(agent.driverId),
           run: () => this.open({ at: 'agent', room, id: agent.id }),
         })),
-        ...(programsToAdd(now).length > 0 ? [{ id: 'add', label: 'Add an agent…', run: () => this.open({ at: 'add', room }) }] : []),
+        ...(programsToAdd(now).length > 0 ? [{ id: 'add', label: 'Add an agent…', run: () => this.openAdd(room) }] : []),
         isInRoom(now)
           ? { id: 'leave', label: 'Leave the room', decides: true, run: () => this.change(room, 'Leaving the room', () => leaveRoom(this.call, id)) }
           : { id: 'join', label: 'Join the room', decides: true, run: () => this.change(room, 'Joining the room', () => joinRoom(this.call, id)) },
@@ -352,13 +352,23 @@ class RoomScreen extends PagesScreen<Page> {
     });
   }
 
+  private openAdd(room: OpenRoom): void {
+    this.open({ at: 'add', room });
+    // What is known of the programs stands there already.
+    void this.client.openDrivers().catch(() => {});
+  }
+
   private addView(room: OpenRoom): View {
+    const { drivers } = this.client.getState();
     return {
       title: 'Agent to add to this room',
       lines: [],
       rows: programsToAdd(asItIs(room)).map((driverId): Row => {
         const name = nameOfProgram(driverId);
-        return { id: driverId, label: name, decides: true, run: () => this.change(room, `Adding ${name}`, () => addAgentTo(this.call, room.record.id, driverId, name)) };
+        return {
+          id: driverId, label: name, right: stateInList(drivers, driverId), decides: true,
+          run: () => this.change(room, `Adding ${name}`, () => addAgentTo(this.call, room.record.id, driverId, name)),
+        };
       }),
     };
   }

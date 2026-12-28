@@ -1728,9 +1728,18 @@ const createScheduleInputSchema = z.object({
   }
 });
 
+/** What the service itself does with the schedules. */
+export interface ScheduleSwitches {
+  list(): readonly ScheduleRecord[];
+  turn(id: string, isOn: boolean): void;
+}
+
 export function createSchedulesModule(
   db: Database,
   options?: {
+    readonly onReady?: ((schedules: ScheduleSwitches | null) => void) | undefined;
+    /** A schedule was made, turned on or off, or deleted, or has run. */
+    readonly onChanged?: (() => void) | undefined;
     readonly onDue?: ((schedule: ScheduleRecord, ctx?: ScheduleRunContext) => Promise<void> | void) | undefined;
     readonly getTimeZone?: (() => string | undefined) | undefined;
     readonly tickIntervalMs?: number | undefined;
@@ -1789,6 +1798,8 @@ export function createSchedulesModule(
         ticker = new ScheduleTicker(activeStore, {
           onDue: async (schedule, runCtx) => {
             if (!disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, schedule, 'running');
+            // A one-time schedule is over with it.
+            options?.onChanged?.();
             try {
               await onDueCb(schedule, runCtx);
               if (!disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, schedule, 'done');
@@ -1810,6 +1821,20 @@ export function createSchedulesModule(
         stopListening = options.onSwitch?.(() => ticker?.followSwitch());
         options.onTickerReady?.(ticker);
       }
+      const changed = (): void => {
+        ticker?.reschedule();
+        options?.onChanged?.();
+      };
+      options?.onReady?.({
+        list: () => assertActive().list(),
+        turn: (id, isEnabled) => {
+          assertActive().setEnabled(id, isEnabled, currentNow(), userZone());
+          changed();
+          const schedule = activeStore.get(id);
+          // The open lists read themselves again.
+          if (schedule) publishScheduleStatusEvent(ctx, schedule, ticker?.isScheduleRunning(id) ? 'running' : 'idle');
+        },
+      });
       ctx.registerRpc({
         method: 'schedules.create',
         riskClass: 'admin',
@@ -1820,7 +1845,7 @@ export function createSchedulesModule(
             ...input,
             projectId: projectAskedOrFrom(options?.resolveProject, input.projectId, from),
           }, userZone());
-          ticker?.reschedule();
+          changed();
           return created;
         },
       });
@@ -1850,7 +1875,7 @@ export function createSchedulesModule(
         inputSchema: z.object({ id: z.string().min(1), enabled: z.boolean() }),
         handler: async (p) => {
           const ok = assertActive().setEnabled(p.id, p.enabled, currentNow(), userZone());
-          ticker?.reschedule();
+          changed();
           return { ok };
         },
       });
@@ -1861,7 +1886,7 @@ export function createSchedulesModule(
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
           const deleted = assertActive().delete(p.id);
-          ticker?.reschedule();
+          changed();
           return { deleted };
         },
       });
@@ -1924,7 +1949,7 @@ export function createSchedulesModule(
               toolCtx?.sessionId ? { sessionId: toolCtx.sessionId } : undefined,
             ),
           }, userZone());
-          ticker?.reschedule();
+          changed();
           return {
             output: `Created schedule ${created.id}: ${created.name} (${formatScheduleSpec(created, userZone())})${isOn() ? '' : `. It does not run yet: the user turned schedules and watchers off (${SCHEDULES_AND_WATCHERS.key})`}`,
             detail: created.id,
@@ -1947,7 +1972,7 @@ export function createSchedulesModule(
           const { schedule, enabled } = i as { schedule: string; enabled: boolean };
           const found = scheduleCalled(s.list(), schedule, userZone());
           s.setEnabled(found.id, enabled, currentNow(), userZone());
-          ticker?.reschedule();
+          changed();
           const stillOff = enabled && !isOn() ? ` It does not run yet: the user turned schedules and watchers off (${SCHEDULES_AND_WATCHERS.key}).` : '';
           return { output: `The schedule "${found.name}" is ${enabled ? 'on' : 'off'} now.${stillOff}`, detail: found.id };
         },
@@ -1964,7 +1989,7 @@ export function createSchedulesModule(
           if (refusal !== undefined) return { output: refusal, isError: true };
           const found = scheduleCalled(s.list(), (i as { schedule: string }).schedule, userZone());
           s.delete(found.id);
-          ticker?.reschedule();
+          changed();
           return { output: `Deleted the schedule "${found.name}".`, detail: found.id };
         },
       });
@@ -2016,6 +2041,7 @@ export function createSchedulesModule(
       stopListening?.();
       stopListening = undefined;
       options?.onTickerReady?.(null);
+      options?.onReady?.(null);
       store = null;
     },
   });

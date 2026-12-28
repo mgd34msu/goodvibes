@@ -8,13 +8,16 @@ import {
   contractRounds,
   draftOfCriteria,
   isContractOver,
+  isNotInstalled,
   isRefused,
   LostAnswerError,
   nameOfProgram,
   newIdempotencyKey,
+  programInList,
   StoppedWaitingError,
   unchangeableReason,
   type ChangeableContract,
+  type ClientRuntimeState,
   type ContractAttemptState,
   type ContractTask,
   type CriterionDraft,
@@ -65,6 +68,7 @@ export interface ContractChangeScreen {
 }
 
 type Screen = Pick<TuiSessionActions, 'renderNow'>;
+type Programs = ClientRuntimeState['drivers'];
 type Actions = OpenChatActions & Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -73,12 +77,12 @@ function hasChanges({ before, draft }: ContractChangeScreen): boolean {
   return before !== undefined && !contractChange(before, draft).isEmpty;
 }
 
-function runRows(screen: ContractChangeScreen): PageRow[] {
+function runRows(screen: ContractChangeScreen, programs: Programs): PageRow[] {
   const { contract, candidates, isLaunching } = screen;
   if (!contract || isContractOver(contract)) return [];
   return [
     { id: 'candidates', heading: 'New attempts', label: 'Number of attempts', right: `${candidates}` },
-    ...contractCandidates(candidates, screen.drivers).map(({ label, driverId }, idx): PageRow => ({ id: `driver:${idx}`, label, right: nameOfProgram(driverId) })),
+    ...contractCandidates(candidates, screen.drivers).map(({ label, driverId }, idx): PageRow => ({ id: `driver:${idx}`, label, right: programInList(programs, driverId) })),
     {
       id: 'run',
       label: isLaunching ? 'Starting…' : `Start ${candidates} Attempts`,
@@ -100,10 +104,10 @@ function contractRows({ contract, tasks }: ContractChangeScreen): PageRow[] {
   ]);
 }
 
-function rowsOf(screen: ContractChangeScreen): PageRow[] {
+function rowsOf(screen: ContractChangeScreen, programs: Programs): PageRow[] {
   const { contract, before, attempts, draft, isSaving } = screen;
   const moreRows = [
-    ...runRows(screen),
+    ...runRows(screen, programs),
     ...contractRows(screen),
     ...attempts.map((attempt, idx): PageRow => ({
       id: `attempt:${attempt.id}`,
@@ -132,7 +136,7 @@ function rowsOf(screen: ContractChangeScreen): PageRow[] {
 }
 
 /** What is drawn; everything that can change on the screen is in it. */
-export function contractChangeOnScreen(screen: ContractChangeScreen): PagesOnScreen {
+export function contractChangeOnScreen({ client }: Pick<TuiSessionState, 'client'>, screen: ContractChangeScreen): PagesOnScreen {
   const { contract, editor } = screen;
   const reason = contract && unchangeableReason(contract);
   return {
@@ -145,7 +149,7 @@ export function contractChangeOnScreen(screen: ContractChangeScreen): PagesOnScr
             { text: reason ?? 'Attempts that passed are judged again by criteria that are new or reworded.' },
           ]
         : [{ text: 'Loading…' }],
-      rows: rowsOf(screen),
+      rows: rowsOf(screen, client.getState().drivers),
       keys: contract && !reason ? [['ctrl+d', 'drop or keep']] : undefined,
     },
     selectedIndex: screen.selectedIndex,
@@ -196,6 +200,8 @@ export function openContractChange(
   tui.activeWorkspaceModal = screen;
   actions.renderNow();
   load(tui, actions, screen);
+  // An attempt can only be made with a program that is installed. What is known of them stands there already.
+  void tui.client.refreshDrivers().catch(() => {});
 }
 
 /** The question from the list, which is shown again when it stays. */
@@ -259,12 +265,13 @@ function load(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
     show: (attempts) => {
       if (newestLoad.get(screen) !== ticket) return false;
       const change = (): void => {
-        const selected = rowsOf(screen)[screen.selectedIndex]?.id;
+        const { drivers } = tui.client.getState();
+        const selected = rowsOf(screen, drivers)[screen.selectedIndex]?.id;
         screen.contract = read.contract;
         screen.tasks = read.tasks;
         screen.attempts = attempts;
         showFreshCriteria(screen);
-        const at = rowsOf(screen).findIndex(({ id }) => id === selected);
+        const at = rowsOf(screen, drivers).findIndex(({ id }) => id === selected);
         if (at >= 0) screen.selectedIndex = at;
       };
       const opened = openedAbove(tui, screen);
@@ -540,11 +547,12 @@ export function handleContractChangeKey(
     return;
   }
 
-  if (scrollOnPage(screen, contractChangeOnScreen(screen), tui, ev, nav)) {
+  if (scrollOnPage(screen, contractChangeOnScreen(tui, screen), tui, ev, nav)) {
     actions.renderNow();
     return;
   }
-  const rows = rowsOf(screen);
+  const programs = tui.client.getState().drivers;
+  const rows = rowsOf(screen, programs);
   const last = Math.max(0, rows.length - 1);
   const selected = Math.min(last, screen.selectedIndex);
   const chosen = rows[selected]?.id ?? '';
@@ -563,8 +571,11 @@ export function handleContractChangeKey(
     else if (chosen === 'candidates') screen.candidates = after(CANDIDATE_COUNTS, screen.candidates);
     else if (chosen.startsWith('driver:')) {
       const at = Number(chosen.slice('driver:'.length));
-      screen.drivers = contractCandidates(Math.max(...CANDIDATE_COUNTS), screen.drivers)
-        .map(({ driverId }, idx) => (idx === at ? after(CANDIDATE_DRIVERS, driverId) : driverId));
+      const chosenIds = contractCandidates(Math.max(...CANDIDATE_COUNTS), screen.drivers).map(({ driverId }) => driverId);
+      const now = chosenIds[at] ?? 'native';
+      const next = after(CANDIDATE_DRIVERS.filter((id) => id === now || !isNotInstalled(programs, id)), now);
+      if (next === now) screen.statusNotice = 'No other program is installed.';
+      screen.drivers = chosenIds.with(at, next);
     } else if (chosen === 'about' || chosen === 'tasks' || chosen === 'cancel' || chosen === 'delete') {
       openPages(tui, actions, screen, { at: chosen });
       return;

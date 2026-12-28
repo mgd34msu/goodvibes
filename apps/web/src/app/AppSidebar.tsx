@@ -21,6 +21,7 @@ import {
 import { SECRET_WANTED, secretPromptIn, type ClientRuntimeState, type EnvironmentPoolRecord } from '@goodvibes/client-runtime';
 import type { PluginText, SessionRecord } from '@goodvibes/contracts';
 import { ImportButton } from '../components/ImportButton.tsx';
+import { KeyName } from '../components/KeyName.tsx';
 import { ListEnd } from '../components/ListEnd.tsx';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
 import { Spark } from '../components/Spark.tsx';
@@ -30,6 +31,7 @@ import { fitAbove } from '../lib/plugin-ui-state.ts';
 import { hasDestination, mayDoEverything, type Rights } from '../lib/rights.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
 import { ALT_KEY, MOD_KEY } from '../lib/shortcut-registry.ts';
+import { useWithKey } from '../lib/touch-keyboard.ts';
 import { LIST_PAGE_ROWS, useStableCallback } from '../lib/use-paged-list.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
@@ -362,6 +364,7 @@ export function AppSidebar(props: AppSidebarProps) {
   } = props;
   const [widgetsCollapsed, setWidgetsCollapsed] = useState(false);
   const newNames = useNewNames(props.onRename);
+  const withKey = useWithKey();
   // The bar at the top has no room for them on a phone.
   const fromPlugins = [
     ...(!isNarrowViewport && fitAbove(pluginLines) ? [] : pluginLines).map((line) => ({ ...line, kind: 'line' })),
@@ -390,7 +393,7 @@ export function AppSidebar(props: AppSidebarProps) {
               <button
                 type="button"
                 className="gv-icon-btn"
-                title={`Collapse sidebar (${MOD_KEY}+B)`}
+                title={withKey('Collapse sidebar', `${MOD_KEY}+B`)}
                 aria-label="Collapse sidebar"
                 onClick={onToggleSidebar}
               >
@@ -406,11 +409,11 @@ export function AppSidebar(props: AppSidebarProps) {
             <button
               type="button"
               className="gv-nav-item"
-              title={`Search and actions (${MOD_KEY}+K)`}
+              title={withKey('Search and actions', `${MOD_KEY}+K`)}
               onClick={onOpenPalette}
             >
               <span className="gv-row"><Search size={15} /> Search</span>
-              <kbd className="gv-kbd">{MOD_KEY} K</kbd>
+              <KeyName>{`${MOD_KEY} K`}</KeyName>
             </button>
           </div>
 
@@ -554,7 +557,7 @@ export function AppSidebar(props: AppSidebarProps) {
             <button
               type="button"
               className="gv-icon-btn"
-              title={`Expand sidebar (${MOD_KEY}+B)`}
+              title={withKey('Expand sidebar', `${MOD_KEY}+B`)}
               aria-label="Expand sidebar"
               onClick={onToggleSidebar}
             >
@@ -562,10 +565,10 @@ export function AppSidebar(props: AppSidebarProps) {
             </button>
           </div>
           <div className="gv-dest-nav">
-            <button type="button" className="gv-nav-item" title={`New Chat (${ALT_KEY}+N)`} aria-label="New Chat" onClick={onNewChat}>
+            <button type="button" className="gv-nav-item" title={withKey('New Chat', `${ALT_KEY}+N`)} aria-label="New Chat" onClick={onNewChat}>
               <Plus size={16} />
             </button>
-            <button type="button" className="gv-nav-item" title={`Search (${MOD_KEY}+K)`} aria-label="Search" onClick={onOpenPalette}>
+            <button type="button" className="gv-nav-item" title={withKey('Search', `${MOD_KEY}+K`)} aria-label="Search" onClick={onOpenPalette}>
               <Search size={16} />
             </button>
           </div>
@@ -636,7 +639,7 @@ export function AppSidebar(props: AppSidebarProps) {
             <button
               type="button"
               className="gv-icon-btn"
-              title={`Settings (${MOD_KEY}+,)`}
+              title={withKey('Settings', `${MOD_KEY}+,`)}
               aria-label="Settings"
               onClick={() => onOpenSettingsTab()}
             >

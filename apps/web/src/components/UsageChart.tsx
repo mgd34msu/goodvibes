@@ -3,6 +3,7 @@ import {
   inColourOrder, usageAmount, usageColour, usageSlotName, usageText, usageTokens, type UsageMeasure, type UsageSlotSum,
 } from '@goodvibes/client-runtime/usage-history';
 import type { UsageRequest } from '@goodvibes/contracts/usage';
+import { useTouch } from '../lib/touch-keyboard.ts';
 
 export interface ChartProgram {
   readonly program: string;
@@ -45,6 +46,7 @@ export function UsageChart(props: {
 }) {
   const { measure, request, slots, programs, emphasis } = props;
   const [active, setActive] = useState<number | null>(null);
+  const isTouch = useTouch();
   const colours = new Map(programs.map(({ program }) => [program, programColour(program, programs)]));
   const inOrder = inColourOrder(programs);
   const steps = axisSteps(Math.max(0, ...slots.map(({ figures }) => usageAmount(measure, figures))));
@@ -81,7 +83,7 @@ export function UsageChart(props: {
         className="gv-usage-plot"
         role="group"
         tabIndex={0}
-        aria-label={`${measure === 'cost' ? 'Cost' : 'Tokens'} by ${unit}. The arrow keys go from ${unit} to ${unit}; the table below has all figures.`}
+        aria-label={`${measure === 'cost' ? 'Cost' : 'Tokens'} by ${unit}. ${isTouch ? 'The' : `The arrow keys go from ${unit} to ${unit}; the`} table below has all figures.`}
         onPointerMove={point}
         onPointerDown={point}
         onPointerLeave={(event) => { if (event.pointerType === 'mouse') setActive(null); }}

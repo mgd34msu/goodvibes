@@ -53,6 +53,8 @@ const ChatSessionSchema = ChosenSchema.extend({
   session: SessionRecordSchema,
   /** A reply of the session above it has started it. */
   isAgent: z.boolean().optional(),
+  /** The highest number that a checkpoint of it has got, also when that one stays behind or is gone. */
+  checkpointNumber: z.number().int().min(0).optional(),
   contextEdits: z.array(HandoffContextEditSchema),
   security: HandoffSecurityStateSchema,
   memory: MovedMemorySchema.optional(),
@@ -221,6 +223,7 @@ async function writeLines(
       // The same for the same chat, so that the file is the same as well and need not be sent again.
       session: { ...movedRecord(daemon, session), status: 'idle', activeTurnId: null, updatedAt: session.createdAt },
       ...(sink.isAgentSession(session.id) ? { isAgent: true } : {}),
+      checkpointNumber: sink.nextCheckpointNumber(session.id) - 1,
       contextEdits: toHandoffContextEdits(daemon.pendingContextEdits.get(session.id)),
       security: collectSecurityStateForSession(daemon, session.id),
       ...chosenFor(daemon, session.id),

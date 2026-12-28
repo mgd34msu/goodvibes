@@ -2584,8 +2584,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     imported: {
       /** Given when the project of the sessions is new. */
       readonly project?: ProjectRecord | undefined;
-      /** Each after the one it belongs to. An agent is one that a reply of that session started. */
-      readonly sessions: ReadonlyArray<{ readonly session: SessionRecord; readonly isAgent?: boolean | undefined }>;
+      /**
+       * Each after the one it belongs to. An agent is one that a reply of that session started. The numbers of its
+       * checkpoints go on after `checkpointNumber`, the highest one it had where it comes from.
+       */
+      readonly sessions: ReadonlyArray<{
+        readonly session: SessionRecord;
+        readonly isAgent?: boolean | undefined;
+        readonly checkpointNumber?: number | undefined;
+      }>;
       /** What else clients are told of. */
       readonly events?: readonly CommitEntry[] | undefined;
     },
@@ -2595,6 +2602,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.flushStreamingDeltas();
     const { project, sessions, events = [] } = imported;
     const setAgent = this.db.query('UPDATE sessions SET is_agent = 1 WHERE id = ?');
+    // Those that came along are counted here.
+    const setElsewhere = this.db.query(`
+      UPDATE sessions SET checkpoints_elsewhere = MAX(0, ?2 - (SELECT COUNT(*) FROM checkpoints WHERE session_id = ?1)) WHERE id = ?1
+    `);
     this.commitRaw(
       [
         ...(project ? [{ event: { type: 'project.upserted' as const, project } }] : []),
@@ -2605,7 +2616,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       [],
       undefined,
       () => {
-        for (const { session, isAgent } of sessions) if (isAgent) setAgent.run(session.id);
+        for (const { session, isAgent, checkpointNumber } of sessions) {
+          if (isAgent) setAgent.run(session.id);
+          if (checkpointNumber) setElsewhere.run(session.id, checkpointNumber);
+        }
         alongside();
       },
     );
@@ -2838,7 +2852,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /** The number that the next checkpoint of a chat gets in its name. */
   nextCheckpointNumber(sessionId: string): number {
-    const made = this.db.query<{ readonly count: number }, [string]>('SELECT COUNT(*) AS count FROM checkpoints WHERE session_id = ?').get(sessionId);
+    const made = this.db.query<{ readonly count: number }, [string]>(`
+      SELECT COUNT(*) + COALESCE((SELECT checkpoints_elsewhere FROM sessions WHERE id = ?1), 0) AS count FROM checkpoints WHERE session_id = ?1
+    `).get(sessionId);
     return (made?.count ?? 0) + 1;
   }
 

@@ -914,7 +914,8 @@ export interface TuiSessionActions {
   /** Sets the level picked in the open chat, or with `isGeneral` the one of all chats without one of their own. */
   readonly applyAutonomyLevel: (nextLvl: AutonomyLevel, isGeneral?: boolean) => Promise<void>;
   readonly triggerModelWorkspaceRefresh: (wm: Extract<ActiveWorkspaceModal, { kind: 'model' }>, force: boolean) => void;
-  readonly loadProvidersForModal: () => Promise<ProviderModalEntry[]>;
+  /** For this list, also while a page of one of its providers is open over it, or for the one on screen. */
+  readonly loadProvidersForModal: (list?: Extract<ActiveWorkspaceModal, { kind: 'providers' }>) => Promise<ProviderModalEntry[]>;
   readonly startSubscriptionAuthFlow: (wm: Extract<ActiveWorkspaceModal, { kind: 'providers' }>, subProvider: SubscriptionAuthKind) => void;
   readonly openInBrowser: (url: string | undefined) => void;
   /** Leaves the screen to somebody else, with what the user types, until the returned function is called. */

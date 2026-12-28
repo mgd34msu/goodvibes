@@ -796,7 +796,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   /** Why the providers could not be loaded the last time. */
   let providersProblem: string | undefined;
 
-  const loadProvidersForModal = async (): Promise<ProviderModalEntry[]> => {
+  const loadProvidersForModal: TuiSessionActions['loadProvidersForModal'] = async (list) => {
     const [listed, catRes, connections] = await Promise.all([
       answered('The providers', tui.client.call<{
         providers: Array<{
@@ -865,12 +865,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       };
     });
     providersProblem = listed.problem;
-    const screen = tui.activeWorkspaceModal;
-    if (screen?.kind === 'providers') {
+    const shown = tui.activeWorkspaceModal;
+    const screen = list ?? (shown?.kind === 'providers' ? shown : undefined);
+    if (screen) {
       screen.problem = listed.problem;
       // What is there stays when it can't be read again.
       if (listed.problem) return screen.providers;
-      showProgramAccounts(tui, actions, screen);
+      if (screen === shown) showProgramAccounts(tui, actions, screen);
     }
     return [...own, ...entries, ...knownProgramAccounts(tui)];
   };
@@ -1010,25 +1011,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
                 wm.codeDraft = '';
                 const ticket = ++tui.modelCatalogLoadSeq;
                 wm.loadTicket = ticket;
-                const refreshed = await loadProvidersForModal();
-                if (
-                  tui.closed
-                  || tui.hostGen !== hostGen
-                  || authSeq !== subscriptionAuthSeq
-                  || tui.activeWorkspaceModal !== wm
-                  || wm.loadTicket !== ticket
-                ) {
-                  return;
-                }
+                const refreshed = await loadProvidersForModal(wm);
+                // The list may be behind the page of one of its providers meanwhile.
+                if (tui.closed || tui.hostGen !== hostGen || wm.loadTicket !== ticket) return;
                 const currentFocusedId = filterProviderModalEntries(wm.providers, wm.query, wm.filter)[wm.selectedIndex]?.id;
                 wm.providers = refreshed;
                 wm.refreshing = false;
-                const nextFiltered = filterProviderModalEntries(wm.providers, wm.query, wm.filter);
-                const keptIdx = currentFocusedId ? nextFiltered.findIndex((p) => p.id === currentFocusedId) : -1;
-                wm.selectedIndex = keptIdx >= 0
-                  ? keptIdx
-                  : Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
-                wm.statusNotice = doneNotice(st.message ?? `Signed in to ${subProvider}`);
+                reconcileProviderSelection(wm, currentFocusedId);
+                if (authSeq === subscriptionAuthSeq) wm.statusNotice = doneNotice(st.message ?? `Signed in to ${subProvider}`);
                 renderNow();
               } else if (st.status === 'error' || st.status === 'expired' || st.status === 'cancelled') {
                 clearThisTimer();

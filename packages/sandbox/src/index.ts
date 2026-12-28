@@ -242,7 +242,7 @@ export { isMacKeychainUnlocked } from './mac-keychain.ts';
 export { findTailscale, TAILSCALE_ENV, TAILSCALE_IN_MAC_APP } from './tailscale-program.ts';
 export { inSessionOnMac, programOnMac } from './mac-processes.ts';
 export { isProcessRunning, lockHolder, processName } from './process-start.ts';
-export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, inBytes, isWithoutSystemGitSettings, keepGitSettings, lineFor, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
+export { everyGitSetting, forgetGitSettings, gitIgnoreFolder, gitSettings, inBytes, isSystemGitSettingsBroken, isWithoutSystemGitSettings, keepGitSettings, lineFor, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
 export { inOneLine, noSignIn, ONLY_WHERE_TRUSTED, refusedSignIn, type AsPerson } from './git-as-person.ts';
 export { personIn } from './git-ways.ts';
 export { readServerAddress } from './git-remotes.ts';

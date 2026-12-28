@@ -53,6 +53,8 @@ export interface OtlpStatusSnapshot {
   readonly droppedTotal: number;
   readonly lastExportAt?: number | undefined;
   readonly lastError?: string | undefined;
+  /** The kind that the receiver takes when it doesn't take the other one. */
+  readonly takesOnly?: Signal | undefined;
   /** Whether an Authorization header is saved. */
   readonly hasKey?: boolean | undefined;
 }
@@ -73,11 +75,18 @@ interface Flushed {
   readonly failed: number;
 }
 
+interface SentOfLane extends Flushed {
+  /** The receiver has nothing for this kind at its address. */
+  readonly isMissing: boolean;
+}
+
 type Outcome = { readonly ok: true } | {
   readonly ok: false;
   readonly error: string;
   /** The receiver would refuse it again. */
   readonly isForGood?: true;
+  /** The receiver has nothing for this kind at its address. */
+  readonly isMissing?: true;
 };
 
 /** What is sent of one kind. Many receivers take only one of the two, so neither waits for the other. */
@@ -89,7 +98,7 @@ interface Lane {
   atOnce: number;
   /** Why the last sending did not get everything through. */
   problem?: string | undefined;
-  sending?: { readonly stop: AbortSignal; readonly done: Promise<Flushed> } | undefined;
+  sending?: { readonly stop: AbortSignal; readonly done: Promise<SentOfLane> } | undefined;
 }
 
 /** Weeks of work, about 80 MB. An address at which nobody ever answers does not fill the disk. */
@@ -416,14 +425,16 @@ function whyRefused({ host, href }: URL, status: number, hasHeader: boolean): st
   return status === 404 ? `There is nothing at ${href} (HTTP 404).` : `${host} did not take the measurements (HTTP ${status}).`;
 }
 
+/** There is nothing at the address: it is wrong, or the receiver doesn't take this kind. */
+const MISSING: ReadonlySet<number> = new Set([404, 501]);
 /** The key or the address is wrong, and asking again at once changes nothing about that. */
-const NOT_LET_IN: ReadonlySet<number> = new Set([401, 403, 404]);
+const NOT_LET_IN: ReadonlySet<number> = new Set([401, 403, ...MISSING]);
 /** The receiver has too much to do just now. */
 const BUSY: ReadonlySet<number> = new Set([408, 429]);
 
 /** Whether a receiver that answers this will never take what it was sent. */
 const isRefusedForGood = (status: number): boolean =>
-  status === 500 || status === 501 || (status >= 400 && status < 500 && !NOT_LET_IN.has(status) && !BUSY.has(status));
+  status === 500 || (status >= 400 && status < 500 && !NOT_LET_IN.has(status) && !BUSY.has(status));
 
 function noAnswerFor(host: string, ms: number): string {
   const seconds = ms / 1_000;
@@ -438,6 +449,8 @@ export class OtlpExporter {
   private failedTotal = 0;
   private droppedTotal = 0;
   private lastExportAt: number | undefined;
+  /** The kind that got through while there was nothing for the other one, since the address was set. */
+  private takesOnly: Signal | undefined;
   private disposed = false;
   private timer: ReturnType<typeof setInterval> | null = null;
   private stopController: AbortController | null = null;
@@ -501,6 +514,7 @@ export class OtlpExporter {
     const endpoint = patch.endpoint !== undefined
       ? normalizeSafeOtlpEndpoint(patch.endpoint)
       : this.config.endpoint;
+    if (endpoint !== this.config.endpoint) this.takesOnly = undefined;
     this.config = {
       enabled: patch.enabled ?? this.config.enabled,
       endpoint,
@@ -617,6 +631,7 @@ export class OtlpExporter {
         if (res.ok) return { ok: true };
         lastErr = whyRefused(dest.url, res.status, auth !== undefined);
         if (isRefusedForGood(res.status)) return { ok: false, error: lastErr, isForGood: true };
+        if (MISSING.has(res.status)) return { ok: false, error: lastErr, isMissing: true };
         if (NOT_LET_IN.has(res.status)) return { ok: false, error: lastErr };
       } catch (err) {
         lastErr = timeoutSig.aborted
@@ -636,15 +651,36 @@ export class OtlpExporter {
 
   /** Sends what waits. What does not get through goes on waiting, and is tried again with the next flush. */
   async flush(): Promise<Flushed> {
-    const [metrics, traces] = await Promise.all([this.send(this.lanes.metrics), this.send(this.lanes.traces)]);
-    return { exported: metrics.exported + traces.exported, failed: metrics.failed + traces.failed };
+    const { endpoint } = this.config;
+    const { metrics, traces } = this.lanes;
+    const [ofMetrics, ofTraces] = await Promise.all([this.send(metrics), this.send(traces)]);
+    // What the one before answered says nothing about another receiver.
+    if (!this.disposed && this.config.endpoint === endpoint) {
+      this.learnFrom(ofMetrics, metrics, ofTraces, traces);
+      this.learnFrom(ofTraces, traces, ofMetrics, metrics);
+    }
+    return { exported: ofMetrics.exported + ofTraces.exported, failed: ofMetrics.failed + ofTraces.failed };
+  }
+
+  /**
+   * Nothing is kept of a kind that the receiver doesn't take. That is known only when the other kind got through at the
+   * same time: while a receiver is away, the program in front of it answers both like this. What is measured later is
+   * tried all the same, for the receiver may take it by then.
+   */
+  private learnFrom(sent: SentOfLane, lane: Lane, ofOther: SentOfLane, { signal: other }: Lane): void {
+    if (sent.exported > 0 && this.takesOnly === other) this.takesOnly = undefined;
+    if (!sent.isMissing) return;
+    if (ofOther.exported > 0) this.takesOnly = other;
+    if (this.takesOnly !== other) return;
+    lane.waiting.removeAll();
+    lane.problem = undefined;
   }
 
   /** Whoever asks while it is being sent already gets what comes of that. */
-  private async send(lane: Lane): Promise<Flushed> {
+  private async send(lane: Lane): Promise<SentOfLane> {
     // One that was stopped, because the address was changed for example, leaves the rest to the next one.
     while (lane.sending?.stop.aborted) await lane.sending.done;
-    if (this.disposed || !this.config.enabled || !this.config.endpoint) return { exported: 0, failed: 0 };
+    if (this.disposed || !this.config.enabled || !this.config.endpoint) return { exported: 0, failed: 0, isMissing: false };
     if (!lane.sending) {
       this.stopController ??= new AbortController();
       const { signal: stop } = this.stopController;
@@ -653,10 +689,11 @@ export class OtlpExporter {
     return lane.sending.done;
   }
 
-  private async sendWaiting(lane: Lane, stop: AbortSignal): Promise<Flushed> {
+  private async sendWaiting(lane: Lane, stop: AbortSignal): Promise<SentOfLane> {
     const { signal, waiting } = lane;
     let exported = 0;
     let failed = 0;
+    let isMissing = false;
     let problem: string | undefined;
     for (let next = waiting.first(lane.atOnce); next.length > 0 && !stop.aborted; next = waiting.first(lane.atOnce)) {
       const outcome = await this.post(signal, together(signal, next), stop);
@@ -674,6 +711,9 @@ export class OtlpExporter {
       // Fewer may be small enough for it, or done in time. Which of them it refuses shows with only one.
       lane.atOnce = Math.ceil(next.length / 2);
       if (outcome.isForGood && next.length > 1) continue;
+      isMissing = outcome.isMissing === true;
+      // It is known already that the receiver doesn't take this kind.
+      if (isMissing && this.takesOnly !== undefined && this.takesOnly !== signal) break;
       problem = this.redactError(outcome.error);
       lane.problem = problem;
       if (!outcome.isForGood) break;
@@ -681,7 +721,7 @@ export class OtlpExporter {
       failed += 1;
       this.failedTotal += 1;
     }
-    return { exported, failed };
+    return { exported, failed, isMissing };
   }
 
   isRunning(): boolean {
@@ -747,6 +787,7 @@ export class OtlpExporter {
       droppedTotal: this.droppedTotal,
       ...(this.lastExportAt !== undefined ? { lastExportAt: this.lastExportAt } : {}),
       ...(problems.length > 0 ? { lastError: this.redactError(problems.join(' ')) } : {}),
+      ...(this.takesOnly !== undefined ? { takesOnly: this.takesOnly } : {}),
     };
   }
 }

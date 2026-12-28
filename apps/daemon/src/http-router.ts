@@ -1,11 +1,11 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { PLUGIN_PANEL_HTML_SANDBOX_CSP } from '@goodvibes/client-runtime/sandbox-html';
 import { deviceRemovedAnswer, isThisComputer, MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION, RPC_PARTS_PATH } from '@goodvibes/contracts';
 import { PIPES_PATH } from '@goodvibes/contracts/pipes';
 import { redactLocalText } from '@goodvibes/redaction';
-import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { realPath, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { BACKUP_BYTES_HEADER } from '@goodvibes/secrets';
 import type { createUniversalHttpMcpHandler } from '@goodvibes/tools-core';
 import {
@@ -132,8 +132,8 @@ const HASHED_ASSET_RE = /^assets\/.+-[A-Za-z0-9_-]{3,}\.(?:js|mjs|css|woff2|png|
 /** A file of the web app as it was before the last update, which keeps it. A page opened before that still loads its parts. */
 function assetBeforeUpdate(webDistDir: string, rel: string): string | null {
   try {
-    const root = realpathSync(`${resolve(webDistDir)}.previous`);
-    const file = realpathSync(resolve(root, rel));
+    const root = realPath(`${resolve(webDistDir)}.previous`);
+    const file = realPath(resolve(root, rel));
     return file.startsWith(`${root}${sep}`) && statSync(file).isFile() ? file : null;
   } catch {
     return null;
@@ -205,7 +205,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     }
     let distRoot: string;
     try {
-      distRoot = realpathSync(resolve(options.webDistDir));
+      distRoot = realPath(resolve(options.webDistDir));
     } catch (err) {
       const classified = classifyStaticPathError(err);
       if (classified === 400) return new Response('Bad Request', { status: 400 });
@@ -266,7 +266,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       let realCandidate: string | null = null;
       let isCandidateFile = false;
       try {
-        realCandidate = realpathSync(candidate);
+        realCandidate = realPath(candidate);
         if (realCandidate !== distRoot && !realCandidate.startsWith(`${distRoot}${sep}`)) {
           return new Response('Forbidden', { status: 403 });
         }

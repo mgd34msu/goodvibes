@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { cutAt, type SessionEvent, unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -10,6 +10,7 @@ import {
   type ContainmentResourceLimits,
   hangUp,
   letFinish,
+  realPath,
   type SandboxBackend,
   sshAgentFor,
   startIn,
@@ -304,7 +305,7 @@ function getEtcShells(): Set<string> {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) continue;
       out.add(trimmed);
-      try { out.add(realpathSync(trimmed)); } catch { /* ignore */ }
+      try { out.add(realPath(trimmed)); } catch { /* ignore */ }
     }
   } catch { /* ignore */ }
   return out;
@@ -339,9 +340,9 @@ function validateShell(rawShell?: string): string {
   let canonicalLocated: string;
   let realShell: string;
   try {
-    const realParent = realpathSync(dirname(normalizedLocated));
+    const realParent = realPath(dirname(normalizedLocated));
     canonicalLocated = join(realParent, basename(normalizedLocated));
-    realShell = realpathSync(canonicalLocated);
+    realShell = realPath(canonicalLocated);
   } catch {
     return rejectOrFallback(`There is no shell "${candidate}".`);
   }

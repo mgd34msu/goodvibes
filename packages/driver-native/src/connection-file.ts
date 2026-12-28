@@ -3,10 +3,10 @@
  * What GoodVibes doesn't know in the file stays as it was written.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { ConnectionFormat } from '@goodvibes/contracts/connections';
-import { assertSafeServiceBaseUrl, CloudAddressError, isCloudMetadataHost, writeFileAside } from '@goodvibes/sandbox';
+import { assertSafeServiceBaseUrl, CloudAddressError, isCloudMetadataHost, realPath, writeFileAside } from '@goodvibes/sandbox';
 import { BUILTIN_PROVIDER_MAP, type BuiltinProviderSpec } from './provider-catalog.ts';
 import { asRecord } from './wire-shared.ts';
 
@@ -315,7 +315,7 @@ async function changeFile<T>(path: string, change: (read: ReadFile | undefined) 
     const root = Array.isArray(read?.root) ? list : { ...asRecord(read?.root), providers: list };
     const indent = /^([\t ]+)\S/m.exec(read?.text ?? '')?.[1] ?? '  ';
     // A file that is linked to from elsewhere stays linked.
-    const target = read ? realpathSync(path) : path;
+    const target = read ? realPath(path) : path;
     mkdirSync(dirname(target), { recursive: true });
     let isPut = false;
     await writeFileAside(target, `${JSON.stringify(root, null, indent)}\n`, {

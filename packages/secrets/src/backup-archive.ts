@@ -5,7 +5,7 @@
 import { createCipheriv, createDecipheriv, randomBytes, scrypt } from 'node:crypto';
 import {
   chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, read, readlinkSync, readSync,
-  realpathSync, type Stats,
+  type Stats,
 } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
 import { posix, resolve, sep } from 'node:path';
@@ -13,6 +13,7 @@ import { pipeline, Readable } from 'node:stream';
 import { setImmediate as othersFirst } from 'node:timers/promises';
 import { createGunzip, createGzip } from 'node:zlib';
 import { z } from 'zod';
+import { realPath } from '@goodvibes/sandbox';
 import { zeroBuffer } from './os-keychain.ts';
 
 export const GVBACKUP_MAGIC = 'GVBK0001';
@@ -195,7 +196,7 @@ function openInside(file: string, folder: string): { readonly fd: number; readon
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) throw new Error('it is not a file any more');
-    const actual = process.platform === 'linux' ? readlinkSync(`/proc/self/fd/${fd}`) : realpathSync(file);
+    const actual = process.platform === 'linux' ? readlinkSync(`/proc/self/fd/${fd}`) : realPath(file);
     if (!actual.startsWith(`${folder}${sep}`)) throw new Error('the way to it leads out of its folder');
     return { fd, size: st.size };
   } catch (err) {

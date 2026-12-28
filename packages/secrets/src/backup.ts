@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, readdirSync, realpathSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
@@ -13,6 +13,7 @@ import {
   freeSpaceIn,
   Pace,
   prepareHomeReplacement,
+  realPath,
   startThread,
   stopCommand,
 } from '@goodvibes/sandbox';
@@ -321,7 +322,7 @@ export class HomeBackup implements HomeBackupContent {
     if (!assertNotSymlinkIfExists(wanted)?.isDirectory()) {
       throw new Error(`Backup source home directory does not exist or is not a directory: "${wanted}"`);
     }
-    const dataDir = realpathSync(wanted);
+    const dataDir = realPath(wanted);
     if (options.allowWithoutLock !== true) {
       cleanUp.push(acquireOfflineWriterGuard(dataDir));
       finishHomeReplacement(dataDir);
@@ -513,7 +514,7 @@ export function openTransferFolder(targetDir: string, bytes: number): { readonly
   };
   try {
     expectSpace(target, bytes, 'what is in the backup');
-    const path = makeStageFolder(realpathSync(target), bytes, 'the backup');
+    const path = makeStageFolder(realPath(target), bytes, 'the backup');
     return {
       path,
       close: () => {

@@ -1,10 +1,10 @@
 /* Where a backup is put together and written: a private folder for the copies of the databases, and a file that is there only when it is whole. */
 import { randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { open, rename, unlink, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { freeSpaceIn, freeText, isDiskFull, isMakerRunning, liesInMemory, removeTreeSync, sizeText, syncDirectoryBestEffort } from '@goodvibes/sandbox';
+import { freeSpaceIn, freeText, isDiskFull, isMakerRunning, liesInMemory, realPath, removeTreeSync, sizeText, syncDirectoryBestEffort } from '@goodvibes/sandbox';
 import { assertNotSymlinkIfExists } from './backup-archive.ts';
 import { processOfStage, stageFolderName } from './backup-content.ts';
 
@@ -109,7 +109,7 @@ export function dropStageFolder(stage: string): void {
 /** Where a backup goes. Throws when something other than a file is there. */
 export function placeForBackup(outFile: string): string {
   const wanted = resolve(outFile);
-  const path = existsSync(dirname(wanted)) ? join(realpathSync(dirname(wanted)), basename(wanted)) : wanted;
+  const path = existsSync(dirname(wanted)) ? join(realPath(dirname(wanted)), basename(wanted)) : wanted;
   const there = assertNotSymlinkIfExists(path);
   if (there && !there.isFile()) throw new Error(`"${path}" is not a file, so no backup can be written there`);
   return path;

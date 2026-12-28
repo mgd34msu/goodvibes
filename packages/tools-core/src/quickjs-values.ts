@@ -1,3 +1,4 @@
+import { firstChars } from '@goodvibes/contracts';
 import { fromScriptValue, numberForJson, toScriptValue } from '@goodvibes/redaction';
 import type { QuickJSContext, QuickJSHandle } from 'quickjs-emscripten-core';
 
@@ -14,6 +15,8 @@ const MAX_PROMISE_DEPTH = 8;
 const DEFAULT_MAX_STRING_CHARS = 2 * 1024 * 1024;
 const DEFAULT_MAX_TOTAL_CHARS = 4 * 1024 * 1024;
 const DEFAULT_MAX_VALUES = 100_000;
+/** What comes of a text that is too long, for the log. That keeps less of a line, and looks through all it gets for keys. */
+const BEGINNING_CHARS = 64 * 1024;
 /** Marks the places of `fromJson` that hold the digits of a BigInt. */
 const BIG_PLACE = 4;
 /** Marks those that hold the number of a long text, which is passed by itself. */
@@ -32,6 +35,8 @@ export interface QuickJsIntrinsics {
   readonly toJson: QuickJSHandle;
   /** JSON text to a value, with the places that hold something JSON doesn't have, and the long texts. */
   readonly fromJson: QuickJSHandle;
+  /** The first characters of a text. */
+  readonly begin: QuickJSHandle;
   readonly dispose: () => void;
 }
 
@@ -46,7 +51,7 @@ const INTRINSICS = `(() => {
   const Big = BigInt;
   const { toString } = BigInt.prototype;
   const { includes: isIn } = Array.prototype;
-  const { includes, replace } = String.prototype;
+  const { includes, replace, slice } = String.prototype;
   const call = Function.prototype.call.bind(Function.prototype.call);
   const odd = [undefined, NaN, Infinity, -Infinity];
   const bigInJson = /"\\\\u0001(-?[0-9]+)n"/g;
@@ -76,7 +81,7 @@ const INTRINSICS = `(() => {
       at[last] = path[0] === ${BIG_PLACE} ? Big(at[last]) : path[0] === ${TEXT_PLACE} ? texts[at[last]] : odd[path[0]];
     }
     return value;
-  }];
+  }, (text, chars) => call(slice, text, 0, chars)];
 })()`;
 
 export function captureQuickJsIntrinsics(ctx: QuickJSContext): QuickJsIntrinsics {
@@ -85,13 +90,14 @@ export function captureQuickJsIntrinsics(ctx: QuickJSContext): QuickJsIntrinsics
     res.error.dispose();
     throw new Error('The script sandbox could not be prepared');
   }
-  const all = [0, 1, 2].map((i) => ctx.getProp(res.value, i)) as [QuickJSHandle, QuickJSHandle, QuickJSHandle];
+  const all = [0, 1, 2, 3].map((i) => ctx.getProp(res.value, i)) as [QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle];
   res.value.dispose();
-  const [look, toJson, fromJson] = all;
+  const [look, toJson, fromJson, begin] = all;
   return {
     look,
     toJson,
     fromJson,
+    begin,
     dispose: () => {
       for (const handle of all) if (handle.alive) handle.dispose();
     },
@@ -198,6 +204,8 @@ export interface QuickJsReadOptions {
   readonly valuesPerObject?: number | undefined;
   /** Told what is not in the copy: it is too large, nested too deep, or nothing that can be copied. */
   readonly onMissing?: ((what: string, why?: 'size' | 'depth') => void) | undefined;
+  /** For the log: a text that is too long comes with its beginning and a `…`, and this is told how many characters shorter that is. */
+  readonly onShortened?: ((shorterBy: number) => void) | undefined;
   /** Told about how much memory the copy takes, in characters. */
   readonly onRead?: ((size: number) => void) | undefined;
 }
@@ -226,9 +234,31 @@ export function readQuickJsValue(ctx: QuickJSContext, handle: QuickJSHandle, opt
   const missing = (what: string, why?: 'size' | 'depth'): void => options.onMissing?.(what, why);
   const tooMany = (): void => missing(`more than ${count(maxValues)} values`, 'size');
 
+  /** Cut in the sandbox, so that the whole text is never copied. */
+  const readBeginning = (text: QuickJSHandle): string | undefined => {
+    if (!intrinsics) return undefined;
+    const chars = ctx.newNumber(BEGINNING_CHARS);
+    const begun = ctx.callFunction(intrinsics.begin, ctx.undefined, text, chars);
+    chars.dispose();
+    if (begun.error) {
+      begun.error.dispose();
+      return undefined;
+    }
+    try {
+      return firstChars(readText(begun.value), BEGINNING_CHARS - 1);
+    } finally {
+      begun.value.dispose();
+    }
+  };
+
   const readText = (text: QuickJSHandle): string => {
     const length = readQuickJsLength(ctx, text);
     if (length > maxStringChars) {
+      const begun = options.onShortened && readBeginning(text);
+      if (begun !== undefined) {
+        options.onShortened?.(length - begun.length - 1);
+        return `${begun}…`;
+      }
       missing(`a text of ${count(length)} characters (at most ${count(maxStringChars)} fit)`, 'size');
       return `[StringTooLarge:${length}]`;
     }

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { ApprovalAnswer, ApprovalQuestion, AttachmentRecord, DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
@@ -37,6 +37,7 @@ import {
   isCompactCommand,
   backgroundWorkLabel,
   doneOrAborted,
+  firstStart,
   lastWordsRead,
   LEFT_RUNNING,
   orAborted,
@@ -55,6 +56,7 @@ import {
   type DriverTurnResult,
   type DriverTurnUsage,
   type DriverUsageLimits,
+  type FirstStart,
   type KnownPosition,
   type ProgramQuestion,
   type ProgramRecordFolders,
@@ -339,7 +341,17 @@ export class OpenCodeAgentDriver implements AgentDriver {
 
   async mayHaveAdded({ left, known }: AddedMessagesQuestion): Promise<boolean> {
     if (this.options.server || this.options.baseUrl || left.openCalls?.length) return true;
-    return hasGoneOn(resolve(openCodeDirs(this.env).data, this.env['OPENCODE_DB'] || 'opencode.db'), left.sessionId, known);
+    return hasGoneOn(this.database, left.sessionId, known);
+  }
+
+  private get database(): string {
+    return resolve(openCodeDirs(this.env).data, this.env['OPENCODE_DB'] || 'opencode.db');
+  }
+
+  private async firstStart(program: string, signal: AbortSignal | undefined): Promise<FirstStart | undefined> {
+    if (this.options.spawnContainedImpl) return undefined;
+    const { database } = this;
+    return firstStart({ program, folder: dirname(database), isDatabase: (name) => name.startsWith(basename(database)) }, signal);
   }
 
   private program(): string {
@@ -359,6 +371,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let password = this.options.password;
     let ephemeralProc: ContainedProcessHandle | null = null;
     let generation: OpenCodeGeneration | undefined;
+    let first: FirstStart | undefined;
     const ended = new AbortController();
     const probeStreamAbort = new AbortController();
     const close = async (): Promise<void> => {
@@ -376,6 +389,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         baseClean = assertLoopbackBaseUrl(this.options.baseUrl);
       } else {
         const bin = this.program();
+        first = await this.firstStart(bin, signal);
         const port = await allocateLoopbackPort();
         baseClean = `http://127.0.0.1:${port}`;
         password = this.ownPassword();
@@ -394,6 +408,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         const authorization = openCodeAuthorization(password);
         generation = await whenOpenCodeAnswers({ baseClean, fetchImpl, authorization, headers, ended: ended.signal }, signal);
         if (!generation) throw new Error('OpenCode ended while it was starting.');
+        first?.(true);
       }
       if (password) {
         headers['authorization'] = openCodeAuthorization(password);
@@ -403,6 +418,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       return { server, generation: generation ?? 'v1', hasEnded: () => ended.signal.aborted, close };
     } catch (err) {
       await close();
+      first?.(false);
       throw err;
     }
   }
@@ -425,6 +441,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
     const password = this.ownPassword();
     const authHeader = given ? given.password && openCodeAuthorization(given.password) : openCodeAuthorization(password);
     let proc: ContainedProcessHandle | null = null;
+    let first: FirstStart | undefined;
     /** GoodVibes has ended the server, or is about to. */
     let closed = false;
     let hasExited = false;
@@ -480,6 +497,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
     try {
       if (!baseUrl) {
         const bin = this.program();
+        first = await this.firstStart(bin, sessionOpts.startSignal);
         const port = await allocateLoopbackPort();
         baseUrl = `http://127.0.0.1:${port}`;
         const partyEnv = buildNonOwnerPartyEnv(effectiveParty, {});
@@ -532,6 +550,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         assertChildAlive();
         if (!ready) throw new Error('OpenCode ended while it was starting.');
         generation = ready;
+        first?.(true);
       }
       const servers = permPolicy.isNonOwner ? [] : sanitizeMcpServers(sessionOpts.mcpServers);
       const joinGiven = async (rulesBefore?: unknown): Promise<GivenServerConversation | undefined> => given && joinGivenServer({
@@ -634,6 +653,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         await stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 3_000 });
         proc = null;
       }
+      first?.(false);
       if (endedByItself) await saidAll();
       procStreamAbort.abort();
       if (endedByItself && !sessionOpts.startSignal?.aborted) throw new Error(programEnded('OpenCode', stderrRing.tail()), { cause: err });

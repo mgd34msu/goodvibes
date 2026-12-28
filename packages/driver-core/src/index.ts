@@ -74,6 +74,7 @@ export {
   type AddedTurn,
   type KnownPosition,
 } from './added-messages.ts';
+export { firstStart, type FirstStart } from './first-start.ts';
 export { folderOfDay, GrowingRecord, hasNewTurn, newestIn, timeOfId, writtenAt } from './record-file.ts';
 export { attachedImages, attachedText, whoAttached, withAttachmentPaths, type AttachedImage } from './attachments.ts';
 export {

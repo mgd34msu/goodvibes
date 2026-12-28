@@ -7,6 +7,7 @@ import {
   buildCodexHarnessEnv,
   buildNonOwnerPartyEnv,
   codexHomeDir,
+  firstStart,
   isNonOwnerTurn,
   orAborted,
   partitionWorkspaceBinds,
@@ -39,7 +40,6 @@ import { hasGoneOn } from './added-turns.ts';
 import { CodexAppServer, type CodexSubprocessLike } from './app-server.ts';
 import { CodexConversation } from './conversation.ts';
 import { record, type Fields } from './fields.ts';
-import { firstStart } from './first-start.ts';
 import { readCodexModels, type CodexRequest } from './models.ts';
 import { codexPermissionsForLevel } from './permissions.ts';
 import { ServerSignInEnds, signInToCodexServer } from './server-sign-in.ts';
@@ -127,7 +127,7 @@ export class CodexAgentDriver implements AgentDriver {
       ...(home === undefined ? {} : { CODEX_HOME: home }),
     };
     if (spawnImpl) return connected(spawnImpl(command, { cwd, env }));
-    const onStarted = spawnContainedImpl ? undefined : await firstStart(this.folder, signal);
+    const first = spawnContainedImpl ? undefined : await firstStart({ program, folder: this.folder, isDatabase: (name) => /^state.*\.sqlite/.test(name) }, signal);
     try {
       const handle = spawnExternalProgram(command, {
         cwd,
@@ -141,7 +141,7 @@ export class CodexAgentDriver implements AgentDriver {
         stateDir: this.options.stateDir,
         spawnContainedImpl,
       });
-      if (onStarted) void handle.exited.then(onStarted, onStarted);
+      if (first) void handle.exited.catch(() => {}).then(() => { first(false); });
       return connected({
         pid: handle.pid,
         stdin: handle.stdin,
@@ -149,10 +149,10 @@ export class CodexAgentDriver implements AgentDriver {
         stderr: handle.stderr,
         exited: handle.exited,
         kill: (sent) => { handle.kill(sent); },
-        onStarted,
+        onStarted: () => first?.(true),
       });
     } catch (err) {
-      onStarted?.();
+      first?.(false);
       throw err;
     }
   }

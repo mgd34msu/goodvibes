@@ -41,7 +41,7 @@ import { isPurchaseWait, PURCHASE_WAIT } from '@goodvibes/contracts';
 import type { Asker } from '../lib/asking-in-turn.ts';
 import { OwnChanges } from '../lib/own-changes.ts';
 import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
-import { countOf, insteadOf, isRead, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, insteadOf, isUpToDate, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
@@ -293,8 +293,6 @@ export function PersonalView(props: {
     return () => {};
   };
   const { readings, load, note } = useReadings(client);
-  /** Whether a part was read and nothing in it may have changed since, so that "there are none" is true. */
-  const isUpToDate = (part: string): boolean => isRead(readings[part]) && readings[part]?.waits === undefined;
   const loadTab = async (expectedTab: PersonalTab = tab, why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => {
     if (activeClientRef.current !== client || activeTabRef.current !== expectedTab) return;
     let isTabShown = false;
@@ -339,7 +337,7 @@ export function PersonalView(props: {
   // It may have been switched on elsewhere, and the page finds out by itself.
   useEffect(() => {
     if (state.connection === 'connected') setPageOff(undefined);
-  }, [tab, state.connection]);
+  }, [tab, state.connection, state.listChanges?.modules]);
 
   /** Another number whenever the agent, another app or a calendar that was read again changed what this tab shows. */
   const news = tab === 'calendar' ? state.calendarChanges
@@ -406,7 +404,7 @@ export function PersonalView(props: {
   const isTabOff = isOwnPage ? pageOff === tab : readings[tab]?.isOff === true;
   const shown = client && isTabOff ? undefined : tab;
   // One line for both, and first for the details
-  const [shownReading, shownWhat] = tab === 'profile' && isUpToDate('profile')
+  const [shownReading, shownWhat] = tab === 'profile' && isUpToDate(readings['profile'])
     ? [notes.reading, 'The notes about you'] as const
     : [readings[tab], PARTS[tab].what] as const;
 
@@ -596,7 +594,7 @@ export function PersonalView(props: {
                 <strong>Purchases{purchasesWaiting > 0 ? ` (${purchasesWaiting} waiting for you)` : ''}</strong>
                 <ReadingLine reading={readings['purchases']} what="The purchases" onLoad={() => void loadPurchases({ isByPerson: true })} />
                 {purchaseList?.purchases && (purchaseList.purchases.length === 0 ? (
-                  isUpToDate('purchases') && <div className="gv-muted" style={{ fontSize: 12 }}>The agent has bought nothing yet.</div>
+                  isUpToDate(readings['purchases']) && <div className="gv-muted" style={{ fontSize: 12 }}>The agent has bought nothing yet.</div>
                 ) : (
                   purchaseList.purchases.map((purchase) => {
                     const note = purchaseNote(purchase);

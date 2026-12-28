@@ -2,7 +2,7 @@
 import { nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { SessionRecord } from '@goodvibes/contracts';
 import { DRIVER_IDS } from '@goodvibes/contracts/programs';
-import { isRead, useListReading } from '../lib/readings.ts';
+import { isUpToDate, useListReading } from '../lib/readings.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 
@@ -40,7 +40,7 @@ export function RecordedSteps({ client, isConnected, sessions }: {
     <div className="gv-card gv-dest-stack" style={{ gap: 6 }}>
       <strong>Time that replies and tools took{list.total > 0 ? ` (${list.total})` : ''}</strong>
       <ReadingLine reading={reading} what="The times" onLoad={load} />
-      {isRead(reading) && list.total === 0 && <span className="gv-muted" style={{ fontSize: 12 }}>Nothing yet. Every reply and every tool call stands here once it is done.</span>}
+      {isUpToDate(reading) && list.total === 0 && <span className="gv-muted" style={{ fontSize: 12 }}>Nothing yet. Every reply and every tool call stands here once it is done.</span>}
       {list.items.length > 0 && (
         <div className="gv-long-list" style={{ maxHeight: 320, gap: 4, fontSize: 12 }}>
           {list.items.map((step) => {

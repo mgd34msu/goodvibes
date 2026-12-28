@@ -124,6 +124,11 @@ class BoardScreen extends PagesScreen<Page> {
     return at === 'incoming' && `${this.item.repo}${this.item.number}${this.item.title}${this.item.author}${this.item.body}`.trim() !== '';
   }
 
+  protected override drop({ at }: Page): void {
+    if (at === 'new') this.newCard = NO_CARD;
+    else if (at === 'incoming') this.item = NO_ITEM;
+  }
+
   protected view(page: Page): View {
     switch (page.at) {
       case 'board': return this.boardView();

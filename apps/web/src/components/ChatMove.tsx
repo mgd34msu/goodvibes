@@ -16,7 +16,7 @@ import {
 import type { SessionRecord } from '@goodvibes/contracts';
 import { saveChatFile, takeInChatFile, useChatFile } from '../lib/chat-files.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
@@ -129,7 +129,7 @@ export function ChatMove({ client, call, isConnected, changes, session, onNotify
         <div className="gv-muted" style={SMALL}>{WORDS.aboutMoving}</div>
         {!readings['links']?.isOff && <ReadingLine reading={readings['links']} what="Your linked computers" onLoad={() => loadLinks({ isByPerson: true })} />}
         {ended && <div role="status" style={{ ...SMALL, overflowWrap: 'anywhere' }}>{noLongerLinked(ended.label)}</div>}
-        {(readings['links']?.isOff || isRead(readings['links'])) && links.length === 0 && !ended && (
+        {(readings['links']?.isOff || isUpToDate(readings['links'])) && links.length === 0 && !ended && (
           <div className="gv-muted" style={SMALL}>No computer is linked. You can link one in Places, under Machines, Linked Computers, or give its address here.</div>
         )}
         {(links.length > 0 || ended) && (

@@ -393,7 +393,7 @@ describe('HTTP /mcp workspace pinning, relayed cold pairing, stdout redaction, w
           origin: 'https://evil.example.test',
           allowInsecureWs: true,
         }),
-      ).rejects.toThrow("GoodVibes doesn't answer a page at this address");
+      ).rejects.toThrow("GoodVibes doesn't answer pages at this address yet");
 
       // 3. Allowed Origin cold pairing over E2EE relay succeeds without prior token or passkey!
       const redeemed = await redeemPairingCodeOverRelay({

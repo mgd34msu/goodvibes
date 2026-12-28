@@ -23,6 +23,7 @@ import {
   type ModuleModalEntry,
   type SettingsModalEntry,
 } from '../modals.ts';
+import { openChatScreen } from '../chat-screen.ts';
 import { DECISION_MODEL_ENTRY, openDecisionModel } from '../decision-model-screen.ts';
 import { firstRow, isSearching, listRows, readMoreFound, searchMessages, showArchive, togglePlace, type ListRow } from '../found-chats.ts';
 import { chooseVersionEntry, isVersionEntry } from '../goodvibes-update.ts';
@@ -534,6 +535,11 @@ export function handleSessionsModalKey(
   }
   if (ev.name === 'tab') {
     showArchive(tui, actions, wm, !wm.isArchive);
+    return;
+  }
+  if (nav === 'move-right') {
+    const row = listed[wm.selectedIndex];
+    if (row && typeof row !== 'string') openChatScreen(tui, actions, wm, row, () => chooseListRow(tui, actions, row));
     return;
   }
   if (ev.ctrl && (ev.name === 'p' || ev.name === 'a')) {

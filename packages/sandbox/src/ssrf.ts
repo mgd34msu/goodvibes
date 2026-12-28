@@ -544,15 +544,15 @@ export class UnreadableAnswerError extends Error {
   /** `text` is what `who` sent. */
   constructor(who: string, text: string) {
     const isPage = /^\s*</.test(text);
-    const what = sentUnreadable(who, isPage ? 'it is a web page' : 'only a part of it came, or it is something else');
+    const why = isPage ? 'it is a web page' : text.trim() ? 'only a part of it came, or it is something else' : 'there is nothing in it';
+    const what = sentUnreadable(who, why);
     super(`${what} Try again later${isPage ? ', or check the address if you entered one' : ''}.`);
     this.what = what;
   }
 }
 
-/** The JSON that `who` answered with. */
-export function jsonOfAnswer(text: string, who: string): unknown {
-  if (!text.trim()) return {};
+/** The JSON that `who` answered with, which has to say something: a list, or what was made. An empty answer can't be read then. */
+export function jsonOfNeededAnswer(text: string, who: string): unknown {
   try {
     return JSON.parse(text) as unknown;
   } catch {
@@ -560,9 +560,17 @@ export function jsonOfAnswer(text: string, who: string): unknown {
   }
 }
 
+/** The JSON that `who` answered with. Of an empty answer it is an object with nothing in it. */
+export const jsonOfAnswer = (text: string, who: string): unknown => (text.trim() ? jsonOfNeededAnswer(text, who) : {});
+
 /** Read and parse the JSON that `who` answers with, strictly bounded to `maxBytes`. */
 export async function readBoundedJsonStrict(resp: Response, maxBytes: number, who: string): Promise<unknown> {
   return jsonOfAnswer(await readBoundedTextStrict(resp, maxBytes, `The answer of ${who}`), who);
+}
+
+/** The same with `jsonOfNeededAnswer`. */
+export async function readNeededJson(resp: Response, maxBytes: number, who: string): Promise<unknown> {
+  return jsonOfNeededAnswer(await readBoundedTextStrict(resp, maxBytes, `The answer of ${who}`), who);
 }
 
 /**

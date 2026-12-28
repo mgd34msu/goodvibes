@@ -198,6 +198,18 @@ export function useClientStore<T>(
   return useSyncExternalStore(store.subscribe, getSelectedSnapshot, getSelectedSnapshot);
 }
 
+const nothingChanges = (): (() => void) => () => {};
+
+/**
+ * Another number whenever a part of GoodVibes was switched on or off, on this page or anywhere else. A page reads what it
+ * shows again then: with its part switched off it says so, and it fills itself when that is on again.
+ */
+export function useSwitchings(): number {
+  const store = useActiveClientStore();
+  const read = (): number => store?.getSnapshot().listChanges?.modules ?? 0;
+  return useSyncExternalStore(store?.subscribe ?? nothingChanges, read, read);
+}
+
 export function useClientState(store: ClientStore): ClientRuntimeState {
   return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
 }

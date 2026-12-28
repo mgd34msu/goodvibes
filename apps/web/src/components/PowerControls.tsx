@@ -2,7 +2,8 @@
 import { useEffect, useState } from 'react';
 import { Moon, Plus } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { isRead, useReadings } from '../lib/readings.ts';
+import { useSwitchings } from '../lib/client-store.ts';
+import { isRead, isUpToDate, useReadings } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { Fold } from './Fold.tsx';
@@ -85,9 +86,10 @@ export function PowerControls({ client, call, isConnected, onNotify }: {
       setEdges([...events].sort((a, b) => b.timestamp - a.timestamp));
     });
   };
+  const switchings = useSwitchings();
   useEffect(() => {
     if (isConnected) readAll();
-  }, [client, isConnected]);
+  }, [client, isConnected, switchings]);
 
   const change = (method: string, params: Record<string, unknown>, said: string): void => {
     void act(async () => {
@@ -178,7 +180,7 @@ export function PowerControls({ client, call, isConnected, onNotify }: {
       )}
       <strong>When it slept</strong>
       <ReadingLine reading={readings['edges']} what="The times it slept" onLoad={readAll} />
-      {isRead(readings['edges']) && edges.length === 0 && <span className="gv-muted" style={SMALL}>Not since GoodVibes was started.</span>}
+      {isUpToDate(readings['edges']) && edges.length === 0 && <span className="gv-muted" style={SMALL}>Not since GoodVibes was started.</span>}
       {edges.length > 0 && (
         <div className="gv-long-list" style={{ maxHeight: 220, gap: 3, ...SMALL }}>
           {edges.map(({ kind, timestamp, jumpMs }) => (

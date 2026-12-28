@@ -7,7 +7,7 @@ import {
   type AccessKey, type MadeAccessKey,
 } from '@goodvibes/client-runtime/own-keys';
 import { OwnChanges } from '../lib/own-changes.ts';
-import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -110,7 +110,7 @@ export function AccessKeys({ client, call, isConnected, changes, onNotify }: {
           )}
           {made && !isThere(made.key) && <div role="status" style={SMALL}>{ACCESS_KEY_WORDS.shownEnded}</div>}
           <ReadingLine reading={reading} what="The keys" onLoad={() => readKeys({ isByPerson: true })} />
-          {isRead(reading) && keys.length === 0 && <div className="gv-muted" style={SMALL}>There are none.</div>}
+          {isUpToDate(reading) && keys.length === 0 && <div className="gv-muted" style={SMALL}>There are none.</div>}
           {keys.map((key) => (
             <div key={key.id} className="gv-row-between" data-row={key.id} style={SMALL}>
               <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>

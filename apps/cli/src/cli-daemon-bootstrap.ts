@@ -49,6 +49,7 @@ import { createContainedKeychainRunner, endSignals, keepLauncher, launchDetached
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { CommandClient } from './command-client.ts';
 import { withWayOut } from './host-keys.ts';
+import { savedAtHome } from './saved-at-home.ts';
 
 export interface DiscoveryFile {
   readonly pid?: number | undefined;
@@ -1530,7 +1531,8 @@ export async function bootstrapDaemonConnection(input: {
     // rows, or `modules.enabled`), EVEN when `--standalone` is also passed. This guarantees an
     // --ssh embedded daemon NEVER auto-spawns persisted local stdio MCP servers, NEVER loads local
     // plugins, NEVER auto-loads local opt-in modules, NEVER spawns non-native external CLI drivers,
-    // and never contends for or mutates a local daemon's dataDir.
+    // and never contends for a local daemon's dataDir. Only the keys, sign-ins and connections that
+    // the person enters are saved there too, by `savedAtHome`.
     const sshSourceDir = standaloneDaemonOptions?.dataDir ?? dataDir;
     ephemeralStandaloneDir = mkdtempSync(join(tmpdir(), 'gv-ssh-client-'));
     chmodSync(ephemeralStandaloneDir, 0o700);
@@ -1558,6 +1560,7 @@ export async function bootstrapDaemonConnection(input: {
         ...standaloneDaemonOptions,
         dataDir: ephemeralStandaloneDir,
         dbPath: ephemeralDbPath,
+        lasting: savedAtHome(sshSourceDir, () => runningService(sshSourceDir, () => {})),
       });
       enforceSshNativeOnlyDrivers(embeddedDaemon);
     } catch (startErr) {

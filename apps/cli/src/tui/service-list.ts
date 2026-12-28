@@ -2,6 +2,7 @@
 import { refusalOf, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import type { RefusalCode } from '@goodvibes/contracts';
 import { eachListPage, type ReadListPage } from '@goodvibes/contracts/paged-list';
+import { askedNow } from './by-itself.ts';
 import type { Row, View } from './pages.ts';
 
 export interface Failure {
@@ -19,12 +20,12 @@ export class ServiceList<T extends { readonly id: string | number }> {
   failure: Failure | undefined;
   private tryAgain: (() => void) | undefined;
   private readonly pages = eachListPage(async (cursor) => {
-    for (;;) {
+    for (let run = askedNow();;) {
       try {
-        return await this.readPage(cursor);
+        return await run(() => this.readPage(cursor));
       } catch (err) {
-        await new Promise<void>((resolve) => {
-          this.tryAgain = resolve;
+        run = await new Promise<typeof run>((resolve) => {
+          this.tryAgain = () => resolve(askedNow());
           this.change(() => {
             this.rest = 'failed';
             this.failure = failureOf(err);

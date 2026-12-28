@@ -134,7 +134,7 @@ export function connectionTools(connections: Connections): readonly CoreToolDefi
       try {
         if (action === 'remove') {
           if (!id) return failed('Say which connection with "id".');
-          connections.remove(id);
+          await connections.remove(id);
           return { ok: true, output: `Removed ${id}.`, summary: 'Removed' };
         }
         const before = id === undefined ? undefined : (await connections.list()).connections.find((one) => one.id === id);

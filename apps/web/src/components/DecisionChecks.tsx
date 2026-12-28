@@ -17,6 +17,7 @@ import {
   type DecisionKind,
   type DecisionVolume,
 } from '@goodvibes/client-runtime/decision-checks';
+import { useSwitchings } from '../lib/client-store.ts';
 import { useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -46,6 +47,7 @@ export function DecisionChecks({ client, call, isConnected, onNotify }: {
     readPart('results');
     readPart('changes');
   };
+  const switchings = useSwitchings();
   useEffect(() => {
     if (isConnected) {
       readPart('measured');
@@ -53,7 +55,7 @@ export function DecisionChecks({ client, call, isConnected, onNotify }: {
       readResults();
       readPart('volume');
     }
-  }, [client, isConnected]);
+  }, [client, isConnected, switchings]);
   useOnChange([client], () => setChecks({}));
 
   const line = (part: DecisionCheck, onLoad = (): void => readPart(part)) => (

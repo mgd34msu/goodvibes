@@ -7,7 +7,7 @@ import {
 import type { PermissionMode } from '@goodvibes/contracts';
 import { OwnChanges } from '../lib/own-changes.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useTypedPlace } from '../lib/typed-place.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
@@ -35,16 +35,18 @@ function TokenOf({ link, isOff, onOpen, onStore }: {
   if (text === undefined) return <button type="button" className="gv-btn" disabled={isOff} onClick={() => show('')}>Enter its token…</button>;
   return (
     <form
-      className="gv-row"
+      className="gv-row-wrap"
       style={{ width: '100%' }}
       onSubmit={(event) => {
         event.preventDefault();
         if (text.trim() && !isOff) void onStore(text).then((isStored) => { if (isStored) show(undefined); });
       }}
     >
-      <SecretInput {...AS_TYPED} className="gv-input gv-mono" autoFocus autoComplete="new-password" aria-label={`Token that ${link.label} made for this computer`} value={text} onText={setText} />
-      <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !text.trim()}>Store it</button>
-      <button type="button" className="gv-btn" onClick={() => show(undefined)}>Leave it</button>
+      <SecretInput {...AS_TYPED} className="gv-input gv-mono" style={{ flex: '1 1 160px', minWidth: 0 }} autoFocus autoComplete="new-password" aria-label={`Token that ${link.label} made for this computer`} value={text} onText={setText} />
+      <span className="gv-row" style={{ flex: 'none' }}>
+        <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !text.trim()}>Store it</button>
+        <button type="button" className="gv-btn" onClick={() => show(undefined)}>Leave it</button>
+      </span>
     </form>
   );
 }
@@ -149,7 +151,7 @@ export function LinkedComputers({ client, call, isConnected, changes, onNotify }
       <div className="gv-card">
         <strong>Linked Computers{countOf(links.length)}</strong>
         <ReadingLine reading={reading} what="The links to other computers" onLoad={() => load({ isByPerson: true })} />
-        {isRead(reading) && links.length === 0 && <div className="gv-muted" style={SMALL}>None is linked yet.</div>}
+        {isUpToDate(reading) && links.length === 0 && <div className="gv-muted" style={SMALL}>None is linked yet.</div>}
         {[...links, ...entering.filter((link) => reading?.isShown && !isLinked(link))].sort((one, other) => other.createdAt - one.createdAt).map((link) => {
           const isEnded = !isLinked(link);
           return (

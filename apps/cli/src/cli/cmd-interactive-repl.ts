@@ -6,6 +6,7 @@ import {
   isUnknownMethod,
   limitedLine,
   nameOfProgram,
+  replyToStop,
   scopeText,
   SECRET_WANTED,
   secretEndText,
@@ -689,8 +690,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       if (!inlineTurnActive) repaintPromptFn?.();
     } else if (env.event.type === 'approval.requested') {
-      approvalShownAtById.set(env.event.approval.id, Date.now());
-      writeCard(env.event.approval);
+      const { id } = env.event.approval;
+      approvalShownAtById.set(id, Date.now());
+      if (id === lastCardId) lastCardId = undefined;
+      // After an answer that is on its way, the next card comes by itself
+      if (answersOnTheWay.size > 0) return;
+      if (!writeNextCard()) writeInline('\nOne more question waits here. It is shown once the one before it is answered.\n');
       repaintPromptFn?.();
     } else if (env.event.type === 'approval.resolved') {
       const { id, scope } = env.event.approval;
@@ -2202,7 +2207,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const cur = st.sessions.find((s) => s.id === state.activeSessionId);
       // A reply goes on when its chat is closed
       if (!closing.hasBegun && (cur?.status === 'running' || cur?.status === 'waiting_approval' || cur?.activeTurnId)) {
-        void activeClient.call('turn.cancel', { sessionId: state.activeSessionId }).catch((err: unknown) => {
+        void activeClient.call('turn.cancel', replyToStop(state.activeSessionId, cur?.activeTurnId)).catch((err: unknown) => {
           writeInlineErr(`\n${failedLine('The reply could not be stopped', err)}`);
           safePrompt();
         });

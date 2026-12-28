@@ -5,6 +5,7 @@
 import {
   connectionCheckLine,
   connectionNameProblem,
+  DriverIdSchema,
   type Connection,
   type ConnectionCheck,
   type ConnectionInput,
@@ -18,6 +19,7 @@ import {
   connectionKeyName,
   keyProblem,
   nameStoredKey,
+  parseLocalEnvEndpoints,
   readConnectionFile,
   removeConnection,
   uncheckedAddress,
@@ -29,16 +31,25 @@ import {
   type UncheckedAddress,
 } from '@goodvibes/driver-native';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
+import { RESERVED_BUILTIN_PROVIDER_IDS } from '@goodvibes/tools-core';
+import type { LastingPlace } from './lasting-place.ts';
 
 export type ConnectionQuestion = Omit<ConnectionInput, 'name' | 'models'>;
 
-export interface ConnectionsOptions {
+/** Where connections are kept. */
+export interface ConnectionPlace {
   /** `providers.json`. */
   readonly path: string;
+  /** The store with their keys. */
   readonly secrets: EncryptedSecretsStore;
-  readonly native: NativeAgentDriver;
   /** Whether something other than a connection already has this name for its models. */
   readonly isTaken: (id: string) => boolean;
+}
+
+export interface ConnectionsOptions extends ConnectionPlace {
+  readonly native: NativeAgentDriver;
+  /** Where they are saved as well. */
+  readonly lasting?: LastingPlace | undefined;
   /** A connection came, changed or went, or its server was asked. */
   readonly onChanged: () => void;
   /** Ends the questions to the servers when the service stops. They are asked again when it starts. */
@@ -46,6 +57,63 @@ export interface ConnectionsOptions {
 }
 
 const GONE = 'This connection is no longer there.';
+
+/** Whether GoodVibes itself, or the environment, has models or programs of this name. */
+export const isOwnName = (id: string): boolean => RESERVED_BUILTIN_PROVIDER_IDS.has(id)
+  || DriverIdSchema.safeParse(id).success
+  || parseLocalEnvEndpoints(process.env).some((endpoint) => endpoint.id === id);
+
+function entryIn(path: string, id: string): ConnectionEntry {
+  const entry = readConnectionFile(path).entries.find((one) => one.id === id);
+  if (!entry) throw new Error(GONE);
+  return entry;
+}
+
+/** Puts a connection into the file and its key into the store, and returns its id. */
+async function writeTo(
+  { path, secrets, isTaken }: ConnectionPlace,
+  before: ConnectionEntry | undefined,
+  change: ConnectionChange,
+  typedKey?: string | null,
+): Promise<string> {
+  const key = typedKey?.trim();
+  const { id, undo } = await writeConnection(path, { ...change, withoutKey: typedKey === null }, isTaken);
+  const keyName = connectionKeyName(id);
+  const keyBefore = secrets.get(keyName);
+  try {
+    // What is left of a connection that was taken out of the file by hand goes when its id is given again.
+    await secrets.save({ [keyName]: key || (typedKey === null || !before ? null : undefined) });
+    await nameStoredKey(path, id, (name) => secrets.has(name));
+  } catch (error) {
+    // What went wrong first is what the person has to know.
+    if (secrets.get(keyName) !== keyBefore) await secrets.save({ [keyName]: keyBefore ?? null }).catch(() => {});
+    await undo().catch(() => {});
+    throw error;
+  }
+  return id;
+}
+
+/** Stores a connection as it was typed. Its server has yet to be asked. `kept`: what it was, when its address stays. */
+export async function storeConnection(place: ConnectionPlace, input: ConnectionInput): Promise<{ readonly id: string; readonly kept: ConnectionEntry | undefined }> {
+  const name = input.name.trim();
+  const wrong = connectionNameProblem(name);
+  if (wrong) throw new Error(wrong);
+  const before = input.id === undefined ? undefined : entryIn(place.path, input.id);
+  const typed = input.address.trim();
+  const kept = before?.spec && before.address === typed && (input.format === undefined || input.format === before.format) ? before : undefined;
+  const { address, format } = kept ?? uncheckedAddress(input);
+  const unchecked = kept?.unchecked ?? { address: typed, ...(input.format ? { format: input.format } : {}), ...(kept ? { isKept: true } : {}) };
+  return { id: await writeTo(place, before, { id: input.id, name, address, format, models: input.models, unchecked }, input.key), kept };
+}
+
+/** Removes a connection and its key, and says whether it could be used. */
+export async function dropConnection({ path, secrets }: Omit<ConnectionPlace, 'isTaken'>, id: string): Promise<boolean> {
+  const { spec } = entryIn(path, id);
+  // While the store is locked nothing goes, so that no key stays behind.
+  if (spec) await secrets.save({ [connectionKeyName(id)]: null });
+  if (!await removeConnection(path, id)) throw new Error(GONE);
+  return spec !== undefined;
+}
 
 export class Connections {
   /** The connections whose servers are being asked since they were saved. */
@@ -74,24 +142,16 @@ export class Connections {
   /** Stores it at once. Its server is asked afterwards: `Connection.check` says how that goes. */
   save(input: ConnectionInput): Promise<Connection> {
     return this.inTurn(async () => {
-      const { path, native } = this.options;
-      const name = input.name.trim();
-      const wrong = connectionNameProblem(name);
-      if (wrong) throw new Error(wrong);
-      const before = input.id === undefined ? undefined : this.entry(input.id);
-      const typed = input.address.trim();
-      const kept = before?.spec && before.address === typed && (input.format === undefined || input.format === before.format) ? before : undefined;
-      const { address, format } = kept ?? uncheckedAddress(input);
-      const unchecked = kept?.unchecked ?? { address: typed, ...(input.format ? { format: input.format } : {}), ...(kept ? { isKept: true } : {}) };
+      const { path, native, lasting } = this.options;
+      const { id, kept } = await storeConnection(this.options, input);
       // With another key its server may have other models.
       const known = kept && input.key === undefined ? native.connectionModels(kept.id)?.models.filter((model) => !kept.models.includes(model)) : undefined;
-      const id = await this.write(before, { id: input.id, name, address, format, models: input.models, unchecked }, input.key);
       this.forget(id);
-      const entry = readConnectionFile(path).entries.find((one) => one.id === id);
-      if (!entry) throw new Error(GONE);
+      const entry = entryIn(path, id);
       native.connectionChanged(id, [...known ?? [], ...entry.models].map((model) => ({ id: model })));
       this.ask(entry);
       this.options.onChanged();
+      await lasting?.saveConnection(id, input);
       return this.shown(entry);
     });
   }
@@ -105,7 +165,7 @@ export class Connections {
 
   async test(id: string, signal?: AbortSignal): Promise<ConnectionTest> {
     const { native } = this.options;
-    const { address, format, models, problem } = this.entry(id);
+    const { address, format, models, problem } = entryIn(this.options.path, id);
     if (problem !== undefined) return { works: false, message: problem };
     const net = { ...native.connectionNet(), signal };
     let key: string | undefined;
@@ -129,14 +189,12 @@ export class Connections {
 
   remove(id: string): Promise<void> {
     return this.inTurn(async () => {
-      const { path, native, secrets, onChanged } = this.options;
-      const { spec } = this.entry(id);
-      // While the store is locked nothing goes, so that no key stays behind.
-      if (spec) await secrets.save({ [connectionKeyName(id)]: null });
-      if (!await removeConnection(path, id)) throw new Error(GONE);
+      const { native, lasting, onChanged } = this.options;
+      const wasUsable = await dropConnection(this.options, id);
       this.forget(id);
-      if (spec) native.connectionChanged(id);
+      if (wasUsable) native.connectionChanged(id);
       onChanged();
+      await lasting?.removeConnection(id);
     });
   }
 
@@ -195,45 +253,19 @@ export class Connections {
     const { address, format } = problem !== undefined && unchecked?.isKept ? now : checked;
     const isSame = address === now.address && format === now.format;
     const known = isSame && !needsKey ? native.connectionModels(id)?.models ?? [] : [];
-    await this.write(now, { id, name: now.name, address, format });
+    await writeTo(this.options, now, { id, name: now.name, address, format });
     native.connectionChanged(id, [...checked.models, ...[...problem === undefined ? [] : known, ...now.models].map((model) => ({ id: model }))]);
     if (problem !== undefined) this.problems.set(id, { problem, needsKey, foundAt: Date.now() });
-  }
-
-  /** Puts a connection into the file and its key into the store, and returns its id. */
-  private async write(before: ConnectionEntry | undefined, change: ConnectionChange, typedKey?: string | null): Promise<string> {
-    const { path, secrets, isTaken } = this.options;
-    const key = typedKey?.trim();
-    const { id, undo } = await writeConnection(path, { ...change, withoutKey: typedKey === null }, isTaken);
-    const keyName = connectionKeyName(id);
-    const keyBefore = secrets.get(keyName);
-    try {
-      // What is left of a connection that was taken out of the file by hand goes when its id is given again.
-      await secrets.save({ [keyName]: key || (typedKey === null || !before ? null : undefined) });
-      await nameStoredKey(path, id, (name) => secrets.has(name));
-    } catch (error) {
-      // What went wrong first is what the person has to know.
-      if (secrets.get(keyName) !== keyBefore) await secrets.save({ [keyName]: keyBefore ?? null }).catch(() => {});
-      await undo().catch(() => {});
-      throw error;
-    }
-    return id;
   }
 
   private async read({ id, address, format, key }: ConnectionQuestion, signal?: AbortSignal): Promise<CheckedConnection> {
     const { native } = this.options;
     const usable = key?.trim()
       ? await native.typedKey(key.trim())
-      : key === undefined && id !== undefined ? await native.connectionKey(this.entry(id).id) : undefined;
+      : key === undefined && id !== undefined ? await native.connectionKey(entryIn(this.options.path, id).id) : undefined;
     const checked = await checkConnection({ address, format, key: usable }, { ...native.connectionNet(), signal });
     signal?.throwIfAborted();
     return checked;
-  }
-
-  private entry(id: string): ConnectionEntry {
-    const entry = readConnectionFile(this.options.path).entries.find((one) => one.id === id);
-    if (!entry) throw new Error(GONE);
-    return entry;
   }
 
   private async shown(entry: ConnectionEntry): Promise<Connection> {

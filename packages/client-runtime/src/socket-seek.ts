@@ -1,4 +1,5 @@
 import type { WsServerFrame } from '@goodvibes/contracts';
+import { isAnsweredNow } from './address-refused.ts';
 import { adoptConnectedWebSocket, dialWsRoute, subscribeFrame, type SessionsUntil } from './client-transport.ts';
 import { WS_READY_STATE_OPEN } from './mobile-adapter.ts';
 import type { ClientRoute } from './routes.ts';
@@ -14,6 +15,9 @@ import {
 const FIRST_PAUSE_MS = 250;
 const LONGEST_PAUSE_MS = 60_000;
 
+/** The person adds the address on the computer and looks at this page again. */
+const ADDRESS_PAUSE_MS = 3_000;
+
 /**
  * Looks for a socket while the events come over an event stream, directly or through a relay: after a restart of the
  * service the stream is often the first to get through. The search ends with that stream, and each stream has its own.
@@ -23,6 +27,11 @@ export async function seekSocket(ctx: ClientTransportContext, stream: AbortSigna
   const sessionsUntil: SessionsUntil = new Map();
   for (let pauseMs = FIRST_PAUSE_MS; ; pauseMs = Math.min(LONGEST_PAUSE_MS, pauseMs * 2)) {
     await pause(pauseMs, stream);
+    // Until the address of the page is added no socket opens there either
+    while (ctx.state.addressRefusal !== undefined && !stream.aborted) {
+      if (await isAnsweredNow(ctx, stream)) ctx.noteAddress(undefined, ctx.connectGen);
+      else await pause(ADDRESS_PAUSE_MS, stream);
+    }
     for (const route of socketRoutes(ctx)) {
       if (stream.aborted) return;
       // From before it opens: the service sends a socket what has no number as soon as it is open, asked for or not

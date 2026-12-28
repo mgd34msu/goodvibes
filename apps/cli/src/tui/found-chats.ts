@@ -43,11 +43,27 @@ export const sessionEntries = ({ sessions, loadedSessions, olderMessagesBySessio
 /** Shows in the open list what was made, renamed, moved up or deleted since. The selection stays on its session. */
 export function followSessions({ activeWorkspaceModal: wm }: Pick<TuiSessionState, 'activeWorkspaceModal'>, now: Known, before: Known): void {
   if (wm?.kind !== 'sessions' || now.sessions === before.sessions) return;
+  showNow(wm, now);
+}
+
+function showNow(wm: SessionsModal, now: Known): void {
   const selected = rowId(listRows(wm)[wm.selectedIndex]);
   wm.sessions = sessionEntries(now);
   const rows = listRows(wm);
   const at = rows.findIndex((row) => rowId(row) === selected);
   wm.selectedIndex = at >= 0 ? at : Math.max(0, Math.min(wm.selectedIndex, rows.length - 1));
+}
+
+/** Goes back to the list from the page of a chat. */
+export function showListAgain(tui: TuiSessionState, actions: Actions, wm: SessionsModal): void {
+  showNow(wm, tui.client.getState());
+  tui.activeWorkspaceModal = wm;
+  // Its search was ended when the page came up.
+  if (wm.query.trim()) {
+    wm.found = undefined;
+    searchMessages(tui, actions, wm);
+  }
+  actions.renderNow();
 }
 
 export type ListRow = SessionModalEntry | ChatScreen;

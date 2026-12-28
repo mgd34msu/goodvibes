@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { MEASUREMENT_WORDS, MEASURING_MODULE, type SendingStatus } from '@goodvibes/client-runtime/measurements';
 import type { SessionRecord } from '@goodvibes/contracts';
+import { useSwitchings } from '../lib/client-store.ts';
 import { useReadings } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
@@ -30,9 +31,10 @@ export function ObservabilityOperatorPanel({ client, connected, sessions, onNoti
   const isOff = readings['sending']?.isOff === true;
 
   const readSending = (): void => void read('sending', 'observe.otlp.status', {}, setSending);
+  const switchings = useSwitchings();
   useEffect(() => {
     if (connected) readSending();
-  }, [client, connected, turn]);
+  }, [client, connected, turn, switchings]);
   useOnChange([client], () => setSending(undefined));
   // What waits is sent by itself, and the program that takes it can go away or come back at any time.
   const isSending = sending?.enabled === true;

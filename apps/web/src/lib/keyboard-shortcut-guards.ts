@@ -115,8 +115,7 @@ export function evaluateAppGlobalShortcut(input: AppGlobalShortcutInput): AppGlo
   const matched = findMatchingShortcut(
     {
       key: input.key,
-      // A letter that Option has written, such as the Polish ń, belongs in the field.
-      code: inInput && input.key !== 'Dead' ? undefined : input.code,
+      code: input.code,
       ctrlKey: input.ctrlKey,
       metaKey: input.metaKey,
       altKey: input.altKey,

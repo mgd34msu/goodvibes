@@ -1,4 +1,6 @@
-import { isOnlyNotWaited, StoppedCallError, waitingWork, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
+import {
+  isOnlyNotWaited, StoppedCallError, waitingState, waitingWork, whyNotDone, type GoodVibesClient, type WaitingWork,
+} from '@goodvibes/client-runtime';
 import { endAsInterrupted, endSignals } from '@goodvibes/sandbox/program-end';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 
@@ -45,14 +47,14 @@ export async function contextWindowOf(client: Pick<GoodVibesClient, 'getState' |
 /** Writes a line for everything GoodVibes works on for long. Gives a function that ends this. */
 export function noteWaiting(client: WaitingClient, write: (text: string) => void): () => void {
   let noted: readonly string[] = [];
+  const keyOf = ({ name, awaits }: WaitingWork): string => awaits ?? `\0${name}`;
   return client.subscribeState(({ waitingCalls, connection }) => {
     const work = waitingWork(waitingCalls);
-    for (const { name, canStop } of work) {
-      if (noted.includes(name)) continue;
-      const state = connection === 'connected' ? 'Still working' : 'No connection, waiting for the answer';
-      write(`${state}${name && `: ${name}`}. Ctrl+C ${canStop ? 'stops it' : 'stops waiting'}.\n`);
+    for (const one of work) {
+      if (noted.includes(keyOf(one))) continue;
+      write(`${waitingState(one, connection).replace(/\.$/, '')}. Ctrl+C ${one.canStop ? 'stops it' : 'stops waiting'}.\n`);
     }
-    noted = work.map(({ name }) => name);
+    noted = work.map(keyOf);
   });
 }
 

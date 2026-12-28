@@ -104,7 +104,7 @@ export async function callOtherService(send: SendRequest, call: OtherServiceCall
     onEnded: () => {},
   };
   try {
-    return await callUntilAnswered(line, method, params, { signal }, false, named);
+    return await callUntilAnswered(line, method, params, { signal, isShown: true }, false, named);
   } catch (err) {
     if (err instanceof GoodVibesRpcError) throw refusalOf(err, !fitsOneRequest(JSON.stringify({ method, params })));
     // The cause says more exactly what is wrong with the connection

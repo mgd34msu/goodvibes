@@ -921,6 +921,11 @@ export class ModuleRegistry {
     return this.calls.follow(principalScope, callId, this.rpcMethods.get(method), waitMs);
   }
 
+  /** For `followCall`: whether a call under way waits for an answer of the user here. */
+  tellAsking(principalScope: string, callId: string, isAsking: boolean): void {
+    this.calls.tellAsking(principalScope, callId, isAsking);
+  }
+
   /** Keeps the answer of a call under way until its client asks for it, which it does once `onEnd` has told it of the end. False when it has ended. */
   letGoOfCall(principalScope: string, callId: string, onEnd: () => void): boolean {
     return this.calls.letGo(principalScope, callId, onEnd);

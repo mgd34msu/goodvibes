@@ -427,7 +427,8 @@ export const requestRelayedStorage = new AsyncLocalStorage<boolean>();
 /** For a workflow step run for this call: told which session it works in, and ends it when aborted. */
 export const stepCallStorage = new AsyncLocalStorage<{
   readonly onSession?: ((sessionId: string) => void) | undefined;
-  readonly signal: AbortSignal;
+  /** Not for a call with a name, which has a signal of its own. */
+  readonly signal?: AbortSignal | undefined;
 }>();
 export const relayStepUpVerifiedStorage = new AsyncLocalStorage<boolean>();
 export const requestOriginStorage = new AsyncLocalStorage<string | null>();

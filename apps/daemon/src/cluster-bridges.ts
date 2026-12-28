@@ -999,6 +999,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         onConnection: (isThere) => {
           if (!waiting.signal.aborted) context.onWaiting?.(isThere ? undefined : elsewhere.awayNotice(workerNodeId));
         },
+        onRunning: (isAsking) => {
+          if (!waiting.signal.aborted) context.onWaiting?.(isAsking ? elsewhere.waitNotice(workerNodeId) : undefined);
+        },
         unreached: (err) => input.unreached(redactKnownValues(err instanceof Error ? err.message : String(err), [token])),
         lost: () => {
           if (waiting.signal.aborted) return new Error('Workflow cancelled');

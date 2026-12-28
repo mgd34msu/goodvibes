@@ -103,7 +103,8 @@ export const NO_LONGER_WAITS = 'This message no longer waits. It has been sent o
  * the connection broke. The client gives each call an id of its own for this.
  */
 export type CallFate =
-  | { readonly state: 'running'; readonly canStop: boolean }
+  /** `isAsking`: it waits for an answer of the user on that computer. Only said of a workflow step. */
+  | { readonly state: 'running'; readonly canStop: boolean; readonly isAsking?: boolean | undefined }
   | { readonly state: 'done'; readonly outcome: RpcOutcome }
   /**
    * The service has no such call. One that only reads (`canRepeat`) may have ended. Any other never arrived when it was

@@ -78,8 +78,11 @@ export interface GoodVibesRpcCallOptions {
   readonly signal?: AbortSignal | undefined;
   /** The caller shows how it goes on and what stops it, so that it isn't among `state.waitingCalls`. */
   readonly isShown?: boolean | undefined;
-  /** The service says that it works on the call. It is asked when the answer isn't there after a second. */
-  readonly onRunning?: (() => void) | undefined;
+  /**
+   * The service says that it works on the call, and whether that waits for an answer of the user there. It is asked when
+   * the answer isn't there after a second.
+   */
+  readonly onRunning?: ((isAsking: boolean) => void) | undefined;
   /**
    * Gets what ends the call from its first moment on. The service stops the work, and the call says how it ended then; where
    * that can't be stopped, only the waiting ends. It gives false when the call was over already.

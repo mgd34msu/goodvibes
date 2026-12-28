@@ -69,12 +69,14 @@ export async function postToWorker(request: {
   readonly silenceMs: number;
   /** Hears when nothing is heard of it any more, and when something is again. */
   readonly onConnection?: ((isThere: boolean) => void) | undefined;
+  /** Hears that the machine works on it, and whether that waits for an answer of the user there. */
+  readonly onRunning?: ((isAsking: boolean) => void) | undefined;
   /** The error for a request that never got through, so that another machine can take it. */
   readonly unreached: (err: unknown) => Error;
   /** The error for one that did, and of which nobody knows what has become. */
   readonly lost: () => Error;
 }): Promise<unknown> {
-  const { find, label, token, method, params, signal, named, silenceMs, onConnection, unreached, lost } = request;
+  const { find, label, token, method, params, signal, named, silenceMs, onConnection, onRunning, unreached, lost } = request;
   try {
     return await callOtherService(lineTo(find), {
       method,
@@ -84,6 +86,7 @@ export async function postToWorker(request: {
       named,
       silenceMs,
       onConnection,
+      onRunning,
       mayHaveArrived: mayBeThere,
       isHopeless: (err) => err instanceof TooLargeError || err instanceof NotListedError,
     });

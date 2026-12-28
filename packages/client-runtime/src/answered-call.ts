@@ -205,10 +205,10 @@ export async function callUntilAnswered(
       return undefined;
     });
   };
-  const onRunning = (canStop: boolean): void => {
+  const onRunning = ({ canStop, isAsking = false }: Extract<CallFate, { state: 'running' }>): void => {
     onMoved();
     unseenMs = stopwatch();
-    options.onRunning?.();
+    options.onRunning?.(isAsking);
     showWaiting(canStop ? 'can stop' : 'goes on');
   };
 
@@ -339,7 +339,7 @@ export async function callUntilAnswered(
       } else if (fate?.state === 'done' && !isNotKept(fate.outcome)) {
         return resultOf(fate.outcome);
       } else if (fate?.state === 'running') {
-        onRunning(fate.canStop);
+        onRunning(fate);
       } else if (fate) {
         // It has ended, and its answer may be on its way: what is small gets here before what is large
         const larger = line.larger();
@@ -382,7 +382,7 @@ export async function callUntilAnswered(
             if (repeatable || (fate && (fate.canRepeat || fate.knowsForMs > unseenMs()))) return undefined;
             throw new LostAnswerError(failure);
           }
-          onRunning(fate.canStop);
+          onRunning(fate);
         }
       } catch (err) {
         if (signal.aborted) throw signal.reason;

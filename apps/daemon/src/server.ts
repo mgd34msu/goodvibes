@@ -509,6 +509,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const openVault = (wait?: KeychainWait): Promise<EncryptedSecretsStore> => EncryptedSecretsStore.open(dataDir, {
       keychainRunner: createContainedKeychainRunner(),
       needsKeyAtEveryStart: true,
+      writesAside: true,
       ...(options.keyStorage !== undefined ? { keyStorage: options.keyStorage } : {}),
       ...(wait ? { wait } : {}),
     });
@@ -734,7 +735,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const registry = new ModuleRegistry(sink, {
       toolBridge: {
         hasTool: (name) => tools.get(name) !== undefined,
-        registerTool: (tool) => tools.registerModuleTool(tool),
+        registerTool: (tool) => tools.registerModuleTool({ ...tool, execute: (input, ctx) => secrets.following(() => tool.execute(input, ctx)) }),
         unregisterTool: (name) => { tools.unregister(name); },
       },
       outboxBridge: {
@@ -761,6 +762,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         },
         unregisterRoute: (method, path) => { registeredModuleHttpRoutes.delete(`${method} ${path}`); },
       },
+      untilKept: (run) => secrets.following(run),
       onListChanged: (list) => {
         if (live.daemonStopped) return;
         if (list === 'watchers') copiedHome.changed();
@@ -2192,11 +2194,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           logProblem('The packages of earlier versions are removed after the next start', err, dataDir);
         }
         // Until now the version before could have come back, and it still needed these.
-        try {
-          formerKeys.removeOthers();
-        } catch (err) {
+        formerKeys.removeOthers().catch((err: unknown) => {
           logProblem('The keys that are no longer used are removed after the next start', err, dataDir);
-        }
+        });
         try {
           new DecisionModel(sink, secrets).dropFormerKeys();
         } catch (err) {

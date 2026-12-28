@@ -22,6 +22,7 @@ import type { EventSink } from '@goodvibes/kernel';
 import { serverKeyPart } from '@goodvibes/policy';
 import { assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
+import { saveWithKeys } from './save-with-keys.ts';
 
 /** Which servers there is a key for. */
 export const DECISION_KEYS_SETTING = 'local.decision.keys';
@@ -236,30 +237,20 @@ export class DecisionModel {
       else if (place) given.set(keyNameFor(address), { address, key: this.secrets.get(place.name) });
     }
 
-    const before = new Map<string, string | undefined>();
-    try {
-      let { stored } = this.known();
-      for (const { address, key } of given.values()) {
-        const names = [address, ...stored.filter((server) => isAtServerOf(address, server))].map(keyNameFor);
-        for (const name of new Set(names)) if (!before.has(name)) before.set(name, this.secrets.get(name));
-        stored = stored.filter((server) => !isAtServerOf(address, server));
-        for (const name of new Set(names)) if (this.secrets.has(name)) this.secrets.delete(name);
-        if (key === undefined) continue;
-        this.put(address, key);
-        stored = [...stored, address];
-      }
-      this.sink.db.transaction(() => {
-        for (const [setting, value] of changed) this.sink.setSetting(setting, value);
-        const mainAt = main && (main.address.trim() || usualTarget().address);
-        this.remember({ ...this.known(), stored, variables, ...(mainAt && isWebAddress(mainAt) ? { mainAt: new URL(mainAt).origin } : {}) });
-      })();
-    } catch (error) {
-      for (const [name, value] of before) {
-        if (value !== undefined) this.secrets.set(name, value, 'daemon-needed');
-        else if (this.secrets.has(name)) this.secrets.delete(name);
-      }
-      throw error;
+    const keys: Record<string, string | null> = {};
+    let { stored } = this.known();
+    for (const { address, key } of given.values()) {
+      for (const server of [address, ...stored.filter((one) => isAtServerOf(address, one))]) keys[keyNameFor(server)] = null;
+      stored = stored.filter((server) => !isAtServerOf(address, server));
+      if (key === undefined) continue;
+      keys[keyNameFor(address)] = key;
+      stored = [...stored, address];
     }
+    await saveWithKeys(this.sink.db, this.secrets, keys, () => {
+      for (const [setting, value] of changed) this.sink.setSetting(setting, value);
+      const mainAt = main && (main.address.trim() || usualTarget().address);
+      this.remember({ ...this.known(), stored, variables, ...(mainAt && isWebAddress(mainAt) ? { mainAt: new URL(mainAt).origin } : {}) });
+    });
     return changed;
   }
 

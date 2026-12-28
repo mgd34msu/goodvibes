@@ -158,7 +158,7 @@ export function createSavedTexts(store: {
       if (!isSecretRefString(raw)) return prefix + raw;
       const isStillThere = (): boolean => store.get(name) === raw;
       const fetched = await store.fetch?.(raw, isStillThere).catch(() => undefined);
-      if (fetched !== undefined && !isSecretRefString(fetched)) return prefix + fetched;
+      if (fetched && !isSecretRefString(fetched)) return prefix + fetched;
       if (!isStillThere()) return find(asked);
       throw new SignInNeededError(`${lead}${whyNotRead(name, store.outsideKey?.(name))}`);
     }

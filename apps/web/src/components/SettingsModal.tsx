@@ -47,6 +47,7 @@ import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { useSubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
 import { useWantedRow } from '../lib/use-wanted-row.ts';
@@ -491,10 +492,13 @@ export function SettingsModal(props: {
     await refreshProviders();
   });
 
-  // Again when one does not start, or was switched off or repaired somewhere else.
+  // Again when one does not start, or was switched on or off or repaired somewhere else.
   useEffect(() => {
     if (open && client && state.connection === 'connected' && mayCall(rights, 'modules.list')) readModules();
-  }, [open, client, state.connection, state.failedModules, rights]);
+  }, [open, client, state.connection, state.failedModules, state.listChanges?.modules, rights]);
+  useOnChange([state.listChanges?.modules], () => {
+    if (open && client && state.connection === 'connected' && hasVoice) readVoiceProviders();
+  });
 
   useEffect(() => {
     if (!open || state.connection !== 'connected' || !activeSessionId || !isEverythingHere) return;

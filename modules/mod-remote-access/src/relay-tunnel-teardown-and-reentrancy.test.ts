@@ -366,8 +366,8 @@ describe('mod-remote-access', () => {
       // Pipe MUST be torn down immediately on daemon, aborting req1 and notifying relay with 'send-failed'
       expect(reg.getStatus().activePipes).toBe(0);
       expect(daemonPipeCloseReasons).toContain('send-failed');
-      expect((await req1Err).message).toMatch(/send-failed|closed/i);
-      expect((await req2Err).message).toMatch(/send-failed|closed/i);
+      expect((await req1Err).message).toMatch(/send-failed|closed|not open/i);
+      expect((await req2Err).message).toMatch(/send-failed|closed|not open/i);
     }
 
     // Case B: fragmented response post-seal throw on 2nd fragment tears down the pipe

@@ -20,6 +20,7 @@ import {
   dialSseRoute,
   scheduleSseReconnect,
 } from './client-sse.ts';
+import { addressRefusalIn } from './address-refused.ts';
 import {
   adoptConnectedWebSocket,
   attachRelayTunnel,
@@ -278,6 +279,7 @@ export class GoodVibesClient {
       getTokenForRoute: (route) => this.getTokenForRoute(route),
       applyAccess: (access) => this.applyAccess(access),
       endAsRemoved: (removal, connectGen) => this.endAsRemoved(removal, connectGen),
+      noteAddress: (refusal, connectGen) => this.noteAddress(refusal, connectGen),
       resolveCurrentWsUrl: () => this.resolveCurrentWsUrl(),
       resolveCurrentHttpBaseUrl: () => this.resolveCurrentHttpBaseUrl(),
       hasMultiRouteOrRelay: () => this.hasMultiRouteOrRelay(),
@@ -1040,6 +1042,7 @@ export class GoodVibesClient {
         this.endAsRemoved(removal, connectGen);
         throw removal;
       }
+      if (res.status < 500) this.noteAddress(addressRefusalIn(res.status, res.text), connectGen);
       if (hasEnded && res.status === ANSWER_LATER_STATUS) {
         await hasEnded;
         const fate = await this.sendRequest({
@@ -1652,6 +1655,16 @@ export class GoodVibesClient {
     // Of a connection that was replaced since, with another key it may be
     if (t.closed || t.disposed || t.connectGen !== connectGen) return;
     this.leaveService(message, { ...createInitialClientState(), serviceId, isRemoved: true, lastError: removal });
+  }
+
+  private noteAddress(refusal: string | undefined, connectGen: number): void {
+    const t = this.transport;
+    if (t.closed || t.disposed || t.connectGen !== connectGen || t.state.addressRefusal === refusal) return;
+    this.setState({ ...t.state, addressRefusal: refusal });
+    if (refusal !== undefined || t.state.connection !== 'connected') return;
+    // Nothing that was asked until now was answered. With a new connection every screen asks again.
+    cleanupActiveTransport(t, 'The address of the page was added');
+    scheduleReconnectAfterFailure(t, t.connectGen);
   }
 
   private signInToEnd(): SignInToEnd | undefined {

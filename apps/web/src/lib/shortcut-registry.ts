@@ -35,6 +35,25 @@ export interface ShortcutCollision {
 
 export const TERMINAL_SURFACE_SELECTOR = '.gv-xterm-host, [data-terminal-surface="true"]';
 
+/** A letter of another alphabet than ours, or a sign that such keyboards have in the place of a letter. */
+const OTHER_LETTER = /^(?!\p{Script=Latin})[\p{L}\p{M}]/u;
+
+/**
+ * The letter that a shortcut means with this key, wherever a keyboard has it. A Russian, Greek or Arabic one writes its own
+ * letters and has ours in the places of an American keyboard.
+ */
+export function keyLetter({ key, code = '', shiftKey }: Pick<ShortcutKeyInput, 'key' | 'code' | 'shiftKey'>): string {
+  // The question mark of Arabic, Persian and Urdu
+  if (key === '؟') return '?';
+  // The key of W writes ' on a Hebrew keyboard, and on no other. That of B writes two letters on an Arabic one, which some browsers don't name.
+  if (OTHER_LETTER.test(key) || key === '' || key === 'Unidentified' || (key === "'" && code === 'KeyW')) {
+    if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
+    if (code === 'Comma') return ',';
+    if (code === 'Slash' && shiftKey) return '?';
+  }
+  return key.toLowerCase();
+}
+
 /** Also an iPhone or iPad: their browsers name the Mac too, and their keyboards have the same keys. */
 const isMac = typeof navigator !== 'undefined' && /Mac/.test(navigator.userAgent);
 /** What the key of `mod` is called on this device. In a terminal it is Ctrl everywhere. */
@@ -73,8 +92,8 @@ export const SHORTCUT_REGISTRY: readonly ShortcutSpec[] = [
     scope: 'global',
     chords: [{ key: 'n', alt: true }],
     displayKeys: `${ALT_KEY} + N`,
-    description: 'New chat',
-    allowInEditable: true,
+    description: isMac ? 'New chat. In a text field, it types a sign such as ~ or ñ' : 'New chat',
+    allowInEditable: !isMac,
     allowInTerminal: false,
   },
   {
@@ -225,15 +244,20 @@ export function findShortcutCollisions(
   return collisions;
 }
 
-/** With Option held, a key of a Mac writes a sign of its own, such as `ń` or `‘`, or the beginning of one: `Dead`. */
-const isOptionKey = (key: string): boolean => key === 'Dead' || key > '\x7f';
+/**
+ * With Option held, a key of a Mac writes a sign of its own, such as `ń` or `‘`, or the beginning of one: `Dead`. So the place
+ * of the N counts there. It is another one on a Dvorak or Colemak keyboard, and known once an N was typed.
+ */
+let placeOfN = 'KeyN';
+
+/** To be told of every key. */
+export function notePlaceOfN({ key, code, ctrlKey, metaKey, altKey }: ShortcutKeyInput): void {
+  if (/^n$/i.test(key) && code && !ctrlKey && !metaKey && !altKey) placeOfN = code;
+}
 
 export function matchesShortcutChord(input: ShortcutKeyInput, chord: ShortcutChord): boolean {
   const targetKey = chord.key.toLowerCase();
-  // Otherwise the letter counts, wherever a keyboard has it.
-  const isKey = chord.alt && isOptionKey(input.key)
-    ? input.code === `Key${targetKey.toUpperCase()}`
-    : input.key.toLowerCase() === targetKey;
+  const isKey = isMac && chord.alt && targetKey === 'n' ? input.code === placeOfN : keyLetter(input) === targetKey;
   if (!isKey) return false;
 
   const hasMod = input.ctrlKey || input.metaKey;

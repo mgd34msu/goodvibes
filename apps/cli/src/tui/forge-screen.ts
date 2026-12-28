@@ -134,6 +134,10 @@ class ForgeScreen extends PagesScreen<Page> {
     if (only && others.length === 0 && !this.isOver() && this.page.at === 'start' && !this.isTouched && !this.screen.editor) this.look(only.forge, only.name);
   }
 
+  protected override isOf(moduleId: string, page: Page): boolean {
+    return page.at !== 'start' && page.shown.forge.moduleId === moduleId;
+  }
+
   /** The repositories of the project, each once. */
   private get own(): ReadonlyArray<{ readonly forge: Forge; readonly name: string; readonly at: RemoteRepository }> {
     const known = new Set<string>();

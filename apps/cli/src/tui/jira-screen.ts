@@ -36,6 +36,7 @@ interface TypesOfProject {
   failure?: Failure;
 }
 
+const JIRA_MODULE = 'tracker-jira';
 const ROW_CHARS = 200;
 
 class JiraScreen extends PagesScreen<Page> {
@@ -56,6 +57,8 @@ class JiraScreen extends PagesScreen<Page> {
 
   begin(): void {
     this.show();
+    // The list has asked for its first page already.
+    this.asks(JIRA_MODULE);
     void readNamesInEnvironment(this.call).then((names) => this.keepingRows(() => { this.inEnvironment = names; }));
   }
 
@@ -64,7 +67,7 @@ class JiraScreen extends PagesScreen<Page> {
   }
 
   private readonly ask: ProgramRpcCall = (method, params, options) => (
-    withModule(this.tui, 'tracker-jira', () => this.call(method, params, options))
+    withModule(this.tui, JIRA_MODULE, () => this.call(method, params, options))
   );
 
   private readList(): ServiceList<JiraIssue> {

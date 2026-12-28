@@ -362,7 +362,9 @@ export function WorkView(props: {
     return () => {
       contractsGenRef.current += 1;
     };
-  }, [subTab, state.connection, client, state.contractChanges]);
+  }, [subTab, state.connection, client, state.contractChanges, state.listChanges?.modules]);
+  // Nothing is read for the file for support. While it can't be made, the page says so after a press.
+  useEffect(() => setObserveEnabled(true), [state.listChanges?.modules]);
 
   useEffect(() => {
     if (hostChangedSinceEffect) return undefined;

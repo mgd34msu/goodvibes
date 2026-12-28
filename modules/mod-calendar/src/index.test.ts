@@ -22,7 +22,7 @@ describe('mod-calendar', () => {
       const { ics } = await store.exportIcs('2026-12-15T00:00:00Z', '2026-12-16T00:00:00Z');
       expect(ics).toContain('BEGIN:VCALENDAR');
       expect(ics).toContain('SUMMARY:Release review');
-      expect((await store.importIcs(ics, 'roundtrip')).imported).toBeGreaterThanOrEqual(1);
+      expect((await store.importIcs(String(ics), 'roundtrip')).imported).toBeGreaterThanOrEqual(1);
       expect(store.delete(ev.id)).toBe(true);
     } finally {
       db.close();

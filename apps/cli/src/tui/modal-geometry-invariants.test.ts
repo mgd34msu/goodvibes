@@ -6,6 +6,7 @@ import { ComposerBuffer } from './composer.ts';
 import { TuiCompositor } from './compositor.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type FrameSchedulerTimerHandle } from './frame-scheduler.ts';
 import {
+  ALT_KEY,
   buildTuiShortcutsHelpLines,
   KeybindingsManager,
   MODAL_KEY_CONTEXTS,
@@ -1026,12 +1027,12 @@ describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
     const overriddenLines = buildTuiShortcutsHelpLines(kb).join('\n');
     expect(overriddenLines).toContain('Ctrl+L');
     expect(overriddenLines).toContain('Ctrl+G x MCP Servers');
-    expect(overriddenLines).toContain('Alt+X');
+    expect(overriddenLines).toContain(`${ALT_KEY}+X`);
 
     const modalLayer = buildShortcutsHelpModal({ cols: 110, rows: 34, keybindings: kb });
     const modalText = layerToPlainText(modalLayer);
     expect(modalText).toContain('Ctrl+L');
-    expect(modalText).toContain('Alt+X');
+    expect(modalText).toContain(`${ALT_KEY}+X`);
     expect(modalText).toContain('b/x/s');
   });
 });

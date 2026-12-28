@@ -592,7 +592,7 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
             level: 'off',
             rules: [{ id: 'r1', toolName: 'bash', action: 'allow', scope: 'session' }],
             known: { projects: [], sessions: [] },
-            neverRun:[{ id: 'nr1', pattern: 'rm -rf 日本語*', label: 'Block destructive 🚀' }],
+            neverRun:[{ id: 'nr1', pattern: 'rm -rf 日本語*', note: 'Block destructive 🚀' }],
             exposures: [{ surface: 'read', origin: '/tmp/日本語', at: 1_700_000_000_000 }],
             selectedIndex: 0,
             addingNeverRun: true,

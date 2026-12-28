@@ -127,7 +127,8 @@ export interface PolicyRuleEntry extends SavedRule {
 export interface NeverRunEntry {
   readonly id: string;
   readonly pattern: string;
-  readonly label?: string | undefined;
+  /** What the person wrote beside it. */
+  readonly note?: string | undefined;
   readonly builtIn?: boolean | undefined;
 }
 

@@ -34,7 +34,16 @@ import {
 import { assertProviderDriverCompatible, type DriverSession } from '@goodvibes/driver-core';
 import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import { validateRelayUrl } from './opt-in-ports.ts';
-import { findLocalCalibrationRecord, gateRegistry, isRelativePath, platformDecisionRegistry, remarkOnRule, type RememberedRule } from '@goodvibes/policy';
+import {
+  findLocalCalibrationRecord,
+  gateRegistry,
+  givenNote,
+  isRelativePath,
+  platformDecisionRegistry,
+  remarkOnRule,
+  type NeverRunPattern,
+  type RememberedRule,
+} from '@goodvibes/policy';
 import { redactValue } from '@goodvibes/redaction';
 import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE } from '@goodvibes/sandbox';
 import {
@@ -538,6 +547,11 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     handler: async (p) => ({ revoked: policy.revokeRule(p.id) }),
   });
 
+  const neverRunPatterns = (): Array<NeverRunPattern & { readonly note?: string }> => policy.listNeverRunPatterns().map((entry) => {
+    const note = givenNote(entry);
+    return note === undefined ? entry : { ...entry, note };
+  });
+
   ctx.registerRpc({
     method: 'permissions.neverRun.list',
     riskClass: 'admin',
@@ -545,7 +559,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const caller = requestPrincipalStorage.getStore();
-      const patterns = policy.listNeverRunPatterns();
+      const patterns = neverRunPatterns();
       return { patterns: isRestrictedDevicePrincipal(caller) ? withoutSecretsAndIdentity(patterns) : patterns };
     },
   });
@@ -559,7 +573,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       const added = policy.addNeverRunPattern({ pattern: p.pattern, ...(p.label ? { label: p.label } : {}) });
       sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
       syncClusterNeverRunRules();
-      return { pattern: added, patterns: policy.listNeverRunPatterns() };
+      return { pattern: added, patterns: neverRunPatterns() };
     },
   });
 
@@ -574,7 +588,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
         syncClusterNeverRunRules();
       }
-      return { removed, patterns: policy.listNeverRunPatterns() };
+      return { removed, patterns: neverRunPatterns() };
     },
   });
 

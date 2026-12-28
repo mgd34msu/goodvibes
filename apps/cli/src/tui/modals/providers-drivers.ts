@@ -1096,11 +1096,9 @@ export interface PermissionRuleEntry extends SavedRule {
 export interface NeverRunEntry {
   readonly id: string;
   readonly pattern: string;
-  readonly label?: string | undefined;
+  /** What the person wrote beside it. */
+  readonly note?: string | undefined;
 }
-
-/** The name it was given. Without one the service makes one of the pattern, which stands beside it already. */
-const nameOfNeverRun = ({ pattern, label }: NeverRunEntry): string | undefined => (label?.includes(`"${pattern}"`) ? undefined : label);
 
 export interface ExposureEntry {
   readonly surface: string;
@@ -1163,7 +1161,7 @@ export function buildPermissionsModal(input: {
             mark: '✕',
             markFg: tokens.error,
             label: n.pattern,
-            desc: nameOfNeverRun(n),
+            desc: n.note,
             right: 'never runs',
             rightFg: tokens.error,
             selected: idx === clamped,
@@ -1256,10 +1254,9 @@ export function buildPermissionsModal(input: {
     } else if (input.tab === 'never-run') {
       const n = input.neverRun[clamped];
       if (n) {
-        const name = nameOfNeverRun(n);
         lines.push(
           { text: n.pattern, style: { fg: tokens.error, bold: true } },
-          ...(name ? [{ text: name, style: { fg: tokens.textMuted } }] : []),
+          ...(n.note ? [{ text: n.note, style: { fg: tokens.textMuted } }] : []),
           { text: '' },
           { text: 'Press a to add another one, or d to remove it.', style: { fg: tokens.textFaint } },
         );
@@ -1306,7 +1303,7 @@ export function buildPermissionsModal(input: {
       const read = input.tab === 'exposure' ? input.exposures[clamped] : undefined;
       drawNarrowList(frame, rows, curTop, {
         text: rule ? [`${rule.toolName}: ${ruleLine(rule, input.known)}`, rule.remark].filter(Boolean).join('. ')
-          : never ? [never.pattern, nameOfNeverRun(never)].filter(Boolean).join(' · ')
+          : never ? [never.pattern, never.note].filter(Boolean).join(' · ')
           : read ? `${whatAndWhen(read)} · ${read.origin}` : '',
         style: { fg: tokens.textMuted },
       });

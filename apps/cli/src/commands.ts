@@ -1325,8 +1325,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             await ctx.openWorkspaceModal('permissions', { initialTab: 'never-run' });
             return;
           }
-          const res = await ctx.client.call<{ patterns: Array<{ id: string; pattern: string; label?: string }> }>('permissions.neverRun.list', {});
-          for (const p of res.patterns) ctx.write(`  ${sanitizeDisplayText(p.id)}  ${sanitizeDisplayText(p.pattern)}${p.label ? ` (${sanitizeDisplayText(p.label)})` : ''}\n`);
+          const res = await ctx.client.call<{ patterns: Array<{ id: string; pattern: string; note?: string }> }>('permissions.neverRun.list', {});
+          for (const p of res.patterns) ctx.write(`  ${sanitizeDisplayText(p.id)}  ${sanitizeDisplayText(p.pattern)}${p.note ? ` (${sanitizeDisplayText(p.note)})` : ''}\n`);
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {

@@ -1123,7 +1123,7 @@ export function SettingsModal(props: {
                   <ReadingLine reading={readings['neverRun']} what="These commands" onLoad={() => readNeverRun(true)} />
                   {neverRunPatterns.map((p) => (
                     <div key={p.id} className="gv-row-between" data-row={p.id} style={{ fontSize: 12 }}>
-                      <span style={LONG_TEXT}><code>{p.pattern}</code> {p.label ? <span className="gv-muted">({p.label})</span> : null}</span>
+                      <span style={LONG_TEXT}><code>{p.pattern}</code> {p.note && <span className="gv-muted">({p.note})</span>}</span>
                       {p.builtIn ? (
                         <span className="gv-pill">built-in</span>
                       ) : (

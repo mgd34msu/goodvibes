@@ -61,7 +61,6 @@ const DIFFERENCES: Readonly<Record<number, Differences>> = {
   3: { isOfBytes: true, distance: 1 }, 34_894: { isOfBytes: true, distance: 2 }, 34_895: { isOfBytes: true, distance: 4 },
 };
 
-const OTHER_COMPRESSIONS: Readonly<Record<number, string>> = { 50_002: 'JPEG XL', 52_546: 'JPEG XL' };
 /** As the light fell on its cells, each of which sees one colour, and with all of them for each pixel. */
 const CAMERA: ReadonlySet<number> = new Set([32_803, 34_892]);
 
@@ -167,10 +166,7 @@ function meaningOf(page: Page): Meaning {
 
 /** Why a page can't be read, so that it goes after "It is"; `undefined` when it can. */
 function whyUnknown({ compression, colours, samples, kinds, predictor }: Meaning): string | undefined {
-  if (!OF_BYTES.has(compression) && !PICTURES.has(compression)) {
-    const name = OTHER_COMPRESSIONS[compression];
-    return name ? `compressed with ${name}` : `compressed in an unusual way (number ${compression})`;
-  }
+  if (!OF_BYTES.has(compression) && !PICTURES.has(compression)) return `compressed in an unusual way (number ${compression})`;
   if (numbersOfColour(colours, samples) === undefined) return CAMERA.has(colours) ? 'the raw picture of a camera' : `in unusual colours (number ${colours})`;
   if (predictor !== 1 && !DIFFERENCES[predictor]) return `compressed in an unusual way (predictor ${predictor})`;
   const unknown = kinds.find((kind) => !isNumberKnown(kind));
@@ -243,6 +239,8 @@ async function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page, m
     const firstLine = Math.floor(from / part.down);
     const numbers = part.numbers(firstLine, Math.ceil(to / part.down));
     const count = inks?.length ?? numbersOfColour(meant, samples) ?? 0;
+    // A part that is a picture of its own can leave out how much of it is seen.
+    if (seen && !isApart && alpha >= part.used) for (let at = x; at < seen.length; at += width) seen.fill(255, at, at + columns);
     for (let nth = 0; nth < part.used; nth += 1) {
       const sample = plane + nth;
       const kind = kinds[nth % kinds.length]!;

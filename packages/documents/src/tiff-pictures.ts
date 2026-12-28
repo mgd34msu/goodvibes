@@ -2,6 +2,7 @@
 import { inflateSync, zstdDecompressSync } from 'node:zlib';
 import { isJpeg2000Exact, readJpeg2000 } from './jpeg-2000.ts';
 import { jpegIn, SCAN } from './jpeg-segments.ts';
+import { readJpegXl } from './jpeg-xl.ts';
 import { lercPart } from './lerc.ts';
 import { isPhoto } from './picture-types.ts';
 import { pixelsIn } from './pixels.ts';
@@ -37,6 +38,8 @@ const BRIGHTNESS_APART = 33_003;
 /** What libvips writes, which gives brightness and the differences to it to OpenJPEG as if they were red, green and blue. */
 const WITH_LOSSES = 33_004;
 const JPEG_2000: ReadonlySet<number> = new Set([34_712, BRIGHTNESS_APART, WITH_LOSSES, 33_005]);
+/** The second is that of cameras. */
+const JPEG_XL: ReadonlySet<number> = new Set([50_002, 52_546]);
 const WEBP: ReadonlySet<number> = new Set([50_001, 34_927]);
 const LERC = 34_887;
 /** How a part in LERC is compressed once more. */
@@ -45,11 +48,14 @@ const LERC_IN_ZSTANDARD = 2;
 const PIXAR_LOG = 32_909;
 const LOG_LUV: ReadonlySet<number> = new Set([BYTES_IN_LINES, THREE_BYTES]);
 /** With these each part of a page is read as a whole. */
-export const PICTURES: ReadonlySet<number> = new Set([OLD_JPEG, ...JPEG, ...JPEG_2000, ...WEBP, LERC, PIXAR_LOG, ...LOG_LUV]);
+export const PICTURES: ReadonlySet<number> = new Set([OLD_JPEG, ...JPEG, ...JPEG_2000, ...JPEG_XL, ...WEBP, LERC, PIXAR_LOG, ...LOG_LUV]);
 
 /** Whether a part was made with losses, as photos are. */
-export const isPhotoPart = (compression: number, bytes: Uint8Array): boolean =>
-  (WEBP.has(compression) ? isPhoto('image/webp', bytes) : JPEG_2000.has(compression) ? bytes.length > 0 && !isJpeg2000Exact(bytes) : compression === OLD_JPEG || JPEG.has(compression));
+export function isPhotoPart(compression: number, bytes: Uint8Array): boolean {
+  if (WEBP.has(compression)) return isPhoto('image/webp', bytes);
+  if (JPEG_2000.has(compression)) return bytes.length > 0 && !isJpeg2000Exact(bytes);
+  return compression === OLD_JPEG || JPEG.has(compression) || JPEG_XL.has(compression);
+}
 
 /** The older way to put a JPEG into a TIFF. Often the whole of it stands in one piece. */
 export function wholeOlderJpeg(file: Uint8Array, page: Page, parts: readonly Part[]): Uint8Array | undefined {
@@ -117,6 +123,7 @@ export function pictureReaderOf(
       if (isBrightnessApart) mixColours(picture.numbers, 3, picture.bits);
       return { ...picture, isRgb: isBrightnessApart || (wasMixed && colours === YCBCR) };
     }
+    if (JPEG_XL.has(compression)) return { ...await readJpegXl(bytes), isRgb: false };
     if (compression === LERC) {
       const way = tag(page, LERC_OPTIONS)?.[1];
       // It is never larger than its numbers are with what it says about itself, and with a bit for each that says whether it is there.

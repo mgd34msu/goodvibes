@@ -52,6 +52,7 @@ libavif and libaom         BSD-2-Clause              AVIF.txt
 QuickJS                    MIT                       npm-packages.txt, at @jitl/quickjs-wasmfile-release-sync
 SpeexDSP 1.2.1             BSD-3-Clause              SpeexDSP.txt
 libtiff, a table of it     libtiff                   libtiff.txt
+Rust crates in jxl-oxide   MIT, BSD-3-Clause         jxl-oxide.txt
 Rust crates in ast-grep    MIT and others            ast-grep.txt
 Public Suffix List         MPL-2.0                   MPL-2.0.txt. The list is unchanged at https://publicsuffix.org/list/
 

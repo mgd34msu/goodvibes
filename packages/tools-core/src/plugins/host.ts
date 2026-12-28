@@ -20,13 +20,14 @@ import {
 } from './host-dispatch.ts';
 import {
   endPlugin,
+  forgetPlugin,
   performPluginReload,
   performUnloadPlugin,
   unregisterActiveSynchronously,
   type PluginHostLifecycleContext,
 } from './host-lifecycle.ts';
 import { finishSwaps } from './bundle-swap.ts';
-import { listInstalledBundles, validateBundleManifest, type InstalledBundleReceipt } from './bundles.ts';
+import { listInstalledBundles, validateBundleManifest, type BundleKind, type InstalledBundleReceipt } from './bundles.ts';
 import { resolveConfinedInstallDir } from './confinement.ts';
 import { DevPluginHotReloadWatcher } from './dev-hot-reload.ts';
 import { whyHookCommandsDoNotRun } from './hook-commands.ts';
@@ -68,6 +69,7 @@ import {
   type PluginCapability,
   type PluginTrustTier,
 } from './trust.ts';
+import { ToldMap } from './told-map.ts';
 import { ValuesInMemory } from './values-in-memory.ts';
 import { getActivePluginWorkspaceRoot } from './workspace-context.ts';
 
@@ -92,7 +94,10 @@ export class PluginRuntimeHost {
   private readonly bundleLoader: BundleActivationLoader;
 
   private readonly activePlugins = new Map<string, ActivePluginRecord>();
-  private readonly statuses = new Map<string, PluginRuntimeStatus>();
+  private readonly statuses = new ToldMap<PluginRuntimeStatus>(() => this.tellStatuses());
+  /** What was told of each of them last. */
+  private told: ReadonlyMap<string, string> = new Map();
+  private isTelling = false;
   /** Of the plugins that a start loads. */
   private readonly capabilitiesToCome = new Map<string, readonly PluginCapability[]>();
   /** Unloaded by the owner, as `kind:id`. They stay so until they are loaded again. */
@@ -103,7 +108,7 @@ export class PluginRuntimeHost {
   private readonly beside: PluginHostLifecycleContext['beside'] = new Map();
   private readonly replacing = new Map<string, readonly string[]>();
   private readonly saving = new Map<ActivePluginRecord, Promise<void>>();
-  private readonly ranLast = new Map<string, ActivePluginRecord>();
+  private readonly ranLast: PluginHostLifecycleContext['ranLast'] = new Map();
   private readonly valuesInMemory = new ValuesInMemory();
   private readonly hostEventListeners = new Map<string, Set<PluginHostEventListener>>();
   private readonly eventDepthStore = new AsyncLocalStorage<number>();
@@ -135,6 +140,7 @@ export class PluginRuntimeHost {
       allowThirdPartyPlugins: this.allowThirdPartyPlugins,
       allowUnverifiedTrusted: this.allowUnverifiedTrusted,
       unwanted: this.unwanted,
+      onStatusChange: () => this.tellStatuses(),
       ...(options.allowedPlugins !== undefined ? { allowedPlugins: options.allowedPlugins } : {}),
       ...(this.runtimeVersion !== undefined ? { runtimeVersion: this.runtimeVersion } : {}),
       callbacks: {
@@ -259,6 +265,7 @@ export class PluginRuntimeHost {
       return;
     }
     this.activePlugins.delete(pluginId);
+    forgetPlugin(this.internalCtx, pluginId);
     unregisterActiveSynchronously(this.internalCtx, active, reason);
     this.statuses.set(
       pluginId,
@@ -272,6 +279,24 @@ export class PluginRuntimeHost {
       }),
     );
     this.tellEnded([pluginId]);
+  }
+
+  /** Tells of each whose status is another one now, once for all that changes at the same time. */
+  private tellStatuses(): void {
+    const { onPluginStatus } = this.callbacks;
+    if (!onPluginStatus || this.isTelling) return;
+    this.isTelling = true;
+    queueMicrotask(() => {
+      this.isTelling = false;
+      if (this.disposed) return;
+      const before = this.told;
+      const statuses = this.getStatus().map((status) => ({ status, key: `${status.kind}:${status.id}`, text: JSON.stringify(status) }));
+      this.told = new Map(statuses.map(({ key, text }) => [key, text]));
+      for (const { status, key, text } of statuses) {
+        if (before.get(key) === text) continue;
+        try { onPluginStatus(status); } catch { /* best-effort */ }
+      }
+    });
   }
 
   /** Tells which of these plugins, which ran, don't run any more. */
@@ -363,15 +388,16 @@ export class PluginRuntimeHost {
   /** One of them, or all, is to run no more: its loading ends, also before it has begun. Gives which ones, as `kind:id`. */
   private unwant(id?: string): readonly string[] {
     if (this.disposed) return [];
-    const states = new Map<string, PluginRuntimeState | undefined>();
-    for (const { kind, id: own } of listInstalledBundles(this.ecosystemDir)) states.set(`${kind}:${own}`, undefined);
-    for (const { kind = 'plugin', id: own, state } of this.getStatus()) states.set(`${kind}:${own}`, state);
+    const states = new Map<string, { readonly kind: BundleKind; readonly own: string; readonly state?: PluginRuntimeState }>();
+    for (const { kind, id: own } of listInstalledBundles(this.ecosystemDir)) states.set(`${kind}:${own}`, { kind, own });
+    for (const { kind = 'plugin', id: own, state } of this.getStatus()) states.set(`${kind}:${own}`, { kind, own, state });
     const ended: string[] = [];
-    for (const [key, state] of states) {
+    for (const [key, { kind, own, state }] of states) {
       if (id !== undefined && !isNamed(key, id)) continue;
       for (const again of this.comingBack) again.delete(key);
       const pluginId = pluginIdOf(key);
-      if (pluginId !== undefined) this.ranLast.delete(pluginId);
+      if (pluginId !== undefined) forgetPlugin(this.internalCtx, pluginId);
+      else this.bundleLoader.forget(kind, own);
       // One that is blocked doesn't run, and says why.
       if (state === 'quarantined' || state === 'disabled') continue;
       this.unwanted.add(key);
@@ -483,8 +509,9 @@ export class PluginRuntimeHost {
       ...this.statuses.values(),
       ...this.bundleLoader.getStatuses().map(mapBundleStatusToPluginStatus),
     ].map((status) => {
-      const reason = status.state === 'active' ? troubles.get(`${status.kind}:${status.id}`) : undefined;
-      return reason === undefined ? status : { ...status, reason };
+      const hookTrouble = status.state === 'active' ? troubles.get(`${status.kind}:${status.id}`) : undefined;
+      if (hookTrouble === undefined) return status;
+      return { ...status, reason: [status.reason, hookTrouble].filter((why) => why !== undefined).join(' '), hookTrouble };
     });
     return combined.sort((a, b) => a.name.localeCompare(b.name));
   }

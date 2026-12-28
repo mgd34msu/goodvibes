@@ -21,7 +21,7 @@ import { isPathAtOrInside } from './paths.ts';
 import type { PrivateFolder } from './private-folder.ts';
 import { outOfSight, temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
-import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
+import { wrapContainedCommand } from './wrap.ts';
 
 export interface LfsPlaces {
   /** The folder with the files. */
@@ -136,7 +136,6 @@ export class LfsSandbox {
   private answer: number | undefined;
   private isOver = false;
   private pid: number | undefined;
-  private wrapped: WrappedCommand | undefined;
   private servers: GitServers | undefined;
   private readonly stopListening: () => void;
 
@@ -203,7 +202,7 @@ export class LfsSandbox {
     const temp = detectBubblewrapPath() ? '/tmp' : temporaryPath(sessionFolder);
     const asks = own.programs.size > 0;
     const start = [`export TMPDIR=${quote(temp)} TEMP=${quote(temp)} TMP=${quote(temp)}`, ...(asks ? [`mkdir -p -- ${quote(temporary)} 2>/dev/null`] : []), 'gv_program=$1', 'shift', 'eval "$gv_program"'];
-    const wrapped = this.wrapped = wrapContainedCommand(
+    const wrapped = wrapContainedCommand(
       ['/bin/sh', '-c', start.join('\n'), 'sh'],
       {
         cwd: worktree,
@@ -213,22 +212,23 @@ export class LfsSandbox {
         extraRoBinds: outOfSight([...programs(), ...folders]),
         privateTmpDir: join(sessionFolder, 'tmp'),
         sessionFolder,
+        thoseLeft: place.forThoseLeft(),
         serversFolder: servers.folder,
         forGit: { settings: file, reads: [folder, common, ...settings.folders, ...(asks ? [relay.folder] : [])], writes: [], pipes: asks ? [relay.pipes] : [] },
       },
     );
+    const { before: first, command } = place.start(wrapped);
     if (this.pid !== undefined) wrapped.keepFor?.(this.pid);
     const env: Record<string, string> = { ...buildSanitizedEnv(process.env), GIT_TERMINAL_PROMPT: '0' };
     servers.addTo(env, wrapped);
     Object.assign(env, { GIT_DIR: gitDir, GIT_COMMON_DIR: common, GIT_WORK_TREE: worktree, ...(asks ? { [RELAY_FOLDER]: relay.folder } : {}) });
     const gone = new Set([...NOT_HANDED_DOWN.split(' '), ...Object.keys(before).filter((name) => isName(name) && !(name in env))]);
     const given = Object.entries(env).filter(([name, value]) => isName(name) && name !== 'PATH' && (gone.has(name) || before[name] !== value));
-    return `unset ${[...gone].join(' ')}\nexport ${given.map(([name, value]) => `${name}=${quote(value)}`).join(' ')}\nexec ${wrapped.cmd.map(quote).join(' ')} "$@"\n`;
+    return `unset ${[...gone].join(' ')}\nexport ${given.map(([name, value]) => `${name}=${quote(value)}`).join(' ')}\n${first}exec ${command} "$@"\n`;
   }
 
   begun(pid: number): void {
     this.pid = pid;
-    this.wrapped?.keepFor?.(pid);
   }
 
   /** Why GoodVibes could not reach a server for it, and what helps. */
@@ -243,6 +243,5 @@ export class LfsSandbox {
     this.stopListening();
     this.letGo();
     this.servers?.end();
-    for (const note of this.wrapped?.release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
   }
 }

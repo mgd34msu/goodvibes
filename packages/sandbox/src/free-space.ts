@@ -40,9 +40,9 @@ export const isDiskFull = (err: unknown): boolean =>
 const SMALL_FILES = 1e6;
 
 /** Opens a file nobody sees. It takes up its place for as long as it is open. */
-function openUnseen(folder: string): number {
+export function openUnseen(folder: string): number {
   const path = join(folder, unfinishedName('.room'));
-  const file = openSync(path, 'wx', 0o600);
+  const file = openSync(path, 'wx+', 0o600);
   unlinkSync(path);
   return file;
 }
@@ -73,17 +73,17 @@ const NOT_ENOUGH = 'there is not enough space on the disk: ';
 
 /**
  * Why something could not be written into a folder, for the user, within a sentence. `needed` are the bytes of it, if they
- * are known. A disk can take no more files while there is a lot of space on it: file systems keep the names of all files in
- * a part of its own.
+ * are known, or without `isAll` those that were too many already. A disk can take no more files while there is a lot of space
+ * on it: file systems keep the names of all files in a part of its own.
  */
-export function whyDiskFull(err: unknown, folder: string, needed?: number): string {
+export function whyDiskFull(err: unknown, folder: string, needed?: number, isAll = true): string {
   if (/EDQUOT|disk quota exceeded/i.test(`${(err as { readonly code?: unknown } | undefined)?.code} ${String(err)}`)) {
     return `your share of the disk with ${folder} is used up`;
   }
   const free = freeSpaceIn(folder);
   if (free === undefined) return `the disk with ${folder} is full`;
   if (needed !== undefined && free <= needed) {
-    return `${NOT_ENOUGH}it needs ${sizeText(needed)} in ${folder}, and ${freeText(free)} are free`;
+    return `${NOT_ENOUGH}it needs ${isAll ? sizeText(needed) : `more than ${freeText(needed)}`} in ${folder}, and ${freeText(free)} are free`;
   }
   if (free > SMALL_FILES && !takesFiles(folder)) {
     return `the disk with ${folder} takes no more files, although ${freeText(free)} are free, because its list of files is full. Deleting files makes room`;

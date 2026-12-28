@@ -1,9 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Download, RefreshCw, ScrollText, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { pluginLoadAction, pluginStateLabel, pluginStateSentence } from '@goodvibes/contracts/plugin-states';
+import { PluginRows, type GoodVibesClient } from '@goodvibes/client-runtime';
+import {
+  NEWER_ONE_DOWN,
+  newerOnesDownLine,
+  pluginLoadAction,
+  pluginRowIn,
+  pluginStateLabel,
+  pluginStateSentence,
+  withPluginRow,
+} from '@goodvibes/contracts/plugin-states';
 import { usePlaceState } from '../lib/page-place.ts';
-import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { isRead, useReadings } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -318,7 +325,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
   const internalStepUp = useStepUpRpc(client);
   const invokeAdminRpc = externalCallWithStepUp ?? internalStepUp.callWithStepUp;
 
-  const { readings, read } = useReadings(client);
+  const { readings, read, load } = useReadings(client);
   const [statusData, setStatusData] = useState<PluginStatusResponse | null>(null);
   const [bundles, setBundles] = useState<readonly InstalledBundleEntry[]>([]);
   const [trustRecords, setTrustRecords] = useState<readonly PluginTrustRecordEntry[]>([]);
@@ -392,7 +399,17 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
 
   // Each of the three is read by itself; away from home each has its own press for the passkey.
   type Why = { readonly isByPerson?: boolean; readonly isChanged?: boolean };
-  const readStatus = (why?: Why): Promise<void> => read<PluginStatusResponse>('status', 'plugins.status', {}, setStatusData, why);
+  const rows = useRef(new PluginRows<PluginRuntimeStatusEntry>()).current;
+  const readStatus = (why?: Why): Promise<void> => load('status', async (from, isNewest) => {
+    let answer: PluginStatusResponse = {};
+    const plugins = await rows.read(async () => {
+      answer = await from.call<PluginStatusResponse>('plugins.status', {});
+      return answer.plugins ?? [];
+    });
+    if (!isNewest()) return false;
+    setStatusData({ ...answer, plugins });
+    return true;
+  }, why);
   const readBundles = (why?: Why): Promise<void> => read<{ readonly bundles?: readonly InstalledBundleEntry[] | undefined }>(
     'bundles', 'plugins.bundles.list', {}, (answer) => setBundles(answer.bundles ?? []), why,
   );
@@ -409,7 +426,13 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
   useEffect(() => {
     if (!client || !connected) return undefined;
     void refreshAll();
-    return onPluginChanged(client, () => void refreshAll({ isChanged: true }));
+    return client.subscribeEvents?.(({ event }) => {
+      const told = pluginRowIn<PluginRuntimeStatusEntry>(event);
+      if (told === 'read') void refreshAll({ isChanged: true });
+      if (told === 'read' || !told) return;
+      rows.tell(told);
+      setStatusData((before) => before && { ...before, plugins: withPluginRow(before.plugins ?? [], told) });
+    });
   }, [client, connected]);
 
   const runMutating = async (
@@ -439,9 +462,14 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     void runMutating('reload', async (reqClient, reqHostGen) => {
       const res = await invokeAdminRpc<PluginStatusResponse | undefined>('plugins.reload', {});
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      const running = (res?.plugins ?? []).filter(({ state }) => state === 'active').length;
-      const others = (res?.plugins ?? []).length - running;
-      onNotify(`${running === 1 ? '1 plugin runs' : `${running} plugins run`} again.${others > 0 ? ` ${others} not; the list says why.` : ''}`, 'success');
+      const all = res?.plugins ?? [];
+      const running = all.filter(({ state }) => state === 'active').length;
+      const others = all.length - running;
+      onNotify([
+        `${running === 1 ? '1 plugin runs' : `${running} plugins run`} again.`,
+        newerOnesDownLine(all),
+        others > 0 ? `${others} not; the list says why.` : undefined,
+      ].filter(Boolean).join(' '), 'success');
     });
   };
 
@@ -684,6 +712,11 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
   };
 
   const plugins = statusData?.plugins ?? [];
+  /** Of the version that is installed. An older one can run in its place. */
+  const installedStateOf = ({ kind, id, runtimeState = 'active' }: InstalledBundleEntry): string => {
+    const row = plugins.find((plugin) => pluginKeyOf(plugin) === `${kind}:${id}`);
+    return row?.olderRuns ? 'error' : row?.state ?? runtimeState;
+  };
 
   return (
     <div className="gv-dest-stack" data-plugins-manager-tab="true">
@@ -747,7 +780,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
               const key = pluginKeyOf(p);
               const verification = verifyResults[key];
               const isLogOpen = openLogs.has(key);
-              const loadAction = pluginLoadAction(p);
+              const loadAction = pluginLoadAction(p.state);
               return (
                 <div
                   key={key}
@@ -766,10 +799,11 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                     <div className="gv-row" style={{ gap: 6, flexWrap: 'wrap' }}>
                       <strong>{p.displayName || p.name || p.id}</strong>
                       {p.kind && p.kind !== 'plugin' && <span className="gv-pill">{KIND_NAMES[p.kind] ?? p.kind}</span>}
-                      {p.version &&<span className="gv-pill">v{p.version}</span>}
+                      {p.version && <span className="gv-pill">v{p.version}</span>}
                       <span className={`gv-pill ${p.state === 'active' ? 'gv-pill-ok' : 'gv-pill-warn'}`}>
                         {pluginStateLabel(p.state)}
                       </span>
+                      {p.olderRuns && <span className="gv-pill gv-pill-warn">{NEWER_ONE_DOWN}</span>}
                       <span className="gv-pill">{TRUST_NAMES[p.trustTier ?? 'untrusted'] ?? p.trustTier}</span>
                     </div>
                     <div className="gv-row" style={{ gap: 6 }}>
@@ -871,7 +905,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                     <strong>{b.name || b.id}</strong>
                     <span className="gv-pill">{KIND_NAMES[b.kind] ?? b.kind}</span>
                     <span className="gv-pill" title={`SHA-256: ${b.sha256}`}>v{b.version}</span>
-                    {b.runtimeState && b.runtimeState !== 'active' && <span className="gv-pill gv-pill-warn">{pluginStateLabel(b.runtimeState)}</span>}
+                    {installedStateOf(b) !== 'active' && <span className="gv-pill gv-pill-warn">{pluginStateLabel(installedStateOf(b))}</span>}
                   </div>
                   <div className="gv-row" style={{ gap: 6 }}>
                     <button

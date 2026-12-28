@@ -80,6 +80,7 @@ import {
 } from './resource-limits.ts';
 import { foldersOfPerson, linksToFolders, noteOnTaken, sessionMounts, sharedTmp } from './session-folder.ts';
 import { sshSettingsMounts } from './ssh-settings.ts';
+import { SHELLS_AROUND_SANDBOX, thatStaysBehind, thatWaits } from './stays-behind.ts';
 import { closedByMounts, closedIn, closedInOther, closedNamesIn, freeGitFolder, gitAccessFor, gitFolderView, type GitFolder, ownWorktreeIn, settingsFileOf, type Submodule, worktreesOf } from './worktree-git.ts';
 import { openWorktrees, rightsOfWorktrees, WorktreeCheck, type Worktrees } from './worktree-check.ts';
 
@@ -318,6 +319,12 @@ function wrapCommand(
      */
     readonly hasOwnTerminal?: boolean | undefined;
     readonly resourceLimits?: ContainmentResourceLimits | undefined;
+    /**
+     * What the command leaves running goes on, although a sandbox of Bubblewrap would end with it: the folder where such a sandbox is
+     * noted then, see `PrivateFolder.forThoseLeft`. Only when it has ended too, `release` may be called. The other sandboxes don't end
+     * with a command.
+     */
+    readonly thoseLeft?: string | undefined;
     /** The id the caller has for the command already. */
     readonly id?: string | undefined;
     /** For `askGitBeforehand`: goes only as far as it may have to ask Git something, and wraps nothing. */
@@ -1504,6 +1511,32 @@ function wrapCommand(
       const start = helper && standIns
         ? helperStart(helper, { before: [bwrap, ...networkAndGroup], variables, file: standIns.keep(list.text), list, watched, cwd: realCwd }, inSandbox)
         : undefined;
+      const { thoseLeft } = options;
+      const started = thoseLeft === undefined || start ? inSandbox : thatWaits(inSandbox);
+      const sandbox = start
+        ? start.cmd
+        : [
+            bwrap,
+            '--ro-bind', '/usr', '/usr',
+            '--ro-bind', '/bin', '/bin',
+            '--ro-bind-try', '/sbin', '/sbin',
+            '--ro-bind', '/lib', '/lib',
+            ...(existsSync('/lib64') ? ['--ro-bind', '/lib64', '/lib64'] : []),
+            ...(existsSync('/opt') ? ['--ro-bind', '/opt', '/opt'] : []),
+            ...(existsSync('/nix/store') ? ['--ro-bind', '/nix/store', '/nix/store'] : []),
+            '--ro-bind', '/etc', '/etc',
+            '--proc', '/proc',
+            '--dev', '/dev',
+            ...tmpArgs,
+            ...variableArgs(variables),
+            ...mounts.flatMap(mountArgs),
+            ...closedFolders.flatMap((path) => ['--remount-ro', path]),
+            ...networkAndGroup,
+            '--chdir', realCwd,
+            '--cap-drop', 'ALL',
+            '--',
+            ...withCheckedMounts(realCwd, mounts, options.isDetached ? inOwnSession(started) : started),
+          ];
 
       return applyPostWrapResourceLimits(
         {
@@ -1516,33 +1549,10 @@ function wrapCommand(
                 keepFor: (pid: number) => standIns?.keepFor(pid),
               }
             : {}),
-          early: start?.early,
-          cmd: start
-            ? start.cmd
-            : [
-                bwrap,
-                '--ro-bind', '/usr', '/usr',
-                '--ro-bind', '/bin', '/bin',
-                '--ro-bind-try', '/sbin', '/sbin',
-                '--ro-bind', '/lib', '/lib',
-                ...(existsSync('/lib64') ? ['--ro-bind', '/lib64', '/lib64'] : []),
-                ...(existsSync('/opt') ? ['--ro-bind', '/opt', '/opt'] : []),
-                ...(existsSync('/nix/store') ? ['--ro-bind', '/nix/store', '/nix/store'] : []),
-                '--ro-bind', '/etc', '/etc',
-                '--proc', '/proc',
-                '--dev', '/dev',
-                ...tmpArgs,
-                ...variableArgs(variables),
-                ...mounts.flatMap(mountArgs),
-                ...closedFolders.flatMap((path) => ['--remount-ro', path]),
-                ...networkAndGroup,
-                '--chdir', realCwd,
-                '--cap-drop', 'ALL',
-                '--',
-                ...withCheckedMounts(realCwd, mounts, options.isDetached ? inOwnSession(inSandbox) : inSandbox),
-              ],
+          early: thoseLeft === undefined ? start?.early : undefined,
+          cmd: thoseLeft === undefined ? sandbox : thatStaysBehind(thoseLeft, sandbox),
           sandboxedWithBwrap: true,
-          processesAbove: hasShell ? 3 : 2,
+          processesAbove: (hasShell ? 3 : 2) + (thoseLeft === undefined ? 0 : SHELLS_AROUND_SANDBOX),
           sandboxBackend: 'bwrap',
           containmentStatus: 'active',
         },

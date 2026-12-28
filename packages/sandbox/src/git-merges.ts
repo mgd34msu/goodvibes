@@ -6,10 +6,11 @@
  */
 import { join } from 'node:path';
 import { detectBubblewrapPath } from './backends.ts';
-import { HEAR, NOT_HANDED_DOWN } from './git-relay.ts';
+import { HEAR, heard, NOT_HANDED_DOWN } from './git-relay.ts';
+import type { PrivateFolder } from './private-folder.ts';
 import { temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
-import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
+import { wrapContainedCommand } from './wrap.ts';
 
 /** The commands of Git that join two versions of a file. */
 export const JOINING: ReadonlySet<string> = new Set(['cherry-pick', 'merge', 'merge-recursive', 'merge-tree', 'rebase', 'revert']);
@@ -50,6 +51,11 @@ gv_take() {
   [ "$gv_program" ] && gv_in=$(mktemp -d) &&
     cat "$gv_call.in" > "$gv_in/base" && cat "$gv_call.ours" > "$gv_in/ours" && cat "$gv_call.theirs" > "$gv_in/theirs"
 }
+gv_start() (
+  trap "$gv_after" HUP INT QUIT TERM
+  set --
+  eval "$gv_command"
+)
 gv_join() {
   gv_text=$gv_in
   case $gv_in in *[!A-Za-z0-9._/-]*) gv_word "$gv_in" ;; esac
@@ -59,14 +65,8 @@ gv_join() {
   gv_word "\${5#x}"; gv_X=$gv_text
   gv_word "\${6#x}"; gv_Y=$gv_text
   eval "gv_command=$gv_program"
-  (
-    trap "$gv_after" HUP INT QUIT TERM
-    set --
-    eval "$gv_command"
-  ) </dev/null > "$gv_in/said" 2>&1
-  gv_code=$?
-  # Not straight away: a program that it leaves behind would hold up whoever reads this.
-  [ ! -s "$gv_in/said" ] || cat "$gv_in/said" >&2
+  gv_code=${heard('gv_start', { into: '>&2', code: '"$gv_in/code"' })}
+  : "\${gv_code:=137}"
   if [ "$gv_code" -le 128 ]; then
     echo ran
     cat "$gv_in/ours"
@@ -88,17 +88,17 @@ const commandWith = (program: string): string => program.split(/%([OABLPSXY%])/)
 
 /** What starts the sandbox for these programs, each byte as one character. In the folder `joins` are the pipes, whose names begin with `call`. */
 export function mergeScript(
-  programs: readonly string[], { worktree, sessionFolder, joins, call }: Record<'worktree' | 'sessionFolder' | 'joins' | 'call', string>,
-): Pick<WrappedCommand, 'release' | 'keepFor'> & { readonly script: string } {
+  place: PrivateFolder, programs: readonly string[], { worktree, sessionFolder, joins, call }: Record<'worktree' | 'sessionFolder' | 'joins' | 'call', string>,
+): string {
   const temp = detectBubblewrapPath() ? '/tmp' : temporaryPath(sessionFolder);
-  const { cmd, release, keepFor } = wrapContainedCommand(['/bin/sh', '-c', joinScript(temp), 'sh', call], {
+  const { before, command } = place.start(wrapContainedCommand(['/bin/sh', '-c', joinScript(temp), 'sh', call], {
     cwd: worktree,
     useBubblewrap: true,
     boundary: 'required',
     privateTmpDir: join(sessionFolder, 'tmp'),
     sessionFolder,
+    thoseLeft: place.forThoseLeft(),
     forGit: { reads: [joins], writes: [], pipes: [joins] },
-  });
-  const start = Buffer.from(cmd.map(quote).join(' ')).toString('latin1');
-  return { script: `exec ${start} ${programs.map((program) => quote(commandWith(program))).join(' ')}\n`, release, keepFor };
+  }));
+  return `${Buffer.from(`${before}exec ${command}`).toString('latin1')} ${programs.map((program) => quote(commandWith(program))).join(' ')}\n`;
 }

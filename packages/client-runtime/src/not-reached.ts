@@ -72,10 +72,23 @@ export class StoppedWaitingError extends Error {
   }
 }
 
+export const STOPPED_LOADING = 'Loading was stopped.';
+
+/** The same for a call that only reads: there is nothing that may still be done. */
+export class StoppedLoadingError extends StoppedWaitingError {
+  constructor() {
+    super('');
+    this.message = STOPPED_LOADING;
+  }
+}
+
 const textOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 /** Whether an error, or its text where a screen has kept only that, tells no more than that nobody waits for the call. */
-export const isOnlyNotWaited = (err: unknown): boolean => textOf(err).startsWith(STOPPED_WAITING);
+export function isOnlyNotWaited(err: unknown): boolean {
+  const text = textOf(err);
+  return text === STOPPED_LOADING || text.startsWith(STOPPED_WAITING);
+}
 
 /** What is said after a call that ended with an error, or with this text of one: `what` was not done, and why. One nobody waits for any more may still be done. */
 export const whyNotDone = (what: string, err: unknown): string => (isOnlyNotWaited(err) ? textOf(err) : `${what}: ${textOf(err)}`);

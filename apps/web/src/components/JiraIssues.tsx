@@ -3,6 +3,8 @@ import { useEffect, useId, useRef, useState } from 'react';
 import {
   createJiraIssue,
   JIRA_SIGN_IN,
+  jiraFieldsMissing,
+  jiraFieldsOf,
   jiraProjectsOf,
   jiraSearchFor,
   jiraSignInOf,
@@ -11,7 +13,9 @@ import {
   MY_OPEN_JIRA_ISSUES,
   readJiraIssues,
   type GoodVibesClient,
+  type JiraFieldValues,
   type JiraIssue,
+  type JiraIssueFields,
   type JiraIssueTypes,
 } from '@goodvibes/client-runtime';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
@@ -22,6 +26,7 @@ import { useForgeList } from '../lib/use-forge-list.ts';
 import { useReturns } from '../lib/use-project-remotes.ts';
 import { AS_TYPED, WARNING } from './FormField.tsx';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
+import { JiraFields } from './JiraFields.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SignInDetails } from './SignInDetails.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
@@ -29,6 +34,12 @@ import { SwitchedOff } from './SwitchedOff.tsx';
 const CHANGED: WhyRead = { isByPerson: true, isChanged: true };
 
 const issueId = ({ id }: JiraIssue): string => id;
+
+/** What the names of the fields of Jira begin with in the form. */
+const FIELD = 'field:';
+/** The same values under the names they have in the form, or all of them empty. */
+const inForm = (values: JiraFieldValues, isEmptied = false): JiraFieldValues =>
+  Object.fromEntries(Object.entries(values).map(([id, value]) => [`${FIELD}${id}`, isEmptied ? undefined : value]));
 
 export function JiraIssues({ client, isConnected, hostId, onNotify }: {
   readonly client: GoodVibesClient | null;
@@ -43,9 +54,17 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
   const answered = useRef(0);
   /** What an issue can be in the projects that were asked, by their keys. */
   const [typesOf, setTypesOf] = useState<Readonly<Record<string, JiraIssueTypes | undefined>>>({});
+  /** What an issue of one type can hold, by the project and the type. */
+  const [fieldsOf, setFieldsOf] = useState<Readonly<Record<string, JiraIssueFields | undefined>>>({});
+  /** The IDs of the fields the person took into the form. */
+  const [added, setAdded] = useState<readonly string[]>([]);
+  const values: JiraFieldValues = Object.fromEntries(Object.entries(typed).filter(([name]) => name.startsWith(FIELD)).map(([name, value]) => [name.slice(FIELD.length), value]));
   const [isTypingProject, setTypingProject] = useState(false);
   const { readings, read } = useReadings(client);
-  const { tellError } = useClientCalls(client, onNotify, () => setTypesOf({}));
+  const { tellError } = useClientCalls(client, onNotify, () => {
+    setTypesOf({});
+    setFieldsOf({});
+  });
   const [isSending, send] = useSending(`${hostId}:jira`, onNotify);
   const suggestions = useId();
   const { jql, presses } = asked;
@@ -66,7 +85,7 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
   }, `${jql} ${presses} ${useReturns()}`);
 
   const projects = jiraProjectsOf(issues.items);
-  const isBegun = Boolean(typed['title']?.trim() || typed['type']);
+  const isBegun = Boolean(typed['title']?.trim() || typed['type'] || Object.values(values).some(Boolean));
   const isLeftEmpty = typed['project'] === '' && (isTypingProject || isBegun);
   const project = typed['project'] || (projects.length === 1 && !isLeftEmpty ? projects[0] ?? '' : '');
   // Once something else is filled in, the project stays, whatever is looked for and found then.
@@ -80,9 +99,20 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
     void read<JiraIssueTypes>(chosenProject, 'jira.issueTypes.list', { projectKey: chosenProject }, (types) => setTypesOf((all) => ({ ...all, [chosenProject]: types })), why);
   };
   useReadingByItself(client, isConnected, undefined, loadTypes, chosenProject);
+  const types = typesOf[projectKey];
+  const issueType = types && jiraTypeOf(types, typed['type']);
+  /** The type whose fields are read, which are other ones in each project. */
+  const typeKey = chosenProject !== '' && issueType ? `${chosenProject} ${issueType.id}` : '';
+  const loadFields = (why: WhyRead): void => {
+    if (!issueType || typeKey === '') return;
+    const asked = { projectKey: chosenProject, issueTypeId: issueType.id };
+    void read<JiraIssueFields>(typeKey, 'jira.issueFields.list', asked, (listed) => setFieldsOf((all) => ({ ...all, [typeKey]: listed })), why);
+  };
+  useReadingByItself(client, isConnected, undefined, loadFields, typeKey);
   const loadAll = (): void => {
     void load(CHANGED);
     loadTypes(CHANGED);
+    loadFields(CHANGED);
   };
 
   if (issues.reading?.isOff) {
@@ -98,20 +128,22 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
       </SwitchedOff>
     );
   }
-  const types = typesOf[projectKey];
   const typesReading = readings[chosenProject];
-  const issueType = types && jiraTypeOf(types, typed['type']);
   const parent = typed['parent'] ?? '';
   const title = typed['title'] ?? '';
   const titleProblem = jiraTitleProblem(title);
-  const isReady = projectKey !== '' && title.trim() !== '' && titleProblem === undefined && (!issueType?.isSubtask || parent.trim() !== '');
+  const listed = fieldsOf[typeKey];
+  const fields = listed && issueType ? jiraFieldsOf(listed, issueType) : [];
+  const isReady = projectKey !== '' && title.trim() !== '' && titleProblem === undefined && (!issueType?.isSubtask || parent.trim() !== '')
+    && jiraFieldsMissing(fields, values).length === 0;
   const isSignInNeeded = issues.reading?.code === 'SIGN_IN_NEEDED';
   const create = (): void => {
     if (!client || !isReady) return;
-    const isOut = takenOut({ title });
+    const isOut = takenOut({ title, ...inForm(values) });
     void send(async () => {
-      const { key } = await createJiraIssue((method, params) => client.call(method, params), { project, title, type: typed['type'], parent }, types);
+      const { key } = await createJiraIssue((method, params) => client.call(method, params), { project, title, type: typed['type'], parent, values }, types, fields);
       type(isOut);
+      setAdded([]);
       void load({ isChanged: true });
       return `Created the issue ${key}: ${title.trim()}`;
     });
@@ -173,8 +205,9 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
               value={project}
               onChange={(event) => {
                 setTypingProject(true);
-                // Another project has other types and other issues.
-                type(() => ({ project: event.target.value.trimStart(), type: undefined, parent: undefined }));
+                // Another project has other types, other issues and other fields.
+                type(() => ({ project: event.target.value.trimStart(), type: undefined, parent: undefined, ...inForm(values, true) }));
+                setAdded([]);
               }}
               onBlur={() => setTypingProject(false)}
             />
@@ -213,9 +246,17 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
               value={title}
               onChange={(event) => type(() => ({ title: event.target.value }))}
             />
-            <button type="submit" className="gv-btn gv-btn-accent" disabled={!client || isSending || !isReady}>{isSending ? 'Creating…' : 'Create Issue'}</button>
           </div>
           {titleProblem && <div role="alert" style={WARNING}>{titleProblem}</div>}
+          {readings[typeKey] && !isSignInNeeded && <ReadingLine reading={readings[typeKey]} what="The other fields" onLoad={() => loadFields({ isByPerson: true })} />}
+          <JiraFields
+            fields={fields}
+            values={values}
+            added={added}
+            onValue={(id, value) => type(() => ({ [`${FIELD}${id}`]: value }))}
+            onAdd={(id) => setAdded((ids) => [...ids, id])}
+          />
+          <button type="submit" className="gv-btn gv-btn-accent" style={{ alignSelf: 'flex-start' }} disabled={!client || isSending || !isReady}>{isSending ? 'Creating…' : 'Create Issue'}</button>
         </form>
         <SignInDetails client={client} service="Jira" fields={JIRA_SIGN_IN} isNeeded={isSignInNeeded} toSave={jiraSignInOf} onSaved={loadAll} onNotify={onNotify} />
       </div>

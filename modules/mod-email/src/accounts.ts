@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { onlySaysWhere, partHasLineBreak, partsNotRead, wholeSignIn, type OutsideKey } from '@goodvibes/contracts';
+import { onlySaysWhere, partHasLineBreak, partsNotRead, SignInSaving, wholeSignIn, type OutsideKey, type SignInStore } from '@goodvibes/contracts';
 import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
@@ -18,13 +18,28 @@ import { buildContainedUrl, notAMailServer, orLost, pinnedEmailHttpsFetch, type 
 
 export type EmailAccountProvider = 'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth';
 
-export interface EmailSecretStorePort {
+export interface EmailSecretStorePort extends SignInStore {
   get(key: string): string | undefined;
   getAsync?(key: string): Promise<string | undefined>;
   /** Also of one whose value can't be read from where it is kept. */
   has?(key: string): boolean;
-  set(key: string, value: string): void;
-  delete(key: string): boolean;
+}
+
+const signInOf = (accountId: string): string => `email.account.${accountId}`;
+const newAccountId = (): string => `eacc_${randomUUID().slice(0, 10)}`;
+
+interface NewEmailAccount {
+  readonly id?: string | undefined;
+  readonly label: string;
+  readonly provider: EmailAccountProvider;
+  readonly emailAddress: string;
+  readonly imapHost?: string | undefined;
+  readonly imapPort?: number | undefined;
+  readonly smtpHost?: string | undefined;
+  readonly smtpPort?: number | undefined;
+  readonly tokenEndpoint?: string | undefined;
+  readonly tenantId?: string | undefined;
+  readonly credentials?: EmailAccountCredentials | undefined;
 }
 
 export interface EmailAccountRecord {
@@ -225,6 +240,7 @@ export const EMAIL_ACCOUNTS_DDL = `
 export class EmailAccountRegistry {
   private readonly inflightRefresh = new Map<string, SingleFlightEntry<string>>();
   private readonly accountGen = new Map<string, number>();
+  private readonly signIns: SignInSaving;
 
   constructor(
     private readonly db: Database,
@@ -235,6 +251,7 @@ export class EmailAccountRegistry {
     private readonly disposeSignal?: AbortSignal | undefined,
     private readonly outsideKey?: ((ref: string) => OutsideKey | undefined) | undefined,
   ) {
+    this.signIns = new SignInSaving(secretStore);
     runStatements(this.db, EMAIL_ACCOUNTS_DDL);
     this.db.exec(MAIL_WALKS_DDL);
   }
@@ -260,19 +277,25 @@ export class EmailAccountRegistry {
     };
   }
 
-  registerAccount(given: {
-    readonly id?: string | undefined;
-    readonly label: string;
-    readonly provider: EmailAccountProvider;
-    readonly emailAddress: string;
-    readonly imapHost?: string | undefined;
-    readonly imapPort?: number | undefined;
-    readonly smtpHost?: string | undefined;
-    readonly smtpPort?: number | undefined;
-    readonly tokenEndpoint?: string | undefined;
-    readonly tenantId?: string | undefined;
-    readonly credentials?: EmailAccountCredentials | undefined;
-  }): EmailAccountRecord {
+  /** `registerAccount` while everything else goes on: the disk writes the sign-in first. */
+  async registerAccountBeside(given: NewEmailAccount): Promise<EmailAccountRecord> {
+    const newId = newAccountId();
+    const id = given.id?.trim() || this.accountOf(given)?.id || newId;
+    const signIn = this.signInToSave(given, this.getAccount(id));
+    if (signIn === undefined) return this.registerAccount(given, newId);
+    return this.signIns.beside(signInOf(id), signIn, () => this.registerAccount(given, newId));
+  }
+
+  private signInToSave({ provider, emailAddress, credentials }: NewEmailAccount, existing: EmailAccountRecord | null): string | undefined {
+    if (!credentials) return undefined;
+    if (provider !== 'imap-smtp') return JSON.stringify(credentials);
+    const saved = existing?.provider === provider && existing.emailAddress.trim().toLowerCase() === emailAddress.trim().toLowerCase()
+      ? this.readRawCredentials(existing.id)
+      : undefined;
+    return JSON.stringify(wholeSignIn(credentials, saved, emailAddress));
+  }
+
+  registerAccount(given: NewEmailAccount, newId = newAccountId()): EmailAccountRecord {
     // Connecting a mailbox again, with a new password for instance, makes no second account. What is left out stays.
     const connected = given.id?.trim() ? undefined : this.accountOf(given);
     const input = connected === undefined ? given : {
@@ -284,7 +307,7 @@ export class EmailAccountRegistry {
       tokenEndpoint: given.tokenEndpoint ?? connected.tokenEndpoint,
       tenantId: given.tenantId ?? connected.tenantId,
     };
-    const id = input.id?.trim() || `eacc_${randomUUID().slice(0, 10)}`;
+    const id = input.id?.trim() || newId;
     if (!/^[a-zA-Z0-9._-]{1,64}$/.test(id)) {
       throw new Error('Invalid email account identifier');
     }
@@ -317,7 +340,8 @@ export class EmailAccountRegistry {
     const now = Date.now();
     const label = input.label.trim();
     const emailAddress = input.emailAddress.trim();
-    const formerKeys = this.secretStore?.get(`email.account.${id}`);
+    const formerKeys = this.secretStore?.get(signInOf(id));
+    const signIn = this.signInToSave(input, existing);
     let hasNewKeys = false;
     const savepoint = `sp_reg_email_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.db.exec(`SAVEPOINT ${savepoint}`);
@@ -368,11 +392,8 @@ export class EmailAccountRegistry {
       if (!existing) connectFormer(this.db, { id, ...mailbox });
 
       // Inside the savepoint: when the sign-in can't be saved, the account stays as it was too.
-      if (input.credentials) {
-        const isSameUser = existing?.provider === input.provider && existing.emailAddress.trim().toLowerCase() === emailAddress.toLowerCase();
-        this.storeCredentials(id, input.provider === 'imap-smtp'
-          ? wholeSignIn(input.credentials, isSameUser ? this.readRawCredentials(id) : undefined, emailAddress)
-          : input.credentials);
+      if (signIn !== undefined) {
+        this.signIns.save(signInOf(id), signIn);
         hasNewKeys = true;
       }
       this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
@@ -383,8 +404,7 @@ export class EmailAccountRegistry {
       } catch { /* ignore rollback cleanup error */ }
       try {
         // The account keeps its former server, and with it the password of that one.
-        if (hasNewKeys && formerKeys !== undefined) this.secretStore!.set(`email.account.${id}`, formerKeys);
-        else if (hasNewKeys) this.secretStore!.delete(`email.account.${id}`);
+        if (hasNewKeys) this.signIns.save(signInOf(id), formerKeys ?? null);
       } catch { /* what went wrong first is told */ }
       throw err;
     }
@@ -446,10 +466,15 @@ export class EmailAccountRegistry {
     >('SELECT * FROM mod_email_accounts ORDER BY created_at ASC').all().map((r) => this.mapRow(r));
   }
 
+  /** `remove` calls `removeAccount`, and everything else goes on: the disk forgets the sign-in first. */
+  removeBeside<T>(id: string, remove: () => T): Promise<T> {
+    return this.signIns.beside(signInOf(id), null, remove);
+  }
+
   removeAccount(id: string): boolean {
     this.accountGen.set(id, (this.accountGen.get(id) ?? 0) + 1);
     this.evictInflightRefreshes(id);
-    this.secretStore?.delete(`email.account.${id}`);
+    this.signIns.save(signInOf(id), null);
     const account = this.getAccount(id);
     this.forgetPosition(id, account?.provider);
     if (!account) return false;
@@ -499,12 +524,8 @@ export class EmailAccountRegistry {
     return EmailAccountRegistry.UNRESOLVED_SECRET_REF_RE.test(trimmed);
   }
 
-  private storeCredentials(id: string, credentials: EmailAccountCredentials): void {
-    this.secretStore?.set(`email.account.${id}`, JSON.stringify(credentials));
-  }
-
   private readRawCredentials(id: string): EmailAccountCredentials | null {
-    const raw = this.secretStore?.get(`email.account.${id}`);
+    const raw = this.secretStore?.get(signInOf(id));
     if (!raw) return null;
     try {
       return JSON.parse(raw) as EmailAccountCredentials;
@@ -576,7 +597,7 @@ export class EmailAccountRegistry {
   }
 
   private async readRawCredentialsAsync(id: string): Promise<EmailAccountCredentials | null> {
-    const key = `email.account.${id}`;
+    const key = signInOf(id);
     const raw = this.secretStore?.getAsync
       ? (await this.secretStore.getAsync(key)) ?? this.secretStore.get(key)
       : (this.secretStore?.get(key) ?? (this.secretResolverAsync ? await this.secretResolverAsync(key) : undefined));
@@ -843,8 +864,14 @@ export class EmailAccountRegistry {
       ...(nextClientSecret !== undefined ? { clientSecret: nextClientSecret } : {}),
       expiresAt: nowMs + expiresInSec * 1000,
     };
-    this.storeCredentials(accountId, updated);
-    return updated.accessToken!;
+    const signIn = JSON.stringify(updated);
+    return this.signIns.beside(signInOf(accountId), signIn, () => {
+      if ((this.accountGen.get(accountId) ?? 0) !== gen) {
+        throw new Error(`Account "${accountId}" was removed or rotated during OAuth token refresh`);
+      }
+      this.signIns.save(signInOf(accountId), signIn);
+      return validatedAccessToken;
+    });
   }
 
   /** Asks a mail service in the name of an account. */

@@ -22,6 +22,7 @@ import {
   type ProjectResolver,
   type RepositoryFinder,
   type SecretChanges,
+  type SignInStore,
 } from '@goodvibes/contracts';
 import { BOARD_WITHOUT_PROJECT } from '@goodvibes/contracts/board';
 import { GitHubForgeService } from '@goodvibes/forge-github';
@@ -349,11 +350,9 @@ export function createDefaultOptInCatalog(deps: {
   readonly whyModelFails?: (() => string | undefined) | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  readonly secretPort?: {
+  readonly secretPort?: SignInStore & {
     get(key: string): string | undefined;
-    set(key: string, value: string): void;
     setAll(changes: SecretChanges): void;
-    delete(key: string): boolean;
     has?(key: string): boolean;
   } | undefined;
   readonly secretsStore?: (OnePasswordSecretRefRegistry & {
@@ -637,6 +636,9 @@ export function createDefaultOptInCatalog(deps: {
         getAsync: vaultSecretResolverAsync,
         set: (key: string, value: string): void => { deps.secretPort!.set(key, value); },
         setAll: (changes: SecretChanges): void => { deps.secretPort!.setAll(changes); },
+        ...(deps.secretPort.saveBeside ? {
+          saveBeside: <T>(changes: SecretChanges, work: (save: () => void) => T): Promise<T> => deps.secretPort!.saveBeside!(changes, work),
+        } : {}),
         delete: (key: string): boolean => deps.secretPort!.delete(key),
         ...(deps.secretPort.has ? { has: (key: string): boolean => deps.secretPort!.has!(key) } : {}),
       }

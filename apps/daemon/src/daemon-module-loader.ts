@@ -570,6 +570,7 @@ export function populateOptInCatalog(deps: {
       get: (k) => secrets.get(k),
       set: (k, v) => { secrets.set(k, v, 'daemon-needed'); },
       setAll: (changes) => { secrets.setAll(changes); },
+      saveBeside: (changes, work) => secrets.saveBeside(changes, work),
       delete: (k) => secrets.delete(k),
       has: (k) => secrets.has(k),
     },

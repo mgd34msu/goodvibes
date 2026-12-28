@@ -108,6 +108,7 @@ export * from './file-size.ts';
 export * from './file-text.ts';
 export * from './mail-pieces.ts';
 export * from './saved-keys.ts';
+export * from './sign-in-saving.ts';
 export {
   assertAddresses,
   readEntered,

@@ -136,11 +136,15 @@ export const withOwnName = <Host extends SavedHost>(host: Host, computerName: st
     : undefined;
 
 export async function accessWith(host: SavedHost, key: HostKey | undefined): Promise<HostAccess> {
-  const address = isOverRelayOnly(host) ? null : normalizeDaemonWsUrl(host.url);
-  const relay = key?.relay ? await parseRelayPairingPayload(key.relay) : undefined;
+  // The key keeps the text for a relay that was taken out of the form
+  const relay = host.relayUrl && key?.relay ? await parseRelayPairingPayload(key.relay) : undefined;
+  const isForRelay = host.routeTier === 'relay';
+  // Its own address is no relay. It is left out only when the relay was chosen and there is one.
+  const address = isOverRelayOnly(host) || (isForRelay && relay) ? null : normalizeDaemonWsUrl(host.url);
+  const kind = isForRelay ? wayTo(host.url) : host.routeTier;
   return {
     routes: [
-      ...(address ? [{ id: host.id, kind: host.routeTier, url: address.wsUrl, httpBaseUrl: address.httpBaseUrl, label: host.label, primary: true }] : []),
+      ...(address ? [{ id: host.id, kind, url: address.wsUrl, httpBaseUrl: address.httpBaseUrl, label: host.label, primary: true }] : []),
       ...(relay
         ? [{
             id: `${host.id}:relay`,

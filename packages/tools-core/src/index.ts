@@ -70,7 +70,7 @@ import { openToChange, putFile, readToChange } from './files-to-change.ts';
 import { findForTool, inspectReadPath, notAttached, notOpened, openForTool, openRegularFile, type SessionFiles } from './files-to-read.ts';
 import { aboutGhSignIn } from './gh-sign-in.ts';
 import { gitServersFor } from './git-servers.ts';
-import { KeptEdits } from './kept-edits.ts';
+import { KeptEdits, stateOfFile } from './kept-edits.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
 import { answerForModel, LongAnswer } from './long-answer.ts';
 import { paceProgress } from './mcp/progress.ts';
@@ -80,7 +80,7 @@ import { createRepoMapTool } from './repo-map.ts';
 import { createGlobTool, createGrepTool } from './search-tools.ts';
 import { HEAD_BYTES, MAX_TEXT_READ_BYTES, showFile, wholeSize } from './shown-file.ts';
 import { fromColumn, linesOfText, rangeOf, showFolder, type ReadInput } from './text-lines.ts';
-import type { NotedChange } from './undo-change.ts';
+import { hashOf, type NotedChange } from './undo-change.ts';
 import { WebPages } from './web-page.ts';
 import { searchServiceFor, searchWeb } from './web-search.ts';
 
@@ -893,8 +893,8 @@ export function createBuiltinCoreTools(options?: {
         }
         return absPath;
       };
-      const last = actCtx?.sessionId === undefined ? undefined : keptEdits.last(actCtx.sessionId);
-      const target = last && formatTarget(last.path);
+      const next = actCtx?.sessionId === undefined ? undefined : keptEdits.next(actCtx.sessionId);
+      const target = next && formatTarget(next.path);
       return {
         label: `Undoing edit${target ? ` on ${target}` : ''}`,
         detail: target,
@@ -915,8 +915,16 @@ export function createBuiltinCoreTools(options?: {
         }
         wanted = checkedWanted.fullPath;
       }
-      const entry = keptEdits.last(ctx.sessionId, wanted);
+      const entry = keptEdits.next(ctx.sessionId, wanted);
       if (!entry) return { ok: false, output: '', error: `There is no edit ${input.path ? `of ${input.path} ` : ''}to take back. ${whatIsKept}` };
+      const state = stateOfFile(entry.path);
+      let hash: string | undefined;
+      /** It stays, for when the file is another one, but doesn't stand in the way of those before it. */
+      const notBack = (error: string): ToolRunOutput => {
+        keptEdits.passOver(ctx.sessionId, entry, state, hash);
+        const next = keptEdits.next(ctx.sessionId, wanted);
+        return { ok: false, output: '', error: next && next.name !== entry.name ? `${error} The next \`undo_edit\` goes on to the edit before it.` : error };
+      };
       // Re-validate entry.path is still inside an allowed writable workspace root and non-symlink BEFORE splicing
       let rel = entry.path;
       let inspected: WorkspacePathInspection;
@@ -940,20 +948,13 @@ export function createBuiltinCoreTools(options?: {
           requireWritable: true,
         });
       } catch (err) {
-        return {
-          ok: false,
-          output: '',
-          error: err instanceof Error ? err.message : String(err),
-        };
+        return notBack(err instanceof Error ? err.message : String(err));
       }
-      if (!inspected.ok) {
-        return { ok: false, output: '', error: inspected.error };
-      }
+      if (!inspected.ok) return notBack(inspected.error);
       rel = relative(inspected.matchedRoot, entry.path);
       const { name, change: noted } = entry;
-      const forget = (): void => keptEdits.forget(ctx.sessionId, name);
       if (typeof noted === 'string') {
-        forget();
+        keptEdits.forget(ctx.sessionId, entry.path, [name]);
         return {
           ok: false,
           output: '',
@@ -964,25 +965,26 @@ export function createBuiltinCoreTools(options?: {
       }
       try {
         const found = await readToChange(inspected, rel, 'restore');
-        const toTakeBack = await keptEdits.toTakeBack(ctx.sessionId, name, noted, found?.bytes);
-        if (!toTakeBack) {
-          forget();
-          return { ok: true, output: `${rel} is already as it was before its last edit`, summary: rel };
-        }
+        // What was read can belong to a thread afterwards.
+        hash = found?.bytes && hashOf(found.bytes);
+        const gone = hash === undefined ? 0 : keptEdits.forgetGone(ctx.sessionId, entry.path, hash);
+        if (gone > 0) return { ok: true, output: `${rel} is already as it was before its last ${gone === 1 ? 'edit' : `${gone} edits`}`, summary: rel };
+        const toTakeBack = await keptEdits.toTakeBack(ctx.sessionId, name, noted, found?.bytes, hash);
         const restored = await restore(rel, toTakeBack, found?.bytes, ctx.signal);
-        if (typeof restored === 'string') return { ok: false, output: '', error: restored };
+        if (typeof restored === 'string') return notBack(restored);
         const { bytes, isLater, shown } = restored;
+        const which = keptEdits.isLast(ctx.sessionId, entry) ? 'the last' : 'an earlier';
         await putFile(ctx, entry.path, { bytes, label: rel, action: 'restore', signal: ctx.signal, found: found?.stat });
-        forget();
+        keptEdits.forget(ctx.sessionId, entry.path, [name], bytes);
         return {
           ok: true,
-          output: isLater ? `Took back the last edit of ${rel} and kept what was changed since` : `Restored previous content of ${rel}`,
+          output: isLater ? `Took back ${which} edit of ${rel} and kept what was changed since` : `Restored previous content of ${rel}`,
           summary: rel,
           shown,
         };
       } catch (err) {
         if (!(err instanceof NotChanged)) throw err;
-        return { ok: false, output: '', error: err.message };
+        return notBack(err.message);
       }
     }),
   };

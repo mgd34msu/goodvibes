@@ -246,8 +246,9 @@ function computeWorkspaceModalCacheKey(
     case 'program-server':
       return `${base}|${wm.selectedIndex}|${JSON.stringify([wm.server, programServerOnScreen(s, wm).known, wm.programSignIn, wm.signInElsewhere])}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
     case 'permissions': {
-      const permMode = s.activeModeOverride ?? s.client.getState().permissionMode;
-      return `${base}|${wm.tab}|${permMode}|${keyOf(wm.rules)}|${keyOf(wm.neverRun)}|${keyOf(wm.exposures)}|${wm.selectedIndex}|${wm.addingNeverRun ? 1 : 0}|${wm.neverRunDraft}|${wm.statusNotice ?? ''}|${wm.problems[wm.tab] ?? ''}`;
+      const { permissionMode, projects, sessions } = s.client.getState();
+      const permMode = s.activeModeOverride ?? permissionMode;
+      return `${base}|${wm.tab}|${permMode}|${keyOf(wm.rules)}|${keyOf(projects)}|${keyOf(sessions)}|${keyOf(wm.neverRun)}|${keyOf(wm.exposures)}|${wm.selectedIndex}|${wm.addingNeverRun ? 1 : 0}|${wm.neverRunDraft}|${wm.statusNotice ?? ''}|${wm.problems[wm.tab] ?? ''}`;
     }
     case 'inspector':
       return `${base}|${wm.resourceKind}|${wm.title}|${wm.query}|${wm.selectedIndex}|${wm.readFrom ?? ''}|${keyOf(wm.items)}|${wm.found ? keyOf(wm.found.items) : ''}|${wm.runningHooks ? keyOf(wm.runningHooks) : ''}|${wm.hooksThatCannotRun ? keyOf(wm.hooksThatCannotRun) : ''}|${wm.emptyMessage}|${wm.statusNotice ?? ''}`;
@@ -524,6 +525,7 @@ function buildWorkspaceModalLayerUncached(
       tab: wm.tab,
       level: getCurrentAutonomyLevel(s),
       rules: wm.rules,
+      known: s.client.getState(),
       neverRun: wm.neverRun,
       exposures: wm.exposures,
       problems: wm.problems,

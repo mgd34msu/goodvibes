@@ -248,16 +248,62 @@ const OF_STARTER = /^(?:[^\s:]*\/)?(?:env|make(?:\[\d+\])?|nice|nohup|stdbuf|tim
 const OF_START = new RegExp(
   '\\b(?:cannot|can\'t|could not|couldn\'t|failed to|unable to) (?:exec\\w*|run|start|spawn|launch|chdir|change (?:directory )?to)\\b'
   // Git, Node.js and Go
-  + '|\\bexpanding alias\\b|denied, (?:access|chdir|spawn) \'|\\bexec: \'',
+  + '|\\bexpanding alias\\b|denied, (?:access|chdir|spawn) \'|\\bexec: \''
+  // The system
+  + '|\\bloading shared libraries\\b',
   'i',
 );
 const OF_CHANGE = /\b(?:copy|creat|delet|link|mkdir|mov|remov|renam|replac|rmdir|symlink|unlink|writ)/i;
 /** What stands before a name when nothing else can belong to it: the program that says it, and the line of a script. */
 const OF_PROGRAM_ONLY = /^(?:[^\s:]+: )?(?:(?:[^\s:./]+ )?\d+: )?(?:cannot (?:create|open) )?$/;
 const VERBS = /^(?:cannot create|open|create|createtemp|mkdir|mkdirtemp|rename|link|symlink|remove|unlink|unlinkat) /;
+/**
+ * Go names both: `rename a b: permission denied`. When one has a space in it, that can only be told if both are whole paths. The
+ * first one of a symbolic link is only what the link says.
+ */
+const OF_GO_WITH_TWO = /^(rename|link|symlink) (?:(\S+) (\S+)|(\/.+?) (\/.+))$/;
 /** Ruby says the method before that and the name behind it: `a.rb:1:in 'File.delete': Permission denied @ apply2files - a (Errno::EACCES)`. */
 const OF_RUBY = /^(?: @ \w+)? - (.+) \(Errno::E(?:ACCES|PERM)\)$/;
 const RUBY_STARTS = /(?:chdir|exec|popen|spawn|system|`)'$/;
+
+/** How a sentence begins that ends with a name as it is, such as `cannot mkdir a` and `couldn't open temporary file ./a`. */
+const CANNOT = new RegExp(
+  '(?:^|\\s)(?:can ?not|can\'t|couldn\'t|could not|unable to|failed to) '
+  + '(?:copy|create|delete|do inplace edit on|link|make|mkdir|mkfifo|move|open|redirect|remove|rename|replace|rmdir|save|symlink|touch|truncate|unlink|update|write)\\b',
+  'i',
+);
+/** Words with which such a sentence can end instead. Then the name stands before it, if anywhere: `tar: a: Cannot open`. */
+const NO_NAME = /^(?:database|directory|document|file|folder|it|name|output|pipe|socket|stream)$/i;
+const IS_PATH = /^\.{0,2}\//;
+
+/** The names in such a sentence. Those with a space in them can only be told from the words before them when they are paths. */
+function namesInSentence(sentence: string): readonly string[] {
+  const start = CANNOT.exec(sentence);
+  if (!start) return [];
+  // `cannot open a for writing`
+  const rest = sentence.slice(start.index + start[0].length).replace(/ for [\w -]{1,30}$/, '').trim();
+  const path = IS_PATH.test(rest) ? 0 : rest.search(/\s\.{0,2}\//);
+  const names = path < 0
+    ? rest.split(' to ').map((part) => part.slice(part.lastIndexOf(' ') + 1))
+    : rest.slice(path).trim().split(/ (?:->|to) (?=\.{0,2}\/)/);
+  // Nothing names more than two.
+  return names.length > 2 ? [] : names.filter((name) => name !== '' && !NO_NAME.test(name) && !name.includes('://'));
+}
+
+/** The line that says what was refused, where another one has only the refusal: with unzip and Cargo above it, with zip below. */
+export function wholeRefusal(lines: readonly string[], index: number): string {
+  // The log of Go puts the time before it.
+  const line = (lines[index] ?? '').replace(/^\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d(?:\.\d+)? /, '');
+  const ofZip = 'zip I/O error: ';
+  const alone = line.slice(line.startsWith(ofZip) ? ofZip.length : 0).trim();
+  const words = alone.length > 200 ? undefined : wordsOfRefusal().find((each) => alone.toLowerCase().startsWith(each));
+  if (words === undefined || !/^(?: \(os error \d+\))?\.?$/.test(alone.slice(words.length))) return line;
+  // zip has the name in brackets, and Cargo has `Caused by:` and an empty line between the two.
+  const said = line.startsWith(ofZip)
+    ? lines[index + 1]?.replace(/\((.+)\)$/, '$1')
+    : lines.slice(Math.max(0, index - 3), index).findLast((each) => !/^\s*(?:Caused by:)?$/.test(each));
+  return said !== undefined && CANNOT.test(said) ? `${said.trimEnd()}: ${alone}` : line;
+}
 
 /** The program that says a line. */
 export const programOf = (line: string): string => /^(?:[^\s:]*\/)?([^\s:/]+): /.exec(line)?.[1] ?? '';
@@ -278,8 +324,8 @@ function givenAtEnd(text: string, odd: ReadonlySet<string>): string | undefined 
 
 /**
  * What a line says was refused: the names in quotation marks, and else what stands before that, as in
- * `bash: line 1: a: Permission denied` and `open a: permission denied`. Nothing when it is about starting a program or entering a
- * folder: then a right of their own is missing.
+ * `bash: line 1: a: Permission denied`, `open a: permission denied` and `fatal: cannot mkdir a: Permission denied`. Nothing when it
+ * is about starting a program or entering a folder: then a right of their own is missing.
  */
 export function refusedIn(line: string, wordsOf?: () => CommandWords): Refused | undefined {
   const lower = line.toLowerCase();
@@ -287,8 +333,8 @@ export function refusedIn(line: string, wordsOf?: () => CommandWords): Refused |
   if (words === undefined || OF_STARTER.test(line)) return undefined;
   const at = lower.indexOf(words);
   const after = line.slice(at + words.length);
-  // `git@example.com: Permission denied (publickey)` is what another computer says.
-  if (/^ \((?!os error)/.test(after)) return undefined;
+  // `git@example.com: Permission denied (publickey)` is what another computer says. Rust and rsync have the number there.
+  if (/^ \((?!os error|\d+\))/.test(after)) return undefined;
   const refused = (names: Refused['names'], sentence: string, isClear: boolean): Refused | undefined =>
     OF_START.test(sentence) ? undefined : { names, isClear, isChange: OF_CHANGE.test(sentence) };
   const before = line.slice(0, at);
@@ -308,12 +354,31 @@ export function refusedIn(line: string, wordsOf?: () => CommandWords): Refused |
     if (quoted.names.length > 0) return refused(quoted.names, quoted.sentence, quoted.isClear);
   }
   const last = said === undefined ? '' : said.slice(said.lastIndexOf(': ') + 1).trimStart();
+  const two = OF_GO_WITH_TWO.exec(last);
+  if (said !== undefined && two) {
+    const [first = '', second = ''] = [two[2] ?? two[4], two[3] ?? two[5]];
+    const names = two[1] === 'symlink' ? [second] : [first, second];
+    const isClear = names.every((each) => each.startsWith('/')) || OF_PROGRAM_ONLY.test(said.slice(0, said.length - last.length));
+    return refused(names.map((each) => [each]), said.slice(0, said.length - first.length - second.length - 1), isClear);
+  }
   const name = last.replace(VERBS, '');
   // Several words are a sentence, unless they are a path. And a line begins with the program that says it: `docker: permission denied`.
-  const isPath = /^\.{0,2}\//.test(name);
-  if (name === '' || name.includes(':') || (!isPath && (name.includes(' ') || name === said))) return undefined;
-  const sentence = before.slice(0, before.length - 2 - name.length);
-  return refused([[name]], sentence, name.startsWith('/') || OF_PROGRAM_ONLY.test(sentence));
+  const isPath = IS_PATH.test(name);
+  if (name !== '' && !name.includes(':') && (isPath || (!name.includes(' ') && name !== said))) {
+    const sentence = before.slice(0, before.length - 2 - name.length);
+    return refused([[name]], sentence, name.startsWith('/') || OF_PROGRAM_ONLY.test(sentence));
+  }
+  if (said === undefined || !CANNOT.test(last)) return undefined;
+  const inSentence = namesInSentence(last);
+  const names = inSentence.length > 0 ? inSentence : nameBefore(said.slice(0, -last.length).replace(/:\s*$/, ''));
+  return names.length === 0 ? undefined : refused(names.map((each) => [each]), said, names.every((each) => each.startsWith('/')));
+}
+
+/** The name in front of a sentence that has none: `tar: a: Cannot open`, `perl: Can't do inplace edit on a: Cannot make temp name`. */
+function nameBefore(said: string): readonly string[] {
+  const last = said.slice(said.lastIndexOf(': ') + 1).trimStart();
+  if (CANNOT.test(last)) return namesInSentence(last);
+  return IS_PATH.test(last) || (last !== said && last !== '' && !/[\s:]/.test(last)) ? [last] : [];
 }
 
 const OF_PYTHON = /^(?:\w+\.)*PermissionError: /;

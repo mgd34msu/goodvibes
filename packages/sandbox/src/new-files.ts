@@ -23,6 +23,7 @@ import {
 } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { MostAtOnce } from './at-once.ts';
 import { BESIDE, BesideClosed, STORE, type HelpBeside, type RightsBeside } from './beside-closed.ts';
 import { giveLinkTimes, setWholeMode } from './carry-over.ts';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand } from './git-command.ts';
@@ -333,6 +334,9 @@ function isFolder(path: string): boolean | undefined {
   }
 }
 
+const isSameMount = (one: Mount, other: Mount | undefined): boolean =>
+  one.path === other?.path && one.source === other.source && one.kind === other.kind && one.folder === other.folder;
+
 export class StandInFolders {
   private readonly carried = new Map<string, CarriedOver>();
   private readonly lastLook = new Map<string, { readonly mtimeMs: number; readonly at: number }>();
@@ -371,6 +375,11 @@ export class StandInFolders {
   private timer: ReturnType<typeof setInterval> | undefined;
   private isLeftToHelper = false;
   private folders: StandInFolder[];
+  /** What `arrange` was last given, what it had to look up for that, and what it returned. Only while the folders are still like that. */
+  private last: {
+    readonly mounts: readonly Mount[]; readonly protectedPaths: readonly string[];
+    readonly isFolder: ReadonlyMap<string, boolean | undefined>; readonly left: readonly Mount[];
+  } | undefined;
 
   /** `key` says for which places the folders are. Without it they are what another process has left behind. */
   private constructor(
@@ -700,6 +709,36 @@ export class StandInFolders {
    * while the command runs: two of them would get in each other's way. Returns the mounts that are left to make.
    */
   begin(mounts: readonly Mount[], protectedPaths: readonly string[], isLeftToHelper = false): readonly Mount[] {
+    const left = this.asLastTime(mounts, protectedPaths) ?? this.arrange(mounts, protectedPaths);
+    this.closedAt.clear();
+    for (const [path, mode] of this.modes) {
+      if ((mode & OWNER) === OWNER) continue;
+      setWholeMode(path, mode);
+      this.closedAt.set(path, lstatSync(path).ctimeMs);
+    }
+    running.add(this);
+    most.note(running.size);
+    this.worktrees?.begin();
+    this.isLeftToHelper = isLeftToHelper;
+    if (!isLeftToHelper || this.gitSettings.length > 0 || this.worktrees) this.lookOften();
+    return left;
+  }
+
+  /** The mounts that `arrange` has returned, if it would do the same again. That is so for most commands. */
+  private asLastTime(mounts: readonly Mount[], protectedPaths: readonly string[]): readonly Mount[] | undefined {
+    const { last } = this;
+    if (
+      !last || last.mounts.length !== mounts.length || last.protectedPaths.length !== protectedPaths.length
+      || !last.mounts.every((one, i) => isSameMount(one, mounts[i])) || !last.protectedPaths.every((path, i) => path === protectedPaths[i])
+      || ![...last.isFolder].every(([path, was]) => isFolder(path) === was)
+    ) return undefined;
+    for (const folder of this.folders) for (const [name, to] of Object.entries(folder.links)) this.carried.set(join(folder.path, name), { kind: 'link', to });
+    return last.left;
+  }
+
+  /** Notes what is mounted into each folder, and puts something there to mount it on. Returns the mounts that are left to make. */
+  private arrange(mounts: readonly Mount[], protectedPaths: readonly string[]): readonly Mount[] {
+    this.last = undefined;
     const linked = new Set<Mount>();
     const wanted = new Map(this.folders.map((f) => [this.seenAt.get(f.path) ?? f.target, {
       bound: new Set<string>(),
@@ -709,7 +748,11 @@ export class StandInFolders {
     }]));
     // Hundreds of mounts are in a few folders, so what is above each of these is only gone through once.
     const seen = new Set<string>();
-    const isKnownFolder = remembered(isFolder);
+    const known = new Map<string, boolean | undefined>();
+    const isKnownFolder = (path: string): boolean | undefined => {
+      if (!known.has(path)) known.set(path, isFolder(path));
+      return known.get(path);
+    };
     for (const mount of mounts) {
       const { path, kind, source } = mount;
       const cut = path.lastIndexOf('/');
@@ -756,17 +799,9 @@ export class StandInFolders {
     // Written before the command starts, so that a crash leaves nothing whose place isn't known. While mount points are made there is
     // no list: a crash can leave one that doesn't have its time yet.
     this.write(LIST_NAME, JSON.stringify(this.folders));
-    this.closedAt.clear();
-    for (const [path, mode] of this.modes) {
-      if ((mode & OWNER) === OWNER) continue;
-      setWholeMode(path, mode);
-      this.closedAt.set(path, lstatSync(path).ctimeMs);
-    }
-    running.add(this);
-    this.worktrees?.begin();
-    this.isLeftToHelper = isLeftToHelper;
-    if (!isLeftToHelper || this.gitSettings.length > 0 || this.worktrees) this.lookOften();
-    return mounts.filter((mount) => !linked.has(mount));
+    const left = mounts.filter((mount) => !linked.has(mount));
+    this.last = { mounts, protectedPaths, isFolder: known, left };
+    return left;
   }
 
   private lookOften(): void {
@@ -837,7 +872,7 @@ export class StandInFolders {
   /** For a command that goes on when GoodVibes is killed: its folders stay as long as this process runs. */
   keepFor(pid: number): void {
     const name = processName(pid);
-    if (name !== null) writeFileSync(join(this.dir, USER_NAME), name, { mode: 0o600 });
+    if (name !== null) this.write(USER_NAME, name);
   }
 
   /** For every command on macOS, where none ends when GoodVibes is killed: the next start finds it by its sandbox and looks after it. */
@@ -1009,7 +1044,7 @@ export class StandInFolders {
     this.timer = undefined;
     this.isLeftToHelper = false;
     const opened = this.openAgain();
-    removeIfPossible(join(this.dir, USER_NAME));
+    if (this.key === null || this.written.has(USER_NAME)) this.forget(USER_NAME);
     if (running.delete(this)) this.look(true);
     // The worktrees first: a command that has closed a Git folder has closed it to the others as well.
     const finishAll = (all: readonly ({ readonly finish: () => Iterable<string> } | undefined)[]): readonly string[] => all.flatMap((each) => {
@@ -1037,6 +1072,7 @@ export class StandInFolders {
     this.worktrees = undefined;
     for (const [i, folder] of this.folders.entries()) {
       if (this.isUntouched(folder)) continue;
+      this.last = undefined;
       if (!lstatOrNull(folder.path)) {
         isAsBefore = false;
         continue;
@@ -1106,7 +1142,7 @@ export class StandInFolders {
     if (isAsBefore) {
       StandInFolders.removeAtExit();
       unused.push(this);
-      if (unused.length > MAX_UNUSED) unused.shift()?.remove();
+      if (unused.length > Math.max(LEAST_UNUSED, most.lately)) unused.shift()?.remove();
     } else {
       this.remove();
       const numbers = this.laterGitFolders?.numbers ?? [];
@@ -1128,7 +1164,7 @@ export class StandInFolders {
     ahead.set(key, next);
     const remove = (one: EmptyGitFolders): void => new StandInFolders(one.dir, null, [], one).remove();
     void next.makeAhead(numbers).then(() => {
-      const oldest = ahead.size > MAX_UNUSED ? [...ahead].find(([, one]) => one.isReady) : undefined;
+      const oldest = ahead.size > LEAST_UNUSED ? [...ahead].find(([, one]) => one.isReady) : undefined;
       if (!oldest) return;
       ahead.delete(oldest[0]);
       remove(oldest[1]);
@@ -1146,11 +1182,11 @@ export class StandInFolders {
     const given = new Map<string, number>();
     const others: string[] = [];
     try {
-      this.rights.use(this.dir, () => readdirSync(this.dir));
+      this.rights.use(this.dir, () => accessSync(this.dir, constants.R_OK | constants.X_OK));
       for (const { path, target } of this.folders) {
         const st = lstatOrNull(path);
         if (!st) continue;
-        openForOwner(path, OWNER);
+        if ((st.mode & OWNER) !== OWNER) openForOwner(path, OWNER);
         const mode = st.mode & 0o7777;
         const before = this.modes.get(path);
         if (before === undefined) continue;
@@ -1440,7 +1476,9 @@ let ownName: string | null | undefined;
 const running = new Set<StandInFolders>();
 /** Folders of ended commands with nothing but mount points in them, for the next command that needs the same ones. */
 const unused: StandInFolders[] = [];
-const MAX_UNUSED = 4;
+/** So many of them stay in any case, for the projects somebody works in by turns. */
+const LEAST_UNUSED = 4;
+const most = new MostAtOnce();
 /** What is ready for the next command with the same places where the last one can't leave its own (see `EmptyGitFolders`). */
 const ahead = new Map<string, EmptyGitFolders>();
 /** Those that are being removed at this moment. */

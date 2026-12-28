@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,7 +18,7 @@ import {
   type Tried,
 } from './backends.ts';
 import { afterAwake } from './computing-time.ts';
-import { type EarlyProcess, prepareEarlySandbox, useEarlySandbox } from './early-sandbox.ts';
+import { countCommand, type EarlyProcess, prepareEarlySandbox, useEarlySandbox } from './early-sandbox.ts';
 import {
   buildSanitizedEnv,
   isDangerousEnvKey,
@@ -33,14 +34,16 @@ import { listenForPushes } from './git-pushes.ts';
 import type { GitPush } from './git-reports.ts';
 import { openGitServers, type GitServers, type GitServersFor } from './git-servers.ts';
 import { ReadsAfterEnd, readOn, type RestOfStream } from './left-running.ts';
+import { isEnding as isGoodVibesEnding } from './let-finish.ts';
 import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
+import type { RunFromFile } from './long-command.ts';
 import { LongOutput, type OutputPlace, type WholeOutput } from './long-output.ts';
 import { startExpendable, watchMemory } from './memory-shortage.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn, type OwnProfile } from './paths.ts';
 import { Progress, STUCK_AFTER_MS } from './progress.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { removeIfPossible } from './rights.ts';
-import { temporaryPath } from './session-folder.ts';
+import { removeWithContents, temporaryPath } from './session-folder.ts';
 import { quote } from './shell.ts';
 import { hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
 import { QuestionToGit, withAnswers } from './worktree-git.ts';
@@ -151,6 +154,8 @@ export interface ContainedRunOptions {
   readonly ownFolderOnly?: boolean | undefined;
   /** `argv` begins with `bun` and is a program of GoodVibes: see `wrapContainedCommand`. */
   readonly isOwnBun?: boolean | undefined;
+  /** For a script as the last word of `argv`: see `wrapContainedCommand`. */
+  readonly runFromFile?: RunFromFile | undefined;
   /** For the agent's own commands: see `wrapContainedCommand`. */
   readonly sessionFolder?: string | undefined;
   /** For programs of others: a folder to use as their home folder, see `wrapContainedCommand`. */
@@ -246,10 +251,26 @@ function definedEnv(env: Readonly<Record<string, string | undefined>> | undefine
   return out;
 }
 
-/** Whether `endMark` has come. Then `rest` is what stands before it, and otherwise all but what could be its beginning, which is `held`. */
-function splitAtMark(bytes: Buffer, endMark: Buffer): { readonly rest: Buffer; readonly held: Buffer; readonly isOver: boolean } {
+/** What an early sandbox says when nothing runs in it any more, see `EarlyStart`: `text`, and behind it the exit code. */
+interface ToldEnd {
+  readonly text: string;
+  readonly onCode: (exitCode: number) => void;
+}
+
+const CODE_LENGTH = 3;
+
+/**
+ * Whether `endMark` has come, and `more` bytes behind it. Then `rest` is what stands before it, and otherwise all but what could be
+ * its beginning, which is `held`.
+ */
+function splitAtMark(bytes: Buffer, endMark: Buffer, more: number): { readonly rest: Buffer; readonly held: Buffer; readonly isOver: boolean; readonly behind?: string } {
   const at = bytes.indexOf(endMark);
-  if (at >= 0) return { rest: bytes.subarray(0, at), held: Buffer.alloc(0), isOver: true };
+  if (at >= 0) {
+    const [rest, behind] = [bytes.subarray(0, at), bytes.subarray(at + endMark.byteLength)];
+    return behind.byteLength < more
+      ? { rest, held: bytes.subarray(at), isOver: false }
+      : { rest, held: Buffer.alloc(0), isOver: true, behind: behind.toString('latin1', 0, more) };
+  }
   let length = Math.min(endMark.byteLength - 1, bytes.byteLength);
   while (length > 0 && !bytes.subarray(-length).equals(endMark.subarray(0, length))) length -= 1;
   const cut = bytes.byteLength - length;
@@ -274,7 +295,7 @@ export async function readPieces(
   stream: ReadableStream<Uint8Array>,
   take: (piece: Uint8Array) => Promise<void> | void,
   killSignal?: AbortSignal,
-  endMark?: string,
+  endMark?: string | ToldEnd,
   ended?: Promise<unknown>,
 ): Promise<RestOfStream | undefined> {
   const reader = stream.getReader();
@@ -283,7 +304,8 @@ export async function readPieces(
   };
   if (killSignal?.aborted) onKill();
   killSignal?.addEventListener('abort', onKill, { once: true });
-  const mark = endMark === undefined ? undefined : Buffer.from(endMark);
+  const toldEnd = typeof endMark === 'object' ? endMark : undefined;
+  const mark = endMark === undefined ? undefined : Buffer.from(typeof endMark === 'object' ? endMark.text : endMark);
   let held = Buffer.alloc(0);
   let isOver = false;
   const reads = ended && new ReadsAfterEnd(ended);
@@ -309,10 +331,11 @@ export async function readPieces(
         continue;
       }
       const piece = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-      const parts = splitAtMark(held.byteLength > 0 ? Buffer.concat([held, piece]) : piece, mark);
+      const parts = splitAtMark(held.byteLength > 0 ? Buffer.concat([held, piece]) : piece, mark, toldEnd ? CODE_LENGTH : 0);
       ({ isOver } = parts);
       held = Buffer.from(parts.held);
       if (parts.rest.byteLength > 0) await take(parts.rest);
+      if (isOver) toldEnd?.onCode(Number(parts.behind));
     }
     if (held.byteLength > 0) await take(held);
   } catch {
@@ -333,7 +356,7 @@ export async function readStreamBounded(
   /** Gets the pieces instead, all of them. */
   onPiece?: (piece: Uint8Array) => Promise<void> | void,
   /** Both as for `readPieces`, which gives the `rest`. */
-  endMark?: string,
+  endMark?: string | ToldEnd,
   ended?: Promise<unknown>,
 ): Promise<{ text: string; truncated: boolean; rest?: RestOfStream | undefined }> {
   if (!stream) return { text: '', truncated: false };
@@ -354,6 +377,13 @@ export async function readStreamBounded(
     offset += chunk.byteLength;
   }
   return { text: new TextDecoder().decode(combined), truncated, rest };
+}
+
+/** Deletes the temporary folder of a program that has ended, which can have left thousands of files in it: everything else goes on. */
+export async function removeTemporary(folder: string): Promise<void> {
+  // Then nothing else has to go on, and nothing would finish it any more.
+  if (isGoodVibesEnding()) removeIfPossible(folder);
+  else await removeWithContents(folder).catch(() => {});
 }
 
 const startEarlySandbox = (cmd: readonly string[]): EarlyProcess =>
@@ -408,14 +438,15 @@ export async function runContained(
 ): Promise<ContainedRunResult> {
   if (argv.length === 0) throw new Error('runContained requires a non-empty argv');
   const { workspaceRoot, additionalWorkspaceRoots = [] } = options;
-  if (workspaceRoot) assertSafeWorkspaceDir(workspaceRoot, 'workspace root');
+  const root = workspaceRoot ? assertSafeWorkspaceDir(workspaceRoot, 'workspace root') : undefined;
   const cwd = options.isWorkFolder
     ? options.cwd
-    : !workspaceRoot
+    : !workspaceRoot || root === undefined
       ? assertSafeWorkspaceDir(options.cwd, 'command working directory')
       : additionalWorkspaceRoots.length > 0
         ? assertWithinAnyWorkspace([workspaceRoot, ...additionalWorkspaceRoots], options.cwd).resolvedPath
-        : assertWithinWorkspace(workspaceRoot, options.cwd);
+        // Most commands run there.
+        : options.cwd === workspaceRoot ? root : assertWithinWorkspace(workspaceRoot, options.cwd);
   const maxBytes = options.maxOutputBytes ?? 256 * 1024;
   const startedAt = Date.now();
 
@@ -466,6 +497,7 @@ export async function runContained(
       readOnlyCwd: options.readOnlyCwd,
       ownFolderOnly: options.ownFolderOnly,
       isOwnBun: options.isOwnBun,
+      runFromFile: options.runFromFile,
       sessionFolder: options.sessionFolder,
       homeFolder: options.homeFolder,
       settingsFolder: options.settingsFolder,
@@ -483,7 +515,6 @@ export async function runContained(
     let timedOut = false;
     let aborted = false;
 
-    const hasRunOut = watchMemory();
     const mark = options.exactEnv ? {} : markForCommand(wrapped);
     const keys = options.exactEnv || options.replaceEnv ? {} : sshAgentFor(containmentStatus);
     const start = () => startMarked(mark, (descriptors) => Bun.spawn(cmd, {
@@ -493,15 +524,23 @@ export async function runContained(
       detached: true,
     }));
     // Only the agent's commands come one after the other.
-    const early = options.sessionFolder && !options.input && !options.typedByUser ? wrapped.early : undefined;
-    const proc = (early && useEarlySandbox(early, cwd, { ...keys, ...env, ...mark }))
-      ?? startIn(cwd, () => (options.typedByUser ? start() : startExpendable(start)));
+    const early = options.sessionFolder && !options.input && !options.typedByUser && options.endMark === undefined ? wrapped.early : undefined;
+    const lastWord = randomUUID();
+    const ready = early && useEarlySandbox(early, cwd, { ...keys, ...env, ...mark }, lastWord);
+    const proc = ready ?? startIn(cwd, () => (options.typedByUser ? start() : startExpendable(start)));
+    // From here on it runs beside what is done here.
+    const hasRunOut = watchMemory();
+    if (early) countCommand();
+    const told = Promise.withResolvers<number>();
+    // When nothing of the command runs any more. The process of the sandbox ends when the kernel has taken down its mounts as well.
+    const ended = ready ? Promise.race([told.promise, proc.exited]) : proc.exited;
+    const endMarks = ready ? [lastWord, { text: lastWord, onCode: told.resolve }] as const : [options.endMark, options.endMark] as const;
     void proc.exited.finally(() => {
       hasFinished(mark);
       servers?.end();
-      // After one that was stopped, GoodVibes itself may be about to end.
-      if (early && !aborted) prepareEarlySandbox(early, startEarlySandbox);
     });
+    // After one that was stopped, GoodVibes itself may be about to end.
+    if (early) void ended.finally(() => { prepareEarlySandbox(early, aborted ? undefined : startEarlySandbox); });
 
     const readerKillController = new AbortController();
     let isEnding = false;
@@ -534,17 +573,18 @@ export async function runContained(
     const readOutput = async (
       stream: ReadableStream<Uint8Array>,
       onPiece: ((piece: Uint8Array) => Promise<void> | void) | undefined,
+      endMark: string | ToldEnd | undefined,
     ): Promise<{ text: string; truncated: boolean; whole?: WholeOutput | undefined; rest?: RestOfStream | undefined }> => {
-      if (!longOutput || onPiece) return readStreamBounded(stream, maxBytes, readerKillController.signal, onPiece, options.endMark, endedByItself);
+      if (!longOutput || onPiece) return readStreamBounded(stream, maxBytes, readerKillController.signal, onPiece, endMark, endedByItself);
       const output = new LongOutput(longOutput.shown, placeIn(longOutput.folder));
-      const rest = await readPieces(stream, (piece) => output.add(piece), readerKillController.signal, options.endMark, endedByItself);
+      const rest = await readPieces(stream, (piece) => output.add(piece), readerKillController.signal, endMark, endedByItself);
       await output.finish();
       return { text: output.text(), truncated: output.whole !== undefined, whole: output.whole, rest };
     };
     const [stdoutRes, stderrRes, exitCode] = await Promise.all([
-      readOutput(proc.stdout, options.onOutput),
-      readOutput(proc.stderr, options.onErrorOutput),
-      proc.exited,
+      readOutput(proc.stdout, options.onOutput, endMarks[0]),
+      readOutput(proc.stderr, options.onErrorOutput, endMarks[1]),
+      ended,
     ]);
     const said = `${stdoutRes.text}\n${stderrRes.text}`;
     const newFileNotes = [...((await wrapped.releaseInSteps?.()) ?? []), ...(wrapped.explain?.(said) ?? []), ...(servers?.notes(said) ?? [])];
@@ -579,7 +619,7 @@ export async function runContained(
     servers?.end();
     callOffLimit?.();
     if (onAbort) options.signal?.removeEventListener('abort', onAbort);
-    if (madeTmpDir) removeIfPossible(madeTmpDir);
+    if (madeTmpDir) await removeTemporary(madeTmpDir);
   }
 }
 
@@ -866,7 +906,7 @@ export function spawnContainedProcess(
       exitedContainedProcesses.add(handle);
       hasFinished(mark);
       for (const note of (await wrapped.releaseInSteps?.()) ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
-      if (madeTmpDir) removeIfPossible(madeTmpDir);
+      if (madeTmpDir) await removeTemporary(madeTmpDir);
     });
 
     handle = {

@@ -275,7 +275,7 @@ class IndexUpdate {
     if (former === 0) return false;
     const pieces: CodeChunkDraft[] = [];
     for await (const some of cut.pieces()) pieces.push(...some);
-    if (pieces.length !== former) return false;
+    if (pieces.length !== former || !tables.holds(pieces)) return false;
     for (let from = 0; from < pieces.length && !this.isOver(); from += EMBED_BATCH_SIZE) {
       tables.change({ kind: 'words', pieces: pieces.slice(from, from + EMBED_BATCH_SIZE) });
       await this.rest();

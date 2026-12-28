@@ -1,4 +1,4 @@
-import { assertNoPluginImportMacros } from '../plugins/bundler.ts';
+import { assertNoPluginImportMacros, transpilerFor } from '../plugins/bundler.ts';
 
 /**
  * Transpile TypeScript codemode source into an async IIFE while rejecting any `import`, `export`,
@@ -11,7 +11,7 @@ export function transpileCodemodeTypeScript(source: string): string {
   // MUST run before Bun.Transpiler.scan()/transformSync(), which otherwise evaluates Bun
   // `with { type: "macro" }` / `assert { type: "macro" }` imports directly in the host process.
   assertNoPluginImportMacros(wrapped, '.ts', 'codemode.ts', { forbidAllImportsAndExports: true });
-  const transpiler = new Bun.Transpiler({ loader: 'ts', target: 'browser', macro: {} });
+  const transpiler = transpilerFor('ts');
   const scanned = transpiler.scan(wrapped);
   if (scanned.imports.length > 0 || scanned.exports.length > 0) {
     throw new Error('Codemode scripts cannot contain import or export declarations.');

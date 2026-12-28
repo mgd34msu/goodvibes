@@ -6,7 +6,7 @@ import { FIND_COMMAND, findSettings, FORGET_COPY, hooksFindGit, type HooksThatFi
 import { lineFor } from './git-identity.ts';
 import { calledByGit, filesForSubmodules, PROGRAMS, worksInSubmodules } from './git-in-submodules.ts';
 import type { LaterGitFolders } from './git-later.ts';
-import { ASKS, BY_NAME, calledAs, type Gate, REPORTS, type GitPush, type GitReports, type GitWatcher } from './git-reports.ts';
+import { ASKS, BY_NAME, BY_NAME_AS_IT_IS, calledAs, type Gate, REPORTS, type GitPush, type GitReports, type GitWatcher } from './git-reports.ts';
 import { askGit, askGitIn, GitSettingsCopy, readFileAt } from './git-settings.ts';
 import { BY_VARIABLE, STEPS_VARIABLE, type GitSteps, type LandlockRights } from './git-steps.ts';
 import { openFolder, type HeldFolder } from './held-folder.ts';
@@ -311,7 +311,10 @@ export class GitFolderCopy {
   gv_settings=${quoted(settings)}
 ${steps}${this.files ? `  gv_files=${quoted(folderOfGitFolder(this.real) ?? '')}
   gv_bare=${/^(?:true|yes|on|1)$/i.test(coreSetting(this.real, 'bare') ?? '') ? '1' : ''}
-  gv_is_change "$@" || ${AS_CALLED}
+  gv_is_change "$@" || {
+    export GIT_TRACE2_PARENT_NAME=${BY_NAME_AS_IT_IS}
+    ${AS_CALLED}
+  }
 ` : ''}${this.told.map(([key, value]) => `  gv_tell ${quoted(key)} ${quoted(value)}\n`).join('')}${this.hooksPath === null ? '' : `  # Not where the command or another worktree says that they are elsewhere.
   ! gv_says ${[this.real, join(this.real, 'config'), this.hooksPath, hasSeparateSettings(this.real) ? '1' : ''].map(quoted).join(' ')} || gv_tell core.hooksPath ${quoted(this.hooks)}
 `}fi`;
@@ -749,7 +752,7 @@ function gitScript(
   return `#!/bin/sh
 # Git, for a command of GoodVibes: the settings of its repositories are protected, and which remote branch belongs to a
 # branch is saved by way of a copy. Everything else about Git is as always.
-${isAlone ? `# A Git without this starts this one again (see "beside-closed.c").
+${isAlone ? `# A Git without this starts this one again (see "starting.h").
 export GV_STARTED=1
 ` : ''}${programs === null ? '' : calledByGit(own, dir, programs.folder)}case \${GIT_CONFIG_GLOBAL-} in
   ${quoted(`${own}/`)}*) export GIT_CONFIG_GLOBAL=${quoted(person)} ;;

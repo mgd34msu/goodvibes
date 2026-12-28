@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import { programState, rankProviders, ruleLine, setupJobLine, type SavedRule } from '@goodvibes/client-runtime';
+import { programState, rankProviders, ruleLine, setupJobLine, type KnownPlaces, type SavedRule } from '@goodvibes/client-runtime';
 import {
   accountStateLabel,
   CONNECTION_FORMAT_NAMES,
@@ -1096,11 +1096,9 @@ export interface PermissionRuleEntry extends SavedRule {
 export interface NeverRunEntry {
   readonly id: string;
   readonly pattern: string;
-  readonly label?: string | undefined;
+  /** What the person wrote beside it. */
+  readonly note?: string | undefined;
 }
-
-/** The name it was given. Without one the service makes one of the pattern, which stands beside it already. */
-const nameOfNeverRun = ({ pattern, label }: NeverRunEntry): string | undefined => (label?.includes(`"${pattern}"`) ? undefined : label);
 
 export interface ExposureEntry {
   readonly surface: string;
@@ -1115,6 +1113,8 @@ export function buildPermissionsModal(input: {
   readonly tab: PermissionsTab;
   readonly level: AutonomyLevel;
   readonly rules: readonly PermissionRuleEntry[];
+  /** For the names of the projects and chats in which the rules count. */
+  readonly known: KnownPlaces;
   readonly neverRun: readonly NeverRunEntry[];
   readonly exposures: readonly ExposureEntry[];
   /** Why one of the three could not be loaded. */
@@ -1146,10 +1146,10 @@ export function buildPermissionsModal(input: {
   const rows: KitRow[] =
     input.tab === 'rules'
       ? input.rules.map((r, idx) => ({
-          mark: r.action === 'allow' ? '●' : '✕',
-          markFg: r.action === 'allow' ? tokens.success : tokens.error,
+          mark: r.remark ? '!' : r.action === 'allow' ? '●' : '✕',
+          markFg: r.remark ? tokens.warning : r.action === 'allow' ? tokens.success : tokens.error,
           label: r.toolName,
-          desc: ruleLine(r),
+          desc: ruleLine(r, input.known),
           right: r.action === 'allow' ? 'allow' : 'refuse',
           rightFg: r.action === 'allow' ? tokens.success : tokens.error,
           selected: idx === clamped,
@@ -1161,7 +1161,7 @@ export function buildPermissionsModal(input: {
             mark: '✕',
             markFg: tokens.error,
             label: n.pattern,
-            desc: nameOfNeverRun(n),
+            desc: n.note,
             right: 'never runs',
             rightFg: tokens.error,
             selected: idx === clamped,
@@ -1243,7 +1243,8 @@ export function buildPermissionsModal(input: {
       if (r) {
         lines.push(
           { text: r.toolName, style: { fg: tokens.text, bold: true } },
-          { text: `${r.action === 'allow' ? 'Allow' : 'Refuse'}: ${ruleLine(r)}`, style: { fg: r.action === 'allow' ? tokens.success : tokens.error } },
+          { text: `${r.action === 'allow' ? 'Allow' : 'Refuse'}: ${ruleLine(r, input.known)}`, style: { fg: r.action === 'allow' ? tokens.success : tokens.error } },
+          ...(r.remark ? [{ text: '' }, { text: r.remark, style: { fg: tokens.warning } }] : []),
           { text: '' },
           { text: 'Press d to remove this rule. Without it, the autonomy level decides.', style: { fg: tokens.textFaint } },
         );
@@ -1253,10 +1254,9 @@ export function buildPermissionsModal(input: {
     } else if (input.tab === 'never-run') {
       const n = input.neverRun[clamped];
       if (n) {
-        const name = nameOfNeverRun(n);
         lines.push(
           { text: n.pattern, style: { fg: tokens.error, bold: true } },
-          ...(name ? [{ text: name, style: { fg: tokens.textMuted } }] : []),
+          ...(n.note ? [{ text: n.note, style: { fg: tokens.textMuted } }] : []),
           { text: '' },
           { text: 'Press a to add another one, or d to remove it.', style: { fg: tokens.textFaint } },
         );
@@ -1302,8 +1302,8 @@ export function buildPermissionsModal(input: {
       const never = input.tab === 'never-run' ? input.neverRun[clamped] : undefined;
       const read = input.tab === 'exposure' ? input.exposures[clamped] : undefined;
       drawNarrowList(frame, rows, curTop, {
-        text: rule ? `${rule.toolName}: ${ruleLine(rule)}`
-          : never ? [never.pattern, nameOfNeverRun(never)].filter(Boolean).join(' · ')
+        text: rule ? [`${rule.toolName}: ${ruleLine(rule, input.known)}`, rule.remark].filter(Boolean).join('. ')
+          : never ? [never.pattern, never.note].filter(Boolean).join(' · ')
           : read ? `${whatAndWhen(read)} · ${read.origin}` : '',
         style: { fg: tokens.textMuted },
       });

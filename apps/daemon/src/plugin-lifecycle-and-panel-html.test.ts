@@ -854,7 +854,7 @@ exports.activate = function(api) {
         source: { kind: 'file', location: deniedTar.tarPath, sha256: deniedTar.sha256 },
       });
       expect(deniedInstall.ok).toBe(false);
-      expect(deniedInstall.message ?? '').toMatch(/allowlist|prohibits/i);
+      expect(deniedInstall.message ?? '').toMatch(/does not allow "denied-plug"\./);
 
       // Granting trust to unlisted plugin via RPC is refused by plugins.allowed allowlist
       const deniedTrust = await callRpc(allowDaemon.url, allowDaemon.token, 'plugins.trust.set', {
@@ -862,7 +862,7 @@ exports.activate = function(api) {
         tier: 'limited',
       });
       expect(deniedTrust.ok).toBe(false);
-      expect(deniedTrust.message ?? '').toMatch(/allowlist|prohibits/i);
+      expect(deniedTrust.message ?? '').toMatch(/does not allow "denied-plug"\./);
 
       // Installing allowlisted plugin succeeds, starts quarantined (untrusted), and activates after granting limited trust
       const allowedInstall = await callRpc<{ readonly activeVmCount: number }>(
@@ -906,13 +906,13 @@ exports.activate = function(api) {
         rawIndex: { version: 1, bundles: [] },
       });
       expect(browseBlocked.ok).toBe(false);
-      expect(browseBlocked.message ?? '').toMatch(/prohibits third-party plugins/i);
+      expect(browseBlocked.message ?? '').toMatch(/does not allow any plugins\./);
 
       const installBlocked = await callRpc(disabledDaemon.url, disabledDaemon.token, 'plugins.bundles.install', {
         source: { kind: 'file', location: allowedTar.tarPath, sha256: allowedTar.sha256 },
       });
       expect(installBlocked.ok).toBe(false);
-      expect(installBlocked.message ?? '').toMatch(/prohibits third-party plugins/i);
+      expect(installBlocked.message ?? '').toMatch(/does not allow any plugins\./);
     } finally {
       await disabledDaemon.stop();
     }

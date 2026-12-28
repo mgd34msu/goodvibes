@@ -1,4 +1,4 @@
-import { isWithoutSystemGitSettings } from './git-identity.ts';
+import { isWithoutSystemGitSettings, UNKNOWN_TO_GIT } from './git-identity.ts';
 import { OUT_OF_MEMORY } from './memory-shortage.ts';
 import { isInWorkFolder } from './private-folder.ts';
 import { runContained } from './spawn.ts';
@@ -12,9 +12,6 @@ export interface GitAnswer {
   /** Why there is no answer. */
   readonly why: string;
 }
-
-/** What Git exits with when it doesn't know a command or an option. */
-export const UNKNOWN_TO_GIT = 129;
 
 /** It was asked something it knows, and gave up. */
 const isRefused = ({ exitCode }: GitAnswer): boolean => exitCode > 1 && exitCode < UNKNOWN_TO_GIT;

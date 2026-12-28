@@ -74,7 +74,7 @@ export {
   type AddedTurn,
   type KnownPosition,
 } from './added-messages.ts';
-export { folderOfDay, hasNewTurn, newestIn, timeOfId, writtenAt } from './record-file.ts';
+export { folderOfDay, GrowingRecord, hasNewTurn, newestIn, timeOfId, writtenAt } from './record-file.ts';
 export { attachedImages, attachedText, whoAttached, withAttachmentPaths, type AttachedImage } from './attachments.ts';
 export {
   backgroundWorkLabel,
@@ -89,7 +89,7 @@ export {
 } from './background-work.ts';
 export { type DriverOwnTurn, type DriverOwnTurnContent, type DriverTypedMessage } from './own-turns.ts';
 export { SILENCE_LIMIT_MS, watchReply, type WatchedReply } from './reply-watch.ts';
-export { folderAfter, ShellCommands, type DriverShellCommand } from './shell-commands.ts';
+export { folderAfter, ShellCommands, type DriverShellCommand, type RanCommand } from './shell-commands.ts';
 export { answerValues, askQuestions, questionRequest } from './questions.ts';
 export { formAsQuestions, type ElicitationForm } from './elicitation-form.ts';
 export {

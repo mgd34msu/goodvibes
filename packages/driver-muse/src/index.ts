@@ -59,10 +59,11 @@ import {
   type ExternalProgramOptions,
   type ProgramQuestion,
   type ProgramRecordFolders,
+  type RanCommand,
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { readJsonLine, stopChildGracefully, TooLargeError, type spawnContainedProcess, type TooLargeMessage } from '@goodvibes/sandbox';
-import { addedIn, hasGoneOn, newTurnId } from './added-turns.ts';
+import { addedIn, hasGoneOn, newTurnId, recordOf } from './added-turns.ts';
 import {
   checkMuseStatus,
   isMuseUsageLimitFailure,
@@ -73,6 +74,7 @@ import {
   type MuseCommandRunner,
 } from './capabilities.ts';
 import { thoughtOf, words } from './fields.ts';
+import { HelperCommands } from './helper-commands.ts';
 import { MuseOwnReplies, type MuseNotice, type MuseOwnReply } from './own-replies.ts';
 import {
   addMuseRequestUsage,
@@ -406,10 +408,15 @@ export class MuseAgentDriver implements AgentDriver {
 
   async mayHaveAdded({ left, known }: AddedMessagesQuestion): Promise<boolean> {
     if (left.openCalls?.length) return true;
+    return hasGoneOn(this.recordHomes(), left.sessionId, known);
+  }
+
+  /** Where Muse can keep its records of conversations. */
+  private recordHomes(): readonly string[] {
     const env = this.options.env ?? process.env;
     const { account, others } = this.recordFolders();
     const data = getEnvCaseInsensitive(env, 'XDG_DATA_HOME') || join(getEnvCaseInsensitive(env, 'HOME') || homedir(), '.local', 'share');
-    return hasGoneOn([account, join(data, 'muse'), ...others], left.sessionId, known);
+    return [account, join(data, 'muse'), ...others];
   }
 
   async openConversations({ signal }: ProgramQuestion = {}): Promise<StoredConversations> {
@@ -524,6 +531,8 @@ export class MuseAgentDriver implements AgentDriver {
     /** What Muse says while the rest of a message is being read. It comes after that rest. */
     let held: MuseNotice[] | undefined;
     const shell = new ShellCommands(sessionOpts.onShellCommand);
+    const helperCommands = new HelperCommands(() => recordOf(this.recordHomes(), museSessionId));
+    const readRan = (): Promise<readonly RanCommand[]> => helperCommands.read();
     let sawUnkeyedItemDelta = false;
     const abortedTurnIds = new Set<string>();
     const activeAbortedTurnIds = new Set<string>();
@@ -1076,8 +1085,14 @@ export class MuseAgentDriver implements AgentDriver {
       const item = asRecord(params['item']);
       if (method === 'turn/modelAttemptStarted') ownReplies.noteAsked();
       else if (method === 'monitor/inboxItemAdmitted') ownReplies.noteMonitor(params, isTurnRunning);
-      else if (item?.['kind'] === 'subagent' || item?.['kind'] === 'workflow') ownReplies.noteHelper(method, item, isTurnRunning);
-      else if (item?.['kind'] === 'backgroundTerminalCompletion' && method === 'item/completed') ownReplies.noteCommandEnd(item, isTurnRunning);
+      else if (item?.['kind'] === 'subagent' || item?.['kind'] === 'workflow') {
+        ownReplies.noteHelper(method, item, isTurnRunning);
+        if (item['kind'] !== 'workflow') return;
+        // It has helpers too, and is no step of the reply, which goes on beside it.
+        const id = String(item['itemId'] ?? item['id'] ?? '');
+        if (method === 'item/completed' || item['status'] !== 'inProgress' || isResultReady(item)) endCommand(id, item);
+        else shell.note(id, { isBackground: true, readRan });
+      } else if (item?.['kind'] === 'backgroundTerminalCompletion' && method === 'item/completed') ownReplies.noteCommandEnd(item, isTurnRunning);
     };
 
     const takeNotice = (method: string, params: Record<string, unknown>): void => {
@@ -1444,7 +1459,7 @@ export class MuseAgentDriver implements AgentDriver {
         const known = callId ? shownSteps.get(callId) : undefined;
         // A helper's item goes on after its result.
         if (isResultReady(item) && known && !openSteps.has(callId)) return;
-        if (step.command) shell.note(callId, step.command);
+        if (step.command) shell.note(callId, kind === 'subagent' ? { ...step.command, readRan } : step.command);
         const goesOnAs = kind === 'subagent' ? kind : step.toolName === 'monitor' ? 'monitor' : step.command ? 'shell' : undefined;
         if (isEnd) openSteps.delete(callId);
         else if (callId && goesOnAs) openSteps.set(callId, { kind: goesOnAs, label: step.label });

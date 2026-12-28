@@ -1,4 +1,5 @@
 /** A program's own record of a conversation: a file with a line for each thing that happened, which can be looked at without the program. */
+import { readSync } from 'node:fs';
 import { open, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hasRoom, Pace } from '@goodvibes/sandbox';
@@ -33,6 +34,39 @@ export async function hasNewTurn(
 /** When it was last written in; undefined when it isn't there. */
 export const writtenAt = (path: string | undefined): Promise<number | undefined> =>
   path === undefined ? Promise.resolve(undefined) : stat(path).then(({ mtimeMs }) => mtimeMs, () => undefined);
+
+/** A record that is still being written. Every whole line is read once, however often one looks. */
+export class GrowingRecord {
+  /** Where the first line begins that wasn't read yet. */
+  private next = 0;
+
+  /** `take` gets each line without its end. One read has to be over before the next begins. */
+  async read(fd: number, take: (line: Buffer) => void): Promise<void> {
+    const pace = new Pace();
+    /** The line that goes on in the next block. */
+    let begun: readonly Buffer[] = [];
+    let isTooLong = false;
+    for (let at = this.next; ;) {
+      const space = Buffer.allocUnsafe(BLOCK_BYTES);
+      let block = space.subarray(0, readSync(fd, space, 0, BLOCK_BYTES, at));
+      if (block.length === 0) return;
+      at += block.length;
+      for (let end = block.indexOf(LINE_BREAK); end >= 0; end = block.indexOf(LINE_BREAK)) {
+        const rest = block.subarray(0, end);
+        if (!isTooLong) take(begun.length === 0 ? rest : Buffer.concat([...begun, rest]));
+        begun = [];
+        isTooLong = false;
+        block = block.subarray(end + 1);
+        this.next = at - block.length;
+        if (pace.isDue()) await pace.rest();
+      }
+      // See `newestIn`.
+      isTooLong ||= !hasRoom((begun.length + 1) * BLOCK_BYTES);
+      begun = isTooLong ? [] : [...begun, block];
+      if (pace.isDue()) await pace.rest();
+    }
+  }
+}
 
 /** What `pick` finds in the last entry that has it, read from the end of the record. One of `marks` stands in the lines worth reading. */
 export async function newestIn(

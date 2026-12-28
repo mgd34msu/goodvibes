@@ -582,7 +582,8 @@ function fixedParts(project: string, own: string): Pick<GitFolder, 'fixed' | 'li
     for (const each of new Set([project, own])) {
       const file = join(each, 'config.worktree');
       if (separateSettings && !existsSync(file)) changeIn(each, (folder) => closeSync(folder.open('config.worktree', constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666)));
-      if (existsSync(file)) fixed.push(file);
+      // As long as Git doesn't go by it, a link is as good as none: the command could make that one as well.
+      if (existsSync(file) && (separateSettings || !lstatSync(file).isSymbolicLink())) fixed.push(file);
     }
     // The submodules have hooks and settings of their own in there.
     if (existsSync(join(project, 'modules'))) fixed.push(join(project, 'modules'));

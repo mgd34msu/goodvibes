@@ -15,6 +15,24 @@ export function isPreloaded(path: string): boolean {
   return Buffer.from(shown).includes(path);
 }
 
+/** By the path of a library. */
+const watching = new Map<string, boolean>();
+
+/** Whether this library, started as a program (`watching.h`), may see the calls of a program that doesn't load it. */
+export function canWatch(library: string): boolean {
+  let answer = watching.get(library);
+  if (answer === undefined) {
+    try {
+      // Without a program to start, that is all it says.
+      answer = runBackendSyncProbe([library], { stdout: 'ignore', stderr: 'ignore' }).exitCode === 0;
+    } catch {
+      answer = false;
+    }
+    watching.set(library, answer);
+  }
+  return answer;
+}
+
 const kept = new Map<string, string | null>();
 
 /** One that stays for every command, where programs can load it: `file` is what `libraryFor` says. Null if they can't. */
@@ -25,7 +43,8 @@ export function keptLibrary(home: string, name: string, file: string | null): st
   let library: string | null = null;
   if (file !== null) {
     const content = readFileSync(file);
-    const folder = keptFolder(home, `${name}-${hashOf(content)}`, [[`${name}.so`, content]]);
+    // It can be a program too (`watching.h`).
+    const folder = keptFolder(home, `${name}-${hashOf(content)}`, [[`${name}.so`, content, 0o700]]);
     if (folder !== null && isPreloaded(join(folder, `${name}.so`))) {
       keepFolders([folder]);
       library = join(folder, `${name}.so`);
@@ -34,7 +53,7 @@ export function keptLibrary(home: string, name: string, file: string | null): st
         const own = mkdtempSync('/tmp/goodvibes-');
         startForAfterEnd(['sh', '-c', 'cat > /dev/null; rm -rf "$1"', 'sh', own]);
         const other = join(own, `${name}.so`);
-        writeFileSync(other, content, { mode: 0o600 });
+        writeFileSync(other, content, { mode: 0o700 });
         if (isPreloaded(other)) library = other;
       } catch {
         // Then there is none.

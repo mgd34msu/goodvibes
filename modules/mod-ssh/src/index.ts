@@ -74,8 +74,7 @@ const LONGEST_TIMER_MS = 2_147_483_647;
 /** So long `ssh.output` waits for something new, before it is asked again. */
 const LONGEST_WAIT_MS = 20_000;
 
-/** As long as a program's argument can be. */
-const commandSchema = z.string().trim().min(1).max(120_000);
+const commandSchema = z.string().trim().min(1);
 
 const stateOf = ({ state, ending = 'ended' }: SshRun): string => (state === 'ended' ? ending : state);
 

@@ -622,13 +622,30 @@ export class CliMultiHostController {
       if (profiles.some((profile) => profile.id === id)) continue;
       this.savedProfiles.delete(id);
       this.registeredAsOf.delete(id);
-      if (id === this.activeHostId || id === this.initialHostId) continue;
-      this.pool.removeEnvironment(id);
-      this.metaByEnv.delete(id);
-      this.provenanceByEnv.delete(id);
-      this.tokenByEnv.delete(id);
+      if (id !== this.activeHostId && id !== this.initialHostId) this.takeOut(id);
     }
     for (const profile of profiles) this.registerSavedProfileInPool(profile);
+  }
+
+  private takeOut(id: string): void {
+    this.pool.removeEnvironment(id);
+    this.metaByEnv.delete(id);
+    this.provenanceByEnv.delete(id);
+    this.tokenByEnv.delete(id);
+  }
+
+  /**
+   * Takes out the computers that the service the terminal is on listed before and lists no more, because a link was ended or a
+   * machine left the group. What the user saved, what is in use and what there is a key for stays.
+   */
+  private takeOutUnlisted(isListed: (id: string) => boolean): void {
+    const isOnInitialHost = this.isOnInitialHost();
+    const connected = new Set(this.pool.listEnvironments().filter(({ connection }) => connection !== 'disconnected').map(({ environmentId }) => environmentId));
+    for (const [id, from] of [...this.provenanceByEnv]) {
+      const wasListedHere = isOnInitialHost ? from.kind === 'bootstrap' : from.kind === 'foreign' && from.sourceHostId === this.activeHostId;
+      if (!wasListedHere || isListed(id) || id === this.activeHostId || id === this.initialHostId) continue;
+      if (!this.savedProfiles.has(id) && !connected.has(id) && this.tokenByEnv.get(id)?.token === undefined) this.takeOut(id);
+    }
   }
 
   private registerSavedProfileInPool(profile: SavedHostProfile): void {
@@ -903,6 +920,7 @@ export class CliMultiHostController {
       });
     }
 
+    this.takeOutUnlisted((id) => grouped.has(id));
     if (membershipNodes.length > 0) {
       await this.pool.updateClusterMembership(membershipNodes, {
         pruneMissing: false,

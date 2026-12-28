@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, isNotReached, isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { addCosts, ApprovalAnswerSchema, firstChars, NOTHING_SHOWN, pluginScreenAfter, PURCHASE_TOOL, saysKeyNotGiven, saysNoAgent, saysNoKeyYet, saysNoProvider, saysProviderSetting, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type PluginQuestion, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
+import { addCosts, ApprovalAnswerSchema, firstChars, NOTHING_SHOWN, pluginScreenAfter, PURCHASE_TOOL, saysKeyNotGiven, saysNoAgent, saysNoKeyYet, saysNoProvider, saysProviderSetting, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type MessageRecord, type PluginQuestion, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { runningService } from './cli-daemon-bootstrap.ts';
 import {
@@ -801,6 +801,9 @@ export async function executeHeadlessRun(
     const runningChildSessions = new Set<string>();
     /** The ones of them that are paused, or were stopped for an instruction: they go on in their next turn. */
     const interruptedChildren = new Set<string>();
+    /** The ones that work on another computer. No turn is told of here: the chat says that it is at work, and its last message how that went. */
+    const childrenElsewhere = new Set<string>();
+    const lastRepliesElsewhere = new Map<string, Pick<MessageRecord, 'deliveryState' | 'error' | 'content'>>();
     const bufferedChildEnvelopes: EventEnvelope[] = [];
     /** The agents that did not finish, with what became of each. */
     const unfinishedChildren = new Map<string, { readonly what: string; readonly isFailed: boolean }>();
@@ -1485,8 +1488,21 @@ export async function executeHeadlessRun(
         else childEnded(env.sessionId, 'was stopped');
       } else if (env.event.type === 'turn.failed') {
         childEnded(env.sessionId, `failed: ${env.event.error}`, true);
+      } else if (env.event.type === 'message.upserted') {
+        if (env.event.message.role === 'assistant') lastRepliesElsewhere.set(env.sessionId, env.event.message);
       } else if (env.event.type === 'session.updated') {
-        trackedChildSessions.set(env.sessionId, env.event.session.title);
+        const { title, status, activeTurnId } = env.event.session;
+        trackedChildSessions.set(env.sessionId, title);
+        const isAtWork = status === 'running' || status === 'waiting_approval';
+        if (isAtWork && !activeTurnId) {
+          childrenElsewhere.add(env.sessionId);
+          runningChildSessions.add(env.sessionId);
+          unfinishedChildren.delete(env.sessionId);
+        } else if (!isAtWork && childrenElsewhere.delete(env.sessionId)) {
+          const reply = lastRepliesElsewhere.get(env.sessionId);
+          if (reply?.deliveryState === 'failed') childEnded(env.sessionId, `failed: ${reply.error || reply.content}`, true);
+          else childEnded(env.sessionId, reply?.deliveryState === 'cancelled' ? 'was stopped' : undefined);
+        }
       }
     };
 

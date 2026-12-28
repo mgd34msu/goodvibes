@@ -123,9 +123,10 @@ class TriggerScreen extends PagesScreen<Page> {
   }
 
   private remove({ id, name }: ListedTrigger): void {
+    const back = this.backFromHere(2);
     this.attempt(async () => {
       await this.call('triggers.delete', { id });
-      if (!this.isOver() && this.page.at === 'delete') this.back(2);
+      back();
       await this.load();
     }, `Deleted "${name}"`);
   }

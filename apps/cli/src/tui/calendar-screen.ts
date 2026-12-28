@@ -58,7 +58,7 @@ import { DATE_LANGUAGE, momentOfText } from '@goodvibes/contracts';
 import { monthFormat } from '@goodvibes/contracts/month-names';
 import { SAID_ELSEWHERE_MS, sayBelowChat } from './below-chat.ts';
 import { withModule } from './modal-keys/loaders.ts';
-import { doneNotice, failedNotice, failure, markFor } from './modals/notice.ts';
+import { doneNotice, failedNotice, markFor } from './modals/notice.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { saveToDownloads } from './received-files.ts';
 import { collapseHome } from './splash.ts';
@@ -150,6 +150,7 @@ class CalendarScreen extends PagesScreen<Page> {
   readonly name = 'Calendar';
   private month: Month = { first: thisMonth(), days: [] };
   private calendars: Calendars | undefined;
+  private calendarsProblem: string | undefined;
   private owner: { readonly email?: string | undefined; readonly problem?: string | undefined } = {};
   /** What is filled in for an event, and the event it belongs to. */
   private draft: EventDraft = eventDraft();
@@ -257,9 +258,12 @@ class CalendarScreen extends PagesScreen<Page> {
   private async loadCalendars(): Promise<void> {
     try {
       const calendars = await withModule(this.tui, MODULE, () => loadCalendars(this.client));
-      this.keepingRows(() => { this.calendars = calendars; });
+      this.keepingRows(() => {
+        this.calendars = calendars;
+        this.calendarsProblem = undefined;
+      });
     } catch (err) {
-      if (this.page.at === 'calendars') this.say(failure(err));
+      this.keepingRows(() => { this.calendarsProblem = whyNotLoaded(err); });
     }
   }
 
@@ -299,23 +303,25 @@ class CalendarScreen extends PagesScreen<Page> {
       this.say(failedNotice(problem));
       return;
     }
+    const back = this.backFromHere(event ? 2 : 1);
     this.work('Saving', async () => {
       if (event) await changeEvent(this.client, event, draft, eventRepeats(event) ? (isForSeries ? 'series' : 'date') : undefined);
       else await addEvent(this.client, draft);
-      if (this.draftOf === event) {
+      if (this.draft === draft) {
         this.draft = eventDraft();
         this.draftOf = undefined;
       }
-      if (this.page.at === 'form') this.back(event ? 2 : 1);
+      back();
       await this.load();
       return `${event ? 'Changed' : 'Added'} "${draft.title.trim()}"`;
     });
   }
 
   private remove(event: CalendarEvent, scope?: 'date' | 'series'): void {
+    const back = this.backFromHere(2);
     this.work('Deleting', async () => {
       const wasThere = await deleteEvent(this.client, event, scope);
-      if (this.page.at === 'delete') this.back(2);
+      back();
       await this.load();
       return wasThere ? `Deleted "${event.title}"` : `"${event.title}" was already gone`;
     });
@@ -572,7 +578,7 @@ class CalendarScreen extends PagesScreen<Page> {
   }
 
   private calendarsView(): View {
-    const { calendars } = this;
+    const { calendars, calendarsProblem: problem } = this;
     const connected: Row[] = [
       ...(calendars?.accounts ?? []).map((account): Row => ({
         id: account.id, label: account.label, ...standing(account), right: CALENDAR_PROVIDERS[account.provider], run: () => this.open({ at: 'account', account }),
@@ -584,7 +590,9 @@ class CalendarScreen extends PagesScreen<Page> {
     const feeds = (calendars?.feeds ?? []).map((feed): Row => ({ id: feed.id, label: feed.label, ...standing(feed), run: () => this.open({ at: 'feed', feed }) }));
     return {
       title: 'Other calendars and feeds',
-      lines: calendars ? [] : [{ text: 'Loading…' }],
+      lines: problem === undefined
+        ? calendars ? [] : [{ text: 'Loading…' }]
+        : [{ text: whyNotDone('The calendars could not be loaded', problem), isWarning: true }],
       rows: [
         {
           id: 'new-account',
@@ -637,11 +645,14 @@ class CalendarScreen extends PagesScreen<Page> {
           label: 'Remove',
           isDanger: true,
           decides: true,
-          run: () => this.change('Removing its events', async () => {
-            await this.call('calendar.accounts.remove', { id });
-            if (this.page.at === 'remove') this.back(2);
-            return `Removed ${label}`;
-          }),
+          run: () => {
+            const back = this.backFromHere(2);
+            this.change('Removing its events', async () => {
+              await this.call('calendar.accounts.remove', { id });
+              back();
+              return `Removed ${label}`;
+            });
+          },
         },
       ],
     };
@@ -696,11 +707,14 @@ class CalendarScreen extends PagesScreen<Page> {
           label: 'Stop following it',
           isDanger: true,
           decides: true,
-          run: () => this.change('Removing its events', async () => {
-            await this.call('calendar.subscriptions.remove', { id: feed.id });
-            if (this.page.at === 'unfollow') this.back(2);
-            return `Stopped following ${feed.label}`;
-          }),
+          run: () => {
+            const back = this.backFromHere(2);
+            this.change('Removing its events', async () => {
+              await this.call('calendar.subscriptions.remove', { id: feed.id });
+              back();
+              return `Stopped following ${feed.label}`;
+            });
+          },
         },
       ],
     };
@@ -717,10 +731,12 @@ class CalendarScreen extends PagesScreen<Page> {
       this.say(failedNotice(problem));
       return;
     }
+    const back = this.backFromHere(again ? 2 : 1);
     this.change('Connecting', async () => {
       await connectCalendar(this.client, account);
-      if (this.page.at === 'account-form') this.back(again ? 2 : 1);
-      this.account = EMPTY_CALENDAR_ACCOUNT;
+      back();
+      // Another one can be filled in by now.
+      if (this.account === account) this.account = EMPTY_CALENDAR_ACCOUNT;
       return `${account.id ? 'Saved' : again ? 'Signed in again to' : 'Connected'} ${account.label}. Its events are being fetched.`;
     });
   }
@@ -794,10 +810,11 @@ class CalendarScreen extends PagesScreen<Page> {
               this.say(failedNotice(feed.label ? 'Fill in the address' : 'Fill in a name'));
               return;
             }
+            const back = this.backFromHere();
             this.change('Getting its events', async () => {
               await this.call('calendar.subscriptions.add', feed);
-              if (this.page.at === 'new-feed') this.back();
-              this.feed = NEW_FEED;
+              back();
+              if (this.feed === feed) this.feed = NEW_FEED;
               return `Following ${feed.label}`;
             });
           },

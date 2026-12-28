@@ -1329,12 +1329,12 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
 
     // 3. After dispose(), ALL RPCs and tools refuse without spawning or mutating state
     await mod.dispose?.();
-    await expect(rpcs.get('browser.status')!(undefined)).rejects.toThrow(/disposed/i);
-    await expect(rpcs.get('browser.open')!({ url: 'https://example.com' })).rejects.toThrow(/disposed/i);
-    await expect(rpcs.get('browser.launch')!(undefined)).rejects.toThrow(/disposed/i);
+    await expect(rpcs.get('browser.status')!(undefined)).rejects.toThrow(/switched off/);
+    await expect(rpcs.get('browser.open')!({ url: 'https://example.com' })).rejects.toThrow(/switched off/);
+    await expect(rpcs.get('browser.launch')!(undefined)).rejects.toThrow(/switched off/);
     const postDisposeTool = await tools.get('browser_open')!({ url: 'https://example.com' }, { sessionId: 'sess-owner-1' });
     expect(postDisposeTool.isError).toBe(true);
-    expect(postDisposeTool.output).toMatch(/disposed/i);
+    expect(postDisposeTool.output).toMatch(/switched off/);
   });
 
   test('stale ManagedChromiumManager launch generation failing debugPort pre-check does not clobber active status, DefaultCardFieldGuard scopes CVV by pageId, deep SPA selectors ascend past 8 levels, and sinceMs counts for Chromium/Safari bookmarks as well', async () => {

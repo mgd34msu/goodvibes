@@ -1,8 +1,8 @@
 import { firstChars } from '@goodvibes/contracts';
-import type { JudgmentPort } from '@goodvibes/judgment';
+import { CALL_LIMIT_MS, mapLimit, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { copyExactly, isLongNumber, parseJsonExactly } from '@goodvibes/redaction';
 import type { JsonSchemaObject } from './json-schema.ts';
-import { booleanValueBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, paramFillBattery, withBatteryAbortSignal } from './batteries.ts';
+import { booleanValueBattery, paramFillBattery, whyNoAnswer } from './batteries.ts';
 
 const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -34,6 +34,8 @@ const PLAIN_DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
 const MAX_REPAIR_DEPTH = 32;
 const MAX_REPAIR_NODES = 4_096;
 const MAX_SEMANTIC_BOOLEAN_COERCIONS = 16;
+/** The decision model is asked about so many of them at once. */
+const READ_AT_ONCE = 8;
 
 interface RepairWalkBudget {
   remaining: number;
@@ -615,33 +617,27 @@ export async function repairToolCall(
           `Skipped ${phase1.pendingBooleans.length - MAX_SEMANTIC_BOOLEAN_COERCIONS} additional semantic boolean coercion(s) (max ${MAX_SEMANTIC_BOOLEAN_COERCIONS} per call).`,
         );
       }
-      for (const item of boundedBooleans) {
-        if (options.signal?.aborted) break;
-        if (FORBIDDEN_PROTO_KEYS.has(item.key)) continue;
+      const port = options.judgmentPort;
+      const read = await mapLimit(boundedBooleans.filter(({ key }) => !FORBIDDEN_PROTO_KEYS.has(key)), READ_AT_ONCE, async (item) => {
+        if (options.signal?.aborted) return { item };
         try {
-          const run = await withBatteryAbortSignal(
-            options.signal,
-            DEFAULT_TOOLS_BATTERY_TIMEOUT_MS,
-            (signal) =>
-              booleanValueBattery.run(
-                options.judgmentPort!,
-                {
-                  tool: toolName,
-                  param: item.key,
-                  raw: item.raw,
-                },
-                { site: 'tools-core.auto-repair.boolean', signal },
-              ),
-          );
-          const reading = run.readings.value;
-          if (reading.outcome === 'act' && (reading.choice === 'true' || reading.choice === 'false')) {
-            if (setSafeOwnProp(item.target, item.key, reading.choice === 'true')) {
-              const displayRaw = item.raw.length > 120 ? `${firstChars(item.raw, 120)}...` : item.raw;
-              repairs.push(`Semantically coerced '${item.key}' ('${displayRaw}') -> ${reading.choice}`);
-            }
+          const { readings } = await withCallLimit(port, CALL_LIMIT_MS, options.signal, (signal) => booleanValueBattery.run(
+            port,
+            { tool: toolName, param: item.key, raw: item.raw },
+            { site: 'tools-core.auto-repair.boolean', signal },
+          ));
+          return { item, reading: readings.value };
+        } catch (err) {
+          return { item, problem: `Decision reading failed for boolean param '${item.key}'${whyNoAnswer(err)}` };
+        }
+      });
+      for (const { item, reading, problem } of read) {
+        if (problem) warnings.push(problem);
+        if (reading?.outcome === 'act' && (reading.choice === 'true' || reading.choice === 'false')) {
+          if (setSafeOwnProp(item.target, item.key, reading.choice === 'true')) {
+            const displayRaw = item.raw.length > 120 ? `${firstChars(item.raw, 120)}...` : item.raw;
+            repairs.push(`Semantically coerced '${item.key}' ('${displayRaw}') -> ${reading.choice}`);
           }
-        } catch {
-          warnings.push(`Decision reading failed for boolean param '${item.key}'.`);
         }
       }
     }
@@ -664,28 +660,24 @@ export async function repairToolCall(
       setSafeOwnProp(candidate, targetKey, candidate[spareKey]);
       delete candidate[spareKey];
       try {
-        const run = await withBatteryAbortSignal(
-          options.signal,
-          DEFAULT_TOOLS_BATTERY_TIMEOUT_MS,
-          (signal) =>
-            paramFillBattery.run(
-              options.judgmentPort!,
-              {
-                tool: toolName,
-                original: safeJsonStringifyBounded(rawArgs),
-                repaired: safeJsonStringifyBounded(candidate),
-              },
-              { site: 'tools-core.auto-repair.param-fill', signal },
-            ),
-        );
+        const port = options.judgmentPort;
+        const run = await withCallLimit(port, CALL_LIMIT_MS, options.signal, (signal) => paramFillBattery.run(
+          port,
+          {
+            tool: toolName,
+            original: safeJsonStringifyBounded(rawArgs),
+            repaired: safeJsonStringifyBounded(candidate),
+          },
+          { site: 'tools-core.auto-repair.param-fill', signal },
+        ));
         if (run.readings.preserves_intent.outcome === 'act' && run.readings.preserves_intent.verdict === 'yes') {
           if (setSafeOwnProp(args, targetKey, args[spareKey])) {
             delete args[spareKey];
             repairs.push(`Mapped spare string '${spareKey}' -> required '${targetKey}'`);
           }
         }
-      } catch {
-        warnings.push(`Decision reading failed while mapping '${spareKey}' -> '${targetKey}'.`);
+      } catch (err) {
+        warnings.push(`Decision reading failed while mapping '${spareKey}' -> '${targetKey}'${whyNoAnswer(err)}`);
       }
     }
   }

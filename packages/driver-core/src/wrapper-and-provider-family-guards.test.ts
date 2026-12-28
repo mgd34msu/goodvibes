@@ -17,9 +17,9 @@ describe('driver-core provider family and Claude config path guards', () => {
     expect(inferProviderFamily('openai:gpt-4o:a:b')).toBeUndefined();
 
     expect(() => assertDriverModelCompatible('codex', 'openai:anthropic.claude-3-5-sonnet-20241022-v2:0')).toThrow(
-      /Refused to route/,
+      /can't use the model/,
     );
-    expect(() => assertDriverModelCompatible('codex', 'openai:openrouter:qwen-72b')).toThrow(/Refused to route/);
+    expect(() => assertDriverModelCompatible('codex', 'openai:openrouter:qwen-72b')).toThrow(/can't use the model/);
 
     // Legitimate vendor:model and vendor:model:tag still resolve cleanly
     expect(inferProviderFamily('openai:gpt-4o')).toBe('openai');

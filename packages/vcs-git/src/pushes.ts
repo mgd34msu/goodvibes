@@ -1,7 +1,7 @@
-import { existsSync, readFileSync, realpathSync, statSync, type Dirent } from 'node:fs';
+import { existsSync, readFileSync, statSync, type Dirent } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { folderOfGitFolder, isGitDir } from '@goodvibes/sandbox';
+import { folderOfGitFolder, isGitDir, realPath } from '@goodvibes/sandbox';
 import { listAllGit, nameText, textName } from './file-names.ts';
 import type { VcsContainmentOptions } from './index.ts';
 import { gitDirsBelow } from './submodules.ts';
@@ -126,7 +126,7 @@ async function readNotes(commonDir: string, findFolder: () => string | null, sin
     readRules(folder, c),
   ]);
   const second = Math.floor(since / 1000);
-  const place = realpathSync(commonDir);
+  const place = realPath(commonDir);
   return lines.flatMap((line) => {
     const [, ref, at, commit] = /^(refs\/remotes\/.+)@\{(\d+)\} (\w+) update by push$/.exec(line) ?? [];
     if (!ref || Number(at) < second) return [];

@@ -37,7 +37,8 @@ import { NOT_LOADED, noticeLine, putNarrowNotice } from './notice.ts';
 // ---------------------------------------------------------------------------
 
 export interface ContextMessageSummary {
-  readonly role: 'system' | 'user' | 'assistant' | 'tool';
+  /** `note`: a program began the turn by itself. */
+  readonly role: 'system' | 'user' | 'assistant' | 'tool' | 'note';
   readonly label: string;
   readonly tokens: number;
 }

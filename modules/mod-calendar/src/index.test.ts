@@ -512,7 +512,7 @@ describe('mod-calendar', () => {
       const syncPromise = disposeStore.syncGoogleCalendar('primary');
       await fetchStarted;
       disposeStore.dispose();
-      await expect(syncPromise).rejects.toThrow(/disposed/i);
+      await expect(syncPromise).rejects.toThrow(/switched off/);
       expect(sawAbortedSignal).toBe(true);
       expect(db.query<{ id: string }, []>("SELECT id FROM mod_calendar_events WHERE title = 'Post Dispose Event'").get()).toBeNull();
 

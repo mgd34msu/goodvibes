@@ -209,29 +209,27 @@ export class JsonReader {
 
   /** What `JSON.parse` gives for all of it. */
   end(): unknown {
-    const json = this.rest();
-    const whole = this.filled(JSON.parse(json), this.texts.map((parts) => parts.join('')));
-    return whole ? whole.value : JSON.parse(this.withoutMarks(json));
+    const json = this.rest().join('');
+    const root = { value: JSON.parse(json) as unknown };
+    const marked = this.marked(root);
+    if (!marked) return JSON.parse(this.withoutMarks(json));
+    for (const { holder, key, pieces } of marked) holder[key] = pieces.join('');
+    return root.value;
   }
 
-  /** The same, for a rest that is long too: `read` reads it in steps, and `pause` lets everything else go on. */
-  async endInSteps(read: (json: string) => Promise<unknown>, pause: () => Promise<void>): Promise<unknown> {
-    const json = this.rest();
-    const rest = await read(json);
-    // A text of many megabytes takes some milliseconds to put together, and as many again when it is first looked into
-    const texts: string[] = [];
-    for (const parts of this.texts) {
-      await pause();
-      texts.push(parts.join(''));
-    }
-    if (texts.length > 0) await pause();
-    const whole = this.filled(rest, texts);
-    return whole ? whole.value : read(this.withoutMarks(json));
+  /** The same, for a rest that is long too: `read` reads it in steps, and `join` puts texts of any size together without holding up the rest. */
+  async endInSteps(read: (json: string) => Promise<unknown>, join: (pieces: readonly string[]) => Promise<string>): Promise<unknown> {
+    const json = await join(this.rest());
+    const root = { value: await read(json) };
+    const marked = this.marked(root);
+    if (!marked) return read(this.withoutMarks(json));
+    for (const { holder, key, pieces } of marked) holder[key] = await join(pieces);
+    return root.value;
   }
 
   /** All of it, with a mark in the place of each text that is read already. */
-  private rest(): string {
-    return this.parts.join('') + this.cutOff;
+  private rest(): readonly string[] {
+    return [...this.parts, this.cutOff];
   }
 
   /** The JSON as it came. */
@@ -239,36 +237,42 @@ export class JsonReader {
     return this.texts.reduce((all, parts, i) => all.replace(`${this.mark}${i};`, () => JSON.stringify(parts.join('')).slice(1, -1)), json);
   }
 
-  /** What was read of the rest, with the long texts in their places. Undefined when one of them is a name instead of a value. */
-  private filled(rest: unknown, texts: readonly string[]): { readonly value: unknown } | undefined {
-    if (texts.length === 0) return { value: rest };
-    let left = texts.length;
-    const withTexts = (value: string): string => {
-      let at = value.indexOf(this.mark);
-      if (at < 0) return value;
-      let whole = '';
+  /** Where in what was read of the rest the long texts belong, and what each consists of. Undefined when one of them is a name instead of a value. */
+  private marked(root: Record<string, unknown>): readonly MarkedText[] | undefined {
+    const found: MarkedText[] = [];
+    let left = this.texts.length;
+    const piecesOf = (value: string): string[] => {
+      const pieces: string[] = [];
       let from = 0;
-      for (; at >= 0; at = value.indexOf(this.mark, from)) {
+      for (let at = value.indexOf(this.mark); at >= 0; at = value.indexOf(this.mark, from)) {
         const end = value.indexOf(';', at);
-        whole += value.slice(from, at) + texts[Number(value.slice(at + this.mark.length, end))]!;
+        pieces.push(value.slice(from, at));
+        for (const piece of this.texts[Number(value.slice(at + this.mark.length, end))]!) pieces.push(piece);
         from = end + 1;
         left -= 1;
       }
-      return whole + value.slice(from);
+      if (from > 0) pieces.push(value.slice(from));
+      return pieces;
     };
-    const fill = (value: unknown): unknown => {
-      if (typeof value === 'string') return withTexts(value);
-      if (!value || typeof value !== 'object') return value;
-      const holder = value as Record<string, unknown>;
+    const look = (holder: Record<string, unknown>): void => {
       for (const key of Object.keys(holder)) {
-        if (left === 0) break;
-        const part = holder[key];
-        const filled = fill(part);
-        if (filled !== part) holder[key] = filled;
+        if (left === 0) return;
+        const value = holder[key];
+        if (typeof value === 'string') {
+          const pieces = piecesOf(value);
+          if (pieces.length > 0) found.push({ holder, key, pieces });
+        } else if (value && typeof value === 'object') {
+          look(value as Record<string, unknown>);
+        }
       }
-      return value;
     };
-    const value = fill(rest);
-    return left === 0 ? { value } : undefined;
+    look(root);
+    return left === 0 ? found : undefined;
   }
+}
+
+interface MarkedText {
+  readonly holder: Record<string, unknown>;
+  readonly key: string;
+  readonly pieces: readonly string[];
 }

@@ -1,6 +1,7 @@
-import { readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { uptime } from 'node:os';
 import { runBackendSyncProbe } from './backends.ts';
+import { realPath } from './paths.ts';
 
 /** Like `Thu Dec 24 13:48:02 2026`. */
 function startOnMac(pid: number): string | null {
@@ -59,7 +60,7 @@ function openersOnMac(path: string): number[] {
 /** Another process that holds a file nobody opens but to lock it. Undefined when that can't be told. */
 export function lockHolder(path: string): number | undefined {
   try {
-    const real = realpathSync(path);
+    const real = realPath(path);
     return (process.platform === 'darwin' ? openersOnMac(real) : lockersOnLinux(real)).find((pid) => pid !== process.pid);
   } catch {
     return undefined;

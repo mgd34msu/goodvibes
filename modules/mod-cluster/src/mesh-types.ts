@@ -260,6 +260,8 @@ export interface LeadRules {
 /** Why a machine is no longer in a group that it left itself. */
 export const LEFT_REASON = 'left';
 
+export const SWITCHED_OFF = 'The cluster was switched off meanwhile, or GoodVibes stopped.';
+
 /** What tells the other machines of a group that this one has left it. */
 export interface Goodbye {
   readonly groupId: string;

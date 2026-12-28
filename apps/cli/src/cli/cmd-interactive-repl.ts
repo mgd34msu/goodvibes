@@ -3,9 +3,12 @@ import { createInterface, emitKeypressEvents } from 'node:readline';
 import {
   approvalChoices,
   approvedText,
+  heldLevelText,
   isUnknownMethod,
   limitedLine,
+  modeOfChat,
   nameOfProgram,
+  ofThisChat,
   programInList,
   replyToStop,
   scopeText,
@@ -16,6 +19,7 @@ import {
   unofferedApprovalText,
   whyNotDone,
   type GoodVibesClient,
+  type LevelPicked,
 } from '@goodvibes/client-runtime';
 import { agentsNow, runningAgents } from '@goodvibes/client-runtime/agents-at-work';
 import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
@@ -162,6 +166,9 @@ export interface PendingLineScopeConfirm {
   readonly armedAt: number;
   readonly expiresAt: number;
 }
+
+/** The answer of `autonomy.set`. */
+type LevelSet = LevelPicked & { readonly level?: AutonomyLevel; readonly permissionMode?: PermissionMode };
 
 export interface InteractiveMutableState {
   /** The project and the folder in it that the window works in. */
@@ -325,7 +332,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     (isError ? errOut : out)(shown);
   };
 
+  const chatInUse = () => activeClient.getState().sessions.find(({ id }) => id === state.activeSessionId);
   const getInlineAutonomyLevel = (): AutonomyLevel => {
+    const own = chatInUse()?.autonomyLevel;
+    if (own) return own;
     const st = activeClient.getState();
     const effectiveMode = state.activeModeOverride ?? st.permissionMode;
     if (state.activeAutonomyLevel && autonomyLevelToPermissionMode(state.activeAutonomyLevel) === effectiveMode) {
@@ -335,6 +345,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       return permissionModeToAutonomyLevel(state.activeModeOverride);
     }
     return st.autonomyLevel ?? permissionModeToAutonomyLevel(effectiveMode);
+  };
+  /** What the service has set for the chat shows here at once. */
+  const takeLevel = (level: AutonomyLevel, mode: PermissionMode): void => {
+    if (state.activeModeOverride !== undefined) state.activeModeOverride = mode;
+    state.activeAutonomyLevel = level;
   };
 
   const printStatus = (): void => {
@@ -346,7 +361,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         {
           driverId: s.driverId,
           model: s.model,
-          permissionMode: state.activeModeOverride ?? st.permissionMode,
+          permissionMode: modeOfChat({ permissionMode: state.activeModeOverride ?? st.permissionMode }, chatInUse()),
           autonomyLevel: getInlineAutonomyLevel(),
           themeId: state.themeId,
           gitBranch: s.branchName,
@@ -1335,7 +1350,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeInline('Read a setting with /settings get <key> and change it with /settings set <key> <value>. Without --inline there is a screen for them.\n');
       } else if (kind === 'autonomy') {
         try {
-          const res = await activeClient.call<{ level: string; spec: { label: string; description: string } }>('autonomy.get', {});
+          const res = await activeClient.call<{ level: string; spec: { label: string; description: string } }>('autonomy.get', { sessionId: state.activeSessionId });
           writeInline(`Autonomy: ${res.spec.label}. ${res.spec.description}\n`);
         } catch (err) {
           writeInline(failedLine('The autonomy level could not be read', err));
@@ -1476,45 +1491,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       },
       getTheme: () => getEffectiveTheme(),
       setTheme: (nextTheme) => { state.themeId = nextTheme; },
-      onModeChanged: async (nextMode) => {
-        const mappedAutonomy = permissionModeToAutonomyLevel(nextMode);
-        const prevMode = state.activeModeOverride;
-        const prevAutonomy = state.activeAutonomyLevel;
-        if (prevMode !== undefined) {
-          try {
-            await activeClient.call('session.setOverrides', {
-              sessionId: state.activeSessionId,
-              permissionMode: nextMode,
-              autonomyLevel: mappedAutonomy,
-            });
-            state.activeModeOverride = nextMode;
-          } catch (err) {
-            state.activeModeOverride = prevMode;
-            state.activeAutonomyLevel = prevAutonomy;
-            throw err;
-          }
-        }
-        state.activeAutonomyLevel = mappedAutonomy;
-      },
-      onAutonomyChanged: async (nextLvl, nextMode) => {
-        const prevMode = state.activeModeOverride;
-        const prevAutonomy = state.activeAutonomyLevel;
-        if (prevMode !== undefined) {
-          try {
-            await activeClient.call('session.setOverrides', {
-              sessionId: state.activeSessionId,
-              permissionMode: nextMode,
-              autonomyLevel: nextLvl,
-            });
-            state.activeModeOverride = nextMode;
-          } catch (err) {
-            state.activeModeOverride = prevMode;
-            state.activeAutonomyLevel = prevAutonomy;
-            throw err;
-          }
-        }
-        state.activeAutonomyLevel = nextLvl;
-      },
+      onModeChanged: (nextMode) => takeLevel(permissionModeToAutonomyLevel(nextMode), nextMode),
+      onAutonomyChanged: takeLevel,
       openPalette: openCommandPaletteModal,
       openWorkspaceModal: openInlineWorkspaceSummary,
       lines: lineTerminal,
@@ -1672,21 +1650,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             const prevAutonomy = state.activeAutonomyLevel;
             const prevMode = state.activeModeOverride;
             try {
-              const res = await activeClient.call<{ level?: AutonomyLevel; permissionMode?: PermissionMode } | null>('autonomy.set', { level: nextLvl });
+              const res = await activeClient.call<LevelSet | null>('autonomy.set', { level: nextLvl, sessionId: state.activeSessionId });
               const appliedLvl = res?.level ?? nextLvl;
-              const appliedMode = res?.permissionMode ?? autonomyLevelToPermissionMode(appliedLvl);
-              if (state.activeModeOverride !== undefined) {
-                await activeClient.call('session.setOverrides', {
-                  sessionId: state.activeSessionId,
-                  permissionMode: appliedMode,
-                  autonomyLevel: appliedLvl,
-                });
-                state.activeModeOverride = appliedMode;
-              }
-              state.activeAutonomyLevel = appliedLvl;
+              takeLevel(appliedLvl, res?.permissionMode ?? autonomyLevelToPermissionMode(appliedLvl));
               printStatus();
-              const clampedNote = appliedLvl !== nextLvl ? ` The rules of your organization don't allow ${getAutonomyLevelSpec(nextLvl).label}.` : '';
-              writeInline(`Autonomy: ${getAutonomyLevelSpec(appliedLvl).label}.${clampedNote}\n`);
+              const clampedNote = appliedLvl !== nextLvl ? `. The rules of your organization don't allow ${getAutonomyLevelSpec(nextLvl).label}` : '';
+              writeInline(`${ofThisChat('Autonomy', res)}: ${getAutonomyLevelSpec(appliedLvl).label}${clampedNote}${heldLevelText(appliedLvl, res)}.\n`);
             } catch (err) {
               state.activeAutonomyLevel = prevAutonomy;
               state.activeModeOverride = prevMode;
@@ -1764,21 +1733,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             const prevAutonomy = state.activeAutonomyLevel;
             const prevMode = state.activeModeOverride;
             try {
-              const modeRes = await activeClient.call<{ mode?: PermissionMode } | null>('permissions.setMode', { mode: nextMode });
+              const modeRes = await activeClient.call<LevelPicked & { mode?: PermissionMode } | null>('permissions.setMode', { mode: nextMode, sessionId: state.activeSessionId });
               const appliedMode = modeRes?.mode ?? nextMode;
               const appliedAutonomy = permissionModeToAutonomyLevel(appliedMode);
-              if (state.activeModeOverride !== undefined) {
-                await activeClient.call('session.setOverrides', {
-                  sessionId: state.activeSessionId,
-                  permissionMode: appliedMode,
-                  autonomyLevel: appliedAutonomy,
-                });
-                state.activeModeOverride = appliedMode;
-              }
-              state.activeAutonomyLevel = appliedAutonomy;
+              takeLevel(appliedAutonomy, appliedMode);
               printStatus();
               const clampedNote = appliedMode !== nextMode ? `. The rules of your organization don't allow ${nextMode}` : '';
-              writeInline(`Permission mode: ${appliedMode}${clampedNote}.\n`);
+              writeInline(`${ofThisChat('Permission mode', modeRes)}: ${appliedMode}${clampedNote}${heldLevelText(appliedAutonomy, modeRes)}.\n`);
             } catch (err) {
               state.activeAutonomyLevel = prevAutonomy;
               state.activeModeOverride = prevMode;
@@ -1982,21 +1943,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       pendingYoloConfirmUntil = 0;
       const prevAutonomy = state.activeAutonomyLevel;
       const prevMode = state.activeModeOverride;
-      void activeClient.call<{ level?: AutonomyLevel; permissionMode?: PermissionMode } | null>('autonomy.set', { level: nextLevel })
-        .then(async (res) => {
+      void activeClient.call<LevelSet | null>('autonomy.set', { level: nextLevel, sessionId: state.activeSessionId })
+        .then((res) => {
           const appliedLevel = res?.level ?? nextLevel;
-          const appliedMode = res?.permissionMode ?? autonomyLevelToPermissionMode(appliedLevel);
-          if (state.activeModeOverride !== undefined) {
-            await activeClient.call('session.setOverrides', {
-              sessionId: state.activeSessionId,
-              permissionMode: appliedMode,
-              autonomyLevel: appliedLevel,
-            });
-            state.activeModeOverride = appliedMode;
-          }
-          state.activeAutonomyLevel = appliedLevel;
-          const clampedNote = appliedLevel !== nextLevel ? ` The rules of your organization don't allow ${getAutonomyLevelSpec(nextLevel).label}.` : '';
-          writeInline(`\nAutonomy: ${getAutonomyLevelSpec(appliedLevel).label}.${clampedNote}\n`);
+          takeLevel(appliedLevel, res?.permissionMode ?? autonomyLevelToPermissionMode(appliedLevel));
+          const clampedNote = appliedLevel !== nextLevel ? `. The rules of your organization don't allow ${getAutonomyLevelSpec(nextLevel).label}` : '';
+          writeInline(`\n${ofThisChat('Autonomy', res)}: ${getAutonomyLevelSpec(appliedLevel).label}${clampedNote}${heldLevelText(appliedLevel, res)}.\n`);
         })
         .catch((err) => {
           state.activeAutonomyLevel = prevAutonomy;

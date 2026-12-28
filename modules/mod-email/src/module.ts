@@ -20,7 +20,7 @@ import {
   type EmailTransportOptions,
 } from './headers-and-attachments.ts';
 import { MailEndUnknownError } from './mail-handover.ts';
-import { EmailService } from './service.ts';
+import { EmailService, SWITCHED_OFF } from './service.ts';
 
 /** So much of a mail goes into one answer. The middle of a longer answer is left out of what a model gets. */
 const MAIL_PIECE_CHARS = 192 * 1024;
@@ -64,7 +64,7 @@ export function createEmailModule(
   let stopListening: (() => void) | undefined;
   let disposed = true;
   const getService = (): EmailService => {
-    if (disposed) throw new Error('mod-email module has been disposed');
+    if (disposed) throw new Error(SWITCHED_OFF);
     if (!service) service = new EmailService(db, exposure, sender, transport);
     return service;
   };

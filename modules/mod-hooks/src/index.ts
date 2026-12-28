@@ -54,7 +54,9 @@ export type HookRunnerKind = 'pattern' | 'command' | 'http' | 'prompt';
 /** The longest a timer can wait, more than 24 days. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
-const HTTP_TIMED_OUT = 'HTTP hook request timed out';
+const SWITCHED_OFF = 'The hooks were switched off meanwhile, or GoodVibes stopped.';
+const STOPPED_BEFORE = 'The reply was stopped, or the hooks were switched off, before this hook began.';
+const HTTP_TIMED_OUT ='HTTP hook request timed out';
 
 const timeoutMsOf = (seconds: number): number => Math.min(MAX_TIMER_MS, Math.ceil(seconds * 1_000));
 
@@ -708,7 +710,7 @@ export class HookChainEngine {
 
   dispose(): void {
     if (!this.disposeController.signal.aborted) {
-      this.disposeController.abort(new Error('HookChainEngine disposed'));
+      this.disposeController.abort(new Error(SWITCHED_OFF));
     }
   }
 
@@ -736,7 +738,7 @@ export class HookChainEngine {
     });
     const onDispose = (): void => {
       if (!controller.signal.aborted) {
-        controller.abort(this.disposeController.signal.reason ?? new Error('HookChainEngine disposed'));
+        controller.abort(this.disposeController.signal.reason ?? new Error(SWITCHED_OFF));
       }
     };
     const onCallerAbort = (): void => {
@@ -844,10 +846,10 @@ export class HookChainEngine {
 
       if (this.disposeController.signal.aborted) {
         if (rule.asyncBackground && !stage.startsWith('pre-')) {
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: 0, detail: 'Hook skipped (disposed)' });
+          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: 0, detail: SWITCHED_OFF });
           continue;
         }
-        const reason = 'Hook dispatch cancelled: HookChainEngine disposed (fail-closed)';
+        const reason = SWITCHED_OFF;
         this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: reason });
         return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
       }
@@ -913,7 +915,7 @@ export class HookChainEngine {
         );
         if (rule.asyncBackground && !stage.startsWith('pre-')) {
           if (this.disposeController.signal.aborted || context?.signal?.aborted) {
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: 0, detail: 'Hook command skipped (cancelled/disposed)' });
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: 0, detail: STOPPED_BEFORE });
             continue;
           }
           const { signal: bgSignal, cleanup: bgCleanup } = this.beginRun(rule, call);
@@ -925,7 +927,7 @@ export class HookChainEngine {
         }
         if (this.disposeController.signal.aborted || context?.signal?.aborted) {
           const reason = this.disposeController.signal.aborted
-            ? 'Hook command cancelled: HookChainEngine disposed (fail-closed)'
+            ? SWITCHED_OFF
             : 'Hook command cancelled (fail-closed)';
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
@@ -949,7 +951,7 @@ export class HookChainEngine {
         const dur = Date.now() - t0;
         if (res.aborted || cmdSignal.aborted) {
           const reason = this.disposeController.signal.aborted
-            ? 'Hook command cancelled: HookChainEngine disposed (fail-closed)'
+            ? SWITCHED_OFF
             : cmdSignal.reason instanceof HookStoppedError
               ? cmdSignal.reason.message
               : 'Hook command cancelled (fail-closed)';
@@ -1019,11 +1021,11 @@ export class HookChainEngine {
         const isBackgroundHttp = Boolean(rule.asyncBackground && !stage.startsWith('pre-'));
         if (this.disposeController.signal.aborted || context?.signal?.aborted) {
           if (isBackgroundHttp) {
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: 0, detail: 'HTTP hook skipped (cancelled/disposed)' });
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: 0, detail: STOPPED_BEFORE });
             continue;
           }
           const reason = this.disposeController.signal.aborted
-            ? 'HTTP hook cancelled: HookChainEngine disposed (fail-closed)'
+            ? SWITCHED_OFF
             : 'HTTP hook cancelled (fail-closed)';
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
@@ -1130,7 +1132,7 @@ export class HookChainEngine {
           if (this.disposeController.signal.aborted || context?.signal?.aborted) {
             const dur = Date.now() - t0;
             const reason = this.disposeController.signal.aborted
-              ? 'HTTP hook cancelled: HookChainEngine disposed (fail-closed)'
+              ? SWITCHED_OFF
               : 'HTTP hook cancelled (fail-closed)';
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
@@ -1157,7 +1159,7 @@ export class HookChainEngine {
           if (this.disposeController.signal.aborted || context?.signal?.aborted) {
             await resp.body?.cancel().catch(() => {});
             const reason = this.disposeController.signal.aborted
-              ? 'HTTP hook cancelled: HookChainEngine disposed (fail-closed)'
+              ? SWITCHED_OFF
               : 'HTTP hook cancelled (fail-closed)';
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
@@ -1191,7 +1193,7 @@ export class HookChainEngine {
             const validated = validateRichHookPayload(parsed, 'HTTP hook');
             if (this.disposeController.signal.aborted || context?.signal?.aborted) {
               const reason = this.disposeController.signal.aborted
-                ? 'HTTP hook cancelled: HookChainEngine disposed (fail-closed)'
+                ? SWITCHED_OFF
                 : 'HTTP hook cancelled (fail-closed)';
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
               return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
@@ -1240,7 +1242,7 @@ export class HookChainEngine {
       if (rule.runner === 'prompt') {
         if (this.disposeController.signal.aborted || context?.signal?.aborted) {
           const reason = this.disposeController.signal.aborted
-            ? 'Prompt hook cancelled: HookChainEngine disposed (fail-closed)'
+            ? SWITCHED_OFF
             : 'Prompt hook cancelled (fail-closed)';
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
@@ -1279,7 +1281,7 @@ export class HookChainEngine {
           const dur = Date.now() - t0;
           if (this.disposeController.signal.aborted || context?.signal?.aborted) {
             const reason = this.disposeController.signal.aborted
-              ? 'Prompt hook cancelled: HookChainEngine disposed (fail-closed)'
+              ? SWITCHED_OFF
               : 'Prompt hook cancelled (fail-closed)';
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
@@ -1311,7 +1313,7 @@ export class HookChainEngine {
           const dur = Date.now() - t0;
           if (this.disposeController.signal.aborted || context?.signal?.aborted) {
             const reason = this.disposeController.signal.aborted
-              ? 'Prompt hook cancelled: HookChainEngine disposed (fail-closed)'
+              ? SWITCHED_OFF
               : 'Prompt hook cancelled (fail-closed)';
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };

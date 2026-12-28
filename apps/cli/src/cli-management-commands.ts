@@ -44,13 +44,11 @@ import {
   programVersionLine,
   providerStandingLine,
   readListPage,
-  type AutonomyLevel,
   type ListedKeys,
   type PermissionMode,
   type ProgramModels,
   type ProgramSetup,
   type ProviderStanding,
-  type ReasoningEffort,
   type RiskClass,
   type SessionRecord,
   type ShellSnapshot,
@@ -74,6 +72,7 @@ import { createStdioLineReader } from './cli-mcp-commands.ts';
 import { acpAgentLines, shownAcpAgents, type AcpAgentsAnswer } from './list-lines.ts';
 import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import { loadPrograms } from './program-models.ts';
+import { setForRun, takeBackFromRun, type RunOverrides } from './run-overrides.ts';
 import { inStartFolder, projectToStartIn } from './session-folder.ts';
 import { confirmDestructiveCliAction, deleteStoredKey, ensureModuleRpc, storeKeyCommand } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -1159,13 +1158,7 @@ export async function handleAcpCommand(input: {
   console.log = (...a: unknown[]) => console.error(...a);
   console.info = (...a: unknown[]) => console.error(...a);
   console.debug = (...a: unknown[]) => console.error(...a);
-  type AcpOverrideSnapshot = {
-    readonly permissionMode?: PermissionMode | undefined;
-    readonly autonomyLevel?: AutonomyLevel | undefined;
-    readonly reasoningEffort?: ReasoningEffort | undefined;
-    readonly systemPrompt?: string | undefined;
-  };
-  const loadedSessionOverridesToRestore = new Map<string, AcpOverrideSnapshot | null>();
+  const loadedSessionOverridesToRestore = new Map<string, RunOverrides>();
   try {
   const acpParty = acpConnectionParty(process.env);
   const requestedMode: PermissionMode | undefined =
@@ -1220,19 +1213,13 @@ export async function handleAcpCommand(input: {
             turnInputParty: acpParty,
           });
         } else if (hasOwnerCliOverrides) {
-          const ovRes = await client!.call<{
-            ok: boolean;
-            previous?: AcpOverrideSnapshot | null;
-          }>('session.setOverrides', {
-            sessionId: sid,
+          const forRun = await setForRun(client!, sid, {
             ...(parsed.mode ? { permissionMode: parsed.mode } : {}),
             ...(parsed.autonomy ? { autonomyLevel: parsed.autonomy } : {}),
             ...(parsed.effort ? { reasoningEffort: parsed.effort } : {}),
             ...(parsed.systemPrompt ? { systemPrompt: parsed.systemPrompt } : {}),
           });
-          if (!loadedSessionOverridesToRestore.has(sid)) {
-            loadedSessionOverridesToRestore.set(sid, ovRes.previous ?? null);
-          }
+          if (!loadedSessionOverridesToRestore.has(sid)) loadedSessionOverridesToRestore.set(sid, forRun);
         }
         return true;
       },
@@ -1303,20 +1290,7 @@ export async function handleAcpCommand(input: {
   return 0;
   } finally {
     if (loadedSessionOverridesToRestore.size > 0 && client.getState().connection === 'connected') {
-      for (const [sid, prev] of loadedSessionOverridesToRestore) {
-        if (prev) {
-          await client.call('session.setOverrides', {
-            sessionId: sid,
-            replace: true,
-            ...(prev.permissionMode ? { permissionMode: prev.permissionMode } : {}),
-            ...(prev.autonomyLevel ? { autonomyLevel: prev.autonomyLevel } : {}),
-            ...(prev.reasoningEffort ? { reasoningEffort: prev.reasoningEffort } : {}),
-            ...(prev.systemPrompt ? { systemPrompt: prev.systemPrompt } : {}),
-          }).catch(() => {});
-        } else {
-          await client.call('session.setOverrides', { sessionId: sid, clear: true }).catch(() => {});
-        }
-      }
+      for (const forRun of loadedSessionOverridesToRestore.values()) await takeBackFromRun(client, forRun).catch(() => {});
     }
     console.log = origLog;
     console.info = origInfo;

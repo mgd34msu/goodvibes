@@ -299,6 +299,7 @@ export interface BeginContinuationResult {
   readonly repairPrompt?: string | undefined;
 }
 
+const SWITCHED_OFF = 'CI Watch was switched off meanwhile, or GoodVibes stopped.';
 const PASSING_CONCLUSIONS = new Set(['success', 'skipped', 'neutral']);
 const FAILING_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'startup_failure', 'action_required', 'stale']);
 const DEFAULT_MAX_REPAIRS = 3;
@@ -912,7 +913,7 @@ export class CiWatchService {
 
   add(owner: string, repo: string, ref: string, opts?: AddCiWatchOptions): CiWatchTarget {
     if (this.disposed) {
-      throw new Error('CiWatchService is disposed');
+      throw new Error(SWITCHED_OFF);
     }
     const forge: CiForgeKind = parseForgeKind(opts?.forge);
     const safeOwner = validateRepoSlug(owner, 'owner', forge === 'gitlab');
@@ -972,7 +973,7 @@ export class CiWatchService {
   /** Watches the branch that was pushed from this folder. One that is watched already waits for its checks again. */
   async autoMint(detected: DetectedCiPush, cwd: string, opts?: AutoMintOptions): Promise<AutoMintResult> {
     if (this.disposed) {
-      return { minted: false, reason: 'CiWatchService is disposed' };
+      return { minted: false, reason: SWITCHED_OFF };
     }
     const targetForge: CiForgeKind = parseForgeKind(opts?.forge);
     if (!opts?.resolveTarget && targetForge !== 'github') {
@@ -986,7 +987,7 @@ export class CiWatchService {
       ? await opts.resolveTarget(cwd, detected)
       : await resolveGitPushTarget(cwd, detected, opts, this.forgeAddresses());
     if (this.disposed || gen !== this.stateGeneration) {
-      return { minted: false, reason: 'CiWatchService disposed or cleared during push resolution' };
+      return { minted: false, reason: SWITCHED_OFF };
     }
     if (!resolved) {
       return { minted: false, reason: 'Could not resolve GitHub origin remote or branch for push' };
@@ -1343,7 +1344,7 @@ export class CiWatchService {
 
   /** Why no repair may begin for a watch now; undefined when one may. */
   whyNoRepair(watchId: string, expectedPolicyRevision?: string): string | undefined {
-    if (this.disposed) return 'CiWatchService is disposed';
+    if (this.disposed) return SWITCHED_OFF;
     const target = this.targets.get(watchId);
     if (!target) return notWatched(watchId);
     if (target.retiredAt !== undefined) return `CI watch ${target.id} is already retired`;
@@ -1698,7 +1699,7 @@ export class CiWatchService {
     readonly checks: readonly CiCheckRun[];
   } {
     if (this.disposed) {
-      throw new Error('CiWatchService is disposed');
+      throw new Error(SWITCHED_OFF);
     }
     const watches = this.watchesOf(event);
 
@@ -1776,7 +1777,7 @@ export class CiWatchService {
 
   /** Looks at the checks of a watched branch. `mark` is the one it had just before, see `marksOfBranches`. */
   async check(id: string, mark?: string): Promise<CiCheckResult> {
-    if (this.disposed) throw new Error('CiWatchService is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     const existing = this.targets.get(id);
     if (!existing) throw new Error(notWatched(id));
     const gen = this.stateGeneration;
@@ -1817,7 +1818,7 @@ export class CiWatchService {
       this.lookedAt.set(id, Date.now());
     }
     if (this.disposed || gen !== this.stateGeneration) {
-      throw new Error('CiWatchService disposed or cleared during check');
+      throw new Error(SWITCHED_OFF);
     }
     const latest = this.targets.get(id);
     if (!latest) throw new Error(notWatched(id));
@@ -1918,7 +1919,7 @@ export function createCiWatchModule(
       const svc = getService();
       const assertActive = (): CiWatchService => {
         if (disposed || gen !== generation) {
-          throw new Error('CI watch module disposed');
+          throw new Error(SWITCHED_OFF);
         }
         return svc;
       };

@@ -638,7 +638,7 @@ export function populateOptInCatalog(deps: {
     onWatcherChanges: channelBridge.handleWatcherChanges,
     launchContractAttempt: async (req) => {
       if (live.daemonStopped || sink.isClosed()) {
-        throw new Error('Daemon shutting down');
+        throw new Error('GoodVibes is stopping.');
       }
       const spawned = await turnPipeline.spawnDelegatedSession({
         ...req,

@@ -76,8 +76,8 @@ export class TranscriptProjection {
       seen.add(at.id);
     }
     // The branch can start from messages that were stored before sessions had any.
-    for (const message of newestMessagesInDb(this.db, sessionId)) if (message.role === 'assistant') return message.id;
-    return undefined;
+    const [reply] = newestMessagesInDb(this.db, sessionId, ({ role }) => role === 'assistant');
+    return reply?.id;
   }
 
   /** The reply that lists a workflow run, which can go on after it, or after its session went to another branch. */

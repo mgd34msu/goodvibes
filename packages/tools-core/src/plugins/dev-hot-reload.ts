@@ -1,7 +1,7 @@
-import { lstatSync, readdirSync, watch, type FSWatcher } from 'node:fs';
+import { lstatSync, readdirSync, type FSWatcher } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
-import { doInSteps, escapesRelative } from '@goodvibes/sandbox';
+import { doInSteps, escapesRelative, watchFolder } from '@goodvibes/sandbox';
 import { listInstalledBundles, type InstalledBundleReceipt } from './bundles.ts';
 import { resolveConfinedInstallDir } from './confinement.ts';
 import { PluginTrustStore, snapshotInSteps } from './trust.ts';
@@ -136,13 +136,12 @@ export class DevPluginHotReloadWatcher {
     };
 
     try {
-      const w = watch(installDir, { recursive: true }, (_eventType, filename) => {
+      const w = watchFolder(installDir, { recursive: true }, (_eventType, filename) => {
         handleFsEvent(installDir, filename);
       });
       w.on('error', () => {
         // Ignore transient watch errors instead of crashing daemon
       });
-      unrefTimer(w);
       watchers.push(w);
     } catch {
       // Fallback for platforms/filesystems without recursive fs.watch: watch top-level & non-symlink subdirs
@@ -171,11 +170,10 @@ export class DevPluginHotReloadWatcher {
       collectSubdirs(installDir, 0);
       for (const dir of dirsToWatch) {
         try {
-          const w = watch(dir, (_eventType, filename) => {
+          const w = watchFolder(dir, {}, (_eventType, filename) => {
             handleFsEvent(dir, filename);
           });
           w.on('error', () => {});
-          unrefTimer(w);
           watchers.push(w);
         } catch {
           continue;

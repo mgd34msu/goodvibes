@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   askedElsewhereLine,
@@ -9,6 +9,7 @@ import {
   isOfService,
   isStopping,
   keptOfDeleted,
+  modeOfChat,
   PluginRows,
   replyToStop,
   stopWaitingLabel,
@@ -53,6 +54,7 @@ import {
   type SessionNote,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { realPath } from '@goodvibes/sandbox';
 import {
   loadSavedHostProfiles,
   type CliHostsListResult,
@@ -909,7 +911,8 @@ export interface TuiSessionActions {
   readonly refreshOpenModelList?: (() => Promise<void>) | undefined;
   readonly openShortcutsModal: () => void;
   readonly openApprovalDetailModal: (approval: ApprovalRecord) => void;
-  readonly applyAutonomyLevel: (nextLvl: AutonomyLevel) => Promise<void>;
+  /** Sets the level picked in the open chat, or with `isGeneral` the one of all chats without one of their own. */
+  readonly applyAutonomyLevel: (nextLvl: AutonomyLevel, isGeneral?: boolean) => Promise<void>;
   readonly triggerModelWorkspaceRefresh: (wm: Extract<ActiveWorkspaceModal, { kind: 'model' }>, force: boolean) => void;
   readonly loadProvidersForModal: () => Promise<ProviderModalEntry[]>;
   readonly startSubscriptionAuthFlow: (wm: Extract<ActiveWorkspaceModal, { kind: 'providers' }>, subProvider: SubscriptionAuthKind) => void;
@@ -987,7 +990,7 @@ export function readSafeSavedBookmarkFile(savedDir: string, savedPath: string): 
   if (!relFromDeclared || relFromDeclared.startsWith('..') || isAbsolute(relFromDeclared)) {
     throw new Error('Bookmark path escapes saved-blocks directory');
   }
-  const dirReal = realpathSync(declaredDir);
+  const dirReal = realPath(declaredDir);
   const segments = relFromDeclared.split(sep).filter(Boolean);
   let cur = dirReal;
   for (const seg of segments) {
@@ -1004,7 +1007,7 @@ export function readSafeSavedBookmarkFile(savedDir: string, savedPath: string): 
   if (!finalStat.isFile()) {
     throw new Error('Bookmark path must be a regular file');
   }
-  const targetReal = realpathSync(cur);
+  const targetReal = realPath(cur);
   const relReal = relative(dirReal, targetReal);
   if (!relReal || relReal.startsWith('..') || isAbsolute(relReal)) {
     throw new Error('Bookmark realpath escapes saved-blocks directory');
@@ -1382,7 +1385,21 @@ export function offeredNextMessage(s: TuiSessionState): NextMessageSuggestion | 
   return suggestion?.messageId === s.dismissedSuggestion ? undefined : suggestion;
 }
 
+/** Whether the open chat has a level of its own, as the service has it or as this terminal was started for it. */
+export const hasOwnLevel = (s: TuiSessionState): boolean => getActiveSession(s).autonomyLevel !== undefined || s.activeModeOverride !== undefined;
+
+/** The level of all chats without one of their own, which the settings show and change. */
+export const getGeneralAutonomyLevel = (s: TuiSessionState): AutonomyLevel =>
+  (hasOwnLevel(s) ? s.client.getState().autonomyLevel : getCurrentAutonomyLevel(s));
+
+export function getCurrentPermissionMode(s: TuiSessionState): PermissionMode {
+  return modeOfChat({ permissionMode: s.activeModeOverride ?? s.client.getState().permissionMode }, getActiveSession(s));
+}
+
+/** The level the open chat runs at. */
 export function getCurrentAutonomyLevel(s: TuiSessionState): AutonomyLevel {
+  const own = getActiveSession(s).autonomyLevel;
+  if (own) return own;
   const st = s.client.getState();
   const effectiveMode = s.activeModeOverride ?? st.permissionMode;
   if (s.explicitAutonomyOverride && autonomyLevelToPermissionMode(s.explicitAutonomyOverride) === effectiveMode) {
@@ -2127,7 +2144,7 @@ function waitRows(s: TuiSessionState, { theme, cols }: TurnTreePaintContext): re
   const wait = openWait(s);
   if (!wait) return [];
   const rowsOf = offeredRows({ replyId: wait.suspensionId, reason: waitText(wait) }, { theme, isPlain: s.deps.noColor, cols });
-  return [...rowsOf('Go on now', 'go-on'), ...rowsOf(howToChoose(1, keyOfAction(s.keybindings, 'work-tree.focus', 'Alt+Up')))];
+  return [...rowsOf('Go on now', 'go-on'), ...rowsOf(howToChoose(1, keyOfAction(s.keybindings, 'work-tree.focus', `${ALT_KEY}+Up`)))];
 }
 
 function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows: readonly TranscriptRow[]; readonly hiding: readonly HidingGroup[] } {

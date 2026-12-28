@@ -68,7 +68,8 @@ export type HaFetchLike = (input: string | URL | Request, init?: RequestInit) =>
 
 const httpsNeeded = (host: string): string => `The address of Home Assistant has to begin with https:// because ${host} is on the internet.`;
 
-const NO_TOKEN_IN_IT = 'That is not a token of Home Assistant. Make one there in your profile, under Security.';
+const SWITCHED_OFF = 'Home Assistant was switched off in GoodVibes meanwhile, or GoodVibes stopped.';
+const NO_TOKEN_IN_IT ='That is not a token of Home Assistant. Make one there in your profile, under Security.';
 
 /** Nobody entered where Home Assistant is, or the token for it. */
 class NotConfiguredError extends Error {
@@ -521,13 +522,13 @@ export class HomeAssistantClient {
 
   private assertNotDisposed(): void {
     if (this.disposed) {
-      throw new Error('Home Assistant client disposed');
+      throw new Error(SWITCHED_OFF);
     }
   }
 
   private assertRequestActive(signal: AbortSignal, gen: number): void {
     if (this.disposed) {
-      throw new Error('Home Assistant client disposed');
+      throw new Error(SWITCHED_OFF);
     }
     if (gen !== this.generation || signal.aborted) {
       throw new Error('Home Assistant request aborted');
@@ -958,7 +959,7 @@ export class HomeAssistantClient {
   clear(): void {
     this.generation += 1;
     for (const ac of [...this.inFlightControllers]) {
-      try { ac.abort(new Error('Home Assistant client disposed')); } catch { /* ignore */ }
+      try { ac.abort(new Error(SWITCHED_OFF)); } catch { /* ignore */ }
     }
     this.inFlightControllers.clear();
     this.baseUrl = undefined;
@@ -1041,7 +1042,7 @@ export function createHomeAssistantModule(
   let generation = 0;
   const getClient = (expectedGen?: number): HomeAssistantClient => {
     if (disposed || (expectedGen !== undefined && expectedGen !== generation)) {
-      throw new Error('mod-homeassistant module has been disposed');
+      throw new Error(SWITCHED_OFF);
     }
     if (!client) client = typeof clientOrFactory === 'function' ? clientOrFactory() : clientOrFactory;
     client.setFallbackSessionVerifier(options?.isKnownSession);

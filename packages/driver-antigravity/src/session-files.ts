@@ -4,11 +4,11 @@
  * removed again, since `agy` lists it with the user's own.
  */
 import { constants, Database } from 'bun:sqlite';
-import { closeSync, fstatSync, realpathSync } from 'node:fs';
+import { closeSync, fstatSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { byteFields } from '@goodvibes/driver-core/protobuf';
-import type { HeldFolder } from '@goodvibes/sandbox';
+import { realPath, type HeldFolder } from '@goodvibes/sandbox';
 import { findOwnFolder, openFileIn, readOwnFile } from './own-folder.ts';
 import type { AntigravityProfilePaths } from './profile.ts';
 
@@ -87,7 +87,7 @@ function foldersInDatabase(databasePath: string, sessionId: string): readonly st
 function place(folder: string): string {
   let real: string;
   try {
-    real = realpathSync(folder);
+    real = realPath(folder);
   } catch {
     real = resolve(folder);
   }

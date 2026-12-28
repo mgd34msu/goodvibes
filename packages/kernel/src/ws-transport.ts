@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WEBSOCKET_CHUNK_CHARS, WEBSOCKET_MAX_MESSAGE_CHARS } from '@goodvibes/contracts';
 import { cutAnew, isLongerThan, JsonReader, type LongJson } from '@goodvibes/contracts/long-json';
-import { JSON_AT_ONCE_CHARS, noRoomText, readRestOfJson, rest, roomForGrowing } from '@goodvibes/sandbox';
+import { joinText, JSON_AT_ONCE_CHARS, noRoomText, readRestOfJson, roomForGrowing } from '@goodvibes/sandbox';
 
 /** Up to 4.4.0 a service kept what waits for its clients in such folders of the temporary folder. */
 const OUTBOX_DIR_PREFIX = 'gv-ws-outbox-';
@@ -168,6 +168,6 @@ export class WebSocketMessageAssembler {
     message.add(data);
     if (!chunk['final']) return undefined;
     this.reset();
-    return chars <= JSON_AT_ONCE_CHARS ? message.end() : message.endInSteps(readRestOfJson, rest);
+    return chars <= JSON_AT_ONCE_CHARS ? message.end() : message.endInSteps(readRestOfJson, joinText);
   }
 }

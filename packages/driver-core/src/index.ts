@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, Cost, DescribeCall, DriverId, DriverStatusRecord, OptionValue, PermissionMode, ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
-import { fileSizeText, firstChars, HISTORY_AS_TEXT, lastChars } from '@goodvibes/contracts';
+import { fileSizeText, firstChars, HISTORY_AS_TEXT, lastChars, PROGRAM_NAMES } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import { IncomingMessage, type RoomFor, type TooLargeMessage } from '@goodvibes/sandbox';
 import type { AddedMessages, AddedMessagesQuestion, AddedTurn, KnownPosition } from './added-messages.ts';
@@ -937,9 +937,7 @@ export function assertDriverModelCompatible(driverId: DriverId, model?: string):
   if (!allowed || !model || isListedModel(driverId, model)) return;
   const family = inferProviderFamily(model);
   if (!family || !allowed.includes(family)) {
-    throw new Error(
-      `Refused to route "${model}" (${family ?? 'unknown'}) through driver "${driverId}" (allowed: ${allowed.join(', ')}). Use GoodVibes Native or the matching CLI harness.`,
-    );
+    throw new Error(`${PROGRAM_NAMES[driverId]} can't use the model "${model}". Choose one of its own models, or another program for this one.`);
   }
 }
 
@@ -976,9 +974,7 @@ export function assertProviderDriverCompatible(provider: string, driverId: Drive
       ? DIRECT_VENDOR_PREFIX_FAMILY[canonical]
       : undefined;
     if (!family || !allowed.includes(family)) {
-      throw new Error(
-        `Refused to map provider "${canonical}" to driver "${driverId}" (allowed: ${allowed.join(', ')}). Use GoodVibes Native or the matching CLI harness.`,
-      );
+      throw new Error(`${PROGRAM_NAMES[driverId]} can't use the models of "${canonical}". Choose GoodVibes itself or another program for them.`);
     }
   }
   return canonical;

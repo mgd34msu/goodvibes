@@ -116,6 +116,8 @@ export class TtsTextChunker {
   }
 }
 
+export const VOICE_SWITCHED_OFF = 'Voice was switched off in GoodVibes meanwhile, or GoodVibes stopped.';
+
 /** A sentence that is this long already is not waited for to its end. */
 const LONG_SENTENCE = 220;
 /** Nor is a word that is as long as this. */
@@ -524,7 +526,7 @@ export class StreamingVoiceSessionManager {
   }
 
   dispose(): void {
-    for (const s of this.sessions.values()) this.abortSession(s, 'Voice session manager disposed');
+    for (const s of this.sessions.values()) this.abortSession(s, VOICE_SWITCHED_OFF);
     this.sessions.clear();
     this.totalBufferedAudioBytes = 0;
   }

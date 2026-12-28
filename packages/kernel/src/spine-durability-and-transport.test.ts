@@ -813,7 +813,7 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
       const zAsst = sink.listMessages(zSess.id).find((m) => m.role === 'assistant')!;
       engine.emitDelta(zSess.id, zTurnId, zAsst.id, 'hello ');
       // Invalid anchor rewind throws and leaves delta offset intact so subsequent delta stays contiguous
-      expect(() => sink.rewindSessionMessages(zSess.id, 'nonexistent_anchor')).toThrow(/not found/i);
+      expect(() => sink.rewindSessionMessages(zSess.id, 'nonexistent_anchor')).toThrow(/no longer in the chat/);
       engine.emitDelta(zSess.id, zTurnId, zAsst.id, 'world');
       sink.flushStreamingDeltas();
       const zMsg = sink.listMessages(zSess.id).find((m) => m.id === zAsst.id);

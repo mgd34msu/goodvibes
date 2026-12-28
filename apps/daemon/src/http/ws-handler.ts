@@ -47,6 +47,7 @@ import {
   createPreviewTunnelSession,
   hasPreviewTunnelScope,
 } from '../preview-tunnel.ts';
+import { eventWithContents } from '../seen-files.ts';
 import { TextsOnce } from '../texts-once.ts';
 import { createWsRevalidationCache } from '../ws-auth-cache.ts';
 import { HeldNotes, type Note } from './held-notes.ts';
@@ -69,7 +70,7 @@ export function createBunWebsocketHandler(
     maxPayloadLength: WEBSOCKET_MAX_MESSAGE_CHARS,
     open(ws) {
       if (live.daemonStopped) {
-        try { ws.close(1001, 'Daemon shutting down'); } catch { /* already closed */ }
+        try { ws.close(1001, 'GoodVibes is stopping.'); } catch { /* already closed */ }
         return;
       }
       if (ws.data.previewSocket) return ws.data.previewSocket.opened({ send: (bytes) => ws.send(bytes), close: () => ws.close() });
@@ -140,7 +141,7 @@ export function createBunWebsocketHandler(
         getAuthGeneration: () => auth.getAuthCacheGeneration(),
         validateLive: () => {
           if (live.daemonStopped || sink.isClosed()) {
-            return { ok: false, code: 1001, reason: 'Daemon shutting down' };
+            return { ok: false, code: 1001, reason: 'GoodVibes is stopping.' };
           }
           if (!auth.isCookieSessionAlive(ws.data.cookieId)) {
             return { ok: false, code: 4001, reason: 'Session expired or logged out' };
@@ -305,7 +306,7 @@ export function createBunWebsocketHandler(
           notes.send(note);
           return true;
         },
-        close: () => detachAndClose(1001, 'Daemon shutting down'),
+        close: () => detachAndClose(1001, 'GoodVibes is stopping.'),
       };
       const notes = new HeldNotes({
         hasRoom: () => outbox.hasRoom(),
@@ -364,8 +365,8 @@ export function createBunWebsocketHandler(
       }
       const checkWsSessionAndRelayAlive = (): { readonly code: string; readonly message: string; readonly status: number } | null => {
         if (live.daemonStopped || sink.isClosed()) {
-          detachAndClose(1001, 'Daemon shutting down');
-          return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+          detachAndClose(1001, 'GoodVibes is stopping.');
+          return { code: 'SERVICE_UNAVAILABLE', message: 'GoodVibes is stopping.', status: 503 };
         }
         if (!auth.isCookieSessionAlive(ws.data.cookieId)) {
           detachAndClose(4001, 'Session expired or logged out');
@@ -488,6 +489,7 @@ export function createBunWebsocketHandler(
           outbox.goByReads();
         },
         loadsFilesLater: ws.data.loadsFilesLater,
+        withContents: (envelope, room) => eventWithContents(daemon.dataDir, envelope, room),
         keepsTexts: ws.data.wantsTextsOnce,
         ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
         ...(principal.sessionId ? { sessionId: principal.sessionId } : {}),
@@ -540,14 +542,14 @@ export function createBunWebsocketHandler(
           let stepUpScope: StepUpScope = 'off';
           try {
             if (live.daemonStopped || sink.isClosed()) {
-              detachAndClose(1001, 'Daemon shutting down');
-              return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+              detachAndClose(1001, 'GoodVibes is stopping.');
+              return { code: 'SERVICE_UNAVAILABLE', message: 'GoodVibes is stopping.', status: 503 };
             }
             stepUpScope = resolveEffectiveStepUpScope(sink);
           } catch {
             if (live.daemonStopped || sink.isClosed()) {
-              detachAndClose(1001, 'Daemon shutting down');
-              return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+              detachAndClose(1001, 'GoodVibes is stopping.');
+              return { code: 'SERVICE_UNAVAILABLE', message: 'GoodVibes is stopping.', status: 503 };
             }
             stepUpScope = 'all-remote';
           }
@@ -617,8 +619,8 @@ export function createBunWebsocketHandler(
             });
           } catch {
             if (live.daemonStopped || sink.isClosed()) {
-              detachAndClose(1001, 'Daemon shutting down');
-              return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+              detachAndClose(1001, 'GoodVibes is stopping.');
+              return { code: 'SERVICE_UNAVAILABLE', message: 'GoodVibes is stopping.', status: 503 };
             }
             return { code: 'STEP_UP_REQUIRED', message: PASSKEY_NOT_CHECKED, status: 428 };
           }
@@ -639,8 +641,8 @@ export function createBunWebsocketHandler(
           let stillRequired = false;
           try {
             if (live.daemonStopped || sink.isClosed()) {
-              detachAndClose(1001, 'Daemon shutting down');
-              return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+              detachAndClose(1001, 'GoodVibes is stopping.');
+              return { code: 'SERVICE_UNAVAILABLE', message: 'GoodVibes is stopping.', status: 503 };
             }
             stillRequired = shouldRequireStepUpForTransport(resolveEffectiveStepUpScope(sink), {
               isRelayed: wsIsRelayed,
@@ -648,8 +650,8 @@ export function createBunWebsocketHandler(
             });
           } catch {
             if (live.daemonStopped || sink.isClosed()) {
-              detachAndClose(1001, 'Daemon shutting down');
-              return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+              detachAndClose(1001, 'GoodVibes is stopping.');
+              return { code: 'SERVICE_UNAVAILABLE', message: 'GoodVibes is stopping.', status: 503 };
             }
             stillRequired = true;
           }
@@ -724,7 +726,7 @@ export function createBunWebsocketHandler(
         }
       };
       if (live.daemonStopped) {
-        closeNow(1001, 'Daemon shutting down');
+        closeNow(1001, 'GoodVibes is stopping.');
         return;
       }
       const read = ws.data.outbox && typeof message === 'string' ? charsRead(message) : undefined;

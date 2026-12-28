@@ -12,8 +12,10 @@ import {
   MAX_SESSION_NOTE_CHARS,
   modelSettingKey,
   noSuchChat,
+  noSuchMessage,
   OptionValueSchema,
   permissionModeToAutonomyLevel,
+  whyNotIdle,
   type ApprovalAnswer,
   type ApprovalDetailKind,
   type ApprovalQuestion,
@@ -62,12 +64,15 @@ import {
   type RuleWarning,
   type TurnInputParty,
 } from '@goodvibes/policy';
+import { rest } from '@goodvibes/sandbox';
 import { readTurnContinuation, type CommitEntry, type CutOffTurn, type EventSink, type OutboxLine, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
 import { branchLeftOf } from './lost-parents.ts';
 import { copyContextEdits, copyTurns, keysOfTurns, withNewName, type Renamed } from './model-conversation.ts';
+import { hasSameLevels, ownLevelsIn } from './own-level.ts';
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 import { GO_ON_AFTER_PAUSE, PausedTurns } from './paused-turns.ts';
 import { withNothingHidden, withUnseenNamed } from './shown-question.ts';
+import { VERY_LONG_CHARS } from './stored-events.ts';
 import { copyToolMemory } from './tool-memory.ts';
 
 /**
@@ -228,6 +233,11 @@ export interface SessionEngineOptions {
   readonly pausedSessions?: Iterable<string> | undefined;
   readonly isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
   /**
+   * Puts what is large of the files that a call brought beside its reply. A reply is written again with every file it
+   * gets, together with those it has.
+   */
+  readonly keepFiles?: ((sessionId: string, files: readonly AttachmentRecord[]) => AttachmentRecord[]) | undefined;
+  /**
    * Hold outbox draining during startup until `startOutboxDrain()` is called (default `false`).
    * Prevents pending turns and custom outbox effects from executing before hooks, opt-in modules,
    * plugins, and MCP servers finish initializing.
@@ -363,6 +373,7 @@ export class SessionEngine {
   private ownTurns?: OwnTurnOwner | undefined;
   private isSessionPaused?: ((sessionId: string) => boolean) | undefined;
   private isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
+  private readonly keepFiles: NonNullable<SessionEngineOptions['keepFiles']>;
   private approvalTruthCallback?: ((info: {
     readonly decisionId?: string | undefined;
     readonly approved: boolean;
@@ -406,6 +417,7 @@ export class SessionEngine {
     this.pausedTurns = new PausedTurns(sink, options?.pausedSessions);
     this.isSessionPaused = options?.isSessionPaused;
     this.isSessionTerminated = options?.isSessionTerminated;
+    this.keepFiles = options?.keepFiles ?? ((_sessionId, files) => [...files]);
     this.bootDrainDeferred = options?.deferOutboxDrain === true;
     this.skipUnregisteredOutboxKinds = options?.skipUnregisteredOutboxKinds ?? this.bootDrainDeferred;
   }
@@ -631,7 +643,7 @@ export class SessionEngine {
         this.sessionOverrides.delete(sessionId);
         this.sink.deleteSetting(key);
       }
-      this.notifyOverridesChanged(sessionId);
+      this.overridesChanged(sessionId, existing);
       return;
     }
     const effectiveParty: TurnInputParty | undefined =
@@ -644,7 +656,7 @@ export class SessionEngine {
     };
     this.sessionOverrides.set(sessionId, merged);
     this.sink.setSetting(key, merged);
-    this.notifyOverridesChanged(sessionId);
+    this.overridesChanged(sessionId, existing);
   }
 
   /** Calls the listener with the session whose own settings, such as its level, were set or cleared. */
@@ -653,10 +665,19 @@ export class SessionEngine {
     return () => { this.overridesListeners.delete(listener); };
   }
 
-  private notifyOverridesChanged(sessionId: string): void {
+  private overridesChanged(sessionId: string, before: Parameters<typeof ownLevelsIn>[0]): void {
     for (const listener of this.overridesListeners) {
       try { listener(sessionId); } catch { /* a listener never breaks the change */ }
     }
+    if (hasSameLevels(ownLevelsIn(before), ownLevelsIn(this.getSessionOverrides(sessionId)))) return;
+    /** The apps show the levels a session has of its own. */
+    const tell = (): void => {
+      const session = this.sink.isClosed() ? undefined : this.sink.getSession(sessionId);
+      if (session) this.sink.commit([{ event: { type: 'session.updated', session }, sessionId }]);
+    };
+    // A session that is just being added is told of once it is there.
+    if (this.sink.db.inTransaction) queueMicrotask(tell);
+    else tell();
   }
 
   getSessionOverrides(sessionId: string): {
@@ -943,6 +964,8 @@ export class SessionEngine {
       readonly messageId?: string | undefined;
       /** Only in an idle session: the message it comes after, or null for none. All that was there since is taken out in the same step. */
       readonly after?: string | null | undefined;
+      /** It goes on with work that was cut off. Only kept when its turn begins at once. */
+      readonly continuation?: TurnContinuation | undefined;
     },
   ): {
     readonly queued: boolean;
@@ -964,14 +987,13 @@ export class SessionEngine {
 
     // If a turn is running, suspended, or none may begin now, atomically enqueue — visible to EVERY client immediately.
     if (session.status === 'running' || session.status === 'waiting_approval' || session.status === 'suspended' || !this.mayTurnBegin(sessionId)) {
-      const existingQueue = this.sink.listQueued(sessionId);
       const item: QueuedMessageRecord = {
         id: options?.messageId ?? randomUUID(),
         sessionId,
         content: trimmed,
         ...(options?.attachments && options.attachments.length > 0 ? { attachments: [...options.attachments] } : {}),
         ...writtenWith(session),
-        position: existingQueue.length > 0 ? existingQueue.at(-1)!.position + 1 : 0,
+        position: this.sink.endOfQueue(sessionId),
         createdAt: Date.now(),
       };
       this.sink.enqueueQueuedMessage(item, options?.attachments, after === undefined ? [] : [this.sink.rewindEntry(sessionId, after)]);
@@ -987,7 +1009,7 @@ export class SessionEngine {
       undefined,
       explicitOwnerTurn,
       options?.attachments,
-      undefined,
+      options?.continuation,
       undefined,
       options?.messageId,
       beganByItself,
@@ -1339,7 +1361,8 @@ export class SessionEngine {
           turnId,
           userMessageId,
           assistantMessageId,
-          prompt: content,
+          // A very long one is read from its message
+          ...(content.length > VERY_LONG_CHARS ? {} : { prompt: content }),
           explicitOwnerTurn,
           ...(beganByItself ? { beganByItself } : {}),
           ...(resolvedAttachments && resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
@@ -1511,7 +1534,7 @@ export class SessionEngine {
           ...(error !== undefined ? { error } : {}),
           finishedAt: Date.now(),
           ...(kept ? { output: describeToolOutput(kept) } : {}),
-          ...(output?.files?.length ? { attachments: [...output.files] } : {}),
+          ...(output?.files?.length ? { attachments: this.keepFiles(sessionId, output.files) } : {}),
         },
         sessionId,
         ...(kept ? { toolOutput: kept.text } : {}),
@@ -1544,7 +1567,7 @@ export class SessionEngine {
   /** Pictures and files a call brought, when its result comes from a program that says nothing of them. */
   addFilesToReply(sessionId: string, turnId: string, attachments: readonly AttachmentRecord[]): void {
     if (this.disposed || this.sink.isClosed() || attachments.length === 0 || !this.sink.getSession(sessionId)) return;
-    this.sink.commit([{ event: { type: 'turn.files', sessionId, turnId, attachments: [...attachments] }, sessionId }]);
+    this.sink.commit([{ event: { type: 'turn.files', sessionId, turnId, attachments: this.keepFiles(sessionId, attachments) }, sessionId }]);
   }
 
   /** The end of a call that went on after its reply, for the row it has there. Without `ofTurn` it is the newest call of that id. */
@@ -1626,7 +1649,7 @@ export class SessionEngine {
           ...(result.error !== undefined ? { error: result.error } : {}),
           finishedAt,
           ...(kept ? { output: describeToolOutput(kept) } : {}),
-          ...(result.output?.files?.length ? { attachments: [...result.output.files] } : {}),
+          ...(result.output?.files?.length ? { attachments: this.keepFiles(sessionId, result.output.files) } : {}),
         },
         sessionId,
         ...(kept ? { toolOutput: kept.text } : {}),
@@ -1857,10 +1880,8 @@ export class SessionEngine {
 
   private getSessionUnavailableReason(sessionId: string): string | undefined {
     const session = this.sink.getSession(sessionId);
-    if (!session) return 'Session not found or deleted';
-    if (session.status === 'closed') return 'Session is closed';
-    if (session.status === 'suspended') return 'Session is suspended';
-    return undefined;
+    if (!session) return 'This chat was deleted.';
+    return session.status === 'closed' || session.status === 'suspended' ? whyNotIdle(session) : undefined;
   }
 
   async gateToolAction(input: {
@@ -1918,7 +1939,7 @@ export class SessionEngine {
     readonly needsApproval?: boolean | undefined;
   }> {
     if (this.disposed || this.sink.isClosed()) {
-      return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+      return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
     }
     const unavailableInit = this.getSessionUnavailableReason(input.sessionId);
     if (unavailableInit) {
@@ -1971,7 +1992,7 @@ export class SessionEngine {
           ...(input.rawInput ? { rawInput: input.rawInput } : {}),
         });
         if (this.disposed || this.sink.isClosed()) {
-          return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+          return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
         }
         const unavailableAfterHook = this.getSessionUnavailableReason(input.sessionId);
         if (unavailableAfterHook) {
@@ -2118,7 +2139,7 @@ export class SessionEngine {
       }
     }
     if (this.disposed || this.sink.isClosed()) {
-      return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+      return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
     }
     const unavailableAfterEval = this.getSessionUnavailableReason(input.sessionId);
     if (unavailableAfterEval) {
@@ -2241,7 +2262,7 @@ export class SessionEngine {
     const outcome = await this.waitForOwner(approval, fields, input.signal);
 
     if (this.disposed || this.sink.isClosed()) {
-      return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+      return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
     }
     const unavailableAfterOutcome = this.getSessionUnavailableReason(input.sessionId);
     if (unavailableAfterOutcome) {
@@ -2277,7 +2298,7 @@ export class SessionEngine {
    */
   async askOwner(input: AskOwnerInput): Promise<AskOwnerResult> {
     if (this.disposed || this.sink.isClosed()) {
-      return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+      return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
     }
     const unavailable = this.getSessionUnavailableReason(input.sessionId);
     if (unavailable) {
@@ -2331,7 +2352,7 @@ export class SessionEngine {
       input.signal,
     );
     if (this.disposed || this.sink.isClosed()) {
-      return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+      return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
     }
     const unavailableAfter = this.getSessionUnavailableReason(input.sessionId);
     if (unavailableAfter) {
@@ -2540,7 +2561,7 @@ export class SessionEngine {
       anchorIdx = -1;
     } else if (options?.upToMessageId !== undefined) {
       anchorIdx = srcMessages.findIndex((m) => m.id === options.upToMessageId);
-      if (anchorIdx === -1) throw new Error(`Anchor message not found in session ${sourceSessionId}: ${options.upToMessageId}`);
+      if (anchorIdx === -1) throw noSuchMessage();
     }
     const resolvedWorktreePath = options?.worktreePath !== undefined ? options.worktreePath.trim() : src.worktreePath;
     const resolvedBranchName = options?.branchName !== undefined ? options.branchName.trim() : src.branchName;
@@ -2599,12 +2620,12 @@ export class SessionEngine {
           copyToolMemory(sink.db, sourceSessionId, forked.id, renamed);
         }
         // Propagate security sessionOverrides (including monotonic turnInputParty pin & permissionMode), untrusted-content exposure AND retained taint ledger
-        if (overrides && Object.keys(overrides).length > 0) sink.setSetting(`session.overrides.${forked.id}`, overrides);
+        if (overrides && Object.keys(overrides).length > 0) this.setSessionOverrides(forked.id, overrides);
         this.policy.exposure.inherit(sourceSessionId, forked.id);
         this.policy.taintLedger.inherit(sourceSessionId, forked.id);
       });
     });
-    return forked;
+    return { ...forked, ...ownLevelsIn(this.getSessionOverrides(forked.id)) };
   }
 
   /** Keep text the app showed in a session. */
@@ -2882,7 +2903,10 @@ export class SessionEngine {
     const turnId = String(row.payload['turnId'] ?? '');
     const userMessageId = String(row.payload['userMessageId'] ?? '');
     const assistantMessageId = String(row.payload['assistantMessageId'] ?? '');
-    const prompt = String(row.payload['prompt'] ?? '');
+    // What stored a very long message has taken its time, so the rest of its turn comes after everything else.
+    if (row.payload['prompt'] === undefined) await rest();
+    if (this.disposed || this.sink.isClosed()) return;
+    const prompt = String(row.payload['prompt'] ?? this.sink.getMessage(userMessageId)?.content ?? '');
     const explicitOwnerTurn = row.payload['explicitOwnerTurn'] === true;
     const rawAtts = row.payload['attachments'];
     const attachments = Array.isArray(rawAtts) ? (rawAtts as AttachmentRecord[]) : undefined;

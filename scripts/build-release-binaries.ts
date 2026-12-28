@@ -42,6 +42,7 @@ export const COMPILED_WORKER_ENTRYPOINTS = [
   'packages/secrets/src/backup-database-worker-entry.ts',
   'packages/sandbox/src/holder-worker-entry.ts',
   'packages/sandbox/src/fork-worker-entry.ts',
+  'packages/sandbox/src/join-worker-entry.ts',
   'modules/mod-payments/src/page-worker-entry.ts',
   'apps/daemon/src/start-watch-worker-entry.ts',
 ] as const;
@@ -65,6 +66,7 @@ export const EXPECTED_BUNDLED_WORKER_PATHS = [
   'packages/secrets/src/backup-database-worker-entry.js',
   'packages/sandbox/src/holder-worker-entry.js',
   'packages/sandbox/src/fork-worker-entry.js',
+  'packages/sandbox/src/join-worker-entry.js',
   'modules/mod-payments/src/page-worker-entry.js',
   'apps/daemon/src/start-watch-worker-entry.js',
 ] as const;

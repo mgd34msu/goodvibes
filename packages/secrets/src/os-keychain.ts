@@ -6,13 +6,12 @@ import {
   fsyncSync,
   lstatSync,
   openSync,
-  realpathSync,
   unlinkSync,
   writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { isMacKeychainUnlocked } from '@goodvibes/sandbox';
+import { isMacKeychainUnlocked, realPath } from '@goodvibes/sandbox';
 
 export const DEFAULT_MACOS_KEYCHAIN_SERVICE = 'goodvibes.v4.vault';
 export const DEFAULT_MACOS_KEYCHAIN_ACCOUNT = 'master-key';
@@ -141,7 +140,7 @@ function canonicalizeVaultPathRaw(rawPath: string, isWindowsStyle: boolean): str
   }
   const abs = resolve(trimmed);
   try {
-    const real = realpathSync(abs);
+    const real = realPath(abs);
     return stripVaultTrailingSeparators(real);
   } catch {
     const parent = dirname(abs);

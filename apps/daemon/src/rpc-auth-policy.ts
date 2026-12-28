@@ -445,6 +445,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'hooks.stop': ADMIN_FORBIDDEN,
   'hooks.traces': ADMIN_FORBIDDEN,
   'hooks.update': ADMIN_FORBIDDEN,
+  'jira.issueFields.list': SCOPED_NETWORK_FORBIDDEN,
   'jira.issueTypes.list': SCOPED_NETWORK_FORBIDDEN,
   'jira.issues.create': SCOPED_NETWORK_FORBIDDEN,
   'jira.issues.search': SCOPED_NETWORK_FORBIDDEN,

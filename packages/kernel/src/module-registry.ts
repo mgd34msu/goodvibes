@@ -1120,6 +1120,8 @@ export interface WsConnectionAdapter {
   close?: ((why?: 'failed') => void) | undefined;
   /** The client said that it loads large files by itself (`session.file`). All others get them with their message. */
   readonly loadsFilesLater?: boolean | undefined;
+  /** The event with the contents of files that are kept beside its message (`keptBeside`): all, or as many as fit into `room` characters. */
+  readonly withContents?: ((envelope: EventEnvelope, room?: number) => EventEnvelope) | undefined;
   /** The client said that it keeps the texts it gets piece by piece (`texts=once`). It gets long pieces in parts. */
   readonly keepsTexts?: boolean | undefined;
   readonly deviceId?: string | undefined;
@@ -1214,11 +1216,11 @@ export class KernelWsHub {
   }
 
   /**
-   * `sent` is `envelope`, or what goes out of it to a client that loads large files by itself. Null for one with a very
-   * long text, which each client is sent in pieces.
+   * `sent` is `envelope`, or what goes out of it to a client by whether that loads large files by itself (`isLight`). Null
+   * for one with a very long text, which each client is sent in pieces.
    */
-  private getSerializedEventFrame(envelope: EventEnvelope, sent: EventEnvelope): string | null {
-    const frames = sent === envelope ? this.serializedFrameCache : this.lightFrameCache;
+  private getSerializedEventFrame(envelope: EventEnvelope, sent: EventEnvelope, isLight: boolean): string | null {
+    const frames = isLight && sent !== envelope ? this.lightFrameCache : this.serializedFrameCache;
     const cached = frames.get(envelope);
     if (cached !== undefined) {
       this.memoHits += 1;
@@ -1285,8 +1287,10 @@ export class KernelWsHub {
   }
 
   private sendEvent({ adapter }: ClientSubState, envelope: EventEnvelope): unknown {
-    const sent = adapter.loadsFilesLater ? eventWithFilesUpTo(envelope, SOCKET_FILES_CHARS) : envelope;
-    const serialized = adapter.sendRaw ? this.getSerializedEventFrame(envelope, sent) : null;
+    const isLight = adapter.loadsFilesLater === true;
+    const whole = adapter.withContents?.(envelope, isLight ? SOCKET_FILES_CHARS : undefined) ?? envelope;
+    const sent = isLight ? eventWithFilesUpTo(whole, SOCKET_FILES_CHARS) : whole;
+    const serialized = adapter.sendRaw ? this.getSerializedEventFrame(envelope, sent, isLight) : null;
     if (!adapter.sendRaw || serialized === null) return adapter.send({ kind: 'event', envelope: sent }, envelope);
     return serialized.length > WEBSOCKET_MAX_MESSAGE_CHARS ? WS_FRAME_TOO_LARGE : adapter.sendRaw(serialized);
   }

@@ -127,6 +127,7 @@ export interface KnowledgePacketItem {
   readonly viaEdge?: KnowledgeEdgeProvenance | undefined;
 }
 
+const SWITCHED_OFF = 'Knowledge was switched off meanwhile, or GoodVibes stopped.';
 const MAX_KNOWLEDGE_SEARCH_QUERY_CHARS = 16_384;
 const MAX_KNOWLEDGE_SPACE_CHARS = 128;
 const MAX_KNOWLEDGE_SLUG_CHARS = 128;
@@ -1473,7 +1474,7 @@ export function createKnowledgeModule(
       const isActive = (): boolean => !disposed && gen === generation && !activeDisposeController.signal.aborted;
       const assertActive = (): KnowledgeGraphStore => {
         if (!isActive()) {
-          throw new Error('Knowledge module disposed');
+          throw new Error(SWITCHED_OFF);
         }
         return s;
       };
@@ -1784,7 +1785,7 @@ export function createKnowledgeModule(
                 signal: activeDisposeController.signal,
               });
           if (!isActive()) {
-            throw new Error('Knowledge module disposed');
+            throw new Error(SWITCHED_OFF);
           }
           const items: Array<{ readonly text: string; readonly node?: KnowledgeNode | undefined }> =
             p.candidates && p.candidates.length > 0
@@ -1804,7 +1805,7 @@ export function createKnowledgeModule(
           const askModel = async () => {
             const scopeRun = await withCallLimit(port, CALL_LIMIT_MS, disposed, (signal) =>
               scopeSelectionBattery.run(port, { prompt: p.query }, { site: 'mod-knowledge.rank', signal }));
-            if (!isActive()) throw new Error('Knowledge module disposed');
+            if (!isActive()) throw new Error(SWITCHED_OFF);
             const scopeActed = scopeRun.readings.scope.outcome === 'act';
             const scope = scopeActed ? scopeRun.readings.scope.choice : 'both';
             scopeRun.recordAction(`knowledge:scope:${scope}`);
@@ -1817,11 +1818,11 @@ export function createKnowledgeModule(
                 const idx = nextIdx;
                 nextIdx += 1;
                 if (idx >= toScore.length) return;
-                if (!isActive()) throw new Error('Knowledge module disposed');
+                if (!isActive()) throw new Error(SWITCHED_OFF);
                 const it = toScore[idx]!;
                 const rankRun = await withCallLimit(port, CALL_LIMIT_MS, disposed, (signal) =>
                   contentRankBattery.run(port, { query: p.query, candidate: it.text }, { site: 'mod-knowledge.rank', signal }));
-                if (!isActive()) throw new Error('Knowledge module disposed');
+                if (!isActive()) throw new Error(SWITCHED_OFF);
                 const relevance = rankRun.readings.relevance.level;
                 rankRun.recordAction(`knowledge:rank:relevance:${relevance}`);
                 scoredResults[idx] = {
@@ -2054,7 +2055,7 @@ export function createKnowledgeModule(
     dispose() {
       disposed = true;
       generation += 1;
-      disposeController?.abort(new Error('Knowledge module disposed'));
+      disposeController?.abort(new Error(SWITCHED_OFF));
       disposeController = null;
       store = null;
       options?.onReady?.(null);

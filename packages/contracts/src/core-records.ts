@@ -62,7 +62,9 @@ export const AttachmentRecordSchema = z.object({
    * the service keeps it with the session's files.
    */
   storedAs: z.string().regex(/^[0-9a-f]{64}$/).optional(),
-  path: z.string().max(4096).optional(),
+  /** For everybody else the file stands in the message (`dataBase64`): only the service keeps it beside that, under `storedAs`. */
+  keptBeside: z.boolean().optional(),
+  path:z.string().max(4096).optional(),
   /** A file with the text of an Office document. */
   textPath: z.string().max(4096).optional(),
   /** The attached file itself, when `path` is a picture made of it. */
@@ -170,6 +172,10 @@ export const SessionRecordSchema = z.object({
   model: z.string().optional(),
   /** What the user has set for the model of an outside program, such as its thinking level. */
   options: z.array(OptionValueSchema).optional(),
+  /** The autonomy level it has of its own. Missing while the general one counts. */
+  autonomyLevel: AutonomyLevelSchema.optional(),
+  /** The same for how much GoodVibes' own agent thinks. */
+  reasoningEffort: ReasoningEffortSchema.optional(),
   worktreePath: z.string().optional(),
   branchName: z.string().optional(),
   workspaceRoots: z.array(SessionWorkspaceRootSchema).optional(),

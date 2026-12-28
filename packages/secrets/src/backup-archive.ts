@@ -5,14 +5,17 @@
 import { createCipheriv, createDecipheriv, randomBytes, scrypt } from 'node:crypto';
 import {
   chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, read, readlinkSync, readSync,
-  realpathSync, type Stats,
+  type Stats,
 } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
+import { availableParallelism } from 'node:os';
 import { posix, resolve, sep } from 'node:path';
 import { pipeline, Readable } from 'node:stream';
 import { setImmediate as othersFirst } from 'node:timers/promises';
-import { createGunzip, createGzip } from 'node:zlib';
+import { promisify } from 'node:util';
+import { constants as zlib, crc32, createGunzip, deflateRaw } from 'node:zlib';
 import { z } from 'zod';
+import { realPath } from '@goodvibes/sandbox';
 import { zeroBuffer } from './os-keychain.ts';
 
 export const GVBACKUP_MAGIC = 'GVBK0001';
@@ -195,7 +198,7 @@ function openInside(file: string, folder: string): { readonly fd: number; readon
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) throw new Error('it is not a file any more');
-    const actual = process.platform === 'linux' ? readlinkSync(`/proc/self/fd/${fd}`) : realpathSync(file);
+    const actual = process.platform === 'linux' ? readlinkSync(`/proc/self/fd/${fd}`) : realPath(file);
     if (!actual.startsWith(`${folder}${sep}`)) throw new Error('the way to it leads out of its folder');
     return { fd, size: st.size };
   } catch (err) {
@@ -540,6 +543,74 @@ function saidWith(head: Buffer, part: number, isEnd: boolean): Buffer {
   return Buffer.concat([head, place]);
 }
 
+/** So much is packed in one go. In larger parts it gets no smaller. */
+const PACKED_AT_ONCE_BYTES = 512 * 1024;
+/** Gzip never looks back further than this. */
+const LOOKS_BACK_BYTES = 32 * 1024;
+/** One percent larger than with the usual 6, in half of the time. */
+const PACKING_LEVEL = 4;
+/** What other programs and the conversations need meanwhile stays free. */
+const PACKED_TOGETHER = Math.max(2, Math.floor(availableParallelism() / 2));
+
+const packPart = promisify(deflateRaw);
+
+/**
+ * All the pieces as one gzip. Its parts are packed at the same time, each with the end of the one before it, so that they
+ * fit together and get as small as in one go.
+ */
+async function* gzipOf(pieces: AsyncIterable<Buffer>): AsyncGenerator<Buffer> {
+  let part = Buffer.allocUnsafe(PACKED_AT_ONCE_BYTES);
+  let filled = 0;
+  let before: Buffer | undefined;
+  const pack = async (some: Buffer, isLast: boolean): Promise<Buffer> => {
+    const dictionary = before;
+    before = Buffer.from(some.subarray(-LOOKS_BACK_BYTES));
+    try {
+      const finishFlush = isLast ? zlib.Z_FINISH : zlib.Z_SYNC_FLUSH;
+      return await packPart(some, { level: PACKING_LEVEL, finishFlush, ...(dictionary ? { dictionary } : {}) });
+    } finally {
+      zeroBuffer(some);
+      zeroBuffer(dictionary);
+    }
+  };
+  const packing: Promise<Buffer>[] = [];
+  const begin = (some: Buffer, isLast: boolean): void => {
+    const packed = pack(some, isLast);
+    // Whoever has stopped taking the pieces does not wait for it any more.
+    packed.catch(() => {});
+    packing.push(packed);
+  };
+  let crc = 0;
+  let size = 0;
+  try {
+    yield Buffer.from([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3]);
+    for await (const piece of pieces) {
+      crc = crc32(piece, crc);
+      size += piece.byteLength;
+      for (let from = 0; from < piece.byteLength;) {
+        if (filled === part.byteLength) {
+          begin(part, false);
+          part = Buffer.allocUnsafe(PACKED_AT_ONCE_BYTES);
+          filled = 0;
+          if (packing.length >= PACKED_TOGETHER) yield await packing.shift()!;
+        }
+        const count = piece.copy(part, filled, from);
+        filled += count;
+        from += count;
+      }
+    }
+    begin(part.subarray(0, filled), true);
+    while (packing.length > 0) yield await packing.shift()!;
+    const end = Buffer.alloc(8);
+    end.writeUInt32LE(crc >>> 0, 0);
+    end.writeUInt32LE(size % 2 ** 32, 4);
+    yield end;
+  } finally {
+    zeroBuffer(part);
+    zeroBuffer(before);
+  }
+}
+
 export interface SealOptions {
   readonly passphrase: string;
   readonly kdfN: number;
@@ -575,15 +646,12 @@ export async function* sealedBackup(tar: AsyncIterable<Buffer>, { passphrase, kd
     cipher.setAAD(partBytes === undefined ? head : saidWith(head, part, isEnd));
     return cipher;
   };
-  const gzip = createGzip({ level: 6, chunkSize: PIECE_BYTES });
-  // When one of the two fails, the other ends as well. The reason is thrown below, where the pieces are taken.
-  pipeline(Readable.from(tar, { objectMode: false }), gzip, () => {});
   try {
     yield head;
     let part = 0;
     let cipher = begin(part);
     let room = partBytes ?? Infinity;
-    for await (const packed of gzip as AsyncIterable<Buffer>) {
+    for await (const packed of gzipOf(tar)) {
       for (let rest = packed; rest.byteLength > 0;) {
         if (room === 0) {
           yield Buffer.concat([cipher.final(), cipher.getAuthTag()]);
@@ -604,7 +672,6 @@ export async function* sealedBackup(tar: AsyncIterable<Buffer>, { passphrase, kd
       yield Buffer.concat([end.final(), end.getAuthTag()]);
     }
   } finally {
-    gzip.destroy();
     zeroBuffer(key);
   }
 }

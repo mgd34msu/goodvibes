@@ -8,6 +8,8 @@ import {
   firstChars,
   LARGE_CONTEXT,
   ownTurnText,
+  programBusy,
+  programClosed,
   programEnded,
   SPEED_OPTION,
   unrefTimer,
@@ -1883,8 +1885,8 @@ export class ClaudeConversation implements DriverSession {
   async sendTurn(prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> {
     // Never a second program on the conversation before the first has ended.
     if (this.ending) await doneOrAborted(this.ending, signal);
-    if (this.closed) throw new Error(`Claude Code session "${this.sessionId}" is already closed`);
-    if (this.turn) throw new Error(`Claude Code session "${this.sessionId}" already has a turn in flight`);
+    if (this.closed) throw new Error(programClosed('Claude Code'));
+    if (this.turn) throw new Error(programBusy('Claude Code'));
     if (signal.aborted) return { content: '', cancelled: true };
     if (callbacks.title !== undefined) this.title = callbacks.title;
     if (this.running) this.sayModeWarning(callbacks);
@@ -1892,7 +1894,7 @@ export class ClaudeConversation implements DriverSession {
   }
 
   async showOwnTurn(callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> {
-    if (this.turn) throw new Error(`Claude Code session "${this.sessionId}" already has a turn in flight`);
+    if (this.turn) throw new Error(programBusy('Claude Code'));
     const own = this.ownReply;
     if (!own || signal.aborted) return { content: '', cancelled: signal.aborted };
     const said = ownTurnText({ isHeld: true, causes: own.causes }, 'Claude Code');
@@ -2050,7 +2052,7 @@ export class ClaudeConversation implements DriverSession {
   }
 
   async steer(prompt: string, attachments?: readonly AttachmentRecord[], isTyped = false): Promise<void> {
-    if (this.closed) throw new Error(`Claude Code session "${this.sessionId}" is closed`);
+    if (this.closed) throw new Error(programClosed('Claude Code'));
     const { turn, running } = this;
     if (turn?.stopping) throw new SteerNotSentError();
     if (!turn || !turn.promptWritten || !running || turn.running !== running) {
@@ -2078,7 +2080,7 @@ export class ClaudeConversation implements DriverSession {
   }
 
   private async change(model: string | undefined, chosen: DriverChoice): Promise<void> {
-    if (this.closed) throw new Error(`Claude Code session "${this.sessionId}" is closed`);
+    if (this.closed) throw new Error(programClosed('Claude Code'));
     const next = claudeSetting(model, chosen);
     const before = { model: this.model, chosen: this.chosen };
     this.model = model;
@@ -2205,7 +2207,7 @@ export class ClaudeConversation implements DriverSession {
       if (turn) {
         this.settle(turn, turn.stopping
           ? this.stoppedResult(turn, turn.stopping)
-          : new Error(`Claude Code session "${this.sessionId}" stopped`));
+          : new Error(programClosed('Claude Code')));
       }
       this.running = null;
       if (running && turn?.running === running) void this.end(running);

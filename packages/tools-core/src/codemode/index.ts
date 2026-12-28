@@ -1,10 +1,11 @@
 import { existsSync } from 'node:fs';
 import { z } from 'zod';
 import { firstChars } from '@goodvibes/contracts';
+import { CALL_LIMIT_MS, mapLimit, withCallLimit } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { fromScriptValue, toScriptValue } from '@goodvibes/redaction';
 import { endThread } from '@goodvibes/sandbox';
-import { codemodeClassifyBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
+import { codemodeClassifyBattery, isAboutOneQuestion, UNSURE, whyNoAnswer } from '../batteries.ts';
 import { ChatMemoryHere, type ChatMemory } from '../chat-memory.ts';
 import { toolFailureText } from '../exec-format.ts';
 import type { CoreToolDefinition, ToolExecutionContext, ToolRegistry } from '../index.ts';
@@ -81,6 +82,8 @@ const DEFAULT_CODEMODE_MAX_OUTPUT_TOKENS = 8_000;
 const STUCK_AFTER_MS = 250;
 const MAX_CLASSIFY_PROMPT_CHARS = 16_384;
 const MAX_CLASSIFY_LABEL_CHARS = 256;
+/** The decision model is asked about so many labels at once. */
+const LABELS_AT_ONCE = 8;
 
 const BUNDLED_CODEMODE_WORKER_PATH = '/$bunfs/root/packages/tools-core/src/codemode/sandbox-worker.js';
 const BUNDLED_TRANSPILE_WORKER = '/$bunfs/root/packages/tools-core/src/codemode/transpile-worker-entry.js';
@@ -430,43 +433,46 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       return { label: `Classifying (${input.labels.length} labels)` };
     },
     async execute(input, ctx) {
-      if (!ctx.judgmentPort) {
-        // Deterministic local lexical scoring when no System One port is configured.
-        const pLower = input.prompt.toLowerCase();
-        const hit = input.labels.find((l) => pLower.includes(l.toLowerCase())) ?? input.labels[0]!;
+      const { prompt, labels } = input;
+      /** By the words of the prompt, without a decision model or when it gives no answer. */
+      const byWords = (problem?: string) => {
+        const words = prompt.toLowerCase();
+        const hit = labels.find((label) => words.includes(label.toLowerCase())) ?? labels[0]!;
         return {
           ok: true,
-          output: JSON.stringify({ label: hit, method: 'lexical-fallback' }),
+          output: JSON.stringify({ label: hit, method: 'lexical-fallback', ...(problem ? { problem } : {}) }),
           summary: hit,
         };
-      }
-      let bestLabel = input.labels[0]!;
-      let bestProb = -1;
-      for (const label of input.labels) {
-        if (ctx.signal?.aborted) {
-          return { ok: false, output: '', error: 'codemode_classify aborted' };
-        }
-        const run = await withBatteryAbortSignal(
-          ctx.signal,
-          DEFAULT_TOOLS_BATTERY_TIMEOUT_MS,
-          (signal) =>
-            codemodeClassifyBattery.run(
-              ctx.judgmentPort!,
-              { prompt: input.prompt, label },
-              { site: 'tools-core.codemode.classify', signal },
-            ),
-        );
-        const prob = run.readings.matches.probability;
-        if (prob > bestProb) {
-          bestProb = prob;
-          bestLabel = label;
-        }
-      }
-      return {
-        ok: true,
-        output: JSON.stringify({ label: bestLabel, probability: bestProb }),
-        summary: bestLabel,
       };
+      const port = ctx.judgmentPort;
+      if (!port) return byWords();
+      const unanswered: unknown[] = [];
+      try {
+        const matches = await mapLimit(labels, LABELS_AT_ONCE, async (label) => {
+          try {
+            const { readings } = await withCallLimit(port, CALL_LIMIT_MS, ctx.signal, (signal) =>
+              codemodeClassifyBattery.run(port, { prompt, label }, { site: 'tools-core.codemode.classify', signal }));
+            return { label, probability: readings.matches.probability };
+          } catch (err) {
+            if (!isAboutOneQuestion(err)) throw err;
+            unanswered.push(err);
+            return { label, probability: UNSURE };
+          }
+        });
+        if (unanswered.length === labels.length) throw unanswered[0];
+        const best = matches.reduce((a, b) => (b.probability > a.probability ? b : a));
+        return {
+          ok: true,
+          output: JSON.stringify({
+            ...best,
+            ...(unanswered.length > 0 ? { problem: `The decision model could not judge ${unanswered.length} of the ${labels.length} labels.` } : {}),
+          }),
+          summary: best.label,
+        };
+      } catch (err) {
+        if (ctx.signal?.aborted) return { ok: false, output: '', error: 'codemode_classify aborted' };
+        return byWords(`The decision model did not choose the label, so the words of the prompt did${whyNoAnswer(err)}`);
+      }
     },
   };
 

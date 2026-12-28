@@ -5,7 +5,6 @@ import { z } from 'zod';
 import {
   ApprovalScopeSchema,
   AUTONOMY_LEVEL_SPECS,
-  AutonomyLevelSchema,
   autonomyLevelToPermissionMode,
   agentRows,
   DriverIdSchema,
@@ -66,6 +65,7 @@ import {
   whyNot,
   withKeyedLock,
 } from './auth-principals.ts';
+import { pickLevelIn } from './chat-level.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { buildDaemonPerfMetricsSnapshot, buildTransportMetricsSnapshot } from './daemon-perf.ts';
 import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, validateEventRetentionSetting } from './daemon-storage.ts';
@@ -249,6 +249,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     failedBootModules,
     optInMap,
     moduleLifecycleLocks,
+    sessionMutationLocks,
     secretValuesProvider,
     assertDriverAllowedByManagedPolicy,
     assertModuleAllowedByManagedPolicy,
@@ -455,24 +456,40 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     }),
   });
 
+  /**
+   * Sets the level that was picked: of the chat it was picked in, when that one has a level of its own, else of all that have
+   * none. Replies that run go on: GoodVibes' own agent has the new level from its next action, another program from its next
+   * turn (turn-pipeline.ts).
+   */
+  const pickLevel = async (autonomyLevel: AutonomyLevel, permissionMode: PermissionMode, sessionId: string | undefined) => {
+    const isOfChat = sessionId !== undefined && await withKeyedLock(
+      sessionMutationLocks, sessionId, async () => pickLevelIn(daemon, sessionId, { autonomyLevel, permissionMode }),
+    );
+    if (!isOfChat) {
+      engine.setPermissionMode(permissionMode, autonomyLevel);
+      reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
+      for (const [key, value] of [['autonomy.level', autonomyLevel], ['permissions.mode', permissionMode]] as const) {
+        notifySettingChanged(key, value);
+        syncClusterSetting(key, value);
+      }
+    }
+    return {
+      /** Only this chat has it now. */
+      isOfChat,
+      /** What the chat runs at. A chat of a channel can be held to less than what was picked. */
+      ...(sessionId === undefined ? {} : { chatLevel: engine.effectiveAutonomyLevel(sessionId) }),
+    };
+  };
+
   ctx.registerRpc({
     method: 'permissions.setMode',
     riskClass: 'admin',
-    description: 'Set active permission mode (ask, jev-decides, plan, just-vibes, yolo)',
-    inputSchema: z.object({ mode: PermissionModeSchema }),
+    description: 'Set active permission mode (ask, jev-decides, plan, just-vibes, yolo), as autonomy.set does',
+    inputSchema: z.object({ mode: PermissionModeSchema, sessionId: z.string().min(1).optional() }),
     handler: async (p) => {
-      const clampedMode = policy.clampPermissionMode(p.mode);
-      const clampedAutonomy = policy.clampAutonomyLevel(permissionModeToAutonomyLevel(clampedMode));
-      sink.setSetting('autonomy.level', clampedAutonomy);
-      const mode = engine.setPermissionMode(clampedMode, clampedAutonomy);
-      // Replies that run go on: GoodVibes' own agent has the new level from its next action, another program from its
-      // next turn (turn-pipeline.ts).
-      reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
-      notifySettingChanged('permissions.mode', clampedMode);
-      notifySettingChanged('autonomy.level', clampedAutonomy);
-      syncClusterSetting('permissions.mode', clampedMode);
-      syncClusterSetting('autonomy.level', clampedAutonomy);
-      return { mode };
+      const mode = policy.clampPermissionMode(p.mode);
+      const picked = await pickLevel(policy.clampAutonomyLevel(permissionModeToAutonomyLevel(mode)), mode, p.sessionId);
+      return { mode, ...picked };
     },
   });
 
@@ -710,17 +727,15 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'autonomy.get',
     riskClass: 'read',
-    description: 'Get the active Autonomy Slider level (off|low|medium|high|max|yolo) and full slider specification',
-    inputSchema: z.object({}).optional(),
-    handler: async () => {
-      const saved = sink.getSetting<unknown>('autonomy.level', null);
-      const rawMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
-      const mode = policy.clampPermissionMode(rawMode);
-      const rawLevel: AutonomyLevel =
-        typeof saved === 'string' && AutonomyLevelSchema.safeParse(saved).success
-          ? (saved as AutonomyLevel)
-          : permissionModeToAutonomyLevel(rawMode);
-      const level = policy.clampAutonomyLevel(rawLevel);
+    description: 'Get the active Autonomy Slider level (off|low|medium|high|max|yolo), or the one a chat runs at, and full slider specification',
+    inputSchema: z.object({ sessionId: z.string().min(1).optional() }).optional(),
+    handler: async (p) => {
+      const chat = p?.sessionId === undefined ? undefined : sink.getSession(p.sessionId);
+      assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), chat);
+      const level = chat ? engine.effectiveAutonomyLevel(chat.id) : policy.clampAutonomyLevel(sink.getAutonomyLevel());
+      const mode = policy.clampPermissionMode(
+        chat?.autonomyLevel ? autonomyLevelToPermissionMode(level) : sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+      );
       const fallbackMeta = buildAutonomyFallbackMeta(level);
       return {
         level,
@@ -736,24 +751,20 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'autonomy.set',
     riskClass: 'admin',
-    description: 'Set the unified Autonomy Slider level (off|low|medium|high|max|yolo) and sync permission mode',
-    inputSchema: z.object({ level: z.string().min(1) }),
+    description: 'Set the unified Autonomy Slider level (off|low|medium|high|max|yolo) and sync permission mode. With the chat it is picked in, a level that chat has of its own is changed instead',
+    inputSchema: z.object({ level: z.string().min(1), sessionId: z.string().min(1).optional() }),
     handler: async (p) => {
       const parsed = parseAutonomyLevel(p.level);
       if (!parsed) throw new Error('autonomy.set level must be one of off, low, medium, high, max, yolo');
       const clampedLevel = policy.clampAutonomyLevel(parsed);
       const spec = getAutonomyLevelSpec(clampedLevel);
       const clampedMode = policy.clampPermissionMode(spec.permissionMode);
-      engine.setPermissionMode(clampedMode, clampedLevel);
-      reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
-      notifySettingChanged('autonomy.level', clampedLevel);
-      notifySettingChanged('permissions.mode', clampedMode);
-      syncClusterSetting('autonomy.level', clampedLevel);
-      syncClusterSetting('permissions.mode', clampedMode);
+      const picked = await pickLevel(clampedLevel, clampedMode, p.sessionId);
       const fallbackMeta = buildAutonomyFallbackMeta(clampedLevel);
       return {
         ok: true,
         level: clampedLevel,
+        ...picked,
         ...fallbackMeta,
         spec,
         effectiveSpec: getAutonomyLevelSpec(fallbackMeta.effectiveLevel),
@@ -1032,7 +1043,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             }
             await withKeyedLock(moduleLifecycleLocks, modId, async () => {
               if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-                throw new Error('Daemon is shutting down');
+                throw new Error('GoodVibes is stopping.');
               }
               if (registry.has(modId)) {
                 await switchOff(modId);
@@ -1143,14 +1154,14 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             }
             await withKeyedLock(moduleLifecycleLocks, modId, async () => {
               if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-                throw new Error('Daemon is shutting down');
+                throw new Error('GoodVibes is stopping.');
               }
               if (wantEnabled) {
                 assertModuleAllowedByManagedPolicy(modId);
                 await registry.ensureRegistered(modId, () => createContainedOptInModule(entry));
                 if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
                   await registry.unregister(modId).catch(() => {});
-                  throw new Error('Daemon is shutting down');
+                  throw new Error('GoodVibes is stopping.');
                 }
                 failedBootModules.delete(modId);
               } else {
@@ -1533,14 +1544,14 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (!entry) throw new Error(`Unknown opt-in module: ${p.moduleId}`);
       return withKeyedLock(moduleLifecycleLocks, p.moduleId, async () => {
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-          throw new Error('Daemon is shutting down');
+          throw new Error('GoodVibes is stopping.');
         }
         if (p.enabled) {
           assertModuleAllowedByManagedPolicy(p.moduleId);
           await registry.ensureRegistered(p.moduleId, () => createContainedOptInModule(entry));
           if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
             await registry.unregister(p.moduleId).catch(() => {});
-            throw new Error('Daemon is shutting down');
+            throw new Error('GoodVibes is stopping.');
           }
           failedBootModules.delete(p.moduleId);
           const enabledSet = new Set(getEnabledModules());
@@ -1555,7 +1566,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         } else {
           await switchOff(p.moduleId);
           if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-            throw new Error('Daemon is shutting down');
+            throw new Error('GoodVibes is stopping.');
           }
           failedBootModules.delete(p.moduleId);
           const enabledSet = new Set(getEnabledModules());

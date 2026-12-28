@@ -136,7 +136,7 @@ export class KeepAwakeLeaseStore {
   /** Acquire or idempotently renew a keep-awake lease with bounded TTL (max 24h). */
   acquire(input: AcquireLeaseInput = {}): KeepAwakeLease {
     if (this.disposed) {
-      throw new Error('KeepAwakeLeaseStore has been disposed');
+      throw new Error(KEEP_AWAKE_REQUEST_NOT_APPLIED);
     }
 
     const id = input.leaseId?.trim() || 'operator:manual';

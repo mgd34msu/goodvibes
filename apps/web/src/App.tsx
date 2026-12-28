@@ -1,7 +1,10 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
-import { chooseReasoningEffort, deleteChatText, isRefused, newIdempotencyKey, replyToStop, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { AutonomyLevel, PermissionMode, ReasoningChoice, SessionRecord } from '@goodvibes/contracts';
+import {
+  chooseReasoningEffort, deleteChatText, heldLevelText, isRefused, levelOfChat, modeOfChat, newIdempotencyKey, ofThisChat, replyToStop,
+  type ClientRuntimeState, type GoodVibesClient, type LevelPicked,
+} from '@goodvibes/client-runtime';
+import { permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
 import { NOTHING_SHOWN, PLUGIN_QUESTION_IS_OVER } from '@goodvibes/contracts/plugin-screen';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
@@ -490,8 +493,9 @@ export function App() {
   const { permissionMode, autonomyLevel } = usePermissionState(clientStore);
   const keptEffort = useClientStore(clientStore, (state) => state.reasoningEffort);
   /** What was just picked shows at once, until the service has told it to every window or refused it. */
-  const [pickedEffort, setPickedEffort] = useState<{ readonly hostEpoch: number; readonly level: ReasoningChoice }>();
-  const reasoningEffort = (pickedEffort?.hostEpoch === hostEpoch ? pickedEffort.level : keptEffort) ?? 'auto';
+  const [pickedEffort, setPickedEffort] = useState<{ readonly hostEpoch: number; readonly level: ReasoningChoice; readonly sessionId: string | undefined }>();
+  const shownPick = pickedEffort?.hostEpoch === hostEpoch ? pickedEffort : undefined;
+  const reasoningEffort = shownPick?.level ?? keptEffort ?? 'auto';
   const { defaultDriver, drivers } = useDriverState(clientStore);
   const hasCursor = useHasCursor(clientStore);
   const deletedAtCursorBySession = useClientStore(clientStore, (s) => s.deletedAtCursorBySession);
@@ -872,6 +876,10 @@ export function App() {
     () => sessions.find((s) => s.id === activeSessionId),
     [sessions, activeSessionId],
   );
+  // A chat can have levels of its own; the controls of the chat show and change those.
+  const chatLevel = levelOfChat({ autonomyLevel }, activeSession);
+  const chatMode = modeOfChat({ permissionMode }, activeSession);
+  const chatEffort = (shownPick && shownPick.sessionId === activeSession?.id ? undefined : activeSession?.reasoningEffort) ?? reasoningEffort;
   const activeProject = useMemo(
     () => projects.find((p) => p.id === activeSession?.projectId) ?? projects[0],
     [projects, activeSession],
@@ -1088,50 +1096,50 @@ export function App() {
     if (!client) return;
     const reqEpoch = hostEpochRef.current;
     try {
-      await callWithStepUp('autonomy.set', { level });
+      const picked = await callWithStepUp<LevelPicked>('autonomy.set', { level, sessionId: activeSession?.id });
       if (hostEpochRef.current === reqEpoch && clientRef.current === client) {
-        notify(`Autonomy: ${level === 'yolo' ? 'YOLO!' : level}`, 'success');
+        notify(`${ofThisChat('Autonomy', picked)}: ${level === 'yolo' ? 'YOLO!' : level}${heldLevelText(level, picked)}`, 'success');
       }
     } catch (err) {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
     }
-  }, [callWithStepUp, notify]);
+  }, [activeSession?.id, callWithStepUp, notify]);
 
   const requestAutonomyChange = useCallback((level: AutonomyLevel): void => {
-    if (level === 'yolo' && autonomyLevel !== 'yolo') {
+    if (level === 'yolo' && chatLevel !== 'yolo') {
       setConfirmYoloPending('autonomy');
       return;
     }
     void handleAutonomyChange(level);
-  }, [handleAutonomyChange, autonomyLevel]);
+  }, [handleAutonomyChange, chatLevel]);
 
   const handlePermissionModeChange = useCallback(async (mode: PermissionMode): Promise<void> => {
     const client = clientRef.current;
     if (!client) return;
     const reqEpoch = hostEpochRef.current;
     try {
-      await callWithStepUp('permissions.setMode', { mode });
+      const picked = await callWithStepUp<LevelPicked>('permissions.setMode', { mode, sessionId: activeSession?.id });
       if (hostEpochRef.current === reqEpoch && clientRef.current === client) {
-        notify(`Permission mode: ${mode}`, 'success');
+        notify(`${ofThisChat('Permission mode', picked)}: ${mode}${heldLevelText(permissionModeToAutonomyLevel(mode), picked)}`, 'success');
       }
     } catch (err) {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
     }
-  }, [callWithStepUp, notify]);
+  }, [activeSession?.id, callWithStepUp, notify]);
 
   const requestPermissionModeChange = useCallback((mode: PermissionMode): void => {
     dispatchPermissionModeChange(mode, {
-      currentMode: permissionMode,
+      currentMode: chatMode,
       onConfirmYolo: () => setConfirmYoloPending('permission-mode'),
       onApply: handlePermissionModeChange,
     });
-  }, [handlePermissionModeChange, permissionMode]);
+  }, [handlePermissionModeChange, chatMode]);
 
-  const handleReasoningEffortChange = useCallback((effort: ReasoningChoice): void => {
+  const pickReasoningEffort = useCallback((effort: ReasoningChoice, pickedIn?: SessionRecord): void => {
     const reqEpoch = hostEpochRef.current;
-    const picked = { hostEpoch: reqEpoch, level: effort };
+    const picked = { hostEpoch: reqEpoch, level: effort, sessionId: pickedIn?.id };
     setPickedEffort(picked);
-    void chooseReasoningEffort(callWithStepUp, effort).catch((err) => {
+    void chooseReasoningEffort(callWithStepUp, effort, pickedIn).catch((err) => {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
     }).finally(() => setPickedEffort((now) => (now === picked ? undefined : now)));
   }, [callWithStepUp, notify]);
@@ -1536,7 +1544,7 @@ export function App() {
             activeSession={activeSession}
             activeProject={activeProject}
             connection={connection}
-            autonomyLevel={autonomyLevel}
+            autonomyLevel={chatLevel}
             activeFleetCount={activeFleetCount}
             inspectorOpen={inspectorOpen}
             pluginLines={pluginScreen.lines}
@@ -1656,8 +1664,8 @@ export function App() {
               onLoadAgain={() => setChatLoadAttempt((n) => n + 1)}
               activeProjectName={activeProject?.name}
               activeCwd={activeCwd}
-              reasoningEffort={reasoningEffort}
-              onChangeReasoningEffort={isEverythingHere ? handleReasoningEffortChange : undefined}
+              reasoningEffort={chatEffort}
+              onChangeReasoningEffort={isEverythingHere ? (effort) => pickReasoningEffort(effort, activeSession) : undefined}
               onSlashCommand={handleSlashCommand}
               onNotify={notify}
               onSelectSession={(id, opts) => { selectSession(id, opts); navigate('chat'); }}
@@ -1789,7 +1797,7 @@ export function App() {
               onToggleNeonTheme={toggleNeonTheme}
               onChangeDensity={setDensity}
               onChangeReducedMotion={setReducedMotion}
-              onChangeReasoningEffort={handleReasoningEffortChange}
+              onChangeReasoningEffort={pickReasoningEffort}
               onNotify={notify}
               onOpenPhoneNode={openPhoneNode}
               onSignOut={handleSignOut}

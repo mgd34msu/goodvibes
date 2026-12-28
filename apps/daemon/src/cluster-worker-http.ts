@@ -1,7 +1,7 @@
 /** Requests to a machine whose access token was set by hand, which need no link between the machines. */
 import { createHash } from 'node:crypto';
 import { callOtherService, LostAnswerError, RefusedThereError, type NamedCall } from '@goodvibes/client-runtime/other-service';
-import { MAX_RPC_BODY_BYTES } from '@goodvibes/contracts';
+import { MAX_RPC_BODY_BYTES, RefusedError } from '@goodvibes/contracts';
 import type { ClusterNodeRecord, JobLeaseRecord } from '@goodvibes/mod-cluster';
 import {
   isCloudMetadataHost,
@@ -112,7 +112,8 @@ export async function postToWorker(request: {
       if (err.status === 401) throw unreached(new Error(`${label} does not accept the access token stored for it here.`));
       // It was done there and its answer is gone, or the end of GoodVibes there cut it off.
       if (err.code === 'DONE_ALREADY' || err.code === 'CUT_OFF_BY_END') throw lost();
-      const why = new Error(err.said ?? `${label} refused this: ${err.message}.`);
+      const said = err.said ?? `${label} refused this: ${err.message}.`;
+      const why = err.code === 'STEP_GIVEN_UP' ? new RefusedError('STEP_GIVEN_UP', said) : new Error(said);
       // Of a call that goes in parts nothing runs there before it is whole.
       const wentInParts = Buffer.byteLength(JSON.stringify({ method, params }), 'utf8') > MAX_RPC_BODY_BYTES;
       throw wentInParts && (err.status ?? 0) < 500 ? unreached(why) : why;

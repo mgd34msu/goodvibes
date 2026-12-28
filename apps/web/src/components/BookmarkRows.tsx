@@ -1,26 +1,10 @@
 /** The saved bookmarks of the library: opening one, changing it in its row, and deleting it. */
 import { memo } from 'react';
+import { bookmarkChanges, typedBookmark, type BookmarkItem, type TypedBookmark } from '@goodvibes/client-runtime';
 import { Pencil, Trash2 } from 'lucide-react';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { ListParts } from './ListParts.tsx';
 import { LongText } from './LongText.tsx';
-
-export interface BookmarkItem {
-  readonly id: string;
-  readonly title: string;
-  readonly url: string;
-  readonly notes?: string | undefined;
-  readonly tags: readonly string[];
-}
-
-/** What stands in the fields for a bookmark. */
-export interface TypedBookmark {
-  readonly title: string;
-  readonly url: string;
-  readonly notes: string;
-  readonly tags: string;
-}
-export const NEW_BOOKMARK: TypedBookmark = { title: '', url: '', notes: '', tags: '' };
 
 /** What is typed for a saved bookmark, which is kept as it was when that began. */
 export interface BookmarkEdit {
@@ -33,22 +17,8 @@ export type BookmarkEdits = Readonly<Record<string, BookmarkEdit>>;
 /** A note that is longer is folded, so that the other bookmarks stay within reach. */
 const NOTE_CHARS = 400;
 
-export const tagsIn = (typed: string): string[] => typed.split(',').map((tag) => tag.trim()).filter(Boolean);
-export const editOfBookmark = (bookmark: BookmarkItem): BookmarkEdit => {
-  const { title, url, notes = '', tags } = bookmark;
-  return { bookmark, typed: { title, url, notes, tags: tags.join(', ') } };
-};
-/** Only what was changed: the rest can have been changed elsewhere meanwhile. */
-export function changesIn({ bookmark, typed: { title, url, notes, tags } }: BookmarkEdit): Partial<Omit<BookmarkItem, 'id'>> {
-  const { typed: before } = editOfBookmark(bookmark);
-  return {
-    ...(title === before.title ? {} : { title: title.trim() }),
-    ...(url === before.url ? {} : { url: url.trim() }),
-    ...(notes === before.notes ? {} : { notes: notes.trim() }),
-    ...(tags === before.tags ? {} : { tags: tagsIn(tags) }),
-  };
-}
-export const isBookmarkTouched = (edit: BookmarkEdit): boolean => Object.keys(changesIn(edit)).length > 0;
+export const editOfBookmark = (bookmark: BookmarkItem): BookmarkEdit => ({ bookmark, typed: typedBookmark(bookmark) });
+export const isBookmarkTouched = ({ bookmark, typed }: BookmarkEdit): boolean => Object.keys(bookmarkChanges(bookmark, typed)).length > 0;
 
 /** What stays open once `sent` is saved: nothing, unless more was typed meanwhile. */
 export function bookmarkEditsAfter(edits: BookmarkEdits, sent: BookmarkEdit, saved: BookmarkItem): BookmarkEdits {

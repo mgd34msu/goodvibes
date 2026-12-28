@@ -71,6 +71,7 @@ import {
   MAX_WIRE_FRAME_BYTES,
   RESERVED_MESH_CONTROL_KINDS,
   RETIRED_AUTHORITY_TRANSFER_TTL_MS,
+  SWITCHED_OFF,
   type InboundAuthAttempt,
   type InboundAuthDecision,
   type OutboundAuthAttempt,
@@ -647,7 +648,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
 
   /** Apply an identity-class signed authority delta directly (works even across missed symmetric key rotations!). */
   applySignedAuthorityDelta(delta: SignedAuthorityDelta): { readonly ok: boolean; readonly reason?: string | undefined } {
-    if (this.disposed) return { ok: false, reason: 'Cluster group runtime is disposed' };
+    if (this.disposed) return { ok: false, reason: SWITCHED_OFF };
     if (this.isGroupTransitionInFlight()) return { ok: false, reason: 'Cluster group transition is in flight' };
     if (!this.material || !this.authority) return { ok: false, reason: 'Not in a cluster group' };
     if (!delta || typeof delta !== 'object' || Array.isArray(delta) || typeof delta.senderNodeId !== 'string' || !delta.senderNodeId) {

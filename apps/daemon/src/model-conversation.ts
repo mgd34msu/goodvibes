@@ -22,7 +22,7 @@ import { doInSteps } from '@goodvibes/sandbox';
 import { imagesOfCall, type ReadImage } from '@goodvibes/tools-core';
 import { withAttachedTexts } from './attachment-files.ts';
 import { writtenOf } from './failed-reply.ts';
-import { keepSeenFile, readSeenFile } from './seen-files.ts';
+import { keepSeenFile, readSeenFile, withContentsNow } from './seen-files.ts';
 
 /** A message for the model as it is kept: without what the store has in another place. */
 interface KeptMessage extends Omit<ConversationMessage, 'content' | 'written' | 'attachments' | 'images'> {
@@ -129,7 +129,18 @@ function* readConversation(sink: EventSink, dataDir: string, sessionId: string, 
   const kept = listModelMessageParts(sink.db, sessionId);
   const all = sink.listMessages(sessionId);
   const byId = new Map(all.map((m) => [m.id, m]));
-  const messageOf: MessageOf = (id) => byId.get(id) ?? sink.getMessage(id);
+  /** A reply with the pictures that its calls brought. The files of the user's messages are read when their texts are. */
+  const whole = (m: MessageRecord): MessageRecord => {
+    if (m.role !== 'assistant') return m;
+    const known = replies.get(m.id) ?? withContentsNow(dataDir, sessionId, m);
+    replies.set(m.id, known);
+    return known;
+  };
+  const replies = new Map<string, MessageRecord>();
+  const messageOf: MessageOf = (id) => {
+    const m = byId.get(id) ?? sink.getMessage(id);
+    return m && whole(m);
+  };
   const groups: Array<{ readonly turnId: string | undefined; readonly messages: MessageRecord[] }> = [];
   for (const m of all) {
     if (exceptTurnId !== undefined && m.turnId === exceptTurnId) continue;
@@ -142,8 +153,9 @@ function* readConversation(sink: EventSink, dataDir: string, sessionId: string, 
     turnId !== undefined && lastSummary(sink, { sessionId, turnId }, messages, kept.get(turnId) ?? []) !== undefined);
   const read = new Set<string>();
   const conversation: ConversationMessage[] = [];
-  for (const { turnId, messages } of groups.slice(Math.max(0, summary))) {
+  for (const { turnId, messages: stored } of groups.slice(Math.max(0, summary))) {
     yield;
+    const messages = stored.map(whole);
     const parts = turnId === undefined || read.has(turnId) ? undefined : kept.get(turnId);
     if (turnId === undefined || !parts) {
       for (const m of messages) conversation.push(...fromStoredMessage(sink, m));

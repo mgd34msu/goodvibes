@@ -2179,7 +2179,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       const propsCount = dbMod.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_memory_consolidation_proposals').get()!.c;
       expect(runsCount).toBe(0);
       expect(propsCount).toBe(0);
-      await expect(rpcs.get('memory.list')!({})).rejects.toThrow(/disposed/i);
+      await expect(rpcs.get('memory.list')!({})).rejects.toThrow(/switched off/);
     } finally {
       dbMod.close();
     }
@@ -2378,7 +2378,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
         mod.dispose?.();
         expect(lastSignal?.aborted).toBe(true);
         g.release();
-        await expect(pending).rejects.toThrow(/disposed/i);
+        await expect(pending).rejects.toThrow(/switched off/);
         expect(untrustedReads).toHaveLength(0);
       }
 

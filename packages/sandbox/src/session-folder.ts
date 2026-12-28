@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  appendFileSync, chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync,
+  appendFileSync, chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync,
   statSync, symlinkSync, unlinkSync, type Dirent,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -10,7 +10,7 @@ import { isPlaceInHomes } from './account-homes.ts';
 import { LIBRARIES } from './connection-checks.ts';
 import { openFolder } from './held-folder.ts';
 import type { Mount } from './mounts.ts';
-import { isPathAtOrInside, isProtectedCoverRoot, listStandInRoots } from './paths.ts';
+import { isPathAtOrInside, isProtectedCoverRoot, listStandInRoots, realPath } from './paths.ts';
 import { openForOwner, OWNER } from './rights.ts';
 
 /**
@@ -71,7 +71,7 @@ export function sessionFolder(sessionId: string, dataDir?: string): string | und
   try {
     const all = allSessions(dataDir);
     const link = join(all, nameOf(sessionId));
-    if (PARTS.every((part) => isOpen(join(link, part)))) return realpathSync(link);
+    if (PARTS.every((part) => isOpen(join(link, part)))) return realPath(link);
     mkdirSync(all, { recursive: true, mode: 0o700 });
     let name = linkedTo(link);
     if (name === null) symlinkSync(name = newFolder(all), link);
@@ -83,7 +83,7 @@ export function sessionFolder(sessionId: string, dataDir?: string): string | und
       if (part !== 'run') chmodSync(join(folder, part), 0o1777);
     }
     chmodSync(folder, 0o700);
-    return realpathSync(link);
+    return realPath(link);
   } catch {
     return undefined;
   }
@@ -134,7 +134,7 @@ const NS = 1_000_000_000n;
 /** Some systems have a link there. */
 function memoryFolder(): string | null {
   try {
-    return realpathSync('/dev/shm');
+    return realPath('/dev/shm');
   } catch {
     return null;
   }
@@ -302,7 +302,7 @@ export function showWay(above: string, project: string): (path: string) => strin
 /** Deletes something that lies in a folder commands can't replace, while they may still be at work in it. */
 export async function removeWithContents(path: string): Promise<void> {
   if (!lstatSync(path, { throwIfNoEntry: false })) return;
-  const folder = openFolder(realpathSync(dirname(path)));
+  const folder = openFolder(realPath(dirname(path)));
   try {
     await folder.removeAll(basename(path), 'evenLocked');
   } finally {
@@ -344,7 +344,7 @@ function moveAway(folder: string, all: string): string | null {
   try {
     mkdirSync(all, { recursive: true, mode: 0o700 });
     // It is called after the path that the folder has until now.
-    const tmux = tmuxFolder(join(realpathSync(all), basename(folder)));
+    const tmux = tmuxFolder(join(realPath(all), basename(folder)));
     if (lstatSync(tmux, { throwIfNoEntry: false })?.uid === process.getuid?.()) noteInTmp(folder, tmux);
     renameSync(folder, old);
     return old;
@@ -367,7 +367,7 @@ export function putAside(folder: string, dataDir?: string): string {
   const old = join(allSessions(dataDir), `${DISCARDED}${randomUUID()}`);
   mkdirSync(old, { recursive: true, mode: 0o700 });
   // A folder can only be moved to another one by who may write to it, and not while a program has locked it.
-  const above = openFolder(realpathSync(dirname(folder)));
+  const above = openFolder(realPath(dirname(folder)));
   try {
     above.unlock(basename(folder));
   } finally {
@@ -409,7 +409,7 @@ export async function removeOldSessionFolders(sessionIds: () => ReadonlySet<stri
   if (entries.length === 0) return;
   const forTmux = new Set(entriesOf(TMP).flatMap(({ name }) => (name.startsWith(FOR_TMUX) ? [name] : [])));
   if (forTmux.size > 0) {
-    const real = realpathSync(all);
+    const real = realPath(all);
     for (const { name } of entries) if (forTmux.has(basename(tmuxFolder(join(real, name))))) removeUnusedTmux(join(real, name));
   }
   const kept = new Set([...sessionIds()].map(nameOf));
@@ -477,7 +477,7 @@ export function foldersOfPerson(home: string): readonly string[] {
 /** Those of these paths that a program with the folder of a session doesn't see anyway. */
 export function outOfSight(paths: readonly string[]): readonly string[] {
   if (paths.length === 0) return paths;
-  const inSight = foldersOfPerson(realpathSync(process.env['HOME']?.trim() || homedir()));
+  const inSight = foldersOfPerson(realPath(process.env['HOME']?.trim() || homedir()));
   return paths.filter((path) => !inSight.some((folder) => isPathAtOrInside(path, folder)));
 }
 
@@ -486,7 +486,7 @@ export function linksToFolders(more: readonly string[], isShown: (path: string) 
   const links = entriesOf('/').flatMap((entry) => (entry.isSymbolicLink() && isOfPerson(entry.name) ? [`/${entry.name}`] : []));
   return [...links, ...more.map((path) => resolve(path))].flatMap((path) => {
     try {
-      const source = realpathSync(path);
+      const source = realPath(path);
       return source !== path && isShown(source) && !isShown(path) ? [{ kind: 'symlink' as const, source, path }] : [];
     } catch {
       return [];

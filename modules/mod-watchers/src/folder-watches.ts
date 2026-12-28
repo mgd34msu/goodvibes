@@ -1,5 +1,6 @@
 /** The watches of the system: on one folder at a time, shared by all who watch it. */
-import { lstatSync, readFileSync, watch, type FSWatcher } from 'node:fs';
+import { lstatSync, readFileSync, type FSWatcher } from 'node:fs';
+import { watchFolder } from '@goodvibes/sandbox';
 
 /** Which folder is at this path; another one in its place has another id. None when there is no folder, or a link to one. */
 export function folderId(dir: string): string | undefined {
@@ -87,7 +88,7 @@ export class FolderWatches {
 
   private open(dir: string): FSWatcher | undefined {
     try {
-      const handle = watch(dir, { persistent: false }, (_type, name) => {
+      const handle = watchFolder(dir, {}, (_type, name) => {
         const one = this.shared.get(dir);
         if (one?.handle !== handle) return;
         for (const { changed } of [...one.listeners]) changed(typeof name === 'string' ? name : null);

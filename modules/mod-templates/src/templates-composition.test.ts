@@ -203,7 +203,7 @@ describe('mod-templates scopes, shadowing, YAML frontmatter, recursive compositi
         ['templates.delete', { id: saved.id }],
       ];
       for (const [method, input] of rpcCalls) {
-        await expect(rpcs.get(method)!(input)).rejects.toThrow(/disposed/i);
+        await expect(rpcs.get(method)!(input)).rejects.toThrow(/switched off/);
       }
 
       // Verify SQLite state was NOT mutated post-dispose

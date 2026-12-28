@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { endedTooSoon, firstChars, noKeyYet, noProviderFor, nothingFitted, saysKeyNotGiven, saysProviderSetting, toolsFailed, wroteNothing, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
+import { endedTooSoon, firstChars, noKeyYet, noProviderFor, nothingFitted, PROGRAM_NAMES, programBusy, programClosed, saysKeyNotGiven, saysProviderSetting, toolsFailed, whyNotIdle, wroteNothing, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
 import {
   doneOrAborted,
   inferProviderFamily,
@@ -1039,10 +1039,10 @@ export class NativeAgentDriver implements AgentDriver {
       sessionId: sessionOpts.sessionId,
       sendTurn: async (prompt: string, callbacks: NativeDriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
         if (closed) {
-          throw new Error(`Native session "${sessionOpts.sessionId}" is already closed`);
+          throw new Error(programClosed(PROGRAM_NAMES.native));
         }
         if (turnInFlight) {
-          throw new Error(`Native session "${sessionOpts.sessionId}" already has a turn in flight`);
+          throw new Error(programBusy(PROGRAM_NAMES.native));
         }
         turnInFlight = true;
         const localAbort = new AbortController();
@@ -2664,7 +2664,7 @@ export class NativeAgentDriver implements AgentDriver {
       },
       setModel: async (model: string) => {
         if (closed) {
-          throw new Error(`Native session "${sessionOpts.sessionId}" is already closed`);
+          throw new Error(programClosed(PROGRAM_NAMES.native));
         }
         activeModel = model;
         isModelChosen = true;
@@ -2676,7 +2676,7 @@ export class NativeAgentDriver implements AgentDriver {
       },
       setReasoningEffort(effort: string | undefined): void {
         if (closed) {
-          throw new Error(`Native session "${sessionOpts.sessionId}" is already closed`);
+          throw new Error(programClosed(PROGRAM_NAMES.native));
         }
         reasoningEffort = askedLevel(effort);
         if (reasoningEffort && reasoningEffort !== 'none') {
@@ -2685,10 +2685,10 @@ export class NativeAgentDriver implements AgentDriver {
       },
       addContextEdit(edit: ContextEditInput): ContextEditEntry {
         if (closed) {
-          throw new Error(`Native session "${sessionOpts.sessionId}" is already closed`);
+          throw new Error(programClosed(PROGRAM_NAMES.native));
         }
         if (turnInFlight) {
-          throw new Error(`Native session "${sessionOpts.sessionId}" cannot edit context while a turn is in flight`);
+          throw new Error(whyNotIdle({ status: 'running' }));
         }
         if (edit.targetMessageId !== undefined) {
           const targetsSystem =
@@ -2699,7 +2699,7 @@ export class NativeAgentDriver implements AgentDriver {
                 && (m.id === edit.targetMessageId || m.turnMessageId === edit.targetMessageId),
             );
           if (targetsSystem) {
-            throw new Error(`Cannot omit or rewrite system message "${edit.targetMessageId}"`);
+            throw new Error('The instructions for the model can\'t be left out or changed here.');
           }
         }
         cacheWarmer?.pause();
@@ -2707,7 +2707,7 @@ export class NativeAgentDriver implements AgentDriver {
       },
       removeContextEdit(editId: string): void {
         if (turnInFlight) {
-          throw new Error(`Native session "${sessionOpts.sessionId}" cannot edit context while a turn is in flight`);
+          throw new Error(whyNotIdle({ status: 'running' }));
         }
         cacheWarmer?.pause();
         compactionManager.removeContextEdit(editId);

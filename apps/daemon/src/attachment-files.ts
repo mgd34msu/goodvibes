@@ -5,7 +5,7 @@
  */
 import { createHash } from 'node:crypto';
 import { constants, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { copyFile, link, mkdir, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
+import { copyFile, link, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileSizeText, lastChars, type AttachmentRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { isLost, notesOnLostPages } from '@goodvibes/documents/pages';
@@ -17,9 +17,9 @@ import { removeUnfinished, unfinishedPath, writeWhole } from '@goodvibes/documen
 import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type DriverSessionOptions } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
-import { freeMemory, removeTree } from '@goodvibes/sandbox';
-import { ATTACHMENT_PATH, countLines, readTextPart, tokensOfText, type AttachedFile, type FileOfConversation } from '@goodvibes/tools-core';
-import { heldFilePath } from './seen-files.ts';
+import { doInSteps, freeMemory, realPath, removeTree } from '@goodvibes/sandbox';
+import { ATTACHMENT_PATH, countLines, countTokens, readTextPart, type AttachedFile, type FileOfConversation } from '@goodvibes/tools-core';
+import { heldFilePath, withContent, withContents } from './seen-files.ts';
 import { asFileText, CHARS_PER_TOKEN, partShown, roomForTexts, withinRoom, type FileText } from './texts-in-window.ts';
 import { workingCopy } from './working-copies.ts';
 
@@ -226,11 +226,12 @@ const asSentence = (text: string): string => text.replace(/\.?$/, '.');
  * An attachment with the file it is kept in. The same content is kept once. A picture of a kind that not every model
  * reads, that is to be turned first or is too large, comes as the PNG or JPEG made of it, one for each of its pages.
  */
-async function savedFile(dataDir: string, sessionId: string, attachment: AttachmentRecord, signal: AbortSignal | undefined): Promise<SavedFile> {
-  if (!hasContent(attachment)) return { files: [attachment] };
+async function savedFile(dataDir: string, sessionId: string, given: AttachmentRecord, signal: AbortSignal | undefined): Promise<SavedFile> {
+  if (!hasContent(given)) return { files: [given] };
+  const path = await keptFile(dataDir, sessionId, given);
+  if (path === undefined) return { files: [given] };
+  const attachment = await withContent(dataDir, sessionId, given);
   const bytes = attachment.dataBase64 === undefined ? undefined : Buffer.from(attachment.dataBase64, 'base64');
-  const path = await keptFile(dataDir, sessionId, attachment);
-  if (path === undefined) return { files: [attachment] };
   const office = await officeTextFile(path, signal);
   const file = { ...attachment, path, ...(office?.path ? { textPath: office.path } : {}) };
   if (office?.problem !== undefined) return { files: [file], notes: [`The text of "${file.name}" can't be read: ${asSentence(office.problem)}`] };
@@ -322,7 +323,7 @@ async function textOf(dataDir: string, sessionId: string, file: AttachmentRecord
   const office = await officeTextFile(path, signal);
   if (office?.problem !== undefined) return `Its text can't be read: ${asSentence(office.problem)}`;
   if (!office && file.storedAs === undefined) return NO_TEXT;
-  const place = await realpath(office?.path ?? path);
+  const place = realPath(office?.path ?? path);
   const part = await readTextPart(place, { maxChars });
   if (!part) return NO_TEXT;
   return asFileText(part, part.total ?? (office && await linesOfKept(place)));
@@ -338,10 +339,11 @@ const pathForAgent = ({ id, name }: AttachmentRecord): string => `${ATTACHMENT_P
 export async function withAttachedTexts<M extends MessageWithFiles>(
   dataDir: string,
   sessionId: string,
-  message: M,
+  given: M,
   window?: number,
   signal?: AbortSignal,
 ): Promise<M> {
+  const message = await withContents(dataDir, sessionId, given);
   const attachments = message.attachments ?? [];
   const isToRead = (file: AttachmentRecord): boolean => hasContent(file) && !isPictureOrPdf(file);
   const isStoredMedia = (file: AttachmentRecord): boolean => file.dataBase64 === undefined && file.storedAs !== undefined && isPictureOrPdf(file);
@@ -357,7 +359,7 @@ export async function withAttachedTexts<M extends MessageWithFiles>(
   };
 
   // The message can hold the texts of files it names, which leave at least half of the room.
-  const room = Math.max(roomForTexts(window) / 2, roomForTexts(window) - tokensOfText(message.content));
+  const room = files.length === 0 ? 0 : Math.max(roomForTexts(window) / 2, roomForTexts(window) - await doInSteps(countTokens(message.content)));
   const texts = await Promise.all(files.map((file) => textOf(dataDir, sessionId, file, room * CHARS_PER_TOKEN, signal)));
   const blocks = await Promise.all(withinRoom(texts, room).map(async (given, i) => {
     const file = files[i]!;
@@ -393,23 +395,24 @@ const attachedFile = (sink: EventSink, sessionId: string, idAndName: string): At
 /** A file of the conversation as it was attached, for a tool that passes it on, by the ID and the name a message has it under. */
 export function fileOfConversation(sink: EventSink, dataDir: string, sessionId: string, idAndName: string): FileOfConversation | undefined {
   const file = attachedFile(sink, sessionId, idAndName);
-  return file && { name: file.name, sizeBytes: file.sizeBytes, path: async () => realpath(await neededFile(dataDir, sessionId, file)) };
+  return file && { name: file.name, sizeBytes: file.sizeBytes, path: async () => realPath(await neededFile(dataDir, sessionId, file)) };
 }
 
 /** The same for the agent's own tool for reading. */
 export async function readAttachment(sink: EventSink, dataDir: string, sessionId: string, idAndName: string, signal: AbortSignal | undefined): Promise<AttachedFile | undefined> {
-  const file = attachedFile(sink, sessionId, idAndName);
-  if (!file) return undefined;
+  const given = attachedFile(sink, sessionId, idAndName);
+  if (!given) return undefined;
+  const file = await withContent(dataDir, sessionId, given);
   if (file.dataBase64 !== undefined) {
     if (isPictureOrPdf(file)) return { bytes: Buffer.from(file.dataBase64, 'base64') };
     const text = attachedText(file.dataBase64);
     if (text !== undefined) return { bytes: Buffer.from(file.dataBase64, 'base64'), text };
   }
-  const path = await neededFile(dataDir, sessionId, file);
+  const path = await neededFile(dataDir, sessionId, given);
   const textPath = (await officeTextFile(path, signal))?.path;
   const forCommands = await workingCopy(dataDir, sessionId, path);
-  if (textPath === undefined) return { file: await realpath(path), forCommands };
-  const place = await realpath(textPath);
+  if (textPath === undefined) return { file: realPath(path), forCommands };
+  const place = realPath(textPath);
   return { file: place, forCommands, totalLines: await linesOfKept(place) };
 }
 
@@ -424,7 +427,8 @@ async function pageToShow(path: string, bytes: Uint8Array | undefined, page: num
   return isLost(shown) ? { problem: shown.problem, pageCount } : { mimeType: shown.mimeType, dataBase64: Buffer.from(shown.bytes).toString('base64'), pageCount };
 }
 
-export async function pictureToShow(dataDir: string, sessionId: string, file: AttachmentRecord, page: number): Promise<ShownPicture> {
+export async function pictureToShow(dataDir: string, sessionId: string, given: AttachmentRecord, page: number): Promise<ShownPicture> {
+  const file = await withContent(dataDir, sessionId, given);
   if (file.dataBase64 === undefined) return pageToShow(await neededFile(dataDir, sessionId, file), undefined, page, SMALLER_PICTURE);
   const bytes = Buffer.from(file.dataBase64, 'base64');
   return pageToShow(keptPath(dataDir, sessionId, file.name, hashOf(bytes)), bytes, page);

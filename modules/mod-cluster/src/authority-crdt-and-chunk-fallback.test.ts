@@ -634,20 +634,20 @@ describe('mod-cluster regression suite', () => {
       const forgetRes = runtime.forgetMember('peer-x');
       expect(forgetRes.ok).toBe(false);
       expect(forgetRes.keyGeneration).toBe(0);
-      expect(forgetRes.reason).toMatch(/disposed/i);
+      expect(forgetRes.reason).toMatch(/switched off/);
 
       const applyRes = runtime.applySignedAuthorityDelta(dummyDelta);
       expect(applyRes.ok).toBe(false);
-      expect(applyRes.reason).toMatch(/disposed/i);
+      expect(applyRes.reason).toMatch(/switched off/);
 
-      expect(() => runtime.renameGroup('After Dispose')).toThrow(/disposed/i);
+      expect(() => runtime.renameGroup('After Dispose')).toThrow(/switched off/);
       expect(() =>
         runtime.mutateAuthority({ action: 'issue', kind: 'job', id: 'j1', state: { ok: true } }),
-      ).toThrow(/disposed/i);
-      expect(() => runtime.setReplicatedConfig('automation.enabled', true)).toThrow(/disposed/i);
-      expect(() => runtime.replicateSecret('provider.after.dispose', 'val')).toThrow(/disposed/i);
-      expect(() => runtime.sendConfigSnapshot()).toThrow(/disposed/i);
-      expect(() => runtime.sendEnvelope('ping', { ok: true })).toThrow(/disposed/i);
+      ).toThrow(/switched off/);
+      expect(() => runtime.setReplicatedConfig('automation.enabled', true)).toThrow(/switched off/);
+      expect(() => runtime.replicateSecret('provider.after.dispose', 'val')).toThrow(/switched off/);
+      expect(() => runtime.sendConfigSnapshot()).toThrow(/switched off/);
+      expect(() => runtime.sendEnvelope('ping', { ok: true })).toThrow(/switched off/);
       expect(() =>
         runtime.registerGate({
           id: 'late-gate',
@@ -655,7 +655,7 @@ describe('mod-cluster regression suite', () => {
           start: async () => {},
           stop: async () => {},
         }),
-      ).toThrow(/disposed/i);
+      ).toThrow(/switched off/);
 
       // ClusterService.connectMeshPeer post-await disposed check:
       // Suspend dispose() on a slow election gate so wsMesh stays open while connectPeer resolves,
@@ -697,7 +697,7 @@ describe('mod-cluster regression suite', () => {
       const disposePromise = svc.dispose();
       await stopGateEntered;
 
-      await expect(connectPromise).rejects.toThrow(/ClusterService is disposed/i);
+      await expect(connectPromise).rejects.toThrow(/switched off/);
       expect(svc.getMeshStatus().connectedPeers).toEqual([]);
 
       latches.releaseGateStop!();

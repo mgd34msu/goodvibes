@@ -593,14 +593,14 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
         ['schedules.markRun', { id: created.id }],
       ];
       for (const [method, input] of rpcCalls) {
-        await expect(rpcs.get(method)!(input)).rejects.toThrow(/disposed/i);
+        await expect(rpcs.get(method)!(input)).rejects.toThrow(/switched off/);
       }
 
       const toolCtx = { cwd: '.', workspaceRoot: '.', sessionId: 'sess_owner' };
-      await expect(tools.get('schedules_list')!({}, toolCtx)).rejects.toThrow(/disposed/i);
+      await expect(tools.get('schedules_list')!({}, toolCtx)).rejects.toThrow(/switched off/);
       await expect(
         tools.get('schedules_create')!({ name: 'late-tool', cron: '0 9 * * *', prompt: 'Should fail' }, toolCtx),
-      ).rejects.toThrow(/disposed/i);
+      ).rejects.toThrow(/switched off/);
 
       // Verify SQLite state was NOT mutated post-dispose
       const verifyStore = new ScheduleStore(db);

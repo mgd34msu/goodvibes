@@ -104,7 +104,7 @@ interface CallUnderWay {
   /** What the client was told of that last. */
   isToldToAsk: boolean;
   /** Ends when that is no longer so, or is so. */
-  change: PromiseWithResolvers<undefined>;
+  change: ReturnType<typeof Promise.withResolvers<undefined>>;
 }
 
 interface EndedCall {

@@ -2612,7 +2612,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
 
       const aliasCount = dbMod.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_knowledge_aliases').get()!.c;
       expect(aliasCount).toBe(0);
-      await expect(rpcs.get('knowledge.vectorStats')!({})).rejects.toThrow(/disposed/i);
+      await expect(rpcs.get('knowledge.vectorStats')!({})).rejects.toThrow(/switched off/);
     } finally {
       dbMod.close();
     }

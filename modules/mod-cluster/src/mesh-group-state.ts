@@ -97,6 +97,7 @@ import {
   type ClusterMemberView,
   type ClusterRuntimeTelemetry,
   type ClusterSecretStore,
+  SWITCHED_OFF,
   type ClusterTransport,
   type InboundAuthAttempt,
   type InboundAuthDecision,
@@ -1192,7 +1193,7 @@ export abstract class ClusterGroupStateBase {
 
   registerGate(gate: ClusterConsumerGate): string {
     if (this.disposed) {
-      throw new Error('Cluster group runtime is disposed');
+      throw new Error(SWITCHED_OFF);
     }
     const surfaceId = surfaceIdFor(gate.surface);
     for (const role of CLUSTER_ROLE_NAMES) {
@@ -1252,7 +1253,7 @@ export abstract class ClusterGroupStateBase {
 
   attachTransport(transport: ClusterTransport): void {
     if (this.disposed) {
-      throw new Error('Cluster group runtime is disposed');
+      throw new Error(SWITCHED_OFF);
     }
     this.detachTransport();
     this.transport = transport;
@@ -1434,7 +1435,7 @@ export abstract class ClusterGroupStateBase {
 
   /** Encrypt, authenticate, and send a cluster application envelope over the active mesh transport. */
   sendEnvelope<T>(kind: string, payload: T, targetPeer: string | '*' = '*'): WireClusterEnvelope {
-    if (this.disposed) throw new Error('Cluster group runtime is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     if (this.isGroupTransitionInFlight()) throw new Error('Cluster group transition is in flight');
     if (!this.material) throw new Error('Node is not in a cluster group');
     if (!this.transport) throw new Error('No cluster mesh transport attached');
@@ -1655,7 +1656,7 @@ export abstract class ClusterGroupStateBase {
    */
   setReplicatedConfig(path: string, value: unknown, deleted = false): ConfigReplicaEntry | HeldConfigEdit {
     if (this.disposed) {
-      throw new Error('Cluster group runtime is disposed');
+      throw new Error(SWITCHED_OFF);
     }
     if (this.isGroupTransitionInFlight()) {
       throw new Error('Cluster group transition is in flight');
@@ -1725,7 +1726,7 @@ export abstract class ClusterGroupStateBase {
 
   /** Replicate a daemon secret to all active cluster members using per-member X25519 sealing. */
   replicateSecret(secretKey: string, value: string): SealedConfigSecretBundle {
-    if (this.disposed) throw new Error('Cluster group runtime is disposed');
+    if (this.disposed) throw new Error(SWITCHED_OFF);
     if (this.isGroupTransitionInFlight()) throw new Error('Cluster group transition is in flight');
     if (!this.material || !this.authority) throw new Error('Node is not in a cluster group');
     if (this.isMemberRevoked(this.nodeId)) {
@@ -1771,7 +1772,7 @@ export abstract class ClusterGroupStateBase {
    */
   sendConfigSnapshot(targetPeer: string | '*' = '*', epoch?: number): number {
     if (this.disposed) {
-      throw new Error('Cluster group runtime is disposed');
+      throw new Error(SWITCHED_OFF);
     }
     if (this.isGroupTransitionInFlight()) {
       throw new Error('Cluster group transition is in flight');

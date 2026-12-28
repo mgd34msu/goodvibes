@@ -1,6 +1,6 @@
 import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   chmodPrivateFile,
@@ -8,6 +8,7 @@ import {
   fillMessageIndex,
   giveMessageIndexUp,
   keepMessageIndex,
+  realPath,
   UNINDEXED_ROWS,
   withReason,
 } from '@goodvibes/sandbox';
@@ -51,6 +52,7 @@ import {
   type PendingStreamingDelta,
   type StreamingDeltaKind,
 } from './delta-coalescer.ts';
+import { ownLevelsOf, SELECT_SESSIONS, withOwnLevels } from './own-level.ts';
 import * as treeDurable from './session-tree-and-durable.ts';
 import { newestMessageId, TranscriptProjection } from './transcript-projection.ts';
 import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
@@ -937,7 +939,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.readWorker !== null && !this.closed;
   }
 
-  /** Whether one of the threads that read has started. Each starts with the first request for it. */
+  /** Starts the thread that reads chats for the apps, so that the first one to open doesn't wait for it. */
+  startReading(): void {
+    this.readWorker?.start();
+  }
+
+  /** Whether one of the threads that read has started. */
   isReadWorkerRunning(): boolean {
     return !this.closed && [this.readWorker, this.longWorker, this.moduleWorker].some((worker) => worker?.isRunning() === true);
   }
@@ -1263,17 +1270,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const enrichedItem: QueuedMessageRecord = effectiveAttachments
       ? { ...item, attachments: effectiveAttachments }
       : item;
-    return this.commitRaw(
-      [...before, { event: { type: 'queue.enqueued', item: enrichedItem }, sessionId: item.sessionId }],
-      [],
-      undefined,
-      effectiveAttachments
-        ? () => {
-            this.db.query('UPDATE queued_messages SET attachments_json = ? WHERE id = ? AND session_id = ?')
-              .run(JSON.stringify(effectiveAttachments), item.id, item.sessionId);
-          }
-        : undefined,
-    );
+    return this.commitRaw([...before, { event: { type: 'queue.enqueued', item: enrichedItem }, sessionId: item.sessionId }], []);
   }
 
   private runTransaction(tx: () => void): void {
@@ -1306,12 +1303,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       let lastSeq = 0;
       for (const entry of plan.events) {
         const eventId = randomUUID();
-        const sessionId = entry.sessionId ?? inferSessionId(entry.event);
-        const res = insertEvent.run(eventId, now, sessionId ?? null, entry.event.type, eventToStore(entry.event));
+        const event = withOwnLevels(this.db, entry.event);
+        const sessionId = entry.sessionId ?? inferSessionId(event);
+        const res = insertEvent.run(eventId, now, sessionId ?? null, event.type, eventToStore(event));
         const seq = Number(res.lastInsertRowid);
         lastSeq = seq;
-        this.applyProjection(entry.event, now);
-        committed.push({ seq, eventId, ts: now, ...(sessionId !== undefined ? { sessionId } : {}), event: entry.event });
+        this.applyProjection(event, now);
+        committed.push({ seq, eventId, ts: now, ...(sessionId !== undefined ? { sessionId } : {}), event });
       }
       plan.afterProjections?.();
       this.keepWhatFollows(committed);
@@ -1370,7 +1368,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       );
       let lastSeq = 0;
 
-      const log = (event: SessionEvent, sessionId: string | undefined, at: number): void => {
+      const log = (told: SessionEvent, sessionId: string | undefined, at: number): void => {
+        const event = withOwnLevels(this.db, told);
         const eventId = randomUUID();
         const seq = Number(insertEvent.run(eventId, at, sessionId ?? null, event.type, eventToStore(event)).lastInsertRowid);
         lastSeq = seq;
@@ -1609,11 +1608,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         break;
       }
       case 'queue.edited':
-        this.db.query('UPDATE queued_messages SET content = ? WHERE id = ? AND session_id = ?')
-          .run(event.content, event.itemId, event.sessionId);
         if (event.attachments) {
-          this.db.query('UPDATE queued_messages SET attachments_json = ? WHERE id = ? AND session_id = ?')
-            .run(event.attachments.length > 0 ? JSON.stringify(event.attachments) : null, event.itemId, event.sessionId);
+          this.db.query('UPDATE queued_messages SET content = ?, attachments_json = ? WHERE id = ? AND session_id = ?')
+            .run(event.content, event.attachments.length > 0 ? JSON.stringify(event.attachments) : null, event.itemId, event.sessionId);
+        } else {
+          this.db.query('UPDATE queued_messages SET content = ? WHERE id = ? AND session_id = ?')
+            .run(event.content, event.itemId, event.sessionId);
         }
         break;
       case 'queue.deleted':
@@ -2406,7 +2406,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   listSessions(): SessionRecord[] {
     const wsBySession = treeDurable.listAllSessionWorkspacesBySessionInDb(this.db);
-    return this.db.query<RawSessionRow, []>('SELECT * FROM sessions ORDER BY updated_at DESC, created_at DESC, id').all().map((r) => rowToSession(r, wsBySession.get(r.id)));
+    return this.db.query<RawSessionRow, []>(`${SELECT_SESSIONS} ORDER BY updated_at DESC, created_at DESC, id`).all().map((r) => rowToSession(r, wsBySession.get(r.id)));
   }
 
   /**
@@ -2424,7 +2424,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   getSession(id: string): SessionRecord | undefined {
-    const row = this.db.query<RawSessionRow, [string]>('SELECT * FROM sessions WHERE id = ?').get(id);
+    const row = this.db.query<RawSessionRow, [string]>(`${SELECT_SESSIONS} WHERE id = ?`).get(id);
     if (!row) return undefined;
     const roots = treeDurable.listSessionWorkspacesInDb(this.db, id);
     return rowToSession(row, roots.length > 0 ? roots : undefined);
@@ -2468,10 +2468,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   /** The newest message a session shows, or the newest of those that `isIt`. */
-  lastMessage(sessionId: string, isIt: (message: MessageRecord) => boolean = () => true): MessageRecord | undefined {
+  lastMessage(sessionId: string, isIt?: (message: treeDurable.MessageMarks) => boolean): MessageRecord | undefined {
     this.flushStreamingDeltas([sessionId]);
-    for (const message of treeDurable.newestMessagesInDb(this.db, sessionId)) if (isIt(message)) return message;
-    return undefined;
+    const [message] = treeDurable.newestMessagesInDb(this.db, sessionId, isIt);
+    return message;
   }
 
   /** The user's newest messages in a session, oldest first, up to `maxChars` together. */
@@ -2652,6 +2652,19 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return row && !isAside(row.session_id) ? treeDurable.rowToMessageWithTree(row) : undefined;
   }
 
+  /** What there is to know of a message without its text and its files, which can be many megabytes. */
+  aboutMessage(messageId: string): Pick<MessageRecord, 'sessionId' | 'parentId' | 'ownTurn'> | undefined {
+    const row = this.db.query<{ session_id: string; parent_id: string | null; own_turn_json: string | null }, [string]>(
+      'SELECT session_id, parent_id, own_turn_json FROM messages WHERE id = ?',
+    ).get(messageId);
+    if (!row || isAside(row.session_id)) return undefined;
+    return {
+      sessionId: row.session_id,
+      ...(row.parent_id ? { parentId: row.parent_id } : {}),
+      ...(row.own_turn_json ? { ownTurn: JSON.parse(row.own_turn_json) as MessageRecord['ownTurn'] } : {}),
+    };
+  }
+
   /** A reply as far as it is written, also what is not stored yet. Unlike `getMessage` it stores nothing, so a piece on its way can ask for what came before it. */
   replySoFar(messageId: string): MessageRecord | undefined {
     const row = this.db.query<treeDurable.RawMessageRowWithTree, [string]>('SELECT * FROM messages WHERE id = ?').get(messageId);
@@ -2778,6 +2791,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       'SELECT written_with_json FROM queued_messages WHERE id = ?',
     ).get(itemId);
     return row?.written_with_json ? JSON.parse(row.written_with_json) as QueuedMessageRecord['writtenWith'] : undefined;
+  }
+
+  /** Where the next message of a session's queue stands. */
+  endOfQueue(sessionId: string): number {
+    return this.db.query<{ end: number }, [string]>('SELECT COALESCE(MAX(position) + 1, 0) AS "end" FROM queued_messages WHERE session_id = ?').get(sessionId)!.end;
   }
 
   listQueued(sessionId: string): QueuedMessageWithAttachments[] {
@@ -3407,6 +3425,7 @@ interface RawSessionRow {
   updated_at: number;
   pinned: number | null;
   archived: number | null;
+  overrides_json: string | null;
 }
 
 function rowToSession(
@@ -3427,6 +3446,7 @@ function rowToSession(
     driverId: r.driver_id as DriverId,
     ...(r.model ? { model: r.model } : {}),
     ...(r.options_json ? { options: JSON.parse(r.options_json) as SessionRecord['options'] } : {}),
+    ...ownLevelsOf(r.overrides_json),
     ...(r.worktree_path ? { worktreePath: r.worktree_path } : {}),
     ...(r.branch_name ? { branchName: r.branch_name } : {}),
     ...(workspaceRoots && workspaceRoots.length > 0 ? { workspaceRoots: [...workspaceRoots] } : {}),
@@ -3468,7 +3488,7 @@ function normalizeWorkspaceTrustPath(rawPath: string): string {
   const resolved = resolve(trimmed);
   let canonical = resolved;
   try {
-    canonical = realpathSync(resolved);
+    canonical = realPath(resolved);
   } catch {
     // Walk up until an existing ancestor resolves through symlinks (e.g. macOS `/var` -> `/private/var`)
     // so non-existent subdirectories under a symlinked parent match their canonical trusted root.
@@ -3483,7 +3503,7 @@ function normalizeWorkspaceTrustPath(rawPath: string): string {
       tail.unshift(basename(cursor));
       cursor = parent;
       try {
-        const realAncestor = realpathSync(cursor);
+        const realAncestor = realPath(cursor);
         canonical = join(realAncestor, ...tail);
         break;
       } catch {

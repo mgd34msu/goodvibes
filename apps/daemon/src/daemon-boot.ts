@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import {
@@ -37,7 +36,7 @@ import {
 import { FleetCoordinator, takesNoMessages, type FleetRemoteControlHandler } from '@goodvibes/fleet';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import { isAcpAgentAllowed, notInManagedPolicy, type ExposureTracker,type ManagedPolicy, type PolicyGate } from '@goodvibes/policy';
-import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
+import { assertSafeServiceBaseUrl, realPath } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
   createHttpEmbeddingProvider,
@@ -123,7 +122,7 @@ export function validateExplicitDaemonToken(raw: string): string {
 export function canonicalizeWorktreePath(raw: string): string {
   const resolved = resolve(raw);
   try {
-    return realpathSync(resolved);
+    return realPath(resolved);
   } catch {
     return resolved;
   }

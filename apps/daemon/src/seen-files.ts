@@ -1,13 +1,14 @@
 /**
  * The pictures and PDFs that tools gave the model of GoodVibes' own agent, for when it opens the conversation again,
- * also when the file they came from has changed or is gone by then, and the attachments that are too large to stand in
- * a message (`storedAs`). Each content is there once: every conversation that has it holds a link in its own folder, and
+ * also when the file they came from has changed or is gone by then, and the attachments that a message only names because
+ * they are large (`storedAs`). Each content is there once: every conversation that has it holds a link in its own folder, and
  * what no conversation holds any more is removed.
  */
 import { linkSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { copyFile, link, readdir, rename, stat, unlink } from 'node:fs/promises';
+import { copyFile, link, readdir, readFile, rename, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { MAX_ATTACHMENT_BASE64_CHARS, type AttachmentRecord } from '@goodvibes/contracts';
+import { eventWithFiles, MAX_ATTACHMENT_BASE64_CHARS, type AttachmentRecord, type EventEnvelope, type HasFiles } from '@goodvibes/contracts';
+import { STREAM_FILES_CHARS } from '@goodvibes/contracts/rpc-parts';
 import { unfinishedPath } from '@goodvibes/documents/whole-files';
 import type { ReadImage } from '@goodvibes/tools-core';
 import { attachmentFilesDir } from './attachment-files.ts';
@@ -49,12 +50,26 @@ export function keepSeenFile(dataDir: string, sessionId: string, file: ReadImage
   return hash;
 }
 
-/** Attachments as they stand in a message. */
-export function keepLargeFiles(dataDir: string, sessionId: string, attachments: readonly AttachmentRecord[]): AttachmentRecord[] {
+/** So much of a file is not worth a file of its own, in characters of Base64. */
+export const SMALL_FILE_CHARS = 16 * 1024;
+
+/** Attachments as they are kept in a message: beside it when they take more than `room` characters in it. */
+export function keepLargeFiles(
+  dataDir: string,
+  sessionId: string,
+  attachments: readonly AttachmentRecord[],
+  room = STREAM_FILES_CHARS,
+): AttachmentRecord[] {
+  let left = room;
   return attachments.map((attachment) => {
     const { dataBase64, ...about } = attachment;
-    if (dataBase64 === undefined || dataBase64.length <= MAX_ATTACHMENT_BASE64_CHARS) return attachment;
-    return { ...about, storedAs: keepSeenFile(dataDir, sessionId, { mimeType: about.mimeType, dataBase64 }) };
+    if (dataBase64 === undefined) return attachment;
+    if (dataBase64.length <= left) {
+      left -= dataBase64.length;
+      return attachment;
+    }
+    const storedAs = keepSeenFile(dataDir, sessionId, { mimeType: about.mimeType, dataBase64 });
+    return { ...about, storedAs, ...(dataBase64.length <= MAX_ATTACHMENT_BASE64_CHARS ? { keptBeside: true } : {}) };
   });
 }
 
@@ -109,6 +124,55 @@ export function readSeenFile(dataDir: string, sessionId: string, hash: string): 
     return undefined;
   }
 }
+
+const isBeside = (file: AttachmentRecord): boolean => file.keptBeside === true && file.storedAs !== undefined;
+
+/** A file of a message as everybody else knows it: with its content, unless that is gone. */
+const asInMessage = ({ storedAs, keptBeside: _own, ...file }: AttachmentRecord, dataBase64?: string): AttachmentRecord =>
+  (dataBase64 === undefined ? { ...file, storedAs } : { ...file, dataBase64 });
+
+export async function withContent(dataDir: string, sessionId: string, file: AttachmentRecord): Promise<AttachmentRecord> {
+  if (!isBeside(file)) return file;
+  const path = heldFilePath(dataDir, sessionId, file.storedAs!);
+  return asInMessage(file, path === undefined ? undefined : await readFile(path, 'base64').catch(() => undefined));
+}
+
+export const base64Chars = (sizeBytes: number): number => Math.ceil(sizeBytes / 3) * 4;
+
+/** Those that are kept beside their message, as far as they fit into `room` characters with its other files. */
+function besideWithin(files: readonly AttachmentRecord[] = [], room: number): ReadonlySet<AttachmentRecord> {
+  let left = room;
+  return new Set(files.filter((file) => {
+    const chars = isBeside(file) ? base64Chars(file.sizeBytes) : file.dataBase64?.length ?? 0;
+    if (chars > left) return false;
+    left -= chars;
+    return isBeside(file);
+  }));
+}
+
+/** A message with the contents that only the service keeps beside it (`keptBeside`): all, or those that `withFilesUpTo` lets along. */
+export async function withContents<T extends HasFiles>(dataDir: string, sessionId: string, item: T, room = Infinity): Promise<T> {
+  const wanted = besideWithin(item.attachments, room);
+  if (wanted.size === 0) return item;
+  const attachments: AttachmentRecord[] = [];
+  for (const file of item.attachments!) attachments.push(wanted.has(file) ? await withContent(dataDir, sessionId, file) : file);
+  return { ...item, attachments };
+}
+
+/** The same without a wait. */
+export function withContentsNow<T extends HasFiles>(dataDir: string, sessionId: string, item: T, room = Infinity): T {
+  const wanted = besideWithin(item.attachments, room);
+  if (wanted.size === 0) return item;
+  const attachments = item.attachments!.map((file) => {
+    if (!wanted.has(file)) return file;
+    return heldFilePath(dataDir, sessionId, file.storedAs!) === undefined ? asInMessage(file) : asInMessage(file, readSeenFile(dataDir, sessionId, file.storedAs!));
+  });
+  return { ...item, attachments };
+}
+
+/** An event on its way out, with these contents. */
+export const eventWithContents = (dataDir: string, envelope: EventEnvelope, room?: number): EventEnvelope =>
+  eventWithFiles(envelope, (item) => (envelope.sessionId === undefined ? item : withContentsNow(dataDir, envelope.sessionId, item, room)));
 
 async function handOn(from: string, own: string): Promise<void> {
   await link(from, own).catch(async () => {

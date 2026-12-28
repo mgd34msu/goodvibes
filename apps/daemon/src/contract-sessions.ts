@@ -13,7 +13,7 @@ export function createContractAttemptSessions(deps: {
   readonly sink: EventSink;
   readonly engine: SessionEngine;
   readonly fleet: FleetCoordinator;
-  readonly daemonCtx: Pick<DaemonContext, 'markDelegatedChild' | 'whenToolsReady'>;
+  readonly daemonCtx: Pick<DaemonContext, 'markDelegatedChild' | 'whenToolsReady' | 'cutOffWork'>;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly pausedSessions: Set<string>;
   readonly delegationDepth: ReadonlyMap<string, number>;
@@ -53,8 +53,10 @@ export function createContractAttemptSessions(deps: {
     goOn: (sessionId) => {
       const session = sink.getSession(sessionId);
       if (!session) throw new Error('Its session is gone.');
-      showAtWork(session);
-      engine.sendMessage(sessionId, GO_ON_AFTER_RESTART, { explicitOwnerTurn: false });
+      return daemonCtx.cutOffWork.takeUp(sessionId, (continuation) => {
+        showAtWork(session);
+        engine.sendMessage(sessionId, GO_ON_AFTER_RESTART, { explicitOwnerTurn: false, continuation });
+      });
     },
     isPaused: (sessionId) => pausedSessions.has(sessionId),
     // A copy of a session also has a parent, but was started by the user.

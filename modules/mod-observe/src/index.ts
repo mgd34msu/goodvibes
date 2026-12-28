@@ -91,6 +91,7 @@ export interface ObserveServiceOptions {
   readonly fetchImpl?: typeof fetch | undefined;
 }
 
+const SWITCHED_OFF = 'Observability was switched off meanwhile, or GoodVibes stopped.';
 const MAX_PERSISTED_SPANS = 2_000;
 const MAX_LISTED_SPANS = 1_000;
 
@@ -484,7 +485,7 @@ export class ObserveService {
   /** `authorization` is the header that goes along; `null` removes the saved one. */
   configureOtlp({ authorization, ...patch }: OtlpConfigPatch & { readonly authorization?: string | null | undefined }): OtlpConfig {
     if (this.disposed) {
-      throw new Error('ObserveService is disposed');
+      throw new Error(SWITCHED_OFF);
     }
     if (authorization !== undefined && !this.secretStore) throw new Error(KEEPS_NO_KEYS);
     if (authorization && /[\r\n\0]/.test(authorization)) throw new Error(hasLineBreak(OTLP_HEADER_KEY));
@@ -692,7 +693,7 @@ export class ObserveService {
 
   configureVolumeMonitor(patch: JudgmentVolumeMonitorSettingsPatch): JudgmentVolumeMonitorSettings {
     if (this.disposed) {
-      throw new Error('ObserveService is disposed');
+      throw new Error(SWITCHED_OFF);
     }
     if (patch.budgets) {
       validateVolumeBudgets(patch.budgets);
@@ -811,7 +812,7 @@ export function createObserveModule(
       const activeSvc = getSvc();
       const requireActiveSvc = (): ObserveService => {
         if (disposed || gen !== generation) {
-          throw new Error('Observe module disposed');
+          throw new Error(SWITCHED_OFF);
         }
         return activeSvc;
       };

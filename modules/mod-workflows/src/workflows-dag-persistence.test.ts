@@ -537,7 +537,7 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
           id: 'wf_after_dispose',
           name: 'After Dispose',
           steps: [{ id: 's1', name: 'S1', prompt: 'p' }],
-        })).toThrow(/disposed/i);
+        })).toThrow(/switched off/);
       } finally {
         try { db1.close(); } catch { /* already closed */ }
       }
@@ -686,7 +686,7 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       mod.dispose?.();
       releaseRunner!('late');
       runnerGate = null;
-      await expect(inFlight).rejects.toThrow(/disposed/i);
+      await expect(inFlight).rejects.toThrow(/switched off/);
 
       // 2. Post-dispose: all 11 RPCs + workflows_run tool reject with /disposed/i
       expect(gen1.rpcs.size).toBe(11);
@@ -704,18 +704,18 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
         ['workflows.delete', { id: 'wf_r19_6' }],
       ];
       for (const [method, input] of rpcCalls) {
-        await expect(gen1.rpcs.get(method)!(input)).rejects.toThrow(/disposed/i);
+        await expect(gen1.rpcs.get(method)!(input)).rejects.toThrow(/switched off/);
       }
-      await expect(gen1.tools.get('workflows_run')!({ workflowId: 'wf_r19_6' })).rejects.toThrow(/disposed/i);
+      await expect(gen1.tools.get('workflows_run')!({ workflowId: 'wf_r19_6' })).rejects.toThrow(/switched off/);
 
       // 3. Re-setup creates gen-2: gen-2 works, stale gen-1 handlers STILL reject with /disposed/i!
       const gen2 = mount();
       const listed = (await gen2.rpcs.get('workflows.list')!({})) as { workflows: Array<{ id: string }> };
       expect(listed.workflows.some((w) => w.id === 'wf_r19_6')).toBe(true);
       for (const [method, input] of rpcCalls) {
-        await expect(gen1.rpcs.get(method)!(input)).rejects.toThrow(/disposed/i);
+        await expect(gen1.rpcs.get(method)!(input)).rejects.toThrow(/switched off/);
       }
-      await expect(gen1.tools.get('workflows_run')!({ workflowId: 'wf_r19_6' })).rejects.toThrow(/disposed/i);
+      await expect(gen1.tools.get('workflows_run')!({ workflowId: 'wf_r19_6' })).rejects.toThrow(/switched off/);
 
       mod.dispose?.();
     } finally {

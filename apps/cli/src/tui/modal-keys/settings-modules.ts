@@ -2,14 +2,12 @@ import { chatNowUses, chooseReasoningEffort, nameOfProgram, programCalled, whyNo
 import {
   acpSelection,
   AUTONOMY_LEVELS,
-  autonomyLevelToPermissionMode,
   DRIVER_IDS,
   HISTORY_AS_TEXT,
   parseAutonomyLevel,
   REASONING_CHOICES,
   type AutonomyLevel,
   type DriverId,
-  type PermissionMode,
 } from '@goodvibes/contracts';
 import type { WorkspaceModalKind } from '../../commands.ts';
 import { keepChoice, keepOrSay } from '../../limited-rights.ts';
@@ -35,7 +33,7 @@ import { getAllTuiThemes } from '../themes.ts';
 import { LEVEL_SETTING, showThinkingLevel } from '../thinking-level.ts';
 import { pressedInLine } from '../typed-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
-import { getActiveSession, getCurrentAutonomyLevel, setReplyDetails, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
+import { getActiveSession, getGeneralAutonomyLevel, hasOwnLevel, setReplyDetails, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 import {
   type ModalKeyEvent,
   type ModalNav,
@@ -168,10 +166,10 @@ export function activateSettingsEntry(
       if (rawIdx >= 0) wm.entries[rawIdx] = { ...entry, value: nextLvl };
       wm.statusNotice = `${entry.label}: ${nextLvl === 'yolo' ? 'YOLO!' : nextLvl}`;
       actions.syncSpinner();
-      void actions.applyAutonomyLevel(nextLvl)
+      void actions.applyAutonomyLevel(nextLvl, true)
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
-          const appliedLvl = getCurrentAutonomyLevel(tui);
+          const appliedLvl = getGeneralAutonomyLevel(tui);
           if (rawIdx >= 0 && wm.entries[rawIdx]?.id === entry.id) {
             wm.entries[rawIdx] = { ...entry, value: appliedLvl };
           }
@@ -539,7 +537,7 @@ export function handleSessionsModalKey(
   }
   if (nav === 'move-right') {
     const row = listed[wm.selectedIndex];
-    if (row && typeof row !== 'string') openChatScreen(tui, actions, wm, row, () => chooseListRow(tui, actions, row));
+    if (row && typeof row !== 'string') openChatScreen(tui, actions, wm, row, (chat) => goToListedChat(tui, actions, chat));
     return;
   }
   if (ev.ctrl && (ev.name === 'p' || ev.name === 'a')) {
@@ -887,32 +885,20 @@ export function handleOnboardingModalKey(
           const parsedLvl = parseAutonomyLevel(f.value.trim());
           if (parsedLvl) {
             let appliedLvl: AutonomyLevel = parsedLvl;
-            let appliedMode: PermissionMode = autonomyLevelToPermissionMode(parsedLvl);
             saveTasks.push({
               topicIdx: tIdx,
               fieldIdx: fIdx,
               label: f.label,
               submittedValue: f.value,
               run: async () => {
-                const res = await tui.client.call<{ level?: string; permissionMode?: PermissionMode } | null>('autonomy.set', { level: parsedLvl });
-                if (tui.closed || tui.hostGen !== hostGen) return;
+                const res = await tui.client.call<{ level?: string } | null>('autonomy.set', { level: parsedLvl });
                 appliedLvl = (res?.level ? parseAutonomyLevel(res.level) : null) ?? parsedLvl;
-                appliedMode = res?.permissionMode ?? autonomyLevelToPermissionMode(appliedLvl);
-                if (tui.activeModeOverride !== undefined && tui.activeSessionId === targetSessionId) {
-                  await tui.client.call('session.setOverrides', {
-                    sessionId: targetSessionId,
-                    permissionMode: appliedMode,
-                    autonomyLevel: appliedLvl,
-                  });
-                }
               },
               onSuccess: () => {
+                // A chat with a level of its own keeps it
+                if (hasOwnLevel(tui)) return;
                 tui.explicitAutonomyOverride = appliedLvl;
                 tui.deps.onAutonomyLevelChanged?.(appliedLvl);
-                if (tui.activeModeOverride !== undefined && tui.activeSessionId === targetSessionId) {
-                  tui.activeModeOverride = appliedMode;
-                  tui.deps.onModeOverrideChanged?.(appliedMode);
-                }
               },
             });
           }

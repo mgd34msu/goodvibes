@@ -18,6 +18,7 @@ import {
   valueInUse,
   valueInWords,
   valuesOf,
+  withValue,
   type ChoiceOption,
   type DriverId,
   type OptionsInUse,
@@ -30,7 +31,12 @@ interface AnsweredConversation {
   readonly driverId: DriverId;
   readonly model?: string | undefined;
   readonly options?: readonly OptionValue[] | undefined;
+  /** The thinking level it was started or brought along with; it counts before the one among the options. */
+  readonly reasoningEffort?: string | undefined;
 }
+
+const withOwnThinking = ({ reasoningEffort }: AnsweredConversation, values: readonly OptionValue[]): readonly OptionValue[] =>
+  (reasoningEffort ? withValue(values, THINKING_OPTION, reasoningEffort) : values);
 
 export interface OptionChoiceRow {
   /** What to set; `null` leaves it to the program. */
@@ -90,7 +96,7 @@ export function modelOptionsView(input: {
   const options = optionsOf(list, model);
   if (!options) return unknownOptions(list, conversation, programName);
   if (options.length === 0) return undefined;
-  const use: OptionsInUse = { options, values: valuesOf(conversation, options), effort: list.effort, autonomyLevel };
+  const use: OptionsInUse = { options, values: withOwnThinking(conversation, valuesOf(conversation, options)), effort: list.effort, autonomyLevel };
   const thinksHardest = conversation.driverId === 'claude-code' && THINK_HARDEST.test(message);
   const thinksAnyway = thinkingSetBy(use);
   const thinkingBlocked = thinksHardest
@@ -147,7 +153,8 @@ function choiceRows(option: ChoiceOption, use: OptionsInUse, programName: string
 
 /** A model that is not, or no longer, in the program's list, or one whose options nobody has told yet. */
 function unknownOptions(list: ProgramModels, conversation: AnsweredConversation, programName: string): ModelOptionsView | undefined {
-  const { model, options: values = [] } = conversation;
+  const { model, options: chosen = [] } = conversation;
+  const values = withOwnThinking(conversation, chosen);
   const listed = findProgramModel(list.models, model);
   if (!listed && values.length === 0) return undefined;
   const set = values
@@ -167,10 +174,18 @@ function unknownOptions(list: ProgramModels, conversation: AnsweredConversation,
   };
 }
 
-/** Sets the level of every conversation without one of its own, as one of `REASONING_CHOICES`. */
-export async function chooseReasoningEffort(call: ProgramRpcCall, choice: string): Promise<void> {
+/**
+ * Sets the level of every conversation without one of its own, as one of `REASONING_CHOICES`. The conversation it is picked
+ * in follows it too: a level of its own goes.
+ */
+export async function chooseReasoningEffort(
+  call: ProgramRpcCall,
+  choice: string,
+  pickedIn?: { readonly id: string; readonly reasoningEffort?: string | undefined } | undefined,
+): Promise<void> {
   const key = 'model.reasoningEffort';
   await (choice === 'auto' ? call('settings.delete', { key }) : call('settings.set', { key, value: choice }));
+  if (pickedIn?.reasoningEffort) await call('session.setOverrides', { sessionId: pickedIn.id, reasoningEffort: null });
 }
 
 /**

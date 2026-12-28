@@ -108,7 +108,8 @@ interface ProfileRow {
   readonly created_at: number;
 }
 
-const PROFILE_COLUMNS = 'id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, account_code, created_at';
+const SWITCHED_OFF = 'The channels were switched off meanwhile, or GoodVibes stopped.';
+const PROFILE_COLUMNS ='id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, account_code, created_at';
 
 export interface ChannelInboundMessage extends Said {
   readonly id: string;
@@ -3335,7 +3336,7 @@ export class ChannelManager implements MessageTaker {
 
   private async sendText(channelId: string, text: string, opts: SendOptions): Promise<Delivery> {
     if (this.isClosed) {
-      throw new Error('ChannelManager has been disposed');
+      throw new Error(SWITCHED_OFF);
     }
     const profile = this.getRawProfile(channelId);
     if (!profile) throw new Error(CHANNEL_IS_GONE);
@@ -3681,7 +3682,7 @@ export class ChannelManager implements MessageTaker {
   /** A message that did not arrive and that the user can still decide on. */
   private waitingDeadLetter(dlqId: string): ChannelDeadLetterRecord {
     if (this.disposed) {
-      throw new Error('ChannelManager has been disposed');
+      throw new Error(SWITCHED_OFF);
     }
     if (this.dlqReplayInFlight.has(dlqId)) {
       throw new Error('This message is being sent right now.');
@@ -3812,7 +3813,7 @@ export function createChannelsModule(
   let disposed = true;
   let enqueueChannelOutbound: ((channelId: string, text: string, idempotencyKey?: string) => Promise<void>) | null = null;
   const getManager = (): ChannelManager => {
-    if (disposed) throw new Error('mod-channels module has been disposed');
+    if (disposed) throw new Error(SWITCHED_OFF);
     if (!manager) {
       manager = new ChannelManager(db, exposure, outbound, {
         ...options,

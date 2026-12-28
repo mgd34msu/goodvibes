@@ -3,13 +3,12 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
-  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
-import { doAtOnce, removeTreeSync, type Steps } from '@goodvibes/sandbox';
+import { doAtOnce, realPath, removeTreeSync, type Steps } from '@goodvibes/sandbox';
 import { allOf, assertRoom, bytesInMemory, fileIn, whyNotWritten, writeFileInSteps, type BundleBytes, type BundleFile } from './bundle-archive.ts';
 import {
   isPluginCapability,
@@ -568,7 +567,7 @@ function ensureConfinedRealDirectory(
       throw new Error(`Refused symlinked or non-directory ${label}: "${abs}"`);
     }
   }
-  const real = realpathSync(abs);
+  const real = realPath(abs);
   if (expectedParentReal !== undefined) {
     const rel = relative(expectedParentReal, real);
     if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) {
@@ -834,7 +833,7 @@ export function uninstallBundle(
     if (rootLst.isSymbolicLink() || !rootLst.isDirectory()) {
       throw new Error(`Refused to remove bundle directory: bundles root "${bundlesRoot}" is not a real directory.`);
     }
-    const bundlesRootReal = realpathSync(bundlesRoot);
+    const bundlesRootReal = realPath(bundlesRoot);
     let installLst: ReturnType<typeof lstatSync> | undefined;
     try {
       installLst = lstatSync(resolvedInstall);
@@ -846,7 +845,7 @@ export function uninstallBundle(
       if (installLst.isSymbolicLink() || !installLst.isDirectory()) {
         throw new Error(`Refused to remove non-directory or symlinked bundle path outside confinement: "${match.installDir}"`);
       }
-      const realInstall = realpathSync(resolvedInstall);
+      const realInstall = realPath(resolvedInstall);
       if (escapesRoot(bundlesRootReal, realInstall)) {
         throw new Error(`Refused to remove bundle directory outside "${bundlesRootReal}": "${match.installDir}"`);
       }
@@ -880,7 +879,7 @@ export function uninstallBundle(
     if (receiptsRootLst.isSymbolicLink() || !receiptsRootLst.isDirectory()) {
       throw new Error(`Refused to remove bundle receipt: receipts root "${receiptsRoot}" is not a real directory.`);
     }
-    const receiptsRootReal = realpathSync(receiptsRoot);
+    const receiptsRootReal = realPath(receiptsRoot);
     const removeConfinedReceipt = (fileName: string): void => {
       if (!fileName.endsWith('.json') || fileName.includes('/') || fileName.includes('\\') || fileName.includes('\0')) {
         throw new Error(`Refused to remove invalid bundle receipt filename: "${fileName}"`);

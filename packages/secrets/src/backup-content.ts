@@ -3,12 +3,12 @@
  * that agents, plugins and other programs work in. What is left out on purpose is named with its reason.
  */
 import {
-  copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, symlinkSync, type Stats,
+  copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, symlinkSync, type Stats,
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setImmediate as othersFirst } from 'node:timers/promises';
 import { z } from 'zod';
-import { hasUnfinishedName, HOME_REPLACEMENT_NAMES, isProcessRunning } from '@goodvibes/sandbox';
+import { hasUnfinishedName, HOME_REPLACEMENT_NAMES, isProcessRunning, realPath } from '@goodvibes/sandbox';
 import { roomForEntry, validateAndNormalizeTarPath, type ArchiveEntry } from './backup-archive.ts';
 
 /** What GoodVibes works with all the time. A backup has a copy of each that was made in one go. */
@@ -258,7 +258,7 @@ class Content implements HomeContent {
     const lexical = resolve(dirname(link), target);
     let actual = lexical;
     try {
-      actual = realpathSync(link);
+      actual = realPath(link);
     } catch {
       // It leads nowhere now.
     }
@@ -351,7 +351,7 @@ export async function lookThroughHome(home: string, withCodeIndexes: boolean): P
       }
     } else if (name === PLUGIN_HOMES) {
       for (const entry of readdirSync(join(home, name), { withFileTypes: true })) {
-        if (entry.isDirectory()) await content.folder(`${name}/${entry.name}`, realpathSync(join(home, name, entry.name)), true);
+        if (entry.isDirectory()) await content.folder(`${name}/${entry.name}`, realPath(join(home, name, entry.name)), true);
       }
     } else if (name === FILE_CHANGES) {
       // Those that go on now are whole in a moment.
@@ -391,7 +391,7 @@ export function wholeFoldersIn(stagedHomeDir: string): readonly string[] {
 
 /** Makes the links of a backup once all of its files are there: in the folders that can have some, and none behind another link. */
 export function makeLinks(stagedHomeDir: string, { links, sameFiles }: Pick<Manifest, 'links' | 'sameFiles'>): void {
-  const root = realpathSync(stagedHomeDir);
+  const root = realPath(stagedHomeDir);
   const placeOf = (path: string): string => {
     const parts = path.split('/');
     if (parts.some((part) => part === '' || part === '.' || part === '..') || path.includes('\0') || isForbiddenHomePath(path)) {
@@ -417,7 +417,7 @@ export function makeLinks(stagedHomeDir: string, { links, sameFiles }: Pick<Mani
     return { link, target, folder: WORKED_IN.includes(top) ? undefined : join(root, top) };
   });
   for (const { link, target, folder } of wanted) {
-    if (realpathSync(dirname(link)) !== dirname(link)) throw new Error(`Refused a link behind another one: "${link}"`);
+    if (realPath(dirname(link)) !== dirname(link)) throw new Error(`Refused a link behind another one: "${link}"`);
     if (folder !== undefined && !isInside(resolve(dirname(link), target), folder)) throw new Error(`Refused a link that leads out of its folder: "${link}"`);
     try {
       symlinkSync(target, link);
@@ -427,6 +427,6 @@ export function makeLinks(stagedHomeDir: string, { links, sameFiles }: Pick<Mani
     }
   }
   for (const { link, folder } of wanted) {
-    if (folder !== undefined && existsSync(link) && !isInside(realpathSync(link), folder)) throw new Error(`Refused a link that leads out of its folder: "${link}"`);
+    if (folder !== undefined && existsSync(link) && !isInside(realPath(link), folder)) throw new Error(`Refused a link that leads out of its folder: "${link}"`);
   }
 }

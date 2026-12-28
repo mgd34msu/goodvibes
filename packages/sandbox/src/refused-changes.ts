@@ -2,7 +2,7 @@ import { accessSync, constants, lstatSync, type Stats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { ClosedNames } from './git-steps.ts';
 import { realPath, remembered } from './paths.ts';
-import { commandWords, isChangeInPython, LONGEST_PATH, OF_SHELL, programOf, refusedIn, wordsOfShell, type CommandWords } from './refused-names.ts';
+import { commandWords, isChangeInPython, LONGEST_PATH, OF_SHELL, programOf, refusedIn, wholeRefusal, wordsOfShell, type CommandWords } from './refused-names.ts';
 
 /** What is closed in the folders of a command that can make nothing directly in them. */
 export interface FoldersNotToChange {
@@ -195,7 +195,8 @@ export function explainRefusedChanges(folders: FoldersNotToChange, command: read
   let goneTo: readonly string[] | undefined;
   const realOf = realPaths();
   const lines = said.split('\n');
-  for (const [index, line] of lines.entries()) {
+  for (const index of lines.keys()) {
+    const line = wholeRefusal(lines, index);
     const ofBun = OF_BUN.exec(line);
     const unlisted = ofBun && folderForBun(ofBun, text, folders, realOf);
     if (unlisted) found.add(unlisted);

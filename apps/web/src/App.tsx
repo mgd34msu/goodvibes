@@ -1854,7 +1854,7 @@ export function App() {
               try {
                 const res = await callWithStepUp<SessionDeleteRpcResult>('session.delete', { sessionId: targetId });
                 if (hostEpochRef.current !== reqEpoch) return;
-                if (activeSessionId === targetId) setActiveSessionId(undefined);
+                setActiveSessionId((now) => (now === targetId ? undefined : now));
                 const outcome = formatSessionDeleteOutcome(res);
                 const isAskable = outcome.preserved && isEverythingHere;
                 notify(outcome.preserved && !isAskable ? outcome.message : CHAT_DELETED, 'info');

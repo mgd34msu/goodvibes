@@ -249,24 +249,80 @@ function splitAtMark(bytes: Buffer, endMark: Buffer): { readonly rest: Buffer; r
   return { rest: bytes.subarray(0, cut), held: bytes.subarray(cut), isOver: false };
 }
 
+interface PieceOfOutput {
+  readonly done?: boolean | undefined;
+  readonly value?: Uint8Array | undefined;
+}
+
+interface PieceReader {
+  read(): Promise<PieceOfOutput>;
+}
+
 /** Reads what nobody wants any more, for a program is ended when it writes into a pipe that nobody reads. */
-async function passOver(reader: { read(): Promise<{ readonly done?: boolean | undefined }> }): Promise<void> {
+async function passOver(reader: PieceReader): Promise<void> {
   try {
+    // Without a pause: Bun takes in all that comes, and keeps what isn't read.
     while (!(await reader.read()).done);
   } catch {
     // It has ended.
   }
 }
 
+/** Once a command has ended, all it has written itself is read when nothing has come at so many looks. */
+const LAST_OUTPUT = { looks: 5, everyMs: 50 };
+/** More than what can still be on its way at that moment, of which a pipe holds up to 1 MB. */
+const MAX_LAST_BYTES = 2 * 1024 * 1024;
+
 /**
- * Hands on everything that comes until the end, or until `killSignal`. With `endMark` everything before that, see `StartAround`:
- * something that the program has left running can keep the stream open for as long as it runs.
+ * Reads the output of a command that ends when `ended` settles. What it has left running can keep that open for as long as it runs.
+ * So undefined comes when all that the command itself has written has been read.
+ */
+class OwnOutput {
+  private looks = 0;
+  private bytes = 0;
+  private look: ReturnType<typeof setInterval> | undefined;
+  private isOver = false;
+  /** While something is waited for. */
+  private stopWaiting: (() => void) | undefined;
+
+  constructor(private readonly reader: PieceReader, ended: Promise<unknown>) {
+    void ended.then(() => {
+      if (this.isOver) return;
+      this.look = setInterval(() => {
+        // Whoever takes the last piece may still be busy with it.
+        if (this.stopWaiting && (this.looks += 1) >= LAST_OUTPUT.looks) this.stopWaiting();
+      }, LAST_OUTPUT.everyMs);
+    });
+  }
+
+  async read(): Promise<PieceOfOutput | undefined> {
+    if (this.bytes >= MAX_LAST_BYTES) return undefined;
+    const { promise, resolve, reject } = Promise.withResolvers<PieceOfOutput | undefined>();
+    this.stopWaiting = () => resolve(undefined);
+    this.reader.read().then(resolve, reject);
+    const read = await promise;
+    this.stopWaiting = undefined;
+    if (this.look) this.bytes += read?.value?.byteLength ?? 0;
+    return read;
+  }
+
+  end(): void {
+    this.isOver = true;
+    clearInterval(this.look);
+  }
+}
+
+/**
+ * Hands on everything that comes until the end, or until `killSignal`. Something that the program has left running can keep the
+ * stream open for as long as it runs. So with `endMark` it is everything before that, see `StartAround`, and with `ended`, which
+ * settles when the program itself has ended, what that has written.
  */
 export async function readPieces(
   stream: ReadableStream<Uint8Array>,
   take: (piece: Uint8Array) => Promise<void> | void,
   killSignal?: AbortSignal,
   endMark?: string,
+  ended?: Promise<unknown>,
 ): Promise<void> {
   const reader = stream.getReader();
   const onKill = (): void => {
@@ -275,12 +331,15 @@ export async function readPieces(
   if (killSignal?.aborted) onKill();
   killSignal?.addEventListener('abort', onKill, { once: true });
   const mark = endMark === undefined ? undefined : Buffer.from(endMark);
+  const own = ended && new OwnOutput(reader, ended);
   let held = Buffer.alloc(0);
   let isOver = false;
   try {
     while (!isOver) {
-      const { value, done } = await reader.read();
-      if (done) break;
+      const read = await (own ?? reader).read();
+      if (!read) isOver = true;
+      if (!read || read.done) break;
+      const { value } = read;
       if (!value) continue;
       if (!mark) {
         await take(value);
@@ -297,6 +356,7 @@ export async function readPieces(
     // Stream cancelled during forced termination
   } finally {
     killSignal?.removeEventListener('abort', onKill);
+    own?.end();
     if (isOver) void passOver(reader);
     else reader.releaseLock();
   }
@@ -308,12 +368,13 @@ export async function readStreamBounded(
   killSignal?: AbortSignal,
   /** Gets the pieces instead, all of them. */
   onPiece?: (piece: Uint8Array) => Promise<void> | void,
-  /** As for `readPieces`. */
+  /** As for `readPieces`, both. */
   endMark?: string,
+  ended?: Promise<unknown>,
 ): Promise<{ text: string; truncated: boolean }> {
   if (!stream) return { text: '', truncated: false };
   if (onPiece) {
-    await readPieces(stream, onPiece, killSignal, endMark);
+    await readPieces(stream, onPiece, killSignal, endMark, ended);
     return { text: '', truncated: false };
   }
   const chunks: Uint8Array[] = [];
@@ -324,7 +385,7 @@ export async function readStreamBounded(
     if (kept.byteLength > 0) chunks.push(kept);
     total += kept.byteLength;
     if (kept.byteLength < piece.byteLength) truncated = true;
-  }, killSignal, endMark);
+  }, killSignal, endMark, ended);
   const combined = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
@@ -506,15 +567,17 @@ export async function runContained(
     }
     options.onStart?.(proc.pid);
 
+    // What one that was told to end has left running may still finish something, and `endCommand` says when that is over.
+    const ended = new Promise<void>((resolve) => { void proc.exited.finally(() => { if (!isEnding) resolve(); }); });
     const { longOutput } = options;
     const readOutput = async (
       stream: ReadableStream<Uint8Array>,
       onPiece: ((piece: Uint8Array) => Promise<void> | void) | undefined,
     ): Promise<{ text: string; truncated: boolean; whole?: WholeOutput | undefined }> => {
-      if (!longOutput || onPiece) return readStreamBounded(stream, maxBytes, readerKillController.signal, onPiece, options.endMark);
+      if (!longOutput || onPiece) return readStreamBounded(stream, maxBytes, readerKillController.signal, onPiece, options.endMark, ended);
       const { shown, folder } = longOutput;
       const output = new LongOutput(shown, folder === undefined ? undefined : { folder, shownAs: sandboxedWithBwrap ? '/tmp' : folder });
-      await readPieces(stream, (piece) => output.add(piece), readerKillController.signal, options.endMark);
+      await readPieces(stream, (piece) => output.add(piece), readerKillController.signal, options.endMark, ended);
       await output.finish();
       return { text: output.text(), truncated: output.whole !== undefined, whole: output.whole };
     };

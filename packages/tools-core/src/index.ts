@@ -62,7 +62,7 @@ import {
   type PlaceOfFile,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-import { fileSizeText, firstChars, unrefTimer } from '@goodvibes/contracts';
+import { fileSizeText, firstChars } from '@goodvibes/contracts';
 import { ChatMemoryHere, type ChatMemory } from './chat-memory.ts';
 import { isNoAccessError } from './file-search.ts';
 import { textToShow } from './file-text.ts';
@@ -1516,22 +1516,17 @@ export function createBuiltinCoreTools(options?: {
       };
       bgProcesses.set(id, rec);
       activeBgProcessesGlobal.add(rec);
+      // What it has left running can keep its output open, and it isn't listed as running for that. Of a command that was told to
+      // end, that may still finish something, and ends at once when nobody reads what it says: `endCommand` says when that is over.
+      const ended = new Promise<void>((resolve) => { void proc.exited.finally(() => { if (!rec.stopping) resolve(); }); });
       const pump = async (stream: ReadableStream<Uint8Array>, index: number): Promise<void> => {
-        await readPieces(stream, (piece) => output.addFrom(index, piece), streamAbort.signal);
+        await readPieces(stream, (piece) => output.addFrom(index, piece), streamAbort.signal, undefined, ended);
         await output.endOf(index);
       };
       const drainPromise = Promise.allSettled([proc.stdout, proc.stderr].map(pump));
       void proc.exited.then(async (code) => {
         hasFinished(mark);
         servers?.end();
-        // Bound post-exit stdio drain so detached grandchildren holding inherited stdout/stderr
-        // open cannot hang drainPromise indefinitely, so that the command would be listed as running for ever.
-        // Of a command that was told to end, what it has started may still finish something, and ends at once when nobody reads
-        // what it says: `endCommand` says when that is over.
-        const drainGraceTimer = rec.stopping ? undefined : setTimeout(() => {
-          streamAbort.abort();
-        }, 250);
-        if (drainGraceTimer) unrefTimer(drainGraceTimer);
         // Many can end at the same moment.
         if (!rec.stopping) await rest();
         const notes = [...(code !== 0 && hasRunOut() ? [OUT_OF_MEMORY] : []), ...(release?.() ?? [])];
@@ -1539,11 +1534,7 @@ export function createBuiltinCoreTools(options?: {
           const { sessionId, command: text, cwd: started, startedAt } = rec;
           void Promise.resolve(hearPushes?.()).then((pushes) => tell({ sessionId, text, folder: started, startedAt, isDone: code === 0, isBackground: true, pushes }));
         }
-        try {
-          await drainPromise;
-        } finally {
-          clearTimeout(drainGraceTimer);
-        }
+        await drainPromise;
         const said = output.text();
         const aboutGh = wrapped.containmentStatus === 'active' ? aboutGhSignIn(said, options?.toolsOf?.(rec.sessionId)) : undefined;
         notes.push(...(wrapped.explain?.(said) ?? []), ...(servers?.notes(said) ?? []), ...(aboutGh === undefined ? [] : [aboutGh]));

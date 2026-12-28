@@ -8,6 +8,7 @@ import {
   providersWithoutList,
   whyNotDone,
   whyNotLoaded,
+  type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
@@ -94,6 +95,7 @@ import {
   draftOfSent, FILES_NOT_KEPT, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
 } from './composer.ts';
 import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
+import { doByItself } from './by-itself.ts';
 import { refreshChannels } from './channel-screen.ts';
 import { followHooks } from './hook-screen.ts';
 import { followList } from './follow-list.ts';
@@ -163,7 +165,7 @@ import { openProviderForm } from './provider-form.ts';
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
 import { copyEnded, copyToClipboard, followCopy, formatCopyReceipt } from './selection-clipboard.ts';
-import { isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
+import { followModuleSwitches, isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import { LEVEL_ROW, LEVEL_SETTING, showThinkingLevel, thinkingLevel } from './thinking-level.ts';
@@ -3200,7 +3202,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   let needsReconnectResync = false;
   let awaitingGapSnapshot = false;
 
-  const unsubState = tui.client.subscribeState((st) => {
+  const followState = (st: ClientRuntimeState): void => {
     const prevState = prevObservedState;
     prevObservedState = st;
     if (st.connection !== 'connected') needsReconnectResync = true;
@@ -3227,15 +3229,18 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     dropArrivedDrafts(tui);
     if (st.approvals !== prevState.approvals || st.pluginScreen !== prevState.pluginScreen) noteAsked(tui);
-    if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
-    if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
-    if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
-    if (reconnectedNow || st.occasionChanges !== prevState.occasionChanges) tui.dateReminders.read(tui.client, renderNow);
+    const isSwitched = st.listChanges?.modules !== prevState.listChanges?.modules;
+    if (reconnectedNow || isSwitched || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
+    if (reconnectedNow || isSwitched || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
+    if (reconnectedNow || isSwitched || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
+    if (reconnectedNow || isSwitched || st.occasionChanges !== prevState.occasionChanges) tui.dateReminders.read(tui.client, renderNow);
+    // Without an answer the switches stay as they were.
+    if (reconnectedNow || isSwitched) followModuleSwitches(tui, renderNow).catch(() => {});
     tellPages(tui, reconnectedNow, st, prevState);
     followList(tui, actions, st, prevState);
     if (reconnectedNow || st.listChanges?.mcpServers !== prevState.listChanges?.mcpServers) void refreshMcpServers(tui, renderNow);
     followSessions(tui, st, prevState);
-    if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
+    if (reconnectedNow || isSwitched || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow || isSwitched ? undefined : prevState.fleet);
     if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);
     else if (st.listChanges?.models !== prevState.listChanges?.models) void refreshOpenModelList();
     if (reconnectedNow || st.listChanges?.pinnedModels !== prevState.listChanges?.pinnedModels) void followPinnedModels(tui, actions);
@@ -3252,7 +3257,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     syncSpinner();
     if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;
     scheduleRender('frame');
-  });
+  };
+  const unsubState = tui.client.subscribeState((st) => doByItself(() => followState(st)));
 
   /** The host the window is on has removed this computer: nothing of it stays, and the window goes back to where it began. */
   const leaveHost = async ({ serviceId = '', said, canGoBack }: RemovalByHost): Promise<void> => {

@@ -5119,6 +5119,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         // What a shell runs stays in its sight
         [{ command: `mysql --password "${word}$(./run.sh)"` }, { command: 'mysql --password "[REDACTED]$(./run.sh)"' }],
         [{ command: `bash -c "mysql -p${word}\\$(./run.sh);./stop.sh"` }, { command: 'bash -c "mysql -p[REDACTED]\\$(./run.sh);./stop.sh"' }],
+        [{ args: ['bash', '-c', `mysql -p"${word}";./run.sh`] }, { args: ['bash', '-c', 'mysql -p[REDACTED];./run.sh'] }],
       ]) {
         const shown = inputForModel(JSON.stringify(raw), []);
         expect(shown?.holdsSecret()).toBe(false);

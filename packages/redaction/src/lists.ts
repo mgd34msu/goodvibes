@@ -2,8 +2,10 @@ import { types as utilTypes } from 'node:util';
 import { collectCommandSpans } from './commands.ts';
 import { standsOutAsSecret } from './credential-names.ts';
 import { isLongNumber } from './exact-json.ts';
+import { programName } from './password-options.ts';
 import { ShellCode } from './shell-code.ts';
 import { applySpans, mergeSpans, type RedactionSpan } from './spans.ts';
+import { SHELLS, TAKES_COMMAND } from './started-programs.ts';
 import { TextScan } from './text-scan.ts';
 
 /**
@@ -42,6 +44,33 @@ function entriesOf(list: readonly unknown[]): readonly unknown[] | undefined {
 function wordOf(entry: unknown): string | undefined {
   if (typeof entry === 'string') return entry;
   return typeof entry === 'number' || isLongNumber(entry) ? JSON.stringify(entry) : undefined;
+}
+
+/** A text that a shell runs, so that all that runs in it has to stay in sight. */
+export class ShellText {
+  constructor(readonly text: string) {}
+}
+
+/** The list with the entry marked that a shell runs: `["bash", "-c", "..."]`. `program` is started with it. */
+export function markShellText(list: readonly unknown[], program?: string): readonly unknown[] {
+  const entries = entriesOf(list);
+  if (entries === undefined) return list;
+  const isShell = (word: string): boolean => {
+    const name = programName(word);
+    return SHELLS.has(name) || TAKES_COMMAND.has(name);
+  };
+  let hasShell = program !== undefined && isShell(program.trim().split(/\s+/).at(-1) ?? '');
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (typeof entry !== 'string') return list;
+    if (hasShell && /^-[a-zA-Z]*c$/.test(entry)) {
+      const at = entries[i + 1] === '--' ? i + 2 : i + 1;
+      const command = entries[at];
+      return typeof command === 'string' ? entries.with(at, new ShellText(command)) : list;
+    }
+    hasShell ||= isShell(entry);
+  }
+  return list;
 }
 
 /** The words of a command with the passwords that are given behind an option hidden. */

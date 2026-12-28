@@ -34,6 +34,7 @@ import {
   remembered,
   rememberedRealPaths,
 } from './paths.ts';
+import { canWatch } from './preloaded.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import type { FoldersNotToChange } from './refused-changes.ts';
 import { toolPlaces } from './run-later.ts';
@@ -964,10 +965,10 @@ export function buildLandlockWrappedCommand(
   const seen: Held = new Map();
   for (const folder of readInPart) if (!held.has(folder)) hold(seen, new Map(), folder, expandedDenied);
   const above = new Set(options.beside ? foldersAbove().flatMap((one) => one.above.filter(({ isClosed }) => !isClosed).map(({ at }) => at)) : []);
-  const beside = options.beside?.({ held, writable: rwSet, seen, above }) ?? null;
+  const beside = options.beside?.({ held, writable: rwSet, seen, above, cwd: realCwd, home: realHome }) ?? null;
   configs.push(config(listsForIt(), true, beside));
   options.gitCommand?.setRights?.({ held, writable: rwSet }, beside?.library ?? null);
-  options.tellFolders?.({ held, canList, cwd: realCwd, home: realHome, isHelped: beside !== null });
+  options.tellFolders?.({ held, canList, cwd: realCwd, home: realHome, isHelped: beside !== null, seesCalls: () => beside !== null && canWatch(beside.library) });
   const all = configs.at(-1) ?? '';
   // Without a file, a command that writes to the folders of the person or of submodules gets an error.
   const configJson = Buffer.byteLength(all) < MAX_CONFIG_BYTES

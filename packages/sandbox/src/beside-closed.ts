@@ -15,7 +15,7 @@ import type { ClosedNames, LandlockRights } from './git-steps.ts';
 import { GIVES_GROUP, makePipe, openPlace } from './held-folder.ts';
 import { bytesOf, DONE, errorNumber, isSame, lettersOf, listenIn, NO, PLACE, PLACE_OF_FILE, statOf, textOf, umaskHere } from './library-questions.ts';
 import { type Lock, makeStore, storesOnOtherDisks } from './other-disks.ts';
-import { isInOneOf, isStrictlyInOneOf } from './paths.ts';
+import { isInOneOf, isPathAtOrInside, isStrictlyInOneOf } from './paths.ts';
 import { keptLibrary, libraryFor } from './preloaded.ts';
 import { readProcesses, stillRunning, type SeenProcess } from './processes.ts';
 
@@ -34,6 +34,8 @@ import { readProcesses, stillRunning, type SeenProcess } from './processes.ts';
  * keep them under any name. So the command does the rest without asking, and programs that load no library can use them too. When
  * the store is empty, it is made as it is anywhere, and opened here each time. A project on another disk gets a store there
  * (`other-disks.ts`).
+ *
+ * For programs that load no library, a second process asks, but only where they are likely to need it (`placesSeenTo`).
  */
 
 /** What the command may do. */
@@ -42,7 +44,27 @@ export interface RightsBeside extends LandlockRights {
   readonly seen: ReadonlyMap<string, ClosedNames>;
   /** Folders above its own ones, such as `/`. It may only see what lies in them. */
   readonly above: ReadonlySet<string>;
+  /** Where it starts. */
+  readonly cwd: string;
+  readonly home: string;
 }
+
+/**
+ * Where programs that load no library are seen to when they start (`beside-watch.h`), from the folders with something closed in
+ * them: in such a folder itself (`=`), and in the whole project (`+`) if it has one or lies in one. Not everywhere, because it
+ * makes them slower.
+ */
+export function placesSeenTo(held: Iterable<string>, { cwd, home }: { readonly cwd: string; readonly home: string }): readonly string[] {
+  const isAboveHome = (folder: string): boolean => isPathAtOrInside(home, folder);
+  return [...new Set([...held].map((folder) => {
+    if (!isAboveHome(folder) && isPathAtOrInside(cwd, folder)) return `+${folder}`;
+    return !isAboveHome(cwd) && isPathAtOrInside(folder, cwd) ? `+${cwd}` : `=${folder}`;
+  }))].sort();
+}
+
+/** Whether a program that starts in this folder is one of them. */
+export const isSeenToIn = (folder: string, places: readonly string[]): boolean =>
+  places.some((place) => (place.startsWith('+') ? isPathAtOrInside(folder, place.slice(1)) : folder === place.slice(1)));
 
 /** What the command needs to be able to ask. */
 export interface HelpBeside {
@@ -282,7 +304,8 @@ export class BesideClosed {
     if (library === null || calls === null) return null;
     let text = `${library}\n${gits.join(':')}\n${join(dir, BESIDE)}`;
     const above = [...rights.above].filter((folder) => !known.has(folder) && !folder.includes('\n')).map((folder) => (folder === '/' ? folder : `${folder}/`));
-    for (const top of [...tops, ...above]) if (Buffer.byteLength(text) + Buffer.byteLength(top) < LONGEST_TEXT) text += `\n${top}`;
+    const places = placesSeenTo([...rights.held.keys()].filter((folder) => known.has(folder)), rights).filter((place) => !place.includes('\n'));
+    for (const top of [...tops, ...above, ...places]) if (Buffer.byteLength(text) + Buffer.byteLength(top) < LONGEST_TEXT) text += `\n${top}`;
     const questions = new BesideClosed(dir, rights, repositories, known, tops, calls);
     return {
       questions,

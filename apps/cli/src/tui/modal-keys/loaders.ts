@@ -441,6 +441,9 @@ async function readResourceInspector(
       };
     }
     case 'skills': {
+      const project = projectFolder(tui);
+      // Files come and go without a word. When this fails, so does the list, and that one says why.
+      await callAutoEnableRpc(tui, 'mod-skills', 'skills.discover', { projectRoot: project }).catch(() => {});
       const res = await callAutoEnableRpc<{
         skills?: Array<{
           id: string;
@@ -452,7 +455,7 @@ async function readResourceInspector(
           problem?: string;
         }>;
         leftOut?: ReadonlyArray<{ path: string; why: string }>;
-      }>(tui, 'mod-skills', 'skills.list', { project: projectFolder(tui) }).catch(otherwise({ skills: [] }));
+      }>(tui, 'mod-skills', 'skills.list', { project }).catch(otherwise({ skills: [] }));
       const list = Array.isArray(res?.skills) ? res.skills : [];
       const notUsed = (res?.leftOut ?? []).map(({ path, why }): ResourceInspectorItem => ({
         id: `not-used:${path}`,
@@ -464,7 +467,7 @@ async function readResourceInspector(
       }));
       return {
         title: 'Skills',
-        emptyMessage: 'There are no skills yet. A skill is a folder with a SKILL.md file. Press Ctrl+R to look for them.',
+        emptyMessage: 'There are no skills yet. A skill is a folder with a file named SKILL.md.',
         primaryHint: 'read',
         items: [...list.map((s) => {
           const reviewState = s.reviewState ?? 'approved';

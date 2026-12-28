@@ -1211,6 +1211,8 @@ function readRegularFileNoFollowBounded(filePath: string, maxBytes: number): str
   }
 }
 
+const NOT_FROM_THERE = 'Skills in folders of the system or of GoodVibes 3 are not used.';
+
 /**
  * Where something in the folder for the person's own skills really is. They can have put links there, to a folder of skills
  * they keep elsewhere for example. The places of the system and those of version 3 stay closed.
@@ -1223,7 +1225,7 @@ function followedPath(canonicalRoot: string, targetPath: string): string {
   }
   const real = normalizeSkillDirPath(realpathSync(path));
   if (real !== path && (isForbiddenSkillSystemPath(real) || isDisallowedV3SkillsDataDir(real))) {
-    throw new NoSkillError(`It leads to ${real}. Skills in folders of the system or of GoodVibes 3 are not used.`);
+    throw new NoSkillError(`It leads to ${real}. ${NOT_FROM_THERE}`);
   }
   return real;
 }
@@ -1613,6 +1615,7 @@ export class SkillRegistry {
       assertSafeWorkspaceDir(dataDir, 'skill data directory');
       if (firstLinkOn(dataDir, folder)) throw new NoSkillError(behindLink);
     }
+    if (isForbiddenSkillSystemPath(real) || isDisallowedV3SkillsDataDir(real)) throw new NoSkillError(NOT_FROM_THERE);
     assertSafeWorkspaceDir(real, 'skill discovery root');
     return real;
   }

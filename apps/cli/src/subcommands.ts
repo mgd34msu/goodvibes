@@ -1378,9 +1378,10 @@ export async function handleExtendedSubcommand(input: {
         errOut,
       );
     }
+    await ensureModuleRpc(client, 'mod-skills', 'skills.discover', { projectRoot: cwd }, { autoEnable: false });
     const listed = await ensureModuleRpc<SkillList>(client, 'mod-skills', 'skills.list', { project: cwd }, { autoEnable: false });
     // Always lines without --json, into a file too, as before
-    if (output === 'text') out(skillLines(listed, 'goodvibes skills discover'));
+    if (output === 'text') out(skillLines(listed));
     else printVal(listed);
     return 0;
   }

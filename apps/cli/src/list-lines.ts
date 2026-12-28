@@ -79,9 +79,8 @@ export interface SkillList {
   readonly leftOut?: ReadonlyArray<{ readonly path: string; readonly why: string }> | undefined;
 }
 
-/** `find`: the command that looks for new ones. */
-export const skillLines = ({ skills, leftOut = [] }: SkillList, find: string): string =>
-  linesOf(skills, `There are no skills yet. \`${find}\` looks for them.`, (skill) => [
+export const skillLines = ({ skills, leftOut = [] }: SkillList): string =>
+  linesOf(skills, 'There are no skills yet. A skill is a folder with a file named SKILL.md.', (skill) => [
     `${skill.id} [${skill.reviewState ?? 'approved'}, ${skill.enabled === false ? 'off' : 'on'}]`,
     `${skill.name}: ${skill.description} (${skill.project ? 'this project' : 'all projects'})`,
     skill.problem ?? '',

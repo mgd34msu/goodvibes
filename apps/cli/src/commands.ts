@@ -1864,7 +1864,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write('Usage: /skills [list|discover|read <id>|approve <id>|reject <id>|enable <id>|disable <id>]\n');
           return;
         }
-        ctx.write(skillLines(await callWithAutoEnable<SkillList>(ctx, 'mod-skills', 'skills.list', { project }), '/skills discover'));
+        await callWithAutoEnable(ctx, 'mod-skills', 'skills.discover', { projectRoot: project });
+        ctx.write(skillLines(await callWithAutoEnable<SkillList>(ctx, 'mod-skills', 'skills.list', { project })));
       },
     }),
     defineCommand({

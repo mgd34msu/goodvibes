@@ -46,7 +46,6 @@ import {
   type ModalNav,
   listStep,
   callAutoEnableRpc,
-  projectFolder,
   loadResourceInspector,
   loadRecentCommits,
   loadChangesModalFiles,
@@ -782,10 +781,7 @@ export function handleInspectorModalKey(
       });
       return;
     }
-    const refreshTask = wm.resourceKind === 'skills'
-      ? callAutoEnableRpc(tui, 'mod-skills', 'skills.discover', { projectRoot: projectFolder(tui) }).catch(() => {}).then(() => loadResourceInspector(tui, wm.resourceKind))
-      : loadResourceInspector(tui, wm.resourceKind);
-    void refreshTask
+    void loadResourceInspector(tui, wm.resourceKind)
       .then((fresh) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
         // Otherwise something newer is shown already.

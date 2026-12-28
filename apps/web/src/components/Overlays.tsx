@@ -54,6 +54,8 @@ import {
   extractStepUpPrompt,
   isStepUpRequiredError,
   parseStepUpChallenge,
+  NO_PASSKEY_HERE,
+  notMadeAt,
   PASSKEY_NOT_USED,
   type StepUpChallengeData,
   type StepUpChallengePrompt,
@@ -387,6 +389,8 @@ export async function requestWebAuthnStepUpAssertion(input: {
       userVerification: 'required',
       timeout: challenge.timeoutMs ?? 60_000,
     },
+  }).catch((err: unknown) => {
+    throw err instanceof DOMException && err.name === 'SecurityError' ? new Error(notMadeAt(window.location.host), { cause: err }) : err;
   });
   if (!cred || cred.type !== 'public-key') {
     throw new Error(PASSKEY_NOT_USED);
@@ -479,7 +483,7 @@ export function StepUpVerificationModal(props: {
       const retryPrompt = assertionSubmitted ? extractStepUpPrompt(err) : null;
       if (assertionSubmitted) setOverrideChallenge(retryPrompt?.stepUpChallenge ?? null);
       const wasNotUsed = err instanceof DOMException && err.name === 'NotAllowedError';
-      setVerifyError(retryPrompt ? whyPasskey(retryPrompt) : wasNotUsed ? PASSKEY_NOT_USED : errMsg(err));
+      setVerifyError(retryPrompt ? whyPasskey(retryPrompt) : wasNotUsed ? `${PASSKEY_NOT_USED} ${NO_PASSKEY_HERE}` : errMsg(err));
     } finally {
       if (promptGenRef.current === gen) {
         setVerifying(false);
@@ -981,7 +985,7 @@ export function ConnectionGate(props: {
             : waiting
               ? ''
             : isRemoved
-              ? <> — what was kept here of your chats there is deleted. To connect again, pair this device again</>
+              ? <> — what you typed there is kept. To connect again, pair this device again</>
             : isPairingRefused
               ? <> — pair it again to connect over the relay</>
             : isShareOver

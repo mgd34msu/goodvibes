@@ -2,8 +2,9 @@
 import { useState } from 'react';
 import { Smartphone } from 'lucide-react';
 import {
-  aboutRemovingDevice, removeDevice, renameDevice, rightsLine, type GoodVibesClient, type PairedDevice, type ProgramRpcCall,
+  aboutRemovingDevice, readPairedDevices, removeDevice, renameDevice, rightsLine, type GoodVibesClient, type PairedDevice, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
+import { letMakePasskey, PASSKEY_WORDS } from '@goodvibes/client-runtime/own-keys';
 import { usePlaceState } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -24,10 +25,15 @@ const SMALL = { fontSize: 12 } as const;
 /** They are read when the screen opens, and again whenever one is paired, renamed or removed. */
 export function usePairedDevices(client: GoodVibesClient | null, isConnected: boolean, changes: number | undefined): PairedDeviceList {
   const [found, setFound] = useState<{ readonly devices: readonly PairedDevice[]; readonly isOnlyOwn?: boolean | undefined }>({ devices: [] });
-  const { readings, read } = useReadings(client);
-  const load = (why: WhyRead): void => void read('devices', 'remote.listDevices', {}, setFound, why);
-  useReadingByItself(client, isConnected, changes, load);
-  return { devices: found.devices, isOnlyOwn: found.isOnlyOwn === true, reading: readings['devices'], load };
+  const { readings, load } = useReadings(client);
+  const readDevices = (why: WhyRead): void => void load('devices', async (from, isNewest) => {
+    const now = await readPairedDevices((method, params) => from.call(method, params));
+    if (!isNewest()) return false;
+    setFound(now);
+    return true;
+  }, why);
+  useReadingByItself(client, isConnected, changes, readDevices);
+  return { devices: found.devices, isOnlyOwn: found.isOnlyOwn === true, reading: readings['devices'], load: readDevices };
 }
 
 export function PairedDevices({ client, call, list, onNotify }: {
@@ -89,7 +95,10 @@ export function PairedDevices({ client, call, list, onNotify }: {
               . {rightsLine(device.scopes)}
             </span>
           </span>
-          <span className="gv-row" style={{ flexShrink: 0 }}>
+          <span className="gv-row-wrap" style={{ justifyContent: 'flex-end' }}>
+            {!isOnlyOwn && (
+              <button type="button" className="gv-btn" disabled={isBusy} onClick={() => void act(() => letMakePasskey(call, device))}>{PASSKEY_WORDS.letMake}</button>
+            )}
             <button type="button" className="gv-btn" disabled={isBusy} onClick={() => setNaming({ id: device.id, name: device.name })}>Rename</button>
             <button type="button" className="gv-btn" disabled={isBusy} onClick={() => setRemoving(device)}>Remove</button>
           </span>

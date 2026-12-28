@@ -558,7 +558,7 @@ export function createEmailModule(
         }),
         handler: async (p): Promise<EmailAccountRecord> => {
           chats.ofCall();
-          const account = await getService().accounts.registerAccountBeside({
+          const account = getService().accounts.registerAccount({
             ...p,
             provider: p.provider as EmailAccountProvider,
             ...(p.credentials ? { credentials: p.credentials as EmailAccountCredentials } : {}),
@@ -595,8 +595,7 @@ export function createEmailModule(
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
           chats.ofCall();
-          const service = getService();
-          const removed = await service.accounts.removeBeside(p.id, () => service.removeAccount(p.id));
+          const removed = getService().removeAccount(p.id);
           tellAccounts();
           getService().mailsChanged();
           return { removed };

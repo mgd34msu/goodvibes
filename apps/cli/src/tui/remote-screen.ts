@@ -45,8 +45,10 @@ import {
   aboutRemovingPasskey,
   ACCESS_KEY_WORDS,
   endAccessKey,
+  letMakePasskey,
   makeAccessKey,
   PASSKEY_WORDS,
+  passkeyLine,
   readAccessKeys,
   readPasskeys,
   removePasskey,
@@ -84,9 +86,6 @@ interface Made {
   readonly what: string;
 }
 
-/** The relay answers or goes away at any time, and doesn't tell. */
-const RELAY_READ_MS = { connected: 5_000, connecting: 2_000 } as const;
-
 const since = ({ createdAt }: PairedDevice): string => (createdAt === undefined ? '' : `Since ${new Date(createdAt).toLocaleDateString([], { dateStyle: 'medium' })}. `);
 
 /** The page of a key that was ended or replaced meanwhile, also in another window. */
@@ -118,7 +117,6 @@ class RemoteScreen extends PagesScreen<Page> {
   /** Only the computer GoodVibes runs on shows them. */
   private areKeysElsewhere = false;
   private readonly turns = { devices: 0, relay: 0, lent: 0, addresses: 0, passkeys: 0, keys: 0 };
-  private relayTimer: ReturnType<typeof setTimeout> | undefined;
   private madeTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(tui: TuiSessionState, private readonly actions: Actions) {
@@ -145,13 +143,14 @@ class RemoteScreen extends PagesScreen<Page> {
   }
 
   protected leave(): void {
-    clearTimeout(this.relayTimer);
     clearTimeout(this.madeTimer);
     this.actions.closeModal(null);
   }
 
   override onChanges(kind?: ChangeKind): void {
     if (kind === undefined || kind === 'devices') this.loadAll();
+    else if (kind === 'passkeys') void this.loadPasskeys();
+    else if (kind === 'relay') void this.loadRelay();
     else if (kind === 'accessKeys') void this.loadKeys();
     else if (kind === 'allowedOrigins') void this.loadAddresses();
   }
@@ -210,15 +209,11 @@ class RemoteScreen extends PagesScreen<Page> {
     });
   }
 
-  private async loadRelay(): Promise<void> {
-    await this.read('relay', () => readRelay(this.call), (answer, problem) => {
+  private loadRelay(): Promise<void> {
+    return this.read('relay', () => readRelay(this.call), (answer, problem) => {
       this.relayProblem = problem;
       this.relay = answer ?? this.relay;
     });
-    clearTimeout(this.relayTimer);
-    if (this.isOver() || !this.relay?.status.enabled) return;
-    this.relayTimer = setTimeout(() => { if (!this.isOver()) void this.loadRelay(); }, RELAY_READ_MS[this.relay.status.status === 'registered' ? 'connected' : 'connecting']);
-    unrefTimer(this.relayTimer);
   }
 
   /** This app may have it at one that only this computer can open. */
@@ -302,7 +297,7 @@ class RemoteScreen extends PagesScreen<Page> {
         label: 'Remove it',
         back: () => this.back(),
         act: () => this.change('Removing it', async () => {
-          const said = await removePasskey(this.call, page.passkey);
+          const { said } = await removePasskey(this.call, page.passkey);
           this.toList('passkeys');
           return said;
         }),
@@ -397,7 +392,7 @@ class RemoteScreen extends PagesScreen<Page> {
       rows: (this.passkeys ?? []).map((passkey) => ({
         id: `passkey:${passkey.credentialId}`,
         label: `Remove "${passkey.label}"`,
-        detail: passkey.createdAt === undefined ? undefined : sinceDay(passkey.createdAt),
+        detail: passkeyLine(passkey) || undefined,
         isDanger: true,
         run: () => this.open({ at: 'removePasskey', passkey }),
       })),
@@ -645,6 +640,9 @@ class RemoteScreen extends PagesScreen<Page> {
           }),
         },
         ...(isOn ? [{ id: 'relay', label: 'Connect it through the relay…', run: () => this.connectThroughRelay(relayUrl, device) }] : []),
+        ...(this.isOnlyOwn ? [] : [{
+          id: 'passkey', label: PASSKEY_WORDS.letMake, run: () => this.change('Letting it', () => letMakePasskey(this.call, device)),
+        }]),
         { id: 'remove', label: 'Remove it', isDanger: true, run: () => this.open({ at: 'remove', device }) },
       ],
     };

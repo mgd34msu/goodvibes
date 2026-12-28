@@ -823,6 +823,9 @@ async function handlePushSubscriptionChange(event) {
     const auth = serialized.keys && typeof serialized.keys.auth === 'string' && serialized.keys.auth.length >= 8
       ? serialized.keys.auth
       : undefined;
+    // The addresses it had before end with this, and what waits for them goes to the new one.
+    const replaces = [...new Set([event.oldSubscription && event.oldSubscription.endpoint, meta.endpoint])]
+      .filter((each) => typeof each === 'string' && each && each !== serialized.endpoint);
     try {
       const resp = await fetch(rpcUrl, {
         method: 'POST',
@@ -835,27 +838,11 @@ async function handlePushSubscriptionChange(event) {
             endpoint: serialized.endpoint,
             ...(p256dh ? { p256dh } : {}),
             ...(auth ? { auth } : {}),
+            ...(replaces.length > 0 ? { replaces } : {}),
           },
         }),
       });
       if (resp && resp.ok) {
-        const oldEndpoint =
-          (event.oldSubscription && typeof event.oldSubscription.endpoint === 'string' && event.oldSubscription.endpoint)
-          || meta.endpoint;
-        if (oldEndpoint && oldEndpoint !== serialized.endpoint) {
-          await fetch(rpcUrl, {
-            method: 'POST',
-            credentials: 'include',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              method: 'remote.unregisterPush',
-              params: {
-                deviceId: meta.deviceId,
-                endpoint: oldEndpoint,
-              },
-            }),
-          }).catch(() => undefined);
-        }
         await writePushMeta({
           deviceId: meta.deviceId,
           hostScope: meta.hostScope,

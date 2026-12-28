@@ -1,4 +1,4 @@
-import { GoodVibesClient, type ClientAccess, type ClientRoute, type DeviceRemovedError } from '@goodvibes/client-runtime';
+import { GoodVibesClient, type ClientAccess, type ClientRoute } from '@goodvibes/client-runtime';
 import { accessWith, connectOrFail, HostNotPairedError, neverPaired, whyNoConnection, type HostAccess } from '@goodvibes/client-runtime/hosts';
 import type { ShellSnapshot } from '@goodvibes/contracts';
 import type { SavedHostProfile } from './cli-hosts.ts';
@@ -35,7 +35,7 @@ export interface OpenHost {
 export async function openHost(
   dataDir: string,
   host: SavedHostProfile,
-  forget: (token: string | undefined, removal: DeviceRemovedError) => Promise<void>,
+  forget: (token: string | undefined) => Promise<void>,
 ): Promise<OpenHost> {
   const access = await readHostAccess(dataDir, host);
   if (access.routes.length === 0) throw neverPaired(host);
@@ -46,7 +46,7 @@ export async function openHost(
   } catch (err) {
     client.dispose();
     const why = await whyNoConnection(err, host, access);
-    if (why instanceof HostNotPairedError && why.removal) await forget(access.token, why.removal);
+    if (why instanceof HostNotPairedError && why.removal) await forget(access.token);
     throw why;
   }
 }

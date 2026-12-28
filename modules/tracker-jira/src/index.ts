@@ -154,7 +154,7 @@ export class JiraTrackerService {
     const { token, isSaved, address } = signInFor('JIRA_API_TOKEN', entered);
     // The one in the environment belongs to the token there.
     const { value: account } = readEntered('JIRA_EMAIL', isSaved ? { ...entered, env: {} } : entered);
-    const email = account?.trim() ? usableKey(account, 'JIRA_EMAIL') : undefined;
+    const email = account?.trim() ? usableKey(account, 'JIRA_EMAIL', entered.outsideKey) : undefined;
     if (email && email.includes(':')) {
       throw new Error('The email address for Jira can\'t have a colon in it.');
     }

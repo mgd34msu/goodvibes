@@ -260,7 +260,7 @@ export class BitbucketForgeService {
 
   verifyWebhook(rawBody: string, signatureHeader: string): boolean {
     const { value } = readEntered('BITBUCKET_WEBHOOK_SECRET', this.entered);
-    return verifyBitbucketWebhookSignature(usableKey(value, 'BITBUCKET_WEBHOOK_SECRET'), rawBody, signatureHeader);
+    return verifyBitbucketWebhookSignature(usableKey(value, 'BITBUCKET_WEBHOOK_SECRET', this.options?.outsideKey), rawBody, signatureHeader);
   }
 
   async listPullRequests(

@@ -1108,7 +1108,7 @@ export class CalendarStore {
       this.marks.forgetAllOf(id);
       await this.notice.after(() => this.removeAll('account_id = ? AND untrusted_external = 1', [id]));
     }
-    return this.accounts.registerAccountBeside(input);
+    return this.accounts.registerAccount(input);
   }
 
   /** Switches a calendar of an account on, which gets its events, or off, which takes them away. */
@@ -1177,7 +1177,7 @@ export class CalendarStore {
       this.marks.forgetAllOf(id);
       return await this.notice.after(async () => {
         await this.removeAll('account_id = ?', [id]);
-        return this.accounts.removeAccountBeside(id);
+        return this.accounts.removeAccount(id);
       });
     } finally {
       this.accountsBeingRemoved.delete(id);
@@ -2382,7 +2382,7 @@ export class CalendarStore {
       this.accounts.readFeedAnew(subscriptionId);
       return await this.notice.after(async () => {
         await this.removeAll(EVENTS_OF_FEED, [subscriptionId, subscriptionId]);
-        return this.accounts.removeSubscriptionBeside(subscriptionId);
+        return this.accounts.removeSubscription(subscriptionId);
       });
     } finally {
       this.feedsBeingRemoved.delete(subscriptionId);
@@ -3802,7 +3802,7 @@ export function createCalendarModule(
         handler: async (p) => {
           chats.ofCall();
           await requireStore().accounts.checkFeedAddress(p.url);
-          return requireStore().accounts.addSubscriptionBeside(p);
+          return requireStore().accounts.addSubscription(p);
         },
       });
       ctx.registerRpc({

@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
-import { onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, SignInSaving, wholeSignIn, type OutsideKey, type SignInStore } from '@goodvibes/contracts';
+import { onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, wholeSignIn, type OutsideKey } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
@@ -34,33 +34,13 @@ export const EVENTS_OF_FEED = 'account_id IS NULL AND calendar_id = (SELECT cale
 
 export type CalendarAccountProvider = 'google-oauth' | 'msgraph-oauth' | 'caldav';
 
-export interface CalendarSecretStorePort extends SignInStore {
+export interface CalendarSecretStorePort {
   get(key: string): string | undefined;
   getAsync?(key: string): Promise<string | undefined>;
   /** Also of one whose value can't be read from where it is kept. */
   has?(key: string): boolean;
-}
-
-const signInOf = (accountId: string): string => `calendar.account.${accountId}`;
-const addressOf = (feedId: string): string => `calendar.subscription.${feedId}`;
-const newAccountId = (): string => `cacc_${randomUUID().slice(0, 10)}`;
-const newFeedId = (): string => `csub_${randomUUID().slice(0, 10)}`;
-
-interface NewCalendarAccount {
-  readonly id?: string | undefined;
-  readonly label: string;
-  readonly provider: CalendarAccountProvider;
-  readonly emailOrUser: string;
-  readonly caldavUrl?: string | undefined;
-  readonly tokenEndpoint?: string | undefined;
-  readonly tenantId?: string | undefined;
-  readonly credentials?: CalendarAccountCredentials | undefined;
-}
-
-interface NewFeed {
-  readonly label: string;
-  readonly url: string;
-  readonly calendarId?: string | undefined;
+  set(key: string, value: string): void;
+  delete(key: string): boolean;
 }
 
 export interface CalendarAccountRecord {
@@ -365,11 +345,6 @@ function assertExactPathname(url: string, expectedPathname: string, label: strin
   return parsed.toString();
 }
 
-function safeCaldavUrl({ caldavUrl }: NewCalendarAccount): string | null {
-  const trimmed = caldavUrl?.trim();
-  return trimmed ? assertSafeCaldavBaseUrl(trimmed) : null;
-}
-
 type AccountUser = Pick<CalendarAccountRecord, 'provider' | 'emailOrUser'>;
 
 /** The sign-in that is saved with one fits the other too. */
@@ -379,7 +354,6 @@ export const isSameUser = (a: AccountUser, b: AccountUser): boolean =>
 export class CalendarAccountRegistry {
   private readonly inflightRefresh = new Map<string, Promise<string>>();
   private readonly accountGen = new Map<string, number>();
-  private readonly signIns: SignInSaving;
   /** What was begun last in each Microsoft account. */
   private readonly outlookTurns = new Map<string, Promise<void>>();
 
@@ -398,7 +372,6 @@ export class CalendarAccountRegistry {
     } = { changed: () => {}, connected: () => {} },
     private readonly outsideKey?: ((ref: string) => OutsideKey | undefined) | undefined,
   ) {
-    this.signIns = new SignInSaving(secretStore);
     runStatements(this.db, `
       CREATE TABLE IF NOT EXISTS mod_calendar_accounts (
         id TEXT PRIMARY KEY,
@@ -422,39 +395,31 @@ export class CalendarAccountRegistry {
     `);
   }
 
-  /** `registerAccount` while everything else goes on: the disk writes the sign-in first. */
-  async registerAccountBeside(given: NewCalendarAccount): Promise<CalendarAccountRecord> {
-    const newId = newAccountId();
-    const id = given.id?.trim() || this.connectedAs(given, safeCaldavUrl(given))?.id || newId;
-    const signIn = this.signInToSave(given, this.getAccount(id));
-    if (signIn === undefined) return this.registerAccount(given, newId);
-    return this.signIns.beside(signInOf(id), signIn, () => this.registerAccount(given, newId));
-  }
-
-  /** The account a calendar is connected as. */
-  private connectedAs(given: NewCalendarAccount, caldavUrl: string | null): CalendarAccountRecord | undefined {
-    return this.listAccounts().find((account) => account.provider === given.provider
-      && account.emailOrUser.toLowerCase() === given.emailOrUser.trim().toLowerCase()
-      && (account.caldavUrl ?? null) === caldavUrl);
-  }
-
-  private signInToSave({ credentials, ...given }: NewCalendarAccount, existing: CalendarAccountRecord | null): string | undefined {
-    return credentials && JSON.stringify(given.provider === 'caldav'
-      ? wholeSignIn(credentials, existing && isSameUser(existing, given) ? this.readRawCredentials(existing.id) : undefined, given.emailOrUser)
-      : credentials);
-  }
-
-  registerAccount(given: NewCalendarAccount, newId = newAccountId()): CalendarAccountRecord {
-    const validatedCaldavUrl = safeCaldavUrl(given);
+  registerAccount(given: {
+    readonly id?: string | undefined;
+    readonly label: string;
+    readonly provider: CalendarAccountProvider;
+    readonly emailOrUser: string;
+    readonly caldavUrl?: string | undefined;
+    readonly tokenEndpoint?: string | undefined;
+    readonly tenantId?: string | undefined;
+    readonly credentials?: CalendarAccountCredentials | undefined;
+  }): CalendarAccountRecord {
+    const trimmedCaldavUrl = given.caldavUrl?.trim();
+    const validatedCaldavUrl = trimmedCaldavUrl
+      ? assertSafeCaldavBaseUrl(trimmedCaldavUrl)
+      : null;
     // Connecting a calendar again, with a new password for instance, makes no second account. What is left out stays.
-    const connected = given.id?.trim() ? undefined : this.connectedAs(given, validatedCaldavUrl);
+    const connected = given.id?.trim() ? undefined : this.listAccounts().find((account) => account.provider === given.provider
+      && account.emailOrUser.toLowerCase() === given.emailOrUser.trim().toLowerCase()
+      && (account.caldavUrl ?? null) === validatedCaldavUrl);
     const input = connected === undefined ? given : {
       ...given,
       id: connected.id,
       tokenEndpoint: given.tokenEndpoint ?? connected.tokenEndpoint,
       tenantId: given.tenantId ?? connected.tenantId,
     };
-    const id = input.id?.trim() || newId;
+    const id = input.id?.trim() || `cacc_${randomUUID().slice(0, 10)}`;
     if (!/^[a-zA-Z0-9._-]{1,64}$/.test(id)) throw new Error('Invalid calendar account identifier');
     if (input.credentials && !this.secretStore) {
       throw new Error('Encrypted secret store is not configured; refusing to drop calendar account credentials.');
@@ -475,8 +440,7 @@ export class CalendarAccountRegistry {
     }
 
     const now = Date.now();
-    const formerKeys = this.secretStore?.get(signInOf(id));
-    const signIn = this.signInToSave(input, existing);
+    const formerKeys = this.secretStore?.get(`calendar.account.${id}`);
     let hasNewKeys = false;
     const savepoint = `sp_reg_cal_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.db.exec(`SAVEPOINT ${savepoint}`);
@@ -504,8 +468,10 @@ export class CalendarAccountRegistry {
         now,
         now,
       );
-      if (signIn !== undefined) {
-        this.signIns.save(signInOf(id), signIn);
+      if (input.credentials) {
+        this.storeCredentials(id, input.provider === 'caldav'
+          ? wholeSignIn(input.credentials, existing && isSameUser(existing, input) ? this.readRawCredentials(id) : undefined, input.emailOrUser)
+          : input.credentials);
         hasNewKeys = true;
       }
       this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
@@ -516,7 +482,8 @@ export class CalendarAccountRegistry {
       } catch { /* ignore rollback cleanup error */ }
       try {
         // The calendar keeps its former server, and with it the password of that one.
-        if (hasNewKeys) this.signIns.save(signInOf(id), formerKeys ?? null);
+        if (hasNewKeys && formerKeys !== undefined) this.secretStore!.set(`calendar.account.${id}`, formerKeys);
+        else if (hasNewKeys) this.secretStore!.delete(`calendar.account.${id}`);
       } catch { /* what went wrong first is told */ }
       throw err;
     }
@@ -558,15 +525,10 @@ export class CalendarAccountRegistry {
       .filter(Boolean);
   }
 
-  /** `removeAccount` while everything else goes on: the disk forgets the sign-in first. */
-  removeAccountBeside(id: string): Promise<boolean> {
-    return this.signIns.beside(signInOf(id), null, () => this.removeAccount(id));
-  }
-
   removeAccount(id: string): boolean {
     this.accountGen.set(id, (this.accountGen.get(id) ?? 0) + 1);
     this.inflightRefresh.delete(id);
-    this.signIns.save(signInOf(id), null);
+    this.secretStore?.delete(`calendar.account.${id}`);
     const removed = this.db.transaction(() => {
       if (hasTable(this.db, 'mod_calendar_events')) this.db.query('DELETE FROM mod_calendar_events WHERE account_id = ?').run(id);
       for (const table of ['mod_calendar_sync_marks', 'mod_calendar_calendars', 'mod_calendar_lists']) {
@@ -615,8 +577,12 @@ export class CalendarAccountRegistry {
       : CalendarAccountRegistry.UNRESOLVED_SECRET_REF_RE.test(trimmed);
   }
 
+  private storeCredentials(id: string, credentials: CalendarAccountCredentials): void {
+    this.secretStore?.set(`calendar.account.${id}`, JSON.stringify(credentials));
+  }
+
   private readRawCredentials(id: string): CalendarAccountCredentials | null {
-    const raw = this.secretStore?.get(signInOf(id));
+    const raw = this.secretStore?.get(`calendar.account.${id}`);
     if (!raw) return null;
     try {
       return JSON.parse(raw) as CalendarAccountCredentials;
@@ -637,7 +603,7 @@ export class CalendarAccountRegistry {
   }
 
   private async readRawCredentialsAsync(id: string): Promise<CalendarAccountCredentials | null> {
-    const key = signInOf(id);
+    const key = `calendar.account.${id}`;
     const raw = this.secretStore?.getAsync
       ? (await this.secretStore.getAsync(key)) ?? this.secretStore.get(key)
       : (this.secretStore?.get(key) ?? (this.secretResolverAsync ? await this.secretResolverAsync(key) : undefined));
@@ -969,15 +935,15 @@ export class CalendarAccountRegistry {
     const expiresInSec = Number.isFinite(rawExpiresIn)
       ? Math.min(86_400 * 365, Math.max(60, rawExpiresIn))
       : 3600;
-    const assertSameSignIn = (isThere: boolean): void => {
-      if (isThere && (this.accountGen.get(accountId) ?? 0) === gen) return;
+    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
       throw new Error(`Account "${accountId}" was removed or rotated during OAuth token refresh`);
-    };
-    assertSameSignIn(this.getAccount(accountId) !== null);
+    }
     this.assertNotDisposed();
     const rawCreds = await this.readRawCredentialsAsync(accountId);
     this.assertNotDisposed();
-    assertSameSignIn(this.getAccount(accountId) !== null);
+    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
+      throw new Error(`Account "${accountId}" was removed or rotated during OAuth token refresh`);
+    }
     const preserveRef = (rawVal: string | undefined, resolvedVal: string | undefined): string | undefined =>
       rawVal && CalendarAccountRegistry.isUnresolvedSecretRef(rawVal) ? rawVal : resolvedVal;
     const nextUsername = preserveRef(rawCreds?.username, creds.username);
@@ -997,13 +963,8 @@ export class CalendarAccountRegistry {
       ...(nextClientSecret !== undefined ? { clientSecret: nextClientSecret } : {}),
       expiresAt: nowMs + expiresInSec * 1000,
     };
-    const signIn = JSON.stringify(updated);
-    return this.signIns.beside(signInOf(accountId), signIn, () => {
-      // Also while GoodVibes stops: the former refresh token may not be accepted any more.
-      assertSameSignIn(true);
-      this.signIns.save(signInOf(accountId), signIn);
-      return validatedAccessToken;
-    });
+    this.storeCredentials(accountId, updated);
+    return updated.accessToken!;
   }
 
   /**
@@ -1374,20 +1335,15 @@ export class CalendarAccountRegistry {
     if (host !== undefined) throw new Error(feedNotEncrypted(host));
   }
 
-  /** `addSubscription` while everything else goes on: the disk writes the address first. */
-  async addSubscriptionBeside(input: NewFeed): Promise<CalendarSubscriptionRecord> {
-    const id = newFeedId();
-    return this.signIns.beside(addressOf(id), feedAddress(input.url), () => this.addSubscription(input, id));
-  }
-
   /**
    * Subscribe to an external ICS feed (URL secret stored encrypted; only masked URL persisted in SQLite).
    */
-  addSubscription(input: NewFeed, id = newFeedId()): CalendarSubscriptionRecord {
+  addSubscription(input: { readonly label: string; readonly url: string; readonly calendarId?: string | undefined }): CalendarSubscriptionRecord {
     if (!this.secretStore) {
       throw new Error('Encrypted secret store is not configured; refusing to drop calendar subscription URL.');
     }
     const normalizedUrl = feedAddress(input.url);
+    const id = `csub_${randomUUID().slice(0, 10)}`;
     const maskedUrl = maskSubscriptionUrl(normalizedUrl);
     const calendarId = input.calendarId?.trim() || `sub_${id}`;
     const label = input.label.trim();
@@ -1397,7 +1353,7 @@ export class CalendarAccountRegistry {
       this.db.query(
         'INSERT INTO mod_calendar_subscriptions (id, label, masked_url, calendar_id) VALUES (?, ?, ?, ?)',
       ).run(id, label, maskedUrl, calendarId);
-      this.signIns.save(addressOf(id), normalizedUrl);
+      this.secretStore.set(`calendar.subscription.${id}`, normalizedUrl);
       this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
     } catch (err) {
       try {
@@ -1408,11 +1364,6 @@ export class CalendarAccountRegistry {
     }
     this.on.connected(id);
     return { id, label, maskedUrl, calendarId };
-  }
-
-  /** `removeSubscription` while everything else goes on: the disk forgets the address first. */
-  removeSubscriptionBeside(id: string): Promise<boolean> {
-    return this.signIns.beside(addressOf(id), null, () => this.removeSubscription(id));
   }
 
   removeSubscription(id: string): boolean {
@@ -1434,7 +1385,7 @@ export class CalendarAccountRegistry {
       return this.db.query('DELETE FROM mod_calendar_subscriptions WHERE id = ?').run(id).changes > 0;
     })();
     if (removed) {
-      this.signIns.save(addressOf(id), null);
+      this.secretStore?.delete(`calendar.subscription.${id}`);
       this.on.changed();
     }
     return removed;
@@ -1487,7 +1438,7 @@ export class CalendarAccountRegistry {
     this.assertNotDisposed();
     const sub = this.listSubscriptions().find((s) => s.id === subscriptionId);
     if (!sub) throw new Error('This calendar is not followed.');
-    const primaryKey = addressOf(subscriptionId);
+    const primaryKey = `calendar.subscription.${subscriptionId}`;
     const legacyKey = `calendar.account.sub_${subscriptionId}`;
     const readSubRaw = async (k: string): Promise<string | undefined> => {
       if (this.secretStore?.getAsync) {
@@ -1563,7 +1514,7 @@ export class CalendarAccountRegistry {
     const isFollowed = this.db.query('UPDATE mod_calendar_subscriptions SET etag = ?, last_synced_at = ? WHERE id = ?')
       .run(etag ?? null, Date.now(), subscriptionId).changes > 0;
     if (movedTo === undefined || !isFollowed) return;
-    this.signIns.save(addressOf(subscriptionId), movedTo);
+    this.secretStore?.set(`calendar.subscription.${subscriptionId}`, movedTo);
     this.db.query('UPDATE mod_calendar_subscriptions SET masked_url = ? WHERE id = ?').run(maskSubscriptionUrl(movedTo), subscriptionId);
   }
 }

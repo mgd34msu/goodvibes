@@ -14,6 +14,7 @@ export function useChatHistory(params: {
   readonly messages: readonly MessageRecord[];
   readonly olderCount: number;
   readonly wantsAll: boolean;
+  readonly search: string;
   readonly scrollRef: RefObject<HTMLElement | null>;
   readonly isAtEnd: () => boolean;
   readonly onError: (err: unknown) => void;
@@ -47,7 +48,7 @@ export function useChatHistory(params: {
     }
   };
 
-  return { isLoading, load, loadNearTop, messagesWith };
+  return { isLoading, hasStopped, load, loadNearTop, messagesWith };
 }
 
 /** Keeps the match a person looks at when older messages bring matches before it. */

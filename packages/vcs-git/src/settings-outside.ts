@@ -28,6 +28,28 @@ function namesProgram({ section, subsection = '', key }: ParsedConfigEntry): boo
 const isAboutPlace = ({ section, subsection, key }: ParsedConfigEntry): boolean =>
   subsection === undefined && ((section === 'core' && (key === 'worktree' || key === 'bare')) || (section === 'extensions' && key === 'worktreeconfig'));
 
+const hasOwnForWorktree = (entries: readonly ParsedConfigEntry[]): boolean =>
+  entries.some(({ section, subsection, key, value }) => section === 'extensions' && subsection === undefined && key === 'worktreeconfig' && !isOff(value));
+
+/** Settings that say from where Git LFS fetches files, the names of remotes among them. */
+const FROM_WHERE = /^(?:remote\.[^]+\.(?:lfs)?(?:push)?url|lfs\.(?:push)?url)$/;
+const NAMES_REMOTE = /^(?:branch\.[^]+\.(?:push)?remote|remote\.(?:lfs|lfspush|push)default)$/;
+
+/** See `LfsPlaces`. */
+export function addressesForLfs({ gitDir, commonDir = gitDir }: DiscoveredRepoLayout): readonly string[] | undefined {
+  if (gitDir === undefined || commonDir === undefined) return undefined;
+  const ofAll = readWholeConfig(join(commonDir, 'config')) ?? [];
+  const entries = hasOwnForWorktree(ofAll) ? [...ofAll, ...readWholeConfig(join(gitDir, 'config.worktree')) ?? []] : ofAll;
+  const remotes = new Set(entries.flatMap(({ section, subsection }) => (section === 'remote' && subsection !== undefined ? [subsection] : [])));
+  const found: string[] = [];
+  for (const { section, subsection, key, value } of entries) {
+    if (section === 'include' || section === 'includeif' || (section === 'lfs' && key === 'storage')) return undefined;
+    const name = [section, ...(subsection === undefined ? [] : [subsection]), key].join('.');
+    if (FROM_WHERE.test(name) || (NAMES_REMOTE.test(name) && value !== '.' && !remotes.has(value))) found.push(value);
+  }
+  return found;
+}
+
 /**
  * The text of the settings file, and behind it those of the files that it includes under a condition, which are called `config.1` and so
  * on. Each byte is one character. `lfsStorage` is where the person's own settings say that Git LFS keeps its files. It counts from the Git
@@ -56,7 +78,7 @@ export function settingsOutside({ gitDir, commonDir = gitDir }: DiscoveredRepoLa
 
   const own = join(commonDir, 'config');
   const entries = readWholeConfig(own) ?? [];
-  const isSeparate = entries.some(({ section, subsection, key, value }) => section === 'extensions' && subsection === undefined && key === 'worktreeconfig' && !isOff(value));
+  const isSeparate = hasOwnForWorktree(entries);
   const ofWorktree = join(gitDir, 'config.worktree');
   texts[0] = [
     isAbsolute(lfsStorage) || lfsStorage.startsWith('~') ? '' : line('lfs.storage', storage(lfsStorage)),

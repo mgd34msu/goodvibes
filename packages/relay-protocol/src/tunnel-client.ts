@@ -26,6 +26,7 @@ import {
   RELAY_CODE_HEADER,
   RELAY_FRAME_OVERHEAD_BYTES,
   RELAY_IN_PIECES_HEADER,
+  RELAY_PAGE_HEADER,
   RELAY_PROTOCOL_VERSION,
   TunnelFragmentJoiner,
   decodeTunnelMessage,
@@ -127,6 +128,8 @@ export interface RelayTunnelSessionOptions {
   readonly maxRecvQueueBytes?: number | undefined;
   readonly handshakeTimeoutMs?: number | undefined;
   readonly clientLabel?: string | undefined;
+  /** The origin of the page this runs in, when it is one. */
+  readonly page?: string | undefined;
 }
 
 interface PendingTunnelRequest {
@@ -558,6 +561,7 @@ export class RelayTunnelSession {
       validateTunnelHeaders(headers);
     }
     headers[RELAY_IN_PIECES_HEADER] = '1';
+    if (this.options.page) headers[RELAY_PAGE_HEADER] = this.options.page;
     const msg: RelayTunnelMessage = {
       kind: 'request',
       id,

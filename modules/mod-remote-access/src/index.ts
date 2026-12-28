@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { hostname } from 'node:os';
 import { z } from 'zod';
-import { defineModule, MAY_ONLY, notAllowed, RefusedError, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, MAY_ONLY, notAllowed, RefusedError, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
 import { runStatements } from '@goodvibes/sandbox';
 import {
   canonicalNativePushEndpoint,
@@ -87,7 +87,6 @@ export interface PushSubscriptionRecord {
 }
 
 export const VAPID_KEYPAIR_SECRET_KEY = 'push.vapid.keypair';
-
 /**
  * What a device paired without chosen scopes may do: the user's normal permissions, approvals
  * included. A device can still never hand out more than it has itself.
@@ -121,6 +120,7 @@ export class RemoteAccessService {
   readonly continuations: NativeContinuationStore;
   private readonly secretStore?: RelaySecretStorePort | undefined;
   private readonly notifier: PushNotifier;
+  private relayCodeTimer: ReturnType<typeof setTimeout> | undefined;
   private cachedVapidKeys: { readonly publicKeyBase64Url: string; readonly publicKeyPem: string; readonly privateKeyPem: string } | null = null;
   private readonly attemptCache = new Map<string, { readonly offer: PairingOffer; readonly scopesKey: string; readonly offersKey: string; readonly mintedBy?: string | undefined }>();
   private readonly handoffAttemptCache = new Map<string, {
@@ -231,6 +231,11 @@ export class RemoteAccessService {
     this.companionTokens.onRevoked((ev) => {
       this.stepUp.revokeCredentialsForDevice(ev.deviceId);
     });
+    // What another computer of the user's knows ends devices, and with them what is theirs, in one step
+    this.authority.onChange(() => {
+      this.stepUp.passkeyChanges.look();
+      this.relayCodes.changes.look();
+    });
   }
 
   /**
@@ -289,6 +294,7 @@ export class RemoteAccessService {
   }
 
   dispose(): void {
+    clearTimeout(this.relayCodeTimer);
     this.notifier.dispose();
     this.cachedVapidKeys = null;
     this.attemptCache.clear();
@@ -395,7 +401,7 @@ export class RemoteAccessService {
 
   /** Revoke any unredeemed `pair_...` relay codes whose underlying pairing code has expired. */
   revokeExpiredPairingRelayCodes(now = this.nowFn()): number {
-    return this.db.query(
+    const { changes } = this.db.query(
       `UPDATE mod_relay_codes
        SET revoked_at = ?
        WHERE revoked_at IS NULL
@@ -403,7 +409,23 @@ export class RemoteAccessService {
            SELECT id FROM mod_pairing_codes
            WHERE consumed_at IS NULL AND expires_at <= ?
          )`,
-    ).run(now, now).changes;
+    ).run(now, now);
+    if (changes > 0) this.relayCodes.changes.look();
+    return changes;
+  }
+
+  /** Ends the relay codes of new devices when their pairing codes are over, so that the open pages are told then too. */
+  endRelayCodesInTime(): void {
+    clearTimeout(this.relayCodeTimer);
+    const at = this.db.query<{ at: number | null }, []>(
+      `SELECT MIN(p.expires_at) AS at FROM mod_pairing_codes p JOIN mod_relay_codes r ON r.device_id = p.id
+       WHERE p.consumed_at IS NULL AND r.revoked_at IS NULL`,
+    ).get()?.at ?? undefined;
+    if (at === undefined) return;
+    this.relayCodeTimer = setTimeout(() => {
+      if (this.revokeExpiredPairingRelayCodes() === 0) this.endRelayCodesInTime();
+    }, Math.min(Math.max(at - this.nowFn(), 0), 3_600_000));
+    unrefTimer(this.relayCodeTimer);
   }
 
   /**
@@ -573,13 +595,16 @@ export class RemoteAccessService {
     if (scopes.length === 0) throw new Error('Pairing code must specify at least one scope');
     const scopesKey = [...scopes].sort().join('\0');
     const mintedBy = input.mintedBy?.trim() || undefined;
+    // Only the owner can let a device make a passkey
+    const offers: readonly HandoffOfferKind[] = mintedBy === undefined ? ['passkey'] : [];
     return this.db.transaction(() => {
       const mintedTx = this.createPairingCodeTx({
         scopes,
         scopesKey,
-        offersKey: '',
+        offersKey: offers.join('\0'),
         ttlMs: input.ttlMs ?? 300_000,
         mintedBy,
+        offers,
         now,
       });
       const handoffUrl = `${safeBaseUrl.replace(/\/+$/, '')}/#pair=${encodeURIComponent(mintedTx.offer.code)}`;
@@ -1111,6 +1136,8 @@ export class RemoteAccessService {
     readonly platform?: PushPlatform | undefined;
     readonly deviceToken?: string | undefined;
     readonly topic?: string | undefined;
+    /** The addresses that the same browser or app had before. They end, and what waits for them goes to the new one. */
+    readonly replaces?: readonly string[] | undefined;
   }): PushSubscriptionRecord & {
     /** Also for one that had been here and was forgotten, as its service said that it is gone. */
     readonly isNew: boolean;
@@ -1118,7 +1145,7 @@ export class RemoteAccessService {
     const dev = this.db.query<{ id: string; revoked_at: number | null }, [string]>(
       'SELECT id, revoked_at FROM mod_paired_devices WHERE id = ?',
     ).get(input.deviceId);
-    if (!dev || dev.revoked_at !== null) throw new Error(`Active paired device not found: ${input.deviceId}`);
+    if (!dev || dev.revoked_at !== null) throw new Error(NOT_PAIRED_ANY_MORE);
     const platform: PushPlatform = input.platform ?? 'webpush';
     if (!isPushPlatform(platform)) throw new Error(`Unsupported push platform: ${String(platform)}`);
     let endpoint: string;
@@ -1145,25 +1172,25 @@ export class RemoteAccessService {
       'SELECT id, created_at FROM mod_push_subscriptions WHERE device_id = ? AND endpoint = ? LIMIT 1',
     ).get(dev.id, endpoint);
     const now = this.nowFn();
+    const endFormer = (id: string): void => {
+      const former = (input.replaces ?? []).filter((address) => address !== input.endpoint && address !== endpoint);
+      if (former.length > 0) this.notifier.replacePlaces(dev.id, former, id);
+    };
     if (existing) {
       this.db.query(
         'UPDATE mod_push_subscriptions SET p256dh = ?, auth = ?, platform = ?, device_token = ?, topic = ?, created_at = ? WHERE id = ?',
       ).run(p256dh ?? null, auth ?? null, platform, deviceToken ?? null, topic ?? null, now, existing.id);
+      endFormer(existing.id);
       return {
         id: existing.id, deviceId: dev.id, endpoint, platform,
         ...(deviceToken ? { deviceToken } : {}), ...(topic ? { topic } : {}), createdAt: now, isNew: false,
       };
     }
-    const existingCount = this.db.query<{ c: number }, [string]>(
-      'SELECT COUNT(*) AS c FROM mod_push_subscriptions WHERE device_id = ?',
-    ).get(dev.id)?.c ?? 0;
-    if (existingCount >= 16) {
-      throw new Error(`Push subscription limit (16) reached for device ${dev.id}`);
-    }
     const id = `push_${randomUUID().slice(0, 10)}`;
     this.db.query(
       'INSERT INTO mod_push_subscriptions (id, device_id, endpoint, p256dh, auth, platform, device_token, topic, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(id, dev.id, endpoint, p256dh ?? null, auth ?? null, platform, deviceToken ?? null, topic ?? null, now);
+    endFormer(id);
     return {
       id, deviceId: dev.id, endpoint, platform,
       ...(deviceToken ? { deviceToken } : {}), ...(topic ? { topic } : {}), createdAt: now, isNew: true,
@@ -1200,7 +1227,7 @@ export class RemoteAccessService {
   /** One try, for whoever waits to hear how it went. */
   async dispatchPush(input: PushMessage & { readonly deviceId: string }): Promise<{ readonly sent: number }> {
     const dev = this.db.query<{ revoked_at: number | null }, [string]>('SELECT revoked_at FROM mod_paired_devices WHERE id = ?').get(input.deviceId);
-    if (!dev || dev.revoked_at !== null) throw new Error(`Active paired device not found: ${input.deviceId}`);
+    if (!dev || dev.revoked_at !== null) throw new Error(NOT_PAIRED_ANY_MORE);
     return this.notifier.sendOnce(input.deviceId, input);
   }
 
@@ -1663,6 +1690,7 @@ export function createRemoteAccessModule(
         'relay.codes.revoke',
         'relay.reachability.status',
         'relay.reachability.probe',
+        'stepup.registration.offer',
         'stepup.registration.begin',
         'stepup.registration.complete',
         'stepup.credentials.register',
@@ -1694,6 +1722,12 @@ export function createRemoteAccessModule(
       // The open pages say that this is switched off, until they read the devices again
       tellOfDevices();
       svc.companionTokens.onListChanged = () => ctx.listChanged?.('accessKeys');
+      svc.stepUp.passkeyChanges.onListChanged = () => ctx.listChanged?.('passkeys');
+      svc.relayCodes.changes.onListChanged = () => {
+        ctx.listChanged?.('relay');
+        svc.endRelayCodesInTime();
+      };
+      svc.endRelayCodesInTime();
       if (onDeviceRevoked) {
         unsubRevoked = svc.authority.onRevoked((ev) => {
           for (const deviceId of ev.deviceIds) {
@@ -1809,12 +1843,14 @@ export function createRemoteAccessModule(
           topic: z.string().min(1).max(256).optional(),
           p256dh: z.string().min(16).optional(),
           auth: z.string().min(8).optional(),
+          replaces: z.array(z.string().min(1).max(MAX_PUSH_ENDPOINT_LENGTH)).optional()
+            .describe('Addresses the same browser or app had before. They end, and what waits for them goes to the new one.'),
         }),
         handler: async (p) => {
           const caller = assertDeviceAccess(p.deviceId);
           const platform = p.platform ?? 'webpush';
           if (platform === 'webpush' && caller && caller.kind !== 'owner' && (!p.p256dh?.trim() || !p.auth?.trim())) {
-            throw new Error('Paired devices must supply RFC 8291 p256dh and auth encryption keys when registering push subscriptions');
+            throw new Error('This address came without its two keys, p256dh and auth, so its notifications could be read on the way. Only the computer that runs GoodVibes can add one like that.');
           }
           return getService().registerPushSubscription(p);
         },
@@ -1991,6 +2027,19 @@ export function createRemoteAccessModule(
         }),
       });
       ctx.registerRpc({
+        method: 'stepup.registration.offer',
+        riskClass: 'admin',
+        description: 'Let a paired device make one passkey of its own within the next half hour',
+        inputSchema: z.object({ deviceId: z.string().trim().min(1) }),
+        handler: async ({ deviceId }) => {
+          assertOwnerOnly();
+          assertNonContinuationCaller();
+          const svc = getService();
+          if (!svc.getDeviceScopes(deviceId).active) throw new Error(NOT_PAIRED_ANY_MORE);
+          return { expiresAt: svc.stepUp.createRegistrationOffer(deviceId).expiresAt };
+        },
+      });
+      ctx.registerRpc({
         method: 'stepup.registration.begin',
         riskClass: 'admin',
         description: 'Begin a WebAuthn passkey registration ceremony (forbidden over relay)',
@@ -2149,19 +2198,18 @@ export function createRemoteAccessModule(
       ctx.registerRpc({
         method: 'stepup.credentials.list',
         riskClass: 'admin',
-        description: 'List registered WebAuthn step-up passkeys',
+        description: 'List registered WebAuthn step-up passkeys. A paired device gets its own, and `hasOwnerPasskey` says whether there is one that counts for every device',
         inputSchema: z.object({ includeRevoked: z.boolean().optional() }).optional(),
         handler: async (p) => {
           const caller = getCallerPrincipal?.();
-          if (caller && caller.kind !== 'owner') {
-            const callerDeviceId = requireCallerDeviceId(caller);
-            return {
-              credentials: getService().stepUp.listCredentials(p?.includeRevoked ?? false, {
-                deviceId: callerDeviceId,
-              }),
-            };
-          }
-          return { credentials: getService().stepUp.listCredentials(p?.includeRevoked ?? false) };
+          const { stepUp } = getService();
+          return {
+            credentials: stepUp.listCredentials(
+              p?.includeRevoked ?? false,
+              caller && caller.kind !== 'owner' ? { deviceId: requireCallerDeviceId(caller) } : undefined,
+            ),
+            hasOwnerPasskey: stepUp.hasOwnerPasskey(),
+          };
         },
       });
       ctx.registerRpc({

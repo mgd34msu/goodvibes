@@ -1,5 +1,5 @@
 /** The agents at work and the machines they can work on, as every app lists them. */
-import type { FleetNodeRecord } from '@goodvibes/contracts';
+import { compareNames, type FleetNodeRecord } from '@goodvibes/contracts';
 import { agentRowId, isAtWork } from '@goodvibes/contracts/fleet-rows';
 import type { GoodVibesClient } from './client.ts';
 import type { ProgramRpcCall } from './program-models.ts';
@@ -111,7 +111,7 @@ function stateOf({ online, powerState, draining, isConnected }: NonNullable<List
 export const otherMachinesOf = ({ nodes = [], thisId }: ListedMachines): readonly OtherMachine[] => nodes
   .filter(({ id }) => id !== thisId)
   .map((node) => ({ id: node.id, name: node.label, state: stateOf(node) }))
-  .sort((a, b) => a.name.localeCompare(b.name));
+  .sort((a, b) => compareNames(a.name, b.name));
 
 export interface NewAgent {
   readonly title: string;

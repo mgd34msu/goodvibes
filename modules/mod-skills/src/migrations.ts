@@ -96,7 +96,7 @@ export const MOD_SKILLS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_skills_v1_baseline',
     checksumSource: `${MOD_SKILLS_V1_DDL}\n-- additive-v1:${SKILL_ADDITIVE_COLS.map(([c]) => c).join(',')}`,
     up(db: Database): void {
-      db.exec(MOD_SKILLS_V1_DDL);
+      runStatements(db, MOD_SKILLS_V1_DDL);
       const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_skills)').all().map((c) => c.name));
       for (const [col, def] of SKILL_ADDITIVE_COLS) {
         if (!cols.has(col)) db.exec(`ALTER TABLE mod_skills ADD COLUMN ${col} ${def}`);

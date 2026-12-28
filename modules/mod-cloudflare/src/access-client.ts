@@ -1,8 +1,9 @@
 import { createPublicKey, verify as cryptoVerify, type JsonWebKeyInput, type KeyObject } from 'node:crypto';
+import { refusal } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
-  readBoundedTextStrict,
+  readBoundedJsonStrict,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import {
@@ -19,6 +20,7 @@ import {
   assertValidAccessTeamDomain,
   assertValidHostname,
   cleanString,
+  nameNeeded,
   normalizeAddress,
   normalizeHostname,
   shownHostname,
@@ -217,7 +219,7 @@ function validatePolicyRule(rule: CloudflareAccessPolicyRule, contextLabel: stri
     const email = normalizeAddress(rule.email.email);
     if (!EMAIL_RE.test(email)) {
       throw new CloudflareControlPlaneError(
-        `Invalid Access policy email address in ${contextLabel}`,
+        email ? `"${redactLocalText(email)}" is not an email address.` : 'An email address of who gets in is empty.',
         'CLOUDFLARE_ACCESS_POLICY_INVALID',
         400,
       );
@@ -263,7 +265,7 @@ function pickPreservedAccessAppType(
 export function validateAccessPolicyInput(input: CloudflareAccessPolicyInput): CloudflareAccessPolicyInput {
   const name = cleanString(input.name);
   if (!name || name.length > 128) {
-    throw new CloudflareControlPlaneError('Access policy name must be 1-128 characters', 'CLOUDFLARE_ACCESS_POLICY_INVALID', 400);
+    throw nameNeeded('A rule for who gets in', 128, 'CLOUDFLARE_ACCESS_POLICY_INVALID');
   }
   if (!['allow', 'deny', 'non_identity', 'bypass'].includes(input.decision)) {
     throw new CloudflareControlPlaneError(`Unsupported Access policy decision "${String(input.decision)}"`, 'CLOUDFLARE_ACCESS_POLICY_INVALID', 400);
@@ -278,7 +280,7 @@ export function validateAccessPolicyInput(input: CloudflareAccessPolicyInput): C
     }
   }
   if (!Array.isArray(input.include) || input.include.length === 0) {
-    throw new CloudflareControlPlaneError('Access policy must contain at least one include rule', 'CLOUDFLARE_ACCESS_POLICY_INVALID', 400);
+    throw new CloudflareControlPlaneError('Enter who gets in: at least one email address, domain or service token.', 'CLOUDFLARE_ACCESS_POLICY_INVALID', 400);
   }
   const include = input.include.map((r, i) => validatePolicyRule(r, `include[${i}]`));
   const exclude = input.exclude?.map((r, i) => validatePolicyRule(r, `exclude[${i}]`));
@@ -498,7 +500,7 @@ export class CloudflareAccessManager {
       const normalizedName = policy.name.trim().toLowerCase();
       if (seenPolicyNames.has(normalizedName)) {
         throw new CloudflareControlPlaneError(
-          `Duplicate Cloudflare Access policy name "${policy.name}" is not allowed.`,
+          `Two rules for who gets in have the name "${policy.name}". Give one of them another name.`,
           'CLOUDFLARE_DUPLICATE_ACCESS_POLICY',
           400,
         );
@@ -523,7 +525,7 @@ export class CloudflareAccessManager {
       const existingDomain = normalizeHostname(existingApp.domain);
       if (!existingDomain || existingDomain !== domain) {
         throw new CloudflareControlPlaneError(
-          `Refusing to mutate Cloudflare Access application "${existingApp.id}" in place because its current domain "${existingApp.domain || 'unknown'}" does not match target domain "${shown}".`,
+          signInIsForAnother(existingApp.domain, shown),
           'CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH',
           409,
         );
@@ -553,7 +555,7 @@ export class CloudflareAccessManager {
         const matchDomain = normalizeHostname(match.domain);
         if (!matchDomain || matchDomain !== domain) {
           throw new CloudflareControlPlaneError(
-            `Refusing to mutate Cloudflare Access application "${match.id}" in place because its current domain "${match.domain || 'unknown'}" does not match target domain "${shown}".`,
+            signInIsForAnother(match.domain, shown),
             'CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH',
             409,
           );
@@ -653,6 +655,9 @@ export class CloudflareAccessManager {
   }
 }
 
+export const signInIsForAnother = (domain: string | undefined, wanted: string): string =>
+  `The sign-in at Cloudflare is for ${shownHostname(domain) || 'another name'} and is not changed over to ${wanted}. Choose one that is for ${wanted}, or leave its ID empty for a new one.`;
+
 /** The policies of an Access app before GoodVibes changed some of them, and which ones those are. */
 export interface CloudflareAccessPoliciesBefore {
   readonly policies: readonly CloudflareAccessPolicyRecord[];
@@ -689,7 +694,7 @@ export async function restoreAccessApplicationState(
         ...(previousApp.otherSettings ? { otherSettings: previousApp.otherSettings } : {}),
       });
     } catch (err) {
-      errors.push(`restore app "${previousApp.id}": ${err instanceof Error ? err.message : String(err)}`);
+      errors.push(`its settings: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -702,7 +707,7 @@ export async function restoreAccessApplicationState(
     } catch (delErr) {
       if (!(delErr instanceof CloudflareControlPlaneError && delErr.status === 404)) {
         errors.push(
-          `delete unwanted policy "${current.name || current.id}" (${current.id}): ${delErr instanceof Error ? delErr.message : String(delErr)}`,
+          `the new rule "${current.name}" is still there: ${delErr instanceof Error ? delErr.message : String(delErr)}`,
         );
       }
     }
@@ -721,13 +726,13 @@ export async function restoreAccessApplicationState(
         await makeAccessPolicy(client, accountId, previousApp.id, policyInputOf(prev), currentPolicies);
       }
     } catch (err) {
-      errors.push(`${current ? 'restore' : 'recreate'} policy "${prev.name}" (${prev.id}): ${err instanceof Error ? err.message : String(err)}`);
+      errors.push(`the rule "${prev.name}" ${current ? 'is still changed' : 'is missing'}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
   if (errors.length > 0) {
     throw new CloudflareControlPlaneError(
-      `Failed to fully restore Cloudflare Access application "${previousApp.id}": ${errors.join('; ')}`,
+      `The sign-in for ${shownHostname(previousApp.domain)} is not wholly as it was: ${errors.map((error) => error.replace(/\.$/, '')).join('; ')}.`,
       'CLOUDFLARE_ACCESS_RESTORE_FAILED',
       502,
     );
@@ -859,8 +864,13 @@ export class CloudflareAccessJwtVerifier {
     const certsUrl = `https://${normalizedDomain}/cdn-cgi/access/certs`;
     const verifiedUrl = assertSafePublicHttpsUrl(certsUrl);
     if (normalizeHostname(verifiedUrl.hostname) !== normalizedDomain) {
-      throw new CloudflareControlPlaneError('JWKS URL escaped validated team domain', 'CLOUDFLARE_ACCESS_JWKS_ERROR', 502);
+      throw new CloudflareControlPlaneError(`"${normalizedDomain}" is not the address of a team at Cloudflare.`, 'CLOUDFLARE_ACCESS_JWKS_ERROR', 502);
     }
+    const unread = (why: string, code = 'CLOUDFLARE_ACCESS_JWKS_ERROR'): CloudflareControlPlaneError => new CloudflareControlPlaneError(
+      `GoodVibes can't check a sign-in of Cloudflare, because it did not get the keys for it from ${shownHostname(normalizedDomain)}: ${why.replace(/\.$/, '')}.`,
+      code,
+      502,
+    );
 
     let resp: Response | undefined;
     try {
@@ -868,31 +878,18 @@ export class CloudflareAccessJwtVerifier {
       resp = await requestPublic('Cloudflare', verifiedUrl, { method: 'GET', headers: { accept: 'application/json' } }, { fetchImpl, dnsLookupFn, stop });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
-        throw new CloudflareControlPlaneError(
-          `Cloudflare Access JWKS refused HTTP ${resp.status} redirect`,
-          'CLOUDFLARE_ACCESS_JWKS_REDIRECT',
-          502,
-        );
+        throw unread('it is sent on to another address, which it does not follow. Check the name of your team at Cloudflare.', 'CLOUDFLARE_ACCESS_JWKS_REDIRECT');
       }
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
-        throw new CloudflareControlPlaneError(
-          `Cloudflare Access JWKS fetch failed: HTTP ${resp.status}`,
-          'CLOUDFLARE_ACCESS_JWKS_ERROR',
-          502,
-        );
+        if (resp.status === 404) throw unread('there is no such team at Cloudflare.');
+        // No key goes along with this request, so none can be wrong.
+        throw unread(resp.status === 401 || resp.status === 403 ? 'Cloudflare refused the request.' : refusal('Cloudflare', resp.status).message);
       }
 
-      const rawText = await readBoundedTextStrict(resp, MAX_ACCESS_JWKS_BYTES, 'The answer of Cloudflare');
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        throw new CloudflareControlPlaneError('Cloudflare Access JWKS returned malformed JSON', 'CLOUDFLARE_ACCESS_JWKS_ERROR', 502);
-      }
-      const doc = parsed as { keys?: unknown };
+      const doc = await readBoundedJsonStrict(resp, MAX_ACCESS_JWKS_BYTES, 'Cloudflare') as { keys?: unknown };
       if (!doc || typeof doc !== 'object' || !Array.isArray(doc.keys)) {
-        throw new CloudflareControlPlaneError('Cloudflare Access JWKS missing keys array', 'CLOUDFLARE_ACCESS_JWKS_ERROR', 502);
+        throw unread('there are none in what it sent. Try again later.');
       }
 
       const keysByKid = new Map<
@@ -963,11 +960,7 @@ export class CloudflareAccessJwtVerifier {
         await resp.body?.cancel().catch(() => {});
       }
       if (err instanceof CloudflareControlPlaneError) throw err;
-      throw new CloudflareControlPlaneError(
-        `Cloudflare Access JWKS error: ${redactLocalText(err instanceof Error ? err.message : String(err))}`,
-        'CLOUDFLARE_ACCESS_JWKS_ERROR',
-        502,
-      );
+      throw unread(redactLocalText(err instanceof Error ? err.message : String(err)));
     }
   }
 

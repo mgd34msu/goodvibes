@@ -183,11 +183,35 @@ fn this_computer() -> DesktopHostProfile {
     }
 }
 
+/// Gives each computer a name of its own: the first one called something keeps it, the others get the next free number, as
+/// `ownNames` in `packages/contracts` gives it. This computer always keeps its name.
+fn tell_apart(hosts: &mut [DesktopHostProfile]) {
+    let key = |name: &str| name.trim().to_lowercase();
+    let mut taken: HashSet<String> = hosts.iter().map(|host| key(&host.label)).collect();
+    let mut kept: HashSet<String> = hosts.iter().filter(|host| host.id == DEFAULT_HOST_ID).map(|host| key(&host.label)).collect();
+    for host in hosts.iter_mut().filter(|host| host.id != DEFAULT_HOST_ID) {
+        if kept.insert(key(&host.label)) {
+            continue;
+        }
+        let name = host.label.trim();
+        let numbered = name.rsplit_once(' ').and_then(|(base, number)| {
+            let is_number = number.len() < 10 && number.bytes().all(|b| b.is_ascii_digit());
+            number.parse::<u32>().ok().filter(|_| is_number).map(|number| (base.to_string(), number))
+        });
+        let (base, number) = numbered.unwrap_or_else(|| (name.to_string(), 1));
+        if let Some(own) = (number + 1..).map(|next| format!("{base} {next}")).find(|own| !taken.contains(&key(own))) {
+            taken.insert(key(&own));
+            host.label = own;
+        }
+    }
+}
+
 /// Puts this computer into the list when it is missing, and leaves one default: the first, or else this computer.
 fn store_of(mut hosts: Vec<DesktopHostProfile>) -> DesktopHostsStore {
     if !hosts.iter().any(|h| h.id == DEFAULT_HOST_ID) {
         hosts.insert(0, this_computer());
     }
+    tell_apart(&mut hosts);
     let default_id = hosts
         .iter()
         .find(|h| h.is_default)

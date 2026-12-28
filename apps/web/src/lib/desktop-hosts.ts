@@ -196,7 +196,6 @@ export async function removeHost(host: SavedHost): Promise<void> {
 /**
  * A host has removed this computer. The key to it goes, unless another window has paired with it again. The host stays in
  * the list, to be paired with again.
- * @param hasOtherWay it can still be reached over another connection
  * @param isLeft the window was on it and has gone to this computer
  * @param sayAside for one that nobody has opened: the line of the window is for the host it is on or goes to, and several
  * can have something to say when the app starts
@@ -204,14 +203,13 @@ export async function removeHost(host: SavedHost): Promise<void> {
 export async function forgetRemovedHost(
   envId: string,
   token: string | undefined,
-  hasOtherWay: boolean,
   isLeft: boolean,
-  sayAside?: (text: string) => void,
+  sayAside: ((text: string) => void) | undefined,
 ): Promise<void> {
   const host = view.hosts.find(({ id }) => id === hostOfEnvironment(envId));
   if (!host) return;
   if ((await readKey(host).catch(() => undefined))?.token === token) forgetSealed(nameOfKey(host));
-  const text = removedBy(host, hasOtherWay);
+  const text = removedBy(host);
   if (sayAside) {
     sayAside(text);
     return;

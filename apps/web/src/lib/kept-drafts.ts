@@ -4,7 +4,7 @@
  */
 import { isOfService, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { shareText } from './large-texts.ts';
-import { forgetAside, keptIn, keptText, ownCopy, SERVICE_PREFIX, setOwnCopy, shareAgain } from './own-copies.ts';
+import { forgetAside, keptText, ownCopy, SERVICE_PREFIX, setOwnCopy, shareAgain } from './own-copies.ts';
 import { forgetStored, safeGetLocalStorage, withBrowserStore } from './safe-browser.ts';
 
 export const TEXT_PREFIX = 'gv_draft:';
@@ -51,13 +51,13 @@ export async function changeKeptFiles(key: string, stays: (file: KeptFile) => bo
 export const serviceOf = (sessionId: string): string | undefined => keptText(SERVICE_PREFIX + sessionId) ?? undefined;
 export const sharedServiceOf = (sessionId: string): string | undefined => safeGetLocalStorage(SERVICE_PREFIX + sessionId) ?? undefined;
 
-type Forget = (sessionId?: string, serviceId?: string) => void;
+type Forget = (sessionId?: string) => void;
 const forgetters: Forget[] = [];
-/** Has `forget` called for what the page itself still holds: of a session, else of a service, else of all of them. */
+/** Has `forget` called for what the page itself still holds of a session, or of all of them when none is named. */
 export function alsoForget(forget: Forget): void {
   forgetters.push(forget);
 }
-const forgetShown: Forget = (...of) => forgetters.forEach((forget) => forget(...of));
+const forgetShown: Forget = (sessionId) => forgetters.forEach((forget) => forget(sessionId));
 
 /** Two windows can have the same session open on two computers, after a backup. So what this window holds is looked at for itself. */
 function forgetIts(sessionId: string, isIts: (service: string | undefined) => boolean): void {
@@ -79,15 +79,6 @@ function forgetIts(sessionId: string, isIts: (service: string | undefined) => bo
 /** The service says that this session is deleted. `hasOthers` is for drafts that nobody knows the service of. */
 export function forgetDeletedDraft(client: Pick<GoodVibesClient, 'getState'>, sessionId: string, hasOthers: boolean): void {
   forgetIts(sessionId, (service) => isOfService(client.getState().serviceId, { service }, hasOthers));
-}
-
-/** This service has removed this device. */
-export async function forgetDraftsOf(environmentId: string, serviceId: string, hasOthers: boolean): Promise<void> {
-  forgetShown(undefined, serviceId);
-  const withFile = await withFiles('readonly', (store) => store.getAllKeys()) ?? [];
-  for (const key of new Set([...PREFIXES.flatMap(keptIn), ...withFile.map(String)])) {
-    forgetIts(key, (service) => key === BEFORE_SESSION + environmentId || isOfService(serviceId, { service }, hasOthers));
-  }
 }
 
 let signedOutAt = -Infinity;

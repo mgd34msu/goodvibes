@@ -836,7 +836,7 @@ sub begin_to_watch {
   $whole = syscall($n{openat}, -100, $real, 0x280000, 0) if @with_trees || $has_own || $has_free;
   for (@folders) { know($_) if hold($_) || !$_->{git} }
   @read_only = map { "$_->{seen}/" } grep { $_->{git} && !$_->{free} } @folders;
-  $changes =syscall($n{inotify_init1}, 0x80800);
+  $changes = syscall($n{inotify_init1}, 0x80800);
   for (grep { !$_->{git} } @folders) { watch_real($_) }
   # What the command makes there is to be deleted at once, not only when this has been read.
   read_rest() if grep { $_->{is_missing} } @covers;

@@ -19,6 +19,7 @@ import {
 import { forgetText, keepFields, keepText } from './keep-written.ts';
 import { dropLeftOver, sharedText } from './large-texts.ts';
 import {
+  dropOfClosedWindows,
   fieldsOf,
   hearWindows,
   keptIn,
@@ -430,6 +431,7 @@ function noteService(sessionId: string, service: string | undefined): void {
 
 /** For the sessions that were deleted while this page was not there to hear of it. */
 export async function forgetDeletedDrafts(client: Pick<GoodVibesClient, 'call' | 'getState'>, hasOthers: boolean): Promise<void> {
+  dropOfClosedWindows();
   void dropLeftOver();
   const withFile = (await withFiles('readonly', (store) => store.getAllKeys()) ?? []).map(String);
   const kept = new Set([TEXT_PREFIX, SENT_PREFIX, EDITED_PREFIX, FILES_PREFIX].flatMap(keptIn).concat(withFile).filter((key) => !key.startsWith(BEFORE_SESSION)));

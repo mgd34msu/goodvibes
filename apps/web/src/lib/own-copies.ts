@@ -3,7 +3,7 @@
  * for the window it was written in. A window opens with its own again, and takes away from the shared copy only what it
  * holds itself. So two windows on one chat or one form don't lose each other's words. `keep-written.ts` writes into both.
  */
-import { LARGE, sharedText, shareText } from './large-texts.ts';
+import { LARGE, OF_WINDOW, sharedText, shareText } from './large-texts.ts';
 import {
   alsoForgotten,
   safeGetLocalStorage,
@@ -24,20 +24,35 @@ const HAS_FIELDS = /^gv_(?:edited|form):/;
 
 export type Fields = Readonly<Record<string, unknown>>;
 
-/** What has no room in the storage of this window. It is in the shared copy as well, where the next page finds it. */
+/**
+ * What has no room in the storage of this window. It is in the database under a name of this page, and the storage of the
+ * window holds `LARGE` with the number of that page.
+ */
 const ownLarge = new Map<string, string>();
+const PAGE = crypto.getRandomValues(new Uint32Array(2)).join('-');
+const nameOf = (page: string, key: string): string => `${OF_WINDOW}${page}:${key}`;
+/** The page that has put `own` into the database. Undefined for a text that stands here itself. */
+const pageOf = (own: string | null): string | undefined => (own?.startsWith(LARGE) && /^[\d-]*$/.test(own.slice(LARGE.length)) ? own.slice(LARGE.length) : undefined);
 
 /** What was written in this window. */
 export function ownCopy(key: string): string | null {
   const own = safeGetSessionStorage(OWN + key);
-  return own === LARGE ? ownLarge.get(key) ?? sharedText(key) : own;
+  const page = pageOf(own);
+  return page === undefined ? own : ownLarge.get(key) ?? sharedText(nameOf(page, key)) ?? sharedText(key);
 }
 
 export function setOwnCopy(key: string, text: string): void {
-  ownLarge.delete(key);
-  if (text !== '' && safeSetSessionStorage(OWN + key, text)) return;
-  if (text !== '' && safeSetSessionStorage(OWN + key, LARGE)) ownLarge.set(key, text);
-  else safeRemoveSessionStorage(OWN + key);
+  const before = pageOf(safeGetSessionStorage(OWN + key));
+  const isHere = text !== '' && safeSetSessionStorage(OWN + key, text);
+  const isLarge = text !== '' && !isHere && safeSetSessionStorage(OWN + key, LARGE + PAGE);
+  if (isLarge) {
+    ownLarge.set(key, text);
+    void shareText(nameOf(PAGE, key), text);
+  } else {
+    ownLarge.delete(key);
+    if (!isHere) safeRemoveSessionStorage(OWN + key);
+  }
+  if (before !== undefined && !(isLarge && before === PAGE)) void shareText(nameOf(before, key), '');
 }
 
 export const keptText = (key: string): string | null => ownCopy(key) ?? sharedText(key);
@@ -111,11 +126,26 @@ const noteHeard = (): void => setOwnCopy(FORGOTTEN, safeGetLocalStorage(FORGOTTE
 export function voidClosedWindows(): void {
   safeSetLocalStorage(FORGOTTEN, String(Date.now()));
   noteHeard();
+  for (const name of storedIn(OF_WINDOW)) void shareText(OF_WINDOW + name, '');
+}
+
+/** Takes away what windows have left in the database that are closed by now, once it was sent or discarded in another one. */
+export function dropOfClosedWindows(): void {
+  for (const name of storedIn(OF_WINDOW)) {
+    const key = name.slice(name.indexOf(':') + 1);
+    if (!name.startsWith(`${PAGE}:`) && sharedText(key) === null && asideOf(key).length === 0) void shareText(OF_WINDOW + name, '');
+  }
 }
 
 function checkOwn(): void {
   if ((ownCopy(FORGOTTEN) ?? '') !== (safeGetLocalStorage(FORGOTTEN) ?? '')) forgetOwn(() => true);
   noteHeard();
+  // From here on under the name of this page: a window that was opened as a copy of another one holds the name of that one
+  for (const key of ownNames()) {
+    const page = pageOf(safeGetSessionStorage(OWN + key));
+    const text = page === undefined || page === PAGE ? null : sharedText(nameOf(page, key));
+    if (text !== null) setOwnCopy(key, text);
+  }
 }
 checkOwn();
 
@@ -153,6 +183,12 @@ if (channel) {
   window.addEventListener('storage', ({ key, newValue }) => {
     if (key === FORGOTTEN) return noteHeard();
     if (key === null) return;
+    if (key.startsWith(OF_WINDOW)) {
+      // Another window took it for one of a closed window, or of the one that it is a copy of
+      const mine = newValue === null && key.startsWith(nameOf(PAGE, '')) ? ownLarge.get(key.slice(nameOf(PAGE, '').length)) : undefined;
+      if (mine !== undefined) void shareText(key, mine);
+      return;
+    }
     if (newValue === null) return shareAgain(key);
     // Its text comes a moment later
     if (newValue === LARGE) return;
@@ -166,6 +202,10 @@ if (channel) {
 export const ownCopies = (): string => JSON.stringify(Object.fromEntries(ownNames().map((key) => [key, safeGetSessionStorage(OWN + key)])));
 
 export function takeOwnCopies(copies: string): void {
-  for (const [key, text] of Object.entries(fieldsOf(copies))) if (typeof text === 'string') setOwnCopy(key, text);
+  for (const [key, text] of Object.entries(fieldsOf(copies))) {
+    if (typeof text !== 'string') continue;
+    if (pageOf(text) === undefined) setOwnCopy(key, text);
+    else safeSetSessionStorage(OWN + key, text);
+  }
   checkOwn();
 }

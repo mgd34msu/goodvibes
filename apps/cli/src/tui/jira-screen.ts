@@ -43,6 +43,8 @@ class JiraScreen extends PagesScreen<Page> {
   readonly name = 'Issues on Jira';
   private searched = '';
   private list: ServiceList<JiraIssue>;
+  /** What stands above that list. */
+  private above: { readonly note?: string | undefined } = {};
   private typed: NewJiraIssue = { project: '', title: '' };
   /** Those of the project that is filled in. */
   private types: TypesOfProject | undefined;
@@ -72,9 +74,15 @@ class JiraScreen extends PagesScreen<Page> {
 
   private readList(): ServiceList<JiraIssue> {
     const search = jiraSearchFor(this.searched);
+    const above: { note?: string | undefined } = {};
+    this.above = above;
     return new ServiceList(
       this.searched ? 'Issues found' : 'Your open issues',
-      (cursor) => readJiraIssues(this.ask, search, cursor),
+      async (cursor) => {
+        const page = await readJiraIssues(this.ask, search, cursor);
+        if (cursor === '') above.note = page.note;
+        return page;
+      },
       (change) => this.keepingRows(change),
     );
   }
@@ -134,7 +142,10 @@ class JiraScreen extends PagesScreen<Page> {
     const signIn: Row<unknown> = { id: 'signIn', label: 'Sign-in…', run: () => this.open({ at: 'signIn' }) };
     return {
       title: '',
-      lines: list.lines(searched ? 'No issue fits.' : 'No open issue is assigned to you.'),
+      lines: [
+        ...(this.above.note ? [{ text: this.above.note }] : []),
+        ...list.lines(searched ? 'No issue fits.' : 'No open issue is assigned to you.'),
+      ],
       rows: [
         ...(needsSignIn ? [signIn] : []),
         { id: 'new', label: 'New issue…', run: () => this.openNew() },

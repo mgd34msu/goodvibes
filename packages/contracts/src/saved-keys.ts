@@ -184,7 +184,7 @@ const NEEDS_SIGN_IN: ReadonlySet<number> = new Set([401, 403, 404]);
 
 export class ServiceRefusedError extends RefusedError {
   /** `said` is the reason that the service gave. */
-  constructor(service: string, readonly status: number, said?: string) {
+  constructor(service: string, readonly status: number, readonly said?: string) {
     const refusal = said === undefined
       ? REFUSALS[status] ?? (status >= 500 ? 'has a fault' : 'refused this')
       : `refused this: ${said.replace(/\.$/, '')}`;

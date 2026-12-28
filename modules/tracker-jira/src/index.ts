@@ -48,7 +48,13 @@ export interface JiraIssueRecord {
   readonly url?: string | undefined;
 }
 
-export type JiraFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+/** What a search finds. */
+export interface JiraIssuePage extends ListPage<JiraIssueRecord> {
+  /** Why Jira didn't take `jql`, when this is what `jqlIfRefused` finds. It comes with the first page. */
+  readonly refusal?: string | undefined;
+}
+
+export type JiraFetchLike =(input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 const PROJECT_KEY_RE = /^[A-Z][A-Z0-9_]{0,19}$/;
 const ISSUE_KEY_RE = /^[A-Z][A-Z0-9_]{0,19}-\d+$/;
@@ -69,7 +75,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 const recordsIn = (list: unknown): readonly Record<string, unknown>[] => (Array.isArray(list) ? list.filter(isRecord) : []);
 
-const isRefusal = (err: unknown, status: number): boolean => err instanceof ServiceRefusedError && err.status === status;
+const isRefusal = (err: unknown, status: number): err is ServiceRefusedError => err instanceof ServiceRefusedError && err.status === status;
 
 function keyOfProject(typed: string): string {
   const key = typed.trim().toUpperCase();
@@ -236,8 +242,9 @@ export class JiraTrackerService {
     readonly jqlIfRefused?: string | undefined;
     readonly maxResults?: number | undefined;
     readonly cursor?: string | undefined;
-  }): Promise<ListPage<JiraIssueRecord>> {
+  }): Promise<JiraIssuePage> {
     const { jqlIfRefused } = input;
+    let refusal: string | undefined;
     const maxResults = Math.max(1, Math.min(100, Math.floor(Number.isFinite(input.maxResults) ? input.maxResults! : 100)));
     const isOwnServer = await this.isOwnServer();
     const readPage = async (jql: string, cursor: string): Promise<ListPage<JiraIssueRecord>> => {
@@ -270,18 +277,20 @@ export class JiraTrackerService {
           : answer['isLast'] !== true && typeof answer['nextPageToken'] === 'string' ? answer['nextPageToken'] : undefined,
       };
     };
-    return readListPage(input.cursor ?? (input.maxResults === undefined ? undefined : ''), async (cursor) => {
+    const page = await readListPage(input.cursor ?? (input.maxResults === undefined ? undefined : ''), async (cursor) => {
       if (jqlIfRefused === undefined) return readPage(input.jql, cursor);
       if (!cursor.startsWith(IF_REFUSED)) {
         try {
           return await readPage(input.jql, cursor);
         } catch (err) {
           if (cursor !== '' || !isRefusal(err, 400)) throw err;
+          refusal = err.said ?? err.message;
         }
       }
-      const page = await readPage(jqlIfRefused, cursor.slice(IF_REFUSED.length));
-      return page.nextCursor === undefined ? page : { ...page, nextCursor: `${IF_REFUSED}${page.nextCursor}` };
+      const inPlace = await readPage(jqlIfRefused, cursor.slice(IF_REFUSED.length));
+      return inPlace.nextCursor === undefined ? inPlace : { ...inPlace, nextCursor: `${IF_REFUSED}${inPlace.nextCursor}` };
     }, (issue) => issue.id);
+    return refusal === undefined ? page : { ...page, refusal };
   }
 
   /** The types a new issue of a project can have, or the fields of an issue of one type. */
@@ -446,24 +455,24 @@ export function createJiraTrackerModule(
       ctx.registerRpc({
         method: 'jira.issues.search',
         riskClass: 'network',
-        description: 'Search Jira issues with JQL: all that match, or maxResults at a time with cursor (empty for the first page, then nextCursor). When Jira refuses jql, jqlIfRefused is searched',
+        description: 'Search Jira issues with JQL: all that match, or maxResults at a time with cursor (empty for the first page, then nextCursor). When Jira refuses jql, jqlIfRefused is searched, and refusal says why Jira did',
         inputSchema: z.object({
-          jql: z.string().trim().min(1).max(4_096),
-          jqlIfRefused: z.string().trim().min(1).max(8_192).optional(),
+          jql: z.string().trim().min(1).max(65_536),
+          jqlIfRefused: z.string().trim().min(1).max(65_536).optional(),
           maxResults: z.number().int().min(1).max(100).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
           const sid = chats.ofCall(p.sessionId);
-          const { items: issues, nextCursor } = await service.until(call?.signal).pageOfIssues(p);
+          const { items: issues, nextCursor, refusal } = await service.until(call?.signal).pageOfIssues(p);
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `${iss.key} [${iss.status}] ${iss.summary}`)
               .join('\n');
             recordRead(sid, `jira:${firstChars(p.jql.trim(), 80)}`, summary);
           }
-          return { issues, nextCursor };
+          return { issues, nextCursor, refusal };
         },
       });
       ctx.registerRpc({

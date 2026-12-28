@@ -49,8 +49,14 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
   const suggestions = useId();
   const { jql, presses } = asked;
   const issues = useForgeList<JiraIssue>(issueId, client, `jira ${jql}`);
+  /** What stands above the hits of a search. */
+  const [above, setAbove] = useState<{ readonly jql: string; readonly note?: string | undefined }>();
   const load = (why: WhyRead): Promise<void> => (
-    issues.load((from, cursor) => readJiraIssues((method, params) => from.call(method, params), asked, cursor), why)
+    issues.load(async (from, cursor) => {
+      const page = await readJiraIssues((method, params) => from.call(method, params), asked, cursor);
+      if (cursor === '') setAbove({ jql, note: page.note });
+      return page;
+    }, why)
   );
   useReadingByItself(client, isConnected, undefined, (why) => {
     const isByPerson = answered.current !== presses;
@@ -126,6 +132,7 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
           <button type="submit" className="gv-btn">Search</button>
         </form>
         <strong>{jql === MY_OPEN_JIRA_ISSUES ? 'Your Open Issues' : 'Issues Found'}{forgeListCount(issues)}</strong>
+        {above?.jql === jql && above.note && <div className="gv-muted" role="status" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{above.note}</div>}
         {/* What helps without a sign-in is the form for it, which is open then. */}
         {issues.reading && <ReadingLine reading={issues.reading} what="The issues" onLoad={isSignInNeeded ? undefined : issues.goOn} />}
         <ForgeListRows list={{ ...issues, reading: undefined }} noun="issues" none={jql === MY_OPEN_JIRA_ISSUES ? 'No open issue is assigned to you.' : 'No issue fits.'}>

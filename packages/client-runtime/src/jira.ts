@@ -56,6 +56,13 @@ export const MY_OPEN_JIRA_ISSUES = 'assignee = currentUser() AND statusCategory 
 export interface JiraSearch {
   readonly jql: string;
   readonly jqlIfRefused?: string | undefined;
+  /** It has signs that compare something in the language of Jira, so the person is told why Jira didn't take it. */
+  readonly hasSigns?: boolean | undefined;
+}
+
+export interface JiraIssuePage extends ListPage<JiraIssue> {
+  /** What stands above the hits, when words were searched in place of what Jira didn't take. */
+  readonly note?: string | undefined;
 }
 
 /** A list or a function behind `in`, what a field is, what became of one whose changes Jira keeps, or an order. */
@@ -73,21 +80,24 @@ const LIKE_JQL = new RegExp([
 export function jiraSearchFor(typed: string): JiraSearch {
   const text = typed.trim();
   // An arrow, as in "Login -> page", compares nothing.
-  if (/[=~<>]/.test(text.replace(/[-=]+>/g, ' '))) return { jql: text };
+  const hasSigns = /[=~<>]/.test(text.replace(/[-=]+>/g, ' '));
   // Signs have a meaning of their own in a search for words, and so have AND, OR and NOT when they are written like this.
   const words = text.split(/[^\p{L}\p{M}\p{N}_.@'-]+/u)
     .map((word) => (/^(?:AND|OR|NOT)$/.test(word) ? word.toLowerCase() : word.replace(/^-+/, '')))
     .filter(Boolean)
     .join(' ');
-  if (words === '') return { jql: MY_OPEN_JIRA_ISSUES };
+  if (words === '') return { jql: hasSigns ? text : MY_OPEN_JIRA_ISSUES };
   const inWords = `text ~ "${words}" ORDER BY updated DESC`;
+  if (hasSigns) return { jql: text, jqlIfRefused: inWords, hasSigns };
   if (/^[a-z][a-z0-9_]*-\d+$/i.test(text)) return { jql: `key = ${text.toUpperCase()}`, jqlIfRefused: inWords };
   return LIKE_JQL.test(text) ? { jql: text, jqlIfRefused: inWords } : { jql: inWords };
 }
 
-export async function readJiraIssues(call: ProgramRpcCall, { jql, jqlIfRefused }: JiraSearch, cursor: string): Promise<ListPage<JiraIssue>> {
-  const { issues: items, nextCursor } = await call('jira.issues.search', { jql, jqlIfRefused, cursor }) as { readonly issues: readonly JiraIssue[]; readonly nextCursor?: string };
-  return { items, nextCursor };
+export async function readJiraIssues(call: ProgramRpcCall, { jql, jqlIfRefused, hasSigns }: JiraSearch, cursor: string): Promise<JiraIssuePage> {
+  const { issues: items, nextCursor, refusal } = await call('jira.issues.search', { jql, jqlIfRefused, cursor }) as {
+    readonly issues: readonly JiraIssue[]; readonly nextCursor?: string; readonly refusal?: string;
+  };
+  return { items, nextCursor, note: hasSigns && refusal ? `Searched as words, because Jira doesn't take it as JQL: ${refusal}` : undefined };
 }
 
 export const jiraProjectsOf = (issues: readonly JiraIssue[]): readonly string[] => [...new Set(issues.map(({ key }) => key.replace(/-\d+$/, '')))];

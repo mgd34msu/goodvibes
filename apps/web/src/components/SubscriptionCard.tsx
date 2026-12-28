@@ -1,9 +1,9 @@
 /** One subscription in Settings: sign in, sign out, and what is to be done elsewhere while signing in. */
 import { keyHoldReason, keyInEnvironmentNote } from '@goodvibes/contracts';
-import { openExternalUrl } from '../lib/desktop-actions.ts';
 import type { SubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import type { ProviderEntry } from './settings-sections.ts';
+import { WebLink } from './WebLink.tsx';
 
 export function SubscriptionCard(props: {
   /** The id of its provider. */
@@ -37,17 +37,7 @@ export function SubscriptionCard(props: {
       {open && (
         <div role="status" style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, marginTop: 6 }}>
           <div>
-            <a
-              href={open.address}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(e) => {
-                e.preventDefault();
-                void openExternalUrl(open.address);
-              }}
-            >
-              Open the sign-in page of {provider}
-            </a>
+            <WebLink href={open.address}>Open the sign-in page of {provider}</WebLink>
             {open.userCode ? <> and enter the code <strong className="gv-mono">{open.userCode}</strong>.</> : '.'}
             {' '}{signIn.look
               ? 'Over this connection, GoodVibes needs your passkey to see whether you are done.'

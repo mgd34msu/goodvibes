@@ -1,10 +1,10 @@
 /** Issues on Linear, of all teams or of one, and a new one. */
 import { useState } from 'react';
-import type { AccessField, GoodVibesClient } from '@goodvibes/client-runtime';
+import { createLinearIssue, LINEAR_SIGN_IN, linearTeamOf, readLinearIssues, type GoodVibesClient, type LinearIssue, type LinearTeam } from '@goodvibes/client-runtime';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { takenOut, useKeptForm, useSending } from '../lib/kept-form.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
 import { useReturns } from '../lib/use-project-remotes.ts';
@@ -13,23 +13,6 @@ import { ReadingLine } from './ReadingLine.tsx';
 import { SignInDetails } from './SignInDetails.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 
-interface LinearIssue {
-  readonly id: string;
-  readonly identifier: string;
-  readonly title: string;
-  readonly state: string;
-  readonly url: string;
-}
-
-interface Team {
-  readonly id: string;
-  readonly key: string;
-  readonly name: string;
-}
-
-const SIGN_IN: readonly AccessField[] = [
-  { key: 'LINEAR_API_KEY', label: 'API key', isSecret: true, help: 'You make one in Linear, in the settings under Security & access.' },
-];
 const CHANGED: WhyRead = { isByPerson: true, isChanged: true };
 
 const issueId = ({ id }: LinearIssue): string => id;
@@ -41,7 +24,7 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
   readonly onNotify: Notify;
 }) {
   const [typed, type] = useKeptForm(hostId, 'linear');
-  const [teams, setTeams] = useState<readonly Team[]>([]);
+  const [teams, setTeams] = useState<readonly LinearTeam[]>([]);
   /** The key of the team whose issues are shown, empty for all. */
   const [teamKey, setTeamKey] = usePlaceState('linear.team', '');
   const { readings: { teams: teamsReading }, read } = useReadings(client);
@@ -51,11 +34,10 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
     setTeamKey('');
   });
   const [isSending, send] = useSending(`${hostId}:linear`, onNotify);
-  const loadTeams = (why: WhyRead): Promise<void> => read<{ readonly teams?: readonly Team[] }>('teams', 'linear.teams.list', {}, (answer) => setTeams(answer.teams ?? []), why);
-  const loadIssues = (why: WhyRead): Promise<void> => issues.load(async (from, cursor) => {
-    const { issues: items, nextCursor } = await from.call<{ readonly issues: readonly LinearIssue[]; readonly nextCursor?: string }>('linear.issues.list', { ...(teamKey ? { teamKey } : {}), cursor });
-    return { items, nextCursor };
-  }, why);
+  const loadTeams = (why: WhyRead): Promise<void> => read<{ readonly teams?: readonly LinearTeam[] }>('teams', 'linear.teams.list', {}, (answer) => setTeams(answer.teams ?? []), why);
+  const loadIssues = (why: WhyRead): Promise<void> => (
+    issues.load((from, cursor) => readLinearIssues((method, params) => from.call(method, params), teamKey, cursor), why)
+  );
   const loadAll = (why: WhyRead): void => {
     void loadTeams(why);
     void loadIssues(why);
@@ -76,15 +58,15 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
       </SwitchedOff>
     );
   }
-  const team = (teams.length === 1 ? teams[0] : teams.find(({ id }) => id === typed['team']))?.id ?? '';
+  const team = linearTeamOf(teams, typed['team']);
   const title = typed['title'] ?? '';
-  const isReady = team !== '' && title.trim() !== '';
+  const isReady = team !== undefined && title.trim() !== '';
   const isSignInNeeded = issues.reading?.code === 'SIGN_IN_NEEDED';
   const create = (): void => {
-    if (!client || !isReady) return;
+    if (!client || !team || !isReady) return;
     const isOut = takenOut({ title });
     void send(async () => {
-      const { identifier } = await client.call<LinearIssue>('linear.issues.create', { teamId: team, title: title.trim() });
+      const { identifier } = await createLinearIssue((method, params) => client.call(method, params), team, title);
       type(isOut);
       void loadIssues({ isChanged: true });
       return `Created the issue ${identifier}: ${title.trim()}`;
@@ -122,9 +104,9 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
         >
           <strong>New Issue on Linear</strong>
           {!isSignInNeeded && <ReadingLine reading={teamsReading} what="The teams" onLoad={() => void loadTeams({ isByPerson: true })} />}
-          {isRead(teamsReading) && teams.length === 0 && <div className="gv-muted">Linear shows no team for this key.</div>}
+          {isUpToDate(teamsReading) && teams.length === 0 && <div className="gv-muted">Linear shows no team for this key.</div>}
           {teams.length > 1 && (
-            <select className="gv-select" aria-label="Team of the new issue" value={team} onChange={(event) => type(() => ({ team: event.target.value }))}>
+            <select className="gv-select" aria-label="Team of the new issue" value={team?.id ?? ''}onChange={(event) => type(() => ({ team: event.target.value }))}>
               <option value="">Choose the team of the new issue</option>
               {teams.map(({ id, key, name }) => <option key={id} value={id}>For {name} ({key})</option>)}
             </select>
@@ -141,7 +123,7 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
             <button type="submit" className="gv-btn gv-btn-accent" disabled={!client || isSending || !isReady}>{isSending ? 'Creating…' : 'Create Issue'}</button>
           </div>
         </form>
-        <SignInDetails client={client} service="Linear" fields={SIGN_IN} isNeeded={isSignInNeeded} onSaved={() => loadAll(CHANGED)} onNotify={onNotify} />
+        <SignInDetails client={client} service="Linear" fields={LINEAR_SIGN_IN}isNeeded={isSignInNeeded} onSaved={() => loadAll(CHANGED)} onNotify={onNotify} />
       </div>
     </div>
   );

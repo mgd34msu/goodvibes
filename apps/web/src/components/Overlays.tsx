@@ -19,6 +19,7 @@ import {
   relayBase64UrlDecode,
   SignInRefusedError,
   SOMETHING_ELSE,
+  WHICH_TOKEN_LASTS,
   type GoodVibesClient,
   type NotConnectedError,
   type ParsedRelayPairingPayload,
@@ -1135,6 +1136,7 @@ export function ConnectionGate(props: {
               >
                 Connect
               </button>
+              <div className="gv-muted" style={{ flexBasis: '100%', fontSize: 11 }}>{WHICH_TOKEN_LASTS}</div>
             </>
           ) : mode === 'pair' ? (
             <>

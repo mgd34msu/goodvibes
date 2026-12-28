@@ -142,19 +142,62 @@ export async function connectHome(client: Caller, { address, token }: HomeAccess
 export interface HomeAction {
   readonly action: string;
   readonly device: string;
+  /** What else it is given, a line for each: a position, the code of an alarm, what is to be said. */
+  readonly details?: string | undefined;
 }
 
 export const NO_HOME_ACTION: HomeAction = { action: '', device: '' };
 
-export const homeActionProblem = ({ action }: HomeAction): string | undefined =>
-  /^\s*\w+\.\w+\s*$/.test(action) ? undefined : 'Enter the action with its kind, such as light.toggle';
+export const HOME_DETAILS_HELP = 'One per line, such as position: 40 or code: 1234.';
+
+const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+function jsonIn(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A number, yes or no, or a list where it is written as one, and otherwise the text. A code such as 0123 stays as it is. */
+function detailIn(text: string): unknown {
+  if (/^(?:true|false|null)$/.test(text)) return JSON.parse(text);
+  if (/^-?\d/.test(text) && String(Number(text)) === text) return Number(text);
+  if (/^["[{]/.test(text)) return jsonIn(text) ?? text;
+  const quoted = text.length > 1 && text.startsWith("'") && text.endsWith("'") ? text.slice(1, -1).replaceAll("''", '\n') : undefined;
+  return quoted === undefined || quoted.includes("'") ? text : quoted.replaceAll('\n', "'");
+}
+
+/** The details by their names, and why they can't be read if so. */
+function homeDetails(written: string): { readonly data: Readonly<Record<string, unknown>>; readonly problem?: string } {
+  const all = written.trim().startsWith('{') ? jsonIn(written) : undefined;
+  if (isRecord(all)) return { data: all };
+  const data = new Map<string, unknown>();
+  const unread = (problem: string) => ({ data: {}, problem });
+  for (const line of written.split('\n').filter((one) => one.trim() !== '')) {
+    const [, before = '', name, value = ''] = /^(\s*)([^\s:={}[\]"',]+)\s*[:=](.*)$/.exec(line) ?? [];
+    if (name === undefined) return unread('Write each detail with its name on a line of its own, such as position: 40');
+    // What stands further in belongs to the line above it.
+    if (before !== '' && data.size > 0) return unread('Write what belongs to one detail on one line, such as variables: {"wait": 3}');
+    if (data.has(name)) return unread(`Enter the detail "${name}" only once`);
+    data.set(name, detailIn(value.trim()));
+  }
+  return { data: Object.fromEntries(data) };
+}
+
+export function homeActionProblem({ action, device, details = '' }: HomeAction): string | undefined {
+  if (!/^\s*\w+\.\w+\s*$/.test(action)) return 'Enter the action with its kind, such as light.toggle';
+  const { data, problem } = homeDetails(details);
+  return problem ?? (device.trim() && Object.hasOwn(data, 'entity_id') ? 'Enter the device only once, above or as entity_id among the details' : undefined);
+}
 
 export const HOME_ACTION_HELP = 'Runs an action that has no switch here, such as an evening scene or opening a lock. Actions that run programs on the computer of Home Assistant, or reload, stop or restart it, are blocked.';
 
 /** The person enters the action and starts it, which confirms it: also for locks, and for scenes that may open one. */
-export async function runHomeAction(client: Caller, { action, device }: HomeAction): Promise<void> {
+export async function runHomeAction(client: Caller, { action, device, details = '' }: HomeAction): Promise<void> {
   const [domain, service] = action.trim().split('.');
   await client.call('ha.callService', {
-    domain, service, data: device.trim() ? { entity_id: device.trim() } : {}, ownerConfirmedPhysicalSecurity: true,
+    domain, service, data: { ...(device.trim() ? { entity_id: device.trim() } : {}), ...homeDetails(details).data }, ownerConfirmedPhysicalSecurity: true,
   });
 }

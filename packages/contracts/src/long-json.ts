@@ -5,9 +5,47 @@ const PIECE_CHARS = 64 * 1024;
 /** Deeper than any call nests its texts. */
 const MAX_DEPTH = 12;
 
+/** As it stands in JSON, without the quotes around it. */
+const inJson = (text: string): string => JSON.stringify(text).slice(1, -1);
+
+/** A text of any size that is written piece by piece. It is put together only where somebody needs all of it at once. */
+export class PiecedText {
+  /** How many characters it takes in JSON. */
+  jsonChars = 0;
+  private readonly written: string[] = [];
+
+  add(piece: string): void {
+    this.written.push(inJson(piece));
+    this.jsonChars += this.written.at(-1)!.length;
+  }
+
+  addBefore(piece: string): void {
+    this.written.unshift(inJson(piece));
+    this.jsonChars += this.written[0]!.length;
+  }
+
+  get isLong(): boolean {
+    return this.jsonChars > LONG_TEXT_CHARS;
+  }
+
+  /** The pieces of its JSON, without the quotes around it. */
+  inJson(): Iterable<string> {
+    return this.written;
+  }
+
+  toString(): string {
+    return JSON.parse(`"${this.written.join('')}"`) as string;
+  }
+
+  toJSON(): string {
+    return this.toString();
+  }
+}
+
 export function hasLongText(value: unknown, depth = 0): boolean {
   if (typeof value === 'string') return value.length > LONG_TEXT_CHARS;
   if (!value || typeof value !== 'object' || depth > MAX_DEPTH) return false;
+  if (value instanceof PiecedText) return value.isLong;
   for (const part of Array.isArray(value) ? value : Object.values(value)) if (hasLongText(part, depth + 1)) return true;
   return false;
 }
@@ -15,44 +53,72 @@ export function hasLongText(value: unknown, depth = 0): boolean {
 /** Stands for a long text and occurs in no other one. */
 const newMark = (): string => `long-text-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-`;
 
+/** A long text as it stands in JSON, without the quotes around it. */
+function* piecesOf(text: string | PiecedText): Generator<string> {
+  if (typeof text !== 'string') yield* text.inJson();
+  else for (let at = 0; at < text.length; at += PIECE_CHARS) yield inJson(text.slice(at, at + PIECE_CHARS));
+}
+
 /** The JSON of a value as it was when this was made. Its long texts are only written when they are gone through. */
 export class LongJson implements Iterable<string> {
   private readonly mark = newMark();
-  private readonly texts: string[] = [];
+  /** Each stands in the JSON as a name: the mark and its number. */
+  private readonly texts: Array<string | PiecedText> = [];
+  private nameChars = 0;
   private readonly json: string;
   private chars: number | undefined;
 
   constructor(value: unknown, space?: number) {
     this.json = JSON.stringify(value, (_key, part: unknown) =>
-      (typeof part === 'string' && part.length > LONG_TEXT_CHARS ? `${this.mark}${this.texts.push(part) - 1}` : part), space);
+      (typeof part === 'string' && part.length > LONG_TEXT_CHARS ? this.nameOf(part) : this.withNames(part)), space);
+  }
+
+  private nameOf(text: string | PiecedText): string {
+    const name = `${this.mark}${this.texts.push(text) - 1}`;
+    this.nameChars += name.length;
+    return name;
+  }
+
+  /** `JSON.stringify` would put the pieces of a text together as soon as it gets to it. */
+  private withNames(part: unknown): unknown {
+    if (!part || typeof part !== 'object') return part;
+    const isPieced = (one: unknown): one is PiecedText => one instanceof PiecedText;
+    if (Array.isArray(part)) return part.some(isPieced) ? part.map((one: unknown) => (isPieced(one) ? this.nameOf(one) : one)) : part;
+    return Object.values(part).some(isPieced)
+      ? Object.fromEntries(Object.entries(part).map(([key, one]) => [key, isPieced(one) ? this.nameOf(one) : one]))
+      : part;
   }
 
   *[Symbol.iterator](): Generator<string> {
     let at = 0;
-    for (const [i, text] of this.texts.entries()) {
-      const name = `${this.mark}${i}`;
-      const from = this.json.indexOf(`"${name}"`, at) + 1;
-      yield this.json.slice(at, from);
-      for (let cut = 0; cut < text.length; cut += PIECE_CHARS) yield JSON.stringify(text.slice(cut, cut + PIECE_CHARS)).slice(1, -1);
-      at = from + name.length;
+    for (let from = this.json.indexOf(`"${this.mark}`); from >= 0; from = this.json.indexOf(`"${this.mark}`, at)) {
+      yield this.json.slice(at, from + 1);
+      at = this.json.indexOf('"', from + 1);
+      yield* piecesOf(this.texts[Number(this.json.slice(from + 1 + this.mark.length, at))]!);
     }
     yield this.json.slice(at);
   }
 
   /** The JSON has at least as many characters: its long texts as they are, without what is written in another way. */
   get leastChars(): number {
-    return this.texts.reduce((chars, text) => chars + text.length, this.json.length);
+    return this.texts.reduce((chars, text) => chars + (typeof text === 'string' ? text.length : text.jsonChars), this.json.length - this.nameChars);
   }
 
   isLongerThan(chars: number): boolean {
     // A character takes six at most.
     if (this.leastChars * 6 <= chars) return false;
     if (this.leastChars > chars) return true;
-    if (this.chars === undefined) {
-      this.chars = 0;
-      for (const { length } of this) this.chars += length;
-    }
+    this.chars ??= this.countChars();
     return this.chars > chars;
+  }
+
+  private countChars(): number {
+    let chars = this.json.length - this.nameChars;
+    for (const text of this.texts) {
+      if (typeof text !== 'string') chars += text.jsonChars;
+      else for (const { length } of piecesOf(text)) chars += length;
+    }
+    return chars;
   }
 }
 

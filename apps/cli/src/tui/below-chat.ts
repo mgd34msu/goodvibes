@@ -5,6 +5,9 @@ import type { TuiSessionState } from './tui-state.ts';
 /** For what was begun on a screen that is closed by now: whoever does something else meanwhile has to notice it. */
 export const SAID_ELSEWHERE_MS = 12_000;
 
+/** What reading takes, at about 1,000 characters in a minute. More than half a minute is only for what has no room on the screen. */
+const readingTime = ({ length }: string): number => Math.min(30_000, length * 60);
+
 export function sayBelowChat(tui: TuiSessionState, renderNow: () => void, text: string, ms = 4_000): void {
   if (tui.closed) return;
   tui.statusMessage = text;
@@ -14,7 +17,7 @@ export function sayBelowChat(tui: TuiSessionState, renderNow: () => void, text: 
     if (tui.closed) return;
     tui.statusMessage = undefined;
     renderNow();
-  }, ms);
+  }, Math.max(ms, readingTime(text)));
   unrefTimer(tui.statusClearTimer);
   renderNow();
 }

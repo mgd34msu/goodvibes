@@ -4,7 +4,7 @@ import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, NOTHING_S
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { copiedHomeNotice } from '../copied-home.ts';
-import { hasCommand } from '../limited-rights.ts';
+import { hasCommand, opensHere } from '../limited-rights.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
 import { closedMatches } from './closed-matches.ts';
@@ -59,6 +59,7 @@ import { typedHostText } from './modal-keys/hosts.ts';
 import { wrapLines } from './surface-kit.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
 import { cursorIn, cursorKey } from './typed-line.ts';
+import { TREE_KEYS_HINT } from './work-tree.ts';
 import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
 import {
   blockStarts,
@@ -630,6 +631,7 @@ function buildWorkspaceModalLayerUncached(
       rows,
       sessions: shownSessions(wm),
       screens: screenRows(wm),
+      canImport: opensHere(s.client.getState().rights, s.deps.sshActive === true, 'import'),
       archivedCount: archivedToShow(wm),
       isArchive: wm.isArchive,
       count: sessionsCount(wm),
@@ -814,7 +816,7 @@ function drawFrame(s: TuiSessionState): void {
 
   const [askedByPlugin, ...askedLater] = pluginQuestions(s);
   const effectiveStatusMessage =
-    s.statusMessage
+    (s.statusMessage === TREE_KEYS_HINT && !s.workTreeFocus.isFocused() ? undefined : s.statusMessage)
     ?? (askedByPlugin
       ? `The plugin ${sanitizeDisplayText(askedByPlugin.pluginId)} waits for your answer${askedLater.length > 0 ? `, and ${askedLater.length} more` : ''}: ${firstChars(sanitizeDisplayText(askedByPlugin.prompt), 80)}`
       : undefined);

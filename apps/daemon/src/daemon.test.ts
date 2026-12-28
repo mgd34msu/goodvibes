@@ -126,7 +126,7 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
       const pong = await client.call<{ pong: boolean }>('demo.ping', {});
       expect(pong.pong).toBe(true);
       await client.call('modules.setEnabled', { moduleId: 'mod-demo', enabled: false });
-      await expect(client.call('demo.ping', {})).rejects.toThrow(/Unknown RPC method/);
+      await expect(client.call('demo.ping', {})).rejects.toThrow(/The module "Demo Opt-In" is switched off/);
 
       // Remote-access pairing HTTP redeem + paired device token auth
       await client.call('modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true });

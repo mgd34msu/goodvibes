@@ -80,6 +80,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'bookmarks.list': 'ui',
   'bookmarks.save': 'ui',
   'bookmarks.search': 'ui',
+  'bookmarks.update': 'ui',
   'browser.actRef': 'agent',
   'browser.assessSafety': 'agent',
   'browser.click': 'agent',

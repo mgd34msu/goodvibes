@@ -139,6 +139,7 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     title: 'Chats',
     actions: [
       { id: 'sessions.switch', label: 'Open the selected chat', defaultBindings: ['enter'] },
+      { id: 'sessions.more', label: 'Rename or delete the chat, or let it go on', defaultBindings: ['right'] },
       { id: 'sessions.pin', label: 'Pin the chat, or take that back', defaultBindings: ['ctrl+p'] },
       { id: 'sessions.archive', label: 'Archive the chat, or take that back', defaultBindings: ['ctrl+a'] },
       { id: 'sessions.archived', label: 'Archived chats and back', defaultBindings: ['tab'] },

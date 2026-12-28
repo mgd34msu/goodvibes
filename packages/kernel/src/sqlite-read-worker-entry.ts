@@ -55,6 +55,19 @@ import { wordsOf } from './word-index.ts';
 
 const MAX_CHECKPOINT_TIMES = 5;
 
+/**
+ * The first commit into an emptied log waits until the disk has its beginning. It is made here, where nobody waits for it, and
+ * writes a number that stays the same.
+ */
+function beginLogAnew(db: Database): void {
+  db.exec('PRAGMA busy_timeout = 1000;');
+  db.exec('PRAGMA synchronous = NORMAL;');
+  db.transaction(() => {
+    const { user_version: number } = db.query<{ user_version: number }, []>('PRAGMA user_version').get()!;
+    db.exec(`PRAGMA user_version = ${number};`);
+  }).immediate();
+}
+
 function queryAllFinalize<Row>(
   db: Database,
   sql: string,
@@ -519,6 +532,7 @@ if (isWorkerRuntime) {
             if (inAll === moved) break;
             moved = inAll;
           }
+          beginLogAnew(writable);
         } finally {
           writable.close();
         }

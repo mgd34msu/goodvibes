@@ -83,6 +83,8 @@ export interface ClientRuntimeState {
   readonly computerName?: string | undefined;
   /** This service has removed this device. Nothing of it is held here any more, and it isn't called again. */
   readonly isRemoved?: true | undefined;
+  /** What the service says to every call of a page at an address it doesn't answer pages at yet. The events come all the same. */
+  readonly addressRefusal?: string | undefined;
   /** What this device may do; missing while it may do everything. The apps show what it can use. */
   readonly rights?: LimitedRights | undefined;
   /** False until the service has sent its state for the first time, which is a moment after the connection is there. */
@@ -675,6 +677,10 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     ...(detail.suggestion ? { suggestionBySession: setOwnRecordEntry(state.suggestionBySession ?? {}, sid, detail.suggestion) } : {}),
     ...(detail.activity ? { activityBySession: setOwnRecordEntry(state.activityBySession ?? {}, sid, detail.activity) }
       : state.activityBySession ? { activityBySession: deleteOwnRecordEntry(state.activityBySession, sid) } : {}),
+    ...(isStaleSnapshot && existingSession ? {}
+      : detail.wait ? { suspendedBySession: setOwnRecordEntry(state.suspendedBySession, sid, detail.wait) }
+      // A service that doesn't say what a chat waits for still says that it does.
+        : state.suspendedBySession && detail.session.status !== 'suspended' ? { suspendedBySession: deleteOwnRecordEntry(state.suspendedBySession, sid) } : {}),
     ...(detail.programServers ? { programServers: detail.programServers } : {}),
     ...(detail.programAccounts ? { programAccounts: detail.programAccounts } : {}),
     thinkingByMessage: thinkingByMessage ?? state.thinkingByMessage,
@@ -708,6 +714,7 @@ function withLoadedSession(next: ClientRuntimeState, loaded: ClientRuntimeState,
     notesBySession: kept(next.notesBySession, loaded.notesBySession),
     suggestionBySession: kept(next.suggestionBySession, loaded.suggestionBySession),
     activityBySession: kept(next.activityBySession, loaded.activityBySession),
+    ...(next.suspendedBySession || loaded.suspendedBySession ? { suspendedBySession: kept(next.suspendedBySession, loaded.suspendedBySession) } : {}),
     lastUsageBySession: kept(next.lastUsageBySession, loaded.lastUsageBySession),
     thinkingByMessage: loaded.thinkingByMessage,
     needsResync: loaded.needsResync,

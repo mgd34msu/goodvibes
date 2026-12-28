@@ -1,6 +1,7 @@
 import type { WsClientFrame, WsServerFrame } from '@goodvibes/contracts';
 import { DEVICE_REMOVED } from '@goodvibes/contracts/device-removed';
-import { askWhyRefused, DeviceRemovedError, removalIn } from './device-removed.ts';
+import { addressRefusalIn } from './address-refused.ts';
+import { askWhyRefused, DeviceRemovedError, removalIn, removalSaidIn } from './device-removed.ts';
 import { StepQueue } from './in-steps.ts';
 import { unrefTimer } from './runtime-helpers.ts';
 import {
@@ -347,15 +348,22 @@ async function prepareBrowserWsProtocols(
         credentials: 'include',
         ...(signal ? { signal } : {}),
       });
-      if (res.ok && sessionsUntil) sessionsUntil.set(base, await sessionGoodUntil(res));
-      else {
-        const removal = await removalIn(res);
-        if (removal) {
-          ctx.endAsRemoved(removal, connectGen);
-          return undefined;
-        }
+      if (res.ok) {
+        if (sessionsUntil) sessionsUntil.set(base, await sessionGoodUntil(res));
+        ctx.noteAddress(undefined, connectGen);
+        return undefined;
       }
-      if (res.ok) return undefined;
+      const text = await res.text().catch(() => '');
+      const removal = removalSaidIn(res.status, text);
+      if (removal) {
+        ctx.endAsRemoved(removal, connectGen);
+        return undefined;
+      }
+      const refusal = addressRefusalIn(res.status, text);
+      if (refusal !== undefined) {
+        ctx.noteAddress(refusal, connectGen);
+        return undefined;
+      }
     } catch {
       if (signal?.aborted) return undefined;
       // Fall through to single-use WS ticket if browser-session exchange failed
@@ -616,7 +624,7 @@ export function adoptConnectedWebSocket(
   ctx.reconnectAttempt = 0;
   ctx.routeSelector.markHealthy(getRouteKey(route), ctx.environmentId);
   startHeartbeat(ctx, ws);
-  ctx.setState({ ...ctx.state, connection: 'connected', lastError: undefined });
+  ctx.setState({ ...ctx.state, connection: 'connected', lastError: undefined, addressRefusal: undefined });
 }
 
 async function connectSpecificRoute(
@@ -1192,7 +1200,7 @@ function attachSocket(
       ctx.routeSelector.markHealthy(getRouteKey(ctx.activeRoute), ctx.environmentId);
     }
     startHeartbeat(ctx, ws);
-    ctx.setState({ ...ctx.state, connection: 'connected', lastError: undefined });
+    ctx.setState({ ...ctx.state, connection: 'connected', lastError: undefined, addressRefusal: undefined });
     if (ctx.ws !== ws || ctx.closed || ctx.disposed) return;
     if (ctx.openResolve) {
       const r = ctx.openResolve;

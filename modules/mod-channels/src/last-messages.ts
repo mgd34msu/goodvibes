@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { isSignature, type ServiceCall } from './answer-marks.ts';
 import { discordSaid, inWords, ntfySaid, slackSaid } from './arrived-files.ts';
 import { discordIdAt, isLater, slackMessageId } from './missed-messages.ts';
+import { jsonFrom } from './refusals.ts';
 import { signs } from './slack-text.ts';
 import { NTFY_SELF_TAG } from './whatsapp-ntfy.ts';
 
@@ -53,7 +54,7 @@ const byPosition = (a: string, b: string): number => Number(isLater(a, b)) - Num
  */
 export async function saidInSlack(call: ServiceCall, token: string, channel: string, isUser: (account: string) => boolean, since?: number): Promise<readonly SaidInChat[]> {
   const ask = async (method: string): Promise<unknown> =>
-    (await call('GET', `https://slack.com/api/${method}`, { headers: { authorization: `Bearer ${token}` } })).json();
+    jsonFrom('Slack', await call('GET', `https://slack.com/api/${method}`, { headers: { authorization: `Bearer ${token}` } }));
   const { bot_id: own } = SlackMeSchema.parse(await ask('auth.test'));
   const oldest = since === undefined ? '' : `&oldest=${(since / 1_000).toFixed(6)}`;
   const messages: z.infer<typeof SlackSaidSchema>['messages'] = [];
@@ -75,12 +76,12 @@ export async function saidInSlack(call: ServiceCall, token: string, channel: str
 
 export async function saidInDiscord(call: ServiceCall, token: string, channelId: string, isUser: (account: string) => boolean, since?: number): Promise<readonly SaidInChat[]> {
   const headers = { authorization: `Bot ${token}` };
-  const me = DiscordMeSchema.parse(await (await call('GET', 'https://discord.com/api/v10/users/@me', { headers })).json());
+  const me = DiscordMeSchema.parse(await jsonFrom('Discord', await call('GET', 'https://discord.com/api/v10/users/@me', { headers })));
   const messages: z.infer<typeof DiscordSaidSchema> = [];
   for (let after = since === undefined ? undefined : discordIdAt(since); ;) {
-    const page = DiscordSaidSchema.parse(await (await call(
+    const page = DiscordSaidSchema.parse(await jsonFrom('Discord', await call(
       'GET', `https://discord.com/api/v10/channels/${channelId}/messages?limit=${MESSAGES}${after === undefined ? '' : `&after=${after}`}`, { headers },
-    )).json());
+    )));
     messages.push(...page);
     if (after === undefined || page.length < MESSAGES) break;
     after = page.map(({ id }) => BigInt(id)).reduce((a, b) => (a > b ? a : b));

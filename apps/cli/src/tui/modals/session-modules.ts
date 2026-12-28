@@ -190,6 +190,8 @@ export function buildSessionPickerModal(input: {
   readonly sessions: readonly SessionModalEntry[];
   /** What the rows above them lead to. These are the first ones to select. */
   readonly screens?: readonly ChatScreen[] | undefined;
+  /** False on a connection where conversations of other programs can't be taken in. */
+  readonly canImport?: boolean | undefined;
   /** How many archived ones there are, when they can be shown instead of the others. */
   readonly archivedCount?: number | undefined;
   readonly isArchive?: boolean | undefined;
@@ -220,10 +222,10 @@ export function buildSessionPickerModal(input: {
     hints: [
       ['↑↓', 'move'],
       ['⏎', screen ? 'choose' : 'switch'],
-      ...(focused ? [['ctrl+p', focused.pinned ? 'unpin' : 'pin'], ['ctrl+a', focused.archived ? 'unarchive' : 'archive']] satisfies KitHint[] : []),
+      ...(focused ? [['→', 'rename, delete'], ['ctrl+p', focused.pinned ? 'unpin' : 'pin'], ['ctrl+a', focused.archived ? 'unarchive' : 'archive']] satisfies KitHint[] : []),
       ...(input.archivedCount === undefined ? [] : [['tab', input.isArchive ? 'chats' : 'archived']] satisfies KitHint[]),
       ['ctrl+n', 'new chat'],
-      ['ctrl+o', 'import'],
+      ...(input.canImport === false ? [] : [['ctrl+o', 'import']] satisfies KitHint[]),
       ['esc', 'close'],
     ],
     height: fitModalPresetHeight(input.rows, 'standard'),

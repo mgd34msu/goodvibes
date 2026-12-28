@@ -5,7 +5,7 @@ import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { UserWorkspaceRole } from '@goodvibes/contracts';
 import { isLoopbackHostName, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, useReadings } from '../lib/readings.ts';
+import { isUpToDate, useReadings } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -201,7 +201,7 @@ export function OidcAdminPanel({ client, connected, onNotify }: {
           For your own OpenID Connect provider, such as Keycloak or Authentik. GoodVibes then opens in a browser with the account you have there.
         </div>
         <ReadingLine reading={readings['status']} what="What is stored for this" onLoad={() => void load()} />
-        {isRead(readings['status']) && !status?.configured && <div className="gv-muted" style={SMALL}>Nothing is set up yet.</div>}
+        {isUpToDate(readings['status']) && !status?.configured && <div className="gv-muted" style={SMALL}>Nothing is set up yet.</div>}
         <Field label="Address of the provider">{text('issuer', 'https://id.example.com')}</Field>
         <Field label="Client ID">{text('clientId')}</Field>
         <Field label="Client secret" help="Only if the provider gave you one.">

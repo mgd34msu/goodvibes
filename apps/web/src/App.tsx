@@ -1,6 +1,6 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
-import { chooseReasoningEffort, isRefused, newIdempotencyKey, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { chooseReasoningEffort, deleteChatText, isRefused, newIdempotencyKey, replyToStop, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningChoice, SessionRecord } from '@goodvibes/contracts';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
 import { NOTHING_SHOWN, PLUGIN_QUESTION_IS_OVER } from '@goodvibes/contracts/plugin-screen';
@@ -477,6 +477,7 @@ export function App() {
   const isEverythingHere = mayDoEverything(rights);
   const destination = hasDestination(rights, wantedDestination) ? wantedDestination : 'chat';
   const lastError = useLastError(clientStore);
+  const addressRefusal = useClientStore(clientStore, (state) => state.addressRefusal);
   const sessions = useSessionList(clientStore);
   const projects = useProjectList(clientStore);
   const approvals = usePendingApprovals(clientStore);
@@ -1248,9 +1249,15 @@ export function App() {
         if (hasOpenModalInDom(document)) return;
         // A second stop ends the program at once, so a key that is held down stops only once.
         if (e.repeat || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || isInputMethodKey({ nativeEvent: e })) return;
+        // There the list of chats and the side panel lie over the reply.
+        if (isNarrowViewport && (sidebarOpen || inspectorOpen)) {
+          setSidebarOpen(false);
+          setInspectorOpen(false);
+          return;
+        }
         const isAnswering = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
         if (destination === 'chat' && isAnswering && activeSessionId) {
-          void callWithStepUp('turn.cancel', { sessionId: activeSessionId }).catch((err) => {
+          void callWithStepUp('turn.cancel', replyToStop(activeSessionId, activeSession?.activeTurnId)).catch((err) => {
             if (!isStepUpCancelledError(err)) notify(errMsg(err), 'error');
           });
         }
@@ -1258,7 +1265,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, openSettingsTab, paletteOpen, pluginQuestion, preservedWorktreeConfirm, settingsOpen, shareLink, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
+  }, [accountMenuOpen, activeSession?.activeTurnId, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, inspectorOpen, isNarrowViewport, notify, openSettingsTab, paletteOpen, pluginQuestion, preservedWorktreeConfirm, settingsOpen, shareLink, shortcutsOpen, sidebarOpen, signedOut, toggleInspector, toggleSidebar]);
 
   const paletteContext: AppPaletteContext = useMemo(() => ({
     rights,
@@ -1589,6 +1596,8 @@ export function App() {
             </div>
           )}
 
+          {addressRefusal && <div className="gv-banner-warn" role="alert" style={{ margin: '8px 16px' }}>{addressRefusal}</div>}
+
           {/* For a host of the desktop app its own line says why it is away */}
           {((connection !== 'connected' && !activeEnvId.startsWith(HOST_ENV)) || pendingPair !== null || blockedExternalNotice !== undefined || activeStepUpPrompt !== null) && (
             <Suspense fallback={null}>
@@ -1824,7 +1833,7 @@ export function App() {
           <ConfirmDialog
             open
             title="Delete This Chat?"
-            message="The chat and its checkpoints are deleted for good. Its worktree stays when it has uncommitted files or commits that aren't merged."
+            message={deleteChatText(sessions.find(({ id }) => id === confirmDeleteId)?.title ?? 'This chat')}
             confirmLabel="Delete"
             danger
             onCancel={() => setConfirmDeleteId(null)}

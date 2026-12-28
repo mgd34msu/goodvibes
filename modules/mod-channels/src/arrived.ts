@@ -1,6 +1,7 @@
 /** Whether a message has arrived whose answer got lost, asked of the service it went to. */
 import { z } from 'zod';
 import type { ServiceCall } from './answer-marks.ts';
+import { jsonFrom } from './refusals.ts';
 import { NTFY_SELF_TAG } from './whatsapp-ntfy.ts';
 
 export interface Asked {
@@ -58,7 +59,7 @@ export async function hasArrivedInSlack({ call, id, since, onFound }: Asked, tok
     headers: { 'content-type': 'application/json; charset=utf-8', authorization: `Bearer ${token}` },
     body: JSON.stringify({ channel, limit: PAGE, include_all_metadata: true }),
   });
-  const page = SlackPageSchema.safeParse(await resp.json()).data;
+  const page = SlackPageSchema.safeParse(await jsonFrom('Slack', resp)).data;
   if (!page) return undefined;
   const found = page.messages.find(({ metadata }) => metadata?.event_type === SLACK_MESSAGE && metadata.event_payload?.['id'] === id);
   if (found) onFound(found.ts);
@@ -67,9 +68,9 @@ export async function hasArrivedInSlack({ call, id, since, onFound }: Asked, tok
 
 export async function hasArrivedInDiscord({ call, text, since, onFound, isAnother }: Asked, token: string, channelId: string): Promise<boolean | undefined> {
   const headers = { authorization: `Bot ${token}` };
-  const me = DiscordMeSchema.safeParse(await (await call('GET', 'https://discord.com/api/v10/users/@me', { headers })).json()).data;
+  const me = DiscordMeSchema.safeParse(await jsonFrom('Discord', await call('GET', 'https://discord.com/api/v10/users/@me', { headers }))).data;
   const resp = await call('GET', `https://discord.com/api/v10/channels/${channelId}/messages?limit=${PAGE}`, { headers });
-  const messages = DiscordPageSchema.safeParse(await resp.json()).data;
+  const messages = DiscordPageSchema.safeParse(await jsonFrom('Discord', resp)).data;
   if (!me || !messages) return undefined;
   const from = sinceThere(resp, since);
   const found = messages.find(({ id, author, content, timestamp }) =>

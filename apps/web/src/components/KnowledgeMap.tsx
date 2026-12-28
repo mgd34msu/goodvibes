@@ -3,7 +3,7 @@ import { Code2, Network } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isRead, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { KnowledgeEntry } from './KnowledgeEntry.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -309,7 +309,7 @@ export function KnowledgeMap(props: {
 
       <ReadingLine reading={readings['map']} what="The entries of the map" onLoad={() => void loadGraph({ isByPerson: true })} />
 
-      {isRead(readings['map']) && nodes.length === 0 && !found.query && !searchText ? (
+      {isUpToDate(readings['map']) && nodes.length === 0 && !found.query && !searchText ? (
         <div className="gv-muted" style={{ fontSize: 12 }}>
           Your entries and the links between them are drawn here.
         </div>

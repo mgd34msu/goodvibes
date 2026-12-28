@@ -122,16 +122,30 @@ export function commitViewOf(wm: {
 /** Whether there is a hook to stop. */
 export const canStopCommit = (run: CommitRun | undefined): boolean => Boolean(run && (run.hook || run.isStopping));
 
-const changesHints = (scope: ChangesViewScope, focused: ChangedFileEntry | undefined, commit: CommitView | undefined): readonly KitHint[] => [
+/** The row above the files, which leads to the branches. It is `selectedIndex` -1, and the only row where no file is changed. */
+export const isOnCompare = ({ files, selectedIndex, isLoading, problem }: {
+  readonly files: readonly ChangedFileEntry[];
+  readonly selectedIndex: number;
+  readonly isLoading?: boolean | undefined;
+  readonly problem?: string | undefined;
+}): boolean => (files.length > 0 ? selectedIndex < 0 : !isLoading && problem === undefined);
+
+/** Where a click opens the same. */
+export const COMPARE_HIT = 'compare-branches';
+
+/** The file that is selected. */
+const fileAt = (files: readonly ChangedFileEntry[], selectedIndex: number): number => Math.min(files.length - 1, selectedIndex);
+
+const changesHints = (scope: ChangesViewScope, focused: ChangedFileEntry | undefined, commit: CommitView | undefined, onCompare: boolean): readonly KitHint[] => [
   ...(canStopCommit(commit?.run) && !commit?.isOnlyShown ? [['x', commit?.run?.isStopping ? 'stop now' : 'stop hook'] as const] : []),
   ...(commit?.canTrust ? [['t', 'trust folder'] as const] : []),
+  ...(onCompare ? [['⏎', 'compare']] satisfies KitHint[] : []),
   ['tab', 'view'],
-  ...(commit?.isOnlyShown ? [] : [['s', focused && isUnstaging(scope, focused) ? 'unstage' : 'stage'], ['r', 'revert']] satisfies KitHint[]),
-  ['c', 'comment'],
+  ...(commit?.isOnlyShown || onCompare ? [] : [['s', focused && isUnstaging(scope, focused) ? 'unstage' : 'stage'], ['r', 'revert']] satisfies KitHint[]),
+  ...(onCompare ? [] : [['c', 'comment']] satisfies KitHint[]),
   ...(commit?.isOnlyShown ? [] : [['g', 'commit']] satisfies KitHint[]),
-  ['m', 'reviewed'],
-  ['←→', 'scroll'],
-  ['shift+←→', 'page'],
+  ...(onCompare ? [] : [['m', 'reviewed']] satisfies KitHint[]),
+  ...(onCompare && !commit?.report ? [] : [['←→', 'scroll'], ['shift+←→', 'page']] satisfies KitHint[]),
   ['esc', 'close'],
 ];
 
@@ -194,18 +208,19 @@ export function measureChangesDiffMaxScroll(input: {
   readonly commitDraft?: string | undefined;
   readonly statusNotice?: string | undefined;
   readonly commit?: CommitView | undefined;
+  readonly problem?: string | undefined;
+  readonly isLoading?: boolean | undefined;
   readonly cols: number;
   readonly rows: number;
 }): { readonly max: number; readonly page: number } {
-  const clamped = input.files.length > 0 ? Math.max(0, Math.min(input.files.length - 1, input.selectedIndex)) : 0;
-  const selected = input.files[clamped];
+  const selected = input.files[fileAt(input.files, input.selectedIndex)];
   const report = input.commit?.report;
   const focused = report ? undefined : selected;
   const hunks = report ?? focused?.hunks;
   if (!hunks || hunks.length <= 1) return { max: 0, page: 1 };
 
   const layout = computeModalFrameLayout(input.cols, input.rows, {
-    hints: changesHints(input.scope, selected, input.commit),
+    hints: changesHints(input.scope, selected, input.commit, isOnCompare(input)),
     ...changesSize(input.rows),
   });
   const bodyTop = layout.top + 2;
@@ -231,8 +246,8 @@ export function measureChangesDiffMaxScroll(input: {
     const curTop = bodyTop + (notice ? narrowNoticeRows(notice, innerW, listBottom - bodyTop + 1).length : 0);
     const availH = Math.max(0, listBottom - curTop + 1);
     if (availH >= 7) {
-      const fileCount = Math.max(1, input.files.length);
-      const listH = Math.max(3, Math.min(Math.max(3, fileCount), Math.floor(availH * 0.4)));
+      const rowCount = input.files.length + 1;
+      const listH = Math.max(3, Math.min(Math.max(3, rowCount), Math.floor(availH * 0.4)));
       const narrowListBottom = Math.min(listBottom, curTop + listH - 1);
       const diffTop = narrowListBottom + 1;
       const diffH = listBottom - diffTop + 1;
@@ -268,8 +283,9 @@ export function buildChangesModal(input: {
   readonly tokens?: TuiThemeTokens | undefined;
 }): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
-  const clamped = input.files.length > 0 ? Math.max(0, Math.min(input.files.length - 1, input.selectedIndex)) : 0;
-  const selected = input.files[clamped];
+  const at = fileAt(input.files, input.selectedIndex);
+  const selected = input.files[at];
+  const onCompare = isOnCompare(input);
   const report = input.commit?.report;
   const focused = report ? undefined : selected;
   const notice = noticeOf(input);
@@ -281,7 +297,7 @@ export function buildChangesModal(input: {
   const frame = beginModal(input.cols, input.rows, {
     title: 'Changes',
     sub: subLabel,
-    hints: changesHints(input.scope, selected, input.commit),
+    hints: changesHints(input.scope, selected, input.commit, onCompare),
     ...changesSize(input.rows),
     tokens,
     isLight: input.isLight,
@@ -303,17 +319,21 @@ export function buildChangesModal(input: {
   const draftStartY = draftLines.length > 0 ? Math.max(frame.top, frame.bottom - draftLines.length + 1) : frame.bottom + 1;
   const listBottom = Math.min(frame.bottom, draftLines.length > 0 ? draftStartY - 1 : frame.bottom);
 
+  const compareRow: KitRow = { label: 'Compare Git branches…', selected: onCompare, hitId: COMPARE_HIT };
   const fileRows: KitRow[] = input.files.length === 0
-    ? [{ label: input.isLoading ? 'Loading…' : input.problem ? 'No changes to show.' : 'Nothing was changed.', muted: true }]
-    : input.files.map((f, idx) => ({
+    ? [
+        ...(onCompare ? [compareRow] : []),
+        { label: input.isLoading ? 'Loading…' : input.problem ? 'No changes to show.' : 'Nothing was changed.', muted: true },
+      ]
+    : [compareRow, ...input.files.map((f, idx): KitRow => ({
         mark: f.reviewed ? '✓' : f.staged ? '●' : f.partlyStaged ? '◐' : '○',
         markFg: f.reviewed || f.staged || f.partlyStaged ? tokens.success : tokens.textFaint,
         label: f.path,
         right: `+${f.added}/-${f.removed}`,
         rightFg: tokens.textMuted,
-        selected: idx === clamped,
+        selected: idx === at,
         hitId: `file:${idx}`,
-      }));
+      }))];
 
   const noticeStyle = input.commit?.run ? { fg: tokens.info, bold: true } : noticeLine(notice ?? '', tokens).style;
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;

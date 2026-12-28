@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { extname } from 'node:path';
-import { MAX_PLUGIN_BYTES } from './trust.ts';
+import { roomForGrowing, sizeText } from '@goodvibes/sandbox';
 
 /** What a plugin's style sheet can use besides other sheets: pictures and fonts, by the ending of their names. */
 export const STYLE_SHEET_FILE_TYPES: ReadonlyMap<string, string> = new Map([
@@ -87,7 +87,8 @@ export class StyleSheetAddresses {
   private readonly texts: string[] = [];
   private readonly files = new Map<string, string>();
   private readonly outOfSheets = new Map<string, LeftOutAddress>();
-  private bytes = 0;
+  private readonly hasRoom = roomForGrowing();
+  private chars = 0;
 
   get leftOut(): readonly LeftOutAddress[] {
     return [...this.outOfSheets.values()];
@@ -126,10 +127,10 @@ export class StyleSheetAddresses {
   /** Bun writes a small file with the name of a picture into the sheet by itself. */
   private standInFor(text: string): Bun.OnResolveResult {
     // Each use of a file writes it into the sheet once more.
-    this.bytes += text.length;
-    if (this.bytes > MAX_PLUGIN_BYTES) {
+    this.chars += text.length;
+    if (!this.hasRoom(this.chars)) {
       throw new Error(
-        `The plugin's style sheets come to more than ${MAX_PLUGIN_BYTES / 1024 / 1024} MB with the pictures and fonts written into them. Use smaller files, or fewer.`,
+        `The plugin's style sheets are too large for the free memory of this computer: they come to ${sizeText(this.chars)} with the pictures and fonts written into them. Use smaller files, or fewer.`,
       );
     }
     this.texts.push(text);

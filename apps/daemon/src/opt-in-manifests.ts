@@ -320,7 +320,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
       'remote.registerPush', 'remote.unregisterPush', 'remote.dispatchPush',
       'remote.push.configureApns', 'remote.push.configureFcm', 'relay.identity.get',
       'relay.identity.rotate', 'relay.pairing.mint', 'relay.codes.list', 'relay.codes.revoke',
-      'relay.reachability.status', 'relay.reachability.probe', 'stepup.registration.begin',
+      'relay.reachability.status', 'relay.reachability.probe', 'stepup.registration.offer', 'stepup.registration.begin',
       'stepup.registration.complete', 'stepup.credentials.register', 'stepup.credentials.list',
       'stepup.credentials.remove', 'stepup.challenge.mint', 'stepup.requirement.admit',
       'pairing.handoff.create', 'pairing.handoff.complete', 'pairing.posture.get', 'pairing.guidedHttps',

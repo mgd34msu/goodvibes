@@ -3,7 +3,6 @@ import { z } from 'zod';
 import {
   cantBeRead,
   defineModule,
-  givenKey,
   joinSpoken,
   notEncrypted,
   notEntered,
@@ -12,7 +11,6 @@ import {
   spokenText,
   type EnteredKey,
   type GoodVibesModule,
-  type KeyLookUp,
   type OutsideKey,
 } from '@goodvibes/contracts';
 import { diagnoseRecorderFailure } from '@goodvibes/contracts/recorder-failure';
@@ -294,18 +292,17 @@ export class VoiceService {
     if (!trimmed) return undefined;
     if (EXTERNAL_SECRET_REF_RE.test(trimmed)) {
       const resolver = this.secretResolverAsync ?? this.vaultSecretResolverAsync;
-      if (!resolver) return undefined;
-      const resolved = (await resolver(trimmed))?.trim();
+      // Whoever asked for it says what is missing, and why it was refused.
+      const resolved = (await resolver?.(trimmed).catch(() => undefined))?.trim();
       return failClosedSecretValue(resolved, isUrlKey);
     }
     return failClosedSecretValue(trimmed, isUrlKey);
   }
 
-  private lookupVaultDetailedAsync(key: string, isUrlKey = URL_CONFIG_KEYS.has(key)): ReturnType<KeyLookUp> {
-    return givenKey(key, () => this.findInVaultAsync(key, isUrlKey));
-  }
-
-  private async findInVaultAsync(key: string, isUrlKey: boolean): ReturnType<KeyLookUp> {
+  private async lookupVaultDetailedAsync(
+    key: string,
+    isUrlKey = URL_CONFIG_KEYS.has(key),
+  ): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
     const presentInVault = Boolean(this.hasVaultKey?.(key));
     if (this.vaultSecretResolverAsync) {
       const raw = (await this.vaultSecretResolverAsync(key))?.trim();
@@ -339,7 +336,7 @@ export class VoiceService {
 
   private async lookupEnvAsync(key: string): Promise<string | undefined> {
     const isUrlKey = URL_CONFIG_KEYS.has(key);
-    return givenKey(key, () => this.resolveExternalRefAsync(this.env[key], isUrlKey));
+    return this.resolveExternalRefAsync(this.env[key], isUrlKey);
   }
 
   private lookup(key: string): string | undefined {

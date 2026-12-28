@@ -383,6 +383,7 @@ export function createDaemonAuthoritySync(deps: {
         }
       } else if (registry.has(modId)) {
         try {
+          if (modId === 'mod-cloudflare') live.cloudflareService?.manager.forgetTunnel();
           await registry.unregister(modId);
           if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
             return;

@@ -29,6 +29,13 @@ export interface OwnerNoteDraft {
   readonly disclosure: OwnerNote['disclosure'] | 'auto';
 }
 
+/** Whether the agent is told a new note, as it is chosen. */
+export const NOTE_TOLD: Readonly<Record<OwnerNoteDraft['disclosure'], string>> = {
+  auto: 'If it is about what you like',
+  open: 'Always',
+  closed: 'Never',
+};
+
 /** Some of the notes, the newest first, and how many there are in all. */
 export async function loadOwnerNotes(
   call: ProgramRpcCall,

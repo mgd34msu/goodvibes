@@ -78,7 +78,7 @@ export interface LinearTrackerServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
-  readonly outsideKey?: EnteredKeys['outside'];
+  readonly outsideKey?: EnteredKeys['outsideKey'];
   readonly stop?: AbortSignal | undefined;
 }
 
@@ -111,7 +111,7 @@ export class LinearTrackerService {
       env: this.env,
       saved: this.options?.vaultSecretResolver,
       isSaved: this.options?.hasVaultKey,
-      outside: this.options?.outsideKey,
+      outsideKey: this.options?.outsideKey,
     });
     try {
       const dest = await this.resolveDestination(address);

@@ -1192,8 +1192,8 @@ export function registerProviderRpcs(
   });
 
   registerPluginAdminRpcs(ctx, daemon);
-  registerRunningHooksRpcs(ctx, daemon.runningHooks, () => pluginHost.getStatus().flatMap(({ displayName, name, state, reason: why }) => (
-    state === 'active' && why !== undefined ? [{ name: displayName ?? name, why }] : []
+  registerRunningHooksRpcs(ctx, daemon.runningHooks, () => pluginHost.getStatus().flatMap(({ displayName, name, hookTrouble: why }) => (
+    why === undefined ? [] : [{ name: displayName ?? name, why }]
   )));
 
   ctx.registerRpc({

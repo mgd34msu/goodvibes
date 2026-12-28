@@ -1,16 +1,15 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { existsSync, lstatSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { StoppedError, type ModuleContext } from '@goodvibes/contracts';
 import { notInManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
-import { removeTreeSync } from '@goodvibes/sandbox';
+import { doInSteps } from '@goodvibes/sandbox';
 import {
+  archivedSignatureInSteps,
   computeEd25519SpkiFingerprint,
-  computePluginDirectorySnapshot,
   fetchAndVerifyBundle,
   fetchCatalog,
-  installVerifiedBundle,
+  installInSteps,
   isAddressForSsh,
   KNOWN_BUNDLE_TRUST_KINDS,
   listInstalledBundles,
@@ -24,16 +23,18 @@ import {
   removePluginFolders,
   resolveEffectiveRuntimeTrustTier,
   SHA256_HEX_RE,
+  signatureInSteps,
+  snapshotInSteps,
   uninstallBundle,
-  unpackBundleArchive,
+  unpackInSteps,
   validateBundleManifest,
   validatePluginManifest,
-  validatePluginSignature,
   type BundleKind,
   type GovernedMarketplaceIndex,
   type InstalledBundleReceipt,
   type PinnedBundleSource,
   type PluginPanelRenderResult,
+  type PluginSignatureVerificationResult,
   type PluginStructuredPanelContent,
   type PluginTrustTier,
 } from '@goodvibes/tools-core';
@@ -214,28 +215,6 @@ function resolveInstalledBundleMatch(
   return { receipt: matches[0] };
 }
 
-function verifyUnpackedManifestSignature(
-  files: ReadonlyMap<string, Uint8Array>,
-  publicKeyPem: string,
-  requireCodeDigests: boolean,
-): ReturnType<typeof validatePluginSignature> {
-  const stageRoot = mkdtempSync(join(tmpdir(), 'gv-plugin-sigcheck-'));
-  try {
-    for (const [relPath, bytes] of files.entries()) {
-      const dest = resolve(stageRoot, relPath);
-      const rel = relative(stageRoot, dest);
-      if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) {
-        return { valid: false, reason: `Unsafe bundle path "${relPath}"`, codeVerified: false };
-      }
-      mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
-      writeFileSync(dest, bytes);
-    }
-    return validatePluginSignature(stageRoot, publicKeyPem, { requireCodeDigests });
-  } finally {
-    removeTreeSync(stageRoot);
-  }
-}
-
 export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
   const {
     allowThirdPartyPlugins,
@@ -362,13 +341,14 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
     handler: async () => {
       const ecosystemDir = getEcosystemDir();
       const trustStore = getTrustStore();
-      const installed = listInstalledBundles(ecosystemDir);
+      const installed = await Promise.all(listInstalledBundles(ecosystemDir).map(async (bundle) => (
+        { bundle, trust: await doInSteps(trustStore.tierInSteps(bundle.id, bundle.installDir, undefined, bundle.kind)) }
+      )));
       const statuses = pluginHost.getStatus();
       return {
         allowThirdPartyPlugins,
         ...(allowedPlugins !== undefined ? { allowedPlugins } : {}),
-        bundles: installed.map((bundle) => {
-          const trust = trustStore.tierFor(bundle.id, bundle.installDir, undefined, bundle.kind);
+        bundles: installed.map(({ bundle, trust }) => {
           const runtime = statuses.find((s) => s.id === bundle.id && (s.kind ?? 'plugin') === bundle.kind);
           return {
             ...bundle,
@@ -378,7 +358,8 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
             ...(trust.record?.codeVerified !== undefined ? { codeVerified: trust.record.codeVerified } : {}),
             ...(runtime !== undefined
               ? {
-                  runtimeState: runtime.state,
+                  // The one that is installed. An older one can run in its place.
+                  runtimeState: runtime.olderRuns ? 'error' as const : runtime.state,
                   ...(runtime.reason !== undefined ? { runtimeReason: runtime.reason } : {}),
                 }
               : {}),
@@ -547,79 +528,78 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       }
 
       // Fetch and verify exact 64-hex SHA-256 digest (strict SSRF-pinned HTTPS for remote sources; never allow localhost bypass)
-      const verified = await fetchAndVerifyBundle(resolvedSource, { stop: call?.signal });
-      const unpacked = unpackBundleArchive(verified.bytes);
+      const ecosystemDir = getEcosystemDir();
+      const verified = await fetchAndVerifyBundle(resolvedSource, { ecosystemDir, stop: call?.signal });
+      try {
+        const unpacked = await doInSteps(unpackInSteps(verified));
 
-      if (expectedBundleId !== undefined && unpacked.manifest.id !== expectedBundleId) {
-        throw new Error(
-          `Bundle manifest ID mismatch: expected "${expectedBundleId}", archive contains "${unpacked.manifest.id}".`,
-        );
-      }
-
-      // Enforce managed policy plugins.allowed allowlist against the unpacked manifest ID/kind BEFORE writing to disk
-      assertThirdPartyPolicyAllows(unpacked.manifest.id, unpacked.manifest.kind);
-
-      // Verify Ed25519 manifest signature when requested, when catalog pins manifestPubkeyFingerprint, or when publicKeyPem is provided
-      let manifestSignatureVerified = false;
-      if ((p.requireManifestSignature === true || expectedManifestPubkeyFingerprint !== undefined) && !p.publicKeyPem) {
-        throw new Error(
-          expectedManifestPubkeyFingerprint !== undefined
-            ? `The catalog says which key has signed "${unpacked.manifest.id}". To check that, enter the public key of its publisher under "Trust" first. Its fingerprint is ${expectedManifestPubkeyFingerprint}.`
-            : 'publicKeyPem is required when requireManifestSignature is true.',
-        );
-      }
-      if (p.publicKeyPem) {
-        if (expectedManifestPubkeyFingerprint !== undefined) {
-          const actualSpkiFp = computeEd25519SpkiFingerprint(p.publicKeyPem);
-          if (actualSpkiFp !== expectedManifestPubkeyFingerprint) {
-            throw new Error(
-              `The catalog says that another key has signed "${unpacked.manifest.id}" than the one under "Trust": the one with the fingerprint ${expectedManifestPubkeyFingerprint}, not ${actualSpkiFp}.`,
-            );
-          }
-        }
-        const sigCheck = verifyUnpackedManifestSignature(unpacked.files, p.publicKeyPem, true);
-        if (!sigCheck.valid) {
+        if (expectedBundleId !== undefined && unpacked.manifest.id !== expectedBundleId) {
           throw new Error(
-            `Bundle "${unpacked.manifest.id}" failed Ed25519 manifest signature verification: ${sigCheck.reason ?? 'invalid signature'}.`,
+            `Bundle manifest ID mismatch: expected "${expectedBundleId}", archive contains "${unpacked.manifest.id}".`,
           );
         }
-        manifestSignatureVerified = true;
-      }
 
-      // Security invariant: newly installed bundles ALWAYS start at 'untrusted' (quarantined until explicit trust grant)
-      const trustTier: PluginTrustTier = 'untrusted';
-      const plan = planBundleActivation(unpacked.manifest, { trustTier });
-      if (p.previewOnly === true) {
+        // Enforce managed policy plugins.allowed allowlist against the unpacked manifest ID/kind BEFORE writing to disk
+        assertThirdPartyPolicyAllows(unpacked.manifest.id, unpacked.manifest.kind);
+
+        // Verify Ed25519 manifest signature when requested, when catalog pins manifestPubkeyFingerprint, or when publicKeyPem is provided
+        let manifestSignatureVerified = false;
+        if ((p.requireManifestSignature === true || expectedManifestPubkeyFingerprint !== undefined) && !p.publicKeyPem) {
+          throw new Error(
+            expectedManifestPubkeyFingerprint !== undefined
+              ? `The catalog says which key has signed "${unpacked.manifest.id}". To check that, enter the public key of its publisher under "Trust" first. Its fingerprint is ${expectedManifestPubkeyFingerprint}.`
+              : 'publicKeyPem is required when requireManifestSignature is true.',
+          );
+        }
+        if (p.publicKeyPem) {
+          if (expectedManifestPubkeyFingerprint !== undefined) {
+            const actualSpkiFp = computeEd25519SpkiFingerprint(p.publicKeyPem);
+            if (actualSpkiFp !== expectedManifestPubkeyFingerprint) {
+              throw new Error(
+                `The catalog says that another key has signed "${unpacked.manifest.id}" than the one under "Trust": the one with the fingerprint ${expectedManifestPubkeyFingerprint}, not ${actualSpkiFp}.`,
+              );
+            }
+          }
+          const sigCheck = await doInSteps(archivedSignatureInSteps(unpacked.files, p.publicKeyPem, { requireCodeDigests: true }));
+          if (!sigCheck.valid) {
+            throw new Error(
+              `Bundle "${unpacked.manifest.id}" failed Ed25519 manifest signature verification: ${sigCheck.reason ?? 'invalid signature'}.`,
+            );
+          }
+          manifestSignatureVerified = true;
+        }
+
+        // Security invariant: newly installed bundles ALWAYS start at 'untrusted' (quarantined until explicit trust grant)
+        const trustTier: PluginTrustTier = 'untrusted';
+        const plan = planBundleActivation(unpacked.manifest, { trustTier });
+        if (p.previewOnly === true) {
+          return {
+            ok: true,
+            preview: true,
+            sha256: verified.sha256,
+            manifestSignatureVerified,
+            plan,
+          };
+        }
+
+        call?.goesThrough();
+        const receipt = await doInSteps(installInSteps({ unpacked, source: resolvedSource, sha256: verified.sha256, ecosystemDir, trustTier }));
+
+        const plugins = await pluginHost.reload([`${receipt.kind}:${receipt.id}`]);
+        emitPluginChangedEvent(daemon, 'install', receipt.id);
+
         return {
           ok: true,
-          preview: true,
-          sha256: verified.sha256,
+          installed: true,
           manifestSignatureVerified,
+          receipt,
           plan,
+          activeVmCount: pluginHost.activeVmCount,
+          plugins,
         };
+      } finally {
+        verified.close();
       }
-
-      call?.goesThrough();
-      const receipt = installVerifiedBundle({
-        unpacked,
-        source: resolvedSource,
-        sha256: verified.sha256,
-        ecosystemDir: getEcosystemDir(),
-        trustTier,
-      });
-
-      const plugins = await pluginHost.reload([`${receipt.kind}:${receipt.id}`]);
-      emitPluginChangedEvent(daemon, 'install', receipt.id);
-
-      return {
-        ok: true,
-        installed: true,
-        manifestSignatureVerified,
-        receipt,
-        plan,
-        activeVmCount: pluginHost.activeVmCount,
-        plugins,
-      };
     },
   });
 
@@ -684,12 +664,17 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
     handler: async () => {
       const ecosystemDir = getEcosystemDir();
       const trustStore = getTrustStore();
-      const records = trustStore.list();
-      const installed = listInstalledBundles(ecosystemDir);
       const allowUnverifiedTrusted = pluginHost.allowUnverifiedTrusted;
+      const [records, installed] = await Promise.all([
+        Promise.all(trustStore.list().map(async (rec) => (
+          { rec, resolved: await doInSteps(trustStore.tierInSteps(rec.pluginName, rec.boundDir, undefined, rec.kind)) }
+        ))),
+        Promise.all(listInstalledBundles(ecosystemDir).map(async (bundle) => (
+          { bundle, resolved: await doInSteps(trustStore.tierInSteps(bundle.id, bundle.installDir, undefined, bundle.kind)) }
+        ))),
+      ]);
       return {
-        records: records.map((rec) => {
-          const resolved = trustStore.tierFor(rec.pluginName, rec.boundDir, undefined, rec.kind);
+        records: records.map(({ rec, resolved }) => {
           const effectiveTier = resolveEffectiveRuntimeTrustTier(resolved, allowUnverifiedTrusted);
           return {
             ...rec,
@@ -697,8 +682,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
             ...(resolved.unappliedTier !== undefined ? { unappliedTier: resolved.unappliedTier } : {}),
           };
         }),
-        bundles: installed.map((bundle) => {
-          const resolved = trustStore.tierFor(bundle.id, bundle.installDir, undefined, bundle.kind);
+        bundles: installed.map(({ bundle, resolved }) => {
           const effectiveTier = resolveEffectiveRuntimeTrustTier(resolved, allowUnverifiedTrusted);
           return {
             id: bundle.id,
@@ -781,7 +765,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       let signatureFingerprint: string | undefined;
       let codeVerified: boolean | undefined;
       let operatorConfirmed: boolean | undefined;
-      let verifiedSnapshot: ReturnType<typeof validatePluginSignature>['snapshot'];
+      let verifiedSnapshot: PluginSignatureVerificationResult['snapshot'];
       let verifiedAggregateDigest: string | undefined;
 
       if (p.tier === 'trusted') {
@@ -795,9 +779,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
               `Refused granting "trusted" to "${installed.id}": valid manifest.json with name "${installed.id}" is required for signed-manifest trust.`,
             );
           }
-          const sigRes = validatePluginSignature(installed.installDir, p.publicKeyPem, {
-            requireCodeDigests: true,
-          });
+          const sigRes = await doInSteps(signatureInSteps(installed.installDir, p.publicKeyPem, { requireCodeDigests: true }));
           if (!sigRes.valid || !sigRes.aggregateDigest) {
             throw new Error(
               `Refused granting "trusted" to "${installed.id}": Ed25519 signature verification failed (${sigRes.reason ?? 'invalid signature'}).`,
@@ -821,6 +803,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         }
       }
 
+      if (installed) verifiedSnapshot ??= await doInSteps(snapshotInSteps(installed.installDir, mainFile));
       const trustKey = effectiveKind ? `${effectiveKind}:${split.bareId}` : split.bareId;
       const record = trustStore.setTrust(trustKey, p.tier, {
         ...(effectiveKind !== undefined ? { kind: effectiveKind } : {}),
@@ -963,20 +946,20 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         }
       }
 
-      const snapshot = computePluginDirectorySnapshot(installed.installDir, mainFile ?? 'index.js');
+      const snapshot = await doInSteps(snapshotInSteps(installed.installDir, mainFile));
       const trust = trustStore.tierForSnapshot(installed.id, snapshot, installed.kind);
 
-      let signature: ReturnType<typeof validatePluginSignature> | undefined;
+      let signature: PluginSignatureVerificationResult | undefined;
       let publicKeyFingerprint: string | undefined;
       if (p.publicKeyPem !== undefined) {
         try {
           publicKeyFingerprint = computeEd25519SpkiFingerprint(p.publicKeyPem);
         } catch {
-          // Leave fingerprint undefined; validatePluginSignature reports key error cleanly
+          // Leave fingerprint undefined; the check of the signature reports the key error cleanly
         }
-        signature = validatePluginSignature(installed.installDir, p.publicKeyPem, {
+        signature = await doInSteps(signatureInSteps(installed.installDir, p.publicKeyPem, {
           requireCodeDigests: p.requireCodeDigests ?? true,
-        });
+        }));
       }
 
       const valid =

@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  actingChat, type ActingChat, defineModule, givenKey, type GoodVibesModule, homeAssistantSignIn, type OutsideKey, RefusedError, unrefTimer, whyNotRead,
+  actingChat, type ActingChat, defineModule, type GoodVibesModule, homeAssistantSignIn, type OutsideKey, RefusedError, unrefTimer, whyNotRead,
 } from '@goodvibes/contracts';
 import { sentUnreadable } from '@goodvibes/contracts/no-answer';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
@@ -738,7 +738,7 @@ export class ChannelManager implements MessageTaker {
   private async lookupVaultSecretAsync(key: string): Promise<string | undefined> {
     const { vaultSecretResolverAsync, secretStore } = this.options ?? {};
     if (vaultSecretResolverAsync) {
-      const resolved = (await givenKey(key, () => vaultSecretResolverAsync(key)))?.trim();
+      const resolved = (await vaultSecretResolverAsync(key))?.trim();
       if (resolved) {
         return this.resolveExternalRefOrThrow(key, resolved);
       }
@@ -761,7 +761,7 @@ export class ChannelManager implements MessageTaker {
     if (vaultVal) return vaultVal;
     const { secretResolverAsync } = this.options ?? {};
     if (secretResolverAsync) {
-      const resolved = (await givenKey(key, () => secretResolverAsync(key)))?.trim();
+      const resolved = (await secretResolverAsync(key))?.trim();
       if (resolved) {
         return this.resolveExternalRefOrThrow(key, resolved);
       }

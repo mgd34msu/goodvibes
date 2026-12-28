@@ -98,8 +98,8 @@ export interface EnteredKeys {
   readonly saved: ReadKey | undefined;
   /** Also true for one that is saved and can't be read. */
   readonly isSaved: ((name: string) => boolean) | undefined;
-  /** What is known of one that another password manager keeps. */
-  readonly outside?: ((name: string) => OutsideKey | undefined) | undefined;
+  /** Knows why another password manager did not give one. */
+  readonly outsideKey?: ((name: string) => OutsideKey | undefined) | undefined;
 }
 
 export interface EnteredKey {
@@ -108,21 +108,21 @@ export interface EnteredKey {
 }
 
 /** What is entered under a name. What is saved comes first, also when it can't be read. */
-export function readEntered(name: string, { env, saved, isSaved, outside }: EnteredKeys): EnteredKey {
+export function readEntered(name: string, { env, saved, isSaved, outsideKey }: EnteredKeys): EnteredKey {
   const own = saved?.(name);
   const isOwn = Boolean(own?.trim());
-  if (!isOwn && isSaved?.(name)) throw new SignInNeededError(whyNotRead(name, outside?.(name)));
+  if (!isOwn && isSaved?.(name)) throw new SignInNeededError(whyNotRead(name, outsideKey?.(name)));
   const value = isOwn ? own : env[name];
   if (value !== undefined && LINE_BREAK_RE.test(value)) throw new SignInNeededError(hasLineBreak(name));
   return { value, isSaved: isOwn };
 }
 
 /** A key as it can be sent. Refuses one that is missing, or is still a reference to where it is kept. */
-export function usableKey(entered: string | undefined, name: string, outside?: EnteredKeys['outside']): string {
+export function usableKey(entered: string | undefined, name: string, outsideKey?: EnteredKeys['outsideKey']): string {
   if (entered !== undefined && LINE_BREAK_RE.test(entered)) throw new SignInNeededError(hasLineBreak(name));
   const value = entered?.trim();
   if (!value) throw new SignInNeededError(notEntered(name));
-  if (REFERENCE_RE.test(value)) throw new SignInNeededError(whyNotRead(name, outside?.(name)));
+  if (REFERENCE_RE.test(value)) throw new SignInNeededError(whyNotRead(name, outsideKey?.(name)));
   return value;
 }
 
@@ -132,7 +132,7 @@ export function signInFor(tokenKey: string, entered: EnteredKeys): { readonly to
   const token = readEntered(tokenKey, entered);
   const address = readEntered(addressKey, entered).value?.trim() || usual;
   if (address === undefined) throw new SignInNeededError(notEntered(addressKey));
-  const usable = usableKey(token.value, tokenKey, entered.outside);
+  const usable = usableKey(token.value, tokenKey, entered.outsideKey);
   if (!canBeAddress(address, { kind })) throw new SignInNeededError(hasToLookLike(addressKey));
   return { token: usable, isSaved: token.isSaved, address };
 }

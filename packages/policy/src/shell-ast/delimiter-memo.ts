@@ -144,41 +144,20 @@ export function memoHasBudgetExceeded(memo: ParenMemo): boolean {
   );
 }
 
-export function getCloseParensRemaining(memo: ParenMemo): Int32Array {
-  if (memo.closeParensRemaining !== null) return memo.closeParensRemaining;
-  const input = memo.input;
-  const arr = new Int32Array(input.length + 1);
+/** How many of them there are from each place on. By its code, as a character of a text that isn't plain ASCII takes six times as long. */
+function countRemaining(input: string, close: string): Int32Array {
+  const remaining = new Int32Array(input.length + 1);
+  const code = close.charCodeAt(0);
   let count = 0;
-  for (let idx = input.length - 1; idx >= 0; idx -= 1) {
-    if (input[idx] === ')') count += 1;
-    arr[idx] = count;
+  for (let at = input.length - 1; at >= 0; at -= 1) {
+    if (input.charCodeAt(at) === code) count += 1;
+    remaining[at] = count;
   }
-  memo.closeParensRemaining = arr;
-  return arr;
+  return remaining;
 }
 
-export function getCloseBracketsRemaining(memo: ParenMemo): Int32Array {
-  if (memo.closeBracketsRemaining !== null) return memo.closeBracketsRemaining;
-  const input = memo.input;
-  const arr = new Int32Array(input.length + 1);
-  let count = 0;
-  for (let idx = input.length - 1; idx >= 0; idx -= 1) {
-    if (input[idx] === ']') count += 1;
-    arr[idx] = count;
-  }
-  memo.closeBracketsRemaining = arr;
-  return arr;
-}
+export const getCloseParensRemaining = (memo: ParenMemo): Int32Array => (memo.closeParensRemaining ??= countRemaining(memo.input, ')'));
 
-export function getCloseBracesRemaining(memo: ParenMemo): Int32Array {
-  if (memo.closeBracesRemaining !== null) return memo.closeBracesRemaining;
-  const input = memo.input;
-  const arr = new Int32Array(input.length + 1);
-  let count = 0;
-  for (let idx = input.length - 1; idx >= 0; idx -= 1) {
-    if (input[idx] === '}') count += 1;
-    arr[idx] = count;
-  }
-  memo.closeBracesRemaining = arr;
-  return arr;
-}
+export const getCloseBracketsRemaining = (memo: ParenMemo): Int32Array => (memo.closeBracketsRemaining ??= countRemaining(memo.input, ']'));
+
+export const getCloseBracesRemaining = (memo: ParenMemo): Int32Array => (memo.closeBracesRemaining ??= countRemaining(memo.input, '}'));

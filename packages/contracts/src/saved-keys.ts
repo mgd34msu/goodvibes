@@ -1,4 +1,4 @@
-import { holdOfKeys, keyHoldReason, refusedKey, type OutsideKey } from './key-hold.ts';
+import { holdOfKeys, keyHoldReason, type OutsideKey } from './key-hold.ts';
 import { RefusedError } from './rpc-parts.ts';
 import { firstChars } from './text-piece.ts';
 
@@ -110,15 +110,6 @@ export function whyNotRead(key: string, kept: OutsideKey | undefined): string {
   const reason = hold && keyHoldReason(hold);
   if (reason === undefined) return cantBeRead(key);
   return hold?.why === 'awaited' ? reason : `${cantBeRead(key)} ${reason}`;
-}
-
-/** `ask` looks up `key`. When the password manager that keeps it refuses, the error says which key that is and why. */
-export async function givenKey<T>(key: string, ask: () => Promise<T> | T): Promise<T> {
-  try {
-    return await ask();
-  } catch (err) {
-    throw new Error(whyNotRead(key, refusedKey(err)));
-  }
 }
 
 const EXAMPLES: Readonly<Record<string, string>> = {

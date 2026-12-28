@@ -1,4 +1,4 @@
-import { type EnteredKey, hasLineBreak, hasToLookLike, notEncrypted, type OutsideKey, SignInNeededError, whyNotRead } from '@goodvibes/contracts';
+import { type EnteredKey, type EnteredKeys, hasLineBreak, hasToLookLike, notEncrypted, SignInNeededError, whyNotRead } from '@goodvibes/contracts';
 import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
 
 /** Which GitHub is asked. */
@@ -14,8 +14,8 @@ export interface SavedKeys {
   readonly get: (key: string) => string | undefined;
   /** Also true for one that can't be read. */
   readonly isSaved: (key: string) => boolean;
-  /** What is known of one that another password manager keeps. */
-  readonly outside?: ((key: string) => OutsideKey | undefined) | undefined;
+  /** Knows why another password manager did not give one. */
+  readonly outsideKey?: EnteredKeys['outsideKey'];
 }
 
 export const GITHUB_COM: GitHubServer = { apiBaseUrl: 'https://api.github.com', ownHost: undefined };
@@ -47,7 +47,7 @@ export function serverInForce(
   env: Readonly<Record<string, string | undefined>>,
 ): { readonly server: GitHubServer; readonly address: EnteredKey } {
   const entered = saved?.get(ADDRESS)?.trim();
-  if (!entered && saved?.isSaved(ADDRESS)) throw new SignInNeededError(whyNotRead(ADDRESS, saved.outside?.(ADDRESS)));
+  if (!entered && saved?.isSaved(ADDRESS)) throw new SignInNeededError(whyNotRead(ADDRESS, saved.outsideKey?.(ADDRESS)));
   const address = entered ? { value: entered, isSaved: true } : { value: env[ADDRESS]?.trim(), isSaved: false };
   return { server: address.value ? readGitHubAddress(address.value) : GITHUB_COM, address };
 }

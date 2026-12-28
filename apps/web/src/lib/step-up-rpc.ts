@@ -39,6 +39,8 @@ export interface StepUpChallengePrompt {
 }
 
 export const PASSKEY_NOT_USED = "The passkey wasn't used. Try again.";
+/** The browser doesn't say that it has none. */
+export const NO_PASSKEY_HERE = 'If this device has none yet, choose "Let it make a passkey" for it, under Remote Access on the computer GoodVibes runs on.';
 
 let stepUpPromptSeq = 0;
 

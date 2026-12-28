@@ -1,5 +1,6 @@
 import { firstChars } from '@goodvibes/contracts';
 import { doneOrAborted } from '@goodvibes/driver-core';
+import { doInSteps } from '@goodvibes/sandbox';
 import { isBundlePrivilegeDowngraded } from './bundle-activation.ts';
 import {
   createBundleCapabilityGuard,
@@ -45,6 +46,7 @@ import {
   UNLOADED,
   WAITS_FOR_ANSWER,
 } from './not-running.ts';
+import { forgetRan, keptVersion, noteRuns } from './ran-last.ts';
 import {
   clampPluginToolRiskClass,
   isPluginEventSubscriptionAllowed,
@@ -103,13 +105,13 @@ import {
 } from './status-mappers.ts';
 import { leftOutLines } from './style-sheets.ts';
 import {
-  capturePluginDirectorySnapshot,
   checkMinRuntimeVersion,
   DEFAULT_PLUGIN_RUNTIME_VERSION,
   MAX_MANIFEST_BYTES,
   PluginTierRefusalError,
   PluginTrustStore,
   resolveEffectiveRuntimeTrustTier,
+  snapshotInSteps,
   type CapturedPluginDirectorySnapshot,
   type PluginTrustTier,
 } from './trust.ts';
@@ -127,6 +129,19 @@ interface BesideTheOthers {
   /** The same, or that it asks the user something. */
   readonly overOrAsks: Promise<void>;
 }
+
+/** What a version that ran is started with once more. */
+export interface VersionThatRan {
+  readonly start: PluginStart;
+  readonly source: Pick<LoadLimitedPluginOptions, 'snapshot' | 'bundle'>;
+  /** Not there when it ran before GoodVibes started. */
+  readonly record?: ActivePluginRecord;
+}
+
+const asItRan = (record: ActivePluginRecord): VersionThatRan => {
+  const { script, css, leftOut } = record.instance;
+  return { start: record.start, source: { bundle: { script, css, leftOut } }, record };
+};
 
 export interface PluginHostLifecycleContext extends PluginHostDispatchContext, HostConfinementContext {
   readonly ecosystemDir: string;
@@ -153,7 +168,7 @@ export interface PluginHostLifecycleContext extends PluginHostDispatchContext, H
    * Of the plugins that don't run, the version that ran last, when it ended only because other files took its place. It
    * runs again when a newer one doesn't start.
    */
-  readonly ranLast: Map<string, ActivePluginRecord>;
+  readonly ranLast: Map<string, VersionThatRan>;
   resolveRawWorkspaceRoot(): string;
   getStatus(): readonly PluginRuntimeStatus[];
   handlePluginQuarantined(pluginId: string, unloadState: { unloaded: boolean }, reason: string): void;
@@ -284,9 +299,52 @@ async function endBeside(ctx: PluginHostLifecycleContext, pluginId: string): Pro
 async function stopPlugin(ctx: PluginHostLifecycleContext, pluginId: string, keepsRights = true): Promise<void> {
   await endBeside(ctx, pluginId);
   const active = ctx.activePlugins.get(pluginId);
-  if (!keepsRights) ctx.ranLast.delete(pluginId);
-  else if (active && isLiveActive(active)) ctx.ranLast.set(pluginId, active);
+  if (!keepsRights) forgetPlugin(ctx, pluginId);
+  else if (active && isLiveActive(active)) ctx.ranLast.set(pluginId, asItRan(active));
   if (active) void endPlugin(ctx, active, { keepsFiles: keepsRights });
+}
+
+/** The version that ran last isn't to run again. */
+export function forgetPlugin(ctx: PluginHostLifecycleContext, pluginId: string): void {
+  ctx.ranLast.delete(pluginId);
+  forgetRan(ctx, 'plugin', pluginId);
+}
+
+const isManifestFile = (relPosix: string): boolean => relPosix === 'goodvibes-bundle.json' || relPosix === 'manifest.json';
+
+function startOf(
+  snapshot: CapturedPluginDirectorySnapshot,
+  { manifest, raw }: Extract<ReturnType<typeof readBundleManifestFromSnapshot>, { ok: true }>,
+  { root, entryFile, tier, granted }: {
+    /** Where it is installed. The files of one that was kept lie in another folder. */
+    readonly root: string;
+    readonly entryFile: string;
+    readonly tier: PluginTrustTier;
+    readonly granted: PluginStart['granted'];
+  },
+): PluginStart {
+  return {
+    manifest,
+    allowedDomains: extractManifestAllowedDomains(raw),
+    tier,
+    granted,
+    installDir: snapshot.rootRealpath,
+    entryFile,
+    fingerprint: JSON.stringify({ root, digest: snapshot.aggregateDigest, version: manifest.version, tier, caps: granted }),
+  };
+}
+
+/** The version that ran before GoodVibes started, when another one was installed over it since then and hasn't started yet. */
+async function ranBefore(ctx: PluginHostLifecycleContext, id: string, root: string): Promise<VersionThatRan | undefined> {
+  const kept = await keptVersion(ctx, 'plugin', id, 'index.js', isManifestFile);
+  if (!kept) return undefined;
+  const { snapshot, tier } = kept;
+  const read = readBundleManifestFromSnapshot(snapshot);
+  if (!read.ok || !checkMinRuntimeVersion(ctx.runtimeVersion ?? DEFAULT_PLUGIN_RUNTIME_VERSION, read.manifest.minRuntimeVersion).ok) return undefined;
+  const entry = resolvePluginEntryFileFromSnapshot(snapshot, read.raw);
+  const { quarantine, activeCapabilities } = planBundleActivation(read.manifest, { trustTier: tier });
+  if (!entry.ok || quarantine.required) return undefined;
+  return { start: startOf(snapshot, read, { root, entryFile: entry.entry, tier, granted: activeCapabilities }), source: { snapshot } };
 }
 
 function findToolOwner(
@@ -478,7 +536,7 @@ export async function performPluginReload(
 
   const oneAfterTheOther = function* (): Generator<InstalledBundleReceipt> {
     for (const receipt of installed) {
-      const wasLoading = ctx.statuses.get(receipt.id)?.state === 'loading';
+      const before = ctx.statuses.get(receipt.id)?.state;
       let isOver = false;
       try {
         yield receipt;
@@ -487,7 +545,8 @@ export async function performPluginReload(
         // One that goes on beside the others tells it itself when it is up.
         if (!ctx.beside.has(receipt.id)) {
           const wasReplaced = ctx.replacing.delete(receipt.id);
-          if (wasReplaced || (wasLoading && isOver)) ctx.callbacks.onPluginSettled?.(receipt.id);
+          const hasComeUp = before !== 'active' && ctx.statuses.get(receipt.id)?.state === 'active';
+          if (wasReplaced || (isOver && (before === 'loading' || hasComeUp))) ctx.callbacks.onPluginSettled?.(receipt.id);
         }
       }
     }
@@ -540,16 +599,18 @@ export async function performPluginReload(
     // read when the plugin's own one reaches it, and must match its digest then.
     let snapshot: CapturedPluginDirectorySnapshot;
     try {
-      snapshot = capturePluginDirectorySnapshot(installDir, 'index.js', {
+      snapshot = await doInSteps(snapshotInSteps(installDir, 'index.js', {
         maxFileBytes: MAX_MANIFEST_BYTES,
-        shouldCapture: (relPosix) => relPosix === 'goodvibes-bundle.json' || relPosix === 'manifest.json',
-      });
+        shouldCapture: isManifestFile,
+      }));
     } catch (err) {
       await stopPlugin(ctx, receipt.id);
       if (ctx.isDisposed()) break;
       setQuarantinedReceipt(receipt, filesNotRead(err));
       continue;
     }
+    if (ctx.isDisposed() || stop?.aborted) break;
+    if (isStopped(receipt)) continue;
 
     const manifestRead = readBundleManifestFromSnapshot(snapshot);
     if (!manifestRead.ok || manifestRead.manifest.id !== receipt.id) {
@@ -610,7 +671,12 @@ export async function performPluginReload(
     // Plan activation using actual `effectiveTier` so Ed25519-verified 'trusted' plugins
     // with approved high-risk capabilities activate cleanly while 'limited' stays restricted.
     const plan = planBundleActivation(manifest, { trustTier: effectiveTier });
-    const isAsTrusted = (ctx.activePlugins.get(manifest.id) ?? ctx.ranLast.get(manifest.id))?.trustTier === effectiveTier;
+    if (!ctx.activePlugins.has(manifest.id) && !ctx.ranLast.has(manifest.id)) {
+      const kept = await ranBefore(ctx, manifest.id, snapshot.rootRealpath);
+      if (ctx.isDisposed()) break;
+      if (kept) ctx.ranLast.set(manifest.id, kept);
+    }
+    const isAsTrusted = (ctx.activePlugins.get(manifest.id) ?? ctx.ranLast.get(manifest.id))?.start.tier === effectiveTier;
     if (plan.quarantine.required) {
       await stopPlugin(ctx, manifest.id, isAsTrusted);
       if (ctx.isDisposed()) break;
@@ -628,13 +694,9 @@ export async function performPluginReload(
       continue;
     }
 
-    const fingerprint = JSON.stringify({
-      root: snapshot.rootRealpath,
-      digest: snapshot.aggregateDigest,
-      version: manifest.version,
-      tier: effectiveTier,
-      caps: plan.activeCapabilities,
-    });
+    const start = startOf(snapshot, manifestRead, { root: snapshot.rootRealpath, entryFile, tier: effectiveTier, granted: plan.activeCapabilities });
+    const { fingerprint } = start;
+    const noteThisRuns = (): void => noteRuns(ctx, 'plugin', manifest.id, effectiveTier, snapshot.aggregateDigest);
 
     const onItsWay = ctx.beside.get(manifest.id);
     if (onItsWay?.fingerprint === fingerprint && !onItsWay.end.signal.aborted) {
@@ -651,6 +713,7 @@ export async function performPluginReload(
     if (prior && isLiveActive(prior) && prior.start.fingerprint === fingerprint) {
       prior.newer = undefined;
       ctx.statuses.set(manifest.id, buildActivePluginStatus(prior));
+      noteThisRuns();
       continue;
     }
     if (prior && !isLiveActive(prior)) {
@@ -664,14 +727,14 @@ export async function performPluginReload(
     const last = prior ?? ctx.ranLast.get(manifest.id);
     const downgraded = last !== undefined
       && isBundlePrivilegeDowngraded(
-        last.trustTier,
-        last.guard.granted,
+        last.start.tier,
+        last.start.granted,
         effectiveTier,
         plan.activeCapabilities,
       );
     if (downgraded) {
       await stopPlugin(ctx, manifest.id, isAsTrusted);
-      ctx.ranLast.delete(manifest.id);
+      forgetPlugin(ctx, manifest.id);
       if (ctx.isDisposed()) break;
     }
     if (isStopped(receipt)) continue;
@@ -684,16 +747,16 @@ export async function performPluginReload(
     }
     const ranLast = ctx.ranLast.get(manifest.id);
     /** What goes on, or runs again, when this one doesn't start. */
-    const older = current ?? (ranLast?.start.fingerprint === fingerprint ? undefined : ranLast);
+    const older = current ? asItRan(current) : ranLast?.start.fingerprint === fingerprint ? undefined : ranLast;
     let hasMadeWay = older !== undefined && !current;
     /** What needs the plugin waits from now on until one of the two runs. */
     const holdForBoth = (): void => {
-      ctx.replacing.set(manifest.id, [...(older?.guard.granted.runtime ?? []), ...plan.activeCapabilities.runtime]);
+      ctx.replacing.set(manifest.id, [...(older?.start.granted.runtime ?? []), ...plan.activeCapabilities.runtime]);
     };
     const makeWay = current && (async (): Promise<void> => {
       if (ctx.activePlugins.get(manifest.id) !== current) return;
       hasMadeWay = true;
-      ctx.ranLast.set(manifest.id, current);
+      ctx.ranLast.set(manifest.id, asItRan(current));
       holdForBoth();
       const saved = endPlugin(ctx, current);
       setStarting(ctx, manifest, effectiveTier, current.instance.hasDeactivate ? OLDER_SAVES : undefined);
@@ -701,15 +764,6 @@ export async function performPluginReload(
       if (current.instance.hasDeactivate) goOnBeside();
       await saved;
     });
-    const start = {
-      manifest,
-      allowedDomains: extractManifestAllowedDomains(manifestRead.raw),
-      tier: effectiveTier,
-      granted: plan.activeCapabilities,
-      installDir,
-      entryFile,
-      fingerprint,
-    };
     const asks = Promise.withResolvers<void>();
     const letsOthersGo = Promise.withResolvers<void>();
     const end = new AbortController();
@@ -736,13 +790,13 @@ export async function performPluginReload(
       }
       const why = (endThis.aborted ? undefined : await startPlugin(start, { snapshot }, { end: endThis, onQuestion, makeWay }))
         ?? (stop?.aborted && ctx.activePlugins.get(manifest.id)?.start !== start ? STOPPED_STARTING : undefined);
+      if (ctx.activePlugins.get(manifest.id)?.start === start) noteThisRuns();
       if (why === undefined || ctx.isDisposed() || end.signal.aborted) return;
       let reason = why;
       if (older && hasMadeWay) {
         // A new version that was stopped didn't wait for this.
-        await doneOrAborted(Promise.resolve(ctx.saving.get(older)), end.signal);
-        const { script, css, leftOut } = older.instance;
-        const whyNotOlder = await startPlugin(older.start, { bundle: { script, css, leftOut } }, { end: end.signal, onQuestion });
+        await doneOrAborted(Promise.resolve(older.record && ctx.saving.get(older.record)), end.signal);
+        const whyNotOlder = await startPlugin(older.start, older.source, { end: end.signal, onQuestion });
         if (ctx.isDisposed() || end.signal.aborted) return;
         if (whyNotOlder !== undefined) reason = noneRuns(why, whyNotOlder);
       }
@@ -770,7 +824,7 @@ export async function performPluginReload(
       if (end.signal.aborted) return;
       goOnBeside();
       if (older && hasMadeWay) {
-        setStarting(ctx, older.start.manifest, older.trustTier, ctx.saving.has(older) ? SAVES_FIRST : undefined);
+        setStarting(ctx, older.start.manifest, older.start.tier, older.record && ctx.saving.has(older.record) ? SAVES_FIRST : undefined);
       } else if (!older) {
         ctx.unwanted.add(key);
         isStopped(receipt);
@@ -811,7 +865,7 @@ export async function performPluginReload(
    */
   async function startPlugin(
     start: PluginStart,
-    source: Pick<LoadLimitedPluginOptions, 'snapshot' | 'bundle'>,
+    source: VersionThatRan['source'],
     { end, onQuestion, makeWay }: {
       readonly end: AbortSignal;
       readonly onQuestion: () => void;

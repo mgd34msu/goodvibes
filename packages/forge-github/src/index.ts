@@ -575,7 +575,7 @@ export class GitHubForgeService {
   /** Why the saved token is not there, if there is one that can't be read. */
   private unreadToken(): string | undefined {
     const unread = TOKEN_KEYS.find((key) => this.savedKeys?.isSaved(key));
-    return unread === undefined ? undefined : whyNotRead(unread, this.savedKeys?.outside?.(unread));
+    return unread === undefined ? undefined : whyNotRead(unread, this.savedKeys?.outsideKey?.(unread));
   }
 
   /** Without a token github.com shows only what is public, and answers seldom. A saved one that can't be read is why. */

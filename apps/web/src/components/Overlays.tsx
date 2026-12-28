@@ -54,6 +54,7 @@ import {
   extractStepUpPrompt,
   isStepUpRequiredError,
   parseStepUpChallenge,
+  NO_PASSKEY_HERE,
   PASSKEY_NOT_USED,
   type StepUpChallengeData,
   type StepUpChallengePrompt,
@@ -479,7 +480,7 @@ export function StepUpVerificationModal(props: {
       const retryPrompt = assertionSubmitted ? extractStepUpPrompt(err) : null;
       if (assertionSubmitted) setOverrideChallenge(retryPrompt?.stepUpChallenge ?? null);
       const wasNotUsed = err instanceof DOMException && err.name === 'NotAllowedError';
-      setVerifyError(retryPrompt ? whyPasskey(retryPrompt) : wasNotUsed ? PASSKEY_NOT_USED : errMsg(err));
+      setVerifyError(retryPrompt ? whyPasskey(retryPrompt) : wasNotUsed ? `${PASSKEY_NOT_USED} ${NO_PASSKEY_HERE}` : errMsg(err));
     } finally {
       if (promptGenRef.current === gen) {
         setVerifying(false);

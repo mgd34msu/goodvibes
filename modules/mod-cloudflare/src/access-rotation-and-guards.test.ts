@@ -244,7 +244,7 @@ describe('mod-cloudflare access rotation, SSRF, custody, and teardown guards', (
         domain: 'other.example.com',
         appId: 'app_old',
       }),
-    ).rejects.toThrow(/does not match target domain/);
+    ).rejects.toMatchObject({ code: 'CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH' });
     expect(apps.get('app_old')?.domain).toBe('old.example.com');
 
     // (d) Same-domain update of app_old followed by downstream DNS failure rolls back updated policies on app_old

@@ -11,6 +11,7 @@ import {
   CLOUDFLARE_WORKER_OPERATOR_TOKEN_KEY,
 } from './constants.ts';
 import { discoverAccounts, resolveZone } from './discovery.ts';
+import { deleteEarlierKey, earlierKeys } from './earlier-keys.ts';
 import { assertCloudflareSlug, cleanString } from './hostnames.ts';
 import { freeKeyName, makeKey, onlyNew } from './make.ts';
 import { type OperationalTokenStore, operationalTokenSignature } from './operational-token-record.ts';
@@ -105,6 +106,7 @@ export async function createClientForToken(
     dnsLookupFn: ctx.dnsLookupFn,
     baseUrl: ctx.baseUrl,
     stop: ctx.stop,
+    onName: (id, name) => ctx.state.seeName(id, name),
     getExtraSecrets: () => [
       token,
       ...baseSecrets,
@@ -310,6 +312,7 @@ export async function createOperationalTokenOperation(
             apiTokenRef: existingRecord.apiTokenRef,
           });
           if (accountChanged) {
+            ctx.state.noteTunnel(false);
             await ctx.connector.stop().catch(() => {});
             await clearStaleAccountVaultSecrets(ctx, config);
           }
@@ -375,6 +378,7 @@ export async function createOperationalTokenOperation(
     remove: (id) => client.revokeUserToken(id),
   }));
   mintedSecrets.push(created.value);
+  const replaced = existingRecord && existingRecord.tokenId !== created.id ? existingRecord : undefined;
 
   let storedInVault = false;
   let apiTokenRef: string | undefined;
@@ -419,6 +423,8 @@ export async function createOperationalTokenOperation(
     stateWriteAttempted = true;
     ctx.state.runInTransaction(() => {
       if (storedInVault && apiTokenRef) {
+        // Noted along with it, so that the earlier one isn't forgotten when it can't be deleted.
+        if (replaced) ctx.state.begunIn(replaced.accountId).addEarlierKey(replaced.tokenId, replaced.tokenName);
         ctx.operationalTokens.writeRecord({
           version: 1,
           accountId,
@@ -472,6 +478,7 @@ export async function createOperationalTokenOperation(
 
   const accountChangedOnMint = Boolean(config.accountId && config.accountId !== accountId);
   if (input.persistConfig !== false && accountChangedOnMint) {
+    ctx.state.noteTunnel(false);
     await ctx.connector.stop().catch(() => {});
     await clearStaleAccountVaultSecrets(ctx, config);
   }
@@ -488,17 +495,15 @@ export async function createOperationalTokenOperation(
   }
 
   let revokedPreviousTokenId: string | undefined;
-  if (storedInVault && apiTokenRef && existingRecord && existingRecord.tokenId !== created.id) {
-    try {
-      await client.revokeUserToken(existingRecord.tokenId);
-      revokedPreviousTokenId = existingRecord.tokenId;
-    } catch (err) {
-      const safeErr = redactLocalText(
-        err instanceof Error ? err.message : String(err),
-        currentOpSecrets(),
-      );
-      warnings.push(`Could not revoke previous operational token ${existingRecord.tokenId}: ${safeErr}`);
-    }
+  for (const key of earlierKeys(ctx)) {
+    const isReplaced = key.earlierId === replaced?.tokenId;
+    const { status, message, isDeleted } = await deleteEarlierKey(ctx, key, {
+      client,
+      ...(isReplaced && previousVaultSecret ? { value: previousVaultSecret } : {}),
+      errorText: (err) => redactLocalText(err instanceof Error ? err.message : String(err), currentOpSecrets()),
+    });
+    if (isDeleted && isReplaced) revokedPreviousTokenId = key.earlierId;
+    if (status === 'warning') warnings.push(message);
   }
 
   return {

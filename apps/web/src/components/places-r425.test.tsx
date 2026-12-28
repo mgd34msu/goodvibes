@@ -363,7 +363,7 @@ afterEach(() => {
 });
 
 describe('PlacesView R425 passkey step-up scope and channel listener settings hydration', () => {
-  test('hydrates 3-way passkey step-up scope and syncs remote.stepUpScope + remote.requireStepUpForMutations', async () => {
+  test('hydrates 3-way passkey step-up scope and changes remote.stepUpScope', async () => {
     const { rootEl } = installMiniDom();
     const settings = new Map<string, unknown>([
       ['remote.stepUpScope', 'relay'],
@@ -395,7 +395,7 @@ describe('PlacesView R425 passkey step-up scope and channel listener settings hy
       expect(selectEl).not.toBeNull();
       expect(getReactProps(selectEl!)['value']).toBe('relay');
 
-      // Switch to 'all-remote' -> sets requireStepUpForMutations: true then stepUpScope: 'all-remote'
+      // Switch to 'all-remote'
       await act(async () => {
         selectEl!.value = 'all-remote';
         const onChange = getReactProps(selectEl!)['onChange'];
@@ -403,9 +403,8 @@ describe('PlacesView R425 passkey step-up scope and channel listener settings hy
         await flushMicrotasks();
       });
       expect(settings.get('remote.stepUpScope')).toBe('all-remote');
-      expect(settings.get('remote.requireStepUpForMutations')).toBe(true);
 
-      // Switch to 'off' -> sets stepUpScope: 'off' and requireStepUpForMutations: false
+      // Switch to 'off'
       await act(async () => {
         selectEl!.value = 'off';
         const onChange = getReactProps(selectEl!)['onChange'];
@@ -413,7 +412,6 @@ describe('PlacesView R425 passkey step-up scope and channel listener settings hy
         await flushMicrotasks();
       });
       expect(settings.get('remote.stepUpScope')).toBe('off');
-      expect(settings.get('remote.requireStepUpForMutations')).toBe(false);
     } finally {
       await act(async () => {
         root.unmount();

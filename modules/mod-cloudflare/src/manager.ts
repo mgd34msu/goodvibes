@@ -4,7 +4,7 @@ import { CloudflareAccessJwtVerifier, CloudflareAccessManager } from './access-c
 import type { CloudflareApiClient } from './client.ts';
 import { CLOUDFLARE_API_BASE_URL } from './constants.ts';
 import { discoverAccountResources, discoverAccounts } from './discovery.ts';
-import { assertValidHostname } from './hostnames.ts';
+import { assertValidHostname, cleanString } from './hostnames.ts';
 import { disableOperation } from './manager-disable.ts';
 import { provisionOperation } from './manager-provision.ts';
 import {
@@ -45,6 +45,7 @@ import {
   type CloudflareOperationalTokenResult,
   type CloudflareProvisionInput,
   type CloudflareProvisionResult,
+  type CloudflareProvisionStep,
   type CloudflareSecretStorePort,
   type CloudflareTokenRequirementsInput,
   type CloudflareTokenRequirementsResult,
@@ -123,6 +124,23 @@ export class CloudflareControlPlaneManager {
     return run;
   }
 
+  /** Changes something at Cloudflare, one after the other. What it tells about has the names of things instead of their numbers. */
+  private change<T extends { readonly steps?: readonly CloudflareProvisionStep[]; readonly warnings?: readonly string[] }>(work: () => Promise<T>): Promise<T> {
+    return this.enqueueWrite(async () => {
+      try {
+        const done = await work();
+        const steps = done.steps?.map((step) => (step.message ? { ...step, message: this.state.named(step.message) } : step));
+        const warnings = done.warnings?.map((warning) => this.state.named(warning));
+        return { ...done, ...(steps ? { steps } : {}), ...(warnings ? { warnings } : {}) };
+      } catch (err) {
+        if (err instanceof Error) err.message = this.state.named(err.message);
+        throw err;
+      } finally {
+        this.state.keepNames();
+      }
+    });
+  }
+
   async createClient(
     input?: CloudflareValidateInput,
     extraSecretsProvider?: () => readonly string[],
@@ -192,7 +210,7 @@ export class CloudflareControlPlaneManager {
         400,
       );
     }
-    return this.enqueueWrite(() => createOperationalTokenOperation(this.ctx, input));
+    return this.change(() => createOperationalTokenOperation(this.ctx, input));
   }
 
   /**
@@ -202,12 +220,16 @@ export class CloudflareControlPlaneManager {
    * Supports automatic rollback of newly created resources on failure (`rollbackOnFailure !== false`).
    */
   async provision(input: CloudflareProvisionInput): Promise<CloudflareProvisionResult> {
-    return this.enqueueWrite(() => provisionOperation(this.ctx, input));
+    return this.change(async () => {
+      const done = await provisionOperation(this.ctx, input);
+      if (input.persistConfig !== false) this.noteOpened(done.connector);
+      return done;
+    });
   }
 
   /** Clean deprovisioning & teardown: stops connector, optionally removes Access/DNS/Tunnel/Operational Token & vault secrets. */
   async disable(input: CloudflareDisableInput = {}): Promise<CloudflareDisableResult> {
-    return this.enqueueWrite(() => disableOperation(this.ctx, input));
+    return this.change(() => disableOperation(this.ctx, input));
   }
 
   previewNames(): PreviewNames {
@@ -254,12 +276,36 @@ export class CloudflareControlPlaneManager {
     return verifyOperation(this.ctx, input);
   }
 
+  /** Opens the tunnel, and has it opened again at each start of GoodVibes until it is closed. */
   async startConnector(input?: { readonly tunnelId?: string | undefined; readonly token?: string | undefined }): Promise<CloudflareTunnelConnectorStatus> {
-    return this.enqueueWrite(() => startConnectorOperation(this.ctx, input));
+    return this.enqueueWrite(async () => {
+      const status = await startConnectorOperation(this.ctx, input);
+      // A tunnel or a key that is only given for this once is not saved for the next time.
+      if (!cleanString(input?.tunnelId) && !cleanString(input?.token)) this.noteOpened(status);
+      return status;
+    });
   }
 
   async stopConnector(): Promise<CloudflareTunnelConnectorStatus> {
-    return this.enqueueWrite(() => this.connector.stop());
+    return this.enqueueWrite(() => {
+      this.state.noteTunnel(false);
+      return this.connector.stop();
+    });
+  }
+
+  private noteOpened(status: CloudflareTunnelConnectorStatus | undefined): void {
+    // After a failure it is tried again by itself, until it is closed.
+    if (status && ['starting', 'connected', 'failed'].includes(status.state)) this.state.noteTunnel(true);
+  }
+
+  /** GoodVibes has started: opens the tunnel if it was open before, or if it `isAlways` to be open. */
+  async openAtStart(isAlways: boolean): Promise<void> {
+    if (isAlways || this.state.isTunnelWanted()) await this.enqueueWrite(() => startConnectorOperation(this.ctx));
+  }
+
+  /** Cloudflare is switched off, so the tunnel stays closed when it is switched on again. */
+  forgetTunnel(): void {
+    this.state.noteTunnel(false);
   }
 
   async createAccessManager(input?: CloudflareValidateInput): Promise<CloudflareAccessManager> {

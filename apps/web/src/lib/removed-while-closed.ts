@@ -7,19 +7,10 @@ import { DeviceRemovedError, type ClientRoute, type EnvironmentPoolRecord, type 
 import { askIfRemoved } from '@goodvibes/client-runtime/ask-removed';
 import { buildClientRoutes } from '../app/routes-and-cluster.ts';
 import { HOST_ENV, isTauriDesktop } from './desktop-bridge.ts';
-import { serviceAt } from './pooled-machines.ts';
 import type { Pairing } from './relay-pairings.ts';
 
 /** A connection whose computer has removed this device. */
 export type RemovedAt = Pick<EnvironmentPoolRecord, 'environmentId' | 'serviceId'>;
-
-/** What is known of a removal that no connection has told. */
-export interface AskedRemoval {
-  /** What the computer was asked with. */
-  readonly token: string;
-  /** What was typed for its chats stays then. */
-  readonly hasOtherWay: boolean;
-}
 
 /** What this device signs in to a computer with. */
 interface Kept {
@@ -53,12 +44,15 @@ async function keptForHosts(): Promise<readonly Kept[]> {
   return kept.flat();
 }
 
-/** @param shown the connection that is on the screen by now */
+/**
+ * @param shown the connection that is on the screen by now
+ * @param leave hears also what the computer was asked with
+ */
 export async function askComputers(
   pool: MultiEnvironmentConnectionPool,
   pairings: readonly Pairing[],
   shown: () => string,
-  leave: (removed: RemovedAt, asked: AskedRemoval) => Promise<void>,
+  leave: (removed: RemovedAt, askedWith: string) => Promise<void>,
 ): Promise<void> {
   /** One that was opened meanwhile says itself what there is to say, and one that was paired with again has another token. */
   const isStillClosed = ({ environmentId, token }: Kept): boolean => {
@@ -68,41 +62,11 @@ export async function askComputers(
     const { connection, isRemoved } = client.getState();
     return pool.getToken(environmentId) === token && connection === 'disconnected' && !isRemoved;
   };
-  const recordOf = (environmentId: string): EnvironmentPoolRecord | undefined =>
-    pool.listEnvironments().find((one) => one.environmentId === environmentId);
-
-  /** Which computer is on the screen may only be told by its first answer. */
-  const untilShownIsKnown = (): Promise<void> => new Promise((resolve) => {
-    const look = (): void => {
-      const record = recordOf(shown());
-      if (record && serviceAt(record.environmentId) === undefined && record.connection !== 'reconnecting' && record.lastError === undefined) return;
-      unsubscribe();
-      resolve();
-    };
-    const unsubscribe = pool.subscribe(look);
-    look();
-  });
-
   const kept = [...pairings.map(ofPairing), ...(isTauriDesktop() ? await keptForHosts() : [])].filter(isStillClosed);
-  const answers = new Map(kept.map((one) => [one.environmentId, askIfRemoved(one.routes, one.token)]));
-
-  /** Also one that can't be reached now, as long as it doesn't say that it was removed too. */
-  const hasOtherWay = async (environmentId: string, serviceId: string | undefined): Promise<boolean> => {
-    if (serviceId === undefined) return false;
-    await untilShownIsKnown();
-    const known = new Set([...pool.listEnvironments().map((one) => one.environmentId), ...answers.keys()]);
-    const others = [...known].filter((other) => other !== environmentId && serviceAt(other) === serviceId);
-    const areRemoved = await Promise.all(others.map(async (other) =>
-      await answers.get(other) instanceof DeviceRemovedError || recordOf(other)?.isRemoved === true));
-    return areRemoved.includes(false);
-  };
-
   await Promise.all(kept.map(async (one) => {
-    const { environmentId, token } = one;
-    const said = await answers.get(environmentId);
+    const { environmentId, routes, token } = one;
+    const said = await askIfRemoved(routes, token);
     if (!(said instanceof DeviceRemovedError)) return;
-    const { serviceId } = said;
-    const asked = { token, hasOtherWay: await hasOtherWay(environmentId, serviceId) };
-    if (await one.isStillKept?.() !== false && isStillClosed(one)) await leave({ environmentId, serviceId }, asked);
+    if (await one.isStillKept?.() !== false && isStillClosed(one)) await leave({ environmentId, serviceId: said.serviceId }, token);
   }));
 }

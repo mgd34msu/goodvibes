@@ -103,11 +103,11 @@ const forgetOwn = (isForgotten: (key: string) => boolean): void => { for (const 
 alsoForgotten(forgetOwn);
 alsoForgotten((isForgotten) => { for (const key of storedIn(ASIDE)) if (isForgotten(key)) setAside(key, []); });
 
-/** Holds something else each time after somebody has signed out, or a computer has removed this device. */
+/** Holds something else each time after somebody has signed out. */
 const FORGOTTEN = 'gv_forgotten';
 const noteHeard = (): void => setOwnCopy(FORGOTTEN, safeGetLocalStorage(FORGOTTEN) ?? '');
 
-/** To be called when something is forgotten. A window that is closed by now, and is opened again later, doesn't bring back its copies. */
+/** To be called when all is forgotten. A window that is closed by now, and is opened again later, doesn't bring back its copies. */
 export function voidClosedWindows(): void {
   safeSetLocalStorage(FORGOTTEN, String(Date.now()));
   noteHeard();

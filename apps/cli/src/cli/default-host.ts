@@ -136,7 +136,7 @@ export class DefaultHostCall {
   /** Another window may remove the host meanwhile, choose another default or change the address. */
   private async openAsLongAsDefault(): Promise<OpenHost | undefined> {
     const host = this.hostAsDefault();
-    const opened = host && await openHost(this.dataDir, host, (token, { serviceId }) => forgetRemovedHost(this.dataDir, host.id, token, serviceId));
+    const opened = host && await openHost(this.dataDir, host, (token) => forgetRemovedHost(this.dataDir, host.id, token));
     if (!opened) return undefined;
     const now = this.hostAsDefault();
     if (now?.url === opened.host.url) return { ...opened, host: keepWhoAnswered(this.dataDir, now, opened.snapshot) };

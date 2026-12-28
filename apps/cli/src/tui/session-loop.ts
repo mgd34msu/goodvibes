@@ -173,7 +173,6 @@ import {
   isTreeRunning,
   keepAllUnsent,
   keepDraft,
-  forgetSessionsOf,
   keepSessionView,
   noteEntered,
   noteUnsent,
@@ -2865,7 +2864,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   /** How messages that are on their way are shown in the conversation. */
   const shownAs = new WeakMap<EnteredLine, SentPrompt>();
   const takenBack = new WeakSet<EnteredLine>();
-  /** Those for a host that has removed this computer. */
+  /** Those that were on their way to a host that has removed this computer. They are being written again. */
   const givenUp = new WeakSet<EnteredLine>();
 
   /** What happens when a message can't be sent. */
@@ -2890,7 +2889,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         if (!tui.closed) scheduleRender();
       },
       onFailed: (err) => {
-        if (givenUp.has(line) || err instanceof DeviceRemovedError) return;
+        if (givenUp.has(line)) return;
         const { sessionId } = line;
         const isMessage = tui.entered.some((message) => message.line === line);
         // It is kept with what else is not sent.
@@ -2904,7 +2903,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         } else if (draft) {
           putBackCommand(sessionId, draft);
         }
-        if (tui.closed) return;
+        // The screen says already that the host has removed this computer
+        if (tui.closed || err instanceof DeviceRemovedError) return;
         if (err instanceof SendingStoppedError) {
           setTransientStatus('Stopped. The message was not sent.');
           return;
@@ -3267,15 +3267,18 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     scheduleRender('frame');
   });
 
-  /** The host the window is on has removed this computer: nothing of it stays, and the window goes back to where it began. */
-  const leaveHost = async ({ serviceId = '', said, canGoBack }: RemovalByHost): Promise<void> => {
-    const sessionIds = prevObservedState.sessions.map(({ id }) => id);
-    for (const { line } of tui.entered) {
-      givenUp.add(line);
-      takenBack.add(line);
+  /**
+   * The host the window is on has removed this computer: the window goes back to where it began. What was written there and
+   * not sent stays with its chat.
+   */
+  const leaveHost = async ({ said, canGoBack }: RemovalByHost): Promise<void> => {
+    for (let [first] = tui.entered; first; [first] = tui.entered) {
+      for (const line of takeBackEntered(tui, first.line, first.draft)) {
+        givenUp.add(line);
+        takenBack.add(line);
+      }
     }
-    tui.entered = [];
-    tui.composer.clear();
+    keepSessionView(tui);
     tui.compositor.scrollToBottom();
     screenHooks.resetHostState();
     hydrateSessionTranscript(tui);
@@ -3288,23 +3291,21 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     } catch (err) {
       if (!tui.closed) showNote(tui, failureText(err), true);
     }
-    forgetSessionsOf(tui, serviceId, sessionIds);
     if (!tui.closed) renderNow();
   };
   /** What was said of hosts that the window isn't on. It is still to be read when the window goes to the default host. */
   const saidOfHosts: string[] = [];
   deps.onRemovedByHost?.((removal) => {
-    const say = (err: unknown): void => {
+    const say = (text: string): void => {
       if (tui.closed) return;
-      showNote(tui, `What was kept of its chats could not be deleted: ${failureText(err)}`, true);
+      showNote(tui, text, true);
       renderNow();
     };
-    removal.isForgotten.catch(say);
+    removal.isForgotten.catch((err: unknown) => say(stripAllAnsi(whyNotDone('The key to it could not be deleted', err))));
     if (removal.wasOpen) {
-      void leaveHost(removal).catch(say);
+      void leaveHost(removal).catch((err: unknown) => say(failureText(err)));
       return;
     }
-    if (removal.serviceId) forgetSessionsOf(tui, removal.serviceId);
     if (!removal.wasAsked || tui.closed) return;
     saidOfHosts.push(removal.said);
     sayAside(removal.said);

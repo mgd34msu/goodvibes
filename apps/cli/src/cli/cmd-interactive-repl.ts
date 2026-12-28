@@ -2312,9 +2312,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     let lineChain: Promise<void> = Promise.resolve();
     /** Counts up when the window has to leave its host. What was entered there before doesn't go to the chat it is in then. */
     let stay = 0;
+    const notSent = (line: string): string => `[Not sent: ${sanitizeDisplayText(line.length > 80 ? `${firstChars(line, 80)}…` : line)}]\n`;
     const takeLine = (line: string, askedThen: string | null | undefined, enteredIn: number): Promise<void> => {
       if (enteredIn === stay) return processTuiLine(line, askedThen);
-      writeInline(`[Not sent: ${sanitizeDisplayText(line.length > 80 ? `${firstChars(line, 80)}…` : line)}]\n`);
+      writeInline(notSent(line));
       return Promise.resolve();
     };
     const finishLoop = (): void => {
@@ -2469,11 +2470,19 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         void lineChain.finally(finishLoop);
       }
     });
-    /** What was typed for the host that is left is gone, also what is still in the line. */
+    /** What was typed for the host that is left doesn't go to the chat that is open then. What is still in the line is among the earlier prompts from now on. */
     const leaveHost = async (): Promise<void> => {
       stay += 1;
+      const begun = inlineAccessible || lineAsked || secretAsked() || isPluginAnswer(rl.line) ? '' : pastes?.unfold(rl.line) ?? rl.line;
       lineAsked?.take(undefined);
-      if (!inlineAccessible && !rlClosed) rl.write(null, { ctrl: true, name: 'u' });
+      if (!inlineAccessible && !rlClosed) {
+        rl.write(null, { ctrl: true, name: 'e' });
+        rl.write(null, { ctrl: true, name: 'u' });
+      }
+      if (begun.trim()) {
+        typedHistory.add(begun);
+        writeInline(notSent(begun));
+      }
       await lineChain;
       const { host } = await switchInteractiveHost('local', enterHost);
       stay += 1;

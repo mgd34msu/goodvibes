@@ -26,7 +26,7 @@ import type { Renamed } from './lib/new-names.ts';
 import { messageField } from './lib/notice-place.ts';
 import { dropBegunLetter, noteShortcut } from './lib/one-press.ts';
 import { OpenImport } from './lib/open-import.ts';
-import { forgetPlace, pageBefore, placeBefore, usePlaceState } from './lib/page-place.ts';
+import { forgetPlace, goOnFor, pageBefore, placeBefore, usePlaceState } from './lib/page-place.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from './lib/permission-mode-guard.ts';
 import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
 import { resolvePushHostScope } from './lib/push-scope.ts';
@@ -345,7 +345,9 @@ export function App() {
     readonly isInitialBootstrapConnect: boolean;
     readonly nextEpoch: number;
     readonly envId: string;
+    readonly before: string | undefined;
   }): void => {
+    if (opts.before !== undefined) goOnFor(opts.before, opts.envId, true);
     setConfirmDeleteId(null);
     setPreservedWorktreeConfirm(null);
     setConfirmYoloPending(null);
@@ -379,8 +381,8 @@ export function App() {
     resetPluginUiState();
   }, [resetPluginUiState]);
 
-  const onSwitchEnvironmentResetUi = useCallback((): void => {
-    forgetPlace();
+  const onSwitchEnvironmentResetUi = useCallback((before: string, next: string): void => {
+    goOnFor(before, next);
     setSettingsOpen(false);
     setConfirmDeleteId(null);
     setPreservedWorktreeConfirm(null);

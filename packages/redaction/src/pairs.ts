@@ -57,8 +57,11 @@ function isGiven(text: string, nameStart: number, end: number): boolean {
 }
 
 const SEND_RE = /send(?:line)?(?:\s{1,20}(?:--\s{1,20})?|\(\s{0,20})('\\''|\\*["'])/g;
-/** A text with the question for a password, closed, and nothing but signs up to the answer. */
-const QUESTION_END_RE = /(?:assword|assphrase|asscode)[^"'\n]{0,60}["'](?:[\s;{}()]|\\[nrt]?){0,60}(?:\w{1,40}\.)?$/i;
+/**
+ * A text with the question for a password, closed, and nothing but signs up to the answer. After `"(assword:|\\$ )"` a
+ * shell may be what is answered.
+ */
+const QUESTION_END_RE = /(?:assword|assphrase|asscode)[^"'\n|$#>]{0,60}["'](?:[\s;{}()]|\\[nrt]?){0,60}(?:\w{1,40}\.)?$/i;
 const QUESTION_CHARS = 200;
 
 /** Finds passwords that a program types in when it is asked for them: `expect "password:"; send "...\r"`. */

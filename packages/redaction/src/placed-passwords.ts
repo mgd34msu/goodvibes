@@ -101,7 +101,8 @@ function namedValues(words: readonly string[], from: number): PlacedPassword[] {
   for (let at = from; at + 1 < words.length; at += 1) {
     // `//registry.example/:_authToken`, `Db:Password`, `profile.x.aws_secret_access_key`
     const written = /^(?:[\w.@:/-]*[.:/])?(\w[\w-]{0,80})$/.exec(words[at]!)?.[1];
-    if (written === undefined) continue;
+    // `git config alias.token '!./run.sh'` says what runs later
+    if (written === undefined || /^alias\./i.test(words[at]!)) continue;
     const name = /^(?:pass|requirepass|masterauth)$/i.test(written) ? 'password' : written;
     const strength = nameStrength(name);
     const value = words[at + 1]!;

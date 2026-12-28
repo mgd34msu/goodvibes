@@ -446,7 +446,7 @@ export function collectShellSpansInLines(text: string, outSpans: RedactionSpan[]
   }
   const found = new Set(outSpans.map(({ start }) => start));
   for (const { index } of text.matchAll(ESCAPED_START_RE)) {
-    if (!/[\w-][= ]$|[\s"']-[a-zA-Z]$|\w:$/.test(text.slice(Math.max(0, index - 3), index)) ||!NAMES_PASSWORD_RE.test(text.slice(Math.max(0, index - 80), index))) continue;
+    if (!/[\w-][= ]$|[\s"']-[a-zA-Z]$|\w:$/.test(text.slice(Math.max(0, index - 3), index)) || !NAMES_PASSWORD_RE.test(text.slice(Math.max(0, index - 80), index))) continue;
     found.add(index);
     places.push(index);
   }

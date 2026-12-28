@@ -37,6 +37,7 @@ function makeFakeClient(
   const state = initialState;
   const fake = {
     getState: () => state,
+    openDrivers: async () => {},
     getActiveRoute: () => ({ kind: 'loopback', url: 'ws://127.0.0.1:4878/ws' }),
     subscribe: () => () => {},
     subscribeState: () => () => {},

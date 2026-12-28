@@ -10,13 +10,22 @@ import {
 } from '@goodvibes/driver-core';
 import { endedCommand, endedHelper, type EndedWork } from './ended-work.ts';
 import { list, record, words, type Fields } from './fields.ts';
-import { ENDED_WITH_CODEX, leftCommandResult } from './tool-display.ts';
+import { ENDED_WITH_CODEX, leftCommandResult, STOPPED_WITH_REPLY, stoppedCommandResult } from './tool-display.ts';
 
 interface RunningCommand {
   readonly threadId: string;
   readonly turnId: unknown;
+  /** The turn of the conversation itself it goes back to: for one of a helper the turn the helper is at work for. */
+  readonly forTurn: unknown;
   readonly processId: unknown;
   readonly label: string;
+}
+
+/** What a helper thread is at work on. */
+interface HelperTurn {
+  readonly turnId: unknown;
+  /** The turn of the conversation itself it began in. */
+  readonly forTurn: unknown;
 }
 
 /** A command of the conversation itself whose turn is over. */
@@ -39,6 +48,9 @@ export interface CodexRunningWorkInput {
   readonly cwd: string;
   /** Asks Codex for the terminals of a thread, one page at a time. */
   readonly listTerminals: (params: Fields) => Promise<unknown>;
+  /** Asks Codex to end the turn of a helper, or one command. */
+  readonly interrupt: (params: Fields) => Promise<unknown>;
+  readonly endTerminal: (params: Fields) => Promise<unknown>;
   readonly onChange: () => void;
   /** Told when something ended that Codex does not go on for by itself. */
   readonly onEnded: (ended: EndedWork) => void;
@@ -46,6 +58,8 @@ export interface CodexRunningWorkInput {
   readonly onLateResult: (result: DriverCallResult) => void;
   /** Whether Codex is in a turn, in which it sees for itself what its helpers do. */
   readonly isReplying: () => boolean;
+  /** Whether the user stops the reply, after which `endStartedIn` is called. */
+  readonly isStopping: () => boolean;
   /** Whether Codex is being ended, and with it all it runs. */
   readonly isEnding: () => boolean;
   readonly onShellCommand?: DriverSessionOptions['onShellCommand'];
@@ -66,10 +80,12 @@ export class CodexRunningWork {
   private readonly left = new Map<string, LeftCommand>();
   /** The newest turn of the conversation itself. */
   private turnId: unknown;
-  /** The helper threads that are at work, with the turn they began in. */
-  private readonly busyHelpers = new Map<string, unknown>();
+  /** The helper threads that are at work. */
+  private readonly busyHelpers = new Map<string, HelperTurn>();
   /** Turns that were stopped or failed. Nothing they left is reported. */
   private readonly unwantedTurns = new Set<unknown>();
+  /** Commands that are ended together with their reply, by item id. */
+  private readonly stopped = new Set<string>();
   private readonly helpers = new Map<string, Helper>();
   private readonly shell: ShellCommands;
 
@@ -103,10 +119,38 @@ export class CodexRunningWork {
     this.change(() => {
       this.commands.clear();
       this.left.clear();
+      this.stopped.clear();
       this.busyHelpers.clear();
     });
     this.shell.endAll();
     for (const { callId } of open) this.input.onLateResult({ callId, ...ENDED_WITH_CODEX });
+  }
+
+  /**
+   * Ends what a stopped reply has started, also through its helpers: Codex itself goes on with all of it. What earlier
+   * replies left running goes on. `turnIds`: the turns of the conversation the reply had.
+   */
+  async endStartedIn(turnIds: ReadonlySet<unknown>): Promise<void> {
+    for (const id of turnIds) this.unwantedTurns.add(id);
+    const { interrupt, endTerminal } = this.input;
+    // First the helpers, which would begin further commands and helpers.
+    const asked = new Set<unknown>();
+    const helpersAtWork = () => [...this.busyHelpers].filter(([, { forTurn, turnId }]) => turnIds.has(forTurn) && !asked.has(turnId));
+    for (let helpers = helpersAtWork(); helpers.length > 0; helpers = helpersAtWork()) {
+      await Promise.all(helpers.map(([threadId, { turnId }]) => {
+        asked.add(turnId);
+        return interrupt({ threadId, turnId }).catch(() => {});
+      }));
+    }
+    const isOfReply = ({ forTurn }: RunningCommand): boolean => turnIds.has(forTurn);
+    const commands = [...this.commands].filter(([, command]) => isOfReply(command));
+    await Promise.all(commands.map(([id, { threadId, processId }]) => {
+      this.stopped.add(id);
+      return endTerminal({ threadId, processId }).catch(() => {});
+    }));
+    // One that could not be ended says that it still runs.
+    await Promise.all([...new Set(commands.map(([, { threadId }]) => threadId))].map((threadId) => (
+      this.forgetExited(threadId, (command) => command.threadId === threadId && isOfReply(command), true))));
   }
 
   /** Takes a notice of Codex about the thread `inThread`. */
@@ -123,6 +167,7 @@ export class CodexRunningWork {
           this.commands.set(String(item['id']), {
             threadId: inThread,
             turnId: params['turnId'],
+            forTurn: isHelper ? this.turnOfHelper(inThread) : params['turnId'],
             processId: item['processId'],
             label: commandLabel(item['command']),
           });
@@ -132,7 +177,7 @@ export class CodexRunningWork {
           if (item) ended = this.noteItemEnd(item, inThread, isHelper);
           return;
         case 'turn/started':
-          if (isHelper) this.busyHelpers.set(inThread, this.turnId);
+          if (isHelper) this.busyHelpers.set(inThread, { turnId: record(params['turn'])?.['id'], forTurn: this.turnOfParent(inThread) });
           else this.turnId = record(params['turn'])?.['id'];
           return;
         case 'turn/completed':
@@ -172,17 +217,31 @@ export class CodexRunningWork {
       this.shell.end(id, item['status'] === 'completed');
     }
     const left = this.left.get(id);
+    const isStopped = this.stopped.delete(id) && item['exitCode'] !== 0;
     if (left) {
       const { cwd, isEnding, onLateResult } = this.input;
       this.left.delete(id);
-      onLateResult({ callId: id, ...leftCommandResult(item, cwd, isEnding()) });
-      return left.isUnwanted ? undefined : endedCommand(item);
+      onLateResult({ callId: id, ...(isStopped ? stoppedCommandResult(item, cwd) : leftCommandResult(item, cwd, isEnding())) });
+      return left.isUnwanted || isStopped ? undefined : endedCommand(item);
     }
     if (isHelper && item['type'] === 'agentMessage') this.learn(inThread, { said: words(item['text']) });
-    if (!isHelper && item['type'] === 'collabAgentToolCall' && item['tool'] === 'spawnAgent') {
-      for (const helper of list(item['receiverThreadIds'])) if (typeof helper === 'string') this.learn(helper, { callId: id });
+    if (item['type'] === 'collabAgentToolCall' && item['tool'] === 'spawnAgent') {
+      for (const helper of list(item['receiverThreadIds'])) {
+        if (typeof helper === 'string') this.learn(helper, isHelper ? { parentId: inThread } : { callId: id });
+      }
     }
     return undefined;
+  }
+
+  /** The turn of the conversation itself a helper is at work for. */
+  private turnOfHelper(threadId: string): unknown {
+    return this.busyHelpers.get(threadId)?.forTurn ?? this.turnId;
+  }
+
+  /** The same for one that begins now: a helper of another helper works for the turn of that one. */
+  private turnOfParent(threadId: string): unknown {
+    const parentId = this.helpers.get(threadId)?.parentId;
+    return parentId === undefined ? this.turnId : this.turnOfHelper(parentId);
   }
 
   private noteHelper(thread: Fields | undefined): void {
@@ -198,7 +257,7 @@ export class CodexRunningWork {
 
   /** What there is to tell when a helper of the conversation itself ends; one of a helper reports to that helper. */
   private noteHelperEnd(threadId: string, turn: Fields | undefined): EndedWork | undefined {
-    const isUnwanted = this.unwantedTurns.has(this.busyHelpers.get(threadId));
+    const isUnwanted = this.unwantedTurns.has(this.busyHelpers.get(threadId)?.forTurn);
     const wasBusy = this.busyHelpers.delete(threadId);
     const { name, parentId, callId, said } = this.helpers.get(threadId) ?? {};
     if (!wasBusy || isUnwanted || (parentId !== undefined && this.helpers.has(parentId)) || this.input.isReplying()) return undefined;
@@ -215,7 +274,7 @@ export class CodexRunningWork {
       this.shell.leave(id);
       if (!isHelper) this.left.set(id, { turnId, isUnwanted });
     }
-    if (left.length > 0) void this.forgetExited(threadId, isOfTurn, isUnwanted);
+    if (left.length > 0 && (isHelper || !isUnwanted || !this.input.isStopping())) void this.forgetExited(threadId, isOfTurn, isUnwanted);
   }
 
   /** Codex does not always report the end of a command, so it is asked which terminals are left. */
@@ -240,6 +299,7 @@ export class CodexRunningWork {
     // The row of a stopped reply says already that its commands were stopped, and one that finished says that they still run.
     for (const [callId, command] of ofReply) {
       if (isUnwanted && !isGone(command)) this.input.onLateResult({ callId, ...LEFT_RUNNING });
+      if (isUnwanted && isGone(command) && this.stopped.has(callId)) this.input.onLateResult({ callId, ...STOPPED_WITH_REPLY });
       if (!isUnwanted && isGone(command)) this.input.onLateResult({ callId, status: 'done', detail: 'Ended. Codex did not say how.' });
     }
   }

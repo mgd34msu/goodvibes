@@ -28,6 +28,7 @@ import {
   SteerNotSentError,
   resolveSafeProbeCwd,
   ProgramNotInstalledError,
+  programToStart,
   readTaskList,
   sanitizeMcpServers,
   showTaskList,
@@ -341,6 +342,10 @@ export class OpenCodeAgentDriver implements AgentDriver {
     return hasGoneOn(resolve(openCodeDirs(this.env).data, this.env['OPENCODE_DB'] || 'opencode.db'), left.sessionId, known);
   }
 
+  private program(): string {
+    return programToStart('opencode', 'opencode', { ...this.options, isStandIn: Boolean(this.options.spawnContainedImpl) });
+  }
+
   /** A server for requests that belong to no conversation: the user's own where there is one. */
   private async openServer(signal: AbortSignal | undefined): Promise<RunningOpenCode> {
     signal?.throwIfAborted();
@@ -370,7 +375,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       } else if (this.options.baseUrl) {
         baseClean = assertLoopbackBaseUrl(this.options.baseUrl);
       } else {
-        const bin = this.options.binaryPath ?? resolveHarnessBinary('opencode', { env: this.options.env }) ?? 'opencode';
+        const bin = this.program();
         const port = await allocateLoopbackPort();
         baseClean = `http://127.0.0.1:${port}`;
         password = this.ownPassword();
@@ -474,7 +479,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
     const v2Rules = (): readonly OpenCodeV2Rule[] => inGiven?.v2Rules() ?? openCodeV2Rules(permPolicy);
     try {
       if (!baseUrl) {
-        const bin = this.options.binaryPath ?? resolveHarnessBinary('opencode', { env: this.options.env }) ?? 'opencode';
+        const bin = this.program();
         const port = await allocateLoopbackPort();
         baseUrl = `http://127.0.0.1:${port}`;
         const partyEnv = buildNonOwnerPartyEnv(effectiveParty, {});

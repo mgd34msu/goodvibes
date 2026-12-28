@@ -10,6 +10,7 @@ import {
   isStopping,
   keptOfDeleted,
   PluginRows,
+  replyToStop,
   stopWaitingLabel,
   suggestedNextMessage,
   waitingLine,
@@ -1357,7 +1358,7 @@ export function shownWaiting(s: TuiSessionState): WaitingLine | undefined {
 
 /** Stops the running reply or, between two replies, what the program goes on with. */
 export function stopActiveSession(s: TuiSessionState, setTransientStatus: (msg: string) => void): void {
-  void s.client.call('turn.cancel', { sessionId: s.activeSessionId }).catch((err: unknown) => {
+  void s.client.call('turn.cancel', replyToStop(s.activeSessionId, getActiveSession(s).activeTurnId)).catch((err: unknown) => {
     setTransientStatus(sanitizeDisplayText(whyNotDone('The reply could not be stopped', err)));
   });
   // Another program can take some seconds, which the line above the composer shows.

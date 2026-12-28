@@ -6,6 +6,7 @@ import {
   isUnknownMethod,
   limitedLine,
   nameOfProgram,
+  replyToStop,
   scopeText,
   SECRET_WANTED,
   secretEndText,
@@ -2163,7 +2164,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const cur = st.sessions.find((s) => s.id === state.activeSessionId);
       // A reply goes on when its chat is closed
       if (!closing.hasBegun && (cur?.status === 'running' || cur?.status === 'waiting_approval' || cur?.activeTurnId)) {
-        void activeClient.call('turn.cancel', { sessionId: state.activeSessionId }).catch((err: unknown) => {
+        void activeClient.call('turn.cancel', replyToStop(state.activeSessionId, cur?.activeTurnId)).catch((err: unknown) => {
           writeInlineErr(`\n${failedLine('The reply could not be stopped', err)}`);
           safePrompt();
         });

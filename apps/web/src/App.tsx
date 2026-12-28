@@ -1,5 +1,5 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { chooseReasoningEffort, deleteChatText, isRefused, newIdempotencyKey, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { chooseReasoningEffort, deleteChatText, isRefused, newIdempotencyKey, replyToStop, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningChoice, SessionRecord } from '@goodvibes/contracts';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
 import { NOTHING_SHOWN, PLUGIN_QUESTION_IS_OVER } from '@goodvibes/contracts/plugin-screen';
@@ -1221,7 +1221,7 @@ export function App() {
         if (e.repeat || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || isInputMethodKey({ nativeEvent: e })) return;
         const isAnswering = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
         if (destination === 'chat' && isAnswering && activeSessionId) {
-          void callWithStepUp('turn.cancel', { sessionId: activeSessionId }).catch((err) => {
+          void callWithStepUp('turn.cancel', replyToStop(activeSessionId, activeSession?.activeTurnId)).catch((err) => {
             if (!isStepUpCancelledError(err)) notify(errMsg(err), 'error');
           });
         }
@@ -1229,7 +1229,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, openSettingsTab, paletteOpen, pluginQuestion, preservedWorktreeConfirm, settingsOpen, shareLink, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
+  }, [accountMenuOpen, activeSession?.activeTurnId, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, openSettingsTab, paletteOpen, pluginQuestion, preservedWorktreeConfirm, settingsOpen, shareLink, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
 
   const paletteContext: AppPaletteContext = useMemo(() => ({
     rights,

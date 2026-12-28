@@ -29,6 +29,7 @@ import {
   isStopping,
   newIdempotencyKey,
   NotReachedError,
+  replyToStop,
   secretPromptIn,
   suggestedNextMessage,
   whyNotDone,
@@ -396,7 +397,7 @@ export function ChatView(props: {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
   };
   const stopSession = (): void => {
-    void callWithStepUp('turn.cancel', { sessionId: activeSessionId }).catch(notifyRpcErr);
+    if (activeSessionId) void callWithStepUp('turn.cancel', replyToStop(activeSessionId, activeSession?.activeTurnId)).catch(notifyRpcErr);
   };
   const [compareOpen, setCompareOpen] = usePlaceState('chat.compare', false);
   const [lastFailureBySession, setLastFailureBySession] = useState<Record<string, string>>(loadPersistedTurnFailures);

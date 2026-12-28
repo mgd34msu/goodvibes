@@ -1095,13 +1095,13 @@ export class StandInFolders {
     }
   }
 
-  /** Where the folder lies on another disk, the helper copies a file that replaces one. Takes away what a crash left of it. */
+  /** Where the folder lies on another disk, the helper copies what the command moves out of it. Takes away what a crash left of it. */
   private removePart(folder: StandInFolder): void {
     const note = `${folder.path}.part`;
     try {
       const part = readFileSync(note, 'utf8');
       if (/^\..*\.from-command$/.test(basename(part)) && lstatOrNull(part)) {
-        withRealFolder(dirname(part), (real) => rmSync(join(real, basename(part)), { force: true }));
+        withRealFolder(dirname(part), (real) => removeAllSync(join(real, basename(part))));
       }
       unlinkSync(note);
     } catch {

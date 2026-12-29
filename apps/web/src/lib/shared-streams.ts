@@ -16,10 +16,13 @@ interface SharedStream {
 
 const GONE = 410;
 
-/** Undefined where the browser has no shared workers, or can't load this one. */
+/**
+ * Undefined where the browser has no shared workers, or can't load this one. Those of the desktop app say `null` where they
+ * are asked which page they belong to, so the service doesn't answer them.
+ */
 function portAtWorker(ask: EventsAsk): Promise<HubPort | undefined> {
   return new Promise((resolve) => {
-    if (typeof SharedWorker === 'undefined') {
+    if (typeof SharedWorker === 'undefined' || !location.protocol.startsWith('http')) {
       resolve(undefined);
       return;
     }

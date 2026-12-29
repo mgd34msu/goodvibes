@@ -104,8 +104,9 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
       try {
         expect(conn.embeddedDaemon).not.toBeNull();
         expect(conn.ephemeralStandaloneDir).not.toBeNull();
-        expect(conn.embeddedDaemon!.dataDir).toBe(conn.ephemeralStandaloneDir!);
-        expect(conn.embeddedDaemon!.dataDir).not.toBe(dataDir);
+        const sshDataDir = conn.embeddedDaemon!.dataDir;
+        expect(sshDataDir).toBe(join(conn.ephemeralStandaloneDir!, 'data'));
+        expect(sshDataDir).not.toBe(dataDir);
 
         // Policy settings & rules MUST be preserved read-only
         expect(conn.embeddedDaemon!.sink.getSetting('permissions.mode', '')).toBe('plan');
@@ -113,8 +114,8 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
         // Local opt-in modules MUST NOT be seeded into the isolated --ssh DB
         expect(conn.embeddedDaemon!.sink.getSetting<string[]>('modules.enabled', [])).toEqual([]);
         // mcp-servers.json and ecosystem/ MUST NOT be copied into the ephemeral SSH dir
-        expect(existsSync(join(conn.ephemeralStandaloneDir!, 'mcp-servers.json'))).toBe(false);
-        expect(existsSync(join(conn.ephemeralStandaloneDir!, 'ecosystem'))).toBe(false);
+        expect(existsSync(join(sshDataDir, 'mcp-servers.json'))).toBe(false);
+        expect(existsSync(join(sshDataDir, 'ecosystem'))).toBe(false);
         // Persisted local stdio MCP server MUST NOT have been spawned
         expect(existsSync(markerFile)).toBe(false);
         expect(existsSync(pluginMarkerFile)).toBe(false);

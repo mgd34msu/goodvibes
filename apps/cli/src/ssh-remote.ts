@@ -24,7 +24,7 @@ import {
   type ToolRunOutput,
   type WriteInput,
 } from '@goodvibes/tools-core';
-import { firstChars, lastChars, unrefTimer } from '@goodvibes/contracts';
+import { lastChars, unrefTimer } from '@goodvibes/contracts';
 import { createRemoteChanger, PYTHON_SSH_CHANGES, readyChange, type ChangeMethod } from './ssh-changes.ts';
 import { createRemoteReader, keepFile, placeThere, PYTHON_SSH_FILES, type JudgedCall, type PlaceThere } from './ssh-files.ts';
 import {
@@ -335,6 +335,23 @@ export function buildSshSpawnArgv(target: ParsedSshTarget, connectTimeoutSec = 1
   ];
 }
 
+/** The end of what ssh wrote, where the reason stands, without the frames it draws around a warning. */
+function reasonOf(said: string): string {
+  const reason = said.split('\n').map((line) => line.trim()).filter((line) => line && !line.startsWith('@')).join(' ');
+  return reason.length > 400 ? `…${lastChars(reason, 400)}` : reason;
+}
+
+/** Why there is no connection, from what ssh wrote. It has no other sign for this. */
+function whyNoConnection({ destination, port }: ParsedSshTarget, said: string): string {
+  const inTerminal = `\`ssh ${port === undefined ? '' : `-p ${port} `}${destination}\``;
+  if (/^@ +WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!/m.test(said)) {
+    return `${destination} shows another key than the one this computer knows. ${inTerminal} says which one, and where the old one is kept.`;
+  }
+  const reason = reasonOf(said);
+  if (reason === 'Host key verification failed.') return `This computer doesn't know the key of ${destination} yet. ${inTerminal} shows it and asks whether you trust it.`;
+  return `There is no connection to ${destination}${reason ? `: ${reason}` : '.'}`;
+}
+
 export type SshLocalAuthorizer = (
   tool: string,
   params: Record<string, unknown>,
@@ -469,9 +486,9 @@ export class SshToolShimClient {
       if (runId !== undefined && pid !== undefined) line.run = { runId, pid };
     } catch (err) {
       await this.leave(line);
-      const suffix = this.stderrTail.trim() ? ` (${firstChars(this.stderrTail.trim(), 300)})` : '';
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new Error(`${msg}${suffix}`);
+      if (err instanceof LostLineError) throw new Error(whyNoConnection(this.target, this.stderrTail));
+      const reason = reasonOf(this.stderrTail);
+      throw new Error(`${err instanceof Error ? err.message : String(err)}${reason ? ` (${reason})` : ''}`);
     }
     this.hasConnected = true;
     for (const run of this.left.splice(0)) void this.endRun(run).catch(() => {});
@@ -552,8 +569,8 @@ export class SshToolShimClient {
       }
     } catch { /* stream closed */ } finally {
       try { reader.releaseLock(); } catch { /* ignore */ }
-      const lastWords = firstChars(this.stderrTail.trim(), 240);
-      const detail = `SSH transport to "${this.target.destination}" disconnected${lastWords ? `: ${lastWords}` : ''}`;
+      const reason = reasonOf(this.stderrTail);
+      const detail = `The connection to ${this.target.destination} was lost${reason ? `: ${reason}` : '.'}`;
       if (this.line === line) this.line = undefined;
       const calls = [...this.pending].filter(([, call]) => call.line === line);
       const commands = calls.filter(([, call]) => call.isCommand);

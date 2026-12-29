@@ -16,6 +16,8 @@ import {
   programInList,
   StoppedWaitingError,
   unchangeableReason,
+  whyNotDone,
+  whyNotLoaded,
   type ChangeableContract,
   type ClientRuntimeState,
   type ContractAttemptState,
@@ -46,6 +48,8 @@ export interface ContractChangeScreen {
   list: Extract<ActiveWorkspaceModal, { kind: 'inspector' }>;
   readonly contractId: string;
   contract?: ChangeableContract | undefined;
+  /** Why it isn't there, once that is known. */
+  problem?: string | undefined;
   tasks: readonly ContractTask[];
   attempts: readonly ContractAttemptState[];
   /** What the attempts used, by session, and the state they were in when that was asked for. */
@@ -137,7 +141,7 @@ function rowsOf(screen: ContractChangeScreen, programs: Programs): PageRow[] {
 
 /** What is drawn; everything that can change on the screen is in it. */
 export function contractChangeOnScreen({ client }: Pick<TuiSessionState, 'client'>, screen: ContractChangeScreen): PagesOnScreen {
-  const { contract, editor } = screen;
+  const { contract, editor, problem } = screen;
   const reason = contract && unchangeableReason(contract);
   return {
     view: {
@@ -148,7 +152,7 @@ export function contractChangeOnScreen({ client }: Pick<TuiSessionState, 'client
             { text: `Status: ${contract.status}, ${contractRounds(contract)}.`, isWarning: !reason && contract.fixRounds >= contract.maxFixRounds },
             { text: reason ?? 'Attempts that passed are judged again by criteria that are new or reworded.' },
           ]
-        : [{ text: 'Loading…' }],
+        : [problem === undefined ? { text: 'Loading…' } : { text: whyNotDone('The contract could not be loaded', problem), isWarning: true }],
       rows: rowsOf(screen, client.getState().drivers),
       keys: contract && !reason ? [['ctrl+d', 'drop or keep']] : undefined,
     },
@@ -268,6 +272,7 @@ function load(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
         const { drivers } = tui.client.getState();
         const selected = rowsOf(screen, drivers)[screen.selectedIndex]?.id;
         screen.contract = read.contract;
+        screen.problem = undefined;
         screen.tasks = read.tasks;
         screen.attempts = attempts;
         showFreshCriteria(screen);
@@ -292,7 +297,8 @@ function load(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
       opened.say(failure(err));
       return;
     }
-    screen.statusNotice = failure(err);
+    if (screen.contract) screen.statusNotice = failure(err);
+    else screen.problem = whyNotLoaded(err);
     if (isShown()) actions.renderNow();
   });
 }

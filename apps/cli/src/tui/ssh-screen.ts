@@ -156,7 +156,10 @@ class SshScreen extends PagesScreen<SshPage> {
         this.attempt(async () => {
           try {
             const run = await startSshCommand(this.client, host.id, text);
-            if (this.isOn('host', host.id)) this.openRun(run);
+            if (!this.isOn('host', host.id)) return;
+            // The next command is being typed already
+            if (this.screen.editor) this.say(doneNotice('It was started. It stands under Commands, below the hosts.'));
+            else this.openRun(run);
           } catch (err) {
             if (this.isOn('host', host.id) && !this.screen.editor) this.runOn(host, text);
             throw err;

@@ -497,8 +497,8 @@ const ABOUT_BRANCHES = 'push | fetch | pull | branch | switch | checkout | statu
  * To these, a commit can be named as `@{upstream}` or `@{push}`, and Git looks up which one that is. Besides hooks, they start no
  * program of the command, which would find the second folder in its variables.
  */
-const TAKE_COMMITS = 'reset | restore | commit | merge-base | cherry-pick | revert | format-patch | tag | describe | shortlog | range-diff | show-branch | ls-tree | read-tree '
-  + '| diff-tree | diff-index | cat-file | blame | annotate | grep | archive | name-rev | update-ref | bundle | notes | whatchanged';
+const TAKE_COMMITS = 'reset | restore | commit | merge-base | merge-tree | cherry-pick | revert | format-patch | tag | describe | shortlog | range-diff | show-branch | ls-tree '
+  + '| read-tree | commit-tree | verify-commit | diff-tree | diff-index | cat-file | blame | annotate | grep | archive | name-rev | update-ref | bundle | notes | whatchanged';
 const NAMES_UPSTREAM = "*'@{'[uUpP]*";
 
 /** Runs the real one as it was called. With Landlock alone it may have to be started by the library of `git-steps.ts`. */

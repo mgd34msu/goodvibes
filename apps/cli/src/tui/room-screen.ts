@@ -172,10 +172,10 @@ class RoomScreen extends PagesScreen<Page> {
   }
 
   private change(room: OpenRoom, doing: string, act: () => Promise<string>): void {
+    const back = this.page.at === 'room' ? undefined : this.backFromHere();
     this.work(doing, async () => {
       const said = await act();
-      const { page } = this;
-      if (!this.isOver() && (page.at === 'add' || page.at === 'agent') && page.room === room) this.back();
+      back?.();
       void this.load(room);
       return said;
     });

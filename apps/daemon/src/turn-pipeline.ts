@@ -591,7 +591,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           driverId: effectiveDelegateDriver,
           ...(req.model ? { model: req.model } : {}),
           source: 'delegate',
-        });
+        }, req.signal);
         const child = engine.createSession({
           projectId,
           ...(req.parentSessionId ? { parentSessionId: req.parentSessionId, agent: true } : {}),

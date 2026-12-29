@@ -119,7 +119,7 @@ class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, Connec
   }
 
   /** The line that is typed in stays open until the service has taken it. */
-  save(input: ConnectionInput): void {
+  save(input: ConnectionInput, close = this.closeOnceTaken()): void {
     const { screen } = this;
     if (screen.isSaving) {
       this.say(stillDoing());
@@ -131,8 +131,9 @@ class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, Connec
         const connection = await saveConnection(this.call, input);
         this.endTest();
         screen.connection = connection;
-        screen.editor = undefined;
+        close();
         if (screen.path.at(-1)?.page.at === 'new') {
+          screen.editor = undefined;
           screen.path.splice(0, screen.path.length, { page: { at: 'connection' }, selectedIndex: 0 });
           screen.selectedIndex = 0;
         }
@@ -145,11 +146,12 @@ class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, Connec
 
   /** What was changed elsewhere since the page was opened stays. */
   change(change: Partial<ConnectionInput>): void {
+    const close = this.closeOnceTaken();
     this.attempt(async () => {
       const now = await this.readNow();
       if (!now || this.isOver()) return;
       const { id, name, address, format, models } = now;
-      this.save({ id, name, address, models, ...(change.address === undefined ? { format } : {}), ...change });
+      this.save({ id, name, address, models, ...(change.address === undefined ? { format } : {}), ...change }, close);
     });
   }
 
@@ -369,7 +371,7 @@ export async function refreshConnections(tui: TuiSessionState, actions: Actions 
   const { hostGen } = tui;
   const ticket = ++tui.modelCatalogLoadSeq;
   from.loadTicket = ticket;
-  const providers = await actions.loadProvidersForModal();
+  const providers = await actions.loadProvidersForModal(from);
   if (tui.closed || tui.hostGen !== hostGen || from.loadTicket !== ticket) return;
   const selected = filterProviderModalEntries(from.providers, from.query, from.filter)[from.selectedIndex]?.id;
   from.providers = providers;

@@ -662,7 +662,8 @@ export function handleProvidersModalKey(
             await loadModelsOf(tui, actions, wm, targetProv, `Saved the key for ${targetProv.displayName}`, note);
           })
           .catch((err) => {
-            if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
+            // The list may be behind the page of one of its providers meanwhile.
+            if (!tui.closed && tui.hostGen === hostGen && wm.loadTicket === ticket) {
               wm.refreshing = false;
               wm.statusNotice = failure(err, 'The key could not be saved');
               actions.renderNow();
@@ -718,7 +719,7 @@ export function handleProvidersModalKey(
           codeOrUrl: rawCode,
         })
           .then(async (res) => {
-            if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+            if (tui.closed || tui.hostGen !== hostGen) return;
             // Guard against stale OAuth callbacks hijacking another active OAuth flow or switching
             // out of `set-key` mode (which would leak subsequent API key keystrokes into `wm.query`!).
             const stillSameOAuthFlow = wm.mode === 'oauth-pending' && wm.oauthInfo?.flowId === flowId;
@@ -748,8 +749,8 @@ export function handleProvidersModalKey(
             }
             const ticket = ++tui.modelCatalogLoadSeq;
             wm.loadTicket = ticket;
-            const updated = await actions.loadProvidersForModal();
-            if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
+            const updated = await actions.loadProvidersForModal(wm);
+            if (tui.closed || tui.hostGen !== hostGen || wm.loadTicket !== ticket) return;
             const prevFocused = filterProviderModalEntries(wm.providers, wm.query, wm.filter)[wm.selectedIndex]?.id;
             wm.providers = updated;
             wm.refreshing = false;
@@ -827,9 +828,9 @@ export function handleProvidersModalKey(
     if (focused.subscriptionProvider) {
       void tui.client.call<{ inEnvironment?: string } | null>('auth.subscription.logout', { provider: focused.subscriptionProvider })
         .then(async (res) => {
-          if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
-          const updated = await actions.loadProvidersForModal();
-          if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
+          if (tui.closed || tui.hostGen !== hostGen || wm.loadTicket !== ticket) return;
+          const updated = await actions.loadProvidersForModal(wm);
+          if (tui.closed || tui.hostGen !== hostGen || wm.loadTicket !== ticket) return;
           const currentFocusedId = filterProviderModalEntries(wm.providers, wm.query, wm.filter)[wm.selectedIndex]?.id;
           wm.providers = updated;
           reconcileProviderSelection(wm, currentFocusedId ?? targetId);
@@ -840,7 +841,7 @@ export function handleProvidersModalKey(
           actions.renderNow();
         })
         .catch((err) => {
-          if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
+          if (!tui.closed && tui.hostGen === hostGen && wm.loadTicket === ticket) {
             wm.refreshing = false;
             wm.statusNotice = failure(err, 'You could not be signed out');
             actions.renderNow();
@@ -862,9 +863,9 @@ export function handleProvidersModalKey(
         }),
       )
         .then(async (results) => {
-          if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
-          const updated = await actions.loadProvidersForModal();
-          if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
+          if (tui.closed || tui.hostGen !== hostGen || wm.loadTicket !== ticket) return;
+          const updated = await actions.loadProvidersForModal(wm);
+          if (tui.closed || tui.hostGen !== hostGen || wm.loadTicket !== ticket) return;
           const currentFocusedId = filterProviderModalEntries(wm.providers, wm.query, wm.filter)[wm.selectedIndex]?.id;
           wm.providers = updated;
           reconcileProviderSelection(wm, currentFocusedId ?? targetId);
@@ -877,7 +878,7 @@ export function handleProvidersModalKey(
           actions.renderNow();
         })
         .catch((err) => {
-          if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
+          if (!tui.closed && tui.hostGen === hostGen && wm.loadTicket === ticket) {
             wm.refreshing = false;
             wm.statusNotice = failure(err, 'The key could not be removed');
             actions.renderNow();
@@ -919,9 +920,9 @@ export function handleProvidersModalKey(
       ...(provider ? { providerId: provider.id } : {}),
     })
       .then(async (answer) => {
-        if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
-        const updated = await actions.loadProvidersForModal();
-        if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
+        if (tui.closed || tui.hostGen !== hostGen || wm.loadTicket !== ticket) return;
+        const updated = await actions.loadProvidersForModal(wm);
+        if (!tui.closed && tui.hostGen === hostGen && wm.loadTicket === ticket) {
           const currentFocusedId = filterProviderModalEntries(wm.providers, wm.query, wm.filter)[wm.selectedIndex]?.id;
           wm.providers = updated;
           reconcileProviderSelection(wm, currentFocusedId ?? focusedId);
@@ -937,7 +938,7 @@ export function handleProvidersModalKey(
         }
       })
       .catch((err: unknown) => {
-        if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
+        if (!tui.closed && tui.hostGen === hostGen && wm.loadTicket === ticket) {
           wm.refreshing = false;
           wm.statusNotice = failure(whyNotLoaded(err), 'The models could not be loaded');
           actions.renderNow();

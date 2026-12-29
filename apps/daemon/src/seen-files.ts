@@ -108,7 +108,8 @@ export function keepWholeFile(dataDir: string, sessionId: string, path: string, 
 /** Where the conversation has the content, unless it is gone. */
 export function seenFilePath(dataDir: string, sessionId: string, hash: string): string | undefined {
   const own = ownPath(dataDir, sessionId, hash);
-  return isThere(own) ? own : undefined;
+  // One that is left empty was the conversation's too, and another conversation can have brought the content back.
+  return statSync(own, { throwIfNoEntry: false }) && linked(join(contentsDir(dataDir), hash), own) ? own : undefined;
 }
 
 /** The same for a file that another session has, for example the one it was started from. It then holds it too. */
@@ -129,8 +130,8 @@ export function letGoOfFile(dataDir: string, sessionId: string, hash: string): v
 /** The content in Base64, unless it is gone. */
 export function readSeenFile(dataDir: string, sessionId: string, hash: string): string | undefined {
   try {
-    const content = readFileSync(ownPath(dataDir, sessionId, hash)).toString('base64');
-    return content === '' && hash !== NOTHING ? undefined : content;
+    const path = seenFilePath(dataDir, sessionId, hash);
+    return path === undefined ? undefined : readFileSync(path).toString('base64');
   } catch {
     return undefined;
   }

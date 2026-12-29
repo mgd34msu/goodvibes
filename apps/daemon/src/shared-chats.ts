@@ -469,10 +469,10 @@ export class SharedChats implements ChatSharer {
     const machines = this.port.machines();
     if (!machines || !channelManager) return;
     for (const nodeId of [...this.begun().keys()]) {
-      const isBackAsBefore = this.wentBack.get(nodeId);
-      if (isBackAsBefore === 'answering' || (machines.canReach(nodeId) && !isBackAsBefore)) continue;
       for (const { channelId, place } of this.chatsHere()) {
-        // As it is now: another round may have told this chat while a text to the one before was on its way.
+        // As it is now: while a text to the chat before was on its way, that machine may have come back, or another round may have told this chat.
+        const isBackAsBefore = this.wentBack.get(nodeId);
+        if (isBackAsBefore === 'answering' || (machines.canReach(nodeId) && !isBackAsBefore)) break;
         const replies = (this.begun().get(nodeId) ?? []).filter((reply) => reply.place === place && !reply.isTold);
         if (replies.length === 0 || !machines.isFirst(place)) continue;
         const ids = new Set(replies.map(({ id }) => id));

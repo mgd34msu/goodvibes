@@ -215,7 +215,7 @@ const HAS_ITS_OWN_WAY_RE = new RegExp(`(?<![\\w./-])(?:${[...OWN_WAYS].map((name
 /** Nothing can be written there, whatever is in it. */
 const IS_A_FOLDER_RE = /(?:^|\/)\.{0,2}$/;
 /** A path where a program stands can be a script. */
-const RUNS_A_PATH_RE = /(?:^|[;&|(\n])\s*[^\s;&|]*\//;
+const RUNS_A_PATH_RE = /(?:^|[;&|(\n])[^\S\n]*[^\s;&|]*\//;
 /** So many variables, functions and files are looked at for what can come of a text. */
 const MOST_LOOKED_AT = 256;
 /** These make a text of something that can't be seen in it, and here a name goes on in what can be several things. */

@@ -48,6 +48,7 @@ import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
+import { useWhyFailed } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { useSubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
@@ -255,9 +256,9 @@ export function SettingsModal(props: {
     activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
   const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
     mountedRef.current && isSameHost(reqClient, reqHostGen);
-  /** Says why a change failed, also when the settings were closed before the answer came: it would be taken for done. */
+  const whyFailed = useWhyFailed();
   const tellFailed = (err: unknown, reqClient: GoodVibesClient | null, reqHostGen: number): void => {
-    const why = isStepUpCancelledError(err) ? (err as Error).cause : err;
+    const why = whyFailed(err);
     if (why !== undefined && isSameHost(reqClient, reqHostGen)) onNotify(errMsg(why), 'error');
   };
 

@@ -1640,9 +1640,10 @@ export function buildScreenFrame(
     if (room > 1) saidRows.push(...firstLines(said, saidWidth, room));
   }
 
+  // An open window or search takes every key, so none stops anything until it is closed.
+  const isStopFree = !state.modal && !state.search?.active;
   const pushRunningRow = (glyph: string, phrase: string, elapsed: string, keyShown: RunningKey | undefined): void => {
-    // An open window takes every key, so none stops anything until it is closed.
-    const keyHint = keyShown && !state.modal
+    const keyHint = keyShown && isStopFree
       ? `${renderKeycapPill(keyShown.key, tokens, colorOn)} ${fg(tokens.textFaint)}${keyShown.does}${rst}`
       : '';
     const left = `   ${paintGradientText(glyph, tokens.brand, tokens.brandEnd, { bold: true, noColor })}  ${fg(tokens.textMuted)}${sanitizeDisplayText(phrase)}${rst}${fg(tokens.textFaint)}${elapsed}${rst}`;
@@ -1722,7 +1723,7 @@ export function buildScreenFrame(
   const { turnRunning, throbberKey } = state.header;
   const placeholderText = turnRunning
     // In the chat of an agent Esc goes back
-    ? `Type a follow-up (queued)${throbberKey ? ` or press ${throbberKey.key === 'esc' ? 'Esc' : 'Ctrl+C'} to cancel` : ''}`
+    ? `Type a follow-up (queued)${throbberKey && isStopFree ? ` or press ${throbberKey.key === 'esc' ? 'Esc' : 'Ctrl+C'} to cancel` : ''}`
     : state.nextMessage
       ? `Tab: ${state.nextMessage}`
       : composerInnerWidth >= 53 ? 'Ask anything, or type / for commands and @ for files' : 'Ask anything, / for commands, @ for files';

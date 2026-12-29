@@ -231,7 +231,7 @@ function extractFindExecBodiesLinear(cmd: string): string[] {
   return results;
 }
 
-const SUBSHELL_RE = /\$\(([^()]+)\)|`([^`]+)`|\(([^()]+)\)|\{\s*([^{}]+?)\s*;?\s*\}/g;
+const SUBSHELL_RE = /\$\(([^()]+)\)|`([^`]+)`|\(([^()]+)\)|\{([^{}]+)\}/g;
 const LOCAL_SCRIPT_INVOCATION_RE = /(?:^|[;&|\r\n][^\S\r\n]*)(?:(?:(?:\/[\w./-]+\/)?(?:sh|bash|zsh|dash|ksh|source|\.)(?:\s+-[a-zA-Z]+)*)\s+|\.\/)(["']?)([^\s;&|'"`<>()]+)\1/g;
 export const OPAQUE_DYNAMIC_EXEC_RE =
   /\b(?:eval\s+["']?\$|(?:sh|bash|zsh|dash|ksh)\s+-[a-zA-Z]*c[a-zA-Z]*\s+["']?\$)|\|\s*(?:\/[^\s;|&]*\/)?(?:sh|bash|zsh|dash|ksh|python\d*(?:\.\d+)?t?|pypy\d*(?:\.\d+)?|node(?:js)?\d*(?:\.\d+)?|bun|deno|ruby\d*(?:\.\d+)?|perl\d*(?:\.\d+)?|php\d*(?:\.\d+)?|lua(?:jit)?\d*(?:\.\d+)?)\b/;
@@ -399,7 +399,7 @@ function candidatesIn(command: string, candidateCwds: readonly string[], readScr
       }
     }
     for (const m of cur.matchAll(SUBSHELL_RE)) {
-      const inner = (m[1] ?? m[2] ?? m[3] ?? m[4])?.trim();
+      const inner = (m[1] ?? m[2] ?? m[3] ?? m[4]?.trim().replace(/(?<=.);$/s, ''))?.trim();
       if (inner && !candidates.has(inner)) queue.push(inner);
     }
     for (const inner of extractFindExecBodiesLinear(cur)) {

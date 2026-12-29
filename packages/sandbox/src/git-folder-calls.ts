@@ -190,14 +190,17 @@ sub name_nameless {
 sub find_name {
   my ($disk, $number) = @_;
   my @all = values %apart_from;
-  my @in = map { [@$_{'real', 'seen'}] } grep { my $f = $_; !grep { index($f->{seen}, "$_->{seen}/") == 0 } @all } @all;
-  my $left = 100_000;
+  # Nearly always it is right where something was moved to, and not anywhere among all files of a large project. A link that is there by
+  # now is not followed.
+  my @in = grep { (readlink($_->[0] // '') // '') eq "$host/real$_->[1]" } map { [scalar real_at($_), $_] } keys %moved_to;
+  push @in, map { [@$_{'real', 'seen'}] } grep { my $f = $_; !grep { index($f->{seen}, "$_->{seen}/") == 0 } @all } @all;
+  my %looked_through;
   while (my $next = shift @in) {
     my ($real, $seen) = @$next;
+    next if $looked_through{$seen}++;
     opendir my $names, $real or next;
     while (defined(my $name = readdir $names)) {
       next if $name =~ /\A\.\.?\z/;
-      return unless $left--;
       my @s = lstat "$real/$name" or next;
       next if $s[0] != $disk;
       if (-d _) { push @in, ["$real/$name", "$seen/$name"] }
@@ -363,11 +366,15 @@ const nameNameless = (folder, at, toFolder, toAt, flags) => {
 // For an open file whose own name is gone, as after it was moved: another one that it has in the folders of the command.
 const findName = ({ disk, number }) => {
   const all = [...apartFrom.values()];
-  const within = all.filter((f) => !all.some(({ seen }) => f.seen.startsWith(seen + "/"))).map((f) => [f.real, f.seen]);
-  let left = 100_000;
+  // Nearly always it is right where something was moved to, and not anywhere among all files of a large project. A link that is there by
+  // now is not followed.
+  const within = [...movedTo].map((seen) => [realAt(seen), seen]).filter(([real, seen]) => real !== null && readlink(real) === host + "/real" + seen);
+  within.push(...all.filter((f) => !all.some(({ seen }) => f.seen.startsWith(seen + "/"))).map((f) => [f.real, f.seen]));
+  const lookedThrough = new Set();
   for (const [real, seen] of within) {
+    if (lookedThrough.has(seen)) continue;
+    lookedThrough.add(seen);
     for (const name of namesIn(real)) {
-      if (!left--) return;
       const s = lstat(real + "/" + name);
       if (s?.disk !== disk) continue;
       if (s.isFolder) within.push([real + "/" + name, seen + "/" + name]);

@@ -698,8 +698,10 @@ export class CiWatchService {
     const open = [...this.continuations.values()].filter((c) => c.status === 'running');
     if (sessions) await sessions.ready();
     if (this.disposed) return;
-    for (const { id, sessionId } of open) {
+    for (const { id, sessionId, watchId } of open) {
       if (sessionId === undefined || !sessions?.isAtWork(sessionId)) this.completeContinuation(id, 'failed');
+      // GoodVibes was killed before the repair had begun.
+      if (sessionId === undefined) this.letFailureWait(watchId);
     }
     if (!sessions) return;
     for (const target of [...this.targets.values()]) if (target.failureWaits) this.lookAfterRepair(target.id);
@@ -1305,8 +1307,20 @@ export class CiWatchService {
 
   /** Keeps a failure for when the agent that repairs the branch has ended. */
   holdFailure(watchId: string): void {
+    if (this.repairAtWork(watchId)) this.letFailureWait(watchId);
+  }
+
+  /** GoodVibes ends before a repair of the branch has begun: it begins after the next start, and this was no attempt. */
+  putRepairOff(watchId: string): void {
+    for (const cont of [...this.continuations.values()]) {
+      if (cont.watchId === watchId && cont.sessionId === undefined) this.completeContinuation(cont.id, 'stopped');
+    }
+    this.letFailureWait(watchId);
+  }
+
+  private letFailureWait(watchId: string): void {
     const target = this.targets.get(watchId);
-    if (this.disposed || target?.lastStatus !== 'failing' || target.failureWaits || !this.repairAtWork(watchId)) return;
+    if (this.disposed || target?.lastStatus !== 'failing' || target.failureWaits) return;
     const held: CiWatchTarget = { ...target, failureWaits: true };
     this.targets.set(watchId, held);
     this.persist(held);

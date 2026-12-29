@@ -10,6 +10,7 @@ import {
   type ProjectRecord,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { orAborted } from '@goodvibes/driver-core';
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubCheckRun } from '@goodvibes/forge-github';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
@@ -354,8 +355,12 @@ export function createDaemonChannelBridge(deps: {
   };
 
   const handleCiFailure: DaemonChannelBridge['handleCiFailure'] = (target, checks = []) => {
-    if (live.daemonStopped || sink.isClosed()) return;
+    if (sink.isClosed()) return;
     const capturedCiWatch = live.ciWatchService;
+    if (live.daemonStopped) {
+      capturedCiWatch?.putRepairOff(target.id);
+      return;
+    }
     const repo = `${target.owner}/${target.repo}`;
     const title = `CI failure: ${repo}@${target.ref}`;
     let project: ProjectRecord | undefined;
@@ -425,7 +430,11 @@ export function createDaemonChannelBridge(deps: {
         void ciWatch.check(target.id).then(({ checks: seen }) => ciWatch.knownFailures.noteTakenHere(ciWatch.failureOf(target, seen).runs)).catch(() => {});
       }
       const { repairPrompt, continuation } = contRes;
-      endRepair = () => { ciWatch.completeContinuation(continuation.id, 'failed'); };
+      const couldNotBegin = (): void => {
+        // When GoodVibes ends, it is put off.
+        if (!live.daemonStopped) ciWatch.completeContinuation(continuation.id, 'failed');
+      };
+      endRepair = couldNotBegin;
       let isRefused = false;
       const run = isSurfaceLeader('ci-watch') ? null : await machines?.startOnLeader({
         project,
@@ -438,7 +447,7 @@ export function createDaemonChannelBridge(deps: {
         return null;
       });
       if (isRefused) {
-        ciWatch.completeContinuation(continuation.id, 'failed');
+        couldNotBegin();
         return;
       }
       if (run) {
@@ -454,7 +463,7 @@ export function createDaemonChannelBridge(deps: {
           ? undefined
           : await runPreSessionHooks({ projectId: project.id, title, cwd: project.path, source: 'ci-watch' });
         if (isOver()) {
-          ciWatch.completeContinuation(continuation.id, 'failed');
+          couldNotBegin();
           return;
         }
         const s = engine.createSession({ projectId: project.id, title });
@@ -470,18 +479,21 @@ export function createDaemonChannelBridge(deps: {
         policy.taintLedger.recordRead(s.id, 'ci', repo, summary);
         engine.sendMessage(s.id, repairPrompt, { explicitOwnerTurn: false });
       } catch {
-        ciWatch.completeContinuation(continuation.id, 'failed');
+        couldNotBegin();
         if (createdSessionId && !sink.isClosed() && sink.getSession(createdSessionId)) {
           try { engine.deleteSession(createdSessionId); } catch { /* ignore */ }
         }
       }
     };
-    handle().catch((err: unknown) => {
+    // What is cut off when GoodVibes ends, such as a hook, can take longer to end than GoodVibes.
+    orAborted(handle(), daemonShutdownAbort.signal).catch((err: unknown) => {
       if (live.daemonStopped || sink.isClosed()) return;
       const reason = err instanceof Error ? err.message : String(err);
       console.error(`[goodvibes-daemon] The failed CI run of ${repo}@${target.ref} could not be handled: ${reason}`);
       push(`No agent repairs it: ${reason}`);
       endRepair?.();
+    }).then(() => {
+      if (live.daemonStopped && !sink.isClosed()) capturedCiWatch?.putRepairOff(target.id);
     }).catch(() => {});
   };
 

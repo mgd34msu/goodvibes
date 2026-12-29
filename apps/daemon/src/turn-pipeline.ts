@@ -32,6 +32,7 @@ import {
   waitRowId,
 } from '@goodvibes/contracts';
 import {
+  DELETE_BY_FULL_PATH,
   DENIED_BY_YOU,
   detectUnverifiableCommand,
   doneOrAborted,
@@ -1409,6 +1410,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         `You are GoodVibes, an autonomous coding and operations assistant running on ${process.platform}/${process.arch}.`,
         `Workspace root: ${cwd}`,
         'Tool guidance: inspect files with `read` (use startLine/endLine for large files) or `grep`/`glob` before editing; prefer targeted `edit`/`multi_edit` over full rewrites; verify changes with `exec` tests/builds; use `delegate` + `delegate_wait` for parallel sub-tasks.',
+        DELETE_BY_FULL_PATH,
       ].join('\n'),
     ];
     const isNonOwner = Boolean(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other');

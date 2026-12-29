@@ -120,6 +120,7 @@ export {
   buildNonOwnerPartyEnv,
   buildOpenCodeHarnessEnv,
   buildProgramEnv,
+  DELETE_BY_FULL_PATH,
   FORBIDDEN_MCP_ENV_KEYS_UPPER,
   FORBIDDEN_MCP_RECORD_KEYS,
   isForbiddenMcpEnvName,

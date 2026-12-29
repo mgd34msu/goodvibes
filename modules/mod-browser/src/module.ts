@@ -181,7 +181,7 @@ export function createBrowserModule(
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           const snap = await ctrl.snapshotControls(p.pageId, sid);
           if (ctrl.isSecretContained(p.pageId)) return { ...snap, textExcerpt: '[REDACTED_LIVE_SECRET_PAGE]' };
-          const { text, next, length } = showText(snap.textExcerpt, { textOffset: p.textOffset });
+          const { text, next, length } = showText(snap.textExcerpt, p.textOffset);
           return { ...snap, textExcerpt: text, textLength: length, ...(next !== undefined ? { nextTextOffset: next } : {}) };
         },
       });

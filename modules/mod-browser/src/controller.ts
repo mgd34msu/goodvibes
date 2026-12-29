@@ -5,6 +5,7 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker } from '@goodvibes/policy';
 import {
   assertSafeServiceBaseUrl,
+  doInSteps,
   freeMemory,
   pinnedHttpRequestAnyAddress,
   resolveSafePublicDestination,
@@ -37,7 +38,7 @@ import { HELD_CHECK_MS, isHeld, PageHeldError, unlessHeld } from './held-page.ts
 import type { ActionReport, OpenedTabs, OpenedTabsReport } from './opened-tabs.ts';
 import { PageBoxOpenError, type PageBox } from './page-box.ts';
 import type { PageOrigin, PageTrail } from './page-trail.ts';
-import { describePage, HIDDEN_TEXT, type PageView } from './page-view.ts';
+import { describePage, HIDDEN_TEXT, type PageInWords, type PageView } from './page-view.ts';
 import {
   clearPagesImpl,
   closePageImpl,
@@ -57,6 +58,7 @@ import {
 import { buttonKind, checkoutAsks, hasField, markPaymentCheckoutAction, type CheckoutAsk } from './order-submission.ts';
 import {
   DefaultCardFieldGuard,
+  type CardDataHider,
   type CardFieldGuard,
   type SecretFillBatchResult,
   type SecretFillTarget,
@@ -524,14 +526,21 @@ export class BrowserController {
 
   /** Hides the stored keys and card data that GoodVibes itself filled into the page, and nothing else. */
   private scrubForPage(text: string, pageId: string, sessionId?: string): string {
-    let out = this.guard.redact(text, sessionId, pageId);
-    const armedSids = this.armedSessionsByPage.get(pageId);
-    if (armedSids) {
-      for (const sid of armedSids) {
-        if (sid !== sessionId) out = this.guard.redact(out, sid, pageId);
-      }
-    }
-    return out;
+    return this.hiderForPage(pageId, sessionId).hide(text);
+  }
+
+  /** The same for many texts or a long one, with what is known now. */
+  private hiderForPage(pageId: string, sessionId?: string): CardDataHider {
+    const others = [...this.armedSessionsByPage.get(pageId) ?? []].filter((sid) => sid !== sessionId);
+    const hiders = [sessionId, ...others].map((sid) => this.guard.hider(sid, pageId));
+    return {
+      hide: (text) => hiders.reduce((out, each) => each.hide(out), text),
+      *hideInSteps(text) {
+        let out = text;
+        for (const each of hiders) out = yield* each.hideInSteps(out);
+        return out;
+      },
+    };
   }
 
   async launchManagedChromium(options?: ManagedChromiumOptions): Promise<ManagedChromiumStatus> {
@@ -728,6 +737,7 @@ export class BrowserController {
       hasActiveSecretContainment: (pageId) => this.hasActiveSecretContainment(pageId),
       resolveSnapshotSessionId: (pageId, pageSessionId) => this.resolveSnapshotSessionId(pageId, pageSessionId),
       scrubForPage: (text, pageId, sessionId) => this.scrubForPage(text, pageId, sessionId),
+      hiderForPage: (pageId, sessionId) => this.hiderForPage(pageId, sessionId),
       resolveSafeDestination: (rawUrl) => this.resolveSafeDestination(rawUrl),
       resolveSafeUrl: (rawUrl) => this.resolveSafeUrl(rawUrl),
       cdpServiceFetch: (rawBaseUrl, path, init) => this.cdpServiceFetch(rawBaseUrl, path, init),
@@ -812,14 +822,14 @@ export class BrowserController {
 
   /** Reads the page as it is now, and puts the part of it that `view` asks for into words. */
   async showPage(pageId: string, view: PageView, readerSessionId?: string, stop?: AbortSignal): Promise<{ readonly snap: BrowserPageControlSnapshot; readonly output: string; readonly detail: string }> {
-    let shown: ReturnType<typeof describePage> | undefined;
-    const snap = await snapshotControlsInternalImpl(this.getHost(), pageId, readerSessionId, false, (whole) => {
-      shown = describePage(whole, view);
+    let shown: PageInWords | undefined;
+    const snap = await snapshotControlsInternalImpl(this.getHost(), pageId, readerSessionId, false, function* (whole) {
+      shown = yield* describePage(whole, view);
       return shown.output;
     }, stop);
     // A secret may have been filled in since.
-    if (this.isSecretContained(pageId)) return { snap, ...describePage({ ...snap, textExcerpt: HIDDEN_TEXT }, view) };
-    return { snap, ...(shown ?? describePage(snap, view)) };
+    if (this.isSecretContained(pageId)) return { snap, ...await doInSteps(describePage({ ...snap, textExcerpt: HIDDEN_TEXT }, view), stop) };
+    return { snap, ...(shown ?? await doInSteps(describePage(snap, view), stop)) };
   }
 
   /**

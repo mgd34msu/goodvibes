@@ -1205,7 +1205,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         return {
           allowed: false,
           prompt: input.prompt,
-          reason: res.reason ?? `Blocked by pre-turn hook${res.deniedBy ? ` "${res.deniedBy}"` : ''}`,
+          reason: res.reason || `${res.deniedBy ? `The hook "${res.deniedBy}"` : 'A hook'} refused this without a reason.`,
         };
       }
       const pluginRes = await pluginHost.runHooks('pre-turn', {
@@ -1218,7 +1218,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         return {
           allowed: false,
           prompt: input.prompt,
-          reason: pluginRes.reason ?? 'Blocked by plugin pre-turn hook',
+          reason: pluginRes.reason ?? 'A hook of a plugin refused this without a reason.',
         };
       }
       let nextPrompt = input.prompt;

@@ -1,6 +1,6 @@
 /** What the agent's tools for changing files make of the bytes of one, wherever it is. */
 import { diffOutput, diffText, MAX_ATTACHMENT_BYTES, type ToolOutput } from '@goodvibes/contracts';
-import { computeSingleEdit, exactPlaces, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence, type EditSite, type SiteDecision } from './edit-match.ts';
+import { aboutFit, computeSingleEdit, exactPlaces, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence, type EditSite, type Fit, type SiteDecision } from './edit-match.ts';
 import { decodeFileText, encodeFileText, encodingName, shownFileText, type FileEncoding, type FileText } from './file-text.ts';
 import { notebookIn, type Notebook, type NotebookCell } from './notebook-cells.ts';
 import { commonEnds, commonEndsOfTexts, keptChange, takeBack, type ChangeToTakeBack, type KeptChange, type PlaceOfChange } from './undo-change.ts';
@@ -109,7 +109,7 @@ const listed = (warnings: readonly string[]): string => (warnings.length > 0 ? `
 
 function editOften({ path, edits }: MultiEditInput, { text: before, encoding }: FileText): ChangedText | string {
   let text = before;
-  const warnings: string[] = [];
+  let fits: readonly Fit[] = [];
   for (const [i, edit] of edits.entries()) {
     // Not as in `edit`, where nothing instead of the text means to delete it: of several edits, one is easily left half done.
     if (edit.replacement === undefined && edit.replace_base64 === undefined) return `Edit #${i + 1} has no replacement; no edits applied.`;
@@ -119,9 +119,10 @@ function editOften({ path, edits }: MultiEditInput, { text: before, encoding }: 
     if (places.length === 0) return `Edit #${i + 1} target not found in ${path}; no edits applied.`;
     if (places.length > 1 && !edit.replaceAll) return `Edit #${i + 1} matched ${places.length} times in ${path}; add context or set replaceAll.`;
     const done = put(places);
-    warnings.push(...done.warnings.map((warning) => `Edit #${i + 1}: ${warning}`));
+    fits = [...fits.map(({ isMoved, unclear }) => ({ isMoved, unclear: unclear.map(done.lineNow) })), done.fit];
     text = done.text;
   }
+  const warnings = fits.flatMap((fit, i) => aboutFit(fit).map((warning) => `Edit #${i + 1}: ${warning}`));
   return { text, encoding, output: () => `Applied ${edits.length} edits to ${path}${listed(warnings)}`, summary: `${path} (${edits.length} edits)` };
 }
 
@@ -167,7 +168,7 @@ function editCells({ cells }: Notebook, input: EditInput): EditedCells | string 
   const warnings: string[] = [];
   for (const [one, put] of new Map(places.map((found) => [found.cell, found.put]))) {
     const done = put(places.filter((found) => found.cell === one).map(({ place }) => place));
-    warnings.push(...done.warnings.map((warning) => `Cell ${cells.indexOf(one)}: ${warning}`));
+    warnings.push(...aboutFit(done.fit).map((warning) => `Cell ${cells.indexOf(one)}: ${warning}`));
     sources.set(one, done.text);
   }
   if (cell) return { sources, ...inCell, output: `${inCell.output}${listed(warnings)}` };

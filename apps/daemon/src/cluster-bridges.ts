@@ -759,15 +759,15 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     }
     const effectiveDriver: DriverId = parsedDriver?.data ?? daemon.sink.getSetting<DriverId>('drivers.default', 'native');
     daemon.assertDriverAllowedByManagedPolicy(effectiveDriver);
-    // The hooks of that machine run there, before its session begins.
-    const tellWarnings = await daemon.runPreSessionHooks({
+    // The hooks of that machine run there, before its session begins. One that is cut off here can take longer to end than GoodVibes.
+    const tellWarnings = await orAborted(daemon.runPreSessionHooks({
       projectId: project.id,
       title: req.title,
       cwd: project.path,
       ...(run
         ? { source: run.ci ? 'ci-watch' : 'schedule' }
         : { driverId: effectiveDriver, ...(req.model ? { model: req.model } : {}), source: 'delegate' }),
-    }, req.signal);
+    }, req.signal), req.signal);
 
     const hostMode = daemon.policy.clampPermissionMode(
       daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
@@ -911,7 +911,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     ended.catch(() => {});
     let sessionId: string | undefined;
     try {
-      await placeAgent(nodeId, project, { title, prompt, onSessionCreated: (id) => { sessionId = id; } }, projectIdThere, {
+      await placeAgent(nodeId, project, { title, prompt, signal, onSessionCreated: (id) => { sessionId = id; } }, projectIdThere, {
         ci,
         onEnd: (failure) => {
           if (failure === undefined) resolve();

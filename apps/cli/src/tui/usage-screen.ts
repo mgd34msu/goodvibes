@@ -2,8 +2,8 @@
 import { join } from 'node:path';
 import { whyNotDone } from '@goodvibes/client-runtime';
 import {
-  countUsageModel, draftedUsagePrice, joinUsage, loadUsagePrices, NO_USAGE_PRICES, saveUsagePrice, usagePriceDraft, usageView,
-  type UsageMachine, type UsagePriceDraft, type UsagePriceWay, type UsageSaving,
+  countUsageModel, draftedUsagePrice, joinUsage, lacksUsagePrices, loadUsagePrices, NO_USAGE_PRICES, saveUsagePrice, usagePriceDraft,
+  usageView, type UsageMachine, type UsagePriceDraft, type UsagePriceWay, type UsageSaving,
 } from '@goodvibes/client-runtime/usage-history';
 import { usagePeriod, USAGE_PERIODS, type UsagePeriod } from '@goodvibes/contracts/usage';
 import { readRegularPrivateFile, writePrivateJsonAtomic } from '../private-state-file.ts';
@@ -84,7 +84,7 @@ export function refreshUsage(tui: TuiSessionState, actions: TuiSessionActions): 
   if (screen?.kind !== 'usage') return;
   if (saysAway(screen.notice)) screen.notice = undefined;
   askAll(tui, screen);
-  if (screen.price?.known?.models.length === 0) readPrices(tui, actions, screen);
+  if (screen.price && lacksUsagePrices(screen.price.known)) readPrices(tui, actions, screen);
 }
 
 const machineKey = (machines: readonly UsageMachine[]): string => machines.map(({ id, name, isReachable }) => `${id} ${name} ${isReachable}`).join('\n');
@@ -267,8 +267,9 @@ export function leaveUsagePart(actions: TuiSessionActions, screen: UsageModal): 
 }
 
 function openPrice(tui: TuiSessionState, actions: TuiSessionActions, screen: UsageModal, model: string): void {
+  const draft = usagePriceDraft(NO_USAGE_PRICES, '');
   const form: UsagePriceForm = {
-    model, draft: usagePriceDraft(NO_USAGE_PRICES, ''), field: model ? 'way:rates' : 'model', isSaving: false,
+    model, draft, asRead: draft, field: model ? 'way:rates' : 'model', isSaving: false,
     chosen: new Set(screen.machines.filter(({ isReachable }) => isReachable).map(({ id }) => id)),
   };
   screen.price = form;
@@ -278,13 +279,12 @@ function openPrice(tui: TuiSessionState, actions: TuiSessionActions, screen: Usa
 
 /** Fills the open form with the prices that are known. What was typed there before stays. */
 function readPrices(tui: TuiSessionState, actions: TuiSessionActions, screen: UsageModal): void {
-  const before = screen.price?.draft;
   void loadUsagePrices(screen.machines).then((known) => {
-    if (tui.activeWorkspaceModal !== screen || !screen.price || screen.price.known?.models.length) return;
-    const { model, draft: now } = screen.price;
-    if (now !== before) return changePrice(actions, screen, { known });
+    if (tui.activeWorkspaceModal !== screen || !screen.price || !lacksUsagePrices(screen.price.known)) return;
+    const { model, draft: now, asRead } = screen.price;
+    if (now !== asRead) return changePrice(actions, screen, { known });
     const draft = usagePriceDraft(known, model);
-    changePrice(actions, screen, { known, draft, ...(model ? { field: `way:${draft.way}` } : {}) });
+    changePrice(actions, screen, { known, draft, asRead: draft, ...(model ? { field: `way:${draft.way}` } : {}) });
   });
 }
 
@@ -297,10 +297,12 @@ function changePrice(actions: TuiSessionActions, screen: UsageModal, changed: Pa
 function savePrice(tui: TuiSessionState, actions: TuiSessionActions, screen: UsageModal, form: UsagePriceForm): void {
   const { known, draft, model, chosen, saving, isSaving } = form;
   const drafted = draftedUsagePrice(draft, model);
-  if (!known || isSaving || 'lacks' in drafted || chosen.size === 0) return;
+  // With one machine nothing is asked about where it is saved
+  const savedOn = screen.machines.length > 1 ? screen.machines.filter(({ id }) => chosen.has(id)) : screen.machines;
+  if (!known || isSaving || 'lacks' in drafted || savedOn.length === 0) return;
   const failed = screen.machines.filter(({ id }) => saving?.get(id) !== undefined);
   changePrice(actions, screen, { isSaving: true });
-  void saveUsagePrice(failed.length > 0 ? failed : screen.machines.filter(({ id }) => chosen.has(id)), model, drafted.price).then((now) => {
+  void saveUsagePrice(failed.length > 0 ? failed : savedOn, model, drafted.price).then((now) => {
     if (tui.activeWorkspaceModal !== screen) return;
     const together = new Map([...saving ?? [], ...now]);
     if (wrongOnes(together) === undefined) {
@@ -332,7 +334,8 @@ function handlePriceKey(
     const step = nav === 'move-left' ? -1 : 1;
     if (field.kind === 'choice') {
       const next = model === '' ? known.models.at(step > 0 ? 0 : -1)! : nextOf(known.models, model, step);
-      changePrice(actions, screen, { model: next, draft: usagePriceDraft(known, next), saving: undefined });
+      const asRead = usagePriceDraft(known, next);
+      changePrice(actions, screen, { model: next, draft: asRead, asRead, saving: undefined });
     } else if (field.id === 'sameAs') {
       const others = known.models.filter((name) => name !== model);
       if (others.length > 0) write((before) => others.includes(before) ? nextOf(others, before, step) : others.find((name) => name.includes(before)) ?? others[0]!);

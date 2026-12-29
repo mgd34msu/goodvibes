@@ -15,6 +15,7 @@ import { isRead, isUpToDate, useReadings } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
+import { useWhyFailed } from '../lib/use-client-calls.ts';
 import { useIsThere, useOnChange } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -396,9 +397,9 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       onNotify(msg, 'error');
     }
   }, [onNotify]);
-  /** Says why a change failed, also when this was closed before the answer came: it would be taken for done. */
+  const whyFailed = useWhyFailed();
   const tellFailed = (err: unknown, reqClient: GoodVibesClient): void => {
-    const why = isStepUpCancelledError(err) ? (err as Error).cause : err;
+    const why = whyFailed(err);
     if (why !== undefined && activeClientRef.current === reqClient) notifyRpcErr(why);
   };
 

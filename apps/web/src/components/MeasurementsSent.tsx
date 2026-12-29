@@ -35,7 +35,8 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
 
   const save = (said: string, isOn?: boolean): void => {
     void act(async () => {
-      onStatus(await saveSending(call, typed, isOn));
+      // Switched on for the address that is shown
+      onStatus(await saveSending(call, isOn ? { ...typed, address: endpoint } : typed, isOn));
       setAddress((now) => (now === address ? undefined : now));
       setName((now) => (now === name ? undefined : now));
       setKey((now) => (now === key ? undefined : now));

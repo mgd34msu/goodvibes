@@ -144,7 +144,8 @@ class MeasurementScreen extends PagesScreen<Page> {
       return;
     }
     if (status.endpoint) {
-      this.save({}, true, WORDS.isOn);
+      // Switched on for the address that is shown
+      this.save({ address: status.endpoint }, true, WORDS.isOn);
       return;
     }
     this.edit({

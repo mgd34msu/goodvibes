@@ -54,10 +54,10 @@ export function OwnerNotes({ client, notes: { list, reading }, own, onNotify }: 
 
   const add = async (): Promise<void> => {
     const emptied = emptiedSince();
-    await run((c) => own.change(() => addOwnerNote(callOf(c), typed), () => ({ profile: 1 })), (added) => {
+    await run((c) => own.change(() => addOwnerNote(callOf(c), typed), () => ({ profile: 1 })), ({ note, said }) => {
       setTyped((now) => ({ ...now, text: emptied(typed.text)(now.text) }));
-      list.change((all) => [added, ...all.filter(({ id }) => id !== added.id)]);
-      onNotify('Added the note', 'success');
+      list.change((all) => [note, ...all.filter(({ id }) => id !== note.id)]);
+      onNotify(said, 'success');
     });
   };
   /** Takes back this note, or the last one. */

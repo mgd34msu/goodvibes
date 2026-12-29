@@ -46,8 +46,18 @@ export async function loadOwnerNotes(
   return { items: notes, total };
 }
 
-export async function addOwnerNote(call: ProgramRpcCall, { section, text, disclosure }: OwnerNoteDraft): Promise<OwnerNote> {
-  return await call('owner.notes.add', { section, text: text.trim(), ...(disclosure === 'auto' ? {} : { disclosure }) }) as OwnerNote;
+/** Adds the note. `said` is for the person: also why the agent isn't told it, when it was to be. */
+export async function addOwnerNote(
+  call: ProgramRpcCall, { section, text, disclosure }: OwnerNoteDraft,
+): Promise<{ readonly note: OwnerNote; readonly said: string }> {
+  const { classification, ...note } = await call('owner.notes.add', { section, text: text.trim(), ...(disclosure === 'auto' ? {} : { disclosure }) }) as
+    OwnerNote & { readonly classification?: { readonly isPostalAddress: boolean } };
+  const isToBeTold = section !== 'addresses' && (disclosure === 'open' || (disclosure === 'auto' && section === 'preferences'));
+  if (note.disclosure === 'open' || !isToBeTold) return { note, said: 'Added the note' };
+  const why = classification?.isPostalAddress === false
+    ? ": the decision model couldn't say whether there is an address in it"
+    : ', as there is an address in it';
+  return { note, said: `Added the note. The agent isn't told it${why}.` };
 }
 
 /** Takes back this note, or the last one that was added. The answer is the one that is gone now; nothing when there was none. */

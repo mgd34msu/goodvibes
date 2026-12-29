@@ -935,6 +935,9 @@ export function assertSafeNewWorkspaceDir(rawPath: string, label = 'workspace pa
   return realNorm;
 }
 
+/** A path leads out of the folders it has to stay in. */
+export class OutsideWorkspaceError extends Error {}
+
 /** Ensure `targetPath` resolves cleanly inside `workspaceRoot` AND never targets GoodVibes's own product home. */
 export function assertWithinWorkspace(workspaceRoot: string, targetPath: string): string {
   return assertWithin(workspaceRoot, targetPath, assertNotGoodVibesProductHome);
@@ -961,19 +964,19 @@ function assertWithin(workspaceRoot: string, targetPath: string, assertAllowed: 
     && isAbsolute(targetPath)
     && macPathVariants(lexicalFull).some((v) => isPathAtOrInside(v, root) || isPathAtOrInside(v, lexicalRoot));
   if (lexEscapesReal && lexEscapesLex && !lexMatchesMacAlias) {
-    throw new Error(`Path "${targetPath}" escapes workspace root "${root}"`);
+    throw new OutsideWorkspaceError(`Path "${targetPath}" escapes workspace root "${root}"`);
   }
   // Resolve symlinks component-by-component BEFORE `..` collapses them!
   const rawFull = isAbsolute(targetPath) ? targetPath : joinRawPath(root, targetPath);
   const realFull = resolveRealOrParent(rawFull);
   if (!isPathAtOrInside(realFull, root)) {
-    throw new Error(`Path "${targetPath}" escapes workspace root "${root}" via symlink`);
+    throw new OutsideWorkspaceError(`Path "${targetPath}" escapes workspace root "${root}" via symlink`);
   }
   if (!isPathEqual(lexicalRoot, root) && !isAbsolute(targetPath)) {
     const rawLexFull = joinRawPath(lexicalRoot, targetPath);
     const realLexFull = resolveRealOrParent(rawLexFull);
     if (!isPathAtOrInside(realLexFull, root)) {
-      throw new Error(`Path "${targetPath}" escapes workspace root "${root}" via symlink`);
+      throw new OutsideWorkspaceError(`Path "${targetPath}" escapes workspace root "${root}" via symlink`);
     }
     assertAllowed(realLexFull, `target "${targetPath}"`);
   }
@@ -1017,7 +1020,7 @@ export function assertWithinAnyWorkspace(
       }
     }
     assertLeadsWhereAdded(targetPath, resolveRealOrParent(targetPath));
-    throw new Error(`Path "${targetPath}" escapes all allowed workspace roots`);
+    throw new OutsideWorkspaceError(`Path "${targetPath}" escapes all allowed workspace roots`);
   }
 
   const primary = validatedRoots[0]!;
@@ -1052,7 +1055,7 @@ export function assertWithinAnyWorkspace(
         return { root: candidateRoot.real, resolvedPath: realFromPrimary };
       }
     }
-    throw new Error(`Path "${targetPath}" escapes all allowed workspace roots`);
+    throw new OutsideWorkspaceError(`Path "${targetPath}" escapes all allowed workspace roots`);
   }
 }
 

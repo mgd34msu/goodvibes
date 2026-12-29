@@ -287,6 +287,7 @@ class Content implements HomeContent {
     const inTop = relative(top, at).split(sep).join('/');
     const why = isWorkedIn ? whyNotWholeFolder(path, inTop) : undefined;
     if (why !== undefined) return this.leave(path, why);
+    if (!this.isReadable(path, constants.R_OK | constants.X_OK)) return;
     let names: string[];
     try {
       names = readdirSync(at).sort();

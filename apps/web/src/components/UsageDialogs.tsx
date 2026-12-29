@@ -143,9 +143,7 @@ export function UsagePriceDialog(props: {
   useEffect(() => {
     if (!lacksUsagePrices(known)) return undefined;
     let isGone = false;
-    void loadUsagePrices(machines).then((prices) => {
-      if (!isGone) setKnown((before) => before && prices.models.length < before.models.length ? before : prices);
-    });
+    void loadUsagePrices(machines, known).then((prices) => { if (!isGone) setKnown(prices); });
     return () => { isGone = true; };
   }, [connections]);
 

@@ -63,18 +63,28 @@ export function openUsageScreen(tui: TuiSessionState, actions: TuiSessionActions
     stop();
     if (tui.activeWorkspaceModal?.kind !== 'usage') tui.usage.close();
   });
-  askAll(tui, screen);
+  askAll(tui, actions, screen);
 }
 
 /** Asks the machines there are now. */
-function askAll(tui: TuiSessionState, screen: UsageModal): void {
+function askAll(tui: TuiSessionState, actions: TuiSessionActions, screen: UsageModal): void {
   screen.machines = machinesOf(tui);
   ask(tui, screen);
-  const known = machineKey(screen.machines);
-  // The cluster may say that a machine sleeps or has come back.
+  readPrices(tui, actions, screen);
+  followUsageMachines(tui, actions);
+}
+
+/** The cluster may say that a machine sleeps or has come back. */
+export function followUsageMachines(tui: TuiSessionState, actions: TuiSessionActions): void {
+  const screen = tui.activeWorkspaceModal;
+  if (screen?.kind !== 'usage') return;
   void tui.deps.listHosts?.().then(() => {
+    const before = machineKey(screen.machines);
     screen.machines = machinesOf(tui);
-    if (tui.activeWorkspaceModal === screen && machineKey(screen.machines) !== known) ask(tui, screen);
+    if (tui.activeWorkspaceModal !== screen || machineKey(screen.machines) === before) return;
+    ask(tui, screen);
+    readPrices(tui, actions, screen);
+    draw(actions, screen);
   }).catch(() => {});
 }
 
@@ -83,8 +93,7 @@ export function refreshUsage(tui: TuiSessionState, actions: TuiSessionActions): 
   const screen = tui.activeWorkspaceModal;
   if (screen?.kind !== 'usage') return;
   if (saysAway(screen.notice)) screen.notice = undefined;
-  askAll(tui, screen);
-  if (screen.price && lacksUsagePrices(screen.price.known)) readPrices(tui, actions, screen);
+  askAll(tui, actions, screen);
 }
 
 const machineKey = (machines: readonly UsageMachine[]): string => machines.map(({ id, name, isReachable }) => `${id} ${name} ${isReachable}`).join('\n');
@@ -234,7 +243,7 @@ export function handleUsageKey(tui: TuiSessionState, actions: TuiSessionActions,
       return;
     case 'r':
       screen.notice = undefined;
-      ask(tui, screen);
+      askAll(tui, actions, screen);
       draw(actions, screen);
       return;
     case 'p':
@@ -277,14 +286,15 @@ function openPrice(tui: TuiSessionState, actions: TuiSessionActions, screen: Usa
   readPrices(tui, actions, screen);
 }
 
-/** Fills the open form with the prices that are known. What was typed there before stays. */
+/** Fills the open form with the prices that it lacks. What was typed there before stays, and so does a field that was gone to. */
 function readPrices(tui: TuiSessionState, actions: TuiSessionActions, screen: UsageModal): void {
-  void loadUsagePrices(screen.machines).then((known) => {
+  if (!screen.price || !lacksUsagePrices(screen.price.known)) return;
+  void loadUsagePrices(screen.machines, screen.price.known).then((known) => {
     if (tui.activeWorkspaceModal !== screen || !screen.price || !lacksUsagePrices(screen.price.known)) return;
-    const { model, draft: now, asRead } = screen.price;
+    const { model, draft: now, asRead, field } = screen.price;
     if (now !== asRead) return changePrice(actions, screen, { known });
     const draft = usagePriceDraft(known, model);
-    changePrice(actions, screen, { known, draft, asRead: draft, ...(model ? { field: `way:${draft.way}` } : {}) });
+    changePrice(actions, screen, { known, draft, asRead: draft, ...(field === `way:${asRead.way}` ? { field: `way:${draft.way}` } : {}) });
   });
 }
 

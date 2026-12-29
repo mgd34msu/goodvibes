@@ -43,27 +43,34 @@ export interface KnownUsagePrices {
   readonly notRead: readonly string[];
   /** The same for each machine that has no connection. */
   readonly away: readonly string[];
+  /** What each machine has said, by its id. */
+  readonly said: ReadonlyMap<string, UsagePrices>;
 }
 
-export async function loadUsagePrices(machines: readonly UsageMachine[]): Promise<KnownUsagePrices> {
+/** What a machine has said before (`known`) counts while it can't be asked again. */
+export async function loadUsagePrices(machines: readonly UsageMachine[], known?: KnownUsagePrices): Promise<KnownUsagePrices> {
   const whyNotRead = (name: string, reason: string): string => `The prices on ${name} could not be read: ${reason}`;
-  const notRead: string[] = [];
-  const answers = await Promise.all(machines.filter(({ isReachable }) => isReachable).map(async ({ name, client }): Promise<readonly UsagePrices[]> => {
+  const [notRead, away]: [string[], string[]] = [[], []];
+  const answers = await Promise.all(machines.map(async ({ id, name, client, isReachable }): Promise<readonly (readonly [string, UsagePrices])[]> => {
+    const before = known?.said.get(id);
     try {
-      return [await client.call('usage.prices', {}) as UsagePrices];
+      if (isReachable) return [[id, await client.call('usage.prices', {}) as UsagePrices]];
+      if (!before) away.push(whyNotRead(name, NO_CONNECTION));
     } catch (err) {
-      notRead.push(whyNotRead(name, reasonOf(err)));
-      return [];
+      if (!before) notRead.push(whyNotRead(name, reasonOf(err)));
     }
+    return before ? [[id, before]] : [];
   }));
-  const all = answers.flat().reverse();
+  const said = new Map(answers.flat());
+  const all = [...said.values()].reverse();
   const own = new Map(all.flatMap((prices) => prices.own.map((price) => [price.model, price])));
   return {
     models: [...new Set([...all.flatMap((prices) => prices.models.map(({ model }) => model)), ...own.keys()])].filter(Boolean).sort(),
     own,
     listed: new Map(all.flatMap((prices) => prices.models.flatMap(({ model, listed }) => listed ? [[model, listed]] : []))),
     notRead,
-    away: machines.flatMap(({ name, isReachable }) => isReachable ? [] : [whyNotRead(name, NO_CONNECTION)]),
+    away,
+    said,
   };
 }
 
@@ -89,7 +96,7 @@ export const USAGE_PRICE_WAY_NAMES: Readonly<Record<UsagePriceWay, string>> = {
 };
 
 /** Before anything is known. */
-export const NO_USAGE_PRICES: KnownUsagePrices = { models: [], own: new Map(), listed: new Map(), notRead: [], away: [] };
+export const NO_USAGE_PRICES: KnownUsagePrices = { models: [], own: new Map(), listed: new Map(), notRead: [], away: [], said: new Map() };
 
 /** A price as the user is writing it. */
 export interface UsagePriceDraft {

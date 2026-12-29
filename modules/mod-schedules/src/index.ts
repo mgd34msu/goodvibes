@@ -1596,12 +1596,14 @@ export class ScheduleTicker {
     const gen = this.generation;
     let dbClosed = false;
     try {
+      // Before what came due since is left out, so that the history says it only once.
+      if (wasTurnedOff) this.store.leaveOutWaiting(TURNED_OFF_MEANWHILE);
       if (this.maySchedulesStart()) {
         const startupTz = this.options.getTimeZone?.();
         const startupNow = this.currentNow();
         try {
           this.store.passOverThoseOfBackup(startupTz);
-          const waited = this.store.leaveOutWaiting(wasTurnedOff ? TURNED_OFF_MEANWHILE : ENDED_MEANWHILE);
+          const waited = this.store.leaveOutWaiting(ENDED_MEANWHILE);
           this.runSkippedByZoneChange(startupNow, startupTz);
           const missed = this.store.findMissed(startupNow, startupTz);
           const toCatchUp: Array<readonly [ScheduleRecord, ScheduleStart]> = missed.map(({ schedule, dueAt, slotKey }) => [
@@ -1609,7 +1611,7 @@ export class ScheduleTicker {
             { status: 'missed_catchup', note: 'GoodVibes was not running then', dueAt, slotKey },
           ]);
           const missedIds = new Set(missed.map(({ schedule }) => schedule.id));
-          for (const [scheduleId, dueAt] of wasTurnedOff ? [] : waited) {
+          for (const [scheduleId, dueAt] of waited) {
             const schedule = missedIds.has(scheduleId) ? undefined : this.store.get(scheduleId);
             if (schedule?.enabled) toCatchUp.push([schedule, { status: 'missed_catchup', note: 'GoodVibes ended while it waited', dueAt }]);
           }

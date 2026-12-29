@@ -1293,13 +1293,19 @@ ${BUN_PROCESS_FILES}
 const noMoreThere = (f) => Boolean(f.inTrees) && isShut(f);
 
 // For a second name of the file that a link leads to, and not of the link: where that is, for the program. undefined when the kernel
-// has to follow it, as with the links of a process, which say something else than where they lead.
+// has to follow it.
 const ledTo = (folder, at) => {
   let path = textAt(at);
   for (let i = 0; path !== null && i < 40; i += 1) {
-    const to = readlink(asSeen(folder, path));
+    const here = asSeen(folder, path);
+    const to = readlink(here);
     if (to === null) return path;
-    if (to === "" || to.endsWith("/") || /^\/(?:proc|dev\/fd)\//.test(path)) return;
+    if (stat(here.replace(/[^/]*$/, ""))?.disk === stat("/proc/" + asker + "/root/proc")?.disk) {
+      // The link of a process can say something else than where it leads.
+      const [s, its] = [stat(here), to.startsWith("/") ? lstat(asSeen(folder, to)) : null];
+      return s && its && folderKey(s) === folderKey(its) ? to : undefined;
+    }
+    if (to === "" || to.endsWith("/")) return;
     path = to.startsWith("/") ? to : path.replace(/[^/]*$/, () => to);
   }
 };

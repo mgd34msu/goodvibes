@@ -1155,6 +1155,25 @@ my %of_open = map { defined $n{$_} ? ($n{$_} => 1) : () } 'fchmod', 'fchown', 'f
 my %through = map { defined $n{$_} ? ($n{$_} => /\Aopen/ ? 0200 : 0) : () } 'open', 'openat', 'chmod', 'fchmodat', 'fchmodat2', 'utimensat', 'chown', 'fchownat';
 # The C library changes the permissions of something that is open by such a path.
 our $OPEN_BY_PATH = qr{\A/proc/(?:self|thread-self|\d+)/fd/(\d+)\z};
+# Where this process finds the link of a process that a path of the program begins with, such as /proc/self/cwd or /dev/fd/3, and what
+# comes behind it.
+sub process_link {
+  my ($who, $link, $rest) = $_[0] =~ m{\A/(?:proc/(self|thread-self|\d+)|dev(?=/fd/))/(cwd|root|fd/\d+)(/.*)?\z}s or return;
+  return (($who // 'self') =~ /self/ ? "/proc/$asker/$link" : "$view/proc/$who/$link", $rest // '');
+}
+# A path of the program, without such a link at its beginning, which would lead this process somewhere else, or nowhere. $is_folder: the
+# path is that of a folder, which can also be the link itself.
+sub way_at {
+  my ($at, $is_folder) = @_;
+  my $path = text_at($at) // return;
+  return $path if index($path, '/proc/') != 0 && index($path, '/dev/fd/') != 0;
+  my ($link, $rest) = process_link($path);
+  return $path unless defined $link && ($is_folder || $rest =~ m{[^/]});
+  my ($to, @s) = (readlink($link) // '', stat $link);
+  # For a program with another top folder, a path from there means something else.
+  if ($link =~ m{/root\z}) { return $path unless @s && $s[0] == $top[0] && $s[1] == $top[1]; $to = '/' }
+  return $to =~ m{\A/} ? "$to$rest" : $path;
+}
 # Whether nothing is said about the folder that a call is for, so that it goes on. Nearly all of them are such calls: four for each
 # branch that Git fetches, and one for each file that is deleted with a folder. So this looks for nothing else, with as few steps as
 # it can, and says no wherever "place_of" has to look closer.
@@ -1165,14 +1184,14 @@ sub is_elsewhere {
     return !grep { index($path, $_) == 0 } @read_only;
   }
   my ($from, $at, $to_from, $to_at) = @{$paths_in{$number} // return 0};
-  my $path = text_at($given->[$at]) // return 0;
+  my $path = way_at($given->[$at]) // return 0;
   my $cut = 1 + rindex $path, '/';
   return 0 if $cut == length $path || @pending || index($path, '/proc/') == 0 && $path =~ $OPEN_BY_PATH;
   my $above = substr $path, 0, $cut;
   my $folder = ord $path == 47 ? undef : $from < 0 ? 0xffffff9c : $given->[$from] & 0xffffffff;
   # Something that is renamed or linked nearly always stays in its folder.
   if (defined $to_at) {
-    my $to = text_at($given->[$to_at]) // return 0;
+    my $to = way_at($given->[$to_at]) // return 0;
     return 0 if $cut == length $to || $cut != 1 + rindex($to, '/') || $above ne substr $to, 0, $cut;
     return 0 if defined $folder && $folder != ($to_from < 0 ? 0xffffff9c : $given->[$to_from] & 0xffffffff);
   }
@@ -1198,7 +1217,7 @@ our $is_refused;
 sub place_of {
   my ($folder, $at, $is_target, $links) = @_;
   $is_refused = 0;
-  my $path = text_at($at) // return;
+  my $path = way_at($at) // return;
   if (substr($path, -1) eq '/') {
     $path =~ s{/+\z}{};
     $links = 0;
@@ -1826,10 +1845,12 @@ sub note_change {
 }
 
 # For a second name of the file that a link leads to, and not of the link: where that is, for the program. Nothing when the kernel has
-# to follow it, as with the links of a process, which say something else than where they lead.
+# to follow it.
 sub led_to {
   my ($folder, $at) = @_;
   for (1 .. 40) {
+    my ($link, $rest) = process_link(text_at($at) // return);
+    return path_through($link) if defined $link && $rest eq '';
     my ($above, $name) = path_at($folder, $at) or return;
     my $open = open_in($view, $above eq '' ? '/' : $above) // return;
     my $to = readlink("/proc/self/fd/$open/$name") // return $at;
@@ -1838,6 +1859,17 @@ sub led_to {
     $at = \$to;
   }
   return;
+}
+# The link of a process can say something else than where it leads: the path of what it leads to, if that is still there, for "text_at".
+sub path_through {
+  my ($link) = @_;
+  my $path = readlink($link) // return;
+  return if ord $path != 47;
+  my ($above, $name) = path_at(0, \$path) or return;
+  my $dir = open_in($view, $above eq '' ? '/' : $above) // return;
+  my @s = stat $link or return;
+  my @t = lstat "/proc/self/fd/$dir/$name";
+  return @t && $t[0] == $s[0] && $t[1] == $s[1] ? \$path : undef;
 }
 sub put_link {
   my ($folder, $at, $to_folder, $to_at, $flags) = @_;
@@ -1958,7 +1990,7 @@ sub has_mounts {
 # A folder and a name in it.
 sub path_at {
   my ($folder, $at) = @_;
-  my $path = text_at($at) // return;
+  my $path = way_at($at) // return;
   my ($above, $name) = $path =~ m{\A(?:(.*)/)?([^/]+)/*\z}s or return;
   return if $name eq '.' || $name eq '..';
   if (ord $path != 47) {
@@ -3268,6 +3300,24 @@ const through = new Map(["open", "openat", "chmod", "fchmodat", "fchmodat2", "ut
   .flatMap((name) => (n[name] === undefined ? [] : [[n[name], name.startsWith("open") ? 0o200 : 0]])));
 // The C library changes the permissions of something that is open by such a path.
 const OPEN_BY_PATH = /^\/proc\/(?:self|thread-self|\d+)\/fd\/(\d+)$/;
+// Where this process finds the link of a process that a path of the program begins with, such as /proc/self/cwd or /dev/fd/3, and what
+// comes behind it.
+const processLink = (path) => {
+  const [, who = "self", link, rest = ""] = /^\/(?:proc\/(self|thread-self|\d+)|dev(?=\/fd\/))\/(cwd|root|fd\/\d+)(\/[^]*)?$/.exec(path) ?? [];
+  return link === undefined ? null : { link: (who.endsWith("self") ? "/proc/" + asker : view + "/proc/" + who) + "/" + link, rest };
+};
+// A path of the program, without such a link at its beginning, which would lead this process somewhere else, or nowhere. isFolder: the
+// path is that of a folder, which can also be the link itself.
+const wayAt = (at, isFolder = false) => {
+  const path = textAt(at);
+  if (path === null || !path.startsWith("/proc/") && !path.startsWith("/dev/fd/")) return path;
+  const { link, rest } = processLink(path) ?? {};
+  if (link === undefined || !isFolder && !/[^/]/.test(rest)) return path;
+  const s = stat(link);
+  // For a program with another top folder, a path from there means something else.
+  const to = !link.endsWith("/root") ? readlink(link) : s && isSame(s, top) ? "/" : null;
+  return to?.startsWith("/") ? to + rest : path;
+};
 // Whether nothing is said about the folder that a call is for, so that it goes on. Nearly all of them are such calls: four for each
 // branch that Git fetches, and one for each file that is deleted with a folder. So this looks for nothing else, with as few steps as
 // it can, and says no wherever placeOf has to look closer.
@@ -3278,7 +3328,7 @@ const isElsewhere = (number, given) => {
   }
   const [from, at, toFrom, toAt] = pathsIn.get(number) ?? [];
   if (at === undefined || pending.size) return false;
-  const path = textAt(given[at]) ?? "";
+  const path = wayAt(given[at]) ?? "";
   const cut = path.lastIndexOf("/") + 1;
   if (cut === path.length || OPEN_BY_PATH.test(path)) return false;
   const above = path.slice(0, cut);
@@ -3286,7 +3336,7 @@ const isElsewhere = (number, given) => {
   const folder = path.startsWith("/") ? undefined : folderIn(from);
   // Something that is renamed or linked nearly always stays in its folder.
   if (toAt !== undefined) {
-    const to = textAt(given[toAt]) ?? "";
+    const to = wayAt(given[toAt]) ?? "";
     if (to.length === cut || to.lastIndexOf("/") + 1 !== cut || !to.startsWith(above) || (folder !== undefined && folder !== folderIn(toFrom))) return false;
   }
   const start = "/proc/" + asker + (folder === -100 ? "/cwd" : "/fd/" + folder);
@@ -3316,7 +3366,7 @@ const isAtHome = () => {
 let [isRefused, isLinkRefused] = [false, false];
 const placeOf = (given, at, isTarget = false, links = 0) => {
   isRefused = isLinkRefused = false;
-  const asIs = textAt(at);
+  const asIs = wayAt(at);
   const path = asIs?.replace(/\/+$/, "");
   if (path === undefined) return null;
   const cut = path.lastIndexOf("/");
@@ -3782,9 +3832,11 @@ const noteChange = (f, name) => {
 };
 
 // For a second name of the file that a link leads to, and not of the link: where that is, for the program. undefined when the kernel
-// has to follow it, as with the links of a process, which say something else than where they lead.
+// has to follow it.
 const ledTo = (folder, at) => {
   for (let i = 0; i < 40; i += 1) {
+    const its = processLink(textAt(at) ?? "");
+    if (its?.rest === "") return pathThrough(its.link);
     const { above, name } = pathAt(folder, at) ?? {};
     const open = name === undefined ? -1 : openIn(view, above || "/");
     if (open < 0) return;
@@ -3793,6 +3845,14 @@ const ledTo = (folder, at) => {
     if (to === "" || to.endsWith("/") || stat("/proc/self/fd/" + open)?.disk === stat(view + "/proc")?.disk) return;
     at = to.startsWith("/") ? to : above + "/" + to;
   }
+};
+// The link of a process can say something else than where it leads: the path of what it leads to, if that is still there.
+const pathThrough = (link) => {
+  const path = readlink(link);
+  const place = path?.startsWith("/") ? pathAt(0n, path) : null;
+  const dir = place ? openIn(view, place.above || "/") : -1;
+  const [s, its] = dir < 0 ? [] : [stat(link), lstat("/proc/self/fd/" + dir + "/" + place.name)];
+  return s && its && isSame(its, s) ? path : undefined;
 };
 const putLink = (folder, given, toFolder, toAt, flags = 0) => {
   const at = flags & 0x400 ? ledTo(folder, given) : given;
@@ -3901,7 +3961,7 @@ const hasMounts = (path, orOnIt) => {
 };
 // A folder and a name in it.
 const pathAt = (given, at) => {
-  const path = textAt(at);
+  const path = wayAt(at);
   const [, over, name] = /^(?:([^]*)\/)?([^/]+)\/*$/.exec(path ?? "") ?? [];
   if (name === undefined || name === "." || name === "..") return null;
   let above = over ?? "";

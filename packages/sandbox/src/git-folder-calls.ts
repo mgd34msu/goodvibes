@@ -97,7 +97,7 @@ sub name_socket_there {
 # A folder by its own path, and not by that of something in it.
 sub open_folder {
   my ($folder, $at) = @_;
-  my $path = text_at($at) // return;
+  my $path = way_at($at, 1) // return;
   $folder &= 0xffffffff;
   my $start = ord $path == 47 ? '' : readlink("/proc/$asker/" . ($folder == 0xffffff9c ? 'cwd' : "fd/$folder")) // return;
   return open_in($view, "$start/$path");
@@ -151,25 +151,17 @@ sub make_nameless {
 # Returns nothing if this is no open file.
 sub name_nameless {
   my ($folder, $at, $to_folder, $to_at, $flags) = @_;
-  my $open;
-  if ($flags & 0x1000 && (text_at($at) // '/') eq '') { $open = $folder & 0xffffffff }
-  elsif ($flags & 0x400 && ((text_at($at) // '') =~ s{\A/dev/fd/}{/proc/self/fd/}r) =~ $OPEN_BY_PATH) { $open = $1 }
-  else { return }
-  my $path = path_of_open($open);
-  $open = "/proc/$asker/fd/$open";
+  my $text = text_at($at) // return;
+  my ($open, $rest) = $text ne '' ? process_link($text) : $flags & 0x1000 ? ("/proc/$asker/fd/" . ($folder & 0xffffffff), '') : ();
+  return unless defined $open && $rest eq '' && $open =~ m{/fd/\d+\z} && ($text eq '' || $flags & 0x400);
   my ($f, $name, $is_closed) = place_of($to_folder, $to_at);
   if ($f && may_make($f, $is_closed) && !is_only_its_own($f, $name)) {
     return syscall($n{linkat}, -100, $open, -100, "$f->{real}/$name", 0x400) == 0 ? 0 : $! + 0;
   }
   return if !$has_own || $f && $f->{git};
   my @s = stat $open or return;
-  if ($s[3]) {
-    # It has a name, by which it is found like any other.
-    my ($above, $its) = path_at(0, $path // return) or return;
-    my $dir = open_in($view, $above) // return;
-    my @t = lstat "/proc/self/fd/$dir/$its";
-    return @t && $t[0] == $s[0] && $t[1] == $s[1] ? put_link(0, $path, $to_folder, $to_at) : undef;
-  }
+  # It has a name, by which it is found like any other.
+  return put_link(0, path_through($open) // return, $to_folder, $to_at) if $s[3];
   # A folder that the command has just made is found by its name in the real one.
   for (1 .. 64) { read_changes() or last }
   my ($target, $is_over_own);
@@ -262,7 +254,7 @@ const nameSocketThere = (number, at, length) => {
 };
 // A folder by its own path, and not by that of something in it.
 const openFolder = (given, at) => {
-  const path = textAt(at);
+  const path = wayAt(at, true);
   if (path === null) return -1;
   const folder = Number(BigInt.asIntN(32, given));
   const start = path.startsWith("/") ? "" : readlink("/proc/" + asker + (folder === -100 ? "/cwd" : "/fd/" + folder));
@@ -304,20 +296,18 @@ const makeNameless = (id, folder, at, flags, mode) => {
 };
 // Returns nothing if this is no open file.
 const nameNameless = (folder, at, toFolder, toAt, flags) => {
-  const text = flags & 0x1400 ? textAt(at) : null;
-  const number = text === null ? undefined : text === "" ? (flags & 0x1000 ? folder & 0xffffffffn : undefined) : flags & 0x400 ? OPEN_BY_PATH.exec(text.replace(/^\/dev\/fd\//, "/proc/self/fd/"))?.[1] : undefined;
-  if (number === undefined) return;
-  const [path, open] = [pathOfOpen(BigInt(number)), "/proc/" + asker + "/fd/" + number];
+  const text = textAt(at);
+  const its = text === null || text !== "" && !(flags & 0x400) ? null : processLink(text !== "" ? text : flags & 0x1000 ? "/proc/self/fd/" + (folder & 0xffffffffn) : "");
+  if (!its || its.rest !== "" || !/\/fd\/\d+$/.test(its.link)) return;
+  const open = its.link;
   const found = placeOf(toFolder, toAt);
   if (found && mayMake(found[0], found[2]) && !isOnlyItsOwn(found[0], found[1])) return does("linkat", -100, open, -100, found[0].real + "/" + found[1], 0x400) ? 0 : error;
   const s = stat(open);
   if (!hasOwn || found?.[0].isGit || !s) return;
   if (s.links) {
     // It has a name, by which it is found like any other.
-    const place = path === undefined ? null : pathAt(0n, path);
-    const dir = place ? openIn(view, place.above) : -1;
-    const its = dir < 0 ? null : lstat("/proc/self/fd/" + dir + "/" + place.name);
-    return its && isSame(its, s) ? putLink(0n, path, toFolder, toAt) : undefined;
+    const path = pathThrough(open);
+    return path === undefined ? undefined : putLink(0n, path, toFolder, toAt);
   }
   // A folder that the command has just made is found by its name in the real one.
   for (let i = 0; i < 64 && readChanges(); i += 1);

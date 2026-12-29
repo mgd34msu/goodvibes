@@ -1498,13 +1498,20 @@ ${PERL_PROCESS_FILES}
 sub no_more_there { my ($f) = @_; return 0 unless $f->{in_trees}; read_trees(); return is_shut($f) }
 
 # For a second name of the file that a link leads to, and not of the link: where that is, for the program. Nothing when the kernel has
-# to follow it, as with the links of a process, which say something else than where they lead.
+# to follow it.
 sub led_to {
   my ($folder, $at) = @_;
   my $path = path_at($at) // return;
   for (1 .. 40) {
-    my $to = readlink(as_seen($folder, $path)) // return \$path;
-    return if $to =~ m{(?:\A|/)\z} || $path =~ m{\A/(?:proc|dev/fd)/};
+    my $here = as_seen($folder, $path);
+    my $to = readlink($here) // return \$path;
+    if ((stat $here =~ s{[^/]*\z}{}r)[0] == ((stat "/proc/$asker/root/proc")[0] // 0)) {
+      # The link of a process can say something else than where it leads.
+      my @s = stat $here;
+      my @t = ord $to == 47 ? lstat as_seen($folder, $to) : ();
+      return @s && @t && $s[0] == $t[0] && $s[1] == $t[1] ? \$to : undef;
+    }
+    return if $to =~ m{(?:\A|/)\z};
     $path = ord $to == 47 ? $to : $path =~ s{[^/]*\z}{$to}r;
   }
   return;

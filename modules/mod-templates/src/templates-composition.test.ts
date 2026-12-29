@@ -29,8 +29,10 @@ describe('mod-templates scopes, shadowing, YAML frontmatter, recursive compositi
     expect(rendered).toBe('Deploy daemon to staging (tag=v4.1.0, region=us-east-1) rest=v4.1.0 extra all=staging v4.1.0 extra');
 
     // Default fallback when positional/named arg missing + prototype-key safety (`toString` must NOT resolve)
-    const fallback = renderTemplateBody('Hi {{toString}} {{1}} ${1:-anon} ${missing:-fallback} $2', {});
-    expect(fallback).toBe('Hi {{toString}} {{1}} anon fallback ');
+    const fallback = renderTemplateBody('Hi {{toString}} {{2}} ${2:-anon} ${missing:-fallback} $2', { '1': 'one' });
+    expect(fallback).toBe('Hi {{toString}} {{2}} anon fallback ');
+    // The apps ask for no `$1`, so what looks like one is part of the message.
+    expect(renderTemplateBody('Cut {{what}} from $500 to $20: echo "$@"', { what: 'costs' })).toBe('Cut costs from $500 to $20: echo "$@"');
   });
 
   test('fills in names in any script', () => {

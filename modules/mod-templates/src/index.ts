@@ -211,6 +211,8 @@ export function renderTemplateBody(
   const positional: string[] = [];
   for (let value = given.get('1'); value !== undefined; value = given.get(String(positional.length + 1))) positional.push(value);
   let allArgs = given.get('@');
+  // Without any of these, `$5` is an amount and `$@` a part of a script.
+  const isPositional = allArgs !== undefined || positional.length > 0;
   let renderedChars = composed.length;
 
   // Single-pass token substitution over the composed body so substituted values are never re-parsed
@@ -235,10 +237,10 @@ export function renderTemplateBody(
       } else if (varDefaultKey !== undefined) {
         replacement = given.get(varDefaultKey.normalize()) || (varFallback ?? '');
       } else if (posIdx !== undefined) {
-        replacement = given.get(posIdx) ?? '';
-      } else if (sliceStartRaw !== undefined) {
+        replacement = given.get(posIdx) ?? (isPositional ? '' : full);
+      } else if (isPositional && sliceStartRaw !== undefined) {
         replacement = positional.slice(Math.max(1, Number(sliceStartRaw)) - 1).join(' ');
-      } else if (allMarker !== undefined) {
+      } else if (isPositional && allMarker !== undefined) {
         allArgs ??= positional.join(' ');
         replacement = allArgs;
       }

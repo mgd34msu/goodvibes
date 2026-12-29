@@ -51,6 +51,10 @@ const textIn = (fields: Fields, ...names: readonly string[]): string | undefined
   return undefined;
 };
 
+/** The content of an empty file, when one of these fields is there and has nothing in it. */
+const emptyIn = (fields: Fields, ...names: readonly string[]): '' | undefined =>
+  (names.some((name) => typeof fields[name] === 'string') ? '' : undefined);
+
 /** What a model thought, which programs send back with its answers. It is not for the next one. */
 const THOUGHTS: ReadonlySet<string> = new Set(['thinking', 'redacted_thinking', 'reasoning', 'reasoning_content']);
 
@@ -80,7 +84,7 @@ function openAiPart(value: unknown): Part | undefined {
     case 'file':
     case 'input_file': {
       const file = kind === 'file' ? fieldsOf(part['file']) : part;
-      const source = textIn(file, 'file_data', 'file_url');
+      const source = textIn(file, 'file_data', 'file_url') ?? (textIn(file, 'file_id') ? undefined : emptyIn(file, 'file_data'));
       if (source !== undefined) return { kind: 'file', source, name: textIn(file, 'filename') };
       break;
     }
@@ -161,7 +165,7 @@ function a2aPart(value: unknown): Part {
   if (part['data'] !== undefined) return JSON.stringify(part['data']);
   // The first versions keep a file in a field of its own, the newer ones in the part itself.
   const file = part['file'] === undefined ? part : fieldsOf(part['file']);
-  const source = textIn(file, 'bytes', 'uri', 'raw', 'url');
+  const source = textIn(file, 'bytes', 'uri', 'raw', 'url') ?? emptyIn(file, 'bytes', 'raw');
   if (source === undefined) {
     const kind = textIn(part, 'kind', 'type') ?? '';
     const isFilePart = file !== part || kind === 'file' || ['raw', 'url', 'filename'].some((name) => name in part);

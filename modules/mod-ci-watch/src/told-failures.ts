@@ -51,7 +51,8 @@ function withCheck(
   if (job && !((jobs[job.name] ?? 0) >= job.id)) jobs[job.name] = job.id;
   return {
     id: run.id,
-    commit: known?.commit ?? commit,
+    // Many services report under the same name for every commit.
+    commit: (isLater ? commit : undefined) ?? known?.commit ?? commit,
     attempt: before?.attempt ?? run.attempt,
     again: isLater ? String(known.attempt ?? job?.id ?? run.attempt) : before?.again,
     jobs,

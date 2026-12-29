@@ -1506,6 +1506,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let handoffPrefix = reopened ? '' : formatHandoffPrefix(sessionOpts);
     let startedAnew = !reopened && sessionOpts.resumeSessionId !== undefined;
     let turnInFlight = false;
+    let hasHadTurn = false;
     /** OpenCode 1: true once the running turn's message is on its way, false if the turn ended before. */
     let messageSent = Promise.withResolvers<boolean>();
     let activeTurnInterruptFn: (() => void) | null = null;
@@ -1748,8 +1749,13 @@ export class OpenCodeAgentDriver implements AgentDriver {
       commands: () => commands,
       resumeState: () => ({ sessionId: remoteSessionId, turns: rewindPoints, known, openCalls: left.openCalls() }),
       readAdded: async (signal) => {
-        // A server the user runs tells of it itself.
-        if (inGiven || !known || closed || turnInFlight || ownReplies.hasReply || childExitAbort.signal.aborted) return undefined;
+        if (closed || turnInFlight || ownReplies.hasReply || childExitAbort.signal.aborted) return undefined;
+        if (inGiven && hasHadTurn) {
+          // It tells of it itself, as long as somebody listens.
+          await doneOrAborted(ownReplies.follow(), signal);
+          return undefined;
+        }
+        if (!known) return undefined;
         return readAddedV1({
           server,
           conversationId: remoteSessionId,
@@ -1795,6 +1801,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           throw new Error(`OpenCode session reached maxTurns limit (${sessionOpts.maxTurns})`);
         }
         turnInFlight = true;
+        hasHadTurn = true;
         messageSent = Promise.withResolvers<boolean>();
         if (pendingStop) {
           await pendingStop;

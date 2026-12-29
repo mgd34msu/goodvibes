@@ -516,9 +516,10 @@ class OpenCodeV2Conversation implements DriverSession {
 
   async readAdded(signal: AbortSignal): Promise<AddedMessages | undefined> {
     const { known } = this;
-    if (this.input.isShared) {
+    if (this.input.isShared && this.hasFollowed) {
       // It tells of it itself, as long as somebody listens.
-      if (this.isAlive() && !this.turn && !this.left.isEmpty) await this.askForEnds(signal);
+      const isUnheard = this.hasMoreToTell && !this.isFollowing;
+      if (this.isAlive() && !this.turn && (isUnheard || !this.left.isEmpty)) await this.askForEnds(signal);
       return undefined;
     }
     if (!known || !this.isAlive() || this.turn || this.ownReply || this.isAtWork) return undefined;
@@ -1253,6 +1254,11 @@ class OpenCodeV2Conversation implements DriverSession {
     }
   }
 
+  /** A server the user runs has their own app at it as well, so something can come at any time. */
+  private get hasMoreToTell(): boolean {
+    return this.input.isShared && this.input.sessionOpts.onOwnTurn !== undefined;
+  }
+
   /** The stream is not open: opens it again for as long as there is something it could tell of. */
   private async keepOpen(): Promise<void> {
     this.isFollowing = false;
@@ -1262,7 +1268,7 @@ class OpenCodeV2Conversation implements DriverSession {
     let reached = performance.now();
     let failed = 0;
     // A call can wait for an end that came while the connection was already broken.
-    while (this.turn || this.hasBackgroundWork() || !this.left.isEmpty) {
+    while (this.hasMoreToTell || this.turn || this.hasBackgroundWork() || !this.left.isEmpty) {
       this.reopenings += 1;
       await doneOrAborted(pause(reopenDelayMs(this.reopenings)), signal);
       if (signal.aborted) break;

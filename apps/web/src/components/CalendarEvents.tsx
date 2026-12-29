@@ -141,7 +141,9 @@ export function CalendarEvents({
   const shownClient = useRef(client);
   shownClient.current = client;
   changes.current = (from) => {
+    let isPart = false;
     const at = changingCalendar(from, fromIso, toIso, ({ calendars, events: here }) => {
+      isPart = here?.isPartial === true;
       if (shownClient.current !== from) return;
       onCalendars(calendars);
       if (!here) {
@@ -154,10 +156,13 @@ export function CalendarEvents({
     return {
       call: async <T,>(...args: Parameters<Asker['call']>) => {
         const before = own.told('calendar');
-        // The service tells of the change before it answers.
-        const answer = await own.change(() => at.call<T>(...args), () => ({ calendar: 0 }));
-        // What it told after that, such as the end of the first sync, can be missing in the answer.
-        if (own.told('calendar') > before + 1 && shownClient.current === from) {
+        let isOlder = false;
+        const answer = await own.change(() => at.call<T>(...args), () => {
+          // The service tells of the change before it answers. What it tells after that, such as the end of the first sync, can be missing in the answer.
+          isOlder = own.told('calendar') > before + 1;
+          return isOlder && isPart ? {} : { calendar: 0 };
+        });
+        if (isOlder && shownClient.current === from) {
           onNews();
           void load({ isChanged: true });
         }

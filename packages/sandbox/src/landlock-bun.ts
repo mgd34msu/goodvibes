@@ -982,6 +982,16 @@ const noteTerminal = (path, open) => {
   if (other >= 0) terminals.push(other);
 };
 
+// Where a new file is made: when a link leads to nothing yet, that is where it leads.
+const endOf = (folder, path) => {
+  for (let i = 0; i < 40; i += 1) {
+    const here = asSeen(folder, path);
+    const to = readlink(here);
+    if (!to || stat(here) || placeIn(folder, path)?.closed) break;
+    path = to.startsWith("/") ? to : path.replace(/[^/]*$/, () => to);
+  }
+  return path;
+};
 const createFile = (id, folder, at, flags, mode) => {
   if (flags & 0o10000000) return;
   if (flags & 0o20000000) {
@@ -990,7 +1000,10 @@ const createFile = (id, folder, at, flags, mode) => {
     return path !== null && placeIn(folder, path + "/name") ? 95 : undefined;
   }
   for (let i = flags & 0o100 ? 0 : 5; i < 5; i += 1) {
-    const found = placeOf(folder, at);
+    const asked = textAt(at);
+    // openat2 is for programs that say which links they follow.
+    const isExact = flags & (0o200 | n.nofollow) || request.readInt32LE(16) === n.openat2;
+    const found = asked === null ? null : placeIn(folder, isExact ? asked : endOf(folder, asked));
     if (!found || found.closed && found.f.copy && found.name === "config" && !(flags & 0o200)) break;
     if (found.closed) return found.f.tree === undefined ? undefined : openInTree(id, found.f, found.name, flags);
     if (found.f.trees !== undefined || isOnlyItsOwn(found.f, found.name)) return;

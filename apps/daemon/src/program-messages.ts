@@ -50,6 +50,8 @@ const THOUGHTS: ReadonlySet<string> = new Set(['thinking', 'redacted_thinking', 
 const notTaken = (kind: string): NotTakenError =>
   new NotTakenError(`GoodVibes can't take a part of ${kind ? `the kind "${kind}"` : 'an unknown kind'} in a message. It takes text, pictures, sound and other files.`);
 
+const hasNothing = (kind: string): NotTakenError => new NotTakenError(`A part of the kind "${kind}" in a message has no content and no address.`);
+
 function openAiPart(value: unknown): string | SentFile | undefined {
   if (typeof value === 'string') return value;
   const part = fieldsOf(value);
@@ -84,7 +86,7 @@ function openAiPart(value: unknown): string | SentFile | undefined {
   if (textIn(part, 'file_id') ?? textIn(fieldsOf(part['file']), 'file_id')) {
     throw new NotTakenError('A message names a file only by a "file_id". GoodVibes keeps no files under such names: send the content of the file, or an address it is at.');
   }
-  throw new NotTakenError(`A part of the kind "${kind}" in a message has no content and no address.`);
+  throw hasNothing(kind);
 }
 
 /** What another model called before, as one line. Its answer comes in a message of its own, which names the call by `id`. */
@@ -167,7 +169,10 @@ function a2aPart(value: unknown): string | SentFile {
   // The first versions keep a file in a field of its own, the newer ones in the part itself.
   const file = part['file'] === undefined ? part : fieldsOf(part['file']);
   const source = textIn(file, 'bytes', 'uri', 'raw', 'url');
-  if (source === undefined) throw notTaken(textIn(part, 'kind', 'type') ?? '');
+  if (source === undefined) {
+    const kind = textIn(part, 'kind', 'type') ?? '';
+    throw file !== part || kind === 'file' ? hasNothing('file') : notTaken(kind);
+  }
   const mimeType = textIn(file, 'mimeType', 'mediaType');
   return { kind: 'file', source, name: textIn(file, 'name', 'filename'), mimeType };
 }

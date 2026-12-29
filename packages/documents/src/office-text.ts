@@ -85,6 +85,15 @@ function rangesOf(numbers: readonly number[]): string {
   return ranges.map(({ from, to }) => (from === to ? String(from) : `${from}-${to}`)).join(', ');
 }
 
+/** So many characters at the end of a text have room for a remark on the whole of it. */
+export const REMARK_CHARS = 2_000;
+
+/**
+ * What stands in brackets at the end of the text of a file, such as that the rest of it is damaged. Whoever is shown only a
+ * part of the text has to know it too. `end`: the last `REMARK_CHARS` of the text.
+ */
+export const remarkAtEnd = (end: string): string | undefined => /\n\n\[([^\n]+)\]$/.exec(end)?.[1];
+
 /** All that a file says. Throws when it is not what its name says or holds no text; when it is damaged further on, that stands at the end. */
 export async function* officeTextPieces(kind: OfficeKind, file: FileParts, options: ArchiveOptions = {}): AsyncGenerator<string> {
   let hasBegun = false;
@@ -94,11 +103,14 @@ export async function* officeTextPieces(kind: OfficeKind, file: FileParts, optio
     hasBegun = true;
     return before + text;
   };
+  let archive: Archive | undefined;
+  /** What there is to say of the whole. */
+  const remarks: string[] = [];
   let place = 'The file goes on';
   /** The first rows of a sheet that aren't written yet. */
   let gathered = (): string => '';
   try {
-    const archive = await Archive.open(file, options);
+    archive = await Archive.open(file, options);
     if (kind === 'docx') {
       const word = await WordFile.open(archive);
       /** The first rows of a table say how wide it is. */
@@ -140,9 +152,7 @@ export async function* officeTextPieces(kind: OfficeKind, file: FileParts, optio
         place = `There is more on the sheet "${name}" than its cells`;
         for (const line of await workbook.beside(i)) yield inSheet(line);
       }
-      if (hasBegun && workbook.hasMissingResults) {
-        yield section('[An empty cell here can hold a formula: the file was saved without the results of some of its formulas.]');
-      }
+      if (workbook.hasMissingResults) remarks.push('An empty cell here can hold a formula: the file was saved without the results of some of its formulas.');
     } else {
       const slides: PptxSlide[] = [];
       /** The slides that have each of these texts. */
@@ -168,7 +178,9 @@ export async function* officeTextPieces(kind: OfficeKind, file: FileParts, optio
   } catch (err) {
     yield gathered();
     if (!hasBegun) throw err;
-    yield section(`[${place}, but the rest can't be read. ${err instanceof Error ? err.message : String(err)}]`);
+    remarks.push(`${place}, but the rest can't be read. ${err instanceof Error ? err.message : String(err)}`);
   }
-  if (!hasBegun) throw new DamagedDocument('There is no text in this file.');
+  if (!hasBegun) throw new DamagedDocument(archive?.isDamaged ? 'The file is damaged, and there is no text left in it.' : 'There is no text in this file.');
+  if (archive?.isDamaged) remarks.push('The file is damaged: some of its words, numbers or rows can be missing or wrong here.');
+  if (remarks.length > 0) yield section(`[${remarks.join(' ')}]`);
 }

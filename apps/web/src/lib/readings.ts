@@ -84,13 +84,6 @@ export interface WhyRead {
  */
 export type ReadPart = (from: Asker, isNewest: () => boolean) => Promise<boolean | void>;
 
-/** For a page that counts what it reads in `turns`, each reading once: false when another one began since. */
-export const asNewestOf = (turns: { readonly current: number }, work: (from: Asker) => Promise<void>): ReadPart => async (from) => {
-  const turn = turns.current + 1;
-  await work(from);
-  return turns.current === turn;
-};
-
 /** What stands in for something that could not be read beside the rest. Not when only the passkey is missing for it. */
 export const insteadOf = <T>(none: T) => (err: unknown): T => {
   if (isPasskeyMissing(err)) throw err;

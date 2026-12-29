@@ -157,7 +157,7 @@ export function parseMinorUnits(raw: string | number, currency = 'USD'): MinorUn
   }
 
   // 4b. Validate & strip trailing 3-letter ISO currency code (e.g. "19.99 USD", "19.99EUR")
-  const trailIsoMatch = /(?:\s+|(?<=[\d\p{Sc}]))([A-Za-z]{3})$/u.exec(s);
+  const trailIsoMatch = /(?:\s|(?<=[\d\p{Sc}]))([A-Za-z]{3})$/u.exec(s);
   if (trailIsoMatch) {
     const suffCode = trailIsoMatch[1]!.toUpperCase();
     if (suffCode !== code) return null;
@@ -173,7 +173,7 @@ export function parseMinorUnits(raw: string | number, currency = 'USD'): MinorUn
   }
 
   // 6. Validate & strip trailing currency symbol (e.g. "19,99 €")
-  const trailSymMatch = /\s*(\p{Sc})$/u.exec(s);
+  const trailSymMatch = /(\p{Sc})$/u.exec(s);
   if (trailSymMatch) {
     const sym = trailSymMatch[1]!;
     const allowed = CURRENCY_SYMBOL_CODES[sym];
@@ -479,7 +479,7 @@ const LEAD_REM_PUNCT = `${INLINE_WS}*(?:[:/~≈—]${INLINE_WS}*)?(?:[-−–+�
 const TRAIL_CURRENCY_SEP = `${INLINE_WS}*(?:\\/${INLINE_WS}*)?`;
 
 const LEAD_LOCAL_MARKER_RE = new RegExp(`^(${LOCAL_CURRENCY_MARKER_PATTERN})(?![\\p{L}])\\s*`, 'iu');
-const TRAIL_LOCAL_MARKER_RE = new RegExp(`(?:\\s+|(?<=[\\d]))(${LOCAL_CURRENCY_MARKER_PATTERN})$`, 'iu');
+const TRAIL_LOCAL_MARKER_RE = new RegExp(`(?:\\s|(?<=[\\d]))(${LOCAL_CURRENCY_MARKER_PATTERN})$`, 'iu');
 const ADJACENT_BEFORE_LOCAL_MARKER_RE = new RegExp(`(?:^|(?<![\\p{L}]))(${LOCAL_CURRENCY_MARKER_PATTERN})(${LEAD_CURRENCY_SEP})$`, 'iu');
 const ADJACENT_AFTER_LOCAL_MARKER_RE = new RegExp(`^(${TRAIL_CURRENCY_SEP})(${LOCAL_CURRENCY_MARKER_PATTERN})(?=$|[^\\p{L}])`, 'iu');
 const ADJACENT_PAREN_LOCAL_MARKER_RE = new RegExp(`^(${INLINE_WS}*(?:\\(${INLINE_WS}*(${LOCAL_CURRENCY_MARKER_PATTERN})${INLINE_WS}*\\)|\\[${INLINE_WS}*(${LOCAL_CURRENCY_MARKER_PATTERN})${INLINE_WS}*\\]))`, 'iu');
@@ -513,7 +513,7 @@ const DOLLAR_PREFIX_PATTERN = Object.keys(DOLLAR_PREFIX_CODES)
   })
   .join('|');
 const LEAD_DOLLAR_PREFIX_RE = new RegExp(`^(${DOLLAR_PREFIX_PATTERN})\\s*`, 'i');
-const TRAIL_DOLLAR_PREFIX_RE = new RegExp(`(?:\\s+|(?<=[\\d]))(${DOLLAR_PREFIX_PATTERN})$`, 'i');
+const TRAIL_DOLLAR_PREFIX_RE = new RegExp(`(?:\\s|(?<=[\\d]))(${DOLLAR_PREFIX_PATTERN})$`, 'i');
 
 const DOLLAR_SIGN_CURRENCIES: readonly string[] = [
   'USD', 'CAD', 'AUD', 'NZD', 'SGD', 'HKD', 'MXN', 'ARS', 'CLP', 'COP',

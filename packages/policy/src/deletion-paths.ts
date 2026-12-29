@@ -158,7 +158,7 @@ export function findDeletions(req: DeletionRequest): Deletions {
         || prog.args.some((a) => /^clean\.requireforce=(?:false|no|off|0)$/i.test(a));
       if (!isForced) return;
       // The whole folder names as little as no path at all.
-      if (operands.length === 0 || operands.some(({ value }) => /^(?:\.{0,2}\/?)+$/.test(value))) refused ??= GIT_CLEAN;
+      if (operands.length === 0 || operands.some(({ value }) => /^[./]*$/.test(value))) refused ??= GIT_CLEAN;
     }
     // Git matches patterns by itself, in quotes too.
     const pattern = operands.find((o) => /[*?]|^:/.test(o.value));

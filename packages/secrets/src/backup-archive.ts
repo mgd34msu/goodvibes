@@ -225,12 +225,14 @@ const readSome = (fd: number, length: number): Promise<Buffer> => new Promise((d
 
 /**
  * The tar of a backup, piece by piece. `notWhole` hears of a file that is there and could not be read, or that got
- * shorter while it was. One that has been deleted is simply not in it.
+ * shorter while it was. One that has been deleted is simply not in it. `afterword` is asked at the end for what is to stand
+ * behind the entries, where 4.4.0 and older don't look.
  */
 export async function* tarOf(
   entries: AsyncIterable<ArchiveEntry>,
   mtimeSec: number,
   notWhole: (path: string, reason: string) => void,
+  afterword: () => string,
 ): AsyncGenerator<Buffer> {
   const breathe = takingTurns();
   // Small things go on together: each piece costs a way to the thread that packs, and back.
@@ -298,9 +300,17 @@ export async function* tarOf(
     if (waitingBytes >= PIECE_BYTES) yield collected();
     await breathe();
   }
-  add(Buffer.alloc(TAR_BLOCK_BYTES * 2, 0));
+  add(Buffer.alloc(END_BYTES, 0));
+  const last = Buffer.from(afterword(), 'utf8');
+  add(last);
+  if (last.byteLength > 0 && !hasAfterword(last.byteLength)) add(Buffer.from('\n'));
   yield collected();
 }
+
+/** What marks the end of the entries. */
+const END_BYTES = 2 * TAR_BLOCK_BYTES;
+/** Entries fill whole blocks, so the size alone tells whether something stands behind them. */
+export const hasAfterword = (unpackedBytes: number): boolean => unpackedBytes % TAR_BLOCK_BYTES !== 0;
 
 // ---------------------------------------------------------------------------
 // Tar, read
@@ -453,8 +463,8 @@ export interface UnpackedEntry {
   whole(): Promise<Buffer>;
 }
 
-/** Goes through a tar. A name, a kind of entry or a size that a backup never has ends it with an error. */
-async function* entriesOf(tar: AsyncIterable<Buffer>): AsyncGenerator<UnpackedEntry> {
+/** Goes through a tar and gives back its afterword. A name, a kind of entry or a size that a backup never has ends it with an error. */
+async function* entriesOf(tar: AsyncIterable<Buffer>): AsyncGenerator<UnpackedEntry, string> {
   const bytes = new Bytes(tar[Symbol.asyncIterator]());
   const seenPaths = new Set<string>();
   let pendingPax: { readonly path?: string | undefined; readonly size?: number | undefined } | null = null;
@@ -516,7 +526,9 @@ async function* entriesOf(tar: AsyncIterable<Buffer>): AsyncGenerator<UnpackedEn
     await bytes.skip(left + padding);
   }
   // Only at the very end is it known that nothing has changed since it was checked.
-  while ((await bytes.next(PIECE_BYTES)).byteLength > 0);
+  const rest: Buffer[] = [];
+  for (let some = await bytes.next(PIECE_BYTES); some.byteLength > 0; some = await bytes.next(PIECE_BYTES)) rest.push(some);
+  return Buffer.concat(rest).subarray(END_BYTES - TAR_BLOCK_BYTES).toString('utf8');
 }
 
 // ---------------------------------------------------------------------------
@@ -779,11 +791,14 @@ export class SealedBackup {
     return end.byteLength === 4 ? end.readUInt32LE(0) : 0;
   }
 
+  /** What stands behind the entries, once all of them have been gone through. */
+  afterword = '';
+
   async* entries(): AsyncGenerator<UnpackedEntry> {
     const gunzip = createGunzip({ chunkSize: PIECE_BYTES });
     pipeline(Readable.from(this.opened(), { objectMode: false }), gunzip, () => {});
     try {
-      yield* entriesOf(gunzip as AsyncIterable<Buffer>);
+      this.afterword = yield* entriesOf(gunzip as AsyncIterable<Buffer>);
     } finally {
       gunzip.destroy();
     }

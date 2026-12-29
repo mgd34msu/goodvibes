@@ -151,11 +151,6 @@ interface WorkflowRun {
 
 const WORKFLOW_RUN_RE = /^https?:\/\/[^/]+\/.+\/actions\/runs\/(\d+)/;
 
-/** The address of the workflow run that an address of GitHub leads to, or to a job or try of. */
-export function workflowRunAddress(url: string): string | undefined {
-  return WORKFLOW_RUN_RE.exec(url)?.[0];
-}
-
 export const runOfWorkflow = (id: number | string, attempt?: number): RunOfCheck => ({ id: `run ${id}`, ...(attempt !== undefined ? { attempt } : {}) });
 
 /** The run of a check run. For a job of GitHub Actions the number of the try is missing, which `judgeFailedJob` knows. */

@@ -218,6 +218,7 @@ import {
   resetMidStreamBuffers,
   sanitizeTranscriptAnsi,
   sessionFolder,
+  showLateTexts,
   showPluginQuestion,
   stopActiveSession,
   transcriptTrees,
@@ -3212,6 +3213,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       hydrateSessionTranscript(tui);
       resyncActiveSession();
       void forgetDeletedSessions(tui);
+    } else {
+      showLateTexts(tui, prevState.messagesBySession[tui.activeSessionId]);
     }
     dropArrivedDrafts(tui);
     if (st.isRemoved && !prevState.isRemoved) dropSecretAnswer(prevState.approvals);

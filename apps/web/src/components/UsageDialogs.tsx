@@ -173,7 +173,7 @@ export function UsagePriceDialog(props: {
             {models.map((name) => <option key={name} value={name}>{name}{own.has(name) ? ' (your price)' : ''}</option>)}
           </select>
         </label>
-        {model && known && <div className="gv-usage-small gv-muted">{usageListedPrice(known, model)}</div>}
+        {known && (model || known.notRead.length > 0) && <div className="gv-usage-small gv-muted">{usageListedPrice(known, model)}</div>}
         <fieldset className="gv-usage-ways" disabled={model === '' || !known}>
           <legend className="gv-usage-hidden">Which price counts</legend>
           <label className="gv-check-label">

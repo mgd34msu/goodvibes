@@ -2497,7 +2497,8 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
       const store = new KnowledgeGraphStore(db);
       const n1 = store.upsertNode({ space: 'r16', slug: 'from', title: 'From', body: 'Body 1' });
       const n2 = store.upsertNode({ space: 'r16', slug: 'to', title: 'To', body: 'Body 2' });
-      expect(() => store.link(n1.id, n2.id, ' - ')).toThrow(/how the two entries belong together/i);
+      expect(() => store.link(n1.id, n2.id, '  ')).toThrow(/how the two entries belong together/i);
+      expect(store.link(n1.id, n2.id, ' - ').relation).toBe('-');
     } finally {
       db.close();
     }

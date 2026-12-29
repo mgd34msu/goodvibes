@@ -5,7 +5,7 @@ import { NoSpeechServiceError, NoVoiceError } from './providers/voices.ts';
 /** Reading a reply aloud while it is still being written, sentence by sentence. */
 
 /** The start of a line that may still become one that begins a block of code. */
-const MAY_BEGIN_CODE = /^(?: {0,3}> ?)*[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:[-*+]?|\d{1,9}[.)]?|`{1,2}|`{3,}[^`]*|~{1,2}|~{3,}.*)\r?$/;
+const MAY_BEGIN_CODE = /^(?: {0,3}>(?: {0,4}>)*)?[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:[-*+]?|\d{1,9}[.)]?|`{1,2}|`{3,}[^`]*|~{1,2}|~{3,}.*)\r?$/;
 
 /** Leaves blocks of code out of a text that comes in pieces. */
 export class StreamingCodeFenceFilter {

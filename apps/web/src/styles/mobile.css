@@ -13,7 +13,8 @@
   .gv-model-picker-steps {
     grid-template-columns: 1fr;
     grid-template-rows: minmax(110px, 1fr) minmax(140px, 1.3fr);
-    min-height: 0;
+    /* In a low window the dialog scrolls. The lists keep some rows, and none of them lies under the thinking levels. */
+    min-height: 340px;
     max-height: none;
     overflow: visible;
   }

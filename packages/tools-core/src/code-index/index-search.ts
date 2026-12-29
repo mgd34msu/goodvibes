@@ -1,6 +1,15 @@
 /** Finds pieces of code by their words and by their vectors, and files by their names. */
-import type { Database } from 'bun:sqlite';
+import { SQLiteError, type Database } from 'bun:sqlite';
 import { decodeEmbeddingBlob, distanceToSimilarity, topKCosineSearch, type VectorBackend } from './sqlite-vec-loader.ts';
+
+/** Why there is no index where there was one: its files are gone, or hold something else than SQLite wrote there. */
+export type IndexLoss = 'gone' | 'damaged';
+
+export function lossIn(err: unknown): IndexLoss | undefined {
+  const code = err instanceof SQLiteError ? err.code ?? '' : '';
+  if (code.startsWith('SQLITE_CANTOPEN')) return 'gone';
+  return code.startsWith('SQLITE_CORRUPT') || code === 'SQLITE_NOTADB' ? 'damaged' : undefined;
+}
 
 const NAME = /[\p{L}\p{N}_]+/gu;
 const PART = /\p{Lu}+(?!\p{Ll})|\p{Lu}?[\p{Ll}\p{Lt}\p{Lm}\p{Lo}]+|\p{N}+/gu;

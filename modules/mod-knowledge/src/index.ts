@@ -984,8 +984,8 @@ export class KnowledgeGraphStore {
     if (!fromExists || !toExists) {
       throw new Error(`Cannot link unknown knowledge node(s): ${fromId} -> ${toId}`);
     }
-    const rel = relationOf(relation);
-    if (!/[^\s_\p{Pd}]/u.test(rel)) {
+    const rel = relationOf(relation.trim());
+    if (rel === '') {
       throw new Error('Say how the two entries belong together, such as "depends on".');
     }
     const same = edgesOf(this.db.query<KnowledgeEdgeRow, [string, string]>(

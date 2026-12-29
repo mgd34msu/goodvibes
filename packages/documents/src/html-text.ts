@@ -79,6 +79,45 @@ function tagEnd(html: string, from: number): number {
   return -1;
 }
 
+/** Tags in front of which a browser ends an svg that is still open. */
+const ENDS_SVG = /^(?:b|big|blockquote|body|br|center|code|dd|div|dl|dt|em|embed|h[1-6]|head|hr|i|img|li|listing|menu|meta|nobr|ol|p|pre|ruby|s|small|span|strike|strong|sub|sup|table|tt|u|ul|var)$/;
+/** HTML can stand in these parts of an svg. */
+const HOLDS_HTML = /^(?:foreignobject|desc|title)$/;
+
+/** Where the svg ends that began before `from`, also when it is never closed; -1 when nothing comes behind it. */
+function* svgEnd(html: string, from: number): Generator<void, number> {
+  const next = /<(?:!--|!\[CDATA\[|(\/?)([a-z][^\s/>]*))/gi;
+  const opened = new Set<string>();
+  let withHtml = 0;
+  let tags = 0;
+  next.lastIndex = from;
+  for (let found = next.exec(html); found; found = next.exec(html)) {
+    tags += 1;
+    if (tags % TAGS_AT_ONCE === 0) yield;
+    const { 0: start, 1: slash, 2: written, index } = found;
+    const name = written?.toLowerCase();
+    if (name === undefined) {
+      const end = html.indexOf(start === '<!--' ? '-->' : ']]>', index + 2);
+      if (end === -1) return -1;
+      next.lastIndex = end + 3;
+      continue;
+    }
+    const isClosing = slash === '/';
+    if (isClosing && name === 'svg') return index;
+    // What closes without having been opened in it is what the svg stands in.
+    if (withHtml === 0 && (isClosing ? !opened.has(name) : ENDS_SVG.test(name))) return index;
+    const end = tagEnd(html, index + 1);
+    if (end === -1) return -1;
+    if (!isClosing) opened.add(name);
+    if (HOLDS_HTML.test(name)) {
+      if (isClosing) withHtml = Math.max(0, withHtml - 1);
+      else if (!endsItself(html.slice(index + 1, end))) withHtml += 1;
+    }
+    next.lastIndex = end + 1;
+  }
+  return -1;
+}
+
 /** Where a link on a page of the web goes; undefined for one that only goes to another place on it. */
 function addressOn(page: URL, href: string): string | undefined {
   const to = URL.parse(href, page.href);
@@ -305,9 +344,9 @@ function* read(
     if (isHidden && !isClosing && !endless.has(name) && !endsItself(tag) && !isShownTemplate(tag, name)) {
       const close = new RegExp(`</${name}(?=[\\s/>])`, 'gi');
       close.lastIndex = at;
-      const found = close.exec(html);
-      if (found && name === 'title') title ||= decodeHTML(html.slice(at, found.index)).replace(/\s+/g, ' ').trim();
-      if (found) at = found.index;
+      const hiddenTo = name === 'svg' ? yield* svgEnd(html, at) : close.exec(html)?.index ?? -1;
+      if (hiddenTo !== -1 && name === 'title') title ||= decodeHTML(html.slice(at, hiddenTo)).replace(/\s+/g, ' ').trim();
+      if (hiddenTo !== -1) at = hiddenTo;
       else if (name === 'script' || name === 'style') at = html.length;
       else endless.add(name);
     }

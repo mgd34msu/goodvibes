@@ -4,7 +4,7 @@ import { endThread, KeptThread, projectPlacesNow, startThread, unrefTimer } from
 import { errorText, type CodeIndexBuildReport, type SingleFileResult, type VectorSource } from './index-build.ts';
 import type { FromBuildThread, JobForThread, OpeningForThread, ToBuildThread, WorkForThread } from './index-build-worker-entry.ts';
 import type { FromSearchThread, SearchForThread } from './index-search-worker-entry.ts';
-import type { IndexAnswer, IndexCounts, IndexQuestion, IndexState } from './index-search.ts';
+import type { IndexAnswer, IndexCounts, IndexLoss, IndexQuestion, IndexState } from './index-search.ts';
 
 const workerFile = (name: string) => (): string | URL => {
   const bundled = `/$bunfs/root/packages/tools-core/src/code-index/${name}.js`;
@@ -19,9 +19,19 @@ const searches = searchThread();
 const MOST_BESIDE_OTHERS = 5_000;
 const longSearches = searchThread();
 
+/** There is no index where there was one. It has to be opened again, which makes another. */
+export class IndexLostError extends Error {
+  constructor(problem: string, readonly loss: IndexLoss) {
+    super(problem);
+    this.name = 'IndexLostError';
+  }
+}
+
+const asError = (problem: string, loss: IndexLoss | undefined): Error => (loss ? new IndexLostError(problem, loss) : new Error(problem));
+
 async function ask<K extends 'state' | 'counts' | 'found'>(thread: typeof searches, wanted: K, dbPath: string, question: SearchForThread['question']): Promise<NonNullable<FromSearchThread[K]>> {
-  const { problem, [wanted]: answer } = await thread.ask({ dbPath, question });
-  if (!answer) throw new Error(problem ?? 'The thread of the code index gave another answer.');
+  const { problem, loss, [wanted]: answer } = await thread.ask({ dbPath, question });
+  if (!answer) throw asError(problem ?? 'The thread of the code index gave another answer.', loss);
   return answer;
 }
 
@@ -96,7 +106,7 @@ class BuildThread {
     if (!asked) return;
     if ('files' in message) return asked.said?.(message.files);
     if ('texts' in message) return asked.vectorsOf && void this.makeVectors(worker, message, asked.vectorsOf);
-    if ('problem' in message) asked.reject(new Error(message.problem));
+    if ('problem' in message) asked.reject(asError(message.problem, message.loss));
     else asked.resolve(message);
     this.jobs.delete(job);
     if (this.jobs.size > 0) return;

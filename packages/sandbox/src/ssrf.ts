@@ -332,6 +332,7 @@ export function assertSafeServiceBaseUrl(
   const trimmed = raw.trim();
   const refusal = (what: string): BlockedAddressError => new BlockedAddressError(`${label.replace(/^the /, 'The ')} ${what}`);
   if (!trimmed) throw refusal('is empty.');
+  if (!URL.canParse(trimmed)) throw refusal('can\'t be read. Write it like https://example.com.');
   const parsed = new URL(trimmed);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw refusal(`has to begin with http:// or https:// instead of ${parsed.protocol}.`);

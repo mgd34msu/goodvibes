@@ -1,5 +1,6 @@
 import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   acpModel,
@@ -64,7 +65,7 @@ import {
   type RuleWarning,
   type TurnInputParty,
 } from '@goodvibes/policy';
-import { rest } from '@goodvibes/sandbox';
+import { rest, withReason } from '@goodvibes/sandbox';
 import { readTurnContinuation, type CommitEntry, type CutOffTurn, type EventSink, type OutboxLine, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
 import { branchLeftOf } from './lost-parents.ts';
 import { copyContextEdits, copyTurns, keysOfTurns, withNewName, type Renamed } from './model-conversation.ts';
@@ -407,6 +408,8 @@ export class SessionEngine {
   private outboxRetryBaseMs = 250;
   private outboxRetryMaxMs = 15_000;
   private outboxRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** How many times in a row the database could not say what waits. */
+  private failedDrains = 0;
   private bootDrainDeferred: boolean;
   private readonly skipUnregisteredOutboxKinds: boolean;
   private disposed = false;
@@ -2797,7 +2800,10 @@ export class SessionEngine {
     // What waits for a place in a line that has none is not asked for again: the end of a run in it calls drainOutbox()
     const lines = OUTBOX_LINES.filter((line) => this.freePlacesOf(line) > 0);
     const delayMs = this.sink.getNextOutboxDelayMs(Date.now(), { excludeKinds: this.computeOutboxExcludeKinds(), lines });
-    if (delayMs === null) return;
+    if (delayMs !== null) this.wakeOutboxIn(delayMs);
+  }
+
+  private wakeOutboxIn(delayMs: number): void {
     if (this.outboxRetryTimer) {
       clearTimeout(this.outboxRetryTimer);
       this.outboxRetryTimer = null;
@@ -2826,11 +2832,20 @@ export class SessionEngine {
     try {
       while (!this.disposed && !this.bootDrainDeferred && !this.sink.isClosed()) {
         const excludeKinds = this.computeOutboxExcludeKinds();
-        const claimed = OUTBOX_LINES.flatMap((line) => {
+        const claimed: { readonly row: OutboxRow; readonly line: OutboxLine }[] = [];
+        const problems: unknown[] = [];
+        for (const line of OUTBOX_LINES) {
           const free = this.freePlacesOf(line);
-          return free > 0 ? this.sink.claimPendingOutbox(free, Date.now(), { excludeKinds, lines: [line] }).map((row) => ({ row, line })) : [];
-        });
-        if (claimed.length === 0) break;
+          if (free <= 0) continue;
+          try {
+            for (const row of this.sink.claimPendingOutbox(free, Date.now(), { excludeKinds, lines: [line] })) claimed.push({ row, line });
+          } catch (err) {
+            // What was claimed for the lines before still begins.
+            problems.push(err);
+            break;
+          }
+        }
+        if (claimed.length === 0 && problems.length === 0) break;
         for (const { row, line } of claimed) {
           this.activeEffects.set(row.id, line);
           void runDetachedFromAsyncContext(() => this.runEffectRow(row)).finally(() => {
@@ -2842,9 +2857,19 @@ export class SessionEngine {
             }
           });
         }
+        if (problems.length > 0) throw problems[0];
       }
       if (!this.disposed && !this.bootDrainDeferred && !this.sink.isClosed() && this.freePlacesOf('work') <= 0) this.sayWhoWaits();
       this.scheduleNextOutboxWakeup();
+      this.failedDrains = 0;
+    } catch (err) {
+      if (this.disposed || this.sink.isClosed()) return;
+      // The disk can be full or too busy for the moment. What waits is still there, and is asked for again.
+      this.failedDrains += 1;
+      if (this.failedDrains === 1) {
+        console.error(`[goodvibes:session-engine] ${withReason('What waits to be done can\'t begin yet, and is tried again', err, dirname(this.sink.db.filename))}`);
+      }
+      this.wakeOutboxIn(this.computeOutboxBackoffMs(this.failedDrains));
     } finally {
       this.drainingOutbox = false;
     }

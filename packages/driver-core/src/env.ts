@@ -775,7 +775,7 @@ export function readOnlyFoldersNote(roots: readonly string[] | undefined): strin
 }
 
 /** Told to the agent before it starts: a deletion that doesn't name what it deletes is sent back, and a script with one can't always be checked. */
-export const DELETE_BY_FULL_PATH = 'Deleting: with `rm` or anything else that deletes, write out the full path of each file or folder. Use no variables, wildcards or `$(...)` for it. The same goes for deletions in scripts that you write to run yourself.';
+export const DELETE_BY_FULL_PATH = 'Deleting: with `rm` or anything else that deletes, write out the full path of each file or folder. Use no variables, wildcards or `$(...)` for it. The same goes for every script you write. In one that belongs to the project, name the folder as it is called there, such as `rm -rf dist`, and not by a variable.';
 
 /**
  * Concise append-only prompt for external CLI harnesses.

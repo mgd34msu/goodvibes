@@ -410,8 +410,9 @@ function extractTargetSecrets(target: string): string[] {
         : isDiscord
           ? segments.findIndex((s) => s.toLowerCase() === 'webhooks') + 1
           : 0;
-      // Hidden as well, `webhook` in an address would leave a hole in "The webhook refused it".
-      const hide = (part: string): void => { if (part.length >= 4 && !isOwnWord(part)) secrets.push(part); };
+      // Hidden as well, `webhook` in an address would leave a hole in "The webhook refused it", and the first `hooks` of
+      // `https://hooks.example.com/hooks/…` one in the name of the server, which may be read.
+      const hide = (part: string): void => { if (part.length >= 4 && !isOwnWord(part) && !u.host.includes(part.toLowerCase())) secrets.push(part); };
       for (let i = Math.max(0, startIdx); i < segments.length; i += 1) {
         const seg = segments[i]!;
         hide(seg);

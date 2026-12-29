@@ -3883,7 +3883,7 @@ const isFolderAt = (given, at) => {
   const open = place ? openIn(view, place.above) : -1;
   return open < 0 || Boolean(lstat("/proc/self/fd/" + open + "/" + place.name)?.isFolder);
 };
-const mountOf =(open) => /^mnt_id:.*/m.exec(readText("/proc/self/fdinfo/" + open) ?? "")?.[0];
+const mountOf = (open) => /^mnt_id:.*/m.exec(readText("/proc/self/fdinfo/" + open) ?? "")?.[0];
 const entryAt = ({ above, name, open }, isNew) => {
   const real = realAt(above);
   if (real === null) return null;

@@ -1943,9 +1943,11 @@ sub entry_in {
   # One that is only in the real folder stands for a folder that another command has just made.
   return ($path, $is_new) if $is_real && -l $here;
   lstat($is_real ? $path : $here);
-  return -f _ || -l _ || !$is_new && -d _ ? ($is_new ? $path : $here, 1) : undef unless $is_real;
-  return (-f _ || ($is_new // 0) != 1 && -d _ && !has_mounts("$f->{seen}/$name")) ? $path : undef;
+  return is_no_folder() || -l _ || !$is_new && -d _ ? ($is_new ? $path : $here, 1) : undef unless $is_real;
+  return (is_no_folder() || ($is_new // 0) != 1 && -d _ && !has_mounts("$f->{seen}/$name")) ? $path : undef;
 }
+# What was looked at last is a file, a pipe or a socket.
+sub is_no_folder { return -f _ || -p _ || -S _ }
 # Whether something is mounted in a folder, or on it: that would come with the folder, but not what closes it.
 sub has_mounts {
   my ($path, $or_on_it) = @_;
@@ -1987,7 +1989,7 @@ sub entry_at {
   @s = lstat $seen;
   @r = lstat "$real/$name";
   return $is_new ? "$real/$name" : undef unless @s || @r;
-  return unless @s && @r && $s[0] == $r[0] && $s[1] == $r[1] && (-f _ || -l _ || ($is_new // 0) != 1 && -d _);
+  return unless @s && @r && $s[0] == $r[0] && $s[1] == $r[1] && (is_no_folder() || -l _ || ($is_new // 0) != 1 && -d _);
   if (-l _) {
     # Not one that stands for a folder that another command has just made.
     my $link = readlink("$real/$name") // return;
@@ -3892,8 +3894,8 @@ const entryIn = ([f, name], isNew) => {
   // One that is only in the real folder stands for a folder that another command has just made.
   if (isReal && lstat(here)?.isLink) return path;
   const s = lstat(isReal ? path : here);
-  if (!isReal) return s?.isFile || s?.isLink || (!isNew && s?.isFolder) ? (isNew ? path : here) : null;
-  return s?.isFile || (isNew !== 1 && s?.isFolder && !hasMounts(f.seen + "/" + name, false)) ? path : null;
+  if (!isReal) return s?.isFile || s?.isSocket || s?.isLink || (!isNew && s?.isFolder) ? (isNew ? path : here) : null;
+  return s?.isFile || s?.isSocket || (isNew !== 1 && s?.isFolder && !hasMounts(f.seen + "/" + name, false)) ? path : null;
 };
 // Whether something is mounted in a folder, or on it: that would come with the folder, but not what closes it.
 const hasMounts = (path, orOnIt) => {
@@ -3931,7 +3933,7 @@ const entryAt = ({ above, name, open }, isNew) => {
   if (!s || !r || !isSame(s, r) || !does("faccessat", -100, seen, 2)) return null;
   const [there, realThere] = [lstat(seen + "/" + name), lstat(real + "/" + name)];
   if (!there && !realThere) return isNew ? real + "/" + name : null;
-  if (!there || !realThere || !isSame(there, realThere) || !(there.isFile || there.isLink || (isNew !== 1 && there.isFolder))) return null;
+  if (!there || !realThere || !isSame(there, realThere) || !(there.isFile || there.isSocket || there.isLink || (isNew !== 1 && there.isFolder))) return null;
   if (there.isLink) {
     // Not one that stands for a folder that another command has just made.
     const link = readlink(real + "/" + name);

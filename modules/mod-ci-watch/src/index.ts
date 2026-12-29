@@ -47,7 +47,7 @@ import { LookRounds } from './look-rounds.ts';
 import { CiPauses, type CiPause } from './pauses.ts';
 import { PushWatch } from './pushes.ts';
 import { buildCiRepairPrompt, stripUntrustedLogControls, type CiRepairBrief } from './repair-prompt.ts';
-import { failedJobsOf, noteFailures, parseFailedRuns, type FailedRun } from './told-failures.ts';
+import { failedJobsOf, noteFailures, noteRunsSince, parseFailedRuns, type FailedRun } from './told-failures.ts';
 
 export * from './auto-watch.ts';
 export * from './known-failures.ts';
@@ -1628,8 +1628,8 @@ export class CiWatchService {
     // The same check failing again in a newer pipeline is a new failure
     const wasFailing = latest.lastStatus === 'failing' && !(latest.failingChecks.length > 0 && stillFailing.length === 0);
     const failed = checks.filter(isFailingCheck);
-    const { isNew: newlyFailing, runs } = noteFailures(known, failed, wasFailing, this.stillRunning.get(id));
-    if (failed.length > 0) this.failedRuns.set(id, runs);
+    const { isNew: newlyFailing, runs } = noteFailures(known, failed, wasFailing);
+    if (runs.length > 0) this.failedRuns.set(id, noteRunsSince(runs, checks.filter((check) => !isFailingCheck(check))));
     const eventFailing = failed.map((c) => c.name);
     let failing: string[];
     if (isCompleteSnapshot) {
@@ -1749,9 +1749,7 @@ export class CiWatchService {
   private async isOfNewestCommit(target: CiWatchTarget, commit: string, checks: readonly CiCheckRun[]): Promise<boolean> {
     const ask = this.options?.newestCommit;
     if (!ask || commit === target.ref) return true;
-    const { isNew } = noteFailures(
-      this.failedRuns.get(target.id) ?? [], checks.filter(isFailingCheck), target.lastStatus === 'failing', this.stillRunning.get(target.id),
-    );
+    const { isNew } = noteFailures(this.failedRuns.get(target.id) ?? [], checks.filter(isFailingCheck), target.lastStatus === 'failing');
     if (!isNew && this.newestCommits.get(target.id) === commit) return true;
     const newest = await this.ask(target.forge, () => ask(target), (answer) => answer !== undefined).catch(() => undefined);
     if (newest === undefined) return true;

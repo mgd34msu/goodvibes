@@ -1165,6 +1165,8 @@ sub is_elsewhere {
     return !grep { index($path, $_) == 0 } @read_only;
   }
   my ($from, $at, $to_from, $to_at) = @{$paths_in{$number} // return 0};
+  # A file without a name is made in the folder that the path is of, not in the one above it.
+  return 0 if ($through{$number} // 0) && $given->[$at + 1] & 020000000;
   my $path = text_at($given->[$at]) // return 0;
   my $cut = 1 + rindex $path, '/';
   return 0 if $cut == length $path || @pending || index($path, '/proc/') == 0 && $path =~ $OPEN_BY_PATH;
@@ -3278,6 +3280,8 @@ const isElsewhere = (number, given) => {
   }
   const [from, at, toFrom, toAt] = pathsIn.get(number) ?? [];
   if (at === undefined || pending.size) return false;
+  // A file without a name is made in the folder that the path is of, not in the one above it.
+  if (through.get(number) && Number(given[at + 1] & 0xffffffffn) & 0o20000000) return false;
   const path = textAt(given[at]) ?? "";
   const cut = path.lastIndexOf("/") + 1;
   if (cut === path.length || OPEN_BY_PATH.test(path)) return false;

@@ -145,7 +145,7 @@ export function unrefTimer(timer: unknown): void {
 
 export interface ContainedRunOptions {
   readonly cwd: string;
-  /** `cwd` is a folder from `makeWorkFolder` or in it. No program may start in GoodVibes' own folder otherwise. */
+  /** `cwd` is a folder that GoodVibes has just made for this, such as one from `makeWorkFolder`. No program may start in GoodVibes' own folder otherwise. */
   readonly isWorkFolder?: boolean | undefined;
   readonly workspaceRoot?: string | undefined;
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;

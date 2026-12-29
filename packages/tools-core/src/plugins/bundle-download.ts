@@ -261,6 +261,7 @@ async function archiveOfRepository(
   const git = async (...args: string[]): Promise<{ readonly isDone: boolean; readonly stderr: string }> => {
     const { exitCode, stderr } = await runContained(['git', ...settings.flatMap((setting) => ['-c', setting]), ...args], {
       cwd: folder,
+      isWorkFolder: true,
       env: {
         GIT_ALLOW_PROTOCOL: url.protocol === 'http:' ? 'http:https' : 'https',
         GIT_TERMINAL_PROMPT: '0',

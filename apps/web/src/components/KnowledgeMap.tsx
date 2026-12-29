@@ -244,10 +244,11 @@ export function KnowledgeMap(props: {
   }, []);
 
   /** Reads the map as far as it is shown, or further. */
-  const loadGraph = async (why: WhyRead, isMore = false): Promise<void> => {
+  const loadGraph = (why: WhyRead, isMore = false): Promise<void> => load('map', async (from) => {
+    // Counted here, for a reading that waits for the answer to a press must not make that answer an old one
     const gen = ++genRef.current;
     setLoading(true);
-    await load('map', async (from) => {
+    try {
       const query = searched.trim();
       const { current: before } = foundRef;
       const isSameSearch = before.query === query;
@@ -268,11 +269,14 @@ export function KnowledgeMap(props: {
           total: page.nodes.length > 0 ? page.totalNodeCount : read,
         };
       } while (read < Math.min(wanted, next.total));
+      // The reading that waited for this one begins before it is drawn
+      foundRef.current = next;
       setFound(next);
       return true;
-    }, why);
-    if (genRef.current === gen) setLoading(false);
-  };
+    } finally {
+      if (genRef.current === gen) setLoading(false);
+    }
+  }, why);
   useReadingByItself(client, isConnected, refreshNonce, (why) => void loadGraph(why), searched);
 
   useEffect(() => {

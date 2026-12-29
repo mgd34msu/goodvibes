@@ -635,7 +635,7 @@ export class CiWatchService {
   onHeldFailure: ((target: CiWatchTarget, checks: readonly CiCheckRun[]) => void) | undefined;
   /** Is told when a watch has ended or was removed. */
   onEnded: (() => void) | undefined;
-  /** Is told when the user has stopped a watch or started it again. */
+  /** Is told of a new watch, of one that waits for the checks of another push, and when the user has stopped one or started it again. */
   onTurned: ((target: CiWatchTarget) => void) | undefined;
   /** The repairs that count here as attempts and were made by other machines, by watch, since the start. */
   private readonly countedElsewhere = new Map<string, number>();
@@ -957,6 +957,7 @@ export class CiWatchService {
     this.bumpTargetMutationRev(id);
     this.waitsSince.set(id, target.updatedAt);
     this.persist(target);
+    this.onTurned?.(target);
     return target;
   }
 
@@ -1025,6 +1026,7 @@ export class CiWatchService {
         };
         this.targets.set(existing.id, rearmed);
         this.persist(rearmed);
+        this.onTurned?.(rearmed);
         return { minted: false, target: rearmed, reason: 'Active watch re-armed for new push' };
       }
       this.persist(existing);

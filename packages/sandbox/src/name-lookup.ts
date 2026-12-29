@@ -30,6 +30,8 @@ interface Question {
   readonly secondWay: ReturnType<typeof setTimeout>;
   /** Ends the second way when there is an answer, or when nobody waits for one any more. */
   readonly over: AbortController;
+  /** Only the system can know it. */
+  isAtHome: boolean;
   askers: number;
 }
 
@@ -63,15 +65,15 @@ function settle(question: Question, how: () => void): void {
   question.over.abort();
 }
 
-function follow(question: Question, work: Promise<FoundAddresses>, isLast: () => boolean): void {
+function follow(question: Question, work: Promise<FoundAddresses>, isLast: (err: unknown) => boolean): void {
   work.then(
     (found) => settle(question, () => question.answer.resolve(found)),
-    (err: unknown) => { if (isLast()) settle(question, () => question.answer.reject(err)); },
+    (err: unknown) => { if (isLast(err)) settle(question, () => question.answer.reject(err)); },
   );
 }
 
 function nextForSystem(): Question | undefined {
-  const atHome = waiting.find(({ name }) => ONLY_THE_SYSTEM.test(name));
+  const atHome = waiting.find(({ isAtHome }) => isAtHome);
   if (atHome && withSystem.size < MOST_THREADS_AT_HOME) return atHome;
   return withSystem.size < MOST_THREADS ? waiting[0] : undefined;
 }
@@ -91,10 +93,18 @@ function askNext(): void {
   }
 }
 
+/** A short name that no name server knows can be the one of this computer, or of another one at home. */
+const isUnknownOutside = (name: string, err: unknown): boolean =>
+  !name.includes('.') && err instanceof Error && 'code' in err && err.code === 'ENOTFOUND';
+
 function askSecondWay(question: Question): void {
-  if (ONLY_THE_SYSTEM.test(question.name)) return;
-  // The system may still find what the name servers did not say here.
-  follow(question, askNameServers(question.name, question.over.signal), () => !withSystem.has(question.name));
+  if (question.isAtHome) return;
+  follow(question, askNameServers(question.name, question.over.signal), (err) => {
+    question.isAtHome = waiting.includes(question) && isUnknownOutside(question.name, err);
+    askNext();
+    // The system may still find what the name servers did not say here.
+    return !question.isAtHome && !withSystem.has(question.name);
+  });
 }
 
 function ask(name: string): Question {
@@ -103,6 +113,7 @@ function ask(name: string): Question {
     answer: Promise.withResolvers<FoundAddresses>(),
     secondWay: setTimeout(() => askSecondWay(question), SECOND_WAY_MS),
     over: new AbortController(),
+    isAtHome: ONLY_THE_SYSTEM.test(name),
     askers: 0,
   };
   unrefTimer(question.secondWay);

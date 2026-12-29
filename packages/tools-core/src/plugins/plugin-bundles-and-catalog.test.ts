@@ -672,7 +672,8 @@ describe('Git plugin bundle shallow-fetch fallback & security invariants', () =>
       // 1. Branch ref falls back from `git archive --remote` to bare shallow fetch + local `git archive`
       const verifiedBranch = await fetchAndVerifyBundle(
         { kind: 'git', location: repoUrl, ref: 'main', sha256: expectedSha256 },
-        { allowLocalhostUrl: true },
+        // In GoodVibes' own folder, as the service does it.
+        { allowLocalhostUrl: true, ecosystemDir: join(process.env['GOODVIBES_HOME']!, 'ecosystem') },
       );
       expect(uploadPackHits).toBeGreaterThanOrEqual(1);
       expect(verifiedBranch.sha256).toBe(expectedSha256);

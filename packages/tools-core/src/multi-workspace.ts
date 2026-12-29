@@ -8,6 +8,7 @@ import {
   foldCase,
   isCaseInsensitivePlatform,
   newFolderBehindLink,
+  OutsideWorkspaceError,
   resolvePathThroughSymlinks,
   withSlashes,
 } from '@goodvibes/sandbox';
@@ -427,7 +428,7 @@ export function inspectWorkspacePathNoSymlinks(
         const relBack = relative(canonicalRoot, parent);
         if (escapesWorkspaceRelative(relBack)) {
           assertWithinWorkspace(workspaceRoot, rawPath);
-          throw new Error(`Path "${label}" escapes workspace root.`);
+          throw new OutsideWorkspaceError(`Path "${label}" escapes workspace root.`);
         }
         cur = parent;
         try {

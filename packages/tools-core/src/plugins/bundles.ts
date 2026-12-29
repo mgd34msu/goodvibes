@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
-import { doAtOnce, realPath, removeTreeSync, type Steps } from '@goodvibes/sandbox';
+import { doAtOnce, realPath, type Steps } from '@goodvibes/sandbox';
 import { allOf, assertRoom, bytesInMemory, fileIn, whyNotWritten, writeFileInSteps, type BundleBytes, type BundleFile } from './bundle-archive.ts';
 import {
   isPluginCapability,
@@ -20,7 +20,7 @@ import {
   type PluginTrustTier,
   resolveCapabilityManifest,
 } from './trust.ts';
-import { beingWritten, finishSwaps, keptName, swapNames } from './bundle-swap.ts';
+import { beingWritten, deleteAside, finishSwaps, keptName, swapNames } from './bundle-swap.ts';
 import type { PinnedBundleSource } from './signed-catalog.ts';
 export {
   computeEd25519SpkiFingerprint,
@@ -43,6 +43,7 @@ export {
  * runtime bundle capability guard, and governed marketplace index parser.
  */
 
+export { deletionsEnded } from './bundle-swap.ts';
 export { BundlePinRefusal, fetchAndVerifyBundle, isAddressForSsh, SHA256_HEX_RE, type VerifiedBundle } from './bundle-download.ts';
 export { fetchCatalog, readCatalogFile } from './catalog-source.ts';
 
@@ -720,11 +721,11 @@ export function* installInSteps(params: BundleInstallation): Steps<InstalledBund
     }
     if (hadExisting && existsSync(backupDir)) {
       if (isKept) renameSync(backupDir, keptDir);
-      else removeTreeSync(backupDir);
+      else deleteAside(backupDir, plugin);
     }
     return receipt;
   } catch (err) {
-    removeTreeSync(stageDir);
+    deleteAside(stageDir, plugin);
     throw whyNotWritten(err, bundlesRoot, bytes);
   } finally {
     beingWritten.delete(names.stage);
@@ -907,8 +908,10 @@ export function uninstallBundle(
       removeConfinedReceipt(canonicalName);
     }
   }
-  if (removed) removeTreeSync(removed);
-  removeTreeSync(join(bundlesRoot, keptName(`${match.kind}-${match.id}`)));
+  const plugin = `${match.kind}-${match.id}`;
+  const kept = join(bundlesRoot, keptName(plugin));
+  if (removed) deleteAside(removed, plugin);
+  if (existsSync(kept)) deleteAside(kept, plugin);
   return true;
 }
 

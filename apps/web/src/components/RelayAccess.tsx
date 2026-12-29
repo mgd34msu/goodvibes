@@ -74,6 +74,8 @@ export function RelayAccess({ client, call, isConnected, changes, devices, onNot
     return turnRelay(call, on);
   });
   const make = (): Promise<boolean> => change(async () => {
+    // A device with a code for another relay than the one this computer is at would never reach it
+    if (address !== status?.relayUrl) await save();
     const code = await makeRelayCode(call, address, devices.find(({ id }) => id === deviceId));
     setMade(code);
     return code.said;

@@ -11,6 +11,7 @@ export const CHANGING_LISTS = [
   /** Also the commands for triggers. */
   'triggers',
   'watchers',
+  'schedules',
   'hooks',
   /** Also what was looked through, and what waits for a decision. */
   'memory',
@@ -52,6 +53,8 @@ export const CHANGING_LISTS = [
   'terminals',
   /** What a restart cut off, and what failed at every try: something is added, done again, or left as it is. */
   'undelivered',
+  /** Whether the computer is kept awake and by what, how that is set, and when it slept. */
+  'power',
   /** The modules: one was switched on or off, by whichever app. Whatever a screen shows of it is read again. */
   'modules',
 ] as const;

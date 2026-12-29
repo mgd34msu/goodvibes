@@ -9,7 +9,7 @@ import type { RedactionSpan } from './spans.ts';
  */
 
 /** The end of a text in quotes, a comma, and the beginning of the next one. The quotes may stand in others: `\"`, `'\''`. */
-const BETWEEN_RE = /('\\''|\\*["'`])\s{0,200},\s{0,200}('\\''|\\*["'`])/g;
+const BETWEEN_RE = /('\\''|(?<!\\)\\*["'`])\s{0,200},\s{0,200}('\\''|\\*["'`])/g;
 const NAME_RE = /^([\w.-]{1,64}):?$/;
 const MAX_NAME_CHARS = 70;
 const HEADER_NAME_RE = /^(?:(?:proxy-)?authorization|(?:set-)?cookie)$/i;

@@ -229,7 +229,13 @@ struct Note {
 
 /// Shows what a notification is about in a window on that computer: one with that chat, the one that told of it, any other, or
 /// a new one.
-fn open_note(app: &tauri::AppHandle, note: &Note, from: &str, on: Option<ShownHost>, token: Option<String>) {
+fn open_note(
+    app: &tauri::AppHandle,
+    note: &Note,
+    from: &str,
+    on: Option<ShownHost>,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] token: Option<String>,
+) {
     let host = on.as_ref().and_then(|on| on.host_id.as_deref());
     let chat = format!("session/{}", note.session_id);
     let label = app.state::<WindowHosts>().0.lock().ok().and_then(|shown| {

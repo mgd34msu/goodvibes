@@ -414,6 +414,15 @@ export interface DaemonMcpManager {
   readonly restoreSavedMcpServers: (whenUp: Promise<void>) => void;
 }
 
+/** Aborted once every one of these is. */
+function whenAllAreAborted(signals: readonly AbortSignal[]): AbortSignal {
+  const all = new AbortController();
+  const look = (): void => { if (signals.every(({ aborted }) => aborted)) all.abort(); };
+  for (const signal of signals) signal.addEventListener('abort', look, { once: true });
+  look();
+  return all.signal;
+}
+
 /** A question of a server that waits for its answer. */
 interface OpenQuestion {
   /** The call in whose chat it stands. */
@@ -912,7 +921,10 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       try {
         while (call && !nobodyWaits.aborted) {
           question.shownFor = call;
-          const signal = AbortSignal.any([call.signal, nobodyWaits]);
+          // When the program gives up one of its calls in this chat, the question can still be for another one.
+          const { sessionId } = call;
+          const there = [...question.calls].filter((other) => other.sessionId === sessionId);
+          const signal = AbortSignal.any([whenAllAreAborted(there.length > 0 ? there.map((other) => other.signal) : [call.signal]), nobodyWaits]);
           const answer = await activeMcpToolCallStorage.run({ ...call, signal }, () => answerElicitation(req));
           if (answer) return answer;
           // The card went away with the reply in its chat. The question was for another call, and stands in its chat now.

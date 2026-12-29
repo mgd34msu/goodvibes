@@ -1,6 +1,7 @@
 import { lstatSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
+  agentsStartedBy,
   askedElsewhereLine,
   backgroundWorkLine,
   elsewhereLine,
@@ -174,7 +175,7 @@ import { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { isLongText, textGroups } from './text-pieces.ts';
 import { ansiWrap, getThemeTokens, type TuiThemePalette } from './themes.ts';
 import { linkBlock, selectTextRow, textRowBlock } from './tree-row.ts';
-import type { AgentWork } from './reply-events.ts';
+import type { AgentWork, ReplyLook } from './reply-events.ts';
 import type { TextOnItsWay } from './tool-outputs.ts';
 import { countOf } from './tool-words.ts';
 import { createTurnTree, forgetRows, paintTurnTree, updateTurnTree, type TurnTree, type TurnTreePaintContext } from './turn-tree.ts';
@@ -1742,7 +1743,19 @@ function agentWorkReader(s: TuiSessionState): (sessionId: string) => AgentWork |
       message,
       thinking: message ? st.thinkingByMessage[message.id] ?? message.thinking ?? '' : '',
       run,
+      holds: session?.status === 'waiting_approval' ? 'waiting for you' : undefined,
     };
+  };
+}
+
+/** Looks for the agents that a session has started no more than once. */
+function agentsReader(s: TuiSessionState): NonNullable<ReplyLook['agentsOf']> {
+  const st = s.client.getState();
+  const known = new Map<string, ReturnType<NonNullable<ReplyLook['agentsOf']>>>();
+  return (sessionId) => {
+    const agents = known.get(sessionId) ?? agentsStartedBy(st, sessionId);
+    known.set(sessionId, agents);
+    return agents;
   };
 }
 
@@ -1756,6 +1769,7 @@ function refreshTrees(s: TuiSessionState): void {
   const lastAsked = messages.findLastIndex((m) => m.role === 'user' && !m.ownTurn);
   const session = getActiveSession(s);
   const workOf = agentWorkReader(s);
+  const agentsOf = agentsReader(s);
   for (const tree of trees) {
     const i = at.get(tree.id);
     if (i === undefined) continue;
@@ -1767,6 +1781,7 @@ function refreshTrees(s: TuiSessionState): void {
       isPast: hasEnded(message) && i < lastAsked,
       programServers: st.programServers,
       workOf,
+      agentsOf,
     }));
   }
 }
@@ -2372,17 +2387,17 @@ export function describeRunning(s: TuiSessionState): string {
   const elsewhere = shownElsewhere(s) ?? askedElsewhereLine(s.client.getState().rights, getActiveSession(s));
   if (elsewhere) return elsewhere;
   let calls = 0;
-  let agents = 0;
+  const agents = new Set<string>();
   for (const tree of transcriptTrees(s)) {
     if (!isTreeRunning(tree)) continue;
     for (const ev of tree.events) {
       if (ev.kind === 'bead' && ev.status === 'running' && ev.id.startsWith('tool:')) calls += 1;
-      else if (ev.kind === 'spawn' && ev.agentId && ev.elapsedMs === undefined) agents += 1;
+      else if ((ev.kind === 'spawn' || ev.kind === 'bead') && ev.agentId && ev.elapsedMs === undefined) agents.add(ev.agentId);
     }
   }
   return [
     calls > 0 ? `${calls} running` : 'Thinking…',
-    agents > 0 ? countOf(agents, 'agent') : undefined,
+    agents.size > 0 ? countOf(agents.size, 'agent') : undefined,
   ].filter(Boolean).join(' · ');
 }
 

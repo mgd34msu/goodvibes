@@ -876,9 +876,12 @@ describe('All 12 Findings', () => {
     });
     await flushMicrotasks();
 
-    const frameText = ctrl!.getLastFrame()!.rows.map((r) => stripAnsi(r)).join('\n');
-    expect(frameText).toContain('Child Agent');
-    expect(frameText).toContain('Grandchild Agent');
+    const frameText = (): string => ctrl!.getLastFrame()!.rows.map((r) => stripAnsi(r)).join('\n');
+    expect(frameText()).toContain('▸ Child Agent');
+    // The agent's row opened shows its work, and in it the agent it started
+    ctrl!.feedInput('\x1b[1;3A');
+    ctrl!.feedInput('\x1b[C');
+    expect(frameText()).toContain('▸ Grandchild Agent');
 
     ctrl!.exit();
     await loopPromise;

@@ -1071,7 +1071,7 @@ export async function handleExtendedSubcommand(input: {
       };
       for (const signal of endSignals()) process.on(signal, onSig);
       const timer = timeoutMs && timeoutMs > 0
-        ? setTimeout(() => finishWait(124, 'The time is over, and the agent still works.'), timeoutMs)
+        ? setTimeout(() => finishWait(124, 'The time is over. The agent is not done and goes on.'), timeoutMs)
         : null;
       try {
         const found = await findAgent(subArgs[1]);

@@ -689,7 +689,7 @@ function invokePanelActionAndRefresh(
   const pressedBefore = running.get(tui) ?? new Set();
   running.set(tui, pressedBefore);
   if (pressedBefore.has(pressed)) {
-    wm.statusNotice = 'The plugin still works on this.';
+    wm.statusNotice = 'The plugin is working on this.';
     actions.renderNow();
     return;
   }

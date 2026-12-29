@@ -1,5 +1,6 @@
 import { formatElapsed } from '@goodvibes/client-runtime';
 import type { MessagePart, MessageRecord, ToolActivitySummary } from '@goodvibes/contracts';
+import { agentNameIn, isBackgroundCheck, isWaitForAgent } from '@goodvibes/contracts/message-parts';
 
 export type ReplyItem =
   /** The key stays the same while the text grows. */
@@ -61,6 +62,29 @@ export function inOrder({ parts = [], tools = [] }: Reply, content: string): rea
   if (last?.kind === 'text') items[items.length - 1] = { ...last, text: last.text + rest };
   else putText('text:end', rest);
   return [...[...calls.values()].map((tool): ReplyItem => ({ kind: 'call', key: tool.callId, tool })), ...items];
+}
+
+/**
+ * The agent looks after its agents and after commands in the background again and again. An agent has its one row where it
+ * was started, and says there how it is getting on. Other looks at the same thing are one row, with what the last one found.
+ */
+export function withoutRepeats(items: readonly ReplyItem[]): readonly ReplyItem[] {
+  const started = new Set(items.flatMap((item) => (item.kind === 'call' && !isWaitForAgent(item.tool.label) ? agentNameIn(item.tool.label) ?? [] : [])));
+  const shown: ReplyItem[] = [];
+  const places = new Map<string, number>();
+  for (const item of items) {
+    const { label, status } = item.kind === 'call' ? item.tool : { label: '', status: 'done' };
+    if (status === 'error' || !(isWaitForAgent(label) || isBackgroundCheck(label))) {
+      shown.push(item);
+      continue;
+    }
+    const agent = agentNameIn(label);
+    if (agent !== undefined && started.has(agent)) continue;
+    const place = places.get(label) ?? shown.length;
+    places.set(label, place);
+    shown[place] = item;
+  }
+  return shown;
 }
 
 /** What stands above the thinking of a reply: that it goes on, or how long it took. An imported reply doesn't have the time. */

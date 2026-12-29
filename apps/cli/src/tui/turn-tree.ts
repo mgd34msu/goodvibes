@@ -61,6 +61,7 @@ export interface TurnTree {
     readonly look: ReplyLook;
     readonly uses: ReadonlyMap<string, AgentWork | undefined>;
     readonly missing: ReadonlyMap<string, string>;
+    readonly agentsBefore: number | undefined;
   } | undefined;
 }
 
@@ -87,7 +88,7 @@ export function createTurnTree(id: string): TurnTree {
 const isSameWork = (a: AgentWork | undefined, b: AgentWork | undefined): boolean => a === b || (
   a !== undefined && b !== undefined
   && a.message === b.message && a.thinking === b.thinking && a.run === b.run
-  && a.title === b.title && a.task === b.task && a.startedAt === b.startedAt
+  && a.title === b.title && a.task === b.task && a.startedAt === b.startedAt && a.holds === b.holds
 );
 
 /** Bring a tree up to date with its message, and with the agents working for it. */
@@ -95,10 +96,11 @@ export function updateTurnTree(tree: TurnTree, message: MessageRecord, look: Rep
   const last = tree.source;
   if (last && last.message === message && last.look.thinking === look.thinking && last.look.showThinking === look.showThinking
     && last.look.isPast === look.isPast && last.look.model === look.model && last.look.programServers === look.programServers
+    && (last.agentsBefore === undefined || last.agentsBefore === look.agentsOf?.(message.sessionId).length)
     && [...last.uses].every(([id, work]) => isSameWork(work, look.workOf(id)))) return;
-  const { events, uses, missing } = replyEvents(message, look, tree.cache);
+  const { events, uses, missing, agentsBefore } = replyEvents(message, look, tree.cache);
   tree.events = events;
-  tree.source = { message, look, uses, missing };
+  tree.source = { message, look, uses, missing, agentsBefore };
   tree.version += 1;
 }
 
@@ -260,8 +262,10 @@ export function paintTurnTree(tree: TurnTree, ctx: TurnTreePaintContext): Painte
     renderProse: (ev, width) => renderProse(ev, width, ctx, tree.longTexts),
   });
   for (const [id, wasOpen] of tree.failed) if (wasOpen && !open.has(id)) tree.failed.set(id, false);
+  // The row of an agent at work says what it does just now, also while it is closed.
+  const working = new Set(tree.events.flatMap((ev) => (ev.kind === 'spawn' && ev.elapsedMs === undefined ? [ev.id] : [])));
   tree.wantedAgents = tree.painted.blocks.flatMap((b) => {
-    const agentId = b.kind === 'lane' && !b.folded ? tree.source?.missing.get(b.id) : undefined;
+    const agentId = b.kind === 'lane' && (!b.folded || working.has(b.id)) ? tree.source?.missing.get(b.id) : undefined;
     return agentId ? [agentId] : [];
   });
   tree.paintKey = key;

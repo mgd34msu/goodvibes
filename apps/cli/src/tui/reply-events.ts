@@ -1,6 +1,7 @@
 import { progressText } from '@goodvibes/client-runtime';
 import {
   addCosts,
+  agentOfCall,
   callIn,
   describeToolOutput,
   diffOutput,
@@ -8,6 +9,7 @@ import {
   fileSizeText,
   holdsOnlyStarted,
   isSameServer,
+  isWaitForAgent,
   openStep,
   partsOf,
   partTexts,
@@ -35,15 +37,15 @@ import {
   shortReason,
   startsInBackground,
   toolGroup,
-  waitsForAgent,
   type ResultPart,
 } from './tool-words.ts';
 import type { BeadStatus, LaneEvent, RowFacts } from './work-tree.ts';
 
 /**
  * One reply as lane events: what it wrote, thought and did in the order it happened, with each
- * agent, workflow and workflow step it started on a lane of its own. The events come from the
- * messages alone, so a session looks the same while it runs and opened again.
+ * agent, workflow and workflow step it started on a lane of its own. What an agent does belongs to
+ * its own chat: here it is one row that says how it is getting on, until that is opened. The events
+ * come from the messages alone, so a session looks the same while it runs and opened again.
  */
 
 export type Bead = Extract<LaneEvent, { kind: 'bead' }>;
@@ -57,6 +59,8 @@ export interface AgentWork {
   readonly message?: MessageRecord | undefined;
   readonly thinking: string;
   readonly run?: AgentRunRecord | undefined;
+  /** Why it isn't at work just now, though it isn't done. */
+  readonly holds?: 'waiting for you' | undefined;
 }
 
 export interface ReplyLook {
@@ -69,6 +73,8 @@ export interface ReplyLook {
   /** What came of the sign-ins that MCP servers of the programs need. */
   readonly programServers?: readonly ProgramServer[] | undefined;
   readonly workOf: (sessionId: string) => AgentWork | undefined;
+  /** The agents a session has started, first those at work and then the newest. */
+  readonly agentsOf?: ((sessionId: string) => ReadonlyArray<{ readonly id: string; readonly title: string }>) | undefined;
 }
 
 export interface ReplyEvents {
@@ -77,6 +83,8 @@ export interface ReplyEvents {
   readonly missing: ReadonlyMap<string, string>;
   /** The agents it was made from, to tell when it has to be made again. */
   readonly uses: ReadonlyMap<string, AgentWork | undefined>;
+  /** The same for one that looked for an agent of an earlier reply: how many there were. */
+  readonly agentsBefore?: number | undefined;
 }
 
 /** Events that say the same as last time are the same objects, so their rows need not be drawn again. */
@@ -135,8 +143,6 @@ export function toolBead(
   tool: ToolActivitySummary,
   lane: string,
   from?: { readonly sessionId: string; readonly turnId: string },
-  /** What to call an agent it waits for. */
-  agentTitle?: string,
 ): Bead {
   const detail = replaceInlineDataImages(tool.detail ?? '', tool.label);
   const error = replaceInlineDataImages(tool.error ?? '', tool.label);
@@ -154,8 +160,8 @@ export function toolBead(
   const opensItself = opens && (info.kind === 'diff'
     || (failed && (output !== undefined || body.text.trim() !== '' || shortReason(error) !== error.trim())));
   const words = describeTool(tool.toolName, tool.label);
-  const arg = agentTitle && waitsForAgent(tool.label) ? agentTitle : words.arg;
-  const group = toolGroup(tool.toolName);
+  const { arg } = words;
+  const group = toolGroup(tool.toolName, tool.label);
   const count = !group || tool.status !== 'done' ? undefined
     : group === 'read' && info.kind === 'code' ? info.lines : resultCount(group, detail);
   const openEnd = tool.status === 'done' && startsInBackground(tool.label) ? 'in the background' : openStep(tool);
@@ -260,12 +266,28 @@ type RunStatus = AgentRunRecord['status'];
 
 const RUN_STATUS: Readonly<Record<string, RunStatus>> = { sent: 'completed', failed: 'failed', cancelled: 'cancelled' };
 
-const RUN_RESULT: Readonly<Record<RunStatus, readonly ResultPart[] | undefined>> = {
-  running: undefined,
+const RUN_RESULT: Readonly<Record<RunStatus, readonly ResultPart[]>> = {
+  running: [{ text: 'working', tone: 'live' }],
   completed: [{ text: '✓ done', tone: 'good' }],
   failed: [{ text: '✕ failed', tone: 'error' }],
   cancelled: [{ text: 'cancelled', tone: 'plain' }],
 };
+
+const statusOf = ({ message, run }: AgentWork): RunStatus =>
+  (message ? RUN_STATUS[message.deliveryState] ?? 'running' : run?.status ?? 'running');
+
+const endOf = (work: AgentWork, status: RunStatus): number | undefined =>
+  (status === 'running' ? undefined : work.message?.updatedAt ?? work.run?.finishedAt ?? work.startedAt ?? 0);
+
+/** What is done on a lane just now, or was last. */
+function stepOn(lane: string, work: readonly LaneEvent[]): string | undefined {
+  const last = work.findLast((ev) => (ev.kind === 'spawn' ? ev.parent === lane
+    : ev.kind === 'bead' ? ev.lane === lane && !ev.unmarked
+      : ev.kind === 'row' && ev.lane === lane && ev.markdown !== undefined));
+  if (last?.kind === 'spawn') return `Started ${last.label}`;
+  if (last?.kind === 'row') return 'Writing';
+  return last?.kind === 'bead' ? [last.status === 'running' ? last.doing ?? last.tool : last.tool, last.arg].filter(Boolean).join(' ') : undefined;
+}
 
 const SPINE = 'spine';
 const MAX_DEPTH = 8;
@@ -284,6 +306,7 @@ const firstLine = (text: string | undefined): string | undefined => text?.split(
 export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventCache): ReplyEvents {
   const missing = new Map<string, string>();
   const uses = new Map<string, AgentWork | undefined>();
+  let agentsBefore: number | undefined;
   const workOf = (sessionId: string): AgentWork | undefined => {
     if (!uses.has(sessionId)) uses.set(sessionId, look.workOf(sessionId));
     return uses.get(sessionId);
@@ -307,14 +330,22 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
     };
     /** Files of calls that aren't shown. */
     const writeOtherFiles = (): void => { for (const call of [...files.keys()]) writeFiles(call); };
-    const agentTitle = (idStart: string): string | undefined => {
-      const agent = parts.find((p) => p.kind === 'agent' && p.sessionId.startsWith(idStart));
-      return agent?.kind === 'agent' ? workOf(agent.sessionId)?.title : undefined;
-    };
+    // The agent can look after another one every few seconds. All it finds out is on that one's row.
+    const agentsHere = parts.flatMap((p) => (p.kind === 'agent' ? [{ id: p.sessionId, title: workOf(p.sessionId)?.title ?? '' }] : []));
+    const looksAfter = new Map([...tools.values()].flatMap(({ callId, label }) => {
+      if (!isWaitForAgent(label)) return [];
+      const here = agentOfCall(label, agentsHere);
+      if (here) return [[callId, here.id] as const];
+      const before = look.agentsOf?.(message.sessionId) ?? [];
+      if (message === reply) agentsBefore = before.length;
+      const agent = agentOfCall(label, before);
+      return agent ? [[callId, agent.id] as const] : [];
+    }));
+    const shownAgents = new Set(agentsHere.map(({ id }) => id));
     for (const tool of tools.values()) {
-      if (hidden.has(tool.callId) || tool.server) continue;
+      if (hidden.has(tool.callId) || looksAfter.has(tool.callId) || tool.server) continue;
       sum.tools += 1;
-      if (tool.status !== 'error') continue;
+      if (callIn(message, tool).status !== 'error') continue;
       sum.failed += 1;
       sum.errors.push(tool.error ?? tool.detail ?? '');
     }
@@ -362,6 +393,17 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
       } else if (part.kind === 'tool') {
         const tool = tools.get(part.callId);
         if (!tool || hidden.has(tool.callId)) return;
+        const agent = looksAfter.get(tool.callId);
+        if (agent !== undefined && shownAgents.has(agent)) return;
+        if (agent !== undefined) {
+          // An earlier reply started it, and has its row far above. Once something else was asked, that one is enough.
+          shownAgents.add(agent);
+          const row = look.isPast ? undefined : agentRow(agent, `agent:${message.id}:${agent}`, lane);
+          if (!row) return;
+          joinBranches();
+          out.push(row);
+          return;
+        }
         joinBranches();
         const { server } = tool;
         if (server) {
@@ -369,9 +411,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
           out.push(cache.bead(tool, `${lane}:${JSON.stringify(known)}`, () => serverBead(tool, server, lane, known)));
           return;
         }
-        const waitsFor = waitsForAgent(tool.label);
-        const title = waitsFor ? agentTitle(waitsFor) : undefined;
-        const bead = cache.bead(tool, `${lane}:${isOver}:${title ?? ''}`, () => toolBead(callIn(message, tool), lane, from, title));
+        const bead = cache.bead(tool, `${lane}:${isOver}`, () => toolBead(callIn(message, tool), lane, from));
         out.push(bead);
         writeFiles(filesOfCall(tool.callId));
         if (tool.status !== 'done') return;
@@ -438,13 +478,11 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
       out.push({ kind: 'spawn', id, parent, lane: sessionId, label: 'agent', elapsedMs: 0, result: [{ text: 'deleted', tone: 'plain' }], foldsItself: true });
       return { branch: { lane: sessionId, endedAt: 0 }, status: undefined, sum: newSum() };
     }
-    const { message, run } = work;
-    const status = message ? RUN_STATUS[message.deliveryState] ?? 'running' : run?.status ?? 'running';
+    const status = statusOf(work);
     const inner: LaneEvent[] = [];
     const sum = writeWork(inner, sessionId, sessionId, id, depth);
-    if (status === 'failed') writeError(inner, sessionId, message?.error, sum);
-    const endedAt = status === 'running' ? undefined : message?.updatedAt ?? run?.finishedAt ?? work.startedAt ?? 0;
-    const result = RUN_RESULT[status];
+    if (status === 'failed') writeError(inner, sessionId, work.message?.error, sum);
+    const endedAt = endOf(work, status);
     out.push({
       kind: 'spawn',
       id,
@@ -452,14 +490,36 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
       lane: sessionId,
       label: work.title,
       note: firstLine(work.task),
+      closedNote: status === 'running' ? stepOn(sessionId, inner) : status === 'failed' ? firstLine(work.message?.error) : undefined,
       agentId: sessionId,
       ...factsOf(sum),
-      ...timesOf(work.startedAt, endedAt),
-      ...(result ? { result } : {}),
+      ...agentStands(work, status),
       ...(status === 'failed' ? { problem: true } : {}),
-      ...(status === 'completed' && look.isPast ? { foldsItself: true } : {}),
+      foldsItself: true,
     }, ...inner);
     return { branch: { lane: sessionId, endedAt }, status, sum };
+  };
+
+  /** How an agent is getting on. */
+  const agentStands = (work: AgentWork, status: RunStatus): RowFacts => (status === 'running' && work.holds
+    ? { result: [{ text: work.holds, tone: 'live' }] }
+    : { ...timesOf(work.startedAt, endOf(work, status)), result: RUN_RESULT[status] });
+
+  /** The row of an agent in a reply that did not start it. */
+  const agentRow = (sessionId: string, id: string, lane: string): Bead | undefined => {
+    const work = workOf(sessionId);
+    if (!work) return undefined;
+    const status = statusOf(work);
+    return {
+      kind: 'bead',
+      id,
+      lane,
+      tool: 'Agent',
+      arg: work.title,
+      status: status === 'running' ? (work.holds ? 'waiting' : 'running') : status === 'completed' ? 'ok' : status === 'failed' ? 'error' : 'cancelled',
+      agentId: sessionId,
+      ...agentStands(work, status),
+    };
   };
 
   const writeWorkflow = (out: LaneEvent[], run: WorkflowRunView, parent: string, depth: number): { readonly branch: Branch; readonly sum: Sum } => {
@@ -519,7 +579,8 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
       }
     };
 
-    const writeStep = (step: WorkflowStepView, on: string, isQuiet: boolean): string | undefined => {
+    /** `isQuiet`: it is done, and so are the steps on its lane. */
+    const writeStep = (step: WorkflowStepView, on: string, isQuiet: boolean, hasFollowers: boolean): string | undefined => {
       if (!hasLane(step)) {
         writeStepRow(step, on);
         return undefined;
@@ -531,11 +592,12 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
       if (step.status === 'failed') writeError(work, stepLane, step.error, own);
       sum.tools += own.tools;
       addCost(sum, own.cost);
-      const result: readonly ResultPart[] | undefined = step.status === 'done' ? RUN_RESULT.completed
+      const result: readonly ResultPart[] = step.status === 'done' ? RUN_RESULT.completed
         : step.status === 'failed' ? RUN_RESULT.failed
           : step.status === 'skipped' ? RUN_RESULT.cancelled
-            : isLive ? undefined
+            : isLive ? RUN_RESULT.running
               : [{ text: run.status === 'cancelled' ? 'cancelled' : 'interrupted', tone: 'plain' }];
+      const doing = step.status === 'failed' ? firstLine(step.error) : isOver(step) ? undefined : stepOn(stepLane, work);
       inner.push({
         kind: 'spawn',
         id,
@@ -543,12 +605,14 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
         lane: stepLane,
         label: step.name,
         note: step.where,
+        closedNote: doing && [step.where, doing].filter(Boolean).join(' · '),
         ...(step.sessionId ? { agentId: step.sessionId } : {}),
         ...factsOf(own),
         ...timesOf(step.startedAt, isOver(step) ? step.finishedAt ?? run.finishedAt ?? step.startedAt : undefined),
-        ...(result ? { result } : {}),
+        result,
         ...(step.status === 'failed' ? { problem: true } : {}),
-        ...(isQuiet && look.isPast ? { foldsItself: true } : {}),
+        // The steps that wait for it show beside it as long as there is something to say of them.
+        ...(!hasFollowers || (isQuiet && look.isPast) ? { foldsItself: true } : { ownEvents: work.length }),
       }, ...work);
       return stepLane;
     };
@@ -573,7 +637,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
             chain.add(s.id);
             return true;
           });
-          const stepLane = writeStep(step, on, [step, ...followers].every((s) => s.status === 'done'));
+          const stepLane = writeStep(step, on, [step, ...followers].every((s) => s.status === 'done'), followers.length > 0);
           place(followers, stepLane ?? on);
           if (stepLane && [step, ...followers].every(isOver)) ended.push(stepLane);
           for (const id of chain) placed.add(id);
@@ -589,9 +653,9 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
       running: [{ text: done, tone: 'live' }],
       waiting_approval: [{ text: 'waiting for you', tone: 'live' }],
       interrupted: [{ text: 'interrupted', tone: 'warn' }],
-      completed: RUN_RESULT.completed!,
+      completed: RUN_RESULT.completed,
       failed: [{ text: `✕ ${done}`, tone: 'error' }],
-      cancelled: RUN_RESULT.cancelled!,
+      cancelled: RUN_RESULT.cancelled,
     };
     const endedAt = isLive ? undefined
       : run.finishedAt ?? Math.max(run.startedAt, ...run.steps.map((s) => s.finishedAt ?? s.startedAt ?? 0));
@@ -632,7 +696,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
     ...factsOf(sum),
     result: headResult(reply, sum),
   };
-  return { events: [head, ...rows], missing, uses };
+  return { events: [head, ...rows], missing, uses, agentsBefore };
 }
 
 /** How the turn went, in the few words its first row has room for. */

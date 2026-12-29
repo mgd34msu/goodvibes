@@ -313,6 +313,8 @@ function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyR
   } else if (block.code || (block.moreRow !== undefined && treeRowAt(tui, historyRow) === block.moreRow)) {
     // These rows say what they do, so the first click does it.
     runTreeAction(tui, actions, tui.workTreeFocus.toggleRest(block));
+  } else if (block.foldMark !== undefined && line === shown && (col === block.foldMark || col === block.foldMark + 1)) {
+    runTreeAction(tui, actions, tui.workTreeFocus.toggleLane(block));
   } else if (tui.workTreeFocus.findFocused(blocks)?.id === block.id) {
     // What an opened row shows can be clicked without closing it.
     if (line === shown) runTreeAction(tui, actions, tui.workTreeFocus.handleKey({ name: 'return' }, blocks));

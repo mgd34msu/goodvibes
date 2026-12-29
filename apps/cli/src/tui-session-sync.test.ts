@@ -726,9 +726,11 @@ describe('tui session sync', () => {
       },
     });
 
-    // Focus Work Tree (Alt+Up) and unfold the child bead (Enter) to inspect its body lines directly in the rendered frame
-    ctrl!.feedInput('\x1b[1;3A'); // Alt+Up enters Work Tree focus
-    ctrl!.feedInput('\r'); // Enter toggles fold on the focused child bead
+    // Open the agent's row and in it the row of its call, to inspect the body lines directly in the rendered frame
+    ctrl!.feedInput('\x1b[1;3A'); // Alt+Up goes to the agent's row
+    ctrl!.feedInput('\x1b[C'); // Right opens it
+    ctrl!.feedInput('\x1b[B'); // Down goes to its call
+    ctrl!.feedInput('\x1b[C'); // Right opens that
 
     const renderedFrame = stripAnsi(ctrl!.getLastFrame()!.rows.join('\n'));
     const historyJoined = ctrl!.getLastFrame()!.historyLines.map((line) => line.map((c) => c.char).join('')).join('\n');

@@ -748,6 +748,9 @@ describe('mcp serve policy and cancel', () => {
       },
     });
 
+    // Alt+Up goes to the agent's row, and Right opens it
+    ctrl!.feedInput('\x1b[1;3A');
+    ctrl!.feedInput('\x1b[C');
     const renderedText = readGridPlainText(ctrl!);
     // Must appear exactly once with toolName 'exec' and arg 'child-task-r8'
     const matches = renderedText.match(/child-task-r8/g) ?? [];
@@ -774,7 +777,7 @@ describe('mcp serve policy and cancel', () => {
         content: 'child done',
       },
     });
-    expect(readGridPlainText(ctrl!)).toMatch(/Worker Subagent +✓ done/);
+    expect(readGridPlainText(ctrl!)).toMatch(/Worker Subagent .*✓ done/);
 
     ctrl!.exit();
     await loopPromise;

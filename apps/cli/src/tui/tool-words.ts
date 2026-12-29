@@ -4,9 +4,9 @@
  * plain words for the common ones.
  */
 
-import { firstChars, type ToolOutputInfo } from '@goodvibes/contracts';
+import { agentNameIn, firstChars, isBackgroundCheck, isWaitForAgent, type ToolOutputInfo } from '@goodvibes/contracts';
 
-export type ToolGroup = 'read' | 'search';
+export type ToolGroup = 'read' | 'search' | 'check';
 
 export interface ToolWords {
   /** While it runs: "Reading". */
@@ -95,8 +95,8 @@ function spellOut(name: string): string {
   return words ? `${words[0]!.toUpperCase()}${words.slice(1)}` : name;
 }
 
-export function toolGroup(toolName: string): ToolGroup | undefined {
-  return GROUPS[toolKey(toolName)];
+export function toolGroup(toolName: string, label = ''): ToolGroup | undefined {
+  return isBackgroundCheck(label) ? 'check' : GROUPS[toolKey(toolName)];
 }
 
 const WAITING = { doing: 'Waiting for', done: 'Waited for', arg: 'an agent' };
@@ -105,7 +105,6 @@ const WAITING = { doing: 'Waiting for', done: 'Waited for', arg: 'an agent' };
 const WHOLE_LABELS: ReadonlyArray<readonly [label: RegExp, words: ToolWords]> = [
   [/^Updating plan \(\d+ items\)$/, { doing: 'Updating', done: 'Updated', arg: 'the plan' }],
   [/^Reading work plan$/, { doing: 'Reading', done: 'Read', arg: 'the plan' }],
-  [/^(?:Awaiting subagent |Waiting for an agent$)/, WAITING],
   [/^Background process: list$/, { doing: 'Listing', done: 'Listed', arg: 'background commands' }],
   [/^Background process: output$/, { doing: 'Checking', done: 'Checked', arg: 'a background command' }],
   [/^Background process: stop$/, { doing: 'Stopping', done: 'Stopped', arg: 'a background command' }],
@@ -113,15 +112,11 @@ const WHOLE_LABELS: ReadonlyArray<readonly [label: RegExp, words: ToolWords]> = 
 
 export const startsInBackground = (label: string): boolean => label.trim().startsWith('Starting background: ');
 
-/** The start of the id of the agent a call waits for, as earlier versions named it. */
-export const waitsForAgent = (label: string): string | undefined => /^Awaiting subagent (\S+)$/.exec(label.trim())?.[1];
-
 export function describeTool(toolName: string, label: string): ToolWords {
   const text = label.trim();
   const whole = WHOLE_LABELS.find(([pattern]) => pattern.test(text));
   if (whole) return whole[1];
-  const agent = /^Waiting for the agent "(.+)"$/.exec(text)?.[1];
-  if (agent) return { ...WAITING, arg: agent };
+  if (isWaitForAgent(text)) return { ...WAITING, arg: agentNameIn(text) ?? WAITING.arg };
   for (const [prefix, doing, done] of LABEL_WORDS) {
     // The number of hunks is part of the result, not of what was edited.
     if (text.startsWith(prefix)) return { doing, done, arg: text.slice(prefix.length).replace(/ \(\d+ hunks\)$/, '') };
@@ -157,6 +152,7 @@ export function countOf(n: number, one: string, many = `${one}s`): string {
 
 /** Lines read or matches found, when the tool's summary says how many. */
 export function resultCount(group: ToolGroup, detail: string): number | undefined {
+  if (group === 'check') return undefined;
   const m = group === 'read' ? /\((\d+)\/\d+ lines\)/.exec(detail) : /^(\d+)\+? (?:matches|files|\w+ hits?|hits?)\b/.exec(detail);
   return m ? Number(m[1]) : undefined;
 }

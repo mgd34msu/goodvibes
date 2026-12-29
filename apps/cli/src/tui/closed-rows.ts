@@ -85,6 +85,12 @@ export function closedRowsWith(
       : ev.kind === 'spawn' ? `${ev.label} ${ev.note ?? ''}` : '';
     return words.toLowerCase().includes(query);
   };
+  /** What is put away of the lane started by the event `id`. */
+  const workHas = (id: string): boolean => {
+    const at = tree.events.findIndex((ev) => ev.id === id);
+    const own = tree.events[at];
+    return own?.kind === 'spawn' && tree.events.slice(at + 1, at + 1 + (own.ownEvents ?? 0)).some((ev) => rowHas(ev) || bodyHas(ev));
+  };
   /** What the lane started by the event `id` holds, with the lanes started from it. */
   const laneHas = (id: string): boolean => {
     const lanes = new Set<string>();
@@ -103,7 +109,7 @@ export function closedRowsWith(
     if (block.kind === 'turn') {
       isFound = Boolean(block.folded) && tree.events.some((ev) => ev.kind !== 'head' && ev.kind !== 'answer' && (rowHas(ev) || bodyHas(ev)));
     } else if (block.kind === 'lane') {
-      isFound = Boolean(block.folded) && laneHas(block.id);
+      isFound = block.isWorkAway ? workHas(block.id) : Boolean(block.folded) && laneHas(block.id);
     } else if (!block.open) {
       isFound = (block.members ?? [block.id]).some((id) => {
         const ev = byId.get(id);

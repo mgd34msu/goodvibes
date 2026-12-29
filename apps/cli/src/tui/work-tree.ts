@@ -34,6 +34,7 @@ import {
   selectTextRow,
   textRowBlock,
   timePart,
+  timeSpent,
   type TextPart,
   type TreeRowText,
 } from './tree-row.ts';
@@ -134,11 +135,16 @@ interface LaneName extends RowFacts {
   readonly label: string;
   /** What an agent was asked to do, or the machine a workflow step runs on. */
   readonly note?: string | undefined;
+  /** What it does now, or why it failed. That stands there instead until the rows of its work say it. */
+  readonly closedNote?: string | undefined;
   /** The session it works in, which opens from its row. */
   readonly agentId?: string | undefined;
   readonly problem?: boolean | undefined;
-  /** It is over and done, so it takes one row until it is opened. */
+  /** It takes one row until it is opened: the work of an agent belongs to the agent's own chat. */
   readonly foldsItself?: boolean | undefined;
+  /** So many of the events after it are its own work, and the rest of its lane are the steps that wait for it. Only its work is put away. */
+  readonly ownEvents?: number | undefined;
+  readonly isWorkAway?: boolean | undefined;
 }
 
 export type LaneEvent =
@@ -162,6 +168,10 @@ export type LaneEvent =
       readonly count?: number | undefined;
       /** The calls a shared row stands for. */
       readonly members?: readonly string[] | undefined;
+      /** It stands for steps that were put away, which show again when it is opened. */
+      readonly isPutAway?: boolean | undefined;
+      /** The agent it says something of, which opens from it. */
+      readonly agentId?: string | undefined;
       /** What it shows when opened. */
       readonly body?: ToolBody | undefined;
       /** Where to fetch that from, when only the start of it is known here. */
@@ -229,11 +239,24 @@ export function detectLaneGlyphMode(env: Readonly<Record<string, string | undefi
   return 'rounded';
 }
 
+/** The last event that has to do with each lane, or with a lane started from it. */
+function lastOnLanes(events: readonly LaneEvent[]): ReadonlyMap<string, number> {
+  const parents = new Map<string, string>();
+  const last = new Map<string, number>();
+  events.forEach((ev, i) => {
+    if (ev.kind === 'spawn') parents.set(ev.lane, ev.parent);
+    const on = ev.kind === 'merge' ? ev.lanes : ev.kind === 'spawn' || ev.kind === 'folded' || ev.kind === 'bead' || ev.kind === 'row' ? [ev.lane] : [];
+    for (const lane of on) for (let id: string | undefined = lane; id !== undefined && last.get(id) !== i; id = parents.get(id)) last.set(id, i);
+  });
+  return last;
+}
+
 /**
  * Pure multi-lane git-graph layout engine:
  * - Each lane occupies 2 cols (`slot * 2` vertical, `slot * 2 + 1` horizontal bridge).
  * - Lanes never shift horizontally once opened.
  * - Crossings over live lanes render `cross` (`┼`) in the live lane's color.
+ * - A lane that nothing ends stops at its last row, so that no line runs on beside what comes after it.
  */
 export function layoutLaneGraph(events: readonly LaneEvent[], palette: readonly string[] = LANE_PALETTE): LaneGraphLayout {
   const lanes = new Map<string, LaneState>();
@@ -302,8 +325,9 @@ export function layoutLaneGraph(events: readonly LaneEvent[], palette: readonly 
   const cont: GutterRow[] = [];
   const markCol: Array<number | undefined> = [];
 
+  const last = lastOnLanes(events);
   // Pre-pass computes maxSlots cleanly, or grow rows on demand; simple 2-step padding at end keeps slots exact
-  for (const ev of events) {
+  for (const [at, ev] of events.entries()) {
     const curCols = Math.max(2, (maxSlots + 1) * 2);
     const row = blankRow(curCols);
     let mark: number | undefined;
@@ -374,6 +398,8 @@ export function layoutLaneGraph(events: readonly LaneEvent[], palette: readonly 
       }
     }
 
+    for (const lane of lanes.values()) if (lane.live && lane.id !== 'spine' && last.get(lane.id) === at) lane.live = false;
+
     const contRow = blankRow(Math.max(row.length, (maxSlots + 1) * 2));
     fillLiveVerts(contRow);
     rows.push(row);
@@ -430,6 +456,13 @@ export interface PaintedWorkTreeBlock {
   /** The calls a shared row stands for, and whether they are listed under it. */
   readonly members?: readonly string[] | undefined;
   readonly open?: boolean | undefined;
+  /** The shared row that this call is listed under. */
+  readonly listedUnder?: string | undefined;
+  /** The steps in a row in the main lane that this one is among; `←` on a closed row puts them away. */
+  readonly section?: string | undefined;
+  readonly isPutAway?: boolean | undefined;
+  /** Of what is on its lane, only its own work is put away. */
+  readonly isWorkAway?: boolean | undefined;
   /** It failed, or a command it ran did. */
   readonly problem?: boolean | undefined;
   /** What the link under a cut-off table opens. */
@@ -441,6 +474,8 @@ export interface PaintedWorkTreeBlock {
   readonly opensItself?: boolean | undefined;
   /** The row that says how much of an opened call is not shown. */
   readonly moreRow?: number | undefined;
+  /** The column of the mark that opens and closes an agent or a workflow at the first click. */
+  readonly foldMark?: number | undefined;
 }
 
 /** A row that changes while nothing new arrives: a running call's mark and time. */
@@ -484,6 +519,8 @@ export interface PaintedWorkTree {
 /** How long the running mark stays in each position. */
 const RUNNING_FRAME_MS = 200;
 
+const runningGlyph = ({ running }: LaneGlyphSet, now: number): string => running[Math.floor(now / RUNNING_FRAME_MS) % running.length]!;
+
 function glyphForGutterCell(gc: GutterCell, glyphs: LaneGlyphSet, beadStatus: BeadStatus | undefined, now: number): string {
   switch (gc.role) {
     case 'vert': return glyphs.vert;
@@ -495,14 +532,14 @@ function glyphForGutterCell(gc: GutterCell, glyphs: LaneGlyphSet, beadStatus: Be
     case 'merge': return glyphs.mergeCorner;
     case 'open': return glyphs.openCorner;
     case 'close': return glyphs.closeCorner;
-    case 'folded': return glyphs.foldedLane;
+    case 'folded': return beadStatus === 'running' ? runningGlyph(glyphs, now) : beadStatus === 'error' ? glyphs.fail : glyphs.foldedLane;
     case 'turn': return glyphs.foldClosed;
     case 'bead':
       if (beadStatus === 'error') return glyphs.fail;
       if (beadStatus === 'warn') return glyphs.warn;
       if (beadStatus === 'cancelled' || beadStatus === 'waiting') return glyphs.cancel;
       if (beadStatus === 'bg') return glyphs.bg;
-      if (beadStatus === 'running') return glyphs.running[Math.floor(now / RUNNING_FRAME_MS) % glyphs.running.length]!;
+      if (beadStatus === 'running') return runningGlyph(glyphs, now);
       return glyphs.ok;
     default: return ' ';
   }
@@ -556,7 +593,7 @@ function buildGutterCells(
     const lit = gc.lane !== undefined && litLanes.has(gc.lane);
     out.push({
       char: glyphForGutterCell(gc, glyphs, beadStatus, now),
-      fg: (gc.role === 'bead' && beadStatus ? beadColor(beadStatus, tokens) : undefined)
+      fg: ((gc.role === 'bead' || gc.role === 'folded') && beadStatus ? beadColor(beadStatus, tokens) : undefined)
         ?? (lit ? mixHex(gc.color, tokens.text, 0.45) : gc.color),
       bg: '',
       bold: lit || gc.role === 'bead' || gc.role === 'folded' || gc.role === 'turn',
@@ -613,12 +650,17 @@ function foldLanes(
   events: readonly LaneEvent[],
   isHeadFolded: (ev: Extract<LaneEvent, { kind: 'head' }>) => boolean,
   isLaneFolded: (ev: Extract<LaneEvent, { kind: 'spawn' }>) => boolean,
+  isWorkOpen: (ev: Extract<LaneEvent, { kind: 'spawn' }>) => boolean,
 ): LaneEvent[] {
   const kept: LaneEvent[] = [];
   let isTurnFolded = false;
   const away = new Set<string>();
+  /** How many of the next events are work that is put away. */
+  let skipped = 0;
   for (const ev of events) {
-    if (ev.kind === 'head') {
+    if (skipped > 0) {
+      skipped -= 1;
+    } else if (ev.kind === 'head') {
       isTurnFolded = isHeadFolded(ev);
       kept.push(isTurnFolded === Boolean(ev.folded) ? ev : { ...ev, folded: isTurnFolded });
     } else if (isTurnFolded) {
@@ -629,8 +671,11 @@ function foldLanes(
       } else if (isLaneFolded(ev)) {
         away.add(ev.lane);
         kept.push({ ...ev, kind: 'folded', lane: ev.parent, child: ev.lane });
-      } else {
+      } else if (ev.ownEvents === undefined || isWorkOpen(ev)) {
         kept.push(ev);
+      } else {
+        skipped = ev.ownEvents;
+        kept.push({ ...ev, isWorkAway: true });
       }
     } else if (ev.kind === 'merge') {
       const lanes = ev.lanes.filter((lane) => !away.has(lane));
@@ -641,6 +686,65 @@ function foldLanes(
     }
   }
   return kept;
+}
+
+type BeadEvent = Extract<LaneEvent, { kind: 'bead' }>;
+
+/** The row of steps that were put away. */
+function putAwayRow(id: string, steps: readonly BeadEvent[]): BeadEvent {
+  const calls = steps.filter((step) => !step.unmarked);
+  const running = calls.findLast((step) => step.status === 'running');
+  const failed = calls.filter((step) => step.status === 'error' || step.status === 'warn').length;
+  const shown = calls.length > 0 ? calls : steps;
+  const count = shown.reduce((n, step) => n + (step.members?.length ?? 1), 0);
+  return {
+    kind: 'bead',
+    id,
+    lane: steps[0]!.lane,
+    tool: countOf(count, 'step'),
+    arg: running ? [running.doing ?? running.tool, running.arg].filter(Boolean).join(' ') : [...new Set(shown.map((step) => step.tool))].join(', '),
+    status: running ? 'running' : failed > 0 ? 'warn' : 'ok',
+    ...(running?.startedAt !== undefined ? { startedAt: running.startedAt } : { elapsedMs: timeSpent(steps) }),
+    ...(failed > 0 ? { result: [{ text: `${failed} failed`, tone: 'warn' }] } : running ? {} : { result: [] }),
+    members: steps.flatMap((step) => [step.id, ...step.members ?? []]),
+    isPutAway: true,
+  };
+}
+
+/**
+ * Steps that follow one another in the main lane can be put away together. Gives what is left to draw, and for each step
+ * that shows, the name of those that it is among.
+ */
+function putAway(
+  events: readonly LaneEvent[],
+  isAway: (section: string) => boolean,
+): { readonly events: readonly LaneEvent[]; readonly sections: ReadonlyMap<string, string> } {
+  const kept: LaneEvent[] = [];
+  const sections = new Map<string, string>();
+  let steps: BeadEvent[] = [];
+  const end = (): void => {
+    // The calls under an opened shared row are not steps of their own.
+    const listed = new Set(steps.flatMap((step) => step.members ?? []));
+    const own = steps.filter((step) => !listed.has(step.id));
+    const id = `steps:${own[0]?.members?.[0] ?? own[0]?.id}`;
+    if (own.length > 1 && isAway(id)) {
+      kept.push(putAwayRow(id, own));
+    } else {
+      if (own.length > 1) for (const step of steps) sections.set(step.id, id);
+      kept.push(...steps);
+    }
+    steps = [];
+  };
+  for (const ev of events) {
+    if (ev.kind === 'bead' && ev.lane === 'spine' && !ev.file && !ev.server && !ev.agentId) {
+      steps.push(ev);
+    } else {
+      end();
+      kept.push(ev);
+    }
+  }
+  end();
+  return { events: kept, sections };
 }
 
 /**
@@ -654,18 +758,30 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
   const width = clampTerminalDimension(options.width, 80, MAX_TERMINAL_DIMENSION, 1);
   const tokens = options.tokens ?? (options.isLight ? DEFAULT_LIGHT_TOKENS : DEFAULT_DARK_TOKENS);
 
-  const arrange = (narrow: boolean): { readonly visibleEvents: readonly LaneEvent[]; readonly layout: LaneGraphLayout } => {
-    const visibleEvents = groupBeads(foldLanes(
+  interface Arranged {
+    readonly visibleEvents: readonly LaneEvent[];
+    readonly sections: ReadonlyMap<string, string>;
+    readonly layout: LaneGraphLayout;
+  }
+  const arrange = (narrow: boolean): Arranged => {
+    const isOpened = (ev: LaneEvent): boolean => Boolean(options.unfoldedIds?.has(ev.id));
+    const { events: visibleEvents, sections } = putAway(groupBeads(foldLanes(
       options.events,
-      (ev) => foldedIds.has(ev.id) || (Boolean(ev.folded) && !options.unfoldedIds?.has(ev.id)),
-      (ev) => foldedIds.has(ev.id) || ((narrow || Boolean(ev.foldsItself)) && !options.unfoldedIds?.has(ev.id)),
-    ), expandedIds);
+      (ev) => foldedIds.has(ev.id) || (Boolean(ev.folded) && !isOpened(ev)),
+      // The steps on the lane of another are put away with the workflow, not with that one.
+      (ev) => (foldedIds.has(ev.id) && ev.ownEvents === undefined) || ((narrow || Boolean(ev.foldsItself)) && !isOpened(ev)),
+      isOpened,
+    ), expandedIds), (section) => foldedIds.has(section));
     const palette = [tokens.primary, tokens.secondary, tokens.info, tokens.accent, ...(options.isLight ? LIGHT_LANES : LANE_PALETTE.slice(4))];
-    return { visibleEvents, layout: layoutLaneGraph(visibleEvents, palette) };
+    return { visibleEvents, sections, layout: layoutLaneGraph(visibleEvents, palette) };
   };
   let arranged = arrange(false);
   if (width - GUTTER_X - arranged.layout.gutterWidth < NARROW_TEXT && arranged.layout.maxSlots > 1) arranged = arrange(true);
-  const { visibleEvents, layout } = arranged;
+  const { visibleEvents, sections, layout } = arranged;
+  /** Whether the calls of a shared row are listed under it. */
+  const isListed = (ev: BeadEvent): boolean => !ev.isPutAway && isGroupOpen(ev, expandedIds);
+  const listedUnder = new Map(visibleEvents.flatMap((ev) =>
+    (ev.kind === 'bead' && ev.members && isListed(ev) ? ev.members.map((id) => [id, ev.id] as const) : [])));
   const textCol = GUTTER_X + layout.gutterWidth;
   const lines: TreeRow[] = [];
   const blocks: PaintedWorkTreeBlock[] = [];
@@ -691,7 +807,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
   const columns = placeColumns(width, textCol + deepest, isFull);
   const isSelected = (ev: LaneEvent): boolean => options.focusedId !== undefined && (
     ev.id === options.focusedId
-    || (ev.kind === 'bead' && !isGroupOpen(ev, expandedIds) && Boolean(ev.members?.includes(options.focusedId)))
+    || (ev.kind === 'bead' && !isListed(ev) && Boolean(ev.members?.includes(options.focusedId)))
   );
   const litLanes = new Set<string>();
   const selected = visibleEvents.find(isSelected);
@@ -815,11 +931,14 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
     }
     pushGap();
     const isFocused = isSelected(ev);
-    const isExpanded = ev.kind === 'bead' && (isGroupOpen(ev, expandedIds) || (Boolean(ev.opensItself) && !foldedIds.has(ev.id)));
-    const isFolded = ev.kind === 'folded' || (ev.kind === 'head' && Boolean(ev.folded));
+    const isExpanded = ev.kind === 'bead' && (isListed(ev) || (Boolean(ev.opensItself) && !foldedIds.has(ev.id)));
+    const isWorkAway = ev.kind === 'spawn' && Boolean(ev.isWorkAway);
+    const isFolded = ev.kind === 'folded' || isWorkAway || (ev.kind === 'head' && Boolean(ev.folded));
     const startRow = lines.length;
 
-    const beadStatus = ev.kind === 'bead' ? ev.status : undefined;
+    const beadStatus = ev.kind === 'bead' ? ev.status
+      : ev.kind !== 'folded' ? undefined
+        : ev.problem ? 'error' : ev.startedAt !== undefined && ev.elapsedMs === undefined ? 'running' : undefined;
     const laneColor = layout.laneColors.get(ev.kind === 'spawn' ? ev.lane : ev.kind === 'folded' ? ev.child : textLane(ev)) ?? tokens.text;
     const body = ev.kind === 'bead' && isExpanded ? (options.bodyOf ? options.bodyOf(ev) : ev.body) : undefined;
     const isWhole = options.uncappedIds?.has(ev.id) ?? false;
@@ -833,6 +952,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
     let facts: RowFacts = {};
     let isRunning = false;
     let enter: string | undefined;
+    let arrow: TreeRowText['arrow'];
 
     if (ev.kind === 'head') {
       blockKind = 'turn';
@@ -847,17 +967,19 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       isRunning = ev.startedAt !== undefined && ev.elapsedMs === undefined;
       agentId = ev.agentId;
       const label = sanitizeDisplayText(ev.label);
-      const note = ev.note ? sanitizeDisplayText(ev.note) : '';
+      const note = sanitizeDisplayText((isFolded ? ev.closedNote : undefined) ?? ev.note ?? '');
       left = [
         { text: `${isFolded ? glyphs.foldClosed : glyphs.foldOpen} `, fg: tokens.textFaint, chrome: true },
         { text: label, fg: laneColor, bold: true },
         ...(note ? [{ text: `   ${note}`, fg: tokens.textFaint }] : []),
       ];
-      enter = agentId ? 'open' : isFolded ? 'unfold' : 'fold';
+      enter = agentId ? 'open chat' : isFolded ? 'unfold' : 'fold';
+      if (agentId) arrow = isFolded ? ['→', 'show work'] : ['←', 'hide work'];
       rawContent = note ? `${label}: ${note}` : label;
     } else if (ev.kind === 'bead') {
       blockKind = 'bead';
       processId = ev.processId;
+      agentId = ev.agentId;
       isRunning = ev.status === 'running';
       const isThinking = ev.body?.kind === 'thinking';
       facts = !isThinking || isRunning ? ev
@@ -873,7 +995,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
         { text: arg ? `${name} ` : name, fg: nameColor, bold: isRunning },
         { text: arg, fg: tokens.text, bold: isFocused },
       ];
-      enter = processId || ev.server || ev.file ? 'open' : opens ? (isExpanded ? 'close' : 'open') : undefined;
+      enter = agentId ? 'open chat' : processId || ev.server || ev.file ? 'open' : opens ? (isExpanded ? 'close' : 'open') : undefined;
       rawContent = arg ? `${name} ${arg}` : name;
     } else if (ev.kind !== 'merge' && ev.label) {
       left = [{ text: ev.label, fg: tokens.text }];
@@ -887,6 +1009,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       left,
       result,
       enter,
+      arrow,
       isFile: ev.kind === 'bead' && ev.file !== undefined,
       ...(tools ? { tools: { text: String(tools), fg: tokens.textMuted } } : {}),
       ...(cost ? { cost: { text: cost, fg: tokens.textMuted } } : {}),
@@ -895,7 +1018,10 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       const prefix = [...buildGutterCells(gRow, look, isFocused, beadStatus, now), ...indentCells(level * LEVEL_INDENT)];
       if (isFocused) prefix[prefix.length - 1] = { ...prefix.at(-1)!, bg: selectionFill(tokens, 0) };
       const ms = elapsedMs ?? (isRunning && startedAt !== undefined ? now - startedAt : undefined);
-      const text = drawRowText(ms === undefined ? row : { ...row, time: timePart(ms, factColor) }, from, width, columns, tokens, isFocused);
+      // On the row that a lane begins with, the lane has the place of the mark that turns.
+      const own = isRunning && ev.kind === 'spawn'
+        ? { ...row, left: [left[0]!, { text: `${runningGlyph(glyphs, now)} `, fg: laneColor, bold: true, chrome: true }, ...left.slice(1)] } : row;
+      const text = drawRowText(ms === undefined ? own : { ...own, time: timePart(ms, factColor) }, from, width, columns, tokens, isFocused);
       return finalizeRow([...prefix, ...text]);
     };
     if (isRunning) {
@@ -931,6 +1057,11 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
         ...(ev.kind === 'bead' && ev.members ? { members: ev.members } : {}),
         ...(ev.kind === 'bead' && isExpanded && enter ? { open: true } : {}),
         ...(ev.kind === 'bead' && ev.opensItself ? { opensItself: true } : {}),
+        ...(ev.kind === 'bead' && ev.isPutAway ? { isPutAway: true } : {}),
+        ...(isWorkAway ? { isWorkAway: true } : {}),
+        ...(blockKind === 'lane' ? { foldMark: from } : {}),
+        ...(listedUnder.has(ev.id) ? { listedUnder: listedUnder.get(ev.id) } : {}),
+        ...(sections.has(ev.id) ? { section: sections.get(ev.id) } : {}),
         ...(moreRow !== undefined ? { moreRow } : {}),
         ...(beadStatus === 'error' || beadStatus === 'warn' || ((ev.kind === 'spawn' || ev.kind === 'folded') && ev.problem) ? { problem: true } : {}),
       });
@@ -1051,9 +1182,38 @@ export class WorkTreeFocusController {
     this.revision += 1;
   }
 
+  /**
+   * Nothing is left to close on this row, so close the part of the tree that it is in: the shared row it is listed under,
+   * the steps around it, or the agent or workflow it belongs to. The reply as a whole is only folded on its own first row,
+   * which can be far above.
+   */
+  private closeAround(block: PaintedWorkTreeBlock, blocks: readonly PaintedWorkTreeBlock[]): WorkTreeKeyAction {
+    const shared = block.listedUnder === undefined ? undefined : blocks.find((b) => b.id === block.listedUnder);
+    const owner = blocks.find((b) => b.id === block.ownerId && b.kind === 'lane');
+    if (shared) {
+      this.close(shared);
+      return { handled: true, scrollToRow: shared.startRow };
+    }
+    if (block.section !== undefined) {
+      this.folded.add(block.section);
+      this.focusedId = block.section;
+      this.revision += 1;
+      const first = blocks.find((b) => b.section === block.section);
+      return { handled: true, ...(first ? { scrollToRow: first.startRow } : {}) };
+    }
+    if (!owner) return { handled: true };
+    this.setFolded(owner.id, true);
+    this.focusedId = owner.id;
+    return { handled: true, scrollToRow: owner.startRow };
+  }
+
   /** Open a call, or show the rest of one that is open. */
   private open(block: PaintedWorkTreeBlock): void {
-    if (block.open) {
+    if (block.isPutAway) {
+      this.folded.delete(block.id);
+      // Its own row is gone then.
+      if (this.focusedId === block.id) this.focusedId = block.members?.[0];
+    } else if (block.open) {
       this.uncapped.add(block.id);
     } else {
       this.folded.delete(block.id);
@@ -1067,6 +1227,13 @@ export class WorkTreeFocusController {
     if (block.code) this.setExpanded(block.code.id, true);
     else if (block.kind === 'bead') this.open(block);
     else this.setFolded(block.id, false);
+  }
+
+  /** Open or close an agent or a workflow in the chat. */
+  toggleLane(block: PaintedWorkTreeBlock): WorkTreeKeyAction {
+    this.select(block.id);
+    this.setFolded(block.id, !block.folded);
+    return { handled: true };
   }
 
   /** Show all of an opened call or of long code, or put long code away again. */
@@ -1149,12 +1316,8 @@ export class WorkTreeFocusController {
         this.revision += 1;
       } else if (current.open) {
         this.close(current);
-      } else if (current.ownerId !== undefined) {
-        // Nothing left to close here, so fold what this row is part of.
-        this.setFolded(current.ownerId, true);
-        this.focusedId = current.ownerId;
-        const owner = blocks.find((b) => b.id === current.ownerId);
-        return { handled: true, ...(owner ? { scrollToRow: owner.startRow } : {}) };
+      } else {
+        return this.closeAround(current, blocks);
       }
       return { handled: true };
     }

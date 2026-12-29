@@ -68,7 +68,7 @@ import {
   type PlaceOfFile,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-import { fileSizeText, firstChars } from '@goodvibes/contracts';
+import { fileSizeText, firstChars, startsAgentLabel, waitsForAgentLabel } from '@goodvibes/contracts';
 import { ChatMemoryHere, type ChatMemory } from './chat-memory.ts';
 import { isNoAccessError } from './file-search.ts';
 import { textToShow } from './file-text.ts';
@@ -1600,7 +1600,7 @@ export function createBuiltinCoreTools(options?: {
     }),
     describeActivity(input) {
       return {
-        label: `Delegating subagent: ${firstChars(input.title, 64)}`,
+        label: startsAgentLabel(input.title),
         detail: input.targetNodeId ? `${input.driverId ?? 'native'} @ ${input.targetNodeId}` : (input.driverId ?? 'native'),
       };
     },
@@ -1643,8 +1643,7 @@ export function createBuiltinCoreTools(options?: {
       timeoutMs: z.number().int().positive().optional().describe('Stop waiting after this many milliseconds; the subagent goes on. Without it the call waits until the subagent is done'),
     }),
     describeActivity(input) {
-      const title = options?.titleOfAgent?.(input.childSessionId);
-      return { label: title ? `Waiting for the agent "${firstChars(title, 64)}"` : 'Waiting for an agent', amongOthers: 'waits' };
+      return { label: waitsForAgentLabel(options?.titleOfAgent?.(input.childSessionId)), amongOthers: 'waits' };
     },
     async execute(input, ctx) {
       if (!options?.onDelegateWait) {
@@ -1657,10 +1656,10 @@ export function createBuiltinCoreTools(options?: {
         signal: ctx.signal,
       });
       return {
-        ok: res.status !== 'failed' && res.status !== 'timeout',
+        // Nothing has failed when the agent isn't done in the time given. The model reads in the output that it goes on.
+        ok: res.status !== 'failed',
         output: agentAnswer(res, input.timeoutMs),
         ...(res.status === 'failed' ? { error: 'The agent failed.' } : {}),
-        ...(res.status === 'timeout' ? { error: 'The agent still works.' } : {}),
       };
     },
   };

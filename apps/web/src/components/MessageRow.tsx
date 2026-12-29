@@ -13,18 +13,18 @@ import {
   RotateCcw,
   Volume2,
 } from 'lucide-react';
-import { formatElapsed, progressText, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { openStep, PROGRAM_NAMES, type AttachmentRecord, type FileInMessage, type MessageRecord, type OutputInMessage, type SessionNote, type ToolActivitySummary } from '@goodvibes/contracts';
+import { agentAtWork, formatElapsed, progressText, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { openStep, PROGRAM_NAMES, type AttachmentRecord, type FileInMessage, type MessageRecord, type OutputInMessage, type SessionNote, type SessionRecord, type ToolActivitySummary } from '@goodvibes/contracts';
 import { sentParts } from '@goodvibes/contracts/message-files';
-import { callIn } from '@goodvibes/contracts/message-parts';
-import { useActiveClientStore } from '../lib/client-store.ts';
+import { agentNameIn, callIn } from '@goodvibes/contracts/message-parts';
+import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { safeCopyText } from '../lib/copy-text.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-kind.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { linesIn } from '../lib/lines-in.ts';
 import type { OwnTurnPlace } from '../lib/own-turns.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { inOrder, thinkingLine, wordsOf } from '../lib/reply-order.ts';
+import { inOrder, thinkingLine, withoutRepeats, wordsOf } from '../lib/reply-order.ts';
 import { WithFullRights } from '../lib/rights.ts';
 import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
 import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
@@ -82,13 +82,22 @@ export interface ToolCallCardProps {
   readonly sessionId?: string | undefined;
   readonly turnId?: string | undefined;
   readonly onNotify?: ((message: string, tone?: 'info' | 'success' | 'error') => void) | undefined;
+  /** The chat of the agent it started or waited for, as long as that agent is at work. */
+  readonly agent?: SessionRecord | undefined;
+}
+
+/** The row of a call that starts an agent or waits for one: it says how the agent is getting on. */
+function AgentCallCard({ store, sessionId, ...card }: ToolCallCardProps & { readonly store: ClientStore; readonly sessionId: string }) {
+  const agent = useClientStore(store, (state) => agentAtWork(state, sessionId, card.tool.label));
+  return <ToolCallCard {...card} sessionId={sessionId} agent={agent} />;
 }
 
 export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps) {
-  const { tool, expanded, onToggle, client, sessionId, turnId, onNotify } = props;
+  const { tool, expanded, onToggle, client, sessionId, turnId, onNotify, agent } = props;
   const [page, setPage] = useState<'closed' | 'open' | 'closing'>('closed');
   const hidePage = useCallback(() => setPage('closed'), []);
-  const durationMs = tool.finishedAt ? Math.max(0, tool.finishedAt - tool.startedAt) : null;
+  const durationMs = tool.finishedAt && !agent ? Math.max(0, tool.finishedAt - tool.startedAt) : null;
+  const status = agent ? 'running' : tool.status;
   // A row of an earlier version names its page in the text alone.
   const hasPage = tool.page !== undefined || page !== 'closed' || (expanded && /\bui:\/\/\w/.test(tool.detail ?? ''));
   const store = useActiveClientStore();
@@ -113,7 +122,7 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
     );
   }
   return (
-    <div className={`gv-tool-card ${tool.status}`}>
+    <div className={`gv-tool-card ${status}`}>
       <button
         type="button"
         className="gv-tool-card-head"
@@ -121,13 +130,13 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
       >
         <span className="gv-tool-left">
           {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          <span className={`gv-dot ${openEnd ? '' : tool.status}`} />
+          <span className={`gv-dot ${openEnd ? '' : status}`} />
           <span className="gv-tool-label">{tool.label}</span>
         </span>
         <span className="gv-tool-right">
           {durationMs !== null && <span>{formatElapsed(durationMs)}</span>}
-          {tool.status === 'running' && <RunningTime since={tool.startedAt} />}
-          <span className="gv-pill">{openEnd ?? tool.status}</span>
+          {status === 'running' && <RunningTime since={agent?.createdAt ?? tool.startedAt} />}
+          <span className="gv-pill">{agent ? (agent.status === 'running' ? 'working' : 'waiting for you') : openEnd ?? tool.status}</span>
         </span>
       </button>
       {tool.status === 'running' && tool.progress && <div className="gv-tool-progress">{progressText(tool)}</div>}
@@ -285,11 +294,12 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     [m.role, content],
   );
   const fileNames = useMemo(() => new Set(namedFiles.map(({ name }) => name)), [namedFiles]);
+  const store = useActiveClientStore();
   const isStreaming = m.deliveryState === 'streaming';
   /** The outside program that wrote it. */
   const program = !m.driverId || m.driverId === 'native' ? undefined : m.driverId === 'acp' ? 'ACP agent' : PROGRAM_NAMES[m.driverId];
   const items = useMemo(() => (
-    m.role === 'user' ? [] : inOrder({ ...m, tools: m.tools?.map((call) => callIn(m, call)) }, content)
+    m.role === 'user' ? [] : withoutRepeats(inOrder({ ...m, tools: m.tools?.map((call) => callIn(m, call)) }, content))
   ), [m, content]);
   const words = (): string => (m.role === 'user' ? displayContent : wordsOf(m, content));
 
@@ -443,18 +453,12 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
 
       {items.map((item) => {
         if (item.kind === 'call') {
-          return (
-            <ToolCallCard
-              key={item.key}
-              tool={item.tool}
-              expanded={Boolean(expandedTools[item.key])}
-              onToggle={onToggleTool}
-              client={client}
-              sessionId={m.sessionId}
-              turnId={m.turnId}
-              onNotify={onNotify}
-            />
-          );
+          const card = {
+            tool: item.tool, expanded: Boolean(expandedTools[item.key]), onToggle: onToggleTool, client, sessionId: m.sessionId, turnId: m.turnId, onNotify,
+          };
+          return store && agentNameIn(item.tool.label) !== undefined
+            ? <AgentCallCard key={item.key} {...card} store={store} />
+            : <ToolCallCard key={item.key} {...card} />;
         }
         const isWritten = isStreaming && item === items.at(-1);
         return (

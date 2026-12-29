@@ -345,6 +345,18 @@ pre.gv-reply-note {
 .gv-dot.running { background: var(--accent); }
 .gv-dot.done { background: var(--ok); }
 .gv-dot.error { background: var(--bad); }
+/* What is at work turns. It takes no more room than the dots of the other rows. */
+.gv-tool-left .gv-dot.running {
+  width: 10px;
+  height: 10px;
+  margin: 0 -2px;
+  box-sizing: border-box;
+  background: none;
+  border: 2px solid var(--accent);
+  border-right-color: transparent;
+  animation: gv-turn 0.9s linear infinite;
+}
+@keyframes gv-turn { to { transform: rotate(360deg); } }
 
 /* Markdown prose inside chat. A word longer than a line goes on in the next one. */
 .gv-markdown { overflow-wrap: break-word; }

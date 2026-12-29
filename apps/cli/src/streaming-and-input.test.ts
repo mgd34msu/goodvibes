@@ -1022,7 +1022,7 @@ describe('P2 & P3 Parity & Edge Cases', () => {
     expect(rawStdout).not.toContain('\x1b_G');
     expect(rawStdout).not.toContain('\x1b]1337');
 
-    // 3. P2-2: an agent started by the reply has its own line, with its tool calls and its result
+    // 3. P2-2: an agent started by the reply has one row with its result, which opens to its tool calls
     emit({
       seq: 4,
       eventId: 'e4',
@@ -1063,9 +1063,13 @@ describe('P2 & P3 Parity & Edge Cases', () => {
       sessionId: 'child-1',
       event: { type: 'turn.completed', sessionId: 'child-1', turnId: 'ct1', assistantMessageId: 'reply-ct1', content: 'done' },
     });
-    const wtGridText = controller!.getLastFrame()!.grid.cells.map((r) => r.map((c) => c.char).join('')).join('\n');
-    expect(wtGridText).toMatch(/├─╮ .*SubagentWorker +✓ done/);
-    expect(wtGridText).toMatch(/Searched needle +cancelled/); // its agent ended before a result came
+    const wtGridText = (): string => controller!.getLastFrame()!.grid.cells.map((r) => r.map((c) => c.char).join('')).join('\n');
+    expect(wtGridText()).toMatch(/◉ +▸ SubagentWorker .*✓ done/);
+    expect(wtGridText()).not.toContain('Searched needle');
+    controller!.feedInput('\x1b[1;3A');
+    controller!.feedInput('\x1b[C');
+    expect(wtGridText()).toMatch(/Searched needle +cancelled/); // its agent ended before a result came
+    controller!.feedInput('\x1b');
 
     // 4. P2-4: Ctrl+G followed by unbound 'z' MUST consume chord and NOT insert 'z' into composer!
     controller!.feedInput('\x07'); // Ctrl+G leader

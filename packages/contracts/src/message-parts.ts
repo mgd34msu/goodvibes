@@ -1,4 +1,5 @@
 import type { AttachmentRecord, MessageRecord, ToolActivitySummary } from './core-records.ts';
+import { firstChars } from './text-piece.ts';
 import type { MessagePart, ReplyDivision } from './transcript.ts';
 
 /**
@@ -185,9 +186,47 @@ export function startingCalls(message: {
   return calls;
 }
 
+/** Up to 4.5.0 a look at an agent that was not done yet was kept as a failure, with this as its reason. */
+const NOT_DONE_YET = 'The agent still works.';
+
 /** A call as it stands in its message now: one still running in a reply that has ended never gets a result. */
-export const callIn = ({ deliveryState }: Pick<MessageRecord, 'deliveryState'>, call: ToolActivitySummary): ToolActivitySummary =>
-  (call.status === 'running' && deliveryState !== 'streaming' ? { ...call, status: 'cancelled' } : call);
+export function callIn({ deliveryState }: Pick<MessageRecord, 'deliveryState'>, call: ToolActivitySummary): ToolActivitySummary {
+  if (call.status === 'running' && deliveryState !== 'streaming') return { ...call, status: 'cancelled' };
+  if (call.status !== 'error' || call.error !== NOT_DONE_YET) return call;
+  const { error: _notDone, ...rest } = call;
+  return { ...rest, status: 'done' };
+}
+
+/** The most of an agent's name that the row of a call says. */
+const MAX_AGENT_NAME = 64;
+
+/** What the row of a call says that starts an agent. */
+export const startsAgentLabel = (name: string): string => `Delegating subagent: ${firstChars(name, MAX_AGENT_NAME)}`;
+
+/** The same for a call that waits for one. */
+export const waitsForAgentLabel = (name: string | undefined): string =>
+  (name ? `Waiting for the agent "${firstChars(name, MAX_AGENT_NAME)}"` : 'Waiting for an agent');
+
+/** Whether a call waits for an agent, by what its row says. */
+export const isWaitForAgent = (label: string): boolean => /^(?:Waiting for (?:the agent "|an agent$)|Awaiting subagent )/.test(label.trim());
+
+/** The name in the row of a call that starts an agent or waits for one, with no more than its first characters. */
+export function agentNameIn(label: string): string | undefined {
+  const [, waitedFor, started] = /^(?:Waiting for the agent "(.+)"|Delegating subagent: (.+))$/s.exec(label.trim()) ?? [];
+  return waitedFor ?? started;
+}
+
+/** The first of `agents` that the row of such a call names. */
+export function agentOfCall<T extends { readonly id: string; readonly title: string }>(label: string, agents: readonly T[]): T | undefined {
+  const name = agentNameIn(label);
+  if (name !== undefined) return agents.find(({ title }) => firstChars(title.trim(), MAX_AGENT_NAME).trim() === name);
+  // Earlier versions said how its id begins.
+  const start = /^Awaiting subagent (\S+)$/.exec(label.trim())?.[1];
+  return start === undefined ? undefined : agents.find(({ id }) => id.startsWith(start));
+}
+
+/** Whether a call looks at a command in the background, by what its row says. The agent can do that every few seconds. */
+export const isBackgroundCheck = (label: string): boolean => /^Background process: (?:list|output)$/.test(label.trim());
 
 /** Whether a message is no reply, and only holds what was started in a session that had none yet. */
 export const holdsOnlyStarted = (message: {

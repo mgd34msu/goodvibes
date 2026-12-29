@@ -24,6 +24,8 @@ export interface TreeRowText {
   readonly time?: TextPart | undefined;
   /** What Enter does on this row, when it is the selected one. */
   readonly enter?: string | undefined;
+  /** The same for an arrow key. */
+  readonly arrow?: readonly [key: string, does: string] | undefined;
   /** It stands for a file, which is more often saved than copied. */
   readonly isFile?: boolean | undefined;
 }
@@ -213,7 +215,11 @@ export function drawRowText(row: TreeRowText, from: number, width: number, colum
   let shown: readonly Fact[] = facts;
   let caps: Fact | undefined;
   if (selected) {
-    const keys = keycaps([...(row.enter ? [['⏎', row.enter] as const] : []), row.isFile ? ['s', 'save'] : ['y', 'copy']], tokens);
+    const keys = keycaps([
+      ...(row.enter ? [['⏎', row.enter] as const] : []),
+      ...(row.arrow ? [row.arrow] : []),
+      row.isFile ? ['s', 'save'] : ['y', 'copy'],
+    ], tokens);
     const nameEnd = from + row.left.reduce((n, p) => n + getDisplayWidth(sanitizeDisplayText(p.text)) + 1, 0);
     const beside = start() - 2 - keys.length;
     // Between the name and the columns when they fit there, else over the last columns.
@@ -266,7 +272,7 @@ export interface BeadGroup {
 }
 
 /** How long the calls took, counting the time several ran at once only once. */
-function timeSpent(calls: readonly Bead[]): number {
+export function timeSpent(calls: readonly Bead[]): number {
   let total = 0;
   let until = 0;
   for (const { startedAt = 0, elapsedMs = 0 } of [...calls].sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0))) {
@@ -278,9 +284,23 @@ function timeSpent(calls: readonly Bead[]): number {
 }
 
 function groupRow(kind: ToolGroup, members: readonly Bead[]): Bead {
+  const times = `${members.length} times`;
+  if (kind === 'check') {
+    const last = members.at(-1)!;
+    return {
+      ...last,
+      id: `group:${members[0]!.id}`,
+      tool: 'Checked',
+      doing: 'Checking',
+      arg: `background commands ${times}`,
+      opensItself: undefined,
+      body: undefined,
+      output: undefined,
+      members: members.map((m) => m.id),
+    };
+  }
   const args = new Set(members.map((m) => m.arg ?? m.id));
   const [only] = args;
-  const times = `${members.length} times`;
   const arg = kind === 'search' ? times
     : args.size === 1 ? `${only} ${times}` : `${args.size} files`;
   const total = members.reduce((n, m) => n + (m.count ?? 0), 0);
@@ -303,6 +323,8 @@ function groupRow(kind: ToolGroup, members: readonly Bead[]): Bead {
  * Put runs of successful reads and searches on one row each, where the first of them was. A run
  * ends at whatever else happens in its lane; calls still running, and ones that failed, keep their
  * own rows without ending it. Opened runs are followed by their calls.
+ *
+ * Looks at background commands share one row in all of their lane, which says what the last one found.
  */
 export function groupBeads(events: readonly LaneEvent[], expandedIds: ReadonlySet<string>): readonly LaneEvent[] {
   interface Run { readonly at: number; readonly kind: ToolGroup; readonly members: Bead[] }
@@ -318,7 +340,7 @@ export function groupBeads(events: readonly LaneEvent[], expandedIds: ReadonlySe
     if (ev.kind === 'bead') {
       if (!ev.group) {
         close(ev.lane);
-      } else if (ev.status === 'ok') {
+      } else if (ev.status === 'ok' || (ev.group === 'check' && ev.status === 'running')) {
         const key = `${ev.lane}\0${ev.group}`;
         const run = open.get(key);
         if (run) {

@@ -1776,7 +1776,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ? `switching to ${picked} would end that.`
               : `the new ${changed} would end that, because ${program} has to start again for it.`;
             throw new Error(
-              `${program} still works in the background${work.length > 0 ? ` (${nameProgramWork(work)})` : ''}, and ${reason} `
+              `${program} is working in the background${work.length > 0 ? ` (${nameProgramWork(work)})` : ''}, and ${reason} `
               + 'Wait until the work is done, or stop it. This message then goes along with your next one.',
             );
           }

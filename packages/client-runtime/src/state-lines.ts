@@ -7,6 +7,7 @@ import {
   type OneUseSecretPromptRecord,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { agentOfCall } from '@goodvibes/contracts/message-parts';
 import { nameProgramWork } from '@goodvibes/contracts/programs';
 import { getOwn, type ClientRuntimeState } from './state-reducer.ts';
 
@@ -41,12 +42,25 @@ export function isStopping(state: ClientRuntimeState, sessionId: string): boolea
   return getOwn(state.activityBySession, sessionId)?.isStopping === true;
 }
 
+const isBusy = ({ status }: SessionRecord): boolean => status === 'running' || status === 'waiting_approval';
+
+/** The chats of the agents that a session has started, first those at work and then the newest. */
+export const agentsStartedBy = (state: ClientRuntimeState, sessionId: string): readonly SessionRecord[] =>
+  state.sessions.filter((one) => one.parentSessionId === sessionId)
+    .sort((a, b) => Number(isBusy(b)) - Number(isBusy(a)) || b.createdAt - a.createdAt);
+
+/** The chat of the agent that a call of the session starts or waits for, as long as that agent is at work. */
+export function agentAtWork(state: ClientRuntimeState, sessionId: string, label: string): SessionRecord | undefined {
+  const agent = agentOfCall(label, agentsStartedBy(state, sessionId));
+  return agent && isBusy(agent) ? agent : undefined;
+}
+
 /** Says between two replies what the session's program goes on with by itself; nothing when it does not. */
 export function backgroundWorkLine(state: ClientRuntimeState, sessionId: string): string | undefined {
   const background = getOwn(state.activityBySession, sessionId)?.background;
   if (!background || state.sessions.find((session) => session.id === sessionId)?.activeTurnId) return undefined;
   const names = nameProgramWork(background.work);
-  return `${background.program} still works in the background${names && `: ${names}`}`;
+  return `${background.program} is working in the background${names && `: ${names}`}`;
 }
 
 /** How a row of the fleet stands, in one word. One that waits, though nobody is asked anything, is paused. */

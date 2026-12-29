@@ -134,10 +134,13 @@ describe('Replies drawn from their messages', () => {
 
       const running = rows().join('\n');
       expect(running).toMatch(/╭─ +◆ claude-opus-5-6 +working +3/);
-      expect(running).toMatch(/├─╮ +▾ prepare release +1 of 6 steps/);
+      expect(running).toMatch(/├─╮ +▾ [◐◓◑◒] prepare release +1 of 6 steps/);
       expect(running).toMatch(/○ +upload the coverage +after run the tests/);
-      expect(running).toMatch(/○ │ │ │ +write the notes +after 2 steps/);
-      expect(running).toMatch(/○ │ │ │ +approve the notes +will ask you/);
+      // What an agent does is not in the chat, and its row says how it is getting on.
+      expect(running).toMatch(/[◐◓◑◒] +▸ review the changes +Started security +working +2/);
+      expect(running).not.toContain('c2.ts');
+      expect(running).toMatch(/○ +write the notes +after 2 steps/);
+      expect(running).toMatch(/○ +approve the notes +will ask you/);
 
       spend(s, 60, 'sec', 0.05);
       end(s, 62, 'sec', '');
@@ -154,24 +157,18 @@ describe('Replies drawn from their messages', () => {
     });
     expect(live.join('\n').trimEnd()).toBe([
       '                                                          result            tools    cost     time',
-      '   ╭─          ◆ claude-opus-5-6                          1 workflow failed     4   $0.07   1m 50s',
-      '   ├─╮         ▾ prepare release                          ✕ 2 of 6 steps        4   $0.07   1m 40s',
-      '   │ ├─╮         ▾ install and build                      ✓ done                1   $0.02      40s',
-      '   │ │ ✓           ▸ Ran bun install                                                          9.0s',
-      '   │ ├─╯',
-      '   │ ├─╮         ▾ run the tests                          ✕ failed              1              58s',
-      '   │ │ !             Ran bun test                         exit 1                               56s',
-      '   │ │ ○             upload the coverage                  not run',
+      '   ╭─        ◆ claude-opus-5-6                            1 workflow failed     4   $0.07   1m 50s',
+      '   ├─╮       ▾ prepare release                            ✕ 2 of 6 steps        4   $0.07   1m 40s',
+      '   │ ◉         ▸ install and build                        ✓ done                1   $0.02      40s',
+      '   │ ├─╮       ▸ run the tests   Exited with code 1       ✕ failed              1              58s',
+      '   │ │ ○           upload the coverage                    not run',
       '   │ │ │',
-      '   │ ├─┼─╮       ▾ review the changes                     ✓ done                2   $0.05      28s',
-      '   │ │ │ ├─╮       ▾ security                             ✓ done                2   $0.05      12s',
-      '   │ │ │ │ ✓         ▸ Read 2 files                       1,200 lines                         2.0s',
-      '   │ │ │ ├─╯',
-      '   │ ├─┴─╯',
-      '   │ ○             write the notes                        not run',
-      '   │ ○             approve the notes                      not run',
+      '   │ ◉ │       ▸ review the changes                       ✓ done                2   $0.05      28s',
+      '   │ ├─╯',
+      '   │ ○           write the notes                          not run',
+      '   │ ○           approve the notes                        not run',
       '   ├─╯',
-      '   ╰─            The release stopped at the tests.',
+      '   ╰─          The release stopped at the tests.',
     ].join('\n'));
     await s.open(async (_ctrl, rows) => { expect(rows()).toEqual(live); });
   });

@@ -845,7 +845,8 @@ function drawFrame(s: TuiSessionState): void {
       keys,
       gitBranch: cur.branchName,
       gitDirty: s.gitDirty,
-      activeFleetCount: runningAgents(st.fleet).length,
+      // The chat that is open is not one of its own agents.
+      activeFleetCount: runningAgents(st.fleet).filter(({ sessionId }) => sessionId !== s.activeSessionId).length,
       pendingApprovals: st.approvals.filter(
         (a) => a.sessionId === s.activeSessionId && !s.resolvingApprovalIds.has(a.id),
       ).length,

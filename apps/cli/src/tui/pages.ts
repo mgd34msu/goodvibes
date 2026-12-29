@@ -636,13 +636,13 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   private doing: string | undefined;
 
   /** The line that is typed in while a key is pressed, and where it stands. */
-  private typedIn: { readonly editor: PageEditor<unknown>; readonly on: unknown } | undefined;
+  private typedIn: { readonly editor: PageEditor<unknown>; readonly on: unknown; readonly search: string } | undefined;
 
   /** For what Enter takes from a line. What this returns opens the line again with its text when that could not be used, unless something else is shown or typed by then. */
   protected openAgain(): () => void {
     const { screen, typedIn } = this;
     return () => {
-      if (typedIn && !this.isOver() && !screen.editor && screen.path.at(-1) === typedIn.on) screen.editor = typedIn.editor;
+      if (typedIn && !this.isOver() && !screen.editor && screen.path.at(-1) === typedIn.on && screen.search === typedIn.search) screen.editor = typedIn.editor;
     };
   }
 
@@ -703,7 +703,7 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
     const { page } = this;
     this.isDropping = false;
     const { selectedIndex: before, search, editor, path } = this.screen;
-    this.typedIn = editor && { editor, on: path.at(-1) };
+    this.typedIn = editor && { editor, on: path.at(-1), search };
     const hasChanged = pressOnPage(this.screen, () => this.viewNow(this.page), this, ev, nav);
     this.typedIn = undefined;
     if (!hasChanged) return;

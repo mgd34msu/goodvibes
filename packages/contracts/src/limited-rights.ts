@@ -2,7 +2,7 @@
 
 /** Calls that fill a page of the apps, or do what a larger part of a page is there for. */
 export const CALLS_OF_PAGES = [
-  'approval.resolve', 'ci.watch.list', 'contracts.list', 'daemon.status', 'drivers.usage', 'fleet.stop', 'git.commit',
+  'approval.resolve', 'ci.watch.list', 'compaction.snapshots', 'contracts.list', 'daemon.status', 'drivers.usage', 'fleet.stop', 'git.commit',
   'kanban.cards.list', 'knowledge.list', 'mcp.servers.list', 'memory.list', 'modules.list', 'observe.otlp.status',
   'plugins.listPanels', 'power.status', 'preview.list', 'providers.list', 'pty.create', 'pty.list', 'schedules.list',
   'secrets.list', 'settings.get', 'share.list', 'stepup.credentials.list', 'support.bundle', 'tailscale.status', 'templates.list', 'triggers.list',

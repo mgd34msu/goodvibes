@@ -144,8 +144,8 @@ export function parseTemplateFrontmatter(raw: string): ParsedTemplateFrontmatter
   };
 }
 
-/** `{{name}}`, which can be several words and in any script. */
-const IN_BRACES = String.raw`\{\{\s*([\p{L}\p{M}\p{N}_.-]+(?: +[\p{L}\p{M}\p{N}_.-]+)*)\s*\}\}`;
+/** `{{name}}`, which can be several words and in any script. No repeated group: over a long text the pattern would find nothing at all. */
+const IN_BRACES = String.raw`\{\{\s*([\p{L}\p{M}\p{N}_.-](?:[\p{L}\p{M}\p{N}_.'’ -]*[\p{L}\p{M}\p{N}_.'’-])?)\s*\}\}`;
 /** `${name:-what stands there when nothing is given}`. */
 const WITH_DEFAULT = String.raw`\$\{([\p{L}_][\p{L}\p{M}\p{N}_-]*):-([^}{]*)\}`;
 
@@ -213,6 +213,9 @@ export function renderTemplateBody(
   let allArgs = given.get('@');
   // Without any of these, `$5` is an amount and `$@` a part of a script.
   const isPositional = allArgs !== undefined || positional.length > 0;
+  // A number in braces is a name that the apps ask for, so what is given for it doesn't make `$5` a missing one.
+  const inBraces = new Set(positional.length > 0 ? Array.from(composed.matchAll(new RegExp(IN_BRACES, 'gu')), ([, name]) => name) : []);
+  const isMissingEmpty = allArgs !== undefined || positional.some((_, i) => !inBraces.has(String(i + 1)));
   let renderedChars = composed.length;
 
   // Single-pass token substitution over the composed body so substituted values are never re-parsed
@@ -237,7 +240,7 @@ export function renderTemplateBody(
       } else if (varDefaultKey !== undefined) {
         replacement = given.get(varDefaultKey.normalize()) || (varFallback ?? '');
       } else if (posIdx !== undefined) {
-        replacement = given.get(posIdx) ?? (isPositional ? '' : full);
+        replacement = given.get(posIdx) ?? (isMissingEmpty ? '' : full);
       } else if (isPositional && sliceStartRaw !== undefined) {
         replacement = positional.slice(Math.max(1, Number(sliceStartRaw)) - 1).join(' ');
       } else if (isPositional && allMarker !== undefined) {

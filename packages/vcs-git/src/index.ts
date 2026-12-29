@@ -1765,12 +1765,13 @@ type CommitStagedOptions = VcsContainmentOptions & {
   readonly date?: string | undefined;
   /** Told once Git runs. `meant` is the tree that is committed when only a part of what is staged is. */
   readonly onStart?: ((pid: number, meant: string | undefined) => void) | undefined;
+  /** Ends the waiting for other work at the index. A commit that has begun goes on. */
+  readonly waits?: AbortSignal | undefined;
 };
 
 /** Commit what is staged in `cwd`. What is staged elsewhere in the repository stays staged. Hooks run only with a `hookRun`. */
 export async function commitStaged(cwd: string, message: string, options?: CommitStagedOptions): Promise<{ readonly sha: string; readonly summary: string }> {
-  const c = pickContainment(options);
-  const { hookRun } = options ?? {};
+  const { hookRun, waits = options?.signal } = options ?? {};
   return inTurn(cwd, async (letGo) => {
     // Git has let go of the index before the first hook runs, and a hook can take its time.
     const looking = hookRun && setInterval(() => {
@@ -1783,7 +1784,7 @@ export async function commitStaged(cwd: string, message: string, options?: Commi
     } finally {
       clearInterval(looking);
     }
-  }, c.signal);
+  }, waits);
 }
 
 const LOOK_FOR_HOOK_MS = 50;

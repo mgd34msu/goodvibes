@@ -64,7 +64,7 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
   }, [client, isConnected, switchings]);
   const hasKey = status?.configured.apiToken === true;
   useEffect(() => {
-    if (isConnected && hasKey && !unsaved.includes(chosen.accountId ?? '')) void readPlaces();
+    if (isConnected && hasKey && !unsaved.includes(chosen.accountId ?? '')) void readPlaces({ isOther: true });
   }, [client, isConnected, hasKey, chosen, changes]);
   // Nobody says when the tunnel has opened or closed. After a failure it is opened again by itself.
   const tunnel = status?.tunnelConnector?.state;

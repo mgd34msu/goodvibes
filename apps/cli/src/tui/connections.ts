@@ -66,7 +66,8 @@ class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, Connec
     if (this.isOver()) return;
     this.endTest();
     const { from } = this.screen;
-    from.statusNotice = notice;
+    // What the list has to say of what was loaded meanwhile stays.
+    from.statusNotice = notice ?? from.statusNotice;
     this.tui.activeWorkspaceModal = from;
     this.renderNow();
   }
@@ -340,6 +341,7 @@ export function connectionOnScreen(screen: ConnectionScreen): PagesOnScreen {
 
 export function openConnection(tui: TuiSessionState, actions: Actions, from: ProvidersScreen, wanted: Connection | 'new'): void {
   const isNew = wanted === 'new';
+  if (!from.refreshing) from.statusNotice = undefined;
   const screen: ConnectionScreen = {
     kind: 'connection',
     from,
@@ -364,12 +366,12 @@ export function openConnection(tui: TuiSessionState, actions: Actions, from: Pro
 /** Something about the connections changed, here or on another device: the screen that shows them reads them again. */
 export async function refreshConnections(tui: TuiSessionState, actions: Actions & Pick<TuiSessionActions, 'refreshOpenModelList'>): Promise<void> {
   const open = tui.activeWorkspaceModal;
-  // What is being loaded there with a press goes on.
-  if (open?.kind === 'model' || (open?.kind === 'providers' && open.refreshing)) await actions.refreshOpenModelList?.();
+  if (open?.kind === 'model') await actions.refreshOpenModelList?.();
   const from = open?.kind === 'connection' ? open.from : open;
-  if (from?.kind !== 'providers' || from.refreshing) return;
+  if (from?.kind !== 'providers') return;
   const { hostGen } = tui;
-  const ticket = ++tui.modelCatalogLoadSeq;
+  // What is being loaded there with a press goes on.
+  const ticket = from.refreshing ? from.loadTicket : ++tui.modelCatalogLoadSeq;
   from.loadTicket = ticket;
   const providers = await actions.loadProvidersForModal(from);
   if (tui.closed || tui.hostGen !== hostGen || from.loadTicket !== ticket) return;

@@ -498,7 +498,8 @@ const ABOUT_BRANCHES = 'push | fetch | pull | branch | switch | checkout | statu
  * program of the command, which would find the second folder in its variables.
  */
 const TAKE_COMMITS = 'reset | restore | commit | merge-base | merge-tree | cherry-pick | revert | format-patch | tag | describe | shortlog | range-diff | show-branch | ls-tree '
-  + '| read-tree | commit-tree | verify-commit | diff-tree | diff-index | cat-file | blame | annotate | grep | archive | name-rev | update-ref | bundle | notes | whatchanged';
+  + '| read-tree | commit-tree | verify-commit | diff-tree | diff-index | cat-file | blame | annotate | grep | archive | name-rev | update-ref | bundle | notes | whatchanged '
+  + '| reflog | fast-export | verify-tag | request-pull';
 const NAMES_UPSTREAM = "*'@{'[uUpP]*";
 
 /** Runs the real one as it was called. With Landlock alone it may have to be started by the library of `git-steps.ts`. */
@@ -527,10 +528,12 @@ const USES = `case $gv_name in
       *)
         # With nothing but options, it takes the remote branch.
         gv_own=$(($# - gv_left))
+        gv_of=
         for gv_arg do
           gv_own=$((gv_own - 1))
-          case $gv_own:$gv_arg in
-            -*:-*) ;;
+          case $gv_own:$gv_of$gv_arg in
+            -*:--onto | -*:-s | -*:--strategy | -*:-X | -*:--strategy-option | -*:-C | -*:--whitespace | -*:--empty | -*:--trailer) gv_of='- ' ;;
+            -*:-*) gv_of= ;;
             -*) ${AS_CALLED} ;;
           esac
         done

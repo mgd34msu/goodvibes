@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import {
-  countUsageModel, draftedUsagePrice, loadUsagePrices, NO_USAGE_PRICES, saveUsagePrice, usageKinds, usageListedPrice, usageModelFacts,
-  usageModelName, usageOfModel, usagePriceDraft, usageShare, usageSpeeds, usageTokens, USAGE_PRICE_WAY_NAMES, USAGE_RATE_FIELDS,
+  countUsageModel, draftedUsagePrice, lacksUsagePrices, loadUsagePrices, NO_USAGE_PRICES, saveUsagePrice, usageKinds, usageListedPrice,
+  usageModelFacts, usageModelName, usageOfModel, usagePriceDraft, usageShare, usageSpeeds, usageTokens, USAGE_PRICE_WAY_NAMES, USAGE_RATE_FIELDS,
   type JoinedUsage, type KnownUsagePrices, type UsageFact, type UsageMachine, type UsageMeasure, type UsagePart, type UsagePriceDraft, type UsageSaving,
 } from '@goodvibes/client-runtime/usage-history';
 import type { UsageFigures } from '@goodvibes/contracts/usage';
@@ -135,27 +135,44 @@ export function UsagePriceDialog(props: {
   const [chosen, setChosen] = useState<ReadonlySet<string>>(() => new Set(machines.filter(({ isReachable }) => isReachable).map(({ id }) => id)));
   const [saving, setSaving] = useState<UsageSaving>();
   const [isSaving, setIsSaving] = useState(false);
+  /** Whether something in `draft` was typed or chosen here. */
+  const [isChanged, setIsChanged] = useState(false);
+  const connections = machines.map(({ id, connection, isReachable }) => `${id} ${connection} ${isReachable}`).join('\n');
 
+  // What could not be asked is asked when its connection is back.
   useEffect(() => {
+    if (!lacksUsagePrices(known)) return undefined;
     let isGone = false;
-    void loadUsagePrices(machines).then((prices) => { if (!isGone) setKnown(prices); });
+    void loadUsagePrices(machines).then((prices) => {
+      if (!isGone) setKnown((before) => before && prices.models.length < before.models.length ? before : prices);
+    });
     return () => { isGone = true; };
-  }, []);
+  }, [connections]);
 
   useEffect(() => {
-    if (known) setDraft(usagePriceDraft(known, model));
-    setSaving(undefined);
+    if (known && !isChanged) setDraft(usagePriceDraft(known, model));
   }, [model, known]);
 
   const { models, own } = known ?? NO_USAGE_PRICES;
-  const change = (changed: Partial<UsagePriceDraft>): void => setDraft((before) => ({ ...before, ...changed }));
+  const chooseModel = (name: string): void => {
+    setModel(name);
+    setIsChanged(false);
+    setSaving(undefined);
+  };
+  const change = (changed: Partial<UsagePriceDraft>): void => {
+    setIsChanged(true);
+    setDraft((before) => ({ ...before, ...changed }));
+  };
   const drafted = draftedUsagePrice(draft, model);
   const failed = machines.filter(({ id }) => saving?.get(id) !== undefined);
+  /** With one machine nothing is asked about where it is saved. */
+  const savedOn = machines.length > 1 ? machines.filter(({ id }) => chosen.has(id)) : machines;
+  const listedPrice = known && usageListedPrice(known, model);
 
   const save = async (): Promise<void> => {
     if ('lacks' in drafted) return;
     setIsSaving(true);
-    const now = await saveUsagePrice(failed.length > 0 ? failed : machines.filter(({ id }) => chosen.has(id)), model, drafted.price);
+    const now = await saveUsagePrice(failed.length > 0 ? failed : savedOn, model, drafted.price);
     const together = new Map([...saving ?? [], ...now]);
     setIsSaving(false);
     setSaving(together);
@@ -168,12 +185,12 @@ export function UsagePriceDialog(props: {
       <div className="gv-usage-dialog-body">
         <label className="gv-usage-field">
           Model
-          <select className="gv-select" value={model} onChange={(event) => setModel(event.target.value)}>
+          <select className="gv-select" value={model} onChange={(event) => chooseModel(event.target.value)}>
             {!models.includes(model) && <option value={model}>{model || (known ? 'Choose a model' : 'Loading…')}</option>}
             {models.map((name) => <option key={name} value={name}>{name}{own.has(name) ? ' (your price)' : ''}</option>)}
           </select>
         </label>
-        {known && (model || known.notRead.length > 0) && <div className="gv-usage-small gv-muted">{usageListedPrice(known, model)}</div>}
+        {listedPrice && <div className="gv-usage-small gv-muted">{listedPrice}</div>}
         <fieldset className="gv-usage-ways" disabled={model === '' || !known}>
           <legend className="gv-usage-hidden">Which price counts</legend>
           <label className="gv-check-label">
@@ -225,7 +242,7 @@ export function UsagePriceDialog(props: {
           <button type="button" className="gv-btn" onClick={onClose}>{saving ? 'Close' : 'Cancel'}</button>
           <button
             type="button" className="gv-btn gv-btn-accent" title={'lacks' in drafted ? drafted.lacks : undefined}
-            disabled={'lacks' in drafted || !known || chosen.size === 0 || isSaving} onClick={() => void save()}
+            disabled={'lacks' in drafted || !known || savedOn.length === 0 || isSaving} onClick={() => void save()}
           >
             {isSaving ? 'Saving…' : failed.length > 0 ? 'Try again' : 'Save'}
           </button>

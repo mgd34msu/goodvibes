@@ -420,8 +420,19 @@ async function runOverSsh(safeCwd: string, args: readonly string[], options: Git
   }
 }
 
-export const runGit = (safeCwd: string, args: readonly string[], options: GitExecOptions = {}): Promise<GitExecResult> =>
-  (options.allowSsh && options.signInTo?.some(isOverSsh) ? runOverSsh(safeCwd, args, options) : runGitOnce(safeCwd, args, options));
+/** For a second in all, as Git waits for another one at the branches. */
+const TRIES_AT_INDEX = 20;
+const BETWEEN_TRIES_MS = 50;
+
+export async function runGit(safeCwd: string, args: readonly string[], options: GitExecOptions = {}): Promise<GitExecResult> {
+  if (options.allowSsh && options.signInTo?.some(isOverSsh)) return runOverSsh(safeCwd, args, options);
+  for (let tries = 1; ; tries += 1) {
+    const res = await runGitOnce(safeCwd, args, options);
+    // A Git gives up at the index before it has done anything, also when the other one only looks and is about to let it go.
+    if (res.exitCode !== 128 || tries === TRIES_AT_INDEX || !/index\.lock': File exists/.test(res.stderr)) return res;
+    await new Promise((done) => { setTimeout(done, BETWEEN_TRIES_MS); });
+  }
+}
 
 /** `again` when it runs once more because contents were missing. */
 async function runGitOnce(

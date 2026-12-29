@@ -1,6 +1,6 @@
 import { closeSync, fstatSync, lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { openFolder, Pace, readProcesses, realPath, TO_READ, UNFINISHED_CONTENTS, type HeldFolder } from '@goodvibes/sandbox';
+import { isMakerRunning, openFolder, Pace, readProcesses, realPath, TO_READ, UNFINISHED_CONTENTS, type HeldFolder } from '@goodvibes/sandbox';
 import { readAndClose } from './held-files.ts';
 
 /** What is left when GoodVibes is ended by force. Before version 4.5.0 it had all its temporary files in the Git folder. */
@@ -10,15 +10,15 @@ const PUT_ASIDE = /^gv-revert-[\w-]+$/;
 
 const LOCK = 'index.lock';
 
-/** Whether it is a lock of GoodVibes itself, and the process that made it is gone. */
-function isLockOfNobody(folder: HeldFolder): boolean {
+/** Whether it is a lock of GoodVibes itself, and the process that made it is gone. Another one can have its number by now. */
+function isLockOfNobody(folder: HeldFolder, gitDir: string): boolean {
   try {
     const text = readAndClose(folder.open(LOCK, TO_READ))?.toString() ?? '';
     const pid = /^GoodVibes (\d+)\n$/.exec(text)?.[1];
-    if (pid !== undefined) process.kill(Number(pid), 0);
+    return pid !== undefined && !isMakerRunning(Number(pid), join(gitDir, LOCK));
+  } catch {
+    // It is gone, or can't be read.
     return false;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'ESRCH';
   }
 }
 
@@ -76,7 +76,7 @@ async function clear(gitDir: string): Promise<void> {
   const folder = openFolder(gitDir);
   try {
     // Git itself leaves such a lock when it is killed. That one may still be in use, so it stays, and whoever is stopped by it says so.
-    if (folder.has(LOCK) && isLockOfNobody(folder)) folder.remove(LOCK);
+    if (folder.has(LOCK) && isLockOfNobody(folder, gitDir)) folder.remove(LOCK);
     const left = (await folder.entries()).map(({ name }) => name).filter((name) => {
       if (!LEFT.test(name) && !PUT_ASIDE.test(name)) return false;
       const { ctimeMs, nlink } = lstatSync(join(gitDir, name));

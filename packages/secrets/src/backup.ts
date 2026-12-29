@@ -278,7 +278,7 @@ async function readVault(dataDir: string, options: EncryptedSecretsStoreAsyncOpt
 
 /** A backup that is ready to be written. Until it is closed, copies of the databases take up room on the disk. */
 export class HomeBackup implements HomeBackupContent {
-  /** How large it is at most, before it is packed. */
+  /** How large it is at most before it is packed, unless files grow while it is made. */
   readonly bytes: number;
   readonly entryCount: number;
   readonly secretsExported: number;
@@ -607,7 +607,6 @@ async function unpack(
     done += written;
     onProgress?.('Unpacking the backup', done, manifest.bytes ?? packedSize);
   };
-  let bytes = 0;
   let isFirst = true;
   try {
     for await (const entry of backup.entries()) {
@@ -619,10 +618,8 @@ async function unpack(
         expectSpace(into, manifest.bytes ?? packedSize, 'what is in the backup');
         if (isManifest) continue;
       }
-      // `manifest.bytes` counts more than the content.
+      // `manifest.bytes` counts more than the content. It can be too little all the same: files grow while they are read.
       done += roomForEntry(entry.path, 0);
-      bytes += entry.size;
-      if (manifest.bytes !== undefined && bytes > manifest.bytes) throw new Error('The backup holds more than it says');
       if (entry.path === VAULT_ENTRY) {
         vault = parseVault(await entry.whole());
         continue;

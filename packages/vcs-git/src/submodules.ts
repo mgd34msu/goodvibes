@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readdirSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
-import { makeWorkFolder, realPath, removeTreeSync } from '@goodvibes/sandbox';
+import { makeWorkFolder, Pace, realPath, removeTreeSync } from '@goodvibes/sandbox';
 import { copyIndex, folderOf, listAllGit, listChangedFiles, listGit, look, nameText, placeOf, readGit } from './file-names.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import { execHardenedGit, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
@@ -50,7 +50,8 @@ export interface FilesHiddenFromStatus {
 }
 
 /** The files that Git leaves out of its status, among the entries of `listMarkedFiles`: skip-worktree is `S`, assume-unchanged a small letter. */
-export function filesHiddenFromStatus(top: string, entries: Iterable<string>): FilesHiddenFromStatus {
+export async function filesHiddenFromStatus(top: string, entries: Iterable<string>): Promise<FilesHiddenFromStatus> {
+  const pace = new Pace();
   const isFolderThere = new Map<string, boolean>();
   const isThere = (name: string): boolean => {
     const folder = folderOf(name);
@@ -64,6 +65,7 @@ export function filesHiddenFromStatus(top: string, entries: Iterable<string>): F
   const leftOut = new Map<string, string>();
   const mayHaveChanged: string[] = [];
   for (const entry of entries) {
+    if (pace.isDue()) await pace.rest();
     const [, mark, content] = HIDDEN_FROM_STATUS.exec(entry) ?? [];
     if (content === undefined) continue;
     const name = entry.slice(entry.indexOf('\t') + 1);
@@ -75,7 +77,7 @@ export function filesHiddenFromStatus(top: string, entries: Iterable<string>): F
 
 /** The changed files that Git keeps quiet about, because the index marks them so. `entries` as above. */
 async function findChangesNotShown(top: string, entries: readonly string[], c: VcsContainmentOptions | undefined): Promise<readonly string[]> {
-  const marked = filesHiddenFromStatus(top, entries).mayHaveChanged;
+  const marked = (await filesHiddenFromStatus(top, entries)).mayHaveChanged;
   const { gitDir } = discoverRepoLayout(top);
   if (marked.length === 0 || gitDir === undefined) return [];
   // Without the marks, and in a copy of the index: the user's own keeps them.

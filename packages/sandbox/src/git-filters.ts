@@ -306,8 +306,10 @@ function sandboxScript(place: PrivateFolder, shown: readonly string[], worktree:
 /** The name in a flag that sets something for a filter. It can have dots, and what is set can have anything. */
 const SET_FOR_FILTER = /^filter\.([^=]*)\.\w+=/;
 
-const withoutFilters = (flags: readonly string[], names: ReadonlySet<string>): string[] =>
-  flags.filter((flag, i) => !names.has(SET_FOR_FILTER.exec((flag === '-c' ? flags[i + 1] : flag) ?? '')?.[1] ?? ''));
+const withoutFilters = (flags: readonly string[], names: ReadonlySet<string>): string[] => flags.filter((flag, i) => {
+  const name = SET_FOR_FILTER.exec((flag === '-c' ? flags[i + 1] : flag) ?? '')?.[1];
+  return name === undefined || !names.has(name);
+});
 
 function explainFailure(stderr: string, reasons: ReadonlyMap<string, string>): string {
   const failed = /^fatal: (.+): (?:clean|smudge) filter '?(.+?)'? failed$/m.exec(stderr);

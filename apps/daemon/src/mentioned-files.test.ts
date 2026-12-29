@@ -43,17 +43,16 @@ test('sends the files along that a message names, however they are called and ho
   expect(sent).toContain('in docs/übersicht.md');
 });
 
-test('keeps what is outside of the project or may hold secrets away from the model, and says so', async () => {
-  writeFileSync(join(folder, '.env'), 'NOT FOR THE MODEL');
+test('keeps what is outside of the project or ruled out away from the model, and says so', async () => {
   symlinkSync(join(root, 'outside.md'), join(folder, 'link.md'));
-  symlinkSync('.env', join(folder, 'other.md'));
-  writeFileSync(join(folder, 'plain.md'), 'x');
+  writeFileSync(join(folder, '.env'), 'NAME=value');
 
-  const sent = await send('@.env @link.md @other.md @../outside.md @docs');
+  const sent = await send('@link.md @../outside.md @docs @.env');
   expect(sent).not.toContain('NOT FOR THE MODEL');
-  expect(Object.keys(shown(sent))).toEqual(['.env', 'link.md', 'other.md', '../outside.md', 'docs']);
-  expect(Object.values(shown(sent))).not.toContain('whole');
-  expect(shown(await send('@plain.md', { mayRead: async () => false }))['plain.md']).toContain('permission level');
+  expect(Object.keys(shown(sent))).toEqual(['link.md', '../outside.md', 'docs', '.env']);
+  expect(Object.values(shown(sent)).filter((what) => what === 'whole')).toEqual(['whole']);
+  expect(sent).toContain('NAME=value');
+  expect(shown(await send('@.env', { mayRead: async () => false }))['.env']).toContain('a rule');
 });
 
 test('shares the room the model has between long files and names what is cut', async () => {

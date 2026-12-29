@@ -63,8 +63,10 @@ export async function saveSending(call: ProgramRpcCall, typed: TypedSending, isO
   const endpoint = typed.address?.trim();
   const serviceName = typed.name?.trim();
   const newKey = newKeyIn(typed);
+  // Without an address nothing is sent, also when that was switched on elsewhere meanwhile
+  const enabled = isOn ?? (endpoint === '' ? false : undefined);
   const saved = await call('observe.otlp.configure', {
-    ...(isOn === undefined ? {} : { enabled: isOn }),
+    ...(enabled === undefined ? {} : { enabled }),
     ...(endpoint === undefined ? {} : { endpoint }),
     ...(serviceName ? { serviceName } : {}),
     ...(newKey === undefined ? {} : { authorization: newKey }),

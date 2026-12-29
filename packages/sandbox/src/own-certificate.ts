@@ -13,7 +13,7 @@ function der(tag: number, ...parts: readonly Uint8Array[]): Buffer {
     : content.length < 0x100 ? Buffer.of(0x81, content.length) : Buffer.of(0x82, content.length >> 8, content.length & 0xff);
   return Buffer.concat([Buffer.of(tag), length, content]);
 }
-const [INTEGER, BITS, BYTES, OBJECT, TEXT, TIME, SEQUENCE, SET] = [0x02, 0x03, 0x04, 0x06, 0x0c, 0x18, 0x30, 0x31];
+const [INTEGER, BITS, BYTES, OBJECT, TEXT, SHORT_TIME, TIME, SEQUENCE, SET] = [0x02, 0x03, 0x04, 0x06, 0x0c, 0x17, 0x18, 0x30, 0x31];
 const object = (hex: string): Buffer => der(OBJECT, Buffer.from(hex, 'hex'));
 const ECDSA_WITH_SHA256 = der(SEQUENCE, object('2a8648ce3d040302'));
 const [COMMON_NAME, BASIC, KEY_USES, OTHER_NAMES, USES, FOR_SERVERS] = [
@@ -22,7 +22,11 @@ const [COMMON_NAME, BASIC, KEY_USES, OTHER_NAMES, USES, FOR_SERVERS] = [
 /** "True", also for that a program has to understand what follows. */
 const IS_NEEDED = der(0x01, Buffer.of(0xff));
 
-const timeOf = (at: Date): Buffer => der(TIME, Buffer.from(`${at.toISOString().slice(0, 19).replace(/[-:T]/g, '')}Z`));
+/** Until 2049 a year has two digits there. The Git of macOS takes no certificate that has it otherwise. */
+function timeOf(at: Date): Buffer {
+  const text = `${at.toISOString().slice(0, 19).replace(/[-:T]/g, '')}Z`;
+  return at.getUTCFullYear() < 2050 ? der(SHORT_TIME, Buffer.from(text.slice(2))) : der(TIME, Buffer.from(text));
+}
 
 /** An address of four or of sixteen bytes. */
 function addressBytes(address: string): Buffer {
@@ -85,6 +89,12 @@ export interface OwnCertificate {
   readonly cert: string;
   readonly key: string;
 }
+/**
+ * A server can be asked for by its name with a dot at the end. The Git of Debian and Ubuntu wants to find it like that in the
+ * certificate, and the one of macOS takes no certificate with such a name.
+ */
+const ENDS: readonly string[] = process.platform === 'darwin' ? [''] : ['', '.'];
+
 /** By the name of the server. */
 const made = new Map<string, OwnCertificate>();
 
@@ -97,7 +107,7 @@ export function certificateFor(host: string): OwnCertificate {
     signer,
     nameOf('GoodVibes'),
     // For a program, an address with a dot at the end is a name.
-    der(SEQUENCE, OTHER_NAMES, der(BYTES, der(SEQUENCE, ...(isIP(host) ? [der(0x87, addressBytes(host))] : []), ...(isIP(host) === 6 ? [] : [der(0x82, Buffer.from(host))])))),
+    der(SEQUENCE, OTHER_NAMES, der(BYTES, der(SEQUENCE, ...(isIP(host) ? [der(0x87, addressBytes(host))] : []), ...(isIP(host) === 6 ? [] : ENDS.map((end) => der(0x82, Buffer.from(`${host}${end}`))))))),
     der(SEQUENCE, USES, der(BYTES, der(SEQUENCE, FOR_SERVERS))),
   );
   const certificate = { cert, key: signer.key.export({ type: 'pkcs8', format: 'pem' }).toString() };

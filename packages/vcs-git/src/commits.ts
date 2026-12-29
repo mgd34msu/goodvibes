@@ -30,6 +30,8 @@ interface CommitUnderWay {
   readonly startedAt: number;
   readonly hooks: CommitHooks;
   readonly hookRun: HooksUnderWay | undefined;
+  /** Ends the waiting for other work at the index, as long as Git has not begun. */
+  readonly waits: AbortController;
   stoppedBy: 'You' | 'GoodVibes' | null;
 }
 
@@ -121,7 +123,7 @@ export class UserCommits {
     } else if (note) {
       const { id, startedAt, hooks, runFolder, git } = note;
       const hookRun = runFolder === undefined ? undefined : new HooksUnderWay(runFolder, hooks.programs, git === undefined ? undefined : Number.parseInt(git, 10));
-      const under: CommitUnderWay = { id, startedAt, hooks, hookRun, stoppedBy: null };
+      const under: CommitUnderWay = { id, startedAt, hooks, hookRun, waits: new AbortController(), stoppedBy: null };
       const isUnderWay = isStillCommitting(note);
       if (isUnderWay) this.underWay.set(place.worktree, under);
       const end = this.next(place, () => this.seeToItsEnd(cwd, place, note, under));
@@ -165,7 +167,8 @@ export class UserCommits {
         ? await CommitHookRun.prepare({ hooks, worktree: place.worktree, gitFolder: place.gitFolder, contained: isGitContained(this.containment), useSandbox: !this.options.isSandboxOff?.() })
         : undefined;
       const startedAt = Date.now();
-      under = { id, startedAt, hooks, hookRun, stoppedBy: null };
+      const waits = new AbortController();
+      under = { id, startedAt, hooks, hookRun, waits, stoppedBy: null };
       this.underWay.set(place.worktree, under);
       // From here on, `dispose()` stops it.
       this.ending.signal.throwIfAborted();
@@ -177,6 +180,7 @@ export class UserCommits {
         ...this.containment,
         hookRun,
         date: commitDate(startedAt),
+        waits: waits.signal,
         onStart: (pid, meant) => writeCommitNote(place.gitDir, { ...begun, git: processName(pid) ?? undefined, meant }),
       });
       return this.end(place, note, { outcome: { id, result: describeCommit(made, under) }, isCutOff: false });
@@ -219,6 +223,7 @@ export class UserCommits {
     const under = place && this.underWay.get(place.worktree);
     if (!under?.hookRun) return false;
     under.stoppedBy ??= 'You';
+    under.waits.abort(new Error('You stopped the commit. Nothing was committed.'));
     under.hookRun.stop(force);
     return true;
   }
@@ -229,6 +234,7 @@ export class UserCommits {
     const end = (force: boolean): void => {
       for (const under of this.underWay.values()) {
         under.stoppedBy ??= 'GoodVibes';
+        under.waits.abort(this.ending.signal.reason);
         under.hookRun?.stop(force);
       }
     };

@@ -601,7 +601,9 @@ export async function getGitStatus(cwd: string, containment?: VcsContainmentOpti
   const files: GitFileStatus[] = [];
   let totalAdditions = 0;
   let totalDeletions = 0;
+  const pace = new Pace();
   for (let i = 0; i < entries.length; i += 1) {
+    if (pace.isDue()) await pace.rest();
     const entry = entries[i]!;
     if (entry.length < 4) continue;
     const indexStatus = entry[0]!;

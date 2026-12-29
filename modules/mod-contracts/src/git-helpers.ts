@@ -310,7 +310,7 @@ const HIDDEN_FROM_STATUS = 'Files in its worktree are marked for Git as skip-wor
  * checks would pass without files that the project has.
  */
 async function findHiddenFiles(top: string, marked: readonly string[], projectPath: string | undefined, requireOsContainment: boolean | undefined): Promise<string | undefined> {
-  const { leftOut, mayHaveChanged } = filesHiddenFromStatus(top, marked);
+  const { leftOut, mayHaveChanged } = await filesHiddenFromStatus(top, marked);
   if (mayHaveChanged.length > 0) return HIDDEN_FROM_STATUS;
   // A submodule that is left out is the same as one that is not checked out.
   const files = [...leftOut].flatMap(([path, content]) => (content.startsWith('160000 ') ? [] : [path]));
@@ -319,7 +319,7 @@ async function findHiddenFiles(top: string, marked: readonly string[], projectPa
   if (project === undefined) return HIDDEN_FROM_STATUS;
   let alsoThere: ReadonlyMap<string, string>;
   try {
-    alsoThere = filesHiddenFromStatus(project, await listMarkedFiles(project, { requireOsContainment })).leftOut;
+    alsoThere = (await filesHiddenFromStatus(project, await listMarkedFiles(project, { requireOsContainment }))).leftOut;
   } catch (err) {
     return `The files that the project leaves out can't be listed: ${err instanceof Error ? err.message : String(err)}`;
   }

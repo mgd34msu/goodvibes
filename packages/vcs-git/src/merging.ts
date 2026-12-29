@@ -6,7 +6,7 @@
  */
 import { closeSync, fstatSync, mkdirSync, mkdtempSync, readSync } from 'node:fs';
 import { join } from 'node:path';
-import { assertSafeWorkspaceDir, makeWorkFolder, removeTreeSync } from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, makeWorkFolder, Pace, removeTreeSync } from '@goodvibes/sandbox';
 import { foldersOfAll } from './checkpoint-notes.ts';
 import { isAtOrIn } from './checkpoints.ts';
 import { comparable, hashSizeOf, readAsStored, tryDisk } from './exact-files.ts';
@@ -176,9 +176,17 @@ async function isUnfinished(held: HeldFiles, name: string, commit: string, optio
 }
 
 /** What is there before Git changes the files of a merge: which of them, and which of the folders around them. */
-function lookBefore(top: string, changes: Differences): { readonly files: ReadonlySet<string>; readonly folders: ReadonlySet<string> } {
-  const areThere = (names: Iterable<string>): ReadonlySet<string> => new Set([...names].filter((name) => look(placeOf(top, name))));
-  return { files: areThere(changes.keys()), folders: areThere(foldersOfAll(changes.keys())) };
+async function lookBefore(top: string, changes: Differences): Promise<{ readonly files: ReadonlySet<string>; readonly folders: ReadonlySet<string> }> {
+  const pace = new Pace();
+  const areThere = async (names: Iterable<string>): Promise<ReadonlySet<string>> => {
+    const there = new Set<string>();
+    for (const name of names) {
+      if (look(placeOf(top, name))) there.add(name);
+      if (pace.isDue()) await pace.rest();
+    }
+    return there;
+  };
+  return { files: await areThere(changes.keys()), folders: await areThere(foldersOfAll(changes.keys())) };
 }
 
 /**
@@ -197,7 +205,9 @@ async function putFilesBack(
     const { keepsBit } = tryDisk(worktree);
     const now = await readAsStored(worktree, files.map(([name]) => name), options);
     const [remove, write, changed]: [string[], string[], string[]] = [[], [], []];
+    const pace = new Pace();
     for (const [name, { head: was, now: is }] of files) {
+      if (pace.isDue()) await pace.rest();
       const there = look(placeOf(top, name));
       const own = before.files.has(name) ? was : null;
       // One that was there and isn't in Git stood in the way. Git has left it alone.
@@ -210,6 +220,7 @@ async function putFilesBack(
     for (const name of remove) {
       held.remove(name);
       held.removeEmptyAround(name, before.folders);
+      if (pace.isDue()) await pace.rest();
     }
     held.close();
     if (write.length > 0) await readGit(top, ['checkout-index', '-f', '-z', '--stdin'], { ...options, input: linesOf(write) });
@@ -239,7 +250,7 @@ interface Step {
   readonly top: string;
   readonly commit: string;
   readonly changes: Differences;
-  readonly before: ReturnType<typeof lookBefore>;
+  readonly before: Awaited<ReturnType<typeof lookBefore>>;
   /** For this step alone. */
   readonly tmpDir: string;
   /** For a Git that changes files of the project. */
@@ -319,7 +330,7 @@ async function goOn(merge: Merge, head: string, commit: string): Promise<string 
       // From here on nobody else can commit or check out anything.
       if (await readBranch(top, c) !== open) return `Another branch has been checked out while "${branch}" was being merged, so it was not merged.`;
       if (await readHead(top, c) !== head) return '';
-      const step: Step = { top, commit, changes, before: lookBefore(top, changes), tmpDir, options: { ...c, takesClosed, extraRwBinds: [tmpDir] } };
+      const step: Step = { top, commit, changes, before: await lookBefore(top, changes), tmpDir, options: { ...c, takesClosed, extraRwBinds: [tmpDir] } };
       how = await takeOver(merge, head, step, index);
     }
   } finally {

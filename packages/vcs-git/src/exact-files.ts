@@ -223,15 +223,27 @@ export async function storeOwnBytes(
   canDiffer: { readonly contents: boolean; readonly modes: boolean },
 ): Promise<OwnBytes> {
   const { top, hashSize, containment } = worktree;
-  const touched = new Set([...gone, ...changed].map(({ name }) => name));
+  const pace = new Pace();
+  const touched = new Set<string>();
+  for (const files of [gone, changed]) {
+    for (const { name } of files) {
+      touched.add(name);
+      if (pace.isDue()) await pace.rest();
+    }
+  }
   const lfs = before.lfs.filter((name) => !touched.has(name));
   const own = new Map<string, string>();
   const modesDiffer = canDiffer.modes && tryDisk(worktree).keepsBit;
   if (canDiffer.contents || modesDiffer) {
-    const files = new Map(changed.flatMap((file) => (file.mode === 0o160000 ? [] : [[file.name, file] as const])));
+    const files = new Map<string, ChangedFiles['changed'][number]>();
+    for (const file of changed) {
+      if (file.mode !== 0o160000) files.set(file.name, file);
+      if (pace.isDue()) await pace.rest();
+    }
     const onDisk = await readOnDisk(worktree, [...files.keys()], canDiffer.contents ? undefined : (name) => files.get(name)!.sha);
     const toStore: string[] = [];
     for (const [name, content] of onDisk) {
+      if (pace.isDue()) await pace.rest();
       const { mode, sha } = files.get(name)!;
       const stored = mode.toString(8);
       const [ownMode, ownSha] = content.split(' ') as [string, string];

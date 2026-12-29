@@ -1,6 +1,6 @@
 /** The files of the project that fit what is typed behind an `@`. */
 import { whyNotDone } from '@goodvibes/client-runtime';
-import { begunMention, completeMention, listedAs, mentionOf, typedName } from '@goodvibes/contracts/mentions';
+import { begunMention, completeMention, firstMarked, listedAs, mentionOf, typedName } from '@goodvibes/contracts/mentions';
 import { findFilesHere, type FilePage } from '../mentioned-files.ts';
 import type { SlashCompletionOverlayState } from './compositor.ts';
 import { isAnswering, sessionFolderHere, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
@@ -43,6 +43,10 @@ const isSame = (one: Wanted | undefined, other: Wanted | undefined): boolean =>
 /** Whether the files are there. While the project is still looked through, the file can be one that isn't found yet. */
 const isAnswered = (found: Found | undefined, wanted: Wanted): boolean =>
   isSame(found, wanted) && !(found?.isListing && found.files.length === 0);
+
+/** The file that Tab takes. */
+const markedFile = (s: TuiSessionState): number =>
+  (s.slashSelectionMoved ? s.slashCompletionIndex : firstMarked(s.fileSearch.found?.files ?? [], wantedFiles(s)?.begun ?? ''));
 
 /** The list got longer or was made anew. The selection stays on its file. */
 function replaceList(s: TuiSessionState, found: Found): void {
@@ -112,7 +116,7 @@ function lookForMoreFiles(s: TuiSessionState, actions: Actions): void {
 export function moveInFiles(s: TuiSessionState, by: 1 | -1, actions: Actions): void {
   const { files = [], next } = s.fileSearch.found ?? {};
   const last = files.length - 1;
-  const to = s.slashCompletionIndex + by;
+  const to = markedFile(s) + by;
   s.slashCompletionIndex = to > last ? (next === undefined ? 0 : last) : to < 0 ? (next === undefined ? last : 0) : to;
   s.slashSelectionMoved = true;
   if (s.slashCompletionIndex > last - PAGE / 2) lookForMoreFiles(s, actions);
@@ -131,8 +135,8 @@ export function insertFile(s: TuiSessionState, index: number): boolean {
 /** Tab or Enter with the list as it is. Enter sends the message when the whole name stands there already. */
 function pickFrom(s: TuiSessionState, key: 'tab' | 'return', begun: string, actions: Actions): boolean {
   const { files = [] } = s.fileSearch.found ?? {};
-  if (key === 'return' && !s.slashSelectionMoved && !begun.endsWith('/') && files.some((path) => mentionOf(path) === begun)) return false;
-  if (!insertFile(s, s.slashCompletionIndex)) return false;
+  if (key === 'return' && !s.slashSelectionMoved && files.some((path) => mentionOf(path) === begun)) return false;
+  if (!insertFile(s, markedFile(s))) return false;
   actions.renderNow();
   return true;
 }
@@ -169,7 +173,7 @@ export function filesFound(s: TuiSessionState): SlashCompletionOverlayState | un
   const { files, total, problem, isListing } = found;
   return {
     items: files.map((path) => ({ command: `@${listedAs(path)}`, summary: path.endsWith('/') ? 'folder' : 'attach workspace file' })),
-    selectedIndex: s.slashCompletionIndex,
+    selectedIndex: markedFile(s),
     count: files.length === 0 ? '' : total === undefined || total <= files.length ? count(files.length) : `${count(files.length)} of ${count(total)}`,
     note: problem ?? (isListing ? 'Looking through the project…' : undefined),
   };

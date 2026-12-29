@@ -99,7 +99,8 @@ export function HistorySize(props: StoredSettings) {
     if (!typed?.isDone || !client || !isConnected) return;
     const next = Math.round(Math.min(most, Math.max(least, Number(typed.text) || initial)));
     setTyped(undefined);
-    if (next !== tokens) change(key, next);
+    // Also what looks the same, as long as nobody knows what is stored
+    if (next !== kept) change(key, next);
   }, [typed, client, isConnected]);
 
   return (

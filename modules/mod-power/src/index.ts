@@ -161,6 +161,7 @@ export function createPowerModule(
       }
 
       const mgr = providedManager ?? new PowerManager(options?.managerOptions);
+      mgr.onChanged = () => ctx.listChanged?.('power');
       activeManager = mgr;
       let localUnsubSleepEdge: (() => void) | null = null;
       let notifiedReady = false;

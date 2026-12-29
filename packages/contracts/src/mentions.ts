@@ -19,6 +19,13 @@ export function mentionOf(path: string): string {
 /** How a file stands in a list: with its name, or as it is written after the `@` when not all of that can be seen. */
 export const listedAs = (path: string): string => (HAS_UNSEEN.test(path) ? mentionOf(path) : path);
 
+/** Which file of a list is marked first: behind the whole name of a folder the first one in it, as the folder stands there already. */
+export function firstMarked(files: readonly string[], begun: string): number {
+  if (!begun.endsWith('/')) return 0;
+  const folder = files.find((path) => mentionOf(path) === begun);
+  return folder === undefined ? 0 : Math.max(0, files.findIndex((path) => path !== folder && path.startsWith(folder)));
+}
+
 /** The name for what stands in quotes. A backslash at the end is the beginning of a sign that is still being typed. */
 const unquoted = (written: string): string =>
   written.replace(/\\(?:u([\da-fA-F]{4})|(["\\])|$)/g, (_, code?: string, sign = '') => (code ? String.fromCharCode(parseInt(code, 16)) : sign));

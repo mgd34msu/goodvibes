@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
-import { firstChars } from '@goodvibes/contracts';
+import { shortTitle } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runCommand, type CommandOptions, type CommandRunner } from '@goodvibes/driver-core';
 import { acquireHomeSingleWriterLock, HomeLockBusyError, type HeldHomeLock } from '@goodvibes/kernel';
@@ -60,7 +60,7 @@ export function reasonIn(output: string): string | undefined {
   const helpful = all.filter((line) => !SAYS_NOTHING.test(line));
   const lines = helpful.length > 0 ? helpful : all;
   const said = lines.find((line) => /^(?:\w*error|fatal)\b[^:]*:/i.test(line)) ?? lines.at(-1);
-  return said === undefined ? undefined : firstChars(said.replace(/^(?:error|fatal):\s*/i, '').replace(/\.$/, ''), 300);
+  return said === undefined ? undefined : shortTitle(said.replace(/^(?:error|fatal):\s*/i, '').replace(/\.$/, ''), 300);
 }
 
 /** The data folder, unless a service runs on it. */
@@ -107,6 +107,8 @@ export class CheckoutUpdate {
     // The service may have been started without the folder Bun is in.
     env['PATH'] = [dirname(process.execPath), env['PATH']].filter(Boolean).join(delimiter);
     env['GIT_TERMINAL_PROMPT'] = '0';
+    // `reasonIn` finds nothing in another language.
+    env['LANGUAGE'] = 'C';
     // It would open a window for the question.
     env['SSH_ASKPASS_REQUIRE'] = 'never';
     // Any command of Git may load what a partial clone has left out. Neither tells then how far it is.

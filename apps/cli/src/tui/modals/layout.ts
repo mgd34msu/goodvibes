@@ -31,15 +31,24 @@ export interface SurfaceModalBuildOptions {
   readonly tokens?: TuiThemeTokens | undefined;
 }
 
-const wrappedTexts = new WeakMap<object, { readonly width: number; readonly lines: readonly string[] }>();
+interface WrappedText {
+  readonly width: number;
+  readonly lines: readonly string[];
+}
+
+const wrappedTexts = new WeakMap<object, WrappedText>();
+/** The text that was asked for last. Many pages put it into a new object each time they are drawn. */
+let lastText: (WrappedText & { readonly text: string }) | undefined;
 
 /** The rows the text of `owner` takes, whole. They are kept, for scrolling asks for them with every step. */
 export function textRows(owner: object, text: string, width: number): readonly string[] {
   const known = wrappedTexts.get(owner);
   if (known?.width === width) return known.lines;
-  const lines = plainLines(text).flatMap((line) => wrapAnsiLine(line, width));
-  wrappedTexts.set(owner, { width, lines });
-  return lines;
+  if (lastText?.width !== width || lastText.text !== text) {
+    lastText = { width, text, lines: plainLines(text).flatMap((line) => wrapAnsiLine(line, width)) };
+  }
+  wrappedTexts.set(owner, lastText);
+  return lastText.lines;
 }
 
 export function sanitizeModalInput(text: string): string {

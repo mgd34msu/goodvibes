@@ -13,6 +13,7 @@ import { redactLocalText } from '@goodvibes/redaction';
 import { A_LATER_VERSION } from '../../daemon/src/boot-rollback.ts';
 import { whatIsKept } from '../../daemon/src/kept-database.ts';
 import { newerDataText, newerVersionIn } from '../../daemon/src/newer-data.ts';
+import { whyNotReadable } from '../../daemon/src/why-not-started.ts';
 import { emitUsageError, resolveGoodVibesV4HomeFast } from './cli/args-parse.ts';
 import { helpForCommand } from './cli/help-texts.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -213,10 +214,12 @@ export async function runDbCommand(
   const isJson = output === 'json' || output === 'stream-json';
   if (subcommand === 'check') {
     const usedBy = newerVersionIn(dataDir);
-    // `scripts/install.sh` reads `usedBy`.
-    if (isJson) out(`${JSON.stringify({ schemaVersion: 1, ok: usedBy === undefined, usedBy })}\n`);
-    else out(usedBy === undefined ? `GoodVibes ${GOODVIBES_VERSION} can read the data in ${dataDir}.\n` : `${newerDataText(usedBy).join('\n')}\n`);
-    return usedBy === undefined ? 0 : 1;
+    // `scripts/install.sh` reads `usedBy`, and doesn't wait until all of a large file is read.
+    const problem = usedBy === undefined ? whyNotReadable(join(dataDir, 'goodvibes.db'), !isJson) : newerDataText(usedBy).join('\n');
+    const ok = problem === undefined;
+    if (isJson) out(`${JSON.stringify({ schemaVersion: 1, ok, usedBy, ...(ok || usedBy !== undefined ? {} : { problem }) })}\n`);
+    else out(`${problem ?? `GoodVibes ${GOODVIBES_VERSION} can read the data in ${dataDir}.`}\n`);
+    return ok ? 0 : 1;
   }
 
   try {

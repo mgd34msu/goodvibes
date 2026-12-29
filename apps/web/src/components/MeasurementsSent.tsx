@@ -33,9 +33,10 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
   const typed = { address, name, key };
   const { endpoint, newKey, isChanged } = sendingAsTyped(status, typed);
 
-  const save = (isOn: boolean, said: string): void => {
+  const save = (said: string, isOn?: boolean): void => {
     void act(async () => {
-      onStatus(await saveSending(call, status, typed, isOn));
+      // Switched on for the address that is shown
+      onStatus(await saveSending(call, isOn ? { ...typed, address: endpoint } : typed, isOn));
       setAddress((now) => (now === address ? undefined : now));
       setName((now) => (now === name ? undefined : now));
       setKey((now) => (now === key ? undefined : now));
@@ -51,7 +52,7 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
           label={WORDS.switch}
           isOn={status.enabled}
           disabled={isOff || (!status.enabled && !endpoint)}
-          onChange={(isOn) => save(isOn, isOn ? WORDS.isOn : WORDS.isNotSent)}
+          onChange={(isOn) => save(isOn ? WORDS.isOn : WORDS.isNotSent, isOn)}
         />
       </div>
       <span className="gv-muted" style={{ fontSize: 12 }}>{WORDS.about}</span>
@@ -84,7 +85,7 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
           type="button"
           className="gv-btn gv-btn-accent"
           disabled={isOff || !isChanged || (!endpoint && (status.enabled || Boolean(newKey)))}
-          onClick={() => save(status.enabled, 'Saved.')}
+          onClick={() => save('Saved.')}
         >
           Save
         </button>

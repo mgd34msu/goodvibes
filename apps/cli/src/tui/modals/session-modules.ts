@@ -200,6 +200,8 @@ export function buildSessionPickerModal(input: {
   /** How many there are, or how the search is doing. */
   readonly count: string;
   readonly isSearching?: boolean | undefined;
+  /** The search in the messages failed. */
+  readonly isNotSearched?: boolean | undefined;
   /** The secrets agents wait for now. */
   readonly secretPrompts?: readonly OneUseSecretPromptRecord[] | undefined;
   readonly activeSessionId: string;
@@ -248,7 +250,12 @@ export function buildSessionPickerModal(input: {
   const isAbove = screenRows.length > 0 && frame.bottom - frame.top + 1 >= LEAST_ROWS_OF_LIST + screenRows.length;
   const bodyTop = frame.top + 2 + (isAbove ? screenRows.length : 0);
   const chats: readonly KitRow[] = filtered.length === 0
-    ? [{ label: input.isSearching ? 'Searching…' : input.isArchive ? 'There are no archived chats.' : 'There is no such chat. Ctrl+N begins a new one.', muted: true }]
+    ? [{
+        label: input.isSearching ? 'Searching…'
+          : input.isNotSearched ? 'Press ↓ to search again.'
+            : input.isArchive ? 'There are no archived chats.' : 'There is no such chat. Ctrl+N begins a new one.',
+        muted: true,
+      }]
     : filtered.map((s, idx) => ({
         mark: s.id === input.activeSessionId ? '●' : s.pinned ? '▴' : undefined,
         markFg: s.id === input.activeSessionId ? tokens.success : tokens.brand,

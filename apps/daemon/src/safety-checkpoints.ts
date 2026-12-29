@@ -4,6 +4,9 @@ import type { KeepSafetyCheckpoints } from '@goodvibes/vcs-git';
 import type { EventSink } from '@goodvibes/kernel';
 import type { DaemonContext } from './daemon-context.ts';
 
+/** While it was about to go back to a checkpoint. */
+export const CHAT_IS_DELETED = 'This chat was deleted meanwhile, so the files stay as they are.';
+
 /** Puts what is saved before a restore into the checkpoints of the session, from where it can be restored. */
 export function keepInSession(
   { sink, live }: { readonly sink: EventSink; readonly live: { readonly daemonStopped: boolean } },
@@ -11,7 +14,7 @@ export function keepInSession(
 ): KeepSafetyCheckpoints {
   return (checkpoints) => {
     if (live.daemonStopped || sink.isClosed()) throw new Error('GoodVibes is stopping.');
-    if (!sink.getSession(sessionId)) throw new Error('This chat was deleted meanwhile, so the files stay as they are.');
+    if (!sink.getSession(sessionId)) throw new Error(CHAT_IS_DELETED);
     sink.commit(checkpoints.map((checkpoint) => ({ event: { type: 'checkpoint.created' as const, checkpoint }, sessionId })));
   };
 }

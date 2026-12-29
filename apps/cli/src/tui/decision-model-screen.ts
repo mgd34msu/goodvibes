@@ -48,6 +48,9 @@ type DecisionPage =
   | { readonly at: 'format'; readonly of: Spot }
   | { readonly at: 'remove'; readonly index: number };
 
+/** What is done once a change was saved, and what is said then. `isStillHere`: the page it was made on is still shown, with nothing else being typed there. */
+type Afterwards = (now: DecisionModelSettings, isStillHere: boolean) => string | undefined;
+
 type SettingsScreen = Extract<ActiveWorkspaceModal, { kind: 'settings' }>;
 type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
@@ -128,9 +131,11 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
   }
 
   /** The line that is typed in stays open until the service has taken it. */
-  private store(typed: TypedDecisionModel, then?: (now: DecisionModelSettings) => string | undefined): void {
-    const { settings, screen: { editor } } = this;
+  private store(typed: TypedDecisionModel, then?: Afterwards): void {
+    const { settings, screen: { path } } = this;
     if (!settings) return;
+    const from = path.at(-1);
+    const close = this.closeOnceTaken();
     if (this.isSaving) {
       this.say(stillDoing());
       return;
@@ -144,15 +149,15 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
         this.lastRead += 1;
         this.settings = now;
         if (this.isOver()) return;
-        if (this.screen.editor === editor) this.screen.editor = undefined;
-        this.say(doneNotice(['Saved.', then?.(now)].filter(Boolean).join(' ')));
+        close();
+        this.say(doneNotice(['Saved.', then?.(now, path.at(-1) === from && !this.screen.editor)].filter(Boolean).join(' ')));
       } finally {
         this.isSaving = false;
       }
     });
   }
 
-  private change(spot: Spot, change: DecisionChange, then?: (now: DecisionModelSettings) => string | undefined): void {
+  private change(spot: Spot, change: DecisionChange, then?: Afterwards): void {
     if (!this.settings) return;
     this.store(
       typeof spot === 'number'
@@ -186,8 +191,8 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
         : spot === 'lowStakes' ? 'Empty: the decision model is asked there too.' : 'Example: http://localhost:8080',
       before: before.address,
       isNeeded: typeof spot === 'number',
-    }, (address) => this.change(spot, anotherAddress(before, address, spot === 'main' ? usual.address : ''), () => {
-      if (!this.target(spot)) this.back();
+    }, (address) => this.change(spot, anotherAddress(before, address, spot === 'main' ? usual.address : ''), (_, isStillHere) => {
+      if (isStillHere && !this.target(spot)) this.back();
       return undefined;
     }));
   }
@@ -215,10 +220,10 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
       before: '',
     }, (address) => {
       const index = settings.fallbacks.length;
-      this.store({ fallbacks: [...decisionFallbacks(settings, {}), decisionDraft({ ...NEW_FALLBACK, address })] }, (now) => {
+      this.store({ fallbacks: [...decisionFallbacks(settings, {}), decisionDraft({ ...NEW_FALLBACK, address })] }, (now, isStillHere) => {
         const added = now.fallbacks[index];
         const isWithoutKey = added !== undefined && needsKey(now, added);
-        this.open({ at: 'fallback', index }, isWithoutKey ? this.targetRows(index, now, added).findIndex(({ id }) => id === 'key') : 0);
+        if (isStillHere) this.open({ at: 'fallback', index }, isWithoutKey ? this.targetRows(index, now, added).findIndex(({ id }) => id === 'key') : 0);
         return isWithoutKey ? noDecisionKeyLine(now, address) : undefined;
       });
     });

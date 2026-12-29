@@ -9,6 +9,8 @@ export interface HostClientOptions {
   readonly routes: readonly ClientRoute[];
   readonly token?: string | undefined;
   readonly renewAccess?: (() => Promise<ClientAccess | null>) | undefined;
+  /** For the full screen, which shows a reply from its pieces. A chat that is written line by line takes the text from its end. */
+  readonly isFullScreen: boolean;
 }
 
 export const createHostClient = (opts: HostClientOptions): GoodVibesClient => new GoodVibesClient({
@@ -19,6 +21,7 @@ export const createHostClient = (opts: HostClientOptions): GoodVibesClient => ne
   reconnect: true,
   compact: true,
   showsFiles: false,
+  textsOnce: opts.isFullScreen,
 });
 
 export const readHostAccess = async (dataDir: string, host: SavedHostProfile): Promise<HostAccess> =>
@@ -36,10 +39,11 @@ export async function openHost(
   dataDir: string,
   host: SavedHostProfile,
   forget: (token: string | undefined) => Promise<void>,
+  isFullScreen: boolean,
 ): Promise<OpenHost> {
   const access = await readHostAccess(dataDir, host);
   if (access.routes.length === 0) throw neverPaired(host);
-  const client = createHostClient({ environmentId: host.id, ...access });
+  const client = createHostClient({ environmentId: host.id, ...access, isFullScreen });
   try {
     await connectOrFail(client, host.id);
     return { host, access, client, snapshot: await client.call<ShellSnapshot>('shell.snapshot', {}) };

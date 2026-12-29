@@ -436,11 +436,20 @@ function safeParseStepResults(raw: string | null | undefined): WorkflowStepResul
   }
 }
 
+/** Why a step ended without running, as it stands beside the step. */
+const NOT_RUN = {
+  cancelled: 'The run was cancelled.',
+  runFailed: 'The run failed.',
+  failedBefore: 'A step before it failed.',
+  skippedBefore: 'A step before it was skipped.',
+  condition: 'Its condition was not met.',
+} as const;
+
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(new Error('Workflow cancelled'));
+      reject(new Error(NOT_RUN.cancelled));
       return;
     }
     const timer = setTimeout(() => {
@@ -450,7 +459,7 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
     unrefTimer(timer);
     const onAbort = (): void => {
       clearTimeout(timer);
-      reject(new Error('Workflow cancelled'));
+      reject(new Error(NOT_RUN.cancelled));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });
@@ -1074,7 +1083,7 @@ export class WorkflowEngine {
   cancelRun(runId: string): boolean {
     const ctrl = this.activeControllers.get(runId);
     if (ctrl) {
-      ctrl.abort(new Error('Cancelled by operator'));
+      ctrl.abort(new Error(NOT_RUN.cancelled));
       return true;
     }
     // Also allow cancelling durably paused ('waiting_approval') or 'interrupted' runs
@@ -1085,7 +1094,7 @@ export class WorkflowEngine {
     const now = Date.now();
     const updatedResults: WorkflowStepResult[] = existing.results.map((r) =>
       r.status === 'pending' || r.status === 'waiting_approval' || r.status === 'running'
-        ? { ...r, status: 'skipped', error: 'Cancelled by operator', finishedAt: now }
+        ? { ...r, status: 'skipped', error: NOT_RUN.cancelled, finishedAt: now }
         : r,
     );
     for (const step of updatedResults) {
@@ -1888,7 +1897,7 @@ export class WorkflowEngine {
           ...(sessionId !== undefined ? { sessionId } : {}),
         });
         const skipCancelled = (): void => {
-          finishStep({ stepId: step.id, status: 'skipped', attempts: attemptsRun, error: 'Workflow cancelled', startedAt: sStart, finishedAt: Date.now(), ...placementFields() });
+          finishStep({ stepId: step.id, status: 'skipped', attempts: attemptsRun, error: NOT_RUN.cancelled, startedAt: sStart, finishedAt: Date.now(), ...placementFields() });
         };
         // A try that a restart cut off goes on, and those before it count.
         const firstTry = Math.min(maxAttempts, Math.max(1, stepState.get(step.id)?.attempts ?? 0));
@@ -2015,7 +2024,7 @@ export class WorkflowEngine {
               stepId,
               status: 'skipped',
               attempts: 0,
-              error: internalFailureError !== undefined ? 'Workflow failed' : 'Workflow cancelled',
+              error: internalFailureError !== undefined ? NOT_RUN.runFailed : NOT_RUN.cancelled,
               finishedAt: Date.now(),
             });
             progressed = true;
@@ -2033,19 +2042,19 @@ export class WorkflowEngine {
 
           if (hasFailedDep && !handlesFailedViaWhen && depPolicy === 'skip') {
             pendingSteps.delete(stepId);
-            finishStep({ stepId, status: 'skipped', attempts: 0, error: 'Upstream dependency failed', finishedAt: Date.now() });
+            finishStep({ stepId, status: 'skipped', attempts: 0, error: NOT_RUN.failedBefore, finishedAt: Date.now() });
             progressed = true;
             continue;
           }
           if (hasFailedDep && !handlesFailedViaWhen && depPolicy === 'fail') {
             pendingSteps.delete(stepId);
-            finishStep({ stepId, status: 'failed', attempts: 0, error: 'Upstream dependency failed', finishedAt: Date.now() });
+            finishStep({ stepId, status: 'failed', attempts: 0, error: NOT_RUN.failedBefore, finishedAt: Date.now() });
             progressed = true;
             continue;
           }
           if (hasSkippedDep && depPolicy !== 'run') {
             pendingSteps.delete(stepId);
-            finishStep({ stepId, status: 'skipped', attempts: 0, error: 'Upstream dependency skipped', finishedAt: Date.now() });
+            finishStep({ stepId, status: 'skipped', attempts: 0, error: NOT_RUN.skippedBefore, finishedAt: Date.now() });
             progressed = true;
             continue;
           }
@@ -2064,7 +2073,7 @@ export class WorkflowEngine {
           }
           if (!isMet || problem !== undefined) {
             pendingSteps.delete(stepId);
-            finishStep({ stepId, status: problem === undefined ? 'skipped' : 'failed', attempts: 0, error: problem ?? 'Condition not met', finishedAt: Date.now() });
+            finishStep({ stepId, status: problem === undefined ? 'skipped' : 'failed', attempts: 0, error: problem ?? NOT_RUN.condition, finishedAt: Date.now() });
             progressed = true;
             continue;
           }
@@ -2170,7 +2179,7 @@ export class WorkflowEngine {
           finishStep({
             ...cur,
             status: 'skipped',
-            error: 'Workflow failed',
+            error: NOT_RUN.runFailed,
             finishedAt: failTs,
           });
         }
@@ -2196,7 +2205,7 @@ export class WorkflowEngine {
           finishStep({
             ...cur,
             status: 'skipped',
-            error: 'Workflow failed',
+            error: NOT_RUN.runFailed,
             finishedAt: failTs,
           });
         }
@@ -2210,7 +2219,7 @@ export class WorkflowEngine {
           finishStep({
             ...cur,
             status: 'skipped',
-            error: 'Workflow cancelled',
+            error: NOT_RUN.cancelled,
             finishedAt: cancelTs,
           });
         }

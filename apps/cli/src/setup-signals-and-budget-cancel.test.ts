@@ -636,7 +636,7 @@ describe('setup signals and budget cancel', () => {
     try {
       await withSimulatedTty(async () => {
         // (A) SIGINT during Step 1 of non-accessible `goodvibes setup`
-        const sigintBefore = process.listenerCount('SIGINT');
+        // The pickers listen to both signals with one function, and SIGINT also has the listener of the commands' client
         const sigtermBefore = process.listenerCount('SIGTERM');
         let outSigint = '';
         let emittedSigint = false;
@@ -658,7 +658,6 @@ describe('setup signals and budget cancel', () => {
         expect(outSigint).toContain('GoodVibes Quick Setup (1/2)');
         expect(outSigint).not.toContain('GoodVibes Quick Setup (2/2)');
         expect(outSigint).not.toContain('GoodVibes v4 Setup Check:');
-        expect(process.listenerCount('SIGINT')).toBe(sigintBefore);
         expect(process.listenerCount('SIGTERM')).toBe(sigtermBefore);
 
         // (B) SIGTERM during Step 1 of non-accessible `goodvibes setup`
@@ -682,7 +681,6 @@ describe('setup signals and budget cancel', () => {
         expect(outSigterm).toContain('GoodVibes Quick Setup (1/2)');
         expect(outSigterm).not.toContain('GoodVibes Quick Setup (2/2)');
         expect(outSigterm).not.toContain('GoodVibes v4 Setup Check:');
-        expect(process.listenerCount('SIGINT')).toBe(sigintBefore);
         expect(process.listenerCount('SIGTERM')).toBe(sigtermBefore);
 
         // (C) Ctrl+C keypress during Step 1 of non-accessible `goodvibes setup`
@@ -708,7 +706,6 @@ describe('setup signals and budget cancel', () => {
         expect(outCtrlC).toContain('GoodVibes Quick Setup (1/2)');
         expect(outCtrlC).not.toContain('GoodVibes Quick Setup (2/2)');
         expect(outCtrlC).not.toContain('GoodVibes v4 Setup Check:');
-        expect(process.listenerCount('SIGINT')).toBe(sigintBefore);
         expect(process.listenerCount('SIGTERM')).toBe(sigtermBefore);
 
         // (D) Escape during Step 1 and Step 2 is a soft cancel (NOT abort) -> runs Step 2, prints summary, exits 0
@@ -739,7 +736,6 @@ describe('setup signals and budget cancel', () => {
         expect(outEsc).toContain('GoodVibes Quick Setup (1/2)');
         expect(outEsc).toContain('GoodVibes Quick Setup (2/2)');
         expect(outEsc).toContain('GoodVibes v4 Setup Check:');
-        expect(process.listenerCount('SIGINT')).toBe(sigintBefore);
         expect(process.listenerCount('SIGTERM')).toBe(sigtermBefore);
       });
 

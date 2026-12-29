@@ -5,6 +5,7 @@ import { Database } from 'bun:sqlite';
 import { takeProjectPlaces, type PlacesNow } from '@goodvibes/sandbox';
 import { HASHED_EMBEDDING_PROVIDER } from './embeddings.ts';
 import { buildIndex, errorText, indexFile, vectorsOfProvider, type CodeIndexBuildReport, type SingleFileResult, type VectorSource } from './index-build.ts';
+import { lossIn, type IndexLoss } from './index-search.ts';
 import { CODE_INDEX_SCHEMA_VERSION, IndexTables } from './index-tables.ts';
 
 /** Makes an index when there is none, and brings one of another version to this one. */
@@ -12,6 +13,8 @@ export interface OpeningForThread {
   readonly dbPath: string;
   /** How many numbers its vectors are to have when there are none yet. */
   readonly dims: number;
+  /** It was found damaged: another one takes its place. */
+  readonly isDamaged: boolean;
 }
 
 /** Brings an index up to date, with a single file or with the whole project. */
@@ -42,7 +45,7 @@ export type FromBuildThread =
   | { readonly job: number; readonly isOutdated: boolean }
   | { readonly job: number; readonly report: CodeIndexBuildReport }
   | { readonly job: number; readonly single: SingleFileResult }
-  | { readonly job: number; readonly problem: string };
+  | { readonly job: number; readonly problem: string; readonly loss: IndexLoss | undefined };
 
 declare const self: {
   onmessage: ((event: MessageEvent<ToBuildThread>) => void) | null;
@@ -96,17 +99,23 @@ function connect(dbPath: string, how: { readonly create: true } | { readonly rea
   return db;
 }
 
+/** Everything in an index can be read from the files again. */
+function deleteIndex(dbPath: string): void {
+  for (const file of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) rmSync(file, { force: true });
+}
+
 /** True when it is outdated. */
-function open({ dbPath, dims }: OpeningForThread): boolean {
+function open({ dbPath, dims, isDamaged }: OpeningForThread): boolean {
   mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+  if (isDamaged) deleteIndex(dbPath);
   let db = connect(dbPath, { create: true });
   try {
-    let isEmptied = false;
+    let isEmptied = isDamaged;
     if (db.query<{ user_version: number }, []>('PRAGMA user_version').get()!.user_version > CODE_INDEX_SCHEMA_VERSION) {
-      // From a later version. Everything in it can be read from the files again.
+      // From a later version.
       isEmptied = wasBuilt(db);
       db.close();
-      for (const file of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) rmSync(file, { force: true });
+      deleteIndex(dbPath);
       db = connect(dbPath, { create: true });
     }
     db.run('PRAGMA journal_mode = WAL');
@@ -145,25 +154,39 @@ async function work(id: number, { workspaceRoot, dbPath, model, file }: WorkForT
   }
 }
 
-/** Not after a build of the same index: a search waits for this. */
+const failed = (job: number, err: unknown): FromBuildThread => ({ job, problem: errorText(err), loss: lossIn(err) });
+
+/** Not after a build of the same index, since a search waits for this. Only a damaged one is still written by that build. */
 function openAtOnce(id: number, opening: OpeningForThread): void {
+  if (opening.isDamaged) {
+    inTurn(id, opening.dbPath, () => ({ job: id, isOutdated: open(opening) }));
+    return;
+  }
   let answer: FromBuildThread;
   try {
     answer = { job: id, isOutdated: open(opening) };
   } catch (err) {
-    answer = { job: id, problem: errorText(err) };
+    if (lossIn(err) === 'damaged') {
+      openAtOnce(id, { ...opening, isDamaged: true });
+      return;
+    }
+    answer = failed(id, err);
   }
   self.postMessage(answer);
 }
 
 function begin(id: number, asked: WorkForThread): void {
-  const { dbPath } = asked;
   takeProjectPlaces(asked.places);
   const job: Job = { stop: new AbortController() };
   jobs.set(id, job);
+  inTurn(id, asked.dbPath, () => work(id, asked, job));
+}
+
+/** After the last job of the same index. */
+function inTurn(id: number, dbPath: string, run: () => FromBuildThread | Promise<FromBuildThread>): void {
   const done: Promise<void> = (last.get(dbPath) ?? Promise.resolve())
-    .then(() => work(id, asked, job))
-    .catch((err: unknown): FromBuildThread => ({ job: id, problem: errorText(err) }))
+    .then(run)
+    .catch((err: unknown) => failed(id, err))
     .then((answer) => {
       jobs.delete(id);
       if (last.get(dbPath) === done) last.delete(dbPath);

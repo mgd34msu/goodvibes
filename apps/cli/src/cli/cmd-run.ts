@@ -86,14 +86,6 @@ export type SessionPrepOrRunResult =
       readonly startNote?: string | undefined;
     };
 
-/** Whether the chat opens over the whole terminal, and not line by line. */
-export function opensFullScreen({ options, parsed }: { readonly options: CliRunOptions; readonly parsed: ParsedCliArgs }): boolean {
-  return (options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY))
-    && !parsed.noAltScreen
-    && process.env['TERM'] !== 'dumb'
-    && !options.stdout;
-}
-
 const setsYolo = (override: { readonly key: string; readonly value: unknown }): boolean =>
   ['autonomy.level', 'permissions.mode'].includes(override.key.toLowerCase()) && override.value === 'yolo';
 

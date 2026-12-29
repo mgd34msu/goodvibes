@@ -331,6 +331,10 @@ const STOPPED_BEFORE_ANSWER = 'The agent was stopped before you answered';
 /** The same for the agent. */
 const OVER_BEFORE_ANSWER = 'It was over before the user answered.';
 
+/** For a hook that says nothing itself. */
+const REFUSED_BY_HOOK = 'A hook refused this without a reason.';
+const ASKED_BY_HOOK = 'A hook wants you to confirm this.';
+
 export class SessionEngine {
   readonly sink: EventSink;
   readonly policy: PolicyGate;
@@ -2062,12 +2066,12 @@ export class SessionEngine {
         hookWarnings = hookRes.warnings ?? [];
         if (hookRes.decision === 'ask') {
           hookRequestedAsk = true;
-          hookAskReason = hookRes.reason ?? 'Pre-tool hook requested owner confirmation';
+          hookAskReason = hookRes.reason ?? ASKED_BY_HOOK;
         } else if (!hookRes.allow || hookRes.decision === 'deny') {
           return {
             allowed: false,
             scope: 'once',
-            reason: hookRes.reason ?? 'Blocked by pre-tool hook',
+            reason: hookRes.reason ?? REFUSED_BY_HOOK,
             ...(hookAdditionalContext ? { additionalContext: hookAdditionalContext } : {}),
           };
         }
@@ -2170,7 +2174,7 @@ export class SessionEngine {
     }
     if (hookRequestedAsk && !isKept()) {
       const mergedReason = decision.action === 'allow'
-        ? (hookAskReason ?? 'Pre-tool hook requested owner confirmation')
+        ? (hookAskReason ?? ASKED_BY_HOOK)
         : (hookAskReason ? `${decision.reason}; ${hookAskReason}` : decision.reason);
       decision = {
         ...decision,
@@ -2982,7 +2986,7 @@ export class SessionEngine {
             return;
           }
           if (!hookRes.allow || hookRes.decision === 'deny') {
-            this.settleTurnFailed(sessionId, turnId, assistantMessageId, hookRes.reason ?? 'Blocked by pre-turn hook');
+            this.settleTurnFailed(sessionId, turnId, assistantMessageId, hookRes.reason ?? REFUSED_BY_HOOK);
             this.sink.markOutboxDone(row.id);
             return;
           }

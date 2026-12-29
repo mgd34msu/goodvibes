@@ -942,8 +942,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         rl.on('SIGTSTP', () => {
           rl.pause();
           process.stdin.setRawMode(false);
+          process.off('SIGCONT', goOn);
           process.once('SIGCONT', goOn);
           process.kill(0, 'SIGTSTP');
+          // What stands above the cursor now is no longer the line but what the shell has shown since.
+          rl.prevRows = 0;
           // Without a shell above it nothing stops.
           goOn();
         });

@@ -110,22 +110,24 @@ function useOtherGroups(others: readonly OtherMachine[]): { readonly groups: Rea
   return { groups, silent };
 }
 
-function JoinKeyField({ value, onText }: { readonly value: string; readonly onText: (text: string) => void }) {
+function JoinKeyField({ label = WORDS.joinKey, value, onText }: { readonly label?: string; readonly value: string; readonly onText: (text: string) => void }) {
   return (
-    <Field label={WORDS.joinKey}>
+    <Field label={label}>
       <SecretInput className="gv-input gv-mono" autoComplete="new-password" value={value} onText={onText} />
     </Field>
   );
 }
 
-function CreateGroup({ isOff, onCreate }: { readonly isOff: boolean; readonly onCreate: (name: string) => void }) {
+function CreateGroup({ isOff, onCreate }: { readonly isOff: boolean; readonly onCreate: (name: string, ownKey: string) => void }) {
   const [name, setName] = useState('');
+  const [key, setKey] = useState('');
   const typed = name.trim();
   return (
-    <Form onSubmit={() => { if (typed && !isOff) onCreate(typed); }}>
+    <Form onSubmit={() => { if (typed && !isOff) onCreate(typed, typedSecret(key)); }}>
       <Field label={WORDS.groupName}>
         <input className="gv-input" autoFocus maxLength={64} value={name} onChange={(event) => setName(event.target.value)} />
       </Field>
+      <JoinKeyField label="Join key of your own (if you like)" value={key} onText={setKey} />
       <span><button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !typed}>Create it</button></span>
     </Form>
   );
@@ -502,8 +504,8 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
   const toggle = (which: Open): void => setOpen((now) => (now === which ? undefined : which));
   const ask = (question: Asked): void => setAsked(question);
 
-  const create = (name: string): void => void change(async () => {
-    const { joinKey, said } = await createMachineGroup(call, name);
+  const create = (name: string, ownKey: string): void => void change(async () => {
+    const { joinKey, said } = await createMachineGroup(call, name, ownKey);
     setShownKey(joinKey);
     setOpen(undefined);
     return said;

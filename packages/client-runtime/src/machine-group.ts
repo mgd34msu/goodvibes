@@ -235,8 +235,9 @@ export function typedPort(text: string): number | undefined {
 
 const ALL_ADDRESSES = '0.0.0.0';
 
-export async function createMachineGroup(call: ProgramRpcCall, name: string): Promise<{ readonly joinKey: string; readonly said: string }> {
-  const { joinKey } = await call('cluster.group.create', { name }) as { readonly joinKey: string };
+/** Without a join key of the person's own the service makes one. */
+export async function createMachineGroup(call: ProgramRpcCall, name: string, ownKey?: string): Promise<{ readonly joinKey: string; readonly said: string }> {
+  const { joinKey } = await call('cluster.group.create', { name, ...(ownKey ? { joinKey: ownKey } : {}) }) as { readonly joinKey: string };
   return { joinKey, said: `There is the group "${name}" now, with this machine in it.` };
 }
 

@@ -110,8 +110,11 @@ export class SharedChats implements ChatSharer {
   private begunElsewhere: Map<string, Begun> | undefined;
   /** The machines that are back with an earlier version: what they had begun is being answered, and then the rest is told. */
   private readonly wentBack = new Map<string, 'answering' | 'telling'>();
-  /** The replies a chat is being told of at this moment. It is stored once that is done, so that nothing stays untold when GoodVibes ends meanwhile. */
-  private readonly beingTold = new Set<string>();
+  /**
+   * The replies a chat is being told of at this moment, each with all that the same text is about. It is stored once that is done, so that
+   * nothing stays untold when GoodVibes ends meanwhile.
+   */
+  private readonly beingTold = new Map<string, ReadonlySet<string>>();
   /** What was said here and the other machines don't have yet. */
   private readonly toTell: Said[] = [];
   private hasStarted = false;
@@ -480,7 +483,7 @@ export class SharedChats implements ChatSharer {
         const replies = (this.begun().get(nodeId) ?? []).filter((reply) => reply.place === place && !reply.isTold && !this.beingTold.has(reply.id));
         if (replies.length === 0 || !machines.isFirst(place)) continue;
         const ids = new Set(replies.map(({ id }) => id));
-        for (const id of ids) this.beingTold.add(id);
+        for (const id of ids) this.beingTold.set(id, ids);
         const [name, here] = [machines.nameOf(nodeId), machines.nameOf(machines.nodeId)];
         const goesOn = `[GoodVibes] ${name} is at work on the reply, and ${here} can't reach it any more. The reply goes on as soon as ${name} is back. ${here} answers what you write until then.`;
         const isOver = `[GoodVibes] ${name} was at work on the reply, and ${here} can't reach it any more. Write your message again, and ${here} answers it.`;
@@ -488,13 +491,15 @@ export class SharedChats implements ChatSharer {
           ? `[GoodVibes] ${name} was at work on the reply before it went back to an earlier version, and does not go on with it. Write your message again.`
           : replies.some((reply) => reply.goesOn) ? goesOn : isOver;
         const sent = await channelManager.send(channelId, text, { skipDlq: true }).catch(() => undefined);
-        for (const id of ids) this.beingTold.delete(id);
+        // Where that is no longer true by now, the chat still has to hear what is.
+        const told = [...ids].filter((id) => this.beingTold.get(id) === ids);
+        for (const id of told) this.beingTold.delete(id);
         // GoodVibes has ended, and tells the rest after the next start.
         if (this.port.sink.isClosed()) return;
         // Without a connection of its own, this machine can't tell whether the other one is gone.
-        if (!sent?.delivered && sent?.triedAt === undefined) continue;
-        this.keepBegun(nodeId, (this.begun().get(nodeId) ?? []).map((reply) => (ids.has(reply.id) ? { ...reply, isTold: true } : reply)));
-        for (const other of machines.othersWith(place)) if (machines.canReach(other)) machines.tellMachine(other, TOLD_KIND, [...ids]);
+        if (told.length === 0 || (!sent?.delivered && sent?.triedAt === undefined)) continue;
+        this.keepBegun(nodeId, (this.begun().get(nodeId) ?? []).map((reply) => (told.includes(reply.id) ? { ...reply, isTold: true } : reply)));
+        for (const other of machines.othersWith(place)) if (machines.canReach(other)) machines.tellMachine(other, TOLD_KIND, told);
       }
     }
   }

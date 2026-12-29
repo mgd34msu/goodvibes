@@ -380,6 +380,7 @@ export class SshService {
 
   /** The hosts with the keys that nobody has trusted. That can also have been done in a terminal since they were shown. */
   async hostsWithKeys(): Promise<SshHostProfile[]> {
+    const ofCommands = this.commands.compareHostKeysAgain((target, key) => this.keys.compareAgain(target, key));
     await Promise.all(this.listHosts().map(async ({ label, port, hostKey }) => {
       if (!hostKey) return;
       const now = await this.keys.compareAgain({ host: label, knownAs: hostKey.name, port }, hostKey.key);
@@ -387,6 +388,7 @@ export class SshService {
       if (this.unknownKeys.get(hostKey.name) !== hostKey || JSON.stringify(now) === JSON.stringify(hostKey)) return;
       this.putKey(hostKey.name, now);
     }));
+    await ofCommands;
     return this.listHosts();
   }
 

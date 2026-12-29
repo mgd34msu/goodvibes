@@ -398,6 +398,24 @@ export class SshCommands {
     this.onChange?.();
   }
 
+  /** The same can have been done in a terminal. */
+  async compareHostKeysAgain(compare: (target: SshTarget, key: string) => Promise<SshHostKey | undefined>): Promise<void> {
+    const asked = new Map<string, Promise<SshHostKey | undefined>>();
+    const changed = await Promise.all([...this.runs.values()].map(async (run) => {
+      const { hostKey, target } = run;
+      if (!hostKey) return false;
+      const id = `${target.knownAs} ${hostKey.key}`;
+      const answer = asked.get(id) ?? compare(target, hostKey.key);
+      asked.set(id, answer);
+      const now = await answer;
+      // One that was trusted or forgotten meanwhile is newer
+      if (run.hostKey !== hostKey || JSON.stringify(now) === JSON.stringify(hostKey)) return false;
+      run.hostKey = now;
+      return true;
+    }));
+    if (changed.includes(true)) this.onChange?.();
+  }
+
   /** Ends all of them. */
   async dispose(): Promise<void> {
     await Promise.all([...this.runs.values()].map((run) => this.end(run, 'service')));

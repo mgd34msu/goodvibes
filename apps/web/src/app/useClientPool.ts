@@ -1299,9 +1299,10 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
 
   const signOut = useCallback((isToldByOtherTab: boolean) => {
     let detachedPool: MultiEnvironmentConnectionPool | null = null;
-    const isSignedInByLink = isSharePage();
+    const isByLink = isSharePage();
     performSignOutReset({
       isToldByOtherTab,
+      isByLink,
       detachClient: () => {
         cancelAllGlobalStepUps();
         phoneDispatchDetachRef.current?.();
@@ -1351,7 +1352,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         // Only now: signing out takes the link's sign-in as well.
         setSharePageState(undefined);
         // The browser's own sign-out leaves the link's alone: a tab opened later still joins with it.
-        if (isSignedInByLink) forgetShareSignIn();
+        if (isByLink) forgetShareSignIn();
         if (detachedPool && !detachedPool.isDisposed) {
           detachedPool.dispose();
         }
@@ -1380,7 +1381,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
 
   // Signing out in one tab ends what is kept to sign in with, and the cookie, in all of them. A page that a link opened has a
   // cookie of its own.
-  useEffect(() => onSignOutInOtherTab(() => {
+  useEffect(() => onSignOutInOtherTab((isByLink) => {
     if (signedOutRef.current) return;
     const pool = poolRef.current;
     if (!pool || pool.isDisposed) return;
@@ -1389,7 +1390,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       routes[0]?.kind === 'relay' || (pool.getToken(environmentId) !== undefined && !isOwnService(environmentId));
     const shown = environments.find(({ environmentId }) => environmentId === activeEnvIdRef.current);
     const route = shown?.routes[0];
-    if (shown && (isEnded(shown) || (route && !isSharePage() && isWithCookie({ base: normalizeHttpBaseUrl(route.url) })))) {
+    if (shown && (isEnded(shown) || (route && !isByLink && !isSharePage() && isWithCookie({ base: normalizeHttpBaseUrl(route.url) })))) {
       signOut(true);
       return;
     }

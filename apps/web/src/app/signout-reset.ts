@@ -18,6 +18,8 @@ export interface SignOutResetHooks {
   readonly resetUiState: () => void;
   /** That one ends the cookie. By the time this tab hears of it, the browser can have a new one. */
   readonly isToldByOtherTab?: boolean | undefined;
+  /** A link let this page in, so the cookie that is ended is not that of the other pages. */
+  readonly isByLink?: boolean | undefined;
   /** Nothing is left here of what this browser was signed in with. */
   readonly onSignedOut?: (() => void) | undefined;
   /** A service could not be told yet. It is told as soon as it answers. */
@@ -46,7 +48,7 @@ export function performSignOutReset(hooks: SignOutResetHooks): void {
   forgetAllPairings();
   forgetAnswers();
   voidClosedWindows();
-  if (!hooks.isToldByOtherTab) tellOtherTabs();
+  if (!hooks.isToldByOtherTab) tellOtherTabs(hooks.isByLink);
 
   const clients = new Set([...(prevClient ? [prevClient] : []), ...extraClients]);
   const signIns = [...clients].flatMap((client) => client.logout() ?? []);

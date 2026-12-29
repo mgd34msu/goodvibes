@@ -14,9 +14,7 @@ import {
   foldedSearchTerms,
   foldSearchText,
   HandoffSecurityStateSchema,
-  holdOfKeys,
   isInConversation,
-  keyHoldReason,
   MessageMarksSchema,
   NO_LONGER_WAITS,
   noSuchChat,
@@ -125,7 +123,7 @@ import { withMentionedFiles, type MentionedFilesOptions, type MessageToSend } fr
 import { isEditInSummary, storedConversation, withFileTexts } from './model-conversation.ts';
 import { linkSeenFiles, withContent, withContents } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
-import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
+import { storedPeerToken } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './other-computer.ts';
 import { noteChosenModel } from './pinned-models.ts';
 import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
@@ -2144,28 +2142,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
         resolvedLinkId = matchedLink.id;
         peerLabel = matchedLink.label;
-        if (!resolvedToken) {
-          let isStored = false;
-          let notGiven: string | undefined;
-          for (const candidateKey of peerOutboundTokenCandidateKeys({ id: matchedLink.id })) {
-            const val = (await secrets.resolveRefAsync(candidateKey, {}).catch(() => undefined))?.trim();
-            if (val) {
-              resolvedToken = val;
-              break;
-            }
-            if (!secrets.has(candidateKey)) continue;
-            isStored = true;
-            const hold = holdOfKeys([secrets.outsideKey(candidateKey, {})]);
-            notGiven ??= hold && keyHoldReason(hold);
-          }
-          if (!resolvedToken) {
-            throw new Error(
-              isStored
-                ? `The token for "${matchedLink.label}" can't be read from where it is kept.${notGiven === undefined ? '' : ` ${notGiven}`}`
-                : `No token for "${matchedLink.label}" is stored here. Give the one that computer made for this one.`,
-            );
-          }
-        }
+        resolvedToken ??= await storedPeerToken(
+          matchedLink,
+          {
+            read: (key) => secrets.resolveRefAsync(key, {}),
+            has: (key) => secrets.has(key),
+            outsideKey: (key) => secrets.outsideKey(key, {}),
+          },
+          `No token for "${matchedLink.label}" is stored here. Give the one that computer made for this one.`,
+        );
       }
 
       if (!resolvedToken) {

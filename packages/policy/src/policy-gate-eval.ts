@@ -887,7 +887,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   if (
     ctx.managedPolicy?.limits?.requireOsContainment === true
     && (effectiveRiskClass === 'exec' || hasShellCommands)
-    && (req.sandboxed !== true || runsOnAnotherMachine(req.toolName))
+    && req.sandboxed !== true
   ) {
     return {
       action: 'deny',

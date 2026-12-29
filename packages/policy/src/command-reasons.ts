@@ -4,14 +4,19 @@
  * `reachesProductPastGate` looks for it there when nobody can tell where it leads.
  */
 
+/** What `xargs` and the like add to a command stands nowhere in it, so the spot is empty. */
+const isGiven = (spot: string): boolean => spot.trim() === '';
+
 /** Something with a variable, a pattern or the output of another command in it. */
-export const onlyWhenRun = (spot: string, command?: string): string => (
-  `What "${spot}" stands for${command === undefined ? '' : ` in "${command}"`} is only known when it runs.`);
+export const onlyWhenRun = (spot: string, command?: string): string => (isGiven(spot)
+  ? `What ${command === undefined ? 'it' : `"${command}"`} is given is only known when it runs.`
+  : `What "${spot}" stands for${command === undefined ? '' : ` in "${command}"`} is only known when it runs.`);
 
 export const valueOnlyWhenRun = (option: string, command: string): string => (
   `What comes after "${option}" in "${command}" is only known when it runs.`);
 
-export const cantTell = (spot: string, command: string): string => `GoodVibes can't tell what "${spot}" does in "${command}".`;
+export const cantTell = (spot: string, command: string): string => (
+  `GoodVibes can't tell what ${isGiven(spot) ? `"${command}" is given` : `"${spot}" does in "${command}"`}.`);
 
 export const hasNothing = (option: string, command: string): string => `"${option}" in "${command}" has nothing after it.`;
 
@@ -35,7 +40,7 @@ export const readsPatternsOtherwise = (setting: string): string => `"${setting}"
 export const runsOther = (spot: string, command: string): string => `"${spot}" in "${command}" runs another program.`;
 
 export const usesMore = (spot: string, command: string): string => (
-  `"${spot}" in "${command}" can start other programs or use other files.`);
+  `${isGiven(spot) ? `What "${command}" is given` : `"${spot}" in "${command}"`} can start other programs or use other files.`);
 
 export const runsUncheckedCode = (spot: string, command: string): string => (
   `"${spot}" in "${command}" runs code that can't be checked.`);

@@ -136,7 +136,7 @@ export class WebSocketOutbox {
   /** For a client that tells what it has read. For others they go among the events, because these take one message after the other. */
   private readonly shortAnswers: Lane;
   private readonly longAnswers: readonly Lane[];
-  /** They take turns, frame by frame. */
+  /** They take turns, about as much each time as goes in one frame. */
   private readonly lanes: Lane[];
   private readonly highWaterBytes: number;
   private readonly onRoom: (() => void) | undefined;
@@ -300,6 +300,9 @@ export class WebSocketOutbox {
   private async drain(): Promise<void> {
     this.isDraining = true;
     const work = new Pace();
+    let lane: Lane | undefined;
+    /** How much more it may send before it is another one's turn. */
+    let left = 0;
     try {
       for (;;) {
         if (work.isDue()) await work.rest();
@@ -309,10 +312,13 @@ export class WebSocketOutbox {
           await this.untilWoken();
           continue;
         }
-        const lane = this.lanes.find(({ isEmpty }) => !isEmpty)!;
-        this.lanes.splice(this.lanes.indexOf(lane), 1);
-        this.lanes.push(lane);
-        this.sendFrame(lane.nextFrame(this.chunkChars));
+        if (!lane || lane.isEmpty || left <= 0) {
+          lane = this.nextLane(lane);
+          left = this.chunkChars();
+        }
+        const frame = lane.nextFrame(this.chunkChars);
+        left -= frame.length;
+        this.sendFrame(frame);
         if (this.answersRead && !this.hasTooManyAnswers()) {
           this.answersRead.resolve();
           this.answersRead = undefined;
@@ -324,6 +330,15 @@ export class WebSocketOutbox {
     } finally {
       this.isDraining = false;
     }
+  }
+
+  /** Whose turn it is, one of them not being empty. Short answers have every second one: they wait for one frame of what is long. */
+  private nextLane(last: Lane | undefined): Lane {
+    if (last !== this.shortAnswers && !this.shortAnswers.isEmpty) return this.shortAnswers;
+    const lane = this.lanes.find((other) => other !== this.shortAnswers && !other.isEmpty) ?? this.shortAnswers;
+    this.lanes.splice(this.lanes.indexOf(lane), 1);
+    this.lanes.push(lane);
+    return lane;
   }
 
   private async untilWoken(): Promise<void> {

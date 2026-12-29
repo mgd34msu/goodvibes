@@ -185,6 +185,7 @@ export interface DriverApprovalRequest {
   readonly targetPaths?: readonly string[] | undefined;
   readonly placesThere?: ReadonlyMap<string, string> | undefined;
   readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
+  readonly whyNot?: (() => string | undefined) | undefined;
   readonly kind?: 'command' | 'file-change' | 'permissions' | 'tool' | undefined;
   readonly acpKind?: string | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;

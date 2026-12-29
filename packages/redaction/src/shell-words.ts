@@ -197,6 +197,8 @@ export class ShellReader {
   /** Whether a `)` ends one of the lists that are being read. */
   private openBrackets = 0;
   private toCome: LinesToCome[] = [];
+  /** What stands behind `<<` in another text, as in `out << name`, and the place from which on no line ends it. */
+  private readonly unended = new Map<string, number>();
 
   constructor(private readonly source: SourceText, { isSure, depth = 0 }: ShellOptions) {
     this.text = source.text;
@@ -414,6 +416,8 @@ export class ShellReader {
 
   private endOfLines(mark: string, isIndented: boolean): { readonly end: number; readonly next: number } {
     const { text } = this;
+    const sought = isIndented ? `-${mark}` : ` ${mark}`;
+    if (this.at >= (this.unended.get(sought) ?? Infinity)) return { end: this.at, next: this.at };
     for (let at = this.at; at < text.length;) {
       const close = text.indexOf('\n', at);
       const end = close === -1 ? text.length : close;
@@ -424,8 +428,10 @@ export class ShellReader {
       if (!this.isSure && mark !== '' && text.startsWith(mark, from) && /["'\\`);]/.test(text[from + mark.length] ?? '')) return { end: at, next: from + mark.length };
       at = end + 1;
     }
+    if (this.isSure) return { end: text.length, next: text.length };
     // In another text they aren't lines for a program when they never end.
-    return this.isSure ? { end: text.length, next: text.length } : { end: this.at, next: this.at };
+    this.unended.set(sought, this.at);
+    return { end: this.at, next: this.at };
   }
 
   private readWord(): Word {

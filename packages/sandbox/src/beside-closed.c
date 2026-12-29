@@ -22,6 +22,8 @@ enum { ITSELF_OPEN = 0x1000, LINKS_AND_NUMBER = 0x104 };
 enum { LOCAL = 1, IN_PARTS = 2, NOT_WAITING = 0x40, NOT_ON_START = 0x40000000, OF_SOCKETS = 1, OPENED = 1 };
 /* No answer, or that GoodVibes doesn't do it. No error of the system is so low. */
 #define PASS (-4096L)
+/* What was opened comes with this, and the answer comes after it. */
+enum { HANDED = 254 };
 
 /* What `git-steps.c` and `bun-lists.c` do for the same. */
 extern int gv_next_open(const char *, int, unsigned) MAY_BE_MISSING;
@@ -107,7 +109,7 @@ static void unlink_at_question(long folder, unsigned number) {
   call(UNLINKAT, folder, (long)name, 0, 0, 0);
 }
 
-/* The answer is one byte, and with it can come something opened. */
+/* The answer is one byte, and with it can come something opened, or before it with HANDED: until the answer, GoodVibes can have it open too. */
 static long wait_for_answer(long socket, const char *entrance, int *opened) {
   for (;;) {
     unsigned char byte = NO;
@@ -131,6 +133,7 @@ static long wait_for_answer(long socket, const char *entrance, int *opened) {
     int has_one = message.room >= sizeof more - sizeof more.unused && more.level == OF_SOCKETS && more.kind == OPENED;
     if (has_one && opened) *opened = more.fd;
     else if (has_one) call(CLOSE, more.fd, 0, 0, 0, 0);
+    if (byte == HANDED) continue;
     return byte == NO ? PASS : -(long)byte;
   }
 }
@@ -213,8 +216,8 @@ static __attribute__((noinline)) long open_beside(int from, const char *path, in
   /* Told that the drive can't do that, programs make one with a name. */
   if (flags & WITHOUT_NAME) return -NOT_POSSIBLE;
   long answer = ask("open", flags, flags & MAKE ? mode : 0, real, 0, &fd);
-  if (answer) return answer;
-  if (fd < 0) return PASS;
+  /* Once it is here, GoodVibes can end before it says so. */
+  if (fd < 0) return answer ? answer : PASS;
   /* It has the lowest number that is free, as with the system. */
   long lowest = call(FCNTL, fd, flags & NOT_FOR_OTHERS ? LOWEST_NOT_FOR_OTHERS : LOWEST, 0, 0, 0);
   call(CLOSE, fd, 0, 0, 0, 0);

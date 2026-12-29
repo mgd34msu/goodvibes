@@ -1,8 +1,8 @@
-import { canLeaveOutFiles } from '@goodvibes/sandbox';
-import { listAllGit, readGit } from './file-names.ts';
+import { canLeaveOutFiles, Pace } from '@goodvibes/sandbox';
+import { listGit, readGit } from './file-names.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import type { GitExecOptions, VcsContainmentOptions } from './index.ts';
-import { filesHiddenFromStatus } from './submodules.ts';
+import { filesHiddenFromStatus, listMarkedFiles } from './submodules.ts';
 
 /** Runs `git update-index` for any number of files. */
 export async function updateIndex(cwd: string, options: readonly string[], names: readonly string[], indexOptions: GitExecOptions): Promise<void> {
@@ -32,16 +32,26 @@ export async function keepLeftOutFiles(
 ): Promise<void> {
   if (!canBeSparse(cwd)) return;
   const top = discoverRepoLayout(cwd).worktreeRoot ?? cwd;
-  let files = [...filesHiddenFromStatus(top, await listAllGit(top, ['ls-files', '-v', '--stage', '-z'], containment)).leftOut];
-  if (files.length === 0) return;
-  const inThere = new Map((await listAllGit(top, ['ls-files', '--stage', '-z'], indexOptions)).map((entry) => {
+  const { leftOut } = await filesHiddenFromStatus(top, await listMarkedFiles(top, containment));
+  if (leftOut.size === 0) return;
+  /** Those that are in there, and those of them that are in there in another way. */
+  const [there, others] = [new Set<string>(), new Set<string>()];
+  await listGit(top, ['ls-files', '--stage', '-z'], indexOptions, (entry) => {
     const tab = entry.indexOf('\t');
-    return [entry.slice(tab + 1), entry.slice(0, tab).split(' ').slice(0, 2).join(' ')] as const;
-  }));
-  if (asStaged) {
-    await addToIndex(top, files.filter(([name, content]) => inThere.get(name) !== content), indexOptions);
-  } else {
-    files = files.filter(([name]) => inThere.has(name));
+    const name = entry.slice(tab + 1);
+    const content = leftOut.get(name);
+    if (content === undefined) return;
+    there.add(name);
+    if (!entry.startsWith(`${content} `)) others.add(name);
+  });
+  const pace = new Pace();
+  const toAdd: (readonly [name: string, content: string])[] = [];
+  const toMark: string[] = [];
+  for (const [name, content] of leftOut) {
+    if (asStaged && (others.has(name) || !there.has(name))) toAdd.push([name, content]);
+    if (asStaged || there.has(name)) toMark.push(name);
+    if (pace.isDue()) await pace.rest();
   }
-  await updateIndex(top, ['--skip-worktree'], files.map(([name]) => name), indexOptions);
+  await addToIndex(top, toAdd, indexOptions);
+  await updateIndex(top, ['--skip-worktree'], toMark, indexOptions);
 }

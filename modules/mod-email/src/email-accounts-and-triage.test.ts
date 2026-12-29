@@ -1932,7 +1932,7 @@ describe('mod-email', () => {
       expect(resolveTokenFetch).not.toBeNull();
       svc.accounts.removeAccount('em-del-r17');
       resolveTokenFetch!(Response.json({ access_token: 'resurrected-tok', expires_in: 3600 }));
-      await expect(pDel).rejects.toThrow(/removed or rotated during OAuth token refresh/i);
+      await expect(pDel).rejects.toThrow('This mailbox was removed or connected again in the meantime.');
       expect(secrets.get('email.account.em-del-r17')).toBeUndefined();
 
       // Rotation during in-flight refresh
@@ -1955,7 +1955,7 @@ describe('mod-email', () => {
         credentials: { accessToken: 'rotated-fresh-tok', refreshToken: 'rt-new', clientId: 'cid-2', expiresAt: 9999999999999 },
       });
       resolveTokenFetch!(Response.json({ access_token: 'stale-tok', expires_in: 3600 }));
-      await expect(pRot).rejects.toThrow(/removed or rotated during OAuth token refresh/i);
+      await expect(pRot).rejects.toThrow('This mailbox was removed or connected again in the meantime.');
       expect(svc.accounts.readCredentials('em-rot-r17')?.accessToken).toBe('rotated-fresh-tok');
       svc.dispose();
     } finally {

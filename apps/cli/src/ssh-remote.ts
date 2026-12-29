@@ -903,7 +903,7 @@ export function installSshToolOverrides(
     if (!existing) return;
     const describe = (input: unknown, ctx: ToolActivityContext | undefined, there: PlaceThere | undefined): ReturnType<CoreToolDefinition['describeActivity']> => {
       const said = existing.describeActivity(input, { ...ctx, placeOf: () => there?.place });
-      return there ? { ...said, targetPaths: [...(said.targetPaths ?? []), ...pathsOf(there)], placesThere: there.placesThere } : said;
+      return there ? { ...said, targetPaths: [...(said.targetPaths ?? []), ...pathsOf(there)], placesThere: there.placesThere, whyNot: () => there.why } : said;
     };
     wrapTool<Input>(name, async (input, _signal, ctx) => {
       const path = pathOf(input);
@@ -932,8 +932,8 @@ export function installSshToolOverrides(
       ...differs,
       beforeJudging: async (input, signal) => {
         const path = pathOf(input);
-        // Nobody is asked about most readings, and those don't wait for this.
-        if (!path || places.has(path) || (existing.riskClass === 'read' && !await isAskedAbout(name, path))) return;
+        // Nobody is asked about most readings, and those don't wait for this. What stood in the way the last time can be gone.
+        if (!path || (places.has(path) && places.get(path)?.why === undefined) || (existing.riskClass === 'read' && !await isAskedAbout(name, path))) return;
         places.set(path, await sshClient.placeOf(path, signal));
       },
       describeActivity: (input, ctx) => describe(input, ctx, places.get(pathOf(input))),

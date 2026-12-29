@@ -106,6 +106,7 @@ export function applyPythonPtcUpdatedInput(
     ...(updatedActivity.command !== undefined ? { command: updatedActivity.command } : {}),
     ...(updatedActivity.targetPaths !== undefined ? { targetPaths: updatedActivity.targetPaths } : {}),
     temporaryFolders: updatedActivity.temporaryFolders,
+    whyNot: updatedActivity.whyNot,
     rawInput: updatedInput,
     sandboxed: policyRequest.sandboxed,
     mode: policyRequest.mode,

@@ -770,6 +770,8 @@ export interface CallDescription {
   readonly placesThere?: ReadonlyMap<string, string> | undefined;
   /** What the command finds in TMPDIR, TEMP and TMP, an empty text for one that isn't set. Nothing where that isn't known. */
   readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
+  /** Why it can't be done, whatever the user says. Found out only when they are about to be asked. */
+  readonly whyNot?: (() => string | undefined) | undefined;
 }
 
 /** Describes a call with another input. Nothing when its tool doesn't take that. */

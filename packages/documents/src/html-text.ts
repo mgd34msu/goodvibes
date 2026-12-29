@@ -26,13 +26,25 @@ const SEEN = new RegExp(`[^${UNSEEN}${SPACE}]`);
 const PICTURE = '\ufdd0';
 const SAID = new RegExp(`[^${UNSEEN}${SPACE}${PICTURE}]`);
 
-/** The value of `name="value"`, with or without quotes. */
+/** `name="value"`, with or without quotes, or only a name. The first one is that of the tag. */
+const ATTRIBUTES = /([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+
 function attribute(tag: string, name: string): string | undefined {
-  for (const [, found, a, b, c] of tag.matchAll(/([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g)) {
+  for (const [, found, a, b, c] of tag.matchAll(ATTRIBUTES)) {
     if (found!.toLowerCase() === name) return decodeHTMLAttribute(a ?? b ?? c ?? '');
   }
   return undefined;
 }
+
+/** Whether nothing stands in it, as in `<svg class="gap"/>`. In `<svg class=gap/>` the sign belongs to the value. */
+function endsItself(tag: string): boolean {
+  if (!tag.endsWith('/')) return false;
+  const last = [...tag.matchAll(ATTRIBUTES)].at(-1);
+  return !last || last.index + last[0].length < tag.length;
+}
+
+/** Such a template is what the element around it looks like, with the content of that in it. */
+const isShownTemplate = (tag: string, name: string): boolean => name === 'template' && attribute(tag, 'shadowrootmode') !== undefined;
 
 /** A longer tag holds a file, as a rule a picture. */
 const LONG_TAG = 16 * 1024;
@@ -290,7 +302,7 @@ function* read(
     const name = /^\/?([a-z][^\s/>]*)/i.exec(tag)?.[1]?.toLowerCase() ?? '';
 
     const isHidden = HIDDEN.test(name) || (from !== undefined && HIDDEN_ON_PAGE.test(name));
-    if (isHidden && !isClosing && !endless.has(name)) {
+    if (isHidden && !isClosing && !endless.has(name) && !endsItself(tag) && !isShownTemplate(tag, name)) {
       const close = new RegExp(`</${name}(?=[\\s/>])`, 'gi');
       close.lastIndex = at;
       const found = close.exec(html);

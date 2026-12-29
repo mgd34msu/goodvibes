@@ -62,6 +62,14 @@ export interface ClosePipesPresentingOptions {
   readonly includeUnpresented?: boolean | undefined;
 }
 
+/** A frame that waits for its turn. */
+interface WaitingFrame {
+  readonly message: RelayTunnelMessage;
+  readonly encoded: Uint8Array | undefined;
+  /** Whether it went out. */
+  readonly settle: (isSent: boolean) => void;
+}
+
 interface DaemonPipeRuntime {
   readonly pipeId: string;
   readonly keyAgreement: RelayKeyAgreement;
@@ -74,8 +82,9 @@ interface DaemonPipeRuntime {
   /** For each stream that goes out: keeps it back, or lets it go on. */
   readonly holds: Map<string, (isHeld: boolean) => void>;
   recvQueue: Promise<void>;
-  /** The frames, one after the other. */
-  sendQueue: Promise<void>;
+  /** What waits for the line: answers and what is small, and the pieces of what is large. A piece goes when nothing else waits. */
+  readonly waiting: { readonly small: WaitingFrame[]; readonly pieces: WaitingFrame[] };
+  isSending: boolean;
   /** The messages that take several frames. The small ones go between their pieces. */
   largeQueue: Promise<void>;
   /** The last message under way for each request. */
@@ -86,7 +95,7 @@ interface DaemonPipeRuntime {
   idleTimer: ReturnType<typeof setTimeout> | null;
   readonly presentedRelayCodes: Set<string>;
   readonly pace: RelayClientPace;
-  /** Has the waiting frame look again whether it may go. */
+  /** Has the sending look again whether the next frame may go. */
   wake: (() => void) | null;
 }
 
@@ -187,14 +196,12 @@ export class RelayDaemonRegistration {
   private async waitForTurn(
     expectedSocket: RelaySocket,
     pipe: DaemonPipeRuntime,
-    signal?: AbortSignal | undefined,
   ): Promise<boolean> {
     while (
       this.socket === expectedSocket
       && this.state === 'registered'
       && this.pipes.get(pipe.pipeId) === pipe
       && !pipe.channel?.closed
-      && !signal?.aborted
     ) {
       const waitMs = this.waitMsForTurn(expectedSocket, pipe);
       if (waitMs !== null && waitMs <= 0) return true;
@@ -207,15 +214,12 @@ export class RelayDaemonRegistration {
         const lookAgainMs = waitMs ?? goneInMs;
         const timer = lookAgainMs === undefined ? null : setTimeout(() => pipe.wake?.(), lookAgainMs);
         unrefTimer(timer);
-        // Only one frame of a pipe waits at a time (`sendQueue`)
+        // Only `sendWaiting` waits here, once for each pipe
         pipe.wake = () => {
           pipe.wake = null;
           if (timer !== null) clearTimeout(timer);
-          signal?.removeEventListener('abort', onAbort);
           resolve();
         };
-        const onAbort = (): void => { pipe.wake?.(); };
-        signal?.addEventListener('abort', onAbort, { once: true });
       });
     }
     return false;
@@ -534,7 +538,8 @@ export class RelayDaemonRegistration {
         inflightControllers: new Map(),
         holds: new Map(),
         recvQueue: Promise.resolve(),
-        sendQueue: Promise.resolve(),
+        waiting: { small: [], pieces: [] },
+        isSending: false,
         largeQueue: Promise.resolve(),
         sending: new Map(),
         pendingRecvCount: 0,
@@ -972,8 +977,10 @@ export class RelayDaemonRegistration {
         }
       }
       const chunkBytes = pipe.pace.pieceBytes(tunnelFragmentRawChunkBytes(this.maxMessageBytes));
-      if (encoded.byteLength <= tunnelFragmentFrameBytes(chunkBytes)) {
-        await this.sendFrame(pipe, effectiveResp, encoded, sendSignal);
+      const mostInFrame = tunnelFragmentFrameBytes(chunkBytes);
+      if (encoded.byteLength <= mostInFrame) {
+        // A stream comes in pieces of its own, and several can come at once
+        await this.sendFrame(pipe, effectiveResp, encoded, sendSignal, encoded.byteLength > mostInFrame / 2);
         return;
       }
       const fragments = fragmentTunnelBytes(effectiveResp.id, encoded, chunkBytes);
@@ -981,7 +988,7 @@ export class RelayDaemonRegistration {
       const large = pipe.largeQueue.then(async () => {
         for (const [index, fragment] of fragments.entries()) {
           // Once the first fragment is out the others have to follow, or the client keeps waiting for them
-          if (!await this.sendFrame(pipe, fragment, undefined, index === 0 ? sendSignal : undefined)) return;
+          if (!await this.sendFrame(pipe, fragment, undefined, index === 0 ? sendSignal : undefined, true)) return;
         }
       });
       pipe.largeQueue = large.catch(() => {});
@@ -1000,39 +1007,62 @@ export class RelayDaemonRegistration {
     message: RelayTunnelMessage,
     encoded: Uint8Array | undefined,
     signal: AbortSignal | undefined,
+    isPiece = false,
   ): Promise<boolean> {
-    const task = pipe.sendQueue.then(() => this.sendFrameNow(pipe, message, encoded, signal));
-    pipe.sendQueue = task.then(() => {}, () => {});
-    return task;
+    if (signal?.aborted) return Promise.resolve(false);
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    const queue = isPiece ? pipe.waiting.pieces : pipe.waiting.small;
+    const cancel = (): void => {
+      const at = queue.indexOf(frame);
+      if (at === -1) return;
+      queue.splice(at, 1);
+      resolve(false);
+    };
+    const frame: WaitingFrame = {
+      message,
+      encoded,
+      settle: (isSent) => {
+        signal?.removeEventListener('abort', cancel);
+        resolve(isSent);
+      },
+    };
+    queue.push(frame);
+    signal?.addEventListener('abort', cancel, { once: true });
+    if (!pipe.isSending) void this.sendWaiting(pipe);
+    return promise;
   }
 
-  private async sendFrameNow(
-    pipe: DaemonPipeRuntime,
-    message: RelayTunnelMessage,
-    encoded: Uint8Array | undefined,
-    signal: AbortSignal | undefined,
-  ): Promise<boolean> {
-    const { socket } = this;
+  /** Sends what waits. Which frame it is, is only decided when the line has room for one. */
+  private async sendWaiting(pipe: DaemonPipeRuntime): Promise<void> {
+    const { small, pieces } = pipe.waiting;
+    pipe.isSending = true;
+    try {
+      while (small.length + pieces.length > 0) {
+        const { socket } = this;
+        const isOpen = socket !== null && await this.waitForTurn(socket, pipe);
+        const frame = small.shift() ?? pieces.shift();
+        frame?.settle(isOpen && await this.sendFrameNow(pipe, socket, frame));
+      }
+    } finally {
+      pipe.isSending = false;
+    }
+  }
+
+  private async sendFrameNow(pipe: DaemonPipeRuntime, socket: RelaySocket, { message, encoded }: WaitingFrame): Promise<boolean> {
     const { channel } = pipe;
-    const isGone = (): boolean =>
-      this.socket !== socket || pipe.channel !== channel || channel?.closed !== false || this.pipes.get(pipe.pipeId) !== pipe;
-    if (!socket || !channel || isGone()) return false;
-    if (!await this.waitForTurn(socket, pipe, signal) || isGone()) return false;
+    if (!channel) return false;
     this.touchPipeIdleTimer(pipe);
     const asks = pipe.pace.hasToAsk;
-    const plain = asks
-      ? encodeTunnelMessage({ ...message, readReports: true })
-      : encoded ?? encodeTunnelMessage(message);
-    const sealed = await channel.seal(plain);
-    if (isGone()) return false;
-    pipe.pace.sent(sealed.byteLength, asks);
     try {
+      const sealed = await channel.seal(asks ? encodeTunnelMessage({ ...message, readReports: true }) : encoded ?? encodeTunnelMessage(message));
+      if (this.socket !== socket || channel.closed || this.pipes.get(pipe.pipeId) !== pipe) return false;
+      pipe.pace.sent(sealed.byteLength, asks);
       socket.sendBinary(encodeDaemonPipeFrame(pipe.pipeId, sealed));
-    } catch (err) {
+      return true;
+    } catch {
       this.closePipeInstance(pipe, 'send-failed');
-      throw err;
+      return false;
     }
-    return true;
   }
 
   closePipe(pipeId: string, reason = 'closed'): void {

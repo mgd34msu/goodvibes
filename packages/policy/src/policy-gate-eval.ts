@@ -634,7 +634,9 @@ export interface LongCheckAnswer {
 
 function valueFor({ isOnAnotherMachine, knownFolders }: WithValues, name: string): string | undefined {
   if (name === 'HOME' || isOnAnotherMachine) return name === 'HOME' ? homeFolder() : undefined;
-  return knownFolders && /^(?:TMPDIR|TEMP|TMP)$/.test(name) ? knownFolders()?.[name] : process.env[name];
+  if (knownFolders && /^(?:TMPDIR|TEMP|TMP)$/.test(name)) return knownFolders()?.[name];
+  // `toString` is there in every object, and no variable.
+  return Object.hasOwn(process.env, name) ? process.env[name] : undefined;
 }
 
 function scriptFor({ readsScripts }: WithValues, path: string): Buffer | undefined {

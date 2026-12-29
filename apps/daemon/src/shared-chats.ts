@@ -484,6 +484,8 @@ export class SharedChats implements ChatSharer {
           ? `[GoodVibes] ${name} was at work on the reply before it went back to an earlier version, and does not go on with it. Write your message again.`
           : replies.some((reply) => reply.goesOn) ? goesOn : isOver;
         const sent = await channelManager.send(channelId, text, { skipDlq: true }).catch(() => undefined);
+        // GoodVibes has ended, and tells the rest after the next start.
+        if (this.port.sink.isClosed()) return;
         // Without a connection of its own, this machine can't tell whether the other one is gone.
         if (!sent?.delivered && sent?.triedAt === undefined) this.keepTold(nodeId, ids, false);
         else for (const other of machines.othersWith(place)) if (machines.canReach(other)) machines.tellMachine(other, TOLD_KIND, [...ids]);

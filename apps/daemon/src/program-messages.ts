@@ -164,7 +164,8 @@ function a2aPart(value: unknown): Part {
   const source = textIn(file, 'bytes', 'uri', 'raw', 'url');
   if (source === undefined) {
     const kind = textIn(part, 'kind', 'type') ?? '';
-    return file !== part || kind === 'file' ? hasNothing('file') : notTaken(kind);
+    const isFilePart = file !== part || kind === 'file' || ['raw', 'url', 'filename'].some((name) => name in part);
+    return isFilePart ? hasNothing('file') : notTaken(kind);
   }
   const mimeType = textIn(file, 'mimeType', 'mediaType');
   return { kind: 'file', source, name: textIn(file, 'name', 'filename'), mimeType };

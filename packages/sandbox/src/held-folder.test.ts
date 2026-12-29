@@ -13,7 +13,7 @@ const runnerIn = (dir: string) => (...argv: string[]): string => {
 };
 
 test('a new file is open to the same people as one that any other program makes there', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'gv-held-'));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'gv-held-')));
   const run = runnerIn(dir);
   const umask = process.umask();
   const folder = openFolder(dir);
@@ -81,7 +81,7 @@ test('a folder that is deeper than any path is long goes whole, and nothing goes
 });
 
 test('a file that takes the place of another one is open to the same people and keeps its attributes', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'gv-held-'));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'gv-held-')));
   const run = runnerIn(dir);
   try {
     writeFileSync(join(dir, 'a.txt'), 'before');

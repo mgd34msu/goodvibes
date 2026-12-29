@@ -311,7 +311,7 @@ describe('pty', () => {
     });
     const numberOf = (name: string): Promise<number> => new Promise((resolve) => {
       look = () => {
-        const found = new RegExp(`${name}=(\\d+);`).exec(text);
+        const found = new RegExp(`${name}=(\\d+) ;`).exec(text);
         if (found) resolve(Number(found[1]));
       };
       look();
@@ -319,10 +319,11 @@ describe('pty', () => {
     const started: number[] = [];
     try {
       const { ptyId } = manager.create({ cwd, shell: '/bin/bash' });
+      // The Bash of macOS takes a "!" for an earlier command, unless a space comes after it.
       manager.write(ptyId, [
-        `nohup sh -c 'echo kept=$$";" >&3; exec sleep 600' 3>&1 >/dev/null 2>&1 &`,
-        'sleep 600 & disown; echo disowned=$!";"',
-        `sh -c 'trap "echo > ended; exit" HUP; echo front=$$";"; sleep 600'`,
+        `nohup sh -c 'echo kept=$$ ";" >&3; exec sleep 600' 3>&1 >/dev/null 2>&1 &`,
+        'sleep 600 & disown; echo disowned=$! ";"',
+        `sh -c 'trap "echo > ended; exit" HUP; echo front=$$ ";"; sleep 600'`,
         '',
       ].join('\n'));
       const [kept, disowned, front] = [await numberOf('kept'), await numberOf('disowned'), await numberOf('front')];

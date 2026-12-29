@@ -37,10 +37,10 @@ test('what a plugin writes to its home folder is there the next time, goes only 
       'sh',
       ['-c', command],
     );
-  const made = await run('one', 'mkdir -p ~/.local/share/one && echo -n state > ~/.local/share/one/db && echo -n out > ~/project/out');
+  const made = await run('one', 'mkdir -p ~/.local/share/one && printf state > ~/.local/share/one/db && printf out > ~/project/out');
   expect([made.exitCode, made.stderr]).toEqual([0, '']);
   expect(readFileSync(join(home, 'project', 'out'), 'utf8')).toBe('out');
-  await run('two', 'echo -n other > ~/state');
+  await run('two', 'printf other > ~/state');
 
   expect((await run('one', 'cat ~/.local/share/one/db')).stdout).toBe('state');
   for (const path of ['notes.txt', 'new.txt', '.goodvibes/v4/plugin-homes/plugin-two/state', '.goodvibes/v4/x']) {

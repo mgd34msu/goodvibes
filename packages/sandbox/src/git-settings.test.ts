@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GitSettingsCopy } from './git-settings.ts';
@@ -14,7 +14,7 @@ const BRANCH = (name: string): string => `[branch "${name}"]\n\tremote = origin\
 // Git stops at settings that are cut off somewhere, and at a lock that nobody takes away any more. So that would close the
 // repository to the person until they repair it by hand.
 test('Settings that were half written when GoodVibes was killed are whole after its next start, and nobody is locked out of them', () => {
-  const home = mkdtempSync(join(tmpdir(), 'git-settings-'));
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'git-settings-')));
   const root = listStandInRoots(home)[0] ?? '';
   mkdirSync(root, { recursive: true });
   const many = Array.from({ length: 300 }, (_, i) => BRANCH(`feature-${i}`)).join('');
@@ -56,7 +56,7 @@ test('Settings that were half written when GoodVibes was killed are whole after 
 // With Landlock, a program is told the length of the real file, and some read no more than that. Such a program writes the settings
 // anew from what it has read, so what is cut off there would be lost for the person.
 test('Nothing that a person sets is lost while a program with the lock of the settings reads and writes them', () => {
-  const top = mkdtempSync(join(tmpdir(), 'git-settings-'));
+  const top = realpathSync(mkdtempSync(join(tmpdir(), 'git-settings-')));
   for (const [i, { args, now }] of [
     { args: ['mine.other', 'yes'], now: '[mine]\n\tvalue = kept\n\tother = yes\n' },
     { args: ['--unset', 'mine.value'], now: '' },

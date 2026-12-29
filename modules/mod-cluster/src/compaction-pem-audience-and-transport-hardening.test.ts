@@ -818,10 +818,11 @@ describe('Cluster authority compaction, PEM binding, audience ordering & transpo
       void closedPromise.then(() => {
         closed = true;
       });
-      for (let i = 0; i < 200 && !closed; i += 1) {
+      // How much the system takes in before that differs from one to the next.
+      while (!closed) {
         const sock = serverHolder.sock;
         if (!sock || sock.destroyed) break;
-        sock.write(batch);
+        if (!sock.write(batch)) await Promise.race([new Promise<void>((resolve) => sock.once('drain', () => resolve())), closedPromise]);
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
       await closedPromise;

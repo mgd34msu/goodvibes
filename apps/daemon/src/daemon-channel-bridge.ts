@@ -796,7 +796,11 @@ export function createDaemonChannelBridge(deps: {
     project: ProjectRecord,
     runCtx: ScheduleRunContext | undefined,
   ): Promise<boolean> => {
-    const run = await getClusterBridges()?.startOnLeader({ project, title: `Schedule: ${sched.name}`, prompt: sched.prompt, signal: runCtx?.signal });
+    const isOver = AbortSignal.any([daemonShutdownAbort.signal, ...(runCtx ? [runCtx.signal] : [])]);
+    const run = await getClusterBridges()?.startOnLeader({ project, title: `Schedule: ${sched.name}`, prompt: sched.prompt, signal: isOver }).catch((err: unknown) => {
+      if (isOver.aborted) return null;
+      throw err;
+    });
     if (!run) return false;
     runCtx?.hasBegun();
     markTriggerOrigin(run.sessionId);

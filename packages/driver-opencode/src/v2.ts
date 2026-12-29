@@ -55,7 +55,7 @@ import { leftBy, OpenCodeLeftCalls } from './left-calls.ts';
 import { positionOf } from './message-pages.ts';
 import { cutReplyError, readAnswer, silentError } from './missed.ts';
 import type { OpenCodeChoices } from './model-options.ts';
-import { isCopyNotice, isMarked, markOf, typedMessage, writtenInV2 } from './own-messages.ts';
+import { isMarked, markOf, typedMessage, writtenInV2 } from './own-messages.ts';
 import { pointsInCopy } from './rewound-copy.ts';
 import {
   addOpenCodeStepUsage,
@@ -103,8 +103,11 @@ const MAX_DETAIL_CHARS = 200;
 const MAX_ENDED = 32;
 /** What GoodVibes tells OpenCode about the session, beside the instructions OpenCode has of its own. */
 const INSTRUCTIONS_NAME = 'goodvibes';
-/** The messages of a conversation in which the user has written nothing. */
-const NEVER_THE_USERS = new Set(['assistant', 'idle', 'system', 'compaction', 'agent-selected', 'model-switched', 'location-switched']);
+/**
+ * The messages of a conversation in which the user has written nothing. With a synthetic one OpenCode tells the model
+ * something, such as the end of a command, also while GoodVibes is away.
+ */
+const NEVER_THE_USERS = new Set(['assistant', 'idle', 'system', 'synthetic', 'compaction', 'agent-selected', 'model-switched', 'location-switched']);
 
 const record = (value: unknown): Fields =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Fields) : {};
@@ -1000,7 +1003,7 @@ class OpenCodeV2Conversation implements DriverSession {
   private async isTakenOut(messageId: string, written: ReadonlySet<string>): Promise<boolean> {
     const { serverExited } = this.input;
     const going = await readV2MessagesFrom(this.server, this.ownId, messageId, serverExited);
-    const isKnown = (message: Fields): boolean => NEVER_THE_USERS.has(String(message['type'])) || isCopyNotice(message)
+    const isKnown = (message: Fields): boolean => NEVER_THE_USERS.has(String(message['type']))
       || isMarked(message, this.sessionId) || written.has(String(message['id']));
     if (going.length === 0 || !going.every(isKnown)) return false;
     const refused = 'OpenCode did not go back';

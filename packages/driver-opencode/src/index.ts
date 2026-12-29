@@ -2352,7 +2352,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         if (!first || index === 0) return false;
         const written = new Set(rewindPoints.slice(index).flatMap(({ writtenIds }) => writtenIds ?? []));
         const isKnown = ({ info, parts }: OpenCodeMessage): boolean => written.has(String(info['id']))
-          || parts.some((part) => isMarked(part, sessionOpts.sessionId) || isOfCompaction(part));
+          || parts.some((part) => isMarked(part, sessionOpts.sessionId) || isOfCompaction(part) || isHelperReport(part));
         try {
           const earlier = await takeBack(server, { remoteSessionId, messageId: first.nativeId, permission: rules(), isKnown });
           if (!earlier) return false;

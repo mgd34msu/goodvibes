@@ -730,6 +730,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
     } else if (env.event.type === 'queue.enqueued') {
       writeInline(renderQueuedTray(activeClient.getState().queuedBySession[state.activeSessionId] ?? [], theme));
+      // The reply waits for an answer then, and that may be half typed.
+      if (openCards().length > 0) repaintPromptFn?.();
     } else if (env.event.type === 'turn.usage') {
       if (!parsed.quiet) {
         const u = env.event.usage;

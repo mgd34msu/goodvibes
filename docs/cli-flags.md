@@ -40,7 +40,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes sessions [list\|show <id>\|export <id> [markdown\|json]\|resume <id>] [--json]` | Inspect, export (without your home folder, user name and profile), or resume persisted WAL SQLite sessions |
 | `goodvibes sessions import [<program> [<id>...]] [--all] [--json]` | List the conversations Claude Code, Codex, OpenCode, Muse and ACP agents have in this folder, or with `--all` in all folders, newest first; with a program and ids from the list, import those |
 | `goodvibes ps\|fleet [list\|inspect <id>\|stop <id>\|clean\|wait <id>]` | List the agents at work, with `--all` also those that have ended and the background services, and inspect, stop or wait for one (`-w`/`--wide`, `--flat`, `--sort status\|label\|kind`, `-q`, `--all`, `--timeout`) |
-| `goodvibes mcp [list\|serve\|import\|reconnect <id>\|remove <id>\|repin <server>\|oauth <server>]` | Manage external MCP servers, SHA-256 tool schema pins, OAuth 2.1 login, or run GoodVibes as an MCP stdio server. `oauth` takes `--client-id <ID>` and `--client-secret` for a sign-in service that doesn't let apps register by themselves |
+| `goodvibes mcp [list\|serve\|import\|reconnect <id>\|remove <id>\|repin <server>\|oauth <server>]` | Manage external MCP servers, SHA-256 tool schema pins, OAuth 2.1 login, or run GoodVibes as an MCP stdio server. `oauth` takes `--client-id <ID>` and `--client-secret` for a sign-in service that doesn't let apps register by themselves, and `--allow-http` or `--allow-private-host` for a server on this computer or in your own network. `oauth complete <state> <code>` finishes a sign-in whose browser can't get back to GoodVibes; the address the browser ended on works in place of both |
 | `goodvibes mcp <add\|change> <id> [options] <url \| command...>` | Add an MCP server or change one: `--key[=<key>]` with `--header <name>`, `--no-key`, `--secret <NAME[=value]>`, `--env <NAME=value>`, `--unset <NAME>`, `--stdin`, `--sse`, `--all-projects`, `--this-project`. Options stand before the command of a local program; a key or secret without its value is asked for |
 | `goodvibes plugin\|plugins <status\|reload\|panel\|run\|unload\|bundles\|init\|build\|validate\|sign\|verify\|trust>` | Manage live plugins, panels, SHA-256 pinned capability bundles, Ed25519 signing/verification, and trust tiers (`untrusted\|limited\|trusted`) |
 | `goodvibes modules` | List or toggle the 37 opt-in modules |
@@ -124,7 +124,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 ```sh
 goodvibes plugin status [--json]
 goodvibes plugin reload [<id>] [--json]
-goodvibes plugin unload <id> [--json]
+goodvibes plugin unload <id> | --all [--json]
 goodvibes plugin run <command> [words...] [--json]
 goodvibes plugin panel [<panelId> [actionId]] [--width <n>] [--height <n>] [--json]
 goodvibes plugin bundles browse <index-url-or-file>

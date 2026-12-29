@@ -347,7 +347,7 @@ interface Places {
 }
 
 /** What the caller wants shown, and what the settings, the hooks and the fetching of contents need. */
-function placesOf({ env, extraRoBinds = [], extraRwBinds = [], hookRun, objects = [] }: GitExecOptions, settings: GitSettings, { contents }: GitFilterPlan, keeper: Keeper): Places {
+function placesOf({ env, extraRoBinds = [], extraRwBinds = [], hookRun, objects = [] }: GitExecOptions, settings: GitSettings, { contents, flagsFolder }: GitFilterPlan, keeper: Keeper): Places {
   const index = env?.['GIT_INDEX_FILE'];
   const reads = realPathsThere([...extraRoBinds, ...objects]);
   const writes = realPathsThere([...extraRwBinds, index === undefined ? undefined : dirname(index)]);
@@ -357,6 +357,7 @@ function placesOf({ env, extraRoBinds = [], extraRwBinds = [], hookRun, objects 
     writes: writes.filter((path) => !isOwnPlace(path)),
     ownReads: [
       ...settings.folders, ...reads.filter(isOwnPlace), ...(hookRun && keeper !== 'policy' ? [hookRun.asking.folder] : []), ...(contents ? [contents.programs] : []),
+      ...(flagsFolder === undefined ? [] : [flagsFolder]),
     ],
     ownWrites: outermost([...writes.filter(isOwnPlace), ...(hookRun ? [...hooks, hookRun.indexFolder] : [])]),
   };

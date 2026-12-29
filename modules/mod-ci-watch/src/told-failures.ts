@@ -26,7 +26,7 @@ const MAX_EARLIER_RUNS = 20;
 /** Whether a check comes from a later try of a run than the one that is known to have failed. */
 function isLaterTry({ attempt, job }: RunOfCheck, commit: string | undefined, known: FailedRun, wasFailing: boolean): boolean {
   const before = job && known.jobs?.[job.name];
-  const isLaterJob = before !== undefined && job.id > before;
+  const isLaterJob = job !== undefined && before !== undefined && job.id > before;
   if (attempt !== undefined) {
     if (known.attempt === undefined) return false;
     if (typeof attempt === 'number' && typeof known.attempt === 'number') return attempt > known.attempt;

@@ -74,7 +74,7 @@ function needsContextUpgrade(error: unknown): boolean {
 
 /** The last word on a chain no target answered: what happened to the last attempt, and what to do. */
 function unavailableMessage(reason: JudgmentFailureReason | undefined, status: number | undefined, timeoutMs: number, targets: number): string {
-  const elsewhere = reason === 'endpoint-status' ? sendsElsewhere(status) : undefined;
+  const elsewhere = reason === 'endpoint-moved' ? sendsElsewhere(status) : undefined;
   const what = elsewhere ?? (reason === 'endpoint-status' && status !== undefined ? `answered HTTP ${status}`
     : reason === 'endpoint-timeout' ? `did not answer within ${timeoutMs} ms`
     : reason === 'unreachable' ? 'could not be reached'
@@ -492,10 +492,7 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
               const isTargetHttpRedirect =
                 cause instanceof JudgmentError
                 && last.kind === 'rejected'
-                && last.reason === 'endpoint-status'
-                && last.status !== undefined
-                && last.status >= 300
-                && last.status < 400;
+                && last.reason === 'endpoint-moved';
               if (
                 last.kind === 'internal'
                 || last.kind === 'aborted'

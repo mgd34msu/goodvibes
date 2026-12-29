@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { firstChars } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { openInPlace } from '@goodvibes/sandbox';
+import { placeBehindLinks } from '../behind-links.ts';
 import { contentAt } from '../file-content.ts';
 import { readableFileText } from '../file-text.ts';
 import { IGNORE_LISTS } from '../ignored-files.ts';
@@ -618,7 +619,9 @@ export class CodeIndexReindexScheduler {
 
   notifyToolWrite(toolInput: unknown): void {
     if (!this.store.isKeepCurrent()) return;
-    const paths = extractReindexPaths(toolInput);
+    const { workspaceRoot } = this.store;
+    // The index has a file only under its own path, which one that goes through a link stands for.
+    const paths = extractReindexPaths(toolInput).map((path) => placeBehindLinks({ workspaceRoot }, path) ?? path);
     for (const p of paths) {
       if (this.paused) {
         this.missedEdits.add(p);

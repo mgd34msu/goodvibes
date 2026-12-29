@@ -69,7 +69,8 @@ export const typedIn = (id: string, parts: readonly Fields[], sessionId: string)
  * something else comes.
  */
 export class TypedMessages {
-  private current: { readonly id: string; readonly parts: Map<unknown, Fields> } | undefined;
+  /** The parts of the messages that were told of last, by the ids of the messages. */
+  private readonly begun = new Map<string, Map<unknown, Fields>>();
   /** Those of which nothing says yet that GoodVibes did not send them: an old OpenCode does not keep the marks. */
   private unsure: DriverTypedMessage[] = [];
   private keepsMarks = false;
@@ -80,15 +81,12 @@ export class TypedMessages {
   constructor(private readonly sessionId: string) {}
 
   begin(id: string): void {
-    this.current = { id, parts: new Map() };
+    this.begun.set(id, new Map());
   }
 
-  isAbout(messageId: string | undefined): boolean {
-    return this.current !== undefined && this.current.id === messageId;
-  }
-
-  addPart(part: Fields): void {
-    this.current?.parts.set(part['id'], part);
+  /** The part of a message that is shown already is left out. */
+  addPart(messageId: string, part: Fields): void {
+    this.begun.get(messageId)?.set(part['id'], part);
   }
 
   noteCompaction(): void {
@@ -97,16 +95,17 @@ export class TypedMessages {
 
   /** The messages that are known now. `isSure` when GoodVibes has sent none; `isOwn` tells the one it sent without a mark. */
   take(isSure: boolean, isOwn: (id: string) => boolean): ReadonlyArray<{ readonly message: DriverTypedMessage; readonly isAgain: boolean }> {
-    const { current } = this;
-    if (!current && this.unsure.length === 0) return [];
-    this.current = undefined;
-    if (current && !isOwn(current.id)) {
-      const parts = [...current.parts.values()];
-      const message = typedIn(current.id, parts, this.sessionId);
+    for (const [id, told] of this.begun) {
+      // Something else can come between a message and its first part.
+      if (told.size === 0) continue;
+      this.begun.delete(id);
+      if (isOwn(id)) continue;
+      const parts = [...told.values()];
+      const message = typedIn(id, parts, this.sessionId);
       if (message) this.unsure.push(message);
       else this.keepsMarks ||= parts.some((part) => isMarked(part, this.sessionId));
     }
-    if (!isSure && !this.keepsMarks) return [];
+    if (this.unsure.length === 0 || (!isSure && !this.keepsMarks)) return [];
     return this.unsure.splice(0).map((message) => {
       const isAgain = this.hasMadeRoom && this.newest?.text === message.text && this.newest.files.length === message.files.length;
       this.newest = message;
@@ -115,11 +114,13 @@ export class TypedMessages {
     });
   }
 
-  /** The reply is over: what is unsure still stays so. */
-  forget(): void {
-    this.current = undefined;
+  /** The reply is over: what is unsure still stays so. Gives the messages of which only the beginning came. */
+  forget(): readonly string[] {
+    const withoutParts = [...this.begun.keys()];
+    this.begun.clear();
     this.unsure = [];
     this.newest = undefined;
     this.hasMadeRoom = false;
+    return withoutParts;
   }
 }

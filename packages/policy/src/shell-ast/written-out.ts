@@ -202,10 +202,16 @@ function writtenWord(word: string, i: number): string {
 
 const SHELLS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh', 'mksh', 'ash', 'yash', 'fish']);
 const REMOTE_SHELLS = new Set(['ssh', 'slogin', 'autossh']);
+/** The same as those in `IN_FRONT`, but the plain reading of a command doesn't know them and says nothing of what they start. */
+const IN_FRONT_UNSEEN = new Set([
+  'arch', 'bundle', 'catchsegv', 'dbus-run-session', 'direnv', 'fakeroot', 'faketime', 'hyperfine', 'mise', 'perf', 'pipenv', 'poetry', 'proxychains', 'proxychains4',
+  'rlwrap', 'systemd-inhibit', 'torsocks', 'toybox', 'tsocks', 'uv', 'uwsm-app', 'valgrind', 'xvfb-run',
+]);
 /** They start a program with what they found around them. */
 const IN_FRONT = new Set([
+  ...IN_FRONT_UNSEEN,
   'sudo', 'doas', 'env', 'nice', 'ionice', 'timeout', 'time', 'stdbuf', 'chrt', 'taskset', 'strace', 'ltrace', 'unbuffer', 'script', 'flock', 'watch', 'parallel',
-  'busybox', 'toybox', 'systemd-run', 'caffeinate', 'runuser', 'su', 'firejail', 'bwrap', 'proot', 'unshare', 'setpriv', 'find', 'fd',
+  'busybox', 'systemd-run', 'caffeinate', 'runuser', 'su', 'firejail', 'bwrap', 'proot', 'unshare', 'setpriv', 'find', 'fd',
 ]);
 /** They start a program elsewhere, with other folders and variables. */
 const ELSEWHERE = new Set(['docker', 'podman', 'nerdctl', 'kubectl', 'oc', 'lxc', 'incus', 'chroot', 'arch-chroot', 'nsenter', 'machinectl', 'distrobox', 'toolbox', 'docker-compose', 'adb']);
@@ -2337,7 +2343,11 @@ class Reader {
       if (ELSEWHERE.has(base)) return this.elsewhere(world, (inside) => this.run(args.slice(at), inside, false));
       return this.child(world, world.copy(), (inside) => {
         for (const arg of args.slice(0, at)) this.setWritten(inside, asText(this.texts, arg), true);
-        return this.run(args.slice(at), inside, false);
+        const isUnseen = IN_FRONT_UNSEEN.has(base);
+        if (isUnseen) this.inValue += 1;
+        const after = this.run(args.slice(at), inside, false);
+        if (isUnseen) this.inValue -= 1;
+        return after;
       });
     }
     if (printsNothing(name, args)) return world;

@@ -534,8 +534,15 @@ const USES = `case $gv_name in
         for gv_arg do
           gv_own=$((gv_own - 1))
           case $gv_own:$gv_of$gv_arg in
-            -*:--onto | -*:-s | -*:--strategy | -*:-X | -*:--strategy-option | -*:-C | -*:--whitespace | -*:--empty | -*:--trailer | -*:-[fimnqv][sX]) gv_of='- ' ;;
-            -*:-*) gv_of= ;;
+            -*:'- '*) gv_of= ;;
+            -*:--onto | -*:--strategy | -*:--strategy-option | -*:--whitespace | -*:--empty | -*:--trailer) gv_of='- ' ;;
+            -*:-*)
+              # Letters can be joined. What is left here begins with the first one that can take something.
+              case \${gv_arg#"\${gv_arg%%[!fikmnqv-]*}"} in
+                [sXC]) gv_of='- ' ;;
+                x*) ${AS_CALLED} ;;
+              esac
+              ;;
             -*) ${AS_CALLED} ;;
           esac
         done

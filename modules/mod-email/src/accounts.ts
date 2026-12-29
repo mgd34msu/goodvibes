@@ -61,6 +61,8 @@ const SIGN_IN_AT = { 'gmail-oauth': 'Google', 'msgraph-oauth': 'Microsoft' } as 
 /** A mailbox is not signed in any more, and only the person can change that. The message says how. */
 export class SignInOverError extends Error {}
 
+const changedMeanwhile = (): Error => new Error('This mailbox was removed or connected again in the meantime.');
+
 const SAFE_TENANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 function assertSafeTenantId(raw: string): string {
@@ -398,7 +400,7 @@ export class EmailAccountRegistry {
     for (const [key, entry] of this.inflightRefresh.entries()) {
       if (key.startsWith(prefix)) {
         this.inflightRefresh.delete(key);
-        try { entry.controller.abort(new Error(`Account "${accountId}" was removed or rotated during OAuth token refresh`)); } catch { /* ignore */ }
+        try { entry.controller.abort(changedMeanwhile()); } catch { /* ignore */ }
       }
     }
   }
@@ -591,11 +593,7 @@ export class EmailAccountRegistry {
   private assertAccountProvider(accountId: string, expectedProvider: EmailAccountProvider): EmailAccountRecord {
     const account = this.getAccount(accountId);
     if (!account) throw new Error('This mailbox is not connected.');
-    if (account.provider !== expectedProvider) {
-      throw new Error(
-        `Email account "${accountId}" has provider "${account.provider}", expected "${expectedProvider}"`,
-      );
-    }
+    if (account.provider !== expectedProvider) throw changedMeanwhile();
     return account;
   }
 
@@ -739,9 +737,7 @@ export class EmailAccountRegistry {
       throw new Error(`Email account "${accountId}" is not an OAuth account (provider="${provider}")`);
     }
     const { credentials: creds, unresolvedFields } = await this.readCredentialsStrictAsync(accountId);
-    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
-      throw new Error(`Account "${accountId}" was removed or rotated while reading OAuth credentials`);
-    }
+    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) throw changedMeanwhile();
     if (!creds) throw new SignInOverError('No sign-in is stored for this mailbox. Sign in again with a refresh token and its client ID: they keep it signed in.');
     return { provider, account, creds, unresolvedFields };
   }
@@ -817,13 +813,9 @@ export class EmailAccountRegistry {
     const expiresInSec = Number.isFinite(rawExpiresIn)
       ? Math.min(86_400 * 365, Math.max(60, rawExpiresIn))
       : 3600;
-    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
-      throw new Error(`Account "${accountId}" was removed or rotated during OAuth token refresh`);
-    }
+    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) throw changedMeanwhile();
     const rawCreds = await this.readRawCredentialsAsync(accountId);
-    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
-      throw new Error(`Account "${accountId}" was removed or rotated during OAuth token refresh`);
-    }
+    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) throw changedMeanwhile();
     const preserveRef = (rawVal: string | undefined, resolvedVal: string | undefined): string | undefined =>
       rawVal && EmailAccountRegistry.isUnresolvedSecretRef(rawVal) ? rawVal : resolvedVal;
     const nextUsername = preserveRef(rawCreds?.username, creds.username);

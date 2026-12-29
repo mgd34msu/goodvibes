@@ -1511,9 +1511,19 @@ export class CalendarAccountRegistry {
   /** Persist a subscription's ETag and last-sync timestamp after import completes, and the address it has now with `movedTo`. */
   commitSubscriptionSync(subscriptionId: string, etag?: string, movedTo?: string): void {
     this.assertNotDisposed();
-    const isFollowed = this.db.query('UPDATE mod_calendar_subscriptions SET etag = ?, last_synced_at = ? WHERE id = ?')
-      .run(etag ?? null, Date.now(), subscriptionId).changes > 0;
-    if (movedTo === undefined || !isFollowed) return;
+    this.db.query('UPDATE mod_calendar_subscriptions SET etag = ?, last_synced_at = ? WHERE id = ?').run(etag ?? null, Date.now(), subscriptionId);
+    this.keepNewAddress(subscriptionId, movedTo);
+  }
+
+  /** The same for a feed that came only in part. Without its ETag it is read again, and it counts as synced when it last was whole. */
+  commitPartOfFeed(subscriptionId: string, movedTo?: string): void {
+    this.assertNotDisposed();
+    this.db.query('UPDATE mod_calendar_subscriptions SET etag = NULL WHERE id = ?').run(subscriptionId);
+    this.keepNewAddress(subscriptionId, movedTo);
+  }
+
+  private keepNewAddress(subscriptionId: string, movedTo: string | undefined): void {
+    if (movedTo === undefined || !this.hasSubscription(subscriptionId)) return;
     this.secretStore?.set(`calendar.subscription.${subscriptionId}`, movedTo);
     this.db.query('UPDATE mod_calendar_subscriptions SET masked_url = ? WHERE id = ?').run(maskSubscriptionUrl(movedTo), subscriptionId);
   }

@@ -2361,14 +2361,15 @@ export class CalendarStore {
         subscriptionId,
       });
       const slice = this.storing(subscriptionId);
-      if (survey.whole) {
-        const removed = await this.removeGone(
-          { calendarId: res.calendarId, subscriptionId }, (row) => storedIds.has(row.id) || isUnreadEvent(row, survey.uids), slice,
-        );
-        if (removed > 0) this.accounts.readSharedFeedsAgain(subscriptionId);
+      if (!survey.whole) {
+        await slice(() => this.accounts.commitPartOfFeed(subscriptionId, res.movedTo));
+        throw new CalendarSyncError('other', 'What the server of this feed gives is not a whole calendar, so some of its events can be missing.');
       }
-      // Without its etag, a feed that broke off is read again at the next sync.
-      await slice(() => this.accounts.commitSubscriptionSync(subscriptionId, survey.whole ? res.etag : undefined, res.movedTo));
+      const removed = await this.removeGone(
+        { calendarId: res.calendarId, subscriptionId }, (row) => storedIds.has(row.id) || isUnreadEvent(row, survey.uids), slice,
+      );
+      if (removed > 0) this.accounts.readSharedFeedsAgain(subscriptionId);
+      await slice(() => this.accounts.commitSubscriptionSync(subscriptionId, res.etag, res.movedTo));
       return { notModified: false, imported };
     });
   }

@@ -80,7 +80,7 @@ export interface IcsSurvey {
   readonly uids: ReadonlySet<string>;
   /** The lines of its time zones, each zone once, and the one that names the zone of the calendar. */
   readonly zoneLines: readonly string[];
-  /** Whether it is there from its first line to its last. */
+  /** Whether the last calendar in it has its end. Some servers put a line of their own behind it. */
   readonly whole: boolean;
 }
 
@@ -90,16 +90,19 @@ export async function surveyIcs(pieces: readonly string[]): Promise<IcsSurvey> {
   const zones = new Set<string>();
   let zone: string[] | undefined;
   let isBegun = false;
+  let isOpen = false;
   let events = 0;
-  let first: string | undefined;
-  let last = '';
   await inSlices(() => {
     const next = lines.next();
     if (next.done) return false;
     const line = next.value.trim();
     if (!line) return true;
-    first ??= line;
-    last = line;
+    if (/^BEGIN:VCALENDAR\b/i.test(line)) {
+      isBegun = true;
+      isOpen = true;
+    } else if (/^END:VCALENDAR\b/i.test(line)) {
+      isOpen = false;
+    }
     if (/^BEGIN:VTIMEZONE$/i.test(line)) zone = [];
     if (zone) {
       zone.push(line);
@@ -112,8 +115,6 @@ export async function surveyIcs(pieces: readonly string[]): Promise<IcsSurvey> {
       }
     } else if (/^BEGIN:VEVENT$/i.test(line)) {
       events += 1;
-    } else if (/^BEGIN:VCALENDAR$/i.test(line)) {
-      isBegun = true;
     } else if (CALENDAR_ZONE_LINE_RE.test(line)) {
       zones.add(line);
     } else {
@@ -127,7 +128,7 @@ export async function surveyIcs(pieces: readonly string[]): Promise<IcsSurvey> {
     events,
     uids,
     zoneLines: [...zones].flatMap((text) => text.split('\n')),
-    whole: /^BEGIN:VCALENDAR$/i.test(first ?? '') && /^END:VCALENDAR$/i.test(last),
+    whole: isBegun && !isOpen,
   };
 }
 

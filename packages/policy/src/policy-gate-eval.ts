@@ -753,15 +753,16 @@ async function findForAny(key: string, about: ForAnyCheck): Promise<void> {
   openForAny.set(key, about);
   if (isUnderWay) return;
   for (const [each, next] of openForAny) {
-    const thread = new OwnThread(undefined, true);
+    let thread: OwnThread | undefined;
     try {
+      thread = new OwnThread(undefined, true);
       const found = await thread.ask('forAny', next);
       if (found) readingsForAny.set(each, found.forAny);
       keepVerdict(found?.verdict);
     } catch {
       // Then it is read each time with the arguments that it gets, which is no less right.
     } finally {
-      thread.end();
+      thread?.end();
       openForAny.delete(each);
     }
   }

@@ -99,14 +99,28 @@ interface Report {
   readonly given: string;
   readonly worktree: string;
   readonly isDone: boolean;
-  /** Whether it could not write the settings. */
-  readonly isRefused: boolean;
+  /** What it has said about why it could not do something. */
+  readonly errors: readonly string[];
   /** Whether the `git` before it has given it a copy of the settings that it can write. */
   readonly isServed: boolean;
   /** The command that this `git` has started without one, or that has started this Git. */
   readonly calledAs: string | undefined;
   /** In seconds, like the times in Git's own history. */
   readonly began: number;
+}
+
+/** A report of a Git, and whether it could not write the settings. */
+interface Outcome extends Report {
+  readonly isRefused: boolean;
+}
+
+/**
+ * Whether one of these errors is about the settings of the repository. That goes by their path, as the words are those of the
+ * person's language, and a branch, a remote or a folder can be called "config" too. `real` is the Git folder of the repository.
+ */
+function isAboutSettings(errors: readonly string[], real?: string): boolean {
+  const paths = ['.git/config', ...(real === undefined ? [] : [join(real, 'config')])];
+  return errors.some((error) => paths.some((path) => error.split(path).slice(1).some((after) => !/^(?:[\w/-]|\.(?!(?:lock|worktree)\b)\w)/.test(after))));
 }
 
 /** A `git push`, whatever has called it. */
@@ -177,7 +191,7 @@ export function readReport(name: string, text: string): Report | undefined {
     given,
     worktree,
     isDone: /^exit elapsed:\S+ code:0$/m.test(rest),
-    isRefused: /^error .*config/m.test(rest),
+    errors: rest.match(/^error .*$/gm) ?? [],
     isServed: way.startsWith(`${BY_NAME}/`),
     calledAs: new RegExp(`^${BY_NAME_AS_IT_IS}/([^/]+)`).exec(way)?.[1],
     began: Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second)) / 1000 || 0,
@@ -300,7 +314,7 @@ interface Wish {
   readonly checkOut?: string | undefined;
 }
 
-function wishOf(report: Report, place: Place): Wish | undefined {
+function wishOf(report: Outcome, place: Place): Wish | undefined {
   const { command, args, isRefused } = report;
   switch (command) {
     case 'branch': {
@@ -421,7 +435,7 @@ function wishOf(report: Report, place: Place): Wish | undefined {
 }
 
 /** For a branch that was made: it follows the one it was made from, where Git would have set that. */
-function wishForNew(report: Report, place: Place, options: ReadonlyMap<string, string>, names: readonly string[], isNamed = true): Wish | undefined {
+function wishForNew(report: Outcome, place: Place, options: ReadonlyMap<string, string>, names: readonly string[], isNamed = true): Wish | undefined {
   if (!report.isDone && !report.isRefused) return undefined;
   for (const name of names) {
     const from = place.history(`refs/heads/${name}`, isNamed ? 0 : report.began)
@@ -874,6 +888,7 @@ export class GitReports {
         continue;
       }
       let report: Report | undefined;
+      let place: Place | undefined;
       try {
         openIfPossible(path, 0o600);
         const text = readFileAt(path).text.toString();
@@ -893,13 +908,16 @@ export class GitReports {
             ? `git ${report.calledAs} could not do all of its work in the repository of ${report.worktree}: in this sandbox, this Git can't make or delete files there.`
             : `Git can't change anything in the repository of ${report.worktree} when it is called by its full path. Call it as \`git\`.`);
         }
-        if (report && !report.isServed) this.save(report);
+        if (report && !report.isServed) {
+          place = this.placeOf(report.worktree);
+          if (place) this.save({ ...report, isRefused: isAboutSettings(report.errors, place.real) }, place);
+        }
       } catch (err) {
         // Another program is changing the settings now, or the command has closed a folder on the way to them.
         if ((codeOf(err) === 'EEXIST' || isRefused(err)) && !isLast) continue;
         if (codeOf(err) === 'EEXIST') this.notes.add('What a Git has set for a branch could not be saved: another program is changing the settings.');
         // The worktree it was in can be gone since.
-        else if (report?.isRefused && codeOf(err) !== 'ENOENT') this.notes.add(`What a Git has set for a branch could not be saved (${err instanceof Error ? err.message : String(err)}).`);
+        else if (report && codeOf(err) !== 'ENOENT' && isAboutSettings(report.errors, place?.real)) this.notes.add(`What a Git has set for a branch could not be saved (${err instanceof Error ? err.message : String(err)}).`);
       }
       if (report?.command === 'push') this.pushes.push(report);
       // Then all of it goes together.
@@ -936,9 +954,7 @@ export class GitReports {
     } else this.waiting.set(name, since);
   }
 
-  private save(report: Report): void {
-    const place = this.placeOf(report.worktree);
-    if (!place) return;
+  private save(report: Outcome, place: Place): void {
     place.repository?.giveBackRights();
     const wish = wishOf(report, place);
     place.repository?.checkIsOpen();

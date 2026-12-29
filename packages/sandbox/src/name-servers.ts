@@ -170,12 +170,25 @@ async function askServer(server: string, queries: readonly Uint8Array[], mostMs:
   const { promise, resolve, reject } = Promise.withResolvers<readonly string[]>();
   const open = new Set(queries);
   const answers: (readonly string[])[] = [];
+  let refusals = 0;
   const cannotHelp = (): void => reject(failed('EAI_AGAIN'));
+  const settle = (): void => {
+    if (answers.length + refusals < queries.length) return;
+    const found = answers.flat();
+    if (refusals === 0 || found.length > 0) resolve(found);
+    else cannotHelp();
+  };
+  /** Some name servers refuse every question about IPv6, and still know the other address. */
+  const refuse = (): void => {
+    refusals += 1;
+    askNext();
+    settle();
+  };
   const take = (query: Uint8Array, reply: Uint8Array): void => {
     const found = isAnswerTo(query, reply) ? addressesIn(query, reply) : undefined;
-    if (!found) return cannotHelp();
+    if (!found) return refuse();
     answers.push(found);
-    if (answers.length === queries.length) resolve(answers.flat());
+    settle();
   };
   const socket = await Bun.udpSocket({
     hostname: isIP(server) === 6 ? '::' : '0.0.0.0',
@@ -187,7 +200,7 @@ async function askServer(server: string, queries: readonly Uint8Array[], mostMs:
         if (!query) return;
         open.delete(query);
         const isCutOff = (reply[2]! & 2) !== 0;
-        if (isCutOff) askOverConnection(server, query, over).then((whole) => take(query, whole), cannotHelp);
+        if (isCutOff) askOverConnection(server, query, over).then((whole) => take(query, whole), refuse);
         else take(query, reply);
       },
       error: cannotHelp,

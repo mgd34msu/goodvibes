@@ -1518,19 +1518,20 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     description: 'List active built-in modules and available opt-in modules',
     inputSchema: z.object({}).optional(),
     handler: async () => {
-      const active = registry.listManifests().map((m) => ({ ...m, enabled: true, builtIn: !optInMap.has(m.id) }));
-      const optIn = [...optInMap.values()]
-        .filter((e) => !registry.has(e.manifest.id))
-        .map((e) => {
-          const bootError = failedBootModules.get(e.manifest.id);
-          return {
-            ...e.manifest,
-            enabled: false,
-            builtIn: false,
-            ...(bootError !== undefined ? { bootError } : {}),
-          };
-        });
-      return { modules: [...active, ...optIn] };
+      const active = new Map(registry.listManifests().map((manifest) => [manifest.id, manifest]));
+      const builtIn = [...active.values()].filter(({ id }) => !optInMap.has(id)).map((manifest) => ({ ...manifest, enabled: true, builtIn: true }));
+      // Each keeps its place when it is switched on or off. In a list that is open its row would otherwise jump, and the next press would hit another.
+      const optIn = [...optInMap.values()].map(({ manifest }) => {
+        const running = active.get(manifest.id);
+        const bootError = running ? undefined : failedBootModules.get(manifest.id);
+        return {
+          ...(running ?? manifest),
+          enabled: running !== undefined,
+          builtIn: false,
+          ...(bootError !== undefined ? { bootError } : {}),
+        };
+      });
+      return { modules: [...builtIn, ...optIn] };
     },
   });
 

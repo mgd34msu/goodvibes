@@ -393,7 +393,7 @@ export function pressOnPage<Page, Visit>(
     const { begunAt = 0 } = screen;
     screen.begunAt = undefined;
     if (row && Date.now() - (row.decides && row.id === id ? since : begunAt) < JUST_SHOWN_MS) {
-      screen.statusNotice = 'This has only just come up. Press Enter again to choose it.';
+      screen.statusNotice = 'This has only just come up. Choose it again.';
       screen.underSelection = { id, since: 0 };
     } else if (row?.decides) visit.doOnce(() => row.run?.(visit));
     else row?.run?.(visit);

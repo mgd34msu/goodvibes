@@ -47,6 +47,7 @@ export const SIGN_OUT = 'sign-out:';
 /** In the tab: its own connection, empty for one without a pairing. In the browser: the one used last, for new tabs. */
 const LAST_RELAY_KEY = 'gv_relay_env';
 const SIGNED_OUT_KEY = 'gv_relay_signed_out';
+const BY_LINK = ' link';
 
 /** One after the other: a pairing that is still being kept must not come after the sign-out that deletes it. */
 let work: Promise<unknown> = Promise.resolve();
@@ -160,15 +161,15 @@ export function forgetAllPairings(): void {
   rememberConnection(undefined);
 }
 
-/** The other tabs of this browser sign out too. */
-export function tellOtherTabs(): void {
-  safeSetLocalStorage(SIGNED_OUT_KEY, String(Date.now()));
+/** The other tabs of this browser sign out too. With `isByLink` it was a page that a link let in, with a cookie of its own. */
+export function tellOtherTabs(isByLink = false): void {
+  safeSetLocalStorage(SIGNED_OUT_KEY, `${Date.now()}${isByLink ? BY_LINK : ''}`);
 }
 
 /** Runs `signOut` when another tab of this browser signs out. */
-export function onSignOutInOtherTab(signOut: () => void): () => void {
+export function onSignOutInOtherTab(signOut: (isByLink: boolean) => void): () => void {
   const listen = (event: StorageEvent): void => {
-    if (event.key === SIGNED_OUT_KEY && event.newValue) signOut();
+    if (event.key === SIGNED_OUT_KEY && event.newValue) signOut(event.newValue.endsWith(BY_LINK));
   };
   window.addEventListener('storage', listen);
   return () => window.removeEventListener('storage', listen);

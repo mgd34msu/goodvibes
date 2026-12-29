@@ -148,7 +148,7 @@ At every stop the `never-run` list, OS sandboxing (unless you switch it off in t
 - **Multi-machine:** Attach over SSH (`goodvibes --ssh <target>`), manage multiple hosts concurrently (`MultiEnvironmentConnectionPool` / `/hosts`), or link daemons into a cryptographically authenticated Cluster Mesh.
 
 > [!NOTE]
-> **Antigravity (`agy`) driver:** Antigravity runs as Google's `agy` program, with its own sign-in under Providers. The automated tests use local stand-ins only and never start `agy`.
+> **Antigravity (`agy`) driver:** Antigravity runs as Google's `agy` program, with its own sign-in under Providers.
 
 ---
 

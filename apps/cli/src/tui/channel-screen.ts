@@ -507,7 +507,7 @@ function projectView({ label, projectId }: MessagingChannel, { search }: Channel
 
 function shownView(screen: ChannelScreen, tui: TuiSessionState): View {
   const channel = channelOf(screen.list, screen.channelId);
-  if (!channel) return { title: screen.channelId, lines: [{ text: 'This channel was removed.', isWarning: true }], rows: [] };
+  if (!channel) return { title: 'Channel', lines: [{ text: 'This channel was removed.', isWarning: true }], rows: [] };
   const { undelivered, held } = screen;
   const page = screen.path.at(-1)?.page;
   switch (page?.at) {

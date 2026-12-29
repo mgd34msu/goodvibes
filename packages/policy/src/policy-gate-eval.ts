@@ -24,7 +24,7 @@ import { foundOnDisk, isStillOnDisk, type OnDisk } from './shell-ast/on-disk.ts'
 import { remembering, type Memory } from './shell-ast/remembered.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import { detectScriptLanguage, readScriptAsRun } from './shell-ast/walk-paths.ts';
-import { writtenOut, type CarriedOut } from './shell-ast/written-out.ts';
+import { withoutArguments, writtenOut, type CarriedOut, type ForAny } from './shell-ast/written-out.ts';
 import { stripLldbShellOptions, WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import {
   neverRunAtAll,
@@ -610,12 +610,19 @@ interface WithValues {
   readonly knownFolders: KnownFolders | undefined;
 }
 
-/** What it comes to, and what that depends on beside the command: while that stays the same, it doesn't have to be read again. */
-interface Reading extends CarriedOut {
+/** What something depends on that was found out about a command, beside the command itself: while that stays the same, it holds. */
+interface DependsOn {
   readonly variables: ReadonlyMap<string, string | undefined>;
   /** For each script what stands in it, as a short text for all of it. Nothing where there is none. */
   readonly scripts: ReadonlyMap<string, string | undefined>;
   readonly onDisk: OnDisk;
+}
+
+interface Reading extends CarriedOut, DependsOn {}
+
+/** The same for what its scripts do whatever arguments they get. */
+interface ReadingForAny extends DependsOn {
+  readonly forAny: ForAny;
 }
 
 /** A check for the thread. */
@@ -625,11 +632,15 @@ export interface LongCheck {
   readonly folders: readonly [known: ReturnType<KnownFolders>] | undefined;
   /** What it came to the last time, if that is still right. */
   readonly before: Reading | undefined;
+  /** What is known of the scripts from the last time that they got other arguments, if that is still right. */
+  readonly forAny: ReadingForAny | undefined;
 }
 
 export interface LongCheckAnswer {
   readonly reason: string | undefined;
   readonly reading: Reading;
+  /** What was found out about that now. */
+  readonly forAny: ReadingForAny | undefined;
 }
 
 function valueFor({ isOnAnotherMachine, knownFolders }: WithValues, name: string): string | undefined {
@@ -654,6 +665,7 @@ function readWithValues(
   command: WithValues,
   onWork?: (steps: number) => void,
   seen?: { readonly variables: Map<string, string | undefined>; readonly scripts: Map<string, string | undefined> },
+  forAny?: Parameters<typeof writtenOut>[3],
 ): CarriedOut {
   return writtenOut(command.command, {
     startsIn: command.startsIn,
@@ -670,10 +682,10 @@ function readWithValues(
     },
     isHarmless: namesNothingBig,
     onWork,
-  }, command.isUnread);
+  }, command.isUnread, forAny);
 }
 
-async function isStillSo(command: WithValues, { variables, scripts, onDisk }: Reading, aside: Aside): Promise<boolean> {
+async function isStillSo(command: WithValues, { variables, scripts, onDisk }: DependsOn, aside: Aside): Promise<boolean> {
   await aside.pause();
   if (![...variables].every(([name, value]) => valueFor(command, name) === value) || !isStillOnDisk(onDisk)) return false;
   for (const [path, script] of scripts) {
@@ -695,12 +707,18 @@ const BYTES_READ_A_STEP = 1_000;
 class TakesLong extends Error {}
 
 const readings = new Kept<Reading>();
+/** By the command without the arguments of its scripts. */
+const readingsForAny = new Kept<ReadingForAny>();
 
 async function checkWithValuesAside(command: WithValues, aside: Aside): Promise<string | undefined> {
   const { knownFolders, ...others } = command;
   const key = JSON.stringify(others);
   const last = readings.get(key);
   const before = last && await isStillSo(command, last, aside) ? last : undefined;
+  const bare = before || !command.readsScripts ? undefined : withoutArguments(command.command);
+  const keyForAny = bare === undefined ? '' : JSON.stringify({ ...others, command: bare, atWorst: undefined });
+  const lastForAny = readingsForAny.get(keyForAny);
+  const forAny = lastForAny && await isStillSo(command, lastForAny, aside) ? lastForAny : undefined;
   await aside.pause();
   let left = MOST_STEPS_HERE;
   const from = performance.now();
@@ -711,23 +729,44 @@ async function checkWithValuesAside(command: WithValues, aside: Aside): Promise<
   // Where its programs took long already, so will this.
   if (before || !aside.isLong) {
     try {
-      return aside.hurry(() => checkFound(command, before ?? readWithValues(command, onWork), onWork));
+      return aside.hurry(() => {
+        const reason = checkFound(command, before ?? readWithValues(command, onWork, undefined, forAny && new Map(forAny.forAny)), onWork);
+        // That can be because of what it does with other arguments.
+        if (reason !== undefined && forAny) throw new TakesLong();
+        return reason;
+      });
     } catch (err) {
       if (!(err instanceof TakesLong || err instanceof LongWalk)) throw err;
     }
   }
-  const { reason, reading } = await aside.ask('values', { command: others, folders: knownFolders && [knownFolders()], before });
-  readings.set(key, reading);
-  return reason;
+  const answer = await aside.ask('values', { command: others, folders: knownFolders && [knownFolders()], before, forAny });
+  readings.set(key, answer.reading);
+  const nowForAny = answer.forAny ?? forAny;
+  if (bare !== undefined && nowForAny) readingsForAny.set(keyForAny, nowForAny);
+  return answer.reason;
 }
 
 /** What the thread does. */
-export function readToItsEnd({ command: others, folders, before }: LongCheck, memory: Memory): LongCheckAnswer {
+export function readToItsEnd({ command: others, folders, before, forAny: known }: LongCheck, memory: Memory): LongCheckAnswer {
   const command: WithValues = { ...others, knownFolders: folders && (() => folders[0]) };
   return remembering(() => {
-    const seen = { variables: new Map<string, string | undefined>(), scripts: new Map<string, string | undefined>() };
-    const reading = before ?? { ...readWithValues(command, undefined, seen), ...seen, onDisk: foundOnDisk(memory) };
-    return { reading, reason: checkFound(command, reading) };
+    if (before) return { reading: before, reason: checkFound(command, before), forAny: undefined };
+    const seen = { variables: new Map(known?.variables), scripts: new Map(known?.scripts) };
+    const dependsOn = (): DependsOn => ({
+      ...seen,
+      onDisk: [...new Map([...known?.onDisk ?? [], ...foundOnDisk(memory)].map((look) => [`${look[0]}\0${look[1]}`, look])).values()],
+    });
+    const forAny = new Map(known?.forAny);
+    let carriedOut = readWithValues(command, undefined, seen, forAny);
+    let reason = checkFound(command, carriedOut);
+    if (reason !== undefined && [...forAny.values()].some((each) => each !== undefined)) {
+      // That can be because of what it does with other arguments.
+      for (const folder of forAny.keys()) forAny.set(folder, undefined);
+      carriedOut = readWithValues(command, undefined, seen, forAny);
+      reason = checkFound(command, carriedOut);
+    }
+    const isNew = [...forAny].some(([folder, each]) => !known?.forAny.has(folder) || known.forAny.get(folder) !== each);
+    return { reading: { ...carriedOut, ...dependsOn() }, reason, forAny: isNew ? { forAny, ...dependsOn() } : undefined };
   }, memory);
 }
 

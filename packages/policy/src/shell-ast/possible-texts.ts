@@ -9,6 +9,18 @@
 
 import { SHELL_RESERVED_WORDS } from './quoting.ts';
 
+/** Stands for a word that is nothing but a name to a script (`any-arguments.ts`). */
+export const ANY_ARGUMENT = 'gvargument';
+/** For any number of them, and for something that was made of one. */
+export const ANY_NUMBER = `${ANY_ARGUMENT},${ANY_ARGUMENT}`;
+export const MADE_OF_ONE = `${ANY_ARGUMENT}part`;
+export const hasArgument = (text: string): boolean => text.includes(ANY_ARGUMENT);
+/** Such a path is still looked at for each word that can stand in it. */
+const PATH_WITH_ONE_RE = /^[\w.-]*\/[\w./-]*$/;
+const IS_ANY_NUMBER_RE = new RegExp(`^${ANY_ARGUMENT}(?:[ \\uE002\\uE003]+${ANY_ARGUMENT})*$`);
+/** Something depends on which word it is. */
+export class NotForAny extends Error {}
+
 /** Of a meeting, the ways that can still have been taken. One that isn't named: all of them. */
 export type Ways = ReadonlyMap<number, ReadonlySet<number>>;
 export const ALL_WAYS: Ways = new Map();
@@ -62,7 +74,7 @@ const ENDS_ONE_RE = /^(?:(?:m|mtree|msync|tree|sync|hmod|mod|od|d|ee|e|ind|nd|kf
 /** Without one of these in it nothing matches the pattern for the names, which takes far longer. */
 const NAMED_INSIDE_RE = /rm|chmod|tee|dd|find|mkfs|\/dev\//i;
 /** A value that can be part of such a command. What takes no time is asked first. */
-const canBePart = (text: string): boolean =>
+export const canBePart = (text: string): boolean =>
   DOES_MOST_RE.test(text) || ENDS_ONE_RE.test(text) || BEGINS_ONE_RE.test(text.slice(-BEGINNING)) || (NAMED_INSIDE_RE.test(text) && MATTERS_RE.test(text));
 const QUOTES_RE = /['"\\]/g;
 /** What the name of such a program, or of a device, can begin or end with. */
@@ -87,7 +99,7 @@ const PARTS_RE = /^[;&(){}!]{1,3}$|(?:`|\$\()$|^\d*<{1,3}[&>]?$/;
 const FIND_DOES_RE = /^-(?:delete|exec|execdir|ok|okdir)$/;
 const SETS_ONE_RE = /^(\w+)\+?=([^]*)$/;
 /** Its whole name, or what it can begin or end with. */
-const IS_A_PROGRAM_RE = /(?:^|[/;&|(`])(?:rm|rmtree|rmsync|chmod|tee|dd|find|mkfs[\w.]*|r|rmt\w*|rms\w*|c|ch|chm|chmo|t|te|d|f|fi|fin|m|mk|mkf)$|^(?:m|mtree|msync|tree|sync|hmod|mod|od|d|ee|e|ind|nd|kfs|fs|s)$/i;
+export const IS_A_PROGRAM_RE = /(?:^|[/;&|(`])(?:rm|rmtree|rmsync|chmod|tee|dd|find|mkfs[\w.]*|r|rmt\w*|rms\w*|c|ch|chm|chmo|t|te|d|f|fi|fin|m|mk|mkf)$|^(?:m|mtree|msync|tree|sync|hmod|mod|od|d|ee|e|ind|nd|kfs|fs|s)$/i;
 /** Of such a name only a piece: between other words nothing can become of it. */
 const isOnlyAPart = (word: string): boolean => (IS_A_PROGRAM_RE.test(word) && !/^(?:rm|rmtree|rmsync|chmod|tee|dd|find|mkfs[\w.]*)$/i.test(word)) || (word !== '/dev/' && HOLDS_A_DEVICE_RE.test(word));
 const ONLY_PATH_SIGNS_RE = /^[/~*.]+$/;
@@ -336,6 +348,8 @@ export class PossibleTexts {
   private readonly onlyAsFew = new Set<string>();
   /** Whether of more than a few the words in them are kept, which can then stand together in any way. Otherwise nothing is known of them. */
   keepsWords = true;
+  /** Whether a script is gone through for any arguments: with those that it really gets there are fewer ways, so more of them are kept here. */
+  hasAnyArguments = false;
   /** The places in what is kept of a text there was no room for, also where they were made anew. */
   readonly gists = new Set<string>();
   private readonly places: Place[] = [];
@@ -769,7 +783,7 @@ export class PossibleTexts {
     });
   }
 
-  private readonly isPart = (text: string): boolean => canBePart(text) || this.around.bigFolders.test(text);
+  private readonly isPart = (text: string): boolean => canBePart(text) || this.around.bigFolders.test(text) || hasArgument(text);
   /** It can be part of what is never run, or it decides how the text around it is read. */
   private readonly isTelling = (text: string): boolean => text === '' || DECIDES_OR_PUTS_IN_RE.test(text) || this.isPart(text);
 
@@ -1135,7 +1149,27 @@ export class PossibleTexts {
         continue;
       }
       const place = this.placeOf(mark);
-      count *= place.ways ??= [...new Set(place.options)].reduce((sum, option) => sum + this.waysOf(option), 0);
+      // Any number of arguments: a script gets one number of them.
+      count *= place.ways ??= place.options.every((option) => option === '' || IS_ANY_NUMBER_RE.test(option)) ? 1
+        : [...new Set(place.options)].reduce((sum, option) => sum + this.waysOf(option), 0);
+    }
+    return Math.min(count, Number.MAX_SAFE_INTEGER);
+  }
+
+  /** All that have to do with an argument can be one and the same, and so can what stands there when there is none. */
+  private waysOfOnes(options: readonly string[], seen: Map<string, number>): number {
+    const different = new Set(options);
+    const others = [...different].filter((option) => option !== '' && !hasArgument(option));
+    return others.reduce((sum, option) => sum + this.waysOfOthers(option, seen), Number(others.length < different.size));
+  }
+
+  /** As many of them as there are at least, whatever the arguments in it come to. */
+  private waysOfOthers(text: string, seen = new Map<string, number>()): number {
+    let count = 1;
+    for (const mark of hasPlaces(text) ? text.match(PLACES_RE) ?? [] : []) {
+      const own = seen.get(mark) ?? (isLiteral(mark) ? this.waysOfOthers(this.literalOf(mark, 0), seen) : this.waysOfOnes(this.placeOf(mark).options, seen));
+      seen.set(mark, own);
+      count *= own;
     }
     return Math.min(count, Number.MAX_SAFE_INTEGER);
   }
@@ -1190,14 +1224,14 @@ export class PossibleTexts {
   private worstOfList(words: readonly string[]): readonly string[] {
     const commands = new Map<string, readonly string[]>();
     let own: string[] = [];
-    const isIdle = (word: string | undefined): boolean => word === UNKNOWN || word === UNKNOWN_WORDS || word === '-' || word === EMPTY;
+    const isIdle = (word: string | undefined): boolean => word === UNKNOWN || word === UNKNOWN_WORDS || word === '-' || word === EMPTY || (word !== undefined && hasArgument(word));
     const end = (): void => {
       commands.set(own.join(BREAK), own);
       own = [];
     };
     for (const word of words) {
       if (word === ';') end();
-      else if (isIdle(word) && isIdle(own.at(-1))) own[own.length - 1] = UNKNOWN_WORDS;
+      else if (isIdle(word) && isIdle(own.at(-1))) own[own.length - 1] = own.at(-1) === word && word === ANY_ARGUMENT ? word : hasArgument(`${own.at(-1)}${word}`) ? MADE_OF_ONE : UNKNOWN_WORDS;
       else if (isIdle(word) || !own.includes(word)) own.push(word);
     }
     end();
@@ -1208,7 +1242,7 @@ export class PossibleTexts {
   private sortInOrder(word: string): InOrder {
     return this.foundOut(this.inOrder, word, () => {
       if (word === ' ' || word === '\n') return 'between';
-      if (word === UNKNOWN || word === UNKNOWN_WORDS || word === '-') return 'idle';
+      if (word === UNKNOWN || word === UNKNOWN_WORDS || word === '-' || hasArgument(word)) return 'idle';
       if (word.startsWith('-') || (this.isTold(word) && !IS_A_PROGRAM_RE.test(word))) return 'once';
       return word === ';' || this.isTold(word) || this.around.hasOwnWay(word) ? 'beginning' : 'other';
     });
@@ -1236,7 +1270,7 @@ export class PossibleTexts {
       if (sort === 'idle') {
         if (idle === '') out += gap;
         if (idle === '' || gap === ' ') gap = '';
-        idle = idle === '' || idle === word ? word : UNKNOWN;
+        idle = idle === '' || idle === word ? word : hasArgument(`${idle}${word}`) ? MADE_OF_ONE : UNKNOWN;
         continue;
       }
       if (seen.has(word) || told.has(word)) continue;
@@ -1255,7 +1289,13 @@ export class PossibleTexts {
     return this.foundOut(this.worstWord, given, () => this.whatMattersIn(given));
   }
 
+  /** Whether nothing in that word matters. */
+  isOfNothing(word: string): boolean {
+    return word === '' || [UNKNOWN, UNKNOWN_WORDS, '-'].includes(this.worstOfWord(word));
+  }
+
   private whatMattersIn(given: string): string {
+    if (hasArgument(given)) return given === ANY_ARGUMENT || (PATH_WITH_ONE_RE.test(given) && !given.includes(MADE_OF_ONE)) ? given : MADE_OF_ONE;
     const word = given.replace(/\*{2,}/g, '*').replace(/([^\w\s.-]|_)\1{2,}/g, '$1');
     if (/^--?[a-z][a-z-]*$|^-$/i.test(word)) {
       if (FIND_DOES_RE.test(word)) return word;
@@ -1339,8 +1379,12 @@ export class PossibleTexts {
     for (const option of options) {
       if (this.lost.has(option.startsWith(EMPTY) ? option.slice(EMPTY.length) : option)) return this.lostIn(options, asWholeWords);
       const known = this.gatheredIn.get(option.startsWith(EMPTY) ? option.slice(EMPTY.length) : option);
-      const kinds = known || this.waysOf(option) > (this.around.isAsAWhole ? RESULTS_KEPT : MOST_TRIED) ? undefined : this.fewIn.get(option) ?? this.kindsOf(option, 'worst');
-      if (!kinds && !this.keepsWords) return this.lostIn(options, asWholeWords);
+      const isWithAny = this.hasAnyArguments && this.any(option, 'an argument', hasArgument);
+      const kinds = known || this.waysOf(option) > (this.around.isAsAWhole && !isWithAny ? RESULTS_KEPT : MOST_TRIED) ? undefined : this.fewIn.get(option) ?? this.kindsOf(option, 'worst');
+      if (!kinds && !this.keepsWords) {
+        if (isWithAny && this.waysOfOthers(option) <= RESULTS_KEPT) throw new NotForAny();
+        return this.lostIn(options, asWholeWords);
+      }
       if (!kinds) all.push(known ?? this.wordsThatMatter(option));
       for (const kind of kinds ?? []) {
         if (!few.has(kind)) chars += kind.length;
@@ -1352,9 +1396,17 @@ export class PossibleTexts {
       this.fewIn.set(text, kinds);
       return text;
     };
-    const isNothingNew = (): boolean => options.some((option) => this.fewIn.get(option)?.size === few.size);
-    if (all.length === 0 && few.size <= FEW_AT_WORST && (few.size <= 2 || chars <= FEW_CHARS)) {
-      const isFewAnyway = few.size <= 2 || isNothingNew();
+    // What is made of an argument takes nobody's place.
+    const others = (kinds: ReadonlySet<string>): readonly string[] => [...kinds].filter((kind) => !hasArgument(kind));
+    const count = few.size <= 2 ? few.size : others(few).length;
+    const isNothingNew = (): boolean => options.some((option) => {
+      const own = this.fewIn.get(option);
+      return own !== undefined && (own.size === few.size || others(own).length === count);
+    });
+    const isShort = count <= 2 || chars <= FEW_CHARS || (count < few.size && others(few).join('').length <= FEW_CHARS);
+    if (all.length === 0 && count <= FEW_AT_WORST && isShort) {
+      if (few.size > FEW) throw new NotForAny();
+      const isFewAnyway = count <= 2 || isNothingNew();
       const text = this.keepsFew || isFewAnyway ? asFew(few) : undefined;
       if (text !== undefined && !isFewAnyway) this.onlyAsFew.add(text);
       if (text !== undefined) return text;
@@ -1402,7 +1454,7 @@ export class PossibleTexts {
   }
 
   private asWorstPath(text: string): readonly string[] {
-    if (/\s/.test(text) || !this.isTold(text)) return [];
+    if (/\s/.test(text) || hasArgument(text) || !this.isTold(text)) return [];
     const word = this.readWord(text);
     return word.startsWith('-') || IS_A_PROGRAM_RE.test(word) || !this.isTold(word) ? [] : [word];
   }
@@ -1540,7 +1592,7 @@ export class PossibleTexts {
 
   /** Whether such a word is always kept: a program that is never run with something big, or that. */
   private isTold(word: string): boolean {
-    return this.foundOut(this.told, word, () => IS_A_PROGRAM_RE.test(word) || DOES_MOST_RE.test(word) || this.around.bigFolders.test(word) || HOLDS_A_DEVICE_RE.test(word) || (NAMED_INSIDE_RE.test(word) && MATTERS_RE.test(word)));
+    return this.foundOut(this.told, word, () => hasArgument(word) || IS_A_PROGRAM_RE.test(word) || DOES_MOST_RE.test(word) || this.around.bigFolders.test(word) || HOLDS_A_DEVICE_RE.test(word) || (NAMED_INSIDE_RE.test(word) && MATTERS_RE.test(word)));
   }
 
   /** Each of its lines or words is there or not. */

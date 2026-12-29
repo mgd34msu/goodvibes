@@ -39,7 +39,7 @@ self.onmessage = ({ data: { dbPath, question } }) => {
     db.run('PRAGMA busy_timeout = 5000');
     answer = answerTo(db, question);
   } catch (err) {
-    answer = { problem: err instanceof Error ? err.message : String(err), loss: lossIn(err) };
+    answer = { problem: err instanceof Error ? err.message : String(err), loss: lossIn(err, dbPath) };
   } finally {
     db?.close();
   }

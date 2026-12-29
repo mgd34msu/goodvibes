@@ -936,7 +936,7 @@ export function isSafeReadOnlyShellCommand(command: string): boolean {
   if (!trimmed) return false;
   if (SHELL_METACHAR_RE.test(trimmed)) return false;
   const unquoted = trimmed.replace(/["']/g, '');
-  const dotCollapsed = unquoted.replace(/\/+(?:\.\/+)+/g, '/').replace(/\/{2,}/g, '/');
+  const dotCollapsed = unquoted.replace(/\/{2,}/g, '/').replace(/(?<=\/)\.\//g, '');
   for (const candidate of [trimmed, unquoted, dotCollapsed]) {
     if (hasUnsafeReadOnlyFlags(candidate)) return false;
     if (pathMatchesSensitivePattern(candidate)) return false;

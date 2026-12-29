@@ -142,6 +142,14 @@ function valuesOfPattern(
   return { values: [...values.map((value) => inHome + value), ...all.values], isUnclear: truncated };
 }
 
+/** Where the wildcards begin that a path ends with, such as `/*` or `/**` with a slash behind it; -1 when it ends with none. */
+function endingWildcards(path: string): number {
+  let at = path.length;
+  while (at > 0 && (path[at - 1] === '/' || path[at - 1] === '*')) at -= 1;
+  const slash = path.indexOf('/', at);
+  return slash !== -1 && path.includes('*', slash) ? slash : -1;
+}
+
 export function isCatastrophicRmTargetPath(rawTarget: string, cwd: string, homeDir: string): boolean {
   const cleaned = rawTarget.trim().replace(/^["']|["']$/g, '');
   if (!cleaned) return false;
@@ -203,11 +211,13 @@ export function isCatastrophicRmTargetPath(rawTarget: string, cwd: string, homeD
     // Normalize `~`, `~<user>`, `$HOME`, `${HOME...}`, trailing wildcards (`/*`, `/*/`, `/**`, `/**/`, `*`, `*/`, `**`),
     // and resolve relative paths against walked `cwd` (both lexically and following symlinks before `..`).
     let candidate = variant;
-    const hadWildcard = /^(?:\*+\/*)+$/.test(candidate) || /(?:\/+\*+)+\/*$/.test(candidate);
-    if (/^(?:\*+\/*)+$/.test(candidate)) {
+    const isWildcard = /^\*[*/]*$/.test(candidate);
+    const wildcardsAt = endingWildcards(candidate);
+    const hadWildcard = isWildcard || wildcardsAt !== -1;
+    if (isWildcard) {
       candidate = cwd;
-    } else if (/(?:\/+\*+)+\/*$/.test(candidate)) {
-      candidate = candidate.replace(/(?:\/+\*+)+\/*$/, '') || '/';
+    } else if (hadWildcard) {
+      candidate = candidate.slice(0, wildcardsAt) || '/';
     }
 
     // Handle `${HOME...}` parameter expansion modifiers (`${HOME%/}`, `${HOME:-/}`, `${HOME//...}`, etc.)

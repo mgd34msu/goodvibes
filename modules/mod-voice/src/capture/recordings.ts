@@ -253,9 +253,12 @@ export class Recordings {
     onDisk(() => { mkdirSync(this.path(recording.id), { recursive: true, mode: 0o700 }); });
     recording.parts.push(part);
     this.store(recording);
-    // The part before is complete now
-    if (recording.parts.length > 1 && !recording.problem) void this.write(recording);
     return part;
+  }
+
+  /** The parts before the one that is being recorded are complete. */
+  private writeComplete(recording: Recording): void {
+    if (recording.parts.length > 1 && !recording.problem) void this.write(recording);
   }
 
   /** For sound that comes sample by sample. It is cut into parts at quiet places. */
@@ -272,14 +275,11 @@ export class Recordings {
       part!.durationMs = msOf(bytes);
     };
     const next = (): void => {
-      part = this.beginPart(recording, PCM);
-      file = openSync(this.partPath(id, recording.parts.length - 1, part), 'a+', 0o600);
+      const begun = this.beginPart(recording, PCM);
+      file = onDisk(() => openSync(this.partPath(id, recording.parts.length - 1, begun), 'a+', 0o600));
+      part = begun;
       bytes = 0;
       loudness = new Loudness(CAPTURE_SAMPLE_RATE);
-    };
-    const endPart = (): void => {
-      closeSync(file);
-      part!.isSilent = loudness.loudest < SILENCE_RMS;
     };
     /** Ends the part at its quietest place. What comes after that begins the next one. */
     const cut = (): void => {
@@ -291,11 +291,15 @@ export class Recordings {
         if (got === 0) throw new Error('The recording could not be read again');
         done += got;
       }
-      ftruncateSync(file, at);
-      part!.durationMs = msOf(at);
-      loudness.tenths.length = tenth;
-      endPart();
-      part = undefined;
+      const [ended, itsFile, itsLoudness] = [part!, file, loudness];
+      // When there is no room for another part, this one stays as it is
+      next();
+      ftruncateSync(itsFile, at);
+      closeSync(itsFile);
+      ended.durationMs = msOf(at);
+      itsLoudness.tenths.length = tenth;
+      ended.isSilent = itsLoudness.loudest < SILENCE_RMS;
+      this.writeComplete(recording);
       write(samplesOf(rest));
     };
     const write = (samples: Float32Array): void => {
@@ -307,7 +311,9 @@ export class Recordings {
     return {
       write,
       end: () => {
-        if (part) endPart();
+        if (!part) return;
+        closeSync(file);
+        part.isSilent = loudness.loudest < SILENCE_RMS;
         part = undefined;
       },
     };
@@ -334,8 +340,9 @@ export class Recordings {
     }
     this.stillThere(id, () => this.end(id));
     const part = known ?? this.beginPart(recording, mimeType);
+    if (!known) this.writeComplete(recording);
     const bytes = Buffer.from(dataBase64, 'base64');
-    const file = openSync(this.partPath(id, index, part), 'a', 0o600);
+    const file = onDisk(() => openSync(this.partPath(id, index, part), 'a', 0o600));
     try {
       writeAll(file, bytes);
     } finally {
@@ -350,13 +357,18 @@ export class Recordings {
     return { received: size + bytes.length };
   }
 
+  /** Nobody spoke, or none of it came onto the drive, because that was full just then or GoodVibes ended in this moment. */
+  private isNothing(id: string, index: number, part: Part): boolean {
+    return part.isSilent === true || sizeOf(this.partPath(id, index, part)) === 0;
+  }
+
   /** Nothing more is recorded. The rest is written down, so that the text is there when somebody asks for it. */
   end(id: string): void {
     const recording = this.all.get(id);
     if (!recording || recording.isOver) return;
     clearTimeout(recording.gone);
     recording.isOver = true;
-    if (recording.parts.every((part) => part.isSilent)) {
+    if (recording.parts.every((part, i) => this.isNothing(id, i, part))) {
       this.discard(id);
       return;
     }
@@ -384,7 +396,7 @@ export class Recordings {
       const part = parts[index];
       if (!part) return;
       stopper.signal.throwIfAborted();
-      if (part.isSilent) {
+      if (this.isNothing(recording.id, index, part)) {
         part.text = '';
         continue;
       }
@@ -473,9 +485,9 @@ const sizeOf = (path: string): number => statSync(path, { throwIfNoEntry: false 
 /** How long so many bytes of sound are. */
 const msOf = (bytes: number): number => bytes / 2 / (CAPTURE_SAMPLE_RATE / 1000);
 
-function onDisk(work: () => void): void {
+function onDisk<T>(work: () => T): T {
   try {
-    work();
+    return work();
   } catch (err) {
     throw (err as NodeJS.ErrnoException | undefined)?.code === 'ENOSPC' ? new Error('The drive with GoodVibes\' data is full') : err;
   }

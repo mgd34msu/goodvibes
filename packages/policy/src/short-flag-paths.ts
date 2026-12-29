@@ -81,7 +81,22 @@ const LONGER_THAN_A_PATH = 4_096;
 /** Where a path leads to is known long before that. */
 const BEGINNING_CHARS = 1_024;
 
+/** As in `=@a,b` and `=<a`. */
+const BEGINS_WITH_FILES = /\s*["']?[@<]/y;
+
 const withoutQuotes = (text: string): string => text.replace(/^["']|["']$/g, '');
+
+/** Where the sign stands next in the text, asked for places that lie further and further on. */
+function nextOf(text: string, sign: string): (from: number) => number {
+  let at = -1;
+  return (from) => {
+    if (at < from) {
+      const found = text.indexOf(sign, from);
+      at = found < 0 ? Infinity : found;
+    }
+    return at;
+  };
+}
 
 /**
  * Shared token-to-path candidate extractor used across product-reach rules,
@@ -125,23 +140,33 @@ export function extractTokenPathCandidates(rawTok: string): string[] {
     const semicolon = text.indexOf(';');
     if (semicolon > 0 && semicolon <= LONGER_THAN_A_PATH) pushCandidate(text.slice(0, semicolon).trim());
     /** Where a list of files begins, as in `file=@a,b`. */
-    let filesFrom = /^[@<]/.test(text) ? 0 : undefined;
-    /** Whether a `=` stood since the last comma: what follows it ends at the next one. */
-    let isNamed = false;
-    for (const { 0: sign, index } of text.matchAll(/^<|[@=,]/g)) {
-      if (sign !== '@') isNamed = sign === '=';
-      if (sign === ',') continue;
+    let filesFrom = /^=?[@<]/.test(text) ? 0 : undefined;
+    /** Whether what stands since the last comma has a name with `=` in front: then it ends at the next comma. */
+    let isNamed: boolean | undefined;
+    let partFrom = 0;
+    const [commaFrom, semicolonFrom, lineEndFrom] = [nextOf(text, ','), nextOf(text, ';'), nextOf(text, '\n')];
+    for (const { 0: sign, index } of text.matchAll(/^<|[@,]|(?<=[^=])=/g)) {
       const from = index + 1;
+      if (sign === ',') {
+        isNamed = undefined;
+        partFrom = from;
+        continue;
+      }
+      if (sign === '=') isNamed ??= text.slice(partFrom, index).trim() !== '';
       const isLast = text.length - from <= LONGER_THAN_A_PATH;
       if (isLast) pushCandidate(text.slice(from).trim());
-      const near = text.slice(from, from + BEGINNING_CHARS).trimStart();
-      const rest = near.replace(/^(["']?)<\s*/, '$1');
-      if (rest !== near || /^["']?@/.test(rest)) filesFrom ??= from;
-      const ends = [isNamed ? rest.indexOf(',') : -1, rest.indexOf(';')].filter((end) => end >= 0);
-      // Without an end it goes on: one sign more tells that from a name that is complete.
-      const pieces = ends.length > 0 ? ends.map((end) => rest.slice(0, end)) : [/^[^]*?[,\n]\s*\S/.exec(rest)?.[0] ?? rest];
-      for (const one of pieces) {
-        const piece = withoutQuotes(one.trim());
+      BEGINS_WITH_FILES.lastIndex = from;
+      if (BEGINS_WITH_FILES.test(text)) filesFrom ??= from;
+      const until = from + BEGINNING_CHARS;
+      const comma = commaFrom(from);
+      const ends = [isNamed ? comma : Infinity, semicolonFrom(from)].filter((end) => end < until);
+      if (ends.length === 0) {
+        // Without an end it goes on: one sign more tells that from a name that is complete.
+        const goesOn = Math.min(comma, lineEndFrom(from), until);
+        ends.push(goesOn + 1 + Math.max(0, text.slice(goesOn, until).search(/\S/)));
+      }
+      for (const end of ends) {
+        const piece = withoutQuotes(text.slice(from, end).trim().replace(/^(["']?)<\s*/, '$1').trim());
         // What stands behind a sign in it comes by itself.
         if (piece && !seen.has(piece)) out.push(piece);
         seen.add(piece);

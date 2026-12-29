@@ -706,7 +706,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const canReach = (nodeId: string): boolean => svc.isPeerReachableOnMesh(nodeId);
     const namedId = machineIdOf(svc, targetNodeId || placement?.nodeId?.trim());
     if (namedId === svc.group.nodeId) return null;
-    if (namedId) await untilLinked(svc, namedId, canReach);
+    if (namedId) await untilLinked(svc, namedId, canReach, req.signal);
     const why = namedId && whyNotFree(svc, namedId, canReach);
     if (why) {
       const others = svc.coordinator.listNodes().filter(({ id }) => id !== svc.group.nodeId);
@@ -717,7 +717,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
 
     const parent = req.parentSessionId ? daemon.sink.getSession(req.parentSessionId) : undefined;
     const project = daemon.resolveTargetProject(req.projectId ?? parent?.projectId, 'spawn remote delegated subagent');
-    const at = await nodeWithProject({ project, nodeIds, isNamed: Boolean(namedId), mayRunHere, canReach });
+    const at = await nodeWithProject({ project, nodeIds, isNamed: Boolean(namedId), mayRunHere, canReach, signal: req.signal });
     return 'whyNone' in at ? runHere(at.whyNone) : await placeAgent(at.nodeId, project, req, at.projectId) ?? runHere(LINK_IS_OFF);
   };
 
@@ -767,7 +767,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       ...(run
         ? { source: run.ci ? 'ci-watch' : 'schedule' }
         : { driverId: effectiveDriver, ...(req.model ? { model: req.model } : {}), source: 'delegate' }),
-    });
+    }, req.signal);
 
     const hostMode = daemon.policy.clampPermissionMode(
       daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),

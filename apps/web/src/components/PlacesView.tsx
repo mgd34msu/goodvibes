@@ -141,7 +141,7 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
       </Tab>
       <Tab id="power" shown={tab}>
         <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
-          <PowerControls {...part} />
+          <PowerControls {...part} changes={state.listChanges?.power} />
         </Suspense>
       </Tab>
       <Tab id="infra" shown={tab}><InfraView {...part} state={state} connections={connections} asked={wayIn && { page: wayIn, seq }} /></Tab>

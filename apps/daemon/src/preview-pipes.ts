@@ -13,6 +13,8 @@ import { whenSignedOut, type PreviewGates } from './preview-gates.ts';
 
 /** How long the name for a socket is good. */
 const NAME_LASTS_MS = 60_000;
+/** WebKitGTK may hold back all but the beginning of a piece until the next one arrives. When none follows, a small one is sent. */
+const PUSH_AFTER_MS = 10;
 
 /** One connection, as the rest of the service knows them. */
 class Carried extends Duplex {
@@ -79,7 +81,13 @@ export class PreviewPipes {
     let line: Line | undefined;
     const body = new ReadableStream<Uint8Array>({
       start: (controller) => {
-        const opened = this.open(login, (part) => controller.enqueue(part), () => {
+        let push: ReturnType<typeof setTimeout> | undefined;
+        const opened = this.open(login, (part) => {
+          controller.enqueue(part);
+          clearTimeout(push);
+          if (!login.isRelayed) push = setTimeout(() => controller.enqueue(stillHere()), PUSH_AFTER_MS);
+        }, () => {
+          clearTimeout(push);
           this.byName.delete(id);
           signal.removeEventListener('abort', opened.end);
           try { controller.close(); } catch { /* The app has gone first. */ }

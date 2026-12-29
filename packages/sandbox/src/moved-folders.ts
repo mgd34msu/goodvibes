@@ -478,39 +478,118 @@ sub path_shown {
     $before = $path;
   }
 }
-# Opens the folder of a program where it really is by now, and says which one it is, or nothing. The kernel says where that is about a mount
-# of the folder, which has to be made where the program has it. Nobody can do that any more when what it is on isn't mounted there now, so
-# the folder stays open until the program has got to its new path.
+# Opens the folder of a program where it really is by now, and says which one it is, or nothing. It stays open until the program has got to
+# its new path, as nobody can find it any more when what it is on isn't mounted there.
 sub folder_of {
   my ($who) = @_;
-  my ($cwd, $place) = ("/proc/$who/cwd", "$host/closed");
-  my $is = which_file($cwd);
+  my $is = which_file("/proc/$who/cwd");
   return $is if $found{$is};
-  make_mark($place, 1);
+  my $there = real_place("/proc/$who/cwd") // return;
+  $found{$is} = $there;
+  return $is;
+}
+# The paths that something can have by now which this link of a process leads to. The kernel says where it is on its disk about a mount of
+# it, which has to be made where the program has it. It makes none of something that is deleted.
+sub places_of {
+  my ($link) = @_;
+  my $is_folder = -d $link;
+  my $place = $is_folder ? "$host/closed" : "$host/closed-file";
+  make_mark($place, $is_folder);
+  my ($open, @all) = syscall($n{openat}, -100, $link, 0x280000, 0);
+  return if $open < 0;
+  my $tree = syscall($n{setns}, fileno $space, 0x20000) == 0 ? syscall($n{open_tree}, $open, $itself, 0x89001) : -1;
+  syscall($n{setns}, fileno $own_space, 0x20000) == 0 or exit 126;
+  syscall($n{close}, $open);
+  return if $tree < 0;
+  if (syscall($n{move_mount}, $tree, $itself, -100, $place, 4) == 0) {
+    @all = mounts_of('self');
+    syscall($n{umount2}, $place, 2);
+  }  syscall($n{close}, $tree);
+  my ($now) = map { $_->[1] eq $place ? $_->[0] : () } @all or return;
+  return map {
+    my ($root, $at) = @$_;
+    index("$now/", $root =~ s{/*\z}{/}r) == 0 && index("$at/", "$host/real/") == 0 ? $at . ($root eq '/' ? $now : substr $now, length $root) : ();
+  } @all;
+}
+# Opens what this link of a process leads to where it really is by now, or returns nothing.
+sub real_place {
+  my ($link) = @_;
+  my $is = which_file($link);
   # Again when it is moved meanwhile.
   for (1 .. 9) {
-    my ($open, @all) = syscall($n{openat}, -100, $cwd, 0x280000, 0);
-    return if $open < 0;
-    my $tree = syscall($n{setns}, fileno $space, 0x20000) == 0 ? syscall($n{open_tree}, $open, $itself, 0x89001) : -1;
-    syscall($n{setns}, fileno $own_space, 0x20000) == 0 or exit 126;
-    syscall($n{close}, $open);
-    return if $tree < 0;
-    if (syscall($n{move_mount}, $tree, $itself, -100, $place, 4) == 0) {
-      @all = mounts_of('self');
-      syscall($n{umount2}, $place, 2);
-    }
-    syscall($n{close}, $tree);
-    my ($now) = map { $_->[1] eq $place ? $_->[0] : () } @all or return;
-    for (@all) {
-      my ($root, $at) = @$_;
-      next if index("$now/", $root =~ s{/*\z}{/}r) != 0 || index("$at/", "$host/real/") != 0;
-      my $there = open_exactly($at . ($root eq '/' ? $now : substr $now, length $root));
+    for (places_of($link)) {
+      my $there = open_exactly($_);
       next if $there < 0;
-      if (which_file("/proc/self/fd/$there") eq $is) { $found{$is} = $there; return $is }
+      return $there if which_file("/proc/self/fd/$there") eq $is;
       syscall($n{close}, $there);
     }
   }
   return;
+}
+# The path that this has for the command. An open file stays on what it was opened on, and so does the file that a program was started
+# from: when it is moved from there, the kernel only says "/" of it.
+sub name_of {
+  my ($link) = @_;
+  my @s = stat $link or return;
+  my $is = "$s[0] $s[1]";
+  # What was opened here for the program always has its path of now.
+  my $to = readlink($link) // '';
+  return substr $to, length "$host/real" if index($to, "$host/real/") == 0;
+  my $kept = $kept{$is} // $found{$is};
+  if (!$s[3]) {
+    return $kept if defined $kept && ord $kept == 47;
+    return "$went_to{$is} (deleted)" if !defined $kept && defined $went_to{$is};
+  }
+  # Another file can get the number of one that was deleted.
+  $kept = undef if defined $kept && ord $kept == 47;
+  my $place = $kept // real_place($link) // return;
+  my $name = path_shown($place) // (readlink("/proc/self/fd/$place") =~ / \(deleted\)\z/ ? name_kept($place) : undef);
+  syscall($n{close}, $place) unless defined $kept;
+  return $name;
+}
+sub name_kept { return substr(readlink("/proc/self/fd/$_[0]") =~ s/ \(deleted\)\z//r, length "$host/real") . ' (deleted)' }
+# What was under this path goes, with what is mounted there. For what programs have open in it, the kernel has no path from then on, and
+# nobody can find that any more. So it is opened here, where it really is. Of something deleted, the path is all there is.
+sub keep_those_in {
+  my ($path) = @_;
+  for (programs()) {
+    my $its = "/proc/$_->[0]";
+    opendir my $all, "$its/fd" or next;
+    for my $link ("$its/exe", map { /\A\d/ ? "$its/fd/$_" : () } readdir $all) {
+      my $to = readlink($link) // next;
+      next unless $to eq '/' || $to eq "$path (deleted)" || index("$to/", "$path/") == 0;
+      my @s = stat $link or next;
+      my $is = "$s[0] $s[1]";
+      next if defined $kept{$is} && (ord $kept{$is} != 47 || !$s[3]);
+      my $place = $s[3] ? real_place($link) // next : $to;
+      $kept{$is} = $place;
+      push @kept, $is;
+      if (@kept > 1000) { my $oldest = delete $kept{shift @kept} // '/'; syscall($n{close}, $oldest) if ord $oldest != 47 }
+      next unless $s[3];
+      my $number = syscall($n{inotify_add_watch}, $changes, "/proc/self/fd/$place", 0x20000004);
+      $kept_by{$number} = $is if $number >= 0;
+    }
+  }
+}
+# The disk has the room of a deleted file again only when nobody has it open, so here it isn't any longer.
+sub let_go_of {
+  my ($number) = @_;
+  my $is = $kept_by{$number};
+  my $place = $kept{$is} // '/';
+  return if ord $place == 47 || (stat "/proc/self/fd/$place")[3];
+  $kept{$is} = name_kept($place);
+  delete $kept_by{$number};
+  syscall($n{close}, $place);
+}
+# Answers a call that reads such a link.
+sub tell_name {
+  my ($link, $to, $length) = @_;
+  $length = unpack 'l', pack 'L', $length & 0xffffffff;
+  return unless defined $link && $length > 0;
+  my $name = name_of($link) // return;
+  $name = substr $name, 0, $length;
+  my ($from, $there) = (pack('P Q', $name, length $name), pack 'Q2', $to, length $name);
+  return syscall($n{process_vm_writev}, $asker, $from, 1, $there, 1, 0) == length $name ? (0, length $name) : 14;
 }
 # Of the mounts that a process sees, the last one first, which folder of its disk it is, and where that is.
 sub mounts_of {
@@ -911,34 +990,118 @@ const pathShown = (open) => {
     if (isSameFile(is, view + to)) return to.length < 4096 ? to : undefined;
   }
 };
-// Opens the folder of a program where it really is by now, and says which one it is, or nothing. The kernel says where that is about a mount
-// of the folder, which has to be made where the program has it. Nobody can do that any more when what it is on isn't mounted there now, so
-// the folder stays open until the program has got to its new path.
+// Opens the folder of a program where it really is by now, and says which one it is, or nothing. It stays open until the program has got to
+// its new path, as nobody can find it any more when what it is on isn't mounted there.
 const folderOf = (who) => {
-  const [is, place] = [folderNow({ who }), host + "/closed"];
+  const is = folderNow({ who });
   if (found.has(is)) return is;
-  makeMark(place, true);
+  const there = realPlace("/proc/" + who + "/cwd");
+  if (there === undefined) return;
+  found.set(is, there);
+  return is;
+};
+// The paths that something can have by now which this link of a process leads to. The kernel says where it is on its disk about a mount of
+// it, which has to be made where the program has it. It makes none of something that is deleted.
+const placesOf = (link) => {
+  const isFolder = Boolean(stat(link)?.isFolder);
+  const place = host + (isFolder ? "/closed" : "/closed-file");
+  makeMark(place, isFolder);
+  const open = call("openat", -100, link, 0x280000, 0);
+  if (open < 0) return [];
+  const tree = goTo(space) ? call("open_tree", open, "", 0x89001) : -1;
+  if (!goTo(ownSpace)) failed("watching");
+  call("close", open);
+  if (tree < 0) return [];
+  let all = [];
+  if (does("move_mount", tree, "", -100, place, 4)) { all = mountsOf("self"); call("umount2", place, 2); }
+  call("close", tree);
+  const now = all.find(([, at]) => at === place)?.[0];
+  if (now === undefined) return [];
+  return all.filter(([root, at]) => (now + "/").startsWith(root.replace(/\/*$/, "/")) && (at + "/").startsWith(host + "/real/"))
+    .map(([root, at]) => at + (root === "/" ? now : now.slice(root.length)));
+};
+// Opens what this link of a process leads to where it really is by now, or returns nothing.
+const realPlace = (link) => {
+  const is = whichFile(link);
   // Again when it is moved meanwhile.
   for (let i = 0; i < 9; i += 1) {
-    const open = call("openat", -100, "/proc/" + who + "/cwd", 0x280000, 0);
-    if (open < 0) return;
-    const tree = goTo(space) ? call("open_tree", open, "", 0x89001) : -1;
-    if (!goTo(ownSpace)) failed("watching");
-    call("close", open);
-    if (tree < 0) return;
-    let all = [];
-    if (does("move_mount", tree, "", -100, place, 4)) { all = mountsOf("self"); call("umount2", place, 2); }
-    call("close", tree);
-    const now = all.find(([, at]) => at === place)?.[0];
-    if (now === undefined) return;
-    for (const [root, at] of all) {
-      if (!(now + "/").startsWith(root.replace(/\/*$/, "/")) || !(at + "/").startsWith(host + "/real/")) continue;
-      const there = openExactly(at + (root === "/" ? now : now.slice(root.length)));
+    for (const path of placesOf(link)) {
+      const there = openExactly(path);
       if (there < 0) continue;
-      if (whichFile("/proc/self/fd/" + there) === is) { found.set(is, there); return is; }
+      if (whichFile("/proc/self/fd/" + there) === is) return there;
       call("close", there);
     }
   }
+};
+// By which file it is: where it is open here, or the path that it had if it is deleted. keptBy: which one a number of a watch is for.
+// wentTo: the path that the command has given it itself.
+const [keptOpen, keptBy, wentTo] = [new Map(), new Map(), new Map()];
+// The path that this has for the command. An open file stays on what it was opened on, and so does the file that a program was started
+// from: when it is moved from there, the kernel only says "/" of it.
+const nameOf = (link) => {
+  const s = stat(link);
+  if (!s) return;
+  const is = folderKey(s);
+  // What was opened here for the program always has its path of now.
+  const to = readlink(link);
+  if (to?.startsWith(host + "/real/")) return to.slice((host + "/real").length);
+  let its = keptOpen.get(is) ?? found.get(is);
+  if (!s.links) {
+    if (typeof its === "string") return its;
+    if (its === undefined && wentTo.has(is)) return wentTo.get(is) + " (deleted)";
+  }
+  // Another file can get the number of one that was deleted.
+  if (typeof its === "string") its = undefined;
+  const open = its ?? realPlace(link);
+  if (open === undefined) return;
+  const name = pathShown(open) ?? (readlink("/proc/self/fd/" + open)?.endsWith(" (deleted)") ? nameKept(open) : undefined);
+  if (its === undefined) call("close", open);
+  return name;
+};
+const nameKept = (open) => readlink("/proc/self/fd/" + open).replace(/ \(deleted\)$/, "").slice((host + "/real").length) + " (deleted)";
+// What was under this path goes, with what is mounted there. For what programs have open in it, the kernel has no path from then on, and
+// nobody can find that any more. So it is opened here, where it really is. Of something deleted, the path is all there is.
+const keepThoseIn = (path) => {
+  for (const { who } of programs()) {
+    const its = "/proc/" + who;
+    for (const link of [its + "/exe", ...namesIn(its + "/fd").map((name) => its + "/fd/" + name)]) {
+      const to = readlink(link);
+      if (to === null || !(to === "/" || to === path + " (deleted)" || (to + "/").startsWith(path + "/"))) continue;
+      const s = stat(link);
+      if (!s) continue;
+      const is = folderKey(s);
+      if (keptOpen.has(is) && (typeof keptOpen.get(is) === "number" || !s.links)) continue;
+      const place = s.links ? realPlace(link) : to;
+      if (place === undefined) continue;
+      keptOpen.set(is, place);
+      if (keptOpen.size > 1000) {
+        const [[oldest, open]] = keptOpen;
+        keptOpen.delete(oldest);
+        if (typeof open === "number") call("close", open);
+      }
+      if (typeof place === "string") continue;
+      const number = call("inotify_add_watch", changes, "/proc/self/fd/" + place, 0x20000004);
+      if (number >= 0) keptBy.set(number, is);
+    }
+  }
+};
+// The disk has the room of a deleted file again only when nobody has it open, so here it isn't any longer.
+const letGoOf = (number) => {
+  const is = keptBy.get(number);
+  const place = keptOpen.get(is);
+  if (typeof place !== "number" || stat("/proc/self/fd/" + place)?.links) return;
+  keptOpen.set(is, nameKept(place));
+  keptBy.delete(number);
+  call("close", place);
+};
+// Answers a call that reads such a link.
+const tellName = (link, to, length) => {
+  const most = Number(BigInt.asIntN(32, length));
+  const name = link !== undefined && most > 0 ? nameOf(link) : undefined;
+  if (name === undefined) return;
+  const text = Buffer.from(name.slice(0, most), "latin1");
+  const [from, there] = [new BigUint64Array([BigInt(ptr(text)), BigInt(text.length)]), new BigUint64Array([to, BigInt(text.length)])];
+  return call("process_vm_writev", asker, from, 1, there, 1, 0) === text.length ? { value: text.length } : 14;
 };
 // Of the mounts that a process sees, the last one first, which folder of its disk it is, and where that is.
 const mountsOf = (who) => (readText("/proc/" + who + "/mountinfo") ?? "").split("\n").filter(Boolean).reverse()

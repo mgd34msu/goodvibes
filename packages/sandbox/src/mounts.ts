@@ -123,7 +123,7 @@ const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
     arch: 0xc000003e,
     numbers: {
       read: 0, write: 1, open: 2, close: 3, lseek: 8, mmap: 9, munmap: 11, rt_sigaction: 13, rt_sigprocmask: 14, ioctl: 16, access: 21, socket: 41, sendmsg: 46, recvmsg: 47, bind: 49, socketpair: 53, setsockopt: 54, getsockopt: 55, clone: 56, execve: 59, wait4: 61,
-      kill: 62, fcntl: 72, flock: 73, truncate: 76, ftruncate: 77, chdir: 80, fchdir: 81, rename: 82, mkdir: 83, rmdir: 84, creat: 85, link: 86, unlink: 87, symlink: 88, chmod: 90, fchmod: 91, chown: 92, fchown: 93, lchown: 94, umask: 95, ptrace: 101, setpgid: 109, getppid: 110, getpgid: 121,
+      kill: 62, fcntl: 72, flock: 73, truncate: 76, ftruncate: 77, chdir: 80, fchdir: 81, rename: 82, mkdir: 83, rmdir: 84, creat: 85, link: 86, unlink: 87, symlink: 88, chmod: 90, fchmod: 91, chown: 92, fchown: 93, readlink: 89, lchown: 94, umask: 95, ptrace: 101, setpgid: 109, getppid: 110, getpgid: 121,
       capset: 126, rt_sigqueueinfo: 129, utime: 132, mknod: 133, prctl: 157, mount: 165, umount2: 166, setxattr: 188, lsetxattr: 189, fsetxattr: 190, fgetxattr: 193, llistxattr: 195, flistxattr: 196, removexattr: 197, lremovexattr: 198, fremovexattr: 199, sched_setaffinity: 203, sched_getaffinity: 204,
       getdents64: 217, clock_gettime: 228, exit_group: 231, utimes: 235, inotify_add_watch: 254, inotify_rm_watch: 255, openat: 257, mkdirat: 258, mknodat: 259, fchownat: 260, futimesat: 261, newfstatat: 262, unlinkat: 263,
       renameat: 264, linkat: 265, symlinkat: 266, readlinkat: 267, fchmodat: 268, faccessat: 269, ppoll: 271, unshare: 272, utimensat: 280, signalfd4: 289, eventfd2: 290, dup3: 292, pipe2: 293,
@@ -160,6 +160,13 @@ const CHANGE_MODE = ['chmod', 'fchmodat', 'fchmodat2'];
 const CHANGE_TIMES = 'utimensat';
 /** The helper only hears of these, see `settle_places` in `moved-folders.ts`. */
 const GO = ['chdir', 'fchdir'];
+/** What reads a link, and which argument says how much of it is wanted. The helper knows some that the kernel doesn't, see `name_of` there. */
+const READ_LINK: Readonly<Record<string, number>> = { readlink: 2, readlinkat: 3 };
+/**
+ * So much of it wants the C library where it looks for a whole path (`realpath`), for each folder on the way. For a small C file, a
+ * compiler does that 900 times, and it would take five times as long if each of them was asked about.
+ */
+const FOR_WHOLE_PATH = 1023;
 /** For another process. Programs send one to a thread of their own all the time, with other calls. */
 const SEND_SIGNAL = ['kill', 'rt_sigqueueinfo', 'pidfd_send_signal'];
 const OPEN: Readonly<Record<string, number>> = { open: 1, openat: 2 };
@@ -184,7 +191,9 @@ function filterFor({ arch, numbers }: Calls, names: readonly string[], openFlags
     const number = all[name];
     if (number === undefined) continue;
     const mode = MAY_WRITE[name];
-    if (mode === undefined) steps.push([IF_EQUAL, 0, 1, number], [RETURN, 0, 0, ASK]);
+    const length = READ_LINK[name];
+    if (length !== undefined) steps.push([IF_EQUAL, 0, 4, number], [LOAD, 0, 0, 16 + 8 * length], [IF_EQUAL, 0, 1, FOR_WHOLE_PATH], [RETURN, 0, 0, ALLOW], [RETURN, 0, 0, ASK]);
+    else if (mode === undefined) steps.push([IF_EQUAL, 0, 1, number], [RETURN, 0, 0, ASK]);
     else steps.push([IF_EQUAL, 0, 4, number], [LOAD, 0, 0, 16 + 8 * mode], [IF_SET, 0, 1, TO_WRITE], [RETURN, 0, 0, ASK], [RETURN, 0, 0, ALLOW]);
   }
   for (const [name, flags] of openFlags ? Object.entries(OPEN) : []) {
@@ -250,7 +259,7 @@ const firstMounts = (): readonly string[] =>
 interface Fixed {
   readonly before: readonly string[];
   readonly after: Readonly<Record<'making' | 'moving' | 'placing' | 'writing', readonly string[]>>;
-  /** The filters with `GO` in them, for a command that has a folder of its own in place of one of the project. */
+  /** The filters with `GO` and `READ_LINK` in them, for a command that has a folder of its own in place of one of the project. */
   readonly going: Readonly<Record<'making' | 'writing', string>>;
 }
 
@@ -290,7 +299,7 @@ function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
       // whatever changes something in the Git folder of a submodule can be what it is first used for.
       writing: [numbers, filterFor(calls, making, writes), program],
     },
-    going: { making: filterFor(calls, [...making, ...GO], MAKES), writing: filterFor(calls, [...making, ...GO], writes) },
+    going: { making: filterFor(calls, [...making, ...GO, ...Object.keys(READ_LINK)], MAKES), writing: filterFor(calls, [...making, ...GO, ...Object.keys(READ_LINK)], writes) },
   };
 }
 

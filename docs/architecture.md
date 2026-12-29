@@ -1,6 +1,6 @@
 # GoodVibes v4 Architecture
 
-GoodVibes v4.4.0 is a strict layered workspace built on **Bun 1.3.14**, **strict TypeScript** (`exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`, zero `any` and zero production double-casts enforced via AST), **React**, and **Tauri v2 (Rust)**.
+GoodVibes v4.5.0 is a strict layered workspace built on **Bun 1.3.14**, **strict TypeScript** (`exactOptionalPropertyTypes: true`, `noUncheckedIndexedAccess: true`, zero `any` and zero production double-casts enforced via AST), **React**, and **Tauri v2 (Rust)**.
 
 ---
 
@@ -23,7 +23,7 @@ Spine packages form the foundational core and **must never import upward** from 
 | `@goodvibes/contracts` | Canonical Zod schemas, RPC envelopes, 7 `DriverId`s, 5 `PermissionMode`s, 6 `AutonomyLevel`s, and event types |
 | `@goodvibes/redaction` | Deterministic redactor for logs, traces, support bundles, exports and what the decision model is asked (tiers `local`, `export`, `log`, `telemetry`, `model`), credential detectors, and Luhn+IIN payment card masking |
 | `@goodvibes/judgment` | Model-agnostic System One / Jev decision client, ordered fallbacks, confidence calibration, and decision battery framework |
-| `@goodvibes/policy` | Policy evaluator, autonomy-to-mode resolution, bounded shell AST walker (`walkShellCommand`), `ProductReachProbe`, `never-run` hard-deny rail, what the decision model is asked about actions, managed policy overlays, `ExposureTracker`, `UntrustedContentLedger`, and 146-key `CredentialScopeRegistry` |
+| `@goodvibes/policy` | Policy evaluator, autonomy-to-mode resolution, bounded shell AST walker (`walkShellCommand`), `ProductReachProbe`, `never-run` hard-deny rail, what the decision model is asked about actions, managed policy overlays, `ExposureTracker`, `UntrustedContentLedger`, and 159-key `CredentialScopeRegistry` |
 | `@goodvibes/sandbox` | Canonical OS process containment (`runContained`, `wrapContainedCommand` for Linux `bwrap` + Landlock fallback and macOS Seatbelt), symlink/workspace boundary validation, local runtime discovery, safe regex compilation, and canonical SSRF / DNS-rebinding guards (`ssrf.ts`) |
 | `@goodvibes/secrets` | Write-only AES-256-GCM v2 AAD-bound encrypted secret store (`~/.goodvibes/v4/secrets.enc`), OS keychain master-key custody (macOS Keychain, Linux Secret Service, Windows DPAPI), cross-process SQLite locking, atomic writes, external ref resolvers, and scope enforcement |
 | `@goodvibes/kernel` | Atomic WAL `bun:sqlite` `EventSink`, `SessionEngine`, `EffectWorker`, command receipts, WebSocket outbox, and durable turn/session projections |
@@ -120,16 +120,16 @@ Never run plain `bun test`; always use `bun run test` or `bun run validate` (`sc
 | `credential-literals:check` | `bun run credential-literals:check` | 16 secret/token/PEM/JWT/URL-password/Luhn-card detectors |
 | `credential-scope:check` | `bun run credential-scope:check` | All declared `secrets.set(...)` keys classified in `packages/policy/src/credential-scope.ts` |
 | `contracts:check` | `bun run contracts:check` | Core Zod schemas, 7 driver IDs, 5 permission modes |
-| `ddl:check` | `bun run ddl:check` | All 171 SQLite tables unique across production files (0 duplicates) |
+| `ddl:check` | `bun run ddl:check` | All 212 SQLite tables unique across production files (0 duplicates) |
 | `module-abi:check` | `bun run module-abi:check` | All 37 opt-in modules use `ModuleContext` ABI with zero cross-module queries and zero eager `mod_*` tables at boot |
 | `rpc-auth:check` | `bun run rpc-auth:check` | All 771 RPC methods classified across owner-only, admin, and scoped principals |
 | `rpc-surface:check` | `bun run rpc-surface:check` | Full client-to-daemon RPC surface coverage (`ui-planned=0`, `uncovered=0`) |
 | `shortcuts:check` | `bun run shortcuts:check` | Zero WebUI/TUI keyboard shortcut collisions and allowlisted `keydown` listeners |
 | `llms:check` | `bun run llms:check` | `docs/llms-full.txt` matches `bun run llms:generate` |
 | `typecheck` | `bun run typecheck` | Full `tsc -b` strict composite build |
-| `test` | `bun run test` | Full isolated, network-blocked test suite (`525` test files across `packages/`, `modules/`, and `apps/`) |
+| `test` | `bun run test` | Full isolated, network-blocked test suite (`577` test files across `packages/`, `modules/`, and `apps/`) |
 | `build:web` | `bun run build:web` | Production Vite build of `apps/web` |
 | `web:bundle-budget` | `bun run web:bundle-budget` | Eager WebUI JS (`<= 550 KB`) and font budgets |
 | `desktop:bundle-check` | `bun run desktop:bundle-check` | Tauri `index.html` assets, `visible=false`, hardened CSP, and an IPC capability for each command of the app |
-| `desktop:cargo-test` | `cargo test` in `apps/desktop/src-tauri` | Rust desktop unit tests (`27` tests) |
+| `desktop:cargo-test` | `cargo test` in `apps/desktop/src-tauri` | Rust desktop unit tests (`34` tests) |
 | `desktop:cargo-clippy` | `cargo clippy --all-targets -- -D warnings` | Zero Rust warnings |

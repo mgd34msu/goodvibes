@@ -1,6 +1,6 @@
 # Autonomy Slider, Permissions & System One / Jev
 
-GoodVibes v4.4.0 governs every tool call, shell command, file edit, network request, browser action, MCP tool/elicitation call, payment action, and memory promotion of its own agent through a unified policy evaluator backed by a 6-stop **Autonomy Slider**, a bounded **Shell AST Walker & `ProductReachProbe`**, and a model-agnostic **System One / Jev** decision engine. Other agent programs (Claude Code, Codex, OpenCode, Muse, ACP agents, Antigravity) decide themselves what to ask, and their requests are shown to you.
+GoodVibes v4.5.0 governs every tool call, shell command, file edit, network request, browser action, MCP tool/elicitation call, payment action, and memory promotion of its own agent through a unified policy evaluator backed by a 6-stop **Autonomy Slider**, a bounded **Shell AST Walker & `ProductReachProbe`**, and a model-agnostic **System One / Jev** decision engine. Other agent programs (Claude Code, Codex, OpenCode, Muse, ACP agents, Antigravity) decide themselves what to ask, and their requests are shown to you.
 
 ---
 

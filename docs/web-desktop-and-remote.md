@@ -1,6 +1,6 @@
 # WebUI, Desktop App, Remote Access & Cluster Mesh
 
-GoodVibes v4.4.0 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`@goodvibes/client-runtime`) across the browser, installable mobile PWA (which updates itself, notifies the phone, and lets the agent ask it for a photo or its location when you allow that), and the thin Tauri v2 Desktop shell (`apps/desktop`).
+GoodVibes v4.5.0 shares **one React WebUI** (`apps/web`) and **one WebSocket client runtime** (`@goodvibes/client-runtime`) across the browser, installable mobile PWA (which updates itself, notifies the phone, and lets the agent ask it for a photo or its location when you allow that), and the thin Tauri v2 Desktop shell (`apps/desktop`).
 
 ---
 

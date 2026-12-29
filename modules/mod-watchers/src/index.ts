@@ -83,7 +83,7 @@ export function createWatchersModule(
     manifest: {
       id: 'mod-watchers',
       name: 'Workspace Watchers',
-      version: '4.4.0',
+      version: '4.5.0',
       kind: 'tool-pack',
       description: 'Watches files, folders of any size and name patterns in your projects, tells apart what GoodVibes wrote itself, and names what it can\'t watch',
       capabilities: [

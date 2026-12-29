@@ -434,7 +434,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
         lastStartedVersion?: string;
         failedStartTimestamps: readonly number[];
       }>('daemon.boot.status');
-      expect(bootStatusPending.version).toBe('4.4.0');
+      expect(bootStatusPending.version).toBe('4.5.0');
       expect(bootStatusPending.lastStartedVersion).toBeUndefined();
       expect(bootStatusPending.failedStartTimestamps.length).toBe(1);
 
@@ -443,11 +443,11 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
         lastStartedVersion?: string;
         failedStartTimestamps: readonly number[];
       }>('daemon.boot.status');
-      expect(bootStatus.lastStartedVersion).toBe('4.4.0');
+      expect(bootStatus.lastStartedVersion).toBe('4.5.0');
       expect(bootStatus.failedStartTimestamps).toEqual([]);
 
       const updateStatus = await sseClient.call<{ currentVersion: string; enabled: boolean }>('daemon.update.status');
-      expect(updateStatus.currentVersion).toBe('4.4.0');
+      expect(updateStatus.currentVersion).toBe('4.5.0');
 
       const dlq = await sseClient.call<{ rows: unknown[] }>('daemon.outbox.deadLetters');
       expect(dlq.rows).toEqual([]);

@@ -3363,7 +3363,7 @@ export function createSecretsModule(store: EncryptedSecretsStore, options?: {
     manifest: {
       id: 'core-secrets',
       name: 'Keys and Passwords',
-      version: '4.4.0',
+      version: '4.5.0',
       kind: 'core',
       description: 'The keys, tokens and passwords GoodVibes uses, stored encrypted on this computer',
       capabilities: ['secrets.set', 'secrets.setAll', 'secrets.list', 'secrets.has', 'secrets.delete'],

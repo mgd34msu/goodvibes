@@ -349,7 +349,7 @@ export function createLinearTrackerModule(
     manifest: {
       id: 'tracker-linear',
       name: 'Linear Issue Tracker',
-      version: '4.4.0',
+      version: '4.5.0',
       kind: 'tool-pack',
       description: 'List, create, and update Linear issues via the Linear GraphQL API',
       capabilities: ['linear.teams.list', 'linear.issues.list', 'linear.issues.create', 'linear.issues.update'],

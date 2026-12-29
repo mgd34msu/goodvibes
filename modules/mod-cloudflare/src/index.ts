@@ -266,7 +266,7 @@ export function createCloudflareModule(
     manifest: {
       id: 'mod-cloudflare',
       name: 'Cloudflare',
-      version: '4.4.0',
+      version: '4.5.0',
       kind: 'tool-pack',
       description: 'Manage Cloudflare Tunnels, Zero Trust Access (with cryptographic JWT verification), DNS, operational tokens, and contained cloudflared connectors via Cloudflare API v4',
       capabilities: [

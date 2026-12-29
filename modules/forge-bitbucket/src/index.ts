@@ -403,7 +403,7 @@ export function createBitbucketForgeModule(
     manifest: {
       id: 'forge-bitbucket',
       name: 'Bitbucket Forge',
-      version: '4.4.0',
+      version: '4.5.0',
       kind: 'forge',
       description: 'Pull requests, checks and issues at bitbucket.org or on a Bitbucket Data Center, and verification of its webhooks',
       capabilities: [

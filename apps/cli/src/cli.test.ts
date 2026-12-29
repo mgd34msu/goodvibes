@@ -120,7 +120,7 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
 
     let verOut = '';
     expect(await runCli({ argv: ['version'], stdout: (s) => { verOut += s; } })).toBe(0);
-    expect(verOut).toContain('goodvibes 4.4.0');
+    expect(verOut).toContain('goodvibes 4.5.0');
 
     let docOut = '';
     expect(await runCli({ argv: ['doctor', '--output=json'], stdout: (s) => { docOut += s; } })).toBe(0);

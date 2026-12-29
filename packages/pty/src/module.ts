@@ -14,7 +14,7 @@ export function createPtyModule(manager: PtyManager, options?: CreatePtyModuleOp
     manifest: {
       id: 'pty',
       name: 'Terminal',
-      version: '4.4.0',
+      version: '4.5.0',
       kind: 'core',
       description: 'Shells in the web and desktop app',
       capabilities: ['pty.create', 'pty.write', 'pty.resize', 'pty.buffer', 'pty.list', 'pty.kill'],

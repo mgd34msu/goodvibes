@@ -615,7 +615,7 @@ export function createTailscaleModule(service = new TailscaleService()): GoodVib
     manifest: {
       id: 'mod-tailscale',
       name: 'Tailscale',
-      version: '4.4.0',
+      version: '4.5.0',
       kind: 'tool-pack',
       description: 'Inspect Tailscale tailnet peers and manage guided HTTPS tailscale serve endpoints',
       capabilities: ['tailscale.status', 'tailscale.peers', 'tailscale.serveList', 'tailscale.serveEnable', 'tailscale.serveDisable'],

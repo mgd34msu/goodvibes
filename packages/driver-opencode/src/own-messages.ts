@@ -23,10 +23,6 @@ export const isMarked = ({ metadata }: Fields, sessionId: string): boolean => re
 export const isOfCompaction = ({ type, metadata }: Fields): boolean =>
   type === 'compaction' || record(metadata)['compaction_continue'] === true;
 
-/** Whether a message is the one that tells the model in OpenCode 2 that its conversation is a copy. */
-export const isCopyNotice = ({ type, text }: Fields): boolean =>
-  type === 'synthetic' && typeof text === 'string' && text.startsWith('<fork-notice>');
-
 /** Whether a part shows that OpenCode 1 wrote the message to tell what a helper has done. */
 export const isHelperReport = ({ type, synthetic, text }: Fields): boolean =>
   type === 'text' && synthetic === true && typeof text === 'string' && text.startsWith('<task id="');

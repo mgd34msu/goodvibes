@@ -69,6 +69,51 @@ const TYPE_HELPER = `function typeInto(el, forms, byDigits) {
     return false;
   }`;
 
+const KEPT_ENCRYPTED: ReadonlySet<string> = new Set(['number', 'securityCode']);
+
+/**
+ * `keepOutOfFiles(el)`: Chromium writes into plain files what stands in the forms of open pages and what was sent, to open the
+ * pages again. It leaves out a field with `autocomplete="off"`, and a sent form that has a password in it. The one added here
+ * has no name, so the shop doesn't get it. `keepCopiesOut(el)` does the same with fields the page has copied the content to.
+ */
+const KEEP_OUT_HELPER = `function keepOutOfFiles(el) {
+    el.__gv_autocomplete ??= el.getAttribute('autocomplete') || '';
+    el.setAttribute('autocomplete', 'off');
+    const { form } = el;
+    if (!form || form.__gv_password?.form === form) return;
+    const added = el.ownerDocument.createElement('input');
+    added.type = 'password';
+    added.autocomplete = 'cc-csc';
+    added.value = '-';
+    added.hidden = true;
+    added.style.setProperty('display', 'none', 'important');
+    added.__gv_isAdded = true;
+    // A field of the form can be called "append".
+    Element.prototype.append.call(form, added);
+    form.__gv_password = added;
+  }
+  function keepCopiesOut(el) {
+    const digits = (text) => String(text || '').replace(/\\D+/g, '');
+    for (const each of el.ownerDocument.querySelectorAll('input, textarea')) {
+      if (each !== el && digits(el.value) !== '' && digits(each.value) === digits(el.value)) keepOutOfFiles(each);
+    }
+  }`;
+
+/**
+ * `type`, an expression that types into `el`, so that what it types gets into none of the browser's own files. However odd a
+ * page is, the purchase goes on.
+ */
+const typedOnlyThere = (fieldName: string | undefined, type: string): string => (KEPT_ENCRYPTED.has(fieldName ?? '')
+  ? `(() => {
+      ${KEEP_OUT_HELPER}
+      const orGoOn = (keep) => { try { keep(el); } catch {} };
+      orGoOn(keepOutOfFiles);
+      const typed = ${type};
+      orGoOn(keepCopiesOut);
+      return typed;
+    })()`
+  : type);
+
 export async function fillSecretBatchImpl(
   host: BrowserControllerHost,
   
@@ -86,7 +131,7 @@ export async function fillSecretBatchImpl(
       host.assertPageOwnedBySession(pageId, sessionId);
     }
     host.requireCdp(pageId);
-    // C2: Serialize concurrent fillSecretBatch calls per pageId so one failing batch can NEVER
+    // Serialize concurrent fillSecretBatch calls per pageId so one failing batch can NEVER
     // roll back another concurrent batch's active secret containment or disarm CardFieldGuard.
     return host.withSecretFillLock(pageId, async () => {
       const page = host.pages.get(pageId);
@@ -218,7 +263,7 @@ export async function fillSecretBatchImpl(
         if (tag === 'input' && type === 'hidden') return false;
         const role = (el.getAttribute('role') || '').trim().toLowerCase();
         const splitCamel = (s) => String(s || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').toLowerCase();
-        const ac = splitCamel(el.getAttribute('autocomplete') || '');
+        const ac = splitCamel((el.__gv_autocomplete ?? el.getAttribute('autocomplete')) || '');
         const meta = splitCamel(el.id + ' ' + (el.getAttribute('name') || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || ''));
         const allowedBaseTypes = ['', 'text', 'password', 'tel', 'number'];
         const unsafeMetaRe = /(?:^|[^a-z0-9])(search|query|comment|message|notes?|feedback|review|chat|memo|bio|subject|body)(?:$|[^a-z0-9])/i;
@@ -261,7 +306,7 @@ export async function fillSecretBatchImpl(
           if (!el) return 'missing';
           ${SEEN_HELPER}
           if (!isSeen(el)) return 'unseen';
-          ${forms === undefined ? 'return \'found\';' : `${markCardFrame(cardMark)} ${TYPE_HELPER} return typeInto(el, ${JSON.stringify(forms)}, ${JSON.stringify(!TEXT_FIELDS.has(fieldName ?? ''))}) ? 'typed' : 'rejected';`}
+          ${forms === undefined ? 'return \'found\';' : `${markCardFrame(cardMark)} ${TYPE_HELPER} return ${typedOnlyThere(fieldName, `typeInto(el, ${JSON.stringify(forms)}, ${JSON.stringify(!TEXT_FIELDS.has(fieldName ?? ''))})`)} ? 'typed' : 'rejected';`}
         })()`;
         const { evalRes, frameUrl } = await host.evaluateInIsolatedWorld(cdp, expr, { ...placed.address, isHeard: forms !== undefined });
         if (frameUrl !== undefined && frameUrl !== placed.url) return 'moved';
@@ -331,12 +376,14 @@ export async function fillSecretBatchImpl(
                 ${TYPE_HELPER}
                 return typeInto(el, ${JSON.stringify(forms)}, true);
               }
-              el.focus();
-              el.value = ${JSON.stringify(value)};
-              ${short === value ? '' : `if (el.maxLength > 0 && el.maxLength < ${value.length}) el.value = ${JSON.stringify(short)};`}
-              el.dispatchEvent(new Event('input', { bubbles: true }));
-              el.dispatchEvent(new Event('change', { bubbles: true }));
-              return true;
+              return ${typedOnlyThere(fieldName, `(() => {
+                el.focus();
+                el.value = ${JSON.stringify(value)};
+                ${short === value ? '' : `if (el.maxLength > 0 && el.maxLength < ${value.length}) el.value = ${JSON.stringify(short)};`}
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                return true;
+              })()`)};
             })()`;
               const { evalRes: res, frameUrl } = await host.evaluateInIsolatedWorld(cdp, expr, { isHeard: true });
               if (frameUrl !== undefined && parsePinnedHttpsOrigin(frameUrl) !== pageOrigin) {

@@ -34,6 +34,7 @@ import { callOfRequest, rpcParts } from './http/rpc-parts.ts';
 import { refusalOfModuleRoute, resolveEffectiveStepUpScope } from './http/shared.ts';
 import { needsPasskey, passkeyHolder } from './passkey-gate.ts';
 import { isPreviewOrigin } from './preview-addresses.ts';
+import { PREVIEW_PAGE_PATH } from './preview-tunnel.ts';
 
 /** A larger answer goes piece by piece, so that small ones come through in between and it may be of any size. */
 const LARGEST_IN_ONE_PIECE_BYTES = 4 * 1024 * 1024;
@@ -491,7 +492,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
                 return MAY_ONLY.onlyThere;
               }
               if (resolved.principal.sessionId) {
-                if (pathnameOnly === '/api/preview/tunnel' || pathnameOnly === PIPES_PATH) {
+                if (pathnameOnly === '/api/preview/tunnel' || pathnameOnly === PREVIEW_PAGE_PATH || pathnameOnly === PIPES_PATH) {
                   return whyNot(resolved.principal);
                 }
                 const sessionPathMatch = /^\/api\/sessions\/([^/]+)/.exec(pathnameOnly);

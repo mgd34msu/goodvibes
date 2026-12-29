@@ -337,9 +337,9 @@ function fittedTo(text: string, lineStart: number, { start, end }: Place, { find
   return other.size === 0 ? usual.text : usual.isLikeFile || other.size > 1 ? undefined : [...other][0];
 }
 
-/** What to put at each of the places, or the first one of them where that can't be told, from the beginning of its line. */
-export function fittedToPlaces(text: string, places: readonly Place[], edit: Edit): { readonly texts: readonly string[] } | { readonly unclear: Place } {
-  const texts: string[] = [];
+/** What to put at each of the places. Undefined for one whose indentation can't be told. */
+export function fittedToPlaces(text: string, places: readonly Place[], edit: Edit): ReadonlyArray<string | undefined> {
+  const texts: Array<string | undefined> = [];
   let [seen, lineStart] = [0, 0];
   let found: Steps | undefined;
   const steps = (): Steps => (found ??= stepsIn(text));
@@ -347,9 +347,7 @@ export function fittedToPlaces(text: string, places: readonly Place[], edit: Edi
     const at = text.slice(seen, place.start).lastIndexOf('\n');
     if (at >= 0) lineStart = seen + at + 1;
     seen = place.start;
-    const fitted = fittedTo(text, lineStart, place, edit, steps);
-    if (fitted === undefined) return { unclear: { start: lineStart, end: place.end } };
-    texts.push(fitted);
+    texts.push(fittedTo(text, lineStart, place, edit, steps));
   }
-  return { texts };
+  return texts;
 }

@@ -15,6 +15,7 @@ import {
   connectMachine,
   createMachineGroup,
   disconnectMachine,
+  enterByHand,
   enteredByHand,
   joinGroupOf,
   joinWithAnswer,
@@ -43,6 +44,7 @@ import {
   type MachineGroup as Group,
   type Machines,
   type ProgramRpcCall,
+  type TypedComputer,
   type WorkingMachine,
 } from '@goodvibes/client-runtime';
 import { usePlaceState } from '../lib/page-place.ts';
@@ -69,7 +71,7 @@ export interface OtherMachine {
   readonly client: GoodVibesClient;
 }
 
-type Open = 'create' | 'join' | 'letIn';
+type Open = 'create' | 'join' | 'letIn' | 'byHand';
 
 interface Asked {
   readonly title: string;
@@ -108,22 +110,24 @@ function useOtherGroups(others: readonly OtherMachine[]): { readonly groups: Rea
   return { groups, silent };
 }
 
-function JoinKeyField({ value, onText }: { readonly value: string; readonly onText: (text: string) => void }) {
+function JoinKeyField({ label = WORDS.joinKey, value, onText }: { readonly label?: string; readonly value: string; readonly onText: (text: string) => void }) {
   return (
-    <Field label={WORDS.joinKey}>
+    <Field label={label}>
       <SecretInput className="gv-input gv-mono" autoComplete="new-password" value={value} onText={onText} />
     </Field>
   );
 }
 
-function CreateGroup({ isOff, onCreate }: { readonly isOff: boolean; readonly onCreate: (name: string) => void }) {
+function CreateGroup({ isOff, onCreate }: { readonly isOff: boolean; readonly onCreate: (name: string, ownKey: string) => void }) {
   const [name, setName] = useState('');
+  const [key, setKey] = useState('');
   const typed = name.trim();
   return (
-    <Form onSubmit={() => { if (typed && !isOff) onCreate(typed); }}>
+    <Form onSubmit={() => { if (typed && !isOff) onCreate(typed, typedSecret(key)); }}>
       <Field label={WORDS.groupName}>
         <input className="gv-input" autoFocus maxLength={64} value={name} onChange={(event) => setName(event.target.value)} />
       </Field>
+      <JoinKeyField label="Join key of your own (if you like)" value={key} onText={setKey} />
       <span><button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !typed}>Create it</button></span>
     </Form>
   );
@@ -394,6 +398,27 @@ function EnteredByHand({ machine, isOff, onToken, onRemove }: {
   );
 }
 
+function EnterByHand({ isOff, onEnter }: { readonly isOff: boolean; readonly onEnter: (computer: TypedComputer) => void }) {
+  const [name, setName] = usePlaceState('typed.machines.byHand.name', '');
+  const [address, setAddress] = usePlaceState('typed.machines.byHand.address', '');
+  const [abilities, setAbilities] = usePlaceState('typed.machines.byHand.abilities', '');
+  const isMissing = !name.trim() || !address.trim();
+  return (
+    <Form onSubmit={() => { if (!isOff && !isMissing) onEnter({ name, address, abilities }); }}>
+      <Field label={WORDS.itsName}>
+        <input className="gv-input" autoFocus value={name} onChange={(event) => setName(event.target.value)} />
+      </Field>
+      <Field label={WORDS.itsAddress} help={WORDS.aboutItsAddress}>
+        <input {...AS_TYPED} className="gv-input gv-mono" value={address} onChange={(event) => setAddress(event.target.value)} />
+      </Field>
+      <Field label={WORDS.itsAbilities} help={WORDS.aboutItsAbilities}>
+        <input {...AS_TYPED} className="gv-input" value={abilities} onChange={(event) => setAbilities(event.target.value)} />
+      </Field>
+      <span><button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || isMissing}>Enter it</button></span>
+    </Form>
+  );
+}
+
 function Reachable({ group: { reachable }, refusal, isOff, onChange }: {
   readonly group: Group;
   readonly refusal: string | undefined;
@@ -479,8 +504,8 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
   const toggle = (which: Open): void => setOpen((now) => (now === which ? undefined : which));
   const ask = (question: Asked): void => setAsked(question);
 
-  const create = (name: string): void => void change(async () => {
-    const { joinKey, said } = await createMachineGroup(call, name);
+  const create = (name: string, ownKey: string): void => void change(async () => {
+    const { joinKey, said } = await createMachineGroup(call, name, ownKey);
     setShownKey(joinKey);
     setOpen(undefined);
     return said;
@@ -607,6 +632,17 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
               onRemove={() => void change(() => removeEnteredByHand(call, stranger))}
             />
           ))}
+        </div>
+      )}
+      {group && (
+        <div className="gv-dest-stack" style={{ gap: 6 }}>
+          <span><button type="button" className="gv-btn" aria-expanded={open === 'byHand'} onClick={() => toggle('byHand')}>{WORDS.enterByHand}</button></span>
+          {open === 'byHand' && (
+            <EnterByHand
+              isOff={isOff}
+              onEnter={(computer) => void change(() => enterByHand(call, computer)).then((isDone) => { if (isDone) close(); })}
+            />
+          )}
         </div>
       )}
       <ConfirmDialog

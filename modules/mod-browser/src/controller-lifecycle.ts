@@ -109,7 +109,7 @@ export async function tryOpenViaCdpImpl(
     const createCdpClient = (wsUrl: string): CdpSessionClient =>
       new CdpSessionClient(wsUrl, {
         onUnexpectedClose: () => {
-          // H1: If the DevTools WebSocket disconnects unexpectedly, Chromium drops all session-scoped
+          // If the DevTools WebSocket disconnects unexpectedly, Chromium drops all session-scoped
           // Fetch/Target/Network/script guards. Immediately close the page & terminate the remote tab.
           if (assignedPageId) {
             closePageImpl(host, assignedPageId);
@@ -560,7 +560,7 @@ export async function tryOpenViaCdpImpl(
           rememberRemotePeer(netKey, { ip: remoteIp, ...(remotePort !== undefined ? { port: remotePort } : {}) });
         }
         if (remoteIp && recordRebindingHostIfRestricted(respUrl, remoteIp, remotePort)) {
-          // H4: Under Chromium CDP event ordering, Network.responseReceived often arrives AFTER
+          // Under Chromium CDP event ordering, Network.responseReceived often arrives AFTER
           // Fetch.requestPaused (Response stage) / Fetch.continueResponse. Fail any paused response
           // AND immediately abort/close the offending page/target + poison rebindingBlockedHosts!
           const paused = netReqId ? pausedResponseByNetworkId.get(netKey) : undefined;
@@ -749,7 +749,7 @@ export async function tryOpenViaCdpImpl(
             await guard(activeCdp.send('Page.enable', {}, targetSessionId));
             await guard(activeCdp.send('Runtime.enable', {}, targetSessionId));
           }
-          // H5: Deny all drive-by file downloads (Content-Disposition: attachment, <a download>, blob:, data:).
+          // Deny all drive-by file downloads (Content-Disposition: attachment, <a download>, blob:, data:).
           // Chromium rejects `Browser.setDownloadBehavior` and `Page.setDownloadBehavior` on OOPIF (`iframe`)
           // targets ("Not allowed"); download denial is already enforced at the browser root and top-level page.
           if (targetType !== 'iframe') {
@@ -757,7 +757,7 @@ export async function tryOpenViaCdpImpl(
               await activeCdp.send('Page.setDownloadBehavior', { behavior: 'deny' }, targetSessionId);
             }));
           }
-          // H2 & H3: Install network guard (WebSocket/WebSocketStream when disallowed, WebTransport, RTCPeerConnection,
+          // Install network guard (WebSocket/WebSocketStream when disallowed, WebTransport, RTCPeerConnection,
           // ServiceWorker registration block, window.open popup sealing, iframe/object/window[0] sealing) — fail closed!
           await guard(activeCdp.send(
             'Page.addScriptToEvaluateOnNewDocument',
@@ -807,7 +807,7 @@ export async function tryOpenViaCdpImpl(
           targetSessionId,
         );
         await guard(addressCheck);
-        // H2: Do not swallow Target.setAutoAttach errors — fail closed so child frames/popups/workers cannot escape guards.
+        // Do not swallow Target.setAutoAttach errors — fail closed so child frames/popups/workers cannot escape guards.
         await guard(activeCdp.send(
           'Target.setAutoAttach',
           { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
@@ -1225,7 +1225,7 @@ export async function tryOpenViaCdpImpl(
         const isUncommittedBlank = !effectiveHref || effectiveHref === 'about:blank';
         if (isUncommittedBlank && targetFrameId) {
           if (navSettled && !nonBlankFrameCommitted) {
-            // L1: Ignore premature initial about:blank load/domContent events and wait for the real navigation.
+            // Ignore premature initial about:blank load/domContent events and wait for the real navigation.
             navSettled = false;
           }
           if (!navSettled) {
@@ -1489,7 +1489,7 @@ export function closePageImpl(
     host.guard.disarm('', pageId);
     host.secretFilledPages.delete(pageId);
     host.secretFilledSelectorsByPage.delete(pageId);
-    // C1: Never delete secretContainmentEpochByPage on close(pageId) so in-flight readers
+    // Never delete secretContainmentEpochByPage on close(pageId) so in-flight readers
     // (screenshot/evaluate/cookies/snapshotControls) can never observe (undefined ?? 0) === 0;
     // bump monotonically if secrets were contained and retain a bounded tombstone.
     if (wasContained) {

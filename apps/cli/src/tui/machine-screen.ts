@@ -12,6 +12,7 @@ import {
   connectMachine,
   createMachineGroup,
   disconnectMachine,
+  enterByHand,
   enteredByHand,
   joinGroupOf,
   joinWithAnswer,
@@ -42,6 +43,7 @@ import {
   type MachineGroup,
   type Machines,
   type ProgramRpcCall,
+  type TypedComputer,
   type WorkingMachine,
 } from '@goodvibes/client-runtime';
 import { typedSecret, unrefTimer } from '@goodvibes/contracts';
@@ -53,7 +55,7 @@ import { copyToClipboard } from './selection-clipboard.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 type Page =
-  | { readonly at: 'group' | 'reachable' | 'key' | 'join' | 'request' | 'letIn' | 'answer' | 'newKey' | 'leave' }
+  | { readonly at: 'group' | 'reachable' | 'key' | 'join' | 'request' | 'letIn' | 'answer' | 'newKey' | 'leave' | 'byHand' }
   | { readonly at: 'machine' | 'remove'; readonly id: string };
 type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
@@ -68,6 +70,7 @@ interface OtherMachine {
   readonly problem?: string | undefined;
 }
 
+const NO_COMPUTER: TypedComputer = { name: '', address: '', abilities: '' };
 const LONGEST_GROUP_NAME = 64;
 /** An older service doesn't tell when something about the group changes, so it is read again after this time. */
 const OLDER_READ_MS = 5_000;
@@ -91,6 +94,8 @@ class MachineScreen extends PagesScreen<Page> {
   private typedRequest = '';
   private typedAnswer = '';
   private made: { readonly text: string; readonly machine: string } | undefined;
+  /** What is typed about a computer that isn't in the group. */
+  private typedComputer = NO_COMPUTER;
   /** Counts the readings; the newest is shown. */
   private turn = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -107,6 +112,14 @@ class MachineScreen extends PagesScreen<Page> {
   protected leave(): void {
     clearTimeout(this.timer);
     this.actions.closeModal(null);
+  }
+
+  protected override isFilledIn(page: Page): boolean {
+    return page.at === 'byHand' && Object.values(this.typedComputer).some(Boolean);
+  }
+
+  protected override drop(page: Page): void {
+    if (page.at === 'byHand') this.typedComputer = NO_COMPUTER;
   }
 
   override onChanges(kind?: ChangeKind): void {
@@ -175,6 +188,7 @@ class MachineScreen extends PagesScreen<Page> {
       case 'answer': return this.textView(WORDS.answer, aboutAnswer(this.made?.machine ?? ''), this.made, 'the answer');
       case 'join': return this.joinView();
       case 'letIn': return this.letInView();
+      case 'byHand': return this.byHandView();
       case 'reachable': return this.reachableView(group);
       case 'newKey': return this.question('Make a new join key?', WORDS.aboutNewKey, 'Make it', 'Making a new join key', async () => {
         const { joinKey, said } = await makeNewJoinKey(this.call);
@@ -225,6 +239,7 @@ class MachineScreen extends PagesScreen<Page> {
         run: () => this.change(`Removing "${stranger.label}"`, () => removeEnteredByHand(this.call, stranger)),
       },
     ]);
+    const byHand = headed(WORDS.enteredByHand, [...strangers, { id: 'byHand', label: WORDS.enterByHand, run: () => this.open({ at: 'byHand' }) }]);
     const unreachable = unreachableLine(group);
     const lines = [
       ...said,
@@ -243,7 +258,7 @@ class MachineScreen extends PagesScreen<Page> {
           ...again,
           { id: 'create', label: WORDS.create, run: () => this.create() },
           ...(group.isOlder ? [] : [{ id: 'join', label: WORDS.join, run: () => this.openForOthers({ at: 'join' }) }]),
-          ...headed(WORDS.enteredByHand, strangers),
+          ...byHand,
         ],
       };
     }
@@ -270,7 +285,7 @@ class MachineScreen extends PagesScreen<Page> {
           { id: 'newKey', label: WORDS.newKey, run: () => this.open({ at: 'newKey' }) },
           { id: 'leave', label: WORDS.leave, isDanger: true, run: () => this.open({ at: 'leave' }) },
         ]),
-        ...headed(WORDS.enteredByHand, strangers),
+        ...byHand,
       ],
     };
   }
@@ -288,6 +303,39 @@ class MachineScreen extends PagesScreen<Page> {
         this.change('Storing it', () => storeAccessToken(this.call, machine, text));
       },
     });
+  }
+
+  private byHandView(): View {
+    const { typedComputer: { name, address, abilities } } = this;
+    const type = (typed: Partial<TypedComputer>): void => { this.typedComputer = { ...this.typedComputer, ...typed }; };
+    return {
+      title: 'Enter a computer by hand',
+      lines: [{ text: WORDS.aboutEnteredByHand }],
+      rows: [
+        this.field({ id: 'name', label: WORDS.itsName, value: name }, (text) => type({ name: text })),
+        this.field({ id: 'address', label: WORDS.itsAddress, help: WORDS.aboutItsAddress, value: address }, (text) => type({ address: text })),
+        this.field(
+          { id: 'abilities', label: WORDS.itsAbilities, help: WORDS.aboutItsAbilities, value: abilities, whenEmpty: 'nothing special' },
+          (text) => type({ abilities: text }),
+        ),
+        {
+          id: 'enter',
+          label: 'Enter it',
+          decides: true,
+          run: () => {
+            if (!name || !address) {
+              this.say(failedNotice('Fill in what it is called and its address first.'));
+              return;
+            }
+            this.change(`Entering "${name}"`, async () => {
+              const said = await enterByHand(this.call, this.typedComputer);
+              this.typedComputer = NO_COMPUTER;
+              return said;
+            }, 1);
+          },
+        },
+      ],
+    };
   }
 
   private openForOthers(page: Page): void {

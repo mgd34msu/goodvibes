@@ -1529,7 +1529,7 @@ export class ChannelManager implements MessageTaker {
 
   private isTelegramSenderAllowed(profile: ChannelProfile, senderId: string, isGroup: boolean): boolean {
     const allowed = [...(parseTelegramTarget(profile.target).allowedSenderIds ?? []), ...(profile.allowedSenderIds ?? [])];
-    return allowed.length > 0 ? allowed.includes(senderId) : !isGroup;
+    return allowed.length > 0 ? allowed.some((known) => accountId('telegram', known) === senderId) : !isGroup;
   }
 
   private persistListenerSettings(

@@ -558,6 +558,9 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
       if (keepThinking) {
         if (!thinkingByMessage) thinkingByMessage = cloneRecord(state.thinkingByMessage);
         defineOwnProp(thinkingByMessage, m.id, keepThinking);
+      } else if (hasOwn(state.thinkingByMessage, m.id)) {
+        // The events that bring them again would find them here and not say between which texts they belong.
+        thinkingByMessage = deleteOwnRecordEntry(thinkingByMessage ?? state.thinkingByMessage, m.id);
       }
       let mergedTools = m.tools;
       if (isStaleSnapshot && existing && existing.turnId === m.turnId && existing.tools && existing.tools.length > 0) {

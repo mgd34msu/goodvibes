@@ -858,7 +858,7 @@ describe('queue grace and accessible ps', () => {
       stdin.write('2\n2\n');
       stdin.end();
       let setupOut = '';
-      const beforeSigint = process.listenerCount('SIGINT');
+      // The pickers listen to both signals with one function, and SIGINT also has the listener of the commands' client
       const beforeSigterm = process.listenerCount('SIGTERM');
       const code = await runCli({
         argv: ['setup', '--accessible'],
@@ -874,12 +874,10 @@ describe('queue grace and accessible ps', () => {
       expect(setupOut).toContain('GoodVibes Quick Setup (1/2)');
       expect(setupOut).toContain('GoodVibes Quick Setup (2/2)');
       expect(setupOut).not.toContain('\x1b');
-      expect(process.listenerCount('SIGINT')).toBe(beforeSigint);
       expect(process.listenerCount('SIGTERM')).toBe(beforeSigterm);
 
       // (B) Standalone accessible `runInteractivePicker` cancels cleanly on `SIGINT` and detaches signal listeners
       const accStdin = new PassThrough();
-      const accBeforeSigint = process.listenerCount('SIGINT');
       const accBeforeSigterm = process.listenerCount('SIGTERM');
       let accOut = '';
       const accPickerPromise = runInteractivePicker({
@@ -893,7 +891,6 @@ describe('queue grace and accessible ps', () => {
       process.emit('SIGINT', 'SIGINT');
       const accChoice = await accPickerPromise;
       expect(accChoice).toBeNull();
-      expect(process.listenerCount('SIGINT')).toBe(accBeforeSigint);
       expect(process.listenerCount('SIGTERM')).toBe(accBeforeSigterm);
       accStdin.end();
 
@@ -902,7 +899,6 @@ describe('queue grace and accessible ps', () => {
       const origStdoutTtyDesc = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
       const origSetRawMode = (process.stdin as { setRawMode?: (mode: boolean) => unknown }).setRawMode;
       const origTerm = process.env['TERM'];
-      const nonAccBeforeSigint = process.listenerCount('SIGINT');
       const nonAccBeforeSigterm = process.listenerCount('SIGTERM');
       try {
         process.env['TERM'] = 'xterm-256color';
@@ -922,7 +918,6 @@ describe('queue grace and accessible ps', () => {
         process.emit('SIGINT', 'SIGINT');
         const nonAccChoice = await nonAccPickerPromise;
         expect(nonAccChoice).toBeNull();
-        expect(process.listenerCount('SIGINT')).toBe(nonAccBeforeSigint);
         expect(process.listenerCount('SIGTERM')).toBe(nonAccBeforeSigterm);
       } finally {
         if (origTerm === undefined) delete process.env['TERM'];

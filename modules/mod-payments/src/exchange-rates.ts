@@ -53,11 +53,24 @@ export class ExchangeRates {
     private readonly readRates: (stop: AbortSignal) => Promise<string> = readEcbRates,
   ) {}
 
-  /** What one unit of the currency is in dollars, or nothing when the bank has no rate for it from the last seven days. */
+  /**
+   * What one unit of the currency is in dollars, or nothing when the bank has no rate for it from the last seven days. A purchase
+   * waits for the bank only when no rate is kept that still counts. Otherwise the new ones are there for the next purchase.
+   */
   async toUsd(currency: string): Promise<number | undefined> {
     if (currency === 'USD') return 1;
-    if (!this.areOfToday()) await (this.reading ??= this.read().finally(() => { this.reading = undefined; }));
-    if (this.stop.signal.aborted) return undefined;
+    if (this.areOfToday()) return this.keptToUsd(currency);
+    const reading = this.reading ??= this.read().finally(() => { this.reading = undefined; });
+    const kept = this.keptToUsd(currency);
+    if (kept !== undefined) {
+      reading.catch(() => { /* The next purchase asks again. */ });
+      return kept;
+    }
+    await reading;
+    return this.stop.signal.aborted ? undefined : this.keptToUsd(currency);
+  }
+
+  private keptToUsd(currency: string): number | undefined {
     const kept = this.db.query<{ to_usd: number; rate_day: string }, [string]>('SELECT to_usd, rate_day FROM mod_payment_exchange_rates WHERE currency = ?').get(currency);
     return kept && Date.now() - Date.parse(kept.rate_day) < COUNTS_FOR_MS ? kept.to_usd : undefined;
   }

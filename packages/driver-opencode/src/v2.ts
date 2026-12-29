@@ -55,7 +55,7 @@ import { leftBy, OpenCodeLeftCalls } from './left-calls.ts';
 import { positionOf } from './message-pages.ts';
 import { cutReplyError, readAnswer, silentError } from './missed.ts';
 import type { OpenCodeChoices } from './model-options.ts';
-import { isCopyNotice, isMarked, markOf, typedMessage, writtenInV2 } from './own-messages.ts';
+import { isMarked, markOf, typedMessage, writtenInV2 } from './own-messages.ts';
 import { pointsInCopy } from './rewound-copy.ts';
 import {
   addOpenCodeStepUsage,
@@ -103,8 +103,11 @@ const MAX_DETAIL_CHARS = 200;
 const MAX_ENDED = 32;
 /** What GoodVibes tells OpenCode about the session, beside the instructions OpenCode has of its own. */
 const INSTRUCTIONS_NAME = 'goodvibes';
-/** The messages of a conversation in which the user has written nothing. */
-const NEVER_THE_USERS = new Set(['assistant', 'idle', 'system', 'compaction', 'agent-selected', 'model-switched', 'location-switched']);
+/**
+ * The messages of a conversation in which the user has written nothing. With a synthetic one OpenCode tells the model
+ * something, such as the end of a command, also while GoodVibes is away.
+ */
+const NEVER_THE_USERS = new Set(['assistant', 'idle', 'system', 'synthetic', 'compaction', 'agent-selected', 'model-switched', 'location-switched']);
 
 const record = (value: unknown): Fields =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Fields) : {};
@@ -516,9 +519,10 @@ class OpenCodeV2Conversation implements DriverSession {
 
   async readAdded(signal: AbortSignal): Promise<AddedMessages | undefined> {
     const { known } = this;
-    if (this.input.isShared) {
+    if (this.input.isShared && this.hasFollowed) {
       // It tells of it itself, as long as somebody listens.
-      if (this.isAlive() && !this.turn && !this.left.isEmpty) await this.askForEnds(signal);
+      const isUnheard = this.hasMoreToTell && !this.isFollowing;
+      if (this.isAlive() && !this.turn && (isUnheard || !this.left.isEmpty)) await this.askForEnds(signal);
       return undefined;
     }
     if (!known || !this.isAlive() || this.turn || this.ownReply || this.isAtWork) return undefined;
@@ -999,7 +1003,7 @@ class OpenCodeV2Conversation implements DriverSession {
   private async isTakenOut(messageId: string, written: ReadonlySet<string>): Promise<boolean> {
     const { serverExited } = this.input;
     const going = await readV2MessagesFrom(this.server, this.ownId, messageId, serverExited);
-    const isKnown = (message: Fields): boolean => NEVER_THE_USERS.has(String(message['type'])) || isCopyNotice(message)
+    const isKnown = (message: Fields): boolean => NEVER_THE_USERS.has(String(message['type']))
       || isMarked(message, this.sessionId) || written.has(String(message['id']));
     if (going.length === 0 || !going.every(isKnown)) return false;
     const refused = 'OpenCode did not go back';
@@ -1253,6 +1257,11 @@ class OpenCodeV2Conversation implements DriverSession {
     }
   }
 
+  /** A server the user runs has their own app at it as well, so something can come at any time. */
+  private get hasMoreToTell(): boolean {
+    return this.input.isShared && this.input.sessionOpts.onOwnTurn !== undefined;
+  }
+
   /** The stream is not open: opens it again for as long as there is something it could tell of. */
   private async keepOpen(): Promise<void> {
     this.isFollowing = false;
@@ -1262,7 +1271,7 @@ class OpenCodeV2Conversation implements DriverSession {
     let reached = performance.now();
     let failed = 0;
     // A call can wait for an end that came while the connection was already broken.
-    while (this.turn || this.hasBackgroundWork() || !this.left.isEmpty) {
+    while (this.hasMoreToTell || this.turn || this.hasBackgroundWork() || !this.left.isEmpty) {
       this.reopenings += 1;
       await doneOrAborted(pause(reopenDelayMs(this.reopenings)), signal);
       if (signal.aborted) break;

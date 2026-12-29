@@ -144,21 +144,15 @@ export function parseTemplateFrontmatter(raw: string): ParsedTemplateFrontmatter
   };
 }
 
+/** `{{name}}`, which can be several words and in any script. */
+const IN_BRACES = String.raw`\{\{\s*([\p{L}\p{M}\p{N}_.-]+(?: +[\p{L}\p{M}\p{N}_.-]+)*)\s*\}\}`;
+/** `${name:-what stands there when nothing is given}`. */
+const WITH_DEFAULT = String.raw`\$\{([\p{L}_][\p{L}\p{M}\p{N}_-]*):-([^}{]*)\}`;
+
 export function extractTemplateVariables(body: string): string[] {
-  const stripped = parseTemplateFrontmatter(body).body;
-  const vars = new Set<string>();
-  const braceRe = /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g;
-  let m: RegExpExecArray | null;
-  while ((m = braceRe.exec(stripped)) !== null) {
-    const token = m[1]!;
-    if (!token || token.startsWith('template:')) continue;
-    vars.add(token);
-  }
-  const defaultRe = /\$\{([A-Za-z_][A-Za-z0-9_-]*):-([^}{]*)\}/g;
-  while ((m = defaultRe.exec(stripped)) !== null) {
-    vars.add(m[1]!);
-  }
-  return [...vars];
+  const { body: text } = parseTemplateFrontmatter(body);
+  const names = [IN_BRACES, WITH_DEFAULT].flatMap((form) => Array.from(text.matchAll(new RegExp(form, 'gu')), ([, name = '']) => name.normalize()));
+  return [...new Set(names)];
 }
 
 /** The text of a template by its name. */
@@ -172,8 +166,10 @@ export interface RenderTemplateOptions {
 /** Takes in another template by its name. */
 const TEMPLATE_INCLUDE_RE = /\{\{\s*template:([^}{]+)\}\}/g;
 
-const TEMPLATE_TOKEN_RE =
-  /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}|\$\{@:(\d+)\}|\$\{(\d+):-([^}{]*)\}|\$\{([A-Za-z_][A-Za-z0-9_-]*):-([^}{]*)\}|\$([@*])|\$(\d+)/g;
+const TEMPLATE_TOKEN_RE = new RegExp(
+  String.raw`${IN_BRACES}|\$\{@:(\d+)\}|\$\{(\d+):-([^}{]*)\}|${WITH_DEFAULT}|\$([@*])|\$(\d+)`,
+  'gu',
+);
 
 /**
  * The text without its head and with the templates it takes in, and those that they take in; the values are not in it yet.
@@ -210,9 +206,13 @@ export function renderTemplateBody(
 ): string {
   const composed = composeTemplateBody(body, options?.resolveTemplate ?? (() => null), new Set(options?.rootName ? [options.rootName] : []));
 
+  // The same letter can be written in two ways, such as an umlaut.
+  const given = new Map(Object.entries(values).map(([name, value]) => [name.normalize(), value]));
   const positional: string[] = [];
-  for (let idx = 1; Object.prototype.hasOwnProperty.call(values, String(idx)); idx += 1) positional.push(values[String(idx)]!);
-  let allArgs = Object.prototype.hasOwnProperty.call(values, '@') ? values['@']! : undefined;
+  for (let value = given.get('1'); value !== undefined; value = given.get(String(positional.length + 1))) positional.push(value);
+  let allArgs = given.get('@');
+  // Without any of these, `$5` is an amount and `$@` a part of a script.
+  const isPositional = allArgs !== undefined || positional.length > 0;
   let renderedChars = composed.length;
 
   // Single-pass token substitution over the composed body so substituted values are never re-parsed
@@ -231,20 +231,18 @@ export function renderTemplateBody(
     ) => {
       let replacement = full;
       if (braceKey !== undefined) {
-        replacement = Object.prototype.hasOwnProperty.call(values, braceKey) ? values[braceKey]! : full;
-      } else if (sliceStartRaw !== undefined) {
-        replacement = positional.slice(Math.max(1, Number(sliceStartRaw)) - 1).join(' ');
+        replacement = given.get(braceKey.normalize()) ?? full;
       } else if (posDefaultIdx !== undefined) {
-        const val = Object.prototype.hasOwnProperty.call(values, posDefaultIdx) ? values[posDefaultIdx] : undefined;
-        replacement = val !== undefined && val.length > 0 ? val : (posFallback ?? '');
+        replacement = given.get(posDefaultIdx) || (posFallback ?? '');
       } else if (varDefaultKey !== undefined) {
-        const val = Object.prototype.hasOwnProperty.call(values, varDefaultKey) ? values[varDefaultKey] : undefined;
-        replacement = val !== undefined && val.length > 0 ? val : (varFallback ?? '');
-      } else if (allMarker !== undefined) {
+        replacement = given.get(varDefaultKey.normalize()) || (varFallback ?? '');
+      } else if (posIdx !== undefined) {
+        replacement = given.get(posIdx) ?? (isPositional ? '' : full);
+      } else if (isPositional && sliceStartRaw !== undefined) {
+        replacement = positional.slice(Math.max(1, Number(sliceStartRaw)) - 1).join(' ');
+      } else if (isPositional && allMarker !== undefined) {
         allArgs ??= positional.join(' ');
         replacement = allArgs;
-      } else if (posIdx !== undefined) {
-        replacement = Object.prototype.hasOwnProperty.call(values, posIdx) ? values[posIdx]! : '';
       }
       renderedChars += replacement.length - full.length;
       checkLength(renderedChars);

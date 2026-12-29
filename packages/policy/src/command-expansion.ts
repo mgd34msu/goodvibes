@@ -232,7 +232,7 @@ function extractFindExecBodiesLinear(cmd: string): string[] {
 }
 
 const SUBSHELL_RE = /\$\(([^()]+)\)|`([^`]+)`|\(([^()]+)\)|\{\s*([^{}]+?)\s*;?\s*\}/g;
-const LOCAL_SCRIPT_INVOCATION_RE = /(?:^|[;&|\r\n]\s*)(?:(?:(?:\/[\w./-]+\/)?(?:sh|bash|zsh|dash|ksh|source|\.)(?:\s+-[a-zA-Z]+)*)\s+|\.\/)(["']?)([^\s;&|'"`<>()]+)\1/g;
+const LOCAL_SCRIPT_INVOCATION_RE = /(?:^|[;&|\r\n][^\S\r\n]*)(?:(?:(?:\/[\w./-]+\/)?(?:sh|bash|zsh|dash|ksh|source|\.)(?:\s+-[a-zA-Z]+)*)\s+|\.\/)(["']?)([^\s;&|'"`<>()]+)\1/g;
 export const OPAQUE_DYNAMIC_EXEC_RE =
   /\b(?:eval\s+["']?\$|(?:sh|bash|zsh|dash|ksh)\s+-[a-zA-Z]*c[a-zA-Z]*\s+["']?\$)|\|\s*(?:\/[^\s;|&]*\/)?(?:sh|bash|zsh|dash|ksh|python\d*(?:\.\d+)?t?|pypy\d*(?:\.\d+)?|node(?:js)?\d*(?:\.\d+)?|bun|deno|ruby\d*(?:\.\d+)?|perl\d*(?:\.\d+)?|php\d*(?:\.\d+)?|lua(?:jit)?\d*(?:\.\d+)?)\b/;
 

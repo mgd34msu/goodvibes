@@ -1154,7 +1154,6 @@ export {
   numberForJson,
   parseJsonExactly,
   roundLongNumbers,
-  stringifyExactly,
   toScriptValue,
   type LongNumber,
 } from './exact-json.ts';

@@ -474,9 +474,23 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
     const hasLane = (s: WorkflowStepView): boolean =>
       s.kind !== 'approval' && !waitsElsewhere(s) && (s.startedAt !== undefined || s.status === 'done' || s.status === 'running');
 
+    const afterFailed = new Map<string, boolean>();
+    /** Whether a step before this one failed, also with others in between that could not run either. */
+    const isAfterFailed = ({ id, dependsOn }: WorkflowStepView): boolean => {
+      const known = afterFailed.get(id);
+      if (known !== undefined) return known;
+      afterFailed.set(id, false);
+      const is = dependsOn.some((before) => {
+        const step = steps.get(before);
+        return step?.status === 'failed' || (step?.status === 'skipped' && isAfterFailed(step));
+      });
+      afterFailed.set(id, is);
+      return is;
+    };
+
     /** What a step that has not begun is waiting for, or why it never did. */
     const waitsFor = (step: WorkflowStepView): string => {
-      if (step.status === 'skipped' && step.error !== 'Upstream dependency failed' && run.status !== 'cancelled') return 'skipped';
+      if (step.status === 'skipped' && !isAfterFailed(step) && run.status !== 'cancelled') return 'skipped';
       if (!isLive || step.status !== 'pending') return 'not run';
       if (step.kind === 'approval') return 'will ask you';
       const open = step.dependsOn.flatMap((id) => { const s = steps.get(id); return s && !isOver(s) ? [s] : []; });

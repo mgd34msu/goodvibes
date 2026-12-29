@@ -868,6 +868,9 @@ export async function diagnoseProvisionFailure(
   return { cause: 'other', summary, evaluatedBy: 'deterministic' };
 }
 
+/** The first start of a browser can take long, for example from a slow disk. One that can't start ends by itself, and at once. */
+const STARTS_WITHIN_MS = 60_000;
+
 /**
  * Manages a local Chromium child process with isolated v4 profiles under `~/.goodvibes/v4/browser/profiles/`.
  * Spawns strictly via `@goodvibes/sandbox`'s `spawnContainedProcess(..., { sandboxPolicy: 'host' })`
@@ -879,6 +882,7 @@ export class ManagedChromiumManager {
   private launchPromise: Promise<ManagedChromiumStatus> | null = null;
   private launchPromiseGen = 0;
   private launchGen = 0;
+  private stopping = new AbortController();
   private statusState: ManagedChromiumStatus = { running: false, cdpConnected: false };
   private internalCdpBaseUrl: string | undefined = undefined;
   private internalWsEndpoint: string | undefined = undefined;
@@ -935,7 +939,11 @@ export class ManagedChromiumManager {
     };
   }
 
-  async verifyBinary(executablePath: string, cwd = ensurePrivateSafeTmpCwd('goodvibes-browser')): Promise<{ readonly ok: boolean; readonly version?: string; readonly error?: string }> {
+  async verifyBinary(
+    executablePath: string,
+    cwd = ensurePrivateSafeTmpCwd('goodvibes-browser'),
+    signal?: AbortSignal,
+  ): Promise<{ readonly ok: boolean; readonly version?: string; readonly error?: string }> {
     const resolvedBin = resolve(executablePath.trim());
     if (this.isNeverRun?.(resolvedBin) || this.isNeverRun?.(executablePath)) {
       return { ok: false, error: 'Refused Chromium binary blocked by neverRun policy.' };
@@ -944,7 +952,8 @@ export class ManagedChromiumManager {
       return { ok: false, error: `Chromium executable is not a regular file: ${resolvedBin}` };
     }
     mkdirSync(cwd, { recursive: true });
-    const res = await runContained([resolvedBin, '--version'], { cwd, timeoutMs: 5_000 });
+    const res = await runContained([resolvedBin, '--version'], { cwd, timeoutMs: STARTS_WITHIN_MS, ...(signal ? { signal } : {}) });
+    if (res.timedOut) return { ok: false, error: `${resolvedBin} did not say its version within a minute.` };
     if (res.exitCode !== 0) {
       return { ok: false, error: res.stderr.trim() || `Exit ${res.exitCode}` };
     }
@@ -1013,7 +1022,8 @@ export class ManagedChromiumManager {
     const profileDir = ensureSafeProfileDirectory(profilesRoot, profileName);
 
     const safeCwd = ensurePrivateSafeTmpCwd('goodvibes-browser');
-    const verified = await this.verifyBinary(bin, safeCwd);
+    const { signal: stopped } = this.stopping;
+    const verified = await this.verifyBinary(bin, safeCwd, stopped);
     if (gen !== this.launchGen) {
       throw new Error('Managed Chromium launch cancelled by shutdown.');
     }
@@ -1170,8 +1180,9 @@ export class ManagedChromiumManager {
     let wsEndpoint: string | undefined;
     let browserVersion = verified.version;
     let wsValidationError: string | undefined;
-    const deadline = Date.now() + 8_000;
-    while (Date.now() < deadline && !exitedEarly && gen === this.launchGen) {
+    // Not by the clock, which goes on while the computer sleeps
+    const deadline = performance.now() + STARTS_WITHIN_MS;
+    while (performance.now() < deadline && !exitedEarly && gen === this.launchGen) {
       if (/eaddrinuse|address already in use|failed to bind/i.test(stderrBuf)) {
         break;
       }
@@ -1186,7 +1197,7 @@ export class ManagedChromiumManager {
         try {
           const res = await fetchFn(`${cdpBaseUrl}/json/version`, {
             redirect: 'error',
-            signal: AbortSignal.timeout(800),
+            signal: AbortSignal.any([stopped, AbortSignal.timeout(5_000)]),
           });
           if (gen !== this.launchGen) {
             await res.body?.cancel().catch(() => {});
@@ -1295,6 +1306,8 @@ export class ManagedChromiumManager {
 
   async shutdown(): Promise<void> {
     this.launchGen += 1;
+    this.stopping.abort();
+    this.stopping = new AbortController();
     this.launchPromise = null;
     this.launchPromiseGen = 0;
     const c = this.child;

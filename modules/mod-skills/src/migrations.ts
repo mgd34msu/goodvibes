@@ -116,7 +116,7 @@ export const MOD_SKILLS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_skills_v3_promote_disk_drafts',
     checksumSource: MOD_SKILLS_V3_PROMOTE_DISK_DRAFTS_SQL,
     up(db: Database): void {
-      db.exec(MOD_SKILLS_V3_PROMOTE_DISK_DRAFTS_SQL);
+      runStatements(db, MOD_SKILLS_V3_PROMOTE_DISK_DRAFTS_SQL);
     },
   },
   {

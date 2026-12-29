@@ -64,10 +64,16 @@ function shortenedLine({ messagesBefore, messagesAfter, compacted, strategy }: S
 
 export function ShortenChat({ client, call, isConnected, session, onNotify }: ChatPartProps) {
   const [focus, setFocus] = useState('');
+  const [most, setMost] = useState('');
   const { act, isBusy } = useAct(client, onNotify);
   const isIdle = session.status === 'idle';
+  const maxChars = Number.parseInt(most, 10);
   const shorten = (): Promise<boolean> => act(async () => shortenedLine(
-    await call('session.compact', { sessionId: session.id, ...(focus.trim() ? { focus: focus.trim() } : {}) }) as Shortened,
+    await call('session.compact', {
+      sessionId: session.id,
+      ...(focus.trim() ? { focus: focus.trim() } : {}),
+      ...(maxChars > 0 ? { maxChars: Math.min(Math.max(maxChars, 200), 500_000) } : {}),
+    }) as Shortened,
     nameOfProgram(session.driverId),
   ));
   return (
@@ -76,6 +82,9 @@ export function ShortenChat({ client, call, isConnected, session, onNotify }: Ch
       <div className="gv-muted" style={SMALL}>A summary takes the place of the older messages, so that the model has room again.</div>
       <Field label="What it should keep above all (if you like)">
         <input className="gv-input" value={focus} onChange={(event) => setFocus(event.target.value)} />
+      </Field>
+      <Field label="About how many characters may stay (if you like)" help="With a small number a chat that counts as short enough is shortened too.">
+        <input className="gv-input" type="number" min={200} style={{ width: 130 }} value={most} onChange={(event) => setMost(event.target.value)} />
       </Field>
       <span className="gv-row-wrap">
         <button type="button" className="gv-btn gv-btn-accent" disabled={isBusy || !isConnected || !isIdle} onClick={() => void shorten()}>

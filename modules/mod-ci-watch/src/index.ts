@@ -596,6 +596,8 @@ export class CiWatchService {
   private readonly untoldSince = new Map<string, number>();
   /** Those of them that nobody is at work on: GoodVibes ended before the user was told. */
   private readonly leftUntold = new Set<string>();
+  /** The watches whose repair is about to begin for a failure that the user has heard of. Until then it is stored as one that waits. */
+  private readonly repairSoon = new Set<string>();
   /** The watches whose branch the forge has had. */
   private readonly wasThere = new Set<string>();
   /** Those whose branch it no longer had at the last look. It may have been deleted only to be pushed anew. */
@@ -663,6 +665,7 @@ export class CiWatchService {
     this.quiet,
     this.untoldSince,
     this.leftUntold,
+    this.repairSoon,
     this.wasThere,
     this.notThere,
     this.lookedAt,
@@ -861,7 +864,7 @@ export class CiWatchService {
       this.policyRevokedAtByTarget.get(target.id) ?? null,
       target.maxRepairs,
       target.repairAttempts,
-      target.failureWaits ? 1 : 0,
+      target.failureWaits || (this.repairSoon.has(target.id) && target.lastStatus === 'failing') ? 1 : 0,
       target.updatedAt,
       newestPipelines?.size ? JSON.stringify(Object.fromEntries(newestPipelines)) : null,
       failedRuns?.length ? JSON.stringify(failedRuns) : null,
@@ -1321,10 +1324,18 @@ export class CiWatchService {
     return [...this.continuations.values()].find((c) => c.watchId === watchId && this.isAtWork(c));
   }
 
-  /** The user is about to be told of a failure. Until `noteTold`, it is told after the next start when GoodVibes ends. */
-  noteUntold({ id, updatedAt }: CiWatchTarget): void {
+  /**
+   * The user is about to be told of a failure, or it is about to be repaired. Until `noteTold`, the next start goes on
+   * with it when GoodVibes ends.
+   */
+  noteUntold({ id, updatedAt, wasTold }: CiWatchTarget): void {
     const target = this.targets.get(id);
     if (this.disposed || target?.lastStatus !== 'failing' || target.retiredAt !== undefined) return;
+    if (wasTold) {
+      this.repairSoon.add(id);
+      this.storeInHand(() => this.persist(target));
+      return;
+    }
     this.leftUntold.delete(id);
     const since = Math.max(updatedAt, this.untoldSince.get(id) ?? 0);
     this.untoldSince.set(id, since);
@@ -1333,6 +1344,8 @@ export class CiWatchService {
 
   /** The user has heard of the failure, from this machine or from another one. */
   noteTold({ id, updatedAt }: CiWatchTarget): void {
+    const target = this.targets.get(id);
+    if (this.repairSoon.delete(id) && target) this.storeInHand(() => this.persist(target));
     // The next one has come meanwhile, and is told too.
     if ((this.untoldSince.get(id) ?? 0) > updatedAt) return;
     this.settleUntold(id);
@@ -1345,7 +1358,15 @@ export class CiWatchService {
   }
 
   private storeUntold(id: string, since: number | null): void {
-    this.db?.query('UPDATE mod_ci_watch_targets SET untold_since = ? WHERE id = ?').run(since, id);
+    this.storeInHand(() => { this.db?.query('UPDATE mod_ci_watch_targets SET untold_since = ? WHERE id = ?').run(since, id); });
+  }
+
+  private storeInHand(store: () => void): void {
+    try {
+      store();
+    } catch {
+      // The failure is told and repaired all the same, as long as GoodVibes doesn't end meanwhile.
+    }
   }
 
   /** Keeps a failure for when the agent that repairs the branch has ended. */

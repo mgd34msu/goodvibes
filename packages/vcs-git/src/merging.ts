@@ -356,7 +356,8 @@ export async function mergeWorktreeBranch(repoRoot: string, branchName: string, 
     // The error says enough when they can't be listed.
     return refused('Refused to merge into repository with an in-progress merge (MERGE_HEAD present).', await listUnmerged(root, c).catch(() => []));
   }
-  const status = await git(root, ['status', '--ignore-submodules=all', '--porcelain', '--untracked-files=no', '-z'], c);
+  // What another merge has done by halves would count as changes.
+  const status = await inTurn(root, () => git(root, ['status', '--ignore-submodules=all', '--porcelain', '--untracked-files=no', '-z'], c), c.signal);
   if (!status.ok) return refused(`Failed to verify clean repository state before merge: ${status.stderr.trim()}`);
   if (status.stdout.length > 0) return refused('Refused to merge into dirty repository root: commit, stash, or discard staged/unstaged changes first.');
 

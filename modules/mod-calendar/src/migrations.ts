@@ -154,7 +154,7 @@ export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_calendar_v1_baseline',
     checksumSource: `${MOD_CALENDAR_V1_DDL}\n-- additive-v1:${MOD_CALENDAR_ADDITIVE_COLUMNS.map(([c]) => c).join(',')}`,
     up(db: Database): void {
-      db.exec(MOD_CALENDAR_V1_DDL);
+      runStatements(db, MOD_CALENDAR_V1_DDL);
       const cols = new Set(
         db.query<{ name: string }, []>('PRAGMA table_info(mod_calendar_events)').all().map((c) => c.name),
       );
@@ -176,10 +176,10 @@ export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       }
       runStatements(db, MOD_CALENDAR_V2_MARK_ALL_DAY);
       if (hasTable(db, 'mod_calendar_subscriptions')) {
-        db.exec(MOD_CALENDAR_READ_FEEDS_AGAIN);
+        runStatements(db, MOD_CALENDAR_READ_FEEDS_AGAIN);
         runStatements(db, MOD_CALENDAR_V2_FEED_EVENTS);
       }
-      if (hasTable(db, 'mod_calendar_accounts')) db.exec(MOD_CALENDAR_V2_ACCOUNT_EVENTS);
+      if (hasTable(db, 'mod_calendar_accounts')) runStatements(db, MOD_CALENDAR_V2_ACCOUNT_EVENTS);
     },
   },
   {
@@ -188,7 +188,7 @@ export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_calendar_v3_read_feeds_again',
     checksumSource: MOD_CALENDAR_READ_FEEDS_AGAIN,
     up(db: Database): void {
-      if (hasTable(db, 'mod_calendar_subscriptions')) db.exec(MOD_CALENDAR_READ_FEEDS_AGAIN);
+      if (hasTable(db, 'mod_calendar_subscriptions')) runStatements(db, MOD_CALENDAR_READ_FEEDS_AGAIN);
     },
   },
   {
@@ -204,8 +204,8 @@ export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_calendar_v5_sync_marks',
     checksumSource: `${MOD_CALENDAR_V5_SYNC_MARKS_DDL}\n${MOD_CALENDAR_V5_KNOWN_CALENDARS}`,
     up(db: Database): void {
-      db.exec(MOD_CALENDAR_V5_SYNC_MARKS_DDL);
-      if (hasTable(db, 'mod_calendar_accounts')) db.exec(MOD_CALENDAR_V5_KNOWN_CALENDARS);
+      runStatements(db, MOD_CALENDAR_V5_SYNC_MARKS_DDL);
+      if (hasTable(db, 'mod_calendar_accounts')) runStatements(db, MOD_CALENDAR_V5_KNOWN_CALENDARS);
     },
   },
   {

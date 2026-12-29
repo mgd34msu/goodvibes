@@ -148,7 +148,7 @@ export const MOD_CI_WATCH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_ci_watch_v6_ends_by_itself',
     checksumSource: MOD_CI_WATCH_V6_DDL,
     up(db: Database): void {
-      db.exec(MOD_CI_WATCH_V6_DDL);
+      runStatements(db, MOD_CI_WATCH_V6_DDL);
     },
   },
   {

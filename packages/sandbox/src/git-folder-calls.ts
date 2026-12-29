@@ -110,7 +110,7 @@ sub is_writable {
   my $path;
   if (my $git = git_at($folder, $at)) { $path = $git->{real} }
   else {
-    my ($f, $name, $is_closed) = place_of($folder, $at) or return;
+    my ($f, $name, $is_closed) = place_of($folder, $at, 0, 1) or return;
     return unless may_make($f, $is_closed);
     $path = "$f->{real}/$name";
   }
@@ -228,7 +228,7 @@ const gitAt = (given, at) => {
 };
 const isWritable = (folder, at, mode) => {
   const git = gitAt(folder, at);
-  const found = git ? undefined : placeOf(folder, at);
+  const found = git ? undefined : placeOf(folder, at, false, 1);
   if (!git && !(found && mayMake(found[0], found[2]))) return;
   return does("faccessat", -100, git ? git.real : found[0].real + "/" + found[1], mode & 7) ? 0 : error;
 };

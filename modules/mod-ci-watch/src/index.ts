@@ -1578,7 +1578,7 @@ export class CiWatchService {
     // The same check failing again in a newer pipeline is a new failure
     const wasFailing = latest.lastStatus === 'failing' && !(latest.failingChecks.length > 0 && stillFailing.length === 0);
     const failed = checks.filter(isFailingCheck);
-    const { isNew: newlyFailing, runs } = noteFailures(known, failed, wasFailing);
+    const { isNew: newlyFailing, runs } = noteFailures(known, failed, wasFailing, this.stillRunning.get(id));
     if (failed.length > 0) this.failedRuns.set(id, runs);
     const eventFailing = failed.map((c) => c.name);
     let failing: string[];
@@ -1699,7 +1699,9 @@ export class CiWatchService {
   private async isOfNewestCommit(target: CiWatchTarget, commit: string, checks: readonly CiCheckRun[]): Promise<boolean> {
     const ask = this.options?.newestCommit;
     if (!ask || commit === target.ref) return true;
-    const { isNew } = noteFailures(this.failedRuns.get(target.id) ?? [], checks.filter(isFailingCheck), target.lastStatus === 'failing');
+    const { isNew } = noteFailures(
+      this.failedRuns.get(target.id) ?? [], checks.filter(isFailingCheck), target.lastStatus === 'failing', this.stillRunning.get(target.id),
+    );
     if (!isNew && this.newestCommits.get(target.id) === commit) return true;
     const newest = await this.ask(target.forge, () => ask(target), (answer) => answer !== undefined).catch(() => undefined);
     if (newest === undefined) return true;

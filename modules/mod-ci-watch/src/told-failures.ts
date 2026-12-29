@@ -16,6 +16,7 @@ export interface FailedRun {
 }
 
 interface FailedCheck {
+  readonly name?: string | undefined;
   readonly run?: RunOfCheck | undefined;
   readonly commit?: string | undefined;
 }
@@ -23,7 +24,7 @@ interface FailedCheck {
 /** Of the newest commit every failed run is kept, and of the ones before so many. */
 const MAX_EARLIER_RUNS = 20;
 
-/** Whether a check comes from a later try of a run than the one that is known to have failed. */
+/** Whether a check comes from a later try of a run than the one that is known to have failed. `wasFailing`: it has not run since, as far as is known. */
 function isLaterTry({ attempt, job }: RunOfCheck, commit: string | undefined, known: FailedRun, wasFailing: boolean): boolean {
   const before = job && known.jobs?.[job.name];
   const isLaterJob = job !== undefined && before !== undefined && job.id > before;
@@ -67,13 +68,15 @@ function withCheck(
 /**
  * Whether one of these failed checks is a new failure: a run of a new commit, or another try of a known run. Of several
  * runs that were started again together, the first one tells. Where a check does not say which run it is of, it is a new
- * failure when the branch was not failing before.
+ * failure when the branch was not failing before. `running` are the names of those that were known to run just before.
  */
 export function noteFailures(
   known: readonly FailedRun[],
   failed: readonly FailedCheck[],
   wasFailing: boolean,
+  running: ReadonlySet<string> = new Set(),
 ): { readonly isNew: boolean; readonly runs: readonly FailedRun[] } {
+  const isFailingStill = ({ name }: FailedCheck): boolean => wasFailing && !(name !== undefined && running.has(name));
   const runs = new Map(known.map((run) => [run.id, run]));
   const commits = new Set(known.map(({ commit }) => commit));
   const last = known.at(-1);
@@ -82,18 +85,20 @@ export function noteFailures(
   const isOpen = (commit: string | undefined): boolean =>
     wasFailing && last !== undefined && (commit === undefined || last.commit === undefined);
 
-  const isNew = failed.some(({ run, commit }) => {
+  const isNew = failed.some((check) => {
+    const { run, commit } = check;
     const before = run && runs.get(run.id);
-    if (run && before) return isLaterTry(run, commit, before, wasFailing) && (!wasFailing || before.round === round);
+    if (run && before) return isLaterTry(run, commit, before, isFailingStill(check)) && (!wasFailing || before.round === round);
     if (!wasFailing) return true;
     return run !== undefined && last !== undefined && !isOpen(commit) && !commits.has(commit);
   });
   const own = new Map<FailedRun['jobs'], Record<string, number>>();
-  for (const { run, commit } of failed) {
+  for (const check of failed) {
+    const { run, commit } = check;
     const before = run && runs.get(run.id);
     if (!run || (!before && !isNew && isOpen(commit))) continue;
     runs.delete(run.id);
-    runs.set(run.id, withCheck(before, run, commit, isNew ? round + 1 : round, wasFailing, own));
+    runs.set(run.id, withCheck(before, run, commit, isNew ? round + 1 : round, isFailingStill(check), own));
   }
   const all = [...runs.values()];
   const newest = all.at(-1)?.commit;

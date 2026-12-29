@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, type Dirent } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, type Dirent, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isClosedInOtherHome } from './account-homes.ts';
@@ -254,6 +254,18 @@ const LANDLOCK_BUN_LAUNCHER = [
   'process.exit(127);',
 ].join('\n');
 
+/**
+ * What lies at a path. Undefined when nothing does, and null when it is in a folder that the person can't enter, such as one that root
+ * has made in the home folder. A command can't enter it either.
+ */
+function lookAt(path: string): Stats | undefined | null {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false });
+  } catch {
+    return null;
+  }
+}
+
 /** Folders with something closed in them, and which names in each: `never`, or `later` for a folder that is missing. */
 type Held = Map<string, Map<string, 'never' | 'later'>>;
 
@@ -267,7 +279,7 @@ function hold(held: Held, worktrees: ReadonlyMap<string, string>, folder: string
     if (!isPathStrictlyInside(path, folder)) continue;
     const [name = ''] = relative(folder, path).split('/');
     const child = join(folder, name);
-    if (child === path || lstatSync(child, { throwIfNoEntry: false })) names.set(name, 'never');
+    if (child === path || lookAt(child) !== undefined) names.set(name, 'never');
     else if (names.get(name) !== 'never') {
       names.set(name, 'later');
       inMissing.set(child, [...(inMissing.get(child) ?? []), path]);
@@ -276,7 +288,7 @@ function hold(held: Held, worktrees: ReadonlyMap<string, string>, folder: string
   for (const [child, paths] of inMissing) if (names.get(relative(folder, child)) === 'later') hold(held, worktrees, child, paths);
   const inThis = join(folder, 'worktrees');
   if (!worktrees.has(inThis)) return;
-  const isThere = lstatSync(inThis, { throwIfNoEntry: false }) !== undefined;
+  const isThere = lookAt(inThis) !== undefined;
   names.set('worktrees', isThere ? 'never' : 'later');
   if (!isThere) hold(held, worktrees, inThis, []);
 }
@@ -835,7 +847,7 @@ export function buildLandlockWrappedCommand(
    */
   const listed = (): readonly string[] => {
     const isFile = (path: string): boolean => {
-      const st = lstatSync(path, { throwIfNoEntry: false });
+      const st = lookAt(path);
       return st ? !st.isDirectory() : expandLandlockTargets(relocatedEnvEntries.flatMap((entry) => (entry.kind === 'file' ? [entry.path] : []))).includes(path);
     };
     return [...new Set([...held.keys(), ...readInPart])]

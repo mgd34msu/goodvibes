@@ -173,8 +173,8 @@ close $told;
 if ($stays) { syscall($n{close}, $_) for 3, 4 }
 rights(1 << 18 | 1 << 19 | 1 << 21);
 syscall($n{prctl}, 4, 0, 0, 0, 0);
-# %led, %ways, %gone, %found, $went, $has_moved, @to_set_back, @late: see "moved-folders.ts".
-our ($listener, $changes, $must_look, $waits, @makers, %led, %ways, %gone, %found, $went, $has_moved, @to_set_back, @late) = (-1, -1, 0);
+# %led, %ways, %gone, %near, %found, $went, $has_moved, @to_set_back, @late: see "moved-folders.ts".
+our ($listener, $changes, $must_look, $waits, @makers, %led, %ways, %gone, %near, %found, $went, $has_moved, @to_set_back, @late) = (-1, -1, 0);
 # Read here, because this process has nothing else to do while the other one makes the mounts.
 if ($watching || $is_early) { eval "$watcher; 1" or failed($@) }
 if ($is_early) {
@@ -1259,16 +1259,38 @@ sub nameless_at {
   }
   $path =~ s{\A/(?:proc/(?:thread-)?self(?=/)|dev(?=/fd/))}{/proc/$asker} or $path = "$view$path";
   my ($who) = $path =~ m{\A((?:\Q$view\E)?/proc/\d+)/} or return;
-  my $to = readlink($path) // return;
-  return if ord $to != 47;
-  my @s = stat $path or return;
-  my @shown = stat "$view$to";
-  return if @shown && $shown[0] == $s[0] && $shown[1] == $s[1];
-  # Something that is deleted was on the same disk as the folder that it was in.
-  return if $to =~ m{\A(.+)/[^/]+ \(deleted\)\z}s && (@shown = stat "$view$1") && $shown[0] == $s[0];
-  my @space = stat "$who/ns/mnt";
-  return @space && $space[1] == (stat $space)[1] && is_at_home() ? $path : undef;
+  return is_nameless($path, $who) ? $path : undef;
 }
+sub is_nameless {
+  my ($path, $who) = @_;
+  my $to = readlink($path) // return 0;
+  return 0 if ord $to != 47;
+  my @s = stat $path or return 0;
+  my @shown = stat "$view$to";
+  return 0 if @shown && $shown[0] == $s[0] && $shown[1] == $s[1];
+  # Something that is deleted was on the same disk as the folder that it was in.
+  return 0 if $to =~ m{\A(.+)/[^/]+ \(deleted\)\z}s && (@shown = stat "$view$1") && $shown[0] == $s[0];
+  my @space = stat "$who/ns/mnt";
+  return @space && $space[1] == (stat $space)[1] && is_at_home();
+}
+# Says in which folder a program is, as the kernel does. That finds none from when another program has moved the folder until the program
+# has been led there, and it can be moved between two steps.
+sub tell_folder {
+  my ($to, $length) = @_;
+  my $link = "/proc/$asker/cwd";
+  my $name = readlink($link) // return;
+  return unless is_at_home();
+  $name = name_of($link) // return if is_nameless($link, "/proc/$asker");
+  return if $name =~ m{ \(deleted\)\z|\A[^/]};
+  # 34: there is no room for it.
+  return $length > length $name ? tell_text($to, "$name\0") : 34;
+}
+sub tell_text {
+  my ($to, $text) = @_;
+  my ($from, $there) = (pack('P Q', $text, length $text), pack 'Q2', $to, length $text);
+  return syscall($n{process_vm_writev}, $asker, $from, 1, $there, 1, 0) == length $text ? (0, length $text) : 14;
+}
+sub act_more { my ($number, @given) = @_; return $number == $n{getcwd} ? tell_folder(@given) : act_on_more(@_) }
 # With $is_target, something is to be renamed to that: also to new settings for Git. $is_refused is about the last one asked for.
 # $links counts them for a call that goes on where a link leads. It is false for one that is about the link itself.
 our $is_refused;
@@ -1443,7 +1465,7 @@ sub open_project {
   return $done;
 }
 
-sub act_more {
+sub act_on_more {
   my ($number, @given) = @_;
   my $here = 0xffffff9c;
   return change_mode($here, @given) if $number == $n{chmod};
@@ -3426,6 +3448,7 @@ const actMore = (number, given, how) => {
   if (number === n.linkat) return (how(4) & 0x1400 ? nameNameless(...given.slice(0, 4), how(4)) : undefined) ?? putLink(...given.slice(0, 4), how(4));
   const at = readsLink.get(number);
   if (at) return tellName(namelessAt(at, given), given[at[2]], given[at[3]]);
+  if (number === n.getcwd) return tellFolder(given[0], given[1]);
   return number === n.fchmodat || number === n.fchmodat2 ? changeMode(given[0], given[1], how(2)) : actOnRest(number, given);
 };
 ${BUN_REST_IN_GIT}
@@ -3475,6 +3498,7 @@ const isElsewhere = (number, given) => {
     return path === null || !readOnly.some((start) => path.startsWith(start));
   }
   if (readsLink.has(number)) return namelessAt(readsLink.get(number), given) === undefined;
+  if (number === n.getcwd) return false;
   const [from, at, toFrom, toAt] = pathsIn.get(number) ?? [];
   if (at === undefined || pending.size) return false;
   // A file without a name is made in the folder that the path is of, not in the one above it.
@@ -3520,15 +3544,34 @@ const namelessAt = ([from, at], given) => {
   if (start === undefined) return;
   const who = /\d$/.test(start) ? view + start : "/proc/" + asker;
   path = who + rest;
+  return isNameless(path, who) ? path : undefined;
+};
+const isNameless = (path, who) => {
   const to = readlink(path);
-  if (!to?.startsWith("/")) return;
+  if (!to?.startsWith("/")) return false;
   const s = stat(path);
   const shown = stat(view + to);
-  if (!s || (shown && isSame(shown, s))) return;
+  if (!s || (shown && isSame(shown, s))) return false;
   // Something that is deleted was on the same disk as the folder that it was in.
   const [, above] = /^([^]+)\/[^/]+ \(deleted\)$/.exec(to) ?? [];
-  if (above !== undefined && stat(view + above)?.disk === s.disk) return;
-  return stat(who + "/ns/mnt")?.number === stat("/proc/self/fd/" + space).number && isAtHome() ? path : undefined;
+  if (above !== undefined && stat(view + above)?.disk === s.disk) return false;
+  return stat(who + "/ns/mnt")?.number === stat("/proc/self/fd/" + space).number && isAtHome();
+};
+// Says in which folder a program is, as the kernel does. That finds none from when another program has moved the folder until the program
+// has been led there, and it can be moved between two steps.
+const tellFolder = (to, length) => {
+  const link = "/proc/" + asker + "/cwd";
+  let name = readlink(link) ?? undefined;
+  if (!isAtHome()) return;
+  if (isNameless(link, "/proc/" + asker)) name = nameOf(link);
+  if (!name?.startsWith("/") || name.endsWith(" (deleted)")) return;
+  // 34: there is no room for it.
+  return length > name.length ? tellText(to, name + "\0") : 34;
+};
+const tellText = (to, what) => {
+  const text = Buffer.from(what, "latin1");
+  const [from, there] = [new BigUint64Array([BigInt(ptr(text)), BigInt(text.length)]), new BigUint64Array([to, BigInt(text.length)])];
+  return call("process_vm_writev", asker, from, 1, there, 1, 0) === text.length ? { value: text.length } : 14;
 };
 // Whether the program that asks sees what the command sees, and still waits for an answer. In a sandbox of its own it has other mounts,
 // and those count for it.

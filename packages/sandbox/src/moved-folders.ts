@@ -62,21 +62,27 @@ const limits = Object.entries(LIMITS[process.arch] ?? {});
 /**
  * How the helper gets to know that the folder of a program was moved. $went: programs have gone to other folders, and so often it is still
  * to be looked where they are. %ways: by the number of a program, the numbers of the folders that are watched for it. $has_moved: one of
- * these is somewhere else now. %gone: who was looked for already without a folder that the command sees. %found: the folders of those that
- * are led, open here. @late: which folder it is, and who is still to be led there. @to_set_back: see "limit_socket".
+ * these is somewhere else now. %gone: who was looked for already without a folder that the command sees. %near: the folders that programs
+ * are in, open here. %found: those of the ones that are led. @late: which folder it is, and who is still to be led there. @to_set_back: see
+ * "limit_socket".
  */
 export const PERL_PLACES = String.raw`
-# The programs of the command that see what it sees, and the path of the folder that each is in, or on its way to.
+# The programs of the command that see what it sees, and the path of the folder that each is in, or on its way to. With $each, each is seen
+# to by that at once, and the last one that was started comes first: it is the one that most likely has only just begun with something.
 sub programs {
+  my ($each) = @_;
   opendir my $all, '/proc' or return;
+  my @all = map { /\A(\d+)\z/ ? $1 + 0 : () } readdir $all;
   return map {
     # Of the one that waits for the answer, the thread that does goes there before it does anything else.
     my $who = $asker && -e "/proc/$_/task/$asker" ? $asker : $_;
     my $at = $led{$who} && $led{$who}{to} // readlink "/proc/$who/cwd";
     my @space = stat "/proc/$who/ns/mnt";
     my @its_top = stat "/proc/$who/root";
-    defined $at && @space && @its_top && $space[1] == (stat $space)[1] && $its_top[0] == $top[0] && $its_top[1] == $top[1] ? [$who, $at] : ();
-  } map { /\A(\d+)\z/ ? $1 + 0 : () } readdir $all;
+    if (!(defined $at && @space && @its_top && $space[1] == (stat $space)[1] && $its_top[0] == $top[0] && $its_top[1] == $top[1])) { () }
+    elsif ($each) { $each->($who, $at); () }
+    else { [$who, $at] }
+  } $each ? reverse @all : @all;
 }
 # Whether the folder of a program, unless it is deleted, is somewhere else than its path says.
 sub is_lost {
@@ -92,12 +98,13 @@ sub is_lost {
 # and be somewhere else by now.
 sub settle_places {
   $went--;
-  my (%known, %now, %is_gone, %is_sought);
+  my (%known, %now, %is_gone, %is_sought, %is_near);
   for (programs()) {
     my ($who, $at) = @$_;
     # This one hasn't got to its new path yet.
     $went ||= 1 if $led{$who};
     if (!$led{$who} && !is_lost($who, $at)) {
+      $is_near{hold_near($who, $at)} = 1 unless $known{$at};
       $now{$who} = $known{$at} //= watch_way("/proc/$who/cwd", $at);
       next unless is_lost($who, $at);
     }
@@ -114,6 +121,18 @@ sub settle_places {
   %ways = %now;
   %gone = %is_gone;
   syscall($n{close}, $_) for map { delete $found{$_} } grep { !$is_sought{$_} } keys %found;
+  syscall($n{close}, $_) for map { delete $near{$_} } grep { !$is_near{$_} } keys %near;
+}
+# Opens the real folder that a program is in, and says which one it is. When it is moved, nobody has to find out first where to.
+sub hold_near {
+  my ($who, $at) = @_;
+  my $is = join ' ', (stat "/proc/$who/cwd")[0, 1];
+  my $f = own_around($at);
+  return $is if !$f || defined $near{$is};
+  my $open = open_exactly($f->{path} . substr $at, length $f->{seen});
+  return $is if $open < 0;
+  if (join(' ', (stat "/proc/self/fd/$open")[0, 1]) eq $is) { $near{$is} = $open } else { syscall($n{close}, $open) }
+  return $is;
 }
 # Hears from now on when this folder is moved, or one above it. $at is its path for the command.
 sub watch_way {
@@ -152,13 +171,21 @@ sub stop_in {
 # started a moment before is in the same folder.
 sub stop_those {
   my ($is_one) = @_;
-  my (@in, %is_known);
-  while (my @more = grep { !$is_known{$_->[0]}++ } map { with_threads(@$_) } grep { $is_one->(@$_) } programs()) {
-    # One that is led already makes no call of its own, and the one that it is made to make can wait for this process.
-    my @new = grep { !$led{$_->[0]} } @more;
-    push @in, grep { stop($_->[0], $_->[2]) && !$_->[2] } @more;
+  my ($has_more, @in, %is_known) = 1;
+  while ($has_more) {
+    ($has_more, my @new) = 0;
+    # Each at once: until it is stopped, it finds nothing under a path that begins with "..".
+    programs(sub {
+      return unless $is_one->(@_);
+      for (grep { !$is_known{$_->[0]}++ } with_threads(@_)) {
+        $has_more = 1;
+        # One that is led already makes no call of its own, and the one that it is made to make can wait for this process.
+        push @new, $_->[0] unless $led{$_->[0]};
+        push @in, $_ if stop($_->[0], $_->[2]) && !$_->[2];
+      }
+    });
     # Until it has stopped, it can still start another one.
-    for (@new) { while ($led{$_->[0]} && is_awake($_->[0])) { select undef, undef, undef, 0.0001 } }
+    for (@new) { while ($led{$_} && is_awake($_)) { select undef, undef, undef, 0.0001 } }
   }
   return @in;
 }
@@ -484,7 +511,7 @@ sub folder_of {
   my ($who) = @_;
   my $is = which_file("/proc/$who/cwd");
   return $is if $found{$is};
-  my $there = real_place("/proc/$who/cwd") // return;
+  my $there = delete $near{$is} // real_place("/proc/$who/cwd") // return;
   $found{$is} = $there;
   return $is;
 }
@@ -504,7 +531,8 @@ sub places_of {
   if (syscall($n{move_mount}, $tree, $itself, -100, $place, 4) == 0) {
     @all = mounts_of('self');
     syscall($n{umount2}, $place, 2);
-  }  syscall($n{close}, $tree);
+  }
+  syscall($n{close}, $tree);
   my ($now) = map { $_->[1] eq $place ? $_->[0] : () } @all or return;
   return map {
     my ($root, $at) = @$_;
@@ -587,9 +615,7 @@ sub tell_name {
   $length = unpack 'l', pack 'L', $length & 0xffffffff;
   return unless defined $link && $length > 0;
   my $name = name_of($link) // return;
-  $name = substr $name, 0, $length;
-  my ($from, $there) = (pack('P Q', $name, length $name), pack 'Q2', $to, length $name);
-  return syscall($n{process_vm_writev}, $asker, $from, 1, $there, 1, 0) == length $name ? (0, length $name) : 14;
+  return tell_text($to, substr $name, 0, $length);
 }
 # Of the mounts that a process sees, the last one first, which folder of its disk it is, and where that is.
 sub mounts_of {
@@ -604,20 +630,24 @@ export const BUN_MOVED_FOLDERS = String.raw`
 // By the number of a process, how far it is with that.
 const led = new Map();
 let [ways, gone, went, hasMoved, toSetBack] = [new Map(), new Set(), 0, false, []];
-const [late, found, ahead, sleptSince, limits] = [[], new Map(), new Map(), new Map(), new Map(${JSON.stringify(limits)})];
+const [late, near, found, ahead, sleptSince, limits] = [[], new Map(), new Map(), new Map(), new Map(), new Map(${JSON.stringify(limits)})];
 // How long to wait at most. A new one each time: what is left of it is written into it.
 const within = (time) => new BigInt64Array([0n, time]);
-// The programs of the command that see what it sees, and the path of the folder that each is in, or on its way to.
-const programs = () => {
+// The programs of the command that see what it sees, and the path of the folder that each is in, or on its way to. One after the other, so
+// that each can be seen to at once. Then the last one that was started comes first: it is the one that most likely has only just begun with
+// something.
+const programNames = () => namesIn("/proc").filter((name) => /^\d+$/.test(name));
+const eachProgram = function* (names) {
   const own = stat("/proc/self/fd/" + space);
-  return namesIn("/proc").filter((name) => /^\d+$/.test(name)).flatMap((name) => {
+  for (const name of names) {
     // Of the one that waits for the answer, the thread that does goes there before it does anything else.
     const who = stat("/proc/" + name + "/task/" + asker) ? asker : Number(name);
     const at = led.get(who)?.to ?? readlink("/proc/" + who + "/cwd");
     const [its, itsTop] = [stat("/proc/" + who + "/ns/mnt"), stat("/proc/" + who + "/root")];
-    return at !== null && its && itsTop && its.number === own.number && isSame(itsTop, top) ? [{ who, at }] : [];
-  });
+    if (at !== null && its && itsTop && its.number === own.number && isSame(itsTop, top)) yield { who, at };
+  }
 };
+const programs = () => [...eachProgram(programNames())];
 // Whether the folder of a program, unless it is deleted, is somewhere else than its path says.
 const isLost = (who, at) => {
   const s = stat("/proc/" + who + "/cwd");
@@ -631,12 +661,15 @@ const isLost = (who, at) => {
 // and be somewhere else by now.
 const settlePlaces = () => {
   went -= 1;
-  const [known, now, lost, sought] = [new Map(), new Map(), new Set(), new Set()];
+  const [known, now, lost, sought, isNear] = [new Map(), new Map(), new Set(), new Set(), new Set()];
   for (const { who, at } of programs()) {
     // This one hasn't got to its new path yet.
     if (led.has(who)) went ||= 1;
     else if (!isLost(who, at)) {
-      if (!known.has(at)) known.set(at, watchWay("/proc/" + who + "/cwd", at));
+      if (!known.has(at)) {
+        isNear.add(holdNear(who, at));
+        known.set(at, watchWay("/proc/" + who + "/cwd", at));
+      }
       now.set(who, known.get(at));
       if (!isLost(who, at)) continue;
     }
@@ -653,7 +686,15 @@ const settlePlaces = () => {
     if (![used, watched, guarded, madeIn].some((all) => all.has(one))) call("inotify_rm_watch", changes, one);
   }
   [ways, gone] = [now, lost];
-  for (const [is, open] of found) if (!sought.has(is)) { found.delete(is); call("close", open); }
+  for (const [all, isUsed] of [[found, sought], [near, isNear]]) for (const [is, open] of all) if (!isUsed.has(is)) { all.delete(is); call("close", open); }
+};
+// Opens the real folder that a program is in, and says which one it is. When it is moved, nobody has to find out first where to.
+const holdNear = (who, at) => {
+  const [is, f] = [folderNow({ who }), ownAround(at)];
+  if (!f || near.has(is)) return is;
+  const open = openExactly(f.path + at.slice(f.seen.length));
+  if (open >= 0) { if (whichFile("/proc/self/fd/" + open) === is) near.set(is, open); else call("close", open); }
+  return is;
 };
 // Hears from now on when this folder is moved, or one above it. "at" is its path for the command.
 const watchWay = (way, at) => {
@@ -669,15 +710,22 @@ const stopIn = (path) => stopThose(({ at }) => (at + "/").startsWith(path + "/")
 // started a moment before is in the same folder.
 const stopThose = (isOne) => {
   const [all, known] = [[], new Set()];
-  for (let more; (more = programs().filter(isOne).flatMap(withThreads).filter(({ who }) => !known.has(who))).length;) {
-    // One that is led already makes no call of its own, and the one that it is made to make can wait for this process.
-    const others = more.filter(({ who }) => !led.has(who));
-    for (const one of more) {
-      known.add(one.who);
-      if (stop(one.who, one.behind) && !one.behind) all.push(one);
+  for (let hasMore = true; hasMore;) {
+    hasMore = false;
+    const others = [];
+    // Each at once: until it is stopped, it finds nothing under a path that begins with "..".
+    for (const program of eachProgram(programNames().reverse())) {
+      for (const one of isOne(program) ? withThreads(program) : []) {
+        if (known.has(one.who)) continue;
+        known.add(one.who);
+        hasMore = true;
+        // One that is led already makes no call of its own, and the one that it is made to make can wait for this process.
+        if (!led.has(one.who)) others.push(one.who);
+        if (stop(one.who, one.behind) && !one.behind) all.push(one);
+      }
     }
     // Until it has stopped, it can still start another one.
-    for (const { who } of others) while (led.has(who) && isAwake(who)) call("ppoll", 0, 0, within(100_000n), 0, 0);
+    for (const who of others) while (led.has(who) && isAwake(who)) call("ppoll", 0, 0, within(100_000n), 0, 0);
   }
   return all;
 };
@@ -995,8 +1043,9 @@ const pathShown = (open) => {
 const folderOf = (who) => {
   const is = folderNow({ who });
   if (found.has(is)) return is;
-  const there = realPlace("/proc/" + who + "/cwd");
+  const there = near.get(is) ?? realPlace("/proc/" + who + "/cwd");
   if (there === undefined) return;
+  near.delete(is);
   found.set(is, there);
   return is;
 };
@@ -1098,10 +1147,7 @@ const letGoOf = (number) => {
 const tellName = (link, to, length) => {
   const most = Number(BigInt.asIntN(32, length));
   const name = link !== undefined && most > 0 ? nameOf(link) : undefined;
-  if (name === undefined) return;
-  const text = Buffer.from(name.slice(0, most), "latin1");
-  const [from, there] = [new BigUint64Array([BigInt(ptr(text)), BigInt(text.length)]), new BigUint64Array([to, BigInt(text.length)])];
-  return call("process_vm_writev", asker, from, 1, there, 1, 0) === text.length ? { value: text.length } : 14;
+  return name === undefined ? undefined : tellText(to, name.slice(0, most));
 };
 // Of the mounts that a process sees, the last one first, which folder of its disk it is, and where that is.
 const mountsOf = (who) => (readText("/proc/" + who + "/mountinfo") ?? "").split("\n").filter(Boolean).reverse()

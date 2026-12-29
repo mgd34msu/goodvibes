@@ -59,21 +59,39 @@ export function isPhoto(type: string, bytes: Uint8Array): boolean {
     || (type === 'image/webp' && (flagsOfWebp(bytes) & 0x10) === 0 && partOfWebp(bytes, 'VP8 ') !== undefined);
 }
 
+/** The parts of a JPEG before the picture itself, each with its marker and its size. */
+function* partsOfJpeg(bytes: Uint8Array): Generator<Uint8Array> {
+  const view = viewOf(bytes);
+  for (let at = 2; at + 4 <= bytes.length && bytes[at] === 0xff;) {
+    const marker = bytes[at + 1]!;
+    if (marker === 0xff) {
+      at += 1;
+      continue;
+    }
+    if (marker === 0xda) return;
+    const end = at + 2 + view.getUint16(at + 2);
+    yield bytes.subarray(at, end);
+    at = end;
+  }
+}
+
+/** Whether it is a JPEG in the four inks of printing, which `Bun.Image` does not read. */
+export function isOfInks(type: string, bytes: Uint8Array): boolean {
+  if (type !== 'image/jpeg') return false;
+  for (const part of partsOfJpeg(bytes)) {
+    const marker = part[1]!;
+    // The others with these numbers hold tables.
+    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) return part[9] === 4;
+  }
+  return false;
+}
+
 /** The EXIF data of a photo, which begins like a TIFF. */
 function exifOf(type: string | undefined, bytes: Uint8Array): Uint8Array | undefined {
   const view = viewOf(bytes);
   if (type === 'image/jpeg') {
-    // The parts before the picture itself, each with its size.
-    for (let at = 2; at + 4 <= bytes.length && bytes[at] === 0xff;) {
-      const marker = bytes[at + 1]!;
-      if (marker === 0xff) {
-        at += 1;
-        continue;
-      }
-      if (marker === 0xda) return undefined;
-      const end = at + 2 + view.getUint16(at + 2);
-      if (marker === 0xe1 && latin1(bytes, at + 4, at + 10) === 'Exif\0\0') return bytes.subarray(at + 10, end);
-      at = end;
+    for (const part of partsOfJpeg(bytes)) {
+      if (part[1] === 0xe1 && latin1(part, 4, 10) === 'Exif\0\0') return part.subarray(10);
     }
   } else if (type === 'image/png') {
     for (let at = 8; at + 8 <= bytes.length;) {

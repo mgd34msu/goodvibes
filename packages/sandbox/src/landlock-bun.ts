@@ -1442,12 +1442,12 @@ const seeAll = () => {
 };
 [call("pidfd_open", command, 0), listener, above, goodvibes, hasNew ? -1 : changes, ends, leftEnds].forEach((number, i) => { poll.writeInt32LE(number, 8 * i); poll.writeInt16LE(1, 8 * i + 4); });
 // Where nothing tells that a process has ended, it is looked for ended ones twice a second, and each time the command asks something.
-const wait = ends < 0 ? new BigInt64Array([0n, 500_000_000n]) : 0;
-const soon = new BigInt64Array([0n, 50_000_000n]);
+// The time is a new one each time: what is left of it is written into it.
+const within = (time) => new BigInt64Array([0n, time]);
 const [status, signals] = [new Int32Array(1), Buffer.alloc(128)];
 let [isDone, isAlone] = [false, above < 0];
 for (;;) {
-  const count = call("ppoll", poll, 7, pending.size ? soon : wait, 0, 0);
+  const count = call("ppoll", poll, 7, pending.size ? within(50_000_000n) : ends < 0 ? within(500_000_000n) : 0, 0, 0);
   if (count === 0 && pending.size) settleTrees();
   const [ended, asks, gone, isLeft, tells, others, left] = count > 0 ? [6, 14, 22, 30, 38, 46, 54].map((at) => poll.readInt16LE(at)) : [0, 0, 0, 0, 0, 0, 0];
   // Read first, so that one that ends from now on is told of again.

@@ -234,6 +234,8 @@ sub mounts_of {
 export const BUN_MOVED_FOLDERS = String.raw`
 // By the number of a process, how far it is with that.
 const led = new Map();
+// How long to wait at most. A new one each time: what is left of it is written into it.
+const within = (time) => new BigInt64Array([0n, time]);
 // The programs of the command that see what it sees, and the path of the folder that each is in, or on its way to.
 const programs = () => {
   const own = stat("/proc/self/fd/" + space);
@@ -255,7 +257,7 @@ const stopIn = (path) => {
       if (stop(who, behind) && !behind) all.push({ who, rest: at.slice(path.length) });
     }
     // Until it has stopped, it can still start another one.
-    for (const { who } of more) while (led.has(who) && isAwake(who)) call("ppoll", poll, 0, atOnce, 0, 0);
+    for (const { who } of more) while (led.has(who) && isAwake(who)) call("ppoll", 0, 0, within(100_000n), 0, 0);
   }
   return all;
 };

@@ -191,12 +191,11 @@ if ($watching) {
 syswrite $tell, 'x';
 my ($ended, $which, $code) = (syscall($n{signalfd4}, -1, $ends, 8, 0x80000), "\0" x 256);
 my $first = pack 'l s s l s s l s s', $ended, 1, 0, $listener, 1, 0, $changes, 1, 0;
-# Where the kernel can't tell about changes, it is looked for them twice a second.
-my $wait = $must_look ? pack 'q2', 0, 500_000_000 : 0;
-my $soon = pack 'q2', 0, 50_000_000;
 while (1) {
   my $poll = @makers ? join '', $first, map { pack 'l s s', $_->{open}, 1, 0 } @makers : $first;
-  my $count = syscall($n{ppoll}, $poll, 3 + @makers, @pending ? $soon : $wait, 0, 0);
+  # Where the kernel can't tell about changes, it is looked for them twice a second. A new one each time: what is left of it is written into it.
+  my $until = @pending ? pack 'q2', 0, 50_000_000 : $must_look ? pack 'q2', 0, 500_000_000 : 0;
+  my $count = syscall($n{ppoll}, $poll, 3 + @makers, $until, 0, 0);
   next if $count < 0;
   if (!$count) { look() if $must_look; settle_trees() if @pending }
   my(undef, undef, $has_ended, undef, undef, $asks, undef, undef, $changed) = unpack 'l s s l s s l s s', $poll;
@@ -4431,15 +4430,12 @@ if (watching && listener >= 0 && !watch()) failed("watching");
 call("write", told[1], new Int32Array([1]), 4);
 const poll = Buffer.alloc(40);
 [call("pidfd_open", command, 0), listener, changes, ends, leftEnds].forEach((number, i) => { poll.writeInt32LE(number, 8 * i); poll.writeInt16LE(1, 8 * i + 4); });
-// Where nothing tells about changes, or that a process has ended, it is looked for them twice a second.
-const wait = mustLook || ends < 0 ? new BigInt64Array([0n, 500_000_000n]) : 0;
-const soon = new BigInt64Array([0n, 50_000_000n]);
-// Nothing tells that a program has stopped, see "leadOn": the signal for that only comes when one ends.
-const atOnce = new BigInt64Array([0n, 200_000n]);
 const [status, signals] = [new Int32Array(1), Buffer.alloc(128)];
 let [code, isSaid] = [-1, false];
 for (;;) {
-  const count = call("ppoll", poll, 5, led.size ? atOnce : pending.size ? soon : wait, 0, 0);
+  // Nothing tells that a program has stopped, see "leadOn": the signal for that only comes when one ends. And where nothing tells about
+  // changes, or that a process has ended, it is looked for them twice a second.
+  const count = call("ppoll", poll, 5, led.size ? within(200_000n) : pending.size ? within(50_000_000n) : mustLook || ends < 0 ? within(500_000_000n) : 0, 0, 0);
   if (count === 0 && mustLook) look();
   if (count === 0 && pending.size && !led.size) settleTrees();
   // Read first, so that one that ends from now on is told of again.

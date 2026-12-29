@@ -435,10 +435,11 @@ interface LookedBehind {
   readonly root: string;
 }
 
-/** `undefined`: the path leads to its own place, or to none at all, and what is there has no other name. */
+/** `undefined`: the path leads to its own place, and what is there has no other name. */
 export function placeThere(path: string, answer: unknown): PlaceThere | undefined {
   const { behind, root, names: found } = answer as LookedBehind;
-  if (behind?.isDead || (!behind && found.length === 0)) return undefined;
+  if (behind?.isDead) return { place: undefined, names: [], placesThere: undefined, why: whyNotBehindLinks(path, behind, [root]) };
+  if (!behind && found.length === 0) return undefined;
   const names = found.map((name) => shownPlace(name, root));
   if (!behind) return { place: undefined, names, placesThere: undefined, why: undefined };
   const place = shownPlace(behind.real, root);
@@ -467,7 +468,6 @@ export async function throughLinks<Params extends FileParams>(ask: (params: File
     const answer = await ask({ ...wanted, asksBehindLinks: true, alsoCalled: there?.names });
     const { behind, root } = answer as Partial<LookedBehind>;
     if (behind === undefined || root === undefined) return { answer, params: wanted };
-    if (behind?.isDead) throw new Error(whyNotBehindLinks(path, behind, [root]));
     there = placeThere(path, answer);
     if (there?.why !== undefined) throw new Error(there.why);
     await judged.found(there);

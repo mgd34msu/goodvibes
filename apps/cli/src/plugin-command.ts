@@ -474,6 +474,15 @@ function pluginLine(p: Readonly<Record<string, unknown>>): string {
   );
 }
 
+/** What a plugin's command wrote, or else what it returned, with the lines it has. */
+export function saidByPluginCommand(name: string, answer: { readonly output?: unknown; readonly result?: unknown } | undefined): string {
+  const result = answer?.result;
+  const written = Array.isArray(answer?.output) ? answer.output.map(String).join('\n') : '';
+  const returned = typeof result === 'string' ? result : result === undefined ? '' : JSON.stringify(result, null, 2);
+  const said = plainLines(written.trim() ? written : returned).join('\n');
+  return said || `The command "${sanitizeDisplayText(name)}" is done.`;
+}
+
 const NEEDS_SERVICE = 'GoodVibes has to be running for this.';
 
 /**
@@ -680,20 +689,7 @@ export async function handlePluginSubcommand(input: {
         ...(cmdArgs ? { args: cmdArgs } : {}),
         workspaceRoot: cwd,
       }));
-      const outputLines = Array.isArray(res['output'])
-        ? (res['output'] as unknown[]).map((line) => sanitizeDisplayText(String(line)))
-        : [];
-      let textOut = outputLines.length > 0 ? `${outputLines.join('\n')}\n` : '';
-      if (!textOut && res['result'] !== undefined) {
-        const formattedResult = typeof res['result'] === 'string'
-          ? sanitizeDisplayText(res['result'])
-          : sanitizeDisplayText(JSON.stringify(res['result'], null, 2));
-        textOut = `${formattedResult}\n`;
-      }
-      if (!textOut) {
-        textOut = `The command "${sanitizeDisplayText(rawName)}" is done.\n`;
-      }
-      emit({ ok: true, ...res }, textOut);
+      emit({ ok: true, ...res }, `${saidByPluginCommand(rawName, res)}\n`);
       return 0;
     } catch (err) {
       return emitNotDone(`The command "${rawName}" failed`, err, 'plugin_command_failed');

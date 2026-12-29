@@ -16,7 +16,7 @@ import {
 import { agentAtWork, formatElapsed, progressText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { openStep, PROGRAM_NAMES, type AttachmentRecord, type FileInMessage, type MessageRecord, type OutputInMessage, type SessionNote, type SessionRecord, type ToolActivitySummary } from '@goodvibes/contracts';
 import { sentParts } from '@goodvibes/contracts/message-files';
-import { agentNameIn, callIn } from '@goodvibes/contracts/message-parts';
+import { agentNameIn, callIn, isWaitForAgent } from '@goodvibes/contracts/message-parts';
 import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { safeCopyText } from '../lib/copy-text.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-kind.ts';
@@ -96,7 +96,9 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
   const { tool, expanded, onToggle, client, sessionId, turnId, onNotify, agent } = props;
   const [page, setPage] = useState<'closed' | 'open' | 'closing'>('closed');
   const hidePage = useCallback(() => setPage('closed'), []);
-  const durationMs = tool.finishedAt && !agent ? Math.max(0, tool.finishedAt - tool.startedAt) : null;
+  // The time of a call that starts an agent is only what the start took.
+  const isAgentStart = agentNameIn(tool.label) !== undefined && !isWaitForAgent(tool.label);
+  const durationMs = tool.finishedAt && !agent && !isAgentStart ?Math.max(0, tool.finishedAt - tool.startedAt) : null;
   const status = agent ? 'running' : tool.status;
   // A row of an earlier version names its page in the text alone.
   const hasPage = tool.page !== undefined || page !== 'closed' || (expanded && /\bui:\/\/\w/.test(tool.detail ?? ''));

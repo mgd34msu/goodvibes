@@ -427,8 +427,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
 
       // Invoke Core ops RPCs over HTTP fallback via SSE client.
       // Boot healthy commit is deferred across the post-boot stability window, so immediately after
-      // startup `lastStartedVersion` is unset and the current boot attempt remains recorded until
-      // the stability window completes (or explicit `markBootHealthy()` / graceful shutdown).
+      // startup `lastStartedVersion` is unset. The start that is underway is not told as one that failed.
       const bootStatusPending = await sseClient.call<{
         version: string;
         lastStartedVersion?: string;
@@ -436,7 +435,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       }>('daemon.boot.status');
       expect(bootStatusPending.version).toBe('4.4.0');
       expect(bootStatusPending.lastStartedVersion).toBeUndefined();
-      expect(bootStatusPending.failedStartTimestamps.length).toBe(1);
+      expect(bootStatusPending.failedStartTimestamps).toEqual([]);
 
       daemon.bootRollback.markBootHealthy();
       const bootStatus = await sseClient.call<{

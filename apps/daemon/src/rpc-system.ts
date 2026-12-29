@@ -1696,7 +1696,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     riskClass: 'read',
     description: 'Inspect crash-loop rollback lifecycle marker and boot receipts',
     inputSchema: z.object({}).optional(),
-    handler: async () => bootRollback.readMarker(),
+    handler: async () => bootRollback.status(),
   });
 
   ctx.registerRpc({

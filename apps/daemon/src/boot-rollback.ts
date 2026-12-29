@@ -572,6 +572,11 @@ export class BootRollbackCoordinator {
     return this.isStartNoted && marker.startUnderway !== undefined ? failed.slice(0, -1) : failed;
   }
 
+  /** What is noted, as it is told: the start of the service that answers is none that failed. */
+  status(): LifecycleMarker {
+    return withoutStart(this.readMarker());
+  }
+
   /** What stays when nothing counts against this version any more: this start, where it is noted already. */
   private onlyThisStart({ startUnderway }: LifecycleMarker): Pick<LifecycleMarker, 'failedStartTimestamps' | 'startUnderway'> {
     return this.isStartNoted && startUnderway !== undefined

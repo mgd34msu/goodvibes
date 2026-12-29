@@ -908,9 +908,11 @@ export class GitReports {
             ? `git ${report.calledAs} could not do all of its work in the repository of ${report.worktree}: in this sandbox, this Git can't make or delete files there.`
             : `Git can't change anything in the repository of ${report.worktree} when it is called by its full path. Call it as \`git\`.`);
         }
-        if (report && !report.isServed) {
+        if (report && !(report.isServed && this.watcher)) {
           place = this.placeOf(report.worktree);
-          if (place) this.save({ ...report, isRefused: isAboutSettings(report.errors, place.real) }, place);
+          if (place && !report.isServed) this.save({ ...report, isRefused: isAboutSettings(report.errors, place.real) }, place);
+          // Not every Git that starts next is given the copy as well: one that runs programs isn't, and neither is one called by a name of the person's own.
+          else if (place) (place.repository ?? this.later?.settingsOf(place.real))?.look();
         }
       } catch (err) {
         // Another program is changing the settings now, or the command has closed a folder on the way to them.

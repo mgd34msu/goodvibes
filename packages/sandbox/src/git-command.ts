@@ -543,6 +543,22 @@ const USES = `case $gv_name in
   *) ${AS_CALLED} ;;
 esac`;
 
+/** What one of these has set for a branch is saved before the next Git goes on. So GoodVibes has to know that it has ended, unless it only reads. */
+const MAY_SET = `    case $gv_name in
+      branch)
+        case " $* " in
+          *' branch ' | *' -'[alrv]* | *' --all '* | *' --contains '* | *' --format'* | *' --list '* | *' --merged '* | *' --points-at '* | *' --remotes '* | *' --show-current '* | *' --sort'*) ;;
+          *) gv_waits=1 ;;
+        esac
+        ;;
+      config)
+        case " $* " in
+          *' --get'* | *' config get '* | *' --list '* | *' -l '*) ;;
+          *' branch.'*) gv_waits=1 ;;
+        esac
+        ;;
+    esac`;
+
 /** These change nothing in the folder of a repository, except for objects. */
 const READS = [
   'status', 'log', 'show', 'diff', 'rev-parse', 'rev-list', 'for-each-ref', 'ls-files', 'ls-tree', 'cat-file', 'describe', 'blame', 'annotate', 'grep', 'show-ref',
@@ -828,7 +844,7 @@ case $gv_how in
   status | log | show | diff | rev-parse | rev-list | config | branch | for-each-ref | ls-files | ls-tree | cat-file | describe | remote | tag | add | blame | \\
   grep | show-ref | symbolic-ref | merge-base | name-rev | reflog | check-ignore | diff-index | diff-tree | diff-files | hash-object | shortlog | var | version)`}
     gv_waits=
-    # Unless they have to wait for what another one could not save.
+${isAlone ? '' : `${MAY_SET}\n`}    # Unless they have to wait for what another one could not save.
     for gv_report in ${quoted(join(dir, REPORTS))}/*; do
       [ ! -e "$gv_report" ] || gv_waits=1
       break

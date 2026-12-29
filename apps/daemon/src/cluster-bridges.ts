@@ -718,7 +718,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const parent = req.parentSessionId ? daemon.sink.getSession(req.parentSessionId) : undefined;
     const project = daemon.resolveTargetProject(req.projectId ?? parent?.projectId, 'spawn remote delegated subagent');
     const at = await nodeWithProject({ project, nodeIds, isNamed: Boolean(namedId), mayRunHere, canReach });
-    return 'whyNone' in at ? runHere(at.whyNone) : await placeAgent(at.nodeId, project, req, at.projectId);
+    return 'whyNone' in at ? runHere(at.whyNone) : await placeAgent(at.nodeId, project, req, at.projectId) ?? runHere(LINK_IS_OFF);
   };
 
   /** Sends the texts an agent or a step goes on from after it, so that it begins without waiting for them. `id` names it there. */

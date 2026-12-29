@@ -6,7 +6,7 @@
  * looked at for each of the words.
  */
 import { posix } from 'node:path';
-import { ANY_ARGUMENT, ANY_NUMBER, IS_A_PROGRAM_RE, MADE_OF_ONE, NotForAny, canBePart, hasArgument, isPartOfAName } from './possible-texts.ts';
+import { ANY_ARGUMENT, ANY_NUMBER, IS_A_PROGRAM_RE, MADE_OF_ONE, NotForAny, PLACES_RE, canBePart, hasArgument, isPartOfAName } from './possible-texts.ts';
 import { SHELL_RESERVED_WORDS } from './quoting.ts';
 import { tokenizeShell } from './word-parser.ts';
 
@@ -27,10 +27,13 @@ const IS_ESCAPED_RE = new RegExp(`\\\\\\w*${ANY_ARGUMENT}`);
 const SETS_ONE_RE = /^[A-Za-z_]\w*\+?=/;
 const STARTS_ANOTHER_RE = /^(?:time|nohup|nice|env|timeout|exec|stdbuf|command|sudo)$/;
 const IS_A_SHELL_RE = /^(?:\/(?:usr\/)?bin\/)?(?:ba|da|z|k)?sh$/;
-/** A word that comes to the same wherever it stands: nothing is set or left out by it, and of all variables only the home folder is in it. */
-const IS_SETTLED_RE = /^(?:~\/)?(?:[\w@%+=:,./-]|\$HOME\b|\$\{HOME\}|"(?:[^"\\`$]|\$HOME\b|\$\{HOME\})*"|'[^']*')*$/;
+/** A word that comes to the same wherever it stands: nothing is set or left out by it, and of all variables only the home folder and the present one are in it. */
+const IS_SETTLED_RE = /^(?:~\/)?(?:[\w@%+=:,./-]|\$(?:HOME|PWD)\b|\$\{(?:HOME|PWD)\}|\$\(pwd\)|`pwd`|"(?:[^"\\`$]|\$(?:HOME|PWD)\b|\$\{(?:HOME|PWD)\}|\$\(pwd\)|`pwd`)*"|'[^']*')*$/;
 const PIECES_RE = /'[^']*'|"[^"]*"|[^'"]+/g;
 const HOME_RE = /\$HOME\b|\$\{HOME\}/g;
+const FOLDER_RE = /\$PWD\b|\$\{PWD\}|\$\(pwd\)|`pwd`/g;
+/** It stands for the present folder where only its place in the word counts. */
+const ANY_FOLDER = 'gvfolder';
 /** Behind these no variable has another value than it is written there. A program that is started by its path can't set one either. */
 const SETS_NOTHING_ELSE_RE = /^(?:cd|export|mkdir|rm|cp|mv|ln|touch|chmod|echo|test|true|sudo|env|nice|nohup|time|timeout|exec|sh|bash|make|cmake|meson|ninja|git|tar|curl|wget|sleep|autoreconf)$|\//;
 const JOINS_RE = /^(?:&&|\|\|?|[;&\n]|&?>{1,2}|\d*[<>]{1,2}|\d*>&)$/;
@@ -57,8 +60,17 @@ function isOne(word: string): boolean {
     && !word.split(/\W+/).some((part) => IS_A_PROGRAM_RE.test(part) || /^(?:dev?|e?v)$/i.test(part));
 }
 
-/** Whether the home folder is the same wherever it is named in the command. */
-function keepsHome(tokens: ReturnType<typeof tokenizeShell>['tokens']): boolean {
+/**
+ * What else a script can get without a difference to what it does, unless `holdsWith` finds one: an option with one dash, and several such
+ * words and names in one.
+ */
+const isAlike = (word: string): boolean => {
+  const isOption = (piece: string): boolean => /^-\w/.test(piece) && (piece.length === 2 || isOne(piece.slice(2)));
+  return word.split(' ').every((piece) => piece === '' || isOne(piece) || isOption(piece)) && /[^ ]/.test(word);
+};
+
+/** Whether the home folder is the same wherever it is named in the command, and the present folder follows from what is written there. */
+function keepsFolders(tokens: ReturnType<typeof tokenizeShell>['tokens']): boolean {
   let isFirst = true;
   let isTarget = false;
   let setsNames = false;
@@ -70,7 +82,7 @@ function keepsHome(tokens: ReturnType<typeof tokenizeShell>['tokens']): boolean 
       continue;
     }
     const { raw } = token.word;
-    if (!IS_SETTLED_RE.test(raw) || raw.replace(HOME_RE, '').includes('HOME')) return false;
+    if (!IS_SETTLED_RE.test(raw) || /HOME|PWD/.test(raw.replace(HOME_RE, '').replace(FOLDER_RE, ''))) return false;
     if (isTarget) {
       isTarget = false;
     } else if (!isFirst) {
@@ -85,34 +97,49 @@ function keepsHome(tokens: ReturnType<typeof tokenizeShell>['tokens']): boolean 
 }
 
 /** What a script gets for that word. Nothing when that can't be told without going through the command. */
-function givenFor(raw: string, home: string | undefined): string | undefined {
-  if (!/['"$~]/.test(raw)) return raw;
+function givenFor(raw: string, home: string | undefined, folder: string | undefined): string | undefined {
+  if (!/['"$~`]/.test(raw)) return raw;
   if (!IS_SETTLED_RE.test(raw)) return undefined;
   const named = raw.replace(/^~(?=\/)/, '$${HOME}').match(PIECES_RE) ?? [];
-  if (home === undefined && named.some((piece) => !piece.startsWith("'") && piece.includes('$'))) return undefined;
+  if ((home === undefined || folder === undefined) && named.some((piece) => !piece.startsWith("'") && /[$`]/.test(piece))) return undefined;
   return named.map((piece) => {
     const text = /^['"]/.test(piece) ? piece.slice(1, -1) : piece;
-    return piece.startsWith("'") ? text : text.replace(HOME_RE, () => home ?? '');
+    return piece.startsWith("'") ? text : text.replace(HOME_RE, () => home ?? '').replace(FOLDER_RE, () => folder ?? '');
   }).join('');
+}
+
+/** The present folder behind a `cd` with these words. It can fail, and then it is the one before. */
+function foldersBehind(words: readonly string[], home: string | undefined, folders: readonly string[]): readonly string[] {
+  const [to, ...others] = words;
+  if (!to || others.length > 0 || to.startsWith('-')) return [];
+  const behind = folders.map((folder) => givenFor(to, home, folder)).filter((each) => each !== undefined);
+  return behind.length < folders.length ? [] : [...new Set([...folders, ...folders.map((folder, i) => posix.resolve(folder, behind[i] ?? ''))])];
 }
 
 /**
  * The same command with other arguments behind each script that it starts by its path: any number of them when all of these are nothing but
- * names to it, otherwise one for each that is. Nothing when there is no such script. `homeFolder` is what the command begins with.
+ * names to it, otherwise one for each that is. Nothing when there is no such script. `homeFolder` is what the command begins with, and
+ * `startFolder` where. With `onlyNames` options with one dash and words with blanks stay in it.
  */
-export function withAnyArguments(command: string, homeFolder?: string): WithAnyArguments | undefined {
+export function withAnyArguments(command: string, homeFolder?: string, onlyNames = false, startFolder?: string): WithAnyArguments | undefined {
   const { tokens, text, truncated } = tokenizeShell(command);
   // Here-documents stand apart from the words.
   if (truncated || text !== command || hasArgument(command)) return undefined;
-  const home = /[$~]/.test(command) && keepsHome(tokens) ? homeFolder : undefined;
+  const home = /[$~`]/.test(command) && keepsFolders(tokens) ? homeFolder : undefined;
+  const isTaken = onlyNames ? isOne : isAlike;
+  /** Where it can be by then. Nowhere when that isn't known. */
+  let folders: readonly string[] = startFolder === undefined ? [] : [startFolder];
+  let goesTo: string[] | undefined;
   const given: string[] = [];
   let out = '';
   let done = 0;
   let isTarget = false;
   let state: 'start' | 'shell' | 'script' | 'other' = 'start';
   /** Of the script that is started, where its name ends, and the words behind it. */
-  let started: { readonly end: number; readonly words: Array<{ readonly at: number; readonly end: number; readonly one: string | undefined }> } | undefined;
+  let started: { readonly end: number; readonly words: Array<{ readonly at: number; readonly end: number; readonly one: readonly string[] | undefined }> } | undefined;
   const endOfOne = (): void => {
+    if (goesTo) folders = foldersBehind(goesTo, home, folders);
+    goesTo = undefined;
     if (!started) return;
     const { end, words } = started;
     started = undefined;
@@ -123,7 +150,8 @@ export function withAnyArguments(command: string, homeFolder?: string): WithAnyA
     }
     for (const word of words) {
       if (word.one === undefined) continue;
-      given.push(word.one);
+      // Where it is split, each piece of it is one.
+      for (const each of word.one) given.push(each, ...each.includes(' ') ? each.split(' ').filter((piece) => piece !== '') : []);
       const between = text.slice(done, word.at);
       out += isAnyNumber ? between.replace(/(?:[ \t]|\\\n)+$/, '') : `${between}${ANY_ARGUMENT}`;
       done = word.end;
@@ -146,11 +174,17 @@ export function withAnyArguments(command: string, homeFolder?: string): WithAnyA
     }
     const end = at + raw.length;
     if (state === 'script') {
-      const word = givenFor(raw, home);
-      started?.words.push({ at, end, one: word !== undefined && isOne(word) ? word : undefined });
+      const word = givenFor(raw, home, ANY_FOLDER);
+      const isAny = word !== undefined && isTaken(word);
+      // What isn't known of the folder is an argument that `holdsWith` lets nothing hold for.
+      const isInFolder = isAny && raw.search(FOLDER_RE) >= 0 && word.includes(ANY_FOLDER);
+      const inFolders = isInFolder ? folders.map((folder) => givenFor(raw, home, folder) ?? '') : [word ?? ''];
+      started?.words.push({ at, end, one: !isAny ? undefined : inFolders.length > 0 ? inFolders : [''] });
       continue;
     }
+    if (goesTo) goesTo.push(raw);
     if (state === 'other' || SETS_ONE_RE.test(raw)) continue;
+    if (raw === 'cd' || raw === 'pushd' || raw === 'popd') goesTo = raw === 'cd' ? [] : [''];
     const isOption = /^-|^\d+(?:\.\d+)?[a-z]?$/.test(raw);
     // A text that a shell carries out: what stands behind it has its place.
     if (state === 'shell' && /^-\w*c/.test(raw)) return undefined;
@@ -181,6 +215,10 @@ export class DoneWithArguments {
   readonly written = new Set<string>();
   /** Something was made of a piece of one. */
   isCut = false;
+  /** One stands outside of quotes in a text that is read as commands, where one with blanks in it would be several words. */
+  isReadAsWords = false;
+  /** The programs that got one where an option can stand. */
+  readonly optionOf = new Set<string>();
 
   start(name: string, folder: string): void {
     this.note(this.started, name, folder);
@@ -212,6 +250,17 @@ export class DoneWithArguments {
     this.isCut = true;
   }
 
+  /** That text is read as commands. `canMatter`: whether what stands for several texts there can be one of the words, or end the quotes around one. */
+  readAsCommands(text: string, canMatter: (mark: string) => boolean): void {
+    if (this.isReadAsWords) return;
+    const { tokens, text: read, truncated } = tokenizeShell(text);
+    const isInQuotes = (raw: string): boolean => {
+      const rest = raw.replace(PIECES_RE, (piece) => (piece.startsWith("'") || (piece.startsWith('"') && !/[`\\]|\$\(/.test(piece)) ? '' : piece));
+      return !hasArgument(rest) && !(raw.match(PLACES_RE) ?? []).some(canMatter);
+    };
+    this.isReadAsWords = truncated || read !== text || !tokens.every((token) => token.kind === 'op' || isInQuotes(token.word.raw));
+  }
+
   /** What was made of one of the words can be too much to look at each. */
   private note(among: Set<string>, name: string, folder = ''): void {
     if (name.includes(MADE_OF_ONE)) throw new NotForAny();
@@ -220,7 +269,7 @@ export class DoneWithArguments {
 }
 
 /** The names that a command gives to something itself, and what it did with its arguments. */
-export interface ForArguments extends Pick<DoneWithArguments, 'started' | 'scripts' | 'asked' | 'written' | 'isCut'> {
+export interface ForArguments extends Pick<DoneWithArguments, 'started' | 'scripts' | 'asked' | 'written' | 'isCut' | 'isReadAsWords' | 'optionOf'> {
   readonly names: ReadonlySet<string>;
 }
 
@@ -231,13 +280,19 @@ function withEach(text: string, given: readonly string[]): readonly string[] | u
   return others.reduce<readonly string[]>((all, piece) => all.flatMap((front) => given.map((word) => `${front}${word}${piece}`)), [first]);
 }
 
-/** Whether what was found out for any arguments holds with these. `isScript`: whether there is one under that path. */
+/**
+ * Whether what was found out for any arguments holds with these. `isScript`: whether there is one under that path. `isSameWith`: whether a
+ * program does the same with that option as with a name in its place.
+ */
 export function holdsWith(
-  { started, scripts, asked, written, names, isCut }: ForArguments,
+  { started, scripts, asked, written, names, isCut, isReadAsWords, optionOf }: ForArguments,
   given: readonly string[],
   isOwn: (name: string) => boolean,
   isScript: (path: string, folder: string) => boolean,
+  isSameWith: (program: string, option: string) => boolean,
 ): boolean {
+  if (!given.every(isAlike) || (isReadAsWords && given.some((word) => word.includes(' ')))) return false;
+  if (given.some((word) => /^-(?!-)/.test(word) && ![...optionOf].every((program) => isSameWith(program, word)))) return false;
   if (isCut && given.some((word) => MATTERS_INSIDE_RE.test(word))) return false;
   // Of what was asked for and what was written, everything that it can be with these words.
   const allOf = (files: ReadonlySet<string>): ReadonlySet<string> | undefined => {

@@ -123,20 +123,20 @@ const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
     arch: 0xc000003e,
     numbers: {
       read: 0, write: 1, open: 2, close: 3, lseek: 8, mmap: 9, munmap: 11, rt_sigaction: 13, rt_sigprocmask: 14, ioctl: 16, access: 21, socket: 41, sendmsg: 46, recvmsg: 47, bind: 49, socketpair: 53, setsockopt: 54, getsockopt: 55, clone: 56, execve: 59, wait4: 61,
-      kill: 62, fcntl: 72, flock: 73, truncate: 76, ftruncate: 77, chdir: 80, fchdir: 81, rename: 82, mkdir: 83, rmdir: 84, creat: 85, link: 86, unlink: 87, symlink: 88, chmod: 90, fchmod: 91, chown: 92, fchown: 93, lchown: 94, umask: 95, ptrace: 101, setpgid: 109, getppid: 110, getpgid: 121,
+      kill: 62, fcntl: 72, flock: 73, truncate: 76, ftruncate: 77, getcwd: 79, chdir: 80, fchdir: 81, rename: 82, mkdir: 83, rmdir: 84, creat: 85, link: 86, unlink: 87, symlink: 88, chmod: 90, fchmod: 91, chown: 92, fchown: 93, readlink: 89, lchown: 94, umask: 95, ptrace: 101, setpgid: 109, getppid: 110, getpgid: 121,
       capset: 126, rt_sigqueueinfo: 129, utime: 132, mknod: 133, prctl: 157, mount: 165, umount2: 166, setxattr: 188, lsetxattr: 189, fsetxattr: 190, fgetxattr: 193, llistxattr: 195, flistxattr: 196, removexattr: 197, lremovexattr: 198, fremovexattr: 199, sched_setaffinity: 203, sched_getaffinity: 204,
-      getdents64: 217, clock_gettime: 228, exit_group: 231, utimes: 235, inotify_add_watch: 254, inotify_rm_watch: 255, openat: 257, mkdirat: 258, mknodat: 259, fchownat: 260, futimesat: 261, newfstatat: 262, unlinkat: 263,
+      getdents64: 217, clock_gettime: 228, exit_group: 231, utimes: 235, waitid: 247, inotify_add_watch: 254, inotify_rm_watch: 255, openat: 257, mkdirat: 258, mknodat: 259, fchownat: 260, futimesat: 261, newfstatat: 262, unlinkat: 263,
       renameat: 264, linkat: 265, symlinkat: 266, readlinkat: 267, fchmodat: 268, faccessat: 269, ppoll: 271, unshare: 272, utimensat: 280, signalfd4: 289, eventfd2: 290, dup3: 292, pipe2: 293,
-      inotify_init1: 294, prlimit64: 302, setns: 308, process_vm_readv: 310, process_vm_writev: 311, kcmp: 312, renameat2: 316, seccomp: 317, memfd_create: 319, execveat: 322, copy_file_range: 326, statx: 332,
+      inotify_init1: 294, rt_tgsigqueueinfo: 297, prlimit64: 302, setns: 308, process_vm_readv: 310, process_vm_writev: 311, kcmp: 312, renameat2: 316, seccomp: 317, memfd_create: 319, execveat: 322, copy_file_range: 326, statx: 332,
     },
   },
   arm64: {
     arch: 0xc00000b7,
     numbers: {
-      setxattr: 5, lsetxattr: 6, fsetxattr: 7, fgetxattr: 10, llistxattr: 12, flistxattr: 13, removexattr: 14, lremovexattr: 15, fremovexattr: 16, eventfd2: 19, dup3: 24, fcntl: 25, inotify_init1: 26, inotify_add_watch: 27, inotify_rm_watch: 28, ioctl: 29, flock: 32, mknodat: 33, mkdirat: 34, unlinkat: 35, symlinkat: 36, linkat: 37, renameat: 38, umount2: 39, mount: 40,
+      setxattr: 5, lsetxattr: 6, fsetxattr: 7, fgetxattr: 10, llistxattr: 12, flistxattr: 13, removexattr: 14, lremovexattr: 15, fremovexattr: 16, getcwd: 17, eventfd2: 19, dup3: 24, fcntl: 25, inotify_init1: 26, inotify_add_watch: 27, inotify_rm_watch: 28, ioctl: 29, flock: 32, mknodat: 33, mkdirat: 34, unlinkat: 35, symlinkat: 36, linkat: 37, renameat: 38, umount2: 39, mount: 40,
       truncate: 45, ftruncate: 46, faccessat: 48, chdir: 49, fchdir: 50, fchmod: 52, fchmodat: 53, fchownat: 54, fchown: 55, openat: 56, close: 57, pipe2: 59, getdents64: 61, lseek: 62, read: 63, write: 64, ppoll: 73, signalfd4: 74, readlinkat: 78, newfstatat: 79, utimensat: 88,
-      capset: 91, exit_group: 94, unshare: 97, clock_gettime: 113, ptrace: 117, sched_setaffinity: 122, sched_getaffinity: 123, kill: 129, rt_sigaction: 134, rt_sigprocmask: 135, rt_sigqueueinfo: 138, setpgid: 154, getpgid: 155, umask: 166, prctl: 167, getppid: 173, socket: 198, socketpair: 199, bind: 200, setsockopt: 208, getsockopt: 209,
-      sendmsg: 211, recvmsg: 212, munmap: 215, clone: 220, execve: 221, mmap: 222, wait4: 260, prlimit64: 261, setns: 268, process_vm_readv: 270, process_vm_writev: 271, kcmp: 272, renameat2: 276, seccomp: 277, memfd_create: 279, execveat: 281, copy_file_range: 285, statx: 291,
+      capset: 91, exit_group: 94, waitid: 95, unshare: 97, clock_gettime: 113, ptrace: 117, sched_setaffinity: 122, sched_getaffinity: 123, kill: 129, rt_sigaction: 134, rt_sigprocmask: 135, rt_sigqueueinfo: 138, setpgid: 154, getpgid: 155, umask: 166, prctl: 167, getppid: 173, socket: 198, socketpair: 199, bind: 200, setsockopt: 208, getsockopt: 209,
+      sendmsg: 211, recvmsg: 212, munmap: 215, clone: 220, execve: 221, mmap: 222, rt_tgsigqueueinfo: 240, wait4: 260, prlimit64: 261, setns: 268, process_vm_readv: 270, process_vm_writev: 271, kcmp: 272, renameat2: 276, seccomp: 277, memfd_create: 279, execveat: 281, copy_file_range: 285, statx: 291,
     },
   },
 };
@@ -160,6 +160,15 @@ const CHANGE_MODE = ['chmod', 'fchmodat', 'fchmodat2'];
 const CHANGE_TIMES = 'utimensat';
 /** The helper only hears of these, see `settle_places` in `moved-folders.ts`. */
 const GO = ['chdir', 'fchdir'];
+/** What reads a link, and which argument says how much of it is wanted. The helper knows some that the kernel doesn't, see `name_of` there. */
+const READ_LINK: Readonly<Record<string, number>> = { readlink: 2, readlinkat: 3 };
+/** What says in which folder a program is: the same. */
+const WHERE = 'getcwd';
+/**
+ * So much of it wants the C library where it looks for a whole path (`realpath`), for each folder on the way. For a small C file, a
+ * compiler does that 900 times, and it would take five times as long if each of them was asked about.
+ */
+const FOR_WHOLE_PATH = 1023;
 /** For another process. Programs send one to a thread of their own all the time, with other calls. */
 const SEND_SIGNAL = ['kill', 'rt_sigqueueinfo', 'pidfd_send_signal'];
 const OPEN: Readonly<Record<string, number>> = { open: 1, openat: 2 };
@@ -184,7 +193,9 @@ function filterFor({ arch, numbers }: Calls, names: readonly string[], openFlags
     const number = all[name];
     if (number === undefined) continue;
     const mode = MAY_WRITE[name];
-    if (mode === undefined) steps.push([IF_EQUAL, 0, 1, number], [RETURN, 0, 0, ASK]);
+    const length = READ_LINK[name];
+    if (length !== undefined) steps.push([IF_EQUAL, 0, 4, number], [LOAD, 0, 0, 16 + 8 * length], [IF_EQUAL, 0, 1, FOR_WHOLE_PATH], [RETURN, 0, 0, ALLOW], [RETURN, 0, 0, ASK]);
+    else if (mode === undefined) steps.push([IF_EQUAL, 0, 1, number], [RETURN, 0, 0, ASK]);
     else steps.push([IF_EQUAL, 0, 4, number], [LOAD, 0, 0, 16 + 8 * mode], [IF_SET, 0, 1, TO_WRITE], [RETURN, 0, 0, ASK], [RETURN, 0, 0, ALLOW]);
   }
   for (const [name, flags] of openFlags ? Object.entries(OPEN) : []) {
@@ -250,7 +261,7 @@ const firstMounts = (): readonly string[] =>
 interface Fixed {
   readonly before: readonly string[];
   readonly after: Readonly<Record<'making' | 'moving' | 'placing' | 'writing', readonly string[]>>;
-  /** The filters with `GO` in them, for a command that has a folder of its own in place of one of the project. */
+  /** The filters with `GO`, `READ_LINK` and `WHERE` in them, for a command that has a folder of its own in place of one of the project. */
   readonly going: Readonly<Record<'making' | 'writing', string>>;
 }
 
@@ -266,6 +277,7 @@ function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
   const numbers = numbersOf(calls);
   const program = language === 'perl' ? withoutPerlRemarks(PERL_WATCHER) : withoutRemarks(BUN_HELPER);
   const making = [...LEAVE_OR_MOVE, ...MAKE, ...LINK, ...MAKE_POINTER, ...CHANGE_MODE, CHANGE_TIMES, ...REST_IN_GIT, ...Object.keys(MAY_WRITE)];
+  const going = [...making, ...GO, ...Object.keys(READ_LINK), WHERE];
   const writes = MAKES | constants.O_WRONLY | constants.O_RDWR;
   return {
     before: [
@@ -290,7 +302,7 @@ function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
       // whatever changes something in the Git folder of a submodule can be what it is first used for.
       writing: [numbers, filterFor(calls, making, writes), program],
     },
-    going: { making: filterFor(calls, [...making, ...GO], MAKES), writing: filterFor(calls, [...making, ...GO], writes) },
+    going: { making: filterFor(calls, going, MAKES), writing: filterFor(calls, going, writes) },
   };
 }
 

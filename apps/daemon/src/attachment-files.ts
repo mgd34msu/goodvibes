@@ -9,7 +9,7 @@ import { copyFile, link, mkdir, readdir, readFile, rename, rm, stat } from 'node
 import { join } from 'node:path';
 import { fileSizeText, lastChars, type AttachmentRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { isLost, notesOnLostPages } from '@goodvibes/documents/pages';
-import { pictureFiles, picturePage } from '@goodvibes/documents/picture-files';
+import { pictureFiles, picturePage, withoutPageEnding } from '@goodvibes/documents/picture-files';
 import { picturesWithin, type PictureLimits } from '@goodvibes/documents/pictures';
 import { COMMON_PICTURES, mediaTypeOf, orientationOf, pictureTypeOf } from '@goodvibes/documents/picture-types';
 import { officeTextFile, renewOfficeTexts } from '@goodvibes/documents/text-file';
@@ -201,7 +201,7 @@ export async function removeMailFiles(dataDir: string, ids?: readonly string[]):
   await Promise.all(ids.map((id) => Promise.allSettled(mailFilesInUse.get(mailFileKey(dataDir, id)) ?? [])));
   for (const id of ids) shownFiles.delete(mailFileKey(dataDir, id));
   const kept = await readdir(dir).catch(() => []);
-  await Promise.all(kept.filter((name) => names.has(name.replace(/\.\d+\.(?:png|jpg|txt)$/, ''))).map((name) => rm(join(dir, name), { force: true })));
+  await Promise.all(kept.filter((name) => names.has(withoutPageEnding(name))).map((name) => rm(join(dir, name), { force: true })));
 }
 
 /** Whether a model is to look at the file itself. A drawing in SVG is a text, and browsers do not know every picture. */

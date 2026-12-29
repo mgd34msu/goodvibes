@@ -1,4 +1,4 @@
-/** Keeps an attached picture next to itself as PNG or JPEG, for programs whose models do not read its kind and for browsers. */
+/** Keeps an attached picture next to itself in a kind that every model and browser reads. */
 import { readdir, readFile, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { isLost, type LostPage } from './pages.ts';
@@ -19,12 +19,17 @@ interface KeptFile {
 
 const running = new Map<string, Promise<PagesOfPicture>>();
 
-const TYPES: Readonly<Record<string, string>> = { png: 'image/png', jpg: 'image/jpeg' };
+/** What the endings of the files say. A GIF or WebP within the limits stays what it is. */
+const TYPES: Readonly<Record<string, string>> = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' };
+const endingOf = (mimeType: string): string => Object.keys(TYPES).find((ending) => TYPES[ending] === mimeType) ?? 'jpg';
+
+/** The name of a file without what `pictureFiles` puts behind it, for one that it has made. */
+export const withoutPageEnding = (name: string): string => name.replace(/\.\d+\.(?:png|jpg|webp|gif|txt)$/, '');
 
 async function kept(path: string): Promise<readonly KeptFile[]> {
   const start = `${basename(path)}.`;
   const numbered = (await readdir(dirname(path))).flatMap((name) => {
-    const [, number, ending = ''] = name.startsWith(start) ? /^(\d+)\.(png|jpg|txt)$/.exec(name.slice(start.length)) ?? [] : [];
+    const [, number, ending = ''] = name.startsWith(start) ? /^(\d+)\.(png|jpg|webp|gif|txt)$/.exec(name.slice(start.length)) ?? [] : [];
     return number ? [{ number: Number(number), path: join(dirname(path), name), mimeType: TYPES[ending] }] : [];
   }).sort((a, b) => a.number - b.number);
   // The first is written last: with it, all are there.
@@ -42,7 +47,7 @@ const startOf = (path: string, limits: PictureLimits | undefined): string => (li
 
 async function make(start: string, bytes: Uint8Array, limits: PictureLimits | undefined): Promise<PagesOfPicture> {
   const pages = (await picturesWithin(bytes, { ...limits, alsoTakes: ['image/webp', 'image/gif'] }))
-    .map((page, i) => (isLost(page) ? page : { ...page, path: `${start}.${i + 1}.${page.mimeType === 'image/png' ? 'png' : 'jpg'}` }));
+    .map((page, i) => (isLost(page) ? page : { ...page, path: `${start}.${i + 1}.${endingOf(page.mimeType)}` }));
   for (const [i, page] of [...pages.entries()].toReversed()) {
     const reasonAt = `${start}.${i + 1}.txt`;
     if (isLost(page)) {

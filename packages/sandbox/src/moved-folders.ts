@@ -106,6 +106,8 @@ sub settle_places {
     if (!$led{$who} && !is_lost($who, $at)) {
       $is_near{hold_near($who, $at)} = 1 unless $known{$at};
       $now{$who} = $known{$at} //= watch_way("/proc/$who/cwd", $at);
+      # It has ended meanwhile, and maybe before it was watched. Others can still be there.
+      delete $known{$at} unless -e "/proc/$who/cwd";
       next unless is_lost($who, $at);
     }
     $is_sought{which_file("/proc/$who/cwd")} = 1;
@@ -671,6 +673,8 @@ const settlePlaces = () => {
         known.set(at, watchWay("/proc/" + who + "/cwd", at));
       }
       now.set(who, known.get(at));
+      // It has ended meanwhile, and maybe before it was watched. Others can still be there.
+      if (!stat("/proc/" + who + "/cwd")) known.delete(at);
       if (!isLost(who, at)) continue;
     }
     sought.add(folderNow({ who }));

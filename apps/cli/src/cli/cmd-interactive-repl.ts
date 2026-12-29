@@ -730,6 +730,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
     } else if (env.event.type === 'queue.enqueued') {
       writeInline(renderQueuedTray(activeClient.getState().queuedBySession[state.activeSessionId] ?? [], theme));
+      // The reply waits for an answer then, and that may be half typed.
+      if (openCards().length > 0) repaintPromptFn?.();
     } else if (env.event.type === 'turn.usage') {
       if (!parsed.quiet) {
         const u = env.event.usage;
@@ -884,6 +886,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     };
     /** What is in the line was begun as the answer to a question that is over. Where nobody can see the line, it may have been. */
     let isAnswerLeft = false;
+    /** That question was for a secret: the line stays hidden, and it goes nowhere. */
+    let isSecretLeft = false;
     onPluginQuestionOver = (promptId) => {
       const isEmpty = rl.line === '' && longLines?.isEmpty !== false;
       isAnswerLeft = isTyped && (inlineAccessible && !longLines || (asked?.id === promptId && !asked.wasWriting && !isEmpty));
@@ -891,7 +895,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     onCardOver = (card) => {
       const begun = (longLines?.begun ?? rl.line).trim();
       if (!isTyped || begun === '') return;
-      isAnswerLeft ||= card.questions?.length ? asked?.id === `${card.id}:${nextQuestionIndex(card)}` && !asked.wasWriting : /^[yawAn]$/.test(begun);
+      const isForCard = card.questions?.length ? asked?.id === `${card.id}:${nextQuestionIndex(card)}` && !asked.wasWriting : /^[yawAn]$/.test(begun);
+      isAnswerLeft ||= isForCard;
+      isSecretLeft ||= isForCard && !inlineAccessible && nextQuestion(card)?.secret === true;
     };
     const questionNow = (): string | null => {
       noteAsked();
@@ -921,7 +927,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       // A secret answer is typed hidden; readline writes everything it shows through this one method.
       const writeEcho = rl._writeToOutput.bind(rl);
       rl._writeToOutput = (text: string): void => {
-        const isHidden = lineAsked ? lineAsked.isHidden : secretAsked();
+        const isHidden = lineAsked ? lineAsked.isHidden : isSecretLeft || secretAsked();
         const prompt = text.startsWith(rl.getPrompt()) ? rl.getPrompt() : '';
         writeEcho(isHidden ? `${prompt}${text.slice(prompt.length).replace(/[^\r\n]/g, '•')}` : text);
       };
@@ -2004,7 +2010,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       const exactCh = ch || '';
       if (rl.line === '') {
-        isAnswerLeft = false;
+        isAnswerLeft = isSecretLeft = false;
         if (asked) asked.wasWriting = false;
       }
       /** Several of them can have come at once from a key that is held down. */
@@ -2154,7 +2160,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     // Redact sensitive slash command args immediately in readline history and persist
     rl.on('history', (history) => {
       const isForChat = lineAsked?.isYesNo === true && !isYesNo(history[0] ?? '');
-      if (history[0] && !isForChat && (lineAsked || secretAsked() || isPluginAnswer(history[0]))) {
+      if (history[0] && !isForChat && (lineAsked || isSecretLeft || secretAsked() || isPluginAnswer(history[0]))) {
         history.shift();
         return;
       }
@@ -2463,6 +2469,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         }
       } else if (lineAsked) {
         lineAsked.take(line);
+        return;
+      }
+      if (isSecretLeft) {
+        isAnswerLeft = isSecretLeft = false;
+        writeInline('The question is over, so this was not sent.\n');
+        safePrompt();
         return;
       }
       // What comes from a file is written for the questions to come.

@@ -302,6 +302,11 @@ function problemIn(answer: Answer | undefined, address: string, key: string | un
   }
 }
 
+/** What a proxy or Cloudflare says for a server that is off, and some servers themselves while they start. */
+const isOffStatus = (status: number): boolean => [502, 503, 504, 521, 522, 523, 530].includes(status);
+
+const isOffBehind = (answer: Answer | undefined): boolean => answer?.kind === 'failed' && isOffStatus(answer.status);
+
 /** Why the list of a connection could not be read, in a sentence. */
 export class ConnectionListError extends Error {
   constructor(
@@ -310,6 +315,8 @@ export class ConnectionListError extends Error {
     readonly hasNoList: boolean,
     /** There is a server, but what it has for models did not come. */
     readonly isKeptBack: boolean,
+    /** Something answered there that isn't only standing in for a server that is off. */
+    readonly isAnswered: boolean,
   ) {
     super(message);
     this.name = 'ConnectionListError';
@@ -329,7 +336,8 @@ export async function readConnectionModels(connection: ConnectionAddress, net: C
   }
   const answer = tellingAnswer(answers);
   const isKeptBack = answer?.kind === 'silent' ? answer.isThere : answer !== undefined && !['missing', 'other', 'list'].includes(answer.kind);
-  throw new ConnectionListError(problemIn(answer, address, key, sign !== undefined), answer?.kind === 'missing', isKeptBack);
+  const isAnswered = answer?.kind === 'silent' ? answer.isThere : !isOffBehind(answer);
+  throw new ConnectionListError(problemIn(answer, address, key, sign !== undefined), answer?.kind === 'missing', isKeptBack, isAnswered);
 }
 
 export interface ConnectionQuestion {
@@ -402,8 +410,15 @@ async function checkBase(
     }
   }
   const telling = tellingAnswer([...answers.values()]);
+  const { isOff, ...place } = await findRoutes(base, choice, net);
   return {
-    found: { ...await findRoutes(base, choice, net), models: [], problem: problemIn(telling, base, key), needsKey: telling?.kind === 'refused' },
+    found: {
+      ...place,
+      models: [],
+      problem: problemIn(telling, base, key),
+      needsKey: telling?.kind === 'refused',
+      ...(isOff && isOffBehind(telling) ? { isUnanswered: true } : {}),
+    },
     // What a server that speaks https answers to http.
     isWrongScheme: telling?.kind === 'failed' && telling.status === 400,
   };
@@ -424,13 +439,13 @@ const isNoRoute = (status: number): boolean => [404, 405, 501].includes(status);
 
 /**
  * Where an address without a list takes messages. An empty message is refused by every server that knows
- * the way, and costs nothing.
+ * the way, and costs nothing. `isOff`: the server itself didn't take it.
  */
 async function findRoutes(
   base: string,
   { format, hint, key }: FormatChoice,
   net: ConnectionNet,
-): Promise<{ readonly address: string; readonly format: ConnectionFormat }> {
+): Promise<{ readonly address: string; readonly format: ConnectionFormat; readonly isOff: boolean }> {
   const wanted = format ?? hint;
   const routes: ReadonlyArray<readonly [address: string, format: ConnectionFormat, path: string]> = [
     ...[withVersion(base, 'openai'), base].flatMap((at) => (at ? [[at, 'openai', '/chat/completions'] as const] : [])),
@@ -441,12 +456,12 @@ async function findRoutes(
     try {
       const response = await send(`${address}${path}`, keyHeaders(spoken, key), net, {});
       await response.body?.cancel().catch(() => {});
-      if (!isNoRoute(response.status)) return { address, format: spoken };
+      if (!isNoRoute(response.status)) return { address, format: spoken, isOff: isOffStatus(response.status) };
     } catch {
-      break;
+      return { ...settle(base, wanted ?? 'openai'), isOff: true };
     }
   }
-  return settle(base, wanted ?? 'openai');
+  return { ...settle(base, wanted ?? 'openai'), isOff: false };
 }
 
 const wayAt = (address: string): Way => (isOpenAiItself(address) ? 'responses' : 'chat');

@@ -10,6 +10,7 @@ import { showCommandOutput } from '../components/CommandOutput.tsx';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import type { PaletteAction } from '../components/Overlays.tsx';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
+import { plainNote } from '../lib/ansi-renderer.tsx';
 import { hasAppCommand, hasDestination, hasInspectorTab, hasSettings, mayDoEverything, type Rights } from '../lib/rights.ts';
 import { ALT_KEY, MOD_KEY } from '../lib/shortcut-registry.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -131,12 +132,15 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
           else showCommandOutput({ name: shownName, text }, client);
         };
         const lines = Array.isArray(invoked?.output) ? invoked.output.map((l) => String(l)) : [];
-        const result = invoked?.result;
-        if (lines.some(Boolean)) {
-          show(lines.filter(Boolean).join(' · '), lines.join('\n'));
-        } else if (result !== undefined && result !== '') {
-          const isText = typeof result === 'string';
-          show(isText ? result : JSON.stringify(result), isText ? result : JSON.stringify(result, null, 2));
+        // Colors are for the terminal, and a line of blanks says nothing.
+        const said = lines.map(plainNote).filter(Boolean);
+        const result = invoked?.result ?? '';
+        const isText = typeof result === 'string';
+        const given = isText ? plainNote(result) : JSON.stringify(result);
+        if (said.length > 0) {
+          show(said.join(' · '), lines.join('\n'));
+        } else if (given) {
+          show(given, isText ? result : JSON.stringify(result, null, 2));
         } else {
           ctx.notify(`${shownName} ran, and has nothing to show.`, 'success');
         }

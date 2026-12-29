@@ -694,10 +694,10 @@ export function App() {
   }, []);
 
   /** What a link, a notification or Back leads to is not to come up behind the settings, the search, or the side panel of a phone. */
-  const showLinked = useCallback((next: Destination): void => {
+  const showLinked = useCallback((next: Destination, path: string = next): void => {
     setDestination(next);
     // A notification or a link to the desktop app didn't come over the address
-    if (readHashDestination() !== next) pushHash(`#/${next}`);
+    if (readHashDestination() !== next || (path !== next && normalizeDeepLinkPath(window.location.hash).split('?')[0] !== path)) pushHash(`#/${path}`);
     if (isMobileViewport(900)) setInspectorOpen(false);
     setSettingsOpen(false);
     setPaletteOpen(false);

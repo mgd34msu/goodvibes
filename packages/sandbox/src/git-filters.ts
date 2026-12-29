@@ -317,19 +317,29 @@ const withoutFilters = (flags: readonly string[], names: ReadonlySet<string>): s
   return name === undefined || !names.has(name);
 });
 
-function explainFailure(stderr: string, reasons: ReadonlyMap<string, string>): string {
+/** `kept` are the filters that Git starts once for all files. */
+function explainFailure(stderr: string, reasons: ReadonlyMap<string, string>, kept: readonly string[]): string {
+  const whyFailed = (name: string | undefined, end: RegExp): string => {
+    // The filter speaks first. Then Git repeats the whole command, which says nothing to anybody.
+    const said = firstChars([...new Set(stderr
+      .slice(0, stderr.search(end))
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line && !/^(?:warning: |Preparing worktree )/.test(line)))]
+      .slice(-3)
+      .join(' '), 400);
+    return reasons.get(name ?? '') ?? (said ? `it failed: ${said}` : 'it failed.');
+  };
   const failed = /^fatal: (.+): (?:clean|smudge) filter '?(.+?)'? failed$/m.exec(stderr);
-  if (!failed) return stderr;
-  // The filter speaks first. Then Git repeats the whole command, which says nothing to anybody.
-  const said = firstChars([...new Set(stderr
-    .slice(0, stderr.search(/^(?:fatal: .+: (?:clean|smudge) filter |error: .*(?:filter|subprocess|cannot run ))/m))
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line && !/^(?:warning: |Preparing worktree )/.test(line)))]
-    .slice(-3)
-    .join(' '), 400);
-  const reason = reasons.get(failed[2]!) ?? (said ? `it failed: ${said}` : 'it failed.');
-  return `${failed[1]!} goes through the filter "${failed[2]!}" of this repository, and ${reason}`;
+  if (failed) {
+    const why = whyFailed(failed[2], /^(?:fatal: .+: (?:clean|smudge) filter |error: .*(?:filter|subprocess|cannot run ))/m);
+    return `${failed[1]!} goes through the filter "${failed[2]!}" of this repository, and ${why}`;
+  }
+  // When one of these ends while Git waits for its first word, Git says neither which one it was nor for which file.
+  const hungUp = /^fatal: the remote end hung up unexpectedly$/m;
+  if (kept.length === 0 || !hungUp.test(stderr) || stderr.includes('remote repository')) return stderr;
+  const names = kept.map((name) => `"${name}"`).join(' or ');
+  return `A file goes through the filter ${names} of this repository, and ${whyFailed(kept.length === 1 ? kept[0] : undefined, hungUp)}`;
 }
 
 /** What each worktree has for itself, and the settings. */
@@ -463,6 +473,7 @@ async function planFilters(input: GitFilterInput): Promise<PlannedFilters> {
 
   const programs = new Set<string>();
   const reasons = new Map<string, string>();
+  const kept: string[] = [];
   // Git takes no notice of "clean" and "smudge" once "process" is set, even to nothing, so the safety flags for these go out whole.
   const setAnew = new Set<string>();
   const ownFlags: string[] = [];
@@ -545,6 +556,7 @@ export GIT_WORK_TREE=${quote(worktree)}
       if (key === 'process' && def.process === undefined) continue;
       const command = def[key]?.trim() || (oneWay && key !== 'process' ? 'cat' : '');
       let started = '';
+      if (command && key === 'process') kept.push(def.name);
       if (command) {
         // From the first folder on nothing may leave this function without `finish`.
         try {
@@ -593,7 +605,7 @@ export GIT_WORK_TREE=${quote(worktree)}
     ownFolder,
     begun: (pid, id) => ownFolder?.begun(pid, id, contained),
     finish: () => ownFolder?.remove(),
-    explain: (stderr) => explainFailure(none.explain(stderr), reasons),
+    explain: (stderr) => explainFailure(none.explain(stderr), reasons, kept),
   };
   return { plan, folder: ownFolder, isAnyOutside, lfs };
 }

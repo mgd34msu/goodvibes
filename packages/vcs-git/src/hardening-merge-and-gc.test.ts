@@ -361,7 +361,8 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       await removeManagedWorktree(dir, wtPath, { deleteBranch: true, force: true });
 
       writeFileSync(join(dir, 'x.proc'), 'x\n', 'utf8');
-      await expect(stageFiles(dir, ['x.proc'])).rejects.toThrow(/x\.proc.*"evilproc"/);
+      // It ends at once. Whether Git can name the file then depends on which of the two is faster.
+      await expect(stageFiles(dir, ['x.proc'])).rejects.toThrow(/filter "evilproc" of this repository/);
 
       // Assert NOT A SINGLE malicious payload reached anything outside the repository!
       const pwnFiles = [

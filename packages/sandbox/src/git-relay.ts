@@ -25,10 +25,11 @@ const FOLDER = RELAY_FOLDER;
 /**
  * For the settings of Git, in place of a program: a filter of the person (`p…`), one from the settings of the computer (`s…`), or
  * one of the repository (`f…`). A hook is called by its name (`h…`), and Git LFS calls programs of the person (`t…`). What the shell
- * outside starts for a filter of the person that runs in the sandbox is in the file `in-p…`, see `LfsSandbox`.
+ * outside starts for a filter of the person that runs in the sandbox is in the file `in-p…`, see `LfsSandbox`. Git starts it with a shell
+ * of its own, and that has to go: `dash` would stay, with the end open by which Git hears that the filter has ended.
  */
-export const relayed = (name: string, isProcess = false): string => `/bin/sh "$${FOLDER}/ask" ${name}${isProcess ? '' : ' %f'}`;
-const ASKED = /\/bin\/sh "\$GOODVIBES_RELAY\/ask" ([fs]\d+)( %f)?/;
+export const relayed = (name: string, isProcess = false): string => `exec /bin/sh "$${FOLDER}/ask" ${name}${isProcess ? '' : ' %f'}`;
+const ASKED = /exec \/bin\/sh "\$GOODVIBES_RELAY\/ask" ([fs]\d+)( %f)?/;
 /** What Git finds in place of a hook. */
 export const relayedHook = (name: string): string => `#!/bin/sh\nexec /bin/sh "$${FOLDER}/ask" h${name} "$@"\n`;
 /** The same in place of a program of the person that joins two versions of a file (`m…`). An older Git leaves the last ones as they are. */
@@ -49,7 +50,7 @@ export const relayProgram = (command: string, isProcess = false): string =>
 
 /** What Git says when a filter of the person fails: it names the command that they have set, not the script that asks for it. */
 export const withOwnPrograms = (said: string, own: string): string =>
-  said.replace(/\/bin\/sh "\$GOODVIBES_RELAY\/ask" (p\d+)(?: %f)?/g, (all, name: string) => {
+  said.replace(/exec \/bin\/sh "\$GOODVIBES_RELAY\/ask" (p\d+)(?: %f)?/g, (all, name: string) => {
     try {
       return readFileSync(join(own, name), 'utf8').trimEnd().replaceAll('"$1"', '%f');
     } catch {
@@ -534,7 +535,7 @@ export const programsOfGit = (): string =>
  */
 const handedOn = (args: readonly string[], filters: string, rest: string): string => {
   const direct = (_all: string, name: string, file = ''): string => {
-    const program = `/bin/sh ${quote(join(filters, name))}`;
+    const program = `exec /bin/sh ${quote(join(filters, name))}`;
     return file ? `${program.replace(/%/g, '%%')}${file}` : program;
   };
   return inShort(args.flatMap((arg, i) => (args[i - 1] === '-c' ? ['-c', arg.replace(ASKED, direct)] : [])), rest)

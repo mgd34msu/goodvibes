@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { spawn as spawnChildProcess } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
-import { chmodSync, copyFileSync, existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -35,6 +35,7 @@ import {
   type ServiceStart,
 } from '@goodvibes/daemon';
 import type { AgentDriver } from '@goodvibes/driver-core';
+import { readConnectionFile } from '@goodvibes/driver-native';
 import { claimIn, EventSink, homeHolder, HomeLockBusyError, whyItWaits, type HomeOwnerClaim } from '@goodvibes/kernel';
 import {
   loadManagedPolicy,
@@ -1131,8 +1132,30 @@ const SSH_CLIENT_READONLY_FILES = [
   'gate-calibration.json',
 ] as const;
 
+const CONNECTIONS_FILE = 'providers.json';
 /** What the person wrote about models: connections, and how much a model takes. These may be links to another place. */
-const SSH_CLIENT_MODEL_FILES = ['providers.json', 'context-window-overrides.json'] as const;
+const SSH_CLIENT_MODEL_FILES = [CONNECTIONS_FILE, 'context-window-overrides.json'] as const;
+
+/** Those files, and why some can't be read. */
+function readModelFiles(dataDir: string): { readonly found: ReadonlyMap<string, Uint8Array>; readonly problems: readonly string[] } {
+  const found = new Map<string, Uint8Array>();
+  const problems: string[] = [];
+  for (const filename of SSH_CLIENT_MODEL_FILES) {
+    const path = join(dataDir, filename);
+    if (!existsSync(path)) continue;
+    try {
+      const problem = filename === CONNECTIONS_FILE ? readConnectionFile(path).problem : undefined;
+      if (problem === undefined) found.set(filename, readFileSync(path));
+      else problems.push(problem);
+    } catch (err) {
+      problems.push(`${path} can't be read: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return { found, problems };
+}
+
+/** What a session with `--ssh` goes without, as it can't be read on this computer. */
+export const modelFilesProblems = (dataDir: string): readonly string[] => readModelFiles(dataDir).problems;
 
 interface ReadOnlyBootstrapSnapshot {
   readonly settings: ReadonlyArray<{ readonly key: string; readonly value: unknown }>;
@@ -1253,10 +1276,7 @@ function copyReadOnlySshClientFiles(sourceDataDir: string, targetDataDir: string
       // Best-effort copy for non-policy files
     }
   }
-  for (const filename of SSH_CLIENT_MODEL_FILES) {
-    const src = join(sourceDataDir, filename);
-    if (existsSync(src)) writeFileSync(join(targetDataDir, filename), readFileSync(src), { mode: 0o600 });
-  }
+  for (const [filename, bytes] of readModelFiles(sourceDataDir).found) writeFileSync(join(targetDataDir, filename), bytes, { mode: 0o600 });
 }
 
 /**
@@ -1536,10 +1556,13 @@ export async function bootstrapDaemonConnection(input: {
     // the person enters are saved there too, by `savedAtHome`.
     const sshSourceDir = standaloneDaemonOptions?.dataDir ?? dataDir;
     ephemeralStandaloneDir = newPassingFolder(dataDir, 'ssh-client');
+    // The folder that stands for the project lies beside it. Inside, each call would work in GoodVibes' own folder, and be asked about.
+    const passingDataDir = join(ephemeralStandaloneDir, 'data');
     try {
-      copyReadOnlySshClientFiles(sshSourceDir, ephemeralStandaloneDir);
+      mkdirSync(passingDataDir, { mode: 0o700 });
+      copyReadOnlySshClientFiles(sshSourceDir, passingDataDir);
       const snapshot = readPersistedSnapshotReadOnly(sshSourceDir, standaloneDaemonOptions?.dbPath);
-      const ephemeralDbPath = join(ephemeralStandaloneDir, 'goodvibes.db');
+      const ephemeralDbPath = join(passingDataDir, 'goodvibes.db');
       if (snapshot.settings.length > 0 || snapshot.rules.length > 0) {
         const seedSink = new EventSink(ephemeralDbPath);
         try {
@@ -1558,14 +1581,14 @@ export async function bootstrapDaemonConnection(input: {
         port: 0,
         writeDiscoveryFile: false,
         ...standaloneDaemonOptions,
-        dataDir: ephemeralStandaloneDir,
+        dataDir: passingDataDir,
         dbPath: ephemeralDbPath,
         lasting: savedAtHome(sshSourceDir, () => runningService(sshSourceDir, () => {})),
       });
       enforceSshNativeOnlyDrivers(embeddedDaemon);
     } catch (startErr) {
       removePassingFolder(ephemeralStandaloneDir);
-      throw await withWayOut(startErr, sshSourceDir, ephemeralStandaloneDir);
+      throw await withWayOut(startErr, sshSourceDir, passingDataDir);
     }
     wsUrl = embeddedDaemon.wsUrl;
     token = embeddedDaemon.token;

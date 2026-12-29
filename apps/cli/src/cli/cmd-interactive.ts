@@ -22,6 +22,7 @@ import {
 import {
   createLiveSshPolicyEvaluator,
   createSshToolAuthorizer,
+  modelFilesProblems,
 } from '../cli-daemon-bootstrap.ts';
 import {
   CliMultiHostController,
@@ -168,8 +169,12 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       switchableClient.swap(nextClient);
     },
   });
-  // The host where the chat should open may be among the saved ones.
-  const problems = [parsed.sshTarget || parsed.standalone ? undefined : savedHostsProblem(dataDir), historyProblem(dataDir)];
+  const problems = [
+    ...(parsed.sshTarget ? modelFilesProblems(dataDir) : []),
+    // The host where the chat should open may be among the saved ones.
+    parsed.sshTarget || parsed.standalone ? undefined : savedHostsProblem(dataDir),
+    historyProblem(dataDir),
+  ];
   const startNotes = [input.startNote, ...problems.map((problem) => problem && sanitizeDisplayText(problem))].filter(Boolean);
   let stopNotingRemovals = (): void => {};
   /** For the window, once it is open. It may have happened before that. */

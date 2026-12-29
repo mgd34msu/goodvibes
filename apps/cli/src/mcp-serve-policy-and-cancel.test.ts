@@ -903,7 +903,7 @@ describe('mcp serve policy and cancel', () => {
       try {
         expect(sshConn.embeddedDaemon).not.toBeNull();
         expect(sshConn.ephemeralStandaloneDir).not.toBeNull();
-        expect(sshConn.embeddedDaemon!.dataDir).toBe(sshConn.ephemeralStandaloneDir!);
+        expect(sshConn.embeddedDaemon!.dataDir).toBe(join(sshConn.ephemeralStandaloneDir!, 'data'));
         expect(sshConn.embeddedDaemon!.sink.getSetting('permissions.mode', '')).toBe('plan');
         expect(sshConn.embeddedDaemon!.sink.listPermissionRules().map((r) => r.commandPrefix)).toEqual(['git push']);
       } finally {

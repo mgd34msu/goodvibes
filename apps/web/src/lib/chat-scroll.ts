@@ -14,7 +14,7 @@ const CLICK_OPENS_MS = 500;
 
 /** `isHeld` while a part is being drawn: what that moves is in `top` already, or still to come. */
 const seenNow = (box: HTMLElement) => ({
-  top: box.scrollTop, height: box.scrollHeight, view: box.clientHeight, isHeld: box.dataset['holding'] !== undefined,
+  top: box.scrollTop, height: box.scrollHeight, view: box.clientHeight, isHeld: box.hasAttribute('data-holding'),
 });
 
 type Rows = Readonly<Record<string, HTMLElement | null>>;

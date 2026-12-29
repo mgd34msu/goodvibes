@@ -212,9 +212,11 @@ export function ArtifactsPanel(props: {
     } else {
       blob = new Blob([art.content], { type: 'text/plain;charset=utf-8' });
     }
-    const safeName = art.title.replace(/^Attachment:\s*/i, '').replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^[.-]+/, '').slice(0, 48) || 'artifact';
-    // An attached file keeps the ending it came with.
-    const name = safeName.endsWith(`.${ext}`) || (dataUriMatch && ext === 'txt' && /\.\w+$/.test(safeName)) ? safeName : `${safeName}.${ext}`;
+    // A file keeps its name, and one that lacks the ending of its kind gets it. Only the title of a piece of code is shortened.
+    const title = art.title.replace(/^Attachment:\s*/i, '');
+    const wanted = dataUriMatch ? title : title.replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^[.-]+/, '').slice(0, 48) || 'artifact';
+    const ending = /\.(\w+)$/.exec(wanted)?.[1]?.toLowerCase().replace('jpeg', 'jpg');
+    const name = ending === ext || (dataUriMatch && ext === 'txt') ? wanted : `${wanted}.${ext}`;
     void saveFile(name, blob, onNotify, `Downloaded ${name}`);
   };
 

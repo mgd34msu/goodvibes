@@ -269,10 +269,11 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
 
   /** The editor stays open until the service has taken the change. */
   change(account: ProgramAccountSettings, change: AccountChange, said?: string): void {
+    const close = this.closeOnceTaken();
     let changed = account;
     this.attempt(async () => {
       changed = await changeProgramAccount(this.call, account, change);
-      this.screen.editor = undefined;
+      close();
       await this.read();
       if (change.models) await this.readModels(account);
       else if (change.isOn !== false) void this.readStatus(account).catch(() => {});

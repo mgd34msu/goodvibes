@@ -697,6 +697,8 @@ export class GitReports {
   readonly folder: string;
   /** Those whose reports have been read. */
   readonly pushes: GitPush[] = [];
+  /** By settings file, how many errors came from Gits that could not write it themselves and whose settings are saved. */
+  readonly savedErrors = new Map<string, number>();
   private readonly gate: string;
   private readonly pipes: string;
   /** Without it, no Git waits: what one could not save is saved a little later. */
@@ -965,7 +967,11 @@ export class GitReports {
     if (!repository) return;
     const branches = repository.change(wish.edit);
     if (branches.length > 0) repository.look();
-    if (report.isRefused && branches.length > 0) this.notes.add(`Git could not save the settings of ${branches.join(', ')}. GoodVibes has saved them.`);
+    if (report.isRefused && branches.length > 0) {
+      this.notes.add(`Git could not save the settings of ${branches.join(', ')}. GoodVibes has saved them.`);
+      const file = join(place.real, 'config');
+      this.savedErrors.set(file, (this.savedErrors.get(file) ?? 0) + report.errors.filter((error) => isAboutSettings([error], place.real)).length);
+    }
     const branch = wish.checkOut;
     const before = place.current() || 'HEAD';
     if (branch === undefined || before === branch) return;

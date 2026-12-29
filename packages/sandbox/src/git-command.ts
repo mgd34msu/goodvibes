@@ -54,6 +54,8 @@ export interface GitCommand {
   readonly setRights?: ((rights: LandlockRights, beside: string | null) => void) | undefined;
   /** What it has pushed. All of it is there once the command has ended. */
   readonly pushes: readonly GitPush[];
+  /** By settings file, how many errors came from Gits that could not write it themselves and whose settings GoodVibes has saved. */
+  readonly savedErrors?: ReadonlyMap<string, number> | undefined;
 }
 
 /** Whether this shell is `dash` or the one of BusyBox, as `sh` is on Debian, Ubuntu and Alpine. */
@@ -1017,5 +1019,6 @@ export function writeGitCommand(
     socket,
     setRights: steps ? (rights, beside) => steps.setRights(rights, beside) : undefined,
     pushes: reports.pushes,
+    savedErrors: reports.savedErrors,
   };
 }

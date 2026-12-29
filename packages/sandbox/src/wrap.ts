@@ -1691,7 +1691,7 @@ function wrapCommand(
         ? {
             explain: (said: string) => [
               ...explainClosedSettings(closedSettings, said),
-              ...(ownGit ? explainRefusedSettings(writableGitFolders.map(settingsFileOf), realCwd, said) : []),
+              ...(ownGit ? explainRefusedSettings(writableGitFolders.map(settingsFileOf), realCwd, said, ownGit.savedErrors) : []),
             ],
           }
         : {}),

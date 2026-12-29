@@ -17,6 +17,7 @@ import { openCodeMessage, type OpenCodeMessage } from './message-pages.ts';
 import { isCutShort, MISSED_MESSAGES, readMessagesFrom, readOpenRequests } from './missed.ts';
 import { typedIn } from './own-messages.ts';
 import { addOpenCodeStepUsage, pause, reopenDelayMs, withAnswerLimit, withOpeningLimit, type OpenCodeServer } from './session-controls.ts';
+import { TypedMeanwhile } from './typed-meanwhile.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
 
@@ -70,6 +71,10 @@ export class OpenCodeOwnReplies {
   private connection: AbortController | undefined;
   /** What happened while the stream was not open has not been read yet. */
   private isCutOff = false;
+  /** Set while a turn begins, which listens itself. */
+  private meanwhile: TypedMeanwhile | undefined;
+  /** The user's messages that were read last, when OpenCode had not begun to answer them. */
+  private unanswered: readonly OpenCodeMessage[] = [];
   private own: OwnReply | undefined;
   /** The user wants to see nothing of what it does now. Resolves at the end of that. */
   private skipped: (Deferred & Pick<OwnReply, 'messageId'>) | undefined;
@@ -216,7 +221,12 @@ export class OpenCodeOwnReplies {
   }
 
   private tell(messages: readonly OpenCodeMessage[], isAtWork: boolean): void {
+    if (this.meanwhile) {
+      for (const message of messages) this.tellOf(message);
+      return;
+    }
     const hasBegun = isAtWork || messages.some(({ info }) => info['role'] === 'assistant');
+    this.unanswered = hasBegun || this.own ? [] : messages;
     if (messages.length === 0 || (!hasBegun && !this.own)) return;
     for (const message of messages) if (message.info['role'] === 'user') this.tellOf(message);
     this.onOwnEvent({ type: MISSED_MESSAGES, data: { messages } });
@@ -233,11 +243,41 @@ export class OpenCodeOwnReplies {
     this.connection?.abort();
   }
 
+  /** A turn begins and opens a stream of its own. This one only tells what the user has written in OpenCode before it. */
+  giveWay(): void {
+    // What OpenCode has not begun to answer is answered in the turn.
+    const waiting = this.own && !this.own.hasBegun ? this.own.kept : [];
+    const { unanswered } = this;
+    this.leaveReplies();
+    if (!this.stream) return;
+    this.meanwhile = new TypedMeanwhile({
+      sessionId: this.input.session.sessionId,
+      isKnown: (id) => this.isKnown(id),
+      onOver: () => { this.close(); },
+    });
+    for (const event of waiting) {
+      this.written.delete(String(record(event.data['info'])['id']));
+      this.onOwnEvent(event);
+    }
+    for (const message of unanswered) this.tellOf(message);
+  }
+
+  /** The turn listens itself now. */
+  handOver(show: (event: OpenCodeEvent) => void): void {
+    this.meanwhile?.handOver(show);
+  }
+
   /** Stops listening. A reply in the middle stays as it is. */
   close(): void {
     this.stream?.abort();
     this.stream = undefined;
     this.isCutOff = false;
+    this.meanwhile = undefined;
+    this.unanswered = [];
+    this.leaveReplies();
+  }
+
+  private leaveReplies(): void {
     this.endSkipped();
     if (!this.own) return;
     if (this.own.hasBegun) this.own.over.resolve();
@@ -312,11 +352,15 @@ export class OpenCodeOwnReplies {
     if (sessionId && data['part']) this.input.notePart(sessionId, record(data['part']));
     if (sessionId === this.input.sessionId()) this.onOwnEvent(event);
     // A helper's question while the reply waits is asked with it.
-    else if (this.own && (event.type.startsWith('permission.') || event.type.startsWith('question.'))) this.keep(this.own, event);
+    else if (this.own && !this.meanwhile && (event.type.startsWith('permission.') || event.type.startsWith('question.'))) this.keep(this.own, event);
   }
 
   private onOwnEvent(event: OpenCodeEvent): void {
     const { type, data } = event;
+    if (this.meanwhile) {
+      this.meanwhile.note(event);
+      return;
+    }
     if (this.skipped) {
       this.countUnshown([event]);
       if (type === 'session.idle') this.endSkipped();

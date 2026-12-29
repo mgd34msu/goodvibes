@@ -1062,8 +1062,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
           if (id && !userMessageIds.has(id)) {
             userMessageIds.add(id);
             if (turnState) typedMessages.begin(id);
-            // One that is there already comes again when it has a summary of what was changed after it.
-            if (turnState && turnState.userMessageId === undefined && !infoRec['summary']) turnState.userMessageId = id;
+            // What comes before the message was sent is the user's in OpenCode. One that is there already comes again
+            // when it has a summary of what was changed after it.
+            if (turnState?.promptedWith && turnState.userMessageId === undefined && !infoRec['summary']) turnState.userMessageId = id;
           }
           return;
         }
@@ -1813,7 +1814,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             return { content: '', cancelled: true };
           }
         }
-        ownReplies.close();
+        ownReplies.giveWay();
         const state: OpenCodeTurnState = {
           steered: false,
           writtenIds: new Set(),
@@ -1971,6 +1972,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
                     eventBusStreamState,
                     false,
                     (show) => {
+                      ownReplies.handOver(({ type, data }) => { show({ type, data: { sessionID: remoteSessionId, ...data } }); });
                       void showOpenRequests(show);
                       return isBehind ? catchUp(show) : undefined;
                     },
@@ -2287,6 +2289,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           eventStreamAbort.abort();
           combinedSignal.removeEventListener('abort', onOuterAbort);
           await eventBusPromise.catch(() => {});
+          ownReplies.close();
           if (pendingStop) {
             await pendingStop;
           }

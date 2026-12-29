@@ -58,6 +58,8 @@ const DEPTHS = 32;
 async function searchList({ names, search }: FileList, query: string, signal: AbortSignal | undefined): Promise<readonly number[]> {
   const pace = new Pace();
   const wanted = inSmallLetters(query);
+  // What is in that folder comes right behind it, before other folders of the same name.
+  const isFolder = wanted.endsWith('/');
   const found: number[][] = Array.from({ length: PLACES * DEPTHS }, () => []);
   for (let at = wanted ? search.indexOf(wanted) : 1, end; at >= 0 && at < names.length; at = wanted ? search.indexOf(wanted, end) : end + 1) {
     if (pace.isDue()) {
@@ -72,9 +74,9 @@ async function searchList({ names, search }: FileList, query: string, signal: Ab
     let place: number = PLACE.path;
     for (let hit = at; hit >= 0 && hit < end; hit = wanted ? search.indexOf(wanted, hit + 1) : end) {
       const isWhole = hit + wanted.length >= nameEnd && (hit === start || hit === nameAt);
-      place = Math.min(place, isWhole ? PLACE.whole
+      place = Math.min(place, isWhole ? (hit === start || !isFolder ? PLACE.whole : PLACE.pathStart)
         : hit === nameAt ? PLACE.nameStart
-          : hit === start ? PLACE.pathStart
+          : hit === start ? (isFolder ? PLACE.nameStart : PLACE.pathStart)
             : hit > nameAt ? PLACE.name
               : names[hit - 1] === '/' ? PLACE.folderStart : PLACE.path);
     }

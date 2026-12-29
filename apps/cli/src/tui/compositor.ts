@@ -3,6 +3,7 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, formatElapsed, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
 import { formatQuestionLines, inOneLine, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
+import { widthBelowChat } from './below-chat.ts';
 import {
   clampTerminalDimension,
   composeLayers,
@@ -1622,7 +1623,7 @@ export function buildScreenFrame(
   }
 
   // What is said below the chat for some seconds: in the last line where that has room for it, or else in rows of its own.
-  const saidWidth = Math.max(1, cols - 6);
+  const saidWidth = widthBelowChat(cols);
   const said = state.header.statusMessage ? singleLine(state.header.statusMessage) : '';
   const saidRow = (line: string): string => fitDisplayWidth(`   ${fg(tokens.warning)}${line}${rst}`, cols);
   const isSaidLong = getDisplayWidth(said) > saidWidth;

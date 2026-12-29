@@ -131,7 +131,7 @@ export async function fillSecretBatchImpl(
       host.assertPageOwnedBySession(pageId, sessionId);
     }
     host.requireCdp(pageId);
-    // C2: Serialize concurrent fillSecretBatch calls per pageId so one failing batch can NEVER
+    // Serialize concurrent fillSecretBatch calls per pageId so one failing batch can NEVER
     // roll back another concurrent batch's active secret containment or disarm CardFieldGuard.
     return host.withSecretFillLock(pageId, async () => {
       const page = host.pages.get(pageId);

@@ -140,7 +140,7 @@ export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_cluster_mesh_v5_results_given_up',
     checksumSource: JOB_LEASE_V5_DML,
     up(db: Database): void {
-      db.exec(JOB_LEASE_V5_DML);
+      runStatements(db, JOB_LEASE_V5_DML);
     },
   },
   {

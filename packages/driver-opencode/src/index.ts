@@ -728,6 +728,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       server,
       sessionId: () => remoteSessionId,
       isShown: (id) => userMessageIds.has(id),
+      hasShown: () => userMessageIds.size > 0,
       isAtWork: (signal) => isReplyAtWork(signal),
       stopReply: () => { void stopReply(); },
       notePart,
@@ -1061,8 +1062,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
           if (id && !userMessageIds.has(id)) {
             userMessageIds.add(id);
             if (turnState) typedMessages.begin(id);
-            // One that is there already comes again when it has a summary of what was changed after it.
-            if (turnState && turnState.userMessageId === undefined && !infoRec['summary']) turnState.userMessageId = id;
+            // What comes before the message was sent is the user's in OpenCode. One that is there already comes again
+            // when it has a summary of what was changed after it.
+            if (turnState?.promptedWith && turnState.userMessageId === undefined && !infoRec['summary']) turnState.userMessageId = id;
           }
           return;
         }
@@ -1506,6 +1508,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let handoffPrefix = reopened ? '' : formatHandoffPrefix(sessionOpts);
     let startedAnew = !reopened && sessionOpts.resumeSessionId !== undefined;
     let turnInFlight = false;
+    let hasHadTurn = false;
     /** OpenCode 1: true once the running turn's message is on its way, false if the turn ended before. */
     let messageSent = Promise.withResolvers<boolean>();
     let activeTurnInterruptFn: (() => void) | null = null;
@@ -1748,8 +1751,13 @@ export class OpenCodeAgentDriver implements AgentDriver {
       commands: () => commands,
       resumeState: () => ({ sessionId: remoteSessionId, turns: rewindPoints, known, openCalls: left.openCalls() }),
       readAdded: async (signal) => {
-        // A server the user runs tells of it itself.
-        if (inGiven || !known || closed || turnInFlight || ownReplies.hasReply || childExitAbort.signal.aborted) return undefined;
+        if (closed || turnInFlight || ownReplies.hasReply || childExitAbort.signal.aborted) return undefined;
+        if (inGiven && hasHadTurn) {
+          // It tells of it itself, as long as somebody listens.
+          await doneOrAborted(ownReplies.follow(), signal);
+          return undefined;
+        }
+        if (!known) return undefined;
         return readAddedV1({
           server,
           conversationId: remoteSessionId,
@@ -1795,6 +1803,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           throw new Error(`OpenCode session reached maxTurns limit (${sessionOpts.maxTurns})`);
         }
         turnInFlight = true;
+        hasHadTurn = true;
         messageSent = Promise.withResolvers<boolean>();
         if (pendingStop) {
           await pendingStop;
@@ -1805,7 +1814,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             return { content: '', cancelled: true };
           }
         }
-        ownReplies.close();
+        ownReplies.giveWay();
         const state: OpenCodeTurnState = {
           steered: false,
           writtenIds: new Set(),
@@ -1963,6 +1972,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
                     eventBusStreamState,
                     false,
                     (show) => {
+                      ownReplies.handOver(({ type, data }) => { show({ type, data: { sessionID: remoteSessionId, ...data } }); });
                       void showOpenRequests(show);
                       return isBehind ? catchUp(show) : undefined;
                     },
@@ -2279,6 +2289,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           eventStreamAbort.abort();
           combinedSignal.removeEventListener('abort', onOuterAbort);
           await eventBusPromise.catch(() => {});
+          ownReplies.close();
           if (pendingStop) {
             await pendingStop;
           }
@@ -2341,7 +2352,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         if (!first || index === 0) return false;
         const written = new Set(rewindPoints.slice(index).flatMap(({ writtenIds }) => writtenIds ?? []));
         const isKnown = ({ info, parts }: OpenCodeMessage): boolean => written.has(String(info['id']))
-          || parts.some((part) => isMarked(part, sessionOpts.sessionId) || isOfCompaction(part));
+          || parts.some((part) => isMarked(part, sessionOpts.sessionId) || isOfCompaction(part) || isHelperReport(part));
         try {
           const earlier = await takeBack(server, { remoteSessionId, messageId: first.nativeId, permission: rules(), isKnown });
           if (!earlier) return false;

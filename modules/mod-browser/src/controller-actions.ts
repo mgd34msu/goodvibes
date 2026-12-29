@@ -314,7 +314,7 @@ export async function snapshotControlsInternalImpl(
       const postContained = isContainedOrEpochChanged();
       const [epoch, before] = [host.secretContainmentEpochByPage.get(pageId), host.controlRefs.get(pageId)];
       const { rawSnap, snap, known, selectors, frameControls, isKept, read, inFrames } = await doInSteps(make(openPage(), postContained, before), stop, pace);
-      // C3: Re-verify page liveness and monotonic secret containment epoch after ALL awaits so a
+      // Re-verify page liveness and monotonic secret containment epoch after ALL awaits so a
       // closed page can NEVER be resurrected in `host.pages`/`host.controlSnapshots` or leak raw text.
       const livePage = openPage();
       // When a secret was filled in meanwhile, or another snapshot gave out refs, all of it is made once more so that it fits.

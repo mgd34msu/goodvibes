@@ -378,7 +378,7 @@ export function InspectorPanels(props: {
     return closePreviewTunnel;
   }, [client]);
 
-  // Reset workspace-scoped destructive confirmations and stale Git/PR state whenever activeCwd changes (M2).
+  // Reset workspace-scoped destructive confirmations and stale Git/PR state whenever activeCwd changes.
   useEffect(() => {
     if (prevCwdRef.current !== activeCwd) {
       prevCwdRef.current = activeCwd;

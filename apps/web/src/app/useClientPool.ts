@@ -278,7 +278,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   const clientStore = clientStoreRef.current;
   const manualRemoteOverrideRef = useRef<boolean>(false);
   // Track explicit manual bearer-token logins per environment ID so multi-host reconnects
-  // never clobber 'default' loopback auth isolation (M6).
+  // never clobber 'default' loopback auth isolation.
   const manualExplicitTokenRef = useRef<Set<string>>(new Set());
   const setManualExplicitTokenForEnv = (envId: string, hasExplicitToken: boolean): void => {
     if (hasExplicitToken) manualExplicitTokenRef.current.add(envId);
@@ -759,7 +759,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
 
   // If the local daemon restarts while a loopback browser tab is open, its in-memory session
   // cookie expires with 401; transparently re-establish a local same-origin session and reconnect.
-  // Never override an explicit manual bearer-token login on loopback (M1).
+  // Never override an explicit manual bearer-token login on loopback.
   useEffect(() => {
     if (
       !isSessionRefused
@@ -1006,7 +1006,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     // or any URL other than the browser's own origin (web) / auto-discovered local daemon (Tauri).
     manualRemoteOverrideRef.current = targetEnvId !== 'default' || !isDefaultLocal;
     // Track explicit manual bearer-token logins per environment ID so loopback 401 auto-reauth
-    // never silently overrides an explicit bearer login on 'default' and remote connects never clobber it (M6).
+    // never silently overrides an explicit bearer login on 'default' and remote connects never clobber it.
     setManualExplicitTokenForEnv(targetEnvId, Boolean(cleanToken));
     safeSetSessionStorage('gv_ws_url', validated.wsUrl);
     if (targetEnvId !== 'default') {
@@ -1017,7 +1017,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       safeRemoveSessionStorage('gv_env_id');
       safeRemoveSessionStorage('gv_env_label');
     }
-    // Never persist raw long-lived daemon bearer tokens into plaintext sessionStorage (H5):
+    // Never persist raw long-lived daemon bearer tokens into plaintext sessionStorage:
     // same-origin exchanges for an HttpOnly `gv_session` cookie, and `keepPairing` keeps it encrypted.
     safeRemoveSessionStorage('gv_ws_token');
     if (shareLink) openWithoutPairing();

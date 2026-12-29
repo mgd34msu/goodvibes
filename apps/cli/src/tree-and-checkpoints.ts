@@ -82,8 +82,15 @@ export function formatCheckpointLine(cp: CheckpointRecord): string {
 
 /** The checkpoints of a chat that Git still has, or those known here when the service can't be asked for them. */
 export async function checkpointsOf(client: SlashCommandContext['client'], sessionId: string): Promise<readonly CheckpointRecord[]> {
-  const res = await client.call<{ readonly checkpoints: readonly CheckpointRecord[] } | undefined>('session.checkpoints', { sessionId }).catch(() => undefined);
-  return res?.checkpoints ?? client.getState().checkpointsBySession[sessionId] ?? [];
+  const known = (): readonly CheckpointRecord[] => client.getState().checkpointsBySession[sessionId] ?? [];
+  try {
+    const res = await client.call<{ readonly checkpoints: readonly CheckpointRecord[] } | undefined>('session.checkpoints', { sessionId });
+    return res?.checkpoints ?? known();
+  } catch (err) {
+    // Then it isn't known whether there are any.
+    if (known().length === 0) throw err;
+    return known();
+  }
 }
 
 /**

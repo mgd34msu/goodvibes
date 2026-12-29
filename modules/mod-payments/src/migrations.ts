@@ -103,7 +103,7 @@ export const MOD_PAYMENTS_VAULT_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       const hasWindows = db.query<{ found: number }, []>(
         "SELECT COUNT(*) AS found FROM sqlite_master WHERE type = 'table' AND name IN ('mod_payment_windows', 'mod_payment_checkout_journal')",
       ).get()?.found === 2;
-      if (hasWindows) db.exec(COUNT_SUBMITTED_ORDERS_SQL);
+      if (hasWindows) runStatements(db, COUNT_SUBMITTED_ORDERS_SQL);
     },
   },
   {
@@ -266,7 +266,7 @@ export const MOD_PAYMENTS_CHECKOUT_MIGRATIONS: readonly SchemaMigrationSpec[] = 
     checksumSource: `${REOPEN_CUT_OFF_ORDERS_SQL}\n${JSON.stringify(PLAIN_NOTES)}`,
     up(db: Database): void {
       const countsOpenOrders = db.query<{ name: string }, []>('PRAGMA table_info(mod_payment_ledger)').all().some(({ name }) => name === 'unconfirmed');
-      if (countsOpenOrders) db.exec(REOPEN_CUT_OFF_ORDERS_SQL);
+      if (countsOpenOrders) runStatements(db, REOPEN_CUT_OFF_ORDERS_SQL);
       for (const [pattern, note] of PLAIN_NOTES) {
         db.query('UPDATE mod_payment_windows SET resolution_note = ? WHERE resolution_note LIKE ?').run(note, pattern);
       }

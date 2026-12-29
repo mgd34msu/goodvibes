@@ -1791,7 +1791,8 @@ export function handleDaemonEvent(
       if (fallback) {
         actions.setSessionId(fallback.id);
         actions.setTransientStatus('The chat you were in was deleted. This is another one');
-        actions.resyncActiveSession('The chat you were in was deleted. This is another one');
+        // Said once: what comes meanwhile, such as why the files of the deleted chat didn't go back, would be written over.
+        actions.resyncActiveSession();
       } else {
         tui.modalGen += 1;
         if (isSessionScopedWorkspaceModal(tui.activeWorkspaceModal)) {

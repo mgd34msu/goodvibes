@@ -6,20 +6,12 @@ import {
   lastTryLine, MEASURED_TIMES, MEASUREMENT_WORDS as WORDS, measurementsFileName, saveSending, sendingAsTyped, sendNow, sentLine, type SendingStatus,
 } from '@goodvibes/client-runtime/measurements';
 import { usePlaceState } from '../lib/page-place.ts';
+import { savedAs } from '../lib/save-file.ts';
 import { quietly } from '../lib/step-up-rpc.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field, KeyField, WARNING } from './FormField.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
-
-function saveAsFile(name: string, content: unknown): void {
-  const url = URL.createObjectURL(new Blob([JSON.stringify(content, null, 2)], { type: 'application/json' }));
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = name;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 export function MeasurementsSent({ client, call, isConnected, status, onStatus, onNotify }: {
   readonly client: GoodVibesClient | null;
@@ -119,8 +111,9 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
           className="gv-btn"
           disabled={isOff}
           onClick={() => void act(async () => {
-            saveAsFile(measurementsFileName(hours), await quietly(client!)('observe.exportOtlp', { windowHours: hours }));
-            return 'Saved as a file.';
+            const content = await quietly(client!)('observe.exportOtlp', { windowHours: hours });
+            const file = new Blob([JSON.stringify(content, null, 2)], { type: 'application/json' });
+            return await savedAs(measurementsFileName(hours), file) ?? 'Saved as a file.';
           })}
         >
           <Download size={12} /> Save as a file

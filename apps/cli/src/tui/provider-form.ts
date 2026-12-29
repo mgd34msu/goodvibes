@@ -34,8 +34,8 @@ export async function loadModelsOf(
     (err: unknown) => [failure(err, `${saved}, but the models of ${displayName} could not be read`), note].filter(Boolean).join(' '),
   );
   if (tui.closed || tui.hostGen !== hostGen) return;
-  const updated = await actions.loadProvidersForModal();
-  if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== providers || providers.loadTicket !== ticket) return;
+  const updated = await actions.loadProvidersForModal(providers);
+  if (tui.closed || tui.hostGen !== hostGen || providers.loadTicket !== ticket) return;
   const selected = filterProviderModalEntries(providers.providers, providers.query, providers.filter)[providers.selectedIndex]?.id;
   providers.providers = updated;
   reconcileProviderSelection(providers, selected ?? id);

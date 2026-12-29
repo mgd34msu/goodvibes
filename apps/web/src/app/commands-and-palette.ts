@@ -1,12 +1,12 @@
 import { limitedLine, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
-  firstChars,
   getAutonomyLevelSpec,
   PERMISSION_MODES,
   type AutonomyLevel,
   type PermissionMode,
 } from '@goodvibes/contracts';
+import { showCommandOutput } from '../components/CommandOutput.tsx';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import type { PaletteAction } from '../components/Overlays.tsx';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
@@ -15,8 +15,11 @@ import { ALT_KEY, MOD_KEY } from '../lib/shortcut-registry.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
+/** What a command of a plugin wrote gets a window of its own when it is longer. */
+const NOTICE_CHARS = 280;
+
 export interface AppSlashCommandContext {
-  readonly client: Pick<GoodVibesClient, 'call'> | null;
+  readonly client: (Pick<GoodVibesClient, 'call'> & Partial<Pick<GoodVibesClient, 'subscribeState'>>) | null;
   readonly rights?: Rights;
   readonly callRpc?: (<TResult = unknown>(method: string, params?: Record<string, unknown>) => Promise<TResult>) | undefined;
   readonly activeSessionId?: string | undefined;
@@ -33,8 +36,10 @@ export interface AppSlashCommandContext {
 }
 
 export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandContext): Promise<boolean> {
-  const [cmd, ...rest] = raw.trim().split(/\s+/);
-  const arg = rest.join(' ').trim();
+  const typed = raw.trim();
+  const [cmd = ''] = typed.split(/\s/, 1);
+  // A plugin gets it as it was typed, with its lines.
+  const arg = typed.slice(cmd.length).trim();
   const { client } = ctx;
   const invokeRpc = ctx.callRpc
     ?? (client ? <TResult = unknown>(method: string, params?: Record<string, unknown>) => client.call<TResult>(method, params) : null);
@@ -93,7 +98,7 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
   }
   if (cmd === '/fork' && ctx.activeSessionId) { await ctx.forkSession(ctx.activeSessionId); return true; }
   // Dispatch unknown `/<name>` slash commands to registered daemon plugins (parity with CLI/TUI)
-  if (cmd?.startsWith('/') && client && invokeRpc && mayDoEverything(ctx.rights)) {
+  if (cmd.startsWith('/') && client && invokeRpc && mayDoEverything(ctx.rights)) {
     const normalizedTarget = cmd.slice(1).trim().toLowerCase();
     if (normalizedTarget) {
       let registered: ReadonlyArray<{ readonly name: string; readonly pluginId?: string; readonly description?: string }> = [];
@@ -121,12 +126,17 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
         }).catch((err: unknown) => {
           throw isStepUpCancelledError(err) ? err : new Error(whyNotDone(`${shownName} failed`, err), { cause: err });
         });
-        const lines = Array.isArray(invoked?.output) ? invoked.output.map((l) => String(l)).filter(Boolean) : [];
-        if (lines.length > 0) {
-          ctx.notify(firstChars(lines.join(' · '), 280), 'success');
-        } else if (invoked?.result !== undefined) {
-          const text = typeof invoked.result === 'string' ? invoked.result : JSON.stringify(invoked.result);
-          ctx.notify(firstChars(text, 280), 'success');
+        const show = (short: string, text: string): void => {
+          if (short.length <= NOTICE_CHARS) ctx.notify(short, 'success');
+          else showCommandOutput({ name: shownName, text }, client);
+        };
+        const lines = Array.isArray(invoked?.output) ? invoked.output.map((l) => String(l)) : [];
+        const result = invoked?.result;
+        if (lines.some(Boolean)) {
+          show(lines.filter(Boolean).join(' · '), lines.join('\n'));
+        } else if (result !== undefined) {
+          const isText = typeof result === 'string';
+          show(isText ? result : JSON.stringify(result), isText ? result : JSON.stringify(result, null, 2));
         } else {
           ctx.notify(`${shownName} ran, and has nothing to show.`, 'success');
         }

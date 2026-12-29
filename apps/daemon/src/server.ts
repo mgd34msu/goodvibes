@@ -1370,7 +1370,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     cleanupRefs.claudeDriver = claudeDriver;
     if (nativeDriver) {
       nativeDriver.modelCatalog.onChanged = () => {
-        if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'list.updated', list: 'models' });
+        if (live.daemonStopped) return;
+        auth.broadcastCustomEvent({ type: 'list.updated', list: 'models' });
+        connections?.listsChanged();
       };
     }
     // An unlocked password manager gives many keys one right after the other. They are told together, and never in the

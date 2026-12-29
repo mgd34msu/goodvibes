@@ -207,6 +207,21 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
     this.renderNow();
   }
 
+  /** For something that is begun on the page shown now and takes a while. What this returns goes back from that page, unless the person has left it by then: the same page opened again is another one. */
+  protected backFromHere(pages = 1): () => void {
+    const { path } = this.screen;
+    const from = path.at(-1);
+    return () => { if (!this.isOver() && path.at(-1) === from) this.back(pages); };
+  }
+
+  /** The same for what is typed: closes it once it was taken, unless something else is typed by then. */
+  protected closeOnceTaken(): () => void {
+    const { screen } = this;
+    const { editor } = screen;
+    const text = editor?.text;
+    return () => { if (screen.editor === editor && editor?.text === text) screen.editor = undefined; };
+  }
+
   /** A list that is read page by page has changed: the page that shows it goes to the row selected there. False when nobody looks at it any more. */
   follow(isPageOfIt: (page: Page) => boolean, selectedIndex: number): boolean {
     if (this.isOver()) return false;

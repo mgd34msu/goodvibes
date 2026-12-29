@@ -15,7 +15,7 @@ import {
   Workflow,
   Zap,
 } from 'lucide-react';
-import { projectPlace, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { projectPlace, stateWords, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { type AskingPause, askingPauseText, WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, type WatchedCheck, type WatchEnd } from '@goodvibes/client-runtime/check-words';
 import { CI_WATCH_NODE_PREFIX, splitCommandLine } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
@@ -423,10 +423,10 @@ export function AutomationView(props: {
                     isStarting={busyAction === `workflow:${w.id}`}
                     isBusy={busyAction !== null}
                     onStart={() => void runGuardedMutation(
-                      (c) => c.call<{ runId: string; status: string }>('workflows.start', { workflowId: w.id, ...madeHere }),
-                      async (started) => {
+                      (c) => c.call<{ status: string }>('workflows.start', { workflowId: w.id, ...madeHere }),
+                      ({ status }) => {
                         setStartedRuns((n) => n + 1);
-                        onNotify(`Started workflow run ${started.runId}`, 'success');
+                        onNotify(`"${w.name}" ${status === 'running' ? 'is running' : `was started: ${stateWords(status)}`}`, 'success');
                       },
                       `workflow:${w.id}`,
                     )}

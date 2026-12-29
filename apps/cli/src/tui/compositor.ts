@@ -1640,7 +1640,8 @@ export function buildScreenFrame(
   }
 
   const pushRunningRow = (glyph: string, phrase: string, elapsed: string, keyShown: RunningKey | undefined): void => {
-    const keyHint = keyShown
+    // An open window takes every key, so none stops anything until it is closed.
+    const keyHint = keyShown && !state.modal
       ? `${renderKeycapPill(keyShown.key, tokens, colorOn)} ${fg(tokens.textFaint)}${keyShown.does}${rst}`
       : '';
     const left = `   ${paintGradientText(glyph, tokens.brand, tokens.brandEnd, { bold: true, noColor })}  ${fg(tokens.textMuted)}${sanitizeDisplayText(phrase)}${rst}${fg(tokens.textFaint)}${elapsed}${rst}`;

@@ -87,14 +87,12 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
     void act(async () => {
       accountId = await accountFor(bootstrapToken);
       const tokenName = keyName.trim();
-      const makeKey = async (how: { readonly reuse?: false } = {}) => await call('cloudflare.token.create', {
-        ...where, ...how, accountId, bootstrapToken, components: REMOTE_ACCESS_COMPONENTS, persistConfig: true, storeApiToken: true,
-        ...(tokenName ? { tokenName } : {}),
-      }) as { readonly reused: boolean; readonly tokenName: string; readonly warnings: readonly string[] };
-      let answer = await makeKey();
-      // A key that still works stays, with the name it has. Another name takes a new key, and the earlier one is deleted.
-      if (answer.reused && tokenName && answer.tokenName !== tokenName) answer = await makeKey({ reuse: false });
-      return ['GoodVibes has its own key for Cloudflare now.', ...answer.warnings].join(' ');
+      const { warnings } = await call('cloudflare.token.create', {
+        ...where, accountId, bootstrapToken, components: REMOTE_ACCESS_COMPONENTS, persistConfig: true, storeApiToken: true,
+        // A key that still works stays, with the name it has. Another name takes a new key, and the earlier one is deleted.
+        ...(tokenName ? { tokenName, reuse: status.operationalTokenName === tokenName } : {}),
+      }) as { readonly warnings: readonly string[] };
+      return ['GoodVibes has its own key for Cloudflare now.', ...warnings].join(' ');
     }).then((isSaved) => {
       if (isSaved) setKey(emptied(key));
       // Before the account is known nothing is changed, and what can be chosen stays.

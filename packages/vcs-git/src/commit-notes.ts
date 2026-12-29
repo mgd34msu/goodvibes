@@ -21,6 +21,8 @@ export interface CommitNote {
   readonly outcome?: CommitOutcome | undefined;
   /** Nothing was committed because GoodVibes ended. When it is asked for again, it is made. */
   readonly isCutOff?: boolean | undefined;
+  /** What `meant` was, when GoodVibes ended before what the hooks have changed could be taken out of the index. */
+  readonly leftTree?: string | undefined;
 }
 
 /** So long the service also knows its answer to a call that is sent again. */

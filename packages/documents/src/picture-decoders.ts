@@ -5,8 +5,10 @@ import { whatAvifSays, type AvifPieces, type AvifSaid } from './avif-file.ts';
 import { heicPixels } from './heif.ts';
 import { partOfProgram } from './packed-files.ts';
 import type { Picture, PicturePage } from './pictures.ts';
-import { doesWebpMove, isPhoto, orientationOf } from './picture-types.ts';
+import { doesWebpMove, isOfInks, isPhoto, orientationOf } from './picture-types.ts';
 import { ANY_SIZE, checkSize, KeptPixels, keptOf, ofUnknownKind, TooLargePicture, UnreadablePicture, type Pixels } from './pixels.ts';
+import { byteMaker, CMYK, toRgb } from './tiff-colours.ts';
+import { partWithTables, readJpeg } from './tiff-jpegs.ts';
 import { tiffPages, type TiffPage } from './tiff-pages.ts';
 import { turned } from './turned-pictures.ts';
 import { bmpPixels, iconPicture } from './windows-pictures.ts';
@@ -105,6 +107,23 @@ const large = (type: string) => async (bytes: Uint8Array, maxSide: number): Prom
   // A JPEG is turned when it is read.
   [await largePicture(type, bytes, maxSide, type === 'image/jpeg' ? 1 : orientationOf(type, bytes))];
 
+/** A JPEG in the four inks of printing. */
+async function inkedJpeg(bytes: Uint8Array, maxSide: number): Promise<Picture[]> {
+  const { default: UTIF } = await import('utif2');
+  const { width, height, bits, numbers } = await readJpeg(UTIF.JpegDecoder, partWithTables(bytes, undefined), CMYK);
+  const kept = new KeptPixels(width, height, { maxSide, otherBytes: numbers.byteLength });
+  const byteOf = byteMaker({ bits, format: 1 }, false);
+  for (let line = 0, at = 0; line < height; line += 1) {
+    const pixels = kept.next(1);
+    // In a JPEG of its own, every program writes how much of the paper an ink leaves free, and reads it so.
+    for (let to = 0; to < pixels.length; to += 1, at += 1) pixels[to] = 255 - byteOf(numbers[at]!);
+    toRgb(pixels, CMYK);
+    for (let to = 3; to < pixels.length; to += 4) pixels[to] = 255;
+    kept.add(pixels);
+  }
+  return [await pictureOf(kept.pixels, maxSide, true, orientationOf('image/jpeg', bytes))];
+}
+
 async function heic(bytes: Uint8Array, maxSide: number): Promise<Picture[]> {
   const { default: start } = await import('libheif-js/libheif-wasm/libheif.js');
   return [await pictureOf(heicPixels(await start({ wasmBinary: await partOfProgram(heifWasm) }), bytes, maxSide), maxSide, true)];
@@ -201,7 +220,7 @@ async function movingWebp(bytes: Uint8Array, maxSide: number): Promise<Picture[]
 
 const DECODERS: Readonly<Record<string, (bytes: Uint8Array, maxSide: number) => Promise<PicturePage[]>>> = {
   'image/png': large('image/png'),
-  'image/jpeg': large('image/jpeg'),
+  'image/jpeg': (bytes, maxSide) => (isOfInks('image/jpeg', bytes) ? inkedJpeg : large('image/jpeg'))(bytes, maxSide),
   'image/gif': large('image/gif'),
   'image/heic': heic,
   'image/avif': avif,

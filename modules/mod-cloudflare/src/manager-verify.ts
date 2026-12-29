@@ -100,6 +100,7 @@ export async function statusOperation(ctx: CloudflareManagerRuntimeContext): Pro
     ready,
     credentialTier: apiToken.tier,
     configured,
+    ...(opRecord ? { operationalTokenName: opRecord.tokenName } : {}),
     config,
     warnings,
     deployed: ctx.state.deployedThings(config.accountId),

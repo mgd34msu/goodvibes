@@ -593,10 +593,10 @@ export class BrowserController {
     await this.chromiumManager.shutdown();
   }
 
-  private async resolveSafeDestination(rawUrl: string): Promise<ResolvedDestination> {
+  private async resolveSafeDestination(rawUrl: string, stop?: AbortSignal): Promise<ResolvedDestination> {
     const parsed = assertSafeBrowserUrl(rawUrl);
     if (this.fetchImpl === fetch || this.dnsLookupFn !== undefined) {
-      return resolveSafePublicDestination(parsed.toString(), this.dnsLookupFn);
+      return resolveSafePublicDestination(parsed.toString(), this.dnsLookupFn, { signal: stop });
     }
     return { url: parsed, addresses: [] };
   }
@@ -738,7 +738,7 @@ export class BrowserController {
       resolveSnapshotSessionId: (pageId, pageSessionId) => this.resolveSnapshotSessionId(pageId, pageSessionId),
       scrubForPage: (text, pageId, sessionId) => this.scrubForPage(text, pageId, sessionId),
       hiderForPage: (pageId, sessionId) => this.hiderForPage(pageId, sessionId),
-      resolveSafeDestination: (rawUrl) => this.resolveSafeDestination(rawUrl),
+      resolveSafeDestination: (rawUrl, stop) => this.resolveSafeDestination(rawUrl, stop),
       resolveSafeUrl: (rawUrl) => this.resolveSafeUrl(rawUrl),
       cdpServiceFetch: (rawBaseUrl, path, init) => this.cdpServiceFetch(rawBaseUrl, path, init),
       registerChildTargetOwner: (ownerToken, childTargetId) => this.registerChildTargetOwner(ownerToken, childTargetId),

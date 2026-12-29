@@ -25,7 +25,7 @@ import {
 import type { DriverId, ProjectRecord, RoomRecord } from '@goodvibes/contracts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
-import { isUpToDate, useListReading, useReadings, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { Field } from './FormField.tsx';
@@ -148,9 +148,7 @@ function Room({ client, call, isConnected, changes, projects, drivers, onSelectS
     if (!oldest) return;
     void read<RoomPage>('older', ...askForRoom(roomId, oldest), (older) => setPage((before) => before && withOlder(before, oldest, older)), why);
   };
-  useEffect(() => {
-    if (isConnected) void load();
-  }, [client, isConnected, changes]);
+  useReadingByItself(client, isConnected, changes, load);
 
   const { room, agentChats = {}, messages = [], hasOlder = false } = page ?? {};
   const agents = room ? agentsIn(room) : [];

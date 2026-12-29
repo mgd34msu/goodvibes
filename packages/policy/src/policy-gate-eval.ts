@@ -763,7 +763,7 @@ function checkFound(
 function canDelete(command: string): boolean {
   const bare = command.replace(/["'\\]/g, '');
   return /(?<![\w-])(?:rm|chmod|dd|find|mkfs|shred|wipefs|eval|xargs|source|base64|xxd|(?:ba|da|z|k|a|fi)?sh)(?![\w-])/.test(bare)
-    || /(?:^|[;&|({\n])\s*(?:[$`]|\.\s)/.test(bare);
+    || /(?:^|[;&|({\n])[^\S\n]*(?:[$`]|\.\s)/.test(bare);
 }
 
 const WHERE_YOU_SAID_SO: Readonly<Record<ApprovalScope, string>> = {

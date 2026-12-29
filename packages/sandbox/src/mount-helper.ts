@@ -1,6 +1,6 @@
 import { PERL_OLDER_CALLS } from './older-calls.ts';
 import { BUN_REST_IN_GIT, PERL_REST_IN_GIT } from './git-folder-calls.ts';
-import { BUN_MOVED_FOLDERS, PERL_MOVED_FOLDERS } from './moved-folders.ts';
+import { BUN_MOVED_FOLDERS, PERL_MOVED_FOLDERS, PERL_PLACES } from './moved-folders.ts';
 import { STAYS } from './stays-behind.ts';
 import { BUN_TREES, PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
 import { BUN_COPY, PERL_COPY_WHEN_NEEDED } from './whole-copies.ts';
@@ -173,8 +173,8 @@ close $told;
 if ($stays) { syscall($n{close}, $_) for 3, 4 }
 rights(1 << 18 | 1 << 19 | 1 << 21);
 syscall($n{prctl}, 4, 0, 0, 0, 0);
-# %led: see "moved-folders.ts".
-our ($listener, $changes, $must_look, $waits, @makers, %led) = (-1, -1, 0);
+# %led, %ways, %gone, %found, $went, $has_moved, @late: see "moved-folders.ts".
+our ($listener, $changes, $must_look, $waits, @makers, %led, %ways, %gone, %found, $went, $has_moved, @late) = (-1, -1, 0);
 # Read here, because this process has nothing else to do while the other one makes the mounts.
 if ($watching || $is_early) { eval "$watcher; 1" or failed($@) }
 if ($is_early) {
@@ -191,13 +191,20 @@ if ($watching) {
 syswrite $tell, 'x';
 my ($ended, $which, $code) = (syscall($n{signalfd4}, -1, $ends, 8, 0x80000), "\0" x 256);
 my $first = pack 'l s s l s s l s s', $ended, 1, 0, $listener, 1, 0, $changes, 1, 0;
+my $settle_at;
 while (1) {
+  lead_late() if @late || $has_moved;
   my $poll = @makers ? join '', $first, map { pack 'l s s', $_->{open}, 1, 0 } @makers : $first;
   # Where the kernel can't tell about changes, it is looked for them twice a second. A new one each time: what is left of it is written into it.
-  my $until = @pending ? pack 'q2', 0, 50_000_000 : $must_look ? pack 'q2', 0, 500_000_000 : 0;
+  my $until = @pending || $went ? pack 'q2', 0, 50_000_000 : $must_look ? pack 'q2', 0, 500_000_000 : 0;
   my $count = syscall($n{ppoll}, $poll, 3 + @makers, $until, 0, 0);
   next if $count < 0;
   if (!$count) { look() if $must_look; settle_trees() if @pending }
+  # Not at once: it costs more than such a call itself, and some programs make thousands of them.
+  if ($went) {
+    $settle_at ||= clock() + 50_000_000;
+    if (!$count || clock() > $settle_at) { settle_places(); $settle_at = 0 }
+  }
   my(undef, undef, $has_ended, undef, undef, $asks, undef, undef, $changed) = unpack 'l s s l s s l s s', $poll;
   if (@makers) {
     my @said = unpack 'x24 (x6 s)*', $poll;
@@ -237,6 +244,13 @@ while (1) {
   if ($asks & 1) { answer(); syscall($n{close}, $_) for splice @opened }
   elsif ($asks) { substr($first, 8, 4) = pack 'l', -1 }
   read_changes() if $changed;
+}
+# In billionths of a second.
+sub clock {
+  my $now = "\0" x 16;
+  syscall($n{clock_gettime}, 1, $now);
+  my ($seconds, $rest) = unpack 'q2', $now;
+  return $seconds * 1_000_000_000 + $rest;
 }
 
 sub failed {
@@ -756,9 +770,12 @@ sub answer {
   ioctl $calls, 0xC0502100, $request or return;
   my ($id, $who, undef, $number, undef, undef, @given) = unpack 'Q L L l L Q Q6', $request;
   $asker = $who;
-  if (!$goes_nowhere && is_elsewhere($number, \@given)) {
+  # Where a program goes only has to be known, see "settle_places".
+  my $is_going = $number == $n{chdir} || $number == $n{fchdir};
+  $went = 2 if $is_going;
+  if ($is_going || !$goes_nowhere && is_elsewhere($number, \@given)) {
     my $goes_on = pack 'Q q l L', $id, 0, 0, 1;
-    return if ioctl $calls, 0xC0182101, $goes_on;
+    return if ioctl($calls, 0xC0182101, $goes_on) || $is_going;
   }
   # An older kernel lets a signal end the wait, and the same call is made once more. It has been done already.
   # Perl has made the text longer than what was asked, with whatever was in its memory.
@@ -989,6 +1006,8 @@ sub watch {
   $_->{link} = $links{$_->{path}} for @covers;
   cover_again($_) for @covers;
   cover_settings(@folders);
+  # The command can begin in such a folder, see "settle_places".
+  $went = 1 if grep { $_->{project} && $cwd =~ m{\A\Q$_->{seen}\E/[^/]+/} } @folders;
   return 1;
 }
 # When another program puts new settings in the place of the old ones, the link to the command's copy goes with those. In a folder
@@ -1073,7 +1092,7 @@ sub follow {
   watch_real($f);
   renew_all($f);
 }
-
+${PERL_PLACES}
 # The disk and the number of what is at a path in an open folder, or with 0x1000 of that folder itself. Perl's own "stat" would have to
 # go through /proc, which takes three times as long.
 sub which_at {
@@ -1953,13 +1972,11 @@ sub between {
     $error = replace($own // $its_own, $source, $target) ? 0 : $! + 0 if ($own || $its_own) && defined $disk && $disk == ($to_disk // 0);
   }
   if ($error) { carry($f, $from) if $is_own && !$is_link; return $error }
+  lead_to($target, @in) if @in;
   return 0 if $is_in_git;
   if ($f && !$is_link) { take_mark("$f->{at}/$from") unless $is_own; note_links($f, $from) }
   if ($g) { delete $g->{carried}{$to}; renew($g, $to, $is_over_own) }
-  return 0 if $is_link;
-  $above = $g ? $g->{seen} : readlink "/proc/self/fd/$to_open";
-  $moved_to{$above} = 1;
-  lead("$above/" . ($g ? $to : $to_name), @in) if @in;
+  $moved_to{$g ? $g->{seen} : readlink "/proc/self/fd/$to_open"} = 1 unless $is_link;
   return 0;
 }
 sub are_in_one_git { my ($one, $other) = @_; return defined $one && defined $other && grep { index("$one/", "$_->{seen}/") == 0 && index("$other/", "$_->{seen}/") == 0 } @with_trees }
@@ -2333,7 +2350,8 @@ sub renew {
     # Refused when the file is replaced once more at this moment, so it is tried again.
     for (1 .. 5) { return if show($source, "$f->{seen}/$name", 0, 1) }
   }
-  put_new($f, $name, $source, $is_folder, !defined $is_mark);}
+  put_new($f, $name, $source, $is_folder, !defined $is_mark);
+}
 sub put_new {
   my ($f, $name, $source, $is_folder, $is_free, $is_closed) = @_;
   my ($here, $next) = ("$f->{at}/$name", "$f->{at}/.goodvibes-next");
@@ -2397,6 +2415,8 @@ sub note_changes {
   for (my $at = 0; $at < $got;) {
     my ($number, $what, undef, $length) = unpack 'l L3', substr $events, $at, 16;
     my $guarded = $guarded{$number};
+    # A folder that a program is in, or one above it, is somewhere else, or it was too many at once.
+    $has_moved = 1 if $what & 0x4800;
     if ($what & 0x4000) {
       # Too many at once.
       look();
@@ -2669,7 +2689,10 @@ const answer = () => {
   const given = [0, 1, 2, 3, 4, 5].map((i) => request.readBigUInt64LE(32 + 8 * i));
   const reply = Buffer.alloc(24);
   reply.writeBigUInt64LE(id, 0);
-  if (isElsewhere(request.readInt32LE(16), given)) {
+  // Where a program goes only has to be known, see "settlePlaces".
+  const isGoing = [n.chdir, n.fchdir].includes(request.readInt32LE(16));
+  if (isGoing) went = 2;
+  if (isGoing || isElsewhere(request.readInt32LE(16), given)) {
     reply.writeUInt32LE(1, 20);
     call("ioctl", listener, 0xC0182101, reply);
     return;
@@ -3102,6 +3125,8 @@ const watch = () => {
   const first = new Map();
   for (const cover of covers) { cover.link = links.get(cover.path); coverAgain(cover, false, first); }
   coverSettings(folders);
+  // The command can begin in such a folder, see "settlePlaces".
+  if (folders.some(({ isProject, seen }) => isProject && cwd.startsWith(seen + "/") && cwd.slice(seen.length + 1).includes("/"))) went = 1;
   return true;
 };
 // When another program puts new settings in the place of the old ones, the link to the command's copy goes with those. In a folder
@@ -3951,13 +3976,11 @@ const between = (isLink, found, folder, at, foundTo, toFolder, toAt, flags) => {
     if ((one.own || other.own) && one.disk !== undefined && one.disk === other.disk) result = replace(one.own ?? other.own, source, target);
   }
   if (result) { if (isOwn && !isLink) carry(...found); return result; }
+  if (inside.length) leadTo(target, inside);
   if (isInGit) return 0;
   if (found && !isLink) { if (!isOwn) takeMark(found[0].at + "/" + found[1]); noteLinks(...found.slice(0, 2)); }
   if (foundTo) { foundTo[0].carried.delete(foundTo[1]); renew(foundTo[0], foundTo[1], isOverOwn); }
-  if (isLink) return 0;
-  const above = foundTo ? foundTo[0].seen : readlink("/proc/self/fd/" + to.open);
-  movedTo.add(above);
-  if (inside.length) lead(above + "/" + (foundTo ? foundTo[1] : to.name), inside);
+  if (!isLink) movedTo.add(foundTo ? foundTo[0].seen : readlink("/proc/self/fd/" + to.open));
   return 0;
 };
 const areInOneGit = (one, other) => withTrees.some(({ seen }) => (one + "/").startsWith(seen + "/") && (other + "/").startsWith(seen + "/"));
@@ -4323,7 +4346,8 @@ const renew = (f, name, isReplaced = false) => {
     // Refused when the file is replaced once more at this moment, so it is tried again.
     for (let i = 0; i < 5; i += 1) if (show(source, f.seen + "/" + name, false, true)) return;
   }
-  putNew(f, name, source, s.isFolder, own);};
+  putNew(f, name, source, s.isFolder, own);
+};
 const putNew = (f, name, source, isFolder, own, isClosed = false) => {
   const [here, next] = [f.at + "/" + name, f.at + "/.goodvibes-next"];
   if (!makeMark(next, isFolder)) { takeMark(next); return; }
@@ -4381,6 +4405,8 @@ const readChanges = () => {
   for (let at = 0; at < got;) {
     const [number, what, length] = [events.readInt32LE(at), events.readUInt32LE(at + 4), events.readUInt32LE(at + 12)];
     const names = guarded.get(number);
+    // A folder that a program is in, or one above it, is somewhere else, or it was too many at once.
+    if (what & 0x4800) hasMoved = true;
     if (what & 0x4000) {
       // Too many at once.
       look();
@@ -4431,13 +4457,19 @@ call("write", told[1], new Int32Array([1]), 4);
 const poll = Buffer.alloc(40);
 [call("pidfd_open", command, 0), listener, changes, ends, leftEnds].forEach((number, i) => { poll.writeInt32LE(number, 8 * i); poll.writeInt16LE(1, 8 * i + 4); });
 const [status, signals] = [new Int32Array(1), Buffer.alloc(128)];
-let [code, isSaid] = [-1, false];
+let [code, isSaid, settleAt] = [-1, false, 0];
 for (;;) {
+  if (late.length || hasMoved) leadLate();
   // Nothing tells that a program has stopped, see "leadOn": the signal for that only comes when one ends. And where nothing tells about
   // changes, or that a process has ended, it is looked for them twice a second.
-  const count = call("ppoll", poll, 5, led.size ? within(200_000n) : pending.size ? within(50_000_000n) : mustLook || ends < 0 ? within(500_000_000n) : 0, 0, 0);
+  const count = call("ppoll", poll, 5, led.size ? within(200_000n) : pending.size || went ? within(50_000_000n) : mustLook || ends < 0 ? within(500_000_000n) : 0, 0, 0);
   if (count === 0 && mustLook) look();
   if (count === 0 && pending.size && !led.size) settleTrees();
+  // Not at once: it costs more than such a call itself, and some programs make thousands of them.
+  if (went) {
+    settleAt ||= performance.now() + 50;
+    if ((count === 0 && !led.size) || performance.now() > settleAt) { settlePlaces(); settleAt = 0; }
+  }
   // Read first, so that one that ends from now on is told of again.
   if (count > 0 && poll.readInt16LE(30)) call("read", ends, signals, 128);
   if (count > 0 && poll.readInt16LE(38)) call("read", leftEnds, signals, 128);

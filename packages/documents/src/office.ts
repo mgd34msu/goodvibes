@@ -243,6 +243,12 @@ function withoutAids(xml: string): string {
   return shown + xml.slice(from);
 }
 
+/** So Excel writes what XML has no sign for, such as the end of a line on Windows. */
+function withItsSigns(written: string): string {
+  const text = written.includes('_x') ? written.replace(/_x([\da-f]{4})_/gi, (_whole, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))).replace(/\r\n?/g, '\n') : written;
+  return text.includes('\0') ? text.replaceAll('\0', '') : text;
+}
+
 /** The text of a cell. */
 function cellText(xml: string): string {
   let shown = xml.includes('<rPh') ? withoutAids(xml) : xml;
@@ -255,9 +261,7 @@ function cellText(xml: string): string {
     const end = shown.indexOf('<', open);
     if (open > 0 && end > 0 && shown.charCodeAt(open - 1) !== SLASH) text += decodeXmlEntities(shown.slice(open + 1, end));
   }
-  // So Excel writes what XML has no sign for, such as the end of a line on Windows.
-  if (text.includes('_x')) text = text.replace(/_x([\da-f]{4})_/gi, (_whole, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))).replace(/\r\n?/g, '\n');
-  return text.includes('\0') ? text.replaceAll('\0', '') : text;
+  return withItsSigns(text);
 }
 
 /** A short value from the attributes of a tag. There are millions of them in a large sheet, which patterns are too slow for. */
@@ -514,7 +518,7 @@ export class Workbook {
     if (raw === '') return inner.includes('<![') ? this.cell(attributes, withoutRawTexts(inner)) : '';
     if (type === 's') return this.shared[Number.parseInt(raw, 10)] ?? `[the text ${raw} of this cell is missing in the file]`;
     if (type === 'b') return raw === '1' ? 'TRUE' : 'FALSE';
-    if (type !== '' && type !== 'n') return raw;
+    if (type !== '' && type !== 'n') return withItsSigns(raw);
     return shownNumber(raw, this.styles[Number(shortAttribute(attributes, 's') || '0')], this.startsIn1904);
   }
 }

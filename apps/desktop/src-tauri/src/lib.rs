@@ -11,6 +11,8 @@ mod links;
 pub mod media;
 mod notifications;
 mod outside;
+#[cfg(unix)]
+mod page_storage;
 pub mod preview_ports;
 pub mod preview_window;
 pub mod routes;
@@ -854,6 +856,9 @@ fn show_desktop_host(app: tauri::AppHandle, window: tauri::WebviewWindow, host: 
 pub fn run() {
     remember_place();
     let mut kept_windows = windows_in(std::env::args().skip(1)).into_iter();
+    // Another app with data of its own may hold it for as long as it runs, so only the app that ended for this one is waited for
+    #[cfg(unix)]
+    let wait_for_storage = std::time::Duration::from_secs(if kept_windows.len() > 0 { 10 } else { 1 });
     let main_window = kept_windows.next().unwrap_or_default();
     let cold_deep_link = std::env::args()
         .skip(1)
@@ -877,6 +882,8 @@ pub fn run() {
     };
     #[cfg(target_os = "linux")]
     outside::remember_plugins(&resolve_v4_home());
+    #[cfg(unix)]
+    page_storage::wait_until_free(wait_for_storage);
 
     #[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(unused_mut))]
     let mut builder = tauri::Builder::default()

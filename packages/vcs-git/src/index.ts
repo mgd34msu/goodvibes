@@ -892,11 +892,13 @@ export async function listGitBranches(cwd: string, containment?: VcsContainmentO
   const c = pickContainment(containment);
   const [curRes, names] = await Promise.all([
     git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'], c),
-    listAllGit(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes'], c, '\n'),
+    listAllGit(cwd, ['for-each-ref', '--format=%(refname) %(refname:short)', 'refs/heads', 'refs/remotes'], c, '\n'),
   ]);
+  // The main branch of a remote is only named there, and Git's short name for that is the one of the remote.
+  const branches = names.filter((name) => !/^refs\/remotes\/\S+\/HEAD /.test(name)).map((name) => nameText(name.slice(name.indexOf(' ') + 1)).trim());
   return {
     current: curRes.ok ? curRes.stdout.trim() : '',
-    branches: [...new Set(names.map((name) => nameText(name).trim()).filter((name) => name && !name.endsWith('/HEAD')))],
+    branches: [...new Set(branches.filter(Boolean))],
   };
 }
 

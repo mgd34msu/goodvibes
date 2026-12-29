@@ -69,10 +69,13 @@ export async function addPiece(dataDir: string, sessionId: string, piece: FilePi
     }
     const done = finished.get(path);
     if (done !== undefined && seenFilePath(dataDir, sessionId, done) !== undefined) return { received: sizeBytes, storedAs: done };
-    const bytes = Buffer.from(dataBase64, 'base64');
-    if (offset + bytes.length > sizeBytes) throw new Error(`"${name}" is larger than it was said to be.`);
+    const sent = Buffer.from(dataBase64, 'base64');
+    if (offset + sent.length > sizeBytes) throw new Error(`"${name}" is larger than it was said to be.`);
     const before = await sizeOf(path);
-    if (offset !== before) return { received: before };
+    // GoodVibes was killed when all of it was here but not kept yet. Whatever comes again now, nothing is missing.
+    const isAllHere = sizeBytes > 0 && before === sizeBytes;
+    if (offset !== before && !isAllHere) return { received: before };
+    const bytes = isAllHere ? Buffer.alloc(0) : sent;
     const { bavail, bsize } = await statfs(dir);
     const free = bavail * bsize;
     if (sizeBytes - before > free) throw noRoomFor(name, sizeBytes, free);

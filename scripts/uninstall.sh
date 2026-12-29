@@ -569,6 +569,12 @@ find_state() {
     echo "Refusing to purge symbolic link: ${DATA_DIR}" >&2
     exit 2
   fi
+  local parent
+  parent="$(dirname -- "${DATA_DIR}")"
+  if [ -L "${parent}" ] && [ ! -e "${parent}" ]; then
+    echo "Nothing was changed: ${parent} leads to a folder that isn't there now, so your data can't be removed. Connect its disk, or run this without --purge-state." >&2
+    exit 2
+  fi
   if ! STATE_DIR="$(canonical_folder "${DATA_DIR}")"; then
     echo "Refusing to purge: unable to canonicalize path safely." >&2
     exit 2

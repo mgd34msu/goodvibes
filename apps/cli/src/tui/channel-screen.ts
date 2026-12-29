@@ -133,10 +133,11 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
   private save(work: () => Promise<unknown>, doing: string, said: string): void {
     const { screen } = this;
     if (!this.begins(doing)) return;
+    const close = this.closeOnceTaken();
     this.attempt(async () => {
       try {
         await work();
-        screen.editor = undefined;
+        close();
         await reload(this.tui, screen.list);
       } finally {
         screen.doing = undefined;

@@ -50,6 +50,7 @@ describe('delegate core tool cluster placement parameters', () => {
           requiredCapabilities: ['gpu', 'cuda'],
           fallbackLocal: false,
         },
+        signal: controller.signal,
       },
     ]);
   });
@@ -67,10 +68,11 @@ describe('delegate core tool cluster placement parameters', () => {
       title: 'Local review',
       prompt: 'Inspect diff',
     });
+    const { signal } = new AbortController();
     const res = await delegateTool.execute(parsed, {
       sessionId: 'sess_parent_2',
       workspaceRoot: '/tmp',
-      signal: new AbortController().signal,
+      signal,
     });
 
     expect(res.ok).toBe(true);
@@ -79,6 +81,7 @@ describe('delegate core tool cluster placement parameters', () => {
         parentSessionId: 'sess_parent_2',
         title: 'Local review',
         prompt: 'Inspect diff',
+        signal,
       },
     ]);
   });

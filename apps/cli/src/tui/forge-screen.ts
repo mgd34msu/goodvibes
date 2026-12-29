@@ -373,11 +373,12 @@ class ForgeScreen extends PagesScreen<Page> {
     const { forge, name, review } = shown;
     const { sendReview } = forge;
     if (!sendReview) return;
+    const back = this.backFromHere();
     this.work('Sending your review', async () => {
       await this.sending(shown, () => sendReview(this.callFor(forge), name, { number: item.id, verdict: review.verdict, text: review.text.trim() }));
       // What was written since then stays.
       if (shown.review === review) shown.review = NO_REVIEW;
-      if (!this.isOver() && this.page.at === 'review' && this.page.item === item) this.back();
+      back();
       return `Your review of ${item.name} is on ${forge.name}`;
     });
   }
@@ -423,12 +424,13 @@ class ForgeScreen extends PagesScreen<Page> {
       this.say(failedNotice('Fill in the title and both branches first.'));
       return;
     }
+    const back = this.backFromHere();
     this.work(`Creating the ${forge.pullRequest}`, async () => {
       const created = await this.sending(shown, () => forge.createPullRequest(this.callFor(forge), name, pullRequest));
       if (shown.typed === typed) shown.typed = { ...typed, title: '', description: '' };
       const [first] = forge.lists;
       if (first) shown.lists = [this.readList(shown, first), ...shown.lists.slice(1)];
-      if (!this.isOver() && this.page.at === 'new' && this.page.shown === shown) this.back();
+      back();
       return `Created the ${forge.pullRequest} ${created.name}`;
     });
   }

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { listedAs, mentionOf, typedName } from '@goodvibes/contracts/mentions';
+import { firstMarked, listedAs, mentionOf, typedName } from '@goodvibes/contracts/mentions';
 import { intoView, keepFocus, rowId } from '../lib/list-over-box.ts';
 import { ListEnd } from './ListEnd.tsx';
 
@@ -100,7 +100,8 @@ export function FileMentionList({ id, client, folder, begun, keys, early, onEarl
 
   const { files = [], total = files.length, next, isListing = false } = found ?? {};
   const isCurrent = found?.query === query;
-  const index = Math.max(0, chosen === undefined ? 0 : files.indexOf(chosen));
+  const first = firstMarked(files, begun);
+  const index = chosen === undefined ? first : Math.max(0, files.indexOf(chosen));
 
   const more = (): void => {
     if (next === undefined || !isCurrent || isMoreAsked.current) return;
@@ -125,7 +126,7 @@ export function FileMentionList({ id, client, folder, begun, keys, early, onEarl
     // Something else can have been typed since.
     if (early?.begun !== begun || !isAnswered) return;
     onEarly(undefined);
-    if (isCurrent && files[0] !== undefined && !(early.key === 'Enter' && isWhole)) onPick(files[0]);
+    if (isCurrent && files[first] !== undefined && !(early.key === 'Enter' && isWhole)) onPick(files[first]);
     else if (early.key === 'Enter') onSend();
   });
 

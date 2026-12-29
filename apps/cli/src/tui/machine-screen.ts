@@ -152,21 +152,18 @@ class MachineScreen extends PagesScreen<Page> {
     }
   }
 
-  /** Does something with the group, says what came of it and shows the group as it is then. */
-  private change(doing: string, act: () => Promise<string>): void {
+  /** Does something with the group, says what came of it and shows the group as it is then. `pages`: those that are over once it is done. */
+  private change(doing: string, act: () => Promise<string>, pages = 0): void {
+    const back = this.backFromHere(pages);
     this.work(doing, async () => {
       try {
-        return await act();
+        const said = await act();
+        back();
+        return said;
       } finally {
         void this.load();
       }
     });
-  }
-
-  /** Goes back to the page of the group, wherever the person is now. */
-  private toGroup(): void {
-    const pages = this.screen.path.length - 1;
-    if (!this.isOver() && pages > 0) this.back(pages);
   }
 
   protected view(page: Page): View {
@@ -187,31 +184,27 @@ class MachineScreen extends PagesScreen<Page> {
       case 'leave': return this.question('Leave this group?', WORDS.aboutLeaving, 'Leave the group', 'Leaving the group', async () => {
         const said = await leaveMachineGroup(this.call);
         this.newKey = undefined;
-        this.toGroup();
         return said;
-      });
+      }, 1);
       case 'machine':
       case 'remove': {
         const machine = group?.machines.find(({ id }) => id === page.id);
         if (!machine) return { title: 'Machine', lines: [{ text: 'This machine is not in the group any more.', isWarning: true }], rows: [] };
         return page.at === 'machine' ? this.machineView(machine) : this.question(
-          `Remove "${machine.name}" from the group?`, aboutRemovingMachine(machine.name), 'Remove', `Removing "${machine.name}"`, async () => {
-            const said = await removeMachine(this.call, machine);
-            this.toGroup();
-            return said;
-          },
+          `Remove "${machine.name}" from the group?`, aboutRemovingMachine(machine.name), 'Remove', `Removing "${machine.name}"`,
+          () => removeMachine(this.call, machine), 2,
         );
       }
     }
   }
 
-  private question(title: string, about: string, label: string, doing: string, act: () => Promise<string>): View {
+  private question(title: string, about: string, label: string, doing: string, act: () => Promise<string>, pages = 0): View {
     return {
       title,
       lines: [{ text: about }],
       rows: [
         { id: 'keep', label: 'Leave it as it is', run: () => this.back() },
-        { id: 'do', label, isDanger: true, decides: true, run: () => this.change(doing, act) },
+        { id: 'do', label, isDanger: true, decides: true, run: () => this.change(doing, act, pages) },
       ],
     };
   }
@@ -302,7 +295,7 @@ class MachineScreen extends PagesScreen<Page> {
     void this.askOthers();
   }
 
-  private create(typed = ''): void {
+  private create(): void {
     this.edit({
       label: WORDS.groupName,
       before: '',
@@ -313,24 +306,21 @@ class MachineScreen extends PagesScreen<Page> {
         if (!name) return;
         this.screen.editor = undefined;
         this.change('Creating the group', async () => {
-          try {
-            const { joinKey, said } = await createMachineGroup(this.call, name);
-            this.showKey(joinKey);
-            return said;
-          } catch (err) {
-            if (!this.isOver() && this.page.at === 'group' && !this.screen.editor) this.create(name);
-            throw err;
-          }
+          const { joinKey, said } = await createMachineGroup(this.call, name);
+          this.showKey(joinKey);
+          return said;
         });
       },
-    }, typed);
+    });
   }
 
   private showKey(text: string): void {
     this.newKey = { text };
     this.typedKey = '';
-    this.toGroup();
-    if (!this.isOver()) this.open({ at: 'key' });
+    if (this.isOver()) return;
+    // It is needed at once, wherever the person is now
+    if (this.screen.path.length > 1) this.back(this.screen.path.length - 1);
+    this.open({ at: 'key' });
   }
 
   private keyView(): View {
@@ -388,7 +378,7 @@ class MachineScreen extends PagesScreen<Page> {
     };
   }
 
-  private rename(machine: GroupMachine, typed = machine.name): void {
+  private rename(machine: GroupMachine): void {
     this.edit({
       label: newNameFor(machine.name),
       help: WORDS.aboutName,
@@ -396,29 +386,16 @@ class MachineScreen extends PagesScreen<Page> {
       problemOf: (text) => (text.trim().length > LONGEST_MACHINE_NAME ? `At most ${LONGEST_MACHINE_NAME} characters.` : undefined),
       save: (_, text) => {
         this.screen.editor = undefined;
-        this.change(`Renaming "${machine.name}"`, async () => {
-          try {
-            return await renameMachine(this.call, machine, text);
-          } catch (err) {
-            if (this.isAt(machine)) this.rename(machine, text);
-            throw err;
-          }
-        });
+        this.change(`Renaming "${machine.name}"`, () => renameMachine(this.call, machine, text));
       },
-    }, typed);
-  }
-
-  /** Whether its page is shown, with nothing being typed on it. */
-  private isAt({ id }: GroupMachine): boolean {
-    const { page } = this;
-    return !this.isOver() && page.at === 'machine' && page.id === id && !this.screen.editor;
+    });
   }
 
   private connect(machine: GroupMachine, address?: string): void {
     this.change(`Connecting "${machine.name}"`, () => connectMachine(this.call, machine, address));
   }
 
-  private connectByAddress(machine: GroupMachine, typed = ''): void {
+  private connectByAddress(machine: GroupMachine): void {
     this.edit({
       label: `Address of "${machine.name}"`,
       help: WORDS.aboutAddress,
@@ -428,16 +405,9 @@ class MachineScreen extends PagesScreen<Page> {
         const address = text.trim();
         if (!address) return;
         this.screen.editor = undefined;
-        this.change(`Connecting "${machine.name}"`, async () => {
-          try {
-            return await connectMachine(this.call, machine, address);
-          } catch (err) {
-            if (this.isAt(machine)) this.connectByAddress(machine, text);
-            throw err;
-          }
-        });
+        this.connect(machine, address);
       },
-    }, typed);
+    });
   }
 
   private reachableView(group: MachineGroup | undefined): View {
@@ -561,9 +531,8 @@ class MachineScreen extends PagesScreen<Page> {
       const said = await act();
       this.typedKey = this.typedAnswer = '';
       this.ownRequest = undefined;
-      this.toGroup();
       return said;
-    });
+    }, this.screen.path.length - 1);
   }
 
   private letInView(): View {
@@ -582,9 +551,8 @@ class MachineScreen extends PagesScreen<Page> {
         run: () => this.withKey((joinKey) => this.change(`Letting "${name}" in`, async () => {
           const said = await letMachineIn(this.call, { name, call, isSwitchedOff }, joinKey);
           this.typedKey = '';
-          this.toGroup();
           return said;
-        })),
+        }, this.screen.path.length - 1)),
       }];
     });
     return {

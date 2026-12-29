@@ -2,7 +2,7 @@
 import { useState } from 'react';
 import { Link2 } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import type { GuestAccessRole, SessionRecord } from '@goodvibes/contracts';
+import { EVERY_UNITS, type EveryUnit, type GuestAccessRole, type SessionRecord } from '@goodvibes/contracts';
 import { safeCopyText } from '../lib/copy-text.ts';
 import {
   addressForLinks, assessPairingOrigin, isThroughRelay, savePairingOrigin, type PairingOriginPosture,
@@ -25,9 +25,7 @@ interface ShareLink {
   readonly usesCount: number;
 }
 
-const HOUR_MS = 60 * 60_000;
-const DAY_MS = 24 * HOUR_MS;
-const TIMES = [[HOUR_MS, 'One hour'], [DAY_MS, 'One day'], [7 * DAY_MS, 'One week'], [30 * DAY_MS, '30 days']] as const;
+const MOST_DAYS = 30;
 const MOST_USES = 10_000;
 
 const SMALL = { fontSize: 12 } as const;
@@ -59,7 +57,7 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
 }) {
   const { id: sessionId, status } = session;
   const [role, setRole] = usePlaceState<'view' | 'participate'>(`typed.links.role ${sessionId}`, 'view');
-  const [ttlMs, setTtlMs] = usePlaceState<number>(`typed.links.time ${sessionId}`, DAY_MS);
+  const [lasts, setLasts] = usePlaceState<{ readonly count: string; readonly unit: EveryUnit }>(`typed.links.lasts ${sessionId}`, { count: '1', unit: 'days' });
   const [uses, setUses] = useState('1');
   /** Only what is being typed; the field shows the known address otherwise. */
   const [typed, setTyped] = useState<string>();
@@ -76,6 +74,8 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
     setToken(undefined);
   });
   const isOff = isBusy || !isConnected;
+  const ttlMs = Math.round(Number(lasts.count) * EVERY_UNITS[lasts.unit]);
+  const isTime = ttlMs >= EVERY_UNITS.minutes && ttlMs <= MOST_DAYS * EVERY_UNITS.days;
   const maxUses = Number(uses);
   const isCount = Number.isInteger(maxUses) && maxUses >= 1 && maxUses <= MOST_USES;
   const known = useLinkAddress(client);
@@ -121,10 +121,13 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
             <option value="participate">read and write</option>
           </select>
         </Field>
-        <Field label="It works for" help="30 days at most">
-          <select className="gv-select" value={ttlMs} onChange={(event) => setTtlMs(Number(event.target.value))}>
-            {TIMES.map(([ms, name]) => <option key={ms} value={ms}>{name}</option>)}
-          </select>
+        <Field label="It works for" help={`${MOST_DAYS} days at most`}>
+          <span className="gv-row">
+            <input className="gv-input" type="number" min={1} style={{ width: 70 }} value={lasts.count} onChange={(event) => setLasts({ ...lasts, count: event.target.value })} />
+            <select className="gv-select" aria-label="Minutes, hours or days" value={lasts.unit} onChange={(event) => setLasts({ ...lasts, unit: event.target.value as EveryUnit })}>
+              {Object.keys(EVERY_UNITS).map((unit) => <option key={unit} value={unit}>{unit}</option>)}
+            </select>
+          </span>
         </Field>
         <Field label="It can be opened (times)" help={`${MOST_USES.toLocaleString()} at most`}>
           <input className="gv-input" type="number" min={1} max={MOST_USES} style={{ width: 90 }} value={uses} onChange={(event) => setUses(event.target.value)} />
@@ -141,7 +144,7 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
         />
       </Field>
       <span>
-        <button type="button" className="gv-btn gv-btn-accent" disabled={isOff || !isCount || !isAddress || status === 'closed'} onClick={() => void create()}>Make a link</button>
+        <button type="button" className="gv-btn gv-btn-accent" disabled={isOff || !isTime || !isCount || !isAddress || status === 'closed'} onClick={() => void create()}>Make a link</button>
       </span>
       {madeUrl !== undefined && (
         <>

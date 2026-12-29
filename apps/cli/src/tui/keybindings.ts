@@ -204,11 +204,16 @@ export class KeybindingsManager {
     if (problem !== undefined) this.notTaken.push(`${filePath} can't be read, so every action has its usual key: ${problem}.`);
     const fixed = new Set(MODAL_KEY_CONTEXTS.flatMap(({ actions }) => actions.map(({ id }) => id)));
     for (const [id, given] of Object.entries(value)) {
+      if (fixed.has(id)) {
+        this.notTaken.push(`keybindings.json can't change "${id}": inside a screen the keys stay as they are.`);
+        continue;
+      }
       const keys = (Array.isArray(given) ? given : [given]).map(String);
-      const bad = keys.find((key) => parseKeyText(key) === null);
-      if (fixed.has(id)) this.notTaken.push(`keybindings.json can't change "${id}": inside a screen the keys stay as they are.`);
-      else if (bad !== undefined) this.notTaken.push(`keybindings.json gives "${id}" the key "${bad}", which is none.`);
-      else this.overrides.set(id, keys);
+      const usable = keys.filter((key) => parseKeyText(key) !== null);
+      const bad = keys.filter((key) => !usable.includes(key));
+      this.notTaken.push(...bad.map((key) => `keybindings.json gives "${id}" the key "${key}", which is none.`));
+      // An empty list takes the action its key
+      if (usable.length > 0 || bad.length === 0) this.overrides.set(id, usable);
     }
   }
 

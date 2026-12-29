@@ -114,7 +114,7 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
   }
 
   private async loadRuns(): Promise<void> {
-    if (this.runs.rows) void this.runs.reload();
+    this.runs.follow();
     const { opened } = this;
     if (opened) await this.readRun(opened.runId);
   }
@@ -152,9 +152,10 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
   }
 
   private answer(runId: string, { stepId, stepName }: AskedStep, decision: 'approve' | 'reject', choice?: string): void {
+    const back = this.backFromHere();
     this.attempt(async () => {
       await this.call('workflows.approveStep', { runId, stepId, decision, ...(choice === undefined ? {} : { choice }), wait: false });
-      if (!this.isOver() && this.page.at === 'answer') this.back();
+      back();
       this.say(doneNotice(`${decision === 'approve' ? 'Approved' : 'Rejected'} "${stepName}"`));
       await this.loadRuns();
     });

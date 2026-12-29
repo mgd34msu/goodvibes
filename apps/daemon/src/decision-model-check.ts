@@ -14,6 +14,7 @@ import {
   HOSTED_BASE_URL,
   JUDGMENT_FAILURE_REASONS,
   JudgmentError,
+  sendsElsewhere,
   testDecisionTarget,
   type TargetAnswer,
 } from '@goodvibes/judgment';
@@ -92,7 +93,11 @@ function whyNot(error: unknown, { host, key, timeoutMs }: { readonly host: strin
     for (let cause: unknown = error; cause instanceof Error; cause = cause.cause) if (cause instanceof NoAnswerError) return cause.message;
     return `${host} can't be reached.`;
   }
-  if (error instanceof JudgmentError && error.reason !== undefined) return JUDGMENT_FAILURE_REASONS[error.reason];
+  if (error instanceof JudgmentError) {
+    const elsewhere = sendsElsewhere(error.status);
+    if (elsewhere) return `${host} ${elsewhere}. Enter the one it has now.`;
+    if (error.reason !== undefined) return JUDGMENT_FAILURE_REASONS[error.reason];
+  }
   return error instanceof Error ? error.message : String(error);
 }
 

@@ -219,7 +219,9 @@ export class ContractPages extends PagesScreen<ContractPage> {
 
   /** Does one thing after the other and says what came of it. `ended` runs before that, when its page is still open. */
   private act(doing: string, work: () => Promise<string | undefined>, ended?: () => void): void {
+    const openAgain = this.openAgain();
     if (this.acting !== undefined) {
+      openAgain();
       this.say(this.acting === doing ? `${doing}…` : stillDoing(this.acting));
       return;
     }
@@ -237,7 +239,10 @@ export class ContractPages extends PagesScreen<ContractPage> {
     }, (err: unknown) => {
       // Reading it again finds that it is gone, and leads back to the list
       if (isRefused(err, 'CONTRACT_NOT_FOUND') && !this.isOver()) this.steps.reload();
-      else this.tell(messageOf(err), markFor(err));
+      else {
+        openAgain();
+        this.tell(messageOf(err), markFor(err));
+      }
     });
   }
 

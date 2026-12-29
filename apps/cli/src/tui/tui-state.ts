@@ -914,7 +914,8 @@ export interface TuiSessionActions {
   /** Sets the level picked in the open chat, or with `isGeneral` the one of all chats without one of their own. */
   readonly applyAutonomyLevel: (nextLvl: AutonomyLevel, isGeneral?: boolean) => Promise<void>;
   readonly triggerModelWorkspaceRefresh: (wm: Extract<ActiveWorkspaceModal, { kind: 'model' }>, force: boolean) => void;
-  readonly loadProvidersForModal: () => Promise<ProviderModalEntry[]>;
+  /** For this list, also while a page of one of its providers is open over it, or for the one on screen. */
+  readonly loadProvidersForModal: (list?: Extract<ActiveWorkspaceModal, { kind: 'providers' }>) => Promise<ProviderModalEntry[]>;
   readonly startSubscriptionAuthFlow: (wm: Extract<ActiveWorkspaceModal, { kind: 'providers' }>, subProvider: SubscriptionAuthKind) => void;
   readonly openInBrowser: (url: string | undefined) => void;
   /** Leaves the screen to somebody else, with what the user types, until the returned function is called. */
@@ -1332,7 +1333,7 @@ function shownCommand(s: TuiSessionState, { command, startedAt, stop }: RunningC
   const hasWaiting = s.lines.hasWaiting(s.activeSessionId);
   // All of the line fits in 80 columns.
   const most = hasWaiting ? 24 : 50;
-  const name = whole.length > most ? `${whole.slice(0, most)}…` : whole;
+  const name = whole.length > most ? `${firstChars(whole, most)}…` : whole;
   const files = shownFilesOnTheWay(s);
   // In an agent's session Esc goes back, and Ctrl+C stops the reply first.
   const key = files ? undefined : s.openedFrom.length === 0 ? 'esc' : isTurnRunning(s) ? undefined : 'ctrl+c';

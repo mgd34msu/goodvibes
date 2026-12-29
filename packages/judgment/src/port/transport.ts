@@ -5,7 +5,7 @@ import { PreparedBody, toJudgmentError } from './client.ts';
 import { acceptsBackendModel, askBackend, CLOUDFLARE_MAX_QUESTIONS, cloudflareContextFits, judgmentAdapter, sharedContextForm, validateBackendInput } from './backends.ts';
 import { DEFAULT_ATTEMPT_TIMEOUT_MS, HOSTED_BASE_URL, validateJudgmentConfig, type JudgmentConfig, type JudgmentEndpoint } from './config.ts';
 import { AnswerWatch, type AnswerWatches } from './answer-watch.ts';
-import { JudgmentContextLimitError, JudgmentError, type JudgmentFailureReason } from './errors.ts';
+import { ENTER_NEW_ADDRESS, JudgmentContextLimitError, JudgmentError, sendsElsewhere, type JudgmentFailureReason } from './errors.ts';
 import { partitionJudgmentInput, type JudgmentPart, type RequestLimit } from './fit.ts';
 import { checkInputBytes, LIMITS, requiresLongContextFor, serializeInput, validateQuestions, wireBody, wireBodyBytes, type SerializedInput } from './limits.ts';
 import { mapLimit } from '../patterns/common.ts';
@@ -74,12 +74,14 @@ function needsContextUpgrade(error: unknown): boolean {
 
 /** The last word on a chain no target answered: what happened to the last attempt, and what to do. */
 function unavailableMessage(reason: JudgmentFailureReason | undefined, status: number | undefined, timeoutMs: number, targets: number): string {
-  const what = reason === 'endpoint-status' && status !== undefined ? `answered HTTP ${status}`
+  const elsewhere = reason === 'endpoint-status' ? sendsElsewhere(status) : undefined;
+  const what = elsewhere ?? (reason === 'endpoint-status' && status !== undefined ? `answered HTTP ${status}`
     : reason === 'endpoint-timeout' ? `did not answer within ${timeoutMs} ms`
     : reason === 'unreachable' ? 'could not be reached'
-    : reason === 'no-credential' ? 'has no key' : undefined;
+    : reason === 'no-credential' ? 'has no key' : undefined);
   if (what === undefined) return DECISION_MODELS_UNAVAILABLE_NOTICE;
-  const next = reason === 'no-credential' ? 'Add one in the settings, under Decision model.'
+  const next = elsewhere ? ENTER_NEW_ADDRESS
+    : reason === 'no-credential' ? 'Add one in the settings, under Decision model.'
     : reason === 'unreachable' ? 'Check that it is running and that its address is right.'
     : 'Try again in a moment.';
   return targets === 1 ? `The decision model's server ${what}. ${next}` : `None of the ${targets} decision models answered. The server of the last one ${what}. ${next}`;

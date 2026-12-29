@@ -57,6 +57,8 @@ export interface ConnectionCheck {
   readonly problem?: string | undefined;
   /** It asks for a key, or refused the one it got. */
   readonly needsKey?: boolean | undefined;
+  /** Nothing answered there, so address and format are still a guess. */
+  readonly isUnanswered?: boolean | undefined;
 }
 
 export interface ConnectionInput {

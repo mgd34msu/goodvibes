@@ -195,11 +195,11 @@ class TailscaleScreen extends PagesScreen<Page> {
   }
 
   private change(doing: string, act: () => Promise<string>): void {
+    const back = this.backFromHere(this.screen.path.length - 1);
     this.work(doing, async () => {
       const said = await act();
       await this.load();
-      const pages = this.screen.path.length - 1;
-      if (!this.isOver() && pages > 0) this.back(pages);
+      back();
       return said;
     });
   }

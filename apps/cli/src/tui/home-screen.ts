@@ -240,10 +240,11 @@ class HomeScreen extends PagesScreen<Page> {
               this.say(failedNotice(problem));
               return;
             }
+            const back = this.backFromHere();
             this.work('Connecting', async () => {
               await connectHome(this.client, access);
-              this.access = NO_HOME_ACCESS;
-              if (this.page.at === 'access') this.back();
+              if (this.access === access) this.access = NO_HOME_ACCESS;
+              back();
               this.home = undefined;
               this.rooms = {};
               this.isTouched = false;

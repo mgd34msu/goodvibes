@@ -3,7 +3,7 @@ import { noSuchChat, whyNotIdle, type CheckpointRecord } from '@goodvibes/contra
 import type { KeepSafetyCheckpoints } from '@goodvibes/vcs-git';
 import type { DaemonContext } from './daemon-context.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
-import { keepInSession } from './safety-checkpoints.ts';
+import { CHAT_IS_DELETED, keepInSession } from './safety-checkpoints.ts';
 
 /** What every way of putting the files back is given. */
 export interface PutBackOptions {
@@ -43,7 +43,10 @@ export async function goBackInChat<T extends { readonly driverRolledBack: boolea
     const chat = sink.getSession(sessionId);
     if (!chat) throw noSuchChat();
     if (chat.status !== 'idle' || chat.activeTurnId) throw new Error(whyNotIdle(chat));
-    const { checkpoint, putBack } = await find();
+    const { checkpoint, putBack } = await find().catch((err: unknown) => {
+      // Its checkpoints go with it, so they would be said to be missing.
+      throw sink.isClosed() || sink.getSession(sessionId) ? err : new Error(CHAT_IS_DELETED);
+    });
     const messages = sink.listMessages(sessionId);
     const takenBack = asked.forceFilesystemOnly
       ? undefined

@@ -74,11 +74,20 @@ interface Place {
  * worktree stays. `inside` is the path in the folder of that worktree.
  */
 function isUpkeep(inside: string, what: string, isTo: boolean): boolean {
-  const isHistory = /^(?:logs|refs)\//.test(inside);
+  const isHistory = /^(?:logs|refs|reftable)\//.test(inside);
   const isLock = inside === 'HEAD.lock' || (isHistory && inside.endsWith('.lock'));
   if (what === 'new' || what === 'file' || what === 'there') return isHistory || isLock || inside === 'locked';
   if (what === 'rename' && isTo) return !isLock && (isHistory || inside === 'HEAD');
   return isLock ? what === 'unlink' || what === 'rename' : what === 'unlink' && inside === 'locked';
+}
+
+/**
+ * Whether this is one of the tables in which a repository can keep its branches and history (reftable), and isn't in the list yet, or any
+ * more. Git gives each its name that way, and deletes it once others have taken its place. `folder` is the one with the tables.
+ */
+function isFreeTable(inside: string, folder: string): boolean {
+  if (dirname(inside) !== 'reftable' || inside === 'reftable/tables.list') return false;
+  return !readFileSync(`${folder}/tables.list`, 'latin1').split('\n').includes(basename(inside));
 }
 
 /** What Git changes directly in the folder of a repository when it cleans it, or its list of packed branches. What it checks out is only locked for that. */
@@ -406,7 +415,9 @@ ${library === null ? '' : `  case $gv_git in${loading} *) [ -z "\${${STEPS_VARIA
       }
       const kind = this.isClosed(shown, last, top);
       const own = join(shown, textOf(last));
-      if (isOfAnother ? !isUpkeep([...names.slice(1), last].join('/'), what, isTo)
+      const inside = [...names.slice(1), last].join('/');
+      const isGone = what === 'unlink' || (what === 'rename' && !isTo);
+      if (isOfAnother ? !isUpkeep(inside, what, isTo) && !(isGone && isFreeTable(inside, `/proc/self/fd/${fd}`))
         : (kind && !(kind === 'later' && what === 'folder')) || this.isRepository(own) || !this.mayChangeIn(shown, fd)) return close(), null;
       return { at: `/proc/self/fd/${fd}/${last}`, path: own, top, isOfAnother, close };
     } catch (err) {

@@ -530,7 +530,7 @@ const adoptInTrees = (f, path) => {
   const rest = t ? path.slice(treePath(t).length) : "";
   if (rest === "") return t ?? undefined;
   if (isClosedTo(t, rest)) return;
-  lookAfter(openExactly(path), { inTrees: true, inside: t, never: new Map() });
+  lookAfter(openExactly(path), { inTrees: true, inside: t, never: new Map(), isTables: rest === "/reftable" });
   return folderAt.get(path);
 };
 const treeAt = (t) => "/proc/self/fd/" + t.open;
@@ -692,7 +692,7 @@ const lockAt = (folder, path) => {
 const placeOf = (folder, at) => { const path = textAt(at); return path === null ? null : placeIn(folder, path); };
 const allowed = (folder, at) => { const found = placeOf(folder, at); return found && !found.closed ? found : null; };
 
-// The same for a folder that the command has all rights to: one on the list, or anywhere in one.
+// The same for a folder that the command has all rights to: one on the list or from the store, or anywhere in one.
 const onList = (s) => {
   listed ??= new Map(rules.flatMap(([kind, path]) => { const s = kind === "rw" || kind === "ro" ? lstat(path) : null; return s ? [[folderKey(s), kind]] : []; }));
   return listed.get(folderKey(s));
@@ -700,7 +700,7 @@ const onList = (s) => {
 const mayWrite = (dir) => {
   let last = "";
   for (let s; (s = stat(dir)); dir += "/..") {
-    if (onList(s) === "rw") return true;
+    if (onList(s) === "rw" || givenAt(dir + "/.")) return true;
     const key = folderKey(s);
     if (key === last) return false;
     last = key;
@@ -982,6 +982,16 @@ const noteTerminal = (path, open) => {
   if (other >= 0) terminals.push(other);
 };
 
+// Where a new file is made: when a link leads to nothing yet, that is where it leads.
+const endOf = (folder, path) => {
+  for (let i = 0; i < 40; i += 1) {
+    const here = asSeen(folder, path);
+    const to = readlink(here);
+    if (!to || stat(here) || placeIn(folder, path)?.closed) break;
+    path = to.startsWith("/") ? to : path.replace(/[^/]*$/, () => to);
+  }
+  return path;
+};
 const createFile = (id, folder, at, flags, mode) => {
   if (flags & 0o10000000) return;
   if (flags & 0o20000000) {
@@ -990,7 +1000,10 @@ const createFile = (id, folder, at, flags, mode) => {
     return path !== null && placeIn(folder, path + "/name") ? 95 : undefined;
   }
   for (let i = flags & 0o100 ? 0 : 5; i < 5; i += 1) {
-    const found = placeOf(folder, at);
+    const asked = textAt(at);
+    // openat2 is for programs that say which links they follow.
+    const isExact = flags & (0o200 | n.nofollow) || request.readInt32LE(16) === n.openat2;
+    const found = asked === null ? null : placeIn(folder, isExact ? asked : endOf(folder, asked));
     if (!found || found.closed && found.f.copy && found.name === "config" && !(flags & 0o200)) break;
     if (found.closed) return found.f.tree === undefined ? undefined : openInTree(id, found.f, found.name, flags);
     if (found.f.trees !== undefined || isOnlyItsOwn(found.f, found.name)) return;

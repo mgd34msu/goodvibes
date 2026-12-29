@@ -6,6 +6,8 @@ import { resolveSocketBackpressureLimit } from './rate-limiter.ts';
 const MAX_UNREAD_BYTES = 1024 * 1024;
 /** For a client up to 4.4.0, which tells only after a while. It is always more than such a client reads before it tells so. */
 const TOLD_LATE = { first: MAX_UNREAD_BYTES, least: 2 * RELAY_READ_REPORT_BYTES, most: MAX_UNREAD_BYTES };
+/** For a newer one. The least is two of the smallest pieces, so that something small doesn't wait long behind them on a very slow line. */
+const TOLD_AT_ONCE = { ...TOLD_SOON, least: 8 * 1024, most: MAX_UNREAD_BYTES };
 /** For a client that doesn't tell at all. */
 const UNKNOWN_PIECE_BYTES = 64 * 1024;
 /** Below what a relay passes on, because frames can arrive closer together than they were sent. */
@@ -32,7 +34,7 @@ export class RelayClientPace {
     if (this.canReport) return;
     this.canReport = true;
     this.tellsSoon = tellsSoon;
-    if (tellsSoon) this.pace.setLimits({ ...TOLD_SOON, most: MAX_UNREAD_BYTES });
+    if (tellsSoon) this.pace.setLimits(TOLD_AT_ONCE);
   }
 
   /** In how many milliseconds the client is gone if it reads nothing until then. Undefined when that can't be told. */
@@ -59,7 +61,9 @@ export class RelayClientPace {
 
   /** How many milliseconds the next frame has to wait. `null` until the client has read more. */
   waitMs(maxRelayMessageBytes: number): number | null {
-    if (this.hasAsked && this.pace.isFull(resolveSocketBackpressureLimit(maxRelayMessageBytes) / 2)) return null;
+    // A client keeps only so many frames waiting, however small they are, and a relay only so much for it
+    const mostCharge = Math.min(MAX_UNREAD_BYTES, resolveSocketBackpressureLimit(maxRelayMessageBytes) / 2);
+    if (this.hasAsked && this.pace.isFull(mostCharge)) return null;
     return Math.max(0, this.paidUntilMs - performance.now() - AT_ONCE_MS);
   }
 }

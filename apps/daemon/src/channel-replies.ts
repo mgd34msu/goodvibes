@@ -2,7 +2,7 @@
  * What goes to a chat channel: the reply to each message that came from it, and what the agent says in that
  * session later by itself. What the user writes in the app is answered in the app.
  */
-import { firstChars, firstPart, shortTitle, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
+import { firstPart, shortTitle, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { instructionAfter } from './own-reply.ts';
@@ -271,7 +271,7 @@ export class ChannelReplies {
       return;
     }
     const reason = event.error.trim();
-    this.say(turn.chat, reason ? `[GoodVibes] The agent could not finish: ${firstChars(reason, 400)}` : '[GoodVibes] The agent could not finish.', sessionId, turnId);
+    this.say(turn.chat, reason ? `[GoodVibes] The agent could not finish: ${shortTitle(reason, 400)}` : '[GoodVibes] The agent could not finish.', sessionId, turnId);
   }
 
   private begin({ sessionId, turnId, goesOnFrom, userMessageId: messageId }: Extract<SessionEvent, { type: 'turn.started' }>): void {

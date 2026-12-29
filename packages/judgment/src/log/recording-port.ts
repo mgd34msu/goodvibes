@@ -5,7 +5,10 @@ import { captureJudgmentInput } from '../port/input-snapshot.ts';
 import { cooldownNotice, DECISION_MODELS_UNAVAILABLE_NOTICE, rateLimitedNotice } from '../port/availability-notice.ts';
 import { types as nodeTypes } from 'node:util';
 import { answersCheckedFor, checkAnswers, projectAnswers } from '../port/answers.ts';
-import { isJudgmentFailureReason, JUDGMENT_FAILURE_REASONS, JudgmentContextLimitError, JudgmentError, type JudgmentErrorKind, type JudgmentFailureReason } from '../port/errors.ts';
+import {
+  ENTER_NEW_ADDRESS, isJudgmentFailureReason, JUDGMENT_FAILURE_REASONS, JudgmentContextLimitError, JudgmentError, sendsElsewhere,
+  type JudgmentErrorKind, type JudgmentFailureReason,
+} from '../port/errors.ts';
 import {
   toJson, type JudgmentAttempt, type JudgmentLineage, type JudgmentPort, type JudgmentRequest,
   type JudgmentResult, type Questions,
@@ -179,9 +182,11 @@ function asFailure(error: unknown, override?: CancellationOverride): JudgmentErr
   // a billing refusal must not look like Jev rejected the task itself.
   const sentence = reason === undefined ? FAILURE_MESSAGES[kind] : JUDGMENT_FAILURE_REASONS[reason];
   const http = status === undefined ? '' : `HTTP ${status}${status === 402 ? ': Payment Required' : ''}`;
+  const elsewhere = sendsElsewhere(status);
   // A wait is called a rate limit only when a rate limit caused it.
   const diagnostic = retryAfterMs !== undefined ? (reason === 'rate-limited' ? rateLimitedNotice(retryAfterMs) : cooldownNotice(retryAfterMs, status))
-    : reason === 'endpoint-status' && status !== undefined ? `The decision model's server answered ${http}. Try again in a moment.`
+    : reason === 'endpoint-status' && status !== undefined
+      ? `The decision model's server ${elsewhere ? `${elsewhere}. ${ENTER_NEW_ADDRESS}` : `answered ${http}. Try again in a moment.`}`
     : status === undefined ? sentence
     : sentence.endsWith('.') ? `${sentence.slice(0, -1)} (${http}).` : `${sentence} (${http})`;
   const message = kind === 'rejected' && (status === 401 || status === 403)

@@ -518,7 +518,7 @@ describe('mod-payments governed agent tools', () => {
 
       // Those of a week ago no longer count
       from = day(8);
-      db.exec('UPDATE mod_payment_exchange_rates SET read_at = 0');
+      db.query('UPDATE mod_payment_exchange_rates SET read_at = 0, rate_day = ?').run(from);
       const cup = buy('Cup', 500, 'EUR');
       const outdated = await user.nextQuestion();
       expect(outdated.text).toContain('There is no exchange rate for EUR');

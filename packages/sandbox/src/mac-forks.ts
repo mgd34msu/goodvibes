@@ -199,6 +199,15 @@ export class ForkWatch {
     this.adoptAll();
   }
 
+  /** GoodVibes itself looks at processes with this one, which starts nothing: whatever has lost its parent meanwhile is of another. */
+  noteLook(look: Known): void {
+    this.listen();
+    const one = this.byNumber.get(look.own) ?? this.add(look, this.itself);
+    if (one.from !== this.itself) return;
+    for (const origin of one.origins) origin.state = 'ended';
+    this.adoptAll();
+  }
+
   forget(id: string): void {
     for (const origin of this.programs.get(id) ?? []) {
       // What a command has left running at its normal end goes on.

@@ -4,10 +4,12 @@ import { join, resolve } from 'node:path';
 import { reminderText } from '@goodvibes/client-runtime';
 import {
   BANK_ASKS_TITLE,
+  CI_WATCH_NODE_PREFIX,
   defineModule,
   notAllowed,
   PermissionModeSchema,
   RECORDINGS_CHANGED,
+  SCHEDULE_NODE_PREFIX,
   type GoodVibesModule,
 } from '@goodvibes/contracts';
 import { SSH_RUNS_CHANGED } from '@goodvibes/contracts/ssh-runs';
@@ -18,6 +20,7 @@ import type { SqliteDecisionLog } from '@goodvibes/judgment';
 import type { EventSink, ModuleRegistry, SessionEngine } from '@goodvibes/kernel';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { ContractWorktreeProvisioner } from '@goodvibes/mod-contracts';
+import type { ScheduleSwitches } from '@goodvibes/mod-schedules';
 import type { CardMaterialRedactor } from '@goodvibes/redaction';
 import type { RelayReachabilityController, RemoteAccessService } from '@goodvibes/mod-remote-access';
 import {
@@ -509,6 +512,19 @@ export function populateOptInCatalog(deps: {
   } = deps;
   const { copiedHome } = daemonCtx;
 
+  /** Takes the schedules or watched branches that are gone off the list of what runs in the background. */
+  const forgetServices = (prefix: string, isThere: (id: string) => boolean): void => {
+    if (live.daemonStopped || sink.isClosed()) return;
+    const gone = sink.listFleetNodes().filter(({ id }) => id.startsWith(prefix) && !isThere(id.slice(prefix.length)));
+    if (gone.length > 0) sink.commit(gone.map(({ id }) => ({ event: { type: 'fleet.removed', nodeId: id } })));
+  };
+  let schedulesThere: ScheduleSwitches | null = null;
+  const forgetSchedules = (): void => {
+    if (!schedulesThere) return;
+    const ids = new Set(schedulesThere.list().map(({ id }) => id));
+    forgetServices(SCHEDULE_NODE_PREFIX, (id) => ids.has(id));
+  };
+
   /** The run of a workflow whose step a session works on, also as an agent that was started there. */
   const workflowRunOf = (sessionId: string): string | undefined => {
     if (live.daemonStopped || sink.isClosed()) return undefined;
@@ -600,6 +616,7 @@ export function populateOptInCatalog(deps: {
     },
     getExtraSecrets: () => secretValuesProvider(),
     getSecretsForLogs: () => secrets.withServersShown(secretValuesProvider()),
+    getSecretsBesidesServers: () => secrets.withoutServers(secretValuesProvider()),
     sharedCardRedactor,
     optInRuntimes: live.optInRuntimes,
     onBrowserReady: (ctrl) => { live.activeBrowserHandle = ctrl; },
@@ -784,8 +801,15 @@ export function populateOptInCatalog(deps: {
       };
       channelReplies.sendWaiting();
     },
-    onSchedulesReady: (schedules) => { copiedHome.has('schedules', schedules && schedulesOf(schedules)); },
-    onSchedulesChanged: copiedHome.changed,
+    onSchedulesReady: (schedules) => {
+      schedulesThere = schedules;
+      copiedHome.has('schedules', schedules && schedulesOf(schedules));
+      forgetSchedules();
+    },
+    onSchedulesChanged: () => {
+      copiedHome.changed();
+      forgetSchedules();
+    },
     onWatchersReady: (reg) => {
       live.watchersRegistry = reg;
       copiedHome.has('watchers', reg && watchersOf(reg));
@@ -1013,8 +1037,14 @@ export function populateOptInCatalog(deps: {
     onTriggersReady: (eng) => { live.triggersEngine = eng; },
     onCiWatchReady: (svc) => {
       live.ciWatchService = svc;
-      if (svc) svc.onEnded = copiedHome.changed;
       copiedHome.has('checks', svc && checksOf(svc));
+      if (!svc) return;
+      const forgetChecks = (): void => forgetServices(CI_WATCH_NODE_PREFIX, (id) => svc.get(id) !== undefined);
+      svc.onEnded = () => {
+        copiedHome.changed();
+        forgetChecks();
+      };
+      forgetChecks();
     },
     decisionLog: () => decisionLog,
     onOwnerProfileReady: (st) => { live.ownerProfileStore = st; },

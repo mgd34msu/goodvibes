@@ -1,5 +1,5 @@
 /** The messages of a chat that wait for the reply to end, as pages of the terminal app: read one, change it or take it back. */
-import { NO_LONGER_WAITS, shownMessage, withOtherText, type QueuedMessageRecord } from '@goodvibes/contracts';
+import { firstChars, NO_LONGER_WAITS, shownMessage, withOtherText, type QueuedMessageRecord } from '@goodvibes/contracts';
 import { oneLine } from './modals/mail.ts';
 import { PagesScreen, type View as PagesView } from './pages.ts';
 import { clipText } from './surface-kit.ts';
@@ -40,7 +40,7 @@ class QueueScreen extends PagesScreen<Page> {
       rows: waiting.map((message, at) => ({
         id: message.id,
         label: `#${at + 1}`,
-        detail: clipText(oneLine(shownMessage(message)), TEXT_CHARS),
+        detail: clipText(oneLine(firstChars(shownMessage(message), 4 * TEXT_CHARS)), TEXT_CHARS),
         run: () => this.open({ at: 'message', id: message.id }),
       })),
     };
@@ -69,18 +69,22 @@ class QueueScreen extends PagesScreen<Page> {
       label: 'Message',
       before: shownMessage({ content }),
       problemOf: (text) => (text.trim() === '' ? 'Without a text it can only be removed.' : undefined),
-      save: (_, text) => this.attempt(async () => {
-        await this.call('queue.edit', { sessionId: this.sessionId, itemId: id, content: withOtherText(content, text.trim()) });
-        this.screen.editor = undefined;
-      }, 'The message is changed.'),
+      save: (_, text) => {
+        const close = this.closeOnceTaken();
+        this.attempt(async () => {
+          await this.call('queue.edit', { sessionId: this.sessionId, itemId: id, content: withOtherText(content, text.trim()) });
+          close();
+        }, 'The message is changed.');
+      },
     });
   }
 
   private remove(id: string): void {
+    const back = this.backFromHere();
     this.attempt(async () => {
       const { deleted } = await this.call('queue.delete', { sessionId: this.sessionId, itemId: id }) as { readonly deleted: boolean };
       if (!deleted) throw new Error(NO_LONGER_WAITS);
-      if (!this.isOver() && this.page.at === 'message') this.back();
+      back();
     }, 'The message is not sent.');
   }
 }

@@ -201,10 +201,13 @@ class FleetScreen extends PagesScreen<Page> {
       enter: 'send',
       before: '',
       problemOf: (text) => (text.trim() === '' ? 'Nothing is written yet.' : undefined),
-      save: (_, text) => this.attempt(async () => {
-        await tellAgent(this.call, node, text.trim());
-        this.screen.editor = undefined;
-      }, `Sent to "${node.label}".`),
+      save: (_, text) => {
+        const close = this.closeOnceTaken();
+        this.attempt(async () => {
+          await tellAgent(this.call, node, text.trim());
+          close();
+        }, `Sent to "${node.label}".`);
+      },
     });
   }
 
@@ -296,9 +299,10 @@ class FleetScreen extends PagesScreen<Page> {
       return;
     }
     const { projectId, id: sessionId } = getActiveSession(this.tui);
+    const back = this.backFromHere();
     this.work('Starting the new agent', async () => {
       const whyHere = await startAgent(this.client, draft, { projectId, sessionId }, this.machines.length > 0);
-      if (!this.isOver() && this.page.at === 'new') this.back();
+      back();
       return whyHere ?? 'The new agent has started.';
     });
   }

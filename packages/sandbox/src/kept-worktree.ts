@@ -11,10 +11,10 @@ import { openFolder, openInPlace, writeAllSync, type HeldFolder } from './held-f
  */
 
 /** What Git changes in there from another worktree. */
-const CHANGED = new Set(['HEAD', 'locked', 'logs', 'refs']);
+const CHANGED = new Set(['HEAD', 'locked', 'logs', 'refs', 'reftable']);
 /** Submodules have whole repositories in there. */
 const REPOSITORIES = 'modules';
-const NEVER_DELETED = ['HEAD', 'index', join('logs', 'HEAD')];
+const NEVER_DELETED = ['HEAD', 'index', join('logs', 'HEAD'), join('reftable', 'tables.list')];
 /** `HEAD` holds one line. */
 const LONGEST_HEAD = 4096;
 const PIECE = 1024 * 1024;

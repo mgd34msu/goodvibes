@@ -5,7 +5,7 @@ import type { HistoryAnswer } from './controller-secrets.ts';
 import { BrowserController } from './controller.ts';
 import { describeActionReport } from './opened-tabs.ts';
 import { PageBoxOpenError } from './page-box.ts';
-import { showText, type PageView } from './page-view.ts';
+import { showText, STILL_ARRIVING, type PageView } from './page-view.ts';
 import { describeSaved } from './saved-texts.ts';
 import { BROWSER_REF_ACTIONS, type BrowserRefActionInput, type BrowserTaintLedgerPort } from './url-guard.ts';
 
@@ -375,7 +375,8 @@ export function createBrowserModule(
           const restNote = length > page.textExcerpt.length
             ? `\n\n(The first ${page.textExcerpt.length} of ${length} characters. Read on with browser_snapshot and textOffset ${page.textExcerpt.length}, or find something on the page with its query.)`
             : '';
-          return { output: `Page ID: ${page.pageId} (${page.backend})${readOnlyNote}\n# ${page.title}\nURL: ${page.url}\n\n${page.textExcerpt}${restNote}${describeActionReport({ box: resolved.ctrl.openBox(page.pageId, resolved.sessionId) })}`, detail: page.title || page.url };
+          const arrivingNote = page.wasArriving ? `\n\n${STILL_ARRIVING}` : '';
+          return { output: `Page ID: ${page.pageId} (${page.backend})${readOnlyNote}\n# ${page.title}\nURL: ${page.url}\n\n${page.textExcerpt}${restNote}${arrivingNote}${describeActionReport({ box: resolved.ctrl.openBox(page.pageId, resolved.sessionId) })}`, detail: page.title || page.url };
         },
       });
       ctx.registerTool?.({

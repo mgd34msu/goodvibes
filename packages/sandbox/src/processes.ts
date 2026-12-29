@@ -88,6 +88,7 @@ export async function askMac(argv: readonly string[]): Promise<string> {
     cwd: ensurePrivateSafeTmpCwd('goodvibes-probe'),
     env: { LC_ALL: 'C', TZ: 'UTC' },
     exactEnv: true,
+    isLook: true,
     timeoutMs: STUCK_AFTER_MS,
     maxOutputBytes: Infinity,
   });

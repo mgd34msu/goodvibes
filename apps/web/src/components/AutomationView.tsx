@@ -919,6 +919,7 @@ export function AutomationView(props: {
           projects={state.projects}
           activeProjectId={activeProjectId}
           fleet={state.fleet}
+          changes={state.listChanges?.schedules}
           onNotify={onNotify}
           onModuleOff={() => setOffTab('schedules')}
         />

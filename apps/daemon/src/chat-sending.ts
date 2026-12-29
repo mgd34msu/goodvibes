@@ -442,8 +442,10 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
     return { waits, moved: follow(wanted, moving, waits ? undefined : call) };
   };
 
-  for (const [sessionId, { to }] of Object.entries(sink.getSetting<Readonly<Record<string, ShownMove>>>(MOVING_KEY, {}))) {
-    note(sessionId, `GoodVibes was restarted before this chat could move to ${to}. It is still here: move it again.`, 'error');
+  for (const [sessionId, { to, isTakenIn }] of Object.entries(sink.getSetting<Readonly<Record<string, ShownMove>>>(MOVING_KEY, {}))) {
+    note(sessionId, isTakenIn
+      ? `GoodVibes was restarted while this chat was being taken in at ${to}. Look whether it is there. If it isn't, move it again.`
+      : `GoodVibes was restarted before this chat could move to ${to}. It is still here: move it again.`, 'error');
   }
   keep();
   sink.subscribe(({ event }) => {

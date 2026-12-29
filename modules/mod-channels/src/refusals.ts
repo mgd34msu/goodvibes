@@ -58,6 +58,11 @@ export const LISTEN_SENTENCES: typeof SENTENCES = {
   forbidden: 'does not let GoodVibes read there',
 };
 
+const OWN_WORDS = [SENTENCES, ANSWERING, KIND_NAMES].flatMap((texts) => Object.values(texts)).join(' ').toLowerCase();
+
+/** Whether these sentences have it in them. As a part of an address, it says nothing then. */
+export const isOwnWord = (part: string): boolean => /^[a-z]+$/i.test(part) && OWN_WORDS.includes(part.toLowerCase());
+
 /** What Slack answers when the same request may work a moment later. */
 export const SLACK_FOR_NOW = /^(?:rate_?limited|internal_error|fatal_error|service_unavailable|request_timeout)$/;
 

@@ -282,9 +282,10 @@ class BoardScreen extends PagesScreen<Page> {
               this.say(failedNotice('Fill in the title first.'));
               return;
             }
+            const back = this.backFromHere();
             this.change('Saving it', async () => {
               const saved = await editBoardCard(this.callBoard, card, { title: title.trim(), description: description.trim() });
-              if (!this.isOver() && this.page.at === 'edit') this.back();
+              back();
               return `Saved "${saved.title}"`;
             });
           },
@@ -304,11 +305,14 @@ class BoardScreen extends PagesScreen<Page> {
           label: 'Delete',
           isDanger: true,
           decides: true,
-          run: () => this.change('Deleting it', async () => {
-            await deleteBoardCard(this.callBoard, card);
-            if (!this.isOver() && this.page.at === 'delete') this.back(2);
-            return `Deleted "${card.title}"`;
-          }),
+          run: () => {
+            const back = this.backFromHere(2);
+            this.change('Deleting it', async () => {
+              await deleteBoardCard(this.callBoard, card);
+              back();
+              return `Deleted "${card.title}"`;
+            });
+          },
         },
       ],
     };
@@ -340,10 +344,11 @@ class BoardScreen extends PagesScreen<Page> {
               this.say(failedNotice('Fill in the title first.'));
               return;
             }
+            const back = this.backFromHere();
             this.change('Adding it', async () => {
               const added = await addBoardCard(this.callBoard, { ...card, title: card.title.trim(), description: card.description.trim(), projectId: this.projectForNew });
               if (this.newCard === card) this.newCard = NO_CARD;
-              if (!this.isOver() && this.page.at === 'new') this.back();
+              back();
               return `The card is under "${BOARD_COLUMN_NAMES[added.status]}"`;
             });
           },

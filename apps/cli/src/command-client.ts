@@ -12,11 +12,14 @@ let isStopped = false;
 /** The command knows that, or is about to: a call has failed with it. */
 let isTold = false;
 let isAtTheEnd = false;
+/** From the first call on, and between two calls too: a key pressed just as a call ends would otherwise do nothing at all. */
+let isListening = false;
 /** A script has put the command in the background, where Ctrl+C is not meant for it. */
 let isDeaf: boolean | undefined;
 
 /** Ctrl+C would end the command without telling GoodVibes, which would go on with the work. */
 function onStop(): void {
+  isListening = false;
   if (process.listenerCount('SIGINT') > 0) {
     // The command has its own way to end, and here only what was said to stop with this key does
     for (const client of new Set(underWay.values())) if (stopWaiting(client)) process.exitCode = 130;
@@ -25,6 +28,7 @@ function onStop(): void {
   process.exitCode = 130;
   isStopped = true;
   endAsInterrupted();
+  if (underWay.size === 0) endProgram(130);
   const [client] = underWay.values();
   // The terminal has shown `^C`
   if (process.stderr.isTTY) client?.say('\n');
@@ -38,13 +42,10 @@ function onStop(): void {
 function begin(end: EndCall, client: CommandClient): void {
   isDeaf ??= ignoresSignal('SIGINT');
   underWay.set(end, client);
+  if (isListening || isStopped || isDeaf) return;
+  isListening = true;
   // Once, so that a second Ctrl+C always ends the command. In front, to see whether anybody else listens.
-  if (underWay.size === 1 && !isStopped && !isDeaf) process.prependOnceListener('SIGINT', onStop);
-}
-
-function leave(end: EndCall): void {
-  underWay.delete(end);
-  if (underWay.size === 0) process.off('SIGINT', onStop);
+  process.prependOnceListener('SIGINT', onStop);
 }
 
 /** The command has ended, and what it puts back now is put back after Ctrl+C too. */
@@ -82,7 +83,7 @@ export class CommandClient extends GoodVibesClient {
     try {
       return await super.call<TResult>(method, params, { ...options, onBegun }, timeoutMs);
     } finally {
-      if (begun) leave(begun);
+      if (begun) underWay.delete(begun);
     }
   }
 }

@@ -44,6 +44,8 @@ export interface PolicyRequest {
   readonly placesThere?: ReadonlyMap<string, string> | undefined;
   /** What the command finds in TMPDIR, TEMP and TMP, an empty text for one that isn't set. Nothing where that isn't known. */
   readonly temporaryFolders?: ((isSandboxed: boolean) => TemporaryFolders | undefined) | undefined;
+  /** As in `describeActivity` of the tool, for whoever asks the user. */
+  readonly whyNot?: (() => string | undefined) | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
   /** The tool is one of a plugin, so what its input means is up to that. See `ownsItsInput` in tool-input.ts. */
   readonly ownsItsInput?: boolean | undefined;

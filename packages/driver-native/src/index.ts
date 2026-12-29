@@ -172,7 +172,7 @@ export {
 export {
   askConnection,
   checkConnection,
-  keyProblem,
+  listedProblem,
   readConnectionModels,
   uncheckedAddress,
   type CheckedConnection,

@@ -190,6 +190,7 @@
   .gv-usage-axis { width: 40px; }
   .gv-usage-days { left: 46px; }
   .gv-usage-days span:nth-last-child(even) { display: none; }
+  .gv-usage .gv-segmented { flex-wrap: wrap; }
   .gv-usage-program, .gv-usage .gv-segmented-btn, .gv-usage .gv-check-label { min-height: 44px; }
   .gv-usage-link { min-height: 32px; }
   .gv-usage-rank, .gv-usage-roomy { display: none; }

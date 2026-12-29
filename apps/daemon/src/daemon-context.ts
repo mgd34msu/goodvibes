@@ -495,6 +495,8 @@ export interface SpawnDelegatedSessionRequest {
   readonly branchName?: string | undefined;
   readonly targetNodeId?: string | undefined;
   readonly placement?: SpawnDelegatedSessionPlacement | undefined;
+  /** The reply that asks for the agent was stopped: none begins any more. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface SpawnDelegatedSessionResult {

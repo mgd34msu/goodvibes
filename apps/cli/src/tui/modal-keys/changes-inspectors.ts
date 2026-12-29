@@ -932,6 +932,7 @@ export function handleInspectorModalKey(
         setModalInFlight(wm, opKey, true);
         actions.closeModal(null);
         const restoreCwd = target.repoPath ?? folderOfSession(tui.client, targetSessionId, tui.cwd);
+        tui.sayingItself += 1;
         void tui.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target })
           .then((res) => {
             if (tui.closed || tui.hostGen !== hostGen) return;
@@ -941,6 +942,7 @@ export function handleInspectorModalKey(
             if (!tui.closed && tui.hostGen === hostGen) actions.setTransientStatus(whyNotDone('The files could not be put back', err));
           })
           .finally(() => {
+            tui.sayingItself -= 1;
             setModalInFlight(wm, opKey, false);
           });
       }

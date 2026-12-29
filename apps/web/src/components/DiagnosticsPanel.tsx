@@ -1,7 +1,7 @@
 /** How the service does: what it runs with, who is connected, how fast it answers and which providers it leaves alone. */
 import { Suspense, useEffect, useState, type ReactNode } from 'react';
 import { Activity, Copy, Cpu, HeartPulse, Radio, RefreshCw, Server } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import type { CopiedHome, SessionRecord } from '@goodvibes/contracts';
 import { lazy } from '../lib/lazy-part.ts';
 import { usePlaceState } from '../lib/page-place.ts';
@@ -256,11 +256,11 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
 
 const NUMBER = { textAlign: 'right', fontWeight: 400, whiteSpace: 'nowrap', paddingLeft: 10 } as const;
 
-export function DiagnosticsPanel({ client, connected, sessions, undelivered, copiedHome, onNotify }: {
+export function DiagnosticsPanel({ client, connected, sessions, listChanges, copiedHome, onNotify }: {
   readonly client: GoodVibesClient | null;
   readonly connected: boolean;
   readonly sessions: readonly SessionRecord[];
-  readonly undelivered: number | undefined;
+  readonly listChanges: ClientRuntimeState['listChanges'];
   readonly copiedHome: CopiedHome | undefined;
   readonly onNotify: Notify;
 }) {
@@ -297,7 +297,7 @@ export function DiagnosticsPanel({ client, connected, sessions, undelivered, cop
           <Overview client={client} connected={connected} />
         </Tab>
         <Tab id="observe" shown={part}><ObservabilityOperatorPanel client={client} connected={connected} sessions={sessions} onNotify={onNotify} /></Tab>
-        <Tab id="ops" shown={part}><DaemonOpsPanel client={client} connected={connected} undelivered={undelivered} onNotify={onNotify} /></Tab>
+        <Tab id="ops" shown={part}><DaemonOpsPanel client={client} connected={connected} listChanges={listChanges} onNotify={onNotify} /></Tab>
         <Tab id="oidc" shown={part}><OidcAdminPanel client={client} connected={connected} onNotify={onNotify} /></Tab>
       </Suspense>
     </div>

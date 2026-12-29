@@ -414,6 +414,15 @@ export interface DaemonMcpManager {
   readonly restoreSavedMcpServers: (whenUp: Promise<void>) => void;
 }
 
+/** A question of a server that waits for its answer. */
+interface OpenQuestion {
+  /** The call in whose chat it stands. */
+  readonly shownFor: ActiveMcpToolCallContext;
+  /** The calls it can be for. When none of them runs any more, nobody waits for the answer. */
+  readonly calls: Set<ActiveMcpToolCallContext>;
+  readonly end: AbortController;
+}
+
 interface SavedMcpServerRow {
   readonly id: string;
   readonly transport: string;
@@ -475,8 +484,9 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   } = daemon;
   const mcpServerStates: Map<string, McpServerConnectionState> =
     daemon.mcpServerStates ?? new Map<string, McpServerConnectionState>();
+  /** An MCP server can run at an address that is entered for another service too, such as Home Assistant's. */
   const getSecretValues = (): readonly string[] =>
-    typeof daemon.secretValuesProvider === 'function' ? daemon.secretValuesProvider() : [];
+    typeof daemon.secretValuesProvider === 'function' ? secrets.withoutServers(daemon.secretValuesProvider()) : [];
   const rawBaseDelay = daemon.options?.mcpReconnectBaseDelayMs;
   const rawMaxDelay = daemon.options?.mcpReconnectMaxDelayMs;
   const reconnectBaseDelayMs =
@@ -754,6 +764,15 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   // (started during `client.start()` outside `activeMcpToolCallStorage.run(...)`) can restore
   // the exact AsyncLocalStorage context when handling server-initiated `elicitation/create` requests.
   const activeMcpCallsByServer = new Map<string, ActiveMcpToolCallContext[]>();
+  const openQuestions = new Set<OpenQuestion>();
+
+  /** The program that works in a chat, unless it is GoodVibes' own agent or a channel writes in the chat. */
+  const outsideProgramIn = (sessionId: string): DriverId | undefined => {
+    if (engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other') return undefined;
+    // Another program can be chosen while this one still answers.
+    const driverId = activeDriverSessions.get(sessionId)?.session.driverId ?? sink.getSession(sessionId)?.driverId;
+    return driverId === 'native' ? undefined : driverId;
+  };
 
   const resolveFallbackMcpCall = (serverId: string): ActiveMcpToolCallContext | undefined => {
     const list = activeMcpCallsByServer.get(serverId);
@@ -764,8 +783,11 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       (entry) => entry.sessionId === first.sessionId && entry.workspaceRoot === first.workspaceRoot,
     );
     if (!sameSession) {
-      // Fail closed when multiple distinct sessions have concurrent in-flight calls on the same MCP server
-      return undefined;
+      // The server doesn't say which of these calls it asks for, but the answer reaches the right one in any chat. The
+      // likeliest is the newest that hasn't asked yet. Only what goes to the user anyway can stand in another chat.
+      if (live.daemonStopped || sink.isClosed() || !list.every((entry) => outsideProgramIn(entry.sessionId))) return undefined;
+      const asked = new Set([...openQuestions].map(({ shownFor }) => shownFor));
+      return list.findLast((entry) => !asked.has(entry)) ?? list.at(-1);
     }
     return {
       sessionId: first.sessionId,
@@ -836,10 +858,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     const call = activeMcpToolCallStorage.getStore();
     if (!call || live.daemonStopped || sink.isClosed()) return mcpElicitationHandler(req);
     const sess = sink.getSession(call.sessionId);
-    const fromChannel = engine.getSessionOverrides(call.sessionId)?.turnInputParty?.party === 'other';
-    // Another program can be chosen while this one still answers.
-    const driverId = activeDriverSessions.get(call.sessionId)?.session.driverId ?? sess?.driverId;
-    if (!sess || !driverId || driverId === 'native' || fromChannel) return mcpElicitationHandler(req);
+    const driverId = outsideProgramIn(call.sessionId);
+    if (!sess || !driverId) return mcpElicitationHandler(req);
 
     const mode = req.rawParams['mode'];
     const prompt: McpPrompt = {
@@ -866,20 +886,25 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       questions,
       signal: call.signal,
     });
-    if (call.signal?.aborted) return { action: 'cancel' };
+    if (call.signal.aborted) return { action: 'cancel' };
     return mcpPromptAnswer(prompt, asked.allowed ? 'once' : 'no', asked.answers);
   };
 
   const createServerElicitationHandler = (serverId: string) =>
-    async (req: ElicitationRequest): Promise<ElicitationResponse> => {
-      if (activeMcpToolCallStorage.getStore()) {
-        return answerElicitation(req);
+    async (req: ElicitationRequest, takenBack?: AbortSignal): Promise<ElicitationResponse> => {
+      const running = activeMcpCallsByServer.get(serverId) ?? [];
+      const from = activeMcpToolCallStorage.getStore();
+      const isFromCall = from !== undefined && running.includes(from);
+      const call = isFromCall ? from : resolveFallbackMcpCall(serverId) ?? from;
+      if (!call) return answerElicitation(req);
+      const question: OpenQuestion = { shownFor: call, calls: new Set(isFromCall ? [from] : running), end: new AbortController() };
+      openQuestions.add(question);
+      const signal = AbortSignal.any([call.signal, question.end.signal, ...(takenBack ? [takenBack] : [])]);
+      try {
+        return await activeMcpToolCallStorage.run({ ...call, signal }, () => answerElicitation(req));
+      } finally {
+        openQuestions.delete(question);
       }
-      const fallbackCall = resolveFallbackMcpCall(serverId);
-      if (fallbackCall) {
-        return activeMcpToolCallStorage.run(fallbackCall, () => answerElicitation(req));
-      }
-      return answerElicitation(req);
     };
 
   /** Registers a tool for a running server; a call that comes while the server is started again waits for that. */
@@ -935,6 +960,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           if (serverCalls.length === 0 && activeMcpCallsByServer.get(id) === serverCalls) {
             activeMcpCallsByServer.delete(id);
           }
+          for (const { calls, end } of openQuestions) if (calls.delete(callCtx) && calls.size === 0) end.abort();
         }
       },
     };
@@ -1171,6 +1197,10 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             onEnded: (why) => serverEnded(cfg.id, client, why),
             onUnauthorized: (why) => {
               if (client instanceof McpHttpClient) noteRefusal(cfg.id, client, why, sentKeyHeader);
+            },
+            onLetIn: () => {
+              beingLookedUp.delete(client);
+              noteNeeds(cfg.id, client, {});
             },
             oauthToken: signInIsForAnother || replacesSignIn ? undefined : storedSignIn.load(),
             onOAuthTokenRefreshed: (renewed) => {
@@ -1476,8 +1506,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     if (!state || state.needsSignIn || state.needsKey || beingLookedUp.has(client)) return;
     beingLookedUp.add(client);
     void outsideCalls(() => needsOf(refused, client.config, hasKey)).then((needs) => {
-      beingLookedUp.delete(client);
-      if (needs) noteNeeds(id, client, needs, refused);
+      // Unless the server let GoodVibes in again meanwhile.
+      if (beingLookedUp.delete(client) && needs) noteNeeds(id, client, needs, refused);
     });
   };
 

@@ -1180,6 +1180,14 @@ export class ScheduleStore {
     }).immediate();
   }
 
+  /** A run that was to start waits again, for the next start of GoodVibes. */
+  putOff({ id, scheduleId }: Pick<ScheduleRunRecord, 'id' | 'scheduleId'>): void {
+    this.db.transaction(() => {
+      const isThere = this.db.query("UPDATE mod_schedule_runs SET status = 'waiting', due_at = COALESCE(due_at, ran_at) WHERE id = ?").run(id).changes > 0;
+      if (isThere) this.db.query("UPDATE mod_schedules SET last_run_at = NULL, last_fired_utc_ms = NULL, enabled = 1 WHERE id = ? AND kind = 'at'").run(scheduleId);
+    }).immediate();
+  }
+
   /** Those that wait don't run any more. The answer has when the last one of each schedule was due. */
   leaveOutWaiting(note: string): ReadonlyMap<string, number> {
     const waiting = this.db.query<{ schedule_id: string; due: number }, []>(
@@ -1241,6 +1249,8 @@ export interface ScheduleRunContext {
   readonly signal: AbortSignal;
   /** Adds something to what the history says about the run. */
   readonly addNote: (note: string) => void;
+  /** To be called when its chat is there. When GoodVibes ends before that, the run starts after the next start. */
+  readonly hasBegun: () => void;
 }
 
 const DEFAULT_MAX_CONCURRENT_RUNS = 16;
@@ -1252,6 +1262,8 @@ export interface ScheduleTickerOptions {
   readonly getTimeZone?: (() => string | undefined) | undefined;
   /** The switch for all schedules. While it is off none starts, and those that run go on to their end. */
   readonly isOn?: (() => boolean) | undefined;
+  /** GoodVibes ends: what is due or waits now runs after the next start. */
+  readonly isEnding?: (() => boolean) | undefined;
   /** A run of it began to wait or no longer waits, and it did not start. */
   readonly onWaitingChanged?: ((schedule: ScheduleRecord, isRunning: boolean) => void) | undefined;
   readonly maxTickIntervalMs?: number | undefined;
@@ -1456,7 +1468,7 @@ export class ScheduleTicker {
     if (!run) return;
     const leaveLine = this.places.enter((leave) => {
       const begun = waitsFor === undefined ? sched : this.beginWaiting(run, note);
-      if (begun) this.executeRun(begun, run.id, gen, leave);
+      if (begun) this.executeRun(begun, run, gen, leave);
       else leave();
     }, group);
     if (waitsFor === undefined) return;
@@ -1464,9 +1476,14 @@ export class ScheduleTicker {
     this.options.onWaitingChanged?.(sched, running > 0);
   }
 
+  private get isEnding(): boolean {
+    return this.options.isEnding?.() === true;
+  }
+
   /** The schedule as it is when the turn of its run comes, unless it no longer runs. */
   private beginWaiting(run: ScheduleRunRecord, note: string | undefined): ScheduleRecord | undefined {
     this.waiting.delete(run.id);
+    if (this.isEnding) return undefined;
     try {
       const schedule = this.store.get(run.scheduleId);
       if (schedule?.enabled) {
@@ -1480,13 +1497,20 @@ export class ScheduleTicker {
     return undefined;
   }
 
-  private executeRun(sched: ScheduleRecord, runId: string, gen: number, leave: LeavePlace): void {
+  private executeRun(sched: ScheduleRecord, run: ScheduleRunRecord, gen: number, leave: LeavePlace): void {
+    const runId = run.id;
     const controller = new AbortController();
     this.activeRunControllers.add(controller);
+    let isBegun = false;
     void Promise.resolve()
       .then(async () => {
         if (!this.started || gen !== this.generation) return;
-        await this.options.onDue(sched, { runId, signal: controller.signal, addNote: (note) => this.store.addRunNote(runId, note) });
+        await this.options.onDue(sched, {
+          runId,
+          signal: controller.signal,
+          addNote: (note) => this.store.addRunNote(runId, note),
+          hasBegun: () => { isBegun = true; },
+        });
       })
       .catch((err: unknown) => {
         if (!this.started || gen !== this.generation) return;
@@ -1498,6 +1522,14 @@ export class ScheduleTicker {
       })
       .finally(() => {
         this.activeRunControllers.delete(controller);
+        if (!isBegun && (gen !== this.generation || this.isEnding)) {
+          try {
+            if (this.isEnding) this.store.putOff(run);
+            else this.store.updateRunStatus(runId, 'skipped', TURNED_OFF_MEANWHILE);
+          } catch {
+            // Ignore if DB closed during shutdown
+          }
+        }
         leave();
         if (gen !== this.generation || !this.places.mustWait()) return;
         const next = this.waitingRunOf(sched.id);
@@ -1518,7 +1550,7 @@ export class ScheduleTicker {
   }
 
   tickOnce(): void {
-    if (!this.started || !this.maySchedulesStart()) return;
+    if (!this.started || this.isEnding || !this.maySchedulesStart()) return;
     const now = this.currentNow();
     const nowMs = now.getTime();
     const tz = this.options.getTimeZone?.();
@@ -1564,12 +1596,14 @@ export class ScheduleTicker {
     const gen = this.generation;
     let dbClosed = false;
     try {
+      // Before what came due since is left out, so that the history says it only once.
+      if (wasTurnedOff) this.store.leaveOutWaiting(TURNED_OFF_MEANWHILE);
       if (this.maySchedulesStart()) {
         const startupTz = this.options.getTimeZone?.();
         const startupNow = this.currentNow();
         try {
           this.store.passOverThoseOfBackup(startupTz);
-          const waited = this.store.leaveOutWaiting(wasTurnedOff ? TURNED_OFF_MEANWHILE : ENDED_MEANWHILE);
+          const waited = this.store.leaveOutWaiting(ENDED_MEANWHILE);
           this.runSkippedByZoneChange(startupNow, startupTz);
           const missed = this.store.findMissed(startupNow, startupTz);
           const toCatchUp: Array<readonly [ScheduleRecord, ScheduleStart]> = missed.map(({ schedule, dueAt, slotKey }) => [
@@ -1577,7 +1611,7 @@ export class ScheduleTicker {
             { status: 'missed_catchup', note: 'GoodVibes was not running then', dueAt, slotKey },
           ]);
           const missedIds = new Set(missed.map(({ schedule }) => schedule.id));
-          for (const [scheduleId, dueAt] of wasTurnedOff ? [] : waited) {
+          for (const [scheduleId, dueAt] of waited) {
             const schedule = missedIds.has(scheduleId) ? undefined : this.store.get(scheduleId);
             if (schedule?.enabled) toCatchUp.push([schedule, { status: 'missed_catchup', note: 'GoodVibes ended while it waited', dueAt }]);
           }
@@ -1754,6 +1788,7 @@ export function createSchedulesModule(
     readonly onSwitch?: ((listener: () => void) => () => void) | undefined;
     /** Whether the module begins with GoodVibes itself, and was not turned on by the user. */
     readonly isServiceStarting?: (() => boolean) | undefined;
+    readonly isEnding?: (() => boolean) | undefined;
   },
 ): GoodVibesModule {
   const isOn = (): boolean => options?.isOn?.() ?? true;
@@ -1793,24 +1828,29 @@ export function createSchedulesModule(
         return activeStore;
       };
       if (ticker) { ticker.stop(); ticker = null; }
+      /** One that was deleted while it ran or waited stays gone. */
+      const tellStatus = (schedule: ScheduleRecord, status: 'running' | 'idle' | 'done' | 'error'): void => {
+        if (!disposed && gen === setupGeneration && activeStore.get(schedule.id)) publishScheduleStatusEvent(ctx, schedule, status);
+      };
       if (options?.onDue) {
         const onDueCb = options.onDue;
         ticker = new ScheduleTicker(activeStore, {
           onDue: async (schedule, runCtx) => {
-            if (!disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, schedule, 'running');
+            tellStatus(schedule, 'running');
             // A one-time schedule is over with it.
             options?.onChanged?.();
             try {
               await onDueCb(schedule, runCtx);
-              if (!disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, schedule, 'done');
+              tellStatus(schedule, 'done');
             } catch (err) {
-              if (!disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, schedule, 'error');
+              tellStatus(schedule, 'error');
               throw err;
             }
           },
           getTimeZone: userZone,
           isOn,
-          onWaitingChanged: (schedule, isRunning) => publishScheduleStatusEvent(ctx, schedule, isRunning ? 'running' : 'idle'),
+          isEnding: options.isEnding,
+          onWaitingChanged: (schedule, isRunning) => tellStatus(schedule, isRunning ? 'running' : 'idle'),
           maxTickIntervalMs: options.tickIntervalMs,
           maxConcurrentRuns: options.maxConcurrentRuns,
           maxConcurrentPerSchedule: options.maxConcurrentPerSchedule,
@@ -1818,21 +1858,22 @@ export function createSchedulesModule(
         });
         ticker.start({ wasTurnedOff: options.isServiceStarting?.() === false });
         stopListening?.();
-        stopListening = options.onSwitch?.(() => ticker?.followSwitch());
+        stopListening = options.onSwitch?.(() => {
+          ticker?.followSwitch();
+          ctx.listChanged?.('schedules');
+        });
         options.onTickerReady?.(ticker);
       }
       const changed = (): void => {
         ticker?.reschedule();
         options?.onChanged?.();
+        ctx.listChanged?.('schedules');
       };
       options?.onReady?.({
         list: () => assertActive().list(),
         turn: (id, isEnabled) => {
           assertActive().setEnabled(id, isEnabled, currentNow(), userZone());
           changed();
-          const schedule = activeStore.get(id);
-          // The open lists read themselves again.
-          if (schedule) publishScheduleStatusEvent(ctx, schedule, ticker?.isScheduleRunning(id) ? 'running' : 'idle');
         },
       });
       ctx.registerRpc({
@@ -2026,7 +2067,8 @@ export function createSchedulesModule(
         handler: async (p) => {
           const s = assertActive();
           const updated = s.markRun(p.id, p.atMs, 'dispatched', undefined, userZone());
-          if (updated && !disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, { id: p.id, name: p.id }, 'done');
+          const ran = s.get(p.id);
+          if (updated && ran) tellStatus(ran, 'done');
           return { updated };
         },
       });

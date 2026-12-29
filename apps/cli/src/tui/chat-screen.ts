@@ -26,7 +26,7 @@ type Page =
   /** The chat beside one it was forked from or that was forked from it. */
   | { readonly at: 'compared'; readonly other: SessionRecord; readonly comparison: ChatComparison }
   /** The chat is deleted, and these are still there. */
-  | { readonly at: 'worktrees'; readonly left: readonly LeftWorktree[] };
+  | { readonly at: 'worktrees'; readonly left: LeftWorktree[] };
 type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'setTransientStatus' | 'executeSlashLine'>;
@@ -216,7 +216,7 @@ class ChatScreen extends PagesScreen<Page> {
         if (isAskable) {
           // Of a deleted chat there is no page to go back to.
           this.screen.path.length = 0;
-          this.open({ at: 'worktrees', left });
+          this.open({ at: 'worktrees', left: [...left] });
         } else if (!warning) this.leave();
       }
       if (isAskable && !this.isOver()) return 'The chat is deleted.';
@@ -224,7 +224,7 @@ class ChatScreen extends PagesScreen<Page> {
     });
   }
 
-  private worktreesView(left: readonly LeftWorktree[]): View {
+  private worktreesView(left: LeftWorktree[]): View {
     const one = left.length === 1;
     const about = ({ worktreePath, branchName, reason, lost }: LeftWorktree): string => {
       const which = `${branchName ? ` on the branch "${branchName}"` : ''} at ${worktreePath}`;
@@ -244,16 +244,20 @@ class ChatScreen extends PagesScreen<Page> {
     };
   }
 
-  private removeWorktrees(left: readonly LeftWorktree[]): void {
+  private removeWorktrees(left: LeftWorktree[]): void {
+    const said = left.length === 1 ? 'The worktree is removed.' : 'The worktrees are removed.';
     this.work('Removing', async () => {
-      for (const { worktreePath, branchName } of left) {
+      for (let next = left[0]; next; next = left[0]) {
+        const { worktreePath, branchName } = next;
         const { worktreeRemoved } = await this.call('session.delete', {
           sessionId: this.listed.id, forceDeleteWorktree: true, worktreePath, ...(branchName ? { branchName } : {}),
         }) as { readonly worktreeRemoved?: boolean | undefined };
         if (!worktreeRemoved) throw new Error(`The worktree at ${worktreePath} was not removed.`);
+        // Should the next one fail, only what is still there is asked about again.
+        left.shift();
       }
       if (!this.isOver()) this.leave();
-      return left.length === 1 ? 'The worktree is removed.' : 'The worktrees are removed.';
+      return said;
     });
   }
 }

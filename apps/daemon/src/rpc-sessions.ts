@@ -233,7 +233,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     const folder = resolveSessionCwd(session.id);
     if (!folder || !existsSync(folder)) return message;
 
-    const mode = policy.clampPermissionMode(overrides?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'));
+    // The user has named the file, so nothing is asked about it, whatever is in it. Only what is ruled out stays out.
+    const level = policy.clampPermissionMode(overrides?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'));
+    const mode: PermissionMode = level === 'yolo' ? level : 'just-vibes';
     const mayRead = async (name: string): Promise<boolean> => {
       const request = {
         sessionId: session.id,
@@ -244,10 +246,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         rawInput: { path: name },
         goodvibesHomes: [dataDir],
         mode,
-        ...(overrides?.turnInputParty ? { turnInputParty: overrides.turnInputParty } : {}),
+        turnInputParty: { party: 'owner' as const },
       };
       for (const toolName of ['read', 'read_file']) {
-        if ((await policy.evaluate({ ...request, toolName })).action !== 'allow') return false;
+        if ((await policy.evaluate({ ...request, toolName })).action === 'deny') return false;
       }
       return true;
     };

@@ -50,6 +50,8 @@ const THOUGHTS: ReadonlySet<string> = new Set(['thinking', 'redacted_thinking', 
 const notTaken = (kind: string): NotTakenError =>
   new NotTakenError(`GoodVibes can't take a part of ${kind ? `the kind "${kind}"` : 'an unknown kind'} in a message. It takes text, pictures, sound and other files.`);
 
+const hasNothing = (kind: string): NotTakenError => new NotTakenError(`A part of the kind "${kind}" in a message has no content and no address.`);
+
 function openAiPart(value: unknown): string | SentFile | undefined {
   if (typeof value === 'string') return value;
   const part = fieldsOf(value);
@@ -84,7 +86,7 @@ function openAiPart(value: unknown): string | SentFile | undefined {
   if (textIn(part, 'file_id') ?? textIn(fieldsOf(part['file']), 'file_id')) {
     throw new NotTakenError('A message names a file only by a "file_id". GoodVibes keeps no files under such names: send the content of the file, or an address it is at.');
   }
-  throw new NotTakenError(`A part of the kind "${kind}" in a message has no content and no address.`);
+  throw hasNothing(kind);
 }
 
 /** What another model called before, as one line. Its answer comes in a message of its own, which names the call by `id`. */
@@ -167,7 +169,10 @@ function a2aPart(value: unknown): string | SentFile {
   // The first versions keep a file in a field of its own, the newer ones in the part itself.
   const file = part['file'] === undefined ? part : fieldsOf(part['file']);
   const source = textIn(file, 'bytes', 'uri', 'raw', 'url');
-  if (source === undefined) throw notTaken(textIn(part, 'kind', 'type') ?? '');
+  if (source === undefined) {
+    const kind = textIn(part, 'kind', 'type') ?? '';
+    throw file !== part || kind === 'file' ? hasNothing('file') : notTaken(kind);
+  }
   const mimeType = textIn(file, 'mimeType', 'mediaType');
   return { kind: 'file', source, name: textIn(file, 'name', 'filename'), mimeType };
 }
@@ -225,8 +230,15 @@ function* fromBase64(text: string): Generator<Uint8Array> {
 
 function contentOfBase64(text: string, mimeType: string): Content {
   const plain = /\s/.test(text) ? text.replace(/\s+/g, '') : text;
-  if (plain === '' || /[^A-Za-z0-9+/_=-]/.test(plain)) throw new Error('Its content is not valid Base64.');
+  if (/[^A-Za-z0-9+/_=-]/.test(plain)) throw new Error('Its content is not valid Base64.');
   return { mimeType, pieces: fromBase64(plain) };
+}
+
+/** The bytes of a text in which "%" and two digits stand for one. Any other "%" is meant as it is. */
+function fromPercents(text: string): Buffer {
+  const bytes = Buffer.from(text);
+  if (!text.includes('%')) return bytes;
+  return Buffer.from(bytes.toString('latin1').replace(/%([0-9a-f]{2})/gi, (_, digits: string) => String.fromCharCode(Number.parseInt(digits, 16))), 'latin1');
 }
 
 function contentOfDataAddress(address: string): Content {
@@ -235,8 +247,8 @@ function contentOfDataAddress(address: string): Content {
   const about = address.slice('data:'.length, comma);
   const mimeType = about.split(';', 1)[0]!.trim().toLowerCase();
   const data = address.slice(comma + 1);
-  if (!/;\s*base64\s*$/i.test(about)) return { mimeType: mimeType || 'text/plain', pieces: [Buffer.from(decodeURIComponent(data))] };
-  return contentOfBase64(data.includes('%') ? decodeURIComponent(data) : data, mimeType);
+  if (!/;\s*base64\s*$/i.test(about)) return { mimeType: mimeType || 'text/plain', pieces: [fromPercents(data)] };
+  return contentOfBase64(data.includes('%') ? fromPercents(data).toString('latin1') : data, mimeType);
 }
 
 async function contentOf({ kind, source, mimeType = '' }: SentFile, stop: AbortSignal): Promise<Content> {
@@ -262,7 +274,9 @@ async function readFile(dataDir: string, file: SentFile, number: number, stop: A
     const mimeType = loose.mediaType ?? said ?? 'application/octet-stream';
     if (file.kind === 'picture' && loose.mediaType === undefined && mimeType !== 'image/svg+xml') {
       await rm(loose.path, { force: true });
-      throw new Error(said ? `It is no picture that GoodVibes knows, but "${said}".` : 'It is no picture that GoodVibes knows.');
+      throw new Error(said?.startsWith('image/') ? `Its content is no "${said}" and no other picture that GoodVibes knows.`
+        : said ? `It is no picture that GoodVibes knows, but "${said}".`
+        : 'It is no picture that GoodVibes knows.');
     }
     const name = file.name ?? (isAtAddress ? nameAt(file.source) : undefined) ?? `${file.kind}-${number}.${endingOf(mimeType)}`;
     return { ...loose, name: plainName(name), mimeType };

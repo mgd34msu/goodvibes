@@ -145,11 +145,12 @@ class DatesScreen extends PagesScreen<Page> {
     );
   }
 
-  /** Saves or deletes something and reads the dates again. `back`: the pages that are over then, when `at` is still shown. */
-  private change(doing: string, at: Page['at'], back: number, work: () => Promise<string>): void {
+  /** Saves or deletes something and reads the dates again. `pages`: those that are over then. */
+  private change(doing: string, pages: number, work: () => Promise<string>): void {
+    const back = this.backFromHere(pages);
     this.work(doing, async () => {
       const said = await work();
-      if (this.page.at === at) this.back(back);
+      back();
       await this.load();
       return said;
     });
@@ -350,7 +351,7 @@ class DatesScreen extends PagesScreen<Page> {
       this.say(failedNotice(problem));
       return;
     }
-    this.change('Saving', 'date-form', 1, async () => {
+    this.change('Saving', 1, async () => {
       await saveOccasion(this.client, draft, date?.id);
       if (this.draft === draft) this.draft = NEW_OCCASION;
       return `${date ? 'Changed' : 'Added'} "${draft.title.trim()}"`;
@@ -384,7 +385,7 @@ class DatesScreen extends PagesScreen<Page> {
   }
 
   private deleteDate(date: Occasion): void {
-    this.change('Deleting', 'delete-date', 2, async () => {
+    this.change('Deleting', 2, async () => {
       await this.call('occasions.delete', { id: date.id });
       return `Deleted "${date.title}"`;
     });
@@ -430,7 +431,7 @@ class DatesScreen extends PagesScreen<Page> {
               this.say(failedNotice(problem));
               return;
             }
-            this.change('Saving', 'gift-form', 1, async () => {
+            this.change('Saving', 1, async () => {
               if (before) await changeGift(this.client, before, gift);
               else await addGift(this.client, date.id, gift);
               return `${before ? 'Changed' : 'Noted'} "${gift.item}"`;
@@ -442,7 +443,7 @@ class DatesScreen extends PagesScreen<Page> {
   }
 
   private deleteGift(gift: OccasionGift): void {
-    this.change('Deleting', 'delete-gift', 2, async () => {
+    this.change('Deleting', 2, async () => {
       await deleteGift(this.client, gift);
       return `Deleted "${gift.item}"`;
     });
@@ -504,7 +505,7 @@ class DatesScreen extends PagesScreen<Page> {
               this.say(failedNotice(problem));
               return;
             }
-            this.change('Saving', 'plan-form', 1, async () => {
+            this.change('Saving', 1, async () => {
               if (before) await changePlan(this.client, this.planNow(before), plan);
               else await savePlan(this.client, plan);
               if (this.plan === plan) this.plan = NEW_PLAN;
@@ -517,7 +518,7 @@ class DatesScreen extends PagesScreen<Page> {
   }
 
   private deletePlan(plan: OccasionPlan): void {
-    this.change('Deleting', 'delete-plan', 2, async () => {
+    this.change('Deleting', 2, async () => {
       await deletePlan(this.client, plan);
       return `Deleted "${plan.title}"`;
     });

@@ -269,10 +269,11 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
 
   /** The editor stays open until the service has taken the change. */
   change(account: ProgramAccountSettings, change: AccountChange, said?: string): void {
+    const close = this.closeOnceTaken();
     let changed = account;
     this.attempt(async () => {
       changed = await changeProgramAccount(this.call, account, change);
-      this.screen.editor = undefined;
+      close();
       await this.read();
       if (change.models) await this.readModels(account);
       else if (change.isOn !== false) void this.readStatus(account).catch(() => {});
@@ -281,10 +282,14 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
 
   turn(account: ProgramAccountSettings, isOn: boolean): void {
     if (isOn) this.change(account, { isOn }, `${account.name} is on.`);
-    else this.attemptHere(async () => {
-      await this.read();
-      if (!this.isOver()) this.open({ at: 'off', account });
-    });
+    else {
+      const { path } = this.screen;
+      const from = path.at(-1);
+      this.attemptHere(async () => {
+        await this.read();
+        if (!this.isOver() && path.at(-1) === from && !this.screen.editor) this.open({ at: 'off', account });
+      });
+    }
   }
 
   install(account: ProgramRef): void {
@@ -494,11 +499,14 @@ function resetView(account: ProgramAccountSettings): View {
         label: 'Reset',
         isDanger: true,
         decides: true,
-        run: (visit) => visit.attempt(async () => {
-          await resetProgramAccount(visit.call, account);
-          await visit.read();
-          visit.back();
-        }, `${account.name} is back at its defaults.`),
+        run: (visit) => {
+          const back = visit.backFromHere();
+          visit.attempt(async () => {
+            await resetProgramAccount(visit.call, account);
+            await visit.read();
+            back();
+          }, `${account.name} is back at its defaults.`);
+        },
       },
     ],
   };
@@ -514,11 +522,14 @@ function signOutView(account: ProgramAccountSettings): View {
         id: 'sign-out',
         label: 'Sign out',
         decides: true,
-        run: (visit) => visit.attempt(async () => {
-          await signOutOfProgram(visit.call, account);
-          await visit.readStatus(account);
-          visit.back();
-        }, `Signed out of ${account.name}.`),
+        run: (visit) => {
+          const back = visit.backFromHere();
+          visit.attempt(async () => {
+            await signOutOfProgram(visit.call, account);
+            await visit.readStatus(account);
+            back();
+          }, `Signed out of ${account.name}.`);
+        },
       },
     ],
   };
@@ -534,11 +545,14 @@ function offView(account: ProgramAccountSettings): View {
         id: 'off',
         label: 'Turn off',
         decides: true,
-        run: (visit) => visit.attempt(async () => {
-          await changeProgramAccount(visit.call, account, { isOn: false });
-          await visit.read();
-          visit.back();
-        }, `${account.name} is off.`),
+        run: (visit) => {
+          const back = visit.backFromHere();
+          visit.attempt(async () => {
+            await changeProgramAccount(visit.call, account, { isOn: false });
+            await visit.read();
+            back();
+          }, `${account.name} is off.`);
+        },
       },
     ],
   };

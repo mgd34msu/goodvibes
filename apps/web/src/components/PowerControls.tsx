@@ -58,11 +58,13 @@ function stateLine({ keepAwake, work, powerSource }: PowerStatus): string {
   return `${isAwake ? 'It is kept awake' : 'It may go to sleep'}${source ? `, ${source}` : ''}.`;
 }
 
-export function PowerControls({ client, call, isConnected, onNotify }: {
+export function PowerControls({ client, call, isConnected, changes, onNotify }: {
   readonly client: GoodVibesClient | null;
   /** Asks for the passkey when the host wants that. */
   readonly call: ProgramRpcCall;
   readonly isConnected: boolean;
+  /** Counts up when the computer is kept awake or no longer, by whatever, and when it slept. */
+  readonly changes: number | undefined;
   readonly onNotify: Notify;
 }) {
   const [status, setStatus] = useState<PowerStatus>();
@@ -89,7 +91,7 @@ export function PowerControls({ client, call, isConnected, onNotify }: {
   const switchings = useSwitchings();
   useEffect(() => {
     if (isConnected) readAll();
-  }, [client, isConnected, switchings]);
+  }, [client, isConnected, switchings, changes]);
 
   const change = (method: string, params: Record<string, unknown>, said: string): void => {
     void act(async () => {

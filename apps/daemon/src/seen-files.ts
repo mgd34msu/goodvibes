@@ -4,7 +4,7 @@
  * they are large (`storedAs`). Each content is there once: every conversation that has it holds a link in its own folder, and
  * what no conversation holds any more is removed.
  */
-import { linkSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { copyFile, link, readdir, readFile, rename, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { eventWithFiles, MAX_ATTACHMENT_BASE64_CHARS, type AttachmentRecord, type EventEnvelope, type HasFiles } from '@goodvibes/contracts';
@@ -22,11 +22,21 @@ const ownPath = (dataDir: string, sessionId: string, hash: string): string => jo
 /** The hashes of what is in memory, as a summary keeps the whole conversation anew. */
 const hashes = new WeakMap<ReadImage, string>();
 
-const isThere = (path: string): boolean => statSync(path, { throwIfNoEntry: false }) !== undefined;
+/** The hash of an empty file. */
+const NOTHING = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+
+/** When the power fails right after a file was written, an empty one can be left in its place: that is not the content. */
+const isThere = (path: string): boolean => {
+  const size = statSync(path, { throwIfNoEntry: false })?.size;
+  return size !== undefined && (size > 0 || path.endsWith(NOTHING));
+};
 
 /** A link to a file that is there, or can be made there. */
 function linked(from: string, to: string): boolean {
+  if (isThere(to)) return true;
+  if (!isThere(from)) return false;
   try {
+    rmSync(to, { force: true });
     linkSync(from, to);
     return true;
   } catch {
@@ -75,7 +85,7 @@ export function keepLargeFiles(
 
 function write(dataDir: string, own: string, hash: string, bytes: Uint8Array): void {
   const shared = join(contentsDir(dataDir), hash);
-  if (isThere(own) || linked(shared, own)) return;
+  if (linked(shared, own)) return;
   writeFileSync(unfinishedPath(own), bytes, { mode: 0o600 });
   renameSync(unfinishedPath(own), own);
   mkdirSync(contentsDir(dataDir), { recursive: true, mode: 0o700 });
@@ -86,7 +96,7 @@ function write(dataDir: string, own: string, hash: string, bytes: Uint8Array): v
 export function keepWholeFile(dataDir: string, sessionId: string, path: string, hash: string): void {
   const own = ownPath(dataDir, sessionId, hash);
   const shared = join(contentsDir(dataDir), hash);
-  if (isThere(own) || linked(shared, own)) {
+  if (linked(shared, own)) {
     unlinkSync(path);
     return;
   }
@@ -104,7 +114,7 @@ export function seenFilePath(dataDir: string, sessionId: string, hash: string): 
 /** The same for a file that another session has, for example the one it was started from. It then holds it too. */
 export function heldFilePath(dataDir: string, sessionId: string, hash: string): string | undefined {
   const own = ownPath(dataDir, sessionId, hash);
-  return isThere(own) || linked(join(contentsDir(dataDir), hash), own) ? own : undefined;
+  return linked(join(contentsDir(dataDir), hash), own) ? own : undefined;
 }
 
 /** The conversation holds this content no longer. `removeUnheldFiles` takes away what nobody else holds. */
@@ -119,7 +129,8 @@ export function letGoOfFile(dataDir: string, sessionId: string, hash: string): v
 /** The content in Base64, unless it is gone. */
 export function readSeenFile(dataDir: string, sessionId: string, hash: string): string | undefined {
   try {
-    return readFileSync(ownPath(dataDir, sessionId, hash)).toString('base64');
+    const content = readFileSync(ownPath(dataDir, sessionId, hash)).toString('base64');
+    return content === '' && hash !== NOTHING ? undefined : content;
   } catch {
     return undefined;
   }

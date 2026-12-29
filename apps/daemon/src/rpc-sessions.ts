@@ -235,7 +235,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
 
     // The user has named the file, so nothing is asked about it, whatever is in it. Only what is ruled out stays out.
     const level = policy.clampPermissionMode(overrides?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'));
-    const mode = level === 'yolo' ? level : 'just-vibes';
+    const mode: PermissionMode = level === 'yolo' ? level : 'just-vibes';
     const mayRead = async (name: string): Promise<boolean> => {
       const request = {
         sessionId: session.id,

@@ -654,7 +654,7 @@ sub adopt_in_trees {
   my $rest = substr $path, length tree_path($t);
   return $t if $rest eq '';
   return if is_closed_to($t, $rest);
-  look_after(open_exactly($path), { in_trees => 1, inside => $t, never => {} });
+  look_after(open_exactly($path), { in_trees => 1, inside => $t, never => {}, is_tables => $rest eq '/reftable' });
   return $folder_at{$path};
 }
 sub tree_at { return "/proc/self/fd/$_[0]{open}" }
@@ -1538,7 +1538,9 @@ sub make_node {
   $mode &= 07777 & ~umask_of();
   my $error = $letter eq 'p' ? take($letter, $mode, $f, $name, $dir) : undef;
   return $error if defined $error;
+  my $was = umask 0;
   $error = syscall($n{mknodat}, -100, $path, $kind | $mode, 0) == 0 ? 0 : $! + 0;
+  umask $was;
   claim($f, $name, id_of($path)) if !$error && $f->{own};
   return $error;
 }

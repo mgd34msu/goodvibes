@@ -17,7 +17,7 @@ import {
   askConnection,
   checkConnection,
   connectionKeyName,
-  keyProblem,
+  listedProblem,
   nameStoredKey,
   parseLocalEnvEndpoints,
   readConnectionFile,
@@ -129,6 +129,16 @@ export class Connections {
     for (const entry of readConnectionFile(this.options.path).entries) this.ask(entry);
   }
 
+  /** Asks those again that have not answered yet, once their models could be read after all. */
+  listsChanged(): void {
+    for (const entry of readConnectionFile(this.options.path).entries) {
+      const { id, unchecked } = entry;
+      if (!unchecked || this.running.has(id)) continue;
+      const readAt = this.options.native.connectionModels(id)?.readAt ?? 0;
+      if (readAt > (this.problems.get(id)?.foundAt ?? Infinity)) this.ask(entry);
+    }
+  }
+
   async list(): Promise<ConnectionList> {
     const { entries, problem } = readConnectionFile(this.options.path);
     return { connections: await Promise.all(entries.map((entry) => this.shown(entry))), problem };
@@ -165,8 +175,8 @@ export class Connections {
 
   async test(id: string, signal?: AbortSignal): Promise<ConnectionTest> {
     const { native } = this.options;
-    const { address, format, models, problem } = entryIn(this.options.path, id);
-    if (problem !== undefined) return { works: false, message: problem };
+    const entry = entryIn(this.options.path, id);
+    if (entry.problem !== undefined) return { works: false, message: entry.problem };
     const net = { ...native.connectionNet(), signal };
     let key: string | undefined;
     try {
@@ -175,15 +185,18 @@ export class Connections {
       return { works: false, message: error instanceof Error ? error.message : String(error) };
     }
     signal?.throwIfAborted();
-    const connection = { address, format, key };
-    const checked = await checkConnection(connection, net);
-    const tested = await this.tested(connection, checked, models, net);
+    const asked = uncheckedIn(entry) ?? entry;
+    const checked = await checkConnection({ address: asked.address, format: asked.format, key }, net);
+    const { address, format } = placeAfter(entry, checked);
+    const tested = await this.tested({ address, format, key }, checked, entry.models, net);
     signal?.throwIfAborted();
     const now = readConnectionFile(this.options.path).entries.find((one) => one.id === id);
     // What was found out about the connection as it was before says nothing about it now.
-    if (!now || now.address !== address || now.format !== format || this.running.has(id)) return tested;
-    if (checked.models.length > 0) native.connectionChanged(id, [...checked.models, ...now.models.map((model) => ({ id: model }))]);
-    if (tested.works && this.problems.delete(id)) this.options.onChanged();
+    if (!now || now.address !== entry.address || now.format !== entry.format || this.running.has(id)) return tested;
+    const isFirstAnswer = now.unchecked !== undefined && !checked.isUnanswered;
+    if (isFirstAnswer) await this.inTurn(() => this.settle(entry, checked));
+    else if (checked.models.length > 0) native.connectionChanged(id, [...checked.models, ...now.models.map((model) => ({ id: model }))]);
+    if ((tested.works && this.problems.delete(id)) || isFirstAnswer) this.options.onChanged();
     return tested;
   }
 
@@ -207,7 +220,7 @@ export class Connections {
   ): Promise<ConnectionTest> {
     const [listed] = checked.models;
     if (listed) {
-      const refused = await keyProblem(connection, listed.id, net);
+      const refused = await listedProblem(connection, listed.id, net);
       return refused ? { works: false, message: refused } : { works: true, message: `It works. ${connectionCheckLine(namesOnly(checked))}` };
     }
     if (typed === undefined) return { works: false, message: connectionCheckLine(namesOnly(checked)) };
@@ -224,8 +237,9 @@ export class Connections {
 
   /** Asks the server of an entry that was saved for its models, and how its address has to be written. */
   private ask(entry: ConnectionEntry): void {
-    const { id, spec, unchecked } = entry;
-    if (!spec || !unchecked || !isAsSaved(entry, unchecked)) return;
+    const { id, spec } = entry;
+    const unchecked = uncheckedIn(entry);
+    if (!spec || !unchecked) return;
     const run = new AbortController();
     this.running.set(id, run);
     const signal = AbortSignal.any([run.signal, this.options.stopped]);
@@ -244,16 +258,17 @@ export class Connections {
 
   /** Takes over what the server of an entry said. */
   private async settle(asked: ConnectionEntry, checked: CheckedConnection): Promise<void> {
-    const { id, unchecked } = asked;
+    const { id } = asked;
     const now = readConnectionFile(this.options.path).entries.find((one) => one.id === id);
     // It was changed in the file by hand meanwhile.
     if (!now?.spec || now.address !== asked.address || now.format !== asked.format) return;
     const { native } = this.options;
     const { problem, needsKey } = checked;
-    const { address, format } = problem !== undefined && unchecked?.isKept ? now : checked;
+    const { address, format } = placeAfter(asked, checked);
     const isSame = address === now.address && format === now.format;
     const known = isSame && !needsKey ? native.connectionModels(id)?.models ?? [] : [];
-    await writeTo(this.options, now, { id, name: now.name, address, format });
+    // Without an answer it stays as it was typed, to be asked again.
+    if (!checked.isUnanswered) await writeTo(this.options, now, { id, name: now.name, address, format });
     native.connectionChanged(id, [...checked.models, ...[...problem === undefined ? [] : known, ...now.models].map((model) => ({ id: model }))]);
     if (problem !== undefined) this.problems.set(id, { problem, needsKey, foundAt: Date.now() });
   }
@@ -308,6 +323,18 @@ function isAsSaved({ address, format }: ConnectionEntry, unchecked: UncheckedAdd
   } catch {
     return false;
   }
+}
+
+/** How the address of an entry was typed, as long as its server has not answered. */
+function uncheckedIn(entry: ConnectionEntry): UncheckedAddress | undefined {
+  return entry.unchecked && isAsSaved(entry, entry.unchecked) ? entry.unchecked : undefined;
+}
+
+/** Where the messages of an entry go once its server has said this. */
+function placeAfter(entry: ConnectionEntry, checked: CheckedConnection): Pick<ConnectionEntry, 'address' | 'format'> {
+  const unchecked = uncheckedIn(entry);
+  const isTaken = unchecked && !checked.isUnanswered && (checked.problem === undefined || !unchecked.isKept);
+  return isTaken ? checked : entry;
 }
 
 function namesOnly({ models, ...check }: CheckedConnection): ConnectionCheck {

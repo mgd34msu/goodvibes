@@ -540,6 +540,8 @@ export async function readBoundedTextStrict(resp: Response, maxBytes: number, la
 export class UnreadableAnswerError extends Error {
   /** The message without what to do. */
   readonly what: string;
+  /** It is a web page, so it probably comes from something in front of `who` that has kept the request. */
+  readonly isPage: boolean;
 
   /** `text` is what `who` sent. */
   constructor(who: string, text: string) {
@@ -548,6 +550,7 @@ export class UnreadableAnswerError extends Error {
     const what = sentUnreadable(who, why);
     super(`${what} Try again later${isPage ? ', or check the address if you entered one' : ''}.`);
     this.what = what;
+    this.isPage = isPage;
   }
 }
 

@@ -55,6 +55,7 @@ import {
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { DATE_LANGUAGE, momentOfText } from '@goodvibes/contracts';
+import { monthFormat } from '@goodvibes/contracts/month-names';
 import { SAID_ELSEWHERE_MS, sayBelowChat } from './below-chat.ts';
 import { withModule } from './modal-keys/loaders.ts';
 import { doneNotice, failedNotice, markFor } from './modals/notice.ts';
@@ -95,7 +96,7 @@ const MODULE = 'mod-calendar';
 const NEW_FEED = { label: '', url: '' };
 const PROVIDERS = Object.keys(CALENDAR_PROVIDERS) as ReadonlyArray<CalendarAccount['provider']>;
 
-const MONTH = new Intl.DateTimeFormat(DATE_LANGUAGE, { month: 'long', year: 'numeric' });
+const MONTH = monthFormat({ month: 'long', year: 'numeric' });
 const DAY = new Intl.DateTimeFormat(DATE_LANGUAGE, { weekday: 'long', month: 'long', day: 'numeric' });
 const TIME = new Intl.DateTimeFormat(DATE_LANGUAGE, { timeStyle: 'short' });
 const LAST_DATE = new Intl.DateTimeFormat(DATE_LANGUAGE, { month: 'short', day: 'numeric', timeZone: 'UTC' });
@@ -149,6 +150,7 @@ class CalendarScreen extends PagesScreen<Page> {
   readonly name = 'Calendar';
   private month: Month = { first: thisMonth(), days: [] };
   private calendars: Calendars | undefined;
+  /** Why they could not be loaded. */
   private calendarsProblem: string | undefined;
   private owner: { readonly email?: string | undefined; readonly problem?: string | undefined } = {};
   /** What is filled in for an event, and the event it belongs to. */
@@ -589,10 +591,11 @@ class CalendarScreen extends PagesScreen<Page> {
     const feeds = (calendars?.feeds ?? []).map((feed): Row => ({ id: feed.id, label: feed.label, ...standing(feed), run: () => this.open({ at: 'feed', feed }) }));
     return {
       title: 'Other calendars and feeds',
-      lines: problem === undefined
-        ? calendars ? [] : [{ text: 'Loading…' }]
-        : [{ text: whyNotDone('The calendars could not be loaded', problem), isWarning: true }],
+      lines: problem !== undefined
+        ? [{ text: whyNotDone('These calendars could not be loaded', problem), isWarning: true }]
+        : calendars ? [] : [{ text: 'Loading…' }],
       rows: [
+        ...(problem === undefined ? [] : [{ id: 'again', label: 'Try again', run: () => void this.loadCalendars() }]),
         {
           id: 'new-account',
           label: 'Connect a calendar',

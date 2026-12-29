@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { chmodSync, closeSync, constants, existsSync, lstatSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join, posix, resolve } from 'node:path';
-import { asTyped, ensurePrivateDir, finishHomeReplacement, isDiskFull, lockHolder, realPath, stopCommand, verifyHomeCustody, waitsForRoom, whyDiskFull, whyNoRoom, writeFileAtomic } from '@goodvibes/sandbox';
+import { asTyped, ensurePrivateDir, finishHomeReplacement, isDiskFull, isRefused, lockHolder, realPath, stopCommand, verifyHomeCustody, waitsForRoom, whyDiskFull, whyNoRoom, writeFileAtomic } from '@goodvibes/sandbox';
 
 // ---------------------------------------------------------------------------
 // OS Filesystem Detection (Pure-Node `/proc/self/mountinfo` Inspector)
@@ -226,7 +226,11 @@ export class HomeLockUnavailableError extends Error {
 }
 
 function unavailable(dataDir: string, err: unknown, step = ''): HomeLockUnavailableError {
-  const detail = isDiskFull(err) ? whyDiskFull(err, dataDir) : `${step}${err instanceof Error ? err.message : String(err)}`;
+  const detail = isDiskFull(err)
+    ? whyDiskFull(err, dataDir)
+    : isRefused(err)
+      ? 'it may not write there. Look who owns it and what its permissions are, or choose another place with GOODVIBES_HOME.'
+      : `${step}${err instanceof Error ? err.message : String(err)}`;
   return new HomeLockUnavailableError(dataDir, detail);
 }
 

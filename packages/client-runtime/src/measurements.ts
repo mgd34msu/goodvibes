@@ -41,26 +41,33 @@ export const MEASUREMENT_WORDS = {
 /** The spans of time a file can be about, in hours. */
 export const MEASURED_TIMES = [[24, 'the last day'], [168, 'the last 7 days'], [720, 'the last 30 days']] as const;
 
+const newKeyIn = ({ key }: TypedSending): string | null | undefined => (key === null ? null : key?.trim() || undefined);
+
 /** What is typed and stored, put together. */
-export function sendingAsTyped(status: SendingStatus, { address, name, key }: TypedSending): {
+export function sendingAsTyped(status: SendingStatus, typed: TypedSending): {
   readonly endpoint: string;
-  readonly serviceName: string;
   readonly newKey: string | null | undefined;
   readonly isChanged: boolean;
 } {
-  const newKey = key === null ? null : key?.trim() || undefined;
+  const { address, name } = typed;
+  const newKey = newKeyIn(typed);
   return {
     endpoint: (address ?? status.endpoint).trim(),
-    serviceName: (name ?? status.serviceName).trim(),
     newKey,
     isChanged: address !== undefined || name !== undefined || newKey !== undefined,
   };
 }
 
-export async function saveSending(call: ProgramRpcCall, status: SendingStatus, typed: TypedSending, isOn: boolean): Promise<SendingStatus> {
-  const { endpoint, serviceName, newKey } = sendingAsTyped(status, typed);
+/** Stores what is typed and, when `isOn` is given, whether they are sent. The rest stays as it is, also when it was changed elsewhere meanwhile. */
+export async function saveSending(call: ProgramRpcCall, typed: TypedSending, isOn?: boolean): Promise<SendingStatus> {
+  const endpoint = typed.address?.trim();
+  const serviceName = typed.name?.trim();
+  const newKey = newKeyIn(typed);
   const saved = await call('observe.otlp.configure', {
-    enabled: isOn, endpoint, ...(serviceName ? { serviceName } : {}), ...(newKey === undefined ? {} : { authorization: newKey }),
+    ...(isOn === undefined ? {} : { enabled: isOn }),
+    ...(endpoint === undefined ? {} : { endpoint }),
+    ...(serviceName ? { serviceName } : {}),
+    ...(newKey === undefined ? {} : { authorization: newKey }),
   }) as { readonly status: SendingStatus };
   return saved.status;
 }

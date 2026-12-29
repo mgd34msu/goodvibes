@@ -530,7 +530,7 @@ const adoptInTrees = (f, path) => {
   const rest = t ? path.slice(treePath(t).length) : "";
   if (rest === "") return t ?? undefined;
   if (isClosedTo(t, rest)) return;
-  lookAfter(openExactly(path), { inTrees: true, inside: t, never: new Map() });
+  lookAfter(openExactly(path), { inTrees: true, inside: t, never: new Map(), isTables: rest === "/reftable" });
   return folderAt.get(path);
 };
 const treeAt = (t) => "/proc/self/fd/" + t.open;

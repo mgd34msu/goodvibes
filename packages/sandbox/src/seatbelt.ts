@@ -177,8 +177,8 @@ function worktreeRules(worktrees: readonly KnownWorktree[]): readonly string[] {
     ...others.flatMap(({ folder, isOfAnother }) => macPathVariants(folder).map(escapeSbplString).flatMap((path) => (isOfAnother
       ? [
           `(deny file-write* (subpath "${path}"))`,
-          `(allow file-write* (literal "${path}/HEAD") (literal "${path}/HEAD.lock") (literal "${path}/locked") (subpath "${path}/logs") (subpath "${path}/refs"))`,
-          `(deny file-write-unlink (literal "${path}/logs") (literal "${path}/refs"))`,
+          `(allow file-write* (literal "${path}/HEAD") (literal "${path}/HEAD.lock") (literal "${path}/locked") (subpath "${path}/logs") (subpath "${path}/refs") (subpath "${path}/reftable"))`,
+          `(deny file-write-unlink (literal "${path}/logs") (literal "${path}/refs") (literal "${path}/reftable"))`,
         ]
       : ['create', 'data'].map((what) => `(deny file-write-${what} (literal "${path}/commondir"))`)))),
     ...denyInAnySpelling(others.flatMap(({ folder, isOfAnother }) => (isOfAnother ? [] : [join(folder, 'commondir')])), 'file-write-create'),

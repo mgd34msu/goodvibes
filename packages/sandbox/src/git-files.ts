@@ -364,7 +364,8 @@ export class GitFiles {
         return [...this.same].some(([name, { copy }]) => isThere(`${join(this.there.at, name)}.lock`)
           && !(name === 'index' && holders.get(this.real) === this) && stampOf(this.copyOf(name)) !== copy);
       } catch {
-        return false; // The command has closed the folder. It is open again when `finish` comes.
+        // The command has closed the folder. Only after this, it is opened again.
+        return false;
       }
     };
     while (isWaiting() && performance.now() < until) yield A_MOMENT;

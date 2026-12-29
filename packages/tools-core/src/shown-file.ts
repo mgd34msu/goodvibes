@@ -1,6 +1,6 @@
 /** What the agent's tool for reading gives of a file, the same for one on this computer and one on another. */
 import { fileSizeText, MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
-import { isArchive, officeKindOf } from '@goodvibes/documents';
+import { isArchive, officeKindOf, REMARK_CHARS, remarkAtEnd } from '@goodvibes/documents';
 import { isLost, notesOnLostPages } from '@goodvibes/documents/pages';
 import { countPdfPages, cutPdf } from '@goodvibes/documents/pdf';
 import { mediaTypeOf, picturesWithin } from '@goodvibes/documents/pictures';
@@ -106,7 +106,7 @@ export async function showFile(input: ReadInput, file: FileToShow, signal?: Abor
     const type = mediaTypeOf(head) ?? (holdsPdf && /\.pdf$/i.test(path) ? PDF : undefined);
     if (type === undefined) {
       const text = await officeTextOf(path, file, signal);
-      const lines = text === undefined ? await file.lines() : linesOfText(text, rangeOf(input));
+      const lines = text === undefined ? await file.lines() : { ...linesOfText(text, rangeOf(input)), remark: remarkAtEnd(text.slice(-REMARK_CHARS)) };
       if (lines) return showLines(input, lines, notes);
       if (!holdsPdf) return refused(`"${path}" (${fileSizeText(sizeBytes)}) holds no text that can be read. Use commands for it.`);
     }

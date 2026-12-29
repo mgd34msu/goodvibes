@@ -19,7 +19,12 @@ export interface DocxNote {
   readonly text: string;
 }
 
-export interface ParsedDocxDocument {
+interface ParsedDocument {
+  /** Some of it isn't what it was when the file was saved, so words, numbers or rows can be missing or wrong. */
+  readonly isDamaged?: boolean | undefined;
+}
+
+export interface ParsedDocxDocument extends ParsedDocument {
   readonly kind: 'docx';
   readonly blocks: readonly DocxBlock[];
   readonly notes: readonly DocxNote[];
@@ -38,7 +43,7 @@ export interface PptxSlide {
   readonly background?: readonly string[] | undefined;
 }
 
-export interface ParsedPptxDocument {
+export interface ParsedPptxDocument extends ParsedDocument {
   readonly kind: 'pptx';
   readonly slides: readonly PptxSlide[];
 }
@@ -177,8 +182,9 @@ export function noteText({ kind, id, author, text }: DocxNote): string {
 }
 
 export async function parseDocxDocument(bytes: Uint8Array, options: ArchiveOptions = {}): Promise<ParsedDocxDocument> {
-  const file = await WordFile.open(await Archive.open(partsOf(bytes), options));
-  return { kind: 'docx', blocks: await file.allBlocks(), notes: await file.allNotes() };
+  const archive = await Archive.open(partsOf(bytes), options);
+  const file = await WordFile.open(archive);
+  return { kind: 'docx', blocks: await file.allBlocks(), notes: await file.allNotes(), isDamaged: archive.isDamaged };
 }
 
 // --- Excel -----------------------------------------------------------------------------------------
@@ -574,7 +580,7 @@ export interface ShownSheet {
 }
 
 /** An Excel file to look at. Its rows can still be coming. */
-export interface ParsedXlsxDocument {
+export interface ParsedXlsxDocument extends ParsedDocument {
   readonly kind: 'xlsx';
   readonly sheets: readonly ShownSheet[];
   readonly hasMissingResults: boolean;
@@ -591,7 +597,7 @@ export async function* readXlsx(bytes: Uint8Array, options: ArchiveOptions = {})
   const workbook = await Workbook.open(archive);
   const sheets = workbook.names().map((name) => ({ name, rows: new SheetRows(keeps), beside: [] as readonly string[] }));
   const soFar = (more: Pick<ParsedXlsxDocument, 'reading' | 'problem'>): ParsedXlsxDocument =>
-    ({ kind: 'xlsx', sheets, hasMissingResults: workbook.hasMissingResults, ...more });
+    ({ kind: 'xlsx', sheets, hasMissingResults: workbook.hasMissingResults, isDamaged: archive.isDamaged, ...more });
   try {
     for (const [reading, sheet] of sheets.entries()) {
       for await (const some of workbook.rows(reading)) {
@@ -698,5 +704,5 @@ export async function* pptxSlides(archive: Archive): AsyncGenerator<PptxSlide> {
 
 export async function parsePptxDocument(bytes: Uint8Array, options: ArchiveOptions = {}): Promise<ParsedPptxDocument> {
   const archive = await Archive.open(partsOf(bytes), options);
-  return { kind: 'pptx', slides: await allOf(pptxSlides(archive), archive) };
+  return { kind: 'pptx', slides: await allOf(pptxSlides(archive), archive), isDamaged: archive.isDamaged };
 }

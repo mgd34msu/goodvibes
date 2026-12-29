@@ -72,6 +72,8 @@ export interface SomeLines {
   /** How many the text has. Missing for a file that was read no further than to the lines asked for: then its size says how much there is. */
   readonly total?: number | undefined;
   readonly sizeBytes?: number | undefined;
+  /** What its last line says of the whole, for whoever doesn't get that far. */
+  readonly remark?: string | undefined;
 }
 
 export const fromColumn = (lines: readonly string[], column: number): string[] => lines.map((line, i) => (i === 0 ? line.slice(column - 1) : line));
@@ -117,7 +119,7 @@ export interface ReadInput {
 export const rangeOf = ({ startLine = 1, startColumn = 1, endLine = startLine + 399 }: ReadInput): LineRange => ({ start: startLine, column: startColumn, end: endLine });
 
 /** What `read` gives of a text: the lines asked for, as many as there is room for, and where the rest is. */
-export function showLines(input: ReadInput, { lines, total, sizeBytes = 0 }: SomeLines, notes: readonly string[] = []): ToolRunOutput {
+export function showLines(input: ReadInput, { lines, total, sizeBytes = 0, remark }: SomeLines, notes: readonly string[] = []): ToolRunOutput {
   if (input.pages !== undefined) {
     return { ok: false, output: '', error: `"${input.path}" is not a PDF and has no pages. Use startLine and endLine.` };
   }
@@ -148,6 +150,7 @@ export function showLines(input: ReadInput, { lines, total, sizeBytes = 0 }: Som
     const isLast = end === total || (total === undefined && nextColumn !== undefined);
     notices.push(`[Showing lines ${start}-${end} of ${total ?? `a file of ${fileSizeText(sizeBytes)}`}.${isLast ? '' :` Pass startLine=${end + 1} to read more.`}]`);
   }
+  if (remark !== undefined && end !== total) notices.push(`[Its last line says: ${remark}]`);
   notices.push(...notes.map((note) => `[${note}]`));
   return {
     ok: true,

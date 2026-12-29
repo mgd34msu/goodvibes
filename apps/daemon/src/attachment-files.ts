@@ -8,6 +8,7 @@ import { constants, mkdirSync, readFileSync, renameSync, rmSync, statSync, write
 import { copyFile, link, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileSizeText, lastChars, type AttachmentRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
+import { REMARK_CHARS, remarkAtEnd } from '@goodvibes/documents';
 import { isLost, notesOnLostPages } from '@goodvibes/documents/pages';
 import { pictureFiles, picturePage, withoutPageEnding } from '@goodvibes/documents/picture-files';
 import { picturesWithin, type PictureLimits } from '@goodvibes/documents/pictures';
@@ -18,7 +19,7 @@ import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type Driv
 import type { EventSink } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
 import { doInSteps, freeMemory, realPath, removeTree } from '@goodvibes/sandbox';
-import { ATTACHMENT_PATH, countLines, countTokens, readTextPart, type AttachedFile, type FileOfConversation } from '@goodvibes/tools-core';
+import { ATTACHMENT_PATH, bytesOfFile, countLines, countTokens, readTextPart, type AttachedFile, type FileOfConversation } from '@goodvibes/tools-core';
 import { heldFilePath, withContent, withContents } from './seen-files.ts';
 import { asFileText, CHARS_PER_TOKEN, partShown, roomForTexts, withinRoom, type FileText } from './texts-in-window.ts';
 import { workingCopy } from './working-copies.ts';
@@ -300,16 +301,29 @@ function textBlock(name: string, text: string): string {
   return `<attachment name="${name}">\n${text}\n</attachment>`;
 }
 
-/** How many lines the kept texts of Office files have. Those files stay as they are. */
-const lineCounts = new Map<string, Promise<number>>();
+interface AboutText {
+  /** How many lines it has. */
+  readonly totalLines: number;
+  /** What its last line says of the whole. */
+  readonly remark: string | undefined;
+}
 
-function linesOfKept(path: string): Promise<number> {
-  const known = lineCounts.get(path);
+/** What there is to say of the kept texts of Office files. Those files stay as they are. */
+const keptTexts = new Map<string, Promise<AboutText>>();
+
+async function lookAt(path: string): Promise<AboutText> {
+  const { size } = await stat(path);
+  const end = await bytesOfFile(path, Math.max(0, size - REMARK_CHARS), size);
+  return { totalLines: await countLines(path), remark: remarkAtEnd(end.toString()) };
+}
+
+function aboutKept(path: string): Promise<AboutText> {
+  const known = keptTexts.get(path);
   if (known) return known;
-  const count = countLines(path);
-  count.catch(() => lineCounts.delete(path));
-  lineCounts.set(path, count);
-  return count;
+  const about = lookAt(path);
+  about.catch(() => keptTexts.delete(path));
+  keptTexts.set(path, about);
+  return about;
 }
 
 const NO_TEXT = 'It holds no text that can be read.';
@@ -326,7 +340,8 @@ async function textOf(dataDir: string, sessionId: string, file: AttachmentRecord
   const place = realPath(office?.path ?? path);
   const part = await readTextPart(place, { maxChars });
   if (!part) return NO_TEXT;
-  return asFileText(part, part.total ?? (office && await linesOfKept(place)));
+  const about = office && await aboutKept(place);
+  return asFileText(part, part.total ?? about?.totalLines, about?.remark);
 }
 
 const pathForAgent = ({ id, name }: AttachmentRecord): string => `${ATTACHMENT_PATH}${id}/${name}`;
@@ -368,7 +383,8 @@ export async function withAttachedTexts<M extends MessageWithFiles>(
     if (given.isWhole) return block;
     const { shown, next } = partShown(given);
     const rows = !given.isLineCut && /\.xlsx$/i.test(file.name) ? ', one for each row' : '';
-    return `${block}\n\n${await without(file, `These are only ${shown}${rows}. \`read\` gives more of it: path "${pathForAgent(file)}", ${next}.`)}`;
+    const remark = given.remark === undefined ? '' : ` Its last line says: ${given.remark}`;
+    return `${block}\n\n${await without(file, `These are only ${shown}${rows}. \`read\` gives more of it: path "${pathForAgent(file)}", ${next}.${remark}`)}`;
   }));
 
   const media = await Promise.all(attachments.filter((file) => !isToRead(file)).map(async (file): Promise<{ readonly files?: AttachmentRecord[]; readonly note?: string }> => {
@@ -413,7 +429,7 @@ export async function readAttachment(sink: EventSink, dataDir: string, sessionId
   const forCommands = await workingCopy(dataDir, sessionId, path);
   if (textPath === undefined) return { file: realPath(path), forCommands };
   const place = realPath(textPath);
-  return { file: place, forCommands, totalLines: await linesOfKept(place) };
+  return { file: place, forCommands, ...await aboutKept(place) };
 }
 
 /** A page, or why it can't be shown. */

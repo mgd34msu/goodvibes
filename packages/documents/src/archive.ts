@@ -69,12 +69,30 @@ async function* inflated(packed: AsyncIterable<Uint8Array>): AsyncGenerator<Uint
   }
 }
 
+/** The CRC-32 of the bytes that came `before` these and of these. */
+export type Checksum = (bytes: Uint8Array, before: number) => number;
+
+const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, byte) => {
+  let sum = byte;
+  for (let bit = 0; bit < 8; bit += 1) sum = sum & 1 ? (sum >>> 1) ^ 0xedb88320 : sum >>> 1;
+  return sum;
+});
+
+const checksumOf: Checksum = (bytes, before) => {
+  let sum = ~before;
+  for (let i = 0; i < bytes.length; i += 1) sum = CRC_TABLE[(sum ^ bytes[i]!) & 0xff]! ^ (sum >>> 8);
+  return ~sum >>> 0;
+};
+
 interface Entry {
   readonly name: string;
   /** How it is packed; 0 when it isn't. */
   readonly method: number;
   readonly at: number;
   readonly packedBytes: number;
+  /** How long it was when the file was saved, and its CRC-32. 0 where the program that saved it left that out. */
+  readonly wholeBytes: number;
+  readonly checksum: number;
 }
 
 const viewOf = (bytes: Uint8Array): DataView => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -127,6 +145,8 @@ function charsIn(value: unknown): number {
 export interface ArchiveOptions {
   /** Unpacking for a thread that can be ended. Browsers can do it themselves. */
   readonly inflate?: Inflate | undefined;
+  /** A faster way to check what was unpacked than the one here, which runs anywhere. */
+  readonly checksum?: Checksum | undefined;
   /** Ends the reading. */
   readonly signal?: AbortSignal | undefined;
   /** Waited for after each piece that is unpacked, so that a page can go on meanwhile. */
@@ -138,10 +158,13 @@ export interface ArchiveOptions {
 const DEEPEST_ARCHIVE = 10;
 const MOST_ARCHIVES = 100_000;
 
-/** Where an archive stands. `all`: how many were opened in the outermost one so far, and what is kept in memory of them. */
+/**
+ * Where an archive stands. `all`: how many were opened in the outermost one so far, what is kept in memory of them, and
+ * whether something in them wasn't what it was when it was saved.
+ */
 interface ArchivePlace {
   readonly depth: number;
-  readonly all: { opened: number; kept: number };
+  readonly all: { opened: number; kept: number; isDamaged: boolean };
 }
 
 /** What is in an archive, by the names of the files. Folders are not listed. */
@@ -153,7 +176,7 @@ export class Archive {
     private readonly stands: ArchivePlace,
   ) {}
 
-  static async open(file: FileParts, options: ArchiveOptions = {}, stands: ArchivePlace = { depth: 0, all: { opened: 0, kept: 0 } }): Promise<Archive> {
+  static async open(file: FileParts, options: ArchiveOptions = {}, stands: ArchivePlace = { depth: 0, all: { opened: 0, kept: 0, isDamaged: false } }): Promise<Archive> {
     const { from, to } = await listPlace(file);
     const bytes = await file.part(from, to);
     const view = viewOf(bytes);
@@ -167,6 +190,7 @@ export class Archive {
       const next = extraEnd + view.getUint16(at + 32, true);
       if (next > bytes.length) throw new DamagedDocument('The file is damaged: the list of its parts ends too early.');
       const name = decoder.decode(bytes.subarray(at + LISTED_BYTES, nameEnd));
+      const checksum = view.getUint32(at + 16, true);
       let [packedBytes, wholeBytes, place] = [view.getUint32(at + 20, true), view.getUint32(at + 24, true), view.getUint32(at + 42, true)];
       for (let field = nameEnd; field + 4 <= extraEnd; field += 4 + view.getUint16(field + 2, true)) {
         if (view.getUint16(field, true) !== LARGE_FIELD) continue;
@@ -182,7 +206,7 @@ export class Archive {
       const key = keyOf(name);
       // No Office file refers to anything by such a name.
       if (key === '' || key.endsWith('/') || key.split('/').includes('..')) continue;
-      entries.set(key, { name, method, at: place, packedBytes });
+      entries.set(key, { name, method, at: place, packedBytes, wholeBytes, checksum });
     }
     return new Archive(file, entries, options, stands);
   }
@@ -193,6 +217,11 @@ export class Archive {
     all.opened += 1;
     if (depth >= DEEPEST_ARCHIVE || all.opened > MOST_ARCHIVES) throw new DamagedDocument('Too many documents stand in each other to be real.');
     return Archive.open(partsOf(bytes), this.options, { depth: depth + 1, all });
+  }
+
+  /** Whether something that was read to its end isn't what it was when the file was saved. What it says is given all the same. */
+  get isDamaged(): boolean {
+    return this.stands.all.isDamaged;
   }
 
   /** Throws once the reading is to end. */
@@ -254,13 +283,18 @@ export class Archive {
     const entry = this.entries.get(keyOf(name));
     if (!entry) return;
     if (entry.method !== 0 && entry.method !== DEFLATED) throw new DamagedDocument(`"${entry.name}" in the file is packed in a way that is not read here.`);
-    const { inflate = inflated, signal } = this.options;
+    const { inflate = inflated, checksum = checksumOf, signal } = this.options;
     const packed = this.packed(entry);
+    let [length, sum] = [0, 0];
     try {
       for await (const piece of entry.method === DEFLATED ? inflate(packed) : packed) {
+        length += piece.length;
+        sum = checksum(piece, sum);
         await this.rest();
         yield piece;
       }
+      const isAsSaved = (said: number, is: number): boolean => said === 0 || said === is;
+      if (!isAsSaved(entry.wholeBytes, length) || !isAsSaved(entry.checksum, sum)) this.stands.all.isDamaged = true;
     } catch (err) {
       throw err instanceof DamagedDocument || signal?.aborted ? err : new DamagedDocument(`The file is damaged: "${entry.name}" can't be unpacked.`);
     }
@@ -333,6 +367,11 @@ export async function* elementsOf(pieces: AsyncIterable<string>, name: string, w
   let without = 0;
   for await (const piece of pieces) {
     without += piece.length;
+    // Only at the end of a file can be told whether it is what it was when it was saved.
+    if (isDone) {
+      if (without > LONGEST_PART) return;
+      continue;
+    }
     if (awaited !== '') {
       since.push(piece);
       length += piece.length;
@@ -392,8 +431,8 @@ export async function* elementsOf(pieces: AsyncIterable<string>, name: string, w
       yield found;
     } else if (without > LONGEST_PART) {
       if (!isOver) throw holdsNothing();
-      isDone = true;
+      return;
     }
-    if (isDone) return;
+    if (isDone) rest = '';
   }
 }

@@ -149,18 +149,20 @@ export interface LargeFilePlace {
   readonly file: string;
   /** How many lines it has, when that is known without reading all of it. */
   readonly totalLines?: number | undefined;
+  /** What its last line says of the whole. */
+  readonly remark?: string | undefined;
   /** Where a command finds it, when that is not the path the agent gave. */
   readonly forCommands?: string | undefined;
 }
 
 /** A file of any size on this computer. */
-export const largeFile = ({ file, totalLines, forCommands }: LargeFilePlace, { start, column, end }: LineRange, signal?: AbortSignal): FileToShow => ({
+export const largeFile = ({ file, totalLines, remark, forCommands }: LargeFilePlace, { start, column, end }: LineRange, signal?: AbortSignal): FileToShow => ({
   ...beginningOfFile(file),
   fitsWhole: false,
   whole: () => wholeOf(file),
   lines: async () => {
     const part = await readTextPart(file, { first: start, column, last: end, maxChars: MAX_READ_OUTPUT_CHARS }, signal);
-    return part && { ...part, total: part.total ?? totalLines };
+    return part && { ...part, total: part.total ?? totalLines, remark };
   },
   forCommands,
 });

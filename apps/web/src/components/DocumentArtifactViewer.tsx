@@ -211,6 +211,11 @@ function OfficeDocument({ id, kind, dataBase64OrUri, file, stored, preParsed }: 
           {whyNotDone(`This ${kind.toUpperCase()} can't be shown here`, error)}
         </div>
       )}
+      {!loading && !error && parsed?.isDamaged && (
+        <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
+          This file is damaged. Some of its words, numbers or rows can be missing or wrong here.
+        </div>
+      )}
 
       {!loading && !error && parsed?.kind === 'docx' && (
         <div

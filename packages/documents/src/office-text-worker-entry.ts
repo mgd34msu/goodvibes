@@ -1,6 +1,6 @@
 /** Reads one Office file in a thread of its own, which can be ended when nobody waits for its text any more. */
 import { closeSync, fstatSync, openSync, readSync, writeSync } from 'node:fs';
-import { createInflateRaw } from 'node:zlib';
+import { crc32, createInflateRaw } from 'node:zlib';
 import { inBackground } from '@goodvibes/sandbox/in-thread';
 import { DamagedDocument, partsOf, type FileParts } from './archive.ts';
 import { officeTextPieces } from './office-text.ts';
@@ -73,7 +73,7 @@ async function read({ file, kind, textPath }: OfficeTextRequest): Promise<void> 
   const to = textPath === undefined ? { put: (text: string) => self.postMessage({ text }), close: () => {} } : openText(textPath);
   try {
     let text = '';
-    for await (const piece of officeTextPieces(kind, from, { inflate, keeps: (keeps) => self.postMessage({ isReading: true, keeps }) })) {
+    for await (const piece of officeTextPieces(kind, from, { inflate, checksum: crc32, keeps: (keeps) => self.postMessage({ isReading: true, keeps }) })) {
       text += piece;
       if (text.length < PIECE_CHARS) continue;
       to.put(text);

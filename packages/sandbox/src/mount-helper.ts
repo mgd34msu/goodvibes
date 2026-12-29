@@ -173,8 +173,8 @@ close $told;
 if ($stays) { syscall($n{close}, $_) for 3, 4 }
 rights(1 << 18 | 1 << 19 | 1 << 21);
 syscall($n{prctl}, 4, 0, 0, 0, 0);
-# %led, %ways, %gone, %found, $went, $has_moved, @late: see "moved-folders.ts".
-our ($listener, $changes, $must_look, $waits, @makers, %led, %ways, %gone, %found, $went, $has_moved, @late) = (-1, -1, 0);
+# %led, %ways, %gone, %found, $went, $has_moved, @to_set_back, @late: see "moved-folders.ts".
+our ($listener, $changes, $must_look, $waits, @makers, %led, %ways, %gone, %found, $went, $has_moved, @to_set_back, @late) = (-1, -1, 0);
 # Read here, because this process has nothing else to do while the other one makes the mounts.
 if ($watching || $is_early) { eval "$watcher; 1" or failed($@) }
 if ($is_early) {
@@ -196,14 +196,16 @@ while (1) {
   lead_late() if @late || $has_moved;
   my $poll = @makers ? join '', $first, map { pack 'l s s', $_->{open}, 1, 0 } @makers : $first;
   # Where the kernel can't tell about changes, it is looked for them twice a second. A new one each time: what is left of it is written into it.
-  my $until = @pending || $went ? pack 'q2', 0, 50_000_000 : $must_look ? pack 'q2', 0, 500_000_000 : 0;
+  my $until = @to_set_back ? pack 'q2', 0, 200_000 : @pending || $went ? pack 'q2', 0, 50_000_000 : $must_look ? pack 'q2', 0, 500_000_000 : 0;
   my $count = syscall($n{ppoll}, $poll, 3 + @makers, $until, 0, 0);
   next if $count < 0;
-  if (!$count) { look() if $must_look; settle_trees() if @pending }
+  my $is_quiet = !$count && !@to_set_back;
+  set_back() if @to_set_back;
+  if ($is_quiet) { look() if $must_look; settle_trees() if @pending }
   # Not at once: it costs more than such a call itself, and some programs make thousands of them.
   if ($went) {
     $settle_at ||= clock() + 50_000_000;
-    if (!$count || clock() > $settle_at) { settle_places(); $settle_at = 0 }
+    if ($is_quiet || clock() > $settle_at) { settle_places(); $settle_at = 0 }
   }
   my(undef, undef, $has_ended, undef, undef, $asks, undef, undef, $changed) = unpack 'l s s l s s l s s', $poll;
   if (@makers) {
@@ -4462,13 +4464,16 @@ for (;;) {
   if (late.length || hasMoved) leadLate();
   // Nothing tells that a program has stopped, see "leadOn": the signal for that only comes when one ends. And where nothing tells about
   // changes, or that a process has ended, it is looked for them twice a second.
-  const count = call("ppoll", poll, 5, led.size ? within(200_000n) : pending.size || went ? within(50_000_000n) : mustLook || ends < 0 ? within(500_000_000n) : 0, 0, 0);
-  if (count === 0 && mustLook) look();
-  if (count === 0 && pending.size && !led.size) settleTrees();
+  const isLeading = led.size || toSetBack.length;
+  const count = call("ppoll", poll, 5, isLeading ? within(200_000n) : pending.size || went ? within(50_000_000n) : mustLook || ends < 0 ? within(500_000_000n) : 0, 0, 0);
+  const isQuiet = count === 0 && !isLeading;
+  if (toSetBack.length) setBack();
+  if (isQuiet && mustLook) look();
+  if (isQuiet && pending.size) settleTrees();
   // Not at once: it costs more than such a call itself, and some programs make thousands of them.
   if (went) {
     settleAt ||= performance.now() + 50;
-    if ((count === 0 && !led.size) || performance.now() > settleAt) { settlePlaces(); settleAt = 0; }
+    if (isQuiet || performance.now() > settleAt) { settlePlaces(); settleAt = 0; }
   }
   // Read first, so that one that ends from now on is told of again.
   if (count > 0 && poll.readInt16LE(30)) call("read", ends, signals, 128);

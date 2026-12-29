@@ -57,7 +57,7 @@ function MonthGrid({ first, events }: { readonly first: Date; readonly events: r
 }
 
 export function CalendarEvents({
-  client, isConnected, own, changes, news, accounts, onCalendars, onModuleOff, ownerEmail, ownerReading, onLoadOwner, onNotify,
+  client, isConnected, own, changes, news, accounts, onCalendars, onNews, onModuleOff, ownerEmail, ownerReading, onLoadOwner, onNotify,
 }: {
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
@@ -69,6 +69,8 @@ export function CalendarEvents({
   readonly accounts: ReadonlyArray<{ readonly id: string; readonly emailOrUser: string }>;
   /** The connected calendars and feeds are others after a change. */
   readonly onCalendars: (calendars: Calendars) => void;
+  /** There are newer ones than those it was given last. */
+  readonly onNews: () => void;
   /** The calendar is switched off, which the page around says in the place of all this. */
   readonly onModuleOff: (err: unknown) => void;
   readonly ownerEmail: string;
@@ -149,8 +151,19 @@ export function CalendarEvents({
       show(here, { isChanged: true });
       note(asked);
     });
-    // The service tells of the change before it answers.
-    return { call: <T,>(...args: Parameters<Asker['call']>) => own.change(() => at.call<T>(...args), () => ({ calendar: 0 })) };
+    return {
+      call: async <T,>(...args: Parameters<Asker['call']>) => {
+        const before = own.told('calendar');
+        // The service tells of the change before it answers.
+        const answer = await own.change(() => at.call<T>(...args), () => ({ calendar: 0 }));
+        // What it told after that, such as the end of the first sync, can be missing in the answer.
+        if (own.told('calendar') > before + 1 && shownClient.current === from) {
+          onNews();
+          void load({ isChanged: true });
+        }
+        return answer;
+      },
+    };
   };
 
   const { events, isPartial, notRead } = seen[asked] ?? NOTHING_SEEN;

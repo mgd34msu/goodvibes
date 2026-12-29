@@ -269,7 +269,9 @@ async function readFile(dataDir: string, file: SentFile, number: number, stop: A
     const mimeType = loose.mediaType ?? said ?? 'application/octet-stream';
     if (file.kind === 'picture' && loose.mediaType === undefined && mimeType !== 'image/svg+xml') {
       await rm(loose.path, { force: true });
-      throw new Error(said ? `It is no picture that GoodVibes knows, but "${said}".` : 'It is no picture that GoodVibes knows.');
+      throw new Error(said?.startsWith('image/') ? `Its content is no "${said}" and no other picture that GoodVibes knows.`
+        : said ? `It is no picture that GoodVibes knows, but "${said}".`
+        : 'It is no picture that GoodVibes knows.');
     }
     const name = file.name ?? (isAtAddress ? nameAt(file.source) : undefined) ?? `${file.kind}-${number}.${endingOf(mimeType)}`;
     return { ...loose, name: plainName(name), mimeType };

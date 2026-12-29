@@ -384,6 +384,7 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
     let releaseProbeList!: () => void;
     let probeListEntered!: () => void;
     let probeListStarted = false;
+    let endCall: (() => void) | undefined;
     let blockNextToolsList = false;
     const probeListPromise = new Promise<void>((resolve) => {
       probeListEntered = resolve;
@@ -442,8 +443,7 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
             });
           }
           if (body.method === 'tools/call') {
-            // Stream an SSE response containing an elicitation/create request and wait for client response?
-            // Actually McpHttpClient handles SSE elicitation requests on the POST response stream!
+            // The question comes in the stream of the call, and the call ends once it is answered.
             const enc = new TextEncoder();
             const stream = new ReadableStream<Uint8Array>({
               start(controller) {
@@ -465,8 +465,10 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
                   id: body.id,
                   result: { content: [{ type: 'text', text: 'done' }] },
                 });
-                controller.enqueue(enc.encode(`event: message\ndata: ${toolRes}\n\n`));
-                controller.close();
+                endCall = () => {
+                  controller.enqueue(enc.encode(`event: message\ndata: ${toolRes}\n\n`));
+                  controller.close();
+                };
               },
             });
             return new Response(stream, {
@@ -475,6 +477,7 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
             });
           }
           if (!body.method && body.id === 'elicit-1') {
+            endCall?.();
             return new Response(null, { status: 202 });
           }
           return Response.json({ jsonrpc: '2.0', id: body.id ?? null, result: {} });

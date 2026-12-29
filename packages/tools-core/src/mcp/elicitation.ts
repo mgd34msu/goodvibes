@@ -20,7 +20,8 @@ export interface ElicitationResponse {
   readonly wasHandedBackToAgent?: boolean | undefined;
 }
 
-export type ElicitationHandler = (req: ElicitationRequest) => Promise<ElicitationResponse>;
+/** `takenBack`: ends when the server no longer waits for the answer. */
+export type ElicitationHandler = (req: ElicitationRequest, takenBack?: AbortSignal) => Promise<ElicitationResponse>;
 
 const ALLOWED_ROOT_KEYS = new Set(['type', 'properties', 'required', 'additionalProperties', 'title', 'description', '$schema']);
 const ALLOWED_FIELD_KEYS = new Set([

@@ -1525,8 +1525,10 @@ export function buildScreenFrame(
   }
 
   const pluginWidgetRowsCount = Math.min(MAX_PLUGIN_TEXTS_BELOW, state.pluginWidgets?.length ?? 0);
-  const reservedNonFleetFooterPre = approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + (state.secretPrompt ? 1 : 0) + (state.troubles?.length ?? 0) + (state.waiting ? 1 : 0) + pluginWidgetRowsCount;
-  const footerPreRows: string[] = [];
+  // Between the output and what is running stands an empty row. A low window keeps it for the output.
+  const emptyRows = (hasLiveThrobber || state.waiting) && useComposerPadRows ? 1 : 0;
+  const reservedNonFleetFooterPre = emptyRows + approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + (state.secretPrompt ? 1 : 0) + (state.troubles?.length ?? 0) + (state.waiting ? 1 : 0) + pluginWidgetRowsCount;
+  const footerPreRows: string[] = emptyRows > 0 ? [' '.repeat(cols)] : [];
   /** Rows of them that open something when they are clicked. */
   const openingRows: Array<{ readonly id: string; readonly offset: number }> = [];
 

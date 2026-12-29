@@ -653,9 +653,16 @@ export function registerProviderRpcs(
     const keys = [`mcp.${id}.headers`, `mcp.${id}.env`, mcpOAuthSecretKey(id)];
     const hadKeys = keys.some((key) => secrets.has(key));
     let wasSaved = false;
-    await saveWithKeys(sink.db, secrets, Object.fromEntries(keys.map((key) => [key, null])), () => {
-      wasSaved = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(id).changes > 0;
-    });
+    try {
+      await saveWithKeys(sink.db, secrets, Object.fromEntries(keys.map((key) => [key, null])), () => {
+        wasSaved = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(id).changes > 0;
+      });
+    } catch (err) {
+      // It is still saved, so it goes on, with a new connection: nothing knows the one from before any more.
+      if (entry) await daemon.stopMcpClient(entry.client);
+      void daemon.reconnectMcpServer(id).catch(() => {});
+      throw err;
+    }
     daemon.mcpServersChanged();
     if (entry) {
       const { transport, command, url } = entry.client.config;
@@ -1492,7 +1499,7 @@ export function registerProviderRpcs(
         ...(isRestrictedDevice ? { env: {} } : {}),
       });
       const secretValues = secrets.withoutServers(daemon.secretValuesProvider());
-      const sanitizeDiscoveredUrl =(rawUrl: string): string => {
+      const sanitizeDiscoveredUrl = (rawUrl: string): string => {
         try {
           const parsed = new URL(rawUrl);
           return redactLocalText(`${parsed.origin}${parsed.pathname}`, secretValues);

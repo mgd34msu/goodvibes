@@ -238,6 +238,7 @@ import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
 import { noteVersionOfData } from './version-of-data.ts';
 import { readPlan } from './whole-checkout.ts';
+import { whyNoFolder, whyNotStarted } from './why-not-started.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
 import { SessionWaits } from './session-waits.ts';
 import { WorkflowCalls } from './workflow-calls.ts';
@@ -311,7 +312,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
   if (custodyRefusal) {
     throw new Error(custodyRefusal);
   }
-  ensurePrivateDir(dataDir);
+  try {
+    ensurePrivateDir(dataDir);
+  } catch (err) {
+    throw whyNoFolder(err, dataDir);
+  }
   const postCreateCustodyRefusal = verifyHomeCustody(dataDir);
   if (postCreateCustodyRefusal) {
     throw new Error(postCreateCustodyRefusal);
@@ -2353,7 +2358,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     });
     if (startupErr instanceof BootRollbackTriggeredError) await leaveEntryToVersionBefore();
     if (goesBack !== undefined) throw new BootRollbackTriggeredError(goesBack);
-    throw startupErr;
+    throw await whyNotStarted(startupErr, { host, port: requestedPort, dbPath });
   }
 }
 

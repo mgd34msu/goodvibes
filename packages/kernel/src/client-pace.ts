@@ -41,6 +41,8 @@ interface FrameUnderWay {
   /** The charges of all frames up to this one. */
   readonly total: number;
   readonly bytes: number;
+  /** By how much it counts for more than it is. */
+  readonly extra: number;
   readonly sentAtMs: number;
 }
 
@@ -49,8 +51,10 @@ interface ReportsTogether {
   readonly atMs: number;
   /** How long the client took for it. */
   ms: number;
+  /** Of the frames that it has read to their end. */
   bytes: number;
-  charge: number;
+  /** With what it has read of others. */
+  readBytes: number;
   hadToWait: boolean;
   readonly piece: number;
   readonly maxUnread: number;
@@ -59,6 +63,8 @@ interface ReportsTogether {
 export class ClientPace {
   private sentTotal = 0;
   private readTotal = 0;
+  /** Of all frames under way. */
+  private extra = 0;
   private readonly underWay: FrameUnderWay[] = [];
   private lastReportAtMs = 0;
   private piece = FIRST_PIECE_BYTES;
@@ -90,7 +96,10 @@ export class ClientPace {
   /** @param charge as how much the frame counts for the client; `isTimed` when the client will tell of it */
   sent(bytes: number, charge = bytes, isTimed = true): void {
     this.sentTotal += charge;
-    if (isTimed) this.underWay.push({ total: this.sentTotal, bytes, sentAtMs: performance.now() });
+    if (!isTimed) return;
+    const extra = charge - bytes;
+    this.extra += extra;
+    this.underWay.push({ total: this.sentTotal, bytes, extra, sentAtMs: performance.now() });
   }
 
   /** For how long the client has read nothing of what is on its way. Undefined when nothing is. */
@@ -99,9 +108,14 @@ export class ClientPace {
     return first && performance.now() - Math.max(this.lastReportAtMs, first.sentAtMs);
   }
 
-  /** Whether the client has to read first. */
-  isFull(most = Infinity): boolean {
-    const isFull = this.sentTotal - this.readTotal >= Math.min(this.maxUnread, most);
+  /**
+   * Whether the client has to read first. What the line carries goes by the size of the frames and not by their charge: otherwise
+   * two small answers would fill it, and the next ones would wait for a report each time.
+   * @param mostCharge what all frames under way may count for together
+   */
+  isFull(mostCharge = Infinity): boolean {
+    const unread = this.sentTotal - this.readTotal;
+    const isFull = unread - this.extra >= this.maxUnread || unread >= mostCharge;
     if (isFull) this.hadToWait = true;
     return isFull;
   }
@@ -110,14 +124,18 @@ export class ClientPace {
     if (total <= this.readTotal || total > this.sentTotal) return;
     const now = performance.now();
     if (!this.reports || now - this.reports.atMs > TOGETHER_MS) {
-      this.reports = { atMs: now, ms: 0, bytes: 0, charge: 0, hadToWait: false, piece: this.piece, maxUnread: this.maxUnread };
+      this.reports = { atMs: now, ms: 0, bytes: 0, readBytes: 0, hadToWait: false, piece: this.piece, maxUnread: this.maxUnread };
     }
     const { reports } = this;
     reports.ms += now - Math.max(this.lastReportAtMs, this.underWay[0]?.sentAtMs ?? now);
-    let count = 0;
-    for (; count < this.underWay.length && this.underWay[count]!.total <= total; count += 1) reports.bytes += this.underWay[count]!.bytes;
+    let [count, extra] = [0, 0];
+    for (; count < this.underWay.length && this.underWay[count]!.total <= total; count += 1) {
+      reports.bytes += this.underWay[count]!.bytes;
+      extra += this.underWay[count]!.extra;
+    }
     this.underWay.splice(0, count);
-    reports.charge += total - this.readTotal;
+    this.extra -= extra;
+    reports.readBytes += total - this.readTotal - extra;
     reports.hadToWait ||= this.hadToWait;
     const seconds = Math.max(1, reports.ms) / 1000;
     const adjusted = (known: number, amount: number, forSeconds: number, least: number, most: number): number => {
@@ -126,8 +144,7 @@ export class ClientPace {
       return reports.hadToWait ? Math.max(Math.min((amount / seconds) * forSeconds, known), least) : known;
     };
     this.piece = adjusted(reports.piece, reports.bytes, PIECE_SECONDS, LEAST_PIECE_BYTES, reports.piece * MOST_GROWTH);
-    // Small frames can count for more than they are, which says nothing about how fast the line is: so it doesn't grow by that
-    this.maxUnread = adjusted(reports.maxUnread, reports.charge, UNREAD_SECONDS, this.limits.least, this.limits.most);
+    this.maxUnread = adjusted(reports.maxUnread, reports.readBytes, UNREAD_SECONDS, this.limits.least, this.limits.most);
     this.readTotal = total;
     this.lastReportAtMs = now;
     this.hadToWait = false;

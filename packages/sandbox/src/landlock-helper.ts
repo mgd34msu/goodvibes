@@ -1524,7 +1524,9 @@ sub make_node {
   $mode &= 07777 & ~umask_of();
   my $error = $letter eq 'p' ? take($letter, $mode, $f, $name, $dir) : undef;
   return $error if defined $error;
+  my $was = umask 0;
   $error = syscall($n{mknodat}, -100, $path, $kind | $mode, 0) == 0 ? 0 : $! + 0;
+  umask $was;
   claim($f, $name, id_of($path)) if !$error && $f->{own};
   return $error;
 }

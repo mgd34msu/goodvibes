@@ -592,6 +592,7 @@ export interface DelegateToolRequest {
   readonly model?: string | undefined;
   readonly targetNodeId?: string | undefined;
   readonly placement?: DelegateToolPlacement | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface DelegateToolResponse {
@@ -1622,6 +1623,7 @@ export function createBuiltinCoreTools(options?: {
         ...(input.model ? { model: input.model } : {}),
         ...(input.targetNodeId ? { targetNodeId: input.targetNodeId } : {}),
         ...(placement ? { placement } : {}),
+        signal: ctx.signal,
       });
       return { ok: true, output: agentBegun(res), summary: res.summary };
     },

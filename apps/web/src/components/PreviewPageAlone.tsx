@@ -34,6 +34,9 @@ export function PreviewPageAlone({ client, base, url, title, viewportMode }: {
 
 type Shown = { readonly html: string } | { readonly text: string } | { readonly trouble: string } | 'left';
 
+/** As many as a browser follows. */
+const MOST_REDIRECTS = 20;
+
 /** The browser can't go there, so the app gets the page, and shows it as it does those of plugins. */
 function PageOverRelay({ client, path, title, viewportMode }: {
   readonly client: GoodVibesClient;
@@ -50,7 +53,16 @@ function PageOverRelay({ client, path, title, viewportMode }: {
       const tunnel = client.getRelayTunnel();
       if (!tunnel?.isConnected) return { trouble: 'The connection over the relay is not there.' };
       const token = resolveClientAuthToken(client);
-      const answer = await fromService(tunnel.fetch(path, { headers: token ? { authorization: `Bearer ${token}` } : {}, signal }), signal);
+      const get = (at: string): Promise<Response> => fromService(tunnel.fetch(at, { headers: token ? { authorization: `Bearer ${token}` } : {}, signal }), signal);
+      let at = path;
+      let answer = await get(at);
+      for (let count = 0, next = answer.headers.get('location'); next !== null; next = answer.headers.get('location')) {
+        count += 1;
+        if (count > MOST_REDIRECTS) return { trouble: 'The page leads on from one address to the next without an end.' };
+        const { pathname, search } = new URL(next, `http://localhost${at}`);
+        at = pathname + search;
+        answer = await get(at);
+      }
       const said = await fromService(answer.text(), signal);
       const trouble = answer.ok ? undefined : saidByService(said);
       if (trouble !== undefined) return { trouble };

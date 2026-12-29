@@ -1,6 +1,7 @@
 import { PLUGIN_PANEL_HTML_SANDBOX_CSP } from '@goodvibes/client-runtime/sandbox-html';
 import { PIPES_NAME_PREFIX } from '@goodvibes/contracts/pipes';
 import { pageMadeSafe } from '@goodvibes/documents/safe-pages';
+import { requestHeld } from '@goodvibes/sandbox';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
 import {
   authorizePrincipalRpc,
@@ -36,6 +37,7 @@ export interface PreviewRouteHandlers {
     httpCtx: HttpRequestContext,
     helpers: HttpRequestHelpers,
   ) => Promise<Response | undefined>;
+  readonly handlePreviewPage: (req: Request, httpCtx: HttpRequestContext, helpers: HttpRequestHelpers) => Promise<Response>;
   readonly handlePreviewPipes: (req: Request, httpCtx: HttpRequestContext, helpers: HttpRequestHelpers) => Promise<Response | undefined>;
   readonly handlePluginPanelHtml: (
     req: Request,
@@ -235,6 +237,72 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
     return finishPreviewUpgrade(syncAuthRes);
   };
 
+  /**
+   * It comes from the address of GoodVibes itself, so its answer keeps it apart from there wherever it is opened: it has no
+   * origin and brings no cookies.
+   */
+  const handlePreviewPage: PreviewRouteHandlers['handlePreviewPage'] = async (req, httpCtx, { url, withCors, isAllowedForRequest, classifyRequestTransport }) => {
+    const apart = (answer: Response): Response => {
+      const out = withCors(answer);
+      out.headers.set('content-security-policy', 'sandbox allow-scripts allow-forms');
+      out.headers.set('x-content-type-options', 'nosniff');
+      out.headers.set('x-frame-options', 'SAMEORIGIN');
+      out.headers.set('referrer-policy', 'no-referrer');
+      return out;
+    };
+    const authRes = await auth.resolveRequestAuthAsync(req);
+    if (!authRes) return apart(new Response('Unauthorized', { status: 401 }));
+    // A browser shows it as it is.
+    const refuse = (status: number, code: string, message: string): Response => apart(
+      req.headers.get('accept')?.includes('text/html') ? new Response(message, { status }) : Response.json({ ok: false, code, message }, { status }),
+    );
+    if (!isAllowedForRequest(authRes.viaCookie, true)) return refuse(403, 'FORBIDDEN_ORIGIN', NOT_ITS_ADDRESS);
+    const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
+    if (badRelayCode) return apart(badRelayCode);
+    const validation = validatePreviewTunnelRequest({
+      principal: authRes.principal,
+      rawPort: url.searchParams.get('port'),
+      rawHost: url.searchParams.get('host'),
+      servedPort: httpCtx.boundPort,
+      managedPolicy,
+      isRelayed: isRelayedHttpRequest(req.headers, classifyRequestTransport(authRes)),
+    });
+    if (!validation.ok) return refuse(validation.status, validation.code, validation.message);
+    const { host, port } = validation.target;
+    const path = url.searchParams.get('path')?.trim() || '/';
+    if (!/^\/(?!\/)[^\r\n\0]*$/.test(path)) return refuse(400, 'INVALID_PREVIEW_PATH', 'The path of the page has to start with one "/".');
+    // A dev server at `localhost` can listen at either.
+    const places = host === '::1' ? ['[::1]'] : [host, '[::1]'];
+    for (const [nth, place] of places.entries()) {
+      const asked = new URL(`http://${place}:${port}${path}`);
+      try {
+        // A dev server that builds first may be silent for minutes. The connection breaks when it ends, and the signal
+        // when the page is closed.
+        const { status, headers, body } = await requestHeld(asked, { headers: { accept: req.headers.get('accept') ?? '*/*' }, signal: req.signal });
+        const out = new Headers();
+        for (const name of ['content-type', 'cache-control', 'etag', 'last-modified', 'content-language']) {
+          const value = headers.get(name);
+          if (value !== null) out.set(name, value);
+        }
+        // Only on to another page of the same dev server, never away from it. A path of a proxy in front stays.
+        const location = headers.get('location');
+        const next = location !== null && URL.canParse(location, asked) ? new URL(location, asked) : undefined;
+        if (next?.protocol === 'http:' && Number(next.port || 80) === port && ['localhost', '127.0.0.1', '[::1]'].includes(next.hostname)) {
+          out.set('location', `?${new URLSearchParams({ port: String(port), host, path: next.pathname + next.search }).toString()}`);
+        }
+        return apart(new Response(body, { status, headers: out }));
+      } catch (err) {
+        if (req.signal.aborted) return apart(new Response('Client Closed Request', { status: 499 }));
+        const isNobodyThere = err instanceof Error && 'code' in err && err.code === 'ECONNREFUSED';
+        if (isNobodyThere && nth < places.length - 1) continue;
+        return refuse(502, 'PREVIEW_UPSTREAM_ERROR', isNobodyThere
+          ? `Nothing answers at port ${port}. Is the dev server running?`
+          : `No page came from the dev server. ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return refuse(502, 'PREVIEW_UPSTREAM_ERROR', 'No page came from the dev server.');
+  };
+
   const handlePreviewPipes: PreviewRouteHandlers['handlePreviewPipes'] = async (req, httpCtx, { url, withCors, isAllowedForRequest, classifyRequestTransport }) => {
     if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
       const name = req.headers.get('sec-websocket-protocol')?.split(',').map((one) => one.trim()).find((one) => one.startsWith(PIPES_NAME_PREFIX));
@@ -401,6 +469,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
 
   return {
     handlePreviewTunnelUpgrade,
+    handlePreviewPage,
     handlePreviewPipes,
     handlePluginPanelHtml,
   };

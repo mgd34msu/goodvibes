@@ -12,6 +12,11 @@ const NEAR_END_PX = 80;
 /** What a click opens is there this soon. */
 const CLICK_OPENS_MS = 500;
 
+/** `isHeld` while a part is being drawn: what that moves is in `top` already, or still to come. */
+const seenNow = (box: HTMLElement) => ({
+  top: box.scrollTop, height: box.scrollHeight, view: box.clientHeight, isHeld: box.dataset['holding'] !== undefined,
+});
+
 type Rows = Readonly<Record<string, HTMLElement | null>>;
 
 interface MessageWindow {
@@ -121,7 +126,7 @@ export function useChatScroll(params: {
   /** The last click in the content, and how high the content was then. What the click opens is not scrolled away. */
   const clickedRef = useRef<{ readonly height: number; readonly at: number; readonly hasOpened: boolean } | null>(null);
   /** Where the chat has last seen or put the box. */
-  const seenRef = useRef({ top: 0, height: 0, view: 0 });
+  const seenRef = useRef({ top: 0, height: 0, view: 0, isHeld: false });
   const seenWidthRef = useRef(0);
   const heightsRef = useRef<Map<string, number>>(new Map());
   const gapRef = useRef(0);
@@ -167,7 +172,7 @@ export function useChatScroll(params: {
     if (!box) return;
     const moved = box.scrollTop - seenRef.current.top;
     const below = box.scrollHeight - box.scrollTop - box.clientHeight;
-    seenRef.current = { top: box.scrollTop, height: box.scrollHeight, view: box.clientHeight };
+    seenRef.current = seenNow(box);
     if (Math.abs(moved) < 1) return;
     const { messages, drawn } = shownRef.current;
     const wasAtEnd = standsRef.current === 'end';
@@ -218,7 +223,7 @@ export function useChatScroll(params: {
     // On the way to a row that is not drawn yet the box still stands where it was.
     if (standsRef.current === 'away' && !wantedRef.current && box.scrollHeight - box.scrollTop - box.clientHeight < NEAR_END_PX) standsRef.current = 'near';
     leaveToBrowser(box, standsRef.current !== 'end');
-    seenRef.current = { top: box.scrollTop, height: box.scrollHeight, view: box.clientHeight };
+    seenRef.current = seenNow(box);
   }, [look, rowsRef]);
   const settleRef = useRef(settle);
   settleRef.current = settle;
@@ -269,7 +274,8 @@ export function useChatScroll(params: {
     watch.observe(content);
     // A part above was drawn: nobody has scrolled.
     const onHeld = (event: Event): void => {
-      if (event instanceof CustomEvent) seenRef.current = { ...seenRef.current, top: seenRef.current.top + Number(event.detail) };
+      const { top, isHeld } = seenRef.current;
+      if (event instanceof CustomEvent) seenRef.current = { ...seenRef.current, top: isHeld ? box.scrollTop : top + Number(event.detail), isHeld: false };
     };
     box.addEventListener(HELD, onHeld);
     return () => {

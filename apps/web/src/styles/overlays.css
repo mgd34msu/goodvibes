@@ -335,7 +335,7 @@
   flex-direction: column;
   padding: 0;
   gap: 0;
-  overflow: hidden;
+  overflow: hidden auto;
 }
 
 .gv-model-picker-steps {
@@ -382,10 +382,7 @@
 }
 
 @media (max-height: 620px) {
-  .gv-model-picker-modal {
-    max-height: 94dvh;
-    overflow-y: auto;
-  }
+  .gv-model-picker-modal { max-height: 94dvh; }
 
   .gv-model-picker-steps {
     /* A few models below the field to search them; the rest of the window scrolls. */
@@ -393,9 +390,13 @@
     max-height: none;
   }
 
-  .gv-model-picker-modal > .gv-model-col { min-height: 200px; }
-  .gv-model-picker-modal > .gv-model-col:has(> .gv-banner-warn) { min-height: 320px; }
 }
+
+/* The models of an outside program stand in the dialog itself, so that a few stay in sight however much is said above them */
+.gv-model-picker-modal > .gv-model-col { display: contents; }
+.gv-model-picker-modal > .gv-model-col > * { flex: none; margin: 10px 10px 0; }
+.gv-model-picker-modal > .gv-model-col > .gv-model-list { flex-shrink: 1; margin-top: 6px; }
+.gv-model-picker-modal > .gv-model-col > form { margin: 0 10px 10px; }
 
 /* What a plugin wrote to its log */
 .gv-plugin-log {

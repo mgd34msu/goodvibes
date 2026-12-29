@@ -76,6 +76,13 @@ export function extractAttachedShortFlagPaths(tok: string): string[] {
 
 const CURL_WRITE_OUT_OUTPUT_RE = /%output\{(?:>>)?([^}]+)\}/gi;
 
+/** A program that opens it gets an error. */
+const LONGER_THAN_A_PATH = 4_096;
+/** Where a path leads to is known long before that. */
+const BEGINNING_CHARS = 1_024;
+
+const withoutQuotes = (text: string): string => text.replace(/^["']|["']$/g, '');
+
 /**
  * Shared token-to-path candidate extractor used across product-reach rules,
  * command path expansion, and remembered-rule workspace scoping.
@@ -110,6 +117,39 @@ export function extractTokenPathCandidates(rawTok: string): string[] {
       if (target) pushCandidate(target);
     }
   };
+  /**
+   * What is read out of a text that is too long for a path, such as the rows of a table or a list of addresses: behind each `@` and `=`
+   * only the next piece, and not the whole rest of the text again.
+   */
+  const pushPiecesOf = (text: string): void => {
+    const semicolon = text.indexOf(';');
+    if (semicolon > 0 && semicolon <= LONGER_THAN_A_PATH) pushCandidate(text.slice(0, semicolon).trim());
+    /** Where a list of files begins, as in `file=@a,b`. */
+    let filesFrom = /^[@<]/.test(text) ? 0 : undefined;
+    /** Whether a `=` stood since the last comma: what follows it ends at the next one. */
+    let isNamed = false;
+    for (const { 0: sign, index } of text.matchAll(/^<|[@=,]/g)) {
+      if (sign !== '@') isNamed = sign === '=';
+      if (sign === ',') continue;
+      const from = index + 1;
+      const isLast = text.length - from <= LONGER_THAN_A_PATH;
+      if (isLast) pushCandidate(text.slice(from).trim());
+      const near = text.slice(from, from + BEGINNING_CHARS).trimStart();
+      const rest = near.replace(/^(["']?)<\s*/, '$1');
+      if (rest !== near || /^["']?@/.test(rest)) filesFrom ??= from;
+      const ends = [isNamed ? rest.indexOf(',') : -1, rest.indexOf(';')].filter((end) => end >= 0);
+      // Without an end it goes on: one sign more tells that from a name that is complete.
+      const pieces = ends.length > 0 ? ends.map((end) => rest.slice(0, end)) : [/^[^]*?[,\n]\s*\S/.exec(rest)?.[0] ?? rest];
+      for (const one of pieces) {
+        const piece = withoutQuotes(one.trim());
+        // What stands behind a sign in it comes by itself.
+        if (piece && !seen.has(piece)) out.push(piece);
+        seen.add(piece);
+      }
+      if (isLast) break;
+    }
+    if (filesFrom !== undefined) for (const part of text.slice(filesFrom).split(',')) pushCandidate(part.trim());
+  };
   const pushCandidate = (raw: string): void => {
     const clean = raw.replace(/^["']|["']$/g, '');
     if (!clean || seen.has(clean)) return;
@@ -117,6 +157,10 @@ export function extractTokenPathCandidates(rawTok: string): string[] {
     out.push(clean);
     // Extract curl `-w` / `--write-out` `%output{...}` / `%output{>>...}` write targets.
     pushWriteOutTargets(clean);
+    if (clean.length > LONGER_THAN_A_PATH) {
+      pushPiecesOf(clean);
+      return;
+    }
     // Split any `;`-delimited suffix (e.g. curl `-F` `;type=...`, `;foo=bar`, `;`, `;foo`, ` ;type=...`)
     // and inspect all `;`-delimited segments for `headers=<val>` file reads.
     const semiIdx = clean.indexOf(';');

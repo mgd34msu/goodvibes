@@ -20,8 +20,8 @@ interface FailedCheck {
   readonly commit?: string | undefined;
 }
 
-const MAX_FAILED_RUNS = 20;
-const MAX_JOBS_PER_RUN = 200;
+/** Of the newest commit every failed run is kept, and of the ones before so many. */
+const MAX_EARLIER_RUNS = 20;
 
 /** Whether a check comes from a later try of a run than the one that is known to have failed. */
 function isLaterTry({ attempt, job }: RunOfCheck, known: FailedRun): boolean {
@@ -35,18 +35,26 @@ function isLaterTry({ attempt, job }: RunOfCheck, known: FailedRun): boolean {
   return before !== undefined && job.id > before;
 }
 
-function withCheck(known: FailedRun | undefined, run: RunOfCheck, commit: string | undefined, round: number): FailedRun {
+/** `own` are the lists of jobs that were made for this and can be written to, since a run can have thousands of them. */
+function withCheck(
+  known: FailedRun | undefined,
+  run: RunOfCheck,
+  commit: string | undefined,
+  round: number,
+  own: Map<FailedRun['jobs'], Record<string, number>>,
+): FailedRun {
   const isLater = known !== undefined && isLaterTry(run, known);
   const before = isLater ? undefined : known;
   const { job } = run;
-  const jobs = before?.jobs ?? {};
-  const isNoted = !job || (jobs[job.name] ?? 0) >= job.id || Object.keys(jobs).length >= MAX_JOBS_PER_RUN;
+  const jobs = own.get(before?.jobs) ?? { ...before?.jobs };
+  own.set(jobs, jobs);
+  if (job && !((jobs[job.name] ?? 0) >= job.id)) jobs[job.name] = job.id;
   return {
     id: run.id,
     commit: known?.commit ?? commit,
     attempt: before?.attempt ?? run.attempt,
     again: isLater ? String(known.attempt ?? job?.id ?? run.attempt) : before?.again,
-    jobs: isNoted ? jobs : { ...jobs, [job.name]: job.id },
+    jobs,
     round: before?.round ?? round,
   };
 }
@@ -75,13 +83,18 @@ export function noteFailures(
     if (!wasFailing) return true;
     return run !== undefined && last !== undefined && !isOpen(commit) && !commits.has(commit);
   });
+  const own = new Map<FailedRun['jobs'], Record<string, number>>();
   for (const { run, commit } of failed) {
     const before = run && runs.get(run.id);
     if (!run || (!before && !isNew && isOpen(commit))) continue;
     runs.delete(run.id);
-    runs.set(run.id, withCheck(before, run, commit, isNew ? round + 1 : round));
+    runs.set(run.id, withCheck(before, run, commit, isNew ? round + 1 : round, own));
   }
-  return { isNew, runs: [...runs.values()].slice(-MAX_FAILED_RUNS) };
+  const all = [...runs.values()];
+  const newest = all.at(-1)?.commit;
+  const ofNewest = newest === undefined ? [] : all.filter(({ commit }) => commit === newest);
+  const earlier = newest === undefined ? all : all.filter(({ commit }) => commit !== newest);
+  return { isNew, runs: [...earlier.slice(-MAX_EARLIER_RUNS), ...ofNewest] };
 }
 
 /** The failed jobs that are known of the present try of a pipeline that has not ended yet. */

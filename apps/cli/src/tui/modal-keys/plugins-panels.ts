@@ -673,7 +673,7 @@ function changeText(actions: Pick<TuiSessionActions, 'renderNow'>, wm: PanelsMod
 export const typeInPanel = (actions: Pick<TuiSessionActions, 'renderNow'>, wm: PanelsModal, text: string): boolean =>
   changeText(actions, wm, typedInLine(wm, text));
 
-/** The pages whose plugin is still doing what was pressed last. */
+/** What was pressed on the pages of plugins and isn't done yet. */
 const running = new WeakMap<TuiSessionState, Set<string>>();
 
 function invokePanelActionAndRefresh(
@@ -685,15 +685,15 @@ function invokePanelActionAndRefresh(
   payload?: unknown,
 ): void {
   const hostGen = tui.hostGen;
-  const page = `${hostGen}:${panelKey}`;
-  const pages = running.get(tui) ?? new Set();
-  running.set(tui, pages);
-  if (pages.has(page)) {
-    wm.statusNotice = 'The plugin still works on what you pressed before.';
+  const pressed = `${hostGen}:${panelKey}:${actionId}`;
+  const pressedBefore = running.get(tui) ?? new Set();
+  running.set(tui, pressedBefore);
+  if (pressedBefore.has(pressed)) {
+    wm.statusNotice = 'The plugin still works on this.';
     actions.renderNow();
     return;
   }
-  pages.add(page);
+  pressedBefore.add(pressed);
   wm.statusNotice = 'Waiting for the plugin…';
   actions.renderNow();
   void tui.client
@@ -717,7 +717,7 @@ function invokePanelActionAndRefresh(
       wm.statusNotice = sanitizeDisplayText(failure(err, 'It did not work'));
       actions.renderNow();
     })
-    .finally(() => pages.delete(page));
+    .finally(() => pressedBefore.delete(pressed));
 }
 
 export function handlePanelsModalKey(

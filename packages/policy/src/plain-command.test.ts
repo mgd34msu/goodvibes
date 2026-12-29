@@ -78,6 +78,32 @@ test('a long script is looked through to its end for what is never run, and agai
   }
 });
 
+test('what a script deletes by its options is judged by the ones it is given', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'gv-options-'));
+  try {
+    const script = join(folder, 'build.sh');
+    const gate = new PolicyGate();
+    const early = 'while :; do\n arg=$1; shift\n case $arg in --out) OUT=$1; shift;; --out=*) OUT=${arg#--out=};; --keep) ;; *) break;; esac\ndone';
+    for (const before of [
+      'while [ $# -gt 0 ]; do\n case "$1" in\n  --out) OUT="$2"; shift 2;;\n  --out=*) OUT="${1#*=}"; shift;;\n  --keep) shift; continue;;\n  *) break;;\n esac\n CLEAN=1\ndone',
+      'until [ -z "$1" ]; do\n if [ "$1" = --out ]; then OUT=$2; shift; elif [[ $1 == --out=* ]]; then OUT=${1#--out=}; fi\n shift\ndone',
+      early,
+      // So long that it isn't gone through step by step.
+      `${Array.from({ length: 900 }, (_, i) => `d${i}=x${i}; if [ "$d${i}" = y ]; then rm -f "build/a${i}/$d${i}.o"; fi`).join('\n')}\n${early}`,
+    ]) {
+      writeFileSync(script, `#!/bin/bash\nOUT=dist\n${before}\nrm -rf "$OUT"/*\n`);
+      for (const given of ['', '--keep', '--out build', '--keep --keep --keep --keep --keep --out=/opt/b']) {
+        expect(await gate.checkNeverRunAside(`sh ${script} ${given}`, folder)).toBeUndefined();
+      }
+      for (const given of ['--out /', '--keep --keep --keep --keep --keep --out=/', '--keep --out ""']) {
+        expect(await gate.checkNeverRunAside(`sh ${script} ${given}`, folder)).toContain('deleting the whole system');
+      }
+    }
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
 test('a deletion of everything is found when several branches put it together, and only when they can go together', async () => {
   const branches = (count: number, branch: (i: number) => string): string => Array.from({ length: count }, (_, i) => branch(i)).join('\n');
   const joined = branches(30, (i) => `[ "$x${i}" ] && C="$C; rm f${i}"`);

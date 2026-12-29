@@ -20,6 +20,7 @@ import {
 import { DoneBefore } from './done-before.ts';
 import { NamesSet } from './names-set.ts';
 import { MOST_ITEMS_APART, OneForSeveral, isSameList, isSameButNames, isSameStart, isSameVariable } from './one-for-several.ts';
+import { ONE_NAME_RE, canDecide, countAskedFor, hasMarks, isOfArguments, partsOfList, saidOf } from './option-loops.ts';
 import {
   parseCommandASTBounded,
   type BraceGroupNode,
@@ -393,6 +394,16 @@ const NOTHING_READ = { hasRead: false, hasInputEnded: false, canInputHaveEnded: 
 const COMPARED_RE = /^(?:[\w./:,+%@=!\]-]+|"[\w./:,+%@=!\] -]*"|'[^'\\]*'|\$[\d#]|\$\{(?:\d+|#)\}|"\w*(?:\$[\d#]|\$\{(?:\d+|#)\})")$/;
 /** It isn't only about texts. */
 const ASKS_MORE_RE = /^["']?-(?![nz]?["']?$)/;
+/** So many arguments, and as often, a loop is gone round just as the shell does. */
+const MOST_IN_TURN = 64;
+/** Whether it isn't just one text that is known. */
+const isUnsettled = (text: string): boolean => hasPlaces(text) || hasMarks(text);
+interface Turn {
+  readonly world: World;
+  /** What stands behind it in the same round isn't carried out, and with `isOver` no further round. */
+  readonly isLeft: boolean;
+  readonly isOver: boolean;
+}
 /** For the body of a function that has no variables of its own yet. */
 const NONE_BEFORE: ReadonlyMap<string, Before> = new Map();
 /** In front of the number of a function that is called, to tell it from a text. */
@@ -1835,7 +1846,7 @@ class Reader {
         return this.behind(world, this.meet(meeting, [...ends, asked], start));
       }
       case 'while':
-      case 'until': return this.whileLoop(body, world);
+      case 'until': return this.whileLoop(body, world, keyword === 'until');
       default: return this.forLoop(headerWords, arithmeticHeader === true, body, world);
     }
   }
@@ -1887,8 +1898,179 @@ class Reader {
     return own === undefined ? undefined : orNothing(this.texts.mapped(own, world.ways, (number) => (this.keptBodies.has(number) ? number : UNSET)));
   }
 
-  protected whileLoop([condition, body]: readonly ShellNode[], start: World): World {
+  /**
+   * Goes round a loop as the shell does, for as long as nothing but arguments that are known decides how it goes on. So what a script
+   * does with its options is just what it does with these. Nothing when something else decides.
+   */
+  private inTurn([condition, body]: readonly ShellNode[], start: World, isUntil: boolean): World | undefined {
+    // Where a word stands for any argument, it can go every way.
+    if (!condition || !body || this.withArguments || !canDecide(body)) return undefined;
+    let world = start;
+    let alike = 0;
+    for (let turns = 0; turns < MOST_IN_TURN && !this.isSpent; turns += 1) {
+      const args = this.argsOf(world);
+      if (!args || args.length > MOST_IN_TURN || args.some(isUnsettled)) return undefined;
+      const goesOn = this.saidTo(condition, world);
+      if (goesOn === undefined) return undefined;
+      if (goesOn === isUntil) return world;
+      const after = this.turn(body, world, new Set());
+      if (!after) return undefined;
+      world = after.world;
+      // With the same arguments it goes round for ever, or something in it has ended the script.
+      if (isSameList(world.args, args)) alike += 1;
+      if (after.isOver || alike === MAX_ROUNDS) return world;
+    }
+    return undefined;
+  }
+
+  /** One part of such a round. `set`: the names that got a value in it, and nothing else since then that could give them another. */
+  private turn(node: ShellNode, start: World, set: Set<string>): Turn | undefined {
+    const goOn = (): Turn => ({ world: this.all(node, start), isLeft: false, isOver: false });
+    if (node.kind === 'command') {
+      const names = node.assignments.map(({ raw }) => /^[A-Za-z_]\w*(?==)/.exec(raw)?.[0] ?? '');
+      const [name, count, ...more] = node.words.map(({ raw }) => raw);
+      if (name === undefined) {
+        const after = goOn();
+        for (const each of names) set.add(each);
+        return after;
+      }
+      if (name !== 'shift') set.clear();
+      if (!canDecide(node)) return goOn();
+      if (names.length > 0 || node.redirects.length > 0 || start.functions.get(name) !== undefined || start.aliases.get(name) !== undefined) return undefined;
+      if (name === 'set') return goOn();
+      // What stands behind the loop is looked at as if the script went on there.
+      if (name === 'exit' || name === 'return') return { world: start, isLeft: true, isOver: true };
+      if (name === 'shift') {
+        // Without as many, not every shell leaves them as they are. Where there are none, that makes no difference.
+        const left = start.args?.length ?? 0;
+        return more.length === 0 && /^\d{1,4}$/.test(count ?? '1') && (left === 0 || Number(count ?? 1) <= left) ? goOn() : undefined;
+      }
+      return (name === 'break' || name === 'continue') && count === undefined ? { world: start, isLeft: true, isOver: name === 'break' } : undefined;
+    }
+    if (node.kind === 'list') {
+      let now: Turn = { world: start, isLeft: false, isOver: false };
+      for (const items of partsOfList(node.items)) {
+        const after = this.turnOfPart(items, now.world, set);
+        if (!after || after.isLeft) return after;
+        now = after;
+      }
+      return now;
+    }
+    if (node.kind === 'compound' && node.redirects.length === 0) {
+      const taken = node.keyword === 'case' ? this.takenOf(node, start, set) : node.keyword === 'if' ? this.takenOfIf(node, start) : undefined;
+      if (taken) return taken.length === 0 ? { world: start, isLeft: false, isOver: false } : this.turn(taken[0]!, start, set);
+    }
+    if (node.kind === 'brace-group' && node.redirects.length === 0) return this.turn(node.body, start, set);
+    set.clear();
+    return canDecide(node) ? undefined : goOn();
+  }
+
+  /** `… && … || …`, or a single one. */
+  private turnOfPart(items: ListNode['items'], start: World, set: Set<string>): Turn | undefined {
+    const [first] = items;
+    if (items.length === 1 && first && first.operator !== '&') return this.turn(first.node, start, set);
+    if (!items.some(({ node }) => canDecide(node))) {
+      set.clear();
+      return { world: this.list(items, start), isLeft: false, isOver: false };
+    }
+    let now: Turn = { world: start, isLeft: false, isOver: false };
+    let said: boolean | undefined;
+    let joint: ListNode['items'][number]['operator'];
+    for (const { node, operator } of items) {
+      if (operator === '&' || (joint !== undefined && said === undefined)) return undefined;
+      const isSkipped = joint !== undefined && said === (joint === '||');
+      joint = operator;
+      if (isSkipped) continue;
+      said = this.saidTo(node, now.world);
+      if (said !== undefined) continue;
+      const after = this.turn(node, now.world, set);
+      if (!after || after.isLeft) return after;
+      if (node.kind === 'command' && node.words[0]?.raw === 'shift') said = (now.world.args?.length ?? 0) > 0;
+      now = after;
+    }
+    return now;
+  }
+
+  /** The branch of a `case` that is taken, or none. Nothing when that isn't known. */
+  private takenOf({ branches, headerWords = [], body }: CompoundNode, world: World, set: ReadonlySet<string>): readonly ShellNode[] | undefined {
+    const [asked] = headerWords;
+    const name = ONE_NAME_RE.exec(asked?.raw ?? '');
+    if (!branches || !asked || !(name ? set.has(name[1] ?? name[2] ?? '') : isOfArguments(asked.raw))) return undefined;
+    const text = this.value(asked.raw, world);
+    if (isUnsettled(text)) return undefined;
+    for (const { from, to, part } of branches) {
+      const said = headerWords.slice(from, to).map(({ raw }) => this.isFor(text, raw, world));
+      if (said.includes(true)) return part === undefined ? [] : body.slice(part, part + 1);
+      if (said.includes(undefined)) return undefined;
+    }
+    return [];
+  }
+
+  /** The same of an `if`. */
+  private takenOfIf({ body }: CompoundNode, world: World): readonly ShellNode[] | undefined {
+    for (let i = 0; i + 1 < body.length; i += 2) {
+      const said = this.saidTo(body[i]!, world);
+      if (said !== false) return said && body.slice(i + 1, i + 2);
+    }
+    return body.length % 2 === 1 ? body.slice(-1) : [];
+  }
+
+  /** Whether that pattern stands for the text, in every shell. */
+  private isFor(text: string, raw: string, world: World): boolean | undefined {
+    if (/[$`~]/.test(raw)) return undefined;
+    const pattern = this.value(raw, world, 'pattern');
+    if (isUnknown(pattern) || hasPlaces(pattern) || pattern.includes(live('[')) || hasLists(pattern)) return undefined;
+    const isWhole = (own: string, of: string): boolean => shellPattern(own)?.endOfStart(of, true) === of.length;
+    if (isWhole(pattern, text)) return true;
+    // A script can have it that small letters are as good as capital ones.
+    return isWhole(pattern.toLowerCase(), text.toLowerCase()) ? undefined : false;
+  }
+
+  /** What a condition says that is only about the arguments. */
+  private saidTo(node: ShellNode, world: World): boolean | undefined {
+    if (node.kind === 'pipeline') {
+      const said = node.commands.length === 1 ? this.saidTo(node.commands[0]!, world) : undefined;
+      return said === undefined ? undefined : said !== node.negated;
+    }
+    if (node.kind === 'list') {
+      let said: boolean | undefined;
+      let joint: ListNode['items'][number]['operator'];
+      for (const { node: each, operator } of node.items) {
+        if (operator === '&' || (joint !== undefined && joint !== '&&' && joint !== '||')) return undefined;
+        if (joint === undefined || said === (joint === '&&')) said = this.saidTo(each, world);
+        if (said === undefined) return undefined;
+        joint = operator;
+      }
+      return said;
+    }
+    const count = countAskedFor(node);
+    if (count !== undefined) return isOfArguments(count) ? saidOf([this.value(count, world), '-gt', '0']) : undefined;
+    if (node.redirects.length > 0) return undefined;
+    if (node.kind === 'compound' && node.keyword === '[[') {
+      const raws = (node.headerWords ?? []).map(({ raw }) => raw);
+      if (raws.length === 0 || !raws.every(isOfArguments)) return undefined;
+      const words = raws.map((raw) => this.value(raw, world));
+      if (words.some(isUnsettled)) return undefined;
+      const [, sign = '', pattern = ''] = raws;
+      if (raws.length !== 3 || !/^(?:=|==|!=)$/.test(sign)) return saidOf(words);
+      // In quotes it is no pattern.
+      const isSame = /^"[^"]*\$[^"]*"$/.test(pattern) ? words[0] === words[2] : this.isFor(words[0]!, pattern, world);
+      return isSame === undefined ? undefined : isSame !== (sign === '!=');
+    }
+    if (node.kind !== 'command' || node.assignments.length > 0) return undefined;
+    const [name = '', ...raws] = node.words.map(({ raw }) => raw);
+    if (world.functions.get(name) !== undefined || world.aliases.get(name) !== undefined) return undefined;
+    if (raws.length === 0 && (name === ':' || name === 'true')) return true;
+    if (!(name === 'test' || (name === '[' && raws.pop() === ']')) || !raws.every(isOfArguments)) return undefined;
+    const words = raws.flatMap((raw) => this.words(raw, world));
+    return words.some(isUnsettled) ? undefined : saidOf(words);
+  }
+
+  protected whileLoop(parts: readonly ShellNode[], start: World, isUntil: boolean): World {
+    const [condition, body] = parts;
     if (!condition) return start;
+    const inTurn = this.inTurn(parts, start, isUntil);
+    if (inTurn) return inTurn;
     const left: World[] = [];
     const seen = new Set<string>();
     const reads = hasWord(condition, READS);
@@ -4453,9 +4635,10 @@ class AllAtOnce extends Reader {
     return Object.assign(others.reduce((all, end) => this.ofBoth(all, end), first).copy(), { ways: start.ways });
   }
 
-  protected override whileLoop([condition, body]: readonly ShellNode[], start: World): World {
+  protected override whileLoop(parts: readonly ShellNode[], start: World, isUntil: boolean): World {
+    const [condition, body] = parts;
     if (!condition) return start;
-    return this.inRounds(condition, start, (inside) => {
+    return this.inTurn(parts, start, isUntil) ?? this.inRounds(condition, start, (inside) => {
       const before = inside.copy();
       const isShifted = [condition, body].some((each) => each && hasWord(each, SHIFTS));
       const args = isShifted ? this.argsOf(before) : undefined;

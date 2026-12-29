@@ -60,8 +60,18 @@ export interface CompoundNode {
   readonly headerWords?: readonly ShellWord[] | undefined;
   /** True for C-style arithmetic `for (( init; cond; step ))` headers. */
   readonly arithmeticHeader?: boolean | undefined;
+  /** Of a `case` all of whose branches end with `;;`: which one is for which patterns. */
+  readonly branches?: readonly CaseBranch[] | undefined;
   readonly body: readonly ShellNode[];
   readonly redirects: readonly ShellRedirect[];
+}
+
+export interface CaseBranch {
+  /** Its patterns among the header words, from this one up to that one. */
+  readonly from: number;
+  readonly to: number;
+  /** Which part of the body it is. Nothing when there is nothing in it. */
+  readonly part?: number | undefined;
 }
 
 export type ShellNode =
@@ -590,6 +600,8 @@ function parse(input: string, options: ParseOptions | undefined): ParseShellResu
         }
         const parts: ShellNode[] = [];
         const branchStops = new Set([';;', ';&', ';;&', 'esac']);
+        const branches: CaseBranch[] = [];
+        let areSettled = headerWords.length === 1;
         let closed = false;
         while (pos < tokens.length && !failReason) {
           skipNewlines();
@@ -604,6 +616,7 @@ function parse(input: string, options: ParseOptions | undefined): ParseShellResu
           // `esac` ONLY closes `case` when it is the very first token of a pattern (not `(esac)` or `a|esac)`).
           let patternTokenCount = 0;
           let sawPatternClose = false;
+          const from = headerWords.length;
           while (pos < tokens.length) {
             const pt = peek();
             if (!pt) break;
@@ -611,6 +624,7 @@ function parse(input: string, options: ParseOptions | undefined): ParseShellResu
             next();
             patternTokenCount += 1;
             if (pt.kind === 'word') headerWords.push(pt.word);
+            else if (pt.op !== '|' && pt.op !== ')' && !(pt.op === '(' && patternTokenCount === 1)) areSettled = false;
             if (pt.kind === 'op' && pt.op === ')') {
               sawPatternClose = true;
               break;
@@ -622,8 +636,10 @@ function parse(input: string, options: ParseOptions | undefined): ParseShellResu
           }
           const branchBody = parseList(depth + 1, branchStops);
           if (failReason) return null;
+          branches.push({ from, to: headerWords.length, ...(branchBody ? { part: parts.length } : {}) });
           if (branchBody) parts.push(branchBody);
           const endTok = peek();
+          if (endTok?.kind === 'op' && (endTok.op === ';&' || endTok.op === ';;&')) areSettled = false;
           if (endTok?.kind === 'op' && (endTok.op === ';;' || endTok.op === ';&' || endTok.op === ';;&')) {
             next();
           } else if (endTok?.kind === 'word' && unquotedKeyword(endTok.word) === 'esac') {
@@ -642,6 +658,7 @@ function parse(input: string, options: ParseOptions | undefined): ParseShellResu
           kind: 'compound',
           keyword: 'case',
           ...(headerWords.length > 0 ? { headerWords } : {}),
+          ...(areSettled ? { branches } : {}),
           body: parts,
           redirects,
         };

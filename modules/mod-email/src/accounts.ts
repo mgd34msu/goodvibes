@@ -81,7 +81,7 @@ function assertSafeTenantId(raw: string): string {
 
 export function validateMailHost(raw: string, label: string): string {
   const clean = raw.trim();
-  if (!clean || /[\s/\\@:?#]/.test(clean)) throw notAMailServer(clean, label);
+  if (!clean || /[\s/\\@:?#]/.test(clean) || !URL.canParse(`https://${clean}`)) throw notAMailServer(clean, label);
   assertSafeServiceBaseUrl(`https://${clean}`, `the address of the ${label} server`);
   return clean;
 }
@@ -733,9 +733,7 @@ export class EmailAccountRegistry {
     const account = this.getAccount(accountId);
     if (!account) throw new Error('This mailbox is not connected.');
     const { provider } = account;
-    if (provider !== 'gmail-oauth' && provider !== 'msgraph-oauth') {
-      throw new Error(`Email account "${accountId}" is not an OAuth account (provider="${provider}")`);
-    }
+    if (provider !== 'gmail-oauth' && provider !== 'msgraph-oauth') throw changedMeanwhile();
     const { credentials: creds, unresolvedFields } = await this.readCredentialsStrictAsync(accountId);
     if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) throw changedMeanwhile();
     if (!creds) throw new SignInOverError('No sign-in is stored for this mailbox. Sign in again with a refresh token and its client ID: they keep it signed in.');

@@ -402,6 +402,15 @@ export const GUTTER_X = 3;
 
 /** Said below the chat when a row was selected, as long as one is. */
 export const TREE_KEYS_HINT = 'Row selected · ↑↓ move · ←→ fold · n next problem · s save · b bookmark · esc back';
+const SHORT_TREE_KEYS_HINTS = [
+  'Selected · ↑↓ move · ←→ fold · n problem · s save · b bookmark · esc back',
+  '↑↓ ←→ · n problem · s save · b bookmark · esc back',
+  'n problem · s save · b mark · esc',
+];
+
+/** The hint as it fits into one line. With a second one, the chat would move up, and the next click would miss the selected row. */
+export const treeKeysHint = (width: number): string =>
+  [TREE_KEYS_HINT, ...SHORT_TREE_KEYS_HINTS].find((hint) => getDisplayWidth(hint) <= width) ?? SHORT_TREE_KEYS_HINTS.at(-1)!;
 
 export interface PaintedWorkTreeBlock {
   readonly id: string;

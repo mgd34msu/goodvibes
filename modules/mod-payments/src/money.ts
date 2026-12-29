@@ -700,9 +700,10 @@ function linesWithDigits(text: string, currency: string): string[] {
 const foldLetters = (letters: string): string => letters.toUpperCase().toLowerCase();
 /** The letters of everything that stands for a currency, three at most. */
 const MARKER_LETTERS = new Set([...ISO_CURRENCY_CODES, ...LOCAL_CURRENCY_MARKERS].map((marker) => foldLetters(marker.replace(/[./]+$/, ''))));
-const LETTERS_BEFORE_NUMBER_RE = /(\p{L}{1,3})([^\p{L}\d]*)\d/gu;
+// What is between them is looked at first and then taken as a whole: given back sign by sign, a long gap takes seconds.
+const LETTERS_BEFORE_NUMBER_RE = /(\p{L}{1,3})(?=([^\p{L}\d]*))\2\d/gu;
 /** A number may end with the letter of a thousand, a million or a billion. */
-const LETTERS_AFTER_NUMBER_RE = /\d(?:[kmb](?!\p{L}))?[^\p{L}\d]*(\p{L}{1,4})/giu;
+const LETTERS_AFTER_NUMBER_RE = /\d(?:[kmb](?!\p{L}))?(?=([^\p{L}\d]*))\1(\p{L}{1,4})/giu;
 
 /**
  * False when no currency can stand by any number of this line. Most lines are done with that, which is much faster than
@@ -718,7 +719,7 @@ function mayHaveMarker(line: string, expectedCode: string): boolean {
       if (isMarker(letters.slice(at), between!.startsWith('/'))) return true;
     }
   }
-  for (const [, raw] of line.matchAll(LETTERS_AFTER_NUMBER_RE)) {
+  for (const [, , raw] of line.matchAll(LETTERS_AFTER_NUMBER_RE)) {
     const all = foldLetters(raw!);
     for (const letters of /^[kmb]./u.test(all) ? [all, all.slice(1)] : [all]) {
       for (let end = 1; end <= letters.length; end += 1) {

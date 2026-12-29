@@ -33,8 +33,11 @@ export class Asked<T> {
   start: Named<T> | undefined;
   /** Every name that was given a meaning somewhere. */
   readonly given = new Set<string>();
+  /** For whoever wants to hear of every name that is asked for, whatever it means. */
+  onAsk: ((name: string) => void) | undefined;
 
   note(name: string, meaning: T | undefined): void {
+    this.onAsk?.(name);
     if (this.names) this.noteIn(this.names, name, meaning);
   }
 
@@ -56,6 +59,24 @@ export interface Otherwise<T> {
 type Layers<T> = ReadonlyArray<ReadonlyMap<string, T | undefined>>;
 const MOST_IN_LAYERS = [8, 64, 512, Infinity];
 const NO_LAYER: ReadonlyMap<string, never> = new Map<string, never>();
+
+type IsSame<T> = (one: T | undefined, other: T | undefined) => boolean;
+/** Two large layers are compared once, always in the same way: one command after the other has the same ones. */
+const LARGE_LAYER = 64;
+const comparedBefore = new WeakMap<object, WeakMap<object, readonly string[]>>();
+
+function namesApart<T>(one: ReadonlyMap<string, T | undefined>, other: ReadonlyMap<string, T | undefined>, isSame: IsSame<T>): readonly string[] {
+  const known = comparedBefore.get(one)?.get(other);
+  if (known) return known;
+  const names = [...one].flatMap(([name, meaning]) => (other.has(name) && isSame(meaning, other.get(name)) ? [] : [name]));
+  for (const name of other.keys()) if (!one.has(name)) names.push(name);
+  if (one.size + other.size > LARGE_LAYER) {
+    const others = comparedBefore.get(one) ?? new WeakMap<object, readonly string[]>();
+    comparedBefore.set(one, others);
+    others.set(other, names);
+  }
+  return names;
+}
 
 /** Never changed: `with` gives new ones, which share with the old ones what stays. */
 export class Named<T> {
@@ -131,6 +152,22 @@ export class Named<T> {
 
   all(): Array<readonly [string, T]> {
     return [...new Map(this.layers.toReversed().flatMap((layer) => [...layer]))].flatMap(([name, value]) => (value === undefined ? [] : [[name, value] as const]));
+  }
+
+  /** The same with each of these. */
+  withThese(meanings: ReadonlyArray<readonly [string, T | undefined]>): Named<T> {
+    return meanings.length > 0 ? this.changed(meanings) : this;
+  }
+
+  /** The names that weren't given the same meaning here as there. Unlike `differing`, this also looks at whether two meanings come to the same. */
+  unlike(other: Named<T>, isSame: IsSame<T>): string[] {
+    if (this.layers === other.layers) return [];
+    const names = new Set<string>();
+    MOST_IN_LAYERS.forEach((_, at) => {
+      const [here, there] = [this.layers[at] ?? NO_LAYER, other.layers[at] ?? NO_LAYER];
+      if (here !== there) for (const name of namesApart(here, there, isSame)) names.add(name);
+    });
+    return [...names].filter((name) => !isSame(this.own(name), other.own(name)));
   }
 
   /** The names that were given another meaning in one of the others. */

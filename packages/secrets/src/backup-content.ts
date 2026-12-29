@@ -3,7 +3,7 @@
  * that agents, plugins and other programs work in. What is left out on purpose is named with its reason.
  */
 import {
-  copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, symlinkSync, type Stats,
+  accessSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, symlinkSync, type Stats,
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setImmediate as othersFirst } from 'node:timers/promises';
@@ -233,7 +233,19 @@ class Content implements HomeContent {
     return `home/${validateAndNormalizeTarPath(name, false)}`;
   }
 
+  /** What can't be read is known before the list of what is left out goes into the backup. */
+  private isReadable(path: string, how: number): boolean {
+    try {
+      accessSync(join(this.home, ...path.split('/')), how);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') this.leave(path, whyUnreadable(err));
+      return false;
+    }
+  }
+
   file(path: string, there: Stats, folder: string): void {
+    if (!this.isReadable(path, constants.R_OK)) return;
     if (there.nlink > 1 && path.startsWith(`${ATTACHMENTS}/`)) {
       const id = `${there.dev}:${there.ino}`;
       const as = this.firstNames.get(id);

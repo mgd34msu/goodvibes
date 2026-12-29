@@ -715,7 +715,7 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
           }
         } catch { /* cross-origin iframe skipped */ }
       }
-      if (!isInteractive(el)) continue;
+      if (!isInteractive(el) || el.__gv_isAdded) continue;
       controlCount += 1;
       if (controlChars > MAX_CHARS) continue;
       const tag = el.tagName.toLowerCase();
@@ -736,7 +736,7 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
         name: nameOf(el, root, labelFor),
         selector: uniqueSelector(el, hostSelectors),
         inputType,
-        autocomplete: el.getAttribute('autocomplete') || undefined,
+        autocomplete: (el.__gv_autocomplete ?? el.getAttribute('autocomplete')) || undefined,
         value: typeof el.value === 'string' ? el.value.slice(0, 160) : isRich ? el.innerText.trim().slice(0, 160) : undefined,
         disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
         checked: typeof el.checked === 'boolean' ? el.checked : undefined,

@@ -371,7 +371,7 @@ export function createDaemonChannelBridge(deps: {
         title: `CI failed: ${repo}@${target.ref}`,
         body,
         about: `ci:${target.id}`,
-        requiredAnyScopes: ['admin'],
+        requiredAnyScopes: ['admin', 'session:read'],
       });
     };
     /** Ends the repair that has begun, so that the next failure can have one. */

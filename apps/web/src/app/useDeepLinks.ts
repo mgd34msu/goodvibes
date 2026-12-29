@@ -140,8 +140,8 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
         void onSwitchHost(hostId).then((isThere) => {
           if (!isThere || !subroute || subroute.startsWith('host/')) return;
           const nextHash = queryStr ? `#/${subroute}?${queryStr}` : `#/${subroute}`;
-          applyDeepLinkHash(nextHash, opts);
           if (!subroute.startsWith('session/')) setHash('chat', `#/${subroute}`);
+          applyDeepLinkHash(nextHash, opts);
         });
         return;
       }

@@ -174,7 +174,8 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
   };
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>): void => {
-    if (e.button !== 0) return;
+    // Without its picture the canvas would be attached in the place of it
+    if (e.button !== 0 || !size) return;
     const pt = toCanvasPoint(e);
     if (!pt) return;
     e.currentTarget.setPointerCapture?.(e.pointerId);

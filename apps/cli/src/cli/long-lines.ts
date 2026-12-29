@@ -97,7 +97,16 @@ export class LongLines extends Readable {
   /** Puts a text into the line, as if it had been typed. */
   put(text: string): void {
     this.line += text;
-    if (this.mode.shows) this.write(text.replace(CONTROL_RE, shownKey));
+    this.show(text);
+  }
+
+  /** Shows what stands in the line once more, below what was written meanwhile. */
+  showAgain(): void {
+    this.show(this.line);
+  }
+
+  private show(text: string): void {
+    if (text && this.mode.shows) this.write(text.replace(CONTROL_RE, shownKey));
   }
 
   /** For who reads keys instead of lines. */

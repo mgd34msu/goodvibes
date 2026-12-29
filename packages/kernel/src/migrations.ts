@@ -330,6 +330,8 @@ export function runSchemaMigrations(
 ): SchemaMigrationResult {
   const namespace = validateNamespace(rawNamespace);
   validateMigrationSpecs(migrations);
+  // The SQLite of macOS leaves the old name of a table in triggers and views otherwise, when the table gets a new one.
+  db.exec('PRAGMA legacy_alter_table = OFF;');
   ensureSchemaMigrationsTable(db);
 
   const nowFn = opts?.now ?? Date.now;

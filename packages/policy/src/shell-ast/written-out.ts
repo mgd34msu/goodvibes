@@ -78,6 +78,8 @@ export interface Surroundings {
   readonly script: (path: string) => string | undefined;
   /** Whether a command with these words clearly isn't one that the text is read for. */
   readonly isHarmless: (words: readonly string[], cwd: string) => boolean;
+  /** Whether what stands there is one of the computer's own programs, which only its administrator can change. */
+  readonly isOfTheSystem: (path: string) => boolean;
   /** The folders it can begin in. */
   readonly startsIn: readonly string[];
   /** Told of the work as it is done, in steps. It can break the reading off with an error. */
@@ -262,6 +264,10 @@ const LOOK_INTO_ARGUMENTS = new Set([
 const LOOK_INTO_INPUT = new Set(['base64', 'xargs']);
 /** These start what stands behind their own options. */
 const STARTS_THE_REST_RE = /^(?:command|builtin|exec|nohup|setsid)$/;
+/** What every program gets, and none works on. */
+const ONLY_SAYS_WHERE = new Set(['PATH', 'PWD', 'OLDPWD']);
+/** An address, and a letter of any other alphabet: neither can come to a folder or to an option. */
+const NAMES_NO_FOLDER_RE = /^(?:https?|mailto):[^\s'"`$\\;|<>(){}]*$|[^\0-\x7F\uE000-\uF8FF]/gi;
 /** Whether something is known about a program of that name, so that it is another matter than one that nothing is known about. */
 function isGoneThrough(given: string): boolean {
   const name = given.toLowerCase();
@@ -549,6 +555,8 @@ const MOST_LISTS_WITHIN = 32;
 const EXTENDED = '__gv_extglob__';
 /** The folders that `pushd` put aside, the last one first, each in its line. */
 const PILE = '__gv_folders__';
+/** It is there when a variable with something big in it can be handed on to the programs that are started. */
+const HANDS_ON = '__gv_hands_on__';
 const MOST_PILED = 9;
 const below = (pile: string): string => pile.slice(pile.indexOf('\n') + 1);
 
@@ -2345,7 +2353,7 @@ class Reader {
     return this.withScript(name, world, (script, own) => (!script ? this.say(own, undefined) : this.child(own, this.forChild(own), (inside) => {
       inside.args = this.argsFor(args);
       return this.text(script.text, inside, script.isNew);
-    })));
+    })), args);
   }
 
   /** The text that such a program has a shell carry out, as in `su -c '…'`. */
@@ -2606,16 +2614,31 @@ class Reader {
     return this.namesSet.isNowhere(name, !this.isAsAWhole);
   }
 
-  /** A script by its path: one that this command wrote before, or one that is there. */
-  private withScript(path: string, world: World, then: (script: { readonly text: string; readonly isNew: boolean } | undefined, inside: World) => World): World {
-    if (hasPlaces(path)) return this.settled(path, world, (each, inside) => this.withScript(each, inside, then), (mark) => this.canLeadTo(mark, path, world, true));
+  /** A script by its path: one that this command wrote before, or one that is there. `args`: what it is started with, unless it is only read in. */
+  private withScript(
+    path: string,
+    world: World,
+    then: (script: { readonly text: string; readonly isNew: boolean } | undefined, inside: World) => World,
+    args?: readonly string[],
+  ): World {
+    if (hasPlaces(path)) return this.settled(path, world, (each, inside) => this.withScript(each, inside, then, args), (mark) => this.canLeadTo(mark, path, world, true));
     return this.ifThere(this.contentOf(path, world), world, (own, inside) => {
       if (own !== undefined) return then({ text: own, isNew: true }, inside);
       if (inside.isElsewhere || isUnknown(path)) return then(undefined, inside);
       const folder = this.known(this.get(inside, 'PWD') ?? UNKNOWN);
-      if (hasPlaces(folder) && !path.startsWith('/')) return this.settled(folder, inside, (each, there) => then(this.scriptIn(path, each), there), () => true);
-      return then(this.scriptIn(path, folder), inside);
+      const found = (cwd: string, there: World): World => then(args && this.isOnlyAProgram(path, args, cwd, there) ? undefined : this.scriptIn(path, cwd), there);
+      return hasPlaces(folder) && !path.startsWith('/') ? this.settled(folder, inside, found, () => true) : found(folder, inside);
     });
+  }
+
+  /**
+   * One of the computer's own programs isn't read when it is started by its name, and by its path neither, although it is a script, unless
+   * it is given something big, or something that is carried out. In which folder it is started makes no difference, as by its name.
+   */
+  private isOnlyAProgram(path: string, args: readonly string[], folder: string, world: World): boolean {
+    if (this.isOfAny(path) || this.isOfAny(folder) || !this.around.isOfTheSystem(posix.resolve(path.startsWith('/') ? '/' : folder, path))) return false;
+    if (world.input !== undefined && (this.isOfAny(world.input) || this.texts.canMatter(world.input))) return false;
+    return !world.variables.get(HANDS_ON) && this.isNothingBig(args);
   }
 
   private scriptIn(path: string, folder: string): { readonly text: string; readonly isNew: boolean } | undefined {
@@ -2682,7 +2705,7 @@ class Reader {
       return this.text(text, inside, isNew);
     }));
     if (isText) return start(first, this.isPut, world);
-    if (!isRead) return this.withScript(this.plain(first ?? ''), world, (script, own) => start(script?.text, script?.isNew ?? true, own));
+    if (!isRead) return this.withScript(this.plain(first ?? ''), world, (script, own) => start(script?.text, script?.isNew ?? true, own), others);
     return this.ifThere(world.input, world, (input, own) => {
       if (input !== undefined || own.inputPath === undefined) return start(input, true, own);
       return this.withScript(this.plain(this.known(own.inputPath)), own, (script, inside) => start(script?.text, true, inside));
@@ -3280,6 +3303,13 @@ class Reader {
 
   protected put(world: World, name: string, variable: Variable): void {
     world.put(name, variable);
+    if (!variable.isExported || name === HANDS_ON || ONLY_SAYS_WHERE.has(name) || world.variables.peek(HANDS_ON)) return;
+    if (!this.isNothingBig([...variable.items.values()])) this.put(world, HANDS_ON, { items: new Map([['0', '1']]), isExported: true });
+  }
+
+  /** Whether none of them names anything big, from whichever folder. */
+  private isNothingBig(texts: readonly string[]): boolean {
+    return !texts.some((text) => this.isOfAny(text)) && this.isHarmless([HANDS_ON, ...texts.map((text) => text.replace(NAMES_NO_FOLDER_RE, 'x'))], [UNKNOWN_FOLDER]);
   }
 
   /**

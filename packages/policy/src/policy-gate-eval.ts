@@ -24,7 +24,7 @@ import { LongWalk } from './shell-ast/command-walk.ts';
 import { allFoundOnDisk, foundOnDisk, isStillOnDisk, type OnDisk } from './shell-ast/on-disk.ts';
 import { remembering, type Memory } from './shell-ast/remembered.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
-import { detectScriptLanguage, readScriptAsRun } from './shell-ast/walk-paths.ts';
+import { detectScriptLanguage, isOfTheSystem, readScriptAsRun } from './shell-ast/walk-paths.ts';
 import { forAnyArguments, withoutArguments, writtenOut, type CarriedOut, type ForAny, type Surroundings } from './shell-ast/written-out.ts';
 import { stripLldbShellOptions, WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import {
@@ -707,6 +707,7 @@ function surroundingsOf(command: WithValues, onWork?: (steps: number) => void, s
       return script?.toString();
     },
     isHarmless: namesNothingBig,
+    isOfTheSystem,
     onWork,
   };
 }

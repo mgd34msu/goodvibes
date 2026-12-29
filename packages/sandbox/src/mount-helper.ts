@@ -1,5 +1,6 @@
 import { PERL_OLDER_CALLS } from './older-calls.ts';
 import { BUN_REST_IN_GIT, PERL_REST_IN_GIT } from './git-folder-calls.ts';
+import { BUN_MOVED_FOLDERS, PERL_MOVED_FOLDERS } from './moved-folders.ts';
 import { STAYS } from './stays-behind.ts';
 import { BUN_TREES, PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
 import { BUN_COPY, PERL_COPY_WHEN_NEEDED } from './whole-copies.ts';
@@ -172,7 +173,8 @@ close $told;
 if ($stays) { syscall($n{close}, $_) for 3, 4 }
 rights(1 << 18 | 1 << 19 | 1 << 21);
 syscall($n{prctl}, 4, 0, 0, 0, 0);
-our ($listener, $changes, $must_look, $waits, @makers) = (-1, -1, 0);
+# %led, %went: see "moved-folders.ts".
+our ($listener, $changes, $must_look, $waits, @makers, %led, %went) = (-1, -1, 0);
 # Read here, because this process has nothing else to do while the other one makes the mounts.
 if ($watching || $is_early) { eval "$watcher; 1" or failed($@) }
 if ($is_early) {
@@ -208,7 +210,12 @@ while (1) {
     my $got = syscall($n{read}, $ended, $which, 256);
     $waits ||= grep { $got > $_ && unpack("x$_ L", $which) == 30 } 0, 128;
     my $who;
-    while (($who = waitpid -1, 1) > 0) { $code = $? & 127 ? 128 + ($? & 127) : $? >> 8 if $who == $command }
+    # Perl's own "waitpid" doesn't say when one has only stopped.
+    while (($who = syscall $n{wait4}, -1, my $status = "\0" x 4, 1, 0) > 0) {
+      my $how = unpack 'l', $status;
+      next if $led{$who} && lead_on($who, $how);
+      $code = $how & 127 ? 128 + ($how & 127) : $how >> 8 & 255 if $who == $command;
+    }
     if (defined $code && ($stays || !$waits || $who < 0)) {
       # The last thing it did may still be waiting here. There are never more than 16384 changes.
       if ($must_look) { look() }
@@ -1727,7 +1734,11 @@ sub move {
     }
     my $error = rename_with($real, $real_to, $flags);
     return $error if $error;
-    if ($is_real_to && !$flags && !-l $here && !-l $here_to) { renew($f, $to); take_mark($here) }
+    if ($is_real_to && !$flags && !-l $here && !-l $here_to) {
+      renew($f, $to);
+      lead_after("$f->{seen}/$from") if -d $here;
+      take_mark($here);
+    }
     else { rename_with($here, $here_to, $flags & 2) }
     note_links($f, $from, $to);
     return 0;
@@ -1932,6 +1943,7 @@ sub between {
   my $is_new = -d _ ? 2 : 1;
   my ($target, $is_over_own) = $g ? entry_in($g, $to, $is_new) : entry_at($to_above, $to_name, $to_open, $is_new);
   return unless defined $target;
+  my @in = $is_new == 2 ? stop_in($f ? "$f->{seen}/$from" : readlink("/proc/self/fd/$open") . "/$name") : ();
   # What the command has made itself is in its own folder, with a second name in the real one.
   uncarry($f, $from) if $is_own && !$is_link;
   my $error = !$is_link ? rename_with($source, $target, $flags) : syscall($n{linkat}, -100, $source, -100, $target, 0) == 0 ? 0 : $! + 0;
@@ -1945,7 +1957,10 @@ sub between {
   return 0 if $is_in_git;
   if ($f && !$is_link) { take_mark("$f->{at}/$from") unless $is_own; note_links($f, $from) }
   if ($g) { delete $g->{carried}{$to}; renew($g, $to, $is_over_own) }
-  $moved_to{$g ? $g->{seen} : readlink "/proc/self/fd/$to_open"} = 1 unless $is_link;
+  return 0 if $is_link;
+  $above = $g ? $g->{seen} : readlink "/proc/self/fd/$to_open";
+  $moved_to{$above} = 1;
+  lead("$above/" . ($g ? $to : $to_name), @in) if @in;
   return 0;
 }
 sub are_in_one_git { my ($one, $other) = @_; return defined $one && defined $other && grep { index("$one/", "$_->{seen}/") == 0 && index("$other/", "$_->{seen}/") == 0 } @with_trees }
@@ -2304,6 +2319,7 @@ sub renew {
   if (!@s || defined $link || !(-d _ || -f _ || -S _ || -p _)) {
     return if defined $link && defined $is_mark && !$is_mark && !$is_replaced && $put eq $link;
     delete $f->{put}{$name};
+    lead_after("$f->{seen}/$name") if $is_mark && -d $here;
     if (!defined $link) { take_mark($here) if defined $is_mark }
     elsif (defined $is_mark && !(-d $here && !-l $here)) { symlink $link, $next and !put_instead($next, $here) || take_mark($next) || return }
     else { take_mark($here) if defined $is_mark; symlink $link, $here or return }
@@ -2313,12 +2329,12 @@ sub renew {
   my $is_folder = -d _;
   my @shown = $is_mark ? stat "$view$f->{seen}/$name" : ();
   return if @shown && $shown[0] == $s[0] && $shown[1] == $s[1];
+  lead_after("$f->{seen}/$name") if $is_mark && -d $here;
   if ($is_mark && !$is_folder == !-d $here) {
     # Refused when the file is replaced once more at this moment, so it is tried again.
     for (1 .. 5) { return if show($source, "$f->{seen}/$name", 0, 1) }
   }
-  put_new($f, $name, $source, $is_folder, !defined $is_mark);
-}
+  put_new($f, $name, $source, $is_folder, !defined $is_mark);}
 sub put_new {
   my ($f, $name, $source, $is_folder, $is_free, $is_closed) = @_;
   my ($here, $next) = ("$f->{at}/$name", "$f->{at}/.goodvibes-next");
@@ -2432,6 +2448,7 @@ sub AUTOLOAD {
   read_rest();
   defined &$called or $has_older_calls++ or eval <<'END_OF_CALLS' . '; 1' or print STDERR $@;
 ${PERL_OLDER_CALLS}
+${PERL_MOVED_FOLDERS}
 END_OF_CALLS
   defined &$called or failed($called);
   goto &$called;
@@ -3728,7 +3745,11 @@ const move = (folder, at, toFolder, toAt, flags) => {
     }
     const result = renameWith(real, realTo, flags);
     if (result) return result;
-    if (isRealTo && !flags && !own?.isLink && !there?.isLink) { renew(f, to); takeMark(here); }
+    if (isRealTo && !flags && !own?.isLink && !there?.isLink) {
+      renew(f, to);
+      if (own?.isFolder) leadAfter(f.seen + "/" + from);
+      takeMark(here);
+    }
     else renameWith(here, hereTo, flags & 2);
     noteLinks(f, from, to);
     return 0;
@@ -3918,6 +3939,7 @@ const between = (isLink, found, folder, at, foundTo, toFolder, toAt, flags) => {
   const isNew = its.isFolder ? 2 : 1;
   const target = foundTo ? entryIn(foundTo, isNew) : entryAt(to, isNew);
   if (!target) return;
+  const inside = isNew === 2 ? stopIn(found ? found[0].seen + "/" + found[1] : readlink("/proc/self/fd/" + from.open) + "/" + from.name) : [];
   // What the command has made itself is in its own folder, with a second name in the real one.
   const isOwn = found && source !== found[0].real + "/" + found[1];
   // Or over a link, which stays in the command's own folder until another one is put there.
@@ -3933,7 +3955,10 @@ const between = (isLink, found, folder, at, foundTo, toFolder, toAt, flags) => {
   if (isInGit) return 0;
   if (found && !isLink) { if (!isOwn) takeMark(found[0].at + "/" + found[1]); noteLinks(...found.slice(0, 2)); }
   if (foundTo) { foundTo[0].carried.delete(foundTo[1]); renew(foundTo[0], foundTo[1], isOverOwn); }
-  if (!isLink) movedTo.add(foundTo ? foundTo[0].seen : readlink("/proc/self/fd/" + to.open));
+  if (isLink) return 0;
+  const above = foundTo ? foundTo[0].seen : readlink("/proc/self/fd/" + to.open);
+  movedTo.add(above);
+  if (inside.length) lead(above + "/" + (foundTo ? foundTo[1] : to.name), inside);
   return 0;
 };
 const areInOneGit = (one, other) => withTrees.some(({ seen }) => (one + "/").startsWith(seen + "/") && (other + "/").startsWith(seen + "/"));
@@ -4280,6 +4305,7 @@ const renew = (f, name, isReplaced = false) => {
   if (!s || link !== null || !(s.isFolder || s.isFile || s.isSocket)) {
     if (link !== null && isMark === false && !isReplaced && put === link) return;
     f.put.delete(name);
+    if (isMark && own.isFolder) leadAfter(f.seen + "/" + name);
     if (link === null) { if (own) takeMark(here); return; }
     if (own && !own.isFolder) {
       if (!does("symlink", link, next)) return;
@@ -4293,12 +4319,12 @@ const renew = (f, name, isReplaced = false) => {
   }
   const nowShown = isMark ? stat(view + f.seen + "/" + name) : null;
   if (nowShown && isSame(nowShown, s)) return;
+  if (isMark && own.isFolder) leadAfter(f.seen + "/" + name);
   if (isMark && s.isFolder === !!own?.isFolder) {
     // Refused when the file is replaced once more at this moment, so it is tried again.
     for (let i = 0; i < 5; i += 1) if (show(source, f.seen + "/" + name, false, true)) return;
   }
-  putNew(f, name, source, s.isFolder, own);
-};
+  putNew(f, name, source, s.isFolder, own);};
 const putNew = (f, name, source, isFolder, own, isClosed = false) => {
   const [here, next] = [f.at + "/" + name, f.at + "/.goodvibes-next"];
   if (!makeMark(next, isFolder)) { takeMark(next); return; }
@@ -4397,6 +4423,7 @@ const readChanges = () => {
   return got > 0;
 };
 const isOpen = (f) => (stat(f.at)?.permissions & 0o300) === 0o300;
+${BUN_MOVED_FOLDERS}
 
 if (watching) beginToWatch();
 let listener = readNumber(said[0]) ?? -1;
@@ -4407,17 +4434,22 @@ const poll = Buffer.alloc(40);
 // Where nothing tells about changes, or that a process has ended, it is looked for them twice a second.
 const wait = mustLook || ends < 0 ? new BigInt64Array([0n, 500_000_000n]) : 0;
 const soon = new BigInt64Array([0n, 50_000_000n]);
+// Nothing tells that a program has stopped, see "leadOn": the signal for that only comes when one ends.
+const atOnce = new BigInt64Array([0n, 200_000n]);
 const [status, signals] = [new Int32Array(1), Buffer.alloc(128)];
 let [code, isSaid] = [-1, false];
 for (;;) {
-  const count = call("ppoll", poll, 5, pending.size ? soon : wait, 0, 0);
+  const count = call("ppoll", poll, 5, led.size ? atOnce : pending.size ? soon : wait, 0, 0);
   if (count === 0 && mustLook) look();
-  if (count === 0 && pending.size) settleTrees();
+  if (count === 0 && pending.size && !led.size) settleTrees();
   // Read first, so that one that ends from now on is told of again.
   if (count > 0 && poll.readInt16LE(30)) call("read", ends, signals, 128);
   if (count > 0 && poll.readInt16LE(38)) call("read", leftEnds, signals, 128);
   let who;
-  while ((who = call("waitpid", -1, status, 1)) > 0) if (who === command) code = status[0] & 127 ? 128 + (status[0] & 127) : status[0] >> 8 & 255;
+  while ((who = call("waitpid", -1, status, 1)) > 0) {
+    if (led.has(who) && leadOn(who, status[0])) continue;
+    if (who === command) code = status[0] & 127 ? 128 + (status[0] & 127) : status[0] >> 8 & 255;
+  }
   if (code >= 0 && (who < 0 || !isSaid)) {
     // The last thing it did may still be waiting here. There are never more than 16384 changes.
     if (mustLook) look();

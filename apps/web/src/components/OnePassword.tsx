@@ -67,7 +67,7 @@ export function OnePassword({ client, call, isConnected, onNotify }: ScreenPart)
             event.preventDefault();
             const next = typedVault.trim();
             setVault(next);
-            load({ isByPerson: true }, next);
+            load({ isByPerson: true, isOther: true }, next);
           }}
         >
           <input {...AS_TYPED} className="gv-input" style={{ flex: '1 1 130px', minWidth: 0 }} placeholder="Every vault" aria-label="Only the vault" value={typedVault} onChange={(event) => setTypedVault(event.target.value)} />

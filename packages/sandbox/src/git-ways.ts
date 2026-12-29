@@ -88,21 +88,23 @@ export interface WayTo {
 /** The cookies in a file that a browser or `git-cookie-authdaemon` has written which are for this address. */
 function cookiesFor(file: string, url: URL): string | undefined {
   const now = Date.now() / 1000;
-  const found = new Map<string, { readonly host: string; readonly folder: string; readonly until: number; readonly text: string }>();
+  const found = new Map<string, { readonly host: string; readonly folder: string; readonly isSent: boolean; readonly text: string }>();
   for (const line of readFileSync(file, 'utf8').split('\n')) {
     const [domain = '', isForAll = '', path = '', isSecure, until, name, value = ''] = line.replace(/^#HttpOnly_/, '').split('\t');
-    if (name === undefined || line.startsWith('# ') || (isSecure === 'TRUE' && url.protocol !== 'https:')) continue;
+    if (name === undefined || line.startsWith('# ')) continue;
     const host = domain.replace(/^\./, '').toLowerCase();
     const isHere = url.hostname === host || (isForAll.toUpperCase() === 'TRUE' && url.hostname.endsWith(`.${host}`));
     // One for `/git` isn't one for `/gitea`.
     const folder = `${path.replace(/\/$/, '')}/`;
     // One that was added for the same place later, as with a new password, takes the place of the one before it.
     if (isHere && `${url.pathname}/`.startsWith(folder)) {
-      found.set([host, isForAll.toUpperCase(), folder, name].join('\t'), { host, folder, until: Number(until), text: `${name}=${value.trimEnd()}` });
+      const isOver = Number(until) > 0 && Number(until) < now;
+      const isSent = !isOver && (isSecure !== 'TRUE' || url.protocol === 'https:');
+      found.set([host, isForAll.toUpperCase(), folder, name].join('\t'), { host, folder, isSent, text: `${name}=${value.trimEnd()}` });
     }
   }
-  // Of two with one name a server takes the first, so the one that is meant most closely leads, as Git sends them.
-  const sent = [...found.values()].filter((one) => !(one.until > 0 && one.until < now))
+  // Of two with one name a server takes the first, so the one that is meant most closely leads, and then the newer one, as Git sends them.
+  const sent = [...found.values()].reverse().filter(({ isSent }) => isSent)
     .sort((a, b) => b.folder.length - a.folder.length || b.host.length - a.host.length);
   return sent.length > 0 ? sent.map(({ text }) => text).join('; ') : undefined;
 }

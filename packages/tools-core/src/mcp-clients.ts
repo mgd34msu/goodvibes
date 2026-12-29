@@ -150,6 +150,8 @@ export interface McpServerConfig {
   readonly onOAuthTokenRefreshed?: ((token: McpOAuthTokenRecord) => Promise<void> | void) | undefined;
   /** The server refused a request: there is no sign-in, or it no longer holds. */
   readonly onUnauthorized?: ((why: McpUnauthorizedError | McpSignInOverError) => void) | undefined;
+  /** After a refusal it lets GoodVibes in again, with the same sign-in or key. */
+  readonly onLetIn?: (() => void) | undefined;
   readonly oauthOptions?: (OAuthFetchOptions & {
     readonly lockDir?: string | undefined;
     readonly loadLatestToken?: (() => Promise<McpOAuthTokenRecord | undefined> | McpOAuthTokenRecord | undefined) | undefined;
@@ -239,6 +241,12 @@ function computeToolsDigest(tools: ReadonlyArray<PinnableMcpTool>): string {
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     .map((t) => ({ name: t.name, hash: canonicalToolSchemaHash(t) }));
   return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+/** What a request asks for: a tool or a resource by its name, all else by its kind. */
+function askedIn(method: string, params: unknown): string {
+  const named = isPlainJsonObject(params) ? params[NAMED_MCP_METHODS[method] ?? ''] : undefined;
+  return typeof named === 'string' ? `${method} ${named}` : method;
 }
 
 function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
@@ -462,6 +470,8 @@ abstract class McpClientBase {
   /** By the token a call was sent with. */
   private readonly progressOf = new Map<string, CallProgress>();
   private lastProgressToken = 0;
+  /** What the server refused last for want of a sign-in or a key, until it lets GoodVibes in again. */
+  private refusal: { readonly asked: string; readonly isOfKey: boolean } | undefined;
 
   constructor(readonly config: McpServerConfig) {
     validateMcpServerId(config.id);
@@ -554,10 +564,25 @@ abstract class McpClientBase {
     this.config.onToolsChanged?.();
   }
 
-  protected refused(challenge: BearerChallenge | undefined, status?: 401 | 403): McpUnauthorizedError {
+  /** `asked`: the request it refused, by `askedIn`. */
+  protected refused(challenge: BearerChallenge | undefined, asked = '', status: 401 | 403 = 401): McpUnauthorizedError {
+    const { oauthToken, headers = {} } = this.config;
+    this.refusal = { asked, isOfKey: status === 401 && (oauthToken !== undefined || Object.keys(headers).length > 0) };
     const why = new McpUnauthorizedError(this.config.id, challenge, status);
     this.config.onUnauthorized?.(why);
     return why;
+  }
+
+  /**
+   * The server took a request. After a refusal that means something when it is the same request, or a call with the key or
+   * the sign-in it had refused: some servers want one only for some of what they offer.
+   */
+  protected letIn(method: string, params: unknown): void {
+    if (this.refusal === undefined) return;
+    const { asked, isOfKey } = this.refusal;
+    if (asked !== askedIn(method, params) && !(isOfKey && method === 'tools/call')) return;
+    this.refusal = undefined;
+    this.config.onLetIn?.();
   }
 
   protected renewSignIn(...asked: Parameters<typeof refreshMcpOAuthTokens>): Promise<McpOAuthTokenRecord> {
@@ -1662,7 +1687,7 @@ export class McpHttpSseClient extends McpClientBase {
     return ep;
   }
 
-  private async postRaw(payload: unknown, tooLate = this.life.signal, allowOAuthRetry = true): Promise<Response> {
+  private async postRaw(payload: Readonly<Record<string, unknown>>, tooLate = this.life.signal, allowOAuthRetry = true): Promise<Response> {
     const endpoint = this.messageEndpoint;
     const abort = this.sseAbort;
     if (this.closed || !endpoint || !abort || abort.signal.aborted) {
@@ -1685,6 +1710,7 @@ export class McpHttpSseClient extends McpClientBase {
     if (this.closed || this.sseAbort !== abort || abort.signal.aborted || !this.messageEndpoint) {
       throw new Error(`MCP server "${this.config.id}" was stopped before the answer came`);
     }
+    const method = String(payload['method'] ?? '');
     const authTargetUrl = this.resolvePostOAuthTargetUrl();
     const accessTokenAtSend = this.oauthToken?.accessToken;
     const resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
@@ -1707,8 +1733,9 @@ export class McpHttpSseClient extends McpClientBase {
       if (allowOAuthRetry && !this.closed && this.sseAbort === abort && (await this.tryRefreshOAuthOn401(authTargetUrl, accessTokenAtSend))) {
         return this.postRaw(payload, tooLate, false);
       }
-      throw this.refused(challenge);
+      throw this.refused(challenge, askedIn(method, payload['params']));
     }
+    if (resp.ok) this.letIn(method, payload['params']);
     return resp;
   }
 
@@ -2179,14 +2206,14 @@ export class McpHttpClient extends McpClientBase {
       if (internalOpts?.allowOAuthRetry !== false && (await this.tryRefreshOAuthOn401(url, accessTokenAtSend))) {
         return this.send(method, params, { ...internalOpts, allowOAuthRetry: false });
       }
-      throw this.refused(challenge);
+      throw this.refused(challenge, askedIn(method, params));
     }
 
     if (resp.status === 403) {
       const challenge = parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? '');
       if (challenge?.error === 'insufficient_scope') {
         await cancelResponseBody(resp);
-        throw this.refused(challenge, 403);
+        throw this.refused(challenge, askedIn(method, params), 403);
       }
     }
 
@@ -2197,6 +2224,7 @@ export class McpHttpClient extends McpClientBase {
     }
 
     if (!resp.ok) throw await httpError(resp, this.config, this.oauthToken);
+    this.letIn(method, params);
 
     try {
       this.applySessionHeader(resp, isInit);

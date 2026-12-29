@@ -1,19 +1,16 @@
 /** The files that somebody names with an `@` in a message. */
 import { randomUUID } from 'node:crypto';
 import { lstatSync, statSync } from 'node:fs';
-import { relative, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { lastChars, NAMED_FILE, type AttachmentRecord } from '@goodvibes/contracts';
 import { isArchive, officeKindOf } from '@goodvibes/documents';
 import { mediaTypeOf } from '@goodvibes/documents/picture-types';
-import { withSlashes } from '@goodvibes/sandbox';
 import { inspectWorkspacePath } from './behind-links.ts';
 import { beginningOfFile } from './large-files.ts';
 
 export interface NamedFile {
   /** Its real path. */
   readonly path: string;
-  /** Its path from the project on. */
-  readonly place: string;
   readonly size: number;
 }
 
@@ -38,10 +35,7 @@ export function findNamedFile(folder: string, name: string): NamedFile | string 
   if (!isThere(resolve(folder, name))) return undefined;
   try {
     const found = inspectWorkspacePath({ workspaceRoot: folder }, name, { requireExisting: true, actionLabel: 'read' });
-    if (found.ok) {
-      const place = withSlashes(relative(found.matchedRoot, found.fullPath));
-      return { path: found.realPath, place, size: statSync(found.realPath).size };
-    }
+    if (found.ok) return { path: found.realPath, size: statSync(found.realPath).size };
     if (found.reason === 'missing') return undefined;
     if (found.reason === 'symlink') return found.error.replace(`"${name}" `, '').replace(/\.$/, '');
     return found.reason === 'directory' ? 'a folder' : 'not a regular file';

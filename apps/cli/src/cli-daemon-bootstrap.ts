@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { spawn as spawnChildProcess } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
-import { chmodSync, copyFileSync, existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -1556,10 +1556,13 @@ export async function bootstrapDaemonConnection(input: {
     // the person enters are saved there too, by `savedAtHome`.
     const sshSourceDir = standaloneDaemonOptions?.dataDir ?? dataDir;
     ephemeralStandaloneDir = newPassingFolder(dataDir, 'ssh-client');
+    // The folder that stands for the project lies beside it. Inside, each call would work in GoodVibes' own folder, and be asked about.
+    const passingDataDir = join(ephemeralStandaloneDir, 'data');
     try {
-      copyReadOnlySshClientFiles(sshSourceDir, ephemeralStandaloneDir);
+      mkdirSync(passingDataDir, { mode: 0o700 });
+      copyReadOnlySshClientFiles(sshSourceDir, passingDataDir);
       const snapshot = readPersistedSnapshotReadOnly(sshSourceDir, standaloneDaemonOptions?.dbPath);
-      const ephemeralDbPath = join(ephemeralStandaloneDir, 'goodvibes.db');
+      const ephemeralDbPath = join(passingDataDir, 'goodvibes.db');
       if (snapshot.settings.length > 0 || snapshot.rules.length > 0) {
         const seedSink = new EventSink(ephemeralDbPath);
         try {
@@ -1578,14 +1581,14 @@ export async function bootstrapDaemonConnection(input: {
         port: 0,
         writeDiscoveryFile: false,
         ...standaloneDaemonOptions,
-        dataDir: ephemeralStandaloneDir,
+        dataDir: passingDataDir,
         dbPath: ephemeralDbPath,
         lasting: savedAtHome(sshSourceDir, () => runningService(sshSourceDir, () => {})),
       });
       enforceSshNativeOnlyDrivers(embeddedDaemon);
     } catch (startErr) {
       removePassingFolder(ephemeralStandaloneDir);
-      throw await withWayOut(startErr, sshSourceDir, ephemeralStandaloneDir);
+      throw await withWayOut(startErr, sshSourceDir, passingDataDir);
     }
     wsUrl = embeddedDaemon.wsUrl;
     token = embeddedDaemon.token;

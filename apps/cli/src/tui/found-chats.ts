@@ -142,6 +142,9 @@ export function shownSessions({ sessions, query, found, isArchive = false }: Sho
 /** Whether the first chats of the search are still to come. */
 export const isSearching = ({ found }: Shown): boolean => found !== undefined && found.isReading && found.read === 0;
 
+/** Whether nothing is known of the messages, because the search ended without an answer. */
+export const isNotSearched = ({ found }: Shown): boolean => found?.problem !== undefined && found.read === 0;
+
 /** What stands beside the search: how many there are, or that it still runs or failed. */
 export function sessionsCount(wm: Shown): string {
   if (wm.found?.problem) return wm.found.problem;
@@ -154,13 +157,13 @@ export function sessionsCount(wm: Shown): string {
 function readPage(tui: TuiSessionState, actions: Actions, wm: SessionsModal, found: FoundInMessages): void {
   const { client, hostGen } = tui;
   found.isReading = true;
+  found.problem = undefined;
   tui.chatSearch = found;
   void searchChats(client, found.query, { offset: found.read, limit: PAGE, signal: found.ending.signal }).then(({ chats, total }) => {
     const known = new Set(found.chats.map(({ sessionId }) => sessionId));
     found.chats = [...found.chats, ...chats.filter(({ sessionId }) => !known.has(sessionId))];
     found.read += chats.length;
     found.total = chats.length > 0 ? total : found.read;
-    found.problem = undefined;
   }).catch((err: unknown) => {
     found.problem = failure(searchProblem(err));
   }).finally(() => {
@@ -191,9 +194,9 @@ export function endLeftSearch(tui: Pick<TuiSessionState, 'chatSearch' | 'activeW
   tui.chatSearch = undefined;
 }
 
-/** Reads the next page once the selection is near the end of what is there. */
+/** Reads the next page once the selection is near the end of what is there, and the first one again when it could not be read. */
 export function readMoreFound(tui: TuiSessionState, actions: Actions, wm: SessionsModal): void {
   const { found } = wm;
-  if (!found || found.isReading || found.read >= found.total) return;
+  if (!found || found.isReading || (found.read >= found.total && !isNotSearched(wm))) return;
   if (wm.selectedIndex >= shownSessions(wm).length - PAGE / 2) readPage(tui, actions, wm, found);
 }

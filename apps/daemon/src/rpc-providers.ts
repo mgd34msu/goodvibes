@@ -1492,7 +1492,7 @@ export function registerProviderRpcs(
         ...(isRestrictedDevice ? { env: {} } : {}),
       });
       const secretValues = secrets.withoutServers(daemon.secretValuesProvider());
-      const sanitizeDiscoveredUrl =(rawUrl: string): string => {
+      const sanitizeDiscoveredUrl = (rawUrl: string): string => {
         try {
           const parsed = new URL(rawUrl);
           return redactLocalText(`${parsed.origin}${parsed.pathname}`, secretValues);

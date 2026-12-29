@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
   cantTell,
@@ -10,7 +9,7 @@ import {
   usesMore,
   valueOnlyWhenRun,
 } from '../command-reasons.ts';
-import { lookAtDisk } from './on-disk.ts';
+import { isThere } from './on-disk.ts';
 import { hereText } from './stdin-text.ts';
 import { stripRedirectFdPrefix, type ShellWord } from './tokenizer.ts';
 import {
@@ -22,8 +21,6 @@ import {
 } from './walk-types.ts';
 import { BUN_DENO_BENIGN_SUB_BOOL_FLAGS, BUN_DENO_BENIGN_SUB_VALUE_FLAGS } from './option-flag-specs.ts';
 import { BUN_VALUE_FLAGS } from './walk-wrappers.ts';
-
-const isThere = lookAtDisk('is there', (path) => existsSync(path));
 
 export function handleInlineInterpreter(
   ctx: WalkContext,

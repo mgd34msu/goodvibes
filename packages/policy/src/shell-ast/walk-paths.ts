@@ -164,7 +164,7 @@ const canBeGoneInto = lookAtDisk('can be gone into', (folder) => {
   try { accessSync(folder, constants.X_OK); return true; } catch { return !existsSync(folder); }
 });
 
-const isFolder = lookAtDisk('is a folder', (path) => {
+export const isFolder: (path: string) => boolean = lookAtDisk('is a folder', (path) => {
   try { return statSync(path).isDirectory(); } catch { return false; }
 });
 

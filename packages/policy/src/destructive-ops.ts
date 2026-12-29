@@ -633,9 +633,20 @@ export function hasCatastrophicRmInPrograms(
   return false;
 }
 
-/** The commands of a text, each by itself. Where a line ends in a backslash, the next one belongs to it. */
-function commandsIn(text: string): string[] {
-  const joined = text.replace(/\\\r?\n/g, '');
+/** The lines of a text in which that stands, as they are there. The whole text where a value in braces goes over several lines. */
+function linesWith(name: string, text: string): string {
+  if (/\$\{[A-Za-z_][^}\n]*\n/.test(text)) return text;
+  let lines = '';
+  for (let at = text.indexOf(name), end = 0; at >= 0; at = text.indexOf(name, end)) {
+    end = text.indexOf('\n', at) + 1 || text.length;
+    lines += text.slice(text.lastIndexOf('\n', at) + 1, end);
+  }
+  return lines;
+}
+
+/** The commands of a text in whose lines that stands, each by itself. Where a line ends in a backslash, the next one belongs to it. */
+function commandsIn(text: string, name: string): string[] {
+  const joined = linesWith(name, text.replace(/\\\r?\n/g, ''));
   const savedParams: string[] = [];
   const withSavedParams = joined.includes('${') && joined.includes('}')
     ? joined.replace(/\$\{[A-Za-z_][A-Za-z0-9_]*[^}]*\}/g, (m) => {
@@ -710,7 +721,7 @@ const programAt = (tokens: readonly string[], name: string): number => tokens.fi
 export function hasCatastrophicRm(command: string, defaultCwd = process.cwd()): boolean {
   if (!command.includes('rm')) return false;
   const homeDir = process.env['HOME']?.trim() || homedir();
-  for (const seg of commandsIn(command)) {
+  for (const seg of commandsIn(command, 'rm')) {
     if (!seg.includes('rm')) continue;
     const tokens = seg.trim().split(/\s+/).filter(Boolean);
     const rmIdx = programAt(tokens, 'rm');
@@ -977,7 +988,7 @@ function isChmodReferenceFlag(tok: string): 'eq' | 'sep' | null {
 export function hasCatastrophicChmod(command: string, defaultCwd = process.cwd()): string | undefined {
   if (!command.includes('chmod')) return undefined;
   const homeDir = process.env['HOME']?.trim() || homedir();
-  for (const seg of commandsIn(command)) {
+  for (const seg of commandsIn(command, 'chmod')) {
     if (!seg.includes('chmod')) continue;
     const tokens = seg.trim().split(/\s+/).filter(Boolean);
     const chmodIdx = programAt(tokens, 'chmod');

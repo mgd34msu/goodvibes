@@ -5,6 +5,8 @@
 export class Memory extends Map<string, Map<string, unknown>> {
   /** Set while everything else stands still for the work on the command, which then has to break off when it takes long. */
   isInHaste = false;
+  /** Something on the disk was looked at past `lookAtDisk`, so nobody can tell later whether that is still the same. */
+  hasLookedPast = false;
   private before: Memory | undefined;
 
   /** For the next command. It often starts the same scripts, and how those are read doesn't have to be found out again. */
@@ -27,6 +29,11 @@ const OF_A_TEXT_RE = /^(?:tree|tokens|other readings)(?: |$)/;
 let memory: Memory | undefined;
 
 export const isInHaste = (): boolean => memory?.isInHaste === true;
+
+/** For each look at the disk that can come up in a check and isn't one of `lookAtDisk`. */
+export function noteLookPast(): void {
+  if (memory) memory.hasLookedPast = true;
+}
 
 /** What is found out in `run` is known until `run` is over. Work that is done in several steps hands in the same memory each time. */
 export function remembering<T>(run: () => T, own: Memory = memory ?? new Memory()): T {

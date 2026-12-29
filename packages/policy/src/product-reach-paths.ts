@@ -1,4 +1,4 @@
-import { readdirSync, statSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +18,7 @@ import {
 import { remembered } from './shell-ast/remembered.ts';
 import { SSH_VALUE_FLAG_CHARS } from './shell-ast/ssh-recipients.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
-import { collectProgramSameCommandWrites, resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
+import { collectProgramSameCommandWrites, isFolder, resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
 import { ownsItsInput, walkInput, type CallOfTool } from './tool-input.ts';
 
 export { matchesBoolLongOpt, matchesLongOpt, matchLongOpt };
@@ -2016,9 +2016,7 @@ export function recordProgramWritesForScriptCheck(
     markOpaque: () => { state.opaqueWrite = true; },
     resolveDirWord,
     resolveDirPath,
-    isExistingDir: (resolvedPath) => {
-      try { return statSync(resolvedPath).isDirectory(); } catch { return false; }
-    },
+    isExistingDir: isFolder,
   });
 }
 

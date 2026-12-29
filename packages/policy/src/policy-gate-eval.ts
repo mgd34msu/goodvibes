@@ -20,7 +20,7 @@ import { shellQuoteArgv } from './product-reach-paths.ts';
 import { namesFor } from './shell-ast/brace-values.ts';
 import { walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
 import { LongWalk } from './shell-ast/command-walk.ts';
-import { foundOnDisk, isStillOnDisk, type OnDisk } from './shell-ast/on-disk.ts';
+import { allFoundOnDisk, foundOnDisk, isStillOnDisk, type OnDisk } from './shell-ast/on-disk.ts';
 import { remembering, type Memory } from './shell-ast/remembered.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import { detectScriptLanguage, readScriptAsRun } from './shell-ast/walk-paths.ts';
@@ -638,6 +638,8 @@ export interface LongCheck {
 
 export interface LongCheckAnswer {
   readonly reason: string | undefined;
+  /** What `reason` hangs on there. Nothing when nobody can tell. */
+  readonly onDisk: OnDisk | undefined;
   readonly reading: Reading;
   /** What was found out about that now. */
   readonly forAny: ReadingForAny | undefined;
@@ -709,6 +711,12 @@ class TakesLong extends Error {}
 const readings = new Kept<Reading>();
 /** By the command without the arguments of its scripts. */
 const readingsForAny = new Kept<ReadingForAny>();
+/** What came of checking what was found, by `aboutFound`. It holds as long as nothing is otherwise that was looked at on the disk for it. */
+const verdicts = new Kept<{ readonly reason: string | undefined; readonly onDisk: OnDisk }>();
+
+/** All that the check of what was found hangs on beside the disk, as a short text. */
+const aboutFound = ({ command, atWorst, knownFolders }: WithValues, { found, isWhole, areScriptsWhole }: CarriedOut, env = JSON.stringify(process.env)): string =>
+  createHash('sha256').update(JSON.stringify([found, isWhole, areScriptsWhole, atWorst, canDelete(command), knownFolders && [knownFolders()], env])).digest('hex');
 
 async function checkWithValuesAside(command: WithValues, aside: Aside): Promise<string | undefined> {
   const { knownFolders, ...others } = command;
@@ -730,7 +738,9 @@ async function checkWithValuesAside(command: WithValues, aside: Aside): Promise<
   if (before || !aside.isLong) {
     try {
       return aside.hurry(() => {
-        const reason = checkFound(command, before ?? readWithValues(command, onWork, undefined, forAny && new Map(forAny.forAny)), onWork);
+        const read = before ?? readWithValues(command, onWork, undefined, forAny && new Map(forAny.forAny));
+        const last = before || forAny ? verdicts.get(aboutFound(command, read)) : undefined;
+        const reason = last && isStillOnDisk(last.onDisk) ? last.reason : checkFound(command, read, onWork);
         // That can be because of what it does with other arguments.
         if (reason !== undefined && forAny) throw new TakesLong();
         return reason;
@@ -739,8 +749,10 @@ async function checkWithValuesAside(command: WithValues, aside: Aside): Promise<
       if (!(err instanceof TakesLong || err instanceof LongWalk)) throw err;
     }
   }
+  const env = JSON.stringify(process.env);
   const answer = await aside.ask('values', { command: others, folders: knownFolders && [knownFolders()], before, forAny });
   readings.set(key, answer.reading);
+  if (answer.onDisk) verdicts.set(aboutFound(command, answer.reading, env), { reason: answer.reason, onDisk: answer.onDisk });
   const nowForAny = answer.forAny ?? forAny;
   if (bare !== undefined && nowForAny) readingsForAny.set(keyForAny, nowForAny);
   return answer.reason;
@@ -750,7 +762,7 @@ async function checkWithValuesAside(command: WithValues, aside: Aside): Promise<
 export function readToItsEnd({ command: others, folders, before, forAny: known }: LongCheck, memory: Memory): LongCheckAnswer {
   const command: WithValues = { ...others, knownFolders: folders && (() => folders[0]) };
   return remembering(() => {
-    if (before) return { reading: before, reason: checkFound(command, before), forAny: undefined };
+    if (before) return { reading: before, reason: checkFound(command, before), onDisk: allFoundOnDisk(memory), forAny: undefined };
     const seen = { variables: new Map(known?.variables), scripts: new Map(known?.scripts) };
     const dependsOn = (): DependsOn => ({
       ...seen,
@@ -766,11 +778,11 @@ export function readToItsEnd({ command: others, folders, before, forAny: known }
       reason = checkFound(command, carriedOut);
     }
     const isNew = [...forAny].some(([folder, each]) => !known?.forAny.has(folder) || known.forAny.get(folder) !== each);
-    return { reading: { ...carriedOut, ...dependsOn() }, reason, forAny: isNew ? { forAny, ...dependsOn() } : undefined };
+    return { reading: { ...carriedOut, ...dependsOn() }, reason, onDisk: allFoundOnDisk(memory), forAny: isNew ? { forAny, ...dependsOn() } : undefined };
   }, memory);
 }
 
-/** What was found is looked at each time: where its paths lead can have changed. */
+/** What was found is looked at again when something on the disk is otherwise by then: where its paths lead can have changed. */
 function checkFound(
   { command, atWorst, knownFolders }: WithValues,
   { found, isWhole, areScriptsWhole }: CarriedOut,

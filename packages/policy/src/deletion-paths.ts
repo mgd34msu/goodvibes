@@ -3,7 +3,6 @@
  * when it leaves that open: a wildcard, a variable, or a list made by another command.
  */
 
-import { existsSync } from 'node:fs';
 import { firstChars } from '@goodvibes/contracts';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -13,6 +12,7 @@ import { isCatastrophicRmTargetPath } from './destructive-ops.ts';
 import { inspectInlineCode } from './inline-code-inspection.ts';
 import { neverRunAtAll } from './policy-types.ts';
 import { hereText, walkShellCommand, type ShellWord, type WalkedProgram } from './shell-ast/index.ts';
+import { isThere } from './shell-ast/on-disk.ts';
 import { consumeSshClusteredFlag, SSH_VALUE_FLAG_CHARS } from './shell-ast/ssh-recipients.ts';
 import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
 
@@ -148,7 +148,7 @@ export function findDeletions(req: DeletionRequest): Deletions {
       // Git itself removes nothing but a worktree, so this isn't sent back. Where a path isn't certain, none is shown: for a
       // worktree that is somewhere else Git also takes the end of its path.
       const isCertain = (worktree: Operand): boolean => unnamed(worktree) === undefined && (/^(?:\/|~(?:\/|$))/.test(worktree.value)
-        || (!prog.cwdOpaque && (machine !== undefined || existsSync(resolve(cwd, worktree.value)))));
+        || (!prog.cwdOpaque && (machine !== undefined || isThere(resolve(cwd, worktree.value)))));
       if (worktrees.every(isCertain)) named(worktrees, prog, cwd, machine);
       return;
     }

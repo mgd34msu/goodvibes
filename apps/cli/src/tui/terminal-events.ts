@@ -320,18 +320,11 @@ function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyR
   }
 }
 
-/** In a very narrow window, what the keys do now takes rows from the chat. The row stays where it was clicked, for the second click. */
-function selectClickedRow(tui: TuiSessionState, actions: TuiSessionActions, { id, startRow }: PaintedWorkTreeBlock): void {
-  const topRow = (): number => tui.compositor.getLastFrame()?.scrollTop ?? 0;
-  const before = topRow();
+function selectClickedRow(tui: TuiSessionState, actions: TuiSessionActions, { id }: PaintedWorkTreeBlock): void {
   tui.workTreeFocus.select(id);
-  actions.setTransientStatus(TREE_KEYS_HINT);
-  renderTuiFrame(tui);
-  const taken = topRow() - before;
-  if (taken <= 0) return;
-  // A chat that shows its end goes on doing so, unless the row has left the screen.
-  if (tui.compositor.getScrollOffset() > 0) tui.compositor.scrollBy(taken);
-  else scrollToTreeRow(tui, startRow);
+  // The rows of something longer go back to the chat when it is over. That would move the chat, and the second click would miss the row.
+  if (!tui.compositor.getLastFrame()?.isSaidInRows) actions.setTransientStatus(TREE_KEYS_HINT);
+  actions.renderNow();
 }
 
 interface InputOptions {

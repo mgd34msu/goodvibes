@@ -532,7 +532,7 @@ const USES = `case $gv_name in
         for gv_arg do
           gv_own=$((gv_own - 1))
           case $gv_own:$gv_of$gv_arg in
-            -*:--onto | -*:-s | -*:--strategy | -*:-X | -*:--strategy-option | -*:-C | -*:--whitespace | -*:--empty | -*:--trailer) gv_of='- ' ;;
+            -*:--onto | -*:-s | -*:--strategy | -*:-X | -*:--strategy-option | -*:-C | -*:--whitespace | -*:--empty | -*:--trailer | -*:-[fimnqv][sX]) gv_of='- ' ;;
             -*:-*) gv_of= ;;
             -*) ${AS_CALLED} ;;
           esac

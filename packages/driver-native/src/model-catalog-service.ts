@@ -990,12 +990,13 @@ export class ModelCatalogService {
     return saved?.account === account ? saved : undefined;
   }
 
-  /** Drops what is known about the models of a provider that is gone or was changed. */
-  forgetList(providerId: string): void {
+  /** Drops what is known about the models of a provider that is gone or was changed. `error`: why its list could not be read just now. */
+  forgetList(providerId: string, error?: string): void {
     const pid = providerId.toLowerCase();
     this.providerLastCommittedSeq.set(pid, this.nextProviderSeq(pid));
     this.providerCaches.delete(pid);
-    this.lastReports.delete(pid);
+    if (error === undefined) this.lastReports.delete(pid);
+    else this.lastReports.set(pid, { providerId: pid, count: 0, source: 'none', added: 0, removed: 0, error });
     const path = this.getProviderCachePath(pid);
     if (path) {
       try { rmSync(path, { force: true }); } catch { /* non-fatal */ }
@@ -1231,7 +1232,7 @@ export class ModelCatalogService {
       return (b.releaseDate ?? '').localeCompare(a.releaseDate ?? '') || a.id.localeCompare(b.id);
     });
 
-    const anyConfiguredStale = providers.some((p) => p.configured && this.isStale(this.savedList(p)));
+    const anyConfiguredStale = providers.some((p) => p.configured && (p.isUnanswered || this.isStale(this.savedList(p))));
     const stale = this.isModelsDevStale() || anyConfiguredStale;
 
     return {
@@ -1430,7 +1431,7 @@ export class ModelCatalogService {
       const pid = spec.id.toLowerCase();
       const subscription = SUBSCRIPTION_PROVIDERS.has(pid);
       const prev = this.savedList(spec);
-      if (!force && prev && !this.isStale(prev)) {
+      if (!force && prev && !spec.isUnanswered && !this.isStale(prev)) {
         this.lastReports.set(pid, {
           providerId: pid,
           count: prev.models.length,

@@ -224,7 +224,7 @@ async function askServer(server: string, queries: readonly Uint8Array[], mostMs:
     askNext();
     const found = answers.flat();
     // It was asked twice for the addresses of the other kind, and says nothing to that.
-    if (found.length > 0 && waitedMs > againMs) resolve(found);
+    if ((isNoName || found.length > 0) && waitedMs > againMs) resolve(found);
     else if (waitedMs >= mostMs) reject(failed('ETIMEOUT'));
     else send();
   }, againMs);

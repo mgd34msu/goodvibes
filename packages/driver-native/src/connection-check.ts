@@ -439,7 +439,8 @@ const isNoRoute = (status: number): boolean => [404, 405, 501].includes(status);
 
 /**
  * Where an address without a list takes messages. An empty message is refused by every server that knows
- * the way, and costs nothing. `isOff`: the server itself didn't take it.
+ * the way, and costs nothing. `isOff`: the server itself didn't take it, as far as that was asked: in the Gemini format
+ * a message needs the name of a model.
  */
 async function findRoutes(
   base: string,
@@ -461,7 +462,7 @@ async function findRoutes(
       return { ...settle(base, wanted ?? 'openai'), isOff: true };
     }
   }
-  return { ...settle(base, wanted ?? 'openai'), isOff: false };
+  return { ...settle(base, wanted ?? 'openai'), isOff: wanted === 'gemini' };
 }
 
 const wayAt = (address: string): Way => (isOpenAiItself(address) ? 'responses' : 'chat');

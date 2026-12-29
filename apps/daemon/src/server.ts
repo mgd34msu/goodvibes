@@ -1377,9 +1377,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       nativeDriver.modelCatalog.onChanged = () => {
         if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'list.updated', list: 'models' });
       };
-      nativeDriver.modelCatalog.onConnectionAnswered = (id) => {
-        if (!live.daemonStopped) connections?.answered(id);
+      nativeDriver.untilConnectionIsKnown = async (id) => {
+        if (!live.daemonStopped) await connections?.answered(id);
       };
+      nativeDriver.modelCatalog.onConnectionAnswered = (id) => void nativeDriver.untilConnectionIsKnown?.(id);
     }
     // An unlocked password manager gives many keys one right after the other. They are told together, and never in the
     // middle of a write to the stored ones.

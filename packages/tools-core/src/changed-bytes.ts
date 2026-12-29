@@ -105,8 +105,11 @@ function overwrite({ path, content }: WriteInput, before: FileText): ChangedText
 const textsOf = ({ target, find_base64, replacement, replace_base64 }: Texts): ReturnType<typeof resolveEditText> =>
   resolveEditText({ find: target, find_base64, replace: replacement, replace_base64 });
 
+const listed = (warnings: readonly string[]): string => (warnings.length > 0 ? `\nWarnings:\n- ${warnings.join('\n- ')}` : '');
+
 function editOften({ path, edits }: MultiEditInput, { text: before, encoding }: FileText): ChangedText | string {
   let text = before;
+  const warnings: string[] = [];
   for (const [i, edit] of edits.entries()) {
     // Not as in `edit`, where nothing instead of the text means to delete it: of several edits, one is easily left half done.
     if (edit.replacement === undefined && edit.replace_base64 === undefined) return `Edit #${i + 1} has no replacement; no edits applied.`;
@@ -116,10 +119,10 @@ function editOften({ path, edits }: MultiEditInput, { text: before, encoding }: 
     if (places.length === 0) return `Edit #${i + 1} target not found in ${path}; no edits applied.`;
     if (places.length > 1 && !edit.replaceAll) return `Edit #${i + 1} matched ${places.length} times in ${path}; add context or set replaceAll.`;
     const done = put(places);
-    if ('error' in done) return `Edit #${i + 1}: ${done.error}`;
+    warnings.push(...done.warnings.map((warning) => `Edit #${i + 1}: ${warning}`));
     text = done.text;
   }
-  return { text, encoding, output: () => `Applied ${edits.length} edits to ${path}`, summary: `${path} (${edits.length} edits)` };
+  return { text, encoding, output: () => `Applied ${edits.length} edits to ${path}${listed(warnings)}`, summary: `${path} (${edits.length} edits)` };
 }
 
 /** Those of the places that are meant, or why that can't be told. */
@@ -161,14 +164,15 @@ function editCells({ cells }: Notebook, input: EditInput): EditedCells | string 
   const places = chosen(all, input);
   if (typeof places === 'string') return places;
   const sources = new Map<NotebookCell, string>();
+  const warnings: string[] = [];
   for (const [one, put] of new Map(places.map((found) => [found.cell, found.put]))) {
     const done = put(places.filter((found) => found.cell === one).map(({ place }) => place));
-    if ('error' in done) return `Cell ${cells.indexOf(one)} of notebook ${path}: ${done.error}`;
+    warnings.push(...done.warnings.map((warning) => `Cell ${cells.indexOf(one)}: ${warning}`));
     sources.set(one, done.text);
   }
-  if (cell) return { sources, ...inCell };
+  if (cell) return { sources, ...inCell, output: `${inCell.output}${listed(warnings)}` };
   const count = `${places.length} replacement${places.length === 1 ? '' : 's'}`;
-  return { sources, output: `Updated notebook ${path} (cell ${places[0] ? cells.indexOf(places[0].cell) : 0}, ${count})`, summary: path };
+  return { sources, output: `Updated notebook ${path} (cell ${places[0] ? cells.indexOf(places[0].cell) : 0}, ${count})${listed(warnings)}`, summary: path };
 }
 
 async function edit(input: EditInput, { text, encoding }: FileText, isIntended: IsIntended): Promise<ChangedText | string> {
@@ -195,8 +199,7 @@ async function edit(input: EditInput, { text, encoding }: FileText, isIntended: 
     },
   }, { isIntended });
   if (status !== 'applied' || updatedContent === undefined) return [error ?? `Edit failed (${status}) in ${path}`, ...warnings].join('\n');
-  const warned = warnings.length > 0 ? `\nWarnings:\n- ${warnings.join('\n- ')}` : '';
-  return { text: updatedContent, encoding, output: () => `Updated ${path} (${replacements} replacement${replacements === 1 ? '' : 's'})${warned}`, summary: path };
+  return { text: updatedContent, encoding, output: () => `Updated ${path} (${replacements} replacement${replacements === 1 ? '' : 's'})${listed(warnings)}`, summary: path };
 }
 
 /** What a file is to hold after a change, or why it stays as it is. `isKept`: with what is needed to take the change back. */

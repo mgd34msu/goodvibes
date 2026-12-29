@@ -229,14 +229,21 @@ function contentOfBase64(text: string, mimeType: string): Content {
   return { mimeType, pieces: fromBase64(plain) };
 }
 
+/** The bytes of a text in which "%" and two digits stand for one. Any other "%" is meant as it is. */
+function fromPercents(text: string): Buffer {
+  const bytes = Buffer.from(text);
+  if (!text.includes('%')) return bytes;
+  return Buffer.from(bytes.toString('latin1').replace(/%([0-9a-f]{2})/gi, (_, digits: string) => String.fromCharCode(Number.parseInt(digits, 16))), 'latin1');
+}
+
 function contentOfDataAddress(address: string): Content {
   const comma = address.indexOf(',');
   if (comma === -1) throw new Error('Its "data:" address holds no content.');
   const about = address.slice('data:'.length, comma);
   const mimeType = about.split(';', 1)[0]!.trim().toLowerCase();
   const data = address.slice(comma + 1);
-  if (!/;\s*base64\s*$/i.test(about)) return { mimeType: mimeType || 'text/plain', pieces: [Buffer.from(decodeURIComponent(data))] };
-  return contentOfBase64(data.includes('%') ? decodeURIComponent(data) : data, mimeType);
+  if (!/;\s*base64\s*$/i.test(about)) return { mimeType: mimeType || 'text/plain', pieces: [fromPercents(data)] };
+  return contentOfBase64(data.includes('%') ? fromPercents(data).toString('latin1') : data, mimeType);
 }
 
 async function contentOf({ kind, source, mimeType = '' }: SentFile, stop: AbortSignal): Promise<Content> {

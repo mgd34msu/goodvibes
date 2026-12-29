@@ -67,10 +67,14 @@ export function readingWhile(before: Reading | undefined, awaits: string | undef
   return known.isShown || known.problem !== undefined || known.waits !== undefined ? known : undefined;
 }
 
-/** `isByPerson` for a press, which may ask for the passkey; `isChanged` when it is known that something changed. */
+/**
+ * `isByPerson` for a press, which may ask for the passkey; `isChanged` when it is known that something changed; `isOther`
+ * when the screen shows something else since the reading before, such as another project.
+ */
 export interface WhyRead {
   readonly isByPerson?: boolean | undefined;
   readonly isChanged?: boolean | undefined;
+  readonly isOther?: boolean | undefined;
 }
 
 /**
@@ -99,8 +103,8 @@ interface PartUnderWay {
   taken: number;
   /** The person asked, and the answer or the passkey is still to come. */
   isAsked: boolean;
-  /** Something changed since the person asked. */
-  isDue: boolean;
+  /** What is read after the answer: something changed since the person asked, or the screen shows something else. */
+  next?: { readonly work: ReadPart; readonly isOther: boolean } | undefined;
 }
 
 /** A screen that shows several things, each read by itself. What is shown stays when it can't be read again. */
@@ -126,23 +130,23 @@ export function useReadings(client: GoodVibesClient | null): {
   const end = (part: string, err: unknown, isChanged: boolean): void => {
     setReadings((all) => ({ ...all, [part]: err === undefined ? READ : readingAfter(all[part], err, isChanged) }));
   };
-  const load = async (part: string, work: ReadPart, { isByPerson: isPressed = false, isChanged = false }: WhyRead = {}): Promise<void> => {
+  const load = async (part: string, work: ReadPart, { isByPerson: isPressed = false, isChanged = false, isOther = false }: WhyRead = {}): Promise<void> => {
     // Who went to another page meanwhile isn't asked for the passkey there
     const isByPerson = isPressed && isOnScreen.current;
     const at = host.current;
     if (!client || at.client !== client) return;
-    const now = at.parts.get(part) ?? { begun: 0, taken: 0, isAsked: false, isDue: false };
+    const now: PartUnderWay = at.parts.get(part) ?? { begun: 0, taken: 0, isAsked: false };
     at.parts.set(part, now);
     // The answer to the press comes after the passkey, so it holds what a reading by itself would bring now.
     if (now.isAsked) {
-      now.isDue ||= isChanged;
+      if (isChanged || isOther) now.next = { work, isOther: isOther || now.next?.isOther === true };
       return;
     }
     now.begun += 1;
     now.isAsked = isByPerson;
     const turn = now.begun;
     const isNewest = (): boolean => host.current === at && turn >= now.taken;
-    const from = sayingAwaited(isByPerson ? askingInTurn(client, () => { now.isDue = false; }) : unwrapStepUpRawClient(client), (awaits) => {
+    const from = sayingAwaited(isByPerson ? askingInTurn(client, () => { if (!now.next?.isOther) now.next = undefined; }) : unwrapStepUpRawClient(client), (awaits) => {
       if (host.current === at && now.begun === turn) setReadings((all) => ({ ...all, [part]: readingWhile(all[part], awaits) }));
     });
     try {
@@ -156,9 +160,9 @@ export function useReadings(client: GoodVibesClient | null): {
     }
     if (!isByPerson) return;
     now.isAsked = false;
-    if (!now.isDue) return;
-    now.isDue = false;
-    if (host.current === at) await load(part, work);
+    const { next } = now;
+    now.next = undefined;
+    if (next && host.current === at) await load(part, next.work);
   };
   return {
     readings,
@@ -177,7 +181,8 @@ export function useReadings(client: GoodVibesClient | null): {
 
 /**
  * Reads when a screen comes up or shows something else, and again whenever `changes` is another one, the connection is back,
- * or a part of GoodVibes was switched on or off somewhere.
+ * or a part of GoodVibes was switched on or off somewhere. Another `again` reads it once more, though nothing is known to
+ * have changed.
  */
 export function useReadingByItself(
   client: GoodVibesClient | null,
@@ -185,15 +190,16 @@ export function useReadingByItself(
   changes: number | string | undefined,
   load: (why: WhyRead) => void,
   shown = '',
+  again = 0,
 ): void {
   const before = useRef({ client, changes, shown });
   const switchings = useSwitchings();
   useEffect(() => {
-    const isSame = before.current.client === client && before.current.shown === shown;
-    const isChanged = isSame && before.current.changes !== changes;
+    const isOther = before.current.shown !== shown;
+    const isChanged = before.current.client === client && !isOther && before.current.changes !== changes;
     before.current = { client, changes, shown };
-    if (isConnected) load({ isChanged });
-  }, [client, isConnected, changes, shown, switchings]);
+    if (isConnected) load({ isChanged, isOther });
+  }, [client, isConnected, changes, shown, again, switchings]);
 }
 
 /** Tells the page around a tab that the part it reads is switched off. */

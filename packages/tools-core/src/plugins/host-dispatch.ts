@@ -60,6 +60,11 @@ import {
 
 type HookOwner = `${'plugin' | 'hook-pack'}:${string}`;
 
+/** Whose hook it is, as a person reads it. */
+const ofWhom = (source: 'plugin' | 'hook-pack', id: string): string => `the ${source === 'plugin' ? 'plugin' : 'hook pack'} "${id}"`;
+
+const refusedWithoutReason = (source: 'plugin' | 'hook-pack', id: string): string => `A hook of ${ofWhom(source, id)} refused this without a reason.`;
+
 /** A plugin or a hook pack goes, and what its hooks run with it. */
 export function endHooks({ hookRuns }: Pick<PluginHostDispatchContext, 'hookRuns'>, owner: HookOwner): void {
   for (const [run, its] of hookRuns) if (its === owner) run.abort(new Error('It was turned off or loaded again'));
@@ -431,7 +436,7 @@ export async function runPluginHooks(
       return {
         stage,
         allowed: false,
-        reason: params.message ?? promptText ?? `Blocked by ${params.source} "${params.sourceId}" prompt rule "${params.hookId}"`,
+        reason: params.message ?? promptText ?? refusedWithoutReason(params.source, params.sourceId),
         invoked,
         results,
         ...buildExtras(),
@@ -511,7 +516,7 @@ export async function runPluginHooks(
         const nrReason =
           typeof nrCheck === 'string'
             ? nrCheck.trim()
-            : (nrCheck?.reason?.trim() || `Blocked ${params.source} "${params.sourceId}" command rule "${params.hookId}" by never-run policy.`);
+            : (nrCheck?.reason?.trim() || `A hook of ${ofWhom(params.source, params.sourceId)} has a command that is never run.`);
         ctx.callbacks.log?.(params.sourceId, 'warn', nrReason);
         results.push({
           pluginId: params.sourceId,
@@ -562,7 +567,7 @@ export async function runPluginHooks(
           });
       if (cmdRes.aborted) throw run.signal.reason;
       if (cmdRes.truncated && isPreStage) {
-        const reason = `${params.source} "${params.sourceId}" command rule "${params.hookId}": ${HOOK_ANSWER_TOO_LONG}`;
+        const reason = `${HOOK_ANSWER_TOO_LONG}. It belongs to ${ofWhom(params.source, params.sourceId)}.`;
         results.push({ pluginId: params.sourceId, pattern: params.pattern, source: params.source, error: reason });
         return { stage, allowed: false, reason, invoked, results, ...buildExtras() };
       }
@@ -613,7 +618,7 @@ export async function runPluginHooks(
             : undefined)
           || hookContext(cmdRes.stderr.trim())
           || params.message
-          || `Blocked by ${params.source} "${params.sourceId}" command rule "${params.hookId}" (exit ${cmdRes.exitCode})`;
+          || refusedWithoutReason(params.source, params.sourceId);
         return { stage, allowed: false, reason, invoked, results, ...buildExtras() };
       }
     } catch (err) {
@@ -630,7 +635,7 @@ export async function runPluginHooks(
         return {
           stage,
           allowed: false,
-          reason: `${params.source} "${params.sourceId}" command rule "${params.hookId}" failed: ${msg}`,
+          reason: `A hook of ${ofWhom(params.source, params.sourceId)} failed: ${msg}`,
           invoked,
           results,
           ...buildExtras(),
@@ -753,7 +758,7 @@ export async function runPluginHooks(
             const reason =
               typeof rec['reason'] === 'string' && rec['reason'].trim()
                 ? rec['reason'].trim()
-                : `Blocked by plugin "${active.id}" hook "${hook.pattern}"`;
+                : refusedWithoutReason('plugin', active.id);
             return { stage, allowed: false, reason, invoked, results, ...buildExtras() };
           }
         }
@@ -853,7 +858,7 @@ export async function runPluginHooks(
         return {
           stage,
           allowed: false,
-          reason: entry.message ?? `Blocked by hook-pack "${pack.id}" rule "${entry.id}"`,
+          reason: entry.message ?? refusedWithoutReason('hook-pack', pack.id),
           invoked,
           results,
           ...buildExtras(),

@@ -15,7 +15,7 @@ import {
 import { concludedAnswer, mapLimit, type JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactKnownValues } from '@goodvibes/redaction';
-import { NoAnswerError, type DnsLookupFn } from '@goodvibes/sandbox';
+import { NoAnswerError, wasConnectionLost, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
   getToolJsonSchema,
   type CoreToolDefinition,
@@ -404,6 +404,8 @@ export class NativeAgentDriver implements AgentDriver {
   readonly providerHealth: ProviderHealthTracker;
   readonly contextWindows: ContextWindowRegistry;
   readonly modelCatalog: ModelCatalogService;
+  /** Asks the server of a connection how its address has to be written, and ends when that is taken over. */
+  untilConnectionIsKnown: ((id: string) => Promise<void>) | undefined;
   private readonly modelFiles = new ModelFiles();
   readonly cacheHits = new CacheHitTracker();
   readonly geminiCache: GeminiExplicitCacheManager;
@@ -706,14 +708,17 @@ export class NativeAgentDriver implements AgentDriver {
     return saved && { models: saved.models.map((model) => model.slice(id.length + 1)), readAt: saved.fetchedAt };
   }
 
-  /** Takes over what was just read of a connection, so that its models are there at once, or forgets one that is gone. */
-  connectionChanged(id: string, listed: readonly ListedModel[] = []): void {
+  /**
+   * Takes over what was just read of a connection, so that its models are there at once, or forgets one that is gone.
+   * `problem`: why its list could not be read, for the model picker.
+   */
+  connectionChanged(id: string, listed: readonly ListedModel[] = [], problem?: string): void {
     this.providerHealth.clearProvider(id);
     forgetRefusals();
     this.modelCatalog.inputs.forget(id);
     const spec = this.loadCustomProviders().find((p) => p.id === id);
     if (!spec || listed.length === 0) {
-      this.modelCatalog.forgetList(id);
+      this.modelCatalog.forgetList(id, problem);
       return;
     }
     this.modelCatalog.keepList(id, [...new Set(listed.map((model) => `${id}/${model.id}`))], connectionMark(spec));
@@ -1929,6 +1934,12 @@ export class NativeAgentDriver implements AgentDriver {
               let recoveredFromPrimary: ParsedLlmResponse | undefined;
               let effectivePrimaryErr: unknown = primaryErr;
 
+              // The server is there now, and was sent this where its address and format had only been guessed.
+              if (!deliveredOutput && (primaryErr instanceof ProviderHttpError || wasConnectionLost(primaryErr))
+                && this.loadCustomProviders().some(({ id, isUnanswered }) => isUnanswered && id === resolvedProvider)) {
+                await doneOrAborted(this.untilConnectionIsKnown?.(resolvedProvider!) ?? Promise.resolve(), localAbort.signal);
+                localAbort.signal.throwIfAborted();
+              }
               const hasNewKeys = this.providerHealth.changes !== keysSeen;
               const madeKeys = this.options.resolveEndpoint?.(resolvedModel) ? undefined
                 : resolvedProvider === 'anthropic-vertex' ? this.vertexAuth

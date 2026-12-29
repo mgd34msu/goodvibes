@@ -133,10 +133,11 @@ function readEntries(list: readonly unknown[]): readonly ConnectionEntry[] {
     const problem = idProblem(id, seen) ?? addressProblem(address);
     if (problem) return { ...shown, id: markOf(item), problem };
     seen.add(id);
+    const unchecked = uncheckedIn(entry);
     return {
       ...shown,
       id,
-      unchecked: uncheckedIn(entry),
+      unchecked,
       spec: {
         id,
         displayName: name,
@@ -146,6 +147,7 @@ function readEntries(list: readonly unknown[]): readonly ConnectionEntry[] {
         defaultModels: models.map((model) => `${id}/${model}`),
         localOnly: entry['localOnly'] === true,
         isConnection: true,
+        ...(unchecked ? { isUnanswered: true } : {}),
         keySecret: connectionKeyName(id),
       },
     };

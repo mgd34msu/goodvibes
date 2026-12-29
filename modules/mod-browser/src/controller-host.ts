@@ -167,7 +167,7 @@ export interface BrowserControllerHost {
   scrubForPage(text: string, pageId: string, sessionId?: string): string;
   /** For many texts at once, or a long one. */
   hiderForPage(pageId: string, sessionId?: string): CardDataHider;
-  resolveSafeDestination(rawUrl: string): Promise<ResolvedDestination>;
+  resolveSafeDestination(rawUrl: string, stop?: AbortSignal): Promise<ResolvedDestination>;
   resolveSafeUrl(rawUrl: string): Promise<URL>;
   cdpServiceFetch(
     rawBaseUrl: string,

@@ -1091,6 +1091,8 @@ export interface ScreenFrame {
   readonly searchGoesOn?: boolean | undefined;
   /** The row of `historyLines` the search is at. */
   readonly searchRow?: number | undefined;
+  /** What is said below the chat for some seconds is so long that it takes rows from the chat. */
+  readonly isSaidInRows: boolean;
   readonly footerTargets?: readonly FooterHitTarget[] | undefined;
   readonly modalHitTargets?: readonly ModalScreenHitTarget[] | undefined;
   /** Approval ID whose full approval bar (header, detail, and action row) is unobstructed and visible on screen. */
@@ -1640,8 +1642,8 @@ export function buildScreenFrame(
     if (room > 1) saidRows.push(...firstLines(said, saidWidth, room));
   }
 
-  // An open window or search takes every key, so none stops anything until it is closed.
-  const isStopFree = !state.modal && !state.search?.active;
+  // An open window, the search and the hidden field for a secret take every key, so none stops anything until they are closed.
+  const isStopFree = !state.modal && !state.search?.active && !state.secretPrompt?.inField;
   const pushRunningRow = (glyph: string, phrase: string, elapsed: string, keyShown: RunningKey | undefined): void => {
     const keyHint = keyShown && isStopFree
       ? `${renderKeycapPill(keyShown.key, tokens, colorOn)} ${fg(tokens.textFaint)}${keyShown.does}${rst}`
@@ -2336,6 +2338,7 @@ export function buildScreenFrame(
     searchMatchCount,
     ...(searchGoesOn ? { searchGoesOn } : {}),
     ...(searchRow !== undefined ? { searchRow } : {}),
+    isSaidInRows: saidRows.length > 0,
     footerTargets,
     modalHitTargets,
     ...(visibleApprovalId !== undefined ? { visibleApprovalId } : {}),

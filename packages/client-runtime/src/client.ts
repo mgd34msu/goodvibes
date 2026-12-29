@@ -37,7 +37,7 @@ import {
 } from './client-transport.ts';
 import { DeviceRemovedError, removalSaidIn } from './device-removed.ts';
 import { LateFiles } from './late-files.ts';
-import { asNotConnected, NotReachedError, STOPPED_LOADING } from './not-reached.ts';
+import { asNotConnected, NotReachedError, SIGNED_OUT, STOPPED_LOADING } from './not-reached.ts';
 import {
   loadRelayTunnel,
   relayDialer,
@@ -1706,7 +1706,7 @@ export class GoodVibesClient {
   /** Disconnects and wipes what this client holds, at once. Answers what it was signed in with, which `endSignIn` ends in the service. */
   logout(): SignInToEnd | undefined {
     const signIn = this.signInToEnd();
-    this.leaveService('Client logged out', createInitialClientState());
+    this.leaveService(SIGNED_OUT, createInitialClientState());
     return signIn;
   }
 

@@ -2615,10 +2615,10 @@ async function commitBeforeQuit(ctx: WriteQuitContext, message: string): Promise
     if (isOver) break;
     const answer: { readonly stopped: boolean } = await client.call<{ readonly stopped: boolean }>('git.commit.stop', { cwd, force }).catch((err: unknown) => {
       // The commit goes on, and how it ends is still said.
-      ctx.write(`${stripAllAnsi(whyNotDone('The hook could not be stopped', err)).trim()}\n`);
+      ctx.write(`${stripAllAnsi(whyNotDone(`The ${hook ? 'hook' : 'commit'} could not be stopped`, err)).trim()}\n`);
       return { stopped: false };
     });
-    if (answer.stopped && !force) ctx.write('Stopping the hook. Ctrl+C again ends it at once.\n');
+    if (answer.stopped && !force) ctx.write(hook ? 'Stopping the hook. Ctrl+C again ends it at once.\n' : 'Stopping the commit.\n');
     force ||= answer.stopped;
   }
   return made;

@@ -123,14 +123,23 @@ export function parseAnsiSegments(input: string): AnsiSegment[] {
 export const plainNote = (text: string): string =>
   parseAnsiSegments(text).map((segment) => segment.text).join('').replace(/^\n+|\s+$/g, '');
 
+/** Whether a color is black or white, or nearly: in the light or in the dark colors of the page nobody could read it. */
+function shadeOf(color: string): 'black' | 'white' | undefined {
+  const parts = color.startsWith('#') ? [1, 3, 5].map((at) => Number.parseInt(color.slice(at, at + 2), 16)) : (color.match(/\d+/g) ?? []).map(Number);
+  return Math.max(...parts) < 64 ? 'black' : Math.min(...parts) > 215 ? 'white' : undefined;
+}
+
 export function AnsiText(props: { readonly text: string }): ReactNode {
   const segments = parseAnsiSegments(props.text);
   return (
     <>
       {segments.map((seg, idx) => {
         const style: CSSProperties = {};
-        const effFg = seg.inverse ? (seg.bg ?? '#0b0e14') : seg.fg;
-        const effBg = seg.inverse ? (seg.fg ?? '#e2e8f0') : seg.bg;
+        const [given, effBg] = seg.inverse ? [seg.bg, seg.fg ?? '#e2e8f0'] : [seg.fg, seg.bg];
+        const shade = effBg && shadeOf(effBg);
+        // Black and white have the color of the text around them, and what has a color only behind it can be read on that.
+        const readable = given && (effBg ? !shade || shadeOf(given) !== shade : !shadeOf(given)) ? given : undefined;
+        const effFg = readable ?? (shade === 'black' ? '#e2e8f0' : seg.inverse || shade === 'white' ? '#0b0e14' : undefined);
         if (effFg) style.color = effFg;
         if (effBg) style.backgroundColor = effBg;
         if (seg.bold) style.fontWeight = 700;

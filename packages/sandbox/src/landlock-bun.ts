@@ -597,6 +597,10 @@ const cutPath = (folder, whole) => {
   if (name === "" || name === "." || name === "..") return null;
   return [asSeen(folder, path.slice(0, cut + 1)), name];
 };
+const isFolderAt = (folder, at) => {
+  const [above, name] = cutPath(folder, textAt(at) ?? "") ?? [];
+  return name === undefined || Boolean(lstat(above + name)?.isFolder);
+};
 const asSeen = (folder, path) => {
   // What it calls itself there is not this process.
   if (path.startsWith("/")) return "/proc/" + asker + "/root" + path.replace(/^\/proc\/(?:thread-)?self(?=\/|$)/, "/proc/" + asker).replace(/^\/dev\/fd(?=\/|$)/, "/proc/" + asker + "/fd");
@@ -1002,6 +1006,8 @@ const createFile = (id, folder, at, flags, mode) => {
   }
   for (let i = flags & 0o100 ? 0 : 5; i < 5; i += 1) {
     const asked = textAt(at);
+    // With a slash at its end, a path is that of a folder.
+    if (asked?.endsWith("/")) break;
     // openat2 is for programs that say which links they follow.
     const isExact = flags & (0o200 | n.nofollow) || request.readInt32LE(16) === n.openat2;
     const found = asked === null ? null : placeIn(folder, isExact ? asked : endOf(folder, asked));
@@ -1339,8 +1345,8 @@ const nameSocket = (number, at, length) => {
   if (address?.readUInt16LE(0) !== 1) return;
   const end = address.indexOf(0, 2);
   const path = address.toString("latin1", 2, end < 0 ? length : end);
-  // A name that isn't in any folder.
-  if (path === "") return;
+  // A name that isn't in any folder, or that of a folder.
+  if (path === "" || path.endsWith("/")) return;
   const found = placeIn(0xffffff9cn, path);
   if (!found || found.closed || noMoreThere(found.f)) return;
   const { f, name, dir } = found;

@@ -463,6 +463,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   /** The cards of the open session. The first of them is answered next. */
   const openCards = (): readonly ApprovalRecord[] =>
     activeClient.getState().approvals.filter((a) => a.sessionId === state.activeSessionId && !answeredHere.has(a.id));
+  /** The line belongs to the person: no reply runs, or it waits for an answer, and that may be half typed. */
+  const isPersonsLine = (): boolean => !inlineTurnActive || openCards().length > 0;
   /** The card being answered, when an external program asks a question with it. */
   const openQuestionCard = (): ApprovalRecord | undefined => {
     const [shown] = openCards();
@@ -524,6 +526,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     }
   };
   let repaintPromptFn: (() => void) | null = null;
+  /** How many messages and commands are being carried out. The prompt comes again after each of them. */
+  let linesRunning = 0;
   let inChatSince = performance.now();
   /** The replies printed as they came, and the messages printed whole. */
   const printedMessages = new Set<string>();
@@ -620,9 +624,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
     };
     if (env.event.type === 'turn.files') {
-      if (!inlineTurnActive) writeInline('\n');
+      if (isPersonsLine()) writeInline('\n');
       writeFiles(env.event.attachments);
-      if (!inlineTurnActive) repaintPromptFn?.();
+      if (isPersonsLine()) repaintPromptFn?.();
     } else if (env.event.type === 'message.upserted') {
       const { message } = env.event;
       // Both times are those of the computer the service is on.
@@ -640,7 +644,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeInline(`\n${message.role === 'user' ? `${ansiWrap(theme.muted, 'You wrote elsewhere:')}\n` : ''}${plainLines(text).join('\n')}\n`);
       }
       writeFiles(message.attachments);
-      if (!inlineTurnActive) repaintPromptFn?.();
+      if (isPersonsLine()) repaintPromptFn?.();
     } else if (env.event.type === 'turn.started') {
       printedMessages.add(env.event.assistantMessageId);
       activeTools.clear();
@@ -674,13 +678,14 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const started = activeTools.has(env.event.tool.callId);
       activeTools.set(env.event.tool.callId, { label: env.event.tool.label, startedAt: env.event.tool.startedAt });
       if (!started) writeInline(`\n${renderToolCard(env.event.tool, theme)}`);
+      if (isPersonsLine()) repaintPromptFn?.();
     } else if (env.event.type === 'turn.tool_result') {
       const { callId, turnId } = env.event;
       // A command that went on after its reply ends later, and then only the reply knows it.
       const prev = activeTools.get(callId) ?? activeClient.getState().messagesBySession[state.activeSessionId]
         ?.findLast((m) => m.role === 'assistant' && m.turnId === turnId)?.tools?.find((tool) => tool.callId === callId);
       activeTools.delete(callId);
-      if (!inlineTurnActive) writeInline('\n');
+      if (isPersonsLine()) writeInline('\n');
       writeInline(renderToolCard({
         callId: env.event.callId,
         toolName: env.event.callId,
@@ -706,7 +711,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           emitToolResultImages(imgs, out, { accessible: false });
         }
       }
-      if (!inlineTurnActive) repaintPromptFn?.();
+      if (isPersonsLine()) repaintPromptFn?.();
     } else if (env.event.type === 'approval.requested') {
       const { id } = env.event.approval;
       approvalShownAtById.set(id, Date.now());
@@ -730,8 +735,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
     } else if (env.event.type === 'queue.enqueued') {
       writeInline(renderQueuedTray(activeClient.getState().queuedBySession[state.activeSessionId] ?? [], theme));
-      // The reply waits for an answer then, and that may be half typed.
-      if (openCards().length > 0) repaintPromptFn?.();
+      if (isPersonsLine() && linesRunning === 0) repaintPromptFn?.();
     } else if (env.event.type === 'turn.usage') {
       if (!parsed.quiet) {
         const u = env.event.usage;
@@ -944,17 +948,20 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           isShellPromptShown = false;
           rl.prevRows = 0;
         };
+        const goOnAfterStop = (): void => {
+          // What stands above the cursor now is no longer the line but what the shell has shown since.
+          rl.prevRows = 0;
+          goOn();
+        };
         // On Ctrl+Z readline stops only this program. A script that started it goes on waiting then, and nobody has the terminal.
         rl.on('SIGTSTP', () => {
           rl.pause();
           process.stdin.setRawMode(false);
-          process.off('SIGCONT', goOn);
-          process.once('SIGCONT', goOn);
+          process.off('SIGCONT', goOnAfterStop);
+          process.once('SIGCONT', goOnAfterStop);
           process.kill(0, 'SIGTSTP');
-          // What stands above the cursor now is no longer the line but what the shell has shown since.
-          rl.prevRows = 0;
-          // Without a shell above it nothing stops.
-          goOn();
+          // Without a shell above it nothing stops, and the line is still there. After a stop SIGCONT is heard before this.
+          setImmediate(goOn);
         });
       }
     }
@@ -2240,8 +2247,6 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       safePrompt();
       if (canPutInLine) putInLine(line);
     };
-    /** How many messages and commands are being carried out. */
-    let linesRunning = 0;
     /** `askedThen` is the question that was open when the line was entered. A line that was entered before any was is a message. */
     const processTuiLine = async (line: string, askedThen = questionNow()): Promise<void> => {
       const question = questionNow();

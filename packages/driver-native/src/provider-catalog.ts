@@ -28,6 +28,8 @@ export interface BuiltinProviderSpec {
   readonly localOnly?: boolean | undefined;
   /** A connection of `providers.json`: it can do without a key, and its replies may leave out what proxies leave out. */
   readonly isConnection?: boolean | undefined;
+  /** The server of a connection has not answered yet: its address and format are a guess, and the names typed in are all there is of its list. */
+  readonly isUnanswered?: boolean | undefined;
   /** The name the key of a connection is stored under. */
   readonly keySecret?: string | undefined;
   readonly needsToo?: readonly NeededToo[] | undefined;

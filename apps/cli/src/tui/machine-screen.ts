@@ -302,7 +302,7 @@ class MachineScreen extends PagesScreen<Page> {
     void this.askOthers();
   }
 
-  private create(typed = ''): void {
+  private create(): void {
     this.edit({
       label: WORDS.groupName,
       before: '',
@@ -313,17 +313,12 @@ class MachineScreen extends PagesScreen<Page> {
         if (!name) return;
         this.screen.editor = undefined;
         this.change('Creating the group', async () => {
-          try {
-            const { joinKey, said } = await createMachineGroup(this.call, name);
-            this.showKey(joinKey);
-            return said;
-          } catch (err) {
-            if (!this.isOver() && this.page.at === 'group' && !this.screen.editor) this.create(name);
-            throw err;
-          }
+          const { joinKey, said } = await createMachineGroup(this.call, name);
+          this.showKey(joinKey);
+          return said;
         });
       },
-    }, typed);
+    });
   }
 
   private showKey(text: string): void {
@@ -388,7 +383,7 @@ class MachineScreen extends PagesScreen<Page> {
     };
   }
 
-  private rename(machine: GroupMachine, typed = machine.name): void {
+  private rename(machine: GroupMachine): void {
     this.edit({
       label: newNameFor(machine.name),
       help: WORDS.aboutName,
@@ -396,29 +391,16 @@ class MachineScreen extends PagesScreen<Page> {
       problemOf: (text) => (text.trim().length > LONGEST_MACHINE_NAME ? `At most ${LONGEST_MACHINE_NAME} characters.` : undefined),
       save: (_, text) => {
         this.screen.editor = undefined;
-        this.change(`Renaming "${machine.name}"`, async () => {
-          try {
-            return await renameMachine(this.call, machine, text);
-          } catch (err) {
-            if (this.isAt(machine)) this.rename(machine, text);
-            throw err;
-          }
-        });
+        this.change(`Renaming "${machine.name}"`, () => renameMachine(this.call, machine, text));
       },
-    }, typed);
-  }
-
-  /** Whether its page is shown, with nothing being typed on it. */
-  private isAt({ id }: GroupMachine): boolean {
-    const { page } = this;
-    return !this.isOver() && page.at === 'machine' && page.id === id && !this.screen.editor;
+    });
   }
 
   private connect(machine: GroupMachine, address?: string): void {
     this.change(`Connecting "${machine.name}"`, () => connectMachine(this.call, machine, address));
   }
 
-  private connectByAddress(machine: GroupMachine, typed = ''): void {
+  private connectByAddress(machine: GroupMachine): void {
     this.edit({
       label: `Address of "${machine.name}"`,
       help: WORDS.aboutAddress,
@@ -428,16 +410,9 @@ class MachineScreen extends PagesScreen<Page> {
         const address = text.trim();
         if (!address) return;
         this.screen.editor = undefined;
-        this.change(`Connecting "${machine.name}"`, async () => {
-          try {
-            return await connectMachine(this.call, machine, address);
-          } catch (err) {
-            if (this.isAt(machine)) this.connectByAddress(machine, text);
-            throw err;
-          }
-        });
+        this.connect(machine, address);
       },
-    }, typed);
+    });
   }
 
   private reachableView(group: MachineGroup | undefined): View {

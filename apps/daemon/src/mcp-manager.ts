@@ -421,12 +421,15 @@ interface OpenQuestion {
   /** The calls it can be for. When none of them runs any more, nobody waits for the answer. */
   readonly calls: Set<ActiveMcpToolCallContext>;
   readonly end: AbortController;
+  /** Called when one of these calls has ended. */
+  lookAgain?: () => void;
 }
 
-/** Aborted once these calls of one chat are given up. One that has ended meanwhile keeps the question there no longer. */
-function whenGivenUp(calls: readonly ActiveMcpToolCallContext[], question: OpenQuestion): AbortSignal {
+/** Aborted once none of these calls of one chat waits any more: each of them has ended or was given up. */
+function whenNoneWaits(calls: readonly ActiveMcpToolCallContext[], question: OpenQuestion): AbortSignal {
   const all = new AbortController();
   const look = (): void => { if (calls.every((call) => call.signal.aborted || !question.calls.has(call))) all.abort(); };
+  question.lookAgain = look;
   for (const { signal } of calls) signal.addEventListener('abort', look, { once: true });
   look();
   return all.signal;
@@ -924,7 +927,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           // When the program gives up one of its calls in this chat, the question can still be for another one.
           const { sessionId } = call;
           const there = [...question.calls].filter((other) => other.sessionId === sessionId);
-          const signal = AbortSignal.any([there.length > 0 ? whenGivenUp(there, question) : call.signal, nobodyWaits]);
+          const signal = AbortSignal.any([there.length > 0 ? whenNoneWaits(there, question) : call.signal, nobodyWaits]);
           const answer = await activeMcpToolCallStorage.run({ ...call, signal }, () => answerElicitation(req));
           if (answer) return answer;
           // The card went away with the reply in its chat. The question was for another call, and stands in its chat now.
@@ -990,7 +993,11 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           if (serverCalls.length === 0 && activeMcpCallsByServer.get(id) === serverCalls) {
             activeMcpCallsByServer.delete(id);
           }
-          for (const { calls, end } of openQuestions) if (calls.delete(callCtx) && calls.size === 0) end.abort();
+          for (const question of openQuestions) {
+            if (!question.calls.delete(callCtx)) continue;
+            if (question.calls.size === 0) question.end.abort();
+            else question.lookAgain?.();
+          }
         }
       },
     };

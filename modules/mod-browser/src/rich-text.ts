@@ -1,3 +1,4 @@
+import { withinLimit } from '@goodvibes/sandbox';
 import type { CdpSessionClient } from './cdp-client.ts';
 import type { BrowserControllerHost, FrameAddress } from './controller-host.ts';
 import { PageBoxOpenError } from './page-box.ts';
@@ -80,9 +81,12 @@ export async function typeRichText(
   try {
     // Editors keep what was there before for Undo when a key goes down, and some pages look at a field when one comes up.
     const key = wanted === '' ? keyPressEvent('Backspace') : NO_KEY;
-    await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key });
-    if (wanted !== '') await cdp.send('Input.insertText', { text: wanted });
-    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
+    const write = async (): Promise<void> => {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key });
+      if (wanted !== '') await cdp.send('Input.insertText', { text: wanted });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
+    };
+    await withinLimit(write(), host.stop);
     let seen = await lookUntilShown((each) => each === 'heard');
     if (seen === 'nothing') {
       const isIn = valueOf(await host.evaluateInIsolatedWorld(cdp, `(() => {

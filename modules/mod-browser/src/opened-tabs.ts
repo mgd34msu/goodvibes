@@ -1,4 +1,5 @@
 import { unrefTimer } from '@goodvibes/contracts';
+import { withinLimit } from '@goodvibes/sandbox';
 import { describePageBox, type PageBox } from './page-box.ts';
 import type { BrowserPageSession } from './url-guard.ts';
 
@@ -35,8 +36,9 @@ export class OpenedTabs {
   }
 
   /** The tabs since the last call, once those that are still opening are there. One that has closed again is left out. */
-  async take(isOpen: (pageId: string) => boolean): Promise<OpenedTabsReport> {
-    if (this.loading.size > 0) await Promise.all(this.loading);
+  async take(isOpen: (pageId: string) => boolean, stop?: AbortSignal): Promise<OpenedTabsReport> {
+    // After a Stop, those that are still opening are left for the next call.
+    if (this.loading.size > 0) await withinLimit(Promise.all(this.loading), stop).catch(() => undefined);
     const tabs = this.tabs;
     this.tabs = [];
     const newPages = tabs.flatMap((tab) => ('page' in tab && isOpen(tab.page.pageId)

@@ -10,6 +10,7 @@ import {
   pinnedHttpRequestAnyAddress,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
+  withinLimit,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
@@ -327,6 +328,7 @@ export class BrowserController {
       readonly isHeard?: boolean | undefined;
       readonly reading?: PageReading | undefined;
     },
+    stop?: AbortSignal,
   ): Promise<{
     readonly evalRes: Record<string, unknown>;
     readonly frameUrl?: string | undefined;
@@ -381,10 +383,12 @@ export class BrowserController {
       if (options?.action && err instanceof PageBoxOpenError && err.interrupted) return { result: { value: 'ok' } };
       throw err;
     });
+    stop?.throwIfAborted();
     let evalRes = await evaluate();
     for (const from = Date.now(); isHeard && isHeld(evalRes); evalRes = await evaluate()) {
       if (Date.now() - from >= ANSWER_LIMIT_MS) throw new PageHeldError();
       await new Promise<void>((resolve) => { setTimeout(resolve, HELD_CHECK_MS); });
+      stop?.throwIfAborted();
     }
     return {
       evalRes,
@@ -674,8 +678,13 @@ export class BrowserController {
     return releasable;
   }
 
-  private getHost(): BrowserControllerHost {
+  private getHost(stop?: AbortSignal): BrowserControllerHost {
+    const step = async <T>(run: () => Promise<T>): Promise<T> => {
+      stop?.throwIfAborted();
+      return withinLimit(run(), stop);
+    };
     return {
+      stop,
       controllerGuardTag: this.controllerGuardTag,
       pages: this.pages,
       cdpClients: this.cdpClients,
@@ -724,7 +733,7 @@ export class BrowserController {
       resolveInternalSelector: (pageId, ctrl) => this.resolveInternalSelector(pageId, ctrl),
       resolvePossiblyRedactedSelector: (pageId, selector) => this.resolvePossiblyRedactedSelector(pageId, selector),
       getAuthoritativeFrameInfo: (cdp, cdpSessionId) => this.getAuthoritativeFrameInfo(cdp, cdpSessionId),
-      evaluateInIsolatedWorld: (cdp, expression, options) => this.evaluateInIsolatedWorld(cdp, expression, options),
+      evaluateInIsolatedWorld: (cdp, expression, options) => step(() => this.evaluateInIsolatedWorld(cdp, expression, options, stop)),
       getLivePageUrl: (pageId) => this.getLivePageUrl(pageId),
       getOrInitSecretContainmentEpoch: (pageId) => this.getOrInitSecretContainmentEpoch(pageId),
       bumpSecretContainmentEpoch: (pageId) => this.bumpSecretContainmentEpoch(pageId),
@@ -751,7 +760,7 @@ export class BrowserController {
         this.recordUntrustedRead(page, readerSessionId, rawUrl, taintText),
       assertPageOwnedBySession: (pageId, callerSessionId) => this.assertPageOwnedBySession(pageId, callerSessionId),
       requireCdp: (pageId) => this.requireCdp(pageId),
-      snapshotControls: (pageId, readerSessionId) => this.snapshotControls(pageId, readerSessionId),
+      snapshotControls: (pageId, readerSessionId) => step(() => this.snapshotControls(pageId, readerSessionId)),
       fillSecretBatch: (pageId, targets, options) => this.fillSecretBatch(pageId, targets, options),
     };
   }
@@ -823,10 +832,10 @@ export class BrowserController {
   /** Reads the page as it is now, and puts the part of it that `view` asks for into words. */
   async showPage(pageId: string, view: PageView, readerSessionId?: string, stop?: AbortSignal): Promise<{ readonly snap: BrowserPageControlSnapshot; readonly output: string; readonly detail: string }> {
     let shown: PageInWords | undefined;
-    const snap = await snapshotControlsInternalImpl(this.getHost(), pageId, readerSessionId, false, function* (whole) {
+    const snap = await withinLimit(snapshotControlsInternalImpl(this.getHost(), pageId, readerSessionId, false, function* (whole) {
       shown = yield* describePage(whole, view);
       return shown.output;
-    }, stop);
+    }, stop), stop);
     // A secret may have been filled in since.
     if (this.isSecretContained(pageId)) return { snap, ...await doInSteps(describePage({ ...snap, textExcerpt: HIDDEN_TEXT }, view), stop) };
     return { snap, ...(shown ?? await doInSteps(describePage(snap, view), stop)) };
@@ -928,7 +937,7 @@ export class BrowserController {
       }
     }
     try {
-      return { ...await this.actRefInternal(pageId, { ref, action: 'click', confirmed: true }, paymentActionToken, pinnedOrigin, press), ...(kind ? { kind } : {}) };
+      return { ...await actRefInternalImpl(this.getHost(), pageId, { ref, action: 'click', confirmed: true }, paymentActionToken, pinnedOrigin, press), ...(kind ? { kind } : {}) };
     } catch (err) {
       if (err instanceof PageHeldError) press.mayBePressed = false;
       // The press itself can take the frame or the window away, and with it the answer to the press.
@@ -984,16 +993,17 @@ export class BrowserController {
   async actRef(
     pageId: string,
     input: BrowserRefActionInput,
+    stop?: AbortSignal,
   ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined } & ActionReport> {
     if (input.action !== 'scroll') this.assertNotAtBank(pageId);
-    const result = await this.actRefInternal(pageId, input, undefined, undefined);
-    return { ...result, ...(await this.reportAction(pageId)) };
+    const result = await actRefInternalImpl(this.getHost(stop), pageId, input, undefined);
+    return { ...result, ...(await this.reportAction(pageId, stop)) };
   }
 
   /** What an action brought up: new tabs and a box that waits for an answer. */
-  private async reportAction(pageId: string): Promise<ActionReport> {
+  private async reportAction(pageId: string, stop: AbortSignal | undefined): Promise<ActionReport> {
     const box = this.openBox(pageId);
-    return { ...(await this.takeOpenedTabs(pageId)), ...(box ? { box } : {}) };
+    return { ...(await this.takeOpenedTabs(pageId, stop)), ...(box ? { box } : {}) };
   }
 
   /** The message or question box that is open on a page. Until it is answered nothing else on the page works. */
@@ -1004,25 +1014,16 @@ export class BrowserController {
   async answerBox(
     pageId: string,
     answer: { readonly accept: boolean; readonly text?: string | undefined; readonly confirmed?: boolean | undefined },
+    stop?: AbortSignal,
   ): Promise<ActionReport> {
     this.assertNotAtBank(pageId);
-    await answerPageBoxImpl(this.getHost(), pageId, answer);
-    return this.reportAction(pageId);
+    await answerPageBoxImpl(this.getHost(stop), pageId, answer);
+    return this.reportAction(pageId, stop);
   }
 
   /** The tabs this page opened since the last call. Each is a page of the same session, with the same checks. */
-  async takeOpenedTabs(pageId: string): Promise<OpenedTabsReport> {
-    return this.openedTabs.get(pageId)?.take((id) => this.pages.has(id)) ?? {};
-  }
-
-  private async actRefInternal(
-    pageId: string,
-    input: BrowserRefActionInput,
-    paymentActionToken: object | undefined,
-    expectedOrigin?: string | undefined,
-    press?: OrderPress | undefined,
-  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined }> {
-    return actRefInternalImpl(this.getHost(), pageId, input, paymentActionToken, expectedOrigin, press);
+  async takeOpenedTabs(pageId: string, stop?: AbortSignal): Promise<OpenedTabsReport> {
+    return this.openedTabs.get(pageId)?.take((id) => this.pages.has(id), stop) ?? {};
   }
 
   async remediateFailure(
@@ -1052,31 +1053,17 @@ export class BrowserController {
   async click(
     pageId: string,
     selector: string,
-    options?: { readonly confirmed?: boolean | undefined },
+    options?: { readonly confirmed?: boolean | undefined; readonly stop?: AbortSignal | undefined },
   ): Promise<{ readonly ok: boolean; readonly selector: string } & ActionReport> {
     this.assertNotAtBank(pageId);
-    const result = await this.clickInternal(pageId, selector, { confirmed: options?.confirmed });
-    return { ...result, ...(await this.reportAction(pageId)) };
+    const result = await clickInternalImpl(this.getHost(options?.stop), pageId, selector, { confirmed: options?.confirmed });
+    return { ...result, ...(await this.reportAction(pageId, options?.stop)) };
   }
 
-  private async clickInternal(
-    pageId: string,
-    selector: string,
-    options?: {
-      readonly confirmed?: boolean | undefined;
-      readonly skipSafetyCheck?: boolean | undefined;
-      readonly paymentActionToken?: object | undefined;
-      readonly expectedOrigin?: string | undefined;
-      readonly displaySelector?: string | undefined;
-    },
-  ): Promise<{ readonly ok: boolean; readonly selector: string }> {
-    return clickInternalImpl(this.getHost(), pageId, selector, options);
-  }
-
-  async type(pageId: string, selector: string, text: string): Promise<{ readonly ok: boolean; readonly selector: string } & ActionReport> {
+  async type(pageId: string, selector: string, text: string, stop?: AbortSignal): Promise<{ readonly ok: boolean; readonly selector: string } & ActionReport> {
     this.assertNotAtBank(pageId);
-    const result = await typeImpl(this.getHost(), pageId, selector, text);
-    return { ...result, ...(await this.reportAction(pageId)) };
+    const result = await typeImpl(this.getHost(stop), pageId, selector, text);
+    return { ...result, ...(await this.reportAction(pageId, stop)) };
   }
 
   async fillSecretBatch(
@@ -1098,10 +1085,10 @@ export class BrowserController {
   }
 
   /** What is to be typed: the text itself, or what the user has saved under a name. */
-  async typed({ text, saved }: { readonly text?: string | undefined; readonly saved?: string | undefined }): Promise<string | undefined> {
+  async typed({ text, saved }: { readonly text?: string | undefined; readonly saved?: string | undefined }, stop?: AbortSignal): Promise<string | undefined> {
     if (saved === undefined) return text;
     if (!this.savedTexts) throw new SignInNeededError(notEntered(saved));
-    return this.savedTexts.find(saved);
+    return withinLimit(this.savedTexts.find(saved), stop);
   }
 
   async screenshot(pageId: string, readerSessionId?: string): Promise<{ readonly mimeType: string; readonly dataBase64: string }> {

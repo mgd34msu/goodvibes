@@ -1,6 +1,6 @@
 import { firstChars } from '@goodvibes/contracts';
 import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
-import { doInSteps, Pace, type Steps } from '@goodvibes/sandbox';
+import { doInSteps, Pace, withinLimit, type Steps } from '@goodvibes/sandbox';
 import {
   askWhatFieldsAreFor,
   browserActionSafetyBattery,
@@ -406,7 +406,7 @@ export async function assertSafeSubmissionActionImpl(
     if (port) {
       let safetyRun: Awaited<ReturnType<typeof browserActionSafetyBattery.run>> | undefined;
       try {
-        safetyRun = await withCallLimit(port, CALL_LIMIT_MS, undefined, (signal) => browserActionSafetyBattery.run(
+        safetyRun = await withCallLimit(port, CALL_LIMIT_MS, host.stop, (signal) => browserActionSafetyBattery.run(
           port,
           { action, targetLabel: safeLabel, url: safeUrl },
           { site: 'mod-browser.action-safety', signal },
@@ -414,6 +414,7 @@ export async function assertSafeSubmissionActionImpl(
       } catch {
         // Without an answer the label decides below, as when no decision model is set
       }
+      host.stop?.throwIfAborted();
       if (safetyRun) {
         const { safe_to_execute: safe } = safetyRun.readings;
         if (safe.outcome === 'act' && safe.verdict === 'yes') return;
@@ -473,7 +474,7 @@ export async function answerPageBoxImpl(
   }
   await cdp.answerBox(answer.accept, box.type === 'prompt' && answer.accept ? answer.text ?? box.defaultText ?? '' : undefined);
   // The page goes on where it stopped, which may bring up the next box at once.
-  await cdp.send('Runtime.evaluate', { expression: '0', returnByValue: true }).catch(() => {});
+  await withinLimit(cdp.send('Runtime.evaluate', { expression: '0', returnByValue: true }), host.stop).catch(() => {});
 }
 
   /**
@@ -829,12 +830,15 @@ export async function actRefInternalImpl(
             const count = (evalRes['result'] as { value?: unknown } | undefined)?.value;
             return typeof count === 'string' ? count : undefined;
           };
+          const strike = async (): Promise<void> => {
+            await cdp.send('Input.dispatchKeyEvent', { type: 'text' in event ? 'keyDown' : 'rawKeyDown', ...event });
+            await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
+          };
           try {
             const before = await heard();
             // A page that is held still for a moment, as while another one opens a window, drops the key without a word.
             for (const from = Date.now(); ;) {
-              await cdp.send('Input.dispatchKeyEvent', { type: 'text' in event ? 'keyDown' : 'rawKeyDown', ...event });
-              await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
+              await withinLimit(strike(), host.stop);
               if (before === undefined || await heard().catch(() => undefined) !== before) break;
               if (Date.now() - from >= ANSWER_LIMIT_MS) throw new PageHeldError();
             }

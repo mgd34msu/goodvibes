@@ -405,13 +405,13 @@ export function createBrowserModule(
           });
           if (!shown) {
             return {
-              output: `URL: ${ctrl.getPageUrl(p.pageId) ?? ''}${describeActionReport({ ...(await ctrl.takeOpenedTabs(p.pageId)), box: ctrl.openBox(p.pageId, sessionId) })}`,
+              output: `URL: ${ctrl.getPageUrl(p.pageId) ?? ''}${describeActionReport({ ...(await ctrl.takeOpenedTabs(p.pageId, toolCtx.signal)), box: ctrl.openBox(p.pageId, sessionId) })}`,
               detail: 'A box is open',
             };
           }
           const asksForPassword = shown.snap.controls.some(({ inputType, sensitive }) => inputType === 'password' || sensitive);
           return {
-            output: `# ${shown.snap.title}\nURL: ${shown.snap.url}\n\n${shown.output}${asksForPassword ? describeSaved(ctrl.savedNames()) : ''}${describeActionReport(await ctrl.takeOpenedTabs(p.pageId))}`,
+            output: `# ${shown.snap.title}\nURL: ${shown.snap.url}\n\n${shown.output}${asksForPassword ? describeSaved(ctrl.savedNames()) : ''}${describeActionReport(await ctrl.takeOpenedTabs(p.pageId, toolCtx.signal))}`,
             detail: shown.detail,
           };
         },
@@ -439,7 +439,7 @@ export function createBrowserModule(
           if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string; saved?: string | undefined } & BrowserRefActionInput;
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
-          const res = await resolved.ctrl.actRef(p.pageId, { ...p, text: await resolved.ctrl.typed(p) });
+          const res = await resolved.ctrl.actRef(p.pageId, { ...p, text: await resolved.ctrl.typed(p, toolCtx.signal) }, toolCtx.signal);
           return { output: `Performed ${res.action} on ${res.ref}${describeActionReport(res)}` };
         },
       });
@@ -458,7 +458,7 @@ export function createBrowserModule(
           if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string; accept: boolean; text?: string | undefined };
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
-          const res = await resolved.ctrl.answerBox(p.pageId, { accept: p.accept, text: p.text });
+          const res = await resolved.ctrl.answerBox(p.pageId, { accept: p.accept, text: p.text }, toolCtx.signal);
           return { output: `${p.accept ? 'Answered with OK' : 'Cancelled'}${describeActionReport(res)}` };
         },
       });
@@ -473,7 +473,7 @@ export function createBrowserModule(
           if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string; selector: string };
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
-          const res = await resolved.ctrl.click(p.pageId, p.selector);
+          const res = await resolved.ctrl.click(p.pageId, p.selector, { stop: toolCtx.signal });
           return { output: `Clicked ${p.selector} on ${p.pageId}${describeActionReport(res)}` };
         },
       });
@@ -491,7 +491,7 @@ export function createBrowserModule(
           if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string; selector: string; text?: string; saved?: string };
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
-          const res = await resolved.ctrl.type(p.pageId, p.selector, given(await resolved.ctrl.typed(p)));
+          const res = await resolved.ctrl.type(p.pageId, p.selector, given(await resolved.ctrl.typed(p, toolCtx.signal)), toolCtx.signal);
           return { output: `Typed into ${p.selector} on ${p.pageId}${describeActionReport(res)}` };
         },
       });

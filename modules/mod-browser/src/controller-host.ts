@@ -104,6 +104,8 @@ export interface BrowserControllerHost {
   readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly allowPageWebSockets: boolean;
+  /** The Stop of the call that this does something on a page for. No step of it begins after the Stop, and none is waited for. */
+  readonly stop?: AbortSignal | undefined;
 
   getClearGen(): number;
   incrementClearGen(): number;

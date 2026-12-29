@@ -144,8 +144,8 @@ export function parseTemplateFrontmatter(raw: string): ParsedTemplateFrontmatter
   };
 }
 
-/** `{{name}}`, which can be several words and in any script. */
-const IN_BRACES = String.raw`\{\{\s*([\p{L}\p{M}\p{N}_.-]+(?: +[\p{L}\p{M}\p{N}_.-]+)*)\s*\}\}`;
+/** `{{name}}`, which can be several words and in any script. No repeated group: over a long text the pattern would find nothing at all. */
+const IN_BRACES = String.raw`\{\{\s*([\p{L}\p{M}\p{N}_.-](?:[\p{L}\p{M}\p{N}_.'’ -]*[\p{L}\p{M}\p{N}_.'’-])?)\s*\}\}`;
 /** `${name:-what stands there when nothing is given}`. */
 const WITH_DEFAULT = String.raw`\$\{([\p{L}_][\p{L}\p{M}\p{N}_-]*):-([^}{]*)\}`;
 

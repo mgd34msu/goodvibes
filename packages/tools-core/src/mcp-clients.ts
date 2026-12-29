@@ -1129,6 +1129,7 @@ export class McpStdioPluginClient extends McpClientBase {
         id,
         cwd,
         isCheckedCwd: true,
+        namedCwd: this.config.cwd,
         useBubblewrap: this.config.useBubblewrap ?? true,
         boundary: this.config.boundary,
         isolateNetwork: this.config.isolateNetwork,

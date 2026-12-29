@@ -437,6 +437,13 @@ export async function askGitBeforehand(
   await afterAskingGit(ask, signal).catch(() => {});
 }
 
+/** In bubblewrap a command has a `/tmp` of its own and doesn't see the temporary folder of the person, which can be anywhere. */
+function useTmpOfSandbox(env: Record<string, string | undefined>): void {
+  for (const name of ['TMPDIR', 'TEMP', 'TMP']) {
+    if (env[name] !== undefined && env[name] === process.env[name]) env[name] = '/tmp';
+  }
+}
+
 /**
  * Run a subprocess through GoodVibes's contained execution layer:
  * - enforces workspace root containment when provided
@@ -499,6 +506,7 @@ export async function runContained(
     const wrap = () => wrapContainedCommand(argv, {
       cwd,
       isCheckedCwd: true,
+      namedCwd: options.cwd,
       withoutSystemGitSettings: isWithoutSystemGitSettings(env),
       useBubblewrap: options.useBubblewrap,
       boundary: options.boundary,
@@ -525,6 +533,7 @@ export async function runContained(
     release = wrapped.release;
     hearPushes = listenForPushes(wrapped, options.pushesOf, env);
     servers?.addTo(env, wrapped);
+    if (sandboxedWithBwrap && !options.sessionFolder) useTmpOfSandbox(env);
 
     let timedOut = false;
     let aborted = false;
@@ -864,6 +873,7 @@ export function spawnContainedProcess(
       ? wrapContainedCommand(argv, {
           cwd: safeCwd,
           isCheckedCwd: true,
+          namedCwd: options.cwd,
           withoutSystemGitSettings: isWithoutSystemGitSettings(cleanEnv),
           useBubblewrap: true,
           boundary: options.boundary ?? 'host-allowed',
@@ -891,6 +901,7 @@ export function spawnContainedProcess(
           resourceLimits: options.resourceLimits,
         });
     release = wrapped.release;
+    if (wrapped.sandboxedWithBwrap && !options.sessionFolder) useTmpOfSandbox(cleanEnv);
     if (wrapped.containmentStatus === 'unavailable' && wrapped.containmentWarning) {
       if (options.onContainmentFallback) {
         options.onContainmentFallback(wrapped.containmentWarning);

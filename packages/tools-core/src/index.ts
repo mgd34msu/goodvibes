@@ -1464,6 +1464,7 @@ export function createBuiltinCoreTools(options?: {
         wrapped = await afterAskingGit(() => wrapContainedCommand(resolveShellCommandArgv(cmd), {
           cwd: safeCwd,
           isCheckedCwd: true,
+          namedCwd: ctx.workspaceRoot,
           useBubblewrap: containment.useSandbox,
           ...(bgBinds.extraRwBinds.length > 0 ? { extraRwBinds: bgBinds.extraRwBinds } : {}),
           ...(bgBinds.extraRoBinds.length > 0 ? { extraRoBinds: bgBinds.extraRoBinds } : {}),

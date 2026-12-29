@@ -456,7 +456,11 @@ async function runGitOnce(
   const isInWork = isInWorkFolder(safeCwd);
   if (repository.layout.gitDir !== undefined && !isInWork) clearLeftovers(repository.layout.gitDir, repository.layout.commonDir);
   const keeper = keeperOf(safeCwd, options, needs, repository);
-  const links = new Set([...repository.layout.links, ...repository.links]);
+  const links = new Set([
+    ...repository.layout.links, ...repository.links,
+    // The caller can know these by a path with a link in it, and gives Git that.
+    ...thoseThere([...options.extraRoBinds ?? [], ...options.extraRwBinds ?? []]).filter((path) => realPath(path) !== path),
+  ]);
   const elsewhere = keeper === undefined || isInWork ? [] : findElsewhere(repository.layout, links);
   assertMayChange(repository.layout, elsewhere, needs?.stores);
   const settings = keeper === undefined ? undefined : gitSettings();

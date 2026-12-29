@@ -271,6 +271,8 @@ function wrapCommand(
      * somewhere else by now, there is an error instead.
      */
     readonly isCheckedCwd?: boolean | undefined;
+    /** The path by which the caller knows `cwd`, so that this leads there in the sandbox too when there is a link in it. */
+    readonly namedCwd?: string | undefined;
     /** The command's environment has Git leave out the settings of the computer. */
     readonly withoutSystemGitSettings?: boolean | undefined;
     readonly useBubblewrap?: boolean | undefined;
@@ -709,7 +711,7 @@ function wrapCommand(
       };
       const safeExtraRoPaths: string[] = [];
       /** The paths by which the caller knows them, where links are on the way. */
-      const namedByLinks: string[] = [];
+      const namedByLinks: string[] = [resolve(options.namedCwd ?? options.cwd)].filter((path) => path !== realCwd && resolveRealOrParent(path) === realCwd);
       for (const rawRo of options.extraRoBinds ?? []) {
         if (!rawRo || !rawRo.trim()) continue;
         const absRo = resolve(rawRo);

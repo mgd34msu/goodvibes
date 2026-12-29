@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { realPath } from './paths.ts';
 import { removeIfPossible } from './rights.ts';
 
 /** With room for what goes before a text. The program that runs the commands of a chat with `--ssh` goes by it as well. */
@@ -39,7 +40,7 @@ export class CommandFile {
     const text = argv.at(-1) ?? '';
     if (!isLong(text) || !(runFromFile || (argv.length === 3 && option === '-c' && /^(?:.*\/)?\w*sh$/.test(shell)))) return argv;
     const name = `command-${randomUUID().slice(0, 8)}${runFromFile ? '' : '.sh'}`;
-    const place = folder ?? mkdtempSync(join(tmpdir(), 'gv-sb-'));
+    const place = folder ?? realPath(mkdtempSync(join(tmpdir(), 'gv-sb-')));
     this.path = join(place, name);
     this.made = folder === undefined ? place : this.path;
     writeFileSync(this.path, text, { flag: 'wx', mode: 0o600 });

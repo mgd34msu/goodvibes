@@ -614,6 +614,7 @@ export class PtyManager {
     const wrap = (hasOwnTerminal: boolean) => wrapContainedCommand(command, {
       cwd,
       isCheckedCwd: true,
+      namedCwd: input.cwd.trim(),
       useBubblewrap,
       boundary: requireContainment ? 'required' : 'host-allowed',
       isolateNetwork,

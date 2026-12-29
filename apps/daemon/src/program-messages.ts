@@ -1,6 +1,6 @@
 /**
  * What other programs send in their messages, over the OpenAI-compatible API and A2A: text, and pictures and other files,
- * which stand in the message itself or at an address. Nothing of it is left out without an error.
+ * which stand in the message itself or at an address. What can't be taken is left out, and the model is told so where it belongs.
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -21,14 +21,21 @@ interface SentFile {
   readonly mimeType?: string | undefined;
 }
 
+/** A part that can't be taken. The sentence is for the model, and for whoever wrote or uses the program. */
+interface LeftOut {
+  readonly why: string;
+}
+
+type Part = string | SentFile | LeftOut;
+
 /** One message, in the order it was written. */
 export interface SentMessage {
   /** Who or what it is from. Missing for the only message of the user. */
   readonly role?: string | undefined;
-  readonly parts: readonly (string | SentFile)[];
+  readonly parts: readonly Part[];
 }
 
-/** The program sent something that can't be taken. The sentence is for whoever wrote or uses it. */
+/** Nothing that the program sent can be taken. The sentence is for whoever wrote or uses it. */
 export class NotTakenError extends Error {}
 
 type Fields = Readonly<Record<string, unknown>>;
@@ -47,12 +54,12 @@ const textIn = (fields: Fields, ...names: readonly string[]): string | undefined
 /** What a model thought, which programs send back with its answers. It is not for the next one. */
 const THOUGHTS: ReadonlySet<string> = new Set(['thinking', 'redacted_thinking', 'reasoning', 'reasoning_content']);
 
-const notTaken = (kind: string): NotTakenError =>
-  new NotTakenError(`GoodVibes can't take a part of ${kind ? `the kind "${kind}"` : 'an unknown kind'} in a message. It takes text, pictures, sound and other files.`);
+const notTaken = (kind: string): LeftOut =>
+  ({ why: `GoodVibes can't take a part of ${kind ? `the kind "${shortTitle(kind, 100)}"` : 'an unknown kind'} in a message. It takes text, pictures, sound and other files.` });
 
-const hasNothing = (kind: string): NotTakenError => new NotTakenError(`A part of the kind "${kind}" in a message has no content and no address.`);
+const hasNothing = (kind: string): LeftOut => ({ why: `A part of the kind "${kind}" in a message has no content and no address.` });
 
-function openAiPart(value: unknown): string | SentFile | undefined {
+function openAiPart(value: unknown): Part | undefined {
   if (typeof value === 'string') return value;
   const part = fieldsOf(value);
   const kind = textIn(part, 'type') ?? '';
@@ -81,20 +88,20 @@ function openAiPart(value: unknown): string | SentFile | undefined {
       if (typeof part['text'] === 'string') return part['text'];
       if (typeof part['refusal'] === 'string') return part['refusal'];
       if (THOUGHTS.has(kind)) return undefined;
-      throw notTaken(kind);
+      return notTaken(kind);
   }
   if (textIn(part, 'file_id') ?? textIn(fieldsOf(part['file']), 'file_id')) {
-    throw new NotTakenError('A message names a file only by a "file_id". GoodVibes keeps no files under such names: send the content of the file, or an address it is at.');
+    return { why: 'A message names a file only by a "file_id". GoodVibes keeps no files under such names: send the content of the file, or an address it is at.' };
   }
-  throw hasNothing(kind);
+  return hasNothing(kind);
 }
 
 /** What another model called before, as one line. Its answer comes in a message of its own, which names the call by `id`. */
-function openAiCall(value: unknown): string {
+function openAiCall(value: unknown): string | LeftOut {
   const call = fieldsOf(value);
   const called = fieldsOf(call['function'] ?? call['custom'] ?? value);
   const name = textIn(called, 'name');
-  if (name === undefined) throw new NotTakenError('A message has a tool call without a name.');
+  if (name === undefined) return { why: 'A message has a tool call without a name.' };
   const id = textIn(call, 'id');
   const input = called['arguments'] ?? called['input'];
   const text = typeof input === 'string' ? input : JSON.stringify(input ?? {});
@@ -107,30 +114,16 @@ export function openAiMessages(messages: readonly unknown[]): SentMessage[] {
     const message = fieldsOf(value);
     const role = textIn(message, 'role') ?? 'user';
     const { content, tool_calls: calls, function_call: call } = message;
-    if (textIn(fieldsOf(message['audio']), 'id') !== undefined) {
-      throw new NotTakenError('A message names a sound only by an "id". GoodVibes keeps no sounds under such names: send what is said in it as text.');
-    }
+    const isSoundById = textIn(fieldsOf(message['audio']), 'id') !== undefined;
     const parts = [
       ...(Array.isArray(content) ? content : [content ?? '']).flatMap((part) => openAiPart(part) ?? []),
+      ...(isSoundById ? [{ why: 'A message names a sound only by an "id". GoodVibes keeps no sounds under such names: send what is said in it as text.' }] : []),
       ...(Array.isArray(calls) ? calls : []).map(openAiCall),
       ...(call ? [openAiCall(call)] : []),
     ];
     if (messages.length === 1 && role === 'user') return { parts };
     return { role: [role, textIn(message, 'name'), textIn(message, 'tool_call_id')].filter(Boolean).join(' '), parts };
   });
-}
-
-/**
- * A program can offer tools of its own with its request. GoodVibes works with its own tools and leaves it at that, as a model may.
- * But it can't be made to call one of the program's.
- */
-export function refuseForcedTool(choice: unknown): void {
-  const { type, function: named, custom, allowed_tools: allowed } = fieldsOf(choice);
-  const isForced = choice === 'required' || named !== undefined || custom !== undefined || fieldsOf(allowed)['mode'] === 'required'
-    || type === 'function' || type === 'custom';
-  if (isForced) {
-    throw new NotTakenError('GoodVibes can\'t be made to call a tool of the program that asks: it works with its own tools. Leave out "tool_choice", or set it to "auto".');
-  }
 }
 
 /** So many answers at once OpenAI's format allows. */
@@ -162,7 +155,7 @@ export function openAiWishes(body: Fields): ReplyWishes {
   };
 }
 
-function a2aPart(value: unknown): string | SentFile {
+function a2aPart(value: unknown): Part {
   const part = fieldsOf(value);
   if (typeof part['text'] === 'string') return part['text'];
   if (part['data'] !== undefined) return JSON.stringify(part['data']);
@@ -171,7 +164,7 @@ function a2aPart(value: unknown): string | SentFile {
   const source = textIn(file, 'bytes', 'uri', 'raw', 'url');
   if (source === undefined) {
     const kind = textIn(part, 'kind', 'type') ?? '';
-    throw file !== part || kind === 'file' ? hasNothing('file') : notTaken(kind);
+    return file !== part || kind === 'file' ? hasNothing('file') : notTaken(kind);
   }
   const mimeType = textIn(file, 'mimeType', 'mediaType');
   return { kind: 'file', source, name: textIn(file, 'name', 'filename'), mimeType };
@@ -264,7 +257,7 @@ export interface ReadyFile extends LooseFile {
   readonly mimeType: string;
 }
 
-async function readFile(dataDir: string, file: SentFile, number: number, stop: AbortSignal): Promise<ReadyFile> {
+async function readFile(dataDir: string, file: SentFile, number: number, stop: AbortSignal): Promise<ReadyFile | LeftOut> {
   const isAtAddress = /^https?:\/\//i.test(file.source);
   const place = file.name ?? (isAtAddress ? shortened(file.source) : `${file.kind} ${number}`);
   try {
@@ -282,7 +275,7 @@ async function readFile(dataDir: string, file: SentFile, number: number, stop: A
     return { ...loose, name: plainName(name), mimeType };
   } catch (err) {
     if (stop.aborted) throw err;
-    throw new NotTakenError(`The ${file.kind} "${place}" can't be taken: ${err instanceof Error ? err.message : String(err)}`);
+    return { why: `The ${file.kind} "${place}" can't be taken: ${err instanceof Error ? err.message : String(err)}` };
   }
 }
 
@@ -293,24 +286,37 @@ export interface ReadyMessage {
   readonly files: readonly ReadyFile[];
 }
 
-const isFile = (part: string | SentFile): part is SentFile => typeof part !== 'string';
+const isFile = (part: Part): part is SentFile => typeof part !== 'string' && 'source' in part;
 
-/** Gets the files and puts the text together. Ends with an error of its own when something can't be taken. */
+/** Gets the files and puts the text together. Ends with an error of its own when nothing of it can be taken. */
 export async function readyMessage(dataDir: string, messages: readonly SentMessage[], stop: AbortSignal): Promise<ReadyMessage> {
   const sent = messages.flatMap(({ parts }) => parts.filter(isFile));
   const read = await Promise.allSettled(sent.map((file, i) => readFile(dataDir, file, i + 1, stop)));
-  const files = read.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : []));
+  const got = read.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : []));
+  const files = got.filter((one): one is ReadyFile => 'path' in one);
   const failed = read.find((result) => result.status === 'rejected');
   if (failed) {
     await removeFiles(files);
     throw failed.reason;
   }
-  const names = new Map(sent.map((file, i) => [file, files[i]!.name]));
+  const came = new Map(sent.map((file, i) => [file, got[i]!]));
   const isOne = messages.length === 1;
+  const missing: string[] = [];
+  let hasContent = files.length > 0;
   const lines = messages.flatMap(({ role, parts }) => {
-    const text = parts.flatMap((part) => (isFile(part) ? (isOne ? [] : [`[${names.get(part)}]`]) : [part])).join('\n').trim();
+    const text = parts.flatMap((part) => {
+      if (typeof part === 'string') {
+        hasContent ||= part.trim() !== '';
+        return [part];
+      }
+      const one = isFile(part) ? came.get(part)! : part;
+      if ('path' in one) return isOne ? [] : [`[${one.name}]`];
+      missing.push(one.why);
+      return [`[Missing here: ${one.why}]`];
+    }).join('\n').trim();
     return text === '' ? [] : [role === undefined ? text : `[${role}] ${text}`];
   });
+  if (!hasContent && missing.length > 0) throw new NotTakenError(missing.join(' '));
   return { prompt: lines.join('\n') || (files.length > 0 ? `Attached ${files.map(({ name }) => name).join(', ')}` : ''), files };
 }
 

@@ -2349,11 +2349,14 @@ export class EmailService {
    * through once, back to when it was connected. Returns whether mails were here before.
    */
   private noteGap({ accountId, key, kind }: ConnectedMailbox, isFollowed: boolean, mails: readonly NewMail[]): boolean {
-    const isLookedThrough = readWalk(this.db, key, GAP) !== undefined;
+    const gap = readWalk(this.db, key, GAP);
+    const isLookedThrough = gap !== undefined;
     if (isFollowed && isLookedThrough) return true;
     const last = this.newestFetched(accountId, kind === 'imap', 'received_at DESC LIMIT 1');
     if (last === undefined) {
       if (!isLookedThrough) this.noteFirstMails(key, mails);
+      // An IMAP server names no place to go on from in an empty inbox. All that is there now came in since.
+      else if (kind === 'imap' && !gap.place && mails.length > 0) openGap(this.db, key, 0);
       return false;
     }
     const connectedAt = isLookedThrough ? last : this.firstFetched(accountId, kind === 'imap') ?? last;

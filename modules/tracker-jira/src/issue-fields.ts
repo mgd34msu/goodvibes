@@ -138,7 +138,8 @@ export async function valueOf(
     case 'person': return personCalled(text);
     case 'people': return Promise.all(listed.map(personCalled));
     case 'number': {
-      const number = Number(text.replace(',', '.'));
+      // As 1,000 the comma stands between thousands, as 1,5 or 0,125 before the decimals.
+      const number = Number(/^[+-]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d*)?$/.test(text) ? text.replaceAll(',', '') : text.replace(',', '.'));
       if (!Number.isFinite(number)) throw new Error(`"${name}" in Jira is a number, and ${quoted(text)} is none.`);
       return number;
     }

@@ -68,10 +68,19 @@ function loadSockets() {
 
 let sockets: ReturnType<typeof loadSockets> | undefined;
 
+/** False as well when it lies in a folder that a command has closed to everybody. */
+const isSocket = (path: string): boolean => {
+  try {
+    return lstatSync(path).isSocket();
+  } catch {
+    return false;
+  }
+};
+
 /** Whether a program listens at this socket. Its file can be left from one that has ended. */
 export function listensOnMac(path: string): boolean {
   const place = new TextEncoder().encode(path);
-  if (place.length >= ADDRESS.bytes - ADDRESS.path || !lstatSync(path, { throwIfNoEntry: false })?.isSocket()) return false;
+  if (place.length >= ADDRESS.bytes - ADDRESS.path || !isSocket(path)) return false;
   const address = new Uint8Array(ADDRESS.bytes);
   address.set([ADDRESS.bytes, AF_UNIX]);
   address.set(place, ADDRESS.path);

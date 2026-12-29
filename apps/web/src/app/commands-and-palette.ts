@@ -134,7 +134,7 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
         const result = invoked?.result;
         if (lines.some(Boolean)) {
           show(lines.filter(Boolean).join(' · '), lines.join('\n'));
-        } else if (result !== undefined) {
+        } else if (result !== undefined && result !== '') {
           const isText = typeof result === 'string';
           show(isText ? result : JSON.stringify(result), isText ? result : JSON.stringify(result, null, 2));
         } else {

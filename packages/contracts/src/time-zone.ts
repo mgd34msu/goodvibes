@@ -82,10 +82,10 @@ export function startOfDayIn(zone: string, { year, month, day }: CalendarDay): n
 
 const SAYS_ITS_ZONE = /z$|\b(?:utc?|gmt|[ecmp][sd]t)\b|:\d\d(?:\.\d+)?\s*[+-]\d\d/i;
 
-/** `Date.parse` takes the 30th of February for the 2nd of March. */
+/** `Date.parse` takes the 30th of February for the 2nd of March, and with a time behind it the year 0065 for 1965. */
 function isRealDay(day: string): boolean {
   const at = Date.parse(day);
-  return !Number.isNaN(at) && new Date(at).toISOString().startsWith(day);
+  return !Number.isNaN(at) && !day.startsWith('00') && new Date(at).toISOString().startsWith(day);
 }
 
 /** The moment a written date and time mean, or NaN. Without an offset they are those on the clock in `zone`. */

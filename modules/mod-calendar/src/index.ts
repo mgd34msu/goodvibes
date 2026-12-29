@@ -1240,7 +1240,7 @@ export class CalendarStore {
   private accountAt(accountId: string, provider: CalendarAccountProvider): CalendarAccountRecord {
     const account = this.accounts.getAccount(accountId);
     if (!account) throw new Error('This calendar is not connected.');
-    if (account.provider !== provider) throw new Error(`Calendar account "${accountId}" is not a ${ACCOUNT_KINDS[provider]} account (provider="${account.provider}")`);
+    if (account.provider !== provider) throw new Error(`This calendar is a ${ACCOUNT_KINDS[account.provider]} account, not a ${ACCOUNT_KINDS[provider]} account.`);
     return account;
   }
 
@@ -1913,9 +1913,7 @@ export class CalendarStore {
     readonly dnsLookupFn: DnsLookupFn | undefined;
     readonly signal: AbortSignal;
   }> {
-    if (acc.provider !== 'caldav') {
-      throw new Error(`Calendar account "${acc.id}" is not a CalDAV account (provider="${acc.provider}")`);
-    }
+    if (acc.provider !== 'caldav') throw new Error('This calendar is not a CalDAV account.');
     if (!acc.caldavUrl?.trim()) throw new Error(noAddressStored(acc));
     const safeBaseUrl = assertSafeServiceBaseUrl(acc.caldavUrl, 'the address of the CalDAV server', { preserveTrailingSlash: true });
     const { credentials: creds, unresolvedFields } = await this.accounts.readCredentialsStrictAsync(acc.id);
@@ -2160,7 +2158,7 @@ export class CalendarStore {
     return this.writing(() => {
       this.assertNotDisposed();
       if (subscriptionId && (this.feedsBeingRemoved.has(subscriptionId) || !this.accounts.hasSubscription(subscriptionId))) {
-        throw new Error(`Calendar subscription "${subscriptionId}" was removed while it was syncing`);
+        throw new Error('This calendar is not followed any more.');
       }
     });
   }
@@ -2208,7 +2206,7 @@ export class CalendarStore {
 
   private assertAccountStillThere(accountId: string): void {
     if (this.accountsBeingRemoved.has(accountId) || !this.accounts.getAccount(accountId)) {
-      throw new Error(`Calendar account "${accountId}" was removed while it was syncing`);
+      throw new Error('This calendar is not connected any more.');
     }
   }
 

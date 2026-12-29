@@ -40,16 +40,16 @@ export const PSQL_SQL_EXEC_OR_FILE_RE = new RegExp(
 export const PSQL_INCLUDE_RE =
   /\\(?:include(?:_relative)?|i[r]?)(?:\s+([^\r\n;]+)|(?=$|[\r\n;]))/gi;
 
-export const MYSQL_DIRECT_EXEC_RE = /(?:\\!|(?:^|[\r\n;]|\\[gGc])\s*(?:system\b|tee\b|pager\b))/i;
+export const MYSQL_DIRECT_EXEC_RE = /(?:\\!|(?:^|[\r\n;]|\\[gGc])[^\S\r\n]*(?:system\b|tee\b|pager\b))/i;
 export const MYSQL_SHORT_EXEC_RE = /\\[PT]/;
 export const MYSQL_FILE_IO_RE =
   /\bload\s+(?:data|xml)\b[\s\S]*\binfile\b|\binto\s+(?:outfile|dumpfile)\b|(?:^|[\s,(;=+\-*/|&~<>!.])(?:`load_file`|"load_file"|load_file\b)\s*\(/i;
-export const MYSQL_INCLUDE_RE = /(?:(?:^|[\r\n;]|\\[gGc])\s*source\s+|\\\.\s*)([^\r\n;]+)/gi;
+export const MYSQL_INCLUDE_RE = /(?:(?:^|[\r\n;]|\\[gGc])[^\S\r\n]*source\s+|\\\.\s*)([^\r\n;]+)/gi;
 
 export const DB_NESTED_INCLUDE_RE =
-  /\\(?:include(?:_relative)?|i[r]?)\s+|(?:^|[\s;]|\\[gGc])\s*(?:\.rea(?:d)?\s+|source\s+)|\\\.\s*\S/i;
+  /\\(?:include(?:_relative)?|i[r]?)\s+|(?:^|[\s;]|\\[gGc])(?:\.rea(?:d)?\s+|source\s+)|\\\.\s*\S/i;
 export const SQL_SCRIPT_INCLUDE_RE =
-  /\\(?:include(?:_relative)?|i[r]?)\s+|(?:^|[\s;]|\\[gGc])\s*(?:\.rea(?:d)?\s+|source\s+)|\\\.\s*\S|\bload\s*\(/i;
+  /\\(?:include(?:_relative)?|i[r]?)\s+|(?:^|[\s;]|\\[gGc])(?:\.rea(?:d)?\s+|source\s+)|\\\.\s*\S|\bload\s*\(/i;
 
 interface SqlStripOptions {
   readonly nested: boolean;

@@ -154,7 +154,7 @@ async function work(id: number, { workspaceRoot, dbPath, model, file }: WorkForT
   }
 }
 
-const failed = (job: number, err: unknown): FromBuildThread => ({ job, problem: errorText(err), loss: lossIn(err) });
+const failed = (job: number, dbPath: string, err: unknown): Extract<FromBuildThread, { problem: string }> => ({ job, problem: errorText(err), loss: lossIn(err, dbPath) });
 
 /** Not after a build of the same index, since a search waits for this. Only a damaged one is still written by that build. */
 function openAtOnce(id: number, opening: OpeningForThread): void {
@@ -166,11 +166,12 @@ function openAtOnce(id: number, opening: OpeningForThread): void {
   try {
     answer = { job: id, isOutdated: open(opening) };
   } catch (err) {
-    if (lossIn(err) === 'damaged') {
+    const problem = failed(id, opening.dbPath, err);
+    if (problem.loss === 'damaged') {
       openAtOnce(id, { ...opening, isDamaged: true });
       return;
     }
-    answer = failed(id, err);
+    answer = problem;
   }
   self.postMessage(answer);
 }
@@ -186,7 +187,7 @@ function begin(id: number, asked: WorkForThread): void {
 function inTurn(id: number, dbPath: string, run: () => FromBuildThread | Promise<FromBuildThread>): void {
   const done: Promise<void> = (last.get(dbPath) ?? Promise.resolve())
     .then(run)
-    .catch((err: unknown) => failed(id, err))
+    .catch((err: unknown) => failed(id, dbPath, err))
     .then((answer) => {
       jobs.delete(id);
       if (last.get(dbPath) === done) last.delete(dbPath);

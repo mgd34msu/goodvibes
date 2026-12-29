@@ -987,7 +987,8 @@ const endOf = (folder, path) => {
   for (let i = 0; i < 40; i += 1) {
     const here = asSeen(folder, path);
     const to = readlink(here);
-    if (!to || stat(here) || placeIn(folder, path)?.closed) break;
+    // With a slash at its end, it can only lead to a folder.
+    if (!to || to.endsWith("/") || stat(here) || placeIn(folder, path)?.closed) break;
     path = to.startsWith("/") ? to : path.replace(/[^/]*$/, () => to);
   }
   return path;

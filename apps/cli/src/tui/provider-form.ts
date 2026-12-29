@@ -131,13 +131,25 @@ class ProviderForm extends PagesScreen<'form'> {
       const goesOn = this.screen.editor !== undefined || Object.keys(typedSince()).length > 0;
       if (goesOn) this.say(doneNotice(note ? `${saved}. ${note}` : saved));
       else this.leave();
+      // The models can take long, and what is saved is nothing filled in any more until then.
+      if (goesOn && await this.readAgain()) {
+        this.typed = typedSince();
+        this.renderNow();
+      }
       if (tui.hostGen !== this.hostGen) return;
       await loadModelsOf(tui, actions, from, provider, saved, note);
-      if (!goesOn) return;
-      this.provider = from.providers.find(({ id }) => id === provider.id) ?? provider;
-      this.typed = typedSince();
-      this.renderNow();
+      if (goesOn && await this.readAgain()) this.renderNow();
     });
+  }
+
+  /** How the provider stands by now; `false` when that can't be read. */
+  private async readAgain(): Promise<boolean> {
+    const { tui, hostGen, from, provider } = this;
+    if (tui.hostGen !== hostGen) return false;
+    const listed = (await this.actions.loadProvidersForModal(from)).find(({ id }) => id === provider.id);
+    if (!listed || from.problem !== undefined || tui.hostGen !== hostGen) return false;
+    this.provider = listed;
+    return true;
   }
 }
 

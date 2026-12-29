@@ -1147,7 +1147,8 @@ sub end_of {
   for (1 .. 40) {
     my $here = as_seen($folder, $path);
     my $to = readlink($here) // last;
-    last if $to eq '' || -e $here || (place_in($folder, $path))[3];
+    # With a slash at its end, it can only lead to a folder.
+    last if $to =~ m{(?:\A|/)\z} || -e $here || (place_in($folder, $path))[3];
     $path = ord $to == 47 ? $to : $path =~ s{[^/]*\z}{$to}r;
   }
   return $path;

@@ -670,6 +670,8 @@ export class ModelCatalogService {
   readonly inputs: KnownInputs;
   /** Hears of something new in the catalog, and of another reason why a list could not be read. */
   onChanged: (() => void) | undefined;
+  /** Hears of each connection whose server answered when its models were read, also with a refusal. */
+  onConnectionAnswered: ((id: string) => void) | undefined;
   private readonly providerCaches = new Map<string, ProviderModelsCacheFile>();
   private readonly lastReports = new Map<string, ProviderDiscoveryReport>();
   private diskHydrated = false;
@@ -1452,6 +1454,7 @@ export class ModelCatalogService {
           // A key from another password manager is only known by now, or is another one than before.
           const now = spec.isKeptOutside ? this.options.listProviders().find(({ id }) => id.toLowerCase() === pid) ?? spec : spec;
           keep(pid, discovered, this.savedList(now) ?? prev, mySeq, now.account);
+          if (spec.isConnection) this.onConnectionAnswered?.(spec.id);
         } catch (err) {
           ended.throwIfAborted();
           if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) {
@@ -1470,6 +1473,7 @@ export class ModelCatalogService {
             ...(err instanceof NoModelListError && !subscription && !latestPrev ? {} : { error: err instanceof Error ? err.message : String(err) }),
             ...(spec.configured || spec.hold ? {} : { isUnused: true }),
           });
+          if (spec.isConnection && err instanceof ConnectionListError && err.isAnswered) this.onConnectionAnswered?.(spec.id);
         }
       }).answered(stop);
     };

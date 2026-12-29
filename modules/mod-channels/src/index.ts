@@ -410,26 +410,23 @@ function extractTargetSecrets(target: string): string[] {
         : isDiscord
           ? segments.findIndex((s) => s.toLowerCase() === 'webhooks') + 1
           : 0;
+      // Hidden as well, `webhook` in an address would leave a hole in "The webhook refused it".
+      const hide = (part: string): void => { if (part.length >= 4 && !isOwnWord(part)) secrets.push(part); };
       for (let i = Math.max(0, startIdx); i < segments.length; i += 1) {
         const seg = segments[i]!;
-        // Hidden as well, `webhook` in an address would leave a hole in "The webhook refused it".
-        if (isOwnWord(seg)) continue;
-        if (seg.length >= 4) secrets.push(seg);
+        hide(seg);
         try {
           const decoded = decodeURIComponent(seg);
-          if (decoded !== seg && decoded.length >= 4) secrets.push(decoded);
+          if (decoded !== seg) hide(decoded);
         } catch {
           // ignore malformed percent encoding
         }
       }
-      for (const [, val] of u.searchParams) {
-        if (val.length >= 4) secrets.push(val);
-      }
+      for (const [, val] of u.searchParams) hide(val);
       if (u.search.length > 1) {
         for (const part of u.search.slice(1).split('&')) {
           const eqIdx = part.indexOf('=');
-          const rawVal = eqIdx === -1 ? part : part.slice(eqIdx + 1);
-          if (rawVal.length >= 4) secrets.push(rawVal);
+          hide(eqIdx === -1 ? part : part.slice(eqIdx + 1));
         }
       }
     } catch {

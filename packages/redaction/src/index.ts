@@ -1165,6 +1165,7 @@ export {
   CardMaterialRedactor,
   digitRuns,
   safeDecodePercent,
+  type CardDataHider,
   type CardFieldGuard,
   type DigitGroup,
   type LiveCardFillBinding,

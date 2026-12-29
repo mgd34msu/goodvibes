@@ -618,7 +618,7 @@ export async function runPluginHooks(
             : undefined)
           || hookContext(cmdRes.stderr.trim())
           || params.message
-          || refusedWithoutReason(params.source, params.sourceId);
+          || (cmdRes.timedOut ? `A hook of ${ofWhom(params.source, params.sourceId)} took too long to answer.` : refusedWithoutReason(params.source, params.sourceId));
         return { stage, allowed: false, reason, invoked, results, ...buildExtras() };
       }
     } catch (err) {

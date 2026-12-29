@@ -17,7 +17,7 @@ const ORDINARY_RE = /^(?:cat|cd|cp|diff|echo|[ef]?grep|git|head|ls|mkdir|mv|prin
 const PYTHON_ACTS_RE = /\b(?:system|popen|exec\w*|(?:posix_|p)?spawn\w*|eval|compile|getattr|globals|locals|vars|startfile|rmtree)\s*[.(,]|\bfrom\s+(?:os|shutil)\s+import\b|__(?!(?:name|file|init|main)__)\w+/;
 /** The same names outside of texts, where they can also be given another name first: `run = os.system`. */
 const PYTHON_ACTS_BY_NAME_RE = /\b(?:system|popen|exec\w*|(?:posix_|p)?spawn\w*|eval|getattr|globals|locals|vars|startfile|rmtree|modules)\b/;
-const PYTHON_IMPORT_RE = /(?:^|[;:\n])\s*(?:from\s+([\w.]+)\s+import\b|import\s+([^;\n]+))/g;
+const PYTHON_IMPORT_RE = /(?:^|[;:\n])[^\S\n]*(?:from\s+([\w.]+)\s+import\b|import\s+([^;\n]+))/g;
 /** The modules of Python that only work with files and texts. `os` and `shutil` do more, but only by the names above. */
 const HARMLESS_PYTHON_RE =
   /^(?:argparse|base64|binascii|bisect|calendar|collections|colorsys|configparser|copy|csv|dataclasses|datetime|decimal|difflib|enum|errno|filecmp|fileinput|fnmatch|fractions|functools|glob|gzip|hashlib|heapq|html|io|itertools|json|locale|math|os|pathlib|pprint|random|re|secrets|shutil|statistics|stat|string|struct|sys|tarfile|tempfile|textwrap|time|tokenize|tomllib|typing|unicodedata|urllib|uuid|xml|zipfile|zlib|__future__)(?:\.|$)/;

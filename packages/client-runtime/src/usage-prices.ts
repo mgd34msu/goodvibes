@@ -6,13 +6,14 @@ import type { UsageMachine } from './usage-machines.ts';
 /** What went wrong on a machine, or `undefined` where it is saved. */
 export type UsageSaving = ReadonlyMap<string, string | undefined>;
 
+const NO_CONNECTION = 'no connection';
 const reasonOf = (err: unknown): string => (
   isUnknownMethod(err) ? 'its GoodVibes is too old for this' : err instanceof Error ? err.message : String(err)
 );
 
 async function saveOn(machines: readonly UsageMachine[], method: string, params: Record<string, unknown>): Promise<UsageSaving> {
   return new Map(await Promise.all(machines.map(async ({ id, client, isReachable }): Promise<readonly [string, string | undefined]> => {
-    if (!isReachable) return [id, 'no connection'];
+    if (!isReachable) return [id, NO_CONNECTION];
     try {
       await client.call(method, params);
       return [id, undefined];
@@ -40,15 +41,18 @@ export interface KnownUsagePrices {
   readonly listed: ReadonlyMap<string, ModelRates>;
   /** What is missing here, one sentence for each machine that did not say its prices. */
   readonly notRead: readonly string[];
+  /** The same for each machine that has no connection. */
+  readonly away: readonly string[];
 }
 
 export async function loadUsagePrices(machines: readonly UsageMachine[]): Promise<KnownUsagePrices> {
+  const whyNotRead = (name: string, reason: string): string => `The prices on ${name} could not be read: ${reason}`;
   const notRead: string[] = [];
   const answers = await Promise.all(machines.filter(({ isReachable }) => isReachable).map(async ({ name, client }): Promise<readonly UsagePrices[]> => {
     try {
       return [await client.call('usage.prices', {}) as UsagePrices];
     } catch (err) {
-      notRead.push(`The prices on ${name} could not be read: ${reasonOf(err)}`);
+      notRead.push(whyNotRead(name, reasonOf(err)));
       return [];
     }
   }));
@@ -59,8 +63,12 @@ export async function loadUsagePrices(machines: readonly UsageMachine[]): Promis
     own,
     listed: new Map(all.flatMap((prices) => prices.models.flatMap(({ model, listed }) => listed ? [[model, listed]] : []))),
     notRead,
+    away: machines.flatMap(({ name, isReachable }) => isReachable ? [] : [whyNotRead(name, NO_CONNECTION)]),
   };
 }
+
+/** Whether something is missing that a machine may say when it is asked again. */
+export const lacksUsagePrices = (known: KnownUsagePrices | undefined): boolean => !known || known.models.length === 0 || known.notRead.length > 0;
 
 export const USAGE_RATE_FIELDS = [
   { key: 'input', name: 'Input', isNeeded: true },
@@ -79,7 +87,7 @@ export const USAGE_PRICE_WAY_NAMES: Readonly<Record<UsagePriceWay, string>> = {
 };
 
 /** Before anything is known. */
-export const NO_USAGE_PRICES: KnownUsagePrices = { models: [], own: new Map(), listed: new Map(), notRead: [] };
+export const NO_USAGE_PRICES: KnownUsagePrices = { models: [], own: new Map(), listed: new Map(), notRead: [], away: [] };
 
 /** A price as the user is writing it. */
 export interface UsagePriceDraft {
@@ -136,11 +144,13 @@ const RATE = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD'
 export const usageRate = (usd: number): string => RATE.format(usd);
 
 /** The price of the downloaded list, and what could not be read. Without a model only that, or nothing. */
-export function usageListedPrice({ listed, notRead }: KnownUsagePrices, model: string): string {
+export function usageListedPrice({ models, listed, notRead, away }: KnownUsagePrices, model: string): string {
   const rates = listed.get(model);
+  // A machine says it only of the models it knows, so without an answer about this one nothing is known of its price.
+  const isKnown = models.includes(model) || (notRead.length === 0 && away.length === 0);
   const price = rates ? [`Downloaded list: ${usageRatesLine(rates)}`]
-    : model === '' || notRead.length > 0 ? [] : ['The downloaded list has no price for it.'];
-  return [...price, ...notRead].join(' · ');
+    : model !== '' && isKnown ? ['The downloaded list has no price for it.'] : [];
+  return [...price, ...notRead, ...(price.length > 0 ? [] : away)].join(' · ');
 }
 
 function usageRatesLine(rates: ModelRates): string {

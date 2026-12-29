@@ -68,6 +68,9 @@ EOF
       rm -rf -- "${STATE_DIR}"
       remove_copies
       echo "Removed your data in ${STATE_DIR}."
+    else
+      # Its disk can be away without a link that says so.
+      echo "No data was removed: there is none in ${STATE_DIR}."
     fi
     return
   fi

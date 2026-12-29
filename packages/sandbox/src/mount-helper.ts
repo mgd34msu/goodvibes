@@ -1133,6 +1133,8 @@ my %paths_in = map { my ($name, @at) = split / /; defined $n{$name} ? ($n{$name}
   'chmod -1 0', 'fchmodat 0 1', 'fchmodat2 0 1', 'utimensat 0 1', 'chown -1 0', 'lchown -1 0', 'fchownat 0 1';
 # The ones about something that is open, without a path. "utimensat" can be both.
 my %of_open = map { defined $n{$_} ? ($n{$_} => 1) : () } 'fchmod', 'fchown', 'fsetxattr', 'fremovexattr';
+# Those that go on where a link at the end of the path leads, an opening only without this flag.
+my %through = map { defined $n{$_} ? ($n{$_} => /\Aopen/ ? 0200 : 0) : () } 'open', 'openat', 'chmod', 'fchmodat', 'fchmodat2', 'utimensat', 'chown', 'fchownat';
 # The C library changes the permissions of something that is open by such a path.
 our $OPEN_BY_PATH = qr{\A/proc/(?:self|thread-self|\d+)/fd/(\d+)\z};
 # Whether nothing is said about the folder that a call is for, so that it goes on. Nearly all of them are such calls: four for each
@@ -1162,6 +1164,9 @@ sub is_elsewhere {
   return 0 if syscall($n{newfstatat}, $in, $dir, $all, 0) != 0;
   my ($disk, $its) = unpack 'Q2', $all;
   return 0 if $known{$its} || $cut && $disk == $top[0];
+  # A link can lead to such a folder.
+  my $flag = $through{$number};
+  return 0 if defined $flag && !($flag && $given->[$at + 1] & $flag) && syscall($n{readlinkat}, $in, defined $folder ? "$start/$path" : ".$path", $all, 1) > 0;
   return 1 if !@with_trees;
   # 30: read-only.
   return 0 if @with_modules && syscall($n{faccessat}, $in, $dir, 2) != 0 && $! == 30;
@@ -1170,12 +1175,16 @@ sub is_elsewhere {
   return index($above, '/worktrees/') < 0 || !(() = trees_around($above));
 }
 # With $is_target, something is to be renamed to that: also to new settings for Git. $is_refused is about the last one asked for.
+# $links counts them for a call that goes on where a link leads. It is false for one that is about the link itself.
 our $is_refused;
 sub place_of {
-  my ($folder, $at, $is_target) = @_;
+  my ($folder, $at, $is_target, $links) = @_;
   $is_refused = 0;
   my $path = text_at($at) // return;
-  $path =~ s{/+\z}{} if substr($path, -1) eq '/';
+  if (substr($path, -1) eq '/') {
+    $path =~ s{/+\z}{};
+    $links = 0;
+  }
   my $cut = rindex $path, '/';
   my $name = substr $path, $cut + 1;
   return if $name eq '' || $name eq '.' || $name eq '..';
@@ -1194,6 +1203,13 @@ sub place_of {
   }
   my $found = @s ? $known{$s[1]} : undef;
   $found = undef if $found && $found->{disk} != $s[0];
+  # The command sees one of these names as a link that is not its own.
+  if ($links && @s && !($found && $found->{never}{$name}) && defined(my $to = readlink "$dir/$name")) {
+    # What a link of a process leads to, such as /proc/1/fd/3, isn't what its text says.
+    return if $links > 40 || substr($to, -1) eq '/' || $s[0] == ((stat "$view/proc")[0] // 0);
+    $to = substr($path, 0, $cut + 1) . $to unless ord $to == 47;
+    return place_of($folder, \$to, 0, $links + 1);
+  }
   # The command itself does what it wants there, except that it gives nothing one of these names.
   my $is_for_copy = $found && $found->{copy} && $is_target && $name eq 'config';
   $is_refused = $found->{never}{$name} if $found && ($found->{free} || $found->{locks}) && !$is_for_copy;
@@ -1254,7 +1270,9 @@ sub make_file {
   return make_nameless(@_) if $flags & 020000000;
   # Openings that make no file come here as well where there are submodules or a copy of the settings.
   return unless $flags & 0103;
-  my ($f, $name, $is_closed) = place_of($folder, $at) or return;
+  # "openat2" is for programs that say which links they follow.
+  my $links = !($flags & (0200 | $n{nofollow})) && unpack('x16 l', $request) != $n{openat2};
+  my ($f, $name, $is_closed) = place_of($folder, $at, 0, $links) or return;
   return make_file_there($id, $f, $name, $is_closed, $flags, $mode);
 }
 sub make_folder {
@@ -2125,7 +2143,7 @@ sub change_times {
 sub change {
   my ($folder, $at, $change, $is_link, $opened) = @_;
   if (!defined $opened && (text_at($at) // '') =~ $OPEN_BY_PATH) { $opened = $1; $at = path_of_open($opened) // return }
-  my ($f, $name, $is_closed) = place_of($folder, $at) or return;
+  my ($f, $name, $is_closed) = place_of($folder, $at, 0, !$is_link && !defined $opened) or return;
   return if !$f->{git} || $is_closed || defined $f->{trees};
   # When a branch is deleted, Git gives a new file in such a worktree the permissions of the old one. A new table gets its own.
   return 1 if $f->{in_trees} && $name !~ /\.lock\z/ && !is_free_table($f, $name) && is_of_another($f->{inside} || $f);
@@ -3191,6 +3209,9 @@ const pathsIn = new Map(Object.entries({
 }).flatMap(([name, at]) => (n[name] === undefined ? [] : [[n[name], at]])));
 // The ones about something that is open, without a path. "utimensat" can be both.
 const ofOpen = new Set([n.fchmod, n.fchown, n.fsetxattr, n.fremovexattr]);
+// Those that go on where a link at the end of the path leads, an opening only without this flag.
+const through = new Map(["open", "openat", "chmod", "fchmodat", "fchmodat2", "utimensat", "chown", "fchownat"]
+  .flatMap((name) => (n[name] === undefined ? [] : [[n[name], name.startsWith("open") ? 0o200 : 0]])));
 // The C library changes the permissions of something that is open by such a path.
 const OPEN_BY_PATH = /^\/proc\/(?:self|thread-self|\d+)\/fd\/(\d+)$/;
 // Whether nothing is said about the folder that a call is for, so that it goes on. Nearly all of them are such calls: four for each
@@ -3219,6 +3240,9 @@ const isElsewhere = (number, given) => {
   const all = new BigUint64Array(32);
   if (!does("newfstatat", inside, dir, all, 0)) return false;
   if (known.has(all[0] + " " + all[1]) || (cut && all[0] === top.disk)) return false;
+  // A link can lead to such a folder.
+  const flag = through.get(number);
+  if (flag !== undefined && !(flag && Number(given[at + 1] & 0xffffffffn) & flag) && call("readlinkat", inside, folder === undefined ? "." + path : start + "/" + path, all, 1) > 0) return false;
   if (!withTrees.length) return true;
   // 30: read-only.
   if (withModules.length && !does("faccessat", inside, dir, 2) && error === 30) return false;
@@ -3234,10 +3258,12 @@ const isAtHome = () => {
   return Boolean(its && itsTop && its.number === own.number && isSame(itsTop, top) && call("ioctl", listener, 0x80082102, Buffer.from(request.subarray(0, 8))) >= 0);
 };
 // With isTarget, something is to be renamed to that: also to new settings for Git. isRefused is about the last one asked for.
+// links counts them for a call that goes on where a link leads. It is 0 for one that is about the link itself.
 let [isRefused, isLinkRefused] = [false, false];
-const placeOf = (given, at, isTarget = false) => {
+const placeOf = (given, at, isTarget = false, links = 0) => {
   isRefused = isLinkRefused = false;
-  const path = textAt(at)?.replace(/\/+$/, "");
+  const asIs = textAt(at);
+  const path = asIs?.replace(/\/+$/, "");
   if (path === undefined) return null;
   const cut = path.lastIndexOf("/");
   const name = path.slice(cut + 1);
@@ -3259,6 +3285,13 @@ const placeOf = (given, at, isTarget = false) => {
     s = stat(dir);
   }
   let f = s ? known.get(folderKey(s)) : undefined;
+  // The command sees one of these names as a link that is not its own.
+  const to = links && path === asIs && s && !f?.never.has(name) ? readlink(dir + "/" + name) : null;
+  if (to) {
+    // What a link of a process leads to, such as /proc/1/fd/3, isn't what its text says.
+    if (links > 40 || to.endsWith("/") || s.disk === stat(view + "/proc")?.disk) return null;
+    return placeOf(given, to.startsWith("/") ? to : path.slice(0, cut + 1) + to, false, links + 1);
+  }
   // The command itself does what it wants there, except that it gives nothing one of these names.
   const isForCopy = Boolean(f?.copy) && isTarget && name === "config";
   isRefused = Boolean(f?.isFree || f?.hasLocks) && f.never.has(name) && !isForCopy;
@@ -3955,7 +3988,8 @@ const createFile = (id, folder, at, flags, mode) => {
   // Openings that make no file come here as well where there are submodules or a copy of the settings.
   const mayMake = Boolean(flags & 0o100);
   if (!mayMake && !(flags & 3)) return;
-  const found = placeOf(folder, at);
+  // openat2 is for programs that say which links they follow.
+  const found = placeOf(folder, at, false, flags & (0o200 | n.nofollow) || request.readInt32LE(16) === n.openat2 ? 0 : 1);
   if (!found || !(found[0].isProject ? mayMake && shown(found[0], found[1]) === undefined : found[0].isGit && found[0].trees === undefined)) return;
   if (found[2]) return found[0].tree === undefined ? undefined : openInTree(id, found[0], found[1], flags);
   if (isOnlyItsOwn(found[0], found[1])) return;
@@ -4013,7 +4047,7 @@ const changeTimes = (folder, at, timesAt, flags) => {
 const change = (folder, at, make, isLink, had) => {
   const number = had === undefined ? OPEN_BY_PATH.exec(textAt(at) ?? "")?.[1] : undefined;
   if (number !== undefined) { had = BigInt(number); at = pathOfOpen(had); if (at === undefined) return; }
-  const found = placeOf(folder, at);
+  const found = placeOf(folder, at, false, isLink || had !== undefined ? 0 : 1);
   if (!found?.[0].isGit || found[2] || found[0].trees !== undefined) return;
   // When a branch is deleted, Git gives a new file in such a worktree the permissions of the old one. A new table gets its own.
   if (found[0].inTrees && !found[1].endsWith(".lock") && !isFreeTable(...found) && isOfAnother(found[0].inside ?? found[0])) return 1;

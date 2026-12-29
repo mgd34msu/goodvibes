@@ -113,6 +113,11 @@ export class OpenCodeOwnReplies {
     return this.stream !== undefined;
   }
 
+  /** Whether the stream is open. While it is being opened, nobody hears of what comes. */
+  get isListening(): boolean {
+    return this.isFollowing && !this.isCutOff;
+  }
+
   /** Whether there is a reply that is not shown to its end. */
   get hasReply(): boolean {
     return this.own?.hasBegun === true;
@@ -245,9 +250,8 @@ export class OpenCodeOwnReplies {
 
   /** A turn begins and opens a stream of its own. This one only tells what the user has written in OpenCode before it. */
   giveWay(): void {
-    // What OpenCode has not begun to answer is answered in the turn.
-    const waiting = this.own && !this.own.hasBegun ? this.own.kept : [];
-    const { unanswered } = this;
+    // What nobody has shown yet is shown in the turn: it is answered there, or just now.
+    const { own, unanswered } = this;
     this.leaveReplies();
     if (!this.stream) return;
     this.meanwhile = new TypedMeanwhile({
@@ -255,16 +259,28 @@ export class OpenCodeOwnReplies {
       isKnown: (id) => this.isKnown(id),
       onOver: () => { this.close(); },
     });
-    for (const event of waiting) {
-      this.written.delete(String(record(event.data['info'])['id']));
-      this.onOwnEvent(event);
-    }
+    this.own = undefined;
+    this.takeAgain(own?.kept ?? []);
     for (const message of unanswered) this.tellOf(message);
+  }
+
+  /** Takes what was kept for a reply that does not show it. */
+  private takeAgain(kept: readonly OpenCodeEvent[]): void {
+    for (const event of kept) {
+      this.written.delete(String(record(event.data['info'])['id']));
+      if (event.type !== MISSED_MESSAGES) this.onOwnEvent(event);
+      else if (Array.isArray(event.data['messages'])) for (const message of event.data['messages']) this.tellOf(openCodeMessage(message));
+    }
   }
 
   /** The turn listens itself now. */
   handOver(show: (event: OpenCodeEvent) => void): void {
     this.meanwhile?.handOver(show);
+  }
+
+  /** What this stream has told since a turn began that could not listen itself until its end. */
+  get untold(): readonly OpenCodeMessage[] {
+    return this.meanwhile?.untold ?? [];
   }
 
   /** Stops listening. A reply in the middle stays as it is. */
@@ -322,6 +338,8 @@ export class OpenCodeOwnReplies {
     if (!own) return undefined;
     const encoder = new TextEncoder();
     const sessionID = this.input.sessionId();
+    // The user can have written again after its end, which is the beginning of the next one.
+    const next = own.isOver ? own.kept.splice(own.kept.findLastIndex(({ type }) => type === 'session.idle') + 1) : [];
     const events = new ReadableStream<Uint8Array>({
       start: (controller) => {
         const show = ({ type, data }: OpenCodeEvent): void => {
@@ -339,6 +357,10 @@ export class OpenCodeOwnReplies {
         if (!this.stream) own.over.resolve();
       },
     });
+    if (own.isOver) {
+      this.own = undefined;
+      this.takeAgain(next);
+    }
     return { messageId: own.messageId, events, isOver: () => own.isOver, isCut: () => own.isCut === true };
   }
 
@@ -394,6 +416,8 @@ export class OpenCodeOwnReplies {
     } else if (type === 'session.idle') {
       own.isOver = true;
       own.over.resolve();
+      // What comes in the same moment is not part of the reply that is shown already.
+      if (own.show) this.own = undefined;
     }
     own.isAnswer ||= info['role'] === 'assistant' || type === MISSED_MESSAGES || type === 'session.idle' || type === 'session.error';
     // Only now, when the message it answers has been told of with all its parts.

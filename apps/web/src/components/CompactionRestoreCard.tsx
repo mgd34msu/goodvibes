@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, ChevronRight, History, RotateCcw } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { mayCall } from '@goodvibes/contracts';
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { useRights } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -109,8 +111,10 @@ export function CompactionRestoreCard(props: {
     }
   }, [disabled]);
 
+  /** Whoever opened the chat with a link sees its messages and nothing of this. */
+  const mayRead = mayCall(useRights(), 'compaction.snapshots');
   const load = (why?: WhyRead): void => {
-    if (!client || !sessionId || snapshotsOverride !== undefined) return;
+    if (!client || !sessionId || !mayRead || snapshotsOverride !== undefined) return;
     void read<{ readonly snapshots?: readonly CompactionSnapshotSummary[] }>(sessionId, 'compaction.snapshots', { sessionId }, ({ snapshots: found = [] }) => {
       if (activeSessionIdRef.current !== sessionId) return;
       setSnapshots([...found].sort((a, b) => b.timestamp - a.timestamp || b.snapshotId.localeCompare(a.snapshotId)));
@@ -123,7 +127,7 @@ export function CompactionRestoreCard(props: {
   const shown = handoffText === undefined ? snapshots[0] : snapshots.find(({ trigger }) => trigger === 'manual');
   const others = snapshots.filter((snap) => snap !== shown);
   const reading = readings[sessionId ?? ''];
-  const problem = reading?.problem === undefined
+  const problem = !mayRead || reading?.problem === undefined
     ? null
     : <ReadingLine reading={reading} what="The times this chat was shortened" onLoad={() => load({ isByPerson: true })} />;
   if (!shown && handoffText === undefined) return problem;

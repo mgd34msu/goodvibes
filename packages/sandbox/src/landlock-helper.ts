@@ -654,7 +654,7 @@ sub adopt_in_trees {
   my $rest = substr $path, length tree_path($t);
   return $t if $rest eq '';
   return if is_closed_to($t, $rest);
-  look_after(open_exactly($path), { in_trees => 1, inside => $t, never => {} });
+  look_after(open_exactly($path), { in_trees => 1, inside => $t, never => {}, is_tables => $rest eq '/reftable' });
   return $folder_at{$path};
 }
 sub tree_at { return "/proc/self/fd/$_[0]{open}" }

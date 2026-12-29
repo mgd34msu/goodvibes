@@ -144,7 +144,7 @@ function whyNotWholeFolder(path: string, inTop: string): string | undefined {
 const isUnfinished = (path: string): boolean => (path.startsWith('opened-files/') && hasUnfinishedName(path))
   || /^attachments\/[^/]+\/(?:unfinished-.*|seen-[0-9a-f]+\.new)$/s.test(path);
 
-const LeftOutSchema = z.object({
+export const LeftOutSchema = z.object({
   path: z.string(),
   /** Says it about the file or folder as "it", or in general. */
   reason: z.string(),

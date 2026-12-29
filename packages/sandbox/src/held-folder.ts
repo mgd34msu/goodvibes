@@ -743,11 +743,11 @@ export class FolderByNumber extends Held {
   }
 
   chmod(name: EntryName, mode: number): void {
-    // macOS would change those of the link itself. Linux refuses that.
+    // macOS would change those of the link itself. Linux refuses that. A folder can't be opened this way, which says that it is one.
     try {
       if (isMac) closeSync(this.openIn(name, ONLY_THROUGH));
     } catch (err) {
-      if (codeOf(err) !== 'EACCES') throw err;
+      if (!['EACCES', 'EISDIR'].includes(codeOf(err))) throw err;
     }
     this.do('change the rights of', name, ({ fchmodat }, fd, text) => fchmodat(fd, text, mode, NOT_THROUGH_LINK));
   }

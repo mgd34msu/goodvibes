@@ -41,9 +41,19 @@ export const withSlashes = (path: string): string => (process.platform === 'win3
 /** Everywhere but on Windows a name can hold a backslash. Bun's `realpathSync` takes it for a slash all the same, and finds another file or none. */
 const isReadRightByBun = (path: string): boolean => process.platform === 'win32' || !path.includes('\\');
 
+/** On macOS, Bun's `realpathSync` opens the file, which fails for one that the user may not read. The one of the system doesn't. */
+function realPathByBun(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EACCES') throw err;
+    return realpathSync.native(path);
+  }
+}
+
 /** The real path of what is there, whatever its name is. Fails like `realpathSync` where nothing is. */
 export function realPath(path: string): string {
-  if (isReadRightByBun(path)) return realpathSync(path);
+  if (isReadRightByBun(path)) return realPathByBun(path);
   statSync(path);
   return resolveRealOrParent(path);
 }
@@ -84,7 +94,7 @@ export function resolveRealOrParent(p: string, hops = 0): string {
   // when the lexically-collapsed path exists, diverging from POSIX kernel resolution.
   if (!/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(rawAbs) && isReadRightByBun(rawAbs)) {
     try {
-      return realpathSync(rawAbs);
+      return realPathByBun(rawAbs);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== 'ENOENT' && code !== 'ENOTDIR') {

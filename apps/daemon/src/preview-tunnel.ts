@@ -5,6 +5,9 @@ import { whyNot, type AuthPrincipal } from './principal-isolation.ts';
 /** The page of a dev server alone, for a browser that no preview can be given an address for. */
 export const PREVIEW_PAGE_PATH = '/api/preview/http';
 
+/** What a dev server can call its own computer when it leads on to another of its pages; the last two when it listens everywhere. */
+export const OWN_NAMES_OF_DEV_SERVERS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '[::1]', '0.0.0.0', '[::]']);
+
 /**
  * Maximum buffered write bytes allowed on either side (TCP or WebSocket) of a PreviewTunnel
  * before immediately tearing down the tunnel to prevent unbounded memory growth.

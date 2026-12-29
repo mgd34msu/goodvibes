@@ -16,6 +16,7 @@ import type { PanelPage } from '../plugin-loader.ts';
 import { styleSheetVersion } from '../rpc-plugin-admin.ts';
 import {
   hasPreviewTunnelScope,
+  OWN_NAMES_OF_DEV_SERVERS,
   previewTunnelRequiresStepUp,
   validatePreviewTunnelRequest,
 } from '../preview-tunnel.ts';
@@ -284,11 +285,10 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
           const value = headers.get(name);
           if (value !== null) out.set(name, value);
         }
-        // Only on to another page of the same dev server, never away from it. One that listens everywhere may call itself 0.0.0.0. A path
-        // of a proxy in front stays.
+        // Only on to another page of the same dev server, never away from it. A path of a proxy in front stays.
         const location = [301, 302, 303, 307, 308].includes(status) ? headers.get('location') : null;
         const next = location === null ? null : URL.parse(location, asked.href);
-        if (next?.protocol === 'http:' && Number(next.port || 80) === port && ['localhost', '127.0.0.1', '[::1]', '0.0.0.0'].includes(next.hostname)) {
+        if (next?.protocol === 'http:' && Number(next.port || 80) === port && OWN_NAMES_OF_DEV_SERVERS.has(next.hostname)) {
           out.set('location', `?${new URLSearchParams({ port: String(port), host, path: next.pathname + next.search }).toString()}`);
         } else if (location !== null) {
           await body?.cancel();

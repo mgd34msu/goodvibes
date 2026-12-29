@@ -305,6 +305,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         ...(req.command !== undefined ? { command: req.command } : {}),
         ...(req.targetPaths !== undefined ? { targetPaths: req.targetPaths } : {}),
         temporaryFolders: req.temporaryFolders,
+        whyNot: req.whyNot,
         ...(rawInputObj !== undefined ? { rawInput: rawInputObj } : {}),
         describe: (input) => {
           const tool = daemon.tools.get(req.toolName, req.sessionId);

@@ -52,7 +52,7 @@ import {
 } from '@goodvibes/sandbox';
 import { zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
-import { inspectWorkspacePath, placeBehindLinks } from './behind-links.ts';
+import { inspectWorkspacePath, placeBehindLinks, whyNotThere } from './behind-links.ts';
 import { changeFile, NotChanged, restore } from './change-files.ts';
 import type { EditInput, FileChange, MultiEditInput, WriteInput } from './changed-bytes.ts';
 import { agentAnswer, agentBegun } from './agent-answers.ts';
@@ -425,11 +425,15 @@ export async function describeCall(
   }
 }
 
+/** Why a call with this path can't be done. On another computer only that one knows. */
+const whyNotAt = (path: string, { workspaceRoot, placeOf, ...context }: ToolActivityContext = {}): CallDescription['whyNot'] =>
+  (workspaceRoot === undefined || placeOf ? undefined : () => whyNotThere({ ...context, workspaceRoot }, path));
+
 /** A call that changes a file. When its path goes through a link, the user is asked about the file that is really changed. */
 function describeChange(path: string, context: ToolActivityContext | undefined, label: (name: string) => string): ReturnType<CoreToolDefinition['describeActivity']> {
   const { workspaceRoot, placeOf } = context ?? {};
   const place = placeOf ? placeOf(path) : workspaceRoot === undefined ? undefined : placeBehindLinks({ ...context, workspaceRoot }, path);
-  return { label: label(place === undefined ? path : `${path}, which is ${place}`), detail: place ?? path, targetPaths: [path] };
+  return { label: label(place === undefined ? path : `${path}, which is ${place}`), detail: place ?? path, targetPaths: [path], whyNot: whyNotAt(path, context) };
 }
 
 /** A wide window has room for this much of a command beside what came of it. */
@@ -788,12 +792,12 @@ export function createBuiltinCoreTools(options?: {
       endLine: z.number().int().positive().optional().describe('1-based inclusive ending line number'),
       pages: z.string().optional().describe('Pages of a PDF, e.g. "12" or "12-30"; all of it without them'),
     }),
-    describeActivity(input) {
+    describeActivity(input, actCtx) {
       const range = input.startLine ? `:${input.startLine}${input.endLine ? `-${input.endLine}` : ''}` : '';
       const pages = input.pages === undefined ? '' : `, ${/^\s*\d+\s*$/.test(input.pages) ? 'page' : 'pages'} ${input.pages.trim()}`;
       const isAttached = input.path.startsWith(ATTACHMENT_PATH);
       const name = `${isAttached ? attachedName(input.path) : input.path}${range}${pages}`;
-      return { label: `Reading ${name}`, detail: name, targetPaths: isAttached ? [] : [input.path] };
+      return { label: `Reading ${name}`, detail: name, ...(isAttached ? { targetPaths: [] } : { targetPaths: [input.path], whyNot: whyNotAt(input.path, actCtx) }) };
     },
     async execute(input, ctx) {
       if (input.path.startsWith(ATTACHMENT_PATH)) {
@@ -1748,13 +1752,13 @@ export class ToolRegistry {
       ...(reg.whyWithheld ? { whyWithheld: reg.whyWithheld } : {}),
       hostOf: reg.hostOf,
       needsUser: reg.needsUser,
-      describeActivity: (input, { sessionId, workspaceRoot } = {}) => {
+      describeActivity: (input, { sessionId, workspaceRoot, ...actCtx } = {}) => {
         const path = reg.writesPath ? (input as { readonly path?: unknown }).path : undefined;
         const findFile = (name: string): FoundFile | undefined => (sessionId === undefined || workspaceRoot === undefined ? undefined
           : findForTool({ sessionId, workspaceRoot, ...this.sessionFiles?.contextOf(sessionId) }, name, this.folderOf?.(sessionId), this.sessionFiles));
         return {
           label: reg.activityLabel ? reg.activityLabel(input, findFile) : `Running ${reg.name}`,
-          ...(typeof path === 'string' ? { detail: path, targetPaths: [path] } : {}),
+          ...(typeof path === 'string' ? { detail: path, targetPaths: [path], whyNot: whyNotAt(path, { ...actCtx, workspaceRoot }) } : {}),
         };
       },
       execute: async (input, ctx) => {

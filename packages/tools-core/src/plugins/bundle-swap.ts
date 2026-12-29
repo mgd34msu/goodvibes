@@ -4,8 +4,8 @@
  */
 import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, renameSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
-import { isLeftBehind, removeTreeSync } from '@goodvibes/sandbox';
+import { basename, dirname, join } from 'node:path';
+import { isLeftBehind, removeTree } from '@goodvibes/sandbox';
 
 export interface SwapNames {
   /** The new folder, until it is whole. */
@@ -19,8 +19,31 @@ export interface SwapNames {
 /** The folder with the files of the version that ran last, until a newer one has started (`ran-last.ts`). */
 export const keptName = (plugin: string): string => `.ran-last-${plugin}`;
 
-/** The new folders this process is in the middle of writing, by their names. */
+/** The folders this process is in the middle of writing or deleting, by their names. */
 export const beingWritten = new Set<string>();
+
+const deletions = new Set<Promise<void>>();
+
+/** For a program that is about to end or that needs the room on the disk. */
+export async function deletionsEnded(): Promise<void> {
+  await Promise.all(deletions);
+}
+
+/**
+ * Deletes a folder that isn't needed any more, while everything else goes on. It gets the name of one that never comes
+ * back, and `finishSwaps` deletes what is left when this is cut off.
+ */
+export function deleteAside(folder: string, plugin: string): void {
+  const isAside = basename(folder).startsWith('.staging-');
+  const gone = isAside ? folder : join(dirname(folder), swapNames(plugin).stage);
+  if (!isAside) renameSync(folder, gone);
+  beingWritten.add(basename(gone));
+  const deletion = removeTree(gone).catch(() => { /* See above. */ }).finally(() => {
+    beingWritten.delete(basename(gone));
+    deletions.delete(deletion);
+  });
+  deletions.add(deletion);
+}
 
 /** What an installation calls its folders and its file. The plugin has its kind in front of its name. */
 export function swapNames(plugin: string, isKept = false): SwapNames {
@@ -72,10 +95,10 @@ export function finishSwaps(ecosystemDir: string): void {
       renameSync(left, join(bundles, plugin));
     } else if (kind === 'ran-last' && isInstalled) {
       if (!mark) return;
-      if (existsSync(join(bundles, keptName(plugin)))) removeTreeSync(left);
+      if (existsSync(join(bundles, keptName(plugin)))) deleteAside(left, plugin);
       else renameSync(left, join(bundles, keptName(plugin)));
     } else {
-      removeTreeSync(left);
+      deleteAside(left, plugin);
     }
   });
 }

@@ -32,6 +32,19 @@ export const isSameStart = (one: World, other: World, names: readonly string[]):
   isSameList(one.args, other.args) && one.input === other.input && one.inputPath === other.inputPath
   && names.every((name) => isSameVariable(one.variables.peek(name), other.variables.peek(name)));
 
+/** The same for everything else that can be different there, but not for what names mean, the arguments and what is left for the end. */
+export function isSameButNames(one: World, other: World): boolean {
+  if (one === other) return true;
+  const isSameOuter = one.outer === other.outer || (one.outer !== undefined && one.outer.size === other.outer?.size && [...one.outer].every(([name, before]) => {
+    const own = other.outer?.get(name);
+    return own !== undefined && own.only === before.only && isSameVariable(own.variable, before.variable);
+  }));
+  return isSameOuter && one.printed === other.printed && one.isHeard === other.isHeard && one.isElsewhere === other.isElsewhere
+    && one.isAllExported === other.isAllExported && one.isFolderFromValue === other.isFolderFromValue && one.hasRead === other.hasRead
+    && one.hasInputEnded === other.hasInputEnded && one.canInputHaveEnded === other.canInputHaveEnded
+    && (one.ways === other.ways || (one.ways.size === 0 && other.ways.size === 0)) && one.input === other.input && one.inputPath === other.inputPath;
+}
+
 export class OneForSeveral {
   /** What two texts came to: the same ones meet again and again. */
   private readonly pairs = new Map<string, Map<string, Map<string, string>>>();
@@ -108,6 +121,7 @@ export class OneForSeveral {
     pairs.set(one, others);
     const known = others.get(other) ?? this.asOne(texts, isOfWords, kept);
     others.set(other, known);
+    this.texts.noteFew(known);
     return known;
   }
 

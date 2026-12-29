@@ -1,6 +1,6 @@
 /** What the agent's tool for reading gives of a file, the same for one on this computer and one on another. */
 import { fileSizeText, MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
-import { isArchive, officeKindOf } from '@goodvibes/documents';
+import { isArchive, officeKindOf, REMARK_CHARS, remarkAtEnd } from '@goodvibes/documents';
 import { isLost, notesOnLostPages } from '@goodvibes/documents/pages';
 import { countPdfPages, cutPdf } from '@goodvibes/documents/pdf';
 import { mediaTypeOf, picturesWithin } from '@goodvibes/documents/pictures';
@@ -74,6 +74,10 @@ async function lessOf(path: string, { sizeBytes, whole }: FileToShow, pages: Pag
   const bytes = await whole();
   if (!isPdf) {
     const pictures = await picturesWithin(bytes, SMALLER_PICTURE, signal);
+    // One that can't be opened comes back as it is.
+    if (pictures.some((picture) => !isLost(picture) && picture.bytes === bytes)) {
+      return `"${path}" (${size}) is too large to be shown as it is, and it can't be opened to make it smaller. It may be damaged.`;
+    }
     return {
       output: [`Attached the picture "${path}" (${size}), made smaller for you.`, ...notesOnLostPages(path, pictures)].join(' '),
       images: pictures.flatMap((picture): ReadImage[] =>
@@ -106,7 +110,7 @@ export async function showFile(input: ReadInput, file: FileToShow, signal?: Abor
     const type = mediaTypeOf(head) ?? (holdsPdf && /\.pdf$/i.test(path) ? PDF : undefined);
     if (type === undefined) {
       const text = await officeTextOf(path, file, signal);
-      const lines = text === undefined ? await file.lines() : linesOfText(text, rangeOf(input));
+      const lines = text === undefined ? await file.lines() : { ...linesOfText(text, rangeOf(input)), remark: remarkAtEnd(text.slice(-REMARK_CHARS)) };
       if (lines) return showLines(input, lines, notes);
       if (!holdsPdf) return refused(`"${path}" (${fileSizeText(sizeBytes)}) holds no text that can be read. Use commands for it.`);
     }

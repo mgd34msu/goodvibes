@@ -27,6 +27,7 @@ import {
   ensurePrivateDirectory,
   GVBACKUP_FORMAT_VERSION,
   GVBACKUP_MAGIC,
+  hasAfterword,
   MAX_BACKUP_HEADER_BYTES,
   roomForEntry,
   SealedBackup,
@@ -38,7 +39,7 @@ import {
 } from './backup-archive.ts';
 import {
   DURABLE_HOME_DIRS, DURABLE_HOME_FILES, isForbiddenHomePath, isKeptDatabase, isStageFolder, LIVE_DATABASES, lookThroughHome,
-  makeLinks, ManifestSchema, nameInHome, wholeFoldersIn, type HomeContent, type LeftOut, type Manifest,
+  LeftOutSchema, makeLinks, ManifestSchema, nameInHome, wholeFoldersIn, type HomeContent, type LeftOut, type Manifest,
 } from './backup-content.ts';
 import {
   CLONE_MODE_HOST_BOUND_TABLES, CUT_OFF_BY_BACKUP_SETTING, NOT_TAKEN_OVER_TABLE, sizeOfSnapshot, type PreparedMainDatabase,
@@ -276,6 +277,8 @@ async function readVault(dataDir: string, options: EncryptedSecretsStoreAsyncOpt
   return { data: Buffer.from(JSON.stringify({ version: 1, entries }), 'utf8'), count: entries.length };
 }
 
+const namedIn = (notWhole: ReadonlyMap<string, string>): readonly LeftOut[] => [...notWhole].map(([path, reason]) => ({ path, reason }));
+
 /** A backup that is ready to be written. Until it is closed, copies of the databases take up room on the disk. */
 export class HomeBackup implements HomeBackupContent {
   /** How large it is at most before it is packed, unless files grow while it is made. */
@@ -307,7 +310,7 @@ export class HomeBackup implements HomeBackupContent {
   }
 
   get leftOut(): readonly LeftOut[] {
-    return [...this.found.leftOut, ...[...this.notWhole].map(([path, reason]) => ({ path, reason }))];
+    return [...this.found.leftOut, ...namedIn(this.notWhole)];
   }
 
   /**
@@ -422,7 +425,7 @@ export class HomeBackup implements HomeBackupContent {
     }
     const tar = tarOf(oneByOne(), Math.floor(createdAt / 1000), (path, reason) => {
       this.notWhole.set(nameInHome(path.replace(/^home\//, ''), this.found), reason);
-    });
+    }, () => (this.notWhole.size > 0 ? JSON.stringify(namedIn(this.notWhole)) : ''));
     async function* counted(): AsyncGenerator<Buffer> {
       let done = 0;
       for await (const piece of tar) {
@@ -496,11 +499,25 @@ export async function checkEncryptedHomeBackup(
 ): Promise<{ readonly leftOut: readonly LeftOut[] }> {
   const backup = await SealedBackup.open(resolve(file), passphrase);
   try {
-    await backup.check((done, all) => onProgress?.('Checking the backup', done, all));
-    for await (const entry of backup.entries()) return { leftOut: entry.path === MANIFEST_ENTRY ? (await readManifest(entry)).leftOut : [] };
-    return { leftOut: [] };
+    const packedSize = await backup.check((done, all) => onProgress?.('Checking the backup', done, all));
+    let leftOut: readonly LeftOut[] = [];
+    for await (const entry of backup.entries()) {
+      if (entry.path === MANIFEST_ENTRY) ({ leftOut } = await readManifest(entry));
+      if (!hasAfterword(packedSize)) break;
+    }
+    return { leftOut: [...leftOut, ...notWholeIn(backup)] };
   } finally {
     await backup.close();
+  }
+}
+
+/** What turned out not to be whole only while the backup was written, long after its manifest. */
+function notWholeIn({ afterword }: SealedBackup): readonly LeftOut[] {
+  if (!afterword) return [];
+  try {
+    return z.array(LeftOutSchema).parse(JSON.parse(afterword));
+  } catch (err) {
+    throw new Error(`Invalid end of the backup archive: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -572,7 +589,7 @@ async function writeEntry(path: string, entry: UnpackedEntry, onWritten: (bytes:
 }
 
 interface Unpacked {
-  readonly manifest: Manifest;
+  readonly leftOut: readonly LeftOut[];
   readonly vault: readonly PortableVaultEntry[];
   readonly restoredDatabases: readonly string[];
   readonly restoredFiles: readonly string[];
@@ -642,7 +659,7 @@ async function unpack(
     throw saidPlainly(err, into);
   }
   makeLinks(into, manifest);
-  return { manifest, vault, restoredDatabases, restoredFiles };
+  return { leftOut: [...manifest.leftOut, ...notWholeIn(backup)], vault, restoredDatabases, restoredFiles };
 }
 
 /**
@@ -724,7 +741,7 @@ export async function importEncryptedHomeBackup(
     ensurePrivateDirectory(resolvedTargetDir);
     isPreparing = true;
     const stagedHomeDir = prepareHomeReplacement(resolvedTargetDir);
-    const { manifest, vault, restoredDatabases, restoredFiles } = await unpack(backup, packedSize, stagedHomeDir, opts.signal, opts.onProgress);
+    const { leftOut, vault, restoredDatabases, restoredFiles } = await unpack(backup, packedSize, stagedHomeDir, opts.signal, opts.onProgress);
     const isNew = (name: string): boolean => existsSync(join(stagedHomeDir, name));
 
     // 3. Make the databases ready for this computer
@@ -799,7 +816,7 @@ export async function importEncryptedHomeBackup(
       restoredDatabases,
       restoredFiles,
       ...main,
-      leftOut: manifest.leftOut,
+      leftOut,
     };
   } finally {
     await backup.close();

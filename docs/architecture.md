@@ -23,7 +23,7 @@ Spine packages form the foundational core and **must never import upward** from 
 | `@goodvibes/contracts` | Canonical Zod schemas, RPC envelopes, 7 `DriverId`s, 5 `PermissionMode`s, 6 `AutonomyLevel`s, and event types |
 | `@goodvibes/redaction` | Deterministic redactor for logs, traces, support bundles, exports and what the decision model is asked (tiers `local`, `export`, `log`, `telemetry`, `model`), credential detectors, and Luhn+IIN payment card masking |
 | `@goodvibes/judgment` | Model-agnostic System One / Jev decision client, ordered fallbacks, confidence calibration, and decision battery framework |
-| `@goodvibes/policy` | Policy evaluator, autonomy-to-mode resolution, bounded shell AST walker (`walkShellCommand`), `ProductReachProbe`, `never-run` hard-deny rail, what the decision model is asked about actions, managed policy overlays, `ExposureTracker`, `UntrustedContentLedger`, and 146-key `CredentialScopeRegistry` |
+| `@goodvibes/policy` | Policy evaluator, autonomy-to-mode resolution, bounded shell AST walker (`walkShellCommand`), `ProductReachProbe`, `never-run` hard-deny rail, what the decision model is asked about actions, managed policy overlays, `ExposureTracker`, `UntrustedContentLedger`, and the list of which key belongs to the service and which to an app (`credential-scope.ts`) |
 | `@goodvibes/sandbox` | Canonical OS process containment (`runContained`, `wrapContainedCommand` for Linux `bwrap` + Landlock fallback and macOS Seatbelt), symlink/workspace boundary validation, local runtime discovery, safe regex compilation, and canonical SSRF / DNS-rebinding guards (`ssrf.ts`) |
 | `@goodvibes/secrets` | Write-only AES-256-GCM v2 AAD-bound encrypted secret store (`~/.goodvibes/v4/secrets.enc`), OS keychain master-key custody (macOS Keychain, Linux Secret Service, Windows DPAPI), cross-process SQLite locking, atomic writes, external ref resolvers, and scope enforcement |
 | `@goodvibes/kernel` | Atomic WAL `bun:sqlite` `EventSink`, `SessionEngine`, `EffectWorker`, command receipts, WebSocket outbox, and durable turn/session projections |
@@ -38,11 +38,11 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 - `@goodvibes/driver-opencode` — OpenCode CLI harness.
 - `@goodvibes/driver-muse` — Muse CLI harness.
 - `@goodvibes/driver-acp` — Bidirectional ACP (Agent Client Protocol) JSON-RPC 2.0 driver, stdio host, and first-class presets (`claude-code-acp`, `cursor-agent`, `kiro-cli`, `pi-acp`).
-- `@goodvibes/driver-antigravity` — Antigravity (`agy`) driver with steer support and its own sign-in, via ACP; tested only against local `spawnImpl` stubs.
+- `@goodvibes/driver-antigravity` — Antigravity (`agy`) driver with steer support and its own sign-in, via ACP.
 
 ### 3. Shared Services, Protocols & SDK (`packages/`)
 
-- `@goodvibes/tools-core` — Built-in core tools (`read`, `write`, `edit`, `multi_edit`, `bash`, `glob`, `grep`, `web_fetch`), semantic code index, Worker-isolated QuickJS-WASM sandboxed plugin host with persistent SQLite KV (`api.storage`), opt-in `--bundle-npm` bundler, opt-in dev hot reload, Ed25519-signed SHA-256 pinned capability bundles, and out-of-process MCP client/server (stdio, HTTP, SSE, OAuth 2.1 discovery/DCR/PKCE, SHA-256 tool digest pinning, `elicitation/create`).
+- `@goodvibes/tools-core` — Built-in core tools (`read`, `write`, `edit`, `multi_edit`, `exec`, `glob`, `grep`, `fetch`, `web_search`, `repl`), semantic code index, Worker-isolated QuickJS-WASM sandboxed plugin host with persistent SQLite KV (`api.storage`), opt-in `--bundle-npm` bundler, opt-in dev hot reload, Ed25519-signed SHA-256 pinned capability bundles, and out-of-process MCP client/server (stdio, HTTP, SSE, OAuth 2.1 discovery/DCR/PKCE, SHA-256 tool digest pinning, `elicitation/create`).
 - `@goodvibes/plugin-sdk` — Typed public SDK and contracts for authoring capability-gated GoodVibes plugins, panels, tools, hooks, and channels.
 - `@goodvibes/relay-protocol` — Shared zero-knowledge E2EE Noise-NK handshake (`P-256` and `X25519`), `aes-256-gcm` / `chacha20-poly1305` framed tunnel, SAS verification codes, and bounded wire protocol shared by daemon and clients.
 - `@goodvibes/vcs-git` — Hardened Git execution (`GitHardeningError`), status/diff/stage/unstage/commit, hunk staging/reversion, per-thread worktrees, and hidden-ref turn checkpoints synchronized with conversation rollback.
@@ -120,16 +120,16 @@ Never run plain `bun test`; always use `bun run test` or `bun run validate` (`sc
 | `credential-literals:check` | `bun run credential-literals:check` | 16 secret/token/PEM/JWT/URL-password/Luhn-card detectors |
 | `credential-scope:check` | `bun run credential-scope:check` | All declared `secrets.set(...)` keys classified in `packages/policy/src/credential-scope.ts` |
 | `contracts:check` | `bun run contracts:check` | Core Zod schemas, 7 driver IDs, 5 permission modes |
-| `ddl:check` | `bun run ddl:check` | All 171 SQLite tables unique across production files (0 duplicates) |
+| `ddl:check` | `bun run ddl:check` | Every SQLite table is made in one place only |
 | `module-abi:check` | `bun run module-abi:check` | All 37 opt-in modules use `ModuleContext` ABI with zero cross-module queries and zero eager `mod_*` tables at boot |
 | `rpc-auth:check` | `bun run rpc-auth:check` | All 771 RPC methods classified across owner-only, admin, and scoped principals |
-| `rpc-surface:check` | `bun run rpc-surface:check` | Full client-to-daemon RPC surface coverage (`ui-planned=0`, `uncovered=0`) |
+| `rpc-surface:check` | `bun run rpc-surface:check` | Every RPC method for people is called by an app; the others are marked as for the agent, webhooks, administration or internal use |
 | `shortcuts:check` | `bun run shortcuts:check` | Zero WebUI/TUI keyboard shortcut collisions and allowlisted `keydown` listeners |
 | `llms:check` | `bun run llms:check` | `docs/llms-full.txt` matches `bun run llms:generate` |
 | `typecheck` | `bun run typecheck` | Full `tsc -b` strict composite build |
-| `test` | `bun run test` | Full isolated, network-blocked test suite (`525` test files across `packages/`, `modules/`, and `apps/`) |
+| `test` | `bun run test` | Full isolated, network-blocked test suite of `packages/`, `modules/`, and `apps/` |
 | `build:web` | `bun run build:web` | Production Vite build of `apps/web` |
 | `web:bundle-budget` | `bun run web:bundle-budget` | Eager WebUI JS (`<= 550 KB`) and font budgets |
 | `desktop:bundle-check` | `bun run desktop:bundle-check` | Tauri `index.html` assets, `visible=false`, hardened CSP, and an IPC capability for each command of the app |
-| `desktop:cargo-test` | `cargo test` in `apps/desktop/src-tauri` | Rust desktop unit tests (`27` tests) |
+| `desktop:cargo-test` | `cargo test` in `apps/desktop/src-tauri` | Rust desktop unit tests |
 | `desktop:cargo-clippy` | `cargo clippy --all-targets -- -D warnings` | Zero Rust warnings |

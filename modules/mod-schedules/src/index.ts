@@ -1287,6 +1287,7 @@ const WAITS_FOR_ITS_OWN = 'Waits for a run before it to end';
 const TURNED_OFF_MEANWHILE = 'Not run: schedules were turned off before its turn came';
 const TURNED_OFF_ITSELF = 'Not run: the schedule was turned off before its turn came';
 const ENDED_MEANWHILE = 'Not run: GoodVibes ended before its turn came';
+const ENDED_WHILE_IT_WAITED = 'GoodVibes ended while it waited';
 
 /**
  * Dynamic, overlap-aware background scheduler:
@@ -1608,12 +1609,13 @@ export class ScheduleTicker {
           const missed = this.store.findMissed(startupNow, startupTz);
           const toCatchUp: Array<readonly [ScheduleRecord, ScheduleStart]> = missed.map(({ schedule, dueAt, slotKey }) => [
             schedule,
-            { status: 'missed_catchup', note: 'GoodVibes was not running then', dueAt, slotKey },
+            // One for a single time that waited is still open, so it is found here too.
+            { status: 'missed_catchup', note: (waited.get(schedule.id) ?? 0) >= dueAt ? ENDED_WHILE_IT_WAITED : 'GoodVibes was not running then', dueAt, slotKey },
           ]);
           const missedIds = new Set(missed.map(({ schedule }) => schedule.id));
           for (const [scheduleId, dueAt] of waited) {
             const schedule = missedIds.has(scheduleId) ? undefined : this.store.get(scheduleId);
-            if (schedule?.enabled) toCatchUp.push([schedule, { status: 'missed_catchup', note: 'GoodVibes ended while it waited', dueAt }]);
+            if (schedule?.enabled) toCatchUp.push([schedule, { status: 'missed_catchup', note: ENDED_WHILE_IT_WAITED, dueAt }]);
           }
           for (const [schedule, start] of toCatchUp) {
             if (!this.started || gen !== this.generation) return;

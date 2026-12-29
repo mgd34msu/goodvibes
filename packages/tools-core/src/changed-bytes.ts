@@ -120,7 +120,7 @@ function editOften({ path, edits }: MultiEditInput, { text: before, encoding }: 
     if (places.length > 1 && !edit.replaceAll) return `Edit #${i + 1} matched ${places.length} times in ${path}; add context or set replaceAll.`;
     const done = put(places);
     const now = done.linesNow(fits.flatMap(({ unclear }) => unclear));
-    fits = [...fits.map(({ isMoved, unclear }) => ({ isMoved, unclear: unclear.map((line) => now.get(line) ?? line) })), done.fit];
+    fits = [...fits.map(({ isMoved, unclear }) => ({ isMoved, unclear: [...new Set(unclear.map((line) => now.get(line) ?? line))] })), done.fit];
     text = done.text;
   }
   const warnings = fits.flatMap((fit, i) => aboutFit(fit).map((warning) => `Edit #${i + 1}: ${warning}`));

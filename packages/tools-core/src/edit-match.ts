@@ -1,5 +1,5 @@
 import { extname } from 'node:path';
-import { firstChars } from '@goodvibes/contracts';
+import { compareLines, firstChars } from '@goodvibes/contracts';
 import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { compileSafeRegex, doInSteps, Pace, type SafeRegex } from '@goodvibes/sandbox';
 import { editTargetBattery, whyNoAnswer } from './batteries.ts';
@@ -351,17 +351,26 @@ function fittedPlaces(content: string, places: readonly EditMatchSpan[], { find,
 /** Where the lines of a text are in the one that takes its place: those that both have, and the others about where they were. */
 function linesIn(text: string, given: string): (line: number) => number {
   const [old, now] = [text.split(/\r?\n/), given.split(/\r?\n/)];
-  const most = Math.min(old.length, now.length);
-  let [first, last] = [0, 0];
-  while (first < most && old[first] === now[first]) first += 1;
-  while (last < most - first && old.at(-1 - last) === now.at(-1 - last)) last += 1;
-  return (line) => {
-    if (line < first) return line;
-    const end = now.length - last;
-    if (line >= old.length - last) return line - old.length + now.length;
-    const same = now.indexOf(old[line] ?? '', first);
-    return same >= 0 && same < end ? same : Math.min(line, Math.max(first, end - 1));
+  const placed: number[] = [];
+  /** Behind the last line that both have: how many lines went, and where the new ones there begin and end. */
+  let [gone, from, next] = [0, 0, 0];
+  const placeGone = (): void => {
+    const last = Math.min(Math.max(from, next - 1), now.length - 1);
+    for (let nth = 0; nth < gone; nth += 1) placed.push(Math.min(from + nth, last));
+    gone = 0;
   };
+  for (const step of compareLines(old, now)) {
+    if (step === 'added') next += 1;
+    else if (step === 'removed') gone += 1;
+    else {
+      placeGone();
+      placed.push(next);
+      next += 1;
+      from = next;
+    }
+  }
+  placeGone();
+  return (line) => placed[line] ?? line;
 }
 
 /** The numbers that these lines have once the new texts are at these places. All of them in one go: there can be thousands of both. */

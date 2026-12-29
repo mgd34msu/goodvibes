@@ -92,6 +92,9 @@ const LOOKS_EVERY_MS = 2_000;
 /** The library takes no longer text. */
 const LONGEST_TEXT = 4000;
 
+/** What was opened comes with this, and the answer comes after it. */
+const HANDED = 254;
+
 const WRITES = constants.O_WRONLY | constants.O_RDWR | constants.O_CREAT | constants.O_TRUNC;
 /** Nothing is opened that the service would have to wait for. The library takes that away again. Linux has no other name for the last one here. */
 const ALWAYS = (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0) | 0o2000000;
@@ -337,7 +340,15 @@ export class BesideClosed {
       if (this.here === undefined) return;
       const socket = openSync(`/proc/self/fd/${this.here}/${name}`, PLACE_OF_FILE);
       try {
-        if (fstatSync(socket).isSocket()) this.calls.send(socket, answer, opened);
+        if (!fstatSync(socket).isSocket()) return;
+        // The program may start the file at once, and Linux starts none that somebody still has open for writing.
+        if (opened !== undefined && (Number(question[1]) & (constants.O_WRONLY | constants.O_RDWR)) !== 0) {
+          this.calls.send(socket, HANDED, opened);
+          const own = opened;
+          opened = undefined;
+          closeSync(own);
+        }
+        this.calls.send(socket, answer, opened);
       } finally {
         closeSync(socket);
       }

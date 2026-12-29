@@ -116,6 +116,16 @@ function cookiesFor(file: string, url: URL): string | undefined {
   return sent.length > 0 ? sent.map(({ text }) => text).join('; ') : undefined;
 }
 
+/** The certificates in a folder. Git goes on without what isn't there or can't be read. */
+function certificatesIn(folder: string): readonly string[] {
+  const orNothing = <T>(read: () => readonly T[]): readonly T[] => {
+    try { return read(); } catch { return []; }
+  };
+  return orNothing(() => readdirSync(folder))
+    .filter((name) => /\.(?:pem|crt|cer|\d+)$/.test(name))
+    .flatMap((name) => orNothing(() => [readFileSync(join(folder, name), 'utf8')]));
+}
+
 /** The settings of the section `http` for this address, and what the environment says about them, which counts more. */
 export function wayTo(folder: string, address: URL): WayTo {
   const best = new Map<string, readonly [number, number, number]>();
@@ -142,7 +152,7 @@ export function wayTo(folder: string, address: URL): WayTo {
   const caPath = last('sslcapath', 'GIT_SSL_CAPATH');
   const ca = [
     read(last('sslcainfo', 'GIT_SSL_CAINFO')) ?? '',
-    ...(caPath ? readdirSync(inHome(caPath)).filter((name) => /\.(?:pem|crt|cer|\d+)$/.test(name)).map((name) => read(join(inHome(caPath), name)) ?? '') : []),
+    ...(caPath ? certificatesIn(inHome(caPath)) : []),
   ].join('\n').trim();
   const cert = last('sslcert', 'GIT_SSL_CERT');
   const cookieFile = last('cookiefile');

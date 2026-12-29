@@ -4,6 +4,7 @@ import { mkdir, open, rm, writeFile, type FileHandle } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, parse, resolve } from 'node:path';
 import { dlopen, FFIType } from 'bun:ffi';
+import { firstChars } from '@goodvibes/contracts';
 import { removeUnfinishedFiles, unfinishedName } from '@goodvibes/sandbox';
 
 /** What the desktop has apps for. A program is not among them: it would run. */
@@ -18,7 +19,8 @@ const MAX_NAME_BYTES = 240;
 function fileName(name: string, number = 0): string {
   const { name: stem, ext } = parse(name.replace(/[/\\\0]/g, '_') || 'file');
   const end = `${number > 0 ? ` (${number})` : ''}${Buffer.byteLength(ext) < 40 ? ext : ''}`;
-  let start = Array.from(stem);
+  // A mail can give a file a name of many thousand letters
+  let start = Array.from(firstChars(stem, MAX_NAME_BYTES));
   while (Buffer.byteLength(start.join('')) + Buffer.byteLength(end) > MAX_NAME_BYTES) start = start.slice(0, -1);
   return `${start.join('')}${end}`;
 }

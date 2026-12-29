@@ -389,7 +389,7 @@ async function checkBase(
       }
       answers.set(url, answer);
       if (answer.kind === 'silent') {
-        return { found: { ...settle(base, format ?? hint ?? 'openai'), models: [], problem: answer.why }, isWrongScheme: true };
+        return { found: { ...settle(base, format ?? hint ?? 'openai'), models: [], problem: answer.why, isUnanswered: true }, isWrongScheme: true };
       }
       if (answer.kind === 'moved' && !isMoved && isSameServer(answer.to, url)) {
         const { origin } = answer.to;
@@ -417,6 +417,8 @@ function settle(base: string, format: ConnectionFormat): { readonly address: str
   return { address: pathOf(base) ? base : withVersion(base, format) ?? base, format };
 }
 
+const isNoRoute = (status: number): boolean => [404, 405, 501].includes(status);
+
 /**
  * Where an address without a list takes messages. An empty message is refused by every server that knows
  * the way, and costs nothing.
@@ -436,7 +438,7 @@ async function findRoutes(
     try {
       const response = await send(`${address}${path}`, keyHeaders(spoken, key), net, {});
       await response.body?.cancel().catch(() => {});
-      if (![404, 405, 501].includes(response.status)) return { address, format: spoken };
+      if (!isNoRoute(response.status)) return { address, format: spoken };
     } catch {
       break;
     }
@@ -452,8 +454,11 @@ function messageUrl(address: string, format: ConnectionFormat, model: string, wa
   return `${address}${way === 'chat' ? '/chat/completions' : '/responses'}`;
 }
 
-/** Why the key of a connection is no good, though the list of models came. Many proxies give that to anyone. */
-export async function keyProblem({ address, format, key }: ConnectionAddress, model: string, net: ConnectionNet): Promise<string | undefined> {
+/**
+ * Why a model of the list can't be used. Many proxies give the list to anyone, whatever the key, and it may be in another
+ * place than the one for messages.
+ */
+export async function listedProblem({ address, format, key }: ConnectionAddress, model: string, net: ConnectionNet): Promise<string | undefined> {
   let text = '';
   for (const headers of [keyHeaders(format, key), ...(format === 'anthropic' && key ? [{ ...ANTHROPIC_VERSION, authorization: `Bearer ${key}` }] : [])]) {
     try {
@@ -461,7 +466,8 @@ export async function keyProblem({ address, format, key }: ConnectionAddress, mo
       const response = await send(messageUrl(address, format, model), headers, net, {});
       if (response.status !== 401) {
         await response.body?.cancel().catch(() => {});
-        return undefined;
+        // Nothing takes messages there, or the empty one alone is not found.
+        return isNoRoute(response.status) ? await askConnection({ address, format, key }, model, net) : undefined;
       }
       text = await readFittingText(response, `The answer of ${new URL(address).host}`);
     } catch {

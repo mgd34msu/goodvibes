@@ -425,13 +425,15 @@ export function handleHostsModalKey(
       // The next computer stands in its place then, and Enter would connect to it.
       const spendAgain = tui.onePress.spend();
       const hostGen = tui.hostGen;
-      const label = sanitizeDisplayText(wm.hosts.find(({ id }) => id === removeId)?.label ?? removeId);
-      const removed = `Removed the host "${label}"`;
-      void removeSavedHost(tui.dataDir, removeId)
-        .then(async ({ isForgotten }) => {
+      const { label = removeId, active = false } = wm.hosts.find(({ id }) => id === removeId) ?? {};
+      const removed = `Removed the host "${sanitizeDisplayText(label)}"`;
+      void removeSavedHost(tui.dataDir, removeId, active)
+        .then(async ({ isForgotten, staysPaired }) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
             spendAgain();
-            await refreshHostsIntoModal(tui, actions, wm, removed);
+            await refreshHostsIntoModal(tui, actions, wm, active
+              ? `${removed}. You stay on it for now${staysPaired ? ', and this computer is still among its paired devices' : ''}`
+              : removed);
           }
           if (!isForgotten) return;
           const told = await isForgotten
@@ -495,11 +497,6 @@ export function handleHostsModalKey(
     if (!target) return;
     if (!target.saved) {
       wm.statusNotice = failedNotice(`Only a host you added yourself can be removed. GoodVibes found "${sanitizeDisplayText(target.label)}" by itself.`);
-      actions.renderNow();
-      return;
-    }
-    if (target.active) {
-      wm.statusNotice = failedNotice(`"${sanitizeDisplayText(target.label)}" is in use here. Go on with another host before you remove it.`);
       actions.renderNow();
       return;
     }

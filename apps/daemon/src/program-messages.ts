@@ -225,7 +225,7 @@ function* fromBase64(text: string): Generator<Uint8Array> {
 
 function contentOfBase64(text: string, mimeType: string): Content {
   const plain = /\s/.test(text) ? text.replace(/\s+/g, '') : text;
-  if (plain === '' || /[^A-Za-z0-9+/_=-]/.test(plain)) throw new Error('Its content is not valid Base64.');
+  if (/[^A-Za-z0-9+/_=-]/.test(plain)) throw new Error('Its content is not valid Base64.');
   return { mimeType, pieces: fromBase64(plain) };
 }
 

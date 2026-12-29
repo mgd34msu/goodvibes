@@ -211,11 +211,13 @@ class ReadingProcess {
   /** Ends the reading of a page before it takes the memory that other programs need. */
   private async keepToFreeMemory(onAnswer: OnAnswer): Promise<void> {
     const { pid } = this.process;
-    const free = freeMemory() * SHARE_FOR_PAGE;
+    const free = freeMemory();
     const used = (): Promise<number> => memoryBelow(pid).catch(() => 0);
-    const most = free + await used();
+    const before = await used();
     while (this.onAnswer === onAnswer) {
-      if (await used() > most && this.onAnswer === onAnswer) {
+      const taken = await used() - before;
+      // What another page takes meanwhile isn't free for this one any more.
+      if (taken > Math.min(free, freeMemory() + taken) * SHARE_FOR_PAGE && this.onAnswer === onAnswer) {
         this.end();
         onAnswer({ error: 'There is not enough free memory to make it safe.' });
         return;

@@ -1034,7 +1034,7 @@ class Reader {
   /** What a word with an argument in it comes to when that can have blanks in it. */
   private wordsOfOne(word: string): string {
     if (!hasArgument(word)) return word;
-    const ones = word.match(ARGUMENTS_RE) ?? [];
+    const ones: readonly string[] = word.match(ARGUMENTS_RE) ?? [];
     const number = this.anyNumberOf(ones.includes(MADE_OF_ONE) ? MADE_OF_ONE : ANY_ARGUMENT);
     if (word === ones[0]) return number;
     const [front = '', back = ''] = [word.split(ARGUMENTS_RE)[0], word.split(ARGUMENTS_RE).at(-1)];
@@ -1105,7 +1105,7 @@ class Reader {
   }
 
   /** Whether an argument stands where that program can take it for an option. */
-  private canBeOption(base: string, args: readonly string[]): boolean {
+  private takesForOption(base: string, args: readonly string[]): boolean {
     for (const [i, arg] of args.entries()) {
       if (this.texts.any(arg, 'begins with an argument', (piece) => wordsOf(piece).some((word) => word.startsWith(ANY_ARGUMENT)))) return true;
       if (arg === '--') return false;
@@ -1121,7 +1121,7 @@ class Reader {
     this.canBeStarted(name, world);
     if (LOOK_INTO_INPUT.has(base)) this.notOfAny(world.input);
     if (!args.some((arg) => this.isOfAny(arg))) return;
-    if (this.canBeOption(base, args)) for (const each of this.texts.wordsIn(name) ?? ['rm']) this.withArguments.optionOf.add(programOf(each));
+    if (this.takesForOption(base, args)) for (const each of this.texts.wordsIn(name) ?? ['rm']) this.withArguments.optionOf.add(programOf(each));
     // It can part its lines at any sign.
     if ((base === 'mapfile' || base === 'readarray') && args.some((arg) => hasPlaces(arg) || /^-\w*d/.test(arg))) this.notOfAny(world.input);
     if (LOOK_INTO_ARGUMENTS.has(base) || (/^[ef]?grep$/.test(base) && args.some((arg) => this.isOfOne(arg)))) throw new NotForAny();
@@ -1967,7 +1967,7 @@ class Reader {
    * Goes round a loop as the shell does, for as long as nothing but arguments that are known decides how it goes on. So what a script
    * does with its options is just what it does with these. Nothing when something else decides.
    */
-  private inTurn([condition, body]: readonly ShellNode[], start: World, isUntil: boolean): World | undefined {
+  protected inTurn([condition, body]: readonly ShellNode[], start: World, isUntil: boolean): World | undefined {
     // Where a word stands for any argument, it can go every way.
     if (!condition || !body || this.withArguments || !canDecide(body)) return undefined;
     let world = start;

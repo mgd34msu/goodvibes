@@ -74,6 +74,11 @@ export class PagedRows<T extends { readonly id: string }, A = undefined> impleme
     return this.reading;
   }
 
+  /** Something in it has changed or may have: reads the list again when it was asked for before, also when it could not be read then. */
+  follow(): void {
+    if (this.rows || this.reading || this.problem !== undefined) void this.reload();
+  }
+
   /** Reads the list again from this row on, and some rows more, after something came in there. */
   reloadFrom(row: number): Promise<void> {
     if (this.reading) return this.reload();

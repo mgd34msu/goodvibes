@@ -1,7 +1,7 @@
 import { Fragment, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Download, ExternalLink, Eye, Paperclip, X } from 'lucide-react';
 import { MailFileOpening, readMailFile, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { fileSizeText, fileText, mailPieces } from '@goodvibes/contracts';
+import { fileSizeText, fileText, firstChars, mailPieces } from '@goodvibes/contracts';
 import { pictureTypeOf } from '@goodvibes/documents/picture-types';
 import { askingInTurn } from '../lib/asking-in-turn.ts';
 import { detectDocumentKind } from '../lib/document-kind.ts';
@@ -41,7 +41,7 @@ function TextOfFile({ text }: { readonly text: string }) {
   const [shown, setShown] = useState(TEXT_PIECE_CHARS);
   return (
     <>
-      <pre className="gv-attached-text">{text.slice(0, shown)}</pre>
+      <pre className="gv-attached-text">{firstChars(text, shown)}</pre>
       {shown < text.length && (
         <button type="button" className="gv-btn" onClick={() => setShown(shown + TEXT_PIECE_CHARS)}>Show More</button>
       )}

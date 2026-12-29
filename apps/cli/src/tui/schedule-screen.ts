@@ -94,7 +94,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
   /** Something ran, or may have while there was no connection. */
   refresh(): void {
     void reloadList(this.tui, this.list, this.isShown).then((isNew) => { if (isNew) this.renderNow(); });
-    if (this.history.rows) void this.history.reload();
+    this.history.follow();
   }
 
   /** The form begins with the project that is open and the time zone that counts now. */
@@ -105,7 +105,10 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
     this.attemptHere(async () => {
       const { defaultTimeZone } = await this.client.call<ScheduleList>('schedules.list', {});
       this.defaultTimeZone = defaultTimeZone;
-      if (!this.draft.timeZone && defaultTimeZone) this.change({ timeZone: defaultTimeZone });
+      if (this.draft.timeZone || !defaultTimeZone) return;
+      // Without `change`, which would close the field that is typed in by now.
+      this.draft = { ...this.draft, timeZone: defaultTimeZone };
+      this.renderNow();
     });
   }
 

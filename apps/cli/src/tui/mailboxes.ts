@@ -21,13 +21,15 @@ import {
   REMOVING_MAILBOX,
   SMTP_SERVER_HELP,
   waitForMail,
+  whyNotDone,
+  whyNotLoaded,
   type AwaitedMail,
   type AwaitedMailDraft,
   type MailAccount,
   type MailAccountDraft,
   type MailAccounts,
 } from '@goodvibes/client-runtime';
-import { failedNotice, failure } from './modals/notice.ts';
+import { failedNotice } from './modals/notice.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { tokenRows } from './token-rows.ts';
 import type { TuiSessionState } from './tui-state.ts';
@@ -49,6 +51,8 @@ const startOf = (again: MailAccount | undefined): MailAccountDraft => (again ? m
 class MailboxesScreen extends PagesScreen<Page> {
   readonly name = 'Mail';
   private mailboxes: MailAccounts | undefined;
+  /** Why they could not be loaded. */
+  private problem: string | undefined;
   private draft: MailAccountDraft = EMPTY_MAIL_ACCOUNT;
   private awaited: readonly AwaitedMail[] = [];
   /** What was filled in for a mail to wait for. It is kept until it is waited for. */
@@ -77,9 +81,10 @@ class MailboxesScreen extends PagesScreen<Page> {
       this.keepingRows(() => {
         this.mailboxes = mailboxes;
         this.awaited = awaited;
+        this.problem = undefined;
       });
     } catch (err) {
-      this.say(failure(err));
+      this.keepingRows(() => { this.problem = whyNotLoaded(err); });
     }
   }
 
@@ -103,19 +108,21 @@ class MailboxesScreen extends PagesScreen<Page> {
       this.say(failedNotice(problem));
       return;
     }
+    const back = this.backFromHere(again ? 2 : 1);
     this.work('Connecting', async () => {
       await connectMailbox(this.client, draft);
       await this.load();
-      if (this.page.at === 'form') this.back(again ? 2 : 1);
+      back();
       return `${draft.id ? 'Saved' : again ? 'Signed in again to' : 'Connected'} ${draft.label}. Its mails are being fetched.`;
     });
   }
 
   private remove({ id, label }: MailAccount): void {
+    const back = this.backFromHere(2);
     this.work('Removing', async () => {
       await this.call('email.accounts.remove', { id });
       await this.load();
-      if (this.page.at === 'remove') this.back(2);
+      back();
       return `Removed ${label}`;
     });
   }
@@ -127,20 +134,22 @@ class MailboxesScreen extends PagesScreen<Page> {
       this.say(failedNotice(problem));
       return;
     }
+    const back = this.backFromHere();
     this.work('Saving', async () => {
       await waitForMail(this.client, toAwait);
-      this.toAwait = { ...NEW_AWAITED_MAIL, hours: toAwait.hours };
+      if (this.toAwait === toAwait) this.toAwait = { ...NEW_AWAITED_MAIL, hours: toAwait.hours };
       await this.load();
-      if (this.page.at === 'wait-form') this.back();
+      back();
       return `GoodVibes waits for ${toAwait.label.trim()} now`;
     });
   }
 
   private forget({ id, label }: AwaitedMail): void {
+    const back = this.backFromHere();
     this.work('Removing', async () => {
       await forgetAwaitedMail(this.client, id);
       await this.load();
-      if (this.page.at === 'awaited') this.back();
+      back();
       return `Removed ${label}`;
     });
   }
@@ -159,11 +168,15 @@ class MailboxesScreen extends PagesScreen<Page> {
   }
 
   private listView(): View {
+    const { problem } = this;
     const { accounts = [], configuredSender } = this.mailboxes ?? {};
     return {
       title: 'Mailboxes',
-      lines: this.mailboxes ? [] : [{ text: 'Loading…' }],
+      lines: problem !== undefined
+        ? [{ text: whyNotDone('The mailboxes could not be loaded', problem), isWarning: true }]
+        : this.mailboxes ? [] : [{ text: 'Loading…' }],
       rows: [
+        ...(problem === undefined ? [] : [{ id: 'again', label: 'Try again', run: () => void this.load() }]),
         { id: 'new', label: 'Connect a mailbox', run: () => this.openForm() },
         ...(configuredSender
           ? [{

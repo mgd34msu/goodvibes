@@ -177,11 +177,12 @@ class PurchaseScreen extends PagesScreen<Page> {
     }, said);
   }
 
-  /** Saves or deletes a card, an address or a limit and reads them again. `back`: the pages that are over then, when `at` is still shown. */
-  private change(doing: string, at: Page['at'], back: number, work: () => Promise<string>): void {
+  /** Saves or deletes a card, an address or a limit and reads them again. `pages`: those that are over then. */
+  private change(doing: string, pages: number, work: () => Promise<string>): void {
+    const back = this.backFromHere(pages);
     this.work(doing, async () => {
       const said = await work();
-      if (!this.isOver() && this.page.at === at) this.back(back);
+      back();
       await this.readShops();
       return said;
     });
@@ -229,7 +230,7 @@ class PurchaseScreen extends PagesScreen<Page> {
           about: addressText(address),
           label: 'Delete it',
           back: () => this.back(),
-          act: () => this.change('Deleting', 'delete-address', 2, async () => {
+          act: () => this.change('Deleting', 2, async () => {
             await deleteAddress(this.client, address);
             return `Deleted the address ${address.label}`;
           }),
@@ -244,7 +245,7 @@ class PurchaseScreen extends PagesScreen<Page> {
           about: DELETING_LIMIT,
           label: 'Delete it',
           back: () => this.back(),
-          act: () => this.change('Deleting', 'delete-limit', 2, async () => {
+          act: () => this.change('Deleting', 2, async () => {
             await deleteLimit(this.client, limit);
             return `Deleted the limit for ${limit.merchantPattern}`;
           }),
@@ -420,7 +421,7 @@ class PurchaseScreen extends PagesScreen<Page> {
         about: 'The card stays here. The agent can\'t pay with it until you store its number again.',
         label: 'Delete them',
         back,
-        act: () => this.change('Deleting', 'delete-number', 1, async () => {
+        act: () => this.change('Deleting', 1, async () => {
           await deleteCardNumber(this.client, card);
           return 'Deleted the stored number and CVV';
         }),
@@ -430,7 +431,7 @@ class PurchaseScreen extends PagesScreen<Page> {
         about: `${card.hasStoredCard ? 'Its stored number and CVV go with it, and so do its limits for shops.' : 'Its limits for shops go with it.'} What the agent is buying with it right now is cancelled.`,
         label: 'Delete it',
         back,
-        act: () => this.change('Deleting', 'delete-card', 2, async () => {
+        act: () => this.change('Deleting', 2, async () => {
           await deleteCard(this.client, card);
           return `Deleted the card ${card.label}`;
         }),
@@ -538,7 +539,7 @@ class PurchaseScreen extends PagesScreen<Page> {
           id: 'save',
           label: 'Store it',
           decides: true,
-          run: () => this.save('card-number', cardNumberProblem(number, card), async () => {
+          run: () => this.save(cardNumberProblem(number, card), async () => {
             await storeCardNumber(this.client, card, number);
             if (this.number === number) this.number = NO_NUMBER;
             return `Stored the number of ${card.label}`;
@@ -600,7 +601,7 @@ class PurchaseScreen extends PagesScreen<Page> {
           id: 'save',
           label: id === undefined ? 'Add it' : 'Save',
           decides: true,
-          run: () => this.save('address-form', addressProblem(draft), async () => {
+          run: () => this.save(addressProblem(draft), async () => {
             const { label } = await saveAddress(this.client, draft, id);
             if (this.address.draft === draft) this.address = { draft: NEW_ADDRESS };
             return `${id === undefined ? 'Added' : 'Changed'} the address ${label}`;
@@ -610,8 +611,8 @@ class PurchaseScreen extends PagesScreen<Page> {
     };
   }
 
-  private save(at: Page['at'], problem: string | undefined, work: () => Promise<string>): void {
-    if (problem === undefined) this.change('Saving', at, 1, work);
+  private save(problem: string | undefined, work: () => Promise<string>): void {
+    if (problem === undefined) this.change('Saving', 1, work);
     else this.say(failedNotice(problem));
   }
 
@@ -688,7 +689,7 @@ class PurchaseScreen extends PagesScreen<Page> {
           id: 'save',
           label: id === undefined ? 'Add it' : 'Save',
           decides: true,
-          run: () => this.save('limit-form', limitProblem(draft), async () => {
+          run: () => this.save(limitProblem(draft), async () => {
             const { merchantPattern } = await saveLimit(this.client, draft, id);
             if (this.limit.draft === draft) this.limit = { draft: NEW_LIMIT };
             return `${id === undefined ? 'Added' : 'Changed'} the limit for ${merchantPattern}`;

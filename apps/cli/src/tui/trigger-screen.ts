@@ -58,7 +58,7 @@ class TriggerScreen extends PagesScreen<Page> {
   override onChanges(kind?: ChangeKind): void {
     if (kind !== undefined && kind !== 'triggers') return;
     void this.load();
-    if (this.history?.rows) void this.history.reload();
+    this.history?.follow();
   }
 
   private async load(): Promise<void> {
@@ -123,9 +123,10 @@ class TriggerScreen extends PagesScreen<Page> {
   }
 
   private remove({ id, name }: ListedTrigger): void {
+    const back = this.backFromHere(2);
     this.attempt(async () => {
       await this.call('triggers.delete', { id });
-      if (!this.isOver() && this.page.at === 'delete') this.back(2);
+      back();
       await this.load();
     }, `Deleted "${name}"`);
   }

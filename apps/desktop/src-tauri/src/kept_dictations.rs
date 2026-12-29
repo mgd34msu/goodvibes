@@ -3,7 +3,7 @@
 //! data, because a temporary folder can be in memory.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -117,9 +117,20 @@ impl Kept {
         fs::read_to_string(self.text_path()).ok()
     }
 
-    /// The text stays with the recording until it is in a message.
+    fn unfinished_text_path(&self) -> PathBuf {
+        self.folder.join(format!("{}.txt.tmp", self.id))
+    }
+
+    /// The text stays with the recording until it is in a message. Half of one, as on a full disk, would be taken for all that
+    /// was said, and an empty one for a recording that can go.
     pub(crate) fn keep_text(&self, text: &str) {
-        let _ = fs::write(self.text_path(), text);
+        let unfinished = self.unfinished_text_path();
+        let kept = File::create(&unfinished)
+            .and_then(|mut file| file.write_all(text.as_bytes()).and_then(|()| file.sync_all()))
+            .and_then(|()| fs::rename(&unfinished, self.text_path()));
+        if kept.is_err() {
+            let _ = fs::remove_file(&unfinished);
+        }
     }
 
     pub(crate) fn recording_ended(&self) {
@@ -162,8 +173,9 @@ impl Kept {
 
     pub(crate) fn discard(&self) {
         work().remove(&self.id);
-        let _ = fs::remove_file(self.wav());
-        let _ = fs::remove_file(self.text_path());
+        for file in [self.wav(), self.text_path(), self.unfinished_text_path()] {
+            let _ = fs::remove_file(file);
+        }
     }
 
     fn describe(&self, work: Option<&Work>) -> KeptDictation {

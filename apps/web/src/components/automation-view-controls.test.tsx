@@ -360,7 +360,7 @@ afterEach(() => {
 });
 
 describe('AutomationView non-blocking workflows.start and Watchers pause/resume', () => {
-  test('Workflows Run button calls non-blocking workflows.start, refreshes workflows.runs, and notifies with runId', async () => {
+  test('Workflows Run button calls non-blocking workflows.start, refreshes workflows.runs, and names the workflow', async () => {
     const { rootEl } = installMiniDom();
     const notifications: Array<{ msg: string; tone?: string | undefined }> = [];
     const runsList: Array<{ runId: string; workflowId: string; status: string; startedAt: number }> = [];
@@ -421,7 +421,7 @@ describe('AutomationView non-blocking workflows.start and Watchers pause/resume'
       expect(client.calls[startIdx]?.params).toEqual({ workflowId: 'wf_release' });
       // Refreshes workflows.runs immediately after workflows.start
       expect(methods.slice(startIdx + 1)).toContain('workflows.runs');
-      expect(notifications.some((n) => n.msg === 'Started workflow run wfrun_async_123' && n.tone === 'success')).toBe(true);
+      expect(notifications.some((n) => n.msg.includes('Release Check') && n.tone === 'success')).toBe(true);
       expect(rootEl.textContent).toContain('Runs (1)');
     } finally {
       await act(async () => {

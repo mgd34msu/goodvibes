@@ -21,7 +21,7 @@ import {
   type Steps,
 } from '@goodvibes/sandbox';
 import { ArrivingBundle, PIECE_BYTES, whyNotAllWritten, type BundleBytes } from './bundle-archive.ts';
-import { beingWritten, swapNames } from './bundle-swap.ts';
+import { beingWritten, deletionsEnded, swapNames } from './bundle-swap.ts';
 import { leadsOn, whyNotGiven } from './catalog-source.ts';
 import type { PinnedBundleSource } from './signed-catalog.ts';
 
@@ -103,6 +103,8 @@ export async function fetchAndVerifyBundle(
     throw new BundlePinRefusal('A 64-character lowercase hexadecimal --sha256 pin is required for all bundle installs.');
   }
   const folder = options.ecosystemDir === undefined ? tmpdir() : join(options.ecosystemDir, 'bundles');
+  // The room of a plugin that was just uninstalled counts as free.
+  await deletionsEnded();
   const bundle = new ArrivingBundle(folder);
   try {
     if (source.kind === 'file') await doInSteps(copyOfFile(source.location, bundle));

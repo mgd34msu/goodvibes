@@ -105,7 +105,6 @@ export {
   type ResolvedWorkspaceRoots,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-export { isSensitiveByOtherName, isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 export { allFilesIn } from './all-files.ts';
 export { ChatMemoryHere, type ChatMemory, type ItemToKeep, type KeptItem, type KindOfMemory } from './chat-memory.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
@@ -593,6 +592,7 @@ export interface DelegateToolRequest {
   readonly model?: string | undefined;
   readonly targetNodeId?: string | undefined;
   readonly placement?: DelegateToolPlacement | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface DelegateToolResponse {
@@ -1623,6 +1623,7 @@ export function createBuiltinCoreTools(options?: {
         ...(input.model ? { model: input.model } : {}),
         ...(input.targetNodeId ? { targetNodeId: input.targetNodeId } : {}),
         ...(placement ? { placement } : {}),
+        signal: ctx.signal,
       });
       return { ok: true, output: agentBegun(res), summary: res.summary };
     },

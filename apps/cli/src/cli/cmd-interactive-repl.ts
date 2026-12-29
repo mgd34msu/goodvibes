@@ -1533,16 +1533,17 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeInline('\n');
         return invokePicker({
           title: `Run This on the Other Computer? ${summary}`,
+          // What is typed is looked for in the ids too, so that `y` and `n` find their answer first.
           items: [
-            { id: 'deny', label: "Don't run it", category: 'No' },
-            { id: 'allow', label: 'Run it this once', category: 'Yes' },
+            { id: 'no', label: "Don't run it", category: 'No' },
+            { id: 'yes', label: 'Run it this once', category: 'Yes' },
           ],
           theme: getEffectiveTheme(),
           out: writeInline,
           accessible: inlineAccessible,
         });
       });
-      return choice?.id === 'allow';
+      return choice?.id === 'yes';
     };
 
     const openCommandPaletteModal = async (): Promise<void> => {

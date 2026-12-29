@@ -594,7 +594,7 @@ describe('CodeIndexStore, embeddings, and sqlite-vec-loader hardening', () => {
     }
   });
 
-  test('an index whose vectors were made for another backend is emptied, and one that is damaged says so', async () => {
+  test('an index whose vectors were made for another backend is emptied, and one that is damaged is made anew', async () => {
     const dir = makeTempDir('gv-idx-open-');
     try {
       const ws = join(dir, 'ws');
@@ -625,7 +625,8 @@ describe('CodeIndexStore, embeddings, and sqlite-vec-loader hardening', () => {
       const badDbPath = join(dir, 'not-a-db.sqlite');
       writeFileSync(badDbPath, 'this is not a valid sqlite database file!', 'utf8');
       const badStore = new CodeIndexStore({ workspaceRoot: ws, dbPath: badDbPath });
-      await expect(badStore.status()).rejects.toThrow('not a database');
+      await badStore.buildFull();
+      expect(await badStore.status()).toMatchObject({ chunkCount: 1, fileCount: 1 });
       badStore.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });

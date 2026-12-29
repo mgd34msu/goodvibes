@@ -928,8 +928,8 @@ sub answered {
  */
 export const PERL_WATCHER = String.raw`
 # A folder of the command's own is in %known by its number, and in %apart_from by the real one it stands in for.
-# @read_only: how the paths begin that lead into a Git folder.
-our ($calls, $space, $own_space, $view, $view_open, $whole, @top, %known, %apart_from, %watched, %made_in, %guarded, $asker, $request, %untold, @with_trees, @with_modules, %module_at, $has_own, $has_free, %closed, @asked, @read_only);
+# @read_only: how the paths begin that lead into a Git folder. %moved_to: where something came to from another mount, see "find_name".
+our ($calls, $space, $own_space, $view, $view_open, $whole, @top, %known, %apart_from, %watched, %made_in, %guarded, $asker, $request, %untold, @with_trees, @with_modules, %module_at, $has_own, $has_free, %closed, @asked, @read_only, %moved_to);
 # Told when somebody opens a file whose writers are just being looked for.
 $SIG{IO} = 'IGNORE';
 
@@ -1945,6 +1945,7 @@ sub between {
   return 0 if $is_in_git;
   if ($f && !$is_link) { take_mark("$f->{at}/$from") unless $is_own; note_links($f, $from) }
   if ($g) { delete $g->{carried}{$to}; renew($g, $to, $is_over_own) }
+  $moved_to{$g ? $g->{seen} : readlink "/proc/self/fd/$to_open"} = 1 unless $is_link;
   return 0;
 }
 sub are_in_one_git { my ($one, $other) = @_; return defined $one && defined $other && grep { index("$one/", "$_->{seen}/") == 0 && index("$other/", "$_->{seen}/") == 0 } @with_trees }
@@ -3030,7 +3031,8 @@ let [changes, mustLook, whole, viewOpen, view, top, space, ownSpace, asker, requ
 // A folder of the command's own is in "known" by its number, and in "apartFrom" by the real one it stands in for.
 const [known, apartFrom, watched, madeIn, guarded, untold] = [new Map(), new Map(), new Map(), new Map(), new Map(), new Map()];
 const [withTrees, withModules, moduleAt, opened] = [[], [], new Map(), []];
-const closed = new Set();
+// movedTo: where something came to from another mount, see findName.
+const [closed, movedTo] = [new Set(), new Set()];
 // readOnly: how the paths begin that lead into a Git folder.
 let [hasOwn, hasFree, asked, readOnly] = [false, false, [], []];
 // Told when somebody opens a file whose writers are just being looked for: SIGIO.
@@ -3931,6 +3933,7 @@ const between = (isLink, found, folder, at, foundTo, toFolder, toAt, flags) => {
   if (isInGit) return 0;
   if (found && !isLink) { if (!isOwn) takeMark(found[0].at + "/" + found[1]); noteLinks(...found.slice(0, 2)); }
   if (foundTo) { foundTo[0].carried.delete(foundTo[1]); renew(foundTo[0], foundTo[1], isOverOwn); }
+  if (!isLink) movedTo.add(foundTo ? foundTo[0].seen : readlink("/proc/self/fd/" + to.open));
   return 0;
 };
 const areInOneGit = (one, other) => withTrees.some(({ seen }) => (one + "/").startsWith(seen + "/") && (other + "/").startsWith(seen + "/"));

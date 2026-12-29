@@ -146,7 +146,7 @@ describe('Replies drawn from their messages', () => {
       call(s, 43, 99, 'tests', 'c4', 'exec', 'bun test', { status: 'error', detail: 'exit 1', error: 'Exited with code 1' });
       s.emit(100, 'tests', { type: 'turn.failed', sessionId: 'tests', turnId: 't-tests', assistantMessageId: 'a-tests', error: 'Exited with code 1' });
       run(100, 'tests', { status: 'failed', error: 'Exited with code 1', finishedAt: at(100) });
-      steps = steps.map((x) => (x.status === 'pending' ? { ...x, status: 'skipped', error: 'Upstream dependency failed' } : x));
+      steps = steps.map((x) => (x.status === 'pending' ? { ...x, status: 'skipped', error: 'A step before it failed.' } : x));
       run(101, '', {}, { status: 'failed', finishedAt: at(101) });
       s.emit(101, 'main', { type: 'turn.tool_result', sessionId: 'main', turnId: 't-main', callId: 'wf', status: 'error', error: 'Workflow failed', finishedAt: at(101) });
       end(s, 110, 'main', 'The release stopped at the tests.');

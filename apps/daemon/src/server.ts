@@ -2358,7 +2358,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     });
     if (startupErr instanceof BootRollbackTriggeredError) await leaveEntryToVersionBefore();
     if (goesBack !== undefined) throw new BootRollbackTriggeredError(goesBack);
-    throw await whyNotStarted(startupErr, { host, port: requestedPort, dbPath });
+    throw await whyNotStarted(startupErr, { host, port: requestedPort, dbPath, dataDir });
   }
 }
 

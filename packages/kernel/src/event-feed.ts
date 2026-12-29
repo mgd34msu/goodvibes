@@ -18,6 +18,8 @@ export interface EventReader {
   readonly giveState: (after: number | undefined) => Promise<number | undefined>;
 }
 
+const replyOf = ({ event }: EventEnvelope): string | undefined => ('assistantMessageId' in event ? event.assistantMessageId : undefined);
+
 /**
  * Gives one reader the events, no faster than it takes them. Nothing is kept for one that doesn't read: it gets no more,
  * and what it has missed comes from the log once it reads on.
@@ -37,6 +39,11 @@ export class EventFeed {
   /** Whether the reader is what it waits for. */
   private isBehind = false;
   private readonly waiting = new Set<{ readonly seq: number; readonly goOn: () => void }>();
+  /**
+   * The running replies of which a piece didn't get to it, each with the event that brings what is missing, once that is
+   * stored. Newer pieces of them wait for it: a text would stand before thoughts that came first.
+   */
+  private readonly missed = new Map<string, number | undefined>();
 
   /** `after` is what the reader says it has got. */
   constructor(private readonly sink: Pick<EventSink, 'getCurrentSeq' | 'readEventsSinceAsync'>, private readonly reader: EventReader, after?: number) {
@@ -67,6 +74,8 @@ export class EventFeed {
 
   /** An event that was stored just now. */
   stored(envelope: EventEnvelope): void {
+    const reply = replyOf(envelope);
+    if (reply !== undefined && this.missed.has(reply)) this.missed.set(reply, this.missed.get(reply) ?? envelope.seq);
     // Reading may have been faster
     if (!this.isUpToDate || envelope.seq <= (this.seq ?? 0)) return;
     this.isUpToDate = this.reader.hasRoom();
@@ -79,7 +88,11 @@ export class EventFeed {
 
   /** A piece of a running reply. It may go missing: the log gets it a moment later. */
   live(envelope: EventEnvelope): void {
-    if (this.isUpToDate && this.reader.hasRoom()) this.reader.give(envelope);
+    const { sessionId, hasRoom, give } = this.reader;
+    if (this.isOver || (sessionId !== undefined && envelope.sessionId !== sessionId)) return;
+    const reply = replyOf(envelope);
+    if (this.isUpToDate && hasRoom() && (reply === undefined || !this.missed.has(reply))) give(envelope);
+    else if (reply !== undefined) this.missed.set(reply, undefined);
   }
 
   /**
@@ -109,6 +122,8 @@ export class EventFeed {
       return false;
     }
     this.begun = undefined;
+    const reply = replyOf(envelope);
+    if (reply !== undefined && envelope.seq >= (this.missed.get(reply) ?? Infinity)) this.missed.delete(reply);
     return true;
   }
 
@@ -126,6 +141,8 @@ export class EventFeed {
     const page = this.seq === undefined ? undefined : await sink.readEventsSinceAsync(this.seq, reader.sessionId, this.mostMissed);
     if (this.isOver) return;
     if (!page || page.gap) {
+      // The state is newer than all of them
+      this.missed.clear();
       const seq = await reader.giveState(page && this.seq);
       if (seq === undefined) this.end();
       this.seq = seq;

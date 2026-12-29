@@ -602,7 +602,9 @@ export async function getGitStatus(cwd: string, containment?: VcsContainmentOpti
   const files: GitFileStatus[] = [];
   let totalAdditions = 0;
   let totalDeletions = 0;
+  const pace = new Pace();
   for (let i = 0; i < entries.length; i += 1) {
+    if (pace.isDue()) await pace.rest();
     const entry = entries[i]!;
     if (entry.length < 4) continue;
     const indexStatus = entry[0]!;
@@ -893,11 +895,13 @@ export async function listGitBranches(cwd: string, containment?: VcsContainmentO
   const c = pickContainment(containment);
   const [curRes, names] = await Promise.all([
     git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'], c),
-    listAllGit(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes'], c, '\n'),
+    listAllGit(cwd, ['for-each-ref', '--format=%(refname) %(refname:short)', 'refs/heads', 'refs/remotes'], c, '\n'),
   ]);
+  // The main branch of a remote is only named there, and Git's short name for that is the one of the remote.
+  const branches = names.filter((name) => !/^refs\/remotes\/\S+\/HEAD /.test(name)).map((name) => nameText(name.slice(name.indexOf(' ') + 1)).trim());
   return {
     current: curRes.ok ? curRes.stdout.trim() : '',
-    branches: [...new Set(names.map((name) => nameText(name).trim()).filter((name) => name && !name.endsWith('/HEAD')))],
+    branches: [...new Set(branches.filter(Boolean))],
   };
 }
 
@@ -1177,6 +1181,16 @@ export async function hasFirstCommit(cwd: string, containment?: VcsContainmentOp
   const { exitCode } = await git(cwd, ['rev-parse', '--verify', '-q', 'HEAD'], pickContainment(containment));
   // Any other number says that Git could not tell.
   return exitCode !== 1;
+}
+
+/** What a person has to do before agents can have worktrees of the project in `cwd`; undefined when it is ready. Fails when its folder is gone. */
+export async function whatWorktreesNeed(cwd: string, containment?: VcsContainmentOptions): Promise<string | undefined> {
+  const hasCommit = await hasFirstCommit(cwd, containment);
+  if (discoverRepoLayout(cwd).gitDir === undefined) {
+    return 'This project is not in a Git repository, and an agent gets a copy of what is committed there. '
+      + 'Make a repository in its folder and commit the files, then try again.';
+  }
+  return hasCommit ? undefined : NEEDS_FIRST_COMMIT;
 }
 
 export async function createWorktree(input: {
@@ -1751,12 +1765,20 @@ type CommitStagedOptions = VcsContainmentOptions & {
   readonly date?: string | undefined;
   /** Told once Git runs. `meant` is the tree that is committed when only a part of what is staged is. */
   readonly onStart?: ((pid: number, meant: string | undefined) => void) | undefined;
+  /** Ends the waiting for other work at the index. A commit that has begun goes on. */
+  readonly waits?: AbortSignal | undefined;
+  /** Called right before Git starts. When it throws, nothing is committed. */
+  readonly onBegin?: (() => void) | undefined;
+  /** Ends the waiting for other work at the index after the commit. */
+  readonly ending?: AbortSignal | undefined;
 };
 
+/** `leftTree` is the tree that `unstageHookChanges` still has to be called with, when `ending` came before that. */
+type StagedCommit = { readonly sha: string; readonly summary: string; readonly leftTree?: string };
+
 /** Commit what is staged in `cwd`. What is staged elsewhere in the repository stays staged. Hooks run only with a `hookRun`. */
-export async function commitStaged(cwd: string, message: string, options?: CommitStagedOptions): Promise<{ readonly sha: string; readonly summary: string }> {
-  const c = pickContainment(options);
-  const { hookRun } = options ?? {};
+export async function commitStaged(cwd: string, message: string, options?: CommitStagedOptions): Promise<StagedCommit> {
+  const { hookRun, waits = options?.signal } = options ?? {};
   return inTurn(cwd, async (letGo) => {
     // Git has let go of the index before the first hook runs, and a hook can take its time.
     const looking = hookRun && setInterval(() => {
@@ -1769,7 +1791,7 @@ export async function commitStaged(cwd: string, message: string, options?: Commi
     } finally {
       clearInterval(looking);
     }
-  }, c.signal);
+  }, waits);
 }
 
 const LOOK_FOR_HOOK_MS = 50;
@@ -1779,15 +1801,16 @@ async function commitInTurn(
   message: string,
   options: CommitStagedOptions | undefined,
   letGo: () => void,
-): Promise<{ readonly sha: string; readonly summary: string }> {
+): Promise<StagedCommit> {
   const c = pickContainment(options);
-  const { hookRun, onStart } = options ?? {};
+  const { hookRun, onStart, onBegin, ending } = options ?? {};
   const dates: Record<string, string> = options?.date === undefined ? {} : { GIT_AUTHOR_DATE: options.date, GIT_COMMITTER_DATE: options.date };
   const cleanMsg = message.trim();
   if (!cleanMsg) throw new Error('Commit message cannot be empty');
   const args = ['commit', '--no-gpg-sign', '-m', cleanMsg];
   const folder = await folderInRepository(cwd, c);
   let res: Awaited<ReturnType<typeof git>>;
+  let leftTree: string | undefined;
   if (await isMoreStagedThanFolder(cwd, folder, c)) {
     const tmpDir = hookRun?.indexFolder ?? makeWorkFolder();
     try {
@@ -1796,35 +1819,48 @@ async function commitInTurn(
       await readStagedFolder(cwd, folder, c, indexOpts);
       const tree = hookRun ? await git(cwd, ['write-tree'], indexOpts) : undefined;
       const meant = tree?.ok ? tree.stdout.trim() : undefined;
+      onBegin?.();
       res = await git(cwd, args, { ...indexOpts, env: { ...indexEnv, ...dates }, submodules: [], hookRun, onStart: (pid) => onStart?.(pid, meant) });
       if (res.ok && meant) {
         letGo();
-        await unstageHookChanges(cwd, meant, 'HEAD', c);
+        if (!await unstageHookChanges(cwd, meant, 'HEAD', c, ending)) leftTree = meant;
       }
     } finally {
       if (!hookRun) removeTreeSync(tmpDir);
     }
   } else {
+    onBegin?.();
     res = await git(cwd, args, { ...c, env: dates, submodules: [], hookRun, onStart: (pid) => onStart?.(pid, undefined) });
   }
   if (!res.ok) throw await failedCommit(cwd, res, c);
   const head = await git(cwd, ['rev-parse', 'HEAD'], c);
   if (!head.ok) throw new Error(`git rev-parse HEAD failed: ${head.stderr || head.stdout}`);
-  return { sha: head.stdout.trim(), summary: res.stdout.trim().split('\n')[0] ?? 'Committed' };
+  return { sha: head.stdout.trim(), summary: res.stdout.trim().split('\n')[0] ?? 'Committed', ...(leftTree === undefined ? {} : { leftTree }) };
 }
 
 /**
  * When only a part of what is staged is committed, what a hook has staged is only in the temporary index. In the other
- * one it would now show as taken back.
+ * one it would now show as taken back. What the user has staged anew since stays staged. `ending` ends the waiting for other work
+ * there: then this returns false, with nothing done.
  */
-export async function unstageHookChanges(cwd: string, meant: string, commit: string, c: VcsContainmentOptions): Promise<void> {
+export async function unstageHookChanges(cwd: string, meant: string, commit: string, c: VcsContainmentOptions, ending?: AbortSignal | undefined): Promise<boolean> {
   const top = discoverRepoLayout(cwd).worktreeRoot;
-  if (!top) return;
+  if (!top) return true;
   const changed = await listNameBytes(top, ['diff-tree', '-r', '--name-only', meant, commit], c);
-  if (changed.length === 0) return;
-  await inTurn(top, () => unstageNames(top, changed, c)).catch((err: unknown) => {
+  if (changed.length === 0) return true;
+  let hasBegun = false;
+  try {
+    await inTurn(top, async () => {
+      hasBegun = true;
+      const anew = new Set((await listNameBytes(top, ['diff-index', '--cached', '--name-only', meant], c)).map((name) => name.toString('latin1')));
+      const left = changed.filter((name) => !anew.has(name.toString('latin1')));
+      if (left.length > 0) await unstageNames(top, left, c);
+    }, ending);
+    return true;
+  } catch (err) {
+    if (!hasBegun && ending?.aborted) return false;
     throw new Error(`The commit is made, but files that a hook has changed still show as staged: ${err instanceof Error ? err.message : String(err)}`);
-  });
+  }
 }
 
 /** Whether `file` is there, also as a link that leads nowhere. */

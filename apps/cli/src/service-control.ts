@@ -292,6 +292,5 @@ export async function handOverAfterInstall(request: ServiceRequest): Promise<num
 
 const ACTIONS = { start, stop, restart, status };
 export type ServiceAction = keyof typeof ACTIONS;
-export const isServiceAction = (action: string): action is ServiceAction => Object.hasOwn(ACTIONS, action);
 
 export const controlService = async (action: ServiceAction, request: ServiceRequest): Promise<number> => ACTIONS[action](await placeOf(request));

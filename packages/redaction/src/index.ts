@@ -1154,7 +1154,6 @@ export {
   numberForJson,
   parseJsonExactly,
   roundLongNumbers,
-  stringifyExactly,
   toScriptValue,
   type LongNumber,
 } from './exact-json.ts';
@@ -1166,6 +1165,7 @@ export {
   CardMaterialRedactor,
   digitRuns,
   safeDecodePercent,
+  type CardDataHider,
   type CardFieldGuard,
   type DigitGroup,
   type LiveCardFillBinding,

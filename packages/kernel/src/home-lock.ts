@@ -267,23 +267,36 @@ function unwrittenClaim(dataDir: string, lockPath: string): HomeOwnerClaim {
   return noRoom === undefined ? claim : { ...claim, service: 'waiting', why: waitsForRoom(noRoom) };
 }
 
-/** What has a home folder now: a service, also one that is only starting, or a command that works on its data. Null when nothing has it. */
-export function homeHolder(dataDir: string): HomeOwnerClaim | null {
-  const lockPath = join(resolve(dataDir), 'owner.writer.sqlite');
-  if (!existsSync(lockPath)) return null;
+function isTaken(lockPath: string): boolean {
   let db: Database | undefined;
   try {
     db = new Database(lockPath, { readwrite: true });
     db.exec('PRAGMA busy_timeout = 0;');
     // By itself: of several statements in one string, Bun only reports the error of the last.
     db.exec('BEGIN IMMEDIATE;');
-    return null;
+    return false;
   } catch (err) {
     // For anything else, whoever claims it says what is wrong.
-    return isSqliteBusyError(err) ? claimIn(dataDir) ?? unwrittenClaim(resolve(dataDir), lockPath) : null;
+    return isSqliteBusyError(err);
   } finally {
     db?.close();
   }
+}
+
+/** Whoever takes the folder says what it is right afterwards, which a busy disk holds up for a moment. */
+const SAYS_SO_WITHIN_MS = 1_000;
+
+/** What has a home folder now: a service, also one that is only starting, or a command that works on its data. Null when nothing has it. */
+export function homeHolder(dataDir: string): HomeOwnerClaim | null {
+  const lockPath = join(resolve(dataDir), 'owner.writer.sqlite');
+  if (!existsSync(lockPath)) return null;
+  const until = performance.now() + SAYS_SO_WITHIN_MS;
+  while (isTaken(lockPath)) {
+    const claim = claimIn(dataDir) ?? unwrittenClaim(resolve(dataDir), lockPath);
+    if (claim.claimedAt > 0 || claim.service !== undefined || performance.now() > until) return claim;
+    Bun.sleepSync(5);
+  }
+  return null;
 }
 
 function writeAdvisoryClaimAtomic(claimPath: string, claim: HomeOwnerClaim): void {

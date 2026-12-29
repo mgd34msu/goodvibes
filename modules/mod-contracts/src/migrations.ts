@@ -230,7 +230,7 @@ export const MOD_CONTRACTS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_contracts_v6_stopped',
     checksumSource: MOD_CONTRACTS_V6_STOPPED_SQL,
     up(db: Database): void {
-      db.exec(MOD_CONTRACTS_V6_STOPPED_SQL);
+      runStatements(db, MOD_CONTRACTS_V6_STOPPED_SQL);
     },
   },
   {

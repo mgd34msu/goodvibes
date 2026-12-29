@@ -485,7 +485,12 @@ export function defineCommand(cmd: SlashCommandDef): SlashCommandDef {
   return Object.freeze(cmd);
 }
 
-const SENSITIVE_FLAG_INLINE_RE = /(--(?:[a-z-]+-)?(?:token|api-key|password|passwd|passphrase|secret|private-key))(\s*=\s*|\s+)(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'|\S+)/gi;
+const SECRET_NAME = '(?:token|api-key|password|passwd|passphrase|secret|private-key)';
+/** The name at the end of a flag such as `--github-token`, with what the flag is given. Whether a flag begins in front of that name is asked last, so that a long line of dashes takes no time. */
+const SENSITIVE_FLAG_INLINE_RE = new RegExp(
+  `(${SECRET_NAME}(?=[\\s=])(?<=--(?:[a-z-]+-)?${SECRET_NAME}))(\\s*=\\s*|\\s+)(?:"[^"\\\\]*(?:\\\\.[^"\\\\]*)*"|'[^'\\\\]*(?:\\\\.[^'\\\\]*)*'|\\S+)`,
+  'gi',
+);
 
 /**
  * The line as the input history keeps it: a message as it was written, a slash command without the
@@ -494,8 +499,8 @@ const SENSITIVE_FLAG_INLINE_RE = /(--(?:[a-z-]+-)?(?:token|api-key|password|pass
 export function redactCommandLineForHistory(line: string, registry: ReadonlyMap<string, SlashCommandDef>): string {
   const trimmed = line.trim();
   if (!trimmed.startsWith('/')) return trimmed;
-  const flagRedacted = trimmed.replace(SENSITIVE_FLAG_INLINE_RE, (_m, flag: string, sep: string) =>
-    sep.includes('=') ? `${flag}=[REDACTED]` : `${flag} [REDACTED]`,
+  const flagRedacted = trimmed.replace(SENSITIVE_FLAG_INLINE_RE, (_m, name: string, sep: string) =>
+    sep.includes('=') ? `${name}=[REDACTED]` : `${name} [REDACTED]`,
   );
   const def = registry.get(/^\/(\S*)/.exec(flagRedacted)![1]!.toLowerCase());
   if (!def?.secretArgIndices || def.secretArgIndices.length === 0) {
@@ -2610,10 +2615,10 @@ async function commitBeforeQuit(ctx: WriteQuitContext, message: string): Promise
     if (isOver) break;
     const answer: { readonly stopped: boolean } = await client.call<{ readonly stopped: boolean }>('git.commit.stop', { cwd, force }).catch((err: unknown) => {
       // The commit goes on, and how it ends is still said.
-      ctx.write(`${stripAllAnsi(whyNotDone('The hook could not be stopped', err)).trim()}\n`);
+      ctx.write(`${stripAllAnsi(whyNotDone(`The ${hook ? 'hook' : 'commit'} could not be stopped`, err)).trim()}\n`);
       return { stopped: false };
     });
-    if (answer.stopped && !force) ctx.write('Stopping the hook. Ctrl+C again ends it at once.\n');
+    if (answer.stopped && !force) ctx.write(hook ? 'Stopping the hook. Ctrl+C again ends it at once.\n' : 'Stopping the commit.\n');
     force ||= answer.stopped;
   }
   return made;

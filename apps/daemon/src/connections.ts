@@ -116,8 +116,8 @@ export async function dropConnection({ path, secrets }: Omit<ConnectionPlace, 'i
 }
 
 export class Connections {
-  /** The connections whose servers are being asked since they were saved. */
-  private readonly running = new Map<string, AbortController>();
+  /** The connections whose servers are being asked since they were saved. `done` never fails. */
+  private readonly running = new Map<string, { readonly run: AbortController; readonly done: Promise<void> }>();
   /** Why the list of a connection could not be read then. */
   private readonly problems = new Map<string, Pick<ConnectionCheck, 'problem' | 'needsKey'> & { readonly foundAt: number }>();
   private lastChange: Promise<unknown> = Promise.resolve();
@@ -126,17 +126,18 @@ export class Connections {
 
   /** Asks the servers that had not answered when the service last stopped. */
   start(): void {
-    for (const entry of readConnectionFile(this.options.path).entries) this.ask(entry);
+    for (const entry of readConnectionFile(this.options.path).entries) void this.ask(entry);
   }
 
-  /** Asks those again that have not answered yet, once their models could be read after all. */
-  listsChanged(): void {
-    for (const entry of readConnectionFile(this.options.path).entries) {
-      const { id, unchecked } = entry;
-      if (!unchecked || this.running.has(id)) continue;
-      const readAt = this.options.native.connectionModels(id)?.readAt ?? 0;
-      if (readAt > (this.problems.get(id)?.foundAt ?? Infinity)) this.ask(entry);
-    }
+  /**
+   * Its server answered when its models were read for the model picker, or when it was sent a message. If it had not
+   * answered before, it is asked again: its address and format may be another than was guessed. Ends when that is known.
+   */
+  answered(id: string): Promise<void> {
+    const running = this.running.get(id);
+    if (running) return running.done;
+    const entry = readConnectionFile(this.options.path).entries.find((one) => one.id === id);
+    return entry ? this.ask(entry) : Promise.resolve();
   }
 
   async list(): Promise<ConnectionList> {
@@ -159,7 +160,7 @@ export class Connections {
       this.forget(id);
       const entry = entryIn(path, id);
       native.connectionChanged(id, [...known ?? [], ...entry.models].map((model) => ({ id: model })));
-      this.ask(entry);
+      void this.ask(entry);
       this.options.onChanged();
       await lasting?.saveConnection(id, input);
       return this.shown(entry);
@@ -230,20 +231,19 @@ export class Connections {
 
   /** Drops what is known, or is being found out, about a connection that changed or went. */
   private forget(id: string): void {
-    this.running.get(id)?.abort();
+    this.running.get(id)?.run.abort();
     this.running.delete(id);
     this.problems.delete(id);
   }
 
   /** Asks the server of an entry that was saved for its models, and how its address has to be written. */
-  private ask(entry: ConnectionEntry): void {
+  private ask(entry: ConnectionEntry): Promise<void> {
     const { id, spec } = entry;
     const unchecked = uncheckedIn(entry);
-    if (!spec || !unchecked) return;
+    if (!spec || !unchecked) return Promise.resolve();
     const run = new AbortController();
-    this.running.set(id, run);
     const signal = AbortSignal.any([run.signal, this.options.stopped]);
-    void this.read({ id, address: unchecked.address, format: unchecked.format }, signal)
+    const done = this.read({ id, address: unchecked.address, format: unchecked.format }, signal)
       .then((checked) => this.inTurn(async () => { if (!signal.aborted) await this.settle(entry, checked); }))
       .catch((error: unknown) => {
         if (!signal.aborted) this.problems.set(id, { problem: error instanceof Error ? error.message : String(error), foundAt: Date.now() });
@@ -254,6 +254,8 @@ export class Connections {
         this.running.delete(id);
         this.options.onChanged();
       });
+    this.running.set(id, { run, done });
+    return done;
   }
 
   /** Takes over what the server of an entry said. */
@@ -264,12 +266,14 @@ export class Connections {
     if (!now?.spec || now.address !== asked.address || now.format !== asked.format) return;
     const { native } = this.options;
     const { problem, needsKey } = checked;
-    const { address, format } = placeAfter(asked, checked);
-    const isSame = address === now.address && format === now.format;
-    const known = isSame && !needsKey ? native.connectionModels(id)?.models ?? [] : [];
-    // Without an answer it stays as it was typed, to be asked again.
-    if (!checked.isUnanswered) await writeTo(this.options, now, { id, name: now.name, address, format });
-    native.connectionChanged(id, [...checked.models, ...[...problem === undefined ? [] : known, ...now.models].map((model) => ({ id: model }))]);
+    // Without an answer it stays as it was typed, to be asked again, and what is known about its models stays too.
+    if (!checked.isUnanswered) {
+      const { address, format } = placeAfter(asked, checked);
+      const isSame = address === now.address && format === now.format;
+      const known = isSame && !needsKey ? native.connectionModels(id)?.models ?? [] : [];
+      await writeTo(this.options, now, { id, name: now.name, address, format });
+      native.connectionChanged(id, [...checked.models, ...[...problem === undefined ? [] : known, ...now.models].map((model) => ({ id: model }))], problem);
+    }
     if (problem !== undefined) this.problems.set(id, { problem, needsKey, foundAt: Date.now() });
   }
 

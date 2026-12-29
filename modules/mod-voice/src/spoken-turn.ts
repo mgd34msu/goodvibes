@@ -4,19 +4,30 @@ import { NoSpeechServiceError, NoVoiceError } from './providers/voices.ts';
 
 /** Reading a reply aloud while it is still being written, sentence by sentence. */
 
-/** The start of a line that may still become one that begins a block of code. */
-const MAY_BEGIN_CODE = /^(?: {0,3}> ?)*[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:[-*+]?|\d{1,9}[.)]?|`{1,2}|`{3,}[^`]*|~{1,2}|~{3,}.*)\r?$/;
+/** What may stand on its line in front of a block of code: the signs of quotes, and then those of lists. */
+const FIRST_QUOTE = / {0,3}>/y;
+const NEXT_QUOTE = / {0,4}>/y;
+const LIST_SIGN = /[ \t]*(?:[-*+]|\d{1,9}[.)])(?=[ \t])/y;
+/** What stands behind these as long as the line may still become one that begins a block of code. */
+const MAY_BEGIN_CODE = /[ \t]*(?:[-*+]?|\d{1,9}[.)]?|`{1,2}|`{3,}[^`]*|~{1,2}|~{3,}.*)\r?$/y;
 
 /** Leaves blocks of code out of a text that comes in pieces. */
 export class StreamingCodeFenceFilter {
   private fence: CodeFence | undefined;
   private carry = '';
   private atLineStart = true;
+  /** How far the signs of quotes and lists have been read on the line in `carry`: with very many of them they aren't read again with each piece. */
+  private signs = { end: 0, areOfList: false };
 
   reset(): void {
     this.fence = undefined;
     this.carry = '';
+    this.beginLine();
+  }
+
+  private beginLine(): void {
     this.atLineStart = true;
+    this.signs = { end: 0, areOfList: false };
   }
 
   /** What is said of a line. */
@@ -32,8 +43,18 @@ export class StreamingCodeFenceFilter {
 
   /** Whether the line has to be there as a whole before it is known what it is. */
   private isHeld(start: string): boolean {
-    if (!this.fence) return MAY_BEGIN_CODE.test(start);
-    return this.fence.quotes > 0 || !start.trim() || mayEndCode(start, this.fence);
+    if (this.fence) return this.fence.quotes > 0 || !start.trim() || mayEndCode(start, this.fence);
+    const { signs } = this;
+    const passes = (sign: RegExp): boolean => {
+      sign.lastIndex = signs.end;
+      const isThere = sign.test(start);
+      if (isThere) signs.end = sign.lastIndex;
+      return isThere;
+    };
+    while (!signs.areOfList && passes(signs.end === 0 ? FIRST_QUOTE : NEXT_QUOTE)) { /* the next one */ }
+    while (passes(LIST_SIGN)) signs.areOfList = true;
+    MAY_BEGIN_CODE.lastIndex = signs.end;
+    return MAY_BEGIN_CODE.test(start);
   }
 
   push(chunk: string): string {
@@ -49,7 +70,7 @@ export class StreamingCodeFenceFilter {
         const line = combined.slice(cursor, nlIdx);
         cursor = nlIdx + 1;
         const wasLineStart = this.atLineStart;
-        this.atLineStart = true;
+        this.beginLine();
         if (wasLineStart) out += this.takeLine(line);
         else if (!this.fence) out += `${line}\n`;
       } else {
@@ -72,7 +93,7 @@ export class StreamingCodeFenceFilter {
   flush(): string {
     const rem = this.carry;
     this.carry = '';
-    this.atLineStart = true;
+    this.beginLine();
     if (!rem || codeFence(rem) || (this.fence && endsCode(rem, this.fence) !== 'before')) return '';
     return rem;
   }

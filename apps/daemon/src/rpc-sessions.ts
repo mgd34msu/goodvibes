@@ -30,6 +30,7 @@ import {
   sameValues,
   sentParts,
   STREAM_FILES_CHARS,
+  switchedOffText,
   THINKING_OPTION,
   whyNotIdle,
   withFilesUpTo,
@@ -122,7 +123,7 @@ import { withMentionedFiles, type MentionedFilesOptions, type MessageToSend } fr
 import { isEditInSummary, storedConversation, withFileTexts } from './model-conversation.ts';
 import { linkSeenFiles, withContent, withContents } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
-import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
+import { storedPeerToken } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './other-computer.ts';
 import { noteChosenModel } from './pinned-models.ts';
 import { refusedByHook, refusedByPlugin } from './refused-by-hook.ts';
@@ -139,6 +140,7 @@ const ALWAYS_FITS_BYTES = 64 * 1024;
 const SENT_BY_OLDER_MESSAGES = 200;
 const SENT_BY_OLDER_DIFF_CHARS = 64 * 1024;
 const ONLY_FOR_THE_CHAT = 'From here you can allow this once or for this chat, but not for more.';
+const LINKS_ARE_OFF = switchedOffText({ name: 'Linked Computers' });
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
   const {
@@ -2111,9 +2113,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (resolvedPeerRef && p.targetUrl) {
         throw new Error('session.handoff cannot combine peerId/linkId with an explicit targetUrl');
       }
-      if (resolvedPeerRef && !live.peerLinksStore) {
-        throw new Error('mod-peer-links must be enabled to hand off a session via peerId/linkId');
-      }
+      if (resolvedPeerRef && !live.peerLinksStore) throw new Error(LINKS_ARE_OFF);
       if (p.targetBearerToken !== undefined && !p.targetBearerToken.trim()) {
         throw new Error('session.handoff targetBearerToken cannot be empty');
       }
@@ -2142,20 +2142,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
         resolvedLinkId = matchedLink.id;
         peerLabel = matchedLink.label;
-        if (!resolvedToken) {
-          for (const candidateKey of peerOutboundTokenCandidateKeys({ id: matchedLink.id })) {
-            const val = (await secrets.resolveRefAsync(candidateKey, {}).catch(() => undefined))?.trim();
-            if (val) {
-              resolvedToken = val;
-              break;
-            }
-          }
-          if (!resolvedToken) {
-            throw new Error(
-              `No token for "${matchedLink.label}" is stored here. Give the one that computer made for this one.`,
-            );
-          }
-        }
+        resolvedToken ??= await storedPeerToken(
+          matchedLink,
+          {
+            read: (key) => secrets.resolveRefAsync(key, {}),
+            has: (key) => secrets.has(key),
+            outsideKey: (key) => secrets.outsideKey(key, {}),
+          },
+          `No token for "${matchedLink.label}" is stored here. Give the one that computer made for this one.`,
+        );
       }
 
       if (!resolvedToken) {
@@ -2163,7 +2158,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const find = async (signal?: AbortSignal): Promise<PlaceOfComputer> => {
         if (!resolvedLinkId) return resolveSafeServiceDestination(p.targetUrl!, 'the address of the other computer', { signal });
-        if (!live.peerLinksStore) throw new Error('mod-peer-links must be enabled to hand off a session via peerId/linkId');
+        if (!live.peerLinksStore) throw new Error(LINKS_ARE_OFF);
         return live.peerLinksStore.placeOf({ linkId: resolvedLinkId, signal });
       };
 

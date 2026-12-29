@@ -843,7 +843,7 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: `${DAEMON_PROGRAM_CONVERSATIONS_DDL}\n${KNOWN_PROGRAM_CONVERSATIONS_SQL}`,
     up(db) {
       runStatements(db, DAEMON_PROGRAM_CONVERSATIONS_DDL);
-      db.exec(KNOWN_PROGRAM_CONVERSATIONS_SQL);
+      runStatements(db, KNOWN_PROGRAM_CONVERSATIONS_SQL);
     },
   },
   {

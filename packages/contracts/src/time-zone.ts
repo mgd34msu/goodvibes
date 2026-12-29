@@ -82,12 +82,17 @@ export function startOfDayIn(zone: string, { year, month, day }: CalendarDay): n
 
 const SAYS_ITS_ZONE = /z$|\b(?:utc?|gmt|[ecmp][sd]t)\b|:\d\d(?:\.\d+)?\s*[+-]\d\d/i;
 
+/** `Date.parse` takes the 30th of February for the 2nd of March, and with a time behind it the year 0065 for 1965. */
+function isRealDay(day: string): boolean {
+  const at = Date.parse(day);
+  return !Number.isNaN(at) && !day.startsWith('00') && new Date(at).toISOString().startsWith(day);
+}
+
 /** The moment a written date and time mean, or NaN. Without an offset they are those on the clock in `zone`. */
 export function momentOfText(text: string, zone: string): number {
   const written = text.trim();
-  // `Date.parse` takes the 30th of February for the 2nd of March.
   const day = /^\d{4}-\d\d-\d\d/.exec(written)?.[0];
-  if (day && !(Date.parse(day) >= 0 && new Date(day).toISOString().startsWith(day))) return Number.NaN;
+  if (day && !isRealDay(day)) return Number.NaN;
   if (SAYS_ITS_ZONE.test(written)) return Date.parse(written);
   const clock = [`${written}Z`, `${written} UTC`].map(Date.parse).find((ms) => !Number.isNaN(ms));
   return clock === undefined ? Number.NaN : momentIn(zone, clock);

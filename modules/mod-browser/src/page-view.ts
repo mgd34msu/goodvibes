@@ -1,4 +1,5 @@
 import { cutAt } from '@goodvibes/contracts';
+import type { Steps } from '@goodvibes/sandbox';
 import type { BrowserControlSnapshot, BrowserPageControlSnapshot, MissingOfPage } from './snapshot.ts';
 
 /** Which part of a page to show. */
@@ -32,6 +33,8 @@ const CONTROLS_AT_ONCE = 160;
 const TEXT_AT_ONCE = 16 * 1024;
 /** So much of the text around a place that was found goes along. */
 const AROUND = 200;
+/** So many controls or places of the text are looked at between two looks at the time. */
+const LOOKED_AT_A_STEP = 1_000;
 
 const PLACES = ['screen', undefined, 'hidden'] as const;
 
@@ -42,10 +45,15 @@ function finderOf(query: string): RegExp {
 }
 
 /** The controls that the window shows come first, then the rest of the page, then what is hidden until something opens it. */
-export function showControls(controls: readonly BrowserControlSnapshot[], view: PageView): ControlsShown {
+function* showControls(controls: readonly BrowserControlSnapshot[], view: PageView): Steps<ControlsShown> {
   const finder = view.query === undefined ? undefined : finderOf(view.query);
-  const wanted = PLACES.flatMap((place) => controls.filter((each) => each.place === place
-    && (!finder || [each.name || each.selector, each.role, each.frame ?? ''].some((text) => text.search(finder) >= 0))));
+  const wanted: BrowserControlSnapshot[] = [];
+  for (const place of PLACES) {
+    for (const [i, each] of controls.entries()) {
+      if (i % LOOKED_AT_A_STEP === 0) yield;
+      if (each.place === place && (!finder || [each.name || each.selector, each.role, each.frame ?? ''].some((text) => text.search(finder) >= 0))) wanted.push(each);
+    }
+  }
   const from = view.offset ?? 0;
   return { controls: wanted.slice(from, from + CONTROLS_AT_ONCE), from, of: wanted.length };
 }
@@ -60,7 +68,7 @@ function endOfPart(text: string, end: number, earliest: number): number {
   return cutAt(text, end);
 }
 
-function placesIn(text: string, finder: RegExp, from: number): TextShown {
+function* placesIn(text: string, finder: RegExp, from: number): Steps<TextShown> {
   let shown = '';
   let places = 0;
   let next: number | undefined;
@@ -71,6 +79,8 @@ function placesIn(text: string, finder: RegExp, from: number): TextShown {
   };
   for (const { index, 0: found } of text.matchAll(finder)) {
     places += 1;
+    // A single letter can be in it millions of times.
+    if (places % LOOKED_AT_A_STEP === 0) yield;
     if (index < from || next !== undefined) continue;
     const end = cutAt(text, Math.min(text.length, index + found.length + AROUND));
     if (open && index - AROUND <= open.end) {
@@ -86,9 +96,9 @@ function placesIn(text: string, finder: RegExp, from: number): TextShown {
   return { text: shown.trim(), from, ...(next !== undefined ? { next } : {}), length: text.length, places };
 }
 
-export function showText(text: string, view: PageView): TextShown {
-  const from = Math.min(view.textOffset ?? 0, text.length);
-  if (view.query !== undefined) return placesIn(text, finderOf(view.query), from);
+/** The part of a page's text that begins there. */
+export function showText(text: string, textOffset = 0): TextShown {
+  const from = Math.min(textOffset, text.length);
   const end = endOfPart(text, from + TEXT_AT_ONCE, from + TEXT_AT_ONCE / 2);
   return { text: text.slice(from, end), from, ...(end < text.length ? { next: end } : {}), length: text.length };
 }
@@ -126,12 +136,15 @@ function describeText({ text, from, next, length, places }: TextShown, query: st
   return `Text${isWhole ? '' : ` (${which})`}:\n${text.trim() || '(none)'}`;
 }
 
-function describeMissing({ textChars, controls, frames }: MissingOfPage): string {
+export const STILL_ARRIVING = 'The page is still loading, and only its beginning is here. Take a new snapshot for the rest.';
+
+function describeMissing({ textChars, controls, frames, isArriving }: MissingOfPage): string {
   const leftOut = [
     ...(textChars > 0 ? [`${count(textChars)} more characters of its text`] : []),
     ...(controls > 0 ? [`${count(controls)} more controls`] : []),
   ];
   return [
+    ...(isArriving ? [STILL_ARRIVING] : []),
     ...(leftOut.length > 0 ? [`The page is too large for the free memory of this computer. Missing here: ${leftOut.join(' and ')}.`] : []),
     ...[...new Set(frames)].map((site) => {
       const many = frames.filter((each) => each === site).length;
@@ -146,16 +159,25 @@ function describeMissing({ textChars, controls, frames }: MissingOfPage): string
 /** Stands for the text of a page into which GoodVibes has filled a secret. */
 export const HIDDEN_TEXT = '[REDACTED_LIVE_SECRET_PAGE]';
 
-/** The part of the page in words for the agent. With only one of the two offsets, only that list or text is shown. */
-export function describePage(snap: BrowserPageControlSnapshot, view: PageView): { readonly output: string; readonly detail: string } {
-  const isHidden = snap.textExcerpt === HIDDEN_TEXT;
-  const controls = view.offset !== undefined || view.textOffset === undefined ? showControls(snap.controls, view) : undefined;
-  const text = isHidden || view.textOffset !== undefined || view.offset === undefined ? showText(snap.textExcerpt, isHidden ? {} : view) : undefined;
+/** A part of a page in words for the agent. */
+export interface PageInWords {
+  readonly output: string;
+  readonly detail: string;
+}
+
+/** Puts that part into words. With only one of the two offsets, only that list or text is shown. */
+export function* describePage(snap: BrowserPageControlSnapshot, view: PageView): Steps<PageInWords> {
+  const { textExcerpt } = snap;
+  const isHidden = textExcerpt === HIDDEN_TEXT;
+  const controls = view.offset !== undefined || view.textOffset === undefined ? yield* showControls(snap.controls, view) : undefined;
+  const text = !isHidden && view.textOffset === undefined && view.offset !== undefined ? undefined
+    : isHidden || view.query === undefined ? showText(textExcerpt, isHidden ? 0 : view.textOffset)
+      : yield* placesIn(textExcerpt, finderOf(view.query), Math.min(view.textOffset ?? 0, textExcerpt.length));
   return {
     output: [
       ...(controls ? [describeControls(controls, snap.controls.length, view.query)] : []),
       ...(text ? [describeText(text, view.query)] : []),
     ].join('\n\n') + (snap.missing ? describeMissing(snap.missing) : ''),
-    detail: controls ? `${count(controls.of)} controls` : `${count(snap.textExcerpt.length)} characters`,
+    detail: controls ? `${count(controls.of)} controls` : `${count(textExcerpt.length)} characters`,
   };
 }

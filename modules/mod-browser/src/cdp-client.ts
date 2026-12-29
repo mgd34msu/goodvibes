@@ -231,7 +231,7 @@ export class CdpSessionClient {
       });
       ws.addEventListener('close', () => {
         const err = new Error(CONNECTION_CLOSED);
-        // H1: Never silently reconnect after a CDP WebSocket disconnect because Chromium
+        // Never silently reconnect after a CDP WebSocket disconnect because Chromium
         // clears all session-scoped Fetch/Target/Network/script guards on disconnect.
         this.failClosedOnDisconnect(err.message);
         clearConnectState(ws);

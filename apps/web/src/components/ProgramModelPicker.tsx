@@ -155,7 +155,7 @@ export function ProgramModelPicker(props: {
               This conversation uses <code>{unlisted}</code>, which is not among the models {programName} lists for your account.
             </div>
           )}
-          <div className="gv-model-list">
+          <div className="gv-model-list" style={{ minHeight: Math.min(180, 36 * groups.reduce((rows, { models }) => rows + models.length, 1)) }}>
             {!search.trim() && row('default', `${programName}'s own default`, undefined, !acpSelection(currentModel).model, undefined)}
             {groups.map((group) => (
               <div key={group.name ?? 'all'}>

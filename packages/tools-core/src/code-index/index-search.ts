@@ -1,6 +1,35 @@
 /** Finds pieces of code by their words and by their vectors, and files by their names. */
-import type { Database } from 'bun:sqlite';
+import { Database, SQLiteError } from 'bun:sqlite';
 import { decodeEmbeddingBlob, distanceToSimilarity, topKCosineSearch, type VectorBackend } from './sqlite-vec-loader.ts';
+
+/** Why there is no index where there was one: its files are gone, or hold something else than SQLite wrote there. */
+export type IndexLoss = 'gone' | 'damaged';
+
+const SQLITE_ERROR = 1;
+
+export function lossIn(err: unknown, dbPath: string): IndexLoss | undefined {
+  if (!(err instanceof SQLiteError)) return undefined;
+  const { code = '', errno } = err;
+  if (code.startsWith('SQLITE_CANTOPEN')) return 'gone';
+  if (code.startsWith('SQLITE_CORRUPT') || code === 'SQLITE_NOTADB') return 'damaged';
+  return errno === SQLITE_ERROR ? lossAt(dbPath) : undefined;
+}
+
+/** Looks through the index: when its vectors can't be read, sqlite-vec says so without a word about damage. */
+function lossAt(dbPath: string): IndexLoss | undefined {
+  let db: Database | undefined;
+  try {
+    db = new Database(dbPath, { readonly: true });
+    db.run('PRAGMA busy_timeout = 5000');
+    // Something emptied the file.
+    if (!db.query('SELECT 1 FROM sqlite_master WHERE name = \'code_index_meta\'').get()) return 'gone';
+    return db.query<{ quick_check: string }, []>('PRAGMA quick_check(1)').get()?.quick_check === 'ok' ? undefined : 'damaged';
+  } catch (err) {
+    return err instanceof SQLiteError && err.errno !== SQLITE_ERROR ? lossIn(err, dbPath) : undefined;
+  } finally {
+    db?.close();
+  }
+}
 
 const NAME = /[\p{L}\p{N}_]+/gu;
 const PART = /\p{Lu}+(?!\p{Ll})|\p{Lu}?[\p{Ll}\p{Lt}\p{Lm}\p{Lo}]+|\p{N}+/gu;

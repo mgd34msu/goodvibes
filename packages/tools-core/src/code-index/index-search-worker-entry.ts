@@ -1,6 +1,6 @@
 /** A thread that looks into the code indexes, for which it waits for the disk. The conversations go on meanwhile. */
 import { Database } from 'bun:sqlite';
-import { askIndex, countsOf, stateOf, type IndexAnswer, type IndexCounts, type IndexQuestion, type IndexState } from './index-search.ts';
+import { askIndex, countsOf, lossIn, stateOf, type IndexAnswer, type IndexCounts, type IndexLoss, type IndexQuestion, type IndexState } from './index-search.ts';
 import { loadSqliteVecOrFallback } from './sqlite-vec-loader.ts';
 
 /** What the index at `dbPath` is asked. */
@@ -15,6 +15,7 @@ export interface FromSearchThread {
   readonly counts?: IndexCounts;
   readonly found?: IndexAnswer;
   readonly problem?: string;
+  readonly loss?: IndexLoss | undefined;
 }
 
 declare const self: {
@@ -38,7 +39,7 @@ self.onmessage = ({ data: { dbPath, question } }) => {
     db.run('PRAGMA busy_timeout = 5000');
     answer = answerTo(db, question);
   } catch (err) {
-    answer = { problem: err instanceof Error ? err.message : String(err) };
+    answer = { problem: err instanceof Error ? err.message : String(err), loss: lossIn(err, dbPath) };
   } finally {
     db?.close();
   }

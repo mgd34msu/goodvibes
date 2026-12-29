@@ -177,13 +177,13 @@ function closedIn(folder: string, held: ReadonlyMap<string, ClosedNames>): reado
 
 /**
  * What to tell when a program couldn't write to the settings of a repository itself, where only the `git` that stands first on
- * `PATH` can save something in them: `files`.
+ * `PATH` can save something in them: `files`. `saved` tells how many errors about each of them are of Gits whose settings
+ * are saved.
  */
-export function explainRefusedSettings(files: readonly string[], cwd: string, said: string): readonly string[] {
-  const names = said.split('\n').flatMap((line) => refusedIn(line)?.names.flat() ?? []);
-  const named = new Set(names.map((name) => resolve(cwd, name).replace(/\.lock$/, '')));
+export function explainRefusedSettings(files: readonly string[], cwd: string, said: string, saved: ReadonlyMap<string, number> = new Map()): readonly string[] {
+  const names = said.split('\n').flatMap((line) => refusedIn(line)?.names.flat() ?? []).map((name) => resolve(cwd, name).replace(/\.lock$/, ''));
   return [
-    ...files.filter((file) => named.has(file)).map((file) => `${file} is closed to commands. Which remote branch belongs to a branch `
+    ...files.filter((file) => names.filter((name) => name === file).length > (saved.get(file) ?? 0)).map((file) => `${file} is closed to commands. Which remote branch belongs to a branch `
       + 'can be saved there, but only by a Git that is called by its name, as in `git branch --set-upstream-to`.'),
     ...(said.includes("could not set 'core.worktree'")
       ? ['The settings of a submodule are closed to commands, so this Git ended. `git submodule update` brings a submodule to the commit that the repository has for it.'] : []),

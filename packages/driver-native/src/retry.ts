@@ -80,13 +80,14 @@ export const STATED_CONTEXT_LIMIT_WORDINGS: readonly RegExp[] = [
 
 /**
  * What providers say of a request that is too long together with the longest answer it may have: how long it is without
- * the answer (`sent`) or with it (`all`), the answer, and what the model takes, if that does not stand elsewhere.
+ * the answer (`sent`) or with it (`all`), the answer, and what the model takes, if that does not stand elsewhere. The first
+ * number is only looked for from its first digit on: from each of them, a very long one would take very long.
  */
 const WITH_ANSWER_WORDINGS: readonly RegExp[] = [
   // "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000"
-  /(?<sent>\d[\d,_]*)\s*\+\s*(?<answer>\d[\d,_]*)\s*>\s*(?<limit>\d[\d,_]*)/,
+  /(?:^|[^\d,_])[,_]*(?<sent>\d[\d,_]*)\s*\+\s*(?<answer>\d[\d,_]*)\s*>\s*(?<limit>\d[\d,_]*)/,
   // "'max_tokens' is too large: 32000. [...] your request has 120000 input tokens (32000 > 131072 - 120000)"
-  /(?<answer>\d[\d,_]*)\s*>\s*(?<limit>\d[\d,_]*)\s*-\s*(?<sent>\d[\d,_]*)/,
+  /(?:^|[^\d,_])[,_]*(?<answer>\d[\d,_]*)\s*>\s*(?<limit>\d[\d,_]*)\s*-\s*(?<sent>\d[\d,_]*)/,
   // "you requested about 94590 tokens (62590 of text input, 32000 in the output)"
   // "You requested a total of 94590 tokens: 62590 tokens from the input messages and 32000 tokens for the completion."
   /\brequested\D{0,20}(?<all>\d[\d,_]*) tokens\b[^)]{0,150}?(?<answer>\d[\d,_]*) (?:tokens )?(?:in|for) the (?:completion|output)/i,

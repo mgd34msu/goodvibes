@@ -9,9 +9,30 @@ export interface LiveCardFillBinding {
   readonly profileId: string;
 }
 
+/** Hides the card data that was known when it was made. */
+export interface CardDataHider {
+  hide(text: string): string;
+  /** The same for a long text, as work in small steps. */
+  hideInSteps(text: string): Generator<void, string>;
+}
+
+/** The card data to hide, by how it is looked for. */
+interface KnownCardData {
+  readonly literals: readonly string[];
+  /** The digits of card numbers, which can be grouped in any way. */
+  readonly longDigits: readonly string[];
+  readonly cvvs: readonly string[];
+}
+
+const NOTHING_TO_HIDE: CardDataHider = {
+  hide: (text) => text,
+  *hideInSteps(text) { return text; },
+};
+
 export interface CardFieldGuard {
   hasLiveMaterial(sessionId: string, pageId: string): boolean;
   redact(text: string, sessionId?: string, pageId?: string): string;
+  hider(sessionId?: string, pageId?: string): CardDataHider;
   containsLiveMaterial(text: string, sessionId?: string, pageId?: string): boolean;
   arm(sessionId: string, pageId: string, secrets: readonly string[]): void;
   disarm(sessionId: string, pageId: string): void;
@@ -62,12 +83,38 @@ function stripPanDelimitersToDigits(raw: string): string {
   return raw.replace(PERCENT_SEP_RE, '').replace(/[^\d]/g, '');
 }
 
-/** Hides the given card numbers however their digits are grouped. */
-function redactDigitRunPans(input: string, longDigitSecrets: readonly string[]): string {
+/** So much of a text is searched for one pattern between two looks at the time. */
+const CHARS_A_STEP = 64 * 1024;
+/** What can be in a match of `flexInvisibleRegex` and `cvvBoundaryRegex` or count beside one, apart from the secret itself. */
+const COUNTS_RE = /[\d.,$€£¥₹₩\p{Cf}\p{Cs}]/u;
+
+/** Puts `instead` for each match of the pattern that was made for this secret, in pieces that can't cut a match in two. */
+function* withoutSecret(text: string, secret: string, pattern: RegExp, instead: string): Generator<void, string> {
+  const parts: string[] = [];
+  for (let at = 0; at < text.length;) {
+    let end = Math.min(text.length, at + CHARS_A_STEP);
+    while (end < text.length && (secret.includes(text[end - 1]!) || COUNTS_RE.test(text[end - 1]!))) {
+      end += 1;
+      if (end % CHARS_A_STEP === 0) yield;
+    }
+    parts.push(text.slice(at, end).replace(pattern, instead));
+    at = end;
+    yield;
+  }
+  return parts.join('');
+}
+
+/** So many numbers of a text are looked at between two looks at the time. */
+const RUNS_A_STEP = 256;
+
+/** Hides the given card numbers however their digits are grouped, in small steps. */
+function* withoutPans(input: string, longDigitSecrets: readonly string[]): Generator<void, string> {
   if (longDigitSecrets.length === 0) return input;
   const parts: string[] = [];
   let kept = 0;
+  let looked = 0;
   for (const run of digitRuns(input)) {
+    if ((looked += 1) % RUNS_A_STEP === 0) yield;
     const digits = digitsOf(run);
     if (!longDigitSecrets.some((s) => digits.includes(s))) continue;
     const last = run.at(-1)!;
@@ -327,47 +374,58 @@ export class CardMaterialRedactor implements CardFieldGuard {
 
   redact(text: string, sessionId?: string, pageId?: string): string {
     if (!text) return text;
-    const secrets = this.collectSecrets(sessionId, pageId);
-    const longDigitSecrets: string[] = [];
-    const literalSecrets: string[] = [];
-    const cvvSecrets: string[] = [];
-    for (const secret of secrets) {
+    return this.hider(sessionId, pageId).hide(text);
+  }
+
+  /** What hides, in any number of texts, the card data that is known now: looking that up takes longer than hiding it in a short one. */
+  hider(sessionId?: string, pageId?: string): CardDataHider {
+    const longDigits = new Set<string>();
+    const literals: string[] = [];
+    const cvvs: string[] = [];
+    for (const secret of this.collectSecrets(sessionId, pageId)) {
       if (/^\d{3,4}$/.test(secret)) {
-        cvvSecrets.push(secret);
+        cvvs.push(secret);
       } else if (secret.length >= 3) {
-        literalSecrets.push(secret);
+        literals.push(secret);
         if (MASKED_DIGITS_ONLY_RE.test(secret)) {
           const digits = stripPanDelimitersToDigits(secret);
-          if (digits.length >= 12) longDigitSecrets.push(digits);
+          if (digits.length >= 12) longDigits.add(digits);
         }
       }
     }
-    const applyRedactionPass = (input: string): string => {
-      let cur = input;
-      const hasInvisible = INVISIBLE_FORMAT_TEST_RE.test(cur);
-      for (const secret of literalSecrets) {
-        cur = cur.split(secret).join('[REDACTED_CARD_FIELD]');
-        if (hasInvisible && secret.length <= 256) {
-          cur = cur.replace(CardMaterialRedactor.flexInvisibleRegex(secret, 'gu'), '[REDACTED_CARD_FIELD]');
-        }
-      }
-      cur = redactDigitRunPans(cur, longDigitSecrets);
-      for (const cvv of cvvSecrets) {
-        cur = cur.replace(CardMaterialRedactor.cvvBoundaryRegex(cvv, 'gu'), '[REDACTED_CVV]');
-      }
-      return cur;
+    if (literals.length === 0 && cvvs.length === 0) return NOTHING_TO_HIDE;
+    const hideInSteps = (text: string): Generator<void, string> => CardMaterialRedactor.hidden(text, { literals, cvvs, longDigits: [...longDigits] });
+    return {
+      hideInSteps,
+      hide: (text) => {
+        const steps = hideInSteps(text);
+        for (let step = steps.next(); ; step = steps.next()) if (step.done) return step.value;
+      },
     };
+  }
 
-    let out = applyRedactionPass(text);
-    if (/%[0-9a-fA-F]{2}/.test(out)) {
-      const decoded = safeDecodePercent(out);
-      if (decoded !== out) {
-        const decodedRedacted = applyRedactionPass(decoded);
-        if (decodedRedacted !== decoded) {
-          out = decodedRedacted;
-        }
-      }
+  private static* hidden(text: string, known: KnownCardData): Generator<void, string> {
+    const out = yield* CardMaterialRedactor.hiddenAsWritten(text, known);
+    if (!/%[0-9a-fA-F]{2}/.test(out)) return out;
+    yield;
+    const decoded = safeDecodePercent(out);
+    if (decoded === out) return out;
+    yield;
+    const hiddenInDecoded = yield* CardMaterialRedactor.hiddenAsWritten(decoded, known);
+    return hiddenInDecoded === decoded ? out : hiddenInDecoded;
+  }
+
+  private static* hiddenAsWritten(text: string, { literals, longDigits, cvvs }: KnownCardData): Generator<void, string> {
+    let cur = text;
+    const hasInvisible = INVISIBLE_FORMAT_TEST_RE.test(cur);
+    for (const secret of literals) {
+      cur = cur.split(secret).join('[REDACTED_CARD_FIELD]');
+      yield;
+      if (!hasInvisible || secret.length > 256) continue;
+      cur = yield* withoutSecret(cur, secret, CardMaterialRedactor.flexInvisibleRegex(secret, 'gu'), '[REDACTED_CARD_FIELD]');
     }
-    return out;
+    cur = yield* withoutPans(cur, longDigits);
+    for (const cvv of cvvs) cur = yield* withoutSecret(cur, cvv, CardMaterialRedactor.cvvBoundaryRegex(cvv, 'gu'), '[REDACTED_CVV]');
+    return cur;
   }
 }

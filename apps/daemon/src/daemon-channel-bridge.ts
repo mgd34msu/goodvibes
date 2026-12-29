@@ -10,6 +10,7 @@ import {
   type ProjectRecord,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { orAborted } from '@goodvibes/driver-core';
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubCheckRun } from '@goodvibes/forge-github';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
@@ -354,8 +355,13 @@ export function createDaemonChannelBridge(deps: {
   };
 
   const handleCiFailure: DaemonChannelBridge['handleCiFailure'] = (target, checks = []) => {
-    if (live.daemonStopped || sink.isClosed()) return;
+    if (sink.isClosed()) return;
     const capturedCiWatch = live.ciWatchService;
+    capturedCiWatch?.noteUntold(target);
+    if (live.daemonStopped) {
+      capturedCiWatch?.putRepairOff(target.id);
+      return;
+    }
     const repo = `${target.owner}/${target.repo}`;
     const title = `CI failure: ${repo}@${target.ref}`;
     let project: ProjectRecord | undefined;
@@ -373,6 +379,7 @@ export function createDaemonChannelBridge(deps: {
         about: `ci:${target.id}`,
         requiredAnyScopes: ['admin', 'session:read'],
       });
+      capturedCiWatch?.noteTold(target);
     };
     /** Ends the repair that has begun, so that the next failure can have one. */
     let endRepair: (() => void) | undefined;
@@ -395,17 +402,19 @@ export function createDaemonChannelBridge(deps: {
       const mayRepair = Boolean(ciWatch && failingChecks && !target.failureWaits && !target.isFromBackup && !ciWatch.whyNoRepair(target.id, target.policyRevision));
       if (!mayRepair) ciWatch?.holdFailure(target.id);
       const failure = ciWatch?.failureOf(target, checks);
-      const isTold = mayRepair && failure !== undefined && ciWatch?.knownFailures.find(failure.runs).isTold === true;
+      const isTold = target.wasTold || (mayRepair && failure !== undefined && ciWatch?.knownFailures.find(failure.runs).isTold === true);
       if (ciWatch && failure && machines) {
         const lookUp = async (): Promise<CiFailure> => ciWatch.failureOf(target, (await ciWatch.check(target.id)).checks);
         const isMine = await machines.takeCiFailure(failure, mayRepair, lookUp);
         if (live.daemonStopped || sink.isClosed()) return;
         if (!isMine) {
+          ciWatch.noteTold(target);
           if (mayRepair) ciWatch.countRepairElsewhere(target.id);
           return;
         }
       }
-      if (!isTold) push(target.isFromBackup ? `It may be repaired where your backup comes from, so no repair begins here. ${summary}` : summary);
+      if (isTold) ciWatch?.noteTold(target);
+      else push(target.isFromBackup ? `It may be repaired where your backup comes from, so no repair begins here. ${summary}` : summary);
       if (!mayRepair || !project || !ciWatch || !failure || live.ciWatchService !== ciWatch) return;
       // Fail closed: never launch an un-fenced/unbudgeted autonomous CI repair turn without an allowed continuation.
       const contRes = ciWatch.beginContinuation({
@@ -425,7 +434,11 @@ export function createDaemonChannelBridge(deps: {
         void ciWatch.check(target.id).then(({ checks: seen }) => ciWatch.knownFailures.noteTakenHere(ciWatch.failureOf(target, seen).runs)).catch(() => {});
       }
       const { repairPrompt, continuation } = contRes;
-      endRepair = () => { ciWatch.completeContinuation(continuation.id, 'failed'); };
+      const couldNotBegin = (): void => {
+        // When GoodVibes ends, it is put off.
+        if (!live.daemonStopped) ciWatch.completeContinuation(continuation.id, 'failed');
+      };
+      endRepair = couldNotBegin;
       let isRefused = false;
       const run = isSurfaceLeader('ci-watch') ? null : await machines?.startOnLeader({
         project,
@@ -438,7 +451,7 @@ export function createDaemonChannelBridge(deps: {
         return null;
       });
       if (isRefused) {
-        ciWatch.completeContinuation(continuation.id, 'failed');
+        couldNotBegin();
         return;
       }
       if (run) {
@@ -454,7 +467,7 @@ export function createDaemonChannelBridge(deps: {
           ? undefined
           : await runPreSessionHooks({ projectId: project.id, title, cwd: project.path, source: 'ci-watch' });
         if (isOver()) {
-          ciWatch.completeContinuation(continuation.id, 'failed');
+          couldNotBegin();
           return;
         }
         const s = engine.createSession({ projectId: project.id, title });
@@ -470,18 +483,21 @@ export function createDaemonChannelBridge(deps: {
         policy.taintLedger.recordRead(s.id, 'ci', repo, summary);
         engine.sendMessage(s.id, repairPrompt, { explicitOwnerTurn: false });
       } catch {
-        ciWatch.completeContinuation(continuation.id, 'failed');
+        couldNotBegin();
         if (createdSessionId && !sink.isClosed() && sink.getSession(createdSessionId)) {
           try { engine.deleteSession(createdSessionId); } catch { /* ignore */ }
         }
       }
     };
-    handle().catch((err: unknown) => {
+    // What is cut off when GoodVibes ends, such as a hook, can take longer to end than GoodVibes.
+    orAborted(handle(), daemonShutdownAbort.signal).catch((err: unknown) => {
       if (live.daemonStopped || sink.isClosed()) return;
       const reason = err instanceof Error ? err.message : String(err);
       console.error(`[goodvibes-daemon] The failed CI run of ${repo}@${target.ref} could not be handled: ${reason}`);
       push(`No agent repairs it: ${reason}`);
       endRepair?.();
+    }).then(() => {
+      if (live.daemonStopped && !sink.isClosed()) capturedCiWatch?.putRepairOff(target.id);
     }).catch(() => {});
   };
 
@@ -796,7 +812,11 @@ export function createDaemonChannelBridge(deps: {
     project: ProjectRecord,
     runCtx: ScheduleRunContext | undefined,
   ): Promise<boolean> => {
-    const run = await getClusterBridges()?.startOnLeader({ project, title: `Schedule: ${sched.name}`, prompt: sched.prompt, signal: runCtx?.signal });
+    const isOver = AbortSignal.any([daemonShutdownAbort.signal, ...(runCtx ? [runCtx.signal] : [])]);
+    const run = await getClusterBridges()?.startOnLeader({ project, title: `Schedule: ${sched.name}`, prompt: sched.prompt, signal: isOver }).catch((err: unknown) => {
+      if (isOver.aborted) return null;
+      throw err;
+    });
     if (!run) return false;
     runCtx?.hasBegun();
     markTriggerOrigin(run.sessionId);

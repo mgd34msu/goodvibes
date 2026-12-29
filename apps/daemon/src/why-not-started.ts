@@ -1,7 +1,8 @@
 /** Why the service does not start, for whoever has started it. The system and SQLite only name what went wrong. */
 import { Database } from 'bun:sqlite';
-import { existsSync } from 'node:fs';
+import { accessSync, constants, existsSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { join } from 'node:path';
 import { quickCheck } from '@goodvibes/kernel';
 import { isRefused } from '@goodvibes/sandbox';
 
@@ -20,8 +21,14 @@ function faultAt(host: string, port: number): Promise<string> {
 }
 
 async function whyNotThere(host: string, port: number): Promise<string> {
-  switch (await faultAt(host, port)) {
+  const fault = await faultAt(host, port);
+  if (fault === 'EINVAL' && /^fe[89ab]/i.test(host)) {
+    return `${host} only works together with the name of a network card, and browsers take no such address. Start GoodVibes with another address of this computer, or without --hostname for this computer alone.`;
+  }
+  switch (fault) {
     case 'EACCES': return `GoodVibes may not use port ${port} here. Start it with another one, from 1024 on: goodvibes serve --port 4878`;
+    // Also one that stands for many computers.
+    case 'EINVAL':
     case 'EADDRNOTAVAIL': return `${host} is not an address of this computer, so GoodVibes can't be reached there. Start it with another one, or without --hostname for this computer alone.`;
     case '': return `The name ${host} could not be looked up. Start GoodVibes with an address of this computer, or without --hostname for this computer alone.`;
     default: return `Another program already uses port ${port}. End that one, or start GoodVibes with another port: goodvibes serve --port ${port === 65_535 ? 4878 : port + 1}`;
@@ -53,13 +60,42 @@ export function whyNotReadable(dbPath: string, readsAll: boolean): string | unde
   }
 }
 
+/** SQLite has a file in up to three parts, and needs each of them that is there. */
+const isClosed = (path: string): boolean => [path, `${path}-wal`, `${path}-shm`].some((part) => {
+  if (!existsSync(part)) return false;
+  try {
+    accessSync(part, constants.R_OK | constants.W_OK);
+    return false;
+  } catch {
+    return true;
+  }
+});
+
+/** The files beside the one with the chats that every start opens, and how to go on when one is damaged. */
+const OTHERS: readonly (readonly [name: string, wayOut: string])[] = [
+  ['decisions.db', 'To repair it: goodvibes db salvage --db decisions'],
+  ['secrets.lock.sqlite', 'Move it to another folder. GoodVibes makes a new one.'],
+  ['secrets.init.lock.sqlite', 'Move it to another folder. GoodVibes makes a new one.'],
+];
+
+/** SQLite doesn't say which file it means. It is another one only when that one has the fault and the one with the chats doesn't. */
+function whyNoOther(code: string, dbPath: string, dataDir: string): string | undefined {
+  if (/^SQLITE_(?:CANTOPEN|READONLY|PERM)/.test(code)) {
+    const closed = isClosed(dbPath) ? undefined : OTHERS.map(([name]) => join(dataDir, name)).find(isClosed);
+    return closed && `GoodVibes may not use a file in its data folder: ${closed}. Look who owns it and what its permissions are.`;
+  }
+  if (!/^SQLITE_(?:CORRUPT|NOTADB)/.test(code) || whyNotReadable(dbPath, false) !== undefined) return undefined;
+  const damaged = OTHERS.find(([name]) => whyNotReadable(join(dataDir, name), false) !== undefined);
+  return damaged && `A file in the data folder of GoodVibes is damaged: ${join(dataDir, damaged[0])}. ${damaged[1]}`;
+}
+
 /** The error of a start in words, where a person can do something about it. Every other one stays as it is. */
 export async function whyNotStarted(
   err: unknown,
-  { host, port, dbPath }: { readonly host: string; readonly port: number; readonly dbPath: string },
+  { host, port, dbPath, dataDir }: { readonly host: string; readonly port: number; readonly dbPath: string; readonly dataDir: string },
 ): Promise<unknown> {
   const isListening = err instanceof Error && 'syscall' in err && err.syscall === 'listen';
-  const why = isListening ? await whyNotThere(host, port) : whyNoData(codeOf(err), dbPath);
+  const why = isListening ? await whyNotThere(host, port) : whyNoOther(codeOf(err), dbPath, dataDir) ?? whyNoData(codeOf(err), dbPath);
   return why === undefined ? err : new NotStartedError(why, { cause: err });
 }
 

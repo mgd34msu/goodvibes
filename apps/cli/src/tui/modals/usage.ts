@@ -37,6 +37,8 @@ export interface UsagePriceForm {
   /** Missing until the machines have answered. */
   readonly known?: KnownUsagePrices | undefined;
   readonly draft: UsagePriceDraft;
+  /** What `draft` was before something was typed or chosen. */
+  readonly asRead: UsagePriceDraft;
   /** The id of the field that is being changed. */
   readonly field: string;
   /** The machines it is to be saved on. */
@@ -538,7 +540,7 @@ function buildPriceForm(screen: UsageScreen, form: UsagePriceForm, { cols, rows,
     ? known.models.filter((name) => name !== model && name.toLowerCase().includes(draft.sameAs.trim().toLowerCase())) : [];
   const details: UsageDetail[] = [
     ...(!known ? [{ text: 'Asking for the prices…', tone: 'muted' as const }]
-      : model === '' ? [] : [title(model), { text: usageListedPrice(known, model), tone: 'muted' as const }]),
+      : [...(model === '' ? [] : [title(model)]), { text: usageListedPrice(known, model), tone: 'muted' as const }].filter(({ text }) => text !== '')),
     ...(known && 'lacks' in drafted ? [{ text: '' }, { text: drafted.lacks }] : []),
     ...failed.map(({ id, name }) => ({ text: `Not saved on ${name}: ${saving?.get(id)}`, tone: 'warning' as const })),
     ...(others.length > 0 ? [{ text: '' }, title('Models'), ...others.map((text) => ({ text, tone: 'muted' as const }))] : []),

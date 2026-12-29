@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import { isAbsolute } from 'node:path';
+import { resolve } from 'node:path';
 import { z } from 'zod';
 import {
   defineModule,
@@ -161,7 +161,7 @@ export function createWatchersModule(
         inputSchema: z.object({
           projectId: z.string().trim().min(1).max(128).optional(),
           from: StartedFromSchema.optional(),
-          workspaceRoot: z.string().refine(isAbsolute, 'The folder of the project must be a full path'),
+          workspaceRoot: z.string().min(1, 'The folder of the project is missing').describe('The full path of the project. Any other is seen from the folder the service runs in'),
           path: z.string().min(1),
           label: z.string().optional(),
           kind: z.enum(['file', 'directory', 'glob']).optional(),
@@ -171,9 +171,11 @@ export function createWatchersModule(
         }),
         handler: async ({ from, ...input }) => {
           const active = assertActive();
+          const workspaceRoot = resolve(input.workspaceRoot);
           return shown(active, active.register({
             ...input,
-            projectId: projectForNew(input.projectId, from, input.workspaceRoot),
+            workspaceRoot,
+            projectId: projectForNew(input.projectId, from, workspaceRoot),
           }));
         },
       });

@@ -78,7 +78,7 @@ export function openMessageFile(tui: TuiSessionState, actions: Actions, file: Me
       if (isHere) {
         // The ids of some programs' calls are longer than a name of a folder can be.
         const id = createHash('sha256').update(`${file.messageId}\0${file.fileId}`).digest('hex').slice(0, 32);
-        const path = await placeToOpen(tui.dataDir, { id, filename: file.name }, async (write) => {
+        const path = await placeToOpen(tui.dataDir, { id, filename: file.name, sizeBytes: file.sizeBytes }, async (write) => {
           for await (const piece of pieces(tui, actions, file)) await write(piece);
         });
         if (tui.deps.openFile?.(path) ?? openWithDesktop(path, tui.cwd)) return `Opened ${name}`;
@@ -105,7 +105,7 @@ export function openMessageFile(tui: TuiSessionState, actions: Actions, file: Me
 
 export function saveMessageFile(tui: TuiSessionState, actions: Actions, file: MessageFile): void {
   void once(tui, actions, file, async () => {
-    const coming = await beginDownload(file.name, { isFromOutside: true });
+    const coming = await beginDownload(file.name, file.sizeBytes, { isFromOutside: true });
     try {
       for await (const piece of pieces(tui, actions, file)) await coming.write(piece);
       const path = await coming.finish();

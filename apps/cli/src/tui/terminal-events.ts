@@ -316,9 +316,15 @@ function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyR
     // What an opened row shows can be clicked without closing it.
     if (line === shown) runTreeAction(tui, actions, tui.workTreeFocus.handleKey({ name: 'return' }, blocks));
   } else {
-    tui.workTreeFocus.select(block.id);
-    actions.setTransientStatus(TREE_KEYS_HINT);
+    selectClickedRow(tui, actions, block);
   }
+}
+
+function selectClickedRow(tui: TuiSessionState, actions: TuiSessionActions, { id }: PaintedWorkTreeBlock): void {
+  tui.workTreeFocus.select(id);
+  // The rows of something longer go back to the chat when it is over. That would move the chat, and the second click would miss the row.
+  if (!tui.compositor.getLastFrame()?.isSaidInRows) actions.setTransientStatus(TREE_KEYS_HINT);
+  actions.renderNow();
 }
 
 interface InputOptions {

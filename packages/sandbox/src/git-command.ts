@@ -54,6 +54,8 @@ export interface GitCommand {
   readonly setRights?: ((rights: LandlockRights, beside: string | null) => void) | undefined;
   /** What it has pushed. All of it is there once the command has ended. */
   readonly pushes: readonly GitPush[];
+  /** By settings file, how many errors came from Gits that could not write it themselves and whose settings are saved. */
+  readonly savedErrors?: ReadonlyMap<string, number> | undefined;
 }
 
 /** Whether this shell is `dash` or the one of BusyBox, as `sh` is on Debian, Ubuntu and Alpine. */
@@ -498,7 +500,8 @@ const ABOUT_BRANCHES = 'push | fetch | pull | branch | switch | checkout | statu
  * program of the command, which would find the second folder in its variables.
  */
 const TAKE_COMMITS = 'reset | restore | commit | merge-base | merge-tree | cherry-pick | revert | format-patch | tag | describe | shortlog | range-diff | show-branch | ls-tree '
-  + '| read-tree | commit-tree | verify-commit | diff-tree | diff-index | cat-file | blame | annotate | grep | archive | name-rev | update-ref | bundle | notes | whatchanged';
+  + '| read-tree | commit-tree | verify-commit | diff-tree | diff-index | cat-file | blame | annotate | grep | archive | name-rev | update-ref | bundle | notes | whatchanged '
+  + '| reflog | fast-export | verify-tag | request-pull';
 const NAMES_UPSTREAM = "*'@{'[uUpP]*";
 
 /** Runs the real one as it was called. With Landlock alone it may have to be started by the library of `git-steps.ts`. */
@@ -527,10 +530,19 @@ const USES = `case $gv_name in
       *)
         # With nothing but options, it takes the remote branch.
         gv_own=$(($# - gv_left))
+        gv_of=
         for gv_arg do
           gv_own=$((gv_own - 1))
-          case $gv_own:$gv_arg in
-            -*:-*) ;;
+          case $gv_own:$gv_of$gv_arg in
+            -*:'- '*) gv_of= ;;
+            -*:--onto | -*:--strategy | -*:--strategy-option | -*:--whitespace | -*:--empty | -*:--trailer) gv_of='- ' ;;
+            -*:-*)
+              # Letters can be joined. What is left here begins with the first one that can take something.
+              case \${gv_arg#"\${gv_arg%%[!fikmnqv-]*}"} in
+                [sXC]) gv_of='- ' ;;
+                x*) ${AS_CALLED} ;;
+              esac
+              ;;
             -*) ${AS_CALLED} ;;
           esac
         done
@@ -539,6 +551,39 @@ const USES = `case $gv_name in
     ;;
   *) ${AS_CALLED} ;;
 esac`;
+
+/** What one of these has set for a branch is saved before the next Git goes on. So GoodVibes has to know that it has ended, unless it only reads. */
+const MAY_SET = `    case $gv_name in
+      branch)
+        # Without an option that lists branches, it makes the one that is named, also with -v.
+        gv_own=$(($# - gv_left))
+        gv_of=
+        gv_lists=
+        gv_names=
+        for gv_arg do
+          gv_own=$((gv_own - 1))
+          case $gv_own:$gv_of$gv_arg in
+            -*:'- '*) gv_of= ;;
+            -*:--sort | -*:--format) gv_lists=1 gv_of='- ' ;;
+            -*:--all | -*:--remotes | -*:--list | -*:--show-current | -*:--sort=* | -*:--format=*) gv_lists=1 ;;
+            -*:--contains* | -*:--no-contains* | -*:--merged* | -*:--no-merged* | -*:--points-at*) gv_lists=1 ;;
+            -*:--verbose | -*:--quiet | -*:--color* | -*:--no-color | -*:--column* | -*:--no-column | -*:--abbrev* | -*:--no-abbrev | -*:--ignore-case) ;;
+            # Letters can be joined, as in -vu.
+            -*:--* | -*:-*[uUmMcCdDtf]*) gv_waits=1 ;;
+            -*:-*[alr]*) gv_lists=1 ;;
+            -*:-*) ;;
+            -*) gv_names=1 ;;
+          esac
+        done
+        [ -z "$gv_names" ] || [ -n "$gv_lists" ] || gv_waits=1
+        ;;
+      config)
+        case " $* " in
+          *' --get'* | *' config get '* | *' --list '* | *' -l '*) ;;
+          *' branch.'*) gv_waits=1 ;;
+        esac
+        ;;
+    esac`;
 
 /** These change nothing in the folder of a repository, except for objects. */
 const READS = [
@@ -825,7 +870,7 @@ case $gv_how in
   status | log | show | diff | rev-parse | rev-list | config | branch | for-each-ref | ls-files | ls-tree | cat-file | describe | remote | tag | add | blame | \\
   grep | show-ref | symbolic-ref | merge-base | name-rev | reflog | check-ignore | diff-index | diff-tree | diff-files | hash-object | shortlog | var | version)`}
     gv_waits=
-    # Unless they have to wait for what another one could not save.
+${isAlone ? '' : `${MAY_SET}\n`}    # Unless they have to wait for what another one could not save.
     for gv_report in ${quoted(join(dir, REPORTS))}/*; do
       [ ! -e "$gv_report" ] || gv_waits=1
       break
@@ -998,5 +1043,6 @@ export function writeGitCommand(
     socket,
     setRights: steps ? (rights, beside) => steps.setRights(rights, beside) : undefined,
     pushes: reports.pushes,
+    savedErrors: reports.savedErrors,
   };
 }

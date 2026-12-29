@@ -33,7 +33,7 @@ import { UnreadReply } from './http/unread-reply.ts';
 import { AnswerPortions } from './http/unsent.ts';
 import { OwnReply, type OwnReplyListeners, type ReplyTokens } from './own-reply.ts';
 import {
-  a2aMessage, attachFiles, NotTakenError, openAiMessages, openAiWishes, readyMessage, refuseForcedTool, removeFiles, type ReadyMessage, type SentMessage,
+  a2aMessage, attachFiles, NotTakenError, openAiMessages, openAiWishes, readyMessage, removeFiles, type ReadyMessage, type SentMessage,
 } from './program-messages.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 
@@ -661,7 +661,7 @@ export class ExternalProtocolsHandler {
     req: Request,
     helpers: HttpRequestHelpers,
     initialAuth: ResolvedRequestAuth,
-    messages: () => readonly SentMessage[],
+    messages: readonly SentMessage[],
   ): Promise<
     | { readonly ok: true; readonly message: ReadyMessage; readonly authRes: ResolvedRequestAuth }
     | { readonly ok: false; readonly refusal: string }
@@ -669,7 +669,7 @@ export class ExternalProtocolsHandler {
   > {
     let message: ReadyMessage;
     try {
-      message = await readyMessage(this.daemon.dataDir, messages(), req.signal);
+      message = await readyMessage(this.daemon.dataDir, messages, req.signal);
     } catch (err) {
       if (err instanceof NotTakenError) return { ok: false, refusal: err.message };
       if (req.signal.aborted) return { ok: false, response: helpers.withCors(new Response('Client Closed Request', { status: 499 })) };
@@ -1091,10 +1091,7 @@ export class ExternalProtocolsHandler {
         Response.json({ error: { message: 'messages must be a non-empty array', type: 'invalid_request_error' } }, { status: 400 }),
       );
     }
-    const taken = await this.takeMessage(req, helpers, parsed.authRes ?? auth.authRes, () => {
-      refuseForcedTool(body['tool_choice']);
-      return openAiMessages(rawMessages);
-    });
+    const taken = await this.takeMessage(req, helpers, parsed.authRes ?? auth.authRes, openAiMessages(rawMessages));
     if (!taken.ok) {
       return 'response' in taken ? taken.response : helpers.withCors(
         Response.json({ error: { message: taken.refusal, type: 'invalid_request_error' } }, { status: 400 }),
@@ -1477,7 +1474,7 @@ export class ExternalProtocolsHandler {
     const isNewTask = method === 'tasks/send' || method === 'tasks/sendSubscribe';
     if (isNewTask && !this.canStartTurns(authAfterBody.principal)) return mayNotStart();
     const taken = isNewTask
-      ? await this.takeMessage(req, helpers, authAfterBody, () => [a2aMessage(params['message'])])
+      ? await this.takeMessage(req, helpers, authAfterBody, [a2aMessage(params['message'])])
       : { ok: true as const, message: { prompt: '', files: [] }, authRes: authAfterBody };
     if (!taken.ok) return 'response' in taken ? taken.response : a2aError(-32602, taken.refusal);
     const { authRes: liveAuth, message: { prompt, files } } = taken;

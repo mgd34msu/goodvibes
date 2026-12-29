@@ -439,8 +439,13 @@ export async function callUntilAnswered(
       } catch (err) {
         if (signal.aborted) throw signal.reason;
         if (isRefused(err)) throw err;
-        // Without a connection it has not left. Only a call that may wait for one does so.
-        if (connection === null && !repeatable && !canGoOn(params, callId)) throw err;
+        // Without a connection only a call that may wait for one does so. The others have not left, unless only the event stream is broken.
+        if (connection === null && !repeatable && !canGoOn(params, callId)) {
+          const fate = await ask({ ...question, waitMs: 0 }).catch(() => undefined);
+          if (signal.aborted) throw signal.reason;
+          if (fate?.state === 'done') return resultOf(fate.outcome);
+          if (fate?.state !== 'running') throw err;
+        }
         if (isLastConnection) {
           stopWaiting();
           throw signal.reason;

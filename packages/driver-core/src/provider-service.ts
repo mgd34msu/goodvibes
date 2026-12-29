@@ -58,7 +58,8 @@ export class HarnessProviderService {
   /** The lists that were read since the start; a saved one is shown, and the program asked again. */
   private readonly askedModels = new Set<string>();
   private readonly modelRequests = new Map<string, { readonly answer: Promise<ProgramModels>; readonly stop: AbortController }>();
-  private readonly accountQuestions = new Map<string, SharedQuestion<DriverAuthStatus>>();
+  /** They give nothing when they were stopped. */
+  private readonly accountQuestions = new Map<string, SharedQuestion<DriverAuthStatus | undefined>>();
   private isDisposed = false;
   private readonly modelFailures = new Map<string, {
     readonly problem: NonNullable<ProgramModels['problem']>;
@@ -389,10 +390,22 @@ export class HarnessProviderService {
   private async askAccount(driver: AgentDriver, key: string, account: ProgramAccount): Promise<DriverAuthStatus | undefined> {
     let question = this.accountQuestions.get(key);
     if (!question) {
-      question = new SharedQuestion(async (signal) => driver.authStatus!({ ...account, signal }));
+      question = new SharedQuestion(async (signal) => {
+        const answer = await driver.authStatus!({ ...account, signal }).catch((err: unknown) => {
+          if (!signal.aborted) throw err;
+          return undefined;
+        });
+        return signal.aborted ? undefined : answer;
+      });
       this.accountQuestions.set(key, question);
     }
-    return (await question.within(ACCOUNT_WAIT_MS))?.answer;
+    const until = performance.now() + ACCOUNT_WAIT_MS;
+    for (;;) {
+      const said = await question.within(until - performance.now());
+      if (!said || said.answer) return said?.answer;
+      // The question was of no use any more. Nothing may ask the program while its account changes or it is replaced.
+      if (this.isDisposed || this.isUpdating?.(driver.id) || this.signIns.isUnderway(key)) return undefined;
+    }
   }
 
   /** The account of a program as the program itself describes it, with the sign-in that runs for it. */

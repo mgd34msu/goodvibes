@@ -1,5 +1,6 @@
 import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   acpModel,
@@ -64,7 +65,7 @@ import {
   type RuleWarning,
   type TurnInputParty,
 } from '@goodvibes/policy';
-import { rest } from '@goodvibes/sandbox';
+import { rest, withReason } from '@goodvibes/sandbox';
 import { readTurnContinuation, type CommitEntry, type CutOffTurn, type EventSink, type OutboxLine, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
 import { branchLeftOf } from './lost-parents.ts';
 import { copyContextEdits, copyTurns, keysOfTurns, withNewName, type Renamed } from './model-conversation.ts';
@@ -330,6 +331,10 @@ const STOPPED_BEFORE_ANSWER = 'The agent was stopped before you answered';
 /** The same for the agent. */
 const OVER_BEFORE_ANSWER = 'It was over before the user answered.';
 
+/** For a hook that says nothing itself. */
+const REFUSED_BY_HOOK = 'A hook refused this without a reason.';
+const ASKED_BY_HOOK = 'A hook wants you to confirm this.';
+
 export class SessionEngine {
   readonly sink: EventSink;
   readonly policy: PolicyGate;
@@ -407,6 +412,8 @@ export class SessionEngine {
   private outboxRetryBaseMs = 250;
   private outboxRetryMaxMs = 15_000;
   private outboxRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** How many times in a row the database could not say what waits. */
+  private failedDrains = 0;
   private bootDrainDeferred: boolean;
   private readonly skipUnregisteredOutboxKinds: boolean;
   private disposed = false;
@@ -1896,6 +1903,7 @@ export class SessionEngine {
     readonly targetPaths?: readonly string[] | undefined;
     readonly placesThere?: ReadonlyMap<string, string> | undefined;
     readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
+    readonly whyNot?: (() => string | undefined) | undefined;
     readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
     /** For the input that a hook has made of `rawInput`. */
     readonly describe?: DescribeCall | undefined;
@@ -1958,7 +1966,7 @@ export class SessionEngine {
     let effectiveCommand = input.command;
     let effectiveSummary = input.summary;
     let effectiveTargetPaths = input.targetPaths;
-    let { placesThere, temporaryFolders } = input;
+    let { placesThere, temporaryFolders, whyNot } = input;
     let isCallOnCard = true;
     let effectiveOutgoingFields = input.outgoingFields;
     let effectiveExactMatchFields = input.exactMatchFields;
@@ -2011,7 +2019,7 @@ export class SessionEngine {
           const ownSummary = hookRes.updatedInput['summary'];
           isCallOnCard = !isAnother || (described !== undefined && typeof ownSummary !== 'string');
           if (described) {
-            ({ label: effectiveSummary, command: effectiveCommand, targetPaths: effectiveTargetPaths, placesThere, temporaryFolders } = described);
+            ({ label: effectiveSummary, command: effectiveCommand, targetPaths: effectiveTargetPaths, placesThere, temporaryFolders, whyNot } = described);
             const shown = this.activeToolMeta.get(metaKey)?.shown;
             if (shown) this.emitToolCall(input.sessionId, input.turnId, { ...shown, label: described.label, detail: described.detail });
           }
@@ -2058,12 +2066,12 @@ export class SessionEngine {
         hookWarnings = hookRes.warnings ?? [];
         if (hookRes.decision === 'ask') {
           hookRequestedAsk = true;
-          hookAskReason = hookRes.reason ?? 'Pre-tool hook requested owner confirmation';
+          hookAskReason = hookRes.reason ?? ASKED_BY_HOOK;
         } else if (!hookRes.allow || hookRes.decision === 'deny') {
           return {
             allowed: false,
             scope: 'once',
-            reason: hookRes.reason ?? 'Blocked by pre-tool hook',
+            reason: hookRes.reason ?? REFUSED_BY_HOOK,
             ...(hookAdditionalContext ? { additionalContext: hookAdditionalContext } : {}),
           };
         }
@@ -2166,7 +2174,7 @@ export class SessionEngine {
     }
     if (hookRequestedAsk && !isKept()) {
       const mergedReason = decision.action === 'allow'
-        ? (hookAskReason ?? 'Pre-tool hook requested owner confirmation')
+        ? (hookAskReason ?? ASKED_BY_HOOK)
         : (hookAskReason ? `${decision.reason}; ${hookAskReason}` : decision.reason);
       decision = {
         ...decision,
@@ -2187,6 +2195,9 @@ export class SessionEngine {
         ...networkFor(decision.isolateNetwork, runsLikeMax),
       };
     }
+
+    const cannot = whyNot?.();
+    if (cannot !== undefined) return { allowed: false, scope: 'once', reason: cannot, ...hookExtras };
 
     // Nobody can answer in a session a schedule or an incoming event started.
     if (input.autonomous && !input.interactiveOwnerPresent) {
@@ -2793,7 +2804,10 @@ export class SessionEngine {
     // What waits for a place in a line that has none is not asked for again: the end of a run in it calls drainOutbox()
     const lines = OUTBOX_LINES.filter((line) => this.freePlacesOf(line) > 0);
     const delayMs = this.sink.getNextOutboxDelayMs(Date.now(), { excludeKinds: this.computeOutboxExcludeKinds(), lines });
-    if (delayMs === null) return;
+    if (delayMs !== null) this.wakeOutboxIn(delayMs);
+  }
+
+  private wakeOutboxIn(delayMs: number): void {
     if (this.outboxRetryTimer) {
       clearTimeout(this.outboxRetryTimer);
       this.outboxRetryTimer = null;
@@ -2822,11 +2836,20 @@ export class SessionEngine {
     try {
       while (!this.disposed && !this.bootDrainDeferred && !this.sink.isClosed()) {
         const excludeKinds = this.computeOutboxExcludeKinds();
-        const claimed = OUTBOX_LINES.flatMap((line) => {
+        const claimed: { readonly row: OutboxRow; readonly line: OutboxLine }[] = [];
+        const problems: unknown[] = [];
+        for (const line of OUTBOX_LINES) {
           const free = this.freePlacesOf(line);
-          return free > 0 ? this.sink.claimPendingOutbox(free, Date.now(), { excludeKinds, lines: [line] }).map((row) => ({ row, line })) : [];
-        });
-        if (claimed.length === 0) break;
+          if (free <= 0) continue;
+          try {
+            for (const row of this.sink.claimPendingOutbox(free, Date.now(), { excludeKinds, lines: [line] })) claimed.push({ row, line });
+          } catch (err) {
+            // What was claimed for the lines before still begins.
+            problems.push(err);
+            break;
+          }
+        }
+        if (claimed.length === 0 && problems.length === 0) break;
         for (const { row, line } of claimed) {
           this.activeEffects.set(row.id, line);
           void runDetachedFromAsyncContext(() => this.runEffectRow(row)).finally(() => {
@@ -2838,9 +2861,19 @@ export class SessionEngine {
             }
           });
         }
+        if (problems.length > 0) throw problems[0];
       }
       if (!this.disposed && !this.bootDrainDeferred && !this.sink.isClosed() && this.freePlacesOf('work') <= 0) this.sayWhoWaits();
       this.scheduleNextOutboxWakeup();
+      this.failedDrains = 0;
+    } catch (err) {
+      if (this.disposed || this.sink.isClosed()) return;
+      // The disk can be full or too busy for the moment. What waits is still there, and is asked for again.
+      this.failedDrains += 1;
+      if (this.failedDrains === 1) {
+        console.error(`[goodvibes:session-engine] ${withReason('What waits to be done can\'t begin yet, and is tried again', err, dirname(this.sink.db.filename))}`);
+      }
+      this.wakeOutboxIn(this.computeOutboxBackoffMs(this.failedDrains));
     } finally {
       this.drainingOutbox = false;
     }
@@ -2953,7 +2986,7 @@ export class SessionEngine {
             return;
           }
           if (!hookRes.allow || hookRes.decision === 'deny') {
-            this.settleTurnFailed(sessionId, turnId, assistantMessageId, hookRes.reason ?? 'Blocked by pre-turn hook');
+            this.settleTurnFailed(sessionId, turnId, assistantMessageId, hookRes.reason ?? REFUSED_BY_HOOK);
             this.sink.markOutboxDone(row.id);
             return;
           }

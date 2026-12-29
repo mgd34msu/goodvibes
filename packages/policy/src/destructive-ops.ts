@@ -142,6 +142,14 @@ function valuesOfPattern(
   return { values: [...values.map((value) => inHome + value), ...all.values], isUnclear: truncated };
 }
 
+/** Where the wildcards begin that a path ends with, such as `/*` or `/**` with a slash behind it; -1 when it ends with none. */
+function endingWildcards(path: string): number {
+  let at = path.length;
+  while (at > 0 && (path[at - 1] === '/' || path[at - 1] === '*')) at -= 1;
+  const slash = path.indexOf('/', at);
+  return slash !== -1 && path.includes('*', slash) ? slash : -1;
+}
+
 export function isCatastrophicRmTargetPath(rawTarget: string, cwd: string, homeDir: string): boolean {
   const cleaned = rawTarget.trim().replace(/^["']|["']$/g, '');
   if (!cleaned) return false;
@@ -203,11 +211,13 @@ export function isCatastrophicRmTargetPath(rawTarget: string, cwd: string, homeD
     // Normalize `~`, `~<user>`, `$HOME`, `${HOME...}`, trailing wildcards (`/*`, `/*/`, `/**`, `/**/`, `*`, `*/`, `**`),
     // and resolve relative paths against walked `cwd` (both lexically and following symlinks before `..`).
     let candidate = variant;
-    const hadWildcard = /^(?:\*+\/*)+$/.test(candidate) || /(?:\/+\*+)+\/*$/.test(candidate);
-    if (/^(?:\*+\/*)+$/.test(candidate)) {
+    const isWildcard = /^\*[*/]*$/.test(candidate);
+    const wildcardsAt = endingWildcards(candidate);
+    const hadWildcard = isWildcard || wildcardsAt !== -1;
+    if (isWildcard) {
       candidate = cwd;
-    } else if (/(?:\/+\*+)+\/*$/.test(candidate)) {
-      candidate = candidate.replace(/(?:\/+\*+)+\/*$/, '') || '/';
+    } else if (hadWildcard) {
+      candidate = candidate.slice(0, wildcardsAt) || '/';
     }
 
     // Handle `${HOME...}` parameter expansion modifiers (`${HOME%/}`, `${HOME:-/}`, `${HOME//...}`, etc.)
@@ -623,9 +633,20 @@ export function hasCatastrophicRmInPrograms(
   return false;
 }
 
-/** The commands of a text, each by itself. Where a line ends in a backslash, the next one belongs to it. */
-function commandsIn(text: string): string[] {
-  const joined = text.replace(/\\\r?\n/g, '');
+/** The lines of a text in which that stands, as they are there. The whole text where a value in braces goes over several lines. */
+function linesWith(name: string, text: string): string {
+  if (/\$\{[A-Za-z_][^}\n]*\n/.test(text)) return text;
+  let lines = '';
+  for (let at = text.indexOf(name), end = 0; at >= 0; at = text.indexOf(name, end)) {
+    end = text.indexOf('\n', at) + 1 || text.length;
+    lines += text.slice(text.lastIndexOf('\n', at) + 1, end);
+  }
+  return lines;
+}
+
+/** The commands of a text in whose lines that stands, each by itself. Where a line ends in a backslash, the next one belongs to it. */
+function commandsIn(text: string, name: string): string[] {
+  const joined = linesWith(name, text.replace(/\\\r?\n/g, ''));
   const savedParams: string[] = [];
   const withSavedParams = joined.includes('${') && joined.includes('}')
     ? joined.replace(/\$\{[A-Za-z_][A-Za-z0-9_]*[^}]*\}/g, (m) => {
@@ -640,17 +661,70 @@ function commandsIn(text: string): string[] {
     // Within a word they are part of a name. What stands before the sign is looked at after it, as few places have one.
     .replace(/\{(?<![^\s;&|"']\{)(?=\s)|\}(?<![^\s;&|]\})(?![^\s;&|"'])/g, ' ; ')
     .replace(/__GV_PARAM_(\d+)__/g, (_, idx: string) => savedParams[Number.parseInt(idx, 10)] ?? '')
-    // `\;` ends the command of `find -exec`. In `2>&1` and `&>log` the sign belongs to where the output goes.
-    .split(/\\?(?:&&|\|\||[;|\r\n]|(?<![<>\\])&(?!>))/);
+    // `\;` ends the command of `find -exec`.
+    .split(/\\?(?:&&|\|\||[;|\r\n])/)
+    .flatMap(splitAtAmpersands);
 }
+
+/** In `2>&1` and `&>log` the sign belongs to where the output goes, and in `rm "R&D" b` to a name. */
+function splitAtAmpersands(text: string): string[] {
+  if (!text.includes('&')) return [text];
+  const commands: string[] = [];
+  let begin = 0;
+  let isProgramNamed = false;
+  /** The one that a name behind the program began with. */
+  let quote: string | undefined;
+  for (const { 0: sign, index } of text.matchAll(/\b(?:rm|chmod)["']?\s|["']|(?<![<>\\])&(?!>)/g)) {
+    if (sign === '&') {
+      if (quote !== undefined) continue;
+      commands.push(text.slice(begin, index));
+      begin = index + 1;
+      isProgramNamed = false;
+    } else if (sign !== '"' && sign !== "'") {
+      isProgramNamed = true;
+      // A name can end with these letters, as in `rm "how to rm" & ls`.
+      if (quote !== undefined && sign.includes(quote)) quote = undefined;
+    } else if (sign === quote) {
+      quote = undefined;
+    } else if (quote === undefined && isProgramNamed && beginsName(text, index)) {
+      quote = sign;
+    }
+  }
+  return [...commands, text.slice(begin)];
+}
+
+/** Whether a name begins with the quotation mark there. In front of an & it can also be the end of a text, as in `echo "rm x"& ls`. */
+function beginsName(text: string, at: number): boolean {
+  const next = text.charAt(at + 1);
+  if (next !== '&') return /\S/.test(next);
+  const end = text.indexOf(text.charAt(at), at + 1);
+  return end !== -1 && (/[\s\\]/.test(text.charAt(at - 1)) || !/\s/.test(text.slice(at, end)));
+}
+
+/** Without the quotation marks behind it, of which there can be several in code: `system("rm -rf \"a & b\" \"/\"")`. */
+function withoutQuotesBehind(word: string): string {
+  let end = word.length;
+  while (end > 0 && '"\''.includes(word.charAt(end - 1))) {
+    end -= 1;
+    while (word.charAt(end - 1) === '\\') end -= 1;
+  }
+  return word.slice(0, end);
+}
+
+/** Where `name` stands as a program. In code there can be several quotation marks and backslashes in front of it. */
+const programAt = (tokens: readonly string[], name: string): number => tokens.findIndex((token) => {
+  if (!token.includes(name)) return false;
+  const bare = withoutQuotesBehind(token);
+  return bare.endsWith(name) && /^[\\"']*(?:(?:\/usr)?\/bin\/)?$/.test(bare.slice(0, -name.length));
+});
 
 export function hasCatastrophicRm(command: string, defaultCwd = process.cwd()): boolean {
   if (!command.includes('rm')) return false;
   const homeDir = process.env['HOME']?.trim() || homedir();
-  for (const seg of commandsIn(command)) {
+  for (const seg of commandsIn(command, 'rm')) {
     if (!seg.includes('rm')) continue;
     const tokens = seg.trim().split(/\s+/).filter(Boolean);
-    const rmIdx = tokens.findIndex((t) => t === 'rm' || t === '/bin/rm' || t === '/usr/bin/rm');
+    const rmIdx = programAt(tokens, 'rm');
     if (rmIdx < 0) continue;
     let hasRecursive = false;
     let afterDoubleDash = false;
@@ -676,7 +750,7 @@ export function hasCatastrophicRm(command: string, defaultCwd = process.cwd()): 
       }
       targets.push(tok);
     }
-    if (hasRecursive && targets.some((t) => isCatastrophicRmTargetPath(t, defaultCwd, homeDir))) {
+    if (hasRecursive && targets.some((t) => isCatastrophicRmTargetPath(withoutQuotesBehind(t), defaultCwd, homeDir))) {
       return true;
     }
   }
@@ -914,10 +988,10 @@ function isChmodReferenceFlag(tok: string): 'eq' | 'sep' | null {
 export function hasCatastrophicChmod(command: string, defaultCwd = process.cwd()): string | undefined {
   if (!command.includes('chmod')) return undefined;
   const homeDir = process.env['HOME']?.trim() || homedir();
-  for (const seg of commandsIn(command)) {
+  for (const seg of commandsIn(command, 'chmod')) {
     if (!seg.includes('chmod')) continue;
     const tokens = seg.trim().split(/\s+/).filter(Boolean);
-    const chmodIdx = tokens.findIndex((t) => t === 'chmod' || t === '/bin/chmod' || t === '/usr/bin/chmod');
+    const chmodIdx = programAt(tokens, 'chmod');
     if (chmodIdx < 0) continue;
     let recursive = false;
     let hasReference = false;
@@ -962,13 +1036,13 @@ export function hasCatastrophicChmod(command: string, defaultCwd = process.cwd()
     }
     const checkRawChmodPos = (posList: readonly string[], isRef: boolean): string | undefined => {
       if (isRef && posList.length >= 1) {
-        if (posList.some((t) => isCatastrophicRmTargetPath(t, defaultCwd, homeDir))) {
+        if (posList.some((t) => isCatastrophicRmTargetPath(withoutQuotesBehind(t), defaultCwd, homeDir))) {
           return 'giving the whole system or your home folder the rights of another file (chmod --reference)';
         }
       }
       if (!isRef && posList.length >= 2) {
         const modeKind = isCatastrophicChmodMode(posList[0]!);
-        if (modeKind && posList.slice(1).some((t) => isCatastrophicRmTargetPath(t, defaultCwd, homeDir))) {
+        if (modeKind && posList.slice(1).some((t) => isCatastrophicRmTargetPath(withoutQuotesBehind(t), defaultCwd, homeDir))) {
           return modeKind === 'world-writable'
             ? 'letting every account of this computer change the whole system or your home folder (chmod)'
             : 'taking away the rights to the whole system or to your home folder (chmod)';

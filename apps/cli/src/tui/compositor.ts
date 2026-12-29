@@ -3,6 +3,7 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, formatElapsed, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
 import { formatQuestionLines, inOneLine, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
+import { widthBelowChat } from './below-chat.ts';
 import {
   clampTerminalDimension,
   composeLayers,
@@ -1090,6 +1091,8 @@ export interface ScreenFrame {
   readonly searchGoesOn?: boolean | undefined;
   /** The row of `historyLines` the search is at. */
   readonly searchRow?: number | undefined;
+  /** What is said below the chat for some seconds is so long that it takes rows from the chat. */
+  readonly isSaidInRows: boolean;
   readonly footerTargets?: readonly FooterHitTarget[] | undefined;
   readonly modalHitTargets?: readonly ModalScreenHitTarget[] | undefined;
   /** Approval ID whose full approval bar (header, detail, and action row) is unobstructed and visible on screen. */
@@ -1622,7 +1625,7 @@ export function buildScreenFrame(
   }
 
   // What is said below the chat for some seconds: in the last line where that has room for it, or else in rows of its own.
-  const saidWidth = Math.max(1, cols - 6);
+  const saidWidth = widthBelowChat(cols);
   const said = state.header.statusMessage ? singleLine(state.header.statusMessage) : '';
   const saidRow = (line: string): string => fitDisplayWidth(`   ${fg(tokens.warning)}${line}${rst}`, cols);
   const isSaidLong = getDisplayWidth(said) > saidWidth;
@@ -1639,9 +1642,10 @@ export function buildScreenFrame(
     if (room > 1) saidRows.push(...firstLines(said, saidWidth, room));
   }
 
+  // An open window, the search and the hidden field for a secret take every key, so none stops anything until they are closed.
+  const isStopFree = !state.modal && !state.search?.active && !state.secretPrompt?.inField;
   const pushRunningRow = (glyph: string, phrase: string, elapsed: string, keyShown: RunningKey | undefined): void => {
-    // An open window takes every key, so none stops anything until it is closed.
-    const keyHint = keyShown && !state.modal
+    const keyHint = keyShown && isStopFree
       ? `${renderKeycapPill(keyShown.key, tokens, colorOn)} ${fg(tokens.textFaint)}${keyShown.does}${rst}`
       : '';
     const left = `   ${paintGradientText(glyph, tokens.brand, tokens.brandEnd, { bold: true, noColor })}  ${fg(tokens.textMuted)}${sanitizeDisplayText(phrase)}${rst}${fg(tokens.textFaint)}${elapsed}${rst}`;
@@ -1721,7 +1725,7 @@ export function buildScreenFrame(
   const { turnRunning, throbberKey } = state.header;
   const placeholderText = turnRunning
     // In the chat of an agent Esc goes back
-    ? `Type a follow-up (queued)${throbberKey ? ` or press ${throbberKey.key === 'esc' ? 'Esc' : 'Ctrl+C'} to cancel` : ''}`
+    ? `Type a follow-up (queued)${throbberKey && isStopFree ? ` or press ${throbberKey.key === 'esc' ? 'Esc' : 'Ctrl+C'} to cancel` : ''}`
     : state.nextMessage
       ? `Tab: ${state.nextMessage}`
       : composerInnerWidth >= 53 ? 'Ask anything, or type / for commands and @ for files' : 'Ask anything, / for commands, @ for files';
@@ -2334,6 +2338,7 @@ export function buildScreenFrame(
     searchMatchCount,
     ...(searchGoesOn ? { searchGoesOn } : {}),
     ...(searchRow !== undefined ? { searchRow } : {}),
+    isSaidInRows: saidRows.length > 0,
     footerTargets,
     modalHitTargets,
     ...(visibleApprovalId !== undefined ? { visibleApprovalId } : {}),

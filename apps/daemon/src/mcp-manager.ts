@@ -417,10 +417,22 @@ export interface DaemonMcpManager {
 /** A question of a server that waits for its answer. */
 interface OpenQuestion {
   /** The call in whose chat it stands. */
-  readonly shownFor: ActiveMcpToolCallContext;
+  shownFor: ActiveMcpToolCallContext;
   /** The calls it can be for. When none of them runs any more, nobody waits for the answer. */
   readonly calls: Set<ActiveMcpToolCallContext>;
   readonly end: AbortController;
+  /** Called when one of these calls has ended. */
+  lookAgain?: () => void;
+}
+
+/** Aborted once none of these calls of one chat waits any more: each of them has ended or was given up. */
+function whenNoneWaits(calls: readonly ActiveMcpToolCallContext[], question: OpenQuestion): AbortSignal {
+  const all = new AbortController();
+  const look = (): void => { if (calls.every((call) => call.signal.aborted || !question.calls.has(call))) all.abort(); };
+  question.lookAgain = look;
+  for (const { signal } of calls) signal.addEventListener('abort', look, { once: true });
+  look();
+  return all.signal;
 }
 
 interface SavedMcpServerRow {
@@ -774,6 +786,15 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     return driverId === 'native' ? undefined : driverId;
   };
 
+  /**
+   * The server doesn't say which of its calls it asks for, but the answer reaches the right one in any chat. The likeliest is
+   * the newest that hasn't asked yet.
+   */
+  const likeliestToAsk = (calls: readonly ActiveMcpToolCallContext[]): ActiveMcpToolCallContext | undefined => {
+    const asked = new Set([...openQuestions].map(({ shownFor }) => shownFor));
+    return calls.findLast((call) => !asked.has(call)) ?? calls.at(-1);
+  };
+
   const resolveFallbackMcpCall = (serverId: string): ActiveMcpToolCallContext | undefined => {
     const list = activeMcpCallsByServer.get(serverId);
     if (!list || list.length === 0) return undefined;
@@ -783,11 +804,9 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       (entry) => entry.sessionId === first.sessionId && entry.workspaceRoot === first.workspaceRoot,
     );
     if (!sameSession) {
-      // The server doesn't say which of these calls it asks for, but the answer reaches the right one in any chat. The
-      // likeliest is the newest that hasn't asked yet. Only what goes to the user anyway can stand in another chat.
+      // Only what goes to the user anyway can stand in another chat.
       if (live.daemonStopped || sink.isClosed() || !list.every((entry) => outsideProgramIn(entry.sessionId))) return undefined;
-      const asked = new Set([...openQuestions].map(({ shownFor }) => shownFor));
-      return list.findLast((entry) => !asked.has(entry)) ?? list.at(-1);
+      return likeliestToAsk(list);
     }
     return {
       sessionId: first.sessionId,
@@ -852,9 +871,10 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
 
   /**
    * A question a server asks during a call of another program goes to the user at every level.
-   * Sessions a channel writes in, and GoodVibes' own agent, are answered as before.
+   * Sessions a channel writes in, and GoodVibes' own agent, are answered as before. Undefined when the card went away
+   * without an answer, for example with the end of the reply in its chat.
    */
-  const answerElicitation = async (req: ElicitationRequest): Promise<ElicitationResponse> => {
+  const answerElicitation = async (req: ElicitationRequest): Promise<ElicitationResponse | undefined> => {
     const call = activeMcpToolCallStorage.getStore();
     if (!call || live.daemonStopped || sink.isClosed()) return mcpElicitationHandler(req);
     const sess = sink.getSession(call.sessionId);
@@ -886,7 +906,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       questions,
       signal: call.signal,
     });
-    if (call.signal.aborted) return { action: 'cancel' };
+    if (!asked.allowed && !asked.answered) return undefined;
     return mcpPromptAnswer(prompt, asked.allowed ? 'once' : 'no', asked.answers);
   };
 
@@ -895,13 +915,26 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       const running = activeMcpCallsByServer.get(serverId) ?? [];
       const from = activeMcpToolCallStorage.getStore();
       const isFromCall = from !== undefined && running.includes(from);
-      const call = isFromCall ? from : resolveFallbackMcpCall(serverId) ?? from;
-      if (!call) return answerElicitation(req);
+      let call = isFromCall ? from : resolveFallbackMcpCall(serverId) ?? from;
+      if (!call) return await answerElicitation(req) ?? { action: 'cancel' };
       const question: OpenQuestion = { shownFor: call, calls: new Set(isFromCall ? [from] : running), end: new AbortController() };
       openQuestions.add(question);
-      const signal = AbortSignal.any([call.signal, question.end.signal, ...(takenBack ? [takenBack] : [])]);
+      const nobodyWaits = AbortSignal.any([question.end.signal, ...(takenBack ? [takenBack] : [])]);
+      const over = new Set<string>();
       try {
-        return await activeMcpToolCallStorage.run({ ...call, signal }, () => answerElicitation(req));
+        while (call && !nobodyWaits.aborted) {
+          question.shownFor = call;
+          // When the program gives up one of its calls in this chat, the question can still be for another one.
+          const { sessionId } = call;
+          const there = [...question.calls].filter((other) => other.sessionId === sessionId);
+          const signal = AbortSignal.any([there.length > 0 ? whenNoneWaits(there, question) : call.signal, nobodyWaits]);
+          const answer = await activeMcpToolCallStorage.run({ ...call, signal }, () => answerElicitation(req));
+          if (answer) return answer;
+          // The card went away with the reply in its chat. The question was for another call, and stands in its chat now.
+          over.add(call.sessionId);
+          call = likeliestToAsk([...question.calls].filter((other) => !over.has(other.sessionId) && !other.signal.aborted && outsideProgramIn(other.sessionId)));
+        }
+        return { action: 'cancel' };
       } finally {
         openQuestions.delete(question);
       }
@@ -960,7 +993,11 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           if (serverCalls.length === 0 && activeMcpCallsByServer.get(id) === serverCalls) {
             activeMcpCallsByServer.delete(id);
           }
-          for (const { calls, end } of openQuestions) if (calls.delete(callCtx) && calls.size === 0) end.abort();
+          for (const question of openQuestions) {
+            if (!question.calls.delete(callCtx)) continue;
+            if (question.calls.size === 0) question.end.abort();
+            else question.lookAgain?.();
+          }
         }
       },
     };

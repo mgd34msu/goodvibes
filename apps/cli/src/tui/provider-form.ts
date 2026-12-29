@@ -44,6 +44,23 @@ export async function loadModelsOf(
   actions.renderNow();
 }
 
+/** How it stands by what was saved for it, until the list of providers says it. A variable of the same name still counts before that. */
+function withSaved(provider: ProviderModalEntry, keyName: string, saved: Readonly<Record<string, string | null>>): ProviderModalEntry {
+  const { keyPlace, settings = [] } = provider;
+  const isKeyUsed = Object.hasOwn(saved, keyName) && !(keyPlace?.isVariable && keyPlace.name === keyName);
+  return {
+    ...provider,
+    ...(isKeyUsed ? { access: 'key' as const, keyPlace: { name: keyName, isVariable: false } } : {}),
+    settings: settings.map((setting): ProviderSetting => {
+      const value = saved[setting.key];
+      if (value === undefined || (typeof setting.from === 'object' && setting.from.variable === setting.key)) return setting;
+      return value === null
+        ? { ...setting, value: '', from: undefined, problem: 'Taken out.' }
+        : { ...setting, value, from: 'entered', problem: undefined };
+    }),
+  };
+}
+
 class ProviderForm extends PagesScreen<'form'> {
   readonly name = 'Providers';
   private typed: Readonly<Record<string, string>> = {};
@@ -111,8 +128,6 @@ class ProviderForm extends PagesScreen<'form'> {
   private save(): void {
     const { tui, actions, from, provider, keyName, typed } = this;
     const changes = this.changes();
-    /** What was typed since. */
-    const typedSince = (): Record<string, string> => Object.fromEntries(Object.entries(this.typed).filter(([key, text]) => text !== typed[key]));
     if (Object.keys(changes).length === 0) {
       this.say(failedNotice('Change something first.'));
       return;
@@ -128,16 +143,31 @@ class ProviderForm extends PagesScreen<'form'> {
         this.isSaving = false;
       }
       const saved = savedAccess(provider.displayName, keyName, changes);
-      const goesOn = this.screen.editor !== undefined || Object.keys(typedSince()).length > 0;
+      // What is saved is nothing filled in any more, whether the list can be read or not. The rest was typed since.
+      this.provider = withSaved(this.provider, keyName, changes);
+      this.typed = Object.fromEntries(Object.entries(this.typed).filter(([key, text]) => text !== typed[key]));
+      const goesOn = this.screen.editor !== undefined || Object.keys(this.typed).length > 0;
       if (goesOn) this.say(doneNotice(note ? `${saved}. ${note}` : saved));
       else this.leave();
+      const showSaved = async (): Promise<void> => {
+        if (goesOn && await this.readAgain()) this.renderNow();
+      };
+      // The models can take long.
+      await showSaved();
       if (tui.hostGen !== this.hostGen) return;
       await loadModelsOf(tui, actions, from, provider, saved, note);
-      if (!goesOn) return;
-      this.provider = from.providers.find(({ id }) => id === provider.id) ?? provider;
-      this.typed = typedSince();
-      this.renderNow();
+      await showSaved();
     });
+  }
+
+  /** How the provider stands by now; `false` when that can't be read. */
+  private async readAgain(): Promise<boolean> {
+    const { tui, hostGen, from, provider } = this;
+    if (tui.hostGen !== hostGen) return false;
+    const listed = (await this.actions.loadProvidersForModal(from)).find(({ id }) => id === provider.id);
+    if (!listed || from.problem !== undefined || tui.hostGen !== hostGen) return false;
+    this.provider = listed;
+    return true;
   }
 }
 

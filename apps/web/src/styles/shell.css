@@ -395,6 +395,8 @@
   height: 100vh;
   height: 100dvh;
   min-width: 0;
+  /* When the message box doesn't fit below several questions and reminders, its buttons are reached by scrolling */
+  overflow-y: auto;
   background: transparent;
 }
 

@@ -1,5 +1,6 @@
 import { PERL_OLDER_CALLS } from './older-calls.ts';
 import { BUN_REST_IN_GIT, PERL_REST_IN_GIT } from './git-folder-calls.ts';
+import { BUN_MOVED_FOLDERS, PERL_MOVED_FOLDERS, PERL_PLACES } from './moved-folders.ts';
 import { STAYS } from './stays-behind.ts';
 import { BUN_TREES, PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
 import { BUN_COPY, PERL_COPY_WHEN_NEEDED } from './whole-copies.ts';
@@ -172,7 +173,8 @@ close $told;
 if ($stays) { syscall($n{close}, $_) for 3, 4 }
 rights(1 << 18 | 1 << 19 | 1 << 21);
 syscall($n{prctl}, 4, 0, 0, 0, 0);
-our ($listener, $changes, $must_look, $waits, @makers) = (-1, -1, 0);
+# %led, %ways, %gone, %near, %found, %held, $went, $has_moved, @to_set_back, @late: see "moved-folders.ts".
+our ($listener, $changes, $must_look, $waits, @makers, %led, %ways, %gone, %near, %found, %held, $went, $has_moved, @to_set_back, @late) = (-1, -1, 0);
 # Read here, because this process has nothing else to do while the other one makes the mounts.
 if ($watching || $is_early) { eval "$watcher; 1" or failed($@) }
 if ($is_early) {
@@ -189,14 +191,23 @@ if ($watching) {
 syswrite $tell, 'x';
 my ($ended, $which, $code) = (syscall($n{signalfd4}, -1, $ends, 8, 0x80000), "\0" x 256);
 my $first = pack 'l s s l s s l s s', $ended, 1, 0, $listener, 1, 0, $changes, 1, 0;
-# Where the kernel can't tell about changes, it is looked for them twice a second.
-my $wait = $must_look ? pack 'q2', 0, 500_000_000 : 0;
-my $soon = pack 'q2', 0, 50_000_000;
+my $settle_at;
 while (1) {
+  lead_late() if @late || $has_moved;
+  lead_held() if %held;
   my $poll = @makers ? join '', $first, map { pack 'l s s', $_->{open}, 1, 0 } @makers : $first;
-  my $count = syscall($n{ppoll}, $poll, 3 + @makers, @pending ? $soon : $wait, 0, 0);
+  # Where the kernel can't tell about changes, it is looked for them twice a second. A new one each time: what is left of it is written into it.
+  my $until = @to_set_back ? pack 'q2', 0, 200_000 : @pending || $went ? pack 'q2', 0, 50_000_000 : %held ? pack 'q2', 0, 10_000_000 : $must_look ? pack 'q2', 0, 500_000_000 : 0;
+  my $count = syscall($n{ppoll}, $poll, 3 + @makers, $until, 0, 0);
   next if $count < 0;
-  if (!$count) { look() if $must_look; settle_trees() if @pending }
+  my $is_quiet = !$count && !@to_set_back;
+  set_back() if @to_set_back;
+  if ($is_quiet) { look() if $must_look; settle_trees() if @pending }
+  # Not at once: it costs more than such a call itself, and some programs make thousands of them.
+  if ($went) {
+    $settle_at ||= clock() + 50_000_000;
+    if ($is_quiet || clock() > $settle_at) { settle_places(); $settle_at = 0 }
+  }
   my(undef, undef, $has_ended, undef, undef, $asks, undef, undef, $changed) = unpack 'l s s l s s l s s', $poll;
   if (@makers) {
     my @said = unpack 'x24 (x6 s)*', $poll;
@@ -208,7 +219,12 @@ while (1) {
     my $got = syscall($n{read}, $ended, $which, 256);
     $waits ||= grep { $got > $_ && unpack("x$_ L", $which) == 30 } 0, 128;
     my $who;
-    while (($who = waitpid -1, 1) > 0) { $code = $? & 127 ? 128 + ($? & 127) : $? >> 8 if $who == $command }
+    # Perl's own "waitpid" doesn't say when one has only stopped.
+    while (($who = syscall $n{wait4}, -1, my $status = "\0" x 4, 1, 0) > 0) {
+      my $how = unpack 'l', $status;
+      next if $led{$who} && lead_on($who, $how);
+      $code = $how & 127 ? 128 + ($how & 127) : $how >> 8 & 255 if $who == $command;
+    }
     if (defined $code && ($stays || !$waits || $who < 0)) {
       # The last thing it did may still be waiting here. There are never more than 16384 changes.
       if ($must_look) { look() }
@@ -231,6 +247,13 @@ while (1) {
   if ($asks & 1) { answer(); syscall($n{close}, $_) for splice @opened }
   elsif ($asks) { substr($first, 8, 4) = pack 'l', -1 }
   read_changes() if $changed;
+}
+# In billionths of a second.
+sub clock {
+  my $now = "\0" x 16;
+  syscall($n{clock_gettime}, 1, $now);
+  my ($seconds, $rest) = unpack 'q2', $now;
+  return $seconds * 1_000_000_000 + $rest;
 }
 
 sub failed {
@@ -741,7 +764,7 @@ sub mount_all {
  * What every helper in Perl needs to answer the calls that come to it. The program around it has `remove`, `move`,
  * `make_file`, `make_folder` and `act_more`. Each of them returns the error for the command, 0 for none, and nothing to let
  * the call go on. `is_elsewhere` says of a call at once that it goes on. `open_project` returns whether something closed has been
- * opened, so that it is worth another try.
+ * opened, so that it is worth another try. `is_folder_at` says whether a path is that of a folder itself, and not of a link to one.
  */
 export const PERL_ANSWERS = String.raw`
 my $goes_nowhere;
@@ -750,9 +773,12 @@ sub answer {
   ioctl $calls, 0xC0502100, $request or return;
   my ($id, $who, undef, $number, undef, undef, @given) = unpack 'Q L L l L Q Q6', $request;
   $asker = $who;
-  if (!$goes_nowhere && is_elsewhere($number, \@given)) {
+  # Where a program goes only has to be known, see "settle_places".
+  my $is_going = $number == $n{chdir} || $number == $n{fchdir};
+  $went = 2 if $is_going;
+  if ($is_going || !$goes_nowhere && is_elsewhere($number, \@given)) {
     my $goes_on = pack 'Q q l L', $id, 0, 0, 1;
-    return if ioctl $calls, 0xC0182101, $goes_on;
+    return if ioctl($calls, 0xC0182101, $goes_on) || $is_going;
   }
   # An older kernel lets a signal end the wait, and the same call is made once more. It has been done already.
   # Perl has made the text longer than what was asked, with whatever was in its memory.
@@ -770,11 +796,29 @@ sub answer {
   elsif ($goes_nowhere ||= $! == 22) { make_call($id, $same, $number, @given) }
 }
 
+# Where the paths are in the calls that make, link, delete or rename something.
+my %paths_of;
+# With a slash at its end, a path means a folder. Of these calls, only one that deletes or renames a folder can do something with it,
+# and what is wrong with every other one says the kernel.
+sub is_for_kernel {
+  my ($number, @given) = @_;
+  # Not above: with Landlock, the calls are answered before this line is reached.
+  %paths_of = map { my ($names, @at) = @$_; map { defined $n{$_} ? ($n{$_} => \@at) : () } split / /, $names }
+    ['unlink mknod', 0], ['unlinkat mknodat symlink', 1], ['symlinkat', 2], ['rename link', 0, 1], ['renameat renameat2 linkat', 1, 3] unless %paths_of;
+  my @at = @{$paths_of{$number} // return 0};
+  return 0 if $number == $n{unlinkat} && $given[2] & 0x200 || !grep { (text_at($given[$_]) // '') =~ m{/\z} } @at;
+  return 1 unless grep { defined $_ && $number == $_ } @n{'rename', 'renameat', 'renameat2'};
+  # Of two that change places, each has to be a folder only when its own path says so.
+  @at = defined $n{renameat2} && $number == $n{renameat2} && $given[4] & 2 ? grep { (text_at($given[$_]) // '') =~ m{/\z} } @at : $at[0];
+  return !!grep { !is_folder_at($_ ? $given[$_ - 1] : 0xffffff9c, $given[$_]) } @at;
+}
+
 sub act {
   my ($id, $number, @given) = @_;
   my $here = 0xffffff9c;
   my $error;
   settle_trees() if @pending;
+  return if is_for_kernel($number, @given);
   if ($number == $n{unlinkat}) { $error = remove(@given) }
   elsif ($number == $n{unlink}) { $error = remove($here, $given[0], 0) }
   elsif ($number == $n{rmdir}) { $error = remove($here, $given[0], 0x200) }
@@ -910,8 +954,10 @@ sub answered {
  */
 export const PERL_WATCHER = String.raw`
 # A folder of the command's own is in %known by its number, and in %apart_from by the real one it stands in for.
-# @read_only: how the paths begin that lead into a Git folder.
-our ($calls, $space, $own_space, $view, $view_open, $whole, @top, %known, %apart_from, %watched, %made_in, %guarded, $asker, $request, %untold, @with_trees, @with_modules, %module_at, $has_own, $has_free, %closed, @asked, @read_only);
+# @read_only: how the paths begin that lead into a Git folder. %moved_to: where something came to from another mount, see "find_name".
+# %kept: by which file it is, where it is open here, or the path that it had if it is deleted, see "keep_those_in". @kept: the same, the
+# oldest first. %kept_by: which one a number of a watch is for. %went_to: the path that the command has given it itself.
+our ($calls, $space, $own_space, $view, $view_open, $whole, @top, %known, %apart_from, %watched, %made_in, %guarded, $asker, $request, %untold, @with_trees, @with_modules, %module_at, $has_own, $has_free, %closed, @asked, @read_only, %moved_to, %kept, @kept, %kept_by, %went_to);
 # Told when somebody opens a file whose writers are just being looked for.
 $SIG{IO} = 'IGNORE';
 
@@ -965,6 +1011,8 @@ sub watch {
   $_->{link} = $links{$_->{path}} for @covers;
   cover_again($_) for @covers;
   cover_settings(@folders);
+  # The command can begin in such a folder, see "settle_places".
+  $went = 1 if grep { $_->{project} && $cwd =~ m{\A\Q$_->{seen}\E/[^/]+/} } @folders;
   return 1;
 }
 # When another program puts new settings in the place of the old ones, the link to the command's copy goes with those. In a folder
@@ -1049,7 +1097,7 @@ sub follow {
   watch_real($f);
   renew_all($f);
 }
-
+${PERL_PLACES}
 # The disk and the number of what is at a path in an open folder, or with 0x1000 of that folder itself. Perl's own "stat" would have to
 # go through /proc, which takes three times as long.
 sub which_at {
@@ -1133,8 +1181,32 @@ my %paths_in = map { my ($name, @at) = split / /; defined $n{$name} ? ($n{$name}
   'chmod -1 0', 'fchmodat 0 1', 'fchmodat2 0 1', 'utimensat 0 1', 'chown -1 0', 'lchown -1 0', 'fchownat 0 1';
 # The ones about something that is open, without a path. "utimensat" can be both.
 my %of_open = map { defined $n{$_} ? ($n{$_} => 1) : () } 'fchmod', 'fchown', 'fsetxattr', 'fremovexattr';
+# Those that go on where a link at the end of the path leads, an opening only without this flag.
+my %through = map { defined $n{$_} ? ($n{$_} => /\Aopen/ ? 0200 : 0) : () } 'open', 'openat', 'chmod', 'fchmodat', 'fchmodat2', 'utimensat', 'chown', 'fchownat';
+# Those that read a link: the same two, and where its text goes, and how much of it.
+our %reads_link = map { my ($name, @at) = split / /; defined $n{$name} ? ($n{$name} => \@at) : () } 'readlink -1 0 1 2', 'readlinkat 0 1 2 3';
 # The C library changes the permissions of something that is open by such a path.
 our $OPEN_BY_PATH = qr{\A/proc/(?:self|thread-self|\d+)/fd/(\d+)\z};
+# Where this process finds the link of a process that a path of the program begins with, such as /proc/self/cwd or /dev/fd/3, and what
+# comes behind it. The numbers of processes are those that the command sees.
+sub process_link {
+  my ($who, $link, $rest) = $_[0] =~ m{\A/(?:proc/(self|thread-self|\d+)|dev(?=/fd/))/(cwd|root|fd/\d+)(/.*)?\z}s or return;
+  return ("/proc/$asker/$link", $rest // '') if ($who // 'self') =~ /self/;
+  return is_at_home() ? ("$view/proc/$who/$link", $rest // '') : ();
+}
+# A path of the program, without such a link at its beginning, which would lead this process somewhere else, or nowhere. $is_folder: the
+# path is that of a folder, which can also be the link itself.
+sub way_at {
+  my ($at, $is_folder) = @_;
+  my $path = text_at($at) // return;
+  return $path if index($path, '/proc/') != 0 && index($path, '/dev/fd/') != 0;
+  my ($link, $rest) = process_link($path);
+  return $path unless defined $link && ($is_folder || $rest =~ m{[^/]});
+  my ($to, @s) = (readlink($link) // '', stat $link);
+  # For a program with another top folder, a path from there means something else.
+  if ($link =~ m{/root\z}) { return $path unless @s && $s[0] == $top[0] && $s[1] == $top[1]; $to = '/' }
+  return $to =~ m{\A/} ? "$to$rest" : $path;
+}
 # Whether nothing is said about the folder that a call is for, so that it goes on. Nearly all of them are such calls: four for each
 # branch that Git fetches, and one for each file that is deleted with a folder. So this looks for nothing else, with as few steps as
 # it can, and says no wherever "place_of" has to look closer.
@@ -1144,15 +1216,18 @@ sub is_elsewhere {
     my $path = readlink("/proc/$asker/fd/" . ($given->[0] & 0xffffffff)) // return 1;
     return !grep { index($path, $_) == 0 } @read_only;
   }
+  return !defined nameless_at($reads_link{$number}, $given) if $reads_link{$number};
   my ($from, $at, $to_from, $to_at) = @{$paths_in{$number} // return 0};
-  my $path = text_at($given->[$at]) // return 0;
+  # A file without a name is made in the folder that the path is of, not in the one above it.
+  return 0 if ($through{$number} // 0) && $given->[$at + 1] & 020000000;
+  my $path = way_at($given->[$at]) // return 0;
   my $cut = 1 + rindex $path, '/';
   return 0 if $cut == length $path || @pending || index($path, '/proc/') == 0 && $path =~ $OPEN_BY_PATH;
   my $above = substr $path, 0, $cut;
   my $folder = ord $path == 47 ? undef : $from < 0 ? 0xffffff9c : $given->[$from] & 0xffffffff;
   # Something that is renamed or linked nearly always stays in its folder.
   if (defined $to_at) {
-    my $to = text_at($given->[$to_at]) // return 0;
+    my $to = way_at($given->[$to_at]) // return 0;
     return 0 if $cut == length $to || $cut != 1 + rindex($to, '/') || $above ne substr $to, 0, $cut;
     return 0 if defined $folder && $folder != ($to_from < 0 ? 0xffffff9c : $given->[$to_from] & 0xffffffff);
   }
@@ -1162,6 +1237,9 @@ sub is_elsewhere {
   return 0 if syscall($n{newfstatat}, $in, $dir, $all, 0) != 0;
   my ($disk, $its) = unpack 'Q2', $all;
   return 0 if $known{$its} || $cut && $disk == $top[0];
+  # A link can lead to such a folder.
+  my $flag = $through{$number};
+  return 0 if defined $flag && !($flag && $given->[$at + 1] & $flag) && syscall($n{readlinkat}, $in, defined $folder ? "$start/$path" : ".$path", $all, 1) > 0;
   return 1 if !@with_trees;
   # 30: read-only.
   return 0 if @with_modules && syscall($n{faccessat}, $in, $dir, 2) != 0 && $! == 30;
@@ -1169,13 +1247,62 @@ sub is_elsewhere {
   # The files of the session's own worktree can have such a path too.
   return index($above, '/worktrees/') < 0 || !(() = trees_around($above));
 }
+# Where this process finds the link that a call reads, if it is that of something open, or of the folder or the file of a program, and says
+# a path where the command doesn't see that: the kernel has none any more for something that was moved, see "name_of".
+sub nameless_at {
+  my ($at, $given) = @_;
+  my $path = text_at($given->[$at->[1]]) // return;
+  return unless $path =~ m{(?:\A|/)(?:\d+|cwd|exe)\z} || $path eq '';
+  if ($path eq '' || ord $path != 47) {
+    my $folder = $at->[0] < 0 ? 0xffffff9c : $given->[$at->[0]] & 0xffffffff;
+    my $start = readlink($folder == 0xffffff9c ? "/proc/$asker/cwd" : "/proc/$asker/fd/$folder") // return;
+    $path = $path eq '' ? $start : "$start/$path";
+  }
+  $path =~ s{\A/(?:proc/(?:thread-)?self(?=/)|dev(?=/fd/))}{/proc/$asker} or $path = "$view$path";
+  my ($who) = $path =~ m{\A((?:\Q$view\E)?/proc/\d+)/} or return;
+  return is_nameless($path, $who) ? $path : undef;
+}
+sub is_nameless {
+  my ($path, $who) = @_;
+  my $to = readlink($path) // return 0;
+  return 0 if ord $to != 47;
+  my @s = stat $path or return 0;
+  my @shown = stat "$view$to";
+  return 0 if @shown && $shown[0] == $s[0] && $shown[1] == $s[1];
+  # Something that is deleted was on the same disk as the folder that it was in.
+  return 0 if $to =~ m{\A(.+)/[^/]+ \(deleted\)\z}s && (@shown = stat "$view$1") && $shown[0] == $s[0];
+  my @space = stat "$who/ns/mnt";
+  return @space && $space[1] == (stat $space)[1] && is_at_home();
+}
+# Says in which folder a program is, as the kernel does. That finds none from when another program has moved the folder until the program
+# has been led there, and it can be moved between two steps.
+sub tell_folder {
+  my ($to, $length) = @_;
+  my $link = "/proc/$asker/cwd";
+  my $name = readlink($link) // return;
+  return unless is_at_home();
+  $name = name_of($link) // return if is_nameless($link, "/proc/$asker");
+  return if $name =~ m{ \(deleted\)\z|\A[^/]};
+  # 34: there is no room for it.
+  return $length > length $name ? tell_text($to, "$name\0") : 34;
+}
+sub tell_text {
+  my ($to, $text) = @_;
+  my ($from, $there) = (pack('P Q', $text, length $text), pack 'Q2', $to, length $text);
+  return syscall($n{process_vm_writev}, $asker, $from, 1, $there, 1, 0) == length $text ? (0, length $text) : 14;
+}
+sub act_more { my ($number, @given) = @_; return $number == $n{getcwd} ? tell_folder(@given) : act_on_more(@_) }
 # With $is_target, something is to be renamed to that: also to new settings for Git. $is_refused is about the last one asked for.
+# $links counts them for a call that goes on where a link leads. It is false for one that is about the link itself.
 our $is_refused;
 sub place_of {
-  my ($folder, $at, $is_target) = @_;
+  my ($folder, $at, $is_target, $links) = @_;
   $is_refused = 0;
-  my $path = text_at($at) // return;
-  $path =~ s{/+\z}{} if substr($path, -1) eq '/';
+  my $path = way_at($at) // return;
+  if (substr($path, -1) eq '/') {
+    $path =~ s{/+\z}{};
+    $links = 0;
+  }
   my $cut = rindex $path, '/';
   my $name = substr $path, $cut + 1;
   return if $name eq '' || $name eq '.' || $name eq '..';
@@ -1194,6 +1321,13 @@ sub place_of {
   }
   my $found = @s ? $known{$s[1]} : undef;
   $found = undef if $found && $found->{disk} != $s[0];
+  # The command sees one of these names as a link that is not its own.
+  if ($links && @s && !($found && $found->{never}{$name}) && defined(my $to = readlink "$dir/$name")) {
+    # What a link of a process leads to, such as /proc/1/fd/3, isn't what its text says.
+    return if $links > 40 || substr($to, -1) eq '/' || $s[0] == ((stat "$view/proc")[0] // 0);
+    $to = substr($path, 0, $cut + 1) . $to unless ord $to == 47;
+    return place_of($folder, \$to, 0, $links + 1);
+  }
   # The command itself does what it wants there, except that it gives nothing one of these names.
   my $is_for_copy = $found && $found->{copy} && $is_target && $name eq 'config';
   $is_refused = $found->{never}{$name} if $found && ($found->{free} || $found->{locks}) && !$is_for_copy;
@@ -1253,8 +1387,11 @@ sub make_file {
   my ($id, $folder, $at, $flags, $mode) = @_;
   return make_nameless(@_) if $flags & 020000000;
   # Openings that make no file come here as well where there are submodules or a copy of the settings.
-  return unless $flags & 0103;
-  my ($f, $name, $is_closed) = place_of($folder, $at) or return;
+  # With a slash at its end, a path is that of a folder, which none of them opens.
+  return if !($flags & 0103) || (text_at($at) // '') =~ m{/\z};
+  # "openat2" is for programs that say which links they follow.
+  my $links = !($flags & (0200 | $n{nofollow})) && unpack('x16 l', $request) != $n{openat2};
+  my ($f, $name, $is_closed) = place_of($folder, $at, 0, $links) or return;
   return make_file_there($id, $f, $name, $is_closed, $flags, $mode);
 }
 sub make_folder {
@@ -1329,7 +1466,7 @@ sub open_project {
   return $done;
 }
 
-sub act_more {
+sub act_on_more {
   my ($number, @given) = @_;
   my $here = 0xffffff9c;
   return change_mode($here, @given) if $number == $n{chmod};
@@ -1337,7 +1474,8 @@ sub act_more {
   return change_times(@given) if $number == $n{utimensat};
   return put_pointer(@given) if $number == $n{symlinkat};
   return put_pointer($given[0], $here, $given[1]) if $number == $n{symlink};
-  return ($given[4] & 0x1400 ? name_nameless(@given) : undef) // put_link(@given[0 .. 3]) if $number == $n{linkat};
+  return ($given[4] & 0x1400 ? name_nameless(@given) : undef) // put_link(@given[0 .. 4]) if $number == $n{linkat};
+  if (my $at = $reads_link{$number}) { return tell_name(nameless_at($at, \@given), @given[@$at[2, 3]]) }
   return $number == $n{fchmodat} || $number == $n{fchmodat2} ? change_mode(@given) : act_on_rest($number, @given);
 }
 ${PERL_REST_IN_GIT}
@@ -1512,6 +1650,15 @@ sub is_mark {
 }
 sub mark { my @s = lstat $_[0]; return @s ? is_mark(@s) ? 1 : 0 : undef }
 sub take_mark { return rmdir $_[0] || unlink $_[0] }
+# Before a mark goes that something is mounted on, see "keep_those_in". Nearly always, nobody has any of that open.
+sub keep_names {
+  my ($f, $name) = @_;
+  my $path = "$f->{seen}/$name";
+  # Takes nothing away: with 4, the kernel says 11 the first time that nobody uses it. 8: not where a link leads.
+  my $is_used = syscall($n{setns}, fileno $space, 0x20000) == 0 && syscall($n{umount2}, $path, 12) != 0 && $! != 11;
+  syscall($n{setns}, fileno $own_space, 0x20000) == 0 or exit 126;
+  keep_those_in($path) if $is_used;
+}
 
 # Whether there is a real entry under this name (1), one of the command's own (0), or none. What another program has just
 # made is shown first. A link is real if it is the same in both folders.
@@ -1588,6 +1735,7 @@ sub remove_there {
   my $error = ($flags & 0x200 ? rmdir($is_real ? $path : $here) : unlink($is_real ? $path : $here)) ? 0 : $! + 0;
   if (!$is_real) { carry($f, $name) if $error }
   elsif (!$f->{git} && (!$error || $error == 2)) {
+    keep_names($f, $name) if mark($here);
     take_mark($here);
     note_links($f, $name);
     return 0;
@@ -1668,8 +1816,16 @@ sub move {
     }
     my $error = rename_with($real, $real_to, $flags);
     return $error if $error;
-    if ($is_real_to && !$flags && !-l $here && !-l $here_to) { renew($f, $to); take_mark($here) }
-    else { rename_with($here, $here_to, $flags & 2) }
+    if ($is_real_to && !$flags && !-l $here && !-l $here_to) {
+      renew($f, $to);
+      keep_names($f, $from);
+      lead_after("$f->{seen}/$from") if -d $here;
+      take_mark($here);
+    }
+    else {
+      keep_names($f, $to) if !($flags & 2) && mark($here_to);
+      rename_with($here, $here_to, $flags & 2);
+    }
     note_links($f, $from, $to);
     return 0;
   }
@@ -1678,6 +1834,7 @@ sub move {
   if (-d $here && !-l $here) {
     if ($is_real_to) {
       rmdir $real_to or $! == 2 or return $! + 0;
+      keep_names($f, $to) if mark($here_to);
       take_mark($here_to);
     }
     uncarry($f, $from);
@@ -1788,8 +1945,36 @@ sub note_change {
   ($f->{last}{$name}, $f->{changed}{$name}) = ($now, $seconds * 1_000_000_000 + $rest);
 }
 
+# For a second name of the file that a link leads to, and not of the link: where that is, for the program. Nothing when the kernel has
+# to follow it.
+sub led_to {
+  my ($folder, $at) = @_;
+  for (1 .. 40) {
+    my ($link, $rest) = process_link(text_at($at) // return);
+    return path_through($link) if defined $link && $rest eq '';
+    my ($above, $name) = path_at($folder, $at) or return;
+    my $open = open_in($view, $above eq '' ? '/' : $above) // return;
+    my $to = readlink("/proc/self/fd/$open/$name") // return $at;
+    return if $to =~ m{(?:\A|/)\z} || (stat "/proc/self/fd/$open")[0] == ((stat "$view/proc")[0] // 0);
+    $to = "$above/$to" if ord $to != 47;
+    $at = \$to;
+  }
+  return;
+}
+# The link of a process can say something else than where it leads: the path of what it leads to, if that is still there, for "text_at".
+sub path_through {
+  my ($link) = @_;
+  my $path = readlink($link) // return;
+  return if ord $path != 47;
+  my ($above, $name) = path_at(0, \$path) or return;
+  my $dir = open_in($view, $above eq '' ? '/' : $above) // return;
+  my @s = stat $link or return;
+  my @t = lstat "/proc/self/fd/$dir/$name";
+  return @t && $t[0] == $s[0] && $t[1] == $s[1] ? \$path : undef;
+}
 sub put_link {
-  my ($folder, $at, $to_folder, $to_at) = @_;
+  my ($folder, $at, $to_folder, $to_at, $flags) = @_;
+  if (($flags || 0) & 0x400) { $at = led_to($folder, $at) // return }
   @asked = ();
   my ($f, $from) = place_of($folder, $at);
   my ($g, $to) = place_of($to_folder, $to_at);
@@ -1845,6 +2030,7 @@ sub between {
   my $is_new = -d _ ? 2 : 1;
   my ($target, $is_over_own) = $g ? entry_in($g, $to, $is_new) : entry_at($to_above, $to_name, $to_open, $is_new);
   return unless defined $target;
+  my @in = $is_new == 2 ? stop_in($f ? "$f->{seen}/$from" : readlink("/proc/self/fd/$open") . "/$name") : ();
   # What the command has made itself is in its own folder, with a second name in the real one.
   uncarry($f, $from) if $is_own && !$is_link;
   my $error = !$is_link ? rename_with($source, $target, $flags) : syscall($n{linkat}, -100, $source, -100, $target, 0) == 0 ? 0 : $! + 0;
@@ -1855,9 +2041,19 @@ sub between {
     $error = replace($own // $its_own, $source, $target) ? 0 : $! + 0 if ($own || $its_own) && defined $disk && $disk == ($to_disk // 0);
   }
   if ($error) { carry($f, $from) if $is_own && !$is_link; return $error }
+  lead_to($target, @in) if @in;
   return 0 if $is_in_git;
-  if ($f && !$is_link) { take_mark("$f->{at}/$from") unless $is_own; note_links($f, $from) }
+  if ($f && !$is_link) {
+    if (!$is_own) { keep_names($f, $from) if mark("$f->{at}/$from"); take_mark("$f->{at}/$from") }
+    note_links($f, $from);
+  }
   if ($g) { delete $g->{carried}{$to}; renew($g, $to, $is_over_own) }
+  return 0 if $is_link;
+  my $its = $g ? $g->{seen} : readlink "/proc/self/fd/$to_open";
+  $moved_to{$its} = 1;
+  # When it is deleted there, nobody can find out any more where it was.
+  if ($is_new == 2) { keep_those_in($its . '/' . ($to_name // $to)) }
+  else { %went_to = () if keys %went_to > 10000; $went_to{which_file($target)} = $its . '/' . ($to_name // $to) }
   return 0;
 }
 sub are_in_one_git { my ($one, $other) = @_; return defined $one && defined $other && grep { index("$one/", "$_->{seen}/") == 0 && index("$other/", "$_->{seen}/") == 0 } @with_trees }
@@ -1889,9 +2085,11 @@ sub entry_in {
   # One that is only in the real folder stands for a folder that another command has just made.
   return ($path, $is_new) if $is_real && -l $here;
   lstat($is_real ? $path : $here);
-  return -f _ || -l _ || !$is_new && -d _ ? ($is_new ? $path : $here, 1) : undef unless $is_real;
-  return (-f _ || ($is_new // 0) != 1 && -d _ && !has_mounts("$f->{seen}/$name")) ? $path : undef;
+  return is_no_folder() || -l _ || !$is_new && -d _ ? ($is_new ? $path : $here, 1) : undef unless $is_real;
+  return (is_no_folder() || ($is_new // 0) != 1 && -d _ && !has_mounts("$f->{seen}/$name")) ? $path : undef;
 }
+# What was looked at last is a file, a pipe or a socket.
+sub is_no_folder { return -f _ || -p _ || -S _ }
 # Whether something is mounted in a folder, or on it: that would come with the folder, but not what closes it.
 sub has_mounts {
   my ($path, $or_on_it) = @_;
@@ -1906,8 +2104,7 @@ sub has_mounts {
 # A folder and a name in it.
 sub path_at {
   my ($folder, $at) = @_;
-  my $path = memory($at, 4096) // return;
-  $path = substr $path, 0, index($path, "\0");
+  my $path = way_at($at) // return;
   my ($above, $name) = $path =~ m{\A(?:(.*)/)?([^/]+)/*\z}s or return;
   return if $name eq '.' || $name eq '..';
   if (ord $path != 47) {
@@ -1916,6 +2113,11 @@ sub path_at {
     $above = defined $above ? "$start/$above" : $start;
   }
   return ($above, $name);
+}
+sub is_folder_at {
+  my ($above, $name) = path_at(@_) or return 1;
+  my $open = open_in($view, $above) // return 1;
+  return lstat("/proc/self/fd/$open/$name") && -d _;
 }
 sub mount_of { open my $in, '<', "/proc/self/fdinfo/$_[0]" or return ''; my ($number) = grep { /^mnt_id:/ } <$in>; return $number // '' }
 sub entry_at {
@@ -1929,7 +2131,7 @@ sub entry_at {
   @s = lstat $seen;
   @r = lstat "$real/$name";
   return $is_new ? "$real/$name" : undef unless @s || @r;
-  return unless @s && @r && $s[0] == $r[0] && $s[1] == $r[1] && (-f _ || -l _ || ($is_new // 0) != 1 && -d _);
+  return unless @s && @r && $s[0] == $r[0] && $s[1] == $r[1] && (is_no_folder() || -l _ || ($is_new // 0) != 1 && -d _);
   if (-l _) {
     # Not one that stands for a folder that another command has just made.
     my $link = readlink("$real/$name") // return;
@@ -2075,22 +2277,51 @@ sub make_file_there {
   my @s = lstat $path;
   return if @s && !-f _;
   my ($open, $error);
+  # In a folder of the command's own, it is made with this, and opened once more where the command sees it. Nothing is written yet for
+  # those who wait for that, so it isn't open for writing until then.
+  my $to_make = $f->{project} ? $flags & ~01003 : $flags;
   for (1 .. 5) {
     my $was = umask umask_of();
-    $open = syscall($n{openat}, -100, $path, $flags | $n{nofollow} | 0x80000, ($mode || 0) + 0);
+    $open = syscall($n{openat}, -100, $path, $to_make | $n{nofollow} | 0x80000, ($mode || 0) + 0);
     $error = $! + 0;
     umask $was;
     # GoodVibes has the lock itself for a moment, but no longer once it has answered.
     last unless $open < 0 && $error == 17 && $f->{is_copy} && $name eq 'config.lock' && ((lstat $path)[7] // 0) < 2;
     ask_to_save($f);
   }
+  # Another program has made it at this moment, and it can only be written to.
+  $open = syscall($n{openat}, -100, $path, $flags | $n{nofollow} | 0x80000, ($mode || 0) + 0) if $open < 0 && $error == 13 && $to_make != $flags;
   return $error if $open < 0;
-  renew($f, $name) if $f->{project};
+  if ($f->{project}) {
+    renew($f, $name);
+    $open = open_shown($open, $path, "$view$f->{seen}/$name", $flags & ~0300 | $n{nofollow} | 0x80000);
+    return $! + 0 if $open < 0;
+  }
   my $value = hand_over($id, $open, $flags);
   return (0, $value) if defined $value;
   # The program has ended meanwhile, or asks again. Its lock would stay for good.
   unlink $path if $flags & 0200;
   return;
+}
+
+# Opens what is open here where the command sees it, so that the program finds that path for it in /proc, and closes it here.
+sub open_shown {
+  my ($open, $path, $shown, $how) = @_;
+  my $here = "/proc/self/fd/$open";
+  # Nobody has to hear that nothing was taken out of an empty file.
+  $how &= ~01000 unless -s $here;
+  my $its = syscall($n{openat}, -100, $shown, $how, 0);
+  if ($its < 0 && $! == 13) {
+    # A program can make a file that nobody can open for writing any more, and still write to it.
+    my $mode = (stat $here)[2] & 07777;
+    if (chmod $mode | 0600, $here) { $its = syscall($n{openat}, -100, $shown, $how, 0); chmod $mode, $here }
+  }
+  if ($its >= 0 && !is_same_file("/proc/self/fd/$its", $here)) { syscall($n{close}, $its); $its = -1 }
+  $its = syscall($n{openat}, -100, $path, $how, 0) if $its < 0;
+  my $error = $! + 0;
+  syscall($n{close}, $open);
+  $! = $error;
+  return $its;
 }
 
 sub make_folder_there {
@@ -2125,7 +2356,7 @@ sub change_times {
 sub change {
   my ($folder, $at, $change, $is_link, $opened) = @_;
   if (!defined $opened && (text_at($at) // '') =~ $OPEN_BY_PATH) { $opened = $1; $at = path_of_open($opened) // return }
-  my ($f, $name, $is_closed) = place_of($folder, $at) or return;
+  my ($f, $name, $is_closed) = place_of($folder, $at, 0, !$is_link && !defined $opened) or return;
   return if !$f->{git} || $is_closed || defined $f->{trees};
   # When a branch is deleted, Git gives a new file in such a worktree the permissions of the old one. A new table gets its own.
   return 1 if $f->{in_trees} && $name !~ /\.lock\z/ && !is_free_table($f, $name) && is_of_another($f->{inside} || $f);
@@ -2210,6 +2441,8 @@ sub renew {
   if (!@s || defined $link || !(-d _ || -f _ || -S _ || -p _)) {
     return if defined $link && defined $is_mark && !$is_mark && !$is_replaced && $put eq $link;
     delete $f->{put}{$name};
+    keep_names($f, $name) if $is_mark;
+    lead_after("$f->{seen}/$name") if $is_mark && -d $here;
     if (!defined $link) { take_mark($here) if defined $is_mark }
     elsif (defined $is_mark && !(-d $here && !-l $here)) { symlink $link, $next and !put_instead($next, $here) || take_mark($next) || return }
     else { take_mark($here) if defined $is_mark; symlink $link, $here or return }
@@ -2219,6 +2452,8 @@ sub renew {
   my $is_folder = -d _;
   my @shown = $is_mark ? stat "$view$f->{seen}/$name" : ();
   return if @shown && $shown[0] == $s[0] && $shown[1] == $s[1];
+  keep_names($f, $name) if $is_mark;
+  lead_after("$f->{seen}/$name") if $is_mark && -d $here;
   if ($is_mark && !$is_folder == !-d $here) {
     # Refused when the file is replaced once more at this moment, so it is tried again.
     for (1 .. 5) { return if show($source, "$f->{seen}/$name", 0, 1) }
@@ -2288,6 +2523,9 @@ sub note_changes {
   for (my $at = 0; $at < $got;) {
     my ($number, $what, undef, $length) = unpack 'l L3', substr $events, $at, 16;
     my $guarded = $guarded{$number};
+    # A folder that a program is in, or one above it, is somewhere else, or it was too many at once.
+    $has_moved = 1 if $what & 0x4800;
+    let_go_of($number) if $kept_by{$number};
     if ($what & 0x4000) {
       # Too many at once.
       look();
@@ -2338,6 +2576,7 @@ sub AUTOLOAD {
   read_rest();
   defined &$called or $has_older_calls++ or eval <<'END_OF_CALLS' . '; 1' or print STDERR $@;
 ${PERL_OLDER_CALLS}
+${PERL_MOVED_FOLDERS}
 END_OF_CALLS
   defined &$called or failed($called);
   goto &$called;
@@ -2559,7 +2798,10 @@ const answer = () => {
   const given = [0, 1, 2, 3, 4, 5].map((i) => request.readBigUInt64LE(32 + 8 * i));
   const reply = Buffer.alloc(24);
   reply.writeBigUInt64LE(id, 0);
-  if (isElsewhere(request.readInt32LE(16), given)) {
+  // Where a program goes only has to be known, see "settlePlaces".
+  const isGoing = [n.chdir, n.fchdir].includes(request.readInt32LE(16));
+  if (isGoing) went = 2;
+  if (isGoing || isElsewhere(request.readInt32LE(16), given)) {
     reply.writeUInt32LE(1, 20);
     call("ioctl", listener, 0xC0182101, reply);
     return;
@@ -2577,9 +2819,25 @@ const answer = () => {
   if (call("ioctl", listener, 0xC0182101, reply) < 0 && result !== undefined) untold.set(same, result);
 };
 
+/** Where the paths are in the calls that make, link, delete or rename something. */
+const pathsOf = new Map([["unlink mknod", 0], ["unlinkat mknodat symlink", 1], ["symlinkat", 2], ["rename link", 0, 1], ["renameat renameat2 linkat", 1, 3]]
+  .flatMap(([names, ...at]) => names.split(" ").flatMap((name) => (n[name] === undefined ? [] : [[n[name], at]]))));
+// With a slash at its end, a path means a folder. Of these calls, only one that deletes or renames a folder can do something with it,
+// and what is wrong with every other one says the kernel.
+const isForKernel = (number, given) => {
+  const at = pathsOf.get(number);
+  const isWithSlash = (i) => Boolean(textAt(given[i])?.endsWith("/"));
+  if (!at || (number === n.unlinkat && given[2] & 0x200n) || !at.some(isWithSlash)) return false;
+  if (![n.rename, n.renameat, n.renameat2].includes(number)) return true;
+  // Of two that change places, each has to be a folder only when its own path says so.
+  const folders = number === n.renameat2 && given[4] & 2n ? at.filter(isWithSlash) : at.slice(0, 1);
+  return folders.some((i) => !isFolderAt(i ? given[i - 1] : 0xffffff9cn, given[i]));
+};
+
 /** The error for the command, 0 for none, undefined to let the call go on. With a value: an object. true: answered already. */
 const act = (id, number, given) => {
   if (pending.size) settleTrees();
+  if (isForKernel(number, given)) return;
   const here = 0xffffff9cn;
   const how = (i) => Number(given[i] & 0xffffffffn);
   switch (number) {
@@ -2889,6 +3147,14 @@ const makeMounts = (mounts) => {
   if (!does("mount", "tmpfs", host, "tmpfs", 7, "mode=0755")) failed(host);
 };
 const takeMark = (path) => does("rmdir", path) || does("unlink", path);
+// Before a mark goes that something is mounted on, see "keepThoseIn". Nearly always, nobody has any of that open.
+const keepNames = (f, name) => {
+  const path = f.seen + "/" + name;
+  // Takes nothing away: with 4, the kernel says 11 the first time that nobody uses it. 8: not where a link leads.
+  const isUsed = goTo(space) && !does("umount2", path, 12) && error !== 11;
+  if (!goTo(ownSpace)) failed("watching");
+  if (isUsed) keepThoseIn(path);
+};
 
 if (n.say) {
   makeMounts(fields(watching));
@@ -2921,7 +3187,8 @@ let [changes, mustLook, whole, viewOpen, view, top, space, ownSpace, asker, requ
 // A folder of the command's own is in "known" by its number, and in "apartFrom" by the real one it stands in for.
 const [known, apartFrom, watched, madeIn, guarded, untold] = [new Map(), new Map(), new Map(), new Map(), new Map(), new Map()];
 const [withTrees, withModules, moduleAt, opened] = [[], [], new Map(), []];
-const closed = new Set();
+// movedTo: where something came to from another mount, see findName.
+const [closed, movedTo] = [new Set(), new Set()];
 // readOnly: how the paths begin that lead into a Git folder.
 let [hasOwn, hasFree, asked, readOnly] = [false, false, [], []];
 // Told when somebody opens a file whose writers are just being looked for: SIGIO.
@@ -2975,6 +3242,8 @@ const watch = () => {
   const first = new Map();
   for (const cover of covers) { cover.link = links.get(cover.path); coverAgain(cover, false, first); }
   coverSettings(folders);
+  // The command can begin in such a folder, see "settlePlaces".
+  if (folders.some(({ isProject, seen }) => isProject && cwd.startsWith(seen + "/") && cwd.slice(seen.length + 1).includes("/"))) went = 1;
   return true;
 };
 // When another program puts new settings in the place of the old ones, the link to the command's copy goes with those. In a folder
@@ -3177,7 +3446,10 @@ const actMore = (number, given, how) => {
   if (number === n.utimensat) return changeTimes(given[0], given[1], given[2], how(3));
   if (number === n.symlinkat) return putPointer(given[0], given[1], given[2]);
   if (number === n.symlink) return putPointer(given[0], here, given[1]);
-  if (number === n.linkat) return (how(4) & 0x1400 ? nameNameless(...given.slice(0, 4), how(4)) : undefined) ?? putLink(...given.slice(0, 4));
+  if (number === n.linkat) return (how(4) & 0x1400 ? nameNameless(...given.slice(0, 4), how(4)) : undefined) ?? putLink(...given.slice(0, 4), how(4));
+  const at = readsLink.get(number);
+  if (at) return tellName(namelessAt(at, given), given[at[2]], given[at[3]]);
+  if (number === n.getcwd) return tellFolder(given[0], given[1]);
   return number === n.fchmodat || number === n.fchmodat2 ? changeMode(given[0], given[1], how(2)) : actOnRest(number, given);
 };
 ${BUN_REST_IN_GIT}
@@ -3191,8 +3463,33 @@ const pathsIn = new Map(Object.entries({
 }).flatMap(([name, at]) => (n[name] === undefined ? [] : [[n[name], at]])));
 // The ones about something that is open, without a path. "utimensat" can be both.
 const ofOpen = new Set([n.fchmod, n.fchown, n.fsetxattr, n.fremovexattr]);
+// Those that go on where a link at the end of the path leads, an opening only without this flag.
+const through = new Map(["open", "openat", "chmod", "fchmodat", "fchmodat2", "utimensat", "chown", "fchownat"]
+  .flatMap((name) => (n[name] === undefined ? [] : [[n[name], name.startsWith("open") ? 0o200 : 0]])));
+// Those that read a link: the same two, and where its text goes, and how much of it.
+const readsLink = new Map([["readlink", [-1, 0, 1, 2]], ["readlinkat", [0, 1, 2, 3]]].flatMap(([name, at]) => (n[name] === undefined ? [] : [[n[name], at]])));
 // The C library changes the permissions of something that is open by such a path.
 const OPEN_BY_PATH = /^\/proc\/(?:self|thread-self|\d+)\/fd\/(\d+)$/;
+// Where this process finds the link of a process that a path of the program begins with, such as /proc/self/cwd or /dev/fd/3, and what
+// comes behind it. The numbers of processes are those that the command sees.
+const processLink = (path) => {
+  const [, who = "self", link, rest = ""] = /^\/(?:proc\/(self|thread-self|\d+)|dev(?=\/fd\/))\/(cwd|root|fd\/\d+)(\/[^]*)?$/.exec(path) ?? [];
+  if (link === undefined) return null;
+  if (who.endsWith("self")) return { link: "/proc/" + asker + "/" + link, rest };
+  return isAtHome() ? { link: view + "/proc/" + who + "/" + link, rest } : null;
+};
+// A path of the program, without such a link at its beginning, which would lead this process somewhere else, or nowhere. isFolder: the
+// path is that of a folder, which can also be the link itself.
+const wayAt = (at, isFolder = false) => {
+  const path = textAt(at);
+  if (path === null || !path.startsWith("/proc/") && !path.startsWith("/dev/fd/")) return path;
+  const { link, rest } = processLink(path) ?? {};
+  if (link === undefined || !isFolder && !/[^/]/.test(rest)) return path;
+  const s = stat(link);
+  // For a program with another top folder, a path from there means something else.
+  const to = !link.endsWith("/root") ? readlink(link) : s && isSame(s, top) ? "/" : null;
+  return to?.startsWith("/") ? to + rest : path;
+};
 // Whether nothing is said about the folder that a call is for, so that it goes on. Nearly all of them are such calls: four for each
 // branch that Git fetches, and one for each file that is deleted with a folder. So this looks for nothing else, with as few steps as
 // it can, and says no wherever placeOf has to look closer.
@@ -3201,9 +3498,13 @@ const isElsewhere = (number, given) => {
     const path = readlink("/proc/" + asker + "/fd/" + (given[0] & 0xffffffffn));
     return path === null || !readOnly.some((start) => path.startsWith(start));
   }
+  if (readsLink.has(number)) return namelessAt(readsLink.get(number), given) === undefined;
+  if (number === n.getcwd) return false;
   const [from, at, toFrom, toAt] = pathsIn.get(number) ?? [];
   if (at === undefined || pending.size) return false;
-  const path = textAt(given[at]) ?? "";
+  // A file without a name is made in the folder that the path is of, not in the one above it.
+  if (through.get(number) && Number(given[at + 1] & 0xffffffffn) & 0o20000000) return false;
+  const path = wayAt(given[at]) ?? "";
   const cut = path.lastIndexOf("/") + 1;
   if (cut === path.length || OPEN_BY_PATH.test(path)) return false;
   const above = path.slice(0, cut);
@@ -3211,7 +3512,7 @@ const isElsewhere = (number, given) => {
   const folder = path.startsWith("/") ? undefined : folderIn(from);
   // Something that is renamed or linked nearly always stays in its folder.
   if (toAt !== undefined) {
-    const to = textAt(given[toAt]) ?? "";
+    const to = wayAt(given[toAt]) ?? "";
     if (to.length === cut || to.lastIndexOf("/") + 1 !== cut || !to.startsWith(above) || (folder !== undefined && folder !== folderIn(toFrom))) return false;
   }
   const start = "/proc/" + asker + (folder === -100 ? "/cwd" : "/fd/" + folder);
@@ -3219,12 +3520,59 @@ const isElsewhere = (number, given) => {
   const all = new BigUint64Array(32);
   if (!does("newfstatat", inside, dir, all, 0)) return false;
   if (known.has(all[0] + " " + all[1]) || (cut && all[0] === top.disk)) return false;
+  // A link can lead to such a folder.
+  const flag = through.get(number);
+  if (flag !== undefined && !(flag && Number(given[at + 1] & 0xffffffffn) & flag) && call("readlinkat", inside, folder === undefined ? "." + path : start + "/" + path, all, 1) > 0) return false;
   if (!withTrees.length) return true;
   // 30: read-only.
   if (withModules.length && !does("faccessat", inside, dir, 2) && error === 30) return false;
   const seen = folder === undefined ? above : (readlink(start) ?? "") + "/" + above;
   // The files of the session's own worktree can have such a path too.
   return !seen.includes("/worktrees/") || !treesAround(seen);
+};
+// Where this process finds the link that a call reads, if it is that of something open, or of the folder or the file of a program, and says
+// a path where the command doesn't see that: the kernel has none any more for something that was moved, see "nameOf".
+const namelessAt = ([from, at], given) => {
+  let path = textAt(given[at]);
+  if (path === null || (path !== "" && !/(?:^|\/)(?:\d+|cwd|exe)$/.test(path))) return;
+  if (!path.startsWith("/")) {
+    const folder = from < 0 ? 0xffffff9cn : given[from] & 0xffffffffn;
+    const start = readlink("/proc/" + asker + (folder === 0xffffff9cn ? "/cwd" : "/fd/" + folder));
+    if (start === null) return;
+    path = path === "" ? start : start + "/" + path;
+  }
+  const [, start, rest] = /^(\/proc\/(?:self|thread-self|\d+)|\/dev(?=\/fd\/))(\/[^]*)$/.exec(path) ?? [];
+  if (start === undefined) return;
+  const who = /\d$/.test(start) ? view + start : "/proc/" + asker;
+  path = who + rest;
+  return isNameless(path, who) ? path : undefined;
+};
+const isNameless = (path, who) => {
+  const to = readlink(path);
+  if (!to?.startsWith("/")) return false;
+  const s = stat(path);
+  const shown = stat(view + to);
+  if (!s || (shown && isSame(shown, s))) return false;
+  // Something that is deleted was on the same disk as the folder that it was in.
+  const [, above] = /^([^]+)\/[^/]+ \(deleted\)$/.exec(to) ?? [];
+  if (above !== undefined && stat(view + above)?.disk === s.disk) return false;
+  return stat(who + "/ns/mnt")?.number === stat("/proc/self/fd/" + space).number && isAtHome();
+};
+// Says in which folder a program is, as the kernel does. That finds none from when another program has moved the folder until the program
+// has been led there, and it can be moved between two steps.
+const tellFolder = (to, length) => {
+  const link = "/proc/" + asker + "/cwd";
+  let name = readlink(link) ?? undefined;
+  if (!isAtHome()) return;
+  if (isNameless(link, "/proc/" + asker)) name = nameOf(link);
+  if (!name?.startsWith("/") || name.endsWith(" (deleted)")) return;
+  // 34: there is no room for it.
+  return length > name.length ? tellText(to, name + "\0") : 34;
+};
+const tellText = (to, what) => {
+  const text = Buffer.from(what, "latin1");
+  const [from, there] = [new BigUint64Array([BigInt(ptr(text)), BigInt(text.length)]), new BigUint64Array([to, BigInt(text.length)])];
+  return call("process_vm_writev", asker, from, 1, there, 1, 0) === text.length ? { value: text.length } : 14;
 };
 // Whether the program that asks sees what the command sees, and still waits for an answer. In a sandbox of its own it has other mounts,
 // and those count for it.
@@ -3234,10 +3582,12 @@ const isAtHome = () => {
   return Boolean(its && itsTop && its.number === own.number && isSame(itsTop, top) && call("ioctl", listener, 0x80082102, Buffer.from(request.subarray(0, 8))) >= 0);
 };
 // With isTarget, something is to be renamed to that: also to new settings for Git. isRefused is about the last one asked for.
+// links counts them for a call that goes on where a link leads. It is 0 for one that is about the link itself.
 let [isRefused, isLinkRefused] = [false, false];
-const placeOf = (given, at, isTarget = false) => {
+const placeOf = (given, at, isTarget = false, links = 0) => {
   isRefused = isLinkRefused = false;
-  const path = textAt(at)?.replace(/\/+$/, "");
+  const asIs = wayAt(at);
+  const path = asIs?.replace(/\/+$/, "");
   if (path === undefined) return null;
   const cut = path.lastIndexOf("/");
   const name = path.slice(cut + 1);
@@ -3259,6 +3609,13 @@ const placeOf = (given, at, isTarget = false) => {
     s = stat(dir);
   }
   let f = s ? known.get(folderKey(s)) : undefined;
+  // The command sees one of these names as a link that is not its own.
+  const to = links && path === asIs && s && !f?.never.has(name) ? readlink(dir + "/" + name) : null;
+  if (to) {
+    // What a link of a process leads to, such as /proc/1/fd/3, isn't what its text says.
+    if (links > 40 || to.endsWith("/") || s.disk === stat(view + "/proc")?.disk) return null;
+    return placeOf(given, to.startsWith("/") ? to : path.slice(0, cut + 1) + to, false, links + 1);
+  }
   // The command itself does what it wants there, except that it gives nothing one of these names.
   const isForCopy = Boolean(f?.copy) && isTarget && name === "config";
   isRefused = Boolean(f?.isFree || f?.hasLocks) && f.never.has(name) && !isForCopy;
@@ -3502,6 +3859,7 @@ const remove = (folder, at, flags) => {
   const result = does(flags & 0x200 ? "rmdir" : "unlink", isReal ? path : here) ? 0 : error;
   if (!isReal) { if (result) carry(f, name); }
   else if (!f.isGit && (!result || result === 2)) {
+    if (mark(here)) keepNames(f, name);
     takeMark(here);
     noteLinks(f, name);
     return 0;
@@ -3580,8 +3938,16 @@ const move = (folder, at, toFolder, toAt, flags) => {
     }
     const result = renameWith(real, realTo, flags);
     if (result) return result;
-    if (isRealTo && !flags && !own?.isLink && !there?.isLink) { renew(f, to); takeMark(here); }
-    else renameWith(here, hereTo, flags & 2);
+    if (isRealTo && !flags && !own?.isLink && !there?.isLink) {
+      renew(f, to);
+      keepNames(f, from);
+      if (own?.isFolder) leadAfter(f.seen + "/" + from);
+      takeMark(here);
+    }
+    else {
+      if (!(flags & 2) && mark(hereTo)) keepNames(f, to);
+      renameWith(here, hereTo, flags & 2);
+    }
     noteLinks(f, from, to);
     return 0;
   }
@@ -3589,6 +3955,7 @@ const move = (folder, at, toFolder, toAt, flags) => {
   if (own.isFolder) {
     if (isRealTo) {
       if (!does("rmdir", realTo) && error !== 2) return error;
+      if (mark(hereTo)) keepNames(f, to);
       takeMark(hereTo);
     }
     uncarry(f, from);
@@ -3694,7 +4061,32 @@ const noteChange = (f, name) => {
   f.changed.set(name, time[0] * 1000000000n + time[1]);
 };
 
-const putLink = (folder, at, toFolder, toAt) => {
+// For a second name of the file that a link leads to, and not of the link: where that is, for the program. undefined when the kernel
+// has to follow it.
+const ledTo = (folder, at) => {
+  for (let i = 0; i < 40; i += 1) {
+    const its = processLink(textAt(at) ?? "");
+    if (its?.rest === "") return pathThrough(its.link);
+    const { above, name } = pathAt(folder, at) ?? {};
+    const open = name === undefined ? -1 : openIn(view, above || "/");
+    if (open < 0) return;
+    const to = readlink("/proc/self/fd/" + open + "/" + name);
+    if (to === null) return at;
+    if (to === "" || to.endsWith("/") || stat("/proc/self/fd/" + open)?.disk === stat(view + "/proc")?.disk) return;
+    at = to.startsWith("/") ? to : above + "/" + to;
+  }
+};
+// The link of a process can say something else than where it leads: the path of what it leads to, if that is still there.
+const pathThrough = (link) => {
+  const path = readlink(link);
+  const place = path?.startsWith("/") ? pathAt(0n, path) : null;
+  const dir = place ? openIn(view, place.above || "/") : -1;
+  const [s, its] = dir < 0 ? [] : [stat(link), lstat("/proc/self/fd/" + dir + "/" + place.name)];
+  return s && its && isSame(its, s) ? path : undefined;
+};
+const putLink = (folder, given, toFolder, toAt, flags = 0) => {
+  const at = flags & 0x400 ? ledTo(folder, given) : given;
+  if (at === undefined) return;
   asked = [];
   const [found, foundTo] = [placeOf(folder, at), placeOf(toFolder, toAt)];
   return isRefused ? 30 : between(true, found, folder, at, foundTo, toFolder, toAt, 0);
@@ -3745,6 +4137,7 @@ const between = (isLink, found, folder, at, foundTo, toFolder, toAt, flags) => {
   const isNew = its.isFolder ? 2 : 1;
   const target = foundTo ? entryIn(foundTo, isNew) : entryAt(to, isNew);
   if (!target) return;
+  const inside = isNew === 2 ? stopIn(found ? found[0].seen + "/" + found[1] : readlink("/proc/self/fd/" + from.open) + "/" + from.name) : [];
   // What the command has made itself is in its own folder, with a second name in the real one.
   const isOwn = found && source !== found[0].real + "/" + found[1];
   // Or over a link, which stays in the command's own folder until another one is put there.
@@ -3757,9 +4150,20 @@ const between = (isLink, found, folder, at, foundTo, toFolder, toAt, flags) => {
     if ((one.own || other.own) && one.disk !== undefined && one.disk === other.disk) result = replace(one.own ?? other.own, source, target);
   }
   if (result) { if (isOwn && !isLink) carry(...found); return result; }
+  if (inside.length) leadTo(target, inside);
   if (isInGit) return 0;
-  if (found && !isLink) { if (!isOwn) takeMark(found[0].at + "/" + found[1]); noteLinks(...found.slice(0, 2)); }
+  if (found && !isLink) {
+    const here = found[0].at + "/" + found[1];
+    if (!isOwn) { if (mark(here)) keepNames(found[0], found[1]); takeMark(here); }
+    noteLinks(...found.slice(0, 2));
+  }
   if (foundTo) { foundTo[0].carried.delete(foundTo[1]); renew(foundTo[0], foundTo[1], isOverOwn); }
+  if (isLink) return 0;
+  const [there, name] = foundTo ? [foundTo[0].seen, foundTo[1]] : [readlink("/proc/self/fd/" + to.open), to.name];
+  movedTo.add(there);
+  // When it is deleted there, nobody can find out any more where it was.
+  if (isNew === 2) keepThoseIn(there + "/" + name);
+  else { if (wentTo.size > 10000) wentTo.clear(); wentTo.set(whichFile(target), there + "/" + name); }
   return 0;
 };
 const areInOneGit = (one, other) => withTrees.some(({ seen }) => (one + "/").startsWith(seen + "/") && (other + "/").startsWith(seen + "/"));
@@ -3786,8 +4190,8 @@ const entryIn = ([f, name], isNew) => {
   // One that is only in the real folder stands for a folder that another command has just made.
   if (isReal && lstat(here)?.isLink) return path;
   const s = lstat(isReal ? path : here);
-  if (!isReal) return s?.isFile || s?.isLink || (!isNew && s?.isFolder) ? (isNew ? path : here) : null;
-  return s?.isFile || (isNew !== 1 && s?.isFolder && !hasMounts(f.seen + "/" + name, false)) ? path : null;
+  if (!isReal) return s?.isFile || s?.isSocket || s?.isLink || (!isNew && s?.isFolder) ? (isNew ? path : here) : null;
+  return s?.isFile || s?.isSocket || (isNew !== 1 && s?.isFolder && !hasMounts(f.seen + "/" + name, false)) ? path : null;
 };
 // Whether something is mounted in a folder, or on it: that would come with the folder, but not what closes it.
 const hasMounts = (path, orOnIt) => {
@@ -3799,7 +4203,7 @@ const hasMounts = (path, orOnIt) => {
 };
 // A folder and a name in it.
 const pathAt = (given, at) => {
-  const path = textAt(at);
+  const path = wayAt(at);
   const [, over, name] = /^(?:([^]*)\/)?([^/]+)\/*$/.exec(path ?? "") ?? [];
   if (name === undefined || name === "." || name === "..") return null;
   let above = over ?? "";
@@ -3811,6 +4215,11 @@ const pathAt = (given, at) => {
   }
   return { above, name, open: -1 };
 };
+const isFolderAt = (given, at) => {
+  const place = pathAt(given, at);
+  const open = place ? openIn(view, place.above) : -1;
+  return open < 0 || Boolean(lstat("/proc/self/fd/" + open + "/" + place.name)?.isFolder);
+};
 const mountOf = (open) => /^mnt_id:.*/m.exec(readText("/proc/self/fdinfo/" + open) ?? "")?.[0];
 const entryAt = ({ above, name, open }, isNew) => {
   const real = realAt(above);
@@ -3820,7 +4229,7 @@ const entryAt = ({ above, name, open }, isNew) => {
   if (!s || !r || !isSame(s, r) || !does("faccessat", -100, seen, 2)) return null;
   const [there, realThere] = [lstat(seen + "/" + name), lstat(real + "/" + name)];
   if (!there && !realThere) return isNew ? real + "/" + name : null;
-  if (!there || !realThere || !isSame(there, realThere) || !(there.isFile || there.isLink || (isNew !== 1 && there.isFolder))) return null;
+  if (!there || !realThere || !isSame(there, realThere) || !(there.isFile || there.isSocket || there.isLink || (isNew !== 1 && there.isFolder))) return null;
   if (there.isLink) {
     // Not one that stands for a folder that another command has just made.
     const link = readlink(real + "/" + name);
@@ -3954,8 +4363,10 @@ const createFile = (id, folder, at, flags, mode) => {
   if (flags & 0o20000000) return makeNameless(id, folder, at, flags, mode);
   // Openings that make no file come here as well where there are submodules or a copy of the settings.
   const mayMake = Boolean(flags & 0o100);
-  if (!mayMake && !(flags & 3)) return;
-  const found = placeOf(folder, at);
+  // With a slash at its end, a path is that of a folder, which none of them opens.
+  if (!mayMake && !(flags & 3) || textAt(at)?.endsWith("/")) return;
+  // openat2 is for programs that say which links they follow.
+  const found = placeOf(folder, at, false, flags & (0o200 | n.nofollow) || request.readInt32LE(16) === n.openat2 ? 0 : 1);
   if (!found || !(found[0].isProject ? mayMake && shown(found[0], found[1]) === undefined : found[0].isGit && found[0].trees === undefined)) return;
   if (found[2]) return found[0].tree === undefined ? undefined : openInTree(id, found[0], found[1], flags);
   if (isOnlyItsOwn(found[0], found[1])) return;
@@ -3965,21 +4376,49 @@ const createFile = (id, folder, at, flags, mode) => {
   const s = lstat(path);
   if (s && !s.isFile) return;
   let [open, result] = [-1, 0];
+  // In a folder of the command's own, it is made with this, and opened once more where the command sees it. Nothing is written yet for
+  // those who wait for that, so it isn't open for writing until then.
+  const toMake = found[0].isProject ? flags & ~0o1003 : flags;
   for (let i = 0; i < 5; i += 1) {
     const was = call("umask", umaskOf());
-    open = call("openat", -100, path, flags | n.nofollow | 0x80000, mode);
+    open = call("openat", -100, path, toMake | n.nofollow | 0x80000, mode);
     result = error;
     call("umask", was);
     // GoodVibes has the lock itself for a moment, but no longer once it has answered.
     if (open >= 0 || result !== 17 || !found[0].isCopy || found[1] !== "config.lock" || Number(lstat(path)?.size ?? 0) > 1) break;
     askToSave(found[0]);
   }
+  // Another program has made it at this moment, and it can only be written to.
+  if (open < 0 && result === 13 && toMake !== flags) open = call("openat", -100, path, flags | n.nofollow | 0x80000, mode);
   if (open < 0) return result;
-  if (found[0].isProject) renew(found[0], found[1]);
+  if (found[0].isProject) {
+    renew(found[0], found[1]);
+    open = openShown(open, path, view + found[0].seen + "/" + found[1], (flags & ~0o300) | n.nofollow | 0x80000);
+    if (open < 0) return error;
+  }
   const value = handOver(id, open, flags);
   // The program has ended meanwhile, or asks again. Its lock would stay for good.
   if (value === undefined && flags & 0o200) call("unlink", path);
   return value;
+};
+
+// Opens what is open here where the command sees it, so that the program finds that path for it in /proc, and closes it here.
+const openShown = (open, path, shown, flags) => {
+  const here = "/proc/self/fd/" + open;
+  const { permissions, size } = stat(here);
+  // Nobody has to hear that nothing was taken out of an empty file.
+  const how = size ? flags : flags & ~0o1000;
+  let its = call("openat", -100, shown, how, 0);
+  if (its < 0 && error === 13) {
+    // A program can make a file that nobody can open for writing any more, and still write to it.
+    if (does("chmod", here, permissions | 0o600)) { its = call("openat", -100, shown, how, 0); call("chmod", here, permissions); }
+  }
+  if (its >= 0 && !isSameFile("/proc/self/fd/" + its, here)) { call("close", its); its = -1; }
+  if (its < 0) its = call("openat", -100, path, how, 0);
+  const result = error;
+  call("close", open);
+  error = result;
+  return its;
 };
 
 const makeFolder = (folder, at, mode) => {
@@ -4013,7 +4452,7 @@ const changeTimes = (folder, at, timesAt, flags) => {
 const change = (folder, at, make, isLink, had) => {
   const number = had === undefined ? OPEN_BY_PATH.exec(textAt(at) ?? "")?.[1] : undefined;
   if (number !== undefined) { had = BigInt(number); at = pathOfOpen(had); if (at === undefined) return; }
-  const found = placeOf(folder, at);
+  const found = placeOf(folder, at, false, isLink || had !== undefined ? 0 : 1);
   if (!found?.[0].isGit || found[2] || found[0].trees !== undefined) return;
   // When a branch is deleted, Git gives a new file in such a worktree the permissions of the old one. A new table gets its own.
   if (found[0].inTrees && !found[1].endsWith(".lock") && !isFreeTable(...found) && isOfAnother(found[0].inside ?? found[0])) return 1;
@@ -4099,6 +4538,8 @@ const renew = (f, name, isReplaced = false) => {
   if (!s || link !== null || !(s.isFolder || s.isFile || s.isSocket)) {
     if (link !== null && isMark === false && !isReplaced && put === link) return;
     f.put.delete(name);
+    if (isMark) keepNames(f, name);
+    if (isMark && own.isFolder) leadAfter(f.seen + "/" + name);
     if (link === null) { if (own) takeMark(here); return; }
     if (own && !own.isFolder) {
       if (!does("symlink", link, next)) return;
@@ -4112,6 +4553,8 @@ const renew = (f, name, isReplaced = false) => {
   }
   const nowShown = isMark ? stat(view + f.seen + "/" + name) : null;
   if (nowShown && isSame(nowShown, s)) return;
+  if (isMark) keepNames(f, name);
+  if (isMark && own.isFolder) leadAfter(f.seen + "/" + name);
   if (isMark && s.isFolder === !!own?.isFolder) {
     // Refused when the file is replaced once more at this moment, so it is tried again.
     for (let i = 0; i < 5; i += 1) if (show(source, f.seen + "/" + name, false, true)) return;
@@ -4175,6 +4618,9 @@ const readChanges = () => {
   for (let at = 0; at < got;) {
     const [number, what, length] = [events.readInt32LE(at), events.readUInt32LE(at + 4), events.readUInt32LE(at + 12)];
     const names = guarded.get(number);
+    // A folder that a program is in, or one above it, is somewhere else, or it was too many at once.
+    if (what & 0x4800) hasMoved = true;
+    if (keptBy.has(number)) letGoOf(number);
     if (what & 0x4000) {
       // Too many at once.
       look();
@@ -4216,6 +4662,7 @@ const readChanges = () => {
   return got > 0;
 };
 const isOpen = (f) => (stat(f.at)?.permissions & 0o300) === 0o300;
+${BUN_MOVED_FOLDERS}
 
 if (watching) beginToWatch();
 let listener = readNumber(said[0]) ?? -1;
@@ -4223,20 +4670,32 @@ if (watching && listener >= 0 && !watch()) failed("watching");
 call("write", told[1], new Int32Array([1]), 4);
 const poll = Buffer.alloc(40);
 [call("pidfd_open", command, 0), listener, changes, ends, leftEnds].forEach((number, i) => { poll.writeInt32LE(number, 8 * i); poll.writeInt16LE(1, 8 * i + 4); });
-// Where nothing tells about changes, or that a process has ended, it is looked for them twice a second.
-const wait = mustLook || ends < 0 ? new BigInt64Array([0n, 500_000_000n]) : 0;
-const soon = new BigInt64Array([0n, 50_000_000n]);
 const [status, signals] = [new Int32Array(1), Buffer.alloc(128)];
-let [code, isSaid] = [-1, false];
+let [code, isSaid, settleAt] = [-1, false, 0];
 for (;;) {
-  const count = call("ppoll", poll, 5, pending.size ? soon : wait, 0, 0);
-  if (count === 0 && mustLook) look();
-  if (count === 0 && pending.size) settleTrees();
+  if (late.length || hasMoved) leadLate();
+  if (held.size) leadHeld();
+  // Nothing tells that a program has stopped, see "leadOn": the signal for that only comes when one ends. And where nothing tells about
+  // changes, or that a process has ended, it is looked for them twice a second.
+  const isLeading = led.size || toSetBack.length;
+  const count = call("ppoll", poll, 5, isLeading ? within(200_000n) : pending.size || went || held.size ? within(50_000_000n) : mustLook || ends < 0 ? within(500_000_000n) : 0, 0, 0);
+  const isQuiet = count === 0 && !isLeading;
+  if (toSetBack.length) setBack();
+  if (isQuiet && mustLook) look();
+  if (isQuiet && pending.size) settleTrees();
+  // Not at once: it costs more than such a call itself, and some programs make thousands of them.
+  if (went) {
+    settleAt ||= performance.now() + 50;
+    if (isQuiet || performance.now() > settleAt) { settlePlaces(); settleAt = 0; }
+  }
   // Read first, so that one that ends from now on is told of again.
   if (count > 0 && poll.readInt16LE(30)) call("read", ends, signals, 128);
   if (count > 0 && poll.readInt16LE(38)) call("read", leftEnds, signals, 128);
   let who;
-  while ((who = call("waitpid", -1, status, 1)) > 0) if (who === command) code = status[0] & 127 ? 128 + (status[0] & 127) : status[0] >> 8 & 255;
+  while ((who = call("waitpid", -1, status, 1)) > 0) {
+    if (led.has(who) && leadOn(who, status[0])) continue;
+    if (who === command) code = status[0] & 127 ? 128 + (status[0] & 127) : status[0] >> 8 & 255;
+  }
   if (code >= 0 && (who < 0 || !isSaid)) {
     // The last thing it did may still be waiting here. There are never more than 16384 changes.
     if (mustLook) look();

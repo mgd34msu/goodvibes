@@ -157,7 +157,7 @@ export function parseMinorUnits(raw: string | number, currency = 'USD'): MinorUn
   }
 
   // 4b. Validate & strip trailing 3-letter ISO currency code (e.g. "19.99 USD", "19.99EUR")
-  const trailIsoMatch = /(?:\s+|(?<=[\d\p{Sc}]))([A-Za-z]{3})$/u.exec(s);
+  const trailIsoMatch = /(?:\s|(?<=[\d\p{Sc}]))([A-Za-z]{3})$/u.exec(s);
   if (trailIsoMatch) {
     const suffCode = trailIsoMatch[1]!.toUpperCase();
     if (suffCode !== code) return null;
@@ -173,7 +173,7 @@ export function parseMinorUnits(raw: string | number, currency = 'USD'): MinorUn
   }
 
   // 6. Validate & strip trailing currency symbol (e.g. "19,99 €")
-  const trailSymMatch = /\s*(\p{Sc})$/u.exec(s);
+  const trailSymMatch = /(\p{Sc})$/u.exec(s);
   if (trailSymMatch) {
     const sym = trailSymMatch[1]!;
     const allowed = CURRENCY_SYMBOL_CODES[sym];
@@ -479,7 +479,7 @@ const LEAD_REM_PUNCT = `${INLINE_WS}*(?:[:/~≈—]${INLINE_WS}*)?(?:[-−–+�
 const TRAIL_CURRENCY_SEP = `${INLINE_WS}*(?:\\/${INLINE_WS}*)?`;
 
 const LEAD_LOCAL_MARKER_RE = new RegExp(`^(${LOCAL_CURRENCY_MARKER_PATTERN})(?![\\p{L}])\\s*`, 'iu');
-const TRAIL_LOCAL_MARKER_RE = new RegExp(`(?:\\s+|(?<=[\\d]))(${LOCAL_CURRENCY_MARKER_PATTERN})$`, 'iu');
+const TRAIL_LOCAL_MARKER_RE = new RegExp(`(?:\\s|(?<=[\\d]))(${LOCAL_CURRENCY_MARKER_PATTERN})$`, 'iu');
 const ADJACENT_BEFORE_LOCAL_MARKER_RE = new RegExp(`(?:^|(?<![\\p{L}]))(${LOCAL_CURRENCY_MARKER_PATTERN})(${LEAD_CURRENCY_SEP})$`, 'iu');
 const ADJACENT_AFTER_LOCAL_MARKER_RE = new RegExp(`^(${TRAIL_CURRENCY_SEP})(${LOCAL_CURRENCY_MARKER_PATTERN})(?=$|[^\\p{L}])`, 'iu');
 const ADJACENT_PAREN_LOCAL_MARKER_RE = new RegExp(`^(${INLINE_WS}*(?:\\(${INLINE_WS}*(${LOCAL_CURRENCY_MARKER_PATTERN})${INLINE_WS}*\\)|\\[${INLINE_WS}*(${LOCAL_CURRENCY_MARKER_PATTERN})${INLINE_WS}*\\]))`, 'iu');
@@ -513,7 +513,7 @@ const DOLLAR_PREFIX_PATTERN = Object.keys(DOLLAR_PREFIX_CODES)
   })
   .join('|');
 const LEAD_DOLLAR_PREFIX_RE = new RegExp(`^(${DOLLAR_PREFIX_PATTERN})\\s*`, 'i');
-const TRAIL_DOLLAR_PREFIX_RE = new RegExp(`(?:\\s+|(?<=[\\d]))(${DOLLAR_PREFIX_PATTERN})$`, 'i');
+const TRAIL_DOLLAR_PREFIX_RE = new RegExp(`(?:\\s|(?<=[\\d]))(${DOLLAR_PREFIX_PATTERN})$`, 'i');
 
 const DOLLAR_SIGN_CURRENCIES: readonly string[] = [
   'USD', 'CAD', 'AUD', 'NZD', 'SGD', 'HKD', 'MXN', 'ARS', 'CLP', 'COP',
@@ -700,9 +700,10 @@ function linesWithDigits(text: string, currency: string): string[] {
 const foldLetters = (letters: string): string => letters.toUpperCase().toLowerCase();
 /** The letters of everything that stands for a currency, three at most. */
 const MARKER_LETTERS = new Set([...ISO_CURRENCY_CODES, ...LOCAL_CURRENCY_MARKERS].map((marker) => foldLetters(marker.replace(/[./]+$/, ''))));
-const LETTERS_BEFORE_NUMBER_RE = /(\p{L}{1,3})([^\p{L}\d]*)\d/gu;
+// What is between them is looked at first and then taken as a whole: given back sign by sign, a long gap takes seconds.
+const LETTERS_BEFORE_NUMBER_RE = /(\p{L}{1,3})(?=([^\p{L}\d]*))\2\d/gu;
 /** A number may end with the letter of a thousand, a million or a billion. */
-const LETTERS_AFTER_NUMBER_RE = /\d(?:[kmb](?!\p{L}))?[^\p{L}\d]*(\p{L}{1,4})/giu;
+const LETTERS_AFTER_NUMBER_RE = /\d(?:[kmb](?!\p{L}))?(?=([^\p{L}\d]*))\1(\p{L}{1,4})/giu;
 
 /**
  * False when no currency can stand by any number of this line. Most lines are done with that, which is much faster than
@@ -718,7 +719,7 @@ function mayHaveMarker(line: string, expectedCode: string): boolean {
       if (isMarker(letters.slice(at), between!.startsWith('/'))) return true;
     }
   }
-  for (const [, raw] of line.matchAll(LETTERS_AFTER_NUMBER_RE)) {
+  for (const [, , raw] of line.matchAll(LETTERS_AFTER_NUMBER_RE)) {
     const all = foldLetters(raw!);
     for (const letters of /^[kmb]./u.test(all) ? [all, all.slice(1)] : [all]) {
       for (let end = 1; end <= letters.length; end += 1) {

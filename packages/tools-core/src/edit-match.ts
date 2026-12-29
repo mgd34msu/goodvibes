@@ -1,5 +1,5 @@
 import { extname } from 'node:path';
-import { firstChars } from '@goodvibes/contracts';
+import { compareLines, firstChars } from '@goodvibes/contracts';
 import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { compileSafeRegex, doInSteps, Pace, type SafeRegex } from '@goodvibes/sandbox';
 import { editTargetBattery, whyNoAnswer } from './batteries.ts';
@@ -303,29 +303,126 @@ function placesWith(content: string, find: string, caseSensitive: boolean): read
   });
 }
 
-/** What goes to these places, which can have other whitespace than `find`: the new text with their indentation. Or why nothing does, where that can't be told. */
-function fittedPlaces(content: string, places: readonly EditMatchSpan[], edit: { readonly find: string; readonly replace: string; readonly sameIn: SameIn }): readonly EditMatchSpan[] | string {
-  if (places.every(({ text }) => text === edit.find)) return places;
-  const fitted = fittedToPlaces(content, places, edit);
-  if ('texts' in fitted) return places.map((place, i) => ({ ...place, replacement: fitted.texts[i] }));
-  const { start, end } = fitted.unclear;
-  const lineStarts = buildLineStarts(content);
-  const [first, last] = [offsetToLine1(lineStarts, start), offsetToLine1(lineStarts, end - 1)];
-  return `Target text not found as it was given. The closest place is ${first === last ? `line ${first}` : `lines ${first}-${last}`}, but it is indented differently there, `
-    + `and how the new text is to be indented can't be told from that. Nothing was changed. Take the target from the file as it is there:\n${content.slice(start, end)}`;
+/** Counts the line breaks, up to `end`. */
+function breaksIn(text: string, end = text.length): number {
+  let count = 0;
+  for (let at = text.indexOf('\n'); at >= 0 && at < end; at = text.indexOf('\n', at + 1)) count += 1;
+  return count;
 }
 
-/** Every place with exactly this text, and the file with the new one at some of them, or why it stays as it is. */
+/** How the new text of an edit was fitted to places that are indented differently than the target is. */
+export interface Fit {
+  readonly isMoved: boolean;
+  /** The lines of the new file where the new text begins as it was given, because its indentation can't be told. */
+  readonly unclear: readonly number[];
+}
+
+export function aboutFit({ isMoved, unclear }: Fit): readonly string[] {
+  return [
+    ...(isMoved ? ['The new text was given the indentation of its place in the file.'] : []),
+    ...(unclear.length > 0
+      ? [`The target is indented differently in the file, and how the new text is to be indented can't be told from that. It is there as it was given: check its indentation at line${unclear.length === 1 ? '' : 's'} ${unclear.join(', ')}.`]
+      : []),
+  ];
+}
+
+/** What goes to these places, which can have other whitespace than `find`: the new text with their indentation, where that can be told. */
+function fittedPlaces(content: string, places: readonly EditMatchSpan[], { find, replace, sameIn }: { readonly find: string; readonly replace: string; readonly sameIn: SameIn }): {
+  readonly places: readonly EditMatchSpan[];
+  readonly fit: Fit;
+} {
+  if (places.every(({ text }) => text === find)) return { places, fit: { isMoved: false, unclear: [] } };
+  const texts = fittedToPlaces(content, places, { find, replace, sameIn });
+  const unclear: number[] = [];
+  let [seen, line] = [0, 1];
+  const fitted = places.map((place, i): EditMatchSpan => {
+    const { start, end, text } = place;
+    line += breaksIn(content.slice(seen, start));
+    seen = end;
+    if (texts[i] === undefined) unclear.push(line);
+    // The place can begin before the text that was looked for.
+    const replacement = texts[i] ?? `${text.endsWith(find) ? text.slice(0, text.length - find.length) : ''}${replace}`;
+    line += breaksIn(replacement);
+    return { ...place, replacement };
+  });
+  return { places: fitted, fit: { isMoved: texts.some((one) => one !== undefined && one !== replace), unclear } };
+}
+
+/** Where the lines of a text are in the one that takes its place: those that both have, and the others about where they were. */
+function linesIn(text: string, given: string): (line: number) => number {
+  const [old, now] = [text.split(/\r?\n/), given.split(/\r?\n/)];
+  const placed: number[] = [];
+  /** Behind the last line that both have: how many lines went, and where the new ones there begin and end. */
+  let [gone, from, next] = [0, 0, 0];
+  const placeGone = (): void => {
+    const last = Math.min(Math.max(from, next - 1), now.length - 1);
+    for (let nth = 0; nth < gone; nth += 1) placed.push(Math.min(from + nth, last));
+    gone = 0;
+  };
+  for (const step of compareLines(old, now)) {
+    if (step === 'added') next += 1;
+    else if (step === 'removed') gone += 1;
+    else {
+      placeGone();
+      placed.push(next);
+      next += 1;
+      from = next;
+    }
+  }
+  placeGone();
+  return (line) => placed[line] ?? line;
+}
+
+/** The numbers that these lines have once the new texts are at these places. All of them in one go: there can be thousands of both. */
+function linesAfter(content: string, places: readonly EditMatchSpan[], replace: string, lines: readonly number[]): ReadonlyMap<number, number> {
+  const after = new Map<number, number>();
+  const left = [...new Set(lines)].sort((a, b) => b - a);
+  const next = (most: number, now: (line: number) => number): void => {
+    for (let one = left.at(-1); one !== undefined && one <= most; one = left.at(-1)) {
+      after.set(one, now(one));
+      left.pop();
+    }
+  };
+  let [seen, line, moved] = [0, 1, 0];
+  for (const { start, end, text, replacement } of places) {
+    if (left.length === 0) break;
+    line += breaksIn(content.slice(seen, start));
+    seen = end;
+    next(line - 1, (one) => one + moved);
+    const given = replacement ?? replace;
+    const taken = breaksIn(text);
+    // Behind a line break at its end, the line of the next text begins.
+    const last = line + taken - (text.endsWith('\n') ? 1 : 0);
+    if ((left.at(-1) ?? Infinity) <= last) {
+      const isBehindText = content.slice(content.lastIndexOf('\n', start - 1) + 1, start).trim() !== '';
+      const placed = linesIn(text, given);
+      next(last, (one) => line + moved + (one === line && isBehindText ? 0 : placed(one - line)));
+    }
+    line += taken;
+    moved += breaksIn(given) - taken;
+  }
+  next(Infinity, (one) => one + moved);
+  return after;
+}
+
+interface PutText {
+  readonly text: string;
+  readonly fit: Fit;
+  /** The numbers that lines of the file have now. */
+  readonly linesNow: (before: readonly number[]) => ReadonlyMap<number, number>;
+}
+
+/** Every place with exactly this text, and the file with the new one at some of them. */
 export function exactPlaces(content: string, texts: EditTexts): {
   readonly places: readonly EditMatchSpan[];
-  readonly put: (places: readonly EditMatchSpan[]) => { readonly text: string } | { readonly error: string };
+  readonly put: (places: readonly EditMatchSpan[]) => PutText;
 } {
   const { file, find, put } = openForEdit(content, texts);
   return {
     places: placesWith(file.text, find, true),
-    put: (places) => {
-      const fitted = fittedPlaces(file.text, places, { find, replace: texts.replace, sameIn: 'words' });
-      return typeof fitted === 'string' ? { error: fitted } : { text: put(fitted) };
+    put: (chosen) => {
+      const { places, fit } = fittedPlaces(file.text, chosen, { find, replace: texts.replace, sameIn: 'words' });
+      return { text: put(places), fit, linesNow: (before) => linesAfter(file.text, places, texts.replace, before) };
     },
   };
 }
@@ -1414,12 +1511,11 @@ export async function computeSingleEdit(
   };
   const hints = spec.hints && { ...spec.hints, after: asItStands(spec.hints.after), before: asItStands(spec.hints.before) };
   const scopes = await namedScopesOf(content, spec);
-  /** For places whose whitespace isn't that of `find`: the new text gets their indentation, or stays out where that can't be told. */
+  /** For places whose whitespace isn't that of `find`: the new text gets their indentation, where that can be told. */
   const putFitted = (places: readonly EditMatchSpan[], sameIn: SameIn, usedFallback: ComputeEditResult['usedFallback']): ComputeEditResult => {
     const fitted = fittedPlaces(content, places, { find, replace, sameIn });
-    if (typeof fitted === 'string') return { status: 'not_found', replacements: 0, warnings, error: fitted };
-    if (fitted.some(({ replacement = replace }) => replacement !== replace)) warnings.push('The new text was given the indentation of its place in the file.');
-    return { status: 'applied', updatedContent: put(fitted), replacements: places.length, warnings, usedFallback };
+    warnings.push(...aboutFit(fitted.fit));
+    return { status: 'applied', updatedContent: put(fitted.places), replacements: places.length, warnings, usedFallback };
   };
 
   // 1. Structural `ast_pattern` via `@ast-grep/napi`

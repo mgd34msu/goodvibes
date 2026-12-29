@@ -37,6 +37,7 @@ import { heldForSlowClient, keptWhileRead } from './http/unsent.ts';
 import { pageAddress, pageHeaders, withFirstScript } from './http/web-page.ts';
 import { createWebhookRouteHandlers } from './http/webhooks.ts';
 import { endExpiredMcpSignIns, refusalText } from './mcp-sign-ins.ts';
+import { PREVIEW_PAGE_PATH } from './preview-tunnel.ts';
 
 /** How long a connection may be silent while nobody works on an answer for it. */
 const IDLE_SECONDS = 10;
@@ -594,6 +595,9 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     if (url.pathname === '/api/preview/tunnel' && req.method === 'GET') {
       return previewRoutes.handlePreviewTunnelUpgrade(req, httpCtx, helpers);
     }
+    if (url.pathname === PREVIEW_PAGE_PATH && req.method === 'GET') {
+      return previewRoutes.handlePreviewPage(req, httpCtx, helpers);
+    }
     if (url.pathname === PIPES_PATH) {
       return previewRoutes.handlePreviewPipes(req, httpCtx, helpers);
     }
@@ -682,12 +686,12 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         const response = await answerRequest(req, httpCtx);
         if (!response) return response;
         // The limit stays with the connection, which may be kept for further requests. A backup goes as fast as the other
-        // side can write it to its disk.
-        const isBackup = response.headers.has(BACKUP_BYTES_HEADER);
-        const mayBeSilent = isBackup || req.url.includes(PIPES_PATH) || response.headers.get('content-type')?.startsWith('text/event-stream');
+        // side can write it to its disk, a page of a dev server as fast as that one makes it.
+        const isOfAnySize = response.headers.has(BACKUP_BYTES_HEADER) || req.url.includes(PREVIEW_PAGE_PATH);
+        const mayBeSilent = isOfAnySize || req.url.includes(PIPES_PATH) || response.headers.get('content-type')?.startsWith('text/event-stream');
         srv.timeout(req, mayBeSilent ? 0 : IDLE_SECONDS);
         if (!mayBeSilent) keptWhileRead(httpCtx, (seconds = IDLE_SECONDS) => srv.timeout(req, seconds));
-        return isBackup ? heldForSlowClient(response, httpCtx) : response;
+        return isOfAnySize ? heldForSlowClient(response, httpCtx) : response;
       },
       websocket: rpcSseWs.createBunWebsocketHandler(),
     });

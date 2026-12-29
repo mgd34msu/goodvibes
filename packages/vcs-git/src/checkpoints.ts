@@ -415,7 +415,11 @@ async function readWorktree({ beforeRestoring, cwd, top, tmpDir, last, c }: {
   // it begins with the last commit.
   const [onLast, onCommit] = [join(tmpDir, 'index'), join(tmpDir, 'new-index')];
   const goesOn = last !== undefined && before?.differences !== undefined;
-  const begin = (parent: string): Promise<void> => (parent ? beginIndex(top, parent, last, onCommit, optionsFor(onCommit)) : Promise.resolve());
+  const begin = async (parent: string): Promise<void> => {
+    if (parent) await beginIndex(top, parent, last, onCommit, optionsFor(onCommit));
+    // Where there is no file to add either, Git writes no index by itself.
+    else await run(['read-tree', '--empty'], optionsFor(onCommit));
+  };
   const readParent = async (): Promise<string> => {
     const commit = await readHeadCommit(cwd, c) ?? '';
     if (!goesOn || commit !== before.parent) await begin(commit);

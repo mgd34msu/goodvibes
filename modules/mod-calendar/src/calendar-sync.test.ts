@@ -1587,7 +1587,7 @@ END:VCALENDAR</c:calendar-data>
       expect(resolveTokenFetch).not.toBeNull();
       store.accounts.removeAccount('g-del-r17');
       resolveTokenFetch!(Response.json({ access_token: 'zombie-token', expires_in: 3600 }));
-      await expect(pDelete).rejects.toThrow(/removed or rotated during OAuth token refresh/i);
+      await expect(pDelete).rejects.toThrow('This calendar was removed or connected again in the meantime.');
       expect(secrets.get('calendar.account.g-del-r17')).toBeUndefined();
 
       // Rotation case: re-registering new credentials during in-flight refresh rejects stale refresh & keeps new creds
@@ -1610,7 +1610,7 @@ END:VCALENDAR</c:calendar-data>
         credentials: { accessToken: 'fresh-new-token', refreshToken: 'rt-new', clientId: 'cid-2', expiresAt: 9999999999999 },
       });
       resolveTokenFetch!(Response.json({ access_token: 'stale-token', expires_in: 3600 }));
-      await expect(pRotate).rejects.toThrow(/removed or rotated during OAuth token refresh/i);
+      await expect(pRotate).rejects.toThrow('This calendar was removed or connected again in the meantime.');
       expect(store.accounts.readCredentials('g-rot-r17')?.accessToken).toBe('fresh-new-token');
     } finally {
       db.close();

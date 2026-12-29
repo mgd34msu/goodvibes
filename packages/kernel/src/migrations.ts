@@ -1051,7 +1051,7 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     version: 9,
     name: 'core_v4_source_limit_mark',
     checksumSource: CORE_V9_SOURCE_LIMIT_MARK_SQL,
-    up: (db) => db.exec(CORE_V9_SOURCE_LIMIT_MARK_SQL),
+    up: (db) => runStatements(db, CORE_V9_SOURCE_LIMIT_MARK_SQL),
   },
   {
     version: 10,

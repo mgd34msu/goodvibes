@@ -24,6 +24,8 @@ export type JudgmentErrorKind =
   /** The decision log could not record the call, so its answer must not be used. */
   | 'unrecorded';
 
+export const ENTER_NEW_ADDRESS = 'Enter the one it has now in the settings, under Decision model.';
+
 /**
  * Why a call was refused or failed, from a closed list. The sentence shown
  * for each is fixed here, so a reason survives the decision log's rule that
@@ -57,6 +59,7 @@ export const JUDGMENT_FAILURE_REASONS = {
   'model-mismatch': 'Another model answered than the one that is set. Check its name in the settings, under Decision model.',
   abstained: 'The decision model gave no answer, so nothing was decided.',
   'endpoint-status': "The decision model's server answered with an error. Try again in a moment.",
+  'endpoint-moved': `The decision model's server sends requests on to another address. ${ENTER_NEW_ADDRESS}`,
   unreachable: "The decision model's server could not be reached. Check that it is running and that its address is right.",
   'endpoint-timeout': "The decision model's server did not answer in time. Try again in a moment.",
   'deadline-missed': 'The decision model did not answer in time. Try again in a moment.',
@@ -72,7 +75,6 @@ export const isJudgmentFailureReason = (value: unknown): value is JudgmentFailur
 /** What a server does whose answer leads to another address. That goes on however often it is asked. */
 export const sendsElsewhere = (status: number | undefined): string | undefined =>
   (status !== undefined && status >= 300 && status < 400 ? `sends requests on to another address (HTTP ${status})` : undefined);
-export const ENTER_NEW_ADDRESS = 'Enter the one it has now in the settings, under Decision model.';
 
 export class JudgmentError extends Error {
   override readonly name = 'JudgmentError';

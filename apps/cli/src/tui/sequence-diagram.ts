@@ -24,8 +24,10 @@ const TEXT_WIDTH = 40;
 /** With less room than this up to the edge it begins further to the left. */
 const NARROWEST_TEXT = 14;
 
-const MESSAGE_RE = /^([^:]+?)\s*(<<-->>|<<->>|-->>|->>|--x|-x|--\)|-\)|-->|->)\s*[+-]?\s*([^:<>+]+?)\s*(?::\s*([^]*))?$/;
-const NOTE_RE = /^note\s+(left\s+of|right\s+of|over)\s+([^:]+?)\s*:\s*([^]*)$/i;
+// No name begins or ends with a blank, or a line with many of them would be read again from each one.
+const MESSAGE_RE = /^([^:]+?)(?<!\s)\s*(<<-->>|<<->>|-->>|->>|--x|-x|--\)|-\)|-->|->)\s*(?:[+-]\s*)?(?!\s)([^:<>+]+?)(?<!\s)\s*(?::\s*([^]*))?$/;
+const NOTE_RE = /^note\s+(left\s+of|right\s+of|over)\s+(?!\s)([^:]+?)(?<!\s)\s*:\s*([^]*)$/i;
+const WHO_RE = /^(?:create\s+)?(?:participant|actor)\s+(?!\s)([^@{}]+?)(?:(?<!\s)\s+as\s+([^]+))?$/;
 const BLOCK_RE = /^(loop|alt|opt|par|critical|break|rect|box)(?:\s+([^]*))?$/;
 const BRANCH_RE = /^(else|and|option)(?:\s+([^]*))?$/;
 
@@ -52,7 +54,7 @@ class Sequence {
       this.numberBy = Number(numbered[2] ?? 1);
       return true;
     }
-    const who = /^(?:create\s+)?(?:participant|actor)\s+([^@{}]+?)(?:\s+as\s+([^]+))?$/.exec(line);
+    const who = WHO_RE.exec(line);
     if (who) {
       this.idOf(who[1]!, who[2]);
       return true;

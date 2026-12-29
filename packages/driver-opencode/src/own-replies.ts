@@ -17,13 +17,12 @@ import { openCodeMessage, type OpenCodeMessage } from './message-pages.ts';
 import { isCutShort, MISSED_MESSAGES, readMessagesFrom, readOpenRequests } from './missed.ts';
 import { typedIn } from './own-messages.ts';
 import { addOpenCodeStepUsage, pause, reopenDelayMs, withAnswerLimit, withOpeningLimit, type OpenCodeServer } from './session-controls.ts';
+import { TypedMeanwhile } from './typed-meanwhile.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
 
 /** How long OpenCode may take to begin the answer to a message of its own. */
 const BEGIN_WAIT_MS = 10_000;
-/** So far back a message that GoodVibes knows is looked for, in messages of the user's side. */
-const MOST_MISSED = 20;
 
 const record = (value: unknown): Fields =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Fields) : {};
@@ -72,6 +71,10 @@ export class OpenCodeOwnReplies {
   private connection: AbortController | undefined;
   /** What happened while the stream was not open has not been read yet. */
   private isCutOff = false;
+  /** Set while a turn begins, which listens itself. */
+  private meanwhile: TypedMeanwhile | undefined;
+  /** The user's messages that were read last, when OpenCode had not begun to answer them. */
+  private unanswered: readonly OpenCodeMessage[] = [];
   private own: OwnReply | undefined;
   /** The user wants to see nothing of what it does now. Resolves at the end of that. */
   private skipped: (Deferred & Pick<OwnReply, 'messageId'>) | undefined;
@@ -86,6 +89,8 @@ export class OpenCodeOwnReplies {
     readonly sessionId: () => string;
     /** Whether a message of the user's side is one a turn has shown already. */
     readonly isShown: (messageId: string) => boolean;
+    /** Whether there is such a message at all. */
+    readonly hasShown: () => boolean;
     /** Whether OpenCode works on a reply in this conversation; undefined when it does not say. */
     readonly isAtWork: (signal: AbortSignal) => Promise<boolean | undefined>;
     /** Ends what OpenCode does now. */
@@ -106,6 +111,11 @@ export class OpenCodeOwnReplies {
 
   get isFollowing(): boolean {
     return this.stream !== undefined;
+  }
+
+  /** Whether the stream is open. While it is being opened, nobody hears of what comes. */
+  get isListening(): boolean {
+    return this.isFollowing && !this.isCutOff;
   }
 
   /** Whether there is a reply that is not shown to its end. */
@@ -216,7 +226,12 @@ export class OpenCodeOwnReplies {
   }
 
   private tell(messages: readonly OpenCodeMessage[], isAtWork: boolean): void {
+    if (this.meanwhile) {
+      for (const message of messages) this.tellOf(message);
+      return;
+    }
     const hasBegun = isAtWork || messages.some(({ info }) => info['role'] === 'assistant');
+    this.unanswered = hasBegun || this.own ? [] : messages;
     if (messages.length === 0 || (!hasBegun && !this.own)) return;
     for (const message of messages) if (message.info['role'] === 'user') this.tellOf(message);
     this.onOwnEvent({ type: MISSED_MESSAGES, data: { messages } });
@@ -233,11 +248,52 @@ export class OpenCodeOwnReplies {
     this.connection?.abort();
   }
 
+  /** A turn begins and opens a stream of its own. This one only tells what the user has written in OpenCode before it. */
+  giveWay(): void {
+    // What nobody has shown yet is shown in the turn: it is answered there, or just now.
+    const { own, unanswered } = this;
+    this.leaveReplies();
+    if (!this.stream) return;
+    this.meanwhile = new TypedMeanwhile({
+      sessionId: this.input.session.sessionId,
+      isKnown: (id) => this.isKnown(id),
+      onOver: () => { this.close(); },
+    });
+    this.own = undefined;
+    this.takeAgain(own?.kept ?? []);
+    for (const message of unanswered) this.tellOf(message);
+  }
+
+  /** Takes what was kept for a reply that does not show it. */
+  private takeAgain(kept: readonly OpenCodeEvent[]): void {
+    for (const event of kept) {
+      this.written.delete(String(record(event.data['info'])['id']));
+      if (event.type !== MISSED_MESSAGES) this.onOwnEvent(event);
+      else if (Array.isArray(event.data['messages'])) for (const message of event.data['messages']) this.tellOf(openCodeMessage(message));
+    }
+  }
+
+  /** The turn listens itself now. */
+  handOver(show: (event: OpenCodeEvent) => void): void {
+    this.meanwhile?.handOver(show);
+  }
+
+  /** What this stream has told since a turn began that could not listen itself until its end. */
+  get untold(): readonly OpenCodeMessage[] {
+    return this.meanwhile?.untold ?? [];
+  }
+
   /** Stops listening. A reply in the middle stays as it is. */
   close(): void {
     this.stream?.abort();
     this.stream = undefined;
     this.isCutOff = false;
+    this.meanwhile = undefined;
+    this.unanswered = [];
+    this.leaveReplies();
+  }
+
+  private leaveReplies(): void {
     this.endSkipped();
     if (!this.own) return;
     if (this.own.hasBegun) this.own.over.resolve();
@@ -259,16 +315,11 @@ export class OpenCodeOwnReplies {
     const { server, sessionId } = this.input;
     const isOfUser = ({ info }: OpenCodeMessage): boolean => info['role'] === 'user';
     const isKnown = ({ info }: OpenCodeMessage): boolean => this.isKnown(String(info['id']));
-    let unknown = 0;
-    const isLastKnown = (message: OpenCodeMessage): boolean => {
-      if (!isOfUser(message)) return false;
-      if (isKnown(message)) return true;
-      unknown += 1;
-      return unknown === MOST_MISSED;
-    };
-    let read = await readMessagesFrom(server, sessionId(), isLastKnown, signal);
+    let read = this.written.size > 0 || this.input.hasShown()
+      ? await readMessagesFrom(server, sessionId(), (message) => isOfUser(message) && isKnown(message), signal)
+      : [];
     // Without a known one nobody can tell what is new, apart from the last.
-    if (!read[0] || !isKnown(read[0])) read = await readMessagesFrom(server, sessionId(), isOfUser, signal);
+    if (!read[0]) read = await readMessagesFrom(server, sessionId(), isOfUser, signal);
     const from = read.findIndex((message) => isOfUser(message) && !isKnown(message));
     return from < 0 ? [] : read.slice(from);
   }
@@ -287,6 +338,9 @@ export class OpenCodeOwnReplies {
     if (!own) return undefined;
     const encoder = new TextEncoder();
     const sessionID = this.input.sessionId();
+    // The user can have written again after its end, which is the beginning of the next one.
+    const next = own.isOver ? own.kept.splice(own.kept.findLastIndex(({ type }) => type === 'session.idle') + 1) : [];
+    const shown = new Set(own.kept.flatMap(({ data }) => words(record(data['info'])['id']) ?? []));
     const events = new ReadableStream<Uint8Array>({
       start: (controller) => {
         const show = ({ type, data }: OpenCodeEvent): void => {
@@ -304,6 +358,11 @@ export class OpenCodeOwnReplies {
         if (!this.stream) own.over.resolve();
       },
     });
+    if (own.isOver) {
+      this.own = undefined;
+      // OpenCode tells of a message once more when it has worked out what was changed after it. That begins nothing.
+      this.takeAgain(next.filter(({ data }) => !shown.has(words(record(data['info'])['id']) ?? '')));
+    }
     return { messageId: own.messageId, events, isOver: () => own.isOver, isCut: () => own.isCut === true };
   }
 
@@ -317,11 +376,15 @@ export class OpenCodeOwnReplies {
     if (sessionId && data['part']) this.input.notePart(sessionId, record(data['part']));
     if (sessionId === this.input.sessionId()) this.onOwnEvent(event);
     // A helper's question while the reply waits is asked with it.
-    else if (this.own && (event.type.startsWith('permission.') || event.type.startsWith('question.'))) this.keep(this.own, event);
+    else if (this.own && !this.meanwhile && (event.type.startsWith('permission.') || event.type.startsWith('question.'))) this.keep(this.own, event);
   }
 
   private onOwnEvent(event: OpenCodeEvent): void {
     const { type, data } = event;
+    if (this.meanwhile) {
+      this.meanwhile.note(event);
+      return;
+    }
     if (this.skipped) {
       this.countUnshown([event]);
       if (type === 'session.idle') this.endSkipped();
@@ -355,6 +418,8 @@ export class OpenCodeOwnReplies {
     } else if (type === 'session.idle') {
       own.isOver = true;
       own.over.resolve();
+      // What comes in the same moment is not part of the reply that is shown already.
+      if (own.show) this.own = undefined;
     }
     own.isAnswer ||= info['role'] === 'assistant' || type === MISSED_MESSAGES || type === 'session.idle' || type === 'session.error';
     // Only now, when the message it answers has been told of with all its parts.

@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { useSwitchings } from '../lib/client-store.ts';
 import type { CloudflarePlaces, CloudflareStatus, Named } from '../lib/cloudflare.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { useReadings, type WhyRead } from '../lib/readings.ts';
+import { isUpToDate, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { CloudflareAccess } from './CloudflareAccess.tsx';
@@ -64,7 +64,7 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
   }, [client, isConnected, switchings]);
   const hasKey = status?.configured.apiToken === true;
   useEffect(() => {
-    if (isConnected && hasKey && !unsaved.includes(chosen.accountId ?? '')) void readPlaces();
+    if (isConnected && hasKey && !unsaved.includes(chosen.accountId ?? '')) void readPlaces({ isOther: true });
   }, [client, isConnected, hasKey, chosen, changes]);
   // Nobody says when the tunnel has opened or closed. After a failure it is opened again by itself.
   const tunnel = status?.tunnelConnector?.state;
@@ -79,6 +79,12 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
   const account = places?.accounts.find(({ id }) => id === chosen.accountId) ?? places?.selectedAccount;
   const zones = places?.zones.filter(({ accountId }) => !accountId || accountId === account?.id) ?? [];
   const zone = zones.find(({ id }) => id === (chosen.zoneId ?? places?.selectedZone?.id)) ?? (zones.length === 1 ? zones[0] : undefined);
+  /** How it stands with the domains of an account that was chosen after the last answer: none of them are shown yet. */
+  const readingOfOther = (): Reading | undefined => {
+    const reading = readings['places'];
+    if (!reading || isUpToDate(reading)) return undefined;
+    return { ...reading, isShown: false, waits: reading.waits && (reading.waits === 'closed' ? 'closed' : 'unread') };
+  };
   // The list of tunnels says whether each is open.
   const part = { client, call, act, isOff: isBusy || !isConnected, changes: `${changes} ${tunnel === 'connected'}` };
   if (readings['status']?.isOff) {
@@ -138,7 +144,15 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
           <Tab id="names" shown={tab}>
             {zone
               ? <CloudflareNames {...part} key={zone.id} zone={zone} />
-              : <div className="gv-muted">{zones.length > 0 ? 'Choose a domain above first.' : 'This account has no domain.'}</div>}
+              : zones.length > 0 || places?.selectedAccount?.id === account.id
+                ? (
+                  <div className="gv-muted">
+                    {/* What could not be read stands above. */}
+                    {zones.length > 0 ? 'Choose a domain above first.' : places?.warnings.length ? 'No domain of this account is known.' : 'This account has no domain.'}
+                  </div>
+                )
+                // What is there is still of the account before.
+                : <ReadingLine reading={readingOfOther()} what="The domains of this account" onLoad={() => void readPlaces({ isByPerson: true })} />}
           </Tab>
           <Tab id="access" shown={tab}><CloudflareAccess {...part} key={account.id} accountId={account.id} /></Tab>
           <Tab id="workers" shown={tab}><CloudflareWorkers {...part} key={account.id} accountId={account.id} /></Tab>

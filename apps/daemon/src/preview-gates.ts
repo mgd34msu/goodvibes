@@ -36,7 +36,7 @@ import { OIDC_TX_COOKIE_NAME } from './oidc-routes.ts';
 import {
   keepCarriedPreview, keepPreviewAddress, keepUsedPreviewNames, previewAddresses, usedPreviewNames, type UsedPreviewName,
 } from './preview-addresses.ts';
-import { hasPreviewTunnelScope, validatePreviewTunnelRequest } from './preview-tunnel.ts';
+import { hasPreviewTunnelScope, OWN_NAMES_OF_DEV_SERVERS, validatePreviewTunnelRequest } from './preview-tunnel.ts';
 
 export interface OpenPreviewRequest {
   /** The dev server as this computer names it, such as http://localhost:5173. */
@@ -646,7 +646,7 @@ export class PreviewGates {
         if (NOT_FROM_THE_PAGE.has(lower)) return [];
         if (lower === 'location' && URL.canParse(value)) {
           const to = new URL(value);
-          const isHere = portOf(to) === server.port && ['localhost', '127.0.0.1', '[::1]', '0.0.0.0'].includes(to.hostname);
+          const isHere = portOf(to) === server.port && OWN_NAMES_OF_DEV_SERVERS.has(to.hostname);
           return [[name, isHere ? own + to.pathname + to.search + to.hash : value]];
         }
         if (lower === 'set-cookie') {

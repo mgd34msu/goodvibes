@@ -775,7 +775,7 @@ export function ChatView(props: {
   );
 
   // Track effective user visibility (viewport + foreground tab + focused window + no blocking modal)
-  // and arrival grace window for the active hotkey approval card (M1).
+  // and arrival grace window for the active hotkey approval card.
   useEffect(() => {
     hotkeyCardObservedVisibleRef.current = false;
     hotkeyApprovalShownAtRef.current = 0;

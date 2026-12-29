@@ -63,12 +63,14 @@ async function bySocket(base: string, { headers, signal, heard, lose }: End): Pr
   return (part) => socket.send(part);
 }
 
-/** Over the relay, which carries only requests and their answers. */
-async function byRequests(client: GoodVibesClient, { headers, signal, heard, lose }: End): Promise<Send> {
+/** Over a relay, or another way that carries only requests and their answers. `base` is undefined for the relay. */
+async function byRequests(client: GoodVibesClient, base: string | undefined, { headers, signal, heard, lose }: End): Promise<Send> {
   const ask = async (body?: Uint8Array<ArrayBuffer>): Promise<Response> => {
+    const request = { method: body ? 'POST' : 'GET', headers: { ...headers, ...(body ? { 'content-type': 'application/octet-stream' } : {}) }, ...(body ? { body } : {}), signal };
+    if (base !== undefined) return await fetch(base + path, { ...request, credentials: 'include', cache: 'no-store' });
     const tunnel = client.getRelayTunnel();
     if (!tunnel?.isConnected) throw new Error('The connection over the relay is not there.');
-    return await tunnel.fetch(path, { method: body ? 'POST' : 'GET', headers: { ...headers, ...(body ? { 'content-type': 'application/octet-stream' } : {}) }, ...(body ? { body } : {}), signal });
+    return await tunnel.fetch(path, request);
   };
   const path = `${PIPES_PATH}?line=${newIdempotencyKey()}`;
   const { body } = checked(await ask());
@@ -164,7 +166,9 @@ export class PreviewLine {
     const end: End = { headers: token ? { authorization: `Bearer ${token}` } : {}, signal, heard, lose };
     const base = resolveDaemonBaseUrlForPreviewTunnel(this.client);
     try {
-      send = await (base === null ? byRequests(this.client, end) : bySocket(base, end));
+      // Where the app itself has no socket, there is none for this either
+      const isWithoutSocket = this.client.getActiveTransport() === 'sse';
+      send = await (base === null || isWithoutSocket ? byRequests(this.client, base ?? undefined, end) : bySocket(base, end));
       signal.throwIfAborted();
     } catch (err) {
       lose();

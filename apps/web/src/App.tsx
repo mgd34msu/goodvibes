@@ -1,8 +1,8 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import {
-  chooseReasoningEffort, deleteChatText, heldLevelText, isRefused, levelOfChat, modeOfChat, newIdempotencyKey, ofThisChat, replyToStop,
-  type ClientRuntimeState, type GoodVibesClient, type LevelPicked,
+  chooseReasoningEffort, deleteChatText, heldLevelText, isRefused, levelOfChat, modeOfChat, newIdempotencyKey, ofThisChat, removeLeftWorktrees, replyToStop,
+  SIGNED_OUT, type ClientRuntimeState, type GoodVibesClient, type LevelPicked,
 } from '@goodvibes/client-runtime';
 import { permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
@@ -326,6 +326,7 @@ export function App() {
   }, []);
 
   const notify = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
+    if (tone === 'error' && message.includes(SIGNED_OUT)) return;
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     aboutToChange();
     const isSame = (toast: ToastItem): boolean => toast.message === message && toast.tone === tone;
@@ -694,10 +695,10 @@ export function App() {
   }, []);
 
   /** What a link, a notification or Back leads to is not to come up behind the settings, the search, or the side panel of a phone. */
-  const showLinked = useCallback((next: Destination): void => {
+  const showLinked = useCallback((next: Destination, path: string = next): void => {
     setDestination(next);
     // A notification or a link to the desktop app didn't come over the address
-    if (readHashDestination() !== next) pushHash(`#/${next}`);
+    if (readHashDestination() !== next || (path !== next && normalizeDeepLinkPath(window.location.hash).split('?')[0] !== path)) pushHash(`#/${path}`);
     if (isMobileViewport(900)) setInspectorOpen(false);
     setSettingsOpen(false);
     setPaletteOpen(false);
@@ -799,6 +800,8 @@ export function App() {
     }
   }, [approvals]);
 
+  /** How often a chat was left that isn't there. */
+  const [timesLeft, setTimesLeft] = useState(0);
   useEffect(() => {
     const pendingCreated = recentlyCreatedSessionRef.current;
     if (
@@ -832,8 +835,10 @@ export function App() {
       || hasCursor;
     if (isAuthoritativeSnapshot) {
       setActiveSessionId(sessions[0]?.id);
+      // With a link that leads back to it at the same moment nothing else has changed
+      setTimesLeft((times) => times + 1);
     }
-  }, [activeSessionId, connection, hasCursor, deletedAtCursorBySession, drivers.length, projects.length, sessions]);
+  }, [activeSessionId, connection, hasCursor, deletedAtCursorBySession, drivers.length, projects.length, sessions, timesLeft]);
 
   // GoodVibes may have been updated while the connection was gone. Then the new page is loaded, by itself or with the button in the top bar.
   useEffect(() => {
@@ -1902,20 +1907,11 @@ export function App() {
                   }
                   return;
                 }
-                for (const wt of worktreesToDiscard) {
-                  const res = await callWithStepUp<SessionDeleteRpcResult>('session.delete', {
-                    sessionId: target.sessionId,
-                    forceDeleteWorktree: true,
-                    worktreePath: wt.worktreePath,
-                    ...(wt.branchName ? { branchName: wt.branchName } : {}),
-                  });
-                  if (hostEpochRef.current !== reqEpoch) return;
-                  if (res?.worktreeRemoved !== true) {
-                    notify(`The worktree at ${wt.worktreePath} was not removed.`, 'error');
-                    return;
-                  }
-                }
-                notify('Removed the worktree', 'info');
+                await removeLeftWorktrees([...worktreesToDiscard], (which) => {
+                  if (hostEpochRef.current !== reqEpoch) throw new Error('Another machine is open now.');
+                  return callWithStepUp<SessionDeleteRpcResult>('session.delete', { sessionId: target.sessionId, ...which });
+                });
+                if (hostEpochRef.current === reqEpoch) notify('Removed the worktree', 'info');
               } catch (err) {
                 if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
               }

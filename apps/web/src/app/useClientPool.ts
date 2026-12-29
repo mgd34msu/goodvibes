@@ -278,7 +278,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   const clientStore = clientStoreRef.current;
   const manualRemoteOverrideRef = useRef<boolean>(false);
   // Track explicit manual bearer-token logins per environment ID so multi-host reconnects
-  // never clobber 'default' loopback auth isolation (M6).
+  // never clobber 'default' loopback auth isolation.
   const manualExplicitTokenRef = useRef<Set<string>>(new Set());
   const setManualExplicitTokenForEnv = (envId: string, hasExplicitToken: boolean): void => {
     if (hasExplicitToken) manualExplicitTokenRef.current.add(envId);
@@ -759,7 +759,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
 
   // If the local daemon restarts while a loopback browser tab is open, its in-memory session
   // cookie expires with 401; transparently re-establish a local same-origin session and reconnect.
-  // Never override an explicit manual bearer-token login on loopback (M1).
+  // Never override an explicit manual bearer-token login on loopback.
   useEffect(() => {
     if (
       !isSessionRefused
@@ -1006,7 +1006,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     // or any URL other than the browser's own origin (web) / auto-discovered local daemon (Tauri).
     manualRemoteOverrideRef.current = targetEnvId !== 'default' || !isDefaultLocal;
     // Track explicit manual bearer-token logins per environment ID so loopback 401 auto-reauth
-    // never silently overrides an explicit bearer login on 'default' and remote connects never clobber it (M6).
+    // never silently overrides an explicit bearer login on 'default' and remote connects never clobber it.
     setManualExplicitTokenForEnv(targetEnvId, Boolean(cleanToken));
     safeSetSessionStorage('gv_ws_url', validated.wsUrl);
     if (targetEnvId !== 'default') {
@@ -1017,7 +1017,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       safeRemoveSessionStorage('gv_env_id');
       safeRemoveSessionStorage('gv_env_label');
     }
-    // Never persist raw long-lived daemon bearer tokens into plaintext sessionStorage (H5):
+    // Never persist raw long-lived daemon bearer tokens into plaintext sessionStorage:
     // same-origin exchanges for an HttpOnly `gv_session` cookie, and `keepPairing` keeps it encrypted.
     safeRemoveSessionStorage('gv_ws_token');
     if (shareLink) openWithoutPairing();
@@ -1299,9 +1299,12 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
 
   const signOut = useCallback((isToldByOtherTab: boolean) => {
     let detachedPool: MultiEnvironmentConnectionPool | null = null;
-    const isSignedInByLink = isSharePage();
+    const isByLink = isSharePage();
     performSignOutReset({
       isToldByOtherTab,
+      isByLink,
+      // That page can go to a computer the browser is paired with. Signing out there ends the pairings as anywhere else.
+      isLinkOnly: isByLink && !poolRef.current?.getToken(activeEnvIdRef.current),
       detachClient: () => {
         cancelAllGlobalStepUps();
         phoneDispatchDetachRef.current?.();
@@ -1351,7 +1354,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         // Only now: signing out takes the link's sign-in as well.
         setSharePageState(undefined);
         // The browser's own sign-out leaves the link's alone: a tab opened later still joins with it.
-        if (isSignedInByLink) forgetShareSignIn();
+        if (isByLink) forgetShareSignIn();
         if (detachedPool && !detachedPool.isDisposed) {
           detachedPool.dispose();
         }
@@ -1380,7 +1383,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
 
   // Signing out in one tab ends what is kept to sign in with, and the cookie, in all of them. A page that a link opened has a
   // cookie of its own.
-  useEffect(() => onSignOutInOtherTab(() => {
+  useEffect(() => onSignOutInOtherTab((isByLink) => {
     if (signedOutRef.current) return;
     const pool = poolRef.current;
     if (!pool || pool.isDisposed) return;
@@ -1389,7 +1392,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       routes[0]?.kind === 'relay' || (pool.getToken(environmentId) !== undefined && !isOwnService(environmentId));
     const shown = environments.find(({ environmentId }) => environmentId === activeEnvIdRef.current);
     const route = shown?.routes[0];
-    if (shown && (isEnded(shown) || (route && !isSharePage() && isWithCookie({ base: normalizeHttpBaseUrl(route.url) })))) {
+    if (shown && (isEnded(shown) || (route && !isByLink && !isSharePage() && isWithCookie({ base: normalizeHttpBaseUrl(route.url) })))) {
       signOut(true);
       return;
     }

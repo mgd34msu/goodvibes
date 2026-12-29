@@ -1,5 +1,6 @@
 /** Why a channel's service did not take a message, or gave none, in a plain sentence and with the service's own words. */
 import { firstChars } from '@goodvibes/contracts';
+import { sentUnreadable, whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import {
   jsonOfNeededAnswer, NoAnswerError, readBoundedTextStream, readFittingText, UnreadableAnswerError, wasNeverSent, type ResolvedDestination,
 } from '@goodvibes/sandbox';
@@ -57,11 +58,6 @@ export const LISTEN_SENTENCES: typeof SENTENCES = {
   ...SENTENCES,
   forbidden: 'does not let GoodVibes read there',
 };
-
-const OWN_WORDS = [SENTENCES, ANSWERING, KIND_NAMES].flatMap((texts) => Object.values(texts)).join(' ').toLowerCase();
-
-/** Whether these sentences have it in them. As a part of an address, it says nothing then. */
-export const isOwnWord = (part: string): boolean => /^[a-z]+$/i.test(part) && OWN_WORDS.includes(part.toLowerCase());
 
 /** What Slack answers when the same request may work a moment later. */
 export const SLACK_FOR_NOW = /^(?:rate_?limited|internal_error|fatal_error|service_unavailable|request_timeout)$/;
@@ -158,6 +154,23 @@ export function refusalSaid(service: string, words: string | undefined, sentence
 /** A message is not sent on to another address, which could be anyone's. */
 export const movedText = (service: string, status: number): string =>
   `${service} sends on to another address (HTTP ${status}), so the address of this channel has to be changed`;
+
+const OWN_WORDS = [
+  ...[SENTENCES, ANSWERING, KIND_NAMES].flatMap((texts) => Object.values(texts)),
+  movedText('', 0),
+  'refused it and takes the next one in seconds',
+  'could not be reached',
+  // Without a code it says that the request failed.
+  ...['ENOTFOUND', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENETDOWN', 'CERT_HAS_EXPIRED', 'Malformed_HTTP_Response', '']
+    .map((code) => whyNoAnswer(code, { origin: '', hostname: '', protocol: 'https:' }, false)),
+  whyNoAnswer('', { origin: '', hostname: '', protocol: '' }, true),
+  sentUnreadable('', 'only a part of it came'),
+  // Mattermost speaks of them like this when they are switched off.
+  'incoming webhooks have been disabled',
+].join(' ').toLowerCase();
+
+/** Whether these sentences have it in them. As a part of an address, it says nothing then. */
+export const isOwnWord = (part: string): boolean => /^[a-z]+$/i.test(part) && OWN_WORDS.includes(part.toLowerCase());
 
 export interface NoAnswer {
   readonly text: string;

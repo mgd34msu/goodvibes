@@ -5,6 +5,8 @@
  * and they are told apart where it matters which one it is; whatever can't be known stays an ordinary word.
  */
 import { posix } from 'node:path';
+import { ARGUMENTS, Answer, Answers, LEFT_FOR_THE_END, type Heard } from './answers.ts';
+import { DoneWithArguments, aroundArguments, holdsWith, isEscaped, isReadTheSame, withAnyArguments, type ForArguments } from './any-arguments.ts';
 import { shellGlobMatches } from './braces-and-globs.ts';
 import {
   findArithmeticParenClose,
@@ -17,7 +19,8 @@ import {
 } from './delimiters.ts';
 import { DoneBefore } from './done-before.ts';
 import { NamesSet } from './names-set.ts';
-import { MOST_ITEMS_APART, OneForSeveral, isSameList, isSameStart, isSameVariable } from './one-for-several.ts';
+import { MOST_ITEMS_APART, OneForSeveral, isSameList, isSameButNames, isSameStart, isSameVariable } from './one-for-several.ts';
+import { ONE_NAME_RE, canDecide, countAskedFor, hasMarks, isOfArguments, partsOfList, saidOf } from './option-loops.ts';
 import {
   parseCommandASTBounded,
   type BraceGroupNode,
@@ -32,11 +35,15 @@ import {
 import {
   ALL_TRIED,
   ALL_WAYS,
+  ANY_ARGUMENT,
+  ANY_NUMBER,
   BETWEEN,
   BREAK,
   EMPTY,
+  MADE_OF_ONE,
   MATTERS_RE,
   MOST_TRIED,
+  NotForAny,
   PLACES_RE,
   PossibleTexts,
   UNKNOWN,
@@ -44,6 +51,7 @@ import {
   UNKNOWN_WORDS,
   UNSET,
   asItem,
+  hasArgument,
   hasPlaces,
   isList,
   isLiteral,
@@ -62,7 +70,7 @@ import { AUTOSSH_VALUE_FLAG_CHARS, SSH_VALUE_FLAG_CHARS, consumeSshClusteredFlag
 import { sumIn, type Sum } from './sums.ts';
 import { otherReadings, tokenizeShell, type ShellWord } from './word-parser.ts';
 import { WRAPPER_SPECS } from './wrapper-specs.ts';
-import { IS_ARRAY, NAMES_OF_TEXTS, World, changedBetween, countOf, kindAndSize, kindOnly, namesOf, type Before, type Names, type Otherwise, type Variable } from './world.ts';
+import { IS_ARRAY, NAMES_OF_TEXTS, World, changedBetween, countOf, kindAndSize, kindOnly, namesOf, withoutValue, type Before, type Names, type Otherwise, type Variable } from './world.ts';
 
 export interface Surroundings {
   /** What a variable holds that the command doesn't set itself. */
@@ -71,6 +79,8 @@ export interface Surroundings {
   readonly script: (path: string) => string | undefined;
   /** Whether a command with these words clearly isn't one that the text is read for. */
   readonly isHarmless: (words: readonly string[], cwd: string) => boolean;
+  /** Whether what stands there is one of the computer's own programs, which only its administrator can change. */
+  readonly isOfTheSystem: (path: string) => boolean;
   /** The folders it can begin in. */
   readonly startsIn: readonly string[];
   /** Told of the work as it is done, in steps. It can break the reading off with an error. */
@@ -91,6 +101,8 @@ export interface CarriedOut {
   readonly isWhole: boolean;
   /** And nothing of the scripts it runs. */
   readonly areScriptsWhole: boolean;
+  /** The folders for which it isn't known what its scripts do whatever arguments they get (`forAnyArguments`), or doesn't hold with these. */
+  readonly openForAny: readonly string[];
 }
 
 /**
@@ -193,10 +205,16 @@ function writtenWord(word: string, i: number): string {
 
 const SHELLS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh', 'mksh', 'ash', 'yash', 'fish']);
 const REMOTE_SHELLS = new Set(['ssh', 'slogin', 'autossh']);
+/** The same as those in `IN_FRONT`, but the plain reading of a command doesn't know them and says nothing of what they start. */
+const IN_FRONT_UNSEEN = new Set([
+  'arch', 'bundle', 'catchsegv', 'dbus-run-session', 'direnv', 'fakeroot', 'faketime', 'hyperfine', 'mise', 'perf', 'pipenv', 'poetry', 'proxychains', 'proxychains4',
+  'rlwrap', 'systemd-inhibit', 'torsocks', 'toybox', 'tsocks', 'uv', 'uwsm-app', 'valgrind', 'xvfb-run',
+]);
 /** They start a program with what they found around them. */
 const IN_FRONT = new Set([
+  ...IN_FRONT_UNSEEN,
   'sudo', 'doas', 'env', 'nice', 'ionice', 'timeout', 'time', 'stdbuf', 'chrt', 'taskset', 'strace', 'ltrace', 'unbuffer', 'script', 'flock', 'watch', 'parallel',
-  'busybox', 'toybox', 'systemd-run', 'caffeinate', 'runuser', 'su', 'firejail', 'bwrap', 'proot', 'unshare', 'setpriv', 'find', 'fd',
+  'busybox', 'systemd-run', 'caffeinate', 'runuser', 'su', 'firejail', 'bwrap', 'proot', 'unshare', 'setpriv', 'find', 'fd',
 ]);
 /** They start a program elsewhere, with other folders and variables. */
 const ELSEWHERE = new Set(['docker', 'podman', 'nerdctl', 'kubectl', 'oc', 'lxc', 'incus', 'chroot', 'arch-chroot', 'nsenter', 'machinectl', 'distrobox', 'toolbox', 'docker-compose', 'adb']);
@@ -214,7 +232,7 @@ const HAS_ITS_OWN_WAY_RE = new RegExp(`(?<![\\w./-])(?:${[...OWN_WAYS].map((name
 /** Nothing can be written there, whatever is in it. */
 const IS_A_FOLDER_RE = /(?:^|\/)\.{0,2}$/;
 /** A path where a program stands can be a script. */
-const RUNS_A_PATH_RE = /(?:^|[;&|(\n])\s*[^\s;&|]*\//;
+const RUNS_A_PATH_RE = /(?:^|[;&|(\n])[^\S\n]*[^\s;&|]*\//;
 /** So many variables, functions and files are looked at for what can come of a text. */
 const MOST_LOOKED_AT = 256;
 /** These make a text of something that can't be seen in it, and here a name goes on in what can be several things. */
@@ -245,6 +263,36 @@ const DOES_IT_ITSELF: Readonly<Record<string, { readonly worst: readonly string[
 const programOf = (name: string): string => name.slice(name.lastIndexOf('/') + 1).toLowerCase();
 /** Where that writes counts as one place, wherever it stands. */
 const BY_TEE = {};
+/** Their arguments are looked into for what they do to variables, files or what comes behind them. */
+const LOOK_INTO_ARGUMENTS = new Set([
+  ...REMOTE_SHELLS, 'trap', 'alias', 'unalias', 'unset', 'enable', 'disable', 'shopt', 'shift', 'read', 'mapfile', 'readarray', 'base64', 'xargs', 'tee', 'umask', 'ulimit', 'kill', 'cmp',
+]);
+/** What these come to follows from what they are given to read. */
+const LOOK_INTO_INPUT = new Set(['base64', 'xargs']);
+/** These start what stands behind their own options. */
+const STARTS_THE_REST_RE = /^(?:command|builtin|exec|nohup|setsid)$/;
+/** What stands behind their first argument is none of their options. */
+const OPTIONS_IN_FRONT_RE = /^(?:command|builtin|exec|nohup|setsid|echo|printf|set)$/;
+/** They tell nothing but whether something is so, or end something, and with an option as well. */
+const TELLS_WHETHER_RE = /^(?:\[|test|expr|:|true|false|exit|return|break|continue)$/;
+/** Of what these print something is known. */
+const PRINTS_WHAT_IS_KNOWN_RE = /^(?:echo|printf|cat|basename|dirname|which|type|base64|shopt|umask|ulimit)$/;
+/** Whether a program does the same when a word that was a name is an option. */
+function isSameWithOption(program: string, option: string): boolean {
+  if (!isGoneThrough(program) || TELLS_WHETHER_RE.test(program)) return true;
+  if (program === 'echo') return !/^-[neE]+$/.test(option);
+  return QUIET.has(program) && !PRINTS_WHAT_IS_KNOWN_RE.test(program) && printsNothing(program, [option]) === printsNothing(program, ['x']);
+}
+/** What every program gets, and none works on. */
+const ONLY_SAYS_WHERE = new Set(['PATH', 'PWD', 'OLDPWD']);
+/** An address, and a letter of any other alphabet: neither can come to a folder or to an option. */
+const NAMES_NO_FOLDER_RE = /^(?:https?|mailto):[^\s'"`$\\;|<>(){}]*$|[^\0-\x7F\uE000-\uF8FF]/gi;
+/** Whether something is known about a program of that name, so that it is another matter than one that nothing is known about. */
+function isGoneThrough(given: string): boolean {
+  const name = given.toLowerCase();
+  return LOOK_INTO_ARGUMENTS.has(name) || QUIET.has(name) || OWN_WAYS.has(name) || CARRIES_OUT_INPUT.has(name) || LEAVES.has(name)
+    || Object.hasOwn(DOES_IT_ITSELF, name) || Object.hasOwn(WRAPPER_SPECS, name) || printsNothing(name, ['x']);
+}
 /** The inside of `((…))`, which comes as the words of a command. */
 const isSum = ([first = '', second = '']: readonly string[]): boolean =>
   /^(?:\d+|[$\w]+(?:\+\+|--)|(?:\+\+|--|!)[$\w]+)$/.test(first) || /^[-+*/%=!<>&|^]?=$/.test(second);
@@ -260,6 +308,11 @@ const CARRIES_OUT_INPUT = new Set([
 const AS_A_SHELL_RE = /^(?:-[a-zA-Z]*[si]|--shell|--login)$/;
 const STARTS_ITSELF_RE = /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/;
 const NAME_RE = /^[A-Za-z_]\w*$/;
+/** So many words of a script's arguments stand beside each other before they are taken for any number of them. */
+const MOST_IN_A_ROW = 4;
+const ARGUMENTS_RE = new RegExp(`${ANY_ARGUMENT}(?:part)?`, 'g');
+/** `NAME=value`, where the name has nothing of an argument in it. */
+const SET_WITH_ONE_RE = new RegExp(`^(?!\\w*${ANY_ARGUMENT})[A-Za-z_]\\w*=`);
 /** A variable, or one entry of it. */
 const ENTRY_RE = /^([A-Za-z_]\w*)(?:\[([^]+)\])?$/;
 /** bash follows so many names in a row that each stand for the next one. */
@@ -353,6 +406,8 @@ type Matters = (mark: string) => boolean;
 interface FoundOut<T> {
   readonly result: T;
   readonly names?: Names;
+  /** The same for a command that is gone through as a whole. */
+  readonly heard?: Heard;
 }
 /** Where what is printed goes anyway, and where what is written can't be read again. */
 const IS_STDOUT_RE = /^\/(?:dev\/(?:stdout|fd\/1)|proc\/self\/fd\/1)$/;
@@ -363,6 +418,16 @@ const NOTHING_READ = { hasRead: false, hasInputEnded: false, canInputHaveEnded: 
 const COMPARED_RE = /^(?:[\w./:,+%@=!\]-]+|"[\w./:,+%@=!\] -]*"|'[^'\\]*'|\$[\d#]|\$\{(?:\d+|#)\}|"\w*(?:\$[\d#]|\$\{(?:\d+|#)\})")$/;
 /** It isn't only about texts. */
 const ASKS_MORE_RE = /^["']?-(?![nz]?["']?$)/;
+/** So many arguments, and as often, a loop is gone round just as the shell does. */
+const MOST_IN_TURN = 64;
+/** Whether it isn't just one text that is known. */
+const isUnsettled = (text: string): boolean => hasPlaces(text) || hasMarks(text);
+interface Turn {
+  readonly world: World;
+  /** What stands behind it in the same round isn't carried out, and with `isOver` no further round. */
+  readonly isLeft: boolean;
+  readonly isOver: boolean;
+}
 /** For the body of a function that has no variables of its own yet. */
 const NONE_BEFORE: ReadonlyMap<string, Before> = new Map();
 /** In front of the number of a function that is called, to tell it from a text. */
@@ -463,7 +528,8 @@ const CONVERSION_RE = /%(?:%|[-+ #0]*\d*(?:\.(\d+))?([A-Za-z])|\([^)]*\)T)/g;
 const PUTS_IN_RE = /^[^%\\]*(?:(?:%%|%s|\\[^xuU0-7c])[^%\\]*)*$/;
 
 /** What `printf` makes of it. It ends early where that comes to more than so many characters. */
-function withFormat(format: string, args: readonly string[], most: number): string {
+function withFormat(format: string, args: readonly string[], most: number, areAny = false): string {
+  if (areAny && (format.includes(MADE_OF_ONE) || isEscaped(format))) throw new NotForAny();
   let out = '';
   let at = 0;
   do {
@@ -478,6 +544,7 @@ function withFormat(format: string, args: readonly string[], most: number): stri
       if (kind === undefined) { out += UNKNOWN; continue; }
       const arg = args[at] ?? '';
       at += 1;
+      if (areAny && hasArgument(arg) && (precision !== undefined || !'sqb'.includes(kind) || (kind === 'b' && isEscaped(arg)))) throw new NotForAny();
       const number = /^['"]/.test(arg) ? arg.charCodeAt(1) : Number(arg.trim() || 0);
       const base = { d: 10, i: 10, u: 10, o: 8, x: 16, X: 16 }[kind];
       if (isUnknown(arg)) out += arg;
@@ -517,6 +584,8 @@ const MOST_LISTS_WITHIN = 32;
 const EXTENDED = '__gv_extglob__';
 /** The folders that `pushd` put aside, the last one first, each in its line. */
 const PILE = '__gv_folders__';
+/** It is there when a variable with something big in it can be handed on to the programs that are started. */
+const HANDS_ON = '__gv_hands_on__';
 const MOST_PILED = 9;
 const below = (pile: string): string => pile.slice(pile.indexOf('\n') + 1);
 
@@ -794,11 +863,16 @@ class Reader {
   private readonly written = new WeakMap<ShellNode, string>();
   private readonly scriptTexts = new Map<string, string | undefined>();
 
-  private readonly used = new Set<string>();
+  protected readonly used = new Set<string>();
   private readonly namesSet = new NamesSet();
   /** How often something came to what names can mean everywhere. What was found out before that has to be found out again. */
   protected changes = 0;
   protected startFolder = '/';
+  /** The command itself. */
+  private given = '';
+  /** It is read for whatever arguments its scripts get. What depends on one of these is noted there, or breaks the reading off. */
+  protected withArguments: DoneWithArguments | undefined;
+  private readonly anyNumber = new Map<string, string>();
 
   readonly bigFolders: RegExp;
 
@@ -815,6 +889,24 @@ class Reader {
     this.done = new DoneBefore(this.texts, this);
     this.withEnd(this.text(command, new World(this.done.asked), all));
     this.isCut ||= this.isSpent || this.texts.isCut;
+  }
+
+  /** The same for whatever arguments its scripts get. Nothing where that depends on them. */
+  carryOutForAny(command: string, folder: string, all: boolean): FoundForAny | undefined {
+    const withArguments = new DoneWithArguments();
+    this.withArguments = withArguments;
+    this.given = command;
+    this.texts.hasAnyArguments = true;
+    try {
+      this.carryOut(command, folder, all);
+    } catch (err) {
+      if (err instanceof NotForAny) return undefined;
+      throw err;
+    }
+    const { started, scripts, asked, written, isCut, isReadAsWords, optionOf } = withArguments;
+    const { functions, aliases } = this.done.asked;
+    const names = new Set([...functions.given, ...aliases.given]);
+    return { found: this.found, unfollowed: this.unfollowed, started, scripts, asked, written, isCut, isReadAsWords, optionOf, names };
   }
 
   /** Carries it out, unless that was done with the same around it: then what came of it is known. */
@@ -862,12 +954,12 @@ class Reader {
   }
 
   isCalled(text: string): boolean {
-    return this.used.has(text) || (/^\/[^\s\uE000-\uF8FF]+$/.test(text) && this.scriptIn(text, '/') !== undefined);
+    return this.used.has(text) || (/^\/[^\s\uE000-\uF8FF]+$/.test(text) && !this.isOfAny(text) && this.scriptIn(text, '/') !== undefined);
   }
 
   isStarted(name: string): boolean {
     const { functions, aliases, files } = this.done.asked;
-    return functions.given.has(name) || aliases.given.has(name) || (name.includes('/') && (files.given.has(name) || this.scriptIn(name, '/') !== undefined));
+    return functions.given.has(name) || aliases.given.has(name) || (name.includes('/') && !this.isOfAny(name) && (files.given.has(name) || this.scriptIn(name, '/') !== undefined));
   }
 
   isValue(name: string): boolean {
@@ -879,8 +971,174 @@ class Reader {
     for (const [, variable, body] of text.matchAll(/\$\{?[!#]?(\w+)|(?:^|[\s;&|(])([\w-]+)[ \t]*\(\)/g)) this.used.add(variable ?? body ?? '');
   }
 
+  /**
+   * How much is known by now that the whole command is read by, beside its names. None of it is ever forgotten, so with the same number it
+   * is the same.
+   */
+  protected get knownInGeneral(): number {
+    return Number(this.goesOnBehindEnds) + Number(this.namesKsh) + Number(this.hasReferences) + Number(this.hasOtherArgs) + Number(this.namesSet.canBeAny)
+      + this.scripts.size + this.endless.size + this.keptBodies.size + this.texts.gists.size;
+  }
+
+  /** For whoever wants to know one of them. */
+  protected argsOf(world: World): World['args'] {
+    this.done.asked.variables.onAsk?.(ARGUMENTS);
+    return world.args;
+  }
+
+  /** Whether something in it is an argument that can be any, or was made of one. */
+  protected isOfAny(text: string | undefined): boolean {
+    return this.withArguments !== undefined && text !== undefined && this.texts.any(text, 'an argument', hasArgument);
+  }
+
+  /** For where another argument could make a difference. */
+  private notOfAny(...texts: ReadonlyArray<string | undefined>): void {
+    if (this.withArguments && texts.some((text) => this.isOfAny(text))) throw new NotForAny();
+  }
+
+  /** Whether it is nothing but arguments as they were given. */
+  private isAnyAlone(arg: string): boolean {
+    const words = this.texts.wordsIn(arg);
+    return words !== undefined && [...words].every((word) => word === ANY_ARGUMENT);
+  }
+
+  /** Whether there is a piece in it that was made of an argument. */
+  private isOfOne(text: string): boolean {
+    return this.withArguments !== undefined && this.texts.any(text, 'made of one', (piece) => piece.includes(MADE_OF_ONE));
+  }
+
+  /** What another argument could have made of it: nothing, or any piece of that text. */
+  private pieceOf(text: string): string {
+    this.withArguments?.cut(text);
+    return this.texts.anyOf(['', MADE_OF_ONE, ...isUnknown(text) ? [`${UNKNOWN}${MADE_OF_ONE}`] : []]);
+  }
+
+  /** An argument with blanks in it comes to any number of words, and with other separators than blanks to any number of its pieces. */
+  private splitUp(text: string, world: World, isWhole = false): string {
+    if (!this.isOfAny(text)) return text;
+    const separators = this.separators(world);
+    const between = /[\w@%+=:,./-]/.exec(separators)?.[0];
+    if (between === undefined) {
+      return !separators.includes(' ') ? text
+        : this.texts.mapped(text, world.ways, (each) => joined((isWhole ? wordsOf(each) : [each]).flatMap((word) => word.split(/\s+/)).map((word) => this.wordsOfOne(word))), true);
+    }
+    const some = this.texts.anyOf(['', MADE_OF_ONE, `${MADE_OF_ONE}${between}${MADE_OF_ONE}`]);
+    const split = (each: string): string => {
+      if (!hasArgument(each)) return each;
+      this.withArguments?.cut(each);
+      return each.replace(ARGUMENTS_RE, some);
+    };
+    return this.texts.mapped(text, world.ways, (each) => (isWhole ? joined(wordsOf(each).map(split)) : split(each)), isWhole);
+  }
+
+  /** What a word with an argument in it comes to when that can have blanks in it. */
+  private wordsOfOne(word: string): string {
+    if (!hasArgument(word)) return word;
+    const ones = word.match(ARGUMENTS_RE) ?? [];
+    const number = this.anyNumberOf(ones.includes(MADE_OF_ONE) ? MADE_OF_ONE : ANY_ARGUMENT);
+    if (word === ones[0]) return number;
+    const [front = '', back = ''] = [word.split(ARGUMENTS_RE)[0], word.split(ARGUMENTS_RE).at(-1)];
+    return this.texts.either(this.texts.meeting(), [word, joined([`${front}${ones[0] ?? ''}`, number, `${ones.at(-1) ?? ''}${back}`])], true);
+  }
+
+  /** Any number of words like that one. */
+  private anyNumberOf(word: string): string {
+    const own = word === ANY_ARGUMENT ? word : MADE_OF_ONE;
+    const known = this.anyNumber.get(own) ?? this.texts.either(this.texts.meeting(), ['', own, joined([own, own])], true);
+    this.anyNumber.set(own, known);
+    return known;
+  }
+
+  /** The arguments of a script, with any number of them where the word for it stands. */
+  private argsFor(args: readonly string[]): readonly string[] {
+    return this.withArguments ? args.map((arg) => (arg === ANY_NUMBER ? this.anyNumberOf(ANY_ARGUMENT) : arg)) : args;
+  }
+
+  /** Many of them in a row stand for any number. */
+  private withoutRows(words: string[]): string[] {
+    if (!this.withArguments) return words;
+    const out: string[] = [];
+    for (let from = 0; from < words.length;) {
+      const word = words[from]!;
+      let to = from + 1;
+      while (hasArgument(word) && words[to] === word) to += 1;
+      out.push(...to - from > MOST_IN_A_ROW ? [this.anyNumberOf(word)] : words.slice(from, to));
+      from = to;
+    }
+    return out;
+  }
+
+  /** From here on the words of a list have no place any more: any number of arguments stands before them. */
+  private anyNumberFrom(list: readonly string[]): number {
+    return this.withArguments ? list.findIndex((word) => isList(word) && this.isOfAny(word)) : -1;
+  }
+
+  /** The word that can stand anywhere in a list like that. Which one it is depends on their number, so none beside them may be one that matters. */
+  private anyWordOf(list: readonly string[]): string {
+    const words = this.texts.wordsIn(joined(list));
+    if (!words || words.size > ALL_TRIED) throw new NotForAny();
+    const others = [...words].filter((word) => !hasArgument(word));
+    // Of one list that stands for several nobody knows the order anyway.
+    const isOfSeveral = list.length === 1 && ![...this.anyNumber.values()].some((mark) => list[0]?.includes(mark));
+    if (others.some((word) => /^(?:\.\.?\/)+\w/.test(word) || (!isOfSeveral && !this.texts.isOfNothing(word)))) throw new NotForAny();
+    return isOfSeveral ? this.texts.wide(['', ...words], false, 'worst') : this.texts.anyOf(['', ...words]);
+  }
+
+  /** What is left of such a list when words were taken from its front, as many as there were or fewer. */
+  private restOf(list: readonly string[]): string[] {
+    if (this.anyWordOf(list) === '') return [];
+    // Only the arguments among them are kept.
+    if ([...this.texts.wordsIn(joined(list)) ?? []].some((word) => word !== '' && !hasArgument(word) && !this.texts.isOfNothing(word))) throw new NotForAny();
+    return [this.anyNumberOf(list.every((word) => this.isAnyAlone(word)) ? ANY_ARGUMENT : MADE_OF_ONE)];
+  }
+
+  /** Writes down that something is started under that name. */
+  private canBeStarted(name: string, world: World): void {
+    if (!this.withArguments || !this.isOfAny(name)) return;
+    for (const folder of this.texts.textsOf(this.known(this.get(world, 'PWD') ?? UNKNOWN), world.ways)) {
+      for (const each of this.texts.textsOf(name, world.ways)) for (const word of wordsOf(each)) {
+        if (!hasArgument(word)) continue;
+        this.withArguments.start(word, folder);
+        this.withArguments.look(word, folder);
+      }
+    }
+  }
+
+  /** Whether an argument stands where that program can take it for an option. */
+  private canBeOption(base: string, args: readonly string[]): boolean {
+    for (const [i, arg] of args.entries()) {
+      if (this.texts.any(arg, 'begins with an argument', (piece) => wordsOf(piece).some((word) => word.startsWith(ANY_ARGUMENT)))) return true;
+      if (arg === '--') return false;
+      const isNoOption = !hasPlaces(arg) && !isUnknown(arg) && !arg.startsWith('-') && !args[i - 1]?.startsWith('-');
+      if (isNoOption && (OPTIONS_IN_FRONT_RE.test(base) || SHELLS.has(base))) return false;
+    }
+    return false;
+  }
+
+  /** Breaks it off where a program looks into arguments that can be any. */
+  private lookedInto(name: string, base: string, args: readonly string[], world: World): void {
+    if (!this.withArguments) return;
+    this.canBeStarted(name, world);
+    if (LOOK_INTO_INPUT.has(base)) this.notOfAny(world.input);
+    if (!args.some((arg) => this.isOfAny(arg))) return;
+    if (this.canBeOption(base, args)) for (const each of this.texts.wordsIn(name) ?? ['rm']) this.withArguments.optionOf.add(programOf(each));
+    // It can part its lines at any sign.
+    if ((base === 'mapfile' || base === 'readarray') && args.some((arg) => hasPlaces(arg) || /^-\w*d/.test(arg))) this.notOfAny(world.input);
+    if (LOOK_INTO_ARGUMENTS.has(base) || (/^[ef]?grep$/.test(base) && args.some((arg) => this.isOfOne(arg)))) throw new NotForAny();
+    // A piece of one can be an option that has the others read otherwise.
+    if (base === 'echo' && args.some((arg) => this.isOfOne(arg)) && args.some((arg) => this.texts.any(arg, 'escape', (piece) => piece.includes('\\')))) throw new NotForAny();
+    // With nothing but options it gives on what it reads.
+    if (base === 'cat' && world.input !== undefined) throw new NotForAny();
+    // An option in front is left out, and what stands behind it is the program.
+    if (STARTS_THE_REST_RE.test(base) && !(base === 'command' && /^-[pvV]*[vV]/.test(args[0] ?? ''))) {
+      const from = args.findIndex((arg) => hasArgument(arg) || hasPlaces(arg) || !arg.startsWith('-'));
+      if (this.isOfAny(args[from]) && !args.slice(from).every((arg) => this.isAnyAlone(arg))) throw new NotForAny();
+    }
+    if (base === 'set' && (this.isOfAny(args[0]) || hasPlaces(args[0] ?? '') || (args[0] !== '--' && /^[-+]/.test(args[0] ?? '')))) throw new NotForAny();
+  }
+
   /** Something that is asked again and again while nothing changes. */
-  private foundOut<T>(answers: Map<string, FoundOut<T>>, key: string, world: World, find: () => T): T {
+  protected foundOut<T>(answers: Map<string, FoundOut<T>>, key: string, world: World, find: () => T): T {
     const known = answers.get(key);
     if (known && (known.names || !this.done.isListening)) {
       if (known.names) this.done.hear(known.names, world);
@@ -1024,10 +1282,14 @@ class Reader {
   private textAsItIs(text: string, world: World, isFromValue: boolean): World {
     this.spend(0, text.length);
     if (this.isSpent) return world;
+    if (this.isOfAny(text) && !isReadTheSame(text)) throw new NotForAny();
     const source = asSource(text);
     const itself = isFromValue ? STARTS_ITSELF_RE.exec(source)?.[0] : undefined;
     if (itself !== undefined) this.keep(itself, UNKNOWN_FOLDER);
     if (itself !== undefined || !source.trim()) return world;
+    if (text !== this.given && this.isOfAny(source)) {
+      this.withArguments?.readAsCommands(source, (mark) => this.isOfAny(mark) || this.texts.any(mark, 'quotes', (piece) => /["'`\\]/.test(piece)));
+    }
     const parsed = this.parsed.get(source) ?? this.parse(source);
     this.namesKsh ||= source.includes('ksh');
     this.hasReferences ||= HAS_REFERENCES_RE.test(source);
@@ -1077,6 +1339,7 @@ class Reader {
     if (isBehindOthers || this.goesOnBehindEnds || world.functions.get(name) !== undefined || world.aliases.get(name) !== undefined) return false;
     if (word === undefined || (name === 'exit' && isNumber(word))) return true;
     const [first = '', ...others] = this.words(word, world);
+    if (this.isOfAny(first)) return false;
     const texts = [...this.texts.textsOf(first, world.ways)].map((text) => text.replaceAll(EMPTY, ''));
     if (name === 'exec') return texts.every((text) => /^[^-\uE000-\uF8FF]/.test(text));
     const canBeNothing = !word.startsWith('"');
@@ -1436,6 +1699,7 @@ class Reader {
   }
 
   private canOneLeadTo(mark: string, given: string, world: World, runsFiles: boolean): boolean {
+    if (this.isOfAny(mark) || this.isOfAny(given)) return true;
     const canBePart = this.texts.canBePart(mark);
     const open: string[] = [];
     const seen = new Set<string>();
@@ -1467,7 +1731,7 @@ class Reader {
           for (const body of this.bodiesOf(world.functions.get(name))) add(this.writtenIn(body));
         }
         for (const [, name = '', change = ''] of piece.matchAll(NAMED_RE)) {
-          const values = /^\d|^[@*]$/.test(name) ? world.args ?? [] : this.basesOf(world, name).flatMap((each) => [...world.variables.get(each)?.items.values() ?? []]);
+          const values = /^\d|^[@*]$/.test(name) ? this.argsOf(world) ?? [] : this.basesOf(world, name).flatMap((each) => [...world.variables.get(each)?.items.values() ?? []]);
           for (const value of values) {
             // What is left of it when it is cut can be anything that stands in it.
             if (this.texts.any(value, change ? 'letter' : 'part of a name', change ? (part) => /[a-z/]/i.test(part) : isPartOfAName)) return true;
@@ -1619,6 +1883,7 @@ class Reader {
       case 'function': {
         const [first] = body;
         if (name === undefined || !first) return world;
+        this.notOfAny(name);
         const number = this.bodyNumber(first);
         const kept = this.keptFunction(name, world);
         // Not every shell knows functions that are read-only.
@@ -1646,7 +1911,7 @@ class Reader {
         return this.behind(world, this.meet(meeting, [...ends, asked], start));
       }
       case 'while':
-      case 'until': return this.whileLoop(body, world);
+      case 'until': return this.whileLoop(body, world, keyword === 'until');
       default: return this.forLoop(headerWords, arithmeticHeader === true, body, world);
     }
   }
@@ -1698,8 +1963,179 @@ class Reader {
     return own === undefined ? undefined : orNothing(this.texts.mapped(own, world.ways, (number) => (this.keptBodies.has(number) ? number : UNSET)));
   }
 
-  protected whileLoop([condition, body]: readonly ShellNode[], start: World): World {
+  /**
+   * Goes round a loop as the shell does, for as long as nothing but arguments that are known decides how it goes on. So what a script
+   * does with its options is just what it does with these. Nothing when something else decides.
+   */
+  private inTurn([condition, body]: readonly ShellNode[], start: World, isUntil: boolean): World | undefined {
+    // Where a word stands for any argument, it can go every way.
+    if (!condition || !body || this.withArguments || !canDecide(body)) return undefined;
+    let world = start;
+    let alike = 0;
+    for (let turns = 0; turns < MOST_IN_TURN && !this.isSpent; turns += 1) {
+      const args = this.argsOf(world);
+      if (!args || args.length > MOST_IN_TURN || args.some(isUnsettled)) return undefined;
+      const goesOn = this.saidTo(condition, world);
+      if (goesOn === undefined) return undefined;
+      if (goesOn === isUntil) return world;
+      const after = this.turn(body, world, new Set());
+      if (!after) return undefined;
+      world = after.world;
+      // With the same arguments it goes round for ever, or something in it has ended the script.
+      if (isSameList(world.args, args)) alike += 1;
+      if (after.isOver || alike === MAX_ROUNDS) return world;
+    }
+    return undefined;
+  }
+
+  /** One part of such a round. `set`: the names that got a value in it, and nothing else since then that could give them another. */
+  private turn(node: ShellNode, start: World, set: Set<string>): Turn | undefined {
+    const goOn = (): Turn => ({ world: this.all(node, start), isLeft: false, isOver: false });
+    if (node.kind === 'command') {
+      const names = node.assignments.map(({ raw }) => /^[A-Za-z_]\w*(?==)/.exec(raw)?.[0] ?? '');
+      const [name, count, ...more] = node.words.map(({ raw }) => raw);
+      if (name === undefined) {
+        const after = goOn();
+        for (const each of names) set.add(each);
+        return after;
+      }
+      if (name !== 'shift') set.clear();
+      if (!canDecide(node)) return goOn();
+      if (names.length > 0 || node.redirects.length > 0 || start.functions.get(name) !== undefined || start.aliases.get(name) !== undefined) return undefined;
+      if (name === 'set') return goOn();
+      // What stands behind the loop is looked at as if the script went on there.
+      if (name === 'exit' || name === 'return') return { world: start, isLeft: true, isOver: true };
+      if (name === 'shift') {
+        // Without as many, not every shell leaves them as they are. Where there are none, that makes no difference.
+        const left = start.args?.length ?? 0;
+        return more.length === 0 && /^\d{1,4}$/.test(count ?? '1') && (left === 0 || Number(count ?? 1) <= left) ? goOn() : undefined;
+      }
+      return (name === 'break' || name === 'continue') && count === undefined ? { world: start, isLeft: true, isOver: name === 'break' } : undefined;
+    }
+    if (node.kind === 'list') {
+      let now: Turn = { world: start, isLeft: false, isOver: false };
+      for (const items of partsOfList(node.items)) {
+        const after = this.turnOfPart(items, now.world, set);
+        if (!after || after.isLeft) return after;
+        now = after;
+      }
+      return now;
+    }
+    if (node.kind === 'compound' && node.redirects.length === 0) {
+      const taken = node.keyword === 'case' ? this.takenOf(node, start, set) : node.keyword === 'if' ? this.takenOfIf(node, start) : undefined;
+      if (taken) return taken.length === 0 ? { world: start, isLeft: false, isOver: false } : this.turn(taken[0]!, start, set);
+    }
+    if (node.kind === 'brace-group' && node.redirects.length === 0) return this.turn(node.body, start, set);
+    set.clear();
+    return canDecide(node) ? undefined : goOn();
+  }
+
+  /** `… && … || …`, or a single one. */
+  private turnOfPart(items: ListNode['items'], start: World, set: Set<string>): Turn | undefined {
+    const [first] = items;
+    if (items.length === 1 && first && first.operator !== '&') return this.turn(first.node, start, set);
+    if (!items.some(({ node }) => canDecide(node))) {
+      set.clear();
+      return { world: this.list(items, start), isLeft: false, isOver: false };
+    }
+    let now: Turn = { world: start, isLeft: false, isOver: false };
+    let said: boolean | undefined;
+    let joint: ListNode['items'][number]['operator'];
+    for (const { node, operator } of items) {
+      if (operator === '&' || (joint !== undefined && said === undefined)) return undefined;
+      const isSkipped = joint !== undefined && said === (joint === '||');
+      joint = operator;
+      if (isSkipped) continue;
+      said = this.saidTo(node, now.world);
+      if (said !== undefined) continue;
+      const after = this.turn(node, now.world, set);
+      if (!after || after.isLeft) return after;
+      if (node.kind === 'command' && node.words[0]?.raw === 'shift') said = (now.world.args?.length ?? 0) > 0;
+      now = after;
+    }
+    return now;
+  }
+
+  /** The branch of a `case` that is taken, or none. Nothing when that isn't known. */
+  private takenOf({ branches, headerWords = [], body }: CompoundNode, world: World, set: ReadonlySet<string>): readonly ShellNode[] | undefined {
+    const [asked] = headerWords;
+    const name = ONE_NAME_RE.exec(asked?.raw ?? '');
+    if (!branches || !asked || !(name ? set.has(name[1] ?? name[2] ?? '') : isOfArguments(asked.raw))) return undefined;
+    const text = this.value(asked.raw, world);
+    if (isUnsettled(text)) return undefined;
+    for (const { from, to, part } of branches) {
+      const said = headerWords.slice(from, to).map(({ raw }) => this.isFor(text, raw, world));
+      if (said.includes(true)) return part === undefined ? [] : body.slice(part, part + 1);
+      if (said.includes(undefined)) return undefined;
+    }
+    return [];
+  }
+
+  /** The same of an `if`. */
+  private takenOfIf({ body }: CompoundNode, world: World): readonly ShellNode[] | undefined {
+    for (let i = 0; i + 1 < body.length; i += 2) {
+      const said = this.saidTo(body[i]!, world);
+      if (said !== false) return said && body.slice(i + 1, i + 2);
+    }
+    return body.length % 2 === 1 ? body.slice(-1) : [];
+  }
+
+  /** Whether that pattern stands for the text, in every shell. */
+  private isFor(text: string, raw: string, world: World): boolean | undefined {
+    if (/[$`~]/.test(raw)) return undefined;
+    const pattern = this.value(raw, world, 'pattern');
+    if (isUnknown(pattern) || hasPlaces(pattern) || pattern.includes(live('[')) || hasLists(pattern)) return undefined;
+    const isWhole = (own: string, of: string): boolean => shellPattern(own)?.endOfStart(of, true) === of.length;
+    if (isWhole(pattern, text)) return true;
+    // A script can have it that small letters are as good as capital ones.
+    return isWhole(pattern.toLowerCase(), text.toLowerCase()) ? undefined : false;
+  }
+
+  /** What a condition says that is only about the arguments. */
+  private saidTo(node: ShellNode, world: World): boolean | undefined {
+    if (node.kind === 'pipeline') {
+      const said = node.commands.length === 1 ? this.saidTo(node.commands[0]!, world) : undefined;
+      return said === undefined ? undefined : said !== node.negated;
+    }
+    if (node.kind === 'list') {
+      let said: boolean | undefined;
+      let joint: ListNode['items'][number]['operator'];
+      for (const { node: each, operator } of node.items) {
+        if (operator === '&' || (joint !== undefined && joint !== '&&' && joint !== '||')) return undefined;
+        if (joint === undefined || said === (joint === '&&')) said = this.saidTo(each, world);
+        if (said === undefined) return undefined;
+        joint = operator;
+      }
+      return said;
+    }
+    const count = countAskedFor(node);
+    if (count !== undefined) return isOfArguments(count) ? saidOf([this.value(count, world), '-gt', '0']) : undefined;
+    if (node.redirects.length > 0) return undefined;
+    if (node.kind === 'compound' && node.keyword === '[[') {
+      const raws = (node.headerWords ?? []).map(({ raw }) => raw);
+      if (raws.length === 0 || !raws.every(isOfArguments)) return undefined;
+      const words = raws.map((raw) => this.value(raw, world));
+      if (words.some(isUnsettled)) return undefined;
+      const [, sign = '', pattern = ''] = raws;
+      if (raws.length !== 3 || !/^(?:=|==|!=)$/.test(sign)) return saidOf(words);
+      // In quotes it is no pattern.
+      const isSame = /^"[^"]*\$[^"]*"$/.test(pattern) ? words[0] === words[2] : this.isFor(words[0]!, pattern, world);
+      return isSame === undefined ? undefined : isSame !== (sign === '!=');
+    }
+    if (node.kind !== 'command' || node.assignments.length > 0) return undefined;
+    const [name = '', ...raws] = node.words.map(({ raw }) => raw);
+    if (world.functions.get(name) !== undefined || world.aliases.get(name) !== undefined) return undefined;
+    if (raws.length === 0 && (name === ':' || name === 'true')) return true;
+    if (!(name === 'test' || (name === '[' && raws.pop() === ']')) || !raws.every(isOfArguments)) return undefined;
+    const words = raws.flatMap((raw) => this.words(raw, world));
+    return words.some(isUnsettled) ? undefined : saidOf(words);
+  }
+
+  protected whileLoop(parts: readonly ShellNode[], start: World, isUntil: boolean): World {
+    const [condition, body] = parts;
     if (!condition) return start;
+    const inTurn = this.inTurn(parts, start, isUntil);
+    if (inTurn) return inTurn;
     const left: World[] = [];
     const seen = new Set<string>();
     const reads = hasWord(condition, READS);
@@ -1766,7 +2202,7 @@ class Reader {
     const [name, joint, ...words] = header;
     if (!body || !name) return start;
     const isNamed = !isCounted && NAME_RE.test(name.raw);
-    const items = !isNamed ? ['', ''] : joint?.value === 'in' ? words.flatMap(({ raw }) => this.words(raw, start)) : start.args ?? [UNKNOWN];
+    const items = !isNamed ? ['', ''] : joint?.value === 'in' ? words.flatMap(({ raw }) => this.words(raw, start)) : this.argsOf(start) ?? [UNKNOWN];
     const go = (over: readonly string[], from: World): World => this.rounds(over, body, from, (item, before) => {
       const inside = before.copy();
       if (isNamed) this.setInLoop(inside, name.raw, item.replaceAll(UNKNOWN_WORDS, UNKNOWN));
@@ -1774,6 +2210,7 @@ class Reader {
     });
     // Standing for others, it can't stand for itself or for what isn't a name: the loop ends there.
     const standsFor = isNamed ? this.kindOf(start, name.raw)?.standsFor : undefined;
+    if (standsFor !== undefined) this.notOfAny(...items);
     const last = standsFor === undefined ? '' : this.lastReference(start, name.raw);
     const end = standsFor === undefined ? -1 : items.findIndex((item) => item === last || (!hasPlaces(item) && !isUnknown(item) && !ENTRY_RE.test(item)));
     if (end < 0) return go(items, start);
@@ -1844,7 +2281,9 @@ class Reader {
         const whole = folder.includes('/dev') ? this.putTogether([folder, '/', path]) : path;
         if (this.texts.canMatter(whole)) this.note([':'], world, { op, path: whole });
         const own = this.plain(path);
-        if ((number === '' || number === '1') && !IS_STDOUT_RE.test(own)) output = { path: KEEPS_NOTHING_RE.test(own) ? '' : own, isAdded: op.includes('>>'), place: target };
+        // Behind `>&` a number is something that is open already.
+        const isFile = op !== '>&' || this.texts.any(path, 'a file', (piece) => !/^(?:\d+-?|-)?$/.test(piece) && piece !== UNSET);
+        if ((number === '' || number === '1') && !IS_STDOUT_RE.test(own)) output = { path: !isFile || KEEPS_NOTHING_RE.test(own) ? '' : own, isAdded: op.includes('>>'), place: target };
       }
     }
     if (output) Object.assign(world, { printed: '', isHeard: output.path !== '' });
@@ -1870,7 +2309,10 @@ class Reader {
   /** The files that can be meant, each with what leads to it. */
   protected filesAt(path: string, world: World): ReadonlyArray<readonly [string, string]> {
     const files = [...this.texts.textsOf(path, world.ways, ALL_TRIED)].filter((each) => !IS_A_FOLDER_RE.test(each)).map((each) => [posix.normalize(each), each] as const);
-    for (const [own] of files) this.used.add(own);
+    for (const [own] of files) {
+      this.used.add(own);
+      this.withArguments?.write(own);
+    }
     return files;
   }
 
@@ -1887,7 +2329,10 @@ class Reader {
     }
     const wanted = plain(path);
     if (wanted === '/dev/null') return '';
-    return wanted === '/dev/stdin' || wanted === '-' || wanted === '/dev/fd/0' ? world.input : world.files.get(posix.normalize(wanted));
+    if (wanted === '/dev/stdin' || wanted === '-' || wanted === '/dev/fd/0') return world.input;
+    const file = posix.normalize(wanted);
+    this.withArguments?.ask(file);
+    return world.files.get(file);
   }
 
   /** Whether a value has come into the present command. */
@@ -1898,7 +2343,7 @@ class Reader {
   private command({ words, assignments, redirects }: CommandNode, world: World): World {
     const [first, ...others] = words;
     if (first && assignments.length === 0 && DECLARES.has(first.value)) return this.declare(first.value, others, world);
-    let all = words.flatMap(({ raw }) => this.words(raw, world));
+    let all = this.withoutRows(words.flatMap(({ raw }) => this.words(raw, world)));
     if (all.length > words.length && !this.hasRoomFor(all.reduce((chars, word) => chars + word.length + CHARS_AN_ITEM, 0))) all = [all[0]!, this.gistOfWords(all.slice(1))];
     const isAlone = words.length === 0;
     const before = new Map<string, Variable | undefined>();
@@ -1953,6 +2398,7 @@ class Reader {
     // One of these comes here when it was put together: what stands behind it is a command.
     if (SHELL_RESERVED_WORDS.has(name) && name !== 'time' && args.length > 0) return this.run(args, world);
     const base = name.slice(name.lastIndexOf('/') + 1).toLowerCase();
+    this.lookedInto(name, base, args, world);
     if (DECLARES.has(base)) return this.declareWords(base, args, world);
     const again = (next: readonly string[], inside: World): World => this.runNamed(name, next, inside, false);
     switch (base) {
@@ -1980,6 +2426,7 @@ class Reader {
         if (this.isOpen(args[0])) return this.cleared(name, args, 0, world, again);
         const [action = ''] = args[0] === '--' ? args.slice(1) : args;
         this.spend(0, world.atEnd.length);
+        this.done.asked.variables.onAsk?.(LEFT_FOR_THE_END);
         // Before the next command it can still make a function of that name.
         this.goesOnBehindEnds ||= args.some((arg) => hasPlaces(arg) || /^(?:SIG)?(?:DEBUG|ERR|RETURN)$/i.test(arg));
         if (args.length > 1 && action !== '' && !/^-/.test(action) && !world.atEnd.includes(action)) world.atEnd = [...world.atEnd, action];
@@ -2034,8 +2481,8 @@ class Reader {
         this.hasOtherArgs = true;
         if (hasPlaces(args[0] ?? '')) return this.cleared(name, args, 0, world, again);
         const count = Number(args[0] ?? 1);
-        this.spendOnItems(world.args?.length);
-        if (world.args) world.args = Number.isSafeInteger(count) ? this.sliced(world.args, count, undefined, world) : undefined;
+        this.spendOnItems(this.argsOf(world)?.length);
+        if (world.args) world.args =Number.isSafeInteger(count) ? this.sliced(world.args, count, undefined, world) : undefined;
         return world;
       }
       case 'read': {
@@ -2099,6 +2546,7 @@ class Reader {
         if (path === undefined || this.isOpen(path) || /^-./.test(path)) return this.say(world, undefined);
         return this.say(world, this.texts.mapped(this.known(this.plain(asText(this.texts, path))), world.ways, (each) => {
           const [, folder = '', last = ''] = /^([^]*\/)?([^/]*)\/*$/.exec(each) ?? [];
+          if (this.isOfAny(each)) return `${this.pieceOf(each) && MADE_OF_ONE}\n`;
           if (isUnknown(last) || each.includes(UNSET)) return `${UNKNOWN}\n`;
           return `${base === 'basename' ? last || each.slice(0, 1) : folder === '' && last !== '' ? '.' : folder.replace(/\/+$/, '') || (each && '/') || '.'}\n`;
         }));
@@ -2122,6 +2570,11 @@ class Reader {
     const text = isStarter ? this.textFor(base, args) : undefined;
     const at = isStarter && text === undefined
       ? args.findIndex((arg, i) => this.carriesOutText(arg, base === 'time') || this.isScriptHere(arg, args[i - 1], base, world)) : -1;
+    if (isStarter && this.withArguments) {
+      if (text !== undefined) this.notOfAny(...args);
+      // Each of them can be the program, or the script that it carries out.
+      else for (const arg of at >= 0 ? args.slice(0, at + 1) : args) this.canBeStarted(arg, world);
+    }
     if (hasPlaces(args[at] ?? '')) return this.cleared(name, args, at, world, again);
     if (!QUIET.has(base)) {
       this.note([name, ...args], world);
@@ -2133,15 +2586,19 @@ class Reader {
       if (ELSEWHERE.has(base)) return this.elsewhere(world, (inside) => this.run(args.slice(at), inside, false));
       return this.child(world, world.copy(), (inside) => {
         for (const arg of args.slice(0, at)) this.setWritten(inside, asText(this.texts, arg), true);
-        return this.run(args.slice(at), inside, false);
+        const isUnseen = IN_FRONT_UNSEEN.has(base);
+        if (isUnseen) this.inValue += 1;
+        const after = this.run(args.slice(at), inside, false);
+        if (isUnseen) this.inValue -= 1;
+        return after;
       });
     }
     if (printsNothing(name, args)) return world;
     if (!name.includes('/')) return this.say(world, undefined);
     return this.withScript(name, world, (script, own) => (!script ? this.say(own, undefined) : this.child(own, this.forChild(own), (inside) => {
-      inside.args = args;
+      inside.args = this.argsFor(args);
       return this.text(script.text, inside, script.isNew);
-    })));
+    })), args);
   }
 
   /** The text that such a program has a shell carry out, as in `su -c '…'`. */
@@ -2215,6 +2672,7 @@ class Reader {
   private programIn(word: string): string {
     const name = plain(word);
     if (name === word) return name;
+    this.notOfAny(name);
     const own = name.slice(name.lastIndexOf('/') + 1);
     // Without a letter it stands for whatever comes first there.
     const found = /[a-z]/i.test(own) ? NAMES_THAT_MATTER.find((each) => shellGlobMatches(own, each)) : undefined;
@@ -2223,21 +2681,25 @@ class Reader {
   }
 
   private decoded(text: string, world: World): string {
-    if (!hasPlaces(text)) return decoded(text);
+    const read = (piece: string): string => {
+      if (this.withArguments && isEscaped(piece)) throw new NotForAny();
+      return decoded(piece);
+    };
+    if (!hasPlaces(text)) return read(text);
     const isInPieces = !this.texts.any(text, 'open escape', (piece) => GOES_ON_ESCAPED_RE.test(piece));
-    return isInPieces ? this.texts.over(text, 'decoded', decoded) : this.texts.mapped(text, world.ways, decoded);
+    return isInPieces ? this.texts.over(text, 'decoded', read) : this.texts.mapped(text, world.ways, read);
   }
 
   private formatted(format: string, args: readonly string[], world: World): string {
     let isTooLong = false;
     const text = this.filledIn(format, args, world, (own, values) => {
-      const filled = withFormat(own, values, Math.max(SHORT_TEXT, this.mostPutTogether - this.putTogetherSoFar));
+      const filled = withFormat(own, values, Math.max(SHORT_TEXT, this.mostPutTogether - this.putTogetherSoFar), this.withArguments !== undefined);
       isTooLong ||= !this.hasRoomFor(filled.length);
       return isTooLong ? '' : filled;
     });
     if (!isTooLong) return text;
     const few = args.length > MOST_TRIED ? [this.gistOfWords(args)] : args.map((arg) => this.gist(arg));
-    return this.gist(this.filledIn(this.gist(format), few, world, (own, values) => withFormat(own, values, CHARS_AT_A_TIME)));
+    return this.gist(this.filledIn(this.gist(format), few, world, (own, values) => withFormat(own, values, CHARS_AT_A_TIME, this.withArguments !== undefined)));
   }
 
   private filledIn(format: string, args: readonly string[], world: World, formatted: (format: string, args: readonly string[]) => string): string {
@@ -2266,6 +2728,7 @@ class Reader {
     const given = input !== '' && this.texts.canMatter(input) ? this.known(input) : '';
     if (!redirect && given === '' && !this.canMatter(words)) return;
     const folder = this.known(this.get(world, 'PWD') ?? UNKNOWN);
+    this.notOfAny(...words, folder, redirect?.path, given);
     const isAlone = !redirect && given === '' && words.some(hasPlaces) && !hasPlaces(words[0] ?? '');
     const folders = isAlone ? [...this.texts.textsOf(folder, world.ways)].map((cwd) => (isUnknown(cwd) ? UNKNOWN_FOLDER : cwd)) : [];
     if (isAlone && this.isHarmless(words, folders)) return;
@@ -2322,6 +2785,7 @@ class Reader {
   }
 
   private keep(command: string, cwd: string, among = this.found): void {
+    this.notOfAny(command, cwd);
     const commands = among.get(cwd) ?? new Set();
     among.set(cwd, commands);
     if (commands.has(command)) return;
@@ -2388,22 +2852,45 @@ class Reader {
 
   /** Whether it is certain that a name without a value holds nothing. Elsewhere it can have one that isn't known here. */
   private isNowhere(name: string, world: World): boolean {
-    return NAME_RE.test(name) && !world.isElsewhere && !world.variables.get(name) && this.namesSet.isNowhere(name, !this.isAsAWhole);
+    return NAME_RE.test(name) && !world.isElsewhere && !world.variables.get(name) && this.isSetNowhere(name);
   }
 
-  /** A script by its path: one that this command wrote before, or one that is there. */
-  private withScript(path: string, world: World, then: (script: { readonly text: string; readonly isNew: boolean } | undefined, inside: World) => World): World {
-    if (hasPlaces(path)) return this.settled(path, world, (each, inside) => this.withScript(each, inside, then), (mark) => this.canLeadTo(mark, path, world, true));
+  protected isSetNowhere(name: string): boolean {
+    return this.namesSet.isNowhere(name, !this.isAsAWhole);
+  }
+
+  /** A script by its path: one that this command wrote before, or one that is there. `args`: what it is started with, unless it is only read in. */
+  private withScript(
+    path: string,
+    world: World,
+    then: (script: { readonly text: string; readonly isNew: boolean } | undefined, inside: World) => World,
+    args?: readonly string[],
+  ): World {
+    if (hasPlaces(path)) return this.settled(path, world, (each, inside) => this.withScript(each, inside, then, args), (mark) => this.canLeadTo(mark, path, world, true));
     return this.ifThere(this.contentOf(path, world), world, (own, inside) => {
       if (own !== undefined) return then({ text: own, isNew: true }, inside);
       if (inside.isElsewhere || isUnknown(path)) return then(undefined, inside);
       const folder = this.known(this.get(inside, 'PWD') ?? UNKNOWN);
-      if (hasPlaces(folder) && !path.startsWith('/')) return this.settled(folder, inside, (each, there) => then(this.scriptIn(path, each), there), () => true);
-      return then(this.scriptIn(path, folder), inside);
+      const found = (cwd: string, there: World): World => then(args && this.isOnlyAProgram(path, args, cwd, there) ? undefined : this.scriptIn(path, cwd), there);
+      return hasPlaces(folder) && !path.startsWith('/') ? this.settled(folder, inside, found, () => true) : found(folder, inside);
     });
   }
 
+  /**
+   * One of the computer's own programs isn't read when it is started by its name, and by its path neither, although it is a script, unless
+   * it is given something big, or something that is carried out. In which folder it is started makes no difference, as by its name.
+   */
+  private isOnlyAProgram(path: string, args: readonly string[], folder: string, world: World): boolean {
+    if (this.isOfAny(path) || this.isOfAny(folder) || !this.around.isOfTheSystem(posix.resolve(path.startsWith('/') ? '/' : folder, path))) return false;
+    if (world.input !== undefined && (this.isOfAny(world.input) || this.texts.canMatter(world.input))) return false;
+    return !world.variables.get(HANDS_ON) && this.isNothingBig(args);
+  }
+
   private scriptIn(path: string, folder: string): { readonly text: string; readonly isNew: boolean } | undefined {
+    if (this.isOfAny(path) || (!path.startsWith('/') && this.isOfAny(folder))) {
+      this.withArguments?.look(path, path.startsWith('/') ? '/' : folder);
+      return undefined;
+    }
     if (isUnknown(folder) && !path.startsWith('/')) return undefined;
     const whole = posix.resolve(path.startsWith('/') ? '/' : folder, path);
     if (!this.scriptTexts.has(whole)) {
@@ -2416,6 +2903,7 @@ class Reader {
     }
     const text = this.scriptTexts.get(whole);
     if (text === undefined) return undefined;
+    this.notOfAny(text);
     this.scripts.add(text);
     return { text, isNew: false };
   }
@@ -2428,7 +2916,7 @@ class Reader {
         return inside;
       }
       const { args } = inside;
-      if (others.length > 0) inside.args = others;
+      if (others.length > 0) inside.args = this.argsFor(others);
       const after = this.text(script.text, inside, script.isNew);
       after.args = args;
       return after;
@@ -2441,6 +2929,7 @@ class Reader {
     let isInput = false;
     const again = (next: readonly string[], inside: World): World => this.shell(next, inside);
     for (; at < args.length; at += 1) {
+      this.notOfAny(args[at]);
       if (this.isOpen(args[at])) return this.cleared('sh', args, at, world, again);
       const arg = plain(args[at]!);
       if (arg === '--' || arg === '-') { at += 1; break; }
@@ -2455,13 +2944,13 @@ class Reader {
     const [first, ...others] = operands;
     const isRead = !isText && (isInput || first === undefined);
     const start = (text: string | undefined, isNew: boolean, own: World): World => (text === undefined ? this.say(own, undefined) : this.child(own, this.forChild(own), (inside) => {
-      inside.args = isText ? others.slice(1) : isRead ? operands : others;
+      inside.args = this.argsFor(isText ? others.slice(1) : isRead ? operands : others);
       if (isRead) inside.input = undefined;
       if (isText) this.put(inside, '0', { items: new Map([['0', others[0] ?? UNKNOWN]]), isExported: false });
       return this.text(text, inside, isNew);
     }));
     if (isText) return start(first, this.isPut, world);
-    if (!isRead) return this.withScript(this.plain(first ?? ''), world, (script, own) => start(script?.text, script?.isNew ?? true, own));
+    if (!isRead) return this.withScript(this.plain(first ?? ''), world, (script, own) => start(script?.text, script?.isNew ?? true, own), others);
     return this.ifThere(world.input, world, (input, own) => {
       if (input !== undefined || own.inputPath === undefined) return start(input, true, own);
       return this.withScript(this.plain(this.known(own.inputPath)), own, (script, inside) => start(script?.text, true, inside));
@@ -2572,7 +3061,9 @@ class Reader {
   }
 
   private goTo(given: string, from: string, world: World): void {
-    const folder = this.texts.together([given, from], world.ways, ([to = '', before = '']) => to || before);
+    const isAny = this.isOfAny(given);
+    if (isAny && [given, from].some((text) => this.texts.any(text, 'device', (piece) => piece.includes('dev')))) throw new NotForAny();
+    const folder = isAny ? `/${MADE_OF_ONE}` : this.texts.together([given, from], world.ways, ([to = '', before = '']) => to || before);
     // From there each path is looked at anew, and every round of a loop can lead further down.
     this.spend(0, 4 * folder.length);
     if (folder === from) return;
@@ -2619,6 +3110,7 @@ class Reader {
       if (this.isOpen(arg)) return this.cleared('set', args, i, world, (next, inside) => this.setOptions(next, inside));
       if (arg === '--' || !/^[-+]/.test(arg)) {
         this.hasOtherArgs = true;
+        this.done.asked.variables.onAsk?.(ARGUMENTS);
         world.args = args.slice(arg === '--' ? i + 1 : i);
         return world;
       }
@@ -2671,6 +3163,8 @@ class Reader {
       this.spend(0, line.length);
     }
     const separators = this.separators(world);
+    if (/[\w@%+=:,./-]/.test(end)) this.notOfAny(line);
+    if (names.length > 0 || into !== undefined) line = this.splitUp(line, world);
     const fieldsOf = (text: string): string[] => {
       const isSeparator = (at: number): boolean => at < text.length && separators.includes(text[at]!);
       const pieces: string[] = [];
@@ -2779,6 +3273,7 @@ class Reader {
 
   /** `declare -n NAME=target`. Without a target it is what the variable holds. */
   private declareReference(name: string, target: string | undefined, isOwn: boolean, world: World): World {
+    this.notOfAny(target);
     const isItself = (text: string): boolean => ENTRY_RE.exec(text)?.[1] === name;
     if (target !== undefined && hasPlaces(target) && [...this.texts.textsOf(target, world.ways)].some(isItself)) {
       return this.settled(target, world, (text, inside) => this.declareReference(name, text, isOwn, inside), () => true);
@@ -2879,6 +3374,7 @@ class Reader {
     const isExported = kind === 'export' ? true : undefined;
     let [isReference, isOwn] = [areReferences, areOwn];
     const written = (word: string, inside: World): World => {
+      this.notOfAny(SET_WITH_ONE_RE.test(word) ? undefined : word);
       const [, name = '', value] = /^([A-Za-z_]\w*)(?:=([^]*))?$/.exec(word) ?? [];
       if (isReference && name !== '') return this.declareReference(name, value, isOwn, inside);
       if (/^-\w*n/.test(word) && kind !== 'export') isReference = true;
@@ -2990,11 +3486,13 @@ class Reader {
   /** The place in an array that stands in the brackets. */
   private place(raw: string, world: World): string {
     const text = this.value(raw, world);
+    this.notOfAny(text);
     const value = NAME_RE.test(text) ? this.get(world, text) : undefined;
     return value !== undefined && (hasPlaces(value) || /^\d+$/.test(value)) ? this.known(value) : text;
   }
 
   private setByName(world: World, given: string, value: string): void {
+    this.notOfAny(given);
     for (const name of this.texts.textsOf(given, world.ways, ALL_TRIED)) {
       const [, into, place] = /^([A-Za-z_]\w*)(?:\[([^\]]*)\])?$/.exec(name) ?? [];
       if (!into) continue;
@@ -3030,7 +3528,7 @@ class Reader {
     const old = isWhole ? world.variables.peek(name) : world.variables.get(name);
     let text = isAdded && !isNew ? this.putTogether([this.known(this.valueOf(world, name, key) ?? this.unset, this.unset), value]) : value;
     const letters = ownLetters ?? old?.letters;
-    if (letters) text = this.texts.over(text, `letters${letters}`, letters === 'l' ? (piece) => piece.toLowerCase() : (piece) => piece.toUpperCase());
+    if (letters) text = this.texts.over(text, `letters${letters}`, (piece) => aroundArguments(piece, (own) => (letters === 'l' ? own.toLowerCase() : own.toUpperCase())));
     text = text.length > MAX_VALUE_CHARS ? this.gist(text) : this.withFewGists(text);
     if (!isWhole) this.spendOnItems(old?.items.size);
     const standsFor = isNew || key !== '0' ? undefined : old?.standsFor;
@@ -3050,6 +3548,13 @@ class Reader {
 
   protected put(world: World, name: string, variable: Variable): void {
     world.put(name, variable);
+    if (!variable.isExported || name === HANDS_ON || ONLY_SAYS_WHERE.has(name) || world.variables.peek(HANDS_ON)) return;
+    if (!this.isNothingBig([...variable.items.values()])) this.put(world, HANDS_ON, { items: new Map([['0', '1']]), isExported: true });
+  }
+
+  /** Whether none of them names anything big, from whichever folder. */
+  private isNothingBig(texts: readonly string[]): boolean {
+    return !texts.some((text) => this.isOfAny(text)) && this.isHarmless([HANDS_ON, ...texts.map((text) => text.replace(NAMES_NO_FOLDER_RE, 'x'))], [UNKNOWN_FOLDER]);
   }
 
   /**
@@ -3099,6 +3604,7 @@ class Reader {
 
   /** For what is asked about it without its value. */
   private kindOf(world: World, name: string, what = kindOnly): Variable | undefined {
+    if (this.withArguments && hasArgument(name)) throw new NotForAny();
     const variable = world.variables.peek(name);
     this.done.asked.variables.note(what(name), variable);
     return variable;
@@ -3161,6 +3667,7 @@ class Reader {
 
   /** What a variable itself holds, whatever it stands for. */
   private valueOf(world: World, name: string, key: string): string | undefined {
+    if (this.withArguments && hasArgument(name)) throw new NotForAny();
     const variable = world.variables.get(name);
     if (!variable) return key === '0' ? this.outside(world, name) : undefined;
     if (hasPlaces(key)) return orNothing(this.texts.mapped(key, world.ways, (each) => this.valueOf(world, name, each) ?? UNSET));
@@ -3174,6 +3681,8 @@ class Reader {
   /** The word at that place of a list, some of whose entries can be any number of words. */
   private nth(list: readonly string[], at: number, world: World): string | undefined {
     if (at >= 0 && !list.slice(0, at + 1).some((word) => isList(word) || word === UNKNOWN_WORDS)) return list[at];
+    const from = this.anyNumberFrom(list);
+    if (from >= 0 && (at < 0 || from <= at)) return this.anyWordOf(at < 0 ? list : list.slice(from));
     // Only as far as it can be reached.
     let to = 0;
     for (let sure = 0; to < list.length && (at < 0 || sure <= at); to += 1) if (!isList(list[to]!) && list[to] !== UNKNOWN_WORDS) sure += 1;
@@ -3197,6 +3706,8 @@ class Reader {
   private sliced(list: readonly string[], from: number, to: number | undefined, world: World): string[] {
     const all = joined(list);
     if (this.texts.isInWords(all)) return [...list];
+    const any = this.anyNumberFrom(list);
+    if (any >= 0 && (from < 0 || any < Math.max(from, to ?? 0))) return this.restOf(from < 0 ? list : list.slice(any));
     const cut = (words: readonly string[]): string[] => {
       const unknown = this.isAsAWhole ? words.indexOf(UNKNOWN_WORDS) : -1;
       return unknown >= 0 && unknown < from ? words.slice(unknown) : words.slice(from, to);
@@ -3257,7 +3768,7 @@ class Reader {
       if (!hasRoom) words.change((text) => this.gist(text));
       const own = hasRoom ? value : this.gist(value);
       this.spend(0, own.length);
-      const known = this.known(own, instead);
+      const known = !isQuoted && mode === 'word' ? this.splitUp(this.known(own, instead), world) : this.known(own, instead);
       if (mode === 'pattern') words.add(isQuoted ? this.texts.over(known, 'in a pattern', asQuotedPattern) : this.texts.over(known, 'as a pattern', asPattern));
       else if (isQuoted) words.add(known);
       else words.addValue(known);
@@ -3304,7 +3815,8 @@ class Reader {
           else words.add(asText(this.texts, text));
         } else if (!isQuoted && this.texts.any(mark, 'read', (piece) => /['"\\$]/.test(piece))) {
           // What is written in it in quotes or with a variable is read here as well.
-          const key = `${this.changes} ${this.numberOf(world.variables)} ${world.args ? this.numberOf(world.args) : ''} ${mode} ${mark}`;
+          const args = this.argsOf(world);
+          const key = `${this.changes} ${this.numberOf(world.variables)} ${args ? this.numberOf(args) : ''} ${mode} ${mark}`;
           const own = this.foundOut(this.readPlaces, key, world, () => (mode !== 'word'
             ? this.texts.changed(mark, (option) => this.value(option, world, mode))
             : this.texts.changed(mark, (option) => blanksApart(option).map((piece) => joined(this.words(piece, world))).join(BREAK), true)));
@@ -3371,7 +3883,9 @@ class Reader {
       words.add('$');
       return at + 1;
     }
-    this.parameter(name, world, isQuoted, words, put);
+    // A number is one word, whichever it is.
+    if (/^[?$]$/.test(name) && !/\d/.test(this.separators(world))) words.add(UNKNOWN);
+    else this.parameter(name, world, isQuoted, words, put);
     return at + 1 + name.length;
   }
 
@@ -3417,7 +3931,7 @@ class Reader {
     if (place === '@' || place === '*' || (place === undefined && (name === '@' || name === '*'))) {
       const items = this.itemsIn(world, name);
       // One that isn't set in one of the ways has no word there.
-      let values = place === undefined ? world.args : [...prefix === '!' ? items.keys() : items.values()].map((value) => (value === UNSET ? UNKNOWN_WORDS : this.known(value, UNKNOWN_WORDS)));
+      let values = place === undefined ? this.argsOf(world) : [...prefix === '!' ? items.keys() : items.values()].map((value) => (value === UNSET ? UNKNOWN_WORDS : this.known(value, UNKNOWN_WORDS)));
       const part = /^:\s*(\d+)(?::\s*(\d+))?$/.exec(rest);
       if (values && part) {
         const start = Math.max(0, Number(part[1]) - (place === undefined ? 1 : 0));
@@ -3434,10 +3948,14 @@ class Reader {
         values = values.map((value) => (isList(value) ? this.texts.mapped(value, world.ways, (text) => joined(wordsOf(text).map(change)), true) : change(value)));
       }
       if (!values) put(undefined);
+      else if (prefix === '#' && this.anyNumberFrom(values) >= 0) put(MADE_OF_ONE);
       else if (prefix === '#' && values.some(isList)) put(this.texts.isMany(joined(values)) ? undefined : this.texts.mapped(joined(values), world.ways, (text) => String(wordsOf(text).length)));
       else if (prefix === '#') put(String(values.length));
-      else if (isQuoted && (place ?? name) === '*') put(this.putTogether(values.map((value) => asText(this.texts, value)), this.separators(world).slice(0, 1)));
-      else {
+      else if (isQuoted && (place ?? name) === '*') {
+        if (this.anyNumberFrom(values) >= 0 && !this.separators(world).startsWith(' ')) throw new NotForAny();
+        put(this.putTogether(values.map((value) => asText(this.texts, value)), this.separators(world).slice(0, 1)));
+      } else {
+        if (!isQuoted && this.withArguments) values = values.map((value) => this.splitUp(value, world, isList(value)));
         this.puts += 1;
         const chars = values.reduce((sum, value) => sum + value.length + 1, 0);
         this.spend(0, chars);
@@ -3448,8 +3966,10 @@ class Reader {
     }
     const get = (each: string, key?: string): string | undefined => {
       if (each === '0') return world.variables.get('0')?.items.get('0');
-      if (/^\d/.test(each)) return world.args && (this.nth(world.args, Number(each) - 1, world) ?? (world.args.includes(UNKNOWN_WORDS) ? undefined : ''));
-      if (each === '#') return world.args && (world.args.some((arg) => isList(arg) || arg === UNKNOWN_WORDS) ? undefined : String(world.args.length));
+      const args = /^[\d#]/.test(each) ? this.argsOf(world) : undefined;
+      if (/^\d/.test(each)) return args && (this.nth(args, Number(each) - 1, world) ?? (args.includes(UNKNOWN_WORDS) ? undefined : ''));
+      if (each === '#' && args && this.anyNumberFrom(args) >= 0) return MADE_OF_ONE;
+      if (each === '#') return args && (args.some((arg) => isList(arg) || arg === UNKNOWN_WORDS) ? undefined : String(args.length));
       return NAME_RE.test(each) ? this.get(world, each, key) : undefined;
     };
     const names = prefix === '!' && place === undefined ? this.nameOf(world, name) : name;
@@ -3469,14 +3989,15 @@ class Reader {
       value = '';
     }
     if (prefix === '#') {
-      put(value === undefined || this.texts.isMany(value) || this.gistsIn(value) > 0 ? undefined : this.texts.mapped(value, world.ways, (text) => (isUnknown(text) || text === UNSET ? UNSET : String(text.length))));
+      if (this.isOfAny(value)) put(MADE_OF_ONE);
+      else put(value === undefined || this.texts.isMany(value) || this.gistsIn(value) > 0 ? undefined : this.texts.mapped(value, world.ways, (text) => (isUnknown(text) || text === UNSET ? UNSET : String(text.length))));
       return;
     }
     const as = (how: string): string | undefined => this.changed(value === UNSET ? undefined : value, how, world, isQuoted);
     let result = rest ? as(rest) : value;
     // Where nothing stands in a list it came as empty, but without the colon that makes a difference.
     if (/^[-=+?]/.test(rest) && prefix === '' && (place !== undefined || /^[1-9]/.test(name)) && value !== undefined && this.texts.canBeEmpty(value)) {
-      const { args } = world;
+      const args = this.argsOf(world);
       const isMissing = place === undefined && args !== undefined && Number(name) > args.length && !args.some((arg) => isList(arg) || arg === UNKNOWN_WORDS);
       const missing = as(`:${rest}`);
       result = isMissing || result === missing ? missing : result === undefined || missing === undefined ? undefined : this.texts.either(this.texts.meeting(), [result, missing]);
@@ -3525,8 +4046,14 @@ class Reader {
     };
     const kept = (texts: readonly string[], change: (texts: readonly string[]) => string | undefined): string | undefined => {
       // When both can be very many, or it isn't known any more what stands where in it.
-      if (texts.length > 1 && (this.gistsIn(texts[0]!) > 0 || (this.isAsAWhole && this.texts.isMany(texts.join(BETWEEN))))) return anyPartOf(...texts.filter((_, i) => i !== 1));
-      const text = this.texts.together(texts, world.ways, (each) => (each[0] === UNSET ? UNSET : change(each) ?? UNSET));
+      if (texts.length > 1 && (this.gistsIn(texts[0]!) > 0 || (this.isAsAWhole && this.texts.isMany(texts.join(BETWEEN))))) {
+        this.notOfAny(...texts);
+        return anyPartOf(...texts.filter((_, i) => i !== 1));
+      }
+      const text = this.texts.together(texts, world.ways, (each) => {
+        this.notOfAny(each[1]);
+        return each[0] === UNSET ? UNSET : this.isOfAny(each[0]) ? this.pieceOf(`${each[0]}${each[2] ?? ''}`) : change(each) ?? UNSET;
+      });
       return text === UNSET ? undefined : text;
     };
     const cut = /^(##?|%%?)/.exec(rest)?.[0];
@@ -3582,14 +4109,16 @@ class Reader {
     if (letters) {
       const isLower = letters.startsWith(',') || letters === '@L';
       const change = isLower ? (text: string) => text.toLowerCase() : (text: string) => text.toUpperCase();
-      if (letters.length === 2 && letters !== '@u') return this.texts.over(value, `letters${isLower ? 'l' : 'u'}`, change);
+      if (letters.length === 2 && letters !== '@u') return this.texts.over(value, `letters${isLower ? 'l' : 'u'}`, (piece) => aroundArguments(piece, change));
       return kept([value], ([text = '']) => `${change(text.slice(0, 1))}${text.slice(1)}`);
     }
     if (rest === '@E') return this.decoded(value, world);
     if (rest === '@Q') return kept([value], ([text = '']) => (isUnknown(text) ? undefined : quoted(text)));
     const part = /^:([^:]*)(?::([^]*))?$/.exec(rest);
     if (!part) return undefined;
-    return kept([value, this.value(part[1] ?? '', world), part[2] === undefined ? '' : this.value(part[2], world)], ([text = '', ...numbers]) => {
+    const [start, length] = [this.value(part[1] ?? '', world), part[2] === undefined ? '' : this.value(part[2], world)];
+    this.notOfAny(start, length);
+    return kept([value, start, length], ([text = '', ...numbers]) => {
       if (isUnknown(text)) return undefined;
       const [start = 0, length] = numbers.map((number, i) => (i === 1 && part[2] === undefined ? undefined : Number(number.trim() || 0)));
       if (!Number.isSafeInteger(start) || (length !== undefined && !Number.isSafeInteger(length))) return undefined;
@@ -3607,6 +4136,23 @@ interface ForEverybody {
   end: World | undefined;
   round: number;
   isOpen: boolean;
+  /** What each of its commands came to when it was gone through last. */
+  readonly commands: Map<ShellNode, GoneThrough>;
+}
+/** What a command came to with these things around it, and what it asked for. */
+interface GoneThrough {
+  readonly start: World;
+  readonly end: World;
+  /** What else it was read by. */
+  readonly how: readonly number[];
+  readonly heard: Heard;
+  readonly puts: number;
+  readonly putTogether: number;
+}
+/** What is set in a loop or a part, and for whoever asks that. For a part also what comes of it. */
+interface SetInIt {
+  readonly names: Set<string>;
+  readonly answer: Answer;
 }
 /** With what it was called in this round, and how many of these calls it is just gone through for. */
 interface Calls {
@@ -3642,7 +4188,8 @@ const SHIFTS = new Set(['shift']);
  * For a command that can't be gone through step by step to its end: goes through it as a whole instead, and again for as long as
  * something new comes of it. Whatever a name is set to anywhere it can mean everywhere, but where it was just set it means only that.
  * Each function is gone through once for each different way it is called, and from some number of these on once for all. So that comes
- * to an end however long the command is, and what it puts together at one place and carries out at another is found.
+ * to an end however long the command is, and what it puts together at one place and carries out at another is found. In the later rounds
+ * a command is only gone through again when something that it asked for has another answer now (`answers.ts`).
  */
 class AllAtOnce extends Reader {
   private readonly together = new OneForSeveral(this.texts, this);
@@ -3657,8 +4204,17 @@ class AllAtOnce extends Reader {
   /** The functions that are just gone through, the last one called last. */
   private readonly inFunctions: string[] = [];
   /** The variables that are set in each loop and each part, and those of them that are just gone through. */
-  private readonly sets = new Map<string | ShellNode, Set<string>>();
-  private readonly openParts: Array<{ readonly sets: Set<string>; readonly isCall: boolean }> = [];
+  private readonly sets = new Map<string | ShellNode, SetInIt>();
+  private readonly openParts: Array<{ readonly sets: SetInIt; readonly isCall: boolean }> = [];
+  /** The function or the text that is just gone through. */
+  private inPart: ForEverybody | undefined;
+  private readonly answers = new Answers();
+  /** Whether a few texts stand for themselves, as they do in the first rounds. */
+  private readonly few = new Answer();
+  /** What wasn't the name of anything when somebody asked. */
+  private readonly unknown = { called: new Set<string>(), started: new Set<string>(), value: new Set<string>() };
+  /** How often it turned out later that it is one. */
+  private becameKnown = 0;
   /** What goes into each file, by the place that puts it there. */
   private readonly pieces = new Map<string, Map<object, Piece>>();
   /** How many ways can be taken or not to get to the present command. */
@@ -3669,6 +4225,11 @@ class AllAtOnce extends Reader {
   constructor(around: Surroundings, parsed: Parsed, length: number, keepsWords: boolean) {
     super(around, parsed, length, MOST_STEPS_AT_ONCE);
     this.texts.keepsWords = keepsWords;
+    // Most long scripts write into a file whose name isn't known, some of them only late.
+    for (const name of [UNKNOWN, UNKNOWN_WORDS]) this.used.add(name);
+    for (const kind of NAMES_OF_TEXTS) this.done.asked[kind].onAsk = (name) => { this.answers.ask(this.answers.to(kind, name)); };
+    this.done.asked.variables.onAsk = (name) => { this.answers.noteVariable(withoutValue(name) ?? name); };
+    this.texts.onFew = () => { this.answers.ask(this.few); };
   }
 
   override get isAsAWhole(): boolean {
@@ -3686,7 +4247,12 @@ class AllAtOnce extends Reader {
       this.isNew = false;
       this.putTogetherSoFar = 0;
       this.calls.clear();
-      this.texts.keepsFew = this.isEarly;
+      if (this.texts.keepsFew !== this.isEarly) {
+        this.texts.keepsFew = this.isEarly;
+        this.answers.change(this.few);
+        this.changes += 1;
+      }
+      this.askAgain();
       this.withEnd(this.text(command, new World(this.done.asked), all));
       if (this.isSpent || (!this.isNew && this.round > 1)) break;
       if (this.round < MOST_ROUNDS_AT_ONCE) continue;
@@ -3714,14 +4280,97 @@ class AllAtOnce extends Reader {
 
   protected override one(node: Exclude<ShellNode, ListNode | PipelineNode>, start: World): World {
     const given = this.withAll(start);
+    const commands = this.inPart?.commands;
+    // In the first round what is found isn't kept yet, so everything is gone through once more.
+    if (this.round === 1 || given.isElsewhere || !commands) return this.goThrough(node, given);
+    const { puts, putTogetherSoFar } = this;
+    const how = [this.knownInGeneral + this.becameKnown, this.nested, this.inValue, this.tries, Number(this.forks > 0), Number(this.isInLoop)];
+    const before = commands.get(node);
+    const known = before && this.asBefore(before, given, how);
+    if (known) {
+      if (known !== before) commands.set(node, known);
+      this.spend(0, 1);
+      this.answers.hear(known.heard);
+      this.answers.again(known.heard);
+      this.puts += known.puts;
+      this.putTogetherSoFar += known.putTogether;
+      return this.withAll(known.end);
+    }
+    const { result, heard } = this.answers.listening(() => this.goThrough(node, given));
+    this.answers.hear(heard);
+    commands.set(node, { start: given, end: result, how, heard, puts: this.puts - puts, putTogether: this.putTogetherSoFar - putTogetherSoFar });
+    return result;
+  }
+
+  /** What it came to, if it would come to the same now. What other variables mean by now stays as it is. */
+  private asBefore(before: GoneThrough, start: World, how: readonly number[]): GoneThrough | undefined {
+    const { start: then, end, heard } = before;
+    if (!how.every((each, i) => each === before.how[i]) || !isSameButNames(then, start) || !this.answers.isStill(heard)) return undefined;
+    const others = start.variables.unlike(then.variables, isSameVariable);
+    const [hasOtherArgs, hasOtherEnd] = [!isSameList(then.args, start.args), !isSameList(then.atEnd, start.atEnd)];
+    if (hasOtherArgs) others.push(ARGUMENTS);
+    if (hasOtherEnd) others.push(LEFT_FOR_THE_END);
+    if (others.length === 0) return before;
+    if (others.some((name) => SET_LAST.includes(name)) || this.answers.isAbout(heard, others)) return undefined;
+    if ((hasOtherArgs && !isSameList(then.args, end.args)) || (hasOtherEnd && !isSameList(then.atEnd, end.atEnd))) return undefined;
+    const changed = end.variables.unlike(then.variables, isSameVariable).map((name) => [name, end.variables.own(name)] as const);
+    const now = { args: hasOtherArgs ? start.args : end.args, atEnd: hasOtherEnd ? start.atEnd : end.atEnd, variables: start.variables.withThese(changed) };
+    return { ...before, start, end: Object.assign(end.copy(), now) };
+  }
+
+  private goThrough(node: Exclude<ShellNode, ListNode | PipelineNode>, given: World): World {
     const after = super.one(node, given);
     if (after.isElsewhere) return after;
     if (NAMES_OF_TEXTS.some((kind) => after[kind] !== given[kind])) {
       const changed = changedBetween(given, after, NAMES_OF_TEXTS);
       for (const own of this.pieces.keys()) changed.files.delete(own);
-      if (countOf(changed) > 0 && this.together.addTo(this.everywhere, after, changed)) this.isMore();
+      if (countOf(changed) > 0 && this.together.addTo(this.everywhere, after, changed)) {
+        for (const kind of NAMES_OF_TEXTS) for (const name of changed[kind]) this.answers.change(this.answers.to(kind, name));
+        this.isMore();
+      }
     }
     return this.withAll(after);
+  }
+
+  /** Looks once in each round whether something is a name by now that wasn't one, or can be set that couldn't. */
+  private askAgain(): void {
+    for (const name of this.answers.saidToBeNothing) if (!this.isSetNowhere(name)) this.answers.change(this.answers.to('nothing', name));
+    const { called, started, value } = this.unknown;
+    for (const name of called) if (super.isCalled(name)) this.becameKnown += Number(called.delete(name));
+    for (const name of started) if (super.isStarted(name)) this.becameKnown += Number(started.delete(name));
+    for (const name of value) if (super.isValue(name)) this.becameKnown += Number(value.delete(name));
+  }
+
+  override isCalled(text: string): boolean {
+    const is = super.isCalled(text);
+    if (!is) this.unknown.called.add(text);
+    return is;
+  }
+
+  override isStarted(name: string): boolean {
+    const is = super.isStarted(name);
+    if (!is) this.unknown.started.add(name);
+    return is;
+  }
+
+  override isValue(name: string): boolean {
+    const is = super.isValue(name);
+    if (!is) this.unknown.value.add(name);
+    return is;
+  }
+
+  protected override isSetNowhere(name: string): boolean {
+    const is = super.isSetNowhere(name);
+    if (is) this.answers.ask(this.answers.to('nothing', name));
+    return is;
+  }
+
+  protected override foundOut<T>(answers: Map<string, FoundOut<T>>, key: string, _: World, find: () => T): T {
+    const known = answers.get(key);
+    const answer = known?.heard ? known : this.answers.listening(find);
+    answers.set(key, answer);
+    if (answer.heard) this.answers.hear(answer.heard);
+    return answer.result;
   }
 
   /** What still becomes more later than that is known only by its words, or not at all. */
@@ -3753,27 +4402,40 @@ class AllAtOnce extends Reader {
     }
     const text = this.brief(this.texts.reduced(given, 'everything'));
     this.spend(0, text.length);
+    const [isInFork, isInLoop] = [this.forks > 0, this.isInLoop];
     for (const [own] of this.filesAt(path, world)) {
-      const pieces = this.pieces.get(own) ?? new Map<object, Piece>();
-      this.pieces.set(own, pieces);
-      const piece = pieces.get(place) ?? { isAdded, round: 0, now: new Set(), before: new Set(), all: undefined, canBeMissing: false, isSeveral: false, text: undefined };
-      pieces.set(place, piece);
-      if (piece.round !== this.round) Object.assign(piece, { round: this.round, before: piece.now, now: new Set() });
-      const [canBeMissing, isSeveral] = [piece.canBeMissing || this.forks > 0, piece.isSeveral || piece.now.size > 0 || this.openParts.some(({ isCall }) => !isCall)];
-      const isMore = !piece.before.has(text) && !piece.now.has(text);
-      if (isMore && !this.isEarly) piece.all = this.texts.wide([...piece.all === undefined ? [...piece.before, ...piece.now] : [piece.all], text], false, 'worst');
-      if (isMore || canBeMissing !== piece.canBeMissing || isSeveral !== piece.isSeveral) this.isMore();
-      Object.assign(piece, { canBeMissing, isSeveral });
-      piece.now.add(text);
-      const was = piece.text;
-      piece.text = this.inFile(piece);
-      if (piece.text === was) continue;
-      const all = [...pieces.values()];
-      const first = this.oneOfThem(all.flatMap(({ isAdded, text }) => (isAdded || text === undefined ? [] : [text])));
-      this.everywhere.files = this.everywhere.files.with(own, this.putTogether([first, ...all.map(({ isAdded, text }) => (isAdded ? text ?? '' : ''))], '', piece.text.length));
-      this.changes += 1;
+      const goesIn = (): void => { this.goesInto(own, place, text, isAdded, isInFork, isInLoop); };
+      goesIn();
+      this.answers.noteDone(goesIn);
     }
     world.files = this.everywhere.files;
+  }
+
+  /** What is done here can be done several times. */
+  private get isInLoop(): boolean {
+    return this.openParts.some(({ isCall }) => !isCall);
+  }
+
+  private goesInto(file: string, place: object, text: string, isAdded: boolean, isInFork: boolean, isInLoop: boolean): void {
+    const pieces = this.pieces.get(file) ?? new Map<object, Piece>();
+    this.pieces.set(file, pieces);
+    const piece = pieces.get(place) ?? { isAdded, round: 0, now: new Set(), before: new Set(), all: undefined, canBeMissing: false, isSeveral: false, text: undefined };
+    pieces.set(place, piece);
+    if (piece.round !== this.round) Object.assign(piece, { round: this.round, before: piece.now, now: new Set() });
+    const [canBeMissing, isSeveral] = [piece.canBeMissing || isInFork, piece.isSeveral || piece.now.size > 0 || isInLoop];
+    const isMore = !piece.before.has(text) && !piece.now.has(text);
+    if (isMore && !this.isEarly) piece.all = this.texts.wide([...piece.all === undefined ? [...piece.before, ...piece.now] : [piece.all], text], false, 'worst');
+    if (isMore || canBeMissing !== piece.canBeMissing || isSeveral !== piece.isSeveral) this.isMore();
+    Object.assign(piece, { canBeMissing, isSeveral });
+    piece.now.add(text);
+    const was = piece.text;
+    piece.text = this.inFile(piece);
+    if (piece.text === was) return;
+    const all = [...pieces.values()];
+    const first = this.oneOfThem(all.flatMap(({ isAdded, text }) => (isAdded || text === undefined ? [] : [text])));
+    this.everywhere.files = this.everywhere.files.with(file, this.putTogether([first, ...all.map(({ isAdded, text }) => (isAdded ? text ?? '' : ''))], '', piece.text.length));
+    this.answers.change(this.answers.to('files', file));
+    this.changes += 1;
   }
 
   private inFile({ now, before, all, isAdded, canBeMissing, isSeveral }: Piece): string {
@@ -3802,12 +4464,16 @@ class AllAtOnce extends Reader {
    * there on it means just that, until ways meet or something is carried out in which it is set as well.
    */
   protected override put(world: World, name: string, variable: Variable): void {
+    if (this.withArguments && hasArgument(name)) throw new NotForAny();
+    this.answers.noteVariable(name);
     super.put(world, name, this.together.shortened(variable));
     if (world.isElsewhere || SET_LAST.includes(name)) return;
     this.noteSet(world, [name]);
     const changed = { ...namesOf(), variables: new Set([name]) };
     const isNew = [this.everywhere, world.outer?.has(name) ? this.ownOf() : this.notOwn].map((all) => this.together.addTo(all, world, changed));
-    if (isNew.includes(true)) this.isMore();
+    if (!isNew.includes(true)) return;
+    this.answers.changeVariable(name);
+    this.isMore();
   }
 
   /** Every loop and every part that is just gone through sets these, but none that is the own one of a function in it. */
@@ -3816,16 +4482,17 @@ class AllAtOnce extends Reader {
       for (let i = this.openParts.length - 1; i >= 0; i -= 1) {
         const { sets, isCall } = this.openParts[i]!;
         if (isCall && world.outer?.has(name)) break;
-        if (sets.has(name)) continue;
-        sets.add(name);
+        if (sets.names.has(name)) continue;
+        sets.names.add(name);
+        this.answers.change(sets.answer);
         this.isNew = true;
       }
     }
   }
 
   /** What is set in it, now and in the rounds before. */
-  private setsOf(part: string | ShellNode): Set<string> {
-    const sets = this.sets.get(part) ?? new Set();
+  private setsOf(part: string | ShellNode): SetInIt {
+    const sets = this.sets.get(part) ?? { names: new Set<string>(), answer: new Answer() };
     this.sets.set(part, sets);
     return sets;
   }
@@ -3833,8 +4500,9 @@ class AllAtOnce extends Reader {
   /** A loop: at its beginning what is set in it can be what it was before as well as what it was set to in another round. */
   private inRounds(loop: ShellNode, start: World, run: (start: World) => World): World {
     const sets = this.setsOf(loop);
+    this.answers.ask(sets.answer);
     this.openParts.push({ sets, isCall: false });
-    const after = run(this.withoutThese(start, sets));
+    const after = run(this.withoutThese(start, sets.names));
     this.openParts.pop();
     return after;
   }
@@ -3877,6 +4545,7 @@ class AllAtOnce extends Reader {
   }
 
   private withoutThese(world: World, names: ReadonlySet<string>): World {
+    this.answers.noteVariables(names);
     const variables = world.variables.without(names);
     return variables === world.variables ? world : Object.assign(world.copy(), { variables });
   }
@@ -3892,7 +4561,13 @@ class AllAtOnce extends Reader {
 
   private otherwise(outer: World['outer']): Otherwise<Variable> {
     const key = this.inFunctions.at(-1) ?? '';
-    return { outer, of: (name) => (outer?.has(name) ? this.inFunction(name, key) : undefined) ?? this.everywhere.variables.own(name) };
+    return {
+      outer,
+      of: (name) => {
+        this.answers.askForVariable(name);
+        return (outer?.has(name) ? this.inFunction(name, key) : undefined) ?? this.everywhere.variables.own(name);
+      },
+    };
   }
 
   /** The variables that are the function's own ones, with what they were set to in it. */
@@ -3921,10 +4596,9 @@ class AllAtOnce extends Reader {
     // What is set by a text can be one of the function's own.
     const where = !isCall && world.outer && world.outer.size > 0 ? this.inFunctions.at(-1) ?? '' : '';
     const name = `${Number(world.isElsewhere)}${Number(this.inValue > 0)} ${it}${where}`;
-    const calls = this.calls.get(name) ?? { open: 0, each: new Set<string>() };
-    this.calls.set(name, calls);
-    const key = this.partFor(name, calls, world.args ?? []);
-    const own = this.everybody.get(key) ?? { start: world, came: new Set<string>(), end: undefined, round: 0, isOpen: false };
+    const calls = this.callsOf(name);
+    const key = this.partFor(name, calls, (isCall ? world.args : this.argsOf(world)) ?? []);
+    const own = this.everybody.get(key) ?? { start: world, came: new Set<string>(), end: undefined, round: 0, isOpen: false, commands: new Map<ShellNode, GoneThrough>() };
     this.everybody.set(key, own);
     const start = this.ofBothBeginnings(own.start, Object.assign(world.copy(), { printed: '', isHeard: world.isHeard || own.start.isHeard, atEnd: [] }));
     const { args, input, inputPath } = own.start;
@@ -3935,28 +4609,47 @@ class AllAtOnce extends Reader {
     start.variables = start.variables.onlyThese(SET_LAST);
     const sets = this.setsOf(key);
     const isKnown = own.round > 0 && own.start.isHeard === start.isHeard && isSameStart(own.start, start, SET_LAST);
+    if (!isKnown) this.answers.change(sets.answer);
     own.start = start;
     // Once in each round. What comes to it later is gone through in the next one.
-    if (own.isOpen || own.round === this.round) this.isNew ||= !isKnown;
-    else {
+    if (own.isOpen || own.round === this.round) {
+      this.isNew ||= !isKnown;
+      sets.answer.isOutdated ||= !isKnown;
+    } else {
       Object.assign(own, { isOpen: true, round: this.round });
+      sets.answer.isOutdated = false;
       // In how many ways one comes to it doesn't count: it is gone through once.
-      const { tries } = this;
+      const { tries, inPart } = this;
       this.tries = 1;
       calls.open += 1;
       if (isCall) this.inFunctions.push(key);
       this.openParts.push({ sets, isCall });
-      const end = run(this.withAll(start));
+      this.inPart = own;
+      const { result: end, heard } = this.answers.listening(() => run(this.withAll(start)));
+      sets.answer.heard = heard;
+      this.inPart = inPart;
       this.openParts.pop();
       if (isCall) this.inFunctions.pop();
       calls.open -= 1;
       this.tries = tries;
       const all = own.end ? this.ofBoth(own.end, end) : this.ofBoth(end, end);
-      this.isNew ||= !own.end || all.printed !== own.end.printed || !isSameStart(all, own.end, SET_LAST);
+      if (!own.end || all.printed !== own.end.printed || !isSameStart(all, own.end, SET_LAST)) {
+        this.isNew = true;
+        this.answers.change(sets.answer);
+      }
       Object.assign(own, { isOpen: false, end: all });
     }
-    this.noteSet(world, sets);
-    return this.behindOne(this.withoutThese(world, sets), own);
+    sets.answer.again ??= () => { this.doAgain(own, sets.answer); };
+    this.answers.ask(sets.answer);
+    this.noteSet(world, sets.names);
+    return this.behindOne(this.withoutThese(world, sets.names), own);
+  }
+
+  /** What a part does in each round, once, where nothing else would come of it than before. */
+  private doAgain(own: ForEverybody, { heard }: Answer): void {
+    if (own.isOpen || own.round === this.round) return;
+    own.round = this.round;
+    if (heard) this.answers.again(heard);
   }
 
   /**
@@ -3968,7 +4661,17 @@ class AllAtOnce extends Reader {
     const own = args.map((arg) => this.texts.wide([arg], isList(arg), 'worst')).join(BREAK);
     if (calls.open > 0 || (!calls.each.has(own) && calls.each.size >= CALLS_APART)) return it;
     calls.each.add(own);
+    this.answers.noteDone(() => {
+      const now = this.callsOf(it);
+      if (now.each.size < CALLS_APART) now.each.add(own);
+    });
     return `${it}\0${own}`;
+  }
+
+  private callsOf(it: string): Calls {
+    const calls = this.calls.get(it) ?? { open: 0, each: new Set<string>() };
+    this.calls.set(it, calls);
+    return calls;
   }
 
   /** How things stand behind it. */
@@ -3983,7 +4686,10 @@ class AllAtOnce extends Reader {
       const last = end.variables.peek(name);
       if (last && !isSameVariable(last, start.variables.peek(name))) after.put(name, last);
     }
-    if (end.atEnd.length > 0) after.atEnd = [...new Set([...world.atEnd, ...end.atEnd])];
+    if (end.atEnd.length > 0) {
+      this.answers.noteVariable(LEFT_FOR_THE_END);
+      after.atEnd = [...new Set([...world.atEnd, ...end.atEnd])];
+    }
     after.isAllExported = end.isAllExported;
     after.isFolderFromValue = end.isFolderFromValue;
     return after;
@@ -4012,6 +4718,8 @@ class AllAtOnce extends Reader {
 
   /** Of many folders, which can lead further each time, only those are kept in which everything is. */
   private lastOf(text: string): string {
+    // With the arguments that it gets there can be fewer of them.
+    if (this.isOfAny(text)) throw new NotForAny();
     const home = this.around.variable('HOME') ?? '/';
     const isBig = (path: string): boolean => path === '/' || `${home}/`.startsWith(`${path}/`);
     return this.texts.wide([UNKNOWN, ...[...this.texts.textsOf(text, ALL_WAYS)].filter(isBig)], false, 'everything');
@@ -4022,12 +4730,14 @@ class AllAtOnce extends Reader {
     return Object.assign(others.reduce((all, end) => this.ofBoth(all, end), first).copy(), { ways: start.ways });
   }
 
-  protected override whileLoop([condition, body]: readonly ShellNode[], start: World): World {
+  protected override whileLoop(parts: readonly ShellNode[], start: World, isUntil: boolean): World {
+    const [condition, body] = parts;
     if (!condition) return start;
-    return this.inRounds(condition, start, (inside) => {
+    return this.inTurn(parts, start, isUntil) ?? this.inRounds(condition, start, (inside) => {
       const before = inside.copy();
       const isShifted = [condition, body].some((each) => each && hasWord(each, SHIFTS));
-      if (isShifted && before.args && before.args.length > 0) before.args = [this.texts.wide([joined(before.args)], true, 'worst')];
+      const args = isShifted ? this.argsOf(before) : undefined;
+      if (args && args.length > 0) before.args = [this.texts.wide([joined(args)], true, 'worst')];
       const asked = this.all(condition, before);
       return body ? this.meet(0, [asked, this.all(body, asked)], start) : asked;
     });
@@ -4054,7 +4764,9 @@ class AllAtOnce extends Reader {
     // What it is given to read is carried out whatever else it is given.
     if (world.input !== undefined && this.carriesOutInput(words, world.input)) super.note([words[0] ?? '', ...IN_FRONT.has(programOf(words[0] ?? '')) ? ['-s'] : []], world);
     const [name = '', ...args] = words;
-    const own = !this.isTooWide(words) ? words : hasPlaces(name) ? this.inOne(words) : [name, ...this.inOne(args)];
+    // What is always there goes together with each of the others.
+    const always = DOES_IT_ITSELF[programOf(name)] ? args.filter((arg) => !hasPlaces(arg)) : [];
+    const own = !this.isTooWide(words) ? words : hasPlaces(name) ? this.inOne(words) : [name, ...always, ...this.inOne(always.length > 0 ? args.filter(hasPlaces) : args)];
     // One name with blanks in it doesn't name what stands behind these.
     const named = DOES_IT_ITSELF[programOf(own[0] ?? '')] ? own.map((word) => (isList(word) ? word : this.texts.over(word, 'one name', (text) => text.replace(/\s+/g, '_')))) : own;
     super.note(named, world.input === undefined ? world : Object.assign(world.copy(), { input: undefined }), redirect);
@@ -4090,13 +4802,64 @@ class AllAtOnce extends Reader {
   }
 }
 
-/** What a command comes to where that isn't seen in it as it is written. With `all`, what is seen in it as well. */
-export function writtenOut(command: string, around: Surroundings, all = false): CarriedOut {
+interface FoundForAny extends ForArguments {
+  readonly found: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly unfollowed: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+/** What it comes to when all of it is gone through at once, and what is found in steps before these are too many. */
+interface KnownForAny {
+  readonly atOnce: FoundForAny;
+  readonly inSteps: FoundForAny | 'depends on them';
+}
+
+/** What a command comes to whatever arguments its scripts get, by the folder it begins in. Nothing where that depends on them. */
+export type ForAny = ReadonlyMap<string, KnownForAny | undefined>;
+
+/** The command without the arguments of its scripts that are nothing but names to them. Two that are the same then can share a `ForAny`. */
+export const withoutArguments = (command: string, home: string | undefined, onlyNames: boolean): string | undefined =>
+  withAnyArguments(withoutMarks(command), home, onlyNames)?.command;
+
+/** Finds out what the scripts of a command do whatever arguments they get. That takes about as long as `writtenOut`. */
+export function forAnyArguments(command: string, around: Surroundings, all = false, onlyNames = false): ForAny {
+  const forAny = new Map<string, KnownForAny | undefined>();
+  const any = withAnyArguments(withoutMarks(command), around.variable('HOME'), onlyNames);
+  const parsed: Parsed = new Map();
+  if (any) {
+    for (const folder of new Set(around.startsIn)) {
+      const reader = new AllAtOnce(around, parsed, command.length, false);
+      const atOnce = reader.carryOutForAny(any.command, folder, all);
+      forAny.set(folder, atOnce && !reader.isCut
+        ? { atOnce, inSteps: new Reader(around, parsed, command.length).carryOutForAny(any.command, folder, all) ?? 'depends on them' }
+        : undefined);
+    }
+  }
+  return forAny;
+}
+
+/**
+ * What a command comes to where that isn't seen in it as it is written. With `all`, what is seen in it as well. In `forAny` stands what is
+ * known of its scripts for any arguments.
+ */
+export function writtenOut(command: string, around: Surroundings, all = false, forAny?: ForAny, onlyNames = false): CarriedOut {
   const found = new Map<string, Set<string>>();
   const unfollowed = new Map<string, Set<string>>();
   const addAll = (to: Map<string, Set<string>>, from: ReadonlyMap<string, ReadonlySet<string>>): void => {
     for (const [cwd, commands] of from) to.set(cwd, new Set([...to.get(cwd) ?? [], ...commands]));
   };
+  /** What its scripts get when it begins in that folder. With `CDPATH` a `cd` leads elsewhere. */
+  const givenIn = (folder: string): readonly string[] | undefined =>
+    withAnyArguments(withoutMarks(command), around.variable('HOME'), onlyNames, isUnknown(folder) || around.variable('CDPATH') ? undefined : folder)?.given;
+  const isScript = (path: string, folder: string): boolean =>
+    (path.startsWith('/') || !isUnknown(folder)) && around.script(posix.resolve(path.startsWith('/') ? '/' : folder, path)) !== undefined;
+  /** Whether what was found out for any arguments holds with these. */
+  const holds = (known: KnownForAny['inSteps'] | undefined, given: readonly string[] | undefined): boolean => {
+    if (!known || known === 'depends on them' || !given || !holdsWith(known, given, isGoneThrough, isScript, isSameWithOption)) return false;
+    addAll(found, known.found);
+    addAll(unfollowed, known.unfollowed);
+    return true;
+  };
+  const openForAny: string[] = [];
   let isWhole = true;
   let areScriptsWhole = true;
   const parsed: Parsed = new Map();
@@ -4108,18 +4871,27 @@ export function writtenOut(command: string, around: Surroundings, all = false): 
       addAll(unfollowed, reader.unfollowed);
       return !reader.isCut;
     };
+    // Something is only known for any arguments where a script wasn't read to its end in steps.
+    const knownForAny = forAny?.get(folder);
+    const given = knownForAny && givenIn(folder);
+    const isKnown = holds(knownForAny?.inSteps, given);
     const inSteps = new Reader(around, parsed, command.length);
-    if (isReadBy(inSteps)) continue;
+    if (!isKnown && isReadBy(inSteps)) continue;
     // A script does what it does: no command is made of the words in it that isn't there.
     const byItself = { ...around, script: () => undefined };
-    // Nobody can hand in a script in smaller parts, so one that is too much is judged by what was found in it until then.
-    if (inSteps.hasScripts) areScriptsWhole = isReadBy(new AllAtOnce(around, parsed, command.length, false)) && areScriptsWhole;
-    if (!inSteps.hasScripts || !isReadBy(new Reader(byItself, parsed, command.length))) isWhole = isReadBy(new AllAtOnce(byItself, parsed, command.length, true)) && isWhole;
+    const hasScripts = isKnown || inSteps.hasScripts;
+    if (hasScripts) {
+      const isKnownAtOnce = holds(knownForAny?.atOnce, given);
+      if (!forAny?.has(folder) || (knownForAny && !isKnownAtOnce)) openForAny.push(folder);
+      // Nobody can hand in a script in smaller parts, so one that is too much is judged by what was found in it until then.
+      areScriptsWhole = (isKnownAtOnce || isReadBy(new AllAtOnce(around, parsed, command.length, false))) && areScriptsWhole;
+    }
+    if (!hasScripts || !isReadBy(new Reader(byItself, parsed, command.length))) isWhole = isReadBy(new AllAtOnce(byItself, parsed, command.length, true)) && isWhole;
   }
   const inParts = (from: ReadonlyMap<string, ReadonlySet<string>>, isUnfollowed: boolean): WrittenOut[] => [...from].flatMap(([cwd, all]) => {
     const commands = [...all];
     return Array.from({ length: Math.ceil(commands.length / COMMANDS_TOGETHER) }, (_, i) =>
       ({ commands: commands.slice(i * COMMANDS_TOGETHER, (i + 1) * COMMANDS_TOGETHER), cwd, isUnfollowed }));
   });
-  return { found: [...inParts(found, false), ...inParts(unfollowed, true)], isWhole, areScriptsWhole };
+  return { found: [...inParts(found, false), ...inParts(unfollowed, true)], isWhole, areScriptsWhole, openForAny };
 }

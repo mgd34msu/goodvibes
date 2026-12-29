@@ -1,7 +1,7 @@
 import { describeLeftAlone, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { firstChars, shownMessage, type CheckpointRecord, type OwnTurnReason } from '@goodvibes/contracts';
 import type { SlashCommandContext } from './commands.ts';
-import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
+import { plainLines, sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { CHAT_OVER_SSH } from './tui/setting-switches.ts';
 
 export interface SessionTreeNodeSummary {
@@ -82,8 +82,15 @@ export function formatCheckpointLine(cp: CheckpointRecord): string {
 
 /** The checkpoints of a chat that Git still has, or those known here when the service can't be asked for them. */
 export async function checkpointsOf(client: SlashCommandContext['client'], sessionId: string): Promise<readonly CheckpointRecord[]> {
-  const res = await client.call<{ readonly checkpoints: readonly CheckpointRecord[] } | undefined>('session.checkpoints', { sessionId }).catch(() => undefined);
-  return res?.checkpoints ?? client.getState().checkpointsBySession[sessionId] ?? [];
+  const known = (): readonly CheckpointRecord[] => client.getState().checkpointsBySession[sessionId] ?? [];
+  try {
+    const res = await client.call<{ readonly checkpoints: readonly CheckpointRecord[] } | undefined>('session.checkpoints', { sessionId });
+    return res?.checkpoints ?? known();
+  } catch (err) {
+    // Then it isn't known whether there are any.
+    if (known().length === 0) throw err;
+    return known();
+  }
 }
 
 /**
@@ -262,7 +269,7 @@ export async function runTreeSlashCommand(args: readonly string[], ctx: SlashCom
       ? res.summary
       : (typeof summaryObj?.summary === 'string' ? summaryObj.summary : 'The summary was made.');
     const resolvedBranch = res?.branchId ?? summaryObj?.branchId ?? branchId;
-    ctx.write(`Summary of ${resolvedBranch ? `the branch ${sanitizeDisplayText(resolvedBranch)}` : 'this branch'}:\n${sanitizeDisplayText(summaryText)}\n`);
+    ctx.write(`Summary of ${resolvedBranch ? `the branch ${sanitizeDisplayText(resolvedBranch)}` : 'this branch'}:\n${plainLines(summaryText).join('\n')}\n`);
     return;
   }
 

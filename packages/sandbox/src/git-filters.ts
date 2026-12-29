@@ -1,4 +1,5 @@
 import { chmodSync, closeSync, existsSync, openSync, readdirSync, readSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
@@ -12,9 +13,10 @@ import { prepareContents, type ContentsFetch, type ContentsSource } from './git-
 import { isLfsFilter } from './command-filters.ts';
 import { explainHookName, gitSettingsFiles, inBytes, UNKNOWN_TO_GIT, type GitSettings } from './git-identity.ts';
 import { lfsScript, LfsSandbox, type LfsPlaces } from './git-lfs.ts';
+import { inShort, isTooMuch } from './git-many-settings.ts';
 import { JOINING, mergeScript } from './git-merges.ts';
 import { questionsAbout } from './git-questions.ts';
-import { makeRelay, relayed, relayProgram, settingsForPerson, withOwnPrograms, type GitRelay, type RelayPlaces } from './git-relay.ts';
+import { makeRelay, relayed, relayProgram, settingsForPerson, WITHOUT_REST, withOwnPrograms, type GitRelay, type RelayPlaces } from './git-relay.ts';
 import { prepareSignIn, type GitSignIn, type SignInSource } from './git-sign-in.ts';
 import { isPathAtOrInside, realPath } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
@@ -87,6 +89,8 @@ export interface GitFilterPlan {
   readonly active: boolean;
   /** The safety flags, with the filters that may run put back in a safe form. */
   readonly flags: readonly string[];
+  /** Holds the rest of them when there are thousands. Git has to see it in its sandbox: without it, it goes by what the repository says. */
+  readonly flagsFolder?: string | undefined;
   readonly env: Readonly<Record<string, string>>;
   /** Programs of the filters that the sandbox has to show when Git as a whole runs in it. */
   readonly programs: readonly string[];
@@ -280,34 +284,38 @@ function locateProgram(command: string, path: string | undefined): FilterProgram
   return { command: `${quote(real)}${rest}`, shown: [real], found: program };
 }
 
-/** A script that starts the filter in the sandbox. */
-function sandboxedScript(
-  place: PrivateFolder,
-  key: 'clean' | 'smudge' | 'process',
-  program: FilterProgram,
-  worktree: string,
-  commonDir: string,
-  isolateNetwork: boolean,
-  sessionFolder: string,
-): string {
+/** So many filters that each run on through all of Git get a sandbox of their own. */
+const SANDBOXES_FOR_PROCESSES = 8;
+
+const WRITTEN_AT_ONCE = 100;
+
+/**
+ * The sandbox for the filters of the repository, as a script: its first argument is the command, and those behind it are the arguments
+ * of that. A sandbox takes time and memory to work out, and a repository can name thousands of filters. So those that need to see the
+ * same files share one: Git runs one after the other.
+ */
+function sandboxScript(place: PrivateFolder, shown: readonly string[], worktree: string, commonDir: string, isolateNetwork: boolean, sessionFolder: string): string {
   const temp = detectBubblewrapPath() ? '/tmp' : temporaryPath(sessionFolder);
-  // Git puts the quoted name of the file where %f stands. Here it goes in as the first argument of the shell.
-  const command = key === 'process'
-    ? program.command
-    : program.command.replace(/%([%f])/g, (_all, c: string) => (c === 'f' ? '"$1"' : '%'));
-  const { before, command: start } = place.start(wrapContainedCommand(['/bin/sh', '-c', `export TMPDIR=${quote(temp)}; ${command}`, 'sh'], {
+  const { before, command } = place.start(wrapContainedCommand(['/bin/sh', '-c', `export TMPDIR=${quote(temp)}; eval "shift; $1"`, 'sh'], {
     cwd: worktree,
     boundary: 'required',
     isolateNetwork,
     extraRwBinds: [commonDir],
-    // What is in sight already would be read-only as a mount of its own.
-    extraRoBinds: outOfSight(program.shown),
+    extraRoBinds: shown,
     privateTmpDir: join(sessionFolder, 'tmp'),
     sessionFolder,
     thoseLeft: place.forThoseLeft(),
   }));
-  return `${before}exec ${start} "$@"\n`;
+  return `${before}${WITHOUT_REST}exec ${command} "$@"\n`;
 }
+
+/** The name in a flag that sets something for a filter. It can have dots, and what is set can have anything. */
+const SET_FOR_FILTER = /^filter\.([^=]*)\.\w+=/;
+
+const withoutFilters = (flags: readonly string[], names: ReadonlySet<string>): string[] => flags.filter((flag, i) => {
+  const name = SET_FOR_FILTER.exec((flag === '-c' ? flags[i + 1] : flag) ?? '')?.[1];
+  return name === undefined || !names.has(name);
+});
 
 function explainFailure(stderr: string, reasons: ReadonlyMap<string, string>): string {
   const failed = /^fatal: (.+): (?:clean|smudge) filter '?(.+?)'? failed$/m.exec(stderr);
@@ -342,6 +350,28 @@ export function makeCommonFolder(place: PrivateFolder, commonDir: string, settin
 
 /** Works out how Git has to be started so that files pass through the filters they are meant to pass through. */
 export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPlan> {
+  const plan = await planAll(input);
+  if (!isTooMuch(plan.flags)) return plan;
+  let place: PrivateFolder | undefined;
+  const begun = (pid: number, id?: string): void => {
+    place?.begun(pid);
+    plan.begun(pid, id);
+  };
+  const finish = (): void => {
+    place?.remove();
+    plan.finish();
+  };
+  try {
+    place = await PrivateFolder.make('git-filters');
+    const flagsFolder = place.makeShared('flags');
+    return { ...plan, flags: inShort(plan.flags, join(flagsFolder, 'config'), input.env), flagsFolder, begun, finish };
+  } catch (err) {
+    finish();
+    throw err;
+  }
+}
+
+async function planAll(input: GitFilterInput): Promise<GitFilterPlan> {
   const { relay, contents: source, signIn: signsIn, settingsOutside, layout: { gitDir, commonDir = gitDir } } = input;
   const worktree = input.worktree ?? input.layout.worktreeRoot;
   const { plan, folder, isAnyOutside = false, lfs: lfsOfSystem = [] } = await planFilters(input);
@@ -431,35 +461,38 @@ async function planFilters(input: GitFilterInput): Promise<PlannedFilters> {
     return { plan: none };
   }
 
-  let flags: string[] = [...input.safetyFlags];
   const programs = new Set<string>();
   const reasons = new Map<string, string>();
+  // Git takes no notice of "clean" and "smudge" once "process" is set, even to nothing, so the safety flags for these go out whole.
+  const setAnew = new Set<string>();
+  const ownFlags: string[] = [];
   const set = (name: string, key: FilterKey, value: string): void => {
-    flags.push('-c', `filter.${name}.${key}=${value}`);
+    ownFlags.push('-c', `filter.${name}.${key}=${value}`);
   };
-  // Git takes no notice of "clean" and "smudge" once "process" is set, even to nothing, so the flags go out whole.
-  const takeOut = (name: string): void => {
-    flags = flags.filter((flag, i) => !(flag.startsWith(`filter.${name}.`) || (flag === '-c' && flags[i + 1]?.startsWith(`filter.${name}.`))));
-  };
-  let active = false;
+  const repoFilters = new Set(input.repoFilters);
   let isAnyOutside = false;
   const lfs: string[] = [];
   let files = 0;
   let ownFolder: PrivateFolder | undefined;
   let sessionFolder: string | undefined;
   await untilSandboxIsKnown();
+  /** With thousands of filters it takes seconds to write these, and nobody else waits for that. */
+  const unwritten: Array<readonly [file: string, script: string | Uint8Array]> = [];
+  const writeAll = async (): Promise<void> => {
+    try {
+      await Promise.all(unwritten.splice(0).map(([file, script]) => writeFile(file, script, { mode: 0o600, flag: 'wx' })));
+    } catch (err) {
+      ownFolder?.remove();
+      throw err;
+    }
+  };
   /** What a script is started with, for the settings of Git, which hands on all of them together as one variable: a sandbox is too long for that. */
   const inFile = async (key: 'clean' | 'smudge' | 'process', script: string | Uint8Array, isOutside = false): Promise<string> => {
     ownFolder ??= await PrivateFolder.make('git-filters');
     isAnyOutside ||= isOutside;
     const name = `${isOutside ? 's' : 'f'}${files += 1}`;
     const file = join(ownFolder.path, name);
-    try {
-      writeFileSync(file, script, { mode: 0o600, flag: 'wx' });
-    } catch (err) {
-      ownFolder.remove();
-      throw err;
-    }
+    unwritten.push([file, script]);
     if (input.relay) return relayed(name, key === 'process');
     const line = `/bin/sh ${quote(file)}`;
     return key === 'process' ? line : `${line.replace(/%/g, '%%')} %f`;
@@ -470,21 +503,24 @@ async function planFilters(input: GitFilterInput): Promise<PlannedFilters> {
     ownFolder ??= await PrivateFolder.make('git-filters');
     // As with the relay.
     return (before ??= `${becomePerson(one, env, ownFolder.path)}
-export GIT_CONFIG_PARAMETERS=${quote(settingsForPerson(input.safetyFlags, '', one))} GIT_NO_LAZY_FETCH=1
+export GIT_CONFIG_PARAMETERS=${quote(settingsForPerson(input.safetyFlags, ownFolder.path, one))} GIT_NO_LAZY_FETCH=1
 export GIT_DIR=${quote(input.worktree === undefined ? gitDir : commonDir)} GIT_COMMON_DIR=${quote(makeCommonFolder(ownFolder, commonDir, input.settingsOutside?.() ?? []))}
 export GIT_WORK_TREE=${quote(worktree)}
 `);
   };
   const isolateNetwork = hasNetworkIsolationBackend();
+  /** The files with the sandboxes, by what they are for. */
+  const sandboxes = new Map<string, string>();
+  let processes = 0;
   for (const def of await readFilterDefinitions(input, [])) {
+    if (unwritten.length >= WRITTEN_AT_ONCE) await writeAll();
     const usesLfs = /\blfs\b/.test(`${def.clean ?? ''} ${def.smudge ?? ''} ${def.process ?? ''}`);
     const fromRepo = [...def.scopes].some((scope) => scope !== 'global' && scope !== 'system')
       || (input.repoLfsPrograms && usesLfs);
     if (input.exactFiles && !(fromRepo && [...def.scopes].every((scope) => scope === 'global'))) continue;
     if (!fromRepo && !contained) {
-      if (!person && !def.scopes.has('system') && !input.repoFilters.includes(def.name)) continue; // Git reads these itself.
-      takeOut(def.name);
-      active = true;
+      if (!person && !def.scopes.has('system') && !repoFilters.has(def.name)) continue; // Git reads these itself.
+      setAnew.add(def.name);
       for (const key of FILTER_KEYS) {
         const value = def[key];
         if (value === undefined) continue;
@@ -500,8 +536,7 @@ export GIT_WORK_TREE=${quote(worktree)}
       }
       continue;
     }
-    takeOut(def.name);
-    active = true;
+    setAnew.add(def.name);
 
     // Where only one direction has a program, files go the other way as they are, as Git does it.
     const strict = use === 'writes' && (isTrue(def.required) || !def.process);
@@ -519,11 +554,22 @@ export GIT_WORK_TREE=${quote(worktree)}
           if (!isPathAtOrInside(gitDir, commonDir)) throw new Error('the Git folder of this repository is spread over several places.');
           ownFolder ??= await PrivateFolder.make('git-filters');
           sessionFolder ??= ownFolder.makeSessionFolder();
+          // What is in sight already would be read-only as a mount of its own.
+          const shown = outOfSight(program.shown);
           if (contained) {
-            for (const shown of outOfSight(program.shown)) programs.add(shown);
+            for (const path of shown) programs.add(path);
             started = detectBubblewrapPath() ? `export TMPDIR=/tmp; ${program.command}` : program.command;
           } else {
-            started = await inFile(key, sandboxedScript(ownFolder, key, program, worktree, commonDir, isolateNetwork, sessionFolder));
+            const forWhat = JSON.stringify([key === 'process' ? processes++ % SANDBOXES_FOR_PROCESSES : null, ...shown]);
+            let sandbox = sandboxes.get(forWhat);
+            if (sandbox === undefined) {
+              sandbox = join(ownFolder.path, `sandbox${sandboxes.size}`);
+              writeFileSync(sandbox, sandboxScript(ownFolder, shown, worktree, commonDir, isolateNetwork, sessionFolder), { mode: 0o600, flag: 'wx' });
+              sandboxes.set(forWhat, sandbox);
+            }
+            // Git puts the quoted name of the file where %f stands. Here it goes in as the first argument of the shell.
+            const line = key === 'process' ? program.command : program.command.replace(/%([%f])/g, (_all, c: string) => (c === 'f' ? '"$1"' : '%'));
+            started = await inFile(key, `exec /bin/sh ${quote(sandbox)} ${quote(line)} "$@"\n`);
           }
         } catch (err) {
           reasons.set(def.name, err instanceof ContainmentUnavailableError
@@ -535,10 +581,11 @@ export GIT_WORK_TREE=${quote(worktree)}
     }
     set(def.name, 'required', strict ? 'true' : 'false');
   }
-  if (!active) return { plan: none };
+  await writeAll();
+  if (setAnew.size === 0) return { plan: none };
   const plan: GitFilterPlan = {
-    active,
-    flags,
+    active: true,
+    flags: [...withoutFilters(input.safetyFlags, setAnew), ...ownFlags],
     env: { LANGUAGE: 'C', ...(person && secretsOf(person)) },
     programs: [...programs],
     closeNetwork: contained && isolateNetwork,

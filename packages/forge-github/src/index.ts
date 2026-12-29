@@ -151,11 +151,6 @@ interface WorkflowRun {
 
 const WORKFLOW_RUN_RE = /^https?:\/\/[^/]+\/.+\/actions\/runs\/(\d+)/;
 
-/** The address of the workflow run that an address of GitHub leads to, or to a job or try of. */
-export function workflowRunAddress(url: string): string | undefined {
-  return WORKFLOW_RUN_RE.exec(url)?.[0];
-}
-
 export const runOfWorkflow = (id: number | string, attempt?: number): RunOfCheck => ({ id: `run ${id}`, ...(attempt !== undefined ? { attempt } : {}) });
 
 /** The run of a check run. For a job of GitHub Actions the number of the try is missing, which `judgeFailedJob` knows. */
@@ -166,10 +161,10 @@ export function runOfCheckRun({ id, name, app, details_url: url }: RawGitHubChec
   return run === undefined ? undefined : { ...runOfWorkflow(run), ...(job ? { job } : {}) };
 }
 
-/** A service that reports to GitHub makes a new page for a new try, but may tell of one twice. */
+/** Most services that report to GitHub make a new page for a new try, but may tell of one twice. Others always give the same page. */
 export function runOfCommitStatus({ id, context, target_url: url }: { readonly id?: number | undefined; readonly context: string; readonly target_url?: string | null | undefined }): RunOfCheck | undefined {
   const attempt = url || id;
-  return attempt === undefined ? undefined : { id: `status ${context}`, attempt };
+  return attempt === undefined ? undefined : { id: `status ${context}`, attempt, ...(id === undefined ? {} : { job: { name: context, id } }) };
 }
 
 export interface GitHubWebhookEvent {

@@ -46,6 +46,7 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
   readonly children: ReactNode;
 }) {
   const [key, setKey] = useState('');
+  const [keyName, setKeyName] = usePlaceState('typed.cloudflare.keyName', '');
   const [typed, setTyped] = useState<Typed>({});
   const [steps, setSteps] = useState<readonly Step[]>([]);
   const [isSwitchingOff, setSwitchingOff] = useState(false);
@@ -85,8 +86,11 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
     let accountId: string | undefined;
     void act(async () => {
       accountId = await accountFor(bootstrapToken);
+      const tokenName = keyName.trim();
       const { warnings } = await call('cloudflare.token.create', {
         ...where, accountId, bootstrapToken, components: REMOTE_ACCESS_COMPONENTS, persistConfig: true, storeApiToken: true,
+        // A key that still works stays, with the name it has. Another name takes a new key, and the earlier one is deleted.
+        ...(tokenName ? { tokenName, reuse: status.operationalTokenName === tokenName } : {}),
       }) as { readonly warnings: readonly string[] };
       return ['GoodVibes has its own key for Cloudflare now.', ...warnings].join(' ');
     }).then((isSaved) => {
@@ -184,6 +188,9 @@ export function CloudflareSetUp({ client, call, act, isOff, status, account, zon
           <SecretInput {...AS_TYPED} className="gv-input gv-mono" autoComplete="new-password" value={key} onText={setKey} />
         </Field>
         <Rights client={client} />
+        <Field label="What Cloudflare calls the new key (if you like)">
+          <input {...AS_TYPED} className="gv-input" maxLength={120} value={keyName} onChange={(event) => setKeyName(event.target.value)} />
+        </Field>
         {!hasKey && children}
         <span>
           <button type="submit" className={`gv-btn ${hasKey ? '' : 'gv-btn-accent'}`} disabled={isOff || !key.trim()}>Make a key for GoodVibes</button>

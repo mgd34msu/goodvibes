@@ -1526,6 +1526,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         const bootError = running ? undefined : failedBootModules.get(manifest.id);
         return {
           ...(running ?? manifest),
+          // The name by which it was found and switched on.
+          name: manifest.name,
+          description: manifest.description,
           enabled: running !== undefined,
           builtIn: false,
           ...(bootError !== undefined ? { bootError } : {}),
@@ -1696,7 +1699,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     riskClass: 'read',
     description: 'Inspect crash-loop rollback lifecycle marker and boot receipts',
     inputSchema: z.object({}).optional(),
-    handler: async () => bootRollback.readMarker(),
+    handler: async () => bootRollback.status(),
   });
 
   ctx.registerRpc({

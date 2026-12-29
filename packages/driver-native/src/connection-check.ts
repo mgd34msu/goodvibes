@@ -41,6 +41,8 @@ export interface ConnectionAddress {
   readonly address: string;
   readonly format: ConnectionFormat;
   readonly key?: string | undefined;
+  /** In place of the key: what a request for this address carries. */
+  readonly sign?: ((url: string) => Record<string, string>) | undefined;
 }
 
 /** The check of an address, with what its list says about the models. */
@@ -205,12 +207,13 @@ async function readList(url: string, headers: Record<string, string>, net: Conne
 }
 
 /** The list with all its parts. */
-async function readWholeList(url: string, headers: Record<string, string>, net: ConnectionNet): Promise<Answer> {
-  const first = await readList(url, headers, net);
+async function readWholeList(url: string, headersFor: (url: string) => Record<string, string>, net: ConnectionNet): Promise<Answer> {
+  const first = await readList(url, headersFor(url), net);
   if (first.kind !== 'list') return first;
   const models = new Map(first.models.map((model) => [model.id, model]));
   for (let { next } = first; next !== undefined;) {
-    const part = await readList(`${url}${url.includes('?') ? '&' : '?'}${next}`, headers, net);
+    const partUrl = `${url}${url.includes('?') ? '&' : '?'}${next}`;
+    const part = await readList(partUrl, headersFor(partUrl), net);
     if (part.kind !== 'list') return part;
     const before = models.size;
     for (const model of part.models) models.set(model.id, model);
@@ -264,11 +267,11 @@ function modelsIn(body: unknown): ListAnswer | undefined {
 }
 
 /** Asks with the key as the format sends it, and when that is refused as most proxies take it. */
-async function readListAs({ address, format, key }: ConnectionAddress, net: ConnectionNet): Promise<Answer> {
+async function readListAs({ address, format, key, sign }: ConnectionAddress, net: ConnectionNet): Promise<Answer> {
   const url = listUrl(address, format);
-  const answer = await readWholeList(url, keyHeaders(format, key), net);
+  const answer = await readWholeList(url, sign ?? (() => keyHeaders(format, key)), net);
   if (answer.kind !== 'refused' || format === 'openai' || !key) return answer;
-  const second = await readWholeList(url, { ...(format === 'anthropic' ? ANTHROPIC_VERSION : {}), authorization: `Bearer ${key}` }, net);
+  const second = await readWholeList(url, () => ({ ...(format === 'anthropic' ? ANTHROPIC_VERSION : {}), authorization: `Bearer ${key}` }), net);
   // Messages in the Gemini format are sent with its own header alone.
   return format === 'gemini' && second.kind === 'list' ? answer : second;
 }
@@ -282,13 +285,13 @@ function tellingAnswer(answers: readonly Answer[]): Answer | undefined {
     .find((answer) => answer !== undefined);
 }
 
-function problemIn(answer: Answer | undefined, address: string, key: string | undefined): string {
+function problemIn(answer: Answer | undefined, address: string, key: string | undefined, isSigned = false): string {
   const { host } = new URL(address);
   switch (answer?.kind) {
     case 'silent': return answer.why;
     case 'refused':
     case 'failed': {
-      if (answer.kind === 'refused' && !key) return `${host} asks for a key.`;
+      if (answer.kind === 'refused' && !key && !isSigned) return `${host} asks for a key.`;
       const said = readableErrorBody(answer.text);
       return refusal(host, answer.status, said && redactKnownValues(said, key ? [key] : [])).message.replace(/(?<![.!?…])$/, '.');
     }
@@ -299,6 +302,11 @@ function problemIn(answer: Answer | undefined, address: string, key: string | un
   }
 }
 
+/** What a proxy or Cloudflare says for a server that is off, and some servers themselves while they start. */
+const isOffStatus = (status: number): boolean => [502, 503, 504, 521, 522, 523, 530].includes(status);
+
+const isOffBehind = (answer: Answer | undefined): boolean => answer?.kind === 'failed' && isOffStatus(answer.status);
+
 /** Why the list of a connection could not be read, in a sentence. */
 export class ConnectionListError extends Error {
   constructor(
@@ -307,6 +315,8 @@ export class ConnectionListError extends Error {
     readonly hasNoList: boolean,
     /** There is a server, but what it has for models did not come. */
     readonly isKeptBack: boolean,
+    /** Something answered there that isn't only standing in for a server that is off. */
+    readonly isAnswered: boolean,
   ) {
     super(message);
     this.name = 'ConnectionListError';
@@ -315,18 +325,19 @@ export class ConnectionListError extends Error {
 
 /** The models of a provider or connection that is set up; throws when they can't be read. */
 export async function readConnectionModels(connection: ConnectionAddress, net: ConnectionNet): Promise<readonly ListedModel[]> {
-  const { address, format, key } = connection;
+  const { address, format, key, sign } = connection;
   const answers: Answer[] = [];
   for (const at of [address, withVersion(address, format)]) {
     if (at === undefined) continue;
-    const answer = await readListAs({ address: at, format, key }, net);
+    const answer = await readListAs({ address: at, format, key, sign }, net);
     if (answer.kind === 'list' && answer.models.length > 0) return answer.models;
     answers.push(answer);
     if (['silent', 'refused', 'list'].includes(answer.kind)) break;
   }
   const answer = tellingAnswer(answers);
   const isKeptBack = answer?.kind === 'silent' ? answer.isThere : answer !== undefined && !['missing', 'other', 'list'].includes(answer.kind);
-  throw new ConnectionListError(problemIn(answer, address, key), answer?.kind === 'missing', isKeptBack);
+  const isAnswered = answer?.kind === 'silent' ? answer.isThere : !isOffBehind(answer);
+  throw new ConnectionListError(problemIn(answer, address, key, sign !== undefined), answer?.kind === 'missing', isKeptBack, isAnswered);
 }
 
 export interface ConnectionQuestion {
@@ -399,8 +410,15 @@ async function checkBase(
     }
   }
   const telling = tellingAnswer([...answers.values()]);
+  const { isOff, ...place } = await findRoutes(base, choice, net);
   return {
-    found: { ...await findRoutes(base, choice, net), models: [], problem: problemIn(telling, base, key), needsKey: telling?.kind === 'refused' },
+    found: {
+      ...place,
+      models: [],
+      problem: problemIn(telling, base, key),
+      needsKey: telling?.kind === 'refused',
+      ...(isOff && isOffBehind(telling) ? { isUnanswered: true } : {}),
+    },
     // What a server that speaks https answers to http.
     isWrongScheme: telling?.kind === 'failed' && telling.status === 400,
   };
@@ -421,13 +439,14 @@ const isNoRoute = (status: number): boolean => [404, 405, 501].includes(status);
 
 /**
  * Where an address without a list takes messages. An empty message is refused by every server that knows
- * the way, and costs nothing.
+ * the way, and costs nothing. `isOff`: the server itself didn't take it, as far as that was asked: in the Gemini format
+ * a message needs the name of a model.
  */
 async function findRoutes(
   base: string,
   { format, hint, key }: FormatChoice,
   net: ConnectionNet,
-): Promise<{ readonly address: string; readonly format: ConnectionFormat }> {
+): Promise<{ readonly address: string; readonly format: ConnectionFormat; readonly isOff: boolean }> {
   const wanted = format ?? hint;
   const routes: ReadonlyArray<readonly [address: string, format: ConnectionFormat, path: string]> = [
     ...[withVersion(base, 'openai'), base].flatMap((at) => (at ? [[at, 'openai', '/chat/completions'] as const] : [])),
@@ -438,12 +457,12 @@ async function findRoutes(
     try {
       const response = await send(`${address}${path}`, keyHeaders(spoken, key), net, {});
       await response.body?.cancel().catch(() => {});
-      if (!isNoRoute(response.status)) return { address, format: spoken };
+      if (!isNoRoute(response.status)) return { address, format: spoken, isOff: isOffStatus(response.status) };
     } catch {
-      break;
+      return { ...settle(base, wanted ?? 'openai'), isOff: true };
     }
   }
-  return settle(base, wanted ?? 'openai');
+  return { ...settle(base, wanted ?? 'openai'), isOff: wanted === 'gemini' };
 }
 
 const wayAt = (address: string): Way => (isOpenAiItself(address) ? 'responses' : 'chat');

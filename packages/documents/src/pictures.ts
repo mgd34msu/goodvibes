@@ -1,7 +1,7 @@
 /** Makes a PNG or JPEG of a picture that is not taken as it is, or that lies on its side. */
 import { inMediaWorker } from './media-worker.ts';
 import { isLost, namedPages, type LostPage } from './pages.ts';
-import { doesWebpMove, isPhoto, orientationOf, pictureTypeOf } from './picture-types.ts';
+import { doesWebpMove, isOfInks, isPhoto, orientationOf, pictureTypeOf } from './picture-types.ts';
 import { ANY_SIZE, MOST_KEPT } from './pixels.ts';
 import { turned } from './turned-pictures.ts';
 
@@ -64,13 +64,14 @@ async function within(picture: Picture, limits: PictureLimits, signal: AbortSign
   const { longest, pixels, isLarge } = await sizeOf(picture.bytes);
   let side = Math.min(longest, maxSide);
   if (!isDrawnAnew && side === longest && picture.bytes.length <= maxBytes) return picture;
-  if (isLarge) {
+  if (isLarge || isOfInks(picture.mimeType, picture.bytes)) {
     const most = Math.min(side, Math.floor(longest * Math.sqrt(MOST_KEPT / pixels)));
     try {
       const [smaller] = await inMediaWorker('pictures', { ...picture, maxSide: most }, signal);
       return !smaller || isLost(smaller) ? smaller ?? { problem: 'It is damaged.' } : within(smaller, limits, signal);
     } catch (err) {
       signal?.throwIfAborted();
+      if (!isLarge) throw err;
       // No provider takes one that is so large.
       return { problem: err instanceof Error ? err.message : String(err) };
     }

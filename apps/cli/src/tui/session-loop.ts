@@ -218,6 +218,7 @@ import {
   resetMidStreamBuffers,
   sanitizeTranscriptAnsi,
   sessionFolder,
+  showLateTexts,
   showPluginQuestion,
   stopActiveSession,
   transcriptTrees,
@@ -260,7 +261,7 @@ import { openKeysScreen } from './keys-screen.ts';
 import { openSpeechScreen } from './speech-screen.ts';
 import { openTailscaleScreen } from './tailscale-screen.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
-import { openUsageScreen, refreshUsage } from './usage-screen.ts';
+import { followUsageMachines, openUsageScreen, refreshUsage } from './usage-screen.ts';
 import { invalidateTreeProse } from './turn-tree.ts';
 
 export type { FullScreenTuiController, FullScreenTuiDeps, WorkspaceModalKind };
@@ -3212,6 +3213,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       hydrateSessionTranscript(tui);
       resyncActiveSession();
       void forgetDeletedSessions(tui);
+    } else {
+      showLateTexts(tui, prevState.messagesBySession[tui.activeSessionId]);
     }
     dropArrivedDrafts(tui);
     if (st.isRemoved && !prevState.isRemoved) dropSecretAnswer(prevState.approvals);
@@ -3235,6 +3238,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     else if (st.listChanges?.models !== prevState.listChanges?.models) void refreshOpenModelList();
     if (reconnectedNow || st.listChanges?.pinnedModels !== prevState.listChanges?.pinnedModels) void followPinnedModels(tui, actions);
     if (st.drivers !== prevState.drivers) noteDriverStatuses(tui, st.drivers);
+    if (!reconnectedNow && st.listChanges?.machines !== prevState.listChanges?.machines) followUsageMachines(tui, actions);
     if (st.reasoningEffort !== prevState.reasoningEffort) showThinkingLevel(tui);
     if (!reconnectedNow && st.programAccounts !== prevState.programAccounts) noteProgramAccounts(tui, actions);
     if (reconnectedNow) {

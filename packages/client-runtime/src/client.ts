@@ -37,7 +37,7 @@ import {
 } from './client-transport.ts';
 import { DeviceRemovedError, removalSaidIn } from './device-removed.ts';
 import { LateFiles } from './late-files.ts';
-import { asNotConnected, NotReachedError, STOPPED_LOADING } from './not-reached.ts';
+import { asNotConnected, NotReachedError, SIGNED_OUT, STOPPED_LOADING } from './not-reached.ts';
 import {
   loadRelayTunnel,
   relayDialer,
@@ -1370,11 +1370,13 @@ export class GoodVibesClient {
       }
     };
 
+    // A stream that is only being opened gives up now, as this connection takes over: it is none to go on with.
+    const isStreamOpen = t.state.connection === 'connected';
     const existingProbe = (signal: AbortSignal): Promise<ResumeProbeResult<LiveResumeHandle>> => {
       if (signal.aborted || t.closed || t.disposed || t.connectGen !== resumeGen) {
         return Promise.resolve({ ok: false });
       }
-      if (t.activeTransport === 'relay' && t.relayTunnel?.isConnected && t.sseAbort !== null) {
+      if (isStreamOpen && t.activeTransport === 'relay' && t.relayTunnel?.isConnected && t.sseAbort !== null) {
         const tunnel = t.relayTunnel;
         return new Promise<ResumeProbeResult<LiveResumeHandle>>((resolve) => {
           let done = false;
@@ -1421,7 +1423,7 @@ export class GoodVibesClient {
           }
         });
       }
-      if (t.activeTransport === 'sse' && t.sseAbort !== null && !t.sseAbort.signal.aborted) {
+      if (isStreamOpen && t.activeTransport === 'sse' && t.sseAbort !== null && !t.sseAbort.signal.aborted) {
         const base = this.resolveCurrentHttpBaseUrl();
         if (!base) return Promise.resolve({ ok: false });
         const fetchFn = resolveFetchImpl(this.options.fetchImpl);
@@ -1704,7 +1706,7 @@ export class GoodVibesClient {
   /** Disconnects and wipes what this client holds, at once. Answers what it was signed in with, which `endSignIn` ends in the service. */
   logout(): SignInToEnd | undefined {
     const signIn = this.signInToEnd();
-    this.leaveService('Client logged out', createInitialClientState());
+    this.leaveService(SIGNED_OUT, createInitialClientState());
     return signIn;
   }
 

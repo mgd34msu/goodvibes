@@ -31,7 +31,7 @@ export class OwnChanges {
 
   constructor(private readonly client: GoodVibesClient | null) {}
 
-  private readonly told = (part: ChangedPart): number => (this.client && TOLD[part](this.client.getState())) ?? 0;
+  readonly told = (part: ChangedPart): number => (this.client && TOLD[part](this.client.getState())) ?? 0;
 
   /**
    * Changes something the page shows. `tells` says of which parts, and how often the service tells of it, which can come

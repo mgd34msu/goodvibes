@@ -15,6 +15,9 @@ export interface GlobalSettings {
   release(): readonly string[];
 }
 
+/** What a command writes to the second place for them, `.config/git/config`, where links can stand for both. */
+export const SECOND_SETTINGS = 'second';
+
 interface Copy {
   readonly folder: string;
   /** What tells whether something in it was changed. */
@@ -43,12 +46,12 @@ function isUnchanged({ folder, state }: Copy): boolean {
  */
 function saysOther(folder: string, source: string | null): boolean {
   try {
-    return (source === null ? ['0'] : readdirSync(source)).some((name) => {
+    return readdirSync(folder).includes(SECOND_SETTINGS) || (source === null ? ['0'] : readdirSync(source)).some((name) => {
       const before = source === null ? Buffer.alloc(0) : readFileSync(join(source, name));
       const file = openSync(join(folder, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
-        // Git leaves the quotation marks out where it can, so what says the same is never longer.
-        const says = (text: Buffer): string => text.toString('latin1').replaceAll('"', '');
+        // Git leaves the quotation marks out where it can, so what says the same is never longer. The case of a name means nothing.
+        const says = (text: Buffer): string => text.toString('latin1').replaceAll('"', '').replace(/^\t[\w-]+/gm, (name) => name.toLowerCase());
         return fstatSync(file).size > before.length || says(readFileSync(file)) !== says(before);
       } finally {
         closeSync(file);

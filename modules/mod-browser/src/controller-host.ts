@@ -5,7 +5,7 @@ import type { ManagedChromiumManager } from './chromium-launcher.ts';
 import type { FrameTreeNode } from './frames.ts';
 import type { OpenedTabs } from './opened-tabs.ts';
 import type { PageTrail } from './page-trail.ts';
-import type { CardFieldGuard, SecretFillBatchResult, SecretFillTarget } from './secret-fill.ts';
+import type { CardDataHider, CardFieldGuard, SecretFillBatchResult, SecretFillTarget } from './secret-fill.ts';
 import type { BrowserControlSnapshot, BrowserPageControlSnapshot } from './snapshot.ts';
 import type { BrowserFetchLike, BrowserPageSession } from './url-guard.ts';
 
@@ -104,6 +104,8 @@ export interface BrowserControllerHost {
   readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly allowPageWebSockets: boolean;
+  /** The Stop of the call that this does something on a page for. No step of it begins after the Stop, and none is waited for. */
+  readonly stop?: AbortSignal | undefined;
 
   getClearGen(): number;
   incrementClearGen(): number;
@@ -165,7 +167,9 @@ export interface BrowserControllerHost {
   hasActiveSecretContainment(pageId: string): boolean;
   resolveSnapshotSessionId(pageId: string, pageSessionId?: string): string | undefined;
   scrubForPage(text: string, pageId: string, sessionId?: string): string;
-  resolveSafeDestination(rawUrl: string): Promise<ResolvedDestination>;
+  /** For many texts at once, or a long one. */
+  hiderForPage(pageId: string, sessionId?: string): CardDataHider;
+  resolveSafeDestination(rawUrl: string, stop?: AbortSignal): Promise<ResolvedDestination>;
   resolveSafeUrl(rawUrl: string): Promise<URL>;
   cdpServiceFetch(
     rawBaseUrl: string,

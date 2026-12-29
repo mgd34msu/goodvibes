@@ -24,6 +24,7 @@ GoodVibes v4.5.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | --- | --- |
 | `goodvibes setup` | Open the setup: which program and model answer, what is asked before, theme and modules |
 | `goodvibes auth [status\|set <KEY> [--stdin]\|delete <KEY> [--yes]\|login github-copilot\|poll github-copilot <codeId>]` | Manage encrypted credentials and OAuth device-code sign-in (reads secrets via `--stdin` or hidden TTY prompt rather than argv) |
+| `goodvibes trust [<folder>]` / `goodvibes untrust [<folder>]` | Trust a folder, or trust it no more; without a folder, the one you are in. In a folder you trust, its skills are on and its Git hooks run when you commit |
 | `goodvibes status` | Show live daemon connectivity, cursor, mode, default driver, sessions, and active Fleet count, and the version of GoodVibes with the reason why a newer one could not be installed |
 | `goodvibes doctor [explain <tool\|cmd>\|routing\|hooks] [--strict] [--json]` | Run workspace, daemon, routing, hook, and live policy diagnostics |
 | `goodvibes service <print\|status\|check\|install\|start\|stop\|restart\|uninstall> [systemd\|launchd]` | Manage the OS user background daemon service (`systemd --user` / `launchd`) |
@@ -39,16 +40,16 @@ GoodVibes v4.5.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes sessions [list\|show <id>\|export <id> [markdown\|json]\|resume <id>] [--json]` | Inspect, export (without your home folder, user name and profile), or resume persisted WAL SQLite sessions |
 | `goodvibes sessions import [<program> [<id>...]] [--all] [--json]` | List the conversations Claude Code, Codex, OpenCode, Muse and ACP agents have in this folder, or with `--all` in all folders, newest first; with a program and ids from the list, import those |
 | `goodvibes ps\|fleet [list\|inspect <id>\|stop <id>\|clean\|wait <id>]` | List the agents at work, with `--all` also those that have ended and the background services, and inspect, stop or wait for one (`-w`/`--wide`, `--flat`, `--sort status\|label\|kind`, `-q`, `--all`, `--timeout`) |
-| `goodvibes mcp [list\|serve\|import\|remove <id>\|repin <server>\|oauth <server>]` | Manage external MCP servers, SHA-256 tool schema pins, OAuth 2.1 login, or run GoodVibes as an MCP stdio server. `oauth` takes `--client-id <ID>` and `--client-secret` for a sign-in service that doesn't let apps register by themselves |
+| `goodvibes mcp [list\|serve\|import\|reconnect <id>\|remove <id>\|repin <server>\|oauth <server>]` | Manage external MCP servers, SHA-256 tool schema pins, OAuth 2.1 login, or run GoodVibes as an MCP stdio server. `oauth` takes `--client-id <ID>` and `--client-secret` for a sign-in service that doesn't let apps register by themselves, and `--allow-http` or `--allow-private-host` for a server on this computer or in your own network. `oauth complete <state> <code>` finishes a sign-in whose browser can't get back to GoodVibes; the address the browser ended on works in place of both |
 | `goodvibes mcp <add\|change> <id> [options] <url \| command...>` | Add an MCP server or change one: `--key[=<key>]` with `--header <name>`, `--no-key`, `--secret <NAME[=value]>`, `--env <NAME=value>`, `--unset <NAME>`, `--stdin`, `--sse`, `--all-projects`, `--this-project`. Options stand before the command of a local program; a key or secret without its value is asked for |
-| `goodvibes plugin\|plugins <status\|reload\|panel\|run\|unload\|bundles\|init\|validate\|sign\|verify\|trust>` | Manage live plugins, panels, SHA-256 pinned capability bundles, Ed25519 signing/verification, and trust tiers (`untrusted\|limited\|trusted`) |
+| `goodvibes plugin\|plugins <status\|reload\|panel\|run\|unload\|bundles\|init\|build\|validate\|sign\|verify\|trust>` | Manage live plugins, panels, SHA-256 pinned capability bundles, Ed25519 signing/verification, and trust tiers (`untrusted\|limited\|trusted`) |
 | `goodvibes modules` | List or toggle the 37 opt-in modules |
 | `goodvibes secrets [list\|set <KEY> [--stdin]\|delete <KEY> [--yes]\|reset [--yes]]` | Manage AES-256-GCM encrypted secrets in `~/.goodvibes/v4/secrets.enc`. `reset`: when they can't be opened any more, start without them; the files with the old ones are kept |
 | `goodvibes config` | Read or update daemon settings |
 | `goodvibes work\|tasks [list\|show\|create]` | Manage workspaces and autonomous work contracts |
 | `goodvibes remote [discover\|pair]` / `goodvibes pair [--origin <url>]` | Discover remote daemons and generate single-use QR pairing codes, with an address the other device can open if there is one |
 | `goodvibes open goodvibes://...` | Handle validated `goodvibes://` deep links |
-| `goodvibes memory\|knowledge\|skills\|hooks\|schedules\|workflows\|channels\|tailscale\|ssh\|cluster\|browser\|ci` | Inspect and manage opt-in module resources from the CLI. On a terminal they print lines to read, into a file or another program JSON, and with `--json` always JSON. `goodvibes skills list` prints lines there too. `goodvibes workflows runs` shows what a run asks you; `goodvibes workflows approve <run> <step> [<choice>]` and `reject <run> <step>` answer it, `cancel <run>` stops the run. `goodvibes ssh exec <hostId> <command>` sends everything after the host to the other computer as it is, so GoodVibes' own flags go before `ssh`. It writes the output as it comes and says how the command ended. `Ctrl+C` ends it there with everything it started, and a second `Ctrl+C` doesn't wait for that. With `--output json` you get one value at the end. When the host shows a key that isn't known yet, you see its fingerprint and are asked whether to trust it. Without a terminal nothing runs there until you trust it in an app |
+| `goodvibes memory\|knowledge\|skills\|hooks\|schedules\|workflows\|channels\|tailscale\|ssh\|cluster\|browser\|ci` | Inspect and manage opt-in module resources from the CLI. On a terminal they print lines to read, into a file or another program JSON, and with `--json` always JSON. `goodvibes skills list` prints lines there too. `goodvibes workflows runs` shows what a run asks you; `goodvibes workflows approve <run> <step> [<choice>]` and `reject <run> <step>` answer it, `cancel <run>` stops the run. `goodvibes workflows run <id>` starts a workflow, and with `--wait` it stays until the run has ended (`0` when it is done, `1` when it failed, `130` when it was stopped) or, with `--timeout`, until that time is over. `goodvibes ssh exec <hostId> <command>` sends everything after the host to the other computer as it is, so GoodVibes' own flags go before `ssh`. It writes the output as it comes and says how the command ended. `Ctrl+C` ends it there with everything it started, and a second `Ctrl+C` doesn't wait for that. With `--output json` you get one value at the end. When the host shows a key that isn't known yet, you see its fingerprint and are asked whether to trust it. Without a terminal nothing runs there until you trust it in an app |
 | `goodvibes db <check\|restore\|salvage>` / `goodvibes backup` | `check` says whether the data is damaged or a newer version has used it, `restore` puts the data back as it was before the last update as long as the new version has not yet run without a failure, `salvage` repairs a damaged database offline. `backup` is an encrypted portable `~/.goodvibes/v4/` backup/restore of any size. A backup holds what you and your agents have made in the folder, such as changes in worktrees that are not committed and the files you opened from mails, and the sign-ins of the agent's browser. It names what it does not hold, with the reason. What was at work, due or still to be sent when the backup was made may have been done since, so it does not go on by itself after an import: each reply, run, schedule, purchase and message says so where you see it. `backup import --mode clone` makes a copy beside an installation that goes on. The schedules, watches and chat listeners that came with it then run on both computers. The web app and the terminal app say so until you choose: stop them on this computer, or let both run. You change that later in the web app in **Settings** → **Diagnostics** and in the terminal app in the menu under **Copied Installation** |
 | `goodvibes import-v3 [--source <dir>] [--archive-v3]` | One-way read-only migration from GoodVibes v3 (pass `--archive-v3` to tidy loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/`) |
 | `goodvibes completion <bash\|zsh\|fish>` | Print shell completion scripts |
@@ -93,6 +94,7 @@ GoodVibes v4.5.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | Flag | Description |
 | --- | --- |
 | `--cwd`, `--working-dir`, `--cd`, `-C <dir>` | Target workspace directory (exit `2` if it doesn't exist) |
+| `--trust` | Trust the folder this command works in, before it starts |
 | `--continue` | Continue the most recent daemon session, on the default host when you have one and it can be reached (cannot be combined with `--resume`/`--session`) |
 | `-r`, `--resume <id>`, `-s`, `--session <id>` | Resume a specific daemon session. One that isn't on this computer is looked for on the default host |
 | `--fork` | Fork the target session when combined with `--continue` or `--resume` |
@@ -122,14 +124,35 @@ GoodVibes v4.5.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 ```sh
 goodvibes plugin status [--json]
 goodvibes plugin reload [<id>] [--json]
-goodvibes plugin unload <id> [--json]
-goodvibes plugin panel [<panelId> [actionId]] [--json]
+goodvibes plugin unload <id> | --all [--json]
+goodvibes plugin run <command> [words...] [--json]
+goodvibes plugin panel [<panelId> [actionId]] [--width <n>] [--height <n>] [--json]
 goodvibes plugin bundles browse <index-url-or-file>
 goodvibes plugin bundles install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]
 goodvibes plugin bundles list | uninstall <id>
 goodvibes plugin init --id <id> [--kind plugin|skill|hook-pack|policy-pack] [--out <dir>]
-goodvibes plugin validate --manifest <path> | --index <path>
+goodvibes plugin build <dir> [--out <dir>] [--bundle-npm]
+goodvibes plugin validate <dir> | --manifest <path> | --index <path>
 goodvibes plugin sign --dir <dir> --key <ed25519.pem>
 goodvibes plugin verify --dir <dir> --pubkey <ed25519.pub.pem> [--require-code-digests]
-goodvibes plugin trust <id> <untrusted|limited|trusted> [--dir <pluginDir>]
+goodvibes plugin trust <id> <untrusted|limited|trusted> [--dir <pluginDir>] [--pubkey <ed25519.pub.pem>] [--yes]
+goodvibes plugin trust list | revoke <id>
 ```
+
+## Backup & Database CLI Reference (`goodvibes backup`, `goodvibes db`)
+
+```sh
+goodvibes backup export <file.gvbackup> [--include-code-indexes]
+goodvibes backup import <file.gvbackup> [--target <folder>] [--mode migrate|clone] [--force]
+goodvibes backup transfer <address> [--out <file.gvbackup>] [--mode migrate|clone] [--force] [--include-code-indexes] [--token-file <file>|--token-stdin]
+goodvibes db check [--quick]
+goodvibes db restore
+goodvibes db salvage [--db goodvibes|decisions] [--allow-foreign-key-violations]
+```
+
+- `transfer` fetches the backup from the GoodVibes at this address and reads it in here. With `--out` alone, it only writes the file.
+- `--mode migrate` is for a move: this computer takes the place of the other one, and devices stay paired. With `--mode clone` both go on.
+- `--force` replaces the data that is here already. `--include-code-indexes` also takes along what GoodVibes could make again from your files.
+- The passphrase comes from `--passphrase-file <file>` or `GOODVIBES_BACKUP_PASSPHRASE`, and without either you are asked for it.
+- `--data-dir <folder>` names the folder with the data when it is not the usual one.
+- `check` reads all of the data. With `--quick` it only opens it, so damage can go unnoticed, and says whether a newer version has used it.

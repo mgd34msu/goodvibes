@@ -597,6 +597,10 @@ const cutPath = (folder, whole) => {
   if (name === "" || name === "." || name === "..") return null;
   return [asSeen(folder, path.slice(0, cut + 1)), name];
 };
+const isFolderAt = (folder, at) => {
+  const [above, name] = cutPath(folder, textAt(at) ?? "") ?? [];
+  return name === undefined || Boolean(lstat(above + name)?.isFolder);
+};
 const asSeen = (folder, path) => {
   // What it calls itself there is not this process.
   if (path.startsWith("/")) return "/proc/" + asker + "/root" + path.replace(/^\/proc\/(?:thread-)?self(?=\/|$)/, "/proc/" + asker).replace(/^\/dev\/fd(?=\/|$)/, "/proc/" + asker + "/fd");
@@ -987,7 +991,8 @@ const endOf = (folder, path) => {
   for (let i = 0; i < 40; i += 1) {
     const here = asSeen(folder, path);
     const to = readlink(here);
-    if (!to || stat(here) || placeIn(folder, path)?.closed) break;
+    // With a slash at its end, it can only lead to a folder.
+    if (!to || to.endsWith("/") || stat(here) || placeIn(folder, path)?.closed) break;
     path = to.startsWith("/") ? to : path.replace(/[^/]*$/, () => to);
   }
   return path;
@@ -1001,6 +1006,8 @@ const createFile = (id, folder, at, flags, mode) => {
   }
   for (let i = flags & 0o100 ? 0 : 5; i < 5; i += 1) {
     const asked = textAt(at);
+    // With a slash at its end, a path is that of a folder.
+    if (asked?.endsWith("/")) break;
     // openat2 is for programs that say which links they follow.
     const isExact = flags & (0o200 | n.nofollow) || request.readInt32LE(16) === n.openat2;
     const found = asked === null ? null : placeIn(folder, isExact ? asked : endOf(folder, asked));
@@ -1285,7 +1292,26 @@ ${BUN_PROCESS_FILES}
 // In a worktree that belongs to another session, there is nothing but files to be made.
 const noMoreThere = (f) => Boolean(f.inTrees) && isShut(f);
 
-const makeLink = (folder, at, toFolder, toAt, flags) => {
+// For a second name of the file that a link leads to, and not of the link: where that is, for the program. undefined when the kernel
+// has to follow it.
+const ledTo = (folder, at) => {
+  let path = textAt(at);
+  for (let i = 0; path !== null && i < 40; i += 1) {
+    const here = asSeen(folder, path);
+    const to = readlink(here);
+    if (to === null) return path;
+    if (stat(here.replace(/[^/]*$/, ""))?.disk === stat("/proc/" + asker + "/root/proc")?.disk) {
+      // The link of a process can say something else than where it leads.
+      const [s, its] = [stat(here), to.startsWith("/") ? lstat(asSeen(folder, to)) : null];
+      return s && its && folderKey(s) === folderKey(its) ? to : undefined;
+    }
+    if (to === "" || to.endsWith("/")) return;
+    path = to.startsWith("/") ? to : path.replace(/[^/]*$/, () => to);
+  }
+};
+const makeLink = (folder, given, toFolder, toAt, flags) => {
+  const at = flags & 0x400 ? ledTo(folder, given) : given;
+  if (at === undefined) return;
   let [from, to] = [placeOf(folder, at), placeOf(toFolder, toAt)];
   if (from?.closed || to?.closed || !from && !to || to && noMoreThere(to.f)) return;
   if (!from || !to) {
@@ -1338,8 +1364,8 @@ const nameSocket = (number, at, length) => {
   if (address?.readUInt16LE(0) !== 1) return;
   const end = address.indexOf(0, 2);
   const path = address.toString("latin1", 2, end < 0 ? length : end);
-  // A name that isn't in any folder.
-  if (path === "") return;
+  // A name that isn't in any folder, or that of a folder.
+  if (path === "" || path.endsWith("/")) return;
   const found = placeIn(0xffffff9cn, path);
   if (!found || found.closed || noMoreThere(found.f)) return;
   const { f, name, dir } = found;
@@ -1416,12 +1442,12 @@ const seeAll = () => {
 };
 [call("pidfd_open", command, 0), listener, above, goodvibes, hasNew ? -1 : changes, ends, leftEnds].forEach((number, i) => { poll.writeInt32LE(number, 8 * i); poll.writeInt16LE(1, 8 * i + 4); });
 // Where nothing tells that a process has ended, it is looked for ended ones twice a second, and each time the command asks something.
-const wait = ends < 0 ? new BigInt64Array([0n, 500_000_000n]) : 0;
-const soon = new BigInt64Array([0n, 50_000_000n]);
+// The time is a new one each time: what is left of it is written into it.
+const within = (time) => new BigInt64Array([0n, time]);
 const [status, signals] = [new Int32Array(1), Buffer.alloc(128)];
 let [isDone, isAlone] = [false, above < 0];
 for (;;) {
-  const count = call("ppoll", poll, 7, pending.size ? soon : wait, 0, 0);
+  const count = call("ppoll", poll, 7, pending.size ? within(50_000_000n) : ends < 0 ? within(500_000_000n) : 0, 0, 0);
   if (count === 0 && pending.size) settleTrees();
   const [ended, asks, gone, isLeft, tells, others, left] = count > 0 ? [6, 14, 22, 30, 38, 46, 54].map((at) => poll.readInt16LE(at)) : [0, 0, 0, 0, 0, 0, 0];
   // Read first, so that one that ends from now on is told of again.

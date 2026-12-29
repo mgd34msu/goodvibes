@@ -347,7 +347,7 @@ interface Places {
 }
 
 /** What the caller wants shown, and what the settings, the hooks and the fetching of contents need. */
-function placesOf({ env, extraRoBinds = [], extraRwBinds = [], hookRun, objects = [] }: GitExecOptions, settings: GitSettings, { contents }: GitFilterPlan, keeper: Keeper): Places {
+function placesOf({ env, extraRoBinds = [], extraRwBinds = [], hookRun, objects = [] }: GitExecOptions, settings: GitSettings, { contents, flagsFolder }: GitFilterPlan, keeper: Keeper): Places {
   const index = env?.['GIT_INDEX_FILE'];
   const reads = realPathsThere([...extraRoBinds, ...objects]);
   const writes = realPathsThere([...extraRwBinds, index === undefined ? undefined : dirname(index)]);
@@ -357,6 +357,7 @@ function placesOf({ env, extraRoBinds = [], extraRwBinds = [], hookRun, objects 
     writes: writes.filter((path) => !isOwnPlace(path)),
     ownReads: [
       ...settings.folders, ...reads.filter(isOwnPlace), ...(hookRun && keeper !== 'policy' ? [hookRun.asking.folder] : []), ...(contents ? [contents.programs] : []),
+      ...(flagsFolder === undefined ? [] : [flagsFolder]),
     ],
     ownWrites: outermost([...writes.filter(isOwnPlace), ...(hookRun ? [...hooks, hookRun.indexFolder] : [])]),
   };
@@ -419,8 +420,19 @@ async function runOverSsh(safeCwd: string, args: readonly string[], options: Git
   }
 }
 
-export const runGit = (safeCwd: string, args: readonly string[], options: GitExecOptions = {}): Promise<GitExecResult> =>
-  (options.allowSsh && options.signInTo?.some(isOverSsh) ? runOverSsh(safeCwd, args, options) : runGitOnce(safeCwd, args, options));
+/** For a second in all, as Git waits for another one at the branches. */
+const TRIES_AT_INDEX = 20;
+const BETWEEN_TRIES_MS = 50;
+
+export async function runGit(safeCwd: string, args: readonly string[], options: GitExecOptions = {}): Promise<GitExecResult> {
+  if (options.allowSsh && options.signInTo?.some(isOverSsh)) return runOverSsh(safeCwd, args, options);
+  for (let tries = 1; ; tries += 1) {
+    const res = await runGitOnce(safeCwd, args, options);
+    // A Git gives up at the index before it has done anything, also when the other one only looks and is about to let it go.
+    if (res.exitCode !== 128 || tries === TRIES_AT_INDEX || !/index\.lock': File exists/.test(res.stderr)) return res;
+    await new Promise((done) => { setTimeout(done, BETWEEN_TRIES_MS); });
+  }
+}
 
 /** `again` when it runs once more because contents were missing. */
 async function runGitOnce(

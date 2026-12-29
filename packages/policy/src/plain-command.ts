@@ -15,6 +15,7 @@ import { extractCommandCandidatesFromRawInput } from './product-reach-paths.ts';
 import { pathRunsByItself } from './run-by-itself.ts';
 import { braceValues } from './shell-ast/brace-values.ts';
 import { findDollarParenClose } from './shell-ast/delimiters.ts';
+import { lookAtDisk } from './shell-ast/on-disk.ts';
 import { parseCommandASTBounded, type CommandNode, type ShellNode } from './shell-ast/parser.ts';
 import { withTemporaryFolders, type KnownFolders, type TemporaryFolders } from './shell-ast/temporary-folder.ts';
 import { makesPlainForm, realPathOf } from './shell-ast/walk-paths.ts';
@@ -360,7 +361,7 @@ const GIT_NAME_RE = /^git (?:branch --show-current|(?:rev-parse|symbolic-ref)(?:
 const MOVES_REPOSITORY_RE = /\bGIT_|\bgit\s[^;&|\n]*\b(?:init|config)\b|(?:^|[\s'"=(])[\w./~-]*\.git(?![\w.-])/;
 
 /** The folder of the repository that `cwd` is in, or nothing when Git could take another one. */
-function repositoryTop(cwd: string): string | undefined {
+const repositoryTop = lookAtDisk('repository top', (cwd): string | undefined => {
   try {
     for (let folder = cwd; ; folder = dirname(folder)) {
       const dotGit = join(folder, '.git');
@@ -379,7 +380,7 @@ function repositoryTop(cwd: string): string | undefined {
   } catch {
     return undefined;
   }
-}
+});
 
 /** What a `$(…)` prints, or `x` for a date or for the name git has for a branch or a commit. */
 function knownOutput(call: string, { cwd, text }: Reading): string | undefined {

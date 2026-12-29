@@ -3,7 +3,7 @@
  * sensitive-path matching, read-only command verification, and `sed` shell-exec inspection.
  */
 
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute } from 'node:path';
 import { assertWithinWorkspace, inPlainLetters, isWindowsStylePath } from '@goodvibes/sandbox';
@@ -51,7 +51,8 @@ import {
 import { braceValues, hasBraces, namesFor } from './shell-ast/brace-values.ts';
 import { isOnlyWildcards } from './shell-ast/braces-and-globs.ts';
 import { parseCommandASTBounded } from './shell-ast/parser.ts';
-import { isInHaste, remembered } from './shell-ast/remembered.ts';
+import { lookAtDisk } from './shell-ast/on-disk.ts';
+import { isInHaste, noteLookPast, remembered } from './shell-ast/remembered.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import { inPlainForm, resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
 import { takenNames } from './shell-ast/where-output-goes.ts';
@@ -183,9 +184,20 @@ function extractFindExecBodiesLinear(cmd: string): string[] {
   if (!/\bfind\b/.test(cmd) || !cmd.includes('-exec')) return [];
   const results: string[] = [];
   const tokenRe = /\S+/g;
+  const findRe = /find/gi;
   let sawFind = false;
   let m: RegExpExecArray | null;
-  while ((m = tokenRe.exec(cmd)) !== null) {
+  for (;;) {
+    if (!sawFind) {
+      // Up to the next word with that in it nothing matters.
+      findRe.lastIndex = tokenRe.lastIndex;
+      let at = findRe.exec(cmd)?.index;
+      if (at === undefined) break;
+      while (at > tokenRe.lastIndex && /\S/.test(cmd.charAt(at - 1))) at -= 1;
+      tokenRe.lastIndex = at;
+    }
+    m = tokenRe.exec(cmd);
+    if (m === null) break;
     const tok = m[0]!;
     if (tok === ';' || tok === '&&' || tok === '||' || tok === '|') {
       sawFind = false;
@@ -231,8 +243,8 @@ function extractFindExecBodiesLinear(cmd: string): string[] {
   return results;
 }
 
-const SUBSHELL_RE = /\$\(([^()]+)\)|`([^`]+)`|\(([^()]+)\)|\{\s*([^{}]+?)\s*;?\s*\}/g;
-const LOCAL_SCRIPT_INVOCATION_RE = /(?:^|[;&|\r\n]\s*)(?:(?:(?:\/[\w./-]+\/)?(?:sh|bash|zsh|dash|ksh|source|\.)(?:\s+-[a-zA-Z]+)*)\s+|\.\/)(["']?)([^\s;&|'"`<>()]+)\1/g;
+const SUBSHELL_RE = /\$\(([^()]+)\)|`([^`]+)`|\(([^()]+)\)|\{([^{}]+)\}/g;
+const LOCAL_SCRIPT_INVOCATION_RE = /(?:^|[;&|\r\n][^\S\r\n]*)(?:(?:(?:\/[\w./-]+\/)?(?:sh|bash|zsh|dash|ksh|source|\.)(?:\s+-[a-zA-Z]+)*)\s+|\.\/)(["']?)([^\s;&|'"`<>()]+)\1/g;
 export const OPAQUE_DYNAMIC_EXEC_RE =
   /\b(?:eval\s+["']?\$|(?:sh|bash|zsh|dash|ksh)\s+-[a-zA-Z]*c[a-zA-Z]*\s+["']?\$)|\|\s*(?:\/[^\s;|&]*\/)?(?:sh|bash|zsh|dash|ksh|python\d*(?:\.\d+)?t?|pypy\d*(?:\.\d+)?|node(?:js)?\d*(?:\.\d+)?|bun|deno|ruby\d*(?:\.\d+)?|perl\d*(?:\.\d+)?|php\d*(?:\.\d+)?|lua(?:jit)?\d*(?:\.\d+)?)\b/;
 
@@ -334,6 +346,18 @@ export function expandShellCommandCandidates(
     candidatesIn(command, dirs, readScripts, scriptsInPlainForm))];
 }
 
+/** A script by the folder and its path there: where that leads, and what stands in it when it is a short one. Nothing where that is outside of the folder. */
+const scriptInFolder = lookAtDisk('script in folder', (at): { readonly path: string; readonly text: string | undefined } | null => {
+  const [folder = '', name = ''] = at.split('\0');
+  try {
+    const path = assertWithinWorkspace(folder, name);
+    const found = statSync(path, { throwIfNoEntry: false });
+    return { path, text: found?.isFile() && found.size <= 32 * 1024 ? readFileSync(path, 'utf8') : undefined };
+  } catch {
+    return null;
+  }
+});
+
 function candidatesIn(command: string, candidateCwds: readonly string[], readScripts: boolean, scriptsInPlainForm: boolean): readonly string[] {
   const candidates = new Set<string>();
   const inspectedScripts = new Set<string>();
@@ -399,7 +423,7 @@ function candidatesIn(command: string, candidateCwds: readonly string[], readScr
       }
     }
     for (const m of cur.matchAll(SUBSHELL_RE)) {
-      const inner = (m[1] ?? m[2] ?? m[3] ?? m[4])?.trim();
+      const inner = (m[1] ?? m[2] ?? m[3] ?? m[4]?.trim().replace(/(?<=.);$/s, ''))?.trim();
       if (inner && !candidates.has(inner)) queue.push(inner);
     }
     for (const inner of extractFindExecBodiesLinear(cur)) {
@@ -410,12 +434,12 @@ function candidatesIn(command: string, candidateCwds: readonly string[], readScr
         const scriptRel = m[2]?.trim();
         if (!scriptRel || scriptRel.startsWith('-')) continue;
         for (const baseDir of candidateCwds) {
+          const script = scriptInFolder(`${baseDir}\0${scriptRel}`);
+          if (!script || inspectedScripts.has(script.path)) continue;
+          inspectedScripts.add(script.path);
           try {
-            const safeAbs = assertWithinWorkspace(baseDir, scriptRel);
-            if (inspectedScripts.has(safeAbs)) continue;
-            inspectedScripts.add(safeAbs);
-            if (existsSync(safeAbs) && statSync(safeAbs).isFile() && statSync(safeAbs).size <= 32 * 1024) {
-              const asWritten = readFileSync(safeAbs, 'utf8');
+            const { text: asWritten } = script;
+            if (asWritten !== undefined) {
               const isRead = /(?:^|[\s;&|])(?:source|\.)\s/.test(m[0]);
               const scriptBody = scriptsInPlainForm && !isRead && !(isTaken ??= takenIn(command))(scriptRel) ? inPlainForm(asWritten, baseDir) : asWritten;
               // Add full script body directly as a candidate so large scripts with >50 harmless lines cannot truncate later lines
@@ -875,6 +899,7 @@ export function readTextFileBounded(
   filePath: string,
   maxBytes: number,
 ): { readonly ok: true; readonly content: string } | { readonly ok: false } {
+  noteLookPast();
   try {
     const st = statSync(filePath);
     if (!st.isFile() || st.size > maxBytes) return { ok: false };
@@ -936,7 +961,7 @@ export function isSafeReadOnlyShellCommand(command: string): boolean {
   if (!trimmed) return false;
   if (SHELL_METACHAR_RE.test(trimmed)) return false;
   const unquoted = trimmed.replace(/["']/g, '');
-  const dotCollapsed = unquoted.replace(/\/+(?:\.\/+)+/g, '/').replace(/\/{2,}/g, '/');
+  const dotCollapsed = unquoted.replace(/\/{2,}/g, '/').replace(/(?<=\/)\.\//g, '');
   for (const candidate of [trimmed, unquoted, dotCollapsed]) {
     if (hasUnsafeReadOnlyFlags(candidate)) return false;
     if (pathMatchesSensitivePattern(candidate)) return false;

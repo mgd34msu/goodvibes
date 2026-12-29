@@ -416,8 +416,11 @@ function mayGoOn(text: string, { start, end, quotePrefix }: RedactionSpan): bool
   return /["'\\]/.test(next) || /["'\\]/.test(inside) || (quotePrefix !== undefined && /[^\s;&|<>()[\]{},.:`]/.test(next));
 }
 
-/** `--password=\$ecret`, `PASSWORD=\ secret`, `-p\\\"secret`: what stands behind a name and begins with a sign that means something to a shell. */
-const ESCAPED_START_RE = /\\+(?=[!$;&|<>()#*?~ ]|'\\'')|\\{3,}(?=")/g;
+/**
+ * `--password=\$ecret`, `PASSWORD=\ secret`, `-p\\\"secret`: what stands behind a name and begins with a sign that means something to a shell.
+ * A text that stands in several others can have thousands of backslashes in a row, which are gone through once.
+ */
+const ESCAPED_START_RE = /(?<!\\)(?:\\+(?=[!$;&|<>()#*?~ ]|'\\'')|\\{3,}(?="))/g;
 
 /**
  * Finds the passwords in a text that isn't a command itself but may hold some, on the lines where reading its words one

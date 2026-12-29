@@ -88,6 +88,9 @@ export interface MicrosoftGraphListing {
   readonly completeAt: readonly Stretch[];
 }
 
+/** What was read for the calendar before counts no more. */
+const changedMeanwhile = (): Error => new Error('This calendar was removed or connected again in the meantime.');
+
 const SIGN_IN_AT = { 'google-oauth': 'Google', 'msgraph-oauth': 'Microsoft' } as const;
 /** What keeps a calendar of Google or Microsoft signed in. */
 export const CONNECT_WITH_TOKENS = 'Sign in again with a refresh token and its client ID: they keep it signed in.';
@@ -720,11 +723,7 @@ export class CalendarAccountRegistry {
   private assertAccountProvider(accountId: string, expectedProvider: CalendarAccountProvider): CalendarAccountRecord {
     const acc = this.getAccount(accountId);
     if (!acc) throw new Error('This calendar is not connected.');
-    if (acc.provider !== expectedProvider) {
-      throw new Error(
-        `Calendar account "${accountId}" has provider "${acc.provider}", expected "${expectedProvider}"`,
-      );
-    }
+    if (acc.provider !== expectedProvider) throw changedMeanwhile();
     return acc;
   }
 
@@ -856,14 +855,10 @@ export class CalendarAccountRegistry {
     const acc = this.getAccount(accountId);
     if (!acc) throw new Error('This calendar is not connected.');
     const { provider } = acc;
-    if (provider !== 'google-oauth' && provider !== 'msgraph-oauth') {
-      throw new Error(`Calendar account "${accountId}" is not an OAuth account (provider="${provider}")`);
-    }
+    if (provider !== 'google-oauth' && provider !== 'msgraph-oauth') throw changedMeanwhile();
     const { credentials: creds, unresolvedFields } = await this.readCredentialsStrictAsync(accountId);
     this.assertNotDisposed();
-    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
-      throw new Error(`Account "${accountId}" was removed or rotated while reading OAuth credentials`);
-    }
+    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) throw changedMeanwhile();
     if (!creds) throw new CalendarSyncError('refused', `No sign-in is stored for this calendar. ${CONNECT_WITH_TOKENS}`);
     return { provider, acc, creds, unresolvedFields };
   }
@@ -935,15 +930,11 @@ export class CalendarAccountRegistry {
     const expiresInSec = Number.isFinite(rawExpiresIn)
       ? Math.min(86_400 * 365, Math.max(60, rawExpiresIn))
       : 3600;
-    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
-      throw new Error(`Account "${accountId}" was removed or rotated during OAuth token refresh`);
-    }
+    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) throw changedMeanwhile();
     this.assertNotDisposed();
     const rawCreds = await this.readRawCredentialsAsync(accountId);
     this.assertNotDisposed();
-    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
-      throw new Error(`Account "${accountId}" was removed or rotated during OAuth token refresh`);
-    }
+    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) throw changedMeanwhile();
     const preserveRef = (rawVal: string | undefined, resolvedVal: string | undefined): string | undefined =>
       rawVal && CalendarAccountRegistry.isUnresolvedSecretRef(rawVal) ? rawVal : resolvedVal;
     const nextUsername = preserveRef(rawCreds?.username, creds.username);
@@ -1511,9 +1502,19 @@ export class CalendarAccountRegistry {
   /** Persist a subscription's ETag and last-sync timestamp after import completes, and the address it has now with `movedTo`. */
   commitSubscriptionSync(subscriptionId: string, etag?: string, movedTo?: string): void {
     this.assertNotDisposed();
-    const isFollowed = this.db.query('UPDATE mod_calendar_subscriptions SET etag = ?, last_synced_at = ? WHERE id = ?')
-      .run(etag ?? null, Date.now(), subscriptionId).changes > 0;
-    if (movedTo === undefined || !isFollowed) return;
+    this.db.query('UPDATE mod_calendar_subscriptions SET etag = ?, last_synced_at = ? WHERE id = ?').run(etag ?? null, Date.now(), subscriptionId);
+    this.keepNewAddress(subscriptionId, movedTo);
+  }
+
+  /** The same for a feed that came only in part. Without its ETag it is read again, and it counts as synced when it last was whole. */
+  commitPartOfFeed(subscriptionId: string, movedTo?: string): void {
+    this.assertNotDisposed();
+    this.db.query('UPDATE mod_calendar_subscriptions SET etag = NULL WHERE id = ?').run(subscriptionId);
+    this.keepNewAddress(subscriptionId, movedTo);
+  }
+
+  private keepNewAddress(subscriptionId: string, movedTo: string | undefined): void {
+    if (movedTo === undefined || !this.hasSubscription(subscriptionId)) return;
     this.secretStore?.set(`calendar.subscription.${subscriptionId}`, movedTo);
     this.db.query('UPDATE mod_calendar_subscriptions SET masked_url = ? WHERE id = ?').run(maskSubscriptionUrl(movedTo), subscriptionId);
   }

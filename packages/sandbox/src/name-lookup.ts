@@ -93,14 +93,11 @@ function askNext(): void {
   }
 }
 
-/** A short name that no name server knows can be the one of this computer, or of another one at home. */
-const isUnknownOutside = (name: string, err: unknown): boolean =>
-  !name.includes('.') && err instanceof Error && 'code' in err && err.code === 'ENOTFOUND';
-
 function askSecondWay(question: Question): void {
   if (question.isAtHome) return;
-  follow(question, askNameServers(question.name, question.over.signal), (err) => {
-    question.isAtHome = waiting.includes(question) && isUnknownOutside(question.name, err);
+  follow(question, askNameServers(question.name, question.over.signal), () => {
+    // A short name can be the one of this computer, or of another one at home. Many name servers refuse to look for one.
+    question.isAtHome = waiting.includes(question) && !question.name.includes('.');
     askNext();
     // The system may still find what the name servers did not say here.
     return !question.isAtHome && !withSystem.has(question.name);

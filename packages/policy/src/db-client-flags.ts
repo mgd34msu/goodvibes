@@ -13,20 +13,20 @@ export const SQLITE_SAFE_DISPLAY_DOT_CMDS: ReadonlySet<string> = new Set([
 export const SQLITE_FILEIO_FUNC_RE =
   /(?:^|[\s,(;=+\-*/|&~<>!.])(?:"(?:readfile|writefile|edit|load_extension)"|\[(?:readfile|writefile|edit|load_extension)\]|`(?:readfile|writefile|edit|load_extension)`|(?:readfile|writefile|edit|load_extension)\b)\s*\(/i;
 export const SQLITE_FILE_STMT_RE =
-  /(?:^|[\r\n;])\s*(?:vacuum\b(?:\s+\S+)?\s+into\b|attach\b)|\b(?:vacuum\s+into\b|attach\s+database\b)/i;
+  /(?:^|[\r\n;])[^\S\r\n]*(?:vacuum\b(?:\s+\S+)?\s+into\b|attach\b)|\b(?:vacuum\s+into\b|attach\s+database\b)/i;
 const DUCKDB_FUNC_NAME =
   '(?:read_(?:text|blob|csv(?:_auto)?|json(?:_auto|_objects(?:_auto)?)?|ndjson(?:_auto|_objects)?|parquet|xlsx|avro)|(?:parquet|csv|json|sqlite|postgres|mysql|iceberg|delta)_(?:scan|attach|metadata|schema|file_metadata|kv_metadata|snapshots)|glob|sniff_csv|duckdb_secrets|st_read)';
 export const DUCKDB_FILE_EXT_RE = new RegExp(
   `\\bcopy\\b[\\s\\S]*\\b(?:to|from)\\b`
-  + `|(?:^|[\\r\\n;])\\s*(?:(?:force\\s+)?install|load)\\s+\\S`
+  + `|(?:^|[\\r\\n;])[^\\S\\r\\n]*(?:(?:force\\s+)?install|load)\\s+\\S`
   + `|\\b(?:export|import)\\s+database\\b`
   + `|\\bcreate\\s+(?:or\\s+replace\\s+)?(?:(?:persistent|temporary|temp)\\s+)?secret\\b`
   + `|\\b(?:from|join)\\s+(?:'[^']*'|"[^"]*")`
   + `|(?:^|[\\s,(;=+\\-*/|&~<>!.])(?:"${DUCKDB_FUNC_NAME}"|\\[${DUCKDB_FUNC_NAME}\\]|\`${DUCKDB_FUNC_NAME}\`|${DUCKDB_FUNC_NAME}\\b)\\s*\\(`,
   'i',
 );
-export const SQLITE_READ_DOT_RE = /(?:^|[\r\n])\s*\.rea(?:d)?(?:\s+([^\r\n]+)|(?=$|[\r\n]))/gi;
-export const SQLITE_ANY_DOT_CMD_RE = /(?:^|[\r\n])\s*(\.[a-z][a-z0-9_-]*)/gi;
+export const SQLITE_READ_DOT_RE = /(?:^|[\r\n])[^\S\r\n]*\.rea(?:d)?(?:\s+([^\r\n]+)|(?=$|[\r\n]))/gi;
+export const SQLITE_ANY_DOT_CMD_RE = /(?:^|[\r\n])[^\S\r\n]*(\.[a-z][a-z0-9_-]*)/gi;
 
 export const PSQL_DIRECT_EXEC_RE =
   /\\(?:!|o(?:ut)?\b|w(?:rite)?\b|g(?:x)?(?:\s*\(|\s*\||\s+\S)|gexec\b|copy\b|cd\b|setenv\b|s\b|e(?:dit|f|v)?\b|lo_import\b|lo_export\b)|\\[a-zA-Z?!][^\r\n]*`[^`\r\n]*`/i;
@@ -40,16 +40,16 @@ export const PSQL_SQL_EXEC_OR_FILE_RE = new RegExp(
 export const PSQL_INCLUDE_RE =
   /\\(?:include(?:_relative)?|i[r]?)(?:\s+([^\r\n;]+)|(?=$|[\r\n;]))/gi;
 
-export const MYSQL_DIRECT_EXEC_RE = /(?:\\!|(?:^|[\r\n;]|\\[gGc])\s*(?:system\b|tee\b|pager\b))/i;
+export const MYSQL_DIRECT_EXEC_RE = /(?:\\!|(?:^|[\r\n;]|\\[gGc])[^\S\r\n]*(?:system\b|tee\b|pager\b))/i;
 export const MYSQL_SHORT_EXEC_RE = /\\[PT]/;
 export const MYSQL_FILE_IO_RE =
   /\bload\s+(?:data|xml)\b[\s\S]*\binfile\b|\binto\s+(?:outfile|dumpfile)\b|(?:^|[\s,(;=+\-*/|&~<>!.])(?:`load_file`|"load_file"|load_file\b)\s*\(/i;
-export const MYSQL_INCLUDE_RE = /(?:(?:^|[\r\n;]|\\[gGc])\s*source\s+|\\\.\s*)([^\r\n;]+)/gi;
+export const MYSQL_INCLUDE_RE = /(?:(?:^|[\r\n;]|\\[gGc])[^\S\r\n]*source\s+|\\\.\s*)([^\r\n;]+)/gi;
 
 export const DB_NESTED_INCLUDE_RE =
-  /\\(?:include(?:_relative)?|i[r]?)\s+|(?:^|[\s;]|\\[gGc])\s*(?:\.rea(?:d)?\s+|source\s+)|\\\.\s*\S/i;
+  /\\(?:include(?:_relative)?|i[r]?)\s+|(?:^|[\s;]|\\[gGc])(?:\.rea(?:d)?\s+|source\s+)|\\\.\s*\S/i;
 export const SQL_SCRIPT_INCLUDE_RE =
-  /\\(?:include(?:_relative)?|i[r]?)\s+|(?:^|[\s;]|\\[gGc])\s*(?:\.rea(?:d)?\s+|source\s+)|\\\.\s*\S|\bload\s*\(/i;
+  /\\(?:include(?:_relative)?|i[r]?)\s+|(?:^|[\s;]|\\[gGc])(?:\.rea(?:d)?\s+|source\s+)|\\\.\s*\S|\bload\s*\(/i;
 
 interface SqlStripOptions {
   readonly nested: boolean;

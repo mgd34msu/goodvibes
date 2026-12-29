@@ -26,13 +26,25 @@ const SEEN = new RegExp(`[^${UNSEEN}${SPACE}]`);
 const PICTURE = '\ufdd0';
 const SAID = new RegExp(`[^${UNSEEN}${SPACE}${PICTURE}]`);
 
-/** The value of `name="value"`, with or without quotes. */
+/** `name="value"`, with or without quotes, or only a name. The first one is that of the tag. */
+const ATTRIBUTES = /([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+
 function attribute(tag: string, name: string): string | undefined {
-  for (const [, found, a, b, c] of tag.matchAll(/([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g)) {
+  for (const [, found, a, b, c] of tag.matchAll(ATTRIBUTES)) {
     if (found!.toLowerCase() === name) return decodeHTMLAttribute(a ?? b ?? c ?? '');
   }
   return undefined;
 }
+
+/** Whether nothing stands in it, as in `<svg class="gap"/>`. In `<svg class=gap/>` the sign belongs to the value. */
+function endsItself(tag: string): boolean {
+  if (!tag.endsWith('/')) return false;
+  const last = [...tag.matchAll(ATTRIBUTES)].at(-1);
+  return !last || last.index + last[0].length < tag.length;
+}
+
+/** Such a template is what the element around it looks like, with the content of that in it. */
+const isShownTemplate = (tag: string, name: string): boolean => name === 'template' && attribute(tag, 'shadowrootmode') !== undefined;
 
 /** A longer tag holds a file, as a rule a picture. */
 const LONG_TAG = 16 * 1024;
@@ -63,6 +75,62 @@ function tagEnd(html: string, from: number): number {
       if (i === -1) return -1;
     }
     if (sign > ' ') before = sign;
+  }
+  return -1;
+}
+
+/** Tags in front of which a browser ends an svg that is still open. */
+const ENDS_SVG = /^(?:b|big|blockquote|body|br|center|code|dd|div|dl|dt|em|embed|h[1-6]|head|hr|i|img|li|listing|menu|meta|nobr|ol|p|pre|ruby|s|small|span|strike|strong|sub|sup|table|tt|u|ul|var)$/;
+/** HTML can stand in these parts of an svg. */
+const HOLDS_HTML = /^(?:foreignobject|desc|title)$/;
+/** They end the cell of a table that an svg stands in, also from inside such a part. */
+const PART_OF_TABLE = /^(?:caption|col|colgroup|tbody|td|tfoot|th|thead|tr)$/;
+
+/** Where the svg ends that began before `from`, also when it is never closed; -1 when nothing comes behind it. */
+function* svgEnd(html: string, from: number): Generator<void, number> {
+  const next = /<(?:!--|!\[CDATA\[|(\/?)([a-z][^\s/>]*))/gi;
+  /** What is open in it, the last one at the end, and how many of each name are. */
+  const open: string[] = [];
+  const numbers = new Map<string, number>();
+  let withHtml = 0;
+  let tags = 0;
+  next.lastIndex = from;
+  for (let found = next.exec(html); found; found = next.exec(html)) {
+    tags += 1;
+    if (tags % TAGS_AT_ONCE === 0) yield;
+    const { 0: start, 1: slash, 2: written, index } = found;
+    const name = written?.toLowerCase();
+    if (name === undefined) {
+      const end = html.indexOf(start === '<!--' ? '-->' : ']]>', index + 2);
+      if (end === -1) return -1;
+      next.lastIndex = end + 3;
+      continue;
+    }
+    const isClosing = slash === '/';
+    if (isClosing && name === 'svg') return index;
+    const isOpen = Boolean(numbers.get(name));
+    // What closes without being open in it is what the svg stands in, unless only an svg has such parts.
+    const isBehind = isClosing
+      ? !isOpen && (withHtml === 0 ? !HOLDS_HTML.test(name) : name === 'table' || PART_OF_TABLE.test(name))
+      : (withHtml === 0 && ENDS_SVG.test(name)) || (PART_OF_TABLE.test(name) && !numbers.get('table'));
+    if (isBehind) return index;
+    const end = tagEnd(html, index + 1);
+    if (end === -1) return -1;
+    next.lastIndex = end + 1;
+    if (isClosing) {
+      // It also closes what is still open in it.
+      for (const closed of isOpen ? open.splice(open.lastIndexOf(name)) : []) {
+        numbers.set(closed, numbers.get(closed)! - 1);
+        if (HOLDS_HTML.test(closed)) withHtml -= 1;
+      }
+      continue;
+    }
+    const tag = html.slice(index + 1, end);
+    if (withHtml === 0 && name === 'font' && ['color', 'face', 'size'].some((look) => attribute(tag, look) !== undefined)) return index;
+    if (endsItself(tag)) continue;
+    open.push(name);
+    numbers.set(name, (numbers.get(name) ?? 0) + 1);
+    if (HOLDS_HTML.test(name)) withHtml += 1;
   }
   return -1;
 }
@@ -290,12 +358,12 @@ function* read(
     const name = /^\/?([a-z][^\s/>]*)/i.exec(tag)?.[1]?.toLowerCase() ?? '';
 
     const isHidden = HIDDEN.test(name) || (from !== undefined && HIDDEN_ON_PAGE.test(name));
-    if (isHidden && !isClosing && !endless.has(name)) {
+    if (isHidden && !isClosing && !endless.has(name) && !endsItself(tag) && !isShownTemplate(tag, name)) {
       const close = new RegExp(`</${name}(?=[\\s/>])`, 'gi');
       close.lastIndex = at;
-      const found = close.exec(html);
-      if (found && name === 'title') title ||= decodeHTML(html.slice(at, found.index)).replace(/\s+/g, ' ').trim();
-      if (found) at = found.index;
+      const hiddenTo = name === 'svg' ? yield* svgEnd(html, at) : close.exec(html)?.index ?? -1;
+      if (hiddenTo !== -1 && name === 'title') title ||= decodeHTML(html.slice(at, hiddenTo)).replace(/\s+/g, ' ').trim();
+      if (hiddenTo !== -1) at = hiddenTo;
       else if (name === 'script' || name === 'style') at = html.length;
       else endless.add(name);
     }

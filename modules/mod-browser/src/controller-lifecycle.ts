@@ -8,6 +8,7 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   requestUntilSilent,
+  withinLimit,
 } from '@goodvibes/sandbox';
 import { readWebPage } from '@goodvibes/tools-core';
 import { CdpSessionClient } from './cdp-client.ts';
@@ -109,7 +110,7 @@ export async function tryOpenViaCdpImpl(
     const createCdpClient = (wsUrl: string): CdpSessionClient =>
       new CdpSessionClient(wsUrl, {
         onUnexpectedClose: () => {
-          // H1: If the DevTools WebSocket disconnects unexpectedly, Chromium drops all session-scoped
+          // If the DevTools WebSocket disconnects unexpectedly, Chromium drops all session-scoped
           // Fetch/Target/Network/script guards. Immediately close the page & terminate the remote tab.
           if (assignedPageId) {
             closePageImpl(host, assignedPageId);
@@ -560,7 +561,7 @@ export async function tryOpenViaCdpImpl(
           rememberRemotePeer(netKey, { ip: remoteIp, ...(remotePort !== undefined ? { port: remotePort } : {}) });
         }
         if (remoteIp && recordRebindingHostIfRestricted(respUrl, remoteIp, remotePort)) {
-          // H4: Under Chromium CDP event ordering, Network.responseReceived often arrives AFTER
+          // Under Chromium CDP event ordering, Network.responseReceived often arrives AFTER
           // Fetch.requestPaused (Response stage) / Fetch.continueResponse. Fail any paused response
           // AND immediately abort/close the offending page/target + poison rebindingBlockedHosts!
           const paused = netReqId ? pausedResponseByNetworkId.get(netKey) : undefined;
@@ -749,7 +750,7 @@ export async function tryOpenViaCdpImpl(
             await guard(activeCdp.send('Page.enable', {}, targetSessionId));
             await guard(activeCdp.send('Runtime.enable', {}, targetSessionId));
           }
-          // H5: Deny all drive-by file downloads (Content-Disposition: attachment, <a download>, blob:, data:).
+          // Deny all drive-by file downloads (Content-Disposition: attachment, <a download>, blob:, data:).
           // Chromium rejects `Browser.setDownloadBehavior` and `Page.setDownloadBehavior` on OOPIF (`iframe`)
           // targets ("Not allowed"); download denial is already enforced at the browser root and top-level page.
           if (targetType !== 'iframe') {
@@ -757,7 +758,7 @@ export async function tryOpenViaCdpImpl(
               await activeCdp.send('Page.setDownloadBehavior', { behavior: 'deny' }, targetSessionId);
             }));
           }
-          // H2 & H3: Install network guard (WebSocket/WebSocketStream when disallowed, WebTransport, RTCPeerConnection,
+          // Install network guard (WebSocket/WebSocketStream when disallowed, WebTransport, RTCPeerConnection,
           // ServiceWorker registration block, window.open popup sealing, iframe/object/window[0] sealing) — fail closed!
           await guard(activeCdp.send(
             'Page.addScriptToEvaluateOnNewDocument',
@@ -807,7 +808,7 @@ export async function tryOpenViaCdpImpl(
           targetSessionId,
         );
         await guard(addressCheck);
-        // H2: Do not swallow Target.setAutoAttach errors — fail closed so child frames/popups/workers cannot escape guards.
+        // Do not swallow Target.setAutoAttach errors — fail closed so child frames/popups/workers cannot escape guards.
         await guard(activeCdp.send(
           'Target.setAutoAttach',
           { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
@@ -1183,7 +1184,7 @@ export async function tryOpenViaCdpImpl(
         navStarted = true;
         const navRes: Record<string, unknown> = openTabId !== undefined
           ? { frameId: openTabId }
-          : await cdp.send('Page.navigate', { url: safeUrl.toString() });
+          : await withinLimit(cdp.send('Page.navigate', { url: safeUrl.toString() }), stop);
         const navError = typeof navRes['errorText'] === 'string' && navRes['errorText'].trim()
           ? navRes['errorText'].trim()
           : undefined;
@@ -1225,11 +1226,11 @@ export async function tryOpenViaCdpImpl(
         const isUncommittedBlank = !effectiveHref || effectiveHref === 'about:blank';
         if (isUncommittedBlank && targetFrameId) {
           if (navSettled && !nonBlankFrameCommitted) {
-            // L1: Ignore premature initial about:blank load/domContent events and wait for the real navigation.
+            // Ignore premature initial about:blank load/domContent events and wait for the real navigation.
             navSettled = false;
           }
           if (!navSettled) {
-            await new Promise<void>((resolve) => {
+            await withinLimit(new Promise<void>((resolve) => {
               if (navSettled) {
                 resolve();
                 return;
@@ -1243,7 +1244,7 @@ export async function tryOpenViaCdpImpl(
                 clearTimeout(timer);
                 resolve();
               };
-            });
+            }), stop);
             const secondDoc = await readPageDoc();
             parsedVal = secondDoc;
             authoritativeHref = secondDoc.frameUrl;
@@ -1251,7 +1252,7 @@ export async function tryOpenViaCdpImpl(
         }
         if (parsedVal.loading) {
           // The document has only begun to arrive: read its text once all of it is there.
-          await new Promise<void>((resolve) => {
+          await withinLimit(new Promise<void>((resolve) => {
             if (documentParsed) {
               resolve();
               return;
@@ -1262,7 +1263,7 @@ export async function tryOpenViaCdpImpl(
               clearTimeout(timer);
               resolve();
             };
-          });
+          }), stop);
           const wholeDoc = await readPageDoc();
           parsedVal = wholeDoc;
           authoritativeHref = wholeDoc.frameUrl;
@@ -1277,7 +1278,7 @@ export async function tryOpenViaCdpImpl(
         throw fatalSecurityError;
       }
       const finalHref = authoritativeHref || parsedVal.href || safeUrl.toString();
-      const safeFinal = await host.resolveSafeUrl(finalHref);
+      const safeFinal = await withinLimit(host.resolveSafeUrl(finalHref), stop);
       if (fatalSecurityError) {
         throw fatalSecurityError;
       }
@@ -1301,6 +1302,7 @@ export async function tryOpenViaCdpImpl(
         title: safeTitle,
         textExcerpt: safeText,
         ...(parsedVal.textLength !== undefined ? { textLength: parsedVal.textLength } : {}),
+        ...(parsedVal.loading ? { wasArriving: true } : {}),
         backend: 'cdp',
         updatedAt: Date.now(),
       };
@@ -1383,7 +1385,7 @@ export async function openPageImpl(
     }
     const openGen = host.getClearGen();
     const normalizedSessionId = sessionId !== undefined ? sessionId.trim() : undefined;
-    let currentDest = await host.resolveSafeDestination(url);
+    let currentDest = await host.resolveSafeDestination(url, stop);
     if (openGen !== host.getClearGen()) {
       throw new Error('Browser controller cleared while opening page');
     }
@@ -1392,7 +1394,8 @@ export async function openPageImpl(
       host.recordBrowserExposure(normalizedSessionId, currentUrl.origin, host.sanitizeUrlForTaint(currentUrl, normalizedSessionId));
     }
 
-    await host.startBrowserIfNeeded();
+    // It goes on starting for the next page when nobody waits any more.
+    await withinLimit(host.startBrowserIfNeeded(), stop);
     if (openGen !== host.getClearGen()) {
       throw new Error('Browser controller cleared while opening page');
     }
@@ -1429,7 +1432,7 @@ export async function openPageImpl(
         if (!loc) break;
         await resp.body?.cancel().catch(() => {});
         if (hop === MAX_REDIRECTS) throw new Error(`Exceeded maximum redirect limit (${MAX_REDIRECTS})`);
-        currentDest = await host.resolveSafeDestination(new URL(loc, currentUrl).toString());
+        currentDest = await host.resolveSafeDestination(new URL(loc, currentUrl).toString(), stop);
         if (openGen !== host.getClearGen()) {
           throw new Error('Browser controller cleared while opening page');
         }
@@ -1488,7 +1491,7 @@ export function closePageImpl(
     host.guard.disarm('', pageId);
     host.secretFilledPages.delete(pageId);
     host.secretFilledSelectorsByPage.delete(pageId);
-    // C1: Never delete secretContainmentEpochByPage on close(pageId) so in-flight readers
+    // Never delete secretContainmentEpochByPage on close(pageId) so in-flight readers
     // (screenshot/evaluate/cookies/snapshotControls) can never observe (undefined ?? 0) === 0;
     // bump monotonically if secrets were contained and retain a bounded tombstone.
     if (wasContained) {

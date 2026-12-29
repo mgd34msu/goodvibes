@@ -171,11 +171,12 @@ async function askServer(server: string, queries: readonly Uint8Array[], mostMs:
   const open = new Set(queries);
   const answers: (readonly string[])[] = [];
   let refusals = 0;
+  let isNoName = false;
   const cannotHelp = (): void => reject(failed('EAI_AGAIN'));
   const settle = (): void => {
     if (answers.length + refusals < queries.length) return;
     const found = answers.flat();
-    if (refusals === 0 || found.length > 0) resolve(found);
+    if (refusals === 0 || isNoName || found.length > 0) resolve(found);
     else cannotHelp();
   };
   /** Some name servers refuse every question about IPv6, and still know the other address. */
@@ -187,6 +188,8 @@ async function askServer(server: string, queries: readonly Uint8Array[], mostMs:
   const take = (query: Uint8Array, reply: Uint8Array): void => {
     const found = isAnswerTo(query, reply) ? addressesIn(query, reply) : undefined;
     if (!found) return refuse();
+    // A name that isn't there has no other address either. About IPv6, some say that of names they know well.
+    isNoName ||= query.at(-3) === IPV4_RECORD && (reply[3]! & 15) === 3;
     answers.push(found);
     settle();
   };
@@ -221,7 +224,7 @@ async function askServer(server: string, queries: readonly Uint8Array[], mostMs:
     askNext();
     const found = answers.flat();
     // It was asked twice for the addresses of the other kind, and says nothing to that.
-    if (found.length > 0 && waitedMs > againMs) resolve(found);
+    if ((isNoName || found.length > 0) && waitedMs > againMs) resolve(found);
     else if (waitedMs >= mostMs) reject(failed('ETIMEOUT'));
     else send();
   }, againMs);
@@ -295,9 +298,16 @@ export async function askNameServers(given: string, over: AbortSignal): Promise<
   if (name === 'localhost') return asObjects(['::1', '127.0.0.1']);
   const { servers, domains, dots, mostMs } = readSettings();
   const longer = given.endsWith('.') ? [] : domains.map((domain) => `${name}.${domain}`);
+  let refusal: unknown;
   for (const one of name.split('.').length > dots ? [name, ...longer] : [...longer, name]) {
-    const found = await askServers(servers, one, [IPV4_RECORD, IPV6_RECORD], mostMs, over);
-    if (found.length > 0) return asObjects(inOrder(found));
+    try {
+      const found = await askServers(servers, one, [IPV4_RECORD, IPV6_RECORD], mostMs, over);
+      if (found.length > 0) return asObjects(inOrder(found));
+    } catch (err) {
+      // They can still know the next one, and the system asks for it too.
+      if (!(err instanceof Error && 'code' in err && err.code === 'EAI_AGAIN')) throw err;
+      refusal ??= err;
+    }
   }
-  throw failed('ENOTFOUND');
+  throw refusal ?? failed('ENOTFOUND');
 }

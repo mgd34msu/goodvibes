@@ -730,6 +730,11 @@ sub cut {
   return if $name eq '' || $name eq '.' || $name eq '..';
   return (as_seen($folder, substr $path, 0, $cut + 1), $name);
 }
+sub is_folder_at {
+  my ($folder, $at) = @_;
+  my ($above, $name) = cut($folder, text_at($at) // return 1) or return 1;
+  return lstat("$above$name") && -d _;
+}
 sub as_seen {
   my ($folder, $path) = @_;
   if (ord $path == 47) {
@@ -1147,7 +1152,8 @@ sub end_of {
   for (1 .. 40) {
     my $here = as_seen($folder, $path);
     my $to = readlink($here) // last;
-    last if $to eq '' || -e $here || (place_in($folder, $path))[3];
+    # With a slash at its end, it can only lead to a folder.
+    last if $to =~ m{(?:\A|/)\z} || -e $here || (place_in($folder, $path))[3];
     $path = ord $to == 47 ? $to : $path =~ s{[^/]*\z}{$to}r;
   }
   return $path;
@@ -1163,6 +1169,8 @@ sub make_file {
   }
   for ($flags & 0100 ? 1 .. 5 : ()) {
     my $asked = path_at($at) // last;
+    # With a slash at its end, a path is that of a folder.
+    last if $asked =~ m{/\z};
     # "openat2" is for programs that say which links they follow.
     $asked = end_of($folder, $asked) unless $flags & (0200 | $n{nofollow}) || unpack('x16 l', $request) == $n{openat2};
     my ($f, $name, $dir, $is_closed) = place_in($folder, $asked) or last;
@@ -1489,8 +1497,28 @@ ${PERL_PROCESS_FILES}
 # In a worktree that belongs to another session, there is nothing but files to be made.
 sub no_more_there { my ($f) = @_; return 0 unless $f->{in_trees}; read_trees(); return is_shut($f) }
 
+# For a second name of the file that a link leads to, and not of the link: where that is, for the program. Nothing when the kernel has
+# to follow it.
+sub led_to {
+  my ($folder, $at) = @_;
+  my $path = path_at($at) // return;
+  for (1 .. 40) {
+    my $here = as_seen($folder, $path);
+    my $to = readlink($here) // return \$path;
+    if ((stat $here =~ s{[^/]*\z}{}r)[0] == ((stat "/proc/$asker/root/proc")[0] // 0)) {
+      # The link of a process can say something else than where it leads.
+      my @s = stat $here;
+      my @t = ord $to == 47 ? lstat as_seen($folder, $to) : ();
+      return @s && @t && $s[0] == $t[0] && $s[1] == $t[1] ? \$to : undef;
+    }
+    return if $to =~ m{(?:\A|/)\z};
+    $path = ord $to == 47 ? $to : $path =~ s{[^/]*\z}{$to}r;
+  }
+  return;
+}
 sub make_link {
   my ($folder, $at, $to_folder, $to_at, $flags) = @_;
+  if ($flags & 0x400) { $at = led_to($folder, $at) // return }
   my ($f, $from, $dir, $is_closed) = place_of($folder, $at);
   my ($g, $to, $to_dir, $is_closed_to) = place_of($to_folder, $to_at);
   return if $is_closed || $is_closed_to || !$f && !$g || $g && no_more_there($g);
@@ -1553,8 +1581,8 @@ sub name_socket {
   my $address = memory($at, $length);
   return unless defined $address && unpack('S', $address) == 1;
   my $path = unpack 'Z*', substr $address, 2;
-  # A name that isn't in any folder.
-  return if $path eq '';
+  # A name that isn't in any folder, or that of a folder.
+  return if $path =~ m{(?:\A|/)\z};
   my ($f, $name, $dir) = place_in(0xffffff9c, $path) or return;
   return if $f->{never}{$name} || no_more_there($f);
   return 98 if is_there($f, $name, $dir);

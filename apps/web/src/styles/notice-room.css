@@ -41,8 +41,6 @@
 :root[data-notices] .gv-modal-backdrop::after { content: ''; flex: 1 1 0; }
 :root[data-notices] .gv-modal-backdrop::after { min-height: calc(var(--gv-notices-edge) - 20px); }
 :root[data-notices] .gv-modal-backdrop > *{ min-height: 0; overflow-y: auto; }
-:root[data-notices] .gv-model-picker-modal > .gv-model-col { min-height: 200px; }
-:root[data-notices] .gv-model-picker-modal > .gv-model-col:has(> .gv-banner-warn) { min-height: 320px; }
 
 /* On a narrow page the notices lie over nothing: over the message box the chat makes room for them, else what ends at the lower edge */
 

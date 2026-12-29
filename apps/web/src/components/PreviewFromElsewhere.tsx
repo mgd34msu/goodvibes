@@ -2,15 +2,16 @@
 import { useEffect, useRef, useState } from 'react';
 import { isRefused, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { isPasskeyMissing } from '../lib/asking-in-turn.ts';
-import { isLoopbackHostName } from '../lib/desktop-bridge.ts';
+import { isLoopbackHostName, reachableHost } from '../lib/desktop-bridge.ts';
 import { CloudflareAsksError, closedAt, letIn, nameOf, PreviewNotReachedError, type OpenedPreview } from '../lib/preview-from-elsewhere.ts';
 import type { FrameSays, PlacedPreview } from '../lib/preview-places.ts';
-import type { ResolvedPreviewUrl } from '../lib/preview-tunnel-client.ts';
+import { resolveDaemonBaseUrlForPreviewTunnel, type ResolvedPreviewUrl } from '../lib/preview-tunnel-client.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
 import type { WayIn } from '../lib/work-deeplink.ts';
 import { FramedPreview } from './PreviewPage.tsx';
+import { pathOfPageAlone, PreviewPageAlone } from './PreviewPageAlone.tsx';
 import { WebLink } from './WebLink.tsx';
 
 const TRY_AGAIN_MS = 3_000;
@@ -55,6 +56,7 @@ export function PreviewFromElsewhere({ client, mode, at, url, title, viewportMod
   const [newName, setNewName] = useState<string>();
   const noteName = (opened: OpenedPreview): void => { if (opened.atCloudflare === 'new') setNewName(nameOf(opened)); };
   const [isBusy, setBusy] = useState(false);
+  const [presses, setPresses] = useState(0);
   const frame = useRef<HTMLIFrameElement>(null);
   const work = useRef<AbortController>(undefined);
   const letInAt = useRef(-Infinity);
@@ -69,6 +71,7 @@ export function PreviewFromElsewhere({ client, mode, at, url, title, viewportMod
     work.current?.abort();
     const { signal } = work.current = new AbortController();
     setBusy(isPressed);
+    if (isPressed) setPresses((before) => before + 1);
     const failed = !isNewConnection && trouble?.why instanceof PreviewNotReachedError ? trouble.why : undefined;
     const from = isPressed ? client : unwrapStepUpRawClient(client);
     const { signal: end } = shows.current!;
@@ -141,6 +144,19 @@ export function PreviewFromElsewhere({ client, mode, at, url, title, viewportMod
     return () => removeEventListener('message', hear);
   }, [page]);
 
+  const instead = trouble && !(page && trouble.isPageKept) ? insteadOf(trouble.why, client, mode, at, url) : undefined;
+  const portHere = instead?.kind === 'port here' ? instead.address : undefined;
+  const [answersHere, setAnswersHere] = useState<string>();
+  useEffect(() => {
+    if (portHere === undefined || answersHere === portHere) return;
+    const end = new AbortController();
+    fetch(portHere, { mode: 'no-cors', credentials: 'omit', cache: 'no-store', signal: end.signal }).then(() => setAnswersHere(portHere), () => {});
+    return () => end.abort();
+  }, [portHere, trouble]);
+  const isPortHere = portHere !== undefined && answersHere === portHere;
+  const shownInstead = isPortHere ? portHere : instead?.kind === 'page alone' && instead.base !== null ? instead.base + pathOfPageAlone(url) : undefined;
+  useEffect(() => { if (shownInstead !== undefined) onShown(shownInstead); }, [shownInstead]);
+
   return (
     <>
       {newName !== undefined && (
@@ -154,8 +170,33 @@ export function PreviewFromElsewhere({ client, mode, at, url, title, viewportMod
       {page && (!trouble || trouble.isPageKept) && (
         <FramedPreview key={`${page.address}-${page.nth}`} ref={frame} url={page.place?.frameAt ?? page.address + page.path} title={title} viewportMode={viewportMode} />
       )}
+      {isPortHere && (
+        <>
+          <div className="gv-card gv-muted" role="status">Until then this is what answers at {new URL(portHere).host} on this device.</div>
+          <FramedPreview key={presses} url={portHere} title={title} viewportMode={viewportMode} />
+        </>
+      )}
+      {instead?.kind === 'page alone' && <PreviewPageAlone key={presses} client={client} base={instead.base} url={url} title={title} viewportMode={viewportMode} />}
     </>
   );
+}
+
+type Instead = { readonly kind: 'port here'; readonly address: string } | { readonly kind: 'page alone'; readonly base: string | null };
+
+/**
+ * What can be shown as long as the preview has no address that this browser gets to. Through a tunnel the port of the dev
+ * server may lead there too. Otherwise the service gives out its page alone, to a page of GoodVibes over https and over a relay.
+ */
+function insteadOf(why: Trouble['why'], client: GoodVibesClient, mode: ResolvedPreviewUrl['mode'], at: string | undefined, url: string): Instead | undefined {
+  const notReached = why instanceof PreviewNotReachedError ? why.opened : undefined;
+  if (isRefused(why, 'FORBIDDEN') ||notReached?.pipe !== undefined || !url.startsWith('http:')) return undefined;
+  if (at === undefined) {
+    const base = resolveDaemonBaseUrlForPreviewTunnel(client);
+    return mode === 'placed' && base === null ? { kind: 'page alone', base } : undefined;
+  }
+  if (isLoopbackHostName(new URL(at).hostname)) return notReached && { kind: 'port here', address: reachableHost(url) };
+  const hasNoAddress = notReached !== undefined || why === 'passkey' || why === 'no-cookies' ||isRefused(why, 'NEEDS_HTTPS') || isRefused(why, 'NO_NAME_AT_CLOUDFLARE');
+  return at.startsWith('https:') && hasNoAddress ? { kind: 'page alone', base: resolveDaemonBaseUrlForPreviewTunnel(client) } : undefined;
 }
 
 function PreviewTrouble({ why, address, isOff, onTryAgain, onOpenWayIn }: {

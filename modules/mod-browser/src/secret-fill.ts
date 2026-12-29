@@ -1,5 +1,5 @@
 /** What keeps the card data that is filled into a page from the agent. Without one given by the service, the module has its own. */
-export { CardMaterialRedactor as DefaultCardFieldGuard, type CardFieldGuard } from '@goodvibes/redaction';
+export { CardMaterialRedactor as DefaultCardFieldGuard, type CardDataHider, type CardFieldGuard } from '@goodvibes/redaction';
 
 export interface SecretFillTarget {
   readonly fieldName: string;

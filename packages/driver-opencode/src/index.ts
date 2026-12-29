@@ -233,6 +233,8 @@ interface OpenCodeTurnState {
   lastReplyId?: string;
   /** What the user wrote in OpenCode and nothing has followed yet. */
   unanswered?: string | undefined;
+  /** OpenCode has finished the reply, and only the answer to the request is on its way: `next` once the user has written again. */
+  finished?: 'waits' | 'next' | undefined;
   usage?: DriverTurnUsage;
   error?: string;
   aborted: boolean;
@@ -728,6 +730,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       server,
       sessionId: () => remoteSessionId,
       isShown: (id) => userMessageIds.has(id),
+      hasShown: () => userMessageIds.size > 0,
       isAtWork: (signal) => isReplyAtWork(signal),
       stopReply: () => { void stopReply(); },
       notePart,
@@ -748,6 +751,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
     for (const id of idsOfTurns(rewindPoints)) userMessageIds.add(id);
     /** OpenCode's messages this server has told of, and whether those are all of GoodVibes' own since `known`. */
     const shownReplies = new Set<string>();
+    /** OpenCode's id of the last message a turn has told of. */
+    let newestId: string | undefined;
     let knowsReplies = !reopened;
     /** How far GoodVibes has the conversation; what came after that it has only in part. */
     let known: KnownPosition | undefined = reopened ? sessionOpts.resumeKnown : { at: 0 };
@@ -772,7 +777,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
     /** Takes a part of a message of the user's side. Not each of them is from GoodVibes: the user can write in OpenCode as well. */
     const noteUserPart = (messageId: string, part: Readonly<Record<string, unknown>>): void => {
       if (!turnState) return;
-      if (typedMessages.isAbout(messageId)) typedMessages.addPart(part);
+      typedMessages.addPart(messageId, part);
       if (isHelperReport(part)) turnState.writtenIds.add(messageId);
       if (!turnState.awaitsMark || !isMarked(part, sessionOpts.sessionId)) return;
       turnState.userMessageId = messageId;
@@ -794,8 +799,10 @@ export class OpenCodeAgentDriver implements AgentDriver {
     /** The end of a turn. What OpenCode answers only after it is a reply of its own. */
     const endTyped = (callbacks: DriverTurnCallbacks): void => {
       showTyped(callbacks);
+      newestId = turnState?.lastReplyId ?? turnState?.userMessageId ?? newestId;
       if (turnState?.unanswered) userMessageIds.delete(turnState.unanswered);
-      typedMessages.forget();
+      // The stream was closed before the rest of them came: they are read with what comes after the turn.
+      for (const id of typedMessages.forget()) if (id !== turnState?.userMessageId) userMessageIds.delete(id);
     };
     /** One model request's numbers, counted once however often the part arrives. */
     const addStep = (partId: string, part: Record<string, unknown>, callbacks: DriverTurnCallbacks): void => {
@@ -949,8 +956,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       const showMissed = (messages: readonly OpenCodeMessage[]): void => {
         state.gap = { begun: new Set(), finished: state.gap?.finished ?? new Set() };
         // It broke off in the middle of one the user wrote.
-        const halfTold = messages.find(({ info }) => typedMessages.isAbout(firstString(info['id'])));
-        for (const part of halfTold?.parts ?? []) typedMessages.addPart(part);
+        for (const { info, parts } of messages) for (const part of parts) typedMessages.addPart(String(info['id']), part);
         for (const { info, parts } of messages) {
           const sessionID = filterSessionId;
           const isWritten = asRec(info['time'])?.['completed'] !== undefined;
@@ -1025,12 +1031,21 @@ export class OpenCodeAgentDriver implements AgentDriver {
           }
         }
         const isOurs = !filterSessionId || evSession === filterSessionId;
-        if (isOurs && evType !== MISSED_MESSAGES && !typedMessages.isAbout(firstString(infoRec?.['id'], partRec?.['messageID']))) showTyped(callbacks);
+        const isOfUser = userMessageIds.has(firstString(infoRec?.['id'], partRec?.['messageID'], propsRec?.['messageID']) ?? '');
+        if (isOurs && turnState?.finished && evType?.startsWith('message.')) {
+          // What the user writes now is no longer answered in this turn. It is read after it, with the whole answer.
+          if (infoRec?.['role'] === 'user' && !isOfUser) turnState.finished = 'next';
+          if (turnState.finished === 'next') return;
+          if (!isOfUser) turnState.finished = undefined;
+        }
+        // While a turn begins, two streams tell of what the user writes. The second one says nothing of whether the newest message is complete.
+        if (isOurs && evType !== MISSED_MESSAGES && !isOfUser) showTyped(callbacks);
         // Only `session.idle` signals session-level turn quiescence (never `message.completed`,
         // which fires mid-turn between assistant tool-call steps). On the background `/event`
         // bus (`stopOnTerminal === false`), keep listening until the POST completes so a stale
         // initial `session.idle` can never close the permission responder before the turn finishes.
         if (evType === 'session.idle') {
+          if (turnState?.awaitsMark === false && !turnState.steered) turnState.finished ??= 'waits';
           turnState?.onIdle?.();
           if (stopOnTerminal) over.abort();
           return;
@@ -1061,8 +1076,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
           if (id && !userMessageIds.has(id)) {
             userMessageIds.add(id);
             if (turnState) typedMessages.begin(id);
-            // One that is there already comes again when it has a summary of what was changed after it.
-            if (turnState && turnState.userMessageId === undefined && !infoRec['summary']) turnState.userMessageId = id;
+            // What comes before the message was sent is the user's in OpenCode. One that is there already comes again
+            // when it has a summary of what was changed after it.
+            if (turnState?.promptedWith && turnState.userMessageId === undefined && !infoRec['summary']) turnState.userMessageId = id;
           }
           return;
         }
@@ -1107,8 +1123,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
         }
         const deltaOf = evType === 'message.part.delta' ? firstNonEmptyString(propsRec?.['partID']) : undefined;
         if (deltaOf) {
-          // The beginning was missed: what is said now goes behind it, when it comes whole.
-          if (state.gap && !state.gap.begun.has(deltaOf)) return;
+          // The beginning was missed: what is said now goes behind it, when it comes whole. It can have done so already.
+          if (state.gap && (!state.gap.begun.has(deltaOf) || state.gap.finished.has(deltaOf))) return;
           seenPartLen.set(deltaOf, (seenPartLen.get(deltaOf) ?? 0) + (firstString(propsRec?.['delta']) ?? '').length);
         }
         if (evType === 'message.part.delta' && turnState?.partTypes.get(deltaOf ?? '') === 'reasoning') {
@@ -1506,6 +1522,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let handoffPrefix = reopened ? '' : formatHandoffPrefix(sessionOpts);
     let startedAnew = !reopened && sessionOpts.resumeSessionId !== undefined;
     let turnInFlight = false;
+    let hasHadTurn = false;
     /** OpenCode 1: true once the running turn's message is on its way, false if the turn ended before. */
     let messageSent = Promise.withResolvers<boolean>();
     let activeTurnInterruptFn: (() => void) | null = null;
@@ -1748,8 +1765,13 @@ export class OpenCodeAgentDriver implements AgentDriver {
       commands: () => commands,
       resumeState: () => ({ sessionId: remoteSessionId, turns: rewindPoints, known, openCalls: left.openCalls() }),
       readAdded: async (signal) => {
-        // A server the user runs tells of it itself.
-        if (inGiven || !known || closed || turnInFlight || ownReplies.hasReply || childExitAbort.signal.aborted) return undefined;
+        if (closed || turnInFlight || ownReplies.hasReply || childExitAbort.signal.aborted) return undefined;
+        if (inGiven && hasHadTurn) {
+          // It tells of it itself, as long as somebody listens.
+          await doneOrAborted(ownReplies.follow(), signal);
+          return undefined;
+        }
+        if (!known) return undefined;
         return readAddedV1({
           server,
           conversationId: remoteSessionId,
@@ -1795,6 +1817,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           throw new Error(`OpenCode session reached maxTurns limit (${sessionOpts.maxTurns})`);
         }
         turnInFlight = true;
+        hasHadTurn = true;
         messageSent = Promise.withResolvers<boolean>();
         if (pendingStop) {
           await pendingStop;
@@ -1805,7 +1828,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
             return { content: '', cancelled: true };
           }
         }
-        ownReplies.close();
+        /** Nobody listened when the turn began: what the user has written since this message is read once its stream is open. */
+        const unheardSince = inGiven && !ownReplies.isListening ? newestId : undefined;
+        ownReplies.giveWay();
         const state: OpenCodeTurnState = {
           steered: false,
           writtenIds: new Set(),
@@ -1916,6 +1941,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
           isBehind = from === undefined;
           if (state.onIdle && await isReplyAtWork(withAnswerLimit(eventStreamAbort.signal)) === false) state.onIdle();
         };
+        const showUnheard = async (show: (event: OpenCodeEvent) => void, since: string): Promise<void> => {
+          const read = await readFrom(since, eventStreamAbort.signal).catch(() => []);
+          const messages = read.filter(({ info }) => !userMessageIds.has(String(info['id'])) && !shownReplies.has(String(info['id'])));
+          if (messages.length > 0) show({ type: MISSED_MESSAGES, data: { sessionID: remoteSessionId, messages } });
+        };
         /** Listens as long as the turn lasts: what OpenCode asks the user comes only this way. */
         const startEventBus = async (): Promise<void> => {
           try {
@@ -1963,8 +1993,10 @@ export class OpenCodeAgentDriver implements AgentDriver {
                     eventBusStreamState,
                     false,
                     (show) => {
+                      ownReplies.handOver(({ type, data }) => { show({ type, data: { sessionID: remoteSessionId, ...data } }); });
                       void showOpenRequests(show);
-                      return isBehind ? catchUp(show) : undefined;
+                      if (isBehind) return catchUp(show);
+                      return unheardSince === undefined ? undefined : showUnheard(show, unheardSince);
                     },
                   ));
                   // It ended while the message is still being answered: open it again.
@@ -2007,6 +2039,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
         };
         /** Ends the reply with its last message; `messages` are the last ones, or those that were not told of in full. */
         const endWith = async (answer: Record<string, unknown>, messages?: readonly OpenCodeMessage[]): Promise<DriverTurnResult> => {
+          state.finished = undefined;
+          const { untold } = ownReplies;
+          if (untold.length > 0) {
+            const event = { type: MISSED_MESSAGES, data: { messages: untold } };
+            addStreamed(await readOneEvent(event, callbacks, turnDoneAbort.signal, eventBusStreamState));
+          }
           const infoRec = asRecord(answer['info']);
           const rawParts = Array.isArray(answer['parts']) ? answer['parts'] : [];
           if (state.userMessageId === undefined && !state.steered && typeof infoRec?.['parentID'] === 'string') {
@@ -2279,6 +2317,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           eventStreamAbort.abort();
           combinedSignal.removeEventListener('abort', onOuterAbort);
           await eventBusPromise.catch(() => {});
+          ownReplies.close();
           if (pendingStop) {
             await pendingStop;
           }
@@ -2306,6 +2345,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         const running = turnState;
         if (messageSent !== sent || !running?.promptedWith) throw new SteerNotPossibleError(idle);
         running.steered = true;
+        running.finished = undefined;
         await steerOpenCodeSessionHttp(server, {
           sessionId: sessionOpts.sessionId, encodedRemoteSessionId, prompt, attachments, turn: running.promptedWith,
         });
@@ -2341,7 +2381,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         if (!first || index === 0) return false;
         const written = new Set(rewindPoints.slice(index).flatMap(({ writtenIds }) => writtenIds ?? []));
         const isKnown = ({ info, parts }: OpenCodeMessage): boolean => written.has(String(info['id']))
-          || parts.some((part) => isMarked(part, sessionOpts.sessionId) || isOfCompaction(part));
+          || parts.some((part) => isMarked(part, sessionOpts.sessionId) || isOfCompaction(part) || isHelperReport(part));
         try {
           const earlier = await takeBack(server, { remoteSessionId, messageId: first.nativeId, permission: rules(), isKnown });
           if (!earlier) return false;

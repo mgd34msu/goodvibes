@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { lastChars, NAMED_FILE, type AttachmentRecord } from '@goodvibes/contracts';
 import { isArchive, officeKindOf } from '@goodvibes/documents';
 import { mediaTypeOf } from '@goodvibes/documents/picture-types';
+import { OutsideWorkspaceError } from '@goodvibes/sandbox';
 import { inspectWorkspacePath } from './behind-links.ts';
 import { beginningOfFile } from './large-files.ts';
 
@@ -40,7 +41,7 @@ export function findNamedFile(folder: string, name: string): NamedFile | string 
     if (found.reason === 'symlink') return found.error.replace(`"${name}" `, '').replace(/\.$/, '');
     return found.reason === 'directory' ? 'a folder' : 'not a regular file';
   } catch (err) {
-    return err instanceof Error && err.message.includes('escapes ') ? 'outside of the project' : whyUnreadable(err);
+    return err instanceof OutsideWorkspaceError ? 'outside of the project' : whyUnreadable(err);
   }
 }
 

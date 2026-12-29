@@ -10,6 +10,7 @@ import {
   SignInFlows,
   signInReturnOf,
   type SignInReturn,
+  type SignInSource,
   type SignInStage,
 } from '@goodvibes/driver-core';
 import { CloudAddressError, ensurePrivateSafeTmpCwd, isCloudMetadataHost } from '@goodvibes/sandbox';
@@ -436,6 +437,15 @@ async function signInOnPage(daemon: DaemonContext, id: string, isRemote: boolean
 export function registerMcpSignInRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
   const flows = new SignInFlows(daemon.mcpServersChanged);
   daemon.daemonShutdownAbort.signal.addEventListener('abort', () => { void flows.dispose(); }, { once: true });
+  const source: SignInSource = {
+    get: (flowId) => {
+      // Nobody has to sign in on a page that is turned down afterwards. Timers stood still while the computer slept.
+      endExpiredMcpSignIns(daemon.pendingMcpOAuthFlows);
+      return flows.get(flowId);
+    },
+    answer: (flowId, answer) => flows.answer(flowId, answer),
+    cancel: (flowId) => flows.cancel(flowId),
+  };
 
   ctx.registerRpc({
     method: 'mcp.oauthStart',
@@ -487,7 +497,7 @@ export function registerMcpSignInRpcs(ctx: ModuleContext, daemon: DaemonContext)
       server: id,
       method: 'mcp-server',
       device: askingDevice(),
-      source: flows,
+      source,
       begin: async () => flows.start('mcp-server', `Asking ${id}…`, (stage) => signInOnPage(daemon, id, remote === true, stage)),
     }),
   });

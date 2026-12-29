@@ -19,6 +19,7 @@ import { findChats, foundTexts, type ChatSearch, type FoundTexts } from './chat-
 import { CLAUDE_COST_MIGRATIONS, CLAUDE_COST_MIGRATIONS_NAMESPACE } from './claude-cost-migration.ts';
 import { detectFilesystemTypeForPath, isWalUnsafeFilesystem } from './home-lock.ts';
 import { keepStatements } from './kept-statements.ts';
+import { lockAtBegin } from './lock-at-begin.ts';
 import {
   CORE_MIGRATIONS,
   runSchemaMigrations,
@@ -366,7 +367,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       this.filesystemType = null;
     }
 
-    this.db = keepStatements(keepTextsWhole(new Database(dbPath)));
+    this.db = lockAtBegin(keepStatements(keepTextsWhole(new Database(dbPath))));
     this.transcript = new TranscriptProjection(this.db);
     this.db.exec('PRAGMA busy_timeout = 5000;');
     if (!dbAlreadyExists) {

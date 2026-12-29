@@ -2,10 +2,26 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { GoodVibesClient } from '@goodvibes/client-runtime';
+import { GoodVibesClient, type ClientRuntimeState } from '@goodvibes/client-runtime';
 import { partTexts, partThinking, type AgentRunRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import { startDaemon } from './server.ts';
+
+/** Waits until a client has come so far. */
+const comesTo = (one: GoodVibesClient, isIt: (state: ClientRuntimeState) => boolean): Promise<void> => new Promise((resolve) => {
+  if (isIt(one.getState())) return resolve();
+  const stop = one.subscribeState((state) => {
+    if (!isIt(state)) return;
+    stop();
+    resolve();
+  });
+});
+
+/** Connects a client. It is told of what happens after its first state, and that comes a moment after the connection. */
+async function watchFromNow(one: GoodVibesClient): Promise<void> {
+  await one.connect();
+  await comesTo(one, (state) => state.isLoaded === true);
+}
 
 describe('A session opened again', () => {
   test('has each reply in the order it happened, the agents it started, and the notes shown, as the app that watched it has them, on a paired phone too', async () => {
@@ -62,14 +78,14 @@ describe('A session opened again', () => {
     const again = new GoodVibesClient({ wsUrl: daemon.wsUrl, token: daemon.token, reconnect: false });
     try {
       client = new GoodVibesClient({ wsUrl: daemon.wsUrl, token: daemon.token, reconnect: false });
-      await client.connect();
+      await watchFromNow(client);
       project = (await client.call<{ id: string }>('project.upsert', { name: 'demo', path: dataDir })).id;
       main = (await client.call<SessionRecord>('session.create', { projectId: project, title: 'Look' })).id;
       await client.call('modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true });
       const { code } = await client.call<{ code: string }>('remote.createPairingCode', { scopes: ['session:read', 'session:write'] });
       const { bearerToken } = await client.call<{ bearerToken: string }>('remote.redeemPairingCode', { code, deviceName: 'Phone', principalId: 'owner' });
       phone = new GoodVibesClient({ wsUrl: daemon.wsUrl, token: bearerToken, reconnect: false });
-      await phone.connect();
+      await watchFromNow(phone);
       const done = turnEnds((id) => id === main);
       await client.call('turn.send', { sessionId: main, content: 'Look around' });
       await done;
@@ -109,6 +125,8 @@ describe('A session opened again', () => {
         expect(thinking).toEqual([expect.stringMatching(/^First .+\.$/), 'Now ask for help.']);
         expect(texts).toEqual([expect.stringMatching(/^I will look in .+\.$/), 'All fine.']);
       };
+      // The note is the last that it is told
+      await comesTo(phone, (state) => state.notesBySession?.[main] !== undefined);
       const onPhone = phone.getState();
       const watched = onPhone.messagesBySession[main]!.findLast((m) => m.role === 'assistant')!;
       isWhole(watched, onPhone.thinkingByMessage[watched.id]);

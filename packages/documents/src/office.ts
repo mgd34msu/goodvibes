@@ -19,7 +19,12 @@ export interface DocxNote {
   readonly text: string;
 }
 
-export interface ParsedDocxDocument {
+interface ParsedDocument {
+  /** Some of it isn't what it was when the file was saved, so words, numbers or rows can be missing or wrong. */
+  readonly isDamaged?: boolean | undefined;
+}
+
+export interface ParsedDocxDocument extends ParsedDocument {
   readonly kind: 'docx';
   readonly blocks: readonly DocxBlock[];
   readonly notes: readonly DocxNote[];
@@ -38,7 +43,7 @@ export interface PptxSlide {
   readonly background?: readonly string[] | undefined;
 }
 
-export interface ParsedPptxDocument {
+export interface ParsedPptxDocument extends ParsedDocument {
   readonly kind: 'pptx';
   readonly slides: readonly PptxSlide[];
 }
@@ -177,8 +182,9 @@ export function noteText({ kind, id, author, text }: DocxNote): string {
 }
 
 export async function parseDocxDocument(bytes: Uint8Array, options: ArchiveOptions = {}): Promise<ParsedDocxDocument> {
-  const file = await WordFile.open(await Archive.open(partsOf(bytes), options));
-  return { kind: 'docx', blocks: await file.allBlocks(), notes: await file.allNotes() };
+  const archive = await Archive.open(partsOf(bytes), options);
+  const file = await WordFile.open(archive);
+  return { kind: 'docx', blocks: await file.allBlocks(), notes: await file.allNotes(), isDamaged: archive.isDamaged };
 }
 
 // --- Excel -----------------------------------------------------------------------------------------
@@ -237,6 +243,12 @@ function withoutAids(xml: string): string {
   return shown + xml.slice(from);
 }
 
+/** So Excel writes what XML has no sign for, such as the end of a line on Windows. */
+function withItsSigns(written: string): string {
+  const text = written.includes('_x') ? written.replace(/_x([\da-f]{4})_/gi, (_whole, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))).replace(/\r\n?/g, '\n') : written;
+  return text.includes('\0') ? text.replaceAll('\0', '') : text;
+}
+
 /** The text of a cell. */
 function cellText(xml: string): string {
   let shown = xml.includes('<rPh') ? withoutAids(xml) : xml;
@@ -249,9 +261,7 @@ function cellText(xml: string): string {
     const end = shown.indexOf('<', open);
     if (open > 0 && end > 0 && shown.charCodeAt(open - 1) !== SLASH) text += decodeXmlEntities(shown.slice(open + 1, end));
   }
-  // So Excel writes what XML has no sign for, such as the end of a line on Windows.
-  if (text.includes('_x')) text = text.replace(/_x([\da-f]{4})_/gi, (_whole, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))).replace(/\r\n?/g, '\n');
-  return text.includes('\0') ? text.replaceAll('\0', '') : text;
+  return withItsSigns(text);
 }
 
 /** A short value from the attributes of a tag. There are millions of them in a large sheet, which patterns are too slow for. */
@@ -508,7 +518,7 @@ export class Workbook {
     if (raw === '') return inner.includes('<![') ? this.cell(attributes, withoutRawTexts(inner)) : '';
     if (type === 's') return this.shared[Number.parseInt(raw, 10)] ?? `[the text ${raw} of this cell is missing in the file]`;
     if (type === 'b') return raw === '1' ? 'TRUE' : 'FALSE';
-    if (type !== '' && type !== 'n') return raw;
+    if (type !== '' && type !== 'n') return withItsSigns(raw);
     return shownNumber(raw, this.styles[Number(shortAttribute(attributes, 's') || '0')], this.startsIn1904);
   }
 }
@@ -574,7 +584,7 @@ export interface ShownSheet {
 }
 
 /** An Excel file to look at. Its rows can still be coming. */
-export interface ParsedXlsxDocument {
+export interface ParsedXlsxDocument extends ParsedDocument {
   readonly kind: 'xlsx';
   readonly sheets: readonly ShownSheet[];
   readonly hasMissingResults: boolean;
@@ -591,7 +601,7 @@ export async function* readXlsx(bytes: Uint8Array, options: ArchiveOptions = {})
   const workbook = await Workbook.open(archive);
   const sheets = workbook.names().map((name) => ({ name, rows: new SheetRows(keeps), beside: [] as readonly string[] }));
   const soFar = (more: Pick<ParsedXlsxDocument, 'reading' | 'problem'>): ParsedXlsxDocument =>
-    ({ kind: 'xlsx', sheets, hasMissingResults: workbook.hasMissingResults, ...more });
+    ({ kind: 'xlsx', sheets, hasMissingResults: workbook.hasMissingResults, isDamaged: archive.isDamaged, ...more });
   try {
     for (const [reading, sheet] of sheets.entries()) {
       for await (const some of workbook.rows(reading)) {
@@ -698,5 +708,5 @@ export async function* pptxSlides(archive: Archive): AsyncGenerator<PptxSlide> {
 
 export async function parsePptxDocument(bytes: Uint8Array, options: ArchiveOptions = {}): Promise<ParsedPptxDocument> {
   const archive = await Archive.open(partsOf(bytes), options);
-  return { kind: 'pptx', slides: await allOf(pptxSlides(archive), archive) };
+  return { kind: 'pptx', slides: await allOf(pptxSlides(archive), archive), isDamaged: archive.isDamaged };
 }

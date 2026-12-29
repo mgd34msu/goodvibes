@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { join, parse, resolve } from 'node:path';
 import { dlopen, FFIType } from 'bun:ffi';
 import { firstChars } from '@goodvibes/contracts';
-import { removeUnfinishedFiles, unfinishedName } from '@goodvibes/sandbox';
+import { isDiskFull, removeUnfinishedFiles, unfinishedName, whyDiskFull } from '@goodvibes/sandbox';
 
 /** What the desktop has apps for. A program is not among them: it would run. */
 export const FOR_THE_DESKTOP = /\.(?:pdf|docx?|xlsx?|pptx?|od[tsp]|rtf|epub|png|jpe?g|gif|webp|bmp|avif|hei[cf]|tiff?|mp3|m4a|aac|flac|wav|og[agv]|opus|mp4|m4v|mov|mkv|webm|avi|mpe?g)$/i;
@@ -53,21 +53,41 @@ async function writeAll(file: FileHandle, bytes: Uint8Array): Promise<void> {
   for (let written = 0; written < bytes.length;) written += (await file.write(bytes, written)).bytesWritten;
 }
 
+/** Says plainly that the disk is full. What there was of the file has to be gone by then: its room is free again. */
+async function sayingWhy<T>(folder: string, sizeBytes: number | undefined, job: () => Promise<T>): Promise<T> {
+  try {
+    return await job();
+  } catch (err) {
+    throw isDiskFull(err) ? new Error(`The file could not be saved, as ${whyDiskFull(err, folder, sizeBytes)}.`) : err;
+  }
+}
+
 /** Save a file under a name that is still free, and return its path. */
 export async function saveToDownloads(name: string, bytes: Uint8Array): Promise<string> {
   const folder = downloadsFolder();
+  return sayingWhy(folder, bytes.length, () => saveIn(folder, name, bytes));
+}
+
+async function saveIn(folder: string, name: string, bytes: Uint8Array): Promise<string> {
   await mkdir(folder, { recursive: true });
   for (let number = 0; ; number += 1) {
     const path = join(folder, fileName(name, number));
+    let file: FileHandle;
     try {
-      await writeFile(path, bytes, { flag: 'wx' });
+      file = await open(path, 'wx');
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue;
       throw err;
     }
     try {
+      try {
+        await writeAll(file, bytes);
+      } finally {
+        await file.close();
+      }
       markAsFromOutside(path);
     } catch (err) {
+      // On a full disk there is only a part of it
       await rm(path, { force: true });
       throw err;
     }
@@ -85,8 +105,21 @@ export interface ComingFile {
 }
 
 /** Only this user can read it. */
-export async function beginDownload(name: string, { isFromOutside = false }: { readonly isFromOutside?: boolean } = {}): Promise<ComingFile> {
+export async function beginDownload(name: string, sizeBytes: number, { isFromOutside = false }: { readonly isFromOutside?: boolean } = {}): Promise<ComingFile> {
   const folder = downloadsFolder();
+  const { write, finish, drop } = await sayingWhy(folder, sizeBytes, () => beginIn(folder, name, isFromOutside));
+  const orDrop = <T>(job: () => Promise<T>): Promise<T> => sayingWhy(folder, sizeBytes, async () => {
+    try {
+      return await job();
+    } catch (err) {
+      await drop();
+      throw err;
+    }
+  });
+  return { write: (bytes) => orDrop(() => write(bytes)), finish: () => orDrop(finish), drop };
+}
+
+async function beginIn(folder: string, name: string, isFromOutside: boolean): Promise<ComingFile> {
   await mkdir(folder, { recursive: true });
   // What an app that was ended by force has left
   removeUnfinishedFiles(folder, 'project');
@@ -113,7 +146,12 @@ export async function beginDownload(name: string, { isFromOutside = false }: { r
           if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue;
           throw err;
         }
-        renameSync(arriving, path);
+        try {
+          renameSync(arriving, path);
+        } catch (err) {
+          await rm(path, { force: true });
+          throw err;
+        }
         process.off('exit', removeAtExit);
         return path;
       }
@@ -135,20 +173,22 @@ export async function placeToOpen(
   const folder = join(dataDir, 'opened-files', file.id.replace(/\W/g, '_'));
   const path = join(folder, fileName(file.filename));
   if (existsSync(path)) return path;
-  await mkdir(folder, { recursive: true, mode: 0o700 });
-  // Under another name until it is whole
-  const arriving = join(folder, unfinishedName(fileName(file.filename)));
-  try {
-    const coming = await open(arriving, 'wx', 0o600);
+  return sayingWhy(dataDir, undefined, async () => {
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    // Under another name until it is whole
+    const arriving = join(folder, unfinishedName(fileName(file.filename)));
     try {
-      await fill((bytes) => writeAll(coming, bytes));
+      const coming = await open(arriving, 'wx', 0o600);
+      try {
+        await fill((bytes) => writeAll(coming, bytes));
+      } finally {
+        await coming.close();
+      }
+      markAsFromOutside(arriving);
+      if (!existsSync(path)) renameSync(arriving, path);
     } finally {
-      await coming.close();
+      await rm(arriving, { force: true });
     }
-    markAsFromOutside(arriving);
-    if (!existsSync(path)) renameSync(arriving, path);
-  } finally {
-    await rm(arriving, { force: true });
-  }
-  return path;
+    return path;
+  });
 }

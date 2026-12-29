@@ -105,7 +105,7 @@ export function openMessageFile(tui: TuiSessionState, actions: Actions, file: Me
 
 export function saveMessageFile(tui: TuiSessionState, actions: Actions, file: MessageFile): void {
   void once(tui, actions, file, async () => {
-    const coming = await beginDownload(file.name, { isFromOutside: true });
+    const coming = await beginDownload(file.name, file.sizeBytes, { isFromOutside: true });
     try {
       for await (const piece of pieces(tui, actions, file)) await coming.write(piece);
       const path = await coming.finish();

@@ -48,6 +48,8 @@ export interface LeftOut {
 export interface MissingOfPage extends LeftOut {
   /** The sites of frames that are still loading or did not answer; empty for one whose site isn't known yet. */
   readonly frames: readonly string[];
+  /** Only the beginning of the page has arrived. */
+  readonly isArriving: boolean;
 }
 
 export interface RawDomControl {
@@ -81,8 +83,10 @@ export interface CollectedPage {
   readonly controlCount?: number;
   /** The sites of frames that nothing has arrived for yet. */
   readonly waitingFrames?: readonly string[];
-  /** More of it is still to come. */
+  /** More of it is still to come, also if only a picture. */
   readonly loading?: boolean;
+  /** Text and controls are still to come. */
+  readonly arriving?: boolean;
 }
 
 export function leftOutOf(page: CollectedPage): LeftOut {
@@ -758,6 +762,7 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
     controlCount,
     waitingFrames,
     loading: document.readyState !== 'complete',
+    arriving: document.readyState === 'loading',
   });
 })()`;
 

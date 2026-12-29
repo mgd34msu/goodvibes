@@ -808,6 +808,8 @@ export function App() {
     }
   }, [approvals]);
 
+  /** How often a chat was left that isn't there. */
+  const [timesLeft, setTimesLeft] = useState(0);
   useEffect(() => {
     const pendingCreated = recentlyCreatedSessionRef.current;
     if (
@@ -841,8 +843,10 @@ export function App() {
       || hasCursor;
     if (isAuthoritativeSnapshot) {
       setActiveSessionId(sessions[0]?.id);
+      // With a link that leads back to it at the same moment nothing else has changed
+      setTimesLeft((times) => times + 1);
     }
-  }, [activeSessionId, connection, hasCursor, deletedAtCursorBySession, drivers.length, projects.length, sessions]);
+  }, [activeSessionId, connection, hasCursor, deletedAtCursorBySession, drivers.length, projects.length, sessions, timesLeft]);
 
   // GoodVibes may have been updated while the connection was gone. Then the new page is loaded, by itself or with the button in the top bar.
   useEffect(() => {

@@ -340,6 +340,7 @@ describe('Cross-OS loopback peer-owner verifier', () => {
     }
 
     let clientSocket: Socket | undefined;
+    let peer: Socket | undefined;
     try {
       const serverConnPromise = new Promise<Socket>((resolve) => {
         server.once('connection', resolve);
@@ -351,19 +352,28 @@ describe('Cross-OS loopback peer-owner verifier', () => {
         clientSocket!.once('error', reject);
       });
 
-      const peer = await serverConnPromise;
+      peer = await serverConnPromise;
       expect(isLoopbackPeerSameOwner(peer.remoteAddress, peer.remotePort, addr.port)).toBe(true);
       // Wrong bound port must fail closed
       expect(isLoopbackPeerSameOwner(peer.remoteAddress, peer.remotePort, addr.port === 65535 ? 65534 : addr.port + 1)).toBe(false);
 
-      // What the system still has to send, which only the system itself can tell. The client can't read before the next turn
+      // What the system still has to send, which only the system itself can tell. It gives the client as much as that has room
+      // for, so something is left for sure only when the client doesn't read and that room is full
+      clientSocket.pause();
       const unsent = unsentTo(peer.remoteAddress!, peer.remotePort!);
       expect(unsent()).toBe(0);
       peer.write(new Uint8Array(32 * 1024 * 1024));
-      expect(unsent()).toBeGreaterThan(0);
+      let left = unsent();
+      while (left === 0) {
+        await new Promise<void>((resolve) => { setImmediate(resolve); });
+        left = unsent();
+      }
+      expect(left).toBeGreaterThan(0);
       peer.destroy();
       expect(unsentTo('127.0.0.1', addr.port === 65535 ? 65534 : addr.port + 1)()).toBeUndefined();
     } finally {
+      // The server ends only when both are gone
+      peer?.destroy();
       clientSocket?.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

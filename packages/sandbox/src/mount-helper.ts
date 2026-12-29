@@ -1156,10 +1156,11 @@ my %through = map { defined $n{$_} ? ($n{$_} => /\Aopen/ ? 0200 : 0) : () } 'ope
 # The C library changes the permissions of something that is open by such a path.
 our $OPEN_BY_PATH = qr{\A/proc/(?:self|thread-self|\d+)/fd/(\d+)\z};
 # Where this process finds the link of a process that a path of the program begins with, such as /proc/self/cwd or /dev/fd/3, and what
-# comes behind it.
+# comes behind it. The numbers of processes are those that the command sees.
 sub process_link {
   my ($who, $link, $rest) = $_[0] =~ m{\A/(?:proc/(self|thread-self|\d+)|dev(?=/fd/))/(cwd|root|fd/\d+)(/.*)?\z}s or return;
-  return (($who // 'self') =~ /self/ ? "/proc/$asker/$link" : "$view/proc/$who/$link", $rest // '');
+  return ("/proc/$asker/$link", $rest // '') if ($who // 'self') =~ /self/;
+  return is_at_home() ? ("$view/proc/$who/$link", $rest // '') : ();
 }
 # A path of the program, without such a link at its beginning, which would lead this process somewhere else, or nowhere. $is_folder: the
 # path is that of a folder, which can also be the link itself.
@@ -1184,6 +1185,8 @@ sub is_elsewhere {
     return !grep { index($path, $_) == 0 } @read_only;
   }
   my ($from, $at, $to_from, $to_at) = @{$paths_in{$number} // return 0};
+  # A file without a name is made in the folder that the path is of, not in the one above it.
+  return 0 if ($through{$number} // 0) && $given->[$at + 1] & 020000000;
   my $path = way_at($given->[$at]) // return 0;
   my $cut = 1 + rindex $path, '/';
   return 0 if $cut == length $path || @pending || index($path, '/proc/') == 0 && $path =~ $OPEN_BY_PATH;
@@ -1973,9 +1976,11 @@ sub entry_in {
   # One that is only in the real folder stands for a folder that another command has just made.
   return ($path, $is_new) if $is_real && -l $here;
   lstat($is_real ? $path : $here);
-  return -f _ || -l _ || !$is_new && -d _ ? ($is_new ? $path : $here, 1) : undef unless $is_real;
-  return (-f _ || ($is_new // 0) != 1 && -d _ && !has_mounts("$f->{seen}/$name")) ? $path : undef;
+  return is_no_folder() || -l _ || !$is_new && -d _ ? ($is_new ? $path : $here, 1) : undef unless $is_real;
+  return (is_no_folder() || ($is_new // 0) != 1 && -d _ && !has_mounts("$f->{seen}/$name")) ? $path : undef;
 }
+# What was looked at last is a file, a pipe or a socket.
+sub is_no_folder { return -f _ || -p _ || -S _ }
 # Whether something is mounted in a folder, or on it: that would come with the folder, but not what closes it.
 sub has_mounts {
   my ($path, $or_on_it) = @_;
@@ -2017,7 +2022,7 @@ sub entry_at {
   @s = lstat $seen;
   @r = lstat "$real/$name";
   return $is_new ? "$real/$name" : undef unless @s || @r;
-  return unless @s && @r && $s[0] == $r[0] && $s[1] == $r[1] && (-f _ || -l _ || ($is_new // 0) != 1 && -d _);
+  return unless @s && @r && $s[0] == $r[0] && $s[1] == $r[1] && (is_no_folder() || -l _ || ($is_new // 0) != 1 && -d _);
   if (-l _) {
     # Not one that stands for a folder that another command has just made.
     my $link = readlink("$real/$name") // return;
@@ -3301,10 +3306,12 @@ const through = new Map(["open", "openat", "chmod", "fchmodat", "fchmodat2", "ut
 // The C library changes the permissions of something that is open by such a path.
 const OPEN_BY_PATH = /^\/proc\/(?:self|thread-self|\d+)\/fd\/(\d+)$/;
 // Where this process finds the link of a process that a path of the program begins with, such as /proc/self/cwd or /dev/fd/3, and what
-// comes behind it.
+// comes behind it. The numbers of processes are those that the command sees.
 const processLink = (path) => {
   const [, who = "self", link, rest = ""] = /^\/(?:proc\/(self|thread-self|\d+)|dev(?=\/fd\/))\/(cwd|root|fd\/\d+)(\/[^]*)?$/.exec(path) ?? [];
-  return link === undefined ? null : { link: (who.endsWith("self") ? "/proc/" + asker : view + "/proc/" + who) + "/" + link, rest };
+  if (link === undefined) return null;
+  if (who.endsWith("self")) return { link: "/proc/" + asker + "/" + link, rest };
+  return isAtHome() ? { link: view + "/proc/" + who + "/" + link, rest } : null;
 };
 // A path of the program, without such a link at its beginning, which would lead this process somewhere else, or nowhere. isFolder: the
 // path is that of a folder, which can also be the link itself.
@@ -3328,6 +3335,8 @@ const isElsewhere = (number, given) => {
   }
   const [from, at, toFrom, toAt] = pathsIn.get(number) ?? [];
   if (at === undefined || pending.size) return false;
+  // A file without a name is made in the folder that the path is of, not in the one above it.
+  if (through.get(number) && Number(given[at + 1] & 0xffffffffn) & 0o20000000) return false;
   const path = wayAt(given[at]) ?? "";
   const cut = path.lastIndexOf("/") + 1;
   if (cut === path.length || OPEN_BY_PATH.test(path)) return false;
@@ -3948,8 +3957,8 @@ const entryIn = ([f, name], isNew) => {
   // One that is only in the real folder stands for a folder that another command has just made.
   if (isReal && lstat(here)?.isLink) return path;
   const s = lstat(isReal ? path : here);
-  if (!isReal) return s?.isFile || s?.isLink || (!isNew && s?.isFolder) ? (isNew ? path : here) : null;
-  return s?.isFile || (isNew !== 1 && s?.isFolder && !hasMounts(f.seen + "/" + name, false)) ? path : null;
+  if (!isReal) return s?.isFile || s?.isSocket || s?.isLink || (!isNew && s?.isFolder) ? (isNew ? path : here) : null;
+  return s?.isFile || s?.isSocket || (isNew !== 1 && s?.isFolder && !hasMounts(f.seen + "/" + name, false)) ? path : null;
 };
 // Whether something is mounted in a folder, or on it: that would come with the folder, but not what closes it.
 const hasMounts = (path, orOnIt) => {
@@ -3987,7 +3996,7 @@ const entryAt = ({ above, name, open }, isNew) => {
   if (!s || !r || !isSame(s, r) || !does("faccessat", -100, seen, 2)) return null;
   const [there, realThere] = [lstat(seen + "/" + name), lstat(real + "/" + name)];
   if (!there && !realThere) return isNew ? real + "/" + name : null;
-  if (!there || !realThere || !isSame(there, realThere) || !(there.isFile || there.isLink || (isNew !== 1 && there.isFolder))) return null;
+  if (!there || !realThere || !isSame(there, realThere) || !(there.isFile || there.isSocket || there.isLink || (isNew !== 1 && there.isFolder))) return null;
   if (there.isLink) {
     // Not one that stands for a folder that another command has just made.
     const link = readlink(real + "/" + name);

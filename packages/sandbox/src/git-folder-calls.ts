@@ -160,8 +160,9 @@ sub name_nameless {
   }
   return if !$has_own || $f && $f->{git};
   my @s = stat $open or return;
-  # It has a name, by which it is found like any other.
-  return put_link(0, path_through($open) // return, $to_folder, $to_at) if $s[3];
+  # By its name it is found like any other. One that was made without a name isn't known by those it has got since.
+  my $path = $s[3] ? path_through($open) : undef;
+  return put_link(0, $path, $to_folder, $to_at) if defined $path;
   # A folder that the command has just made is found by its name in the real one.
   for (1 .. 64) { read_changes() or last }
   my ($target, $is_over_own);
@@ -304,11 +305,9 @@ const nameNameless = (folder, at, toFolder, toAt, flags) => {
   if (found && mayMake(found[0], found[2]) && !isOnlyItsOwn(found[0], found[1])) return does("linkat", -100, open, -100, found[0].real + "/" + found[1], 0x400) ? 0 : error;
   const s = stat(open);
   if (!hasOwn || found?.[0].isGit || !s) return;
-  if (s.links) {
-    // It has a name, by which it is found like any other.
-    const path = pathThrough(open);
-    return path === undefined ? undefined : putLink(0n, path, toFolder, toAt);
-  }
+  // By its name it is found like any other. One that was made without a name isn't known by those it has got since.
+  const path = s.links ? pathThrough(open) : undefined;
+  if (path !== undefined) return putLink(0n, path, toFolder, toAt);
   // A folder that the command has just made is found by its name in the real one.
   for (let i = 0; i < 64 && readChanges(); i += 1);
   const to = found ? null : pathAt(toFolder, toAt);

@@ -132,6 +132,16 @@ function takeShareLink(): ShareLinkToOpen | undefined {
   return keepShareLink(extracted.token);
 }
 
+/** Puts the open page into the address, so that it is there again when it is loaded again, and Back leads to the one before. */
+function pushHash(hash: string): void {
+  if (window.location.hash === hash) return;
+  try {
+    window.history.pushState(null, '', hash);
+  } catch {
+    window.location.hash = hash;
+  }
+}
+
 const CHAT_DELETED = 'The chat was deleted.';
 
 /**
@@ -601,7 +611,6 @@ export function App() {
     }
   }, [activeSessionId]);
 
-  // Sync destination with URL hash using pushState so browser Back/Forward works
   const navigate = useCallback((dest: Destination) => {
     setDestination(dest);
     if (dest === 'work') {
@@ -615,14 +624,7 @@ export function App() {
     }
     // On a phone the side panel covers the page
     if (isMobileViewport(900)) setInspectorOpen(false);
-    const targetHash = `#/${dest}`;
-    if (window.location.hash !== targetHash) {
-      try {
-        window.history.pushState(null, '', targetHash);
-      } catch {
-        window.location.hash = targetHash;
-      }
-    }
+    pushHash(`#/${dest}`);
   }, []);
 
   // A link or the page before led to something that isn't there on this connection
@@ -676,13 +678,7 @@ export function App() {
     setPlacesInitialTab({ tab: 'phone', seq });
     setDestination('places');
     if (isMobileViewport(960)) setSidebarOpen(false);
-    if (window.location.hash !== '#/phone') {
-      try {
-        window.history.pushState(null, '', '#/phone');
-      } catch {
-        window.location.hash = '#/phone';
-      }
-    }
+    pushHash('#/phone');
   }, []);
 
   const openPluginPage = useCallback((panelKey?: string) => {
@@ -690,14 +686,7 @@ export function App() {
     if (clean) setActivePluginPageKey(clean);
     setDestination('plugins');
     if (isMobileViewport(960)) setSidebarOpen(false);
-    const targetHash = clean ? `#/plugins/${clean}` : '#/plugins';
-    if (window.location.hash !== targetHash) {
-      try {
-        window.history.pushState(null, '', targetHash);
-      } catch {
-        window.location.hash = targetHash;
-      }
-    }
+    pushHash(clean ? `#/plugins/${clean}` : '#/plugins');
   }, [setActivePluginPageKey]);
 
   const handleSelectPluginPage = useCallback((panelKey: string | undefined) => {
@@ -707,6 +696,8 @@ export function App() {
   /** What a link, a notification or Back leads to is not to come up behind the settings, the search, or the side panel of a phone. */
   const showLinked = useCallback((next: Destination): void => {
     setDestination(next);
+    // A notification or a link to the desktop app didn't come over the address
+    if (readHashDestination() !== next) pushHash(`#/${next}`);
     if (isMobileViewport(900)) setInspectorOpen(false);
     setSettingsOpen(false);
     setPaletteOpen(false);
@@ -1854,7 +1845,7 @@ export function App() {
               try {
                 const res = await callWithStepUp<SessionDeleteRpcResult>('session.delete', { sessionId: targetId });
                 if (hostEpochRef.current !== reqEpoch) return;
-                if (activeSessionId === targetId) setActiveSessionId(undefined);
+                setActiveSessionId((now) => (now === targetId ? undefined : now));
                 const outcome = formatSessionDeleteOutcome(res);
                 const isAskable = outcome.preserved && isEverythingHere;
                 notify(outcome.preserved && !isAskable ? outcome.message : CHAT_DELETED, 'info');

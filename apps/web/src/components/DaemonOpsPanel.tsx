@@ -1,7 +1,7 @@
 /** The service itself: its version, how its last starts and updates went, what was not delivered, and keeping it awake. */
 import { useEffect, useState } from 'react';
 import { Server } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { isUpToDate, useReadings } from '../lib/readings.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
@@ -22,11 +22,10 @@ const SMALL = { fontSize: 12 } as const;
 
 const at = (time: number): string => new Date(time).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 
-export function DaemonOpsPanel({ client, connected, undelivered, onNotify }: {
+export function DaemonOpsPanel({ client, connected, listChanges, onNotify }: {
   readonly client: GoodVibesClient | null;
   readonly connected: boolean;
-  /** How often what was not delivered has changed. */
-  readonly undelivered: number | undefined;
+  readonly listChanges: ClientRuntimeState['listChanges'];
   readonly onNotify: Notify;
 }) {
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
@@ -60,8 +59,8 @@ export function DaemonOpsPanel({ client, connected, undelivered, onNotify }: {
           </div>
         )}
       </div>
-      <OutboxList list="failed" changes={undelivered} client={client} call={callWithStepUp} isConnected={connected} onNotify={onNotify} />
-      <PowerControls client={client} call={callWithStepUp} isConnected={connected} onNotify={onNotify} />
+      <OutboxList list="failed" changes={listChanges?.undelivered} client={client} call={callWithStepUp} isConnected={connected} onNotify={onNotify} />
+      <PowerControls client={client} call={callWithStepUp} isConnected={connected} changes={listChanges?.power} onNotify={onNotify} />
       <StepUpVerificationModal
         open={pendingPrompt !== null}
         prompt={pendingPrompt}

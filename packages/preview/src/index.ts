@@ -531,7 +531,7 @@ export function createPreviewModule(registry: PreviewRegistry, { open, openPlace
       ctx.registerRpc({
         method: 'preview.list',
         riskClass: 'read',
-        description: 'List the dev servers that run on this computer, and whether the ones that were registered run',
+        description: 'List the dev servers that run at one of the usual ports of this computer, and whether the ones that were registered run',
         inputSchema: z.object({}).optional(),
         handler: async () => ({ targets: await registry.current() }),
       });

@@ -54,7 +54,8 @@ watchEntries(() => {
   if (entered.length === 0) return undefined;
   return (params, err) => {
     // Without a cause the person has called it off
-    if (hasSignedOutSince(pressedAt) || (isStepUpCancelledError(err) && !(err instanceof Error && err.cause))) return;
+    const why = isStepUpCancelledError(err) ? (err as Error).cause : err;
+    if (hasSignedOutSince(pressedAt) || !why) return;
     const sent = JSON.stringify(params) ?? '';
     const found = entered.filter(({ text }) => isIn(sent, text));
     // An amount or a time is sent in another form than it is typed in
@@ -62,7 +63,7 @@ watchEntries(() => {
     const here = new Set([...document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input, textarea')].map(({ value }) => value));
     if (refused.every(({ text }) => here.has(text))) return;
     show([...shown, {
-      reason: errMsg(err),
+      reason: errMsg(why),
       typed: refused.flatMap(({ label, text, isHidden }) => (isHidden ? [] : [{ label, text }])),
       again: refused.flatMap(({ label, isHidden }) => (isHidden ? [label] : [])),
     }]);

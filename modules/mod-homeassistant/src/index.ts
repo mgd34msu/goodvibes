@@ -940,6 +940,8 @@ export class HomeAssistantClient {
         try {
           return await readAnswer(resp, true);
         } catch (err) {
+          // Home Assistant never answers an action with one
+          if (err instanceof UnreadableAnswerError && err.isPage) throw openEnd(err.what, false);
           throw new OpenEndError(err instanceof UnreadableAnswerError
             ? `${name} is done, but ${err.what}`
             : `${name} is done, but what Home Assistant answered could not be read: ${messageOf(err).replace(/\.$/, '')}.`);

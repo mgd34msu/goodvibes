@@ -561,7 +561,7 @@ export function LibraryView(props: {
               <div className="gv-card">
                 <strong>Memories{countOf(memoryList.total, memoryList.shownQuery && ' found')}</strong>
                 <form
-                  className="gv-row"
+                  className="gv-row-wrap"
                   onSubmit={(e) => {
                     e.preventDefault();
                     lookForSimilar(memoryList.query.trim());
@@ -570,7 +570,7 @@ export function LibraryView(props: {
                 >
                   <input
                     className="gv-input"
-                    style={{ flex: 1 }}
+                    style={{ flex: '1 1 180px', minWidth: 0 }}
                     placeholder="Search the memories"
                     aria-label="Search the memories"
                     value={memoryList.query}

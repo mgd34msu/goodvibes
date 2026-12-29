@@ -71,13 +71,12 @@ import type { TypedAhead } from '../tui/typed-ahead.ts';
 import { runTypedCommand, type CommandStarter, type CommandView } from '../typed-command.ts';
 import { TerminalUsageMachines } from '../usage-machines.ts';
 import { answerSoon, contextWindowOf, failureText } from '../waiting-note.ts';
-import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
+import { opensFullScreen, type DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import {
   runInlineReplSession,
   type InteractiveMutableState,
 } from './cmd-interactive-repl.ts';
 import { tryInvokePluginSlashCommand, type CliRunOptions } from './cmd-mcp.ts';
-import { opensFullScreen } from './cmd-run.ts';
 import { leaveHost, type WindowBeforeHost } from './default-host.ts';
 import type { TypedLines } from './pasted-lines.ts';
 
@@ -165,6 +164,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     dataDir,
     token,
     renewAccess: lifecycle.renewAccess,
+    isFullScreen: opensFullScreen({ options, parsed }),
     onClientSwapped: (nextClient) => {
       switchableClient.swap(nextClient);
     },

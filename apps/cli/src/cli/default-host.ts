@@ -9,10 +9,9 @@ import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import type { OpenedWindow } from '../tui/tui-state.ts';
 import type { TypedAhead } from '../tui/typed-ahead.ts';
 import { answerSoon } from '../waiting-note.ts';
-import { createDaemonSessionLifecycleState, undoSettingsOfRun, type DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
+import { createDaemonSessionLifecycleState, opensFullScreen, undoSettingsOfRun, type DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 import {
-  opensFullScreen,
   prepareSessionAndMaybeRunHeadless,
   type HeadlessIntakePrepContinue,
   type SessionPrepOrRunResult,
@@ -67,7 +66,7 @@ async function getReadyOnHost(opened: OpenHost, start: DefaultHostStart, isWindo
   const { host, access, client, snapshot } = opened;
   const lifecycle = createDaemonSessionLifecycleState();
   lifecycle.client = client;
-  lifecycle.connectAgain = () => createHostClient({ environmentId: host.id, ...access });
+  lifecycle.connectAgain = () => createHostClient({ environmentId: host.id, ...access, isFullScreen: false });
   try {
     const place = await placeOnHost(client, snapshot, start.cwd);
     const parsed = place.isSame ? start.parsed : withoutFolder(start.parsed, lastChat(snapshot.sessions) !== undefined);
@@ -129,14 +128,14 @@ export class DefaultHostCall {
   private readonly call: HostCall<OpenHost>;
   private moving: { readonly client: GoodVibesClient; readonly isOver: Promise<void> } | undefined;
 
-  constructor(private readonly host: SavedHostProfile, private readonly dataDir: string) {
+  constructor(private readonly host: SavedHostProfile, private readonly dataDir: string, private readonly isFullScreen: boolean) {
     this.call = new HostCall(nameOf(host), () => this.openAsLongAsDefault(), ({ client }) => client.dispose());
   }
 
   /** Another window may remove the host meanwhile, choose another default or change the address. */
   private async openAsLongAsDefault(): Promise<OpenHost | undefined> {
     const host = this.hostAsDefault();
-    const opened = host && await openHost(this.dataDir, host, (token) => forgetRemovedHost(this.dataDir, host.id, token));
+    const opened = host && await openHost(this.dataDir, host, (token) => forgetRemovedHost(this.dataDir, host.id, token), this.isFullScreen);
     if (!opened) return undefined;
     const now = this.hostAsDefault();
     if (now?.url === opened.host.url) return { ...opened, host: keepWhoAnswered(this.dataDir, now, opened.snapshot) };
@@ -238,8 +237,9 @@ export class DefaultHostCall {
 }
 
 /** Calls the default host, when there is one and nothing on the command line says where to work. */
-export function callDefaultHost(parsed: ParsedCliArgs, dataDir: string): DefaultHostCall | undefined {
+export function callDefaultHost(start: Pick<DefaultHostStart, 'parsed' | 'options' | 'dataDir'>): DefaultHostCall | undefined {
+  const { parsed, dataDir } = start;
   if (parsed.standalone || parsed.sshTarget) return undefined;
   const host = findDefaultHost(dataDir);
-  return host && new DefaultHostCall(host, dataDir);
+  return host && new DefaultHostCall(host, dataDir, opensFullScreen(start));
 }

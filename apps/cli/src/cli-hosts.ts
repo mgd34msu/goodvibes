@@ -498,6 +498,7 @@ export class CliMultiHostController {
   private readonly pool: MultiEnvironmentConnectionPool;
   private client: GoodVibesClient;
   private readonly dataDir?: string | undefined;
+  private readonly isFullScreen: boolean;
   private readonly onClientSwapped?: ((nextClient: GoodVibesClient, prevClient: GoodVibesClient) => void) | undefined;
   private readonly savedProfiles = new Map<string, SavedHostProfile>();
   /** Which version of a saved host the pool knows. */
@@ -545,9 +546,11 @@ export class CliMultiHostController {
     readonly peerTokens?: Readonly<Record<string, string | undefined>> | undefined;
     readonly initialHostId?: string | undefined;
     readonly initialLabel?: string | undefined;
+    readonly isFullScreen?: boolean | undefined;
     readonly onClientSwapped?: ((nextClient: GoodVibesClient, prevClient: GoodVibesClient) => void) | undefined;
   }) {
     this.client = options.client;
+    this.isFullScreen = options.isFullScreen ?? false;
     this.dataDir = options.dataDir;
     this.onClientSwapped = options.onClientSwapped;
     this.renewAccess = options.renewAccess;
@@ -1139,6 +1142,7 @@ export class CliMultiHostController {
     const client = createHostClient({
       environmentId,
       routes,
+      isFullScreen: this.isFullScreen,
       ...(token !== undefined ? { token } : {}),
       ...(environmentId === this.initialHostId && this.renewAccess ? { renewAccess: this.renewAccess } : {}),
     });

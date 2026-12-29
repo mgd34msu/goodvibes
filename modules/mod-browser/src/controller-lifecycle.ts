@@ -1385,7 +1385,7 @@ export async function openPageImpl(
     }
     const openGen = host.getClearGen();
     const normalizedSessionId = sessionId !== undefined ? sessionId.trim() : undefined;
-    let currentDest = await host.resolveSafeDestination(url);
+    let currentDest = await host.resolveSafeDestination(url, stop);
     if (openGen !== host.getClearGen()) {
       throw new Error('Browser controller cleared while opening page');
     }
@@ -1432,7 +1432,7 @@ export async function openPageImpl(
         if (!loc) break;
         await resp.body?.cancel().catch(() => {});
         if (hop === MAX_REDIRECTS) throw new Error(`Exceeded maximum redirect limit (${MAX_REDIRECTS})`);
-        currentDest = await host.resolveSafeDestination(new URL(loc, currentUrl).toString());
+        currentDest = await host.resolveSafeDestination(new URL(loc, currentUrl).toString(), stop);
         if (openGen !== host.getClearGen()) {
           throw new Error('Browser controller cleared while opening page');
         }

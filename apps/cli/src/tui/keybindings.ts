@@ -208,9 +208,10 @@ export class KeybindingsManager {
         this.notTaken.push(`keybindings.json can't change "${id}": inside a screen the keys stay as they are.`);
         continue;
       }
-      const keys = (Array.isArray(given) ? given : [given]).map(String);
-      const usable = keys.filter((key) => parseKeyText(key) !== null);
-      const bad = keys.filter((key) => !usable.includes(key));
+      const keys: readonly unknown[] = Array.isArray(given) ? given : [given];
+      const isKey = (key: unknown): boolean => ['string', 'number'].includes(typeof key) && parseKeyText(String(key)) !== null;
+      const usable = keys.filter(isKey).map(String);
+      const bad = keys.filter((key) => !isKey(key)).map((key) => (typeof key === 'string' ? key : JSON.stringify(key)));
       this.notTaken.push(...bad.map((key) => `keybindings.json gives "${id}" the key "${key}", which is none.`));
       // An empty list takes the action its key
       if (usable.length > 0 || bad.length === 0) this.overrides.set(id, usable);

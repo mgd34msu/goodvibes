@@ -418,7 +418,7 @@ expect_readable_data() {
       return
     fi
   else
-    used_by="$("${STAGE_DIR}/goodvibes" db check --json </dev/null 2>/dev/null | sed -n 's/.*"usedBy":"\([^"]*\)".*/\1/p')"
+    used_by="$("${STAGE_DIR}/goodvibes" db check --quick --json </dev/null 2>/dev/null | sed -n 's/.*"usedBy":"\([^"]*\)".*/\1/p')"
     if [ -z "$used_by" ]; then
       return
     fi

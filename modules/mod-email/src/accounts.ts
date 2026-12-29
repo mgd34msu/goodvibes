@@ -81,7 +81,7 @@ function assertSafeTenantId(raw: string): string {
 
 export function validateMailHost(raw: string, label: string): string {
   const clean = raw.trim();
-  if (!clean || /[\s/\\@:?#]/.test(clean)) throw notAMailServer(clean, label);
+  if (!clean || /[\s/\\@:?#]/.test(clean) || !URL.canParse(`https://${clean}`)) throw notAMailServer(clean, label);
   assertSafeServiceBaseUrl(`https://${clean}`, `the address of the ${label} server`);
   return clean;
 }

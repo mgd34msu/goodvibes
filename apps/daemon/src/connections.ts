@@ -129,14 +129,14 @@ export class Connections {
     for (const entry of readConnectionFile(this.options.path).entries) this.ask(entry);
   }
 
-  /** Asks those again that have not answered yet, once their models could be read after all. */
-  listsChanged(): void {
-    for (const entry of readConnectionFile(this.options.path).entries) {
-      const { id, unchecked } = entry;
-      if (!unchecked || this.running.has(id)) continue;
-      const readAt = this.options.native.connectionModels(id)?.readAt ?? 0;
-      if (readAt > (this.problems.get(id)?.foundAt ?? Infinity)) this.ask(entry);
-    }
+  /**
+   * Its server answered when its models were read for the model picker. If it had not answered before, it is asked again:
+   * its address and format may be another than was guessed, and then its models could not be read there.
+   */
+  answered(id: string): void {
+    if (this.running.has(id)) return;
+    const entry = readConnectionFile(this.options.path).entries.find((one) => one.id === id);
+    if (entry) this.ask(entry);
   }
 
   async list(): Promise<ConnectionList> {

@@ -173,8 +173,8 @@ close $told;
 if ($stays) { syscall($n{close}, $_) for 3, 4 }
 rights(1 << 18 | 1 << 19 | 1 << 21);
 syscall($n{prctl}, 4, 0, 0, 0, 0);
-# %led, %ways, %gone, %found, $went, $has_moved, @to_set_back, @late: see "moved-folders.ts".
-our ($listener, $changes, $must_look, $waits, @makers, %led, %ways, %gone, %found, $went, $has_moved, @to_set_back, @late) = (-1, -1, 0);
+# %led, %ways, %gone, %found, %held, $went, $has_moved, @to_set_back, @late: see "moved-folders.ts".
+our ($listener, $changes, $must_look, $waits, @makers, %led, %ways, %gone, %found, %held, $went, $has_moved, @to_set_back, @late) = (-1, -1, 0);
 # Read here, because this process has nothing else to do while the other one makes the mounts.
 if ($watching || $is_early) { eval "$watcher; 1" or failed($@) }
 if ($is_early) {
@@ -194,9 +194,10 @@ my $first = pack 'l s s l s s l s s', $ended, 1, 0, $listener, 1, 0, $changes, 1
 my $settle_at;
 while (1) {
   lead_late() if @late || $has_moved;
+  lead_held() if %held;
   my $poll = @makers ? join '', $first, map { pack 'l s s', $_->{open}, 1, 0 } @makers : $first;
   # Where the kernel can't tell about changes, it is looked for them twice a second. A new one each time: what is left of it is written into it.
-  my $until = @to_set_back ? pack 'q2', 0, 200_000 : @pending || $went ? pack 'q2', 0, 50_000_000 : $must_look ? pack 'q2', 0, 500_000_000 : 0;
+  my $until = @to_set_back ? pack 'q2', 0, 200_000 : @pending || $went ? pack 'q2', 0, 50_000_000 : %held ? pack 'q2', 0, 10_000_000 : $must_look ? pack 'q2', 0, 500_000_000 : 0;
   my $count = syscall($n{ppoll}, $poll, 3 + @makers, $until, 0, 0);
   next if $count < 0;
   my $is_quiet = !$count && !@to_set_back;
@@ -4462,10 +4463,11 @@ const [status, signals] = [new Int32Array(1), Buffer.alloc(128)];
 let [code, isSaid, settleAt] = [-1, false, 0];
 for (;;) {
   if (late.length || hasMoved) leadLate();
+  if (held.size) leadHeld();
   // Nothing tells that a program has stopped, see "leadOn": the signal for that only comes when one ends. And where nothing tells about
   // changes, or that a process has ended, it is looked for them twice a second.
   const isLeading = led.size || toSetBack.length;
-  const count = call("ppoll", poll, 5, isLeading ? within(200_000n) : pending.size || went ? within(50_000_000n) : mustLook || ends < 0 ? within(500_000_000n) : 0, 0, 0);
+  const count = call("ppoll", poll, 5, isLeading ? within(200_000n) : pending.size || went || held.size ? within(50_000_000n) : mustLook || ends < 0 ? within(500_000_000n) : 0, 0, 0);
   const isQuiet = count === 0 && !isLeading;
   if (toSetBack.length) setBack();
   if (isQuiet && mustLook) look();

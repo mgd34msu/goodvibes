@@ -4,7 +4,7 @@
 
 | Version | Branch | Supported |
 | --- | --- | --- |
-| GoodVibes v4 (`4.4.x`) | `main` | :white_check_mark: |
+| GoodVibes v4 (`4.5.x`) | `main` | :white_check_mark: |
 | GoodVibes v3 (`v3.11.1`, archived maintenance line) | `v3-archive` | :white_check_mark: |
 | Earlier minor or major lines | — | :x: |
 

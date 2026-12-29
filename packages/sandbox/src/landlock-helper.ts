@@ -1497,8 +1497,21 @@ ${PERL_PROCESS_FILES}
 # In a worktree that belongs to another session, there is nothing but files to be made.
 sub no_more_there { my ($f) = @_; return 0 unless $f->{in_trees}; read_trees(); return is_shut($f) }
 
+# For a second name of the file that a link leads to, and not of the link: where that is, for the program. Nothing when the kernel has
+# to follow it, as with the links of a process, which say something else than where they lead.
+sub led_to {
+  my ($folder, $at) = @_;
+  my $path = path_at($at) // return;
+  for (1 .. 40) {
+    my $to = readlink(as_seen($folder, $path)) // return \$path;
+    return if $to =~ m{(?:\A|/)\z} || $path =~ m{\A/(?:proc|dev/fd)/};
+    $path = ord $to == 47 ? $to : $path =~ s{[^/]*\z}{$to}r;
+  }
+  return;
+}
 sub make_link {
   my ($folder, $at, $to_folder, $to_at, $flags) = @_;
+  if ($flags & 0x400) { $at = led_to($folder, $at) // return }
   my ($f, $from, $dir, $is_closed) = place_of($folder, $at);
   my ($g, $to, $to_dir, $is_closed_to) = place_of($to_folder, $to_at);
   return if $is_closed || $is_closed_to || !$f && !$g || $g && no_more_there($g);

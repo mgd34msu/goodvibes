@@ -782,7 +782,9 @@ sub is_for_kernel {
   my @at = @{$paths_of{$number} // return 0};
   return 0 if $number == $n{unlinkat} && $given[2] & 0x200 || !grep { (text_at($given[$_]) // '') =~ m{/\z} } @at;
   return 1 unless grep { defined $_ && $number == $_ } @n{'rename', 'renameat', 'renameat2'};
-  return !is_folder_at($at[0] ? $given[0] : 0xffffff9c, $given[$at[0]]);
+  # Of two that change places, each has to be a folder only when its own path says so.
+  @at = defined $n{renameat2} && $number == $n{renameat2} && $given[4] & 2 ? grep { (text_at($given[$_]) // '') =~ m{/\z} } @at : $at[0];
+  return !!grep { !is_folder_at($_ ? $given[$_ - 1] : 0xffffff9c, $given[$_]) } @at;
 }
 
 sub act {
@@ -1372,7 +1374,7 @@ sub act_more {
   return change_times(@given) if $number == $n{utimensat};
   return put_pointer(@given) if $number == $n{symlinkat};
   return put_pointer($given[0], $here, $given[1]) if $number == $n{symlink};
-  return ($given[4] & 0x1400 ? name_nameless(@given) : undef) // put_link(@given[0 .. 3]) if $number == $n{linkat};
+  return ($given[4] & 0x1400 ? name_nameless(@given) : undef) // put_link(@given[0 .. 4]) if $number == $n{linkat};
   return $number == $n{fchmodat} || $number == $n{fchmodat2} ? change_mode(@given) : act_on_rest($number, @given);
 }
 ${PERL_REST_IN_GIT}
@@ -1823,8 +1825,23 @@ sub note_change {
   ($f->{last}{$name}, $f->{changed}{$name}) = ($now, $seconds * 1_000_000_000 + $rest);
 }
 
+# For a second name of the file that a link leads to, and not of the link: where that is, for the program. Nothing when the kernel has
+# to follow it, as with the links of a process, which say something else than where they lead.
+sub led_to {
+  my ($folder, $at) = @_;
+  for (1 .. 40) {
+    my ($above, $name) = path_at($folder, $at) or return;
+    my $open = open_in($view, $above eq '' ? '/' : $above) // return;
+    my $to = readlink("/proc/self/fd/$open/$name") // return $at;
+    return if $to =~ m{(?:\A|/)\z} || (stat "/proc/self/fd/$open")[0] == ((stat "$view/proc")[0] // 0);
+    $to = "$above/$to" if ord $to != 47;
+    $at = \$to;
+  }
+  return;
+}
 sub put_link {
-  my ($folder, $at, $to_folder, $to_at) = @_;
+  my ($folder, $at, $to_folder, $to_at, $flags) = @_;
+  if (($flags || 0) & 0x400) { $at = led_to($folder, $at) // return }
   @asked = ();
   my ($f, $from) = place_of($folder, $at);
   my ($g, $to) = place_of($to_folder, $to_at);
@@ -1941,8 +1958,7 @@ sub has_mounts {
 # A folder and a name in it.
 sub path_at {
   my ($folder, $at) = @_;
-  my $path = memory($at, 4096) // return;
-  $path = substr $path, 0, index($path, "\0");
+  my $path = text_at($at) // return;
   my ($above, $name) = $path =~ m{\A(?:(.*)/)?([^/]+)/*\z}s or return;
   return if $name eq '.' || $name eq '..';
   if (ord $path != 47) {
@@ -2624,8 +2640,12 @@ const pathsOf = new Map([["unlink mknod", 0], ["unlinkat mknodat symlink", 1], [
 // and what is wrong with every other one says the kernel.
 const isForKernel = (number, given) => {
   const at = pathsOf.get(number);
-  if (!at || (number === n.unlinkat && given[2] & 0x200n) || !at.some((i) => textAt(given[i])?.endsWith("/"))) return false;
-  return ![n.rename, n.renameat, n.renameat2].includes(number) || !isFolderAt(at[0] ? given[0] : 0xffffff9cn, given[at[0]]);
+  const isWithSlash = (i) => Boolean(textAt(given[i])?.endsWith("/"));
+  if (!at || (number === n.unlinkat && given[2] & 0x200n) || !at.some(isWithSlash)) return false;
+  if (![n.rename, n.renameat, n.renameat2].includes(number)) return true;
+  // Of two that change places, each has to be a folder only when its own path says so.
+  const folders = number === n.renameat2 && given[4] & 2n ? at.filter(isWithSlash) : at.slice(0, 1);
+  return folders.some((i) => !isFolderAt(i ? given[i - 1] : 0xffffff9cn, given[i]));
 };
 
 /** The error for the command, 0 for none, undefined to let the call go on. With a value: an object. true: answered already. */
@@ -3229,7 +3249,7 @@ const actMore = (number, given, how) => {
   if (number === n.utimensat) return changeTimes(given[0], given[1], given[2], how(3));
   if (number === n.symlinkat) return putPointer(given[0], given[1], given[2]);
   if (number === n.symlink) return putPointer(given[0], here, given[1]);
-  if (number === n.linkat) return (how(4) & 0x1400 ? nameNameless(...given.slice(0, 4), how(4)) : undefined) ?? putLink(...given.slice(0, 4));
+  if (number === n.linkat) return (how(4) & 0x1400 ? nameNameless(...given.slice(0, 4), how(4)) : undefined) ?? putLink(...given.slice(0, 4), how(4));
   return number === n.fchmodat || number === n.fchmodat2 ? changeMode(given[0], given[1], how(2)) : actOnRest(number, given);
 };
 ${BUN_REST_IN_GIT}
@@ -3761,7 +3781,22 @@ const noteChange = (f, name) => {
   f.changed.set(name, time[0] * 1000000000n + time[1]);
 };
 
-const putLink = (folder, at, toFolder, toAt) => {
+// For a second name of the file that a link leads to, and not of the link: where that is, for the program. undefined when the kernel
+// has to follow it, as with the links of a process, which say something else than where they lead.
+const ledTo = (folder, at) => {
+  for (let i = 0; i < 40; i += 1) {
+    const { above, name } = pathAt(folder, at) ?? {};
+    const open = name === undefined ? -1 : openIn(view, above || "/");
+    if (open < 0) return;
+    const to = readlink("/proc/self/fd/" + open + "/" + name);
+    if (to === null) return at;
+    if (to === "" || to.endsWith("/") || stat("/proc/self/fd/" + open)?.disk === stat(view + "/proc")?.disk) return;
+    at = to.startsWith("/") ? to : above + "/" + to;
+  }
+};
+const putLink = (folder, given, toFolder, toAt, flags = 0) => {
+  const at = flags & 0x400 ? ledTo(folder, given) : given;
+  if (at === undefined) return;
   asked = [];
   const [found, foundTo] = [placeOf(folder, at), placeOf(toFolder, toAt)];
   return isRefused ? 30 : between(true, found, folder, at, foundTo, toFolder, toAt, 0);

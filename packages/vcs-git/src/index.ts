@@ -1840,7 +1840,8 @@ async function commitInTurn(
 
 /**
  * When only a part of what is staged is committed, what a hook has staged is only in the temporary index. In the other
- * one it would now show as taken back. `ending` ends the waiting for other work there: then this returns false, with nothing done.
+ * one it would now show as taken back. What the user has staged anew since stays staged. `ending` ends the waiting for other work
+ * there: then this returns false, with nothing done.
  */
 export async function unstageHookChanges(cwd: string, meant: string, commit: string, c: VcsContainmentOptions, ending?: AbortSignal | undefined): Promise<boolean> {
   const top = discoverRepoLayout(cwd).worktreeRoot;
@@ -1849,9 +1850,11 @@ export async function unstageHookChanges(cwd: string, meant: string, commit: str
   if (changed.length === 0) return true;
   let hasBegun = false;
   try {
-    await inTurn(top, () => {
+    await inTurn(top, async () => {
       hasBegun = true;
-      return unstageNames(top, changed, c);
+      const anew = new Set((await listNameBytes(top, ['diff-index', '--cached', '--name-only', meant], c)).map((name) => name.toString('latin1')));
+      const left = changed.filter((name) => !anew.has(name.toString('latin1')));
+      if (left.length > 0) await unstageNames(top, left, c);
     }, ending);
     return true;
   } catch (err) {

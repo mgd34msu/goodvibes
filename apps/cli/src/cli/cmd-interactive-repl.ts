@@ -678,7 +678,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const started = activeTools.has(env.event.tool.callId);
       activeTools.set(env.event.tool.callId, { label: env.event.tool.label, startedAt: env.event.tool.startedAt });
       if (!started) writeInline(`\n${renderToolCard(env.event.tool, theme)}`);
-      if (isPersonsLine()) repaintPromptFn?.();
+      if ((flushed || !started) && isPersonsLine()) repaintPromptFn?.();
     } else if (env.event.type === 'turn.tool_result') {
       const { callId, turnId } = env.event;
       // A command that went on after its reply ends later, and then only the reply knows it.

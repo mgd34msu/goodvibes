@@ -671,6 +671,8 @@ function splitAtAmpersands(text: string): string[] {
       isProgramNamed = false;
     } else if (sign !== '"' && sign !== "'") {
       isProgramNamed = true;
+      // A name can end with these letters, as in `rm "how to rm" & ls`.
+      if (quote !== undefined && sign.includes(quote)) quote = undefined;
     } else if (sign === quote) {
       quote = undefined;
     } else if (quote === undefined && isProgramNamed && beginsName(text, index)) {

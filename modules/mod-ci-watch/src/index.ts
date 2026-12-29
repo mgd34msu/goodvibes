@@ -103,8 +103,8 @@ export interface CiWatchTarget {
    * where the backup comes from, so the user is told and no repair begins by itself. Never stored.
    */
   readonly isFromBackup?: true | undefined;
-  /** What is reported is a failure that has waited for its repair, and that the user has heard of. Never stored. */
-  readonly wasHeard?: true | undefined;
+  /** What is reported has waited for its repair, and the user has heard of it. Never stored. */
+  readonly wasTold?: true | undefined;
   readonly updatedAt: number;
 }
 
@@ -320,12 +320,6 @@ const MIN_POLL_INTERVAL_MS = 10_000;
 const MAX_POLL_INTERVAL_MS = 86_400_000;
 
 const MAX_JOB_LOG_EXCERPT_CHARS = 6_000;
-
-/** How `failure_waits` stores a failure that waits for its repair. */
-const WAITS = 1;
-/** GoodVibes ended before it had told the user of it. */
-const WAITS_UNHEARD = 2;
-type FailureWait = typeof WAITS | typeof WAITS_UNHEARD;
 
 function sanitizeMaxRepairs(raw: number | undefined, strict = true): number {
   if (raw === undefined) return DEFAULT_MAX_REPAIRS;
@@ -557,6 +551,7 @@ interface TargetDbRow {
   readonly ended_by: string | null;
   readonly quiet_since: number | null;
   readonly quiet_seen: string | null;
+  readonly untold_since: number | null;
 }
 
 interface ContinuationDbRow {
@@ -597,6 +592,10 @@ export class CiWatchService {
   private readonly waitsSince = new Map<string, number>();
   /** What the looks at a branch show again and again where nothing runs, and since when: the same failure, or no checks. */
   private readonly quiet = new Map<string, { readonly since: number; readonly seen: string }>();
+  /** Per watch when the failure was found that the user is still to be told of. */
+  private readonly untoldSince = new Map<string, number>();
+  /** Those of them that nobody is at work on: GoodVibes ended before the user was told. */
+  private readonly leftUntold = new Set<string>();
   /** The watches whose branch the forge has had. */
   private readonly wasThere = new Set<string>();
   /** Those whose branch it no longer had at the last look. It may have been deleted only to be pushed anew. */
@@ -608,8 +607,6 @@ export class CiWatchService {
    * little apart, so the checks are read once more in the next round before the mark stands for them.
    */
   private readonly marks = new Map<string, { readonly mark: string; readonly isSettled: boolean }>();
-  /** The watches whose failure is about to be told or repaired. It is stored as one that waits, so that the next start goes on with it. */
-  private readonly inHand = new Map<string, FailureWait>();
   private nextTargetRowOrder = 1;
   private disposed = false;
   private stateGeneration = 0;
@@ -664,11 +661,12 @@ export class CiWatchService {
     this.checkedCommits,
     this.waitsSince,
     this.quiet,
+    this.untoldSince,
+    this.leftUntold,
     this.wasThere,
     this.notThere,
     this.lookedAt,
     this.marks,
-    this.inHand,
     this.countedElsewhere,
     this.lastErrors,
   ];
@@ -686,7 +684,7 @@ export class CiWatchService {
     if (this.db) {
       const { db: stored } = this;
       this.ensureSchema(stored);
-      onceAfterImport(stored, 'ci-watch', () => { stored.exec('UPDATE mod_ci_watch_targets SET failure_waits = 0'); });
+      onceAfterImport(stored, 'ci-watch', () => { stored.exec('UPDATE mod_ci_watch_targets SET failure_waits = 0, untold_since = NULL'); });
       this.loadFromDb(stored);
     }
     this.knownFailures = new KnownCiFailures(this.db);
@@ -715,7 +713,7 @@ export class CiWatchService {
       if (sessionId === undefined) this.letFailureWait(watchId);
     }
     if (!sessions) return;
-    for (const target of [...this.targets.values()]) if (target.failureWaits) this.lookAfterRepair(target.id);
+    for (const { id, failureWaits } of [...this.targets.values()]) if (failureWaits || this.leftUntold.has(id)) this.lookAfterRepair(id);
   }
 
   private ensureSchema(db: Database): void {
@@ -776,7 +774,10 @@ export class CiWatchService {
       if (r.waits_since !== null) this.waitsSince.set(r.id, r.waits_since);
       if (r.quiet_since !== null) this.quiet.set(r.id, { since: r.quiet_since, seen: r.quiet_seen ?? '' });
       if (r.was_there !== 0) this.wasThere.add(r.id);
-      if (r.failure_waits === WAITS_UNHEARD) this.inHand.set(r.id, WAITS_UNHEARD);
+      if (r.untold_since !== null) {
+        this.untoldSince.set(r.id, r.untold_since);
+        this.leftUntold.add(r.id);
+      }
       this.targets.set(r.id, {
         id: r.id,
         forge: parseForgeKind(r.forge),
@@ -836,10 +837,12 @@ export class CiWatchService {
     const newestPipelines = this.newestPipelines.get(target.id);
     const failedRuns = this.failedRuns.get(target.id);
     const quiet = this.quiet.get(target.id);
+    // There is nothing left to tell.
+    if (target.lastStatus !== 'failing' || target.retiredAt !== undefined) this.settleUntold(target.id);
     this.db?.query(`
       INSERT OR REPLACE INTO mod_ci_watch_targets
-      (id, forge, project_id, owner, repo, ref, last_status, failing_checks_json, last_job_log_excerpt, contract_id, pr_number, auto_retire, retired_at, policy_revision, policy_revoked_at, max_repairs, repair_attempts, failure_waits, updated_at, newest_pipelines_json, failed_runs_json, waits_since, was_there, ended_by, quiet_since, quiet_seen)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (id, forge, project_id, owner, repo, ref, last_status, failing_checks_json, last_job_log_excerpt, contract_id, pr_number, auto_retire, retired_at, policy_revision, policy_revoked_at, max_repairs, repair_attempts, failure_waits, updated_at, newest_pipelines_json, failed_runs_json, waits_since, was_there, ended_by, quiet_since, quiet_seen, untold_since)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       target.id,
       target.forge,
@@ -858,7 +861,7 @@ export class CiWatchService {
       this.policyRevokedAtByTarget.get(target.id) ?? null,
       target.maxRepairs,
       target.repairAttempts,
-      (target.lastStatus === 'failing' ? this.inHand.get(target.id) : undefined) ?? (target.failureWaits ? WAITS : 0),
+      target.failureWaits ? 1 : 0,
       target.updatedAt,
       newestPipelines?.size ? JSON.stringify(Object.fromEntries(newestPipelines)) : null,
       failedRuns?.length ? JSON.stringify(failedRuns) : null,
@@ -867,6 +870,7 @@ export class CiWatchService {
       target.endedBy ?? null,
       quiet?.since ?? null,
       quiet?.seen ?? null,
+      this.untoldSince.get(target.id) ?? null,
     );
     if (target.retiredAt !== undefined) {
       this.pruneRetiredTargets();
@@ -1317,26 +1321,31 @@ export class CiWatchService {
     return [...this.continuations.values()].find((c) => c.watchId === watchId && this.isAtWork(c));
   }
 
-  /** A failure is about to be told and repaired: until `noteHeard`, the next start goes on with it when GoodVibes ends. */
-  takeInHand({ id, wasHeard }: CiWatchTarget): void {
+  /** The user is about to be told of a failure. Until `noteTold`, it is told after the next start when GoodVibes ends. */
+  noteUntold({ id, updatedAt }: CiWatchTarget): void {
     const target = this.targets.get(id);
-    if (this.disposed || target?.lastStatus !== 'failing') return;
-    this.inHand.set(id, wasHeard ? WAITS : WAITS_UNHEARD);
-    this.persistInHand(target);
+    if (this.disposed || target?.lastStatus !== 'failing' || target.retiredAt !== undefined) return;
+    this.leftUntold.delete(id);
+    const since = Math.max(updatedAt, this.untoldSince.get(id) ?? 0);
+    this.untoldSince.set(id, since);
+    this.storeUntold(id, since);
   }
 
-  /** The user has heard of the failure, and its repair, if it gets one, begins in the same moment. */
-  noteHeard(watchId: string): void {
-    const target = this.targets.get(watchId);
-    if (this.inHand.delete(watchId) && target) this.persistInHand(target);
+  /** The user has heard of the failure, from this machine or from another one. */
+  noteTold({ id, updatedAt }: CiWatchTarget): void {
+    // The next one has come meanwhile, and is told too.
+    if ((this.untoldSince.get(id) ?? 0) > updatedAt) return;
+    this.settleUntold(id);
+    this.storeUntold(id, null);
   }
 
-  private persistInHand(target: CiWatchTarget): void {
-    try {
-      this.persist(target);
-    } catch {
-      // The failure is told and repaired all the same, as long as GoodVibes doesn't end meanwhile.
-    }
+  private settleUntold(id: string): void {
+    this.untoldSince.delete(id);
+    this.leftUntold.delete(id);
+  }
+
+  private storeUntold(id: string, since: number | null): void {
+    this.db?.query('UPDATE mod_ci_watch_targets SET untold_since = ? WHERE id = ?').run(since, id);
   }
 
   /** Keeps a failure for when the agent that repairs the branch has ended. */
@@ -1382,20 +1391,21 @@ export class CiWatchService {
       const target = this.targets.get(watchId);
       if (this.disposed || !target || target.retiredAt !== undefined || target.lastStatus !== 'failing') return;
       const checks = seen?.checks ?? [];
-      const isUnheard = seen?.newlyFailing === true || this.inHand.get(watchId) === WAITS_UNHEARD;
+      const isNews = seen?.newlyFailing === true || this.leftUntold.has(watchId);
       if (this.repairAtWork(watchId)) {
-        if (isUnheard && target.failureWaits) this.onHeldFailure?.(this.asReported(target, before), checks);
+        if (isNews) this.onHeldFailure?.(this.asReported(target, before), checks);
         return;
       }
       const { runs } = this.failureOf(target, checks);
       const { isTakenHere, takenBy } = this.knownFailures.find(runs);
-      if (!target.failureWaits && !seen?.newlyFailing && (runs.length === 0 || isTakenHere || takenBy.length > 0)) return;
+      if (!target.failureWaits && !isNews && (runs.length === 0 || isTakenHere || takenBy.length > 0)) return;
       const { failureWaits, ...released } = target;
       this.targets.set(watchId, released);
       this.persist(released);
       const failure = this.asReported(released, before);
-      if (!failureWaits || isUnheard) this.onHeldFailure?.(failure, checks);
-      else if (!this.whyNoRepair(watchId, released.policyRevision)) this.onHeldFailure?.({ ...failure, wasHeard: true }, checks);
+      // The user has heard of one that waited, unless GoodVibes ended before.
+      if (isNews || !failureWaits) this.onHeldFailure?.(failure, checks);
+      else if (!this.whyNoRepair(watchId, released.policyRevision)) this.onHeldFailure?.({ ...failure, wasTold: true }, checks);
     };
     void look().catch(() => {}).finally(() => this.lookedAfter.delete(watchId));
   }
@@ -1618,7 +1628,7 @@ export class CiWatchService {
     // The same check failing again in a newer pipeline is a new failure
     const wasFailing = latest.lastStatus === 'failing' && !(latest.failingChecks.length > 0 && stillFailing.length === 0);
     const failed = checks.filter(isFailingCheck);
-    const { isNew: newlyFailing, runs } = noteFailures(known, failed, wasFailing);
+    const { isNew: newlyFailing, runs } = noteFailures(known, failed, wasFailing, this.stillRunning.get(id));
     if (failed.length > 0) this.failedRuns.set(id, runs);
     const eventFailing = failed.map((c) => c.name);
     let failing: string[];
@@ -1739,7 +1749,9 @@ export class CiWatchService {
   private async isOfNewestCommit(target: CiWatchTarget, commit: string, checks: readonly CiCheckRun[]): Promise<boolean> {
     const ask = this.options?.newestCommit;
     if (!ask || commit === target.ref) return true;
-    const { isNew } = noteFailures(this.failedRuns.get(target.id) ?? [], checks.filter(isFailingCheck), target.lastStatus === 'failing');
+    const { isNew } = noteFailures(
+      this.failedRuns.get(target.id) ?? [], checks.filter(isFailingCheck), target.lastStatus === 'failing', this.stillRunning.get(target.id),
+    );
     if (!isNew && this.newestCommits.get(target.id) === commit) return true;
     const newest = await this.ask(target.forge, () => ask(target), (answer) => answer !== undefined).catch(() => undefined);
     if (newest === undefined) return true;

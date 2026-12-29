@@ -64,7 +64,9 @@ EOF
       echo "Your data in ${STATE_DIR} stays, because another GoodVibes has started and uses it: $(name_of "${other}"). $(how_to_end "${other}")" >&2
       exit 1
     fi
-    if [ -d "${STATE_DIR}" ] && [ -n "$(ls -A "${STATE_DIR}")" ]; then
+    local names
+    # What can't be listed isn't empty. The deletion says why it can't be done then.
+    if [ -d "${STATE_DIR}" ] && { ! names="$(ls -A "${STATE_DIR}" 2>/dev/null)" || [ -n "${names}" ]; }; then
       rm -rf -- "${STATE_DIR}"
       echo "Removed your data in ${STATE_DIR}."
     else

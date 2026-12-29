@@ -86,6 +86,8 @@ export interface ParseShellResult {
 export interface ParseShellFailure {
   readonly ok: false;
   readonly reason: 'too-deep' | 'node-limit' | 'truncated';
+  /** Cut off because it has more words than are read, and not because it stops in the middle. */
+  readonly isTooLong: boolean;
   /** Where it is read as other commands, see `otherReadings`. */
   readonly endsOtherwise: 'in bash' | 'in ksh' | undefined;
   /** With `readsWhatRuns` or `readsUnclosed`: the commands a shell carries out before it comes to what can't be read. */
@@ -116,8 +118,9 @@ function parse(input: string, options: ParseOptions | undefined): ParseShellResu
   const readsUnclosed = options?.readsUnclosed === true;
   const tellsWhatRuns = readsUnclosed || options?.readsWhatRuns === true;
   const { tokens: allTokens, truncated, readable, isTooDeep, endsOtherwise, text, comments } = tokenizeShell(input, maxNodes * 4);
+  const isTooLong = truncated && allTokens.length >= maxNodes * 4;
   if (truncated && !tellsWhatRuns) {
-    return { ok: false, reason: 'truncated', endsOtherwise };
+    return { ok: false, reason: 'truncated', isTooLong, endsOtherwise };
   }
   const tokens = truncated && !readsUnclosed ? allTokens.slice(0, readable) : allTokens;
   /** The list that isn't part of anything, and how many of its commands end with their line. A shell carries those out before it reads on. */
@@ -776,6 +779,7 @@ function parse(input: string, options: ParseOptions | undefined): ParseShellResu
     return {
       ok: false,
       reason: truncated && !(readsUnclosed && failReason) ? cutBy : failReason ?? 'truncated',
+      isTooLong,
       endsOtherwise,
       ...(tellsWhatRuns && runs ? { runs } : {}),
     };

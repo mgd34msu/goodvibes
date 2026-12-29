@@ -362,7 +362,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     });
     if (!parsed.ok) {
       if (parsed.reason === 'too-deep') noteTooDeep(NESTED_TOO_DEEP);
-      else noteUnread(parsed.reason === 'node-limit' ? DOES_TOO_MUCH : stopsEarly(firstChars(text, 80)));
+      else noteUnread(parsed.reason === 'node-limit' || parsed.isTooLong ? DOES_TOO_MUCH : stopsEarly(firstChars(text, 80)));
       ctx.isCutShort = true;
     }
     const node = parsed.ok ? parsed.ast : parsed.runs;

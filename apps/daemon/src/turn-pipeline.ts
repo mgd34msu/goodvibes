@@ -1285,6 +1285,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
             placesThere: desc.placesThere,
             temporaryFolders: desc.temporaryFolders,
+            whyNot: desc.whyNot,
             rawInput: rawInputObj,
             describe: (input) => describeCall(tool, input, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot, additionalWorkspaceRoots, signal: ctx.signal }),
             ownsItsInput: tool.ownsItsInput,
@@ -1327,7 +1328,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               judged: {
                 targetPaths: desc.targetPaths ?? [],
                 again: ({ label, ...found }) => call.judged(
-                  (cardTurn) => engine.gateToolAction({ ...asked, rawInput: called.input, describe: undefined, summary: label, ...found, cardTurn }),
+                  (cardTurn) => engine.gateToolAction({ ...asked, rawInput: called.input, describe: undefined, whyNot: undefined, summary: label, ...found, cardTurn }),
                 ),
               },
               ...(requireOsContainment ? { requireOsContainment: true } : {}),
@@ -2366,6 +2367,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               targetPaths: mergedTargetPaths.length > 0 ? mergedTargetPaths : req.targetPaths,
               placesThere: req.placesThere,
               temporaryFolders: req.temporaryFolders,
+              whyNot: req.whyNot,
               rawInput: effectiveRawInput,
               describe: req.describe && (async (rawInput) => {
                 const described = await req.describe?.(rawInput);
@@ -3293,6 +3295,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
       placesThere: desc.placesThere,
       temporaryFolders: desc.temporaryFolders,
+      whyNot: desc.whyNot,
       rawInput: parsedInputObj,
       describe: (input) => describeCall(tool, input, {
         sessionId: sess.id, workspaceRoot: project.path, additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots, signal: combinedSignal,
@@ -3343,7 +3346,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         onProgress: (said, since) => engine.emitToolProgress(sess.id, turnId, callId, said, since),
         judged: {
           targetPaths: desc.targetPaths ?? [],
-          again: ({ label, ...found }) => engine.gateToolAction({ ...asked, rawInput: called.input, describe: undefined, summary: label, ...found }),
+          again: ({ label, ...found }) => engine.gateToolAction({ ...asked, rawInput: called.input, describe: undefined, whyNot: undefined, summary: label, ...found }),
         },
         exposure,
         taintLedger: policy.taintLedger,

@@ -875,7 +875,7 @@ export async function handleDaemonManagementCommand(input: {
       }
       const contractId = parsed.subArgs[1];
       const { nextAttempts, attempts, ...about } = await ensureModuleRpc<{ attempts: ReadonlyArray<{ id: string }>; nextAttempts?: string }>(
-        client, 'mod-contracts', 'contracts.detail', { contractId }, { autoEnable: false },
+        client, 'mod-contracts', 'contracts.detail', { contractId },
       );
       const { items: all } = await readListPage(undefined, async (cursor) => {
         if (!cursor) return { items: attempts, nextCursor: nextAttempts };
@@ -900,7 +900,7 @@ export async function handleDaemonManagementCommand(input: {
     }
     const { items: contracts } = await readListPage(undefined, async (cursor) => {
       const page = await ensureModuleRpc<{ contracts: ReadonlyArray<{ id: string }>; nextCursor?: string }>(
-        client, 'mod-contracts', 'contracts.list', cursor ? { cursor } : {}, { autoEnable: false },
+        client, 'mod-contracts', 'contracts.list', cursor ? { cursor } : {},
       );
       return { items: page.contracts, nextCursor: page.nextCursor };
     }, ({ id }) => id);

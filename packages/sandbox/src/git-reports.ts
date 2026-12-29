@@ -965,10 +965,12 @@ export class GitReports {
     if (!wish) return;
     const repository = place.repository ?? this.later?.settingsOf(place.real);
     if (!repository) return;
-    const branches = repository.change(wish.edit);
+    const { branches, wasThere } = repository.change(wish.edit);
     if (branches.length > 0) repository.look();
-    if (report.isRefused && branches.length > 0) {
-      this.notes.add(`Git could not save the settings of ${branches.join(', ')}. GoodVibes has saved them.`);
+    if (report.isRefused && (branches.length > 0 || wasThere)) {
+      this.notes.add(wasThere
+        ? 'Git could not write the settings of a branch, but nothing was left to change in them.'
+        : `Git could not save the settings of ${branches.join(', ')}. GoodVibes has saved them.`);
       const file = join(place.real, 'config');
       this.savedErrors.set(file, (this.savedErrors.get(file) ?? 0) + report.errors.filter((error) => isAboutSettings([error], place.real)).length);
     }

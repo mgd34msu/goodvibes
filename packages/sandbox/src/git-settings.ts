@@ -852,17 +852,17 @@ export class GitSettingsCopy {
 
   /**
    * Changes the real file for a Git that could not: only what is saved for a command at all. The copy follows. Returns the
-   * branches it was about.
+   * branches it was about, and whether all of it was there already.
    */
-  change(edit: (settings: Settings) => void): readonly string[] {
+  change(edit: (settings: Settings) => void): { readonly branches: readonly string[]; readonly wasThere: boolean } {
     const next = `${this.folder}.next`;
     writeFileSync(next, this.readReal().text, { mode: 0o600 });
     const before = settingsIn(next);
     const now = new Map(before);
     edit(now);
-    const { saved } = sortChanges(before, now, (branch) => this.hasBranch(branch));
+    const { saved, refused } = sortChanges(before, now, (branch) => this.hasBranch(branch));
     if (saved.size > 0) this.replace((real) => this.withValues(real, saved));
-    return [...new Set([...saved.keys()].map((key) => ofBranch(key)?.[0] ?? ''))];
+    return { branches: [...new Set([...saved.keys()].map((key) => ofBranch(key)?.[0] ?? ''))], wasThere: saved.size === 0 && refused.length === 0 };
   }
 
   /** Puts what `textFor` makes of the real settings in their place, unless it makes nothing of them. */

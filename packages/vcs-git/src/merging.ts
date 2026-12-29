@@ -18,6 +18,7 @@ import {
   assertSafeGitRef, execHardenedGit as git, pickContainment, readBranch, type GitExecOptions, type MergeWorktreeBranchOptions, type MergeWorktreeBranchResult,
   type VcsContainmentOptions,
 } from './index.ts';
+import { inTurn } from './index-turns.ts';
 import { whoHasLocked } from './not-committed.ts';
 import { listDifferences, SUBMODULE, type Differences } from './tree-files.ts';
 
@@ -308,22 +309,26 @@ async function goOn(merge: Merge, head: string, commit: string): Promise<string 
   const closed = closedNamesIn(top);
   const takesClosed = closed.length > 0 && [...changes.keys()].some((name) => isAtOrIn(name, closed));
   const tmpDir = makeWorkFolder();
-  let index: HeldIndex | undefined;
-  let how: string | { readonly isLocked: true } | undefined = { isLocked: true };
+  let how: string | { readonly isLocked: true } | undefined;
   try {
-    for (let tries = 1; !index && tries <= MOST_TRIES; tries += 1) {
-      if (tries > 1) await waitABit();
-      index = await holdIndex(gitDir, tmpDir);
-    }
-    if (index) {
-      // From here on nobody else can commit or check out anything.
-      if (await readBranch(top, c) !== open) return `Another branch has been checked out while "${branch}" was being merged, so it was not merged.`;
-      if (await readHead(top, c) !== head) return '';
-      const step: Step = { top, commit, changes, before: lookBefore(top, changes), tmpDir, options: { ...c, takesClosed, extraRwBinds: [tmpDir] } };
-      how = await takeOver(merge, head, step, index);
-    }
+    how = await inTurn(top, async (): Promise<typeof how> => {
+      let index: HeldIndex | undefined;
+      try {
+        for (let tries = 1; !index && tries <= MOST_TRIES; tries += 1) {
+          if (tries > 1) await waitABit();
+          index = await holdIndex(gitDir, tmpDir);
+        }
+        if (!index) return { isLocked: true };
+        // From here on nobody else can commit or check out anything.
+        if (await readBranch(top, c) !== open) return `Another branch has been checked out while "${branch}" was being merged, so it was not merged.`;
+        if (await readHead(top, c) !== head) return '';
+        const step: Step = { top, commit, changes, before: lookBefore(top, changes), tmpDir, options: { ...c, takesClosed, extraRwBinds: [tmpDir] } };
+        return await takeOver(merge, head, step, index);
+      } finally {
+        index?.letGo();
+      }
+    }, c.signal);
   } finally {
-    index?.letGo();
     removeTreeSync(tmpDir);
   }
   return typeof how === 'object' ? whoHasLocked(top) ?? 'Another Git is changing something in this repository. Try again when it has ended.' : how;
@@ -351,7 +356,8 @@ export async function mergeWorktreeBranch(repoRoot: string, branchName: string, 
     // The error says enough when they can't be listed.
     return refused('Refused to merge into repository with an in-progress merge (MERGE_HEAD present).', await listUnmerged(root, c).catch(() => []));
   }
-  const status = await git(root, ['status', '--ignore-submodules=all', '--porcelain', '--untracked-files=no', '-z'], c);
+  // What another merge has done by halves would count as changes.
+  const status = await inTurn(root, () => git(root, ['status', '--ignore-submodules=all', '--porcelain', '--untracked-files=no', '-z'], c), c.signal);
   if (!status.ok) return refused(`Failed to verify clean repository state before merge: ${status.stderr.trim()}`);
   if (status.stdout.length > 0) return refused('Refused to merge into dirty repository root: commit, stash, or discard staged/unstaged changes first.');
 

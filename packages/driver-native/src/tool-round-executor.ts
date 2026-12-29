@@ -393,7 +393,7 @@ export async function executeToolCallRound(
                 readonly isolateNetwork?: boolean | undefined;
               }
               const judge = async (
-                input: unknown, { label, command, targetPaths, placesThere, temporaryFolders }: CallDescription, describe?: DescribeCall,
+                input: unknown, { label, command, targetPaths, placesThere, temporaryFolders, whyNot }: CallDescription, describe?: DescribeCall,
               ): Promise<ApprovalOutcome> => {
                 const approvalReq = {
                   callId: item.callId,
@@ -404,6 +404,7 @@ export async function executeToolCallRound(
                   targetPaths,
                   placesThere,
                   temporaryFolders,
+                  whyNot,
                   rawInput: (input && typeof input === 'object' && !Array.isArray(input))
                     ? (input as Record<string, unknown>)
                     : undefined,

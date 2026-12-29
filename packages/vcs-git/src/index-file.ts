@@ -14,6 +14,8 @@ export const MARK = 0x80;
 const VERSIONS = 0x30;
 const LEFT_OUT = 0x40;
 const HAS_MORE_FLAGS = 0x4000;
+/** The last bits of the flags say how long the name is. They are like this for one of this length and for all longer ones. */
+const LONG_NAME = 0xfff;
 export const SUBMODULE_MODE = 0o160000;
 
 /** Where in the index the mark of the entry is that begins there. */
@@ -50,10 +52,32 @@ export interface IndexEnd {
 const TOP_TREE = /^\0\d+ \d+\n/;
 
 /**
- * The entries of an index one after another, read in pieces of the file, so that its size doesn't matter. An entry is
- * only good until the next one. Nothing for a file that is no index; Git says what is wrong with it.
+ * Passes over up to `most` entries of another mode than `only`, not in the fourth version. It stops at one that isn't in this
+ * piece as a whole or that it isn't sure of. The walk through each of them takes many times as long.
  */
-export function* indexEntries(file: string, hashSize: HashSize): Generator<IndexEntry, IndexEnd | undefined, undefined> {
+function passOver(piece: Buffer, from: number, most: number, hashSize: HashSize, only: number): { readonly at: number; readonly entries: number } {
+  const flagsAt = CONTENT_AT + hashSize;
+  let at = from;
+  let entries = 0;
+  for (; entries < most && at + flagsAt + 2 <= piece.length; entries += 1) {
+    const modeAt = at + MODE_AT;
+    if (((piece[modeAt]! << 24) | (piece[modeAt + 1]! << 16) | (piece[modeAt + 2]! << 8) | piece[modeAt + 3]!) === only) break;
+    const flags = (piece[at + flagsAt]! << 8) | piece[at + flagsAt + 1]!;
+    const nameLength = flags & LONG_NAME;
+    const end = at + flagsAt + ((flags & HAS_MORE_FLAGS) === 0 ? 2 : 4) + nameLength;
+    const next = at + ((end - at + 8) & ~7);
+    if (nameLength === LONG_NAME || next > piece.length || piece[end] !== 0) break;
+    at = next;
+  }
+  return { at, entries };
+}
+
+/**
+ * The entries of an index one after another, read in pieces of the file, so that its size doesn't matter. An entry is
+ * only good until the next one. Nothing for a file that is no index; Git says what is wrong with it. With `only`, those of
+ * another mode are passed over, which takes a fraction of the time.
+ */
+export function* indexEntries(file: string, hashSize: HashSize, only?: number): Generator<IndexEntry, IndexEnd | undefined, undefined> {
   const fd = openSync(file, 'r');
   try {
     const { size } = fstatSync(fd);
@@ -82,6 +106,12 @@ export function* indexEntries(file: string, hashSize: HashSize): Generator<Index
     /** The name before, of which version 4 stores only what is different. */
     let last = '';
     for (let i = 0; i < count; i += 1) {
+      if (only !== undefined && version < 4) {
+        const passed = passOver(piece, at, count - i, hashSize, only);
+        at = passed.at;
+        i += passed.entries;
+        if (i === count) break;
+      }
       let nameAt = CONTENT_AT + hashSize + 2;
       if (!have(nameAt + 2)) return undefined;
       const hasMoreFlags = version > 2 && (piece.readUInt16BE(at + nameAt - 2) & HAS_MORE_FLAGS) !== 0;
@@ -104,16 +134,19 @@ export function* indexEntries(file: string, hashSize: HashSize): Generator<Index
       }
       const [bytes, start, from, to] = [piece, at, at + nameAt, end];
       if (version === 4) last += bytes.toString('latin1', from, to);
-      yield {
-        mode: bytes.readUInt32BE(start + MODE_AT),
-        state: bytes.subarray(start, start + CONTENT_AT + hashSize),
-        at: position - bytes.length + start,
-        sha: () => bytes.toString('hex', start + CONTENT_AT, start + CONTENT_AT + hashSize),
-        isMarked: () => (bytes[start + CONTENT_AT + hashSize]! & MARK) !== 0,
-        isInConflict: () => (bytes[start + CONTENT_AT + hashSize]! & VERSIONS) !== 0,
-        isLeftOut: () => hasMoreFlags && (bytes[start + CONTENT_AT + hashSize + 2]! & LEFT_OUT) !== 0,
-        name: () => (version === 4 ? last : bytes.toString('latin1', from, to)),
-      };
+      const mode = bytes.readUInt32BE(start + MODE_AT);
+      if (only === undefined || mode === only) {
+        yield {
+          mode,
+          state: bytes.subarray(start, start + CONTENT_AT + hashSize),
+          at: position - bytes.length + start,
+          sha: () => bytes.toString('hex', start + CONTENT_AT, start + CONTENT_AT + hashSize),
+          isMarked: () => (bytes[start + CONTENT_AT + hashSize]! & MARK) !== 0,
+          isInConflict: () => (bytes[start + CONTENT_AT + hashSize]! & VERSIONS) !== 0,
+          isLeftOut: () => hasMoreFlags && (bytes[start + CONTENT_AT + hashSize + 2]! & LEFT_OUT) !== 0,
+          name: () => (version === 4 ? last : bytes.toString('latin1', from, to)),
+        };
+      }
       // All versions but the fourth fill an entry up to a multiple of eight. Those bytes can lie in the next piece.
       const length = version === 4 ? to + 1 - start : (to - start + 8) & ~7;
       if (!have(length)) return undefined;
@@ -169,11 +202,11 @@ export function readSubmodules(file: string, hashSize: HashSize): Submodules {
   if (known?.stamp === stamp) return known.submodules;
   const submodules = new Map<string, string>();
   const read = (from: string): string | undefined => {
-    const entries = indexEntries(from, hashSize);
+    const entries = indexEntries(from, hashSize, SUBMODULE_MODE);
     let step = entries.next();
     for (; !step.done; step = entries.next()) {
       const entry = step.value;
-      const name = entry.mode === SUBMODULE_MODE ? entry.name() : '';
+      const name = entry.name();
       // In a split index, one that takes the place of another has no name of its own.
       if (name !== '') submodules.set(Buffer.from(name, 'latin1').toString('utf8'), entry.isInConflict() ? '' : entry.sha());
     }

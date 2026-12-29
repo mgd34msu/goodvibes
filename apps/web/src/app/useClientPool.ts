@@ -1303,6 +1303,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     performSignOutReset({
       isToldByOtherTab,
       isByLink,
+      // That page can go to a computer the browser is paired with. Signing out there ends the pairings as anywhere else.
+      isLinkOnly: isByLink && !poolRef.current?.getToken(activeEnvIdRef.current),
       detachClient: () => {
         cancelAllGlobalStepUps();
         phoneDispatchDetachRef.current?.();

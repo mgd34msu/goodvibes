@@ -20,6 +20,8 @@ export interface SignOutResetHooks {
   readonly isToldByOtherTab?: boolean | undefined;
   /** A link let this page in, so the cookie that is ended is not that of the other pages. */
   readonly isByLink?: boolean | undefined;
+  /** What the link gave is on the screen, and only that ends: the pairings of the browser go on, here and in its other pages. */
+  readonly isLinkOnly?: boolean | undefined;
   /** Nothing is left here of what this browser was signed in with. */
   readonly onSignedOut?: (() => void) | undefined;
   /** A service could not be told yet. It is told as soon as it answers. */
@@ -45,13 +47,13 @@ export function performSignOutReset(hooks: SignOutResetHooks): void {
   clearPluginUiState();
   forgetAllDrafts();
   forgetAllWork();
-  forgetAllPairings();
+  if (!hooks.isLinkOnly) forgetAllPairings();
   forgetAnswers();
   voidClosedWindows();
-  if (!hooks.isToldByOtherTab) tellOtherTabs(hooks.isByLink);
+  if (!hooks.isToldByOtherTab && !hooks.isLinkOnly) tellOtherTabs(hooks.isByLink);
 
   const clients = new Set([...(prevClient ? [prevClient] : []), ...extraClients]);
-  const signIns = [...clients].flatMap((client) => client.logout() ?? []);
+  const signIns = [...clients].flatMap((client) => client.logout() ?? []).filter(({ token }) => !hooks.isLinkOnly || !token);
   endSignIns(signIns, { withCookie: !hooks.isToldByOtherTab, onNotReached: hooks.onNotReached });
   hooks.onSignedOut?.();
 }

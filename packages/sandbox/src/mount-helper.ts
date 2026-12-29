@@ -759,13 +759,13 @@ sub answer {
   my $same = $who . substr $request, 8, 72;
   # Or it is being done at this moment, see "make_call".
   return $untold{$same}{id} = $id if ref $untold{$same};
-  my ($error, $value) = (delete $untold{$same});
+  my ($error, $value) = split / /, delete($untold{$same}) // '';
   ($error, $value) = act($id, $number, @given) unless defined $error;
   ($error, $value) = act($id, $number, @given) if ($error // 0) == 13 && open_project();
   return if defined $value && $value < 0;
   my $reply = pack 'Q q l L', $id, $value || 0, -($error || 0), defined $error ? 0 : 1;
   return if (defined $error || !$goes_nowhere) && ioctl $calls, 0xC0182101, $reply;
-  if (defined $error) { $untold{$same} = $error }
+  if (defined $error) { $untold{$same} = "$error " . ($value || 0) }
   # A kernel without Landlock (before 5.5) lets no call go on.
   elsif ($goes_nowhere ||= $! == 22) { make_call($id, $same, $number, @given) }
 }
@@ -833,7 +833,9 @@ sub hand_over {
   my ($id, $open, $flags) = @_;
   my ($value, $keep) = (undef, $flags & 0x80000);
   my $given = pack 'Q L4', $id, 2, $open, 0, $keep;
-  if (ioctl $calls, 0x40182103, $given) { $value = -1 }
+  # One that the command writes to is closed here before the answer: it may start the file at once, and Linux starts none that
+  # somebody still has open for writing.
+  if (!($flags & 3) && ioctl $calls, 0x40182103, $given) { $value = -1 }
   else {
     $given = pack 'Q L4', $id, 0, $open, 0, $keep;
     $value = ioctl $calls, 0x40182103, $given;
@@ -2630,7 +2632,9 @@ const umaskOf = () => parseInt(/^Umask:\s*(\d+)/m.exec(readText("/proc/" + asker
 const handOver = (id, open, flags) => {
   const given = (how) => { const all = Buffer.alloc(24); all.writeBigUInt64LE(id, 0); [how, open, 0, flags & 0x80000].forEach((one, i) => all.writeUInt32LE(one, 8 + 4 * i)); return all; };
   let value;
-  if (call("ioctl", listener, 0x40182103, given(2)) >= 0) value = true;
+  // One that the command writes to is closed here before the answer: it may start the file at once, and Linux starts none that
+  // somebody still has open for writing.
+  if (!(flags & 3) && call("ioctl", listener, 0x40182103, given(2)) >= 0) value = true;
   else {
     const number = call("ioctl", listener, 0x40182103, given(0));
     if (number >= 0) value = { value: number };

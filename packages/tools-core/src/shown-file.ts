@@ -74,6 +74,10 @@ async function lessOf(path: string, { sizeBytes, whole }: FileToShow, pages: Pag
   const bytes = await whole();
   if (!isPdf) {
     const pictures = await picturesWithin(bytes, SMALLER_PICTURE, signal);
+    // One that can't be opened comes back as it is.
+    if (pictures.some((picture) => !isLost(picture) && picture.bytes === bytes)) {
+      return `"${path}" (${size}) is too large to be shown as it is, and it can't be opened to make it smaller. It may be damaged.`;
+    }
     return {
       output: [`Attached the picture "${path}" (${size}), made smaller for you.`, ...notesOnLostPages(path, pictures)].join(' '),
       images: pictures.flatMap((picture): ReadImage[] =>

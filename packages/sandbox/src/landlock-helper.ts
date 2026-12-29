@@ -829,7 +829,7 @@ sub lock_at {
 }
 sub allowed { my ($f, $name, $dir, $is_closed) = place_of(@_); return $f && !$is_closed ? ($f, $name, $dir) : () }
 
-# The same for a folder that the command has all rights to: one on the list, or anywhere in one.
+# The same for a folder that the command has all rights to: one on the list or from the store, or anywhere in one.
 sub in_writable {
   my ($folder, $at) = @_;
   my $path = path_at($at);
@@ -845,7 +845,7 @@ sub may_write {
   my ($dir) = @_;
   my $last = '';
   while (my @s = stat $dir) {
-    return 1 if (is_on_list(@s) // '') eq 'rw';
+    return 1 if (is_on_list(@s) // '') eq 'rw' || $given{id_of("$dir/.") // ''};
     return 0 if "$s[0] $s[1]" eq $last;
     ($dir, $last) = ("$dir/..", "$s[0] $s[1]");
   }
@@ -1141,6 +1141,17 @@ sub note_terminal {
   push @terminals, $other if $other >= 0;
 }
 
+# Where a new file is made: when a link leads to nothing yet, that is where it leads.
+sub end_of {
+  my ($folder, $path) = @_;
+  for (1 .. 40) {
+    my $here = as_seen($folder, $path);
+    my $to = readlink($here) // last;
+    last if $to eq '' || -e $here || (place_in($folder, $path))[3];
+    $path = ord $to == 47 ? $to : $path =~ s{[^/]*\z}{$to}r;
+  }
+  return $path;
+}
 sub make_file {
   my ($id, $folder, $at, $flags, $mode) = @_;
   return if $flags & 010000000;
@@ -1151,7 +1162,10 @@ sub make_file {
     return $f ? 95 : undef;
   }
   for ($flags & 0100 ? 1 .. 5 : ()) {
-    my ($f, $name, $dir, $is_closed) = place_of($folder, $at) or last;
+    my $asked = path_at($at) // last;
+    # "openat2" is for programs that say which links they follow.
+    $asked = end_of($folder, $asked) unless $flags & (0200 | $n{nofollow}) || unpack('x16 l', $request) == $n{openat2};
+    my ($f, $name, $dir, $is_closed) = place_in($folder, $asked) or last;
     last if $is_closed && $f->{copy} && $name eq 'config' && !($flags & 0200);
     return defined $f->{tree} ? open_in_tree($id, $f, $name, $flags) : () if $is_closed;
     return if defined $f->{trees} || is_only_its_own($f, $name);

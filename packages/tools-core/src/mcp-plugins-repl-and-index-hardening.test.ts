@@ -628,18 +628,9 @@ describe('MCP OAuth, server teardown, and client lifecycle hardening', () => {
     expect(sseStreamAborted).toBe(true);
   });
 
-  test('McpHttpSseClient serializes server-initiated elicitation requests, caps burst backlog, and rejects non-primitive JSON-RPC ids', async () => {
-    let activeElicitations = 0;
-    let maxConcurrentElicitations = 0;
-    let completedElicitations = 0;
-    const elicGates: Array<() => void> = [];
-    let notifyGate: (() => void) | undefined;
-    const waitForGate = (): Promise<void> =>
-      elicGates.length > 0
-        ? Promise.resolve()
-        : new Promise<void>((resolve) => {
-            notifyGate = resolve;
-          });
+  test('a question of a server that nobody has answered yet holds up nothing else it asks, and goes when the server takes it back', async () => {
+    const answers: Array<() => void> = [];
+    const takenBackQuestions: string[] = [];
     const postedReplies: Array<Record<string, unknown>> = [];
     let notifyReply: (() => void) | undefined;
     const waitForReplies = async (target: number): Promise<void> => {
@@ -685,17 +676,14 @@ describe('MCP OAuth, server teardown, and client lifecycle hardening', () => {
         transport: 'sse',
         url: 'http://127.0.0.1:9999/sse',
         cwd: tmpdir(),
-        onElicitation: async () => {
-          activeElicitations += 1;
-          maxConcurrentElicitations = Math.max(maxConcurrentElicitations, activeElicitations);
+        onElicitation: async ({ message }, takenBack) => {
           await new Promise<void>((resolve) => {
-            elicGates.push(resolve);
-            const wake = notifyGate;
-            notifyGate = undefined;
-            wake?.();
+            answers.push(resolve);
+            takenBack?.addEventListener('abort', () => {
+              takenBackQuestions.push(message);
+              resolve();
+            });
           });
-          activeElicitations -= 1;
-          completedElicitations += 1;
           return { action: 'decline' };
         },
       },
@@ -709,22 +697,22 @@ describe('MCP OAuth, server teardown, and client lifecycle hardening', () => {
         // Non-primitive id (object) must be ignored
         `data: ${JSON.stringify({ jsonrpc: '2.0', id: { bad: true }, method: 'elicitation/create', params: { message: 'bad', requestedSchema: { type: 'object', properties: {} } } })}\n\n`,
       ];
-      // Burst 20 requests in a single SSE batch -> first 16 queued sequentially, 17..20 immediately rejected with -32000
+      // 16 of them can be open at once; the others are refused.
       for (let i = 1; i <= 20; i += 1) {
         frames.push(
           `data: ${JSON.stringify({ jsonrpc: '2.0', id: `req-${i}`, method: 'elicitation/create', params: { message: `m${i}`, requestedSchema: { type: 'object', properties: {} } } })}\n\n`,
         );
       }
+      frames.push(`data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 'req-3' } })}\n\n`);
+      frames.push(`data: ${JSON.stringify({ jsonrpc: '2.0', id: 'ping', method: 'ping' })}\n\n`);
       sseController.enqueue(enc.encode(frames.join('')));
-      // Drain all 16 serialized handlers via event-driven notifications (zero polling)
-      for (let drained = 0; drained < 16; drained += 1) {
-        await waitForGate();
-        const release = elicGates.shift()!;
-        release();
-      }
+      await waitForReplies(5);
+      expect(postedReplies.some((r) => r['id'] === 'ping')).toBe(true);
+      expect(answers).toHaveLength(16);
+      expect(takenBackQuestions).toEqual(['m3']);
+      for (const answer of answers) answer();
       await waitForReplies(20);
-      expect(maxConcurrentElicitations).toBe(1);
-      expect(completedElicitations).toBe(16);
+      expect(postedReplies.some((r) => r['id'] === 'req-3')).toBe(false);
       const overflowErrors = postedReplies.filter(
         (r) => typeof r['error'] === 'object' && r['error'] !== null && (r['error'] as { code?: number }).code === -32000,
       );

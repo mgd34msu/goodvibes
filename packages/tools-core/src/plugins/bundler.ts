@@ -361,8 +361,35 @@ function syntaxDiagnosticsOf(sf: ts.SourceFile, isJsx: boolean): readonly ts.Dia
   return program.getSyntacticDiagnostics(sf);
 }
 
-/** `with {` or `assert {`, also with a colon, line ends and comments in between. */
-const MAY_HAVE_IMPORT_ATTRIBUTES = /\b(?:with|assert)\b(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/|\/\/[^\n\r\u2028\u2029]*[\n\r\u2028\u2029]|["'\]:])*\{/;
+/**
+ * Whether `with {` or `assert {` is in it, also with a colon, line ends and comments in between. It is read once from
+ * front to back: a pattern takes seconds for some texts, and gives up at others.
+ */
+function mayHaveImportAttributes(source: string): boolean {
+  const word = /\b(?:with|assert)\b/g;
+  const behindNextWord = (): number => (word.exec(source) ? word.lastIndex : source.length);
+  let next = behindNextWord();
+  // Several can be so at once: a word can stand in a comment behind another word.
+  let [isBetween, hasSlash, inBlock, hasStar, inLine] = [false, false, false, false, false];
+  for (let at = next; at < source.length; at += 1) {
+    if (at === next) {
+      isBetween = true;
+      next = behindNextWord();
+    }
+    const char = source.charAt(at);
+    if (isBetween && char === '{') return true;
+    const isLineEnd = /[\n\r\u2028\u2029]/.test(char);
+    [isBetween, hasSlash, inBlock, hasStar, inLine] = [
+      (isBetween && /[\s"'\]:]/.test(char)) || (hasStar && char === '/') || (inLine && isLineEnd),
+      isBetween && char === '/',
+      (hasSlash && char === '*') || (inBlock && char !== '*') || (hasStar && char !== '*' && char !== '/'),
+      (inBlock || hasStar) && char === '*',
+      (hasSlash && char === '/') || (inLine && !isLineEnd),
+    ];
+    if (!isBetween && !hasSlash && !inBlock && !hasStar && !inLine) at = next - 1;
+  }
+  return false;
+}
 
 /**
  * Inspect untrusted JS/TS/JSX/TSX source with triple-parser agreement BEFORE passing it to
@@ -572,7 +599,7 @@ export function assertNoPluginImportMacros(
   }
   // Tree-sitter does not know all of the language, such as `export { x as function }`. TypeScript and Bun have read the
   // whole file; it is refused only if attributes of an import could be in it that they have both missed.
-  const unread = MAY_HAVE_IMPORT_ATTRIBUTES.test(source) ? root.find({ rule: { kind: 'ERROR' } }) : null;
+  const unread = mayHaveImportAttributes(source) ?root.find({ rule: { kind: 'ERROR' } }) : null;
   if (unread) {
     throw new Error(
       `Sandboxed source "${displayPath}" refused: syntax error or unsupported construct near "${unread.text().slice(0, 64)}".`,

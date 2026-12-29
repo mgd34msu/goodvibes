@@ -59,15 +59,22 @@ export async function saveToDownloads(name: string, bytes: Uint8Array): Promise<
   await mkdir(folder, { recursive: true });
   for (let number = 0; ; number += 1) {
     const path = join(folder, fileName(name, number));
+    let file: FileHandle;
     try {
-      await writeFile(path, bytes, { flag: 'wx' });
+      file = await open(path, 'wx');
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue;
       throw err;
     }
     try {
+      try {
+        await writeAll(file, bytes);
+      } finally {
+        await file.close();
+      }
       markAsFromOutside(path);
     } catch (err) {
+      // On a full disk there is only a part of it
       await rm(path, { force: true });
       throw err;
     }
@@ -113,7 +120,12 @@ export async function beginDownload(name: string, { isFromOutside = false }: { r
           if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue;
           throw err;
         }
-        renameSync(arriving, path);
+        try {
+          renameSync(arriving, path);
+        } catch (err) {
+          await rm(path, { force: true });
+          throw err;
+        }
         process.off('exit', removeAtExit);
         return path;
       }

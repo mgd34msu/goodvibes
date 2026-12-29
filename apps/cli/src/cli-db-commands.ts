@@ -120,6 +120,8 @@ export async function runDbCommand(
   let dbName: SalvageDatabaseName = 'goodvibes.db';
   let dataDir = resolve(opts?.dataDir ?? resolveGoodVibesV4HomeFast());
   let allowForeignKeyViolations = false;
+  /** For `scripts/install.sh`, which only wants to know `usedBy`: a large file isn't read as a whole for that. */
+  let isQuick = false;
 
   for (let i = 1; i < argv.length; i += 1) {
     const raw = argv[i]!;
@@ -138,7 +140,7 @@ export async function runDbCommand(
 
     const eqIdx = raw.indexOf('=');
     const flag = eqIdx >= 0 ? raw.slice(0, eqIdx) : raw;
-    if (subcommand !== 'salvage' && (flag === '--db' || flag === '--allow-foreign-key-violations')) {
+    if (flag === '--quick' ? subcommand !== 'check' : subcommand !== 'salvage' && (flag === '--db' || flag === '--allow-foreign-key-violations')) {
       return emitUsageError(`Unknown option "${flag}" for \`goodvibes db ${subcommand}\``, errorOutput, out, errOut);
     }
     const inlineVal = eqIdx >= 0 ? raw.slice(eqIdx + 1) : undefined;
@@ -185,6 +187,12 @@ export async function runDbCommand(
         allowForeignKeyViolations = true;
         break;
       }
+      case '--quick': {
+        const err = assertNoVal();
+        if (err) return emitUsageError(err, errorOutput, out, errOut);
+        isQuick = true;
+        break;
+      }
       case '--json': {
         const err = assertNoVal();
         if (err) return emitUsageError(err, errorOutput, out, errOut);
@@ -214,8 +222,7 @@ export async function runDbCommand(
   const isJson = output === 'json' || output === 'stream-json';
   if (subcommand === 'check') {
     const usedBy = newerVersionIn(dataDir);
-    // `scripts/install.sh` reads `usedBy`, and doesn't wait until all of a large file is read.
-    const problem = usedBy === undefined ? whyNotReadable(join(dataDir, 'goodvibes.db'), !isJson) : newerDataText(usedBy).join('\n');
+    const problem = usedBy === undefined ? whyNotReadable(join(dataDir, 'goodvibes.db'), !isQuick) : newerDataText(usedBy).join('\n');
     const ok = problem === undefined;
     if (isJson) out(`${JSON.stringify({ schemaVersion: 1, ok, usedBy, ...(ok || usedBy !== undefined ? {} : { problem }) })}\n`);
     else out(`${problem ?? `GoodVibes ${GOODVIBES_VERSION} can read the data in ${dataDir}.`}\n`);

@@ -145,7 +145,7 @@ goodvibes plugin trust list | revoke <id>
 goodvibes backup export <file.gvbackup> [--include-code-indexes]
 goodvibes backup import <file.gvbackup> [--target <folder>] [--mode migrate|clone] [--force]
 goodvibes backup transfer <address> [--out <file.gvbackup>] [--mode migrate|clone] [--force] [--include-code-indexes] [--token-file <file>|--token-stdin]
-goodvibes db check
+goodvibes db check [--quick]
 goodvibes db restore
 goodvibes db salvage [--db goodvibes|decisions] [--allow-foreign-key-violations]
 ```
@@ -155,3 +155,4 @@ goodvibes db salvage [--db goodvibes|decisions] [--allow-foreign-key-violations]
 - `--force` replaces the data that is here already. `--include-code-indexes` also takes along what GoodVibes could make again from your files.
 - The passphrase comes from `--passphrase-file <file>` or `GOODVIBES_BACKUP_PASSPHRASE`, and without either you are asked for it.
 - `--data-dir <folder>` names the folder with the data when it is not the usual one.
+- `check` reads all of the data. With `--quick` it only opens it, so damage can go unnoticed, and says whether a newer version has used it.

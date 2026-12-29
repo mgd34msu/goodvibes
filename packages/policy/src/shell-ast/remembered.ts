@@ -5,7 +5,24 @@
 export class Memory extends Map<string, Map<string, unknown>> {
   /** Set while everything else stands still for the work on the command, which then has to break off when it takes long. */
   isInHaste = false;
+  private before: Memory | undefined;
+
+  /** For the next command. It often starts the same scripts, and how those are read doesn't have to be found out again. */
+  forNext(): Memory {
+    const next = new Memory();
+    this.before = undefined;
+    next.before = this;
+    return next;
+  }
+
+  /** What the command before this one found out about the same text. */
+  fromBefore(question: string, about: string): unknown {
+    return this.before && OF_A_TEXT_RE.test(question) ? this.before.get(question)?.get(about) : undefined;
+  }
 }
+
+/** The answers to these follow from the text alone, whatever is around it or on the disk. */
+const OF_A_TEXT_RE = /^(?:tree|tokens|other readings)(?: |$)/;
 
 let memory: Memory | undefined;
 
@@ -29,7 +46,7 @@ export function remembered<T>(question: string, about: string, find: () => T): T
   if (answers.size === 0) memory.set(question, answers);
   const known = answers.get(about);
   if (known !== undefined) return known as T;
-  const found = find();
+  const found = (memory.fromBefore(question, about) as T | undefined) ?? find();
   answers.set(about, found);
   return found;
 }

@@ -83,11 +83,15 @@ function tagEnd(html: string, from: number): number {
 const ENDS_SVG = /^(?:b|big|blockquote|body|br|center|code|dd|div|dl|dt|em|embed|h[1-6]|head|hr|i|img|li|listing|menu|meta|nobr|ol|p|pre|ruby|s|small|span|strike|strong|sub|sup|table|tt|u|ul|var)$/;
 /** HTML can stand in these parts of an svg. */
 const HOLDS_HTML = /^(?:foreignobject|desc|title)$/;
+/** They end the cell of a table that an svg stands in, also from inside such a part. */
+const PART_OF_TABLE = /^(?:caption|col|colgroup|tbody|td|tfoot|th|thead|tr)$/;
 
 /** Where the svg ends that began before `from`, also when it is never closed; -1 when nothing comes behind it. */
 function* svgEnd(html: string, from: number): Generator<void, number> {
   const next = /<(?:!--|!\[CDATA\[|(\/?)([a-z][^\s/>]*))/gi;
-  const opened = new Set<string>();
+  /** What is open in it, the last one at the end, and how many of each name are. */
+  const open: string[] = [];
+  const numbers = new Map<string, number>();
   let withHtml = 0;
   let tags = 0;
   next.lastIndex = from;
@@ -104,16 +108,29 @@ function* svgEnd(html: string, from: number): Generator<void, number> {
     }
     const isClosing = slash === '/';
     if (isClosing && name === 'svg') return index;
-    // What closes without having been opened in it is what the svg stands in.
-    if (withHtml === 0 && (isClosing ? !opened.has(name) : ENDS_SVG.test(name))) return index;
+    const isOpen = Boolean(numbers.get(name));
+    // What closes without being open in it is what the svg stands in, unless only an svg has such parts.
+    const isBehind = isClosing
+      ? !isOpen && (withHtml === 0 ? !HOLDS_HTML.test(name) : name === 'table' || PART_OF_TABLE.test(name))
+      : (withHtml === 0 && ENDS_SVG.test(name)) || (PART_OF_TABLE.test(name) && !numbers.get('table'));
+    if (isBehind) return index;
     const end = tagEnd(html, index + 1);
     if (end === -1) return -1;
-    if (!isClosing) opened.add(name);
-    if (HOLDS_HTML.test(name)) {
-      if (isClosing) withHtml = Math.max(0, withHtml - 1);
-      else if (!endsItself(html.slice(index + 1, end))) withHtml += 1;
-    }
     next.lastIndex = end + 1;
+    if (isClosing) {
+      // It also closes what is still open in it.
+      for (const closed of isOpen ? open.splice(open.lastIndexOf(name)) : []) {
+        numbers.set(closed, numbers.get(closed)! - 1);
+        if (HOLDS_HTML.test(closed)) withHtml -= 1;
+      }
+      continue;
+    }
+    const tag = html.slice(index + 1, end);
+    if (withHtml === 0 && name === 'font' && ['color', 'face', 'size'].some((look) => attribute(tag, look) !== undefined)) return index;
+    if (endsItself(tag)) continue;
+    open.push(name);
+    numbers.set(name, (numbers.get(name) ?? 0) + 1);
+    if (HOLDS_HTML.test(name)) withHtml += 1;
   }
   return -1;
 }

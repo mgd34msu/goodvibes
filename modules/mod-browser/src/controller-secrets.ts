@@ -241,6 +241,9 @@ export async function fillSecretBatchImpl(
         return { ok: false, filled: [], typedAny: false, reason: 'Refused secret fill: secret redaction guard is not active for this page.' };
       }
 
+      const valueOf = (name: string): string | undefined => entries.find(({ fieldName }) => fieldName === name)?.value;
+      host.chromiumManager.keepCardOutOfFiles({ number: valueOf('number'), securityCode: valueOf('securityCode') });
+
       const buildSecretTargetCheckExpr = (selector: string, fieldName?: string, expectedOrigin = pageOrigin): string => {
         const isExplicitExpiryField = fieldName === 'expiry' || fieldName === 'expMonth' || fieldName === 'expYear';
         const allowSelectField = fieldName === 'expMonth' || fieldName === 'expYear';

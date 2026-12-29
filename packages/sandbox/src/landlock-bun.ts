@@ -1292,7 +1292,20 @@ ${BUN_PROCESS_FILES}
 // In a worktree that belongs to another session, there is nothing but files to be made.
 const noMoreThere = (f) => Boolean(f.inTrees) && isShut(f);
 
-const makeLink = (folder, at, toFolder, toAt, flags) => {
+// For a second name of the file that a link leads to, and not of the link: where that is, for the program. undefined when the kernel
+// has to follow it, as with the links of a process, which say something else than where they lead.
+const ledTo = (folder, at) => {
+  let path = textAt(at);
+  for (let i = 0; path !== null && i < 40; i += 1) {
+    const to = readlink(asSeen(folder, path));
+    if (to === null) return path;
+    if (to === "" || to.endsWith("/") || /^\/(?:proc|dev\/fd)\//.test(path)) return;
+    path = to.startsWith("/") ? to : path.replace(/[^/]*$/, () => to);
+  }
+};
+const makeLink = (folder, given, toFolder, toAt, flags) => {
+  const at = flags & 0x400 ? ledTo(folder, given) : given;
+  if (at === undefined) return;
   let [from, to] = [placeOf(folder, at), placeOf(toFolder, toAt)];
   if (from?.closed || to?.closed || !from && !to || to && noMoreThere(to.f)) return;
   if (!from || !to) {

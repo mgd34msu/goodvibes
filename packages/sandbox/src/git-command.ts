@@ -549,6 +549,7 @@ esac`;
 const MAY_SET = `    case $gv_name in
       branch)
         case " $* " in
+          *' -u'* | *' --set-upstream'*) gv_waits=1 ;;
           *' branch ' | *' -'[alrv]* | *' --all '* | *' --contains '* | *' --format'* | *' --list '* | *' --merged '* | *' --points-at '* | *' --remotes '* | *' --show-current '* | *' --sort'*) ;;
           *) gv_waits=1 ;;
         esac

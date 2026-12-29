@@ -110,6 +110,8 @@ export class SharedChats implements ChatSharer {
   private begunElsewhere: Map<string, Begun> | undefined;
   /** The machines that are back with an earlier version: what they had begun is being answered, and then the rest is told. */
   private readonly wentBack = new Map<string, 'answering' | 'telling'>();
+  /** The replies a chat is being told of at this moment. It is stored once that is done, so that nothing stays untold when GoodVibes ends meanwhile. */
+  private readonly beingTold = new Set<string>();
   /** What was said here and the other machines don't have yet. */
   private readonly toTell: Said[] = [];
   private hasStarted = false;
@@ -180,7 +182,8 @@ export class SharedChats implements ChatSharer {
         await machines.answer({ place, id: `again_${id}`, sender, content: `${what}\n\n${text}` });
         settled(new Set([id]));
       }
-      // The rest can only be told. That a reply goes on there is no longer true.
+      // The rest can only be told. That a reply goes on there is no longer true, also where a chat is just hearing it.
+      for (const { id, goesOn } of this.begun().get(nodeId) ?? []) if (goesOn) this.beingTold.delete(id);
       this.keepBegun(nodeId, (this.begun().get(nodeId) ?? []).map((reply) => (reply.goesOn ? { ...reply, isTold: false } : reply)));
       this.wentBack.set(nodeId, 'telling');
       await this.tellGone();
@@ -466,17 +469,18 @@ export class SharedChats implements ChatSharer {
   /** Tells the chats that wait for a reply of a machine that is gone, each once and by one of the machines that are left. */
   private async tellGone(): Promise<void> {
     const { channelManager } = this.port.live;
-    const machines = this.port.machines();
+    // GoodVibes can have ended while that machine was looked for.
+    const machines = this.port.sink.isClosed() ? undefined : this.port.machines();
     if (!machines || !channelManager) return;
     for (const nodeId of [...this.begun().keys()]) {
       for (const { channelId, place } of this.chatsHere()) {
         // As it is now: while a text to the chat before was on its way, that machine may have come back, or another round may have told this chat.
         const isBackAsBefore = this.wentBack.get(nodeId);
         if (isBackAsBefore === 'answering' || (machines.canReach(nodeId) && !isBackAsBefore)) break;
-        const replies = (this.begun().get(nodeId) ?? []).filter((reply) => reply.place === place && !reply.isTold);
+        const replies = (this.begun().get(nodeId) ?? []).filter((reply) => reply.place === place && !reply.isTold && !this.beingTold.has(reply.id));
         if (replies.length === 0 || !machines.isFirst(place)) continue;
         const ids = new Set(replies.map(({ id }) => id));
-        this.keepTold(nodeId, ids, true);
+        for (const id of ids) this.beingTold.add(id);
         const [name, here] = [machines.nameOf(nodeId), machines.nameOf(machines.nodeId)];
         const goesOn = `[GoodVibes] ${name} is at work on the reply, and ${here} can't reach it any more. The reply goes on as soon as ${name} is back. ${here} answers what you write until then.`;
         const isOver = `[GoodVibes] ${name} was at work on the reply, and ${here} can't reach it any more. Write your message again, and ${here} answers it.`;
@@ -484,17 +488,15 @@ export class SharedChats implements ChatSharer {
           ? `[GoodVibes] ${name} was at work on the reply before it went back to an earlier version, and does not go on with it. Write your message again.`
           : replies.some((reply) => reply.goesOn) ? goesOn : isOver;
         const sent = await channelManager.send(channelId, text, { skipDlq: true }).catch(() => undefined);
+        for (const id of ids) this.beingTold.delete(id);
         // GoodVibes has ended, and tells the rest after the next start.
         if (this.port.sink.isClosed()) return;
         // Without a connection of its own, this machine can't tell whether the other one is gone.
-        if (!sent?.delivered && sent?.triedAt === undefined) this.keepTold(nodeId, ids, false);
-        else for (const other of machines.othersWith(place)) if (machines.canReach(other)) machines.tellMachine(other, TOLD_KIND, [...ids]);
+        if (!sent?.delivered && sent?.triedAt === undefined) continue;
+        this.keepBegun(nodeId, (this.begun().get(nodeId) ?? []).map((reply) => (ids.has(reply.id) ? { ...reply, isTold: true } : reply)));
+        for (const other of machines.othersWith(place)) if (machines.canReach(other)) machines.tellMachine(other, TOLD_KIND, [...ids]);
       }
     }
-  }
-
-  private keepTold(nodeId: string, ids: ReadonlySet<string>, isTold: boolean): void {
-    this.keepBegun(nodeId, (this.begun().get(nodeId) ?? []).map((reply) => (ids.has(reply.id) ? { ...reply, isTold } : reply)));
   }
 
   private begun(): ReadonlyMap<string, Begun> {

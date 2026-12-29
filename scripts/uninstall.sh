@@ -64,14 +64,15 @@ EOF
       echo "Your data in ${STATE_DIR} stays, because another GoodVibes has started and uses it: $(name_of "${other}"). $(how_to_end "${other}")" >&2
       exit 1
     fi
-    if [ -d "${STATE_DIR}" ]; then
+    if [ -d "${STATE_DIR}" ] && [ -n "$(ls -A "${STATE_DIR}")" ]; then
       rm -rf -- "${STATE_DIR}"
-      remove_copies
       echo "Removed your data in ${STATE_DIR}."
     else
-      # Its disk can be away without a link that says so.
+      # Its disk can be away without a link that says so. Where it belongs there may be an empty folder then.
+      rmdir -- "${STATE_DIR}" 2>/dev/null || true
       echo "No data was removed: there is none in ${STATE_DIR}."
     fi
+    remove_copies
     return
   fi
   if [ -n "${other}" ]; then echo "Another GoodVibes still runs with your data: $(name_of "${other}") (process ${other})."; fi

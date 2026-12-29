@@ -1184,7 +1184,7 @@ export async function tryOpenViaCdpImpl(
         navStarted = true;
         const navRes: Record<string, unknown> = openTabId !== undefined
           ? { frameId: openTabId }
-          : await cdp.send('Page.navigate', { url: safeUrl.toString() });
+          : await withinLimit(cdp.send('Page.navigate', { url: safeUrl.toString() }), stop);
         const navError = typeof navRes['errorText'] === 'string' && navRes['errorText'].trim()
           ? navRes['errorText'].trim()
           : undefined;
@@ -1230,7 +1230,7 @@ export async function tryOpenViaCdpImpl(
             navSettled = false;
           }
           if (!navSettled) {
-            await new Promise<void>((resolve) => {
+            await withinLimit(new Promise<void>((resolve) => {
               if (navSettled) {
                 resolve();
                 return;
@@ -1244,7 +1244,7 @@ export async function tryOpenViaCdpImpl(
                 clearTimeout(timer);
                 resolve();
               };
-            });
+            }), stop);
             const secondDoc = await readPageDoc();
             parsedVal = secondDoc;
             authoritativeHref = secondDoc.frameUrl;
@@ -1252,7 +1252,7 @@ export async function tryOpenViaCdpImpl(
         }
         if (parsedVal.loading) {
           // The document has only begun to arrive: read its text once all of it is there.
-          await new Promise<void>((resolve) => {
+          await withinLimit(new Promise<void>((resolve) => {
             if (documentParsed) {
               resolve();
               return;
@@ -1263,7 +1263,7 @@ export async function tryOpenViaCdpImpl(
               clearTimeout(timer);
               resolve();
             };
-          });
+          }), stop);
           const wholeDoc = await readPageDoc();
           parsedVal = wholeDoc;
           authoritativeHref = wholeDoc.frameUrl;
@@ -1278,7 +1278,7 @@ export async function tryOpenViaCdpImpl(
         throw fatalSecurityError;
       }
       const finalHref = authoritativeHref || parsedVal.href || safeUrl.toString();
-      const safeFinal = await host.resolveSafeUrl(finalHref);
+      const safeFinal = await withinLimit(host.resolveSafeUrl(finalHref), stop);
       if (fatalSecurityError) {
         throw fatalSecurityError;
       }

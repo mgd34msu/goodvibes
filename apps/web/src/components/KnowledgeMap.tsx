@@ -120,8 +120,10 @@ function readThemePalette(): KnowledgeSvgPalette {
   };
 }
 
+/** Without the characters that XML can't hold: with one of them in a title no browser would draw the picture. */
 function escapeXml(value: string): string {
   return value
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')

@@ -10,7 +10,10 @@ const PIECE_SECONDS = 0.5;
 const LEAST_PIECE_BYTES = 4 * 1024;
 /** Until it is known how fast the client reads. */
 const FIRST_PIECE_BYTES = 8 * 1024;
-/** One report can come late. */
+/**
+ * One report can come late. And many a slow line lets a little through at once after a pause: how fast that was read says
+ * nothing about more than a few times as much.
+ */
 const MOST_GROWTH = 4;
 /** Reports can be held up on the way and then come at once. Between those lies no time that the client took to read. */
 const TOGETHER_MS = 50;
@@ -140,7 +143,7 @@ export class ClientPace {
     const seconds = Math.max(1, reports.ms) / 1000;
     const adjusted = (known: number, amount: number, forSeconds: number, least: number, most: number): number => {
       const grown = (reports.bytes / seconds) * forSeconds;
-      if (grown > known) return Math.min(grown, most);
+      if (grown > known) return Math.max(known, Math.min(grown, most, reports.bytes * MOST_GROWTH));
       return reports.hadToWait ? Math.max(Math.min((amount / seconds) * forSeconds, known), least) : known;
     };
     this.piece = adjusted(reports.piece, reports.bytes, PIECE_SECONDS, LEAST_PIECE_BYTES, reports.piece * MOST_GROWTH);

@@ -30,6 +30,7 @@ import {
 } from '@goodvibes/sandbox';
 import { browserLaunchCauseBattery, browserProvisionFailureBattery } from './batteries.ts';
 import { endBrowser, endLeftBrowser, endLeftBrowsers, starterArgument } from './left-browser.ts';
+import { SessionFiles } from './session-files.ts';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 export interface ManagedChromiumOptions {
@@ -878,6 +879,7 @@ const STARTS_WITHIN_MS = 60_000;
  */
 export class ManagedChromiumManager {
   private child: ContainedProcessHandle | null = null;
+  private sessionFiles: SessionFiles | null = null;
   private pinningProxy: PinningBrowserProxyHandle | null = null;
   private launchPromise: Promise<ManagedChromiumStatus> | null = null;
   private launchPromiseGen = 0;
@@ -913,6 +915,11 @@ export class ManagedChromiumManager {
   /** Ends the browser that a killed GoodVibes left behind. */
   endLeft(): Promise<void> {
     return endLeftBrowsers(this.defaultProfilesRoot);
+  }
+
+  /** Before a card is typed into a page: from then on it is kept out of the files in which this browser remembers its open pages. */
+  keepCardOutOfFiles(card: Parameters<SessionFiles['keepOut']>[0]): void {
+    this.sessionFiles?.keepOut(card);
   }
 
   /** Internal-only CDP base URL for BrowserController; never exposed over public RPCs. */
@@ -1138,6 +1145,8 @@ export class ManagedChromiumManager {
       throw new Error('Managed Chromium launch cancelled by shutdown.');
     }
     this.child = child;
+    const sessionFiles = new SessionFiles(profileDir);
+    this.sessionFiles = sessionFiles;
 
     let stderrBuf = '';
     if (child.stderr) {
@@ -1159,6 +1168,7 @@ export class ManagedChromiumManager {
     let exitedEarly = false;
     void child.exited.then(() => {
       exitedEarly = true;
+      void sessionFiles.end();
       if (this.child === child) {
         this.child = null;
         this.internalCdpBaseUrl = undefined;
@@ -1312,6 +1322,7 @@ export class ManagedChromiumManager {
     this.launchPromiseGen = 0;
     const c = this.child;
     this.child = null;
+    const { sessionFiles } = this;
     const proxy = this.pinningProxy;
     this.pinningProxy = null;
     const address = this.internalWsEndpoint;
@@ -1319,6 +1330,7 @@ export class ManagedChromiumManager {
     this.internalWsEndpoint = undefined;
     if (c) {
       await endBrowser(c, address, 1_000);
+      await sessionFiles?.end();
     }
     if (proxy) {
       await proxy.close().catch(() => {});

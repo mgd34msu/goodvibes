@@ -388,7 +388,8 @@
   }
 
   .gv-model-picker-steps {
-    min-height: 0;
+    /* A few models below the field to search them; the rest of the window scrolls. */
+    min-height: 240px;
     max-height: none;
   }
 }

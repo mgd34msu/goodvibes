@@ -40,6 +40,16 @@ export function escapeSbplString(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
+/** So many bytes a text in the rules can have. With a longer one, macOS reads none of them, and no command runs. */
+const LONGEST_TEXT = 1_023;
+
+/** The same rules, with each text that is too long put together from parts. */
+export const withReadableTexts = (rules: string): string =>
+  rules.replace(/(#?)"((?:[^"\\]|\\[^])*)"/g, (whole, mark: string, text: string) => {
+    if (Buffer.byteLength(text) <= LONGEST_TEXT) return whole;
+    return `(string-append ${(text.match(/(?:[^\\]|\\[^]){1,200}/gu) ?? []).map((part) => `${mark}"${part}"`).join(' ')})`;
+  });
+
 /** What programs are and need on macOS. */
 export const MAC_SYSTEM_FOLDERS: readonly string[] = [
   '/usr', '/bin', '/sbin', '/lib', '/System', '/Library', '/opt', '/nix', '/etc', '/private/etc', '/dev', '/var/run', '/private/var/run',

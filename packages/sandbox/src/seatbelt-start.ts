@@ -5,7 +5,7 @@ import { writeFileAtomic } from './fs-safety.ts';
 import { openFolder } from './held-folder.ts';
 import { listStandInRoots, pathEntryLstat, resolveRealOrParent } from './paths.ts';
 import { processName } from './process-start.ts';
-import { denyInAnySpelling, escapeSbplString, type SeatbeltRules } from './seatbelt.ts';
+import { denyInAnySpelling, escapeSbplString, type SeatbeltRules, withReadableTexts } from './seatbelt.ts';
 
 /** In the names of the files with the rules for one command and with the folders made for it. The process that wrote them comes before. */
 export const RULES = '-rules-';
@@ -113,7 +113,7 @@ function makeFolders(homeDir: string, folders: readonly string[]): readonly stri
 export function startSeatbelt(homeDir: string, { rules, missingAbove }: SeatbeltRules): { readonly args: readonly string[]; readonly end: () => void } {
   const missing = missingAbove.filter((folder) => !pathEntryLstat(folder)).sort((a, b) => a.length - b.length);
   const closed = missing.length > 0 ? makeFolders(homeDir, missing) : [];
-  const all = [rules, ...closed.map((folder) => `(deny file-write* (subpath "${escapeSbplString(folder)}"))`), ...denyInAnySpelling(closed)].join('\n');
+  const all = withReadableTexts([rules, ...closed.map((folder) => `(deny file-write* (subpath "${escapeSbplString(folder)}"))`), ...denyInAnySpelling(closed)].join('\n'));
   const file = rulesInFile(homeDir, all);
   if (file === undefined) return { args: ['-p', all], end: () => {} };
   return {

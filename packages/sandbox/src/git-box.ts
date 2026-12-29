@@ -16,7 +16,7 @@ import { withCheckedMounts } from './mount-check.ts';
 import { callsForLandlock, mountArgs, PERL, type Mount } from './mounts.ts';
 import { isPathAtOrInside, macPathVariants, realPath, resolveRealOrParent } from './paths.ts';
 import { serviceName } from './process-start.ts';
-import { escapeSbplString, MAC_SYSTEM_FOLDERS } from './seatbelt.ts';
+import { escapeSbplString, MAC_SYSTEM_FOLDERS, withReadableTexts } from './seatbelt.ts';
 
 /** What one run of Git reaches, by real paths. */
 export interface GitReach {
@@ -246,7 +246,7 @@ function findLauncher(): Launcher | null {
   }
   const seatbelt = detectSeatbeltPath();
   return (launcher = seatbelt === null ? null : (argv, _cwd, { reads, writes, ownReads = [], ownWrites = [], pipes = [], seesAll = false }) => ({
-    cmd: [seatbelt, '-p', seatbeltProfile([...(seesAll ? ['/'] : findSystemFolders()), ...reads, ...ownReads], [...writes, ...ownWrites], pipes), '--', ...argv],
+    cmd: [seatbelt, '-p', withReadableTexts(seatbeltProfile([...(seesAll ? ['/'] : findSystemFolders()), ...reads, ...ownReads], [...writes, ...ownWrites], pipes)), '--', ...argv],
     ended: () => {},
   }));
 }

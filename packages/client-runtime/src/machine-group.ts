@@ -158,6 +158,12 @@ export const MACHINE_GROUP_WORDS = {
   enteredByHand: 'Computers that were entered by hand',
   aboutEnteredByHand: 'They aren\'t in your group. One gets work from this machine only with its access token, and only workflow steps.',
   accessToken: 'Access token…',
+  enterByHand: 'Enter a computer by hand…',
+  itsName: 'What it is called here',
+  itsAddress: 'Address of GoodVibes there',
+  aboutItsAddress: 'Such as http://10.0.0.10:4878.',
+  itsAbilities: 'What it has (optional)',
+  aboutItsAbilities: 'Such as gpu, linux. A workflow step that needs one of them can go there.',
 } as const;
 
 /** Said beside each field for an access token of another computer. */
@@ -337,6 +343,23 @@ export async function removeMachine(call: ProgramRpcCall, { id, name }: GroupMac
   const { ok, reason } = await call('cluster.group.forget', { targetNodeId: id }) as { readonly ok: boolean; readonly reason?: string };
   if (!ok) throw new Error(reason ?? `"${name}" could not be removed.`);
   return `"${name}" is no longer in the group.`;
+}
+
+/** What the person typed about a computer that isn't in the group. */
+export interface TypedComputer {
+  readonly name: string;
+  readonly address: string;
+  /** With commas between them. */
+  readonly abilities: string;
+}
+
+export async function enterByHand(call: ProgramRpcCall, { name, address, abilities }: TypedComputer): Promise<string> {
+  const { label } = await call('cluster.registerNode', {
+    label: name.trim(),
+    endpoint: /^[a-z][a-z\d+.-]*:\/\//i.test(address.trim()) ? address : `http://${address.trim()}`,
+    capabilities: abilities.split(',').map((ability) => ability.trim()).filter(Boolean),
+  }) as WorkingMachine;
+  return `"${label}" is in the list. It gets workflow steps once its access token is stored.`;
 }
 
 export const tokenFieldOf = ({ label }: WorkingMachine): string => `Access token of "${label}"`;

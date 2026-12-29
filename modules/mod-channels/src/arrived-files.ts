@@ -157,13 +157,18 @@ const SlackFileSchema = z.object({
   subtype: z.string().nullish(),
   url_private: z.string().nullish(),
 });
-const SlackForwardedSchema = z.object({ text: z.string().optional(), fallback: z.string().optional(), files: z.array(z.unknown()).optional() });
+const SlackForwardedSchema = z.object({
+  text: z.string().optional(),
+  fallback: z.string().optional(),
+  files: z.array(z.unknown()).optional(),
+  is_share: z.boolean().nullish(),
+});
 
 /** `content` is still as Slack writes it, see `slack-text.ts`. */
 export function slackSaid({ text, files, attachments }: { readonly text?: unknown; readonly files?: unknown; readonly attachments?: unknown }): Said {
   const written = textIn(text);
-  // Without words of its own it is a message that was handed on.
-  const handedOn = written ? [] : listed(SlackForwardedSchema, attachments);
+  // Without words of its own it is a message that was handed on. With words, the rest shows where their links lead.
+  const handedOn = listed(SlackForwardedSchema, attachments).filter((one) => !written || one.is_share);
   const all = listed(SlackFileSchema, [...(Array.isArray(files) ? files : []), ...handedOn.flatMap((one) => one.files ?? [])])
     .filter(({ mode }) => mode !== 'tombstone');
   // It lies with another service. Slack only has its address.

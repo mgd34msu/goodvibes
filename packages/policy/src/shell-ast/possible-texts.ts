@@ -331,6 +331,9 @@ export class PossibleTexts {
   isCut = false;
   /** Whether a few texts stand for themselves when only the worst of them is kept. Otherwise it is their words as soon as one is new. */
   keepsFew = true;
+  /** For whoever wants to hear when that made a difference. */
+  onFew: (() => void) | undefined;
+  private readonly onlyAsFew = new Set<string>();
   /** Whether of more than a few the words in them are kept, which can then stand together in any way. Otherwise nothing is known of them. */
   keepsWords = true;
   /** The places in what is kept of a text there was no room for, also where they were made anew. */
@@ -1043,6 +1046,7 @@ export class PossibleTexts {
     const known = this.widened.get(key);
     if (known) {
       this.isCut ||= known.isCut;
+      this.noteFew(known.text);
       return known.text;
     }
     const { isCut } = this;
@@ -1052,7 +1056,13 @@ export class PossibleTexts {
     this.widened.set(key, { text, isCut: this.isCut });
     this.widened.set(`${of}${text}`, { text, isCut: false });
     this.isCut ||= isCut;
+    this.noteFew(text);
     return text;
+  }
+
+  /** Somebody uses this text, which can be another one when a few don't stand for themselves any more. */
+  noteFew(text: string): void {
+    if (this.keepsFew && this.onlyAsFew.has(text)) this.onFew?.();
   }
 
   /**
@@ -1343,7 +1353,12 @@ export class PossibleTexts {
       return text;
     };
     const isNothingNew = (): boolean => options.some((option) => this.fewIn.get(option)?.size === few.size);
-    if (all.length === 0 && few.size <= FEW_AT_WORST && (few.size <= 2 || chars <= FEW_CHARS) && (this.keepsFew || few.size <= 2 || isNothingNew())) return asFew(few);
+    if (all.length === 0 && few.size <= FEW_AT_WORST && (few.size <= 2 || chars <= FEW_CHARS)) {
+      const isFewAnyway = few.size <= 2 || isNothingNew();
+      const text = this.keepsFew || isFewAnyway ? asFew(few) : undefined;
+      if (text !== undefined && !isFewAnyway) this.onlyAsFew.add(text);
+      if (text !== undefined) return text;
+    }
     if (!this.keepsWords) return this.lostIn(options, asWholeWords);
     const words = gather([...all, ...[...few].sort().map((kind) => this.wordsThatMatter(kind))]);
     // Nothing in them matters: then there are only a few kinds of them.

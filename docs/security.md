@@ -1,6 +1,6 @@
 # GoodVibes v4 Security Model
 
-GoodVibes v4.4.0 enforces defense in depth across its spine, drivers, tools, daemon, remote protocols, and all 37 opt-in modules, continuously verified by **19 automated CI validation checks** (`bun run validate`).
+GoodVibes v4.4.0 enforces defense in depth across its spine, drivers, tools, daemon, remote protocols, and all 37 opt-in modules.
 
 ---
 
@@ -51,7 +51,7 @@ GoodVibes v4.4.0 enforces defense in depth across its spine, drivers, tools, dae
 
 - **AAD-Bound AES-256-GCM v2 Vault (`~/.goodvibes/v4/secrets.enc`)**: Every stored entry is encrypted with per-entry AAD (`['goodvibes.secrets.v1', secretKey]`) inside an outer AAD-bound envelope (`goodvibes.secrets.v2`) to prevent cross-key ciphertext substitution, persisted with atomic temp-file + rename writes and cross-process SQLite write locking (`secrets.lock.sqlite`).
 - **OS Keychain Master-Key Custody**: Automatically stores the 32-byte master key in the platform OS keychain — **macOS Keychain**, **Linux Secret Service**, or **Windows DPAPI** — writing only a non-secret SHA-256 fingerprint (`secrets.key.meta`) on disk and securely wiping and unlinking plaintext `secrets.key` on migration (with `0600` file fallback on headless/isolated hosts and for a service that cannot reach the keychain). While the keychain is locked or does not answer, GoodVibes waits for it before it starts, says so in `goodvibes service status`, the terminal and the apps, and goes on by itself. It does the same when the key or the vault is gone or damaged, until it is put back. `goodvibes secrets reset`, or the button for it in the desktop app, starts GoodVibes without the stored passwords and keys instead: the old files are kept in `~/.goodvibes/v4/secrets.set-aside.<time>`.
-- **Write-Only RPC Surface & Scope Registry**: Daemon RPC exposes `secrets.set`, `secrets.setAll` (several at once, all of them or none), `secrets.list` (metadata only), and `secrets.delete` — secret values are never returned in plaintext over RPC. Every key is classified in `CredentialScopeRegistry` (**146** declared keys across `daemon-needed` vs `surface-local`, enforced by `scripts/credential-scope-check.ts`). External secret references (such as `op://` via `secrets-1password`) resolve lazily without copying plaintext into disk config.
+- **Write-Only RPC Surface & Scope Registry**: Daemon RPC exposes `secrets.set`, `secrets.setAll` (several at once, all of them or none), `secrets.list` (metadata only), and `secrets.delete` — secret values are never returned in plaintext over RPC. For every key, `packages/policy/src/credential-scope.ts` says whether the service needs it (`daemon-needed`) or only an app (`surface-local`). External secret references (such as `op://` via `secrets-1password`) resolve lazily without copying plaintext into disk config.
 
 ### Git Execution Hardening (`@goodvibes/vcs-git`)
 
@@ -82,7 +82,6 @@ GoodVibes v4.4.0 enforces defense in depth across its spine, drivers, tools, dae
 - **QuickJS-WASM Plugin Sandbox & Triple-Parser Macro Blocking**: Runs `untrusted` and `limited` plugins with zero host globals, triple-parser import-macro blocking (`TypeScript` AST + `Bun.Transpiler.scanImports` + `@ast-grep/napi`), confined `goodvibes plugin build`, transitive relative-only import validation confined to the plugin directory, caps of 64 MiB heap, 256 KiB stack and 10 s of computing at a stretch, Ed25519 manifest + code-digest signature verification, SHA-256 pinned USTAR bundle unpacking, and content-bound trust tiers (`plugin-trust.json`).
 - **MCP Pinning, OAuth 2.1 & Elicitation**: Pins discovered MCP tool schemas by SHA-256 digest (`McpToolPinStore`) to block rug-pull schema tampering, enforces SSRF checks across HTTP/SSE MCP transports and OAuth 2.1 discovery/DCR endpoints, and validates `elicitation/create` payloads against strict schema and policy rules.
 
-### Read-Only v3 Migration & Antigravity Safety Policy
+### Read-Only v3 Migration
 
 - **Read-Only One-Way v3 Migration (`packages/import-v3`)**: Never mutates v3 files by default; imports into isolated `~/.goodvibes/v4/goodvibes.db` and never auto-decrypts v3 encrypted secrets. Organizing loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/` happens only on explicit `--archive-v3` opt-in.
-- **Antigravity (`agy`) Safety Rule**: `packages/driver-antigravity` is tested only against local stubs (`spawnImpl`). No live or E2E testing is performed against Antigravity — enforced by AST check in `scripts/architecture-check.ts`.

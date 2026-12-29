@@ -1,6 +1,9 @@
 /** What is said when the service of GoodVibes can't be reached. Each browser has other words for it, and so has Bun. */
 export const NOT_REACHED = "GoodVibes can't be reached at the moment";
 
+/** What a request ends with that was still open when the person signed out. No news for them. */
+export const SIGNED_OUT = 'Client logged out';
+
 /** Why there is no connection to the service, in words for a person. What the program says to itself about it is the cause. */
 export class NotConnectedError extends Error {
   constructor(message: string, cause?: unknown) {

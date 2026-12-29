@@ -2,7 +2,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type React
 import { flushSync } from 'react-dom';
 import {
   chooseReasoningEffort, deleteChatText, heldLevelText, isRefused, levelOfChat, modeOfChat, newIdempotencyKey, ofThisChat, removeLeftWorktrees, replyToStop,
-  type ClientRuntimeState, type GoodVibesClient, type LevelPicked,
+  SIGNED_OUT, type ClientRuntimeState, type GoodVibesClient, type LevelPicked,
 } from '@goodvibes/client-runtime';
 import { permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
@@ -326,6 +326,7 @@ export function App() {
   }, []);
 
   const notify = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
+    if (message.includes(SIGNED_OUT)) return;
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     aboutToChange();
     const isSame = (toast: ToastItem): boolean => toast.message === message && toast.tone === tone;

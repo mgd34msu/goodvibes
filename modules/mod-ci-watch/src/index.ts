@@ -1269,10 +1269,12 @@ export class CiWatchService {
   /** What failed at a watch, as the user's other machines see it too. */
   failureOf(target: CiWatchTarget, checks: readonly CiCheckRun[]): CiFailure {
     const known = this.failedRuns.get(target.id) ?? [];
-    const runs = checks.filter(isFailingCheck).flatMap(({ detailsUrl, run }) => {
+    const runs = checks.filter(isFailingCheck).flatMap(({ detailsUrl, run, commit }) => {
       if (!detailsUrl) return [];
       const address = runAddress(detailsUrl);
       if (target.forge !== 'gitlab') {
+        // The page of a service can be the same one for every commit.
+        if (commit !== undefined && run?.attempt === detailsUrl) return [`${address}#${commit}`];
         // The first try goes by the address alone, as with an event that does not count the tries.
         return [run?.attempt === undefined || run.attempt === 1 || run.attempt === detailsUrl ? address : `${address}#${run.attempt}`];
       }

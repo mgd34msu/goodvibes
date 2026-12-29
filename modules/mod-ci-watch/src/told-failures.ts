@@ -24,15 +24,18 @@ interface FailedCheck {
 const MAX_EARLIER_RUNS = 20;
 
 /** Whether a check comes from a later try of a run than the one that is known to have failed. */
-function isLaterTry({ attempt, job }: RunOfCheck, known: FailedRun): boolean {
+function isLaterTry({ attempt, job }: RunOfCheck, commit: string | undefined, known: FailedRun, wasFailing: boolean): boolean {
+  const before = job && known.jobs?.[job.name];
+  const isLaterJob = before !== undefined && job.id > before;
   if (attempt !== undefined) {
     if (known.attempt === undefined) return false;
-    return typeof attempt === 'number' && typeof known.attempt === 'number' ? attempt > known.attempt : attempt !== known.attempt;
+    if (typeof attempt === 'number' && typeof known.attempt === 'number') return attempt > known.attempt;
+    if (attempt !== known.attempt) return true;
+    // Some services give one page for everything they tell.
+    return (commit !== undefined && known.commit !== undefined && commit !== known.commit) || (!wasFailing && isLaterJob);
   }
-  if (!job) return false;
-  if (job.endedAt !== undefined && typeof known.attempt === 'number') return job.endedAt > known.attempt;
-  const before = known.jobs?.[job.name];
-  return before !== undefined && job.id > before;
+  if (job?.endedAt !== undefined && typeof known.attempt === 'number') return job.endedAt > known.attempt;
+  return isLaterJob;
 }
 
 /** `own` are the lists of jobs that were made for this and can be written to, since a run can have thousands of them. */
@@ -41,9 +44,10 @@ function withCheck(
   run: RunOfCheck,
   commit: string | undefined,
   round: number,
+  wasFailing: boolean,
   own: Map<FailedRun['jobs'], Record<string, number>>,
 ): FailedRun {
-  const isLater = known !== undefined && isLaterTry(run, known);
+  const isLater = known !== undefined && isLaterTry(run, commit, known, wasFailing);
   const before = isLater ? undefined : known;
   const { job } = run;
   const jobs = own.get(before?.jobs) ?? { ...before?.jobs };
@@ -80,7 +84,7 @@ export function noteFailures(
 
   const isNew = failed.some(({ run, commit }) => {
     const before = run && runs.get(run.id);
-    if (run && before) return isLaterTry(run, before) && (!wasFailing || before.round === round);
+    if (run && before) return isLaterTry(run, commit, before, wasFailing) && (!wasFailing || before.round === round);
     if (!wasFailing) return true;
     return run !== undefined && last !== undefined && !isOpen(commit) && !commits.has(commit);
   });
@@ -89,7 +93,7 @@ export function noteFailures(
     const before = run && runs.get(run.id);
     if (!run || (!before && !isNew && isOpen(commit))) continue;
     runs.delete(run.id);
-    runs.set(run.id, withCheck(before, run, commit, isNew ? round + 1 : round, own));
+    runs.set(run.id, withCheck(before, run, commit, isNew ? round + 1 : round, wasFailing, own));
   }
   const all = [...runs.values()];
   const newest = all.at(-1)?.commit;

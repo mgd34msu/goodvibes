@@ -161,10 +161,10 @@ export function runOfCheckRun({ id, name, app, details_url: url }: RawGitHubChec
   return run === undefined ? undefined : { ...runOfWorkflow(run), ...(job ? { job } : {}) };
 }
 
-/** A service that reports to GitHub makes a new page for a new try, but may tell of one twice. */
+/** Most services that report to GitHub make a new page for a new try, but may tell of one twice. Others always give the same page. */
 export function runOfCommitStatus({ id, context, target_url: url }: { readonly id?: number | undefined; readonly context: string; readonly target_url?: string | null | undefined }): RunOfCheck | undefined {
   const attempt = url || id;
-  return attempt === undefined ? undefined : { id: `status ${context}`, attempt };
+  return attempt === undefined ? undefined : { id: `status ${context}`, attempt, ...(id === undefined ? {} : { job: { name: context, id } }) };
 }
 
 export interface GitHubWebhookEvent {

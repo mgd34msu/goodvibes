@@ -13,6 +13,7 @@ import {
   scheduleTimeText,
   takesTime,
   unrefTimer,
+  type CheckpointRecord,
   type ListedHook,
   type McpServerStanding,
   type McpServerVariable,
@@ -681,7 +682,7 @@ async function readResourceInspector(
       };
     }
     case 'checkpoints': {
-      const cps = await checkpointsOf(tui.client, tui.activeSessionId);
+      const cps = await checkpointsOf(tui.client, tui.activeSessionId).catch(otherwise<readonly CheckpointRecord[]>([]));
       return {
         title: 'Checkpoints',
         emptyMessage: 'This chat has no checkpoints. In a Git repository GoodVibes keeps one with every message you send.',

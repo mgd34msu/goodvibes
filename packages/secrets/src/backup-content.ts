@@ -402,6 +402,8 @@ export function makeLinks(stagedHomeDir: string, { links, sameFiles }: Pick<Mani
   for (const { path, as } of sameFiles) {
     if (!path.startsWith(`${ATTACHMENTS}/`) || !as.startsWith(`${ATTACHMENTS}/`)) throw new Error(`Refused a second name for "${as}" in the backup: "${path}"`);
     const [file, there] = [placeOf(path), placeOf(as)];
+    // It was deleted while the backup was made.
+    if (!existsSync(there)) continue;
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     try {
       linkSync(there, file);

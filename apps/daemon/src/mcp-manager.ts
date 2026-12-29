@@ -1172,6 +1172,10 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             onUnauthorized: (why) => {
               if (client instanceof McpHttpClient) noteRefusal(cfg.id, client, why, sentKeyHeader);
             },
+            onLetIn: () => {
+              beingLookedUp.delete(client);
+              noteNeeds(cfg.id, client, {});
+            },
             oauthToken: signInIsForAnother || replacesSignIn ? undefined : storedSignIn.load(),
             onOAuthTokenRefreshed: (renewed) => {
               storedSignIn.keepRenewed(renewed);
@@ -1476,8 +1480,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     if (!state || state.needsSignIn || state.needsKey || beingLookedUp.has(client)) return;
     beingLookedUp.add(client);
     void outsideCalls(() => needsOf(refused, client.config, hasKey)).then((needs) => {
-      beingLookedUp.delete(client);
-      if (needs) noteNeeds(id, client, needs, refused);
+      // Unless the server let GoodVibes in again meanwhile.
+      if (beingLookedUp.delete(client) && needs) noteNeeds(id, client, needs, refused);
     });
   };
 

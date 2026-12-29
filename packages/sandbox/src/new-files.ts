@@ -27,7 +27,7 @@ import { MostAtOnce } from './at-once.ts';
 import { BESIDE, BesideClosed, STORE, type HelpBeside, type RightsBeside } from './beside-closed.ts';
 import { giveLinkTimes, setWholeMode } from './carry-over.ts';
 import { FoldersOnDisk, type HeldOnDisk } from './folders-on-disk.ts';
-import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand } from './git-command.ts';
+import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand, type GitInMounts } from './git-command.ts';
 import { EmptyGitFolders, LaterGitFolders } from './git-later.ts';
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy, SHOWN_AT, type AfterLook } from './git-settings.ts';
@@ -626,8 +626,8 @@ export class StandInFolders {
    * The same where nothing can be mounted and nobody helps: a `git` for the command that uses these copies. For each
    * repository, its Git folder, the names in there that a command must not change, and a folder with files of its own.
    * `gitSettings` are the settings of the person for the command, and `openSettings` the person's own files that it can read.
-   * `isAlone`: it can make no file in a folder with something closed in it, such as a Git folder. `hasOthers`: a repository
-   * has worktrees that the command can't change. No submodule has any then.
+   * `isAlone`: it can make no file in a folder with something closed in it, such as a Git folder. `inMounts`: with bubblewrap.
+   * `hasOthers`: a repository has worktrees that the command can't change. No submodule has any then.
    */
   makeGitCommand(
     repositories: readonly { readonly real: string; readonly never: readonly string[]; readonly top: string; readonly hasOthers: boolean }[],
@@ -635,6 +635,7 @@ export class StandInFolders {
     gitSettings: string,
     openSettings: ReadonlySet<string>,
     isAlone: boolean,
+    inMounts?: GitInMounts | undefined,
   ): GitCommand | null {
     const copyAll = (all: readonly { readonly real: string; readonly never: readonly string[]; readonly top: string }[], first: number): void => {
       for (const [i, { real, never, top }] of all.entries()) {
@@ -654,7 +655,7 @@ export class StandInFolders {
     copyAll(repositories, 0);
     if (this.gitFolders.length === 0 && submodules.length === 0) return null;
     const steps = isAlone ? new GitSteps(this.dir, repositories) : null;
-    const reports = new GitReports(this.dir, this.gitSettings, steps ? watchGits(this.gitFolders, steps) : undefined);
+    const reports = new GitReports(this.dir, this.gitSettings, steps ? watchGits(this.gitFolders, steps) : undefined, inMounts?.socket);
     const gate = reports.begin();
     // Then no Git would wait for the files of the repositories.
     if (steps && !gate.isGated) {
@@ -666,14 +667,14 @@ export class StandInFolders {
     }
     steps?.begin(reports.stepsLibrary());
     // A new worktree of a submodule needs a folder that only a Git with the library can change if it comes later.
-    const needed = steps ? ['logs', ...(steps.canHelp(Bun.which('git')) ? [] : ['worktrees'])] : null;
+    const needed = steps ? ['logs', ...(steps.canHelp(Bun.which('git')) ? [] : ['worktrees'])] : [];
     const later = gate.isGated && submodules.length > 0
-      ? new LaterGitFolders(this.dir, submodules, repositories.length, needed, this.emptyGitFolders, (copy, git) => {
+      ? new LaterGitFolders(this.dir, submodules, repositories.length, steps || inMounts ? { needed, isAlone } : null, this.emptyGitFolders, (copy, git) => {
           this.gitFolders.push(copy);
           this.gitSettings.push(copy.settings);
-          if (!needed) return;
+          if (!steps) return;
           const hasWorktrees = needed.includes('worktrees') || git.folders.includes('worktrees');
-          steps?.add({ real: git.path, top: git.top, hasOthers: !hasWorktrees }, rightsInSubmodule(git, hasWorktrees));
+          steps.add({ real: git.path, top: git.top, hasOthers: !hasWorktrees }, rightsInSubmodule(git, hasWorktrees));
         })
       : undefined;
     if (later) {
@@ -688,7 +689,7 @@ export class StandInFolders {
     this.laterGitFolders = later;
     this.gitReports = reports;
     this.gitSteps = steps ?? undefined;
-    return writeGitCommand(this.dir, this.gitFolders, { reports, gate }, gitSettings, openSettings, steps, later);
+    return writeGitCommand(this.dir, this.gitFolders, { reports, gate }, gitSettings, openSettings, steps, later, inMounts);
   }
 
   /** Has the worktrees of the command's repositories looked after as well, where no helper does. */

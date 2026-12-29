@@ -23,11 +23,13 @@ export function listenForPushes(
 ): (() => Promise<readonly GitPush[]>) | undefined {
   if (sessionFolder === undefined || env['GIT_TRACE2'] !== undefined) return undefined;
   const { pushes, sandboxedWithBwrap } = wrapped;
-  if (pushes) return async () => pushes;
+  const tmp = join(sessionFolder, 'tmp');
+  const whereTheyAre = (found: readonly GitPush[]): readonly GitPush[] =>
+    (sandboxedWithBwrap ? found.map((push) => ({ ...push, worktree: outside(push.worktree, tmp) })) : found);
+  if (pushes) return async () => whereTheyAre(pushes);
   // The session's commands write to the same `/tmp`, so one could have put a link under a name that can be guessed.
   // Once the outer folder is gone, a Git that is still running finds no place to write to.
   const inTmp = join(`.goodvibes-git-${randomUUID()}`, REPORTS);
-  const tmp = join(sessionFolder, 'tmp');
   const reports = join(tmp, inTmp);
   try {
     openOrMakeFolder(reports).close();
@@ -39,8 +41,7 @@ export function listenForPushes(
   env['GIT_TRACE2_BRIEF'] = '1';
   return async () => {
     try {
-      const found = await readPushes(reports);
-      return sandboxedWithBwrap ? found.map((push) => ({ ...push, worktree: outside(push.worktree, tmp) })) : found;
+      return whereTheyAre(await readPushes(reports));
     } finally {
       await removeWithContents(dirname(reports)).catch(() => {});
     }

@@ -221,7 +221,7 @@ export const quoted = (value: string): string =>
 
 let systemFile: string | undefined;
 /** The settings of the computer, which every command can read. */
-const findSystemFile = (): string => {
+export const findSystemFile = (): string => {
   systemFile ??= /^file:([^\0]+)\0/.exec(askGit(['--system', '--show-origin', '-z', '--name-only', '--list']) ?? '')?.[1] ?? '/etc/gitconfig';
   return systemFile;
 };

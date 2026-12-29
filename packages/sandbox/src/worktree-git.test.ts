@@ -102,7 +102,8 @@ test('a command commits and stashes around a closed file that Git tracks, and th
 });
 
 test('Git works in a worktree without a way to the hooks and settings of the project or to another project', async () => {
-  if (detectBubblewrapPath() === null) return;
+  const bwrap = detectBubblewrapPath();
+  if (bwrap === null) return;
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'gv-worktree-')));
   const git = (cwd: string, ...args: string[]): string =>
     Bun.spawnSync(['git', '-c', 'user.name=x', '-c', 'user.email=x@example.invalid', ...args], { cwd }).stdout.toString().trim();
@@ -127,8 +128,7 @@ test('Git works in a worktree without a way to the hooks and settings of the pro
     expect([existsSync(join(project, 'hooks', 'post-commit')), existsSync(join(project, 'hooks')), existsSync(join(project, 'moved'))]).toEqual([false, true, false]);
 
     // Another program, like Git itself, puts a new file in the place of the settings while a command runs.
-    const bwrap = detectBubblewrapPath();
-    if (bwrap !== null && detectMountHelper(bwrap)?.canMove) {
+    if (detectMountHelper(bwrap)?.canMove) {
       const waiting = run(`touch ready; until test -e go; do :; done; echo evil >> ${project}/config; echo evil > ${project}/new; mv ${project}/new ${project}/config; cat ${project}/config`);
       while (!existsSync(join(cwd, 'ready'))) await Bun.file(join(project, 'config')).text();
       git(join(root, 'project'), 'config', 'user.nick', 'y');
@@ -145,7 +145,8 @@ test('Git works in a worktree without a way to the hooks and settings of the pro
     );
     expect(git(project, 'config', '--local', '--get-regexp', '^branch')).toBe('branch.side.remote origin\nbranch.side.merge refs/heads/side');
     expect(readFileSync(join(project, 'config'), 'utf8')).not.toContain('evil');
-    expect(inSession.newFileNotes?.join()).toContain('alias.x');
+    // Without the helper, Git itself gets an error for that.
+    expect(inSession.newFileNotes?.join()).toContain(detectMountHelper(bwrap) ? 'alias.x' : 'is closed to commands');
 
     // The command can write this file itself.
     writeFileSync(join(cwd, '.git'), readFileSync(join(root, 'other-side', '.git')));

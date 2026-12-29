@@ -102,19 +102,20 @@ export class LaterGitFolders {
   tell: ((copy: GitFolderCopy) => void) | undefined;
 
   /**
-   * `first`: the number of the first one. `alone`: Landlock gives a command no right to a folder that comes later. So they are there
-   * from the start then (`begin`), still `empty`, and in each submodule the folders with these names.
+   * `first`: the number of the first one. `fromStart`: Landlock gives a command no right to a folder that comes later, and bubblewrap
+   * shows it none. So they are there from the start then (`begin`), still `empty`, and in each submodule the folders that are `needed`.
+   * `isAlone`: a command can make nothing in the real folder.
    */
   constructor(
     private readonly dir: string,
     submodules: readonly Submodule[],
     first: number,
-    private readonly alone: readonly string[] | null,
+    private readonly fromStart: { readonly needed: readonly string[]; readonly isAlone: boolean } | null,
     private readonly empty: EmptyGitFolders,
     private readonly onNew: (copy: GitFolderCopy, git: Submodule) => void,
   ) {
     this.all = new Map(submodules.map((git, i) => [git.path, { git, index: first + i }]));
-    if (alone) this.needed = submodules.flatMap((git) => alone.flatMap((name) => (git.folders.includes(name) ? [] : [[git.path, name] as const])));
+    if (fromStart) this.needed = submodules.flatMap((git) => fromStart.needed.flatMap((name) => (git.folders.includes(name) ? [] : [[git.path, name] as const])));
   }
 
   /** What `begin` makes in submodules, for the next start if GoodVibes ends before the command. Undefined if that is nothing. */
@@ -160,7 +161,7 @@ export class LaterGitFolders {
 
   /** The numbers of those that are there from the start. */
   get numbers(): readonly number[] {
-    return this.alone === null ? [] : [...this.all.values()].map(({ index }) => index);
+    return this.fromStart === null ? [] : [...this.all.values()].map(({ index }) => index);
   }
 
   /** Their names in the folder of the command. */
@@ -194,10 +195,10 @@ export class LaterGitFolders {
     if (!git || index === undefined) return null;
     // Its hooks lie where the command can read everything already.
     const hooks = join(this.dir, GIT_COMMAND_FOLDER, `second-hooks-${index}`);
-    const copy = new GitFolderCopy(new GitSettingsCopy(this.dir, index, join(real, 'config'), this.alone !== null), real, closedNamesIn(git), git.top, hooks);
+    const copy = new GitFolderCopy(new GitSettingsCopy(this.dir, index, join(real, 'config'), this.fromStart !== null), real, closedNamesIn(git), git.top, hooks);
     let isThere = false;
     try {
-      isThere = copy.begin(this.alone !== null);
+      isThere = copy.begin(this.fromStart?.isAlone === true);
     } catch {
       // The command has put something there before, or closed the submodule. Its Git gets the error of the real folder.
     }

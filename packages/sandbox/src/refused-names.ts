@@ -4,13 +4,17 @@ import { constants as osConstants } from 'node:os';
 /** Linux takes no longer path, and says something else of it. */
 export const LONGEST_PATH = 4096;
 
-let refusals: readonly string[] | undefined;
-/** How programs say that they weren't allowed to: in English, and in the language of this computer. */
-function wordsOfRefusal(): readonly string[] {
-  if (refusals) return refusals;
+const refusals = new Map<boolean, readonly string[]>();
+/**
+ * How programs say that they weren't allowed to: in English, and in the language of this computer. `isMounted`: of a file that is
+ * mounted read-only itself, where they say that it is in use when they want to put another one in its place.
+ */
+function wordsOfRefusal(isMounted = false): readonly string[] {
+  const known = refusals.get(isMounted);
+  if (known) return known;
   const isMac = process.platform === 'darwin';
   // The sandbox of macOS says the second one.
-  const words = new Set(['permission denied', ...(isMac ? ['operation not permitted'] : [])]);
+  const words = new Set(isMounted ? ['device or resource busy', 'read-only file system'] : ['permission denied', ...(isMac ? ['operation not permitted'] : [])]);
   try {
     const { newlocale, strerror_l: errorIn } = dlopen(isMac ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6', {
       newlocale: { args: [FFIType.i32, FFIType.cstring, FFIType.ptr], returns: FFIType.ptr },
@@ -18,13 +22,14 @@ function wordsOfRefusal(): readonly string[] {
     }).symbols;
     // The bit for the language of messages is this one on Linux and on macOS alike. An empty name is what the variables say.
     const own = newlocale(1 << 5, Buffer.from('\0'), null);
-    const { EACCES, EPERM } = osConstants.errno;
-    if (own !== null) for (const number of isMac ? [EACCES, EPERM] : [EACCES]) words.add(String(errorIn(number, own as Pointer)).toLowerCase());
+    const { EACCES, EBUSY, EPERM, EROFS } = osConstants.errno;
+    const numbers = isMounted ? [EBUSY, EROFS] : isMac ? [EACCES, EPERM] : [EACCES];
+    if (own !== null) for (const number of numbers) words.add(String(errorIn(number, own as Pointer)).toLowerCase());
   } catch {
     // Then it is recognised in English only.
   }
-  refusals = [...words];
-  return refusals;
+  refusals.set(isMounted, [...words]);
+  return [...words];
 }
 
 /** The letters behind a backslash that stand for another one. */
@@ -325,11 +330,11 @@ function givenAtEnd(text: string, odd: ReadonlySet<string>): string | undefined 
 /**
  * What a line says was refused: the names in quotation marks, and else what stands before that, as in
  * `bash: line 1: a: Permission denied`, `open a: permission denied` and `fatal: cannot mkdir a: Permission denied`. Nothing when it
- * is about starting a program or entering a folder: then a right of their own is missing.
+ * is about starting a program or entering a folder: then a right of their own is missing. `isMounted` as in `wordsOfRefusal`.
  */
-export function refusedIn(line: string, wordsOf?: () => CommandWords): Refused | undefined {
+export function refusedIn(line: string, wordsOf?: () => CommandWords, isMounted = false): Refused | undefined {
   const lower = line.toLowerCase();
-  const words = wordsOfRefusal().find((each) => lower.includes(each));
+  const words = wordsOfRefusal(isMounted).find((each) => lower.includes(each));
   if (words === undefined || OF_STARTER.test(line)) return undefined;
   const at = lower.indexOf(words);
   const after = line.slice(at + words.length);

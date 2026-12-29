@@ -163,7 +163,7 @@ exec "$@"`;
 
 /**
  * What stands before a command in its sandbox: the folder it has to be in, if that was checked, variables it gets, the
- * folder of its `git`, and the programs that are shown without the folder they lie in.
+ * folder of its `git`, and the programs that are shown without the folder they lie in. Bubblewrap uses it for a `git` of the command too.
  */
 export const seatbeltStart = (cwd: string | undefined, variables: Readonly<Record<string, string>>, gitFolder: string | undefined, programs: readonly string[]): readonly string[] => {
   const vars = Object.entries(variables).map(([name, value]) => `${name}=${value}`);

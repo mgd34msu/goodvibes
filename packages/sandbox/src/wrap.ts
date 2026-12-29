@@ -20,7 +20,7 @@ import { isInSystemFolder, missingLinks, type ForGit } from './git-box.ts';
 import { globalSettings, SECOND_SETTINGS } from './global-settings.ts';
 import { closedAmongFiles, gitForClosedFiles } from './git-closed-files.ts';
 import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-finds-settings.ts';
-import { closedGitSettings, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
+import { closedGitSettings, findSystemFile, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
 import { buildLandlockWrappedCommand, submoduleLines } from './landlock.ts';
 import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
 import { setUpLfsHooks } from './lfs-hooks.ts';
@@ -92,6 +92,8 @@ const OWN_PROGRAM_AT = '/run/goodvibes-program';
 const GIT_SETTINGS_AT = '/run/goodvibes-git';
 /** The same in place of the settings of the computer, for a Git with another home folder. */
 const SYSTEM_GIT_SETTINGS_AT = '/run/goodvibes-git-system';
+/** Where the Gits of a command say that they start. */
+const GIT_SOCKET_AT = '/run/goodvibes-git-starts';
 /** The same for the folder of `gitForClosedFiles`. */
 const CLOSED_GIT_AT = '/run/goodvibes-closed-files';
 /** The same for the folder of `libraryForCalledGit`. */
@@ -1403,8 +1405,6 @@ function wrapCommand(
         || (realHome !== '' && gitSettingsFiles(realHome).some((file) => isStrictlyInsideAnyRoot(file, hostBoundRoots)));
       const shownToGit = [realCwd, ...addedRwBinds, ...inOpenFolders, ...safeExtraRoPaths, ...around];
       const gitIdentity = forGit?.settings ? null : gitIdentityFolder(realHome, shownToGit, { asSystemFile: !settingsAreCovered, at: GIT_SETTINGS_AT });
-      const callsGit = closedFiles.size > 0 ? libraryForCalledGit(realHome) : null;
-      const closedGit = gitForClosedFiles(realHome, closedFiles, null, callsGit === null ? null : {});
       const ownSettings = sessionFolder && settingsAreCovered && !forGit?.settings ? globalSettings(gitIdentity, sessionFolder) : null;
       const settingsForGit = forGit?.settings ?? (gitIdentity || ownSettings ? join(GIT_SETTINGS_AT, '0') : null);
       const settingsCover = settingsAreCovered && realHome !== '' ? gitSettingsCover(realHome, settingsForGit) : null;
@@ -1424,7 +1424,26 @@ function wrapCommand(
       });
       // There, the name and email come with the settings of the computer.
       const forOtherHomes = areAtHome ? gitIdentityFolder(realHome, shownToGit, { asSystemFile: true, at: SYSTEM_GIT_SETTINGS_AT }) : null;
-      const startOfCommand = text.startOf(closedGit ? withNamedGits(effectiveArgv, { folder: CLOSED_GIT_AT }) : effectiveArgv, sessionFolder
+      // Without the helper nobody can put a link in the place of the settings of a repository. So the command gets a `git` that uses a
+      // copy of them, as on macOS.
+      const isNamedAsOwn = settingsAreCovered && !areAtHome;
+      const systemSettings = areAtHome ? forOtherHomes && join(SYSTEM_GIT_SETTINGS_AT, '0') : settingsForGit;
+      const ownSettingsFolder = ownSettings?.folder ?? gitIdentity;
+      const ownGit = isOfSession && isGitBound && !mountHelper && !options.noOtherPrograms && !forGit
+        ? standIns?.makeGitCommand(
+            boundGitFolders.map((git) => ({ real: git.path, top: git.top, never: closedNamesIn(git), hasOthers: false })), boundSubmodules,
+            isNamedAsOwn ? settingsForGit ?? '/dev/null' : systemSettings ?? findSystemFile(), closedGitSettings(rawHome), false,
+            {
+              variable: isNamedAsOwn ? 'GIT_CONFIG_GLOBAL' : 'GIT_CONFIG_SYSTEM',
+              settings: ownSettingsFolder && join(ownSettingsFolder, '0'),
+              socket: GIT_SOCKET_AT,
+            },
+          )
+        : null;
+      const callsGit = closedFiles.size > 0 ? libraryForCalledGit(realHome) : null;
+      const closedGit = gitForClosedFiles(realHome, closedFiles, ownGit ? { folder: ownGit.folder, isAlone: false } : null, callsGit === null ? null : {});
+      const firstGit = closedGit ? CLOSED_GIT_AT : ownGit?.folder;
+      const startOfCommand = text.startOf(firstGit === undefined ? effectiveArgv : withNamedGits(effectiveArgv, { folder: firstGit }), sessionFolder
         ? { folder: join(sessionFolder, 'tmp'), shownAs: (name) => `/tmp/${name}` }
         : { shownAs: () => COMMAND_AT });
       const settingsMounts: readonly Mount[] = [
@@ -1434,6 +1453,10 @@ function wrapCommand(
         ...(forOtherHomes ? [{ kind: 'ro-bind', source: forOtherHomes, path: SYSTEM_GIT_SETTINGS_AT } as const] : []),
         ...(closedGit ? [{ kind: 'ro-bind', source: closedGit, path: CLOSED_GIT_AT } as const] : []),
         ...(closedGit && callsGit ? [{ kind: 'ro-bind', source: dirname(callsGit), path: CALLED_GIT_AT } as const] : []),
+        ...(ownGit?.readable ?? []).map((path) => ({ kind: 'ro-bind', source: path, path }) as const),
+        ...[...(ownGit?.writable ?? []), ...(ownGit?.later?.names ?? []).map((name) => join(ownGit?.later?.dir ?? '', name))]
+          .map((path) => ({ kind: 'bind', source: path, path, folder: true }) as const),
+        ...(ownGit?.socket ? [{ kind: 'bind', source: ownGit.socket, path: GIT_SOCKET_AT, folder: false } as const] : []),
         ...(options.settingsFolder ? [{ kind: 'ro-bind', source: options.settingsFolder, path: '/run/goodvibes-settings' } as const] : []),
         ...(options.serversFolder ? [{ kind: 'ro-bind', source: options.serversFolder, path: GIT_SERVERS_AT } as const] : []),
         ...sshSettingsMounts(realHome),
@@ -1461,7 +1484,7 @@ function wrapCommand(
             gitFolderView(git).watched.map((one) => (one.target === git.path ? { ...one, settings: settings?.folder } : one)), settings?.mounts() ?? [],
           )), isOfSession && boundGitFolders.length + boundSubmodules.length > 0 ? (settings) => (settings.look() ? '' : 'again') : undefined)
         : undefined;
-      const { mounts: gitSettings, folders: settingsFolders } = standIns?.showGitSettings(
+      const { mounts: gitSettings, folders: settingsFolders } = (ownGit ? null : standIns)?.showGitSettings(
         helper && isOfSession ? boundGitFolders : [], helper && isOfSession ? boundSubmodules : [],
         isOfSession && questions !== undefined && (withSubmodules.size > 0 || hasMountedSubmodules),
       )
@@ -1552,7 +1575,12 @@ function wrapCommand(
         ],
       );
       const hasShell = Boolean(options.hasOwnTerminal || (helper?.language === 'bun' && standIns));
-      const command = [...(closedGit ? withFirst(CLOSED_GIT_AT, callsGit && join(CALLED_GIT_AT, basename(callsGit))) : []), ...before, ...startOfCommand];
+      const command = [
+        ...(closedGit ? withFirst(CLOSED_GIT_AT, callsGit && join(CALLED_GIT_AT, basename(callsGit))) : []),
+        ...(ownGit ? seatbeltStart(undefined, ownGit.env, closedGit ? undefined : ownGit.folder, []) : []),
+        ...before,
+        ...startOfCommand,
+      ];
       const inSandbox = hasShell ? behindShell(command, Boolean(options.hasOwnTerminal)) : command;
       const start = helper && standIns
         ? helperStart(helper, { before: [bwrap, ...networkAndGroup], variables, file: standIns.keep(list.text), list, watched, cwd: realCwd }, inSandbox)
@@ -1595,6 +1623,9 @@ function wrapCommand(
                 },
                 keepFor: (pid: number) => standIns?.keepFor(pid),
               }
+            : {}),
+          ...(ownGit
+            ? { pushes: ownGit.pushes, explain: (said: string) => explainRefusedSettings(boundGitFolders.map(settingsFileOf), realCwd, said, ownGit.savedErrors, true) }
             : {}),
           early: thoseLeft === undefined ? start?.early : undefined,
           cmd: thoseLeft === undefined ? sandbox : thatStaysBehind(thoseLeft, sandbox),

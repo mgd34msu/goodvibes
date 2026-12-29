@@ -18,7 +18,8 @@ import { coreSetting, folderOfGitFolder, hasSeparateSettings, hooksPathOf } from
 
 /**
  * Git for a command on macOS, where nothing can be mounted in the place of a repository's settings, and nobody can do for
- * the command what it isn't allowed to. The same goes for Landlock on a computer where its helper doesn't run.
+ * the command what it isn't allowed to. The same goes for Landlock on a computer where its helper doesn't run, and for bubblewrap
+ * where the system lets nobody mount anything in its sandbox, as on Ubuntu since 26.04.
  *
  * The settings are closed there, and Git saves which remote branch belongs to a branch in no other place than the folder
  * a repository has its settings in. So for each repository there is a second one of these folders: links to everything in
@@ -46,7 +47,7 @@ export interface GitCommand {
   readonly writable: readonly string[];
   /** Where the second folders of submodules come while the command runs, and the names of those that are there already. */
   readonly later?: { readonly dir: string; readonly names: readonly string[] } | undefined;
-  /** For every Git of the command. `GIT_CONFIG_GLOBAL` is always set, the others only where the command has none of its own. */
+  /** For every Git of the command. The one with the settings is always set, the others only where the command has none of its own. */
   readonly env: Readonly<Record<string, string>>;
   /** Where every Git says that it starts, if it does that at a socket. */
   readonly socket?: string | undefined;
@@ -507,8 +508,15 @@ const NAMES_UPSTREAM = "*'@{'[uUpP]*";
 /** Runs the real one as it was called. With Landlock alone it may have to be started by the library of `git-steps.ts`. */
 const AS_CALLED = `exec \${${BY_VARIABLE}:+"$${BY_VARIABLE}"} "$gv_git" "$@"`;
 
+/**
+ * With a second folder, Git names that one as the place of the main worktree. So what lists where branches are checked out runs as it
+ * was called, and so does what wants to check out the branch of the main worktree (`REFUSED_TWICE`): Git says where it is then.
+ */
+const NAMES_PLACES = "*' -vv '* | *' -avv '* | *' -vva '* | *' -v -v '* | *worktreepath*";
+
 /** Which commands use the second folder. The others run as they were called. */
 const USES = `case $gv_name in
+  branch | for-each-ref) case " $* " in ${NAMES_PLACES}) ${AS_CALLED} ;; esac ;;
   ${ABOUT_BRANCHES}) ;;
   ${TAKE_COMMITS}) case "$*" in ${NAMES_UPSTREAM}) ;; *) ${AS_CALLED} ;; esac ;;
   bisect) case " $* " in *' bisect run '*) ${AS_CALLED} ;; ${NAMES_UPSTREAM}) ;; *) ${AS_CALLED} ;; esac ;;
@@ -576,7 +584,10 @@ const MAY_SET = `    case $gv_name in
           esac
         done
         [ -z "$gv_names" ] || [ -n "$gv_lists" ] || gv_waits=1
+        # It reads what has been saved, not the copy.
+        case " $* " in ${NAMES_PLACES}) gv_waits=1 ;; esac
         ;;
+      for-each-ref) case "$*" in *worktreepath*) gv_waits=1 ;; esac ;;
       config)
         case " $* " in
           *' --get'* | *' config get '* | *' --list '* | *' -l '*) ;;
@@ -584,6 +595,22 @@ const MAY_SET = `    case $gv_name in
         esac
         ;;
     esac`;
+
+/** A branch that is checked out in the main worktree can't be checked out in another one. */
+const REFUSED_TWICE = `case $gv_name in
+  checkout | switch | worktree)
+    if [ ! "$gv_own" -ef "$gv_common" ] || [ "$gv_name" = worktree ]; then
+      gv_head=
+      { IFS= read -r gv_head < "$gv_common/HEAD"; } 2>/dev/null
+      # Without the options of Git itself, of which -C and -c are something else.
+      gv_said=" $* "
+      case " \${gv_said#* $gv_name }" in
+        *' -'[bBcCdt]*| *' --track'* | *' --orphan'* | *' --detach'* | *' --create'* | *' --force-create'*) ;;
+        *" \${gv_head#ref: refs/heads/} "*) ${AS_CALLED} ;;
+      esac
+    fi
+    ;;
+esac`;
 
 /** These change nothing in the folder of a repository, except for objects. */
 const READS = [
@@ -596,6 +623,15 @@ const READS = [
 const CHANGES_BRANCHES = new Set([
   ...READS, 'branch', 'tag', 'fetch', 'push', 'pull', 'remote', 'gc', 'maintenance', 'repack', 'pack-refs', 'prune', 'notes', 'replace', 'config', 'worktree',
 ]);
+
+/** With bubblewrap, where everything the command needs has to be mounted before it starts. */
+export interface GitInMounts {
+  /** What names the settings of the person to the command, and the file of these as GoodVibes finds it. */
+  readonly variable: 'GIT_CONFIG_GLOBAL' | 'GIT_CONFIG_SYSTEM';
+  readonly settings: string | null;
+  /** Where the command finds the socket at which every Git says that it starts. */
+  readonly socket: string;
+}
 
 /** These change something that is checked out, or are used by others for that. */
 const CHANGES_ALL = [
@@ -825,14 +861,14 @@ fi
 
 /**
  * The `git` that stands before the real one. It starts no other program, except for one more process where it has to know
- * the real path of the folder it is in. `person` are the settings of the person, and `settings` the ones for each repository.
- * `find` are the lines for a Git without the variables of the command, and `hooks` are for what it starts. With `steps`,
+ * the real path of the folder it is in. `person` are the settings of the person, which `named` names, and `settings` the ones for
+ * each repository. `find` are the lines for a Git without the variables of the command, and `hooks` are for what it starts. With `steps`,
  * Landlock is alone. `later` are the submodules that get their second folder while the command runs, and `programs` are for the
  * Gits that work in them.
  */
 function gitScript(
   own: string, dir: string, copies: readonly GitFolderCopy[], person: string, settings: readonly string[], vars: Readonly<Record<string, string>>, steps: GitSteps | null, find: string,
-  hooks: HooksThatFindGit | undefined, later: LaterGitFolders | undefined, programs: { readonly folder: string; readonly isDeep: boolean } | null,
+  hooks: HooksThatFindGit | undefined, later: LaterGitFolders | undefined, programs: { readonly folder: string; readonly isDeep: boolean } | null, named: GitInMounts['variable'],
 ): string {
   const isAlone = steps !== null;
   return `#!/bin/sh
@@ -840,8 +876,8 @@ function gitScript(
 # branch is saved by way of a copy. Everything else about Git is as always.
 ${isAlone ? `# A Git without this starts this one again (see "starting.h").
 export GV_STARTED=1
-` : ''}${programs === null ? '' : calledByGit(own, dir, programs.folder)}case \${GIT_CONFIG_GLOBAL-} in
-  ${quoted(`${own}/`)}*) export GIT_CONFIG_GLOBAL=${quoted(person)} ;;
+` : ''}${programs === null ? '' : calledByGit(own, dir, programs.folder)}case \${${named}-} in
+  ${quoted(`${own}/`)}*) export ${named}=${quoted(person)} ;;
 esac
 ${find}${isAlone ? `. ${quoted(join(own, OUTSIDE))}\n` : TAKE_BACK}gv_rest=$PATH:
 gv_git=\${GV_GIT-}
@@ -953,7 +989,7 @@ if [ -f "$gv_own/commondir" ]; then
     *) gv_common=$gv_own/$gv_common ;;
   esac
 fi
-${isAlone ? `\n${IS_CHANGE}` : ''}
+${isAlone ? `\n${IS_CHANGE}` : REFUSED_TWICE}
 gv_copy=
 ${copies.map((copy, i) => copy.toShell(settings[i] ?? person, steps?.toShell(copy.real) ?? '')).join('\n')}
 ${later === undefined ? '' : askForLater(own, dir, later, vars, isAlone)}[ -n "$gv_copy" ] || ${AS_CALLED}
@@ -986,8 +1022,9 @@ const inCondition = (path: string): string => `"gitdir:${path.replace(/[*?[\\]/g
  */
 export function writeGitCommand(
   dir: string, copies: readonly GitFolderCopy[], { reports, gate: { env, writable, socket } }: { readonly reports: GitReports; readonly gate: Gate },
-  gitSettings: string, open: ReadonlySet<string>, steps: GitSteps | null, later: LaterGitFolders | undefined,
+  gitSettings: string, open: ReadonlySet<string>, steps: GitSteps | null, later: LaterGitFolders | undefined, inMounts: GitInMounts | undefined,
 ): GitCommand {
+  const named = inMounts?.variable ?? 'GIT_CONFIG_GLOBAL';
   const folder = join(dir, GIT_COMMAND_FOLDER);
   const isAlone = steps !== null;
   mkdirSync(folder, { mode: 0o700 });
@@ -1022,13 +1059,13 @@ export function writeGitCommand(
   hooks?.date();
   const programs = later ? {
     folder: join(dir, PROGRAMS),
-    isDeep: [gitSettings, ...copies.map(({ real }) => join(real, 'config'))].some((file) => existsSync(file) && /recurse|\[include/i.test(readFileSync(file, 'utf8'))),
+    isDeep: [inMounts ? inMounts.settings ?? [] : gitSettings, copies.map(({ real }) => join(real, 'config'))].flat().some((file) => existsSync(file) && /recurse|\[include/i.test(readFileSync(file, 'utf8'))),
   } : null;
   if (programs) {
     mkdirSync(programs.folder, { mode: 0o700 });
     for (const [name, text] of filesForSubmodules(folder, programs.folder)) writeFileSync(join(folder, name), text, { mode: 0o600 });
   }
-  writeFileSync(join(folder, 'git'), gitScript(folder, dir, copies, gitSettings, settings, env, steps, find, hooks, later, programs), { mode: 0o700 });
+  writeFileSync(join(folder, 'git'), gitScript(folder, dir, copies, gitSettings, settings, env, steps, find, hooks, later, programs, named), { mode: 0o700 });
   writeFileSync(join(folder, 'alone'), '[branch]\n\tautoSetupMerge = false\n', { mode: 0o600 });
   writeFileSync(join(folder, SETTINGS), [
     `[include]\n\tpath = ${settingText(gitSettings)}\n`,
@@ -1039,7 +1076,7 @@ export function writeGitCommand(
     readable: [folder, ...copies.map(({ hooks }) => hooks).filter((hooks) => existsSync(hooks)), ...(steps?.library ? [steps.library] : [])],
     writable: [...copies.map((copy) => copy.folder), ...writable, ...(steps ? [steps.folder] : []), ...(programs ? [programs.folder] : [])],
     later: later && { dir, names: later.names },
-    env: { ...env, GIT_CONFIG_GLOBAL: join(folder, SETTINGS) },
+    env: { ...env, [named]: join(folder, SETTINGS) },
     socket,
     setRights: steps ? (rights, beside) => steps.setRights(rights, beside) : undefined,
     pushes: reports.pushes,

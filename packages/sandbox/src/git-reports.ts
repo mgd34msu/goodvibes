@@ -26,7 +26,7 @@ import { isRefused, openForOwner, OWNER, removeIfPossible } from './rights.ts';
  * GoodVibes hears that it starts at a socket, or, where a command may have none, by the file that it makes for its report.
  */
 export const REPORTS = 'reports';
-/** Leads to the pipe that every Git that starts now waits at. */
+/** The folder with a link that leads to the pipe that every Git that starts now waits at. The link changes, so it can't be mounted itself. */
 const GATE = 'gate';
 /** The folder with the named pipes of a command. */
 const PIPES = 'pipes';
@@ -736,9 +736,16 @@ export class GitReports {
 
   later: LaterRepositories | undefined;
 
-  constructor(private readonly dir: string, private readonly repositories: readonly GitSettingsCopy[], private readonly watcher?: GitWatcher | undefined) {
+  /**
+   * `socketAt`: where the command finds the socket in bubblewrap. There, processes have numbers of their own, so from the name of a
+   * report nobody can tell here whether its Git still runs. It counts as running until it says that it ends.
+   */
+  constructor(
+    private readonly dir: string, private readonly repositories: readonly GitSettingsCopy[], private readonly watcher?: GitWatcher | undefined,
+    private readonly socketAt?: string | undefined,
+  ) {
     this.folder = join(dir, REPORTS);
-    this.gate = join(dir, GATE);
+    this.gate = join(dir, GATE, 'now');
     this.pipes = join(dir, PIPES);
     this.heardBy = watcher ? 'watching' : 'socket';
   }
@@ -753,6 +760,7 @@ export class GitReports {
       if (!entrance || !existsSync(place)) entrances.set(place, entrance = new Entrance(place));
       mkdirSync(this.pipes, { mode: 0o700 });
       this.now = this.nextPipe();
+      mkdirSync(dirname(this.gate), { mode: 0o700 });
       symlinkSync(this.now, this.gate);
       if (this.heardBy === 'watching') this.watchFolder();
       entrance.enter(this);
@@ -760,16 +768,16 @@ export class GitReports {
       const socket = this.heardBy === 'socket' ? entrance.address : undefined;
       return {
         env: {
-          ...env, ...(socket ? { GIT_TRACE2_PERF: `af_unix:stream:${socket}` } : {}),
+          ...env, ...(socket ? { GIT_TRACE2_PERF: `af_unix:stream:${this.socketAt ?? socket}` } : {}),
           // Nobody needs what it says at the pipe, so it is as little as Git can say.
           GIT_TRACE2_EVENT: this.gate, GIT_TRACE2_EVENT_BRIEF: '1', GIT_TRACE2_EVENT_NESTING: '1',
         },
-        writable: [this.folder, this.gate, this.pipes],
+        writable: [this.folder, dirname(this.gate), this.pipes],
         socket,
         isGated: true,
       };
     } catch {
-      rmSync(this.gate, { force: true });
+      removeIfPossible(dirname(this.gate));
       removeIfPossible(this.pipes);
       return { env, writable: [this.folder], isGated: false };
     }
@@ -885,7 +893,7 @@ export class GitReports {
         this.done.add(name);
         continue;
       }
-      const isAtWork = !isLast && isRunning(name);
+      const isAtWork = !isLast && (this.socketAt !== undefined || isRunning(name));
       if (isAtWork && this.sizes.get(name) === st.size && !this.waiting.has(name)) continue;
       const now = performance.now();
       if (!isLast && now - (began ??= now) >= STEP_MS) {
@@ -1017,7 +1025,7 @@ export class GitReports {
       closeLater([...this.open, ...last.filter((pipe) => pipe !== null)]);
       this.open = [];
     }
-    for (const path of [this.folder, this.gate, `${this.gate}.next`, this.pipes]) removeIfPossible(path);
+    for (const path of [this.folder, dirname(this.gate), this.pipes]) removeIfPossible(path);
     return [...this.notes];
   }
 }

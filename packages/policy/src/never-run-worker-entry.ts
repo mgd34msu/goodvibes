@@ -2,6 +2,7 @@
 import type { Answers, Asked } from './never-run-thread.ts';
 import { readToItsEnd } from './policy-gate-eval.ts';
 import { walkForAnother } from './shell-ast/command-walk.ts';
+import { withOwnParenMemos } from './shell-ast/delimiter-memo.ts';
 import { Memory } from './shell-ast/remembered.ts';
 
 declare const self: {
@@ -9,6 +10,16 @@ declare const self: {
   postMessage(answer: Answers[keyof Answers]): void;
 };
 
-const memory = new Memory();
+/** What a long script needed can be hundreds of megabytes. When nothing else is asked for so long, the thread gives them back. */
+const TIDIES_AFTER_MS = 1_000;
 
-self.onmessage = ({ data }) => self.postMessage(data.kind === 'walk' ? walkForAnother(data.about, memory) : readToItsEnd(data.about, memory));
+let memory = new Memory();
+let tidying: ReturnType<typeof setTimeout> | undefined;
+
+self.onmessage = ({ data }) => {
+  clearTimeout(tidying);
+  if (data.isFirst) memory = memory.forNext();
+  // How much of a text was gone through counts for one question, not for all that ever come here.
+  self.postMessage(withOwnParenMemos(() => (data.kind === 'walk' ? walkForAnother(data.about, memory) : readToItsEnd(data.about, memory))));
+  tidying = setTimeout(() => Bun.gc(true), TIDIES_AFTER_MS);
+};

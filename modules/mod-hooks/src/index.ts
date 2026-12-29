@@ -284,7 +284,7 @@ function validateRichHookPayload(parsedUnknown: unknown): Exclude<RichHookJsonPa
     return { kind: 'malformed', reason: unreadable('its "allow" is neither true nor false.') };
   }
   const allow = typeof allowRaw === 'boolean' ? allowRaw : undefined;
-  const reason = typeof parsed['reason'] === 'string' ? parsed['reason'] : undefined;
+  const reason = typeof parsed['reason'] === 'string' ? parsed['reason'].trim() : undefined;
   const updatedInput = parsed['updatedInput'] && typeof parsed['updatedInput'] === 'object' && !Array.isArray(parsed['updatedInput'])
     ? (parsed['updatedInput'] as Record<string, unknown>)
     : undefined;
@@ -992,7 +992,7 @@ export class HookChainEngine {
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
         }
         if (res.exitCode !== 0) {
-          const reason = hookContext((res.stderr || res.stdout || rule.message).trim());
+          const reason = hookContext(res.stderr.trim() || res.stdout.trim() || rule.message);
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
         }

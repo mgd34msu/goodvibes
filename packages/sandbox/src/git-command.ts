@@ -493,16 +493,50 @@ const ONLY_READ_BRANCHES = 'status | log | show | diff | cherry | rev-list | for
 /** Commands that read or save what belongs to a branch. */
 const ABOUT_BRANCHES = 'push | fetch | pull | branch | switch | checkout | status | log | show | diff | merge | cherry | rev-list | for-each-ref';
 
+/**
+ * To these, a commit can be named as `@{upstream}` or `@{push}`, and Git looks up which one that is. Besides hooks, they start no
+ * program of the command, which would find the second folder in its variables.
+ */
+const TAKE_COMMITS = 'reset | restore | commit | merge-base | cherry-pick | revert | format-patch | tag | describe | shortlog | range-diff | show-branch | ls-tree | read-tree '
+  + '| diff-tree | diff-index | cat-file | blame | annotate | grep | archive | name-rev | update-ref | bundle | notes | whatchanged';
+const NAMES_UPSTREAM = "*'@{'[uUpP]*";
+
 /** Runs the real one as it was called. With Landlock alone it may have to be started by the library of `git-steps.ts`. */
 const AS_CALLED = `exec \${${BY_VARIABLE}:+"$${BY_VARIABLE}"} "$gv_git" "$@"`;
 
 /** Which commands use the second folder. The others run as they were called. */
 const USES = `case $gv_name in
   ${ABOUT_BRANCHES}) ;;
+  ${TAKE_COMMITS}) case "$*" in ${NAMES_UPSTREAM}) ;; *) ${AS_CALLED} ;; esac ;;
+  bisect) case " $* " in *' bisect run '*) ${AS_CALLED} ;; ${NAMES_UPSTREAM}) ;; *) ${AS_CALLED} ;; esac ;;
   rev-parse) case " $* " in *' --git-common-dir '* | *' --git-path'*) ${AS_CALLED} ;; esac ;;
-  config) case "$*" in *branch.*) ;; *) ${AS_CALLED} ;; esac ;;
+  config)
+    # A list says what is set for a branch as well.
+    case " $* " in
+      *branch.*) ;;
+      *alias.* | *' --show-origin '*) ${AS_CALLED} ;;
+      *' --list '* | *' config list '* | *' config -l '* | *' --get-regexp '* | *' --regexp '*) ;;
+      *) ${AS_CALLED} ;;
+    esac
+    ;;
   worktree) case " $* " in *' add '*) ;; *) ${AS_CALLED} ;; esac ;;
-  rebase) [ "$gv_left" -eq 0 ] || ${AS_CALLED} ;;
+  rebase)
+    case " $* " in
+      *' -x'* | *' --exec'* | *' --continue '* | *' --skip '* | *' --abort '* | *' --quit '* | *' --edit-todo '*) ${AS_CALLED} ;;
+      ${NAMES_UPSTREAM}) ;;
+      *)
+        # With nothing but options, it takes the remote branch.
+        gv_own=$(($# - gv_left))
+        for gv_arg do
+          gv_own=$((gv_own - 1))
+          case $gv_own:$gv_arg in
+            -*:-*) ;;
+            -*) ${AS_CALLED} ;;
+          esac
+        done
+        ;;
+    esac
+    ;;
   *) ${AS_CALLED} ;;
 esac`;
 

@@ -719,10 +719,16 @@ export class KeysAtHand {
   }
 }
 
-/** `hasAccess`: with the key that was found, or with the sign-in of this computer, which can name the project itself. */
+const takesAwsKeys = ({ id }: BuiltinProviderSpec): boolean => id === 'amazon-bedrock' || id === 'amazon-bedrock-mantle';
+
+/**
+ * `hasAccess`: with the key that was found, with the AWS access keys, of which `awsKeyId` is the public part, or with the
+ * sign-in of this computer, which can name the project itself.
+ */
 function withStatus(
   { needsToo, ...spec }: BuiltinProviderSpec,
   { key, keyPlace }: Partial<FoundKey>,
+  awsKeyId: string | undefined,
   hasAccess: boolean,
   env: Readonly<Record<string, string | undefined>>,
   read: readonly ProviderSetting[],
@@ -742,7 +748,7 @@ function withStatus(
     configured,
     ...(needsToo ? { settings, access: key ? 'key' : hasAccess ? 'sign-in' : undefined } : {}),
     ...(place ? { keyPlace: place } : {}),
-    ...accountOf(spec, key, env, settings),
+    ...accountOf(spec, key ?? awsKeyId, env, settings),
     ...(keys?.isKeptOutside ? { isKeptOutside: true } : {}),
     ...(held && (keys.isAwaited || !configured) ? { hold: held.hold } : {}),
   };
@@ -757,13 +763,16 @@ export function listProvidersWithStatus(
     const formatProvider = (p: BuiltinProviderSpec): ProviderWithStatus => {
       const keys = new KeysAtHand(env, ctx);
       const found = keys.find(p.apiKeyEnv, p.altApiKeyEnv);
+      const awsKeyId = takesAwsKeys(p) && !found && !keys.isAwaited && AWS_KEYS.every((name) => keys.find(name))
+        ? keys.find(AWS_KEYS[0])?.key
+        : undefined;
       const hasKey = Boolean(
         found
         || (p.localOnly && p.baseUrlEnv && Object.hasOwn(env, p.baseUrlEnv) && env[p.baseUrlEnv])
-        || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && !keys.isAwaited && AWS_KEYS.every((name) => keys.find(name)))
+        || awsKeyId
         || (p.id === 'anthropic-vertex' && isSignedInAtGoogle),
       );
-      return withStatus(p, found ?? {}, hasKey, env, readSettings(p, env, keys.read), keys);
+      return withStatus(p, found ?? {}, awsKeyId, hasKey, env, readSettings(p, env, keys.read), keys);
     };
     return [
       ...BUILTIN_PROVIDERS.map(formatProvider),
@@ -798,13 +807,15 @@ export async function listProvidersWithStatusAsync(
   const formatProvider = async (p: BuiltinProviderSpec): Promise<ProviderWithStatus> => {
     const read = (name: string | undefined): Promise<string | undefined> => lookupCredentialAsync(name, env, ctx.secretResolverAsync, ctx.secretResolver);
     const found = foundKey(env, p.apiKeyEnv, await read(p.apiKeyEnv)) ?? foundKey(env, p.altApiKeyEnv, await read(p.altApiKeyEnv));
+    const [awsId, awsSecret] = takesAwsKeys(p) && !found ? await Promise.all(AWS_KEYS.map(read)) : [];
+    const awsKeyId = awsSecret ? awsId : undefined;
     const hasKey = Boolean(
       found
       || (p.localOnly && p.baseUrlEnv && Object.hasOwn(env, p.baseUrlEnv) && env[p.baseUrlEnv])
-      || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && (await Promise.all(AWS_KEYS.map(read))).every(Boolean))
+      || awsKeyId
       || (p.id === 'anthropic-vertex' && isSignedInAtGoogle),
     );
-    return withStatus(p, found ?? {}, hasKey, env, await readSettingsAsync(p, env, ctx));
+    return withStatus(p, found ?? {}, awsKeyId, hasKey, env, await readSettingsAsync(p, env, ctx));
   };
   return Promise.all([
     ...BUILTIN_PROVIDERS.map(formatProvider),

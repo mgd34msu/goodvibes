@@ -110,7 +110,9 @@ describe('watching files and folders', () => {
     // The large folder has not taken the room of the other watcher
     expect(reg.describe(small.id)?.lookedThrough).toBe(0);
 
+    // In every folder, because the order in which the disk lists them says which ones are looked through
     for (let i = 0; i < 130; i += 1) writeFileSync(join(ws, `folder-${i}`, 'note.txt'), `${i} again\n`);
+    writeFileSync(join(ws, 'small', 'one.txt'), 'one again\n');
     writeFileSync(large, 'v2');
     truncateSync(large, 20 * 1024 * 1024);
     await reg.lookAgain();
@@ -119,6 +121,9 @@ describe('watching files and folders', () => {
     expect(inShort([...told, ...await reg.pollAsync()])).toEqual([
       'modified folder-129/large.bin',
       ...Array.from({ length: 130 }, (_, i) => `modified folder-${i}/note.txt`),
+      // Once by each of the two watchers
+      'modified small/one.txt',
+      'modified small/one.txt',
     ].sort());
   });
 

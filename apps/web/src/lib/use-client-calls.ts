@@ -1,4 +1,6 @@
+import { useState } from 'react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
+import { hasSignedOutSince } from './kept-drafts.ts';
 import { errMsg } from './rpc-helpers.ts';
 import { isStepUpCancelledError } from './step-up-rpc.ts';
 import { useHostEpoch } from './use-host-epoch.ts';
@@ -13,6 +15,18 @@ export interface ScreenPart {
   readonly call: ProgramRpcCall;
   readonly isConnected: boolean;
   readonly onNotify: Notify;
+}
+
+/**
+ * Why a change failed, to be said also when its page was closed before the answer came: it would be taken for done. Undefined
+ * when the person has called it off, or has signed out since the page came up.
+ */
+export function useWhyFailed(): (err: unknown) => unknown {
+  const [upAt] = useState(() => performance.now());
+  return (err) => {
+    if (hasSignedOutSince(upAt)) return undefined;
+    return isStepUpCancelledError(err) ? (err as Error).cause : err;
+  };
 }
 
 /** Asks the service and hands over the answer. False when that failed, or when nobody waits for the answer any more. */

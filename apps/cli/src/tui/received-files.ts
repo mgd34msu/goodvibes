@@ -54,7 +54,7 @@ async function writeAll(file: FileHandle, bytes: Uint8Array): Promise<void> {
 }
 
 /** Says plainly that the disk is full. What there was of the file has to be gone by then: its room is free again. */
-async function sayingWhy<T>(folder: string, sizeBytes: number | undefined, job: () => Promise<T>): Promise<T> {
+async function sayingWhy<T>(folder: string, sizeBytes: number, job: () => Promise<T>): Promise<T> {
   try {
     return await job();
   } catch (err) {
@@ -166,14 +166,14 @@ async function beginIn(folder: string, name: string, isFromOutside: boolean): Pr
  */
 export async function placeToOpen(
   dataDir: string,
-  file: { readonly id: string; readonly filename: string },
+  file: { readonly id: string; readonly filename: string; readonly sizeBytes: number },
   /** Writes what is in it. */
   fill: (write: (bytes: Uint8Array) => Promise<void>) => Promise<void>,
 ): Promise<string> {
   const folder = join(dataDir, 'opened-files', file.id.replace(/\W/g, '_'));
   const path = join(folder, fileName(file.filename));
   if (existsSync(path)) return path;
-  return sayingWhy(dataDir, undefined, async () => {
+  return sayingWhy(dataDir, file.sizeBytes, async () => {
     await mkdir(folder, { recursive: true, mode: 0o700 });
     // Under another name until it is whole
     const arriving = join(folder, unfinishedName(fileName(file.filename)));

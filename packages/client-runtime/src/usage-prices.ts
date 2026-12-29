@@ -68,7 +68,9 @@ export async function loadUsagePrices(machines: readonly UsageMachine[]): Promis
 }
 
 /** Whether something is missing that a machine may say when it is asked again. */
-export const lacksUsagePrices = (known: KnownUsagePrices | undefined): boolean => !known || known.models.length === 0 || known.notRead.length > 0;
+export const lacksUsagePrices = (known: KnownUsagePrices | undefined): boolean => (
+  !known || known.models.length === 0 || known.notRead.length > 0 || known.away.length > 0
+);
 
 export const USAGE_RATE_FIELDS = [
   { key: 'input', name: 'Input', isNeeded: true },

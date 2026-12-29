@@ -2,7 +2,6 @@
 import { Database } from 'bun:sqlite';
 import { accessSync, constants, existsSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { quickCheck } from '@goodvibes/kernel';
 import { isRefused } from '@goodvibes/sandbox';
@@ -21,14 +20,10 @@ function faultAt(host: string, port: number): Promise<string> {
   }).finally(() => server.close());
 }
 
-/** The network card that has this address, or how the first one is often called. */
-const cardWith = (host: string): string => Object.entries(networkInterfaces())
-  .find(([, at]) => at?.some(({ address }) => address === host.toLowerCase()))?.[0] ?? 'eth0';
-
 async function whyNotThere(host: string, port: number): Promise<string> {
   const fault = await faultAt(host, port);
-  if (fault === 'EINVAL' && /^fe[89ab][^%]*$/i.test(host)) {
-    return `${host} is only an address together with a network card. Start GoodVibes with both: goodvibes serve --hostname ${host}%${cardWith(host)}`;
+  if (fault === 'EINVAL' && /^fe[89ab]/i.test(host)) {
+    return `${host} only works together with the name of a network card, and browsers take no such address. Start GoodVibes with another address of this computer, or without --hostname for this computer alone.`;
   }
   switch (fault) {
     case 'EACCES': return `GoodVibes may not use port ${port} here. Start it with another one, from 1024 on: goodvibes serve --port 4878`;

@@ -493,6 +493,8 @@ export interface CloudflareControlPlaneStatus {
     readonly r2: boolean;
     readonly secretsStore: boolean;
   };
+  /** What Cloudflare calls the key that GoodVibes has made for itself. */
+  readonly operationalTokenName?: string | undefined;
   readonly config: CloudflareControlPlaneConfig;
   readonly warnings: readonly string[];
   readonly deployed: readonly CloudflareDeployedThing[];

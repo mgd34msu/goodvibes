@@ -326,7 +326,7 @@ export function App() {
   }, []);
 
   const notify = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
-    if (message.includes(SIGNED_OUT)) return;
+    if (tone === 'error' && message.includes(SIGNED_OUT)) return;
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     aboutToChange();
     const isSame = (toast: ToastItem): boolean => toast.message === message && toast.tone === tone;

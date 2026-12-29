@@ -3125,6 +3125,7 @@ exec tail -f /dev/null
       for (const withVisits of [true, false]) {
         const chromeDbPath = join(dir, withVisits ? 'chrome-visits.sqlite' : 'chrome-novisits.sqlite');
         const cdb = new Database(chromeDbPath);
+        cdb.exec('PRAGMA synchronous = OFF'); // Each row is a write of its own, and nothing here has to outlast a power cut.
         cdb.exec('CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER)');
         if (withVisits) {
           cdb.exec('CREATE TABLE visits (id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER, transition INTEGER)');
@@ -3201,6 +3202,7 @@ exec tail -f /dev/null
       // 2. Firefox (moz_places + moz_bookmarks)
       const ffDbPath = join(dir, 'places.sqlite');
       const fdb = new Database(ffDbPath);
+      fdb.exec('PRAGMA synchronous = OFF');
       fdb.exec('CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_date INTEGER)');
       fdb.exec('CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, title TEXT, dateAdded INTEGER)');
       for (let i = 0; i < 40; i++) {
@@ -3255,6 +3257,7 @@ exec tail -f /dev/null
       // 3. Safari (history_items + history_visits)
       const safariDbPath = join(dir, 'History.db');
       const sdb = new Database(safariDbPath);
+      sdb.exec('PRAGMA synchronous = OFF');
       sdb.exec('CREATE TABLE history_items (id INTEGER PRIMARY KEY, url TEXT, visit_count INTEGER)');
       sdb.exec('CREATE TABLE history_visits (id INTEGER PRIMARY KEY, history_item INTEGER, title TEXT, visit_time REAL)');
       const toSafariSec = (ms: number) => (ms - SAFARI_OFFSET_MS) / 1000;

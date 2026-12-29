@@ -311,6 +311,8 @@ export interface BrowserPageSession {
   readonly textExcerpt: string;
   /** How many characters the whole text had when the page was opened. */
   readonly textLength?: number | undefined;
+  /** Only its beginning had arrived when it was opened. */
+  readonly wasArriving?: boolean | undefined;
   readonly backend: 'cdp' | 'fetch';
   readonly updatedAt: number;
 }

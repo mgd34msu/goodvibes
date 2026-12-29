@@ -1301,6 +1301,7 @@ export async function tryOpenViaCdpImpl(
         title: safeTitle,
         textExcerpt: safeText,
         ...(parsedVal.textLength !== undefined ? { textLength: parsedVal.textLength } : {}),
+        ...(parsedVal.loading ? { wasArriving: true } : {}),
         backend: 'cdp',
         updatedAt: Date.now(),
       };

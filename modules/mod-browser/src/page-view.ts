@@ -126,12 +126,15 @@ function describeText({ text, from, next, length, places }: TextShown, query: st
   return `Text${isWhole ? '' : ` (${which})`}:\n${text.trim() || '(none)'}`;
 }
 
-function describeMissing({ textChars, controls, frames }: MissingOfPage): string {
+export const STILL_ARRIVING = 'The page is still loading, and only its beginning is here. Take a new snapshot for the rest.';
+
+function describeMissing({ textChars, controls, frames, isArriving }: MissingOfPage): string {
   const leftOut = [
     ...(textChars > 0 ? [`${count(textChars)} more characters of its text`] : []),
     ...(controls > 0 ? [`${count(controls)} more controls`] : []),
   ];
   return [
+    ...(isArriving ? [STILL_ARRIVING] : []),
     ...(leftOut.length > 0 ? [`The page is too large for the free memory of this computer. Missing here: ${leftOut.join(' and ')}.`] : []),
     ...[...new Set(frames)].map((site) => {
       const many = frames.filter((each) => each === site).length;

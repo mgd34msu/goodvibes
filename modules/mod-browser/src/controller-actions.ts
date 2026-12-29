@@ -252,6 +252,7 @@ export async function snapshotControlsInternalImpl(
       textChars: leftOut.reduce((sum, each) => sum + each.textChars, 0),
       controls: leftOut.reduce((sum, each) => sum + each.controls, 0),
       frames: readFrames ? [...(parsed.waitingFrames ?? []), ...otherFrames.missing] : [],
+      isArriving: parsed.arriving ?? false,
     };
     const rawSnap = buildControlSnapshot({
       pageId,
@@ -264,7 +265,7 @@ export async function snapshotControlsInternalImpl(
       guard: host.guard,
       secretContained: postContained,
       extraSensitiveSelectors: host.secretFilledSelectorsByPage.get(pageId),
-      ...(missing.textChars > 0 || missing.controls > 0 || missing.frames.length > 0 ? { missing } : {}),
+      ...(missing.textChars > 0 || missing.controls > 0 || missing.frames.length > 0 || missing.isArriving ? { missing } : {}),
     });
     // Store raw internal DOM selectors in a private controller-only map keyed by (pageId, ref) so
     // CardFieldGuard CVV redaction on public snapshot selectors never breaks submitApprovedCheckoutRef.

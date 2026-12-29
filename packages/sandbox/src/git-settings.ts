@@ -851,18 +851,20 @@ export class GitSettingsCopy {
   }
 
   /**
-   * Changes the real file for a Git that could not: only what is saved for a command at all. The copy follows. Returns the
-   * branches it was about, and whether all of it was there already.
+   * Changes the real file for a Git that could not: only what is saved for a command at all. The copy follows. `edit` returns the
+   * branches that this Git had something to set for. Of these, `same` are those that had it already.
    */
-  change(edit: (settings: Settings) => void): { readonly branches: readonly string[]; readonly wasThere: boolean } {
+  change(edit: (settings: Settings) => readonly string[]): { readonly changed: readonly string[]; readonly same: readonly string[] } {
     const next = `${this.folder}.next`;
     writeFileSync(next, this.readReal().text, { mode: 0o600 });
     const before = settingsIn(next);
     const now = new Map(before);
-    edit(now);
+    const asked = edit(now);
     const { saved, refused } = sortChanges(before, now, (branch) => this.hasBranch(branch));
     if (saved.size > 0) this.replace((real) => this.withValues(real, saved));
-    return { branches: [...new Set([...saved.keys()].map((key) => ofBranch(key)?.[0] ?? ''))], wasThere: saved.size === 0 && refused.length === 0 };
+    const branchesOf = (keys: Iterable<string>): Set<string> => new Set([...keys].map((key) => ofBranch(key)?.[0] ?? ''));
+    const [changed, left] = [branchesOf(saved.keys()), branchesOf(refused)];
+    return { changed: [...changed], same: [...new Set(asked)].filter((branch) => !changed.has(branch) && !left.has(branch)) };
   }
 
   /** Puts what `textFor` makes of the real settings in their place, unless it makes nothing of them. */

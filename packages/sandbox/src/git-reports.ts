@@ -258,11 +258,12 @@ function remoteBranchOf(settings: Settings, ref: string): readonly [remote: stri
   return found.length === 1 ? found[0] ?? null : null;
 }
 
-function track(place: Place, settings: Settings, branch: string, [remote, merge]: readonly [string, string]): void {
+function track(place: Place, settings: Settings, branch: string, [remote, merge]: readonly [string, string]): readonly string[] {
   settings.set(`branch.${branch}.remote`, [remote]);
   settings.set(`branch.${branch}.merge`, [merge]);
   const rebases = settings.get('branch.autosetuprebase')?.at(-1) ?? place.ofPerson('branch.autosetuprebase');
   if (rebases === 'always' || rebases === (remote === '.' ? 'local' : 'remote')) settings.set(`branch.${branch}.rebase`, ['true']);
+  return [branch];
 }
 
 /** One of the repositories of a command, seen from the worktree that a Git worked in. */
@@ -309,7 +310,8 @@ class Place {
 
 /** What a Git was to set, and what it has left undone besides. */
 interface Wish {
-  readonly edit: (settings: Settings) => void;
+  /** Returns the branches that it was to set something for, as far as that is known. */
+  readonly edit: (settings: Settings) => readonly string[];
   /** The branch it was about to check out. */
   readonly checkOut?: string | undefined;
 }
@@ -332,6 +334,7 @@ function wishOf(report: Outcome, place: Place): Wish | undefined {
               settings.set(`branch.${to}.${key.slice(`branch.${from}.`.length)}`, values);
               if (!has('c', 'C', 'copy')) settings.delete(key);
             }
+            return [to];
           },
         };
       }
@@ -341,6 +344,7 @@ function wishOf(report: Outcome, place: Place): Wish | undefined {
         return {
           edit: (settings) => {
             for (const key of [...settings.keys()]) if (gone.some((name) => key.slice(0, key.lastIndexOf('.')) === `branch.${name}`)) settings.delete(key);
+            return gone;
           },
         };
       }
@@ -350,7 +354,7 @@ function wishOf(report: Outcome, place: Place): Wish | undefined {
         return isRefused && full && branch ? {
           edit: (settings) => {
             const found = remoteBranchOf(settings, full);
-            if (found) track(place, settings, branch, found);
+            return found ? track(place, settings, branch, found) : [];
           },
         } : undefined;
       }
@@ -359,6 +363,7 @@ function wishOf(report: Outcome, place: Place): Wish | undefined {
           edit: (settings) => {
             settings.delete(`branch.${branch}.remote`);
             settings.delete(`branch.${branch}.merge`);
+            return [branch];
           },
         } : undefined;
       }
@@ -393,14 +398,14 @@ function wishOf(report: Outcome, place: Place): Wish | undefined {
           const last = (key: string): string | undefined => settings.get(key)?.at(-1) ?? undefined;
           const remote = rest[0] ?? options.get('repo') ?? last(`branch.${current}.pushremote`) ?? last('remote.pushdefault') ?? place.ofPerson('remote.pushdefault')
             ?? last(`branch.${current}.remote`) ?? 'origin';
-          for (const [branch, target] of pairs) {
+          return pairs.flatMap(([branch, target]) => {
             // Of several branches, the remote may have refused one.
             if (pairs.length > 1) {
               const commits = place.ask('rev-parse', `refs/heads/${branch}`, `refs/remotes/${remote}/${target}`).split('\n');
-              if (commits.length !== 2 || commits[0] !== commits[1]) continue;
+              if (commits.length !== 2 || commits[0] !== commits[1]) return [];
             }
-            track(place, settings, branch, [remote, `refs/heads/${target}`]);
-          }
+            return track(place, settings, branch, [remote, `refs/heads/${target}`]);
+          });
         },
       };
     }
@@ -426,6 +431,8 @@ function wishOf(report: Outcome, place: Place): Wish | undefined {
         edit: (settings) => {
           if (what === 'unset' || options.has('unset') || options.has('unset-all')) settings.delete(key);
           else if (value !== undefined) settings.set(key, [...(options.has('add') || options.has('append') ? settings.get(key) ?? [] : []), value]);
+          else return [];
+          return [branch];
         },
       };
     }
@@ -450,21 +457,21 @@ function wishForNew(report: Outcome, place: Place, options: ReadonlyMap<string, 
         const given = /^branch\.autosetupmerge(?:=(.*))?$/im.exec(report.given);
         const auto = given ? given[1] ?? null : settings.get('branch.autosetupmerge')?.at(-1) ?? place.ofPerson('branch.autosetupmerge') ?? 'true';
         // Where Git does it on its own, it has said that it could not.
-        if (!report.isRefused && (given || settings.has('branch.autosetupmerge'))) return;
+        if (!report.isRefused && (given || settings.has('branch.autosetupmerge'))) return [];
         const asked = options.get('track') ?? options.get('t');
         const how = asked === undefined ? auto?.toLowerCase() ?? 'true' : asked === 'inherit' ? asked : 'always';
-        if (options.has('no-track') || !start) return;
+        if (options.has('no-track') || !start) return [];
         if (how === 'inherit') {
-          for (const key of ['remote', 'merge']) {
+          return ['remote', 'merge'].flatMap((key) => {
             const values = settings.get(`branch.${start.replace(/^refs\/heads\//, '')}.${key}`);
             if (values) settings.set(`branch.${name}.${key}`, values);
-          }
-          return;
+            return values ? [name] : [];
+          });
         }
         const found = remoteBranchOf(settings, start);
-        if (!found || (how !== 'always' && (found[0] === '.' || (how !== 'simple' && !isTrue(how))))) return;
-        if (how === 'simple' && found[1] !== `refs/heads/${name}`) return;
-        track(place, settings, name, found);
+        if (!found || (how !== 'always' && (found[0] === '.' || (how !== 'simple' && !isTrue(how))))) return [];
+        if (how === 'simple' && found[1] !== `refs/heads/${name}`) return [];
+        return track(place, settings, name, found);
       },
     };
   }
@@ -965,12 +972,11 @@ export class GitReports {
     if (!wish) return;
     const repository = place.repository ?? this.later?.settingsOf(place.real);
     if (!repository) return;
-    const { branches, wasThere } = repository.change(wish.edit);
-    if (branches.length > 0) repository.look();
-    if (report.isRefused && (branches.length > 0 || wasThere)) {
-      this.notes.add(wasThere
-        ? 'Git could not write the settings of a branch, but nothing was left to change in them.'
-        : `Git could not save the settings of ${branches.join(', ')}. GoodVibes has saved them.`);
+    const { changed, same } = repository.change(wish.edit);
+    if (changed.length > 0) repository.look();
+    if (report.isRefused && (changed.length > 0 || same.length > 0)) {
+      if (changed.length > 0) this.notes.add(`Git could not save the settings of ${changed.join(', ')}. GoodVibes has saved them.`);
+      if (same.length > 0) this.notes.add(`Git could not save the settings of ${same.join(', ')}. They were already as it wanted them.`);
       const file = join(place.real, 'config');
       this.savedErrors.set(file, (this.savedErrors.get(file) ?? 0) + report.errors.filter((error) => isAboutSettings([error], place.real)).length);
     }

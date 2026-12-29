@@ -782,7 +782,7 @@ function checkFound(
     const plain = plainCommand(text, cwd);
     const never = builtInNeverRun(plain, cwd, undefined, knownFolders);
     return (isUnfollowed ? never.atWorst : never.builtIn)
-      ?? (findDeletions({ commands: [text], inlineCode: [], cwd }).refused === everything ? everything : undefined);
+      ?? (findDeletions({ commands: [text], inlineCode: [], cwd }).isNeverRun ? everything : undefined);
   };
   for (const { commands, cwd, isUnfollowed } of found) {
     if (check(commands.join('\n'), cwd, isUnfollowed) === undefined) continue;

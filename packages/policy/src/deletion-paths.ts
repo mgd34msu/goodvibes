@@ -21,6 +21,8 @@ export interface Deletions {
   readonly refused?: string | undefined;
   /** What it deletes is the root or home folder: the never-run list refuses that in its own words. */
   readonly rootOrHome: boolean;
+  /** One of the deletions by itself is refused as something that is never run, also where `refused` is about one before it. */
+  readonly isNeverRun: boolean;
   /** The full paths it deletes, links followed. */
   readonly paths: readonly string[];
 }
@@ -115,6 +117,11 @@ export function findDeletions(req: DeletionRequest): Deletions {
   const paths = new Set<string>();
   let refused: string | undefined;
   let rootOrHome = false;
+  let isNeverRun = false;
+  const refuseEverything = (): void => {
+    isNeverRun = true;
+    refused ??= ROOT_OR_HOME;
+  };
 
   const named = (operands: readonly Operand[], prog: WalkedProgram, cwd: string, machine?: { readonly name: string; readonly cwd: string }): void => {
     for (const operand of operands) {
@@ -229,7 +236,7 @@ export function findDeletions(req: DeletionRequest): Deletions {
 
   const readCode = ({ language, code }: Code, startsIn: string, isFolderKnown: boolean): void => {
     if (!mayDelete(code)) return;
-    if (/\brm\b/.test(code) && commandsStartedBy(code, language, homeDir).some((command) => /\brm\b/.test(command) && deletesEverything(command))) refused ??= ROOT_OR_HOME;
+    if (/\brm\b/.test(code) && commandsStartedBy(code, language, homeDir).some((command) => /\brm\b/.test(command) && deletesEverything(command))) refuseEverything();
     const { found, folder } = deletionsInCode(code, language);
     const cwd = resolve(startsIn, folder ?? '');
     const isKnown = folder !== null && (isFolderKnown || isAbsolute(folder ?? ''));
@@ -241,10 +248,10 @@ export function findDeletions(req: DeletionRequest): Deletions {
       } else if ('command' in deletion) {
         const inside = findDeletions({ commands: [deletion.command], inlineCode: [], cwd });
         if (inside.refused !== undefined) refused ??= deletion.asWritten ? isUnknown(deletion.asWritten) : inside.refused;
-        if (inside.rootOrHome) refused ??= ROOT_OR_HOME;
+        if (inside.refused === undefined ? inside.rootOrHome : inside.isNeverRun && !deletion.asWritten) refuseEverything();
         for (const path of inside.paths) paths.add(path);
       } else if (isCatastrophicRmTargetPath(deletion.path, cwd, homeDir)) {
-        refused ??= ROOT_OR_HOME;
+        refuseEverything();
       } else if (!isKnown && !/^[/~]/.test(deletion.path)) {
         refused ??= isInUnknownFolder(deletion.path);
       } else {
@@ -287,7 +294,7 @@ export function findDeletions(req: DeletionRequest): Deletions {
       const path = [op['path'], op['target'], op['source']].find((p) => typeof p === 'string');
       if (path === undefined) continue;
       if (isCatastrophicRmTargetPath(path, req.cwd, homeDir)) {
-        refused ??= ROOT_OR_HOME;
+        refuseEverything();
       } else if (/[*?]/.test(path)) refused ??= isWildcard(path);
       else if (/\$|^~[^/]/.test(path)) refused ??= isUnknown(path);
       else paths.add(fullPath(req.cwd, path, homeDir));
@@ -303,7 +310,7 @@ export function findDeletions(req: DeletionRequest): Deletions {
   }
   for (const code of req.inlineCode) readCode(code, req.cwd, true);
   if (req.rawInput) readFileOps(req.rawInput, 0);
-  return { refused, rootOrHome, paths: [...paths] };
+  return { refused, rootOrHome, isNeverRun, paths: [...paths] };
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {

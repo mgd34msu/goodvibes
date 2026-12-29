@@ -5,7 +5,7 @@
 import {
   accessSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, symlinkSync, type Stats,
 } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setImmediate as othersFirst } from 'node:timers/promises';
 import { z } from 'zod';
 import { hasUnfinishedName, HOME_REPLACEMENT_NAMES, isProcessRunning, realPath } from '@goodvibes/sandbox';
@@ -264,10 +264,21 @@ class Content implements HomeContent {
     this.bytes += roomForEntry(path, Buffer.byteLength(target));
   }
 
+  /** The same place by its real path if it lies in `top`: a program that was started through a link knows the folder by that one. */
+  private inRealFolder(path: string, top: string): string {
+    if (isInside(path, top)) return path;
+    try {
+      const real = join(realPath(dirname(path)), basename(path));
+      return isInside(real, top) ? real : path;
+    } catch {
+      return path;
+    }
+  }
+
   /** A link comes along when it stays in the folder. Programs may have made any link where they work. */
   private addLink(path: string, link: string, top: string, mayLeadOut: boolean): void {
     const target = readlinkSync(link);
-    const lexical = resolve(dirname(link), target);
+    const lexical = this.inRealFolder(resolve(dirname(link), target), top);
     let actual = lexical;
     try {
       actual = realPath(link);

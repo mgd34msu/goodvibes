@@ -741,7 +741,7 @@ sub mount_all {
  * What every helper in Perl needs to answer the calls that come to it. The program around it has `remove`, `move`,
  * `make_file`, `make_folder` and `act_more`. Each of them returns the error for the command, 0 for none, and nothing to let
  * the call go on. `is_elsewhere` says of a call at once that it goes on. `open_project` returns whether something closed has been
- * opened, so that it is worth another try.
+ * opened, so that it is worth another try. `is_folder_at` says whether a path is that of a folder itself, and not of a link to one.
  */
 export const PERL_ANSWERS = String.raw`
 my $goes_nowhere;
@@ -770,11 +770,27 @@ sub answer {
   elsif ($goes_nowhere ||= $! == 22) { make_call($id, $same, $number, @given) }
 }
 
+# Where the paths are in the calls that make, link, delete or rename something.
+my %paths_of;
+# With a slash at its end, a path means a folder. Of these calls, only one that deletes or renames a folder can do something with it,
+# and what is wrong with every other one says the kernel.
+sub is_for_kernel {
+  my ($number, @given) = @_;
+  # Not above: with Landlock, the calls are answered before this line is reached.
+  %paths_of = map { my ($names, @at) = @$_; map { defined $n{$_} ? ($n{$_} => \@at) : () } split / /, $names }
+    ['unlink mknod', 0], ['unlinkat mknodat symlink', 1], ['symlinkat', 2], ['rename link', 0, 1], ['renameat renameat2 linkat', 1, 3] unless %paths_of;
+  my @at = @{$paths_of{$number} // return 0};
+  return 0 if $number == $n{unlinkat} && $given[2] & 0x200 || !grep { (text_at($given[$_]) // '') =~ m{/\z} } @at;
+  return 1 unless grep { defined $_ && $number == $_ } @n{'rename', 'renameat', 'renameat2'};
+  return !is_folder_at($at[0] ? $given[0] : 0xffffff9c, $given[$at[0]]);
+}
+
 sub act {
   my ($id, $number, @given) = @_;
   my $here = 0xffffff9c;
   my $error;
   settle_trees() if @pending;
+  return if is_for_kernel($number, @given);
   if ($number == $n{unlinkat}) { $error = remove(@given) }
   elsif ($number == $n{unlink}) { $error = remove($here, $given[0], 0) }
   elsif ($number == $n{rmdir}) { $error = remove($here, $given[0], 0x200) }
@@ -1269,7 +1285,8 @@ sub make_file {
   my ($id, $folder, $at, $flags, $mode) = @_;
   return make_nameless(@_) if $flags & 020000000;
   # Openings that make no file come here as well where there are submodules or a copy of the settings.
-  return unless $flags & 0103;
+  # With a slash at its end, a path is that of a folder, which none of them opens.
+  return if !($flags & 0103) || (text_at($at) // '') =~ m{/\z};
   # "openat2" is for programs that say which links they follow.
   my $links = !($flags & (0200 | $n{nofollow})) && unpack('x16 l', $request) != $n{openat2};
   my ($f, $name, $is_closed) = place_of($folder, $at, 0, $links) or return;
@@ -1935,6 +1952,11 @@ sub path_at {
   }
   return ($above, $name);
 }
+sub is_folder_at {
+  my ($above, $name) = path_at(@_) or return 1;
+  my $open = open_in($view, $above) // return 1;
+  return lstat("/proc/self/fd/$open/$name") && -d _;
+}
 sub mount_of { open my $in, '<', "/proc/self/fdinfo/$_[0]" or return ''; my ($number) = grep { /^mnt_id:/ } <$in>; return $number // '' }
 sub entry_at {
   my ($above, $name, $open, $is_new) = @_;
@@ -2595,9 +2617,21 @@ const answer = () => {
   if (call("ioctl", listener, 0xC0182101, reply) < 0 && result !== undefined) untold.set(same, result);
 };
 
+/** Where the paths are in the calls that make, link, delete or rename something. */
+const pathsOf = new Map([["unlink mknod", 0], ["unlinkat mknodat symlink", 1], ["symlinkat", 2], ["rename link", 0, 1], ["renameat renameat2 linkat", 1, 3]]
+  .flatMap(([names, ...at]) => names.split(" ").flatMap((name) => (n[name] === undefined ? [] : [[n[name], at]]))));
+// With a slash at its end, a path means a folder. Of these calls, only one that deletes or renames a folder can do something with it,
+// and what is wrong with every other one says the kernel.
+const isForKernel = (number, given) => {
+  const at = pathsOf.get(number);
+  if (!at || (number === n.unlinkat && given[2] & 0x200n) || !at.some((i) => textAt(given[i])?.endsWith("/"))) return false;
+  return ![n.rename, n.renameat, n.renameat2].includes(number) || !isFolderAt(at[0] ? given[0] : 0xffffff9cn, given[at[0]]);
+};
+
 /** The error for the command, 0 for none, undefined to let the call go on. With a value: an object. true: answered already. */
 const act = (id, number, given) => {
   if (pending.size) settleTrees();
+  if (isForKernel(number, given)) return;
   const here = 0xffffff9cn;
   const how = (i) => Number(given[i] & 0xffffffffn);
   switch (number) {
@@ -3844,7 +3878,12 @@ const pathAt = (given, at) => {
   }
   return { above, name, open: -1 };
 };
-const mountOf = (open) => /^mnt_id:.*/m.exec(readText("/proc/self/fdinfo/" + open) ?? "")?.[0];
+const isFolderAt = (given, at) => {
+  const place = pathAt(given, at);
+  const open = place ? openIn(view, place.above) : -1;
+  return open < 0 || Boolean(lstat("/proc/self/fd/" + open + "/" + place.name)?.isFolder);
+};
+const mountOf =(open) => /^mnt_id:.*/m.exec(readText("/proc/self/fdinfo/" + open) ?? "")?.[0];
 const entryAt = ({ above, name, open }, isNew) => {
   const real = realAt(above);
   if (real === null) return null;
@@ -3987,7 +4026,8 @@ const createFile = (id, folder, at, flags, mode) => {
   if (flags & 0o20000000) return makeNameless(id, folder, at, flags, mode);
   // Openings that make no file come here as well where there are submodules or a copy of the settings.
   const mayMake = Boolean(flags & 0o100);
-  if (!mayMake && !(flags & 3)) return;
+  // With a slash at its end, a path is that of a folder, which none of them opens.
+  if (!mayMake && !(flags & 3) || textAt(at)?.endsWith("/")) return;
   // openat2 is for programs that say which links they follow.
   const found = placeOf(folder, at, false, flags & (0o200 | n.nofollow) || request.readInt32LE(16) === n.openat2 ? 0 : 1);
   if (!found || !(found[0].isProject ? mayMake && shown(found[0], found[1]) === undefined : found[0].isGit && found[0].trees === undefined)) return;

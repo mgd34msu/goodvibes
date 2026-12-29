@@ -414,15 +414,6 @@ export interface DaemonMcpManager {
   readonly restoreSavedMcpServers: (whenUp: Promise<void>) => void;
 }
 
-/** Aborted once every one of these is. */
-function whenAllAreAborted(signals: readonly AbortSignal[]): AbortSignal {
-  const all = new AbortController();
-  const look = (): void => { if (signals.every(({ aborted }) => aborted)) all.abort(); };
-  for (const signal of signals) signal.addEventListener('abort', look, { once: true });
-  look();
-  return all.signal;
-}
-
 /** A question of a server that waits for its answer. */
 interface OpenQuestion {
   /** The call in whose chat it stands. */
@@ -430,6 +421,15 @@ interface OpenQuestion {
   /** The calls it can be for. When none of them runs any more, nobody waits for the answer. */
   readonly calls: Set<ActiveMcpToolCallContext>;
   readonly end: AbortController;
+}
+
+/** Aborted once these calls of one chat are given up. One that has ended meanwhile keeps the question there no longer. */
+function whenGivenUp(calls: readonly ActiveMcpToolCallContext[], question: OpenQuestion): AbortSignal {
+  const all = new AbortController();
+  const look = (): void => { if (calls.every((call) => call.signal.aborted || !question.calls.has(call))) all.abort(); };
+  for (const { signal } of calls) signal.addEventListener('abort', look, { once: true });
+  look();
+  return all.signal;
 }
 
 interface SavedMcpServerRow {
@@ -924,7 +924,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           // When the program gives up one of its calls in this chat, the question can still be for another one.
           const { sessionId } = call;
           const there = [...question.calls].filter((other) => other.sessionId === sessionId);
-          const signal = AbortSignal.any([whenAllAreAborted(there.length > 0 ? there.map((other) => other.signal) : [call.signal]), nobodyWaits]);
+          const signal = AbortSignal.any([there.length > 0 ? whenGivenUp(there, question) : call.signal, nobodyWaits]);
           const answer = await activeMcpToolCallStorage.run({ ...call, signal }, () => answerElicitation(req));
           if (answer) return answer;
           // The card went away with the reply in its chat. The question was for another call, and stands in its chat now.

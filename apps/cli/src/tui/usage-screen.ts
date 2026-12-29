@@ -294,7 +294,8 @@ function readPrices(tui: TuiSessionState, actions: TuiSessionActions, screen: Us
     const { model, draft: now, asRead, field } = screen.price;
     if (now !== asRead) return changePrice(actions, screen, { known });
     const draft = usagePriceDraft(known, model);
-    changePrice(actions, screen, { known, draft, asRead: draft, ...(field === `way:${asRead.way}` ? { field: `way:${draft.way}` } : {}) });
+    const isThere = usagePriceFields({ ...screen.price, draft }, screen.machines).some(({ id }) => id === field);
+    changePrice(actions, screen, { known, draft, asRead: draft, ...(field === `way:${asRead.way}` || !isThere ? { field: `way:${draft.way}` } : {}) });
   });
 }
 

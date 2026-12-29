@@ -67,7 +67,7 @@ export function ShortenChat({ client, call, isConnected, session, onNotify }: Ch
   const [most, setMost] = useState('');
   const { act, isBusy } = useAct(client, onNotify);
   const isIdle = session.status === 'idle';
-  const maxChars = Number.parseInt(most, 10);
+  const maxChars = Math.round(Number(most));
   const shorten = (): Promise<boolean> => act(async () => shortenedLine(
     await call('session.compact', {
       sessionId: session.id,

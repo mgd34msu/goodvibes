@@ -1,6 +1,6 @@
 /** The thread that reads what is long about a command. No conversation may stand still meanwhile. */
 import type { Answers, Asked } from './never-run-thread.ts';
-import { readToItsEnd } from './policy-gate-eval.ts';
+import { readForAny, readToItsEnd } from './policy-gate-eval.ts';
 import { walkForAnother } from './shell-ast/command-walk.ts';
 import { withOwnParenMemos } from './shell-ast/delimiter-memo.ts';
 import { Memory } from './shell-ast/remembered.ts';
@@ -20,6 +20,9 @@ self.onmessage = ({ data }) => {
   clearTimeout(tidying);
   if (data.isFirst) memory = memory.forNext();
   // How much of a text was gone through counts for one question, not for all that ever come here.
-  self.postMessage(withOwnParenMemos(() => (data.kind === 'walk' ? walkForAnother(data.about, memory) : readToItsEnd(data.about, memory))));
+  self.postMessage(withOwnParenMemos(() => {
+    if (data.kind === 'walk') return walkForAnother(data.about, memory);
+    return data.kind === 'values' ? readToItsEnd(data.about, memory) : readForAny(data.about, memory);
+  }));
   tidying = setTimeout(() => Bun.gc(true), TIDIES_AFTER_MS);
 };

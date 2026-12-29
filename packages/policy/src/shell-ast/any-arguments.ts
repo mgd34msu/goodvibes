@@ -27,6 +27,13 @@ const IS_ESCAPED_RE = new RegExp(`\\\\\\w*${ANY_ARGUMENT}`);
 const SETS_ONE_RE = /^[A-Za-z_]\w*\+?=/;
 const STARTS_ANOTHER_RE = /^(?:time|nohup|nice|env|timeout|exec|stdbuf|command|sudo)$/;
 const IS_A_SHELL_RE = /^(?:\/(?:usr\/)?bin\/)?(?:ba|da|z|k)?sh$/;
+/** A word that comes to the same wherever it stands: nothing is set or left out by it, and of all variables only the home folder is in it. */
+const IS_SETTLED_RE = /^(?:~\/)?(?:[\w@%+=:,./-]|\$HOME\b|\$\{HOME\}|"(?:[^"\\`$]|\$HOME\b|\$\{HOME\})*"|'[^']*')*$/;
+const PIECES_RE = /'[^']*'|"[^"]*"|[^'"]+/g;
+const HOME_RE = /\$HOME\b|\$\{HOME\}/g;
+/** Behind these no variable has another value than it is written there. A program that is started by its path can't set one either. */
+const SETS_NOTHING_ELSE_RE = /^(?:cd|export|mkdir|rm|cp|mv|ln|touch|chmod|echo|test|true|sudo|env|nice|nohup|time|timeout|exec|sh|bash|make|cmake|meson|ninja|git|tar|curl|wget|sleep|autoreconf)$|\//;
+const JOINS_RE = /^(?:&&|\|\|?|[;&\n]|&?>{1,2}|\d*[<>]{1,2}|\d*>&)$/;
 /** Of more ways to put these words into one name it takes less time to read the script again. */
 const MOST_WAYS = 4_096;
 
@@ -50,33 +57,73 @@ function isOne(word: string): boolean {
     && !word.split(/\W+/).some((part) => IS_A_PROGRAM_RE.test(part) || /^(?:dev?|e?v)$/i.test(part));
 }
 
+/** Whether the home folder is the same wherever it is named in the command. */
+function keepsHome(tokens: ReturnType<typeof tokenizeShell>['tokens']): boolean {
+  let isFirst = true;
+  let isTarget = false;
+  let setsNames = false;
+  for (const token of tokens) {
+    if (token.kind === 'op') {
+      if (!JOINS_RE.test(token.op)) return false;
+      isTarget = /[<>]/.test(token.op);
+      if (!isTarget) isFirst = true;
+      continue;
+    }
+    const { raw } = token.word;
+    if (!IS_SETTLED_RE.test(raw) || raw.replace(HOME_RE, '').includes('HOME')) return false;
+    if (isTarget) {
+      isTarget = false;
+    } else if (!isFirst) {
+      if (setsNames && !/^\w+(?:=|$)/.test(raw)) return false;
+    } else if (!SETS_ONE_RE.test(raw)) {
+      if (!SETS_NOTHING_ELSE_RE.test(raw)) return false;
+      isFirst = false;
+      setsNames = raw === 'export';
+    }
+  }
+  return true;
+}
+
+/** What a script gets for that word. Nothing when that can't be told without going through the command. */
+function givenFor(raw: string, home: string | undefined): string | undefined {
+  if (!/['"$~]/.test(raw)) return raw;
+  if (!IS_SETTLED_RE.test(raw)) return undefined;
+  const named = raw.replace(/^~(?=\/)/, '$${HOME}').match(PIECES_RE) ?? [];
+  if (home === undefined && named.some((piece) => !piece.startsWith("'") && piece.includes('$'))) return undefined;
+  return named.map((piece) => {
+    const text = /^['"]/.test(piece) ? piece.slice(1, -1) : piece;
+    return piece.startsWith("'") ? text : text.replace(HOME_RE, () => home ?? '');
+  }).join('');
+}
+
 /**
  * The same command with other arguments behind each script that it starts by its path: any number of them when all of these are nothing but
- * names to it, otherwise one for each that is. Nothing when there is no such script.
+ * names to it, otherwise one for each that is. Nothing when there is no such script. `homeFolder` is what the command begins with.
  */
-export function withAnyArguments(command: string): WithAnyArguments | undefined {
+export function withAnyArguments(command: string, homeFolder?: string): WithAnyArguments | undefined {
   const { tokens, text, truncated } = tokenizeShell(command);
   // Here-documents stand apart from the words.
   if (truncated || text !== command || hasArgument(command)) return undefined;
+  const home = /[$~]/.test(command) && keepsHome(tokens) ? homeFolder : undefined;
   const given: string[] = [];
   let out = '';
   let done = 0;
   let isTarget = false;
   let state: 'start' | 'shell' | 'script' | 'other' = 'start';
   /** Of the script that is started, where its name ends, and the words behind it. */
-  let started: { readonly end: number; readonly words: Array<{ readonly at: number; readonly end: number; readonly raw: string; readonly isOne: boolean }> } | undefined;
+  let started: { readonly end: number; readonly words: Array<{ readonly at: number; readonly end: number; readonly one: string | undefined }> } | undefined;
   const endOfOne = (): void => {
     if (!started) return;
     const { end, words } = started;
     started = undefined;
-    const isAnyNumber = words.every((word) => word.isOne);
+    const isAnyNumber = words.every(({ one }) => one !== undefined);
     if (isAnyNumber) {
       out += `${text.slice(done, end)} ${ANY_NUMBER}`;
       done = end;
     }
     for (const word of words) {
-      if (!word.isOne) continue;
-      given.push(word.raw);
+      if (word.one === undefined) continue;
+      given.push(word.one);
       const between = text.slice(done, word.at);
       out += isAnyNumber ? between.replace(/(?:[ \t]|\\\n)+$/, '') : `${between}${ANY_ARGUMENT}`;
       done = word.end;
@@ -99,7 +146,8 @@ export function withAnyArguments(command: string): WithAnyArguments | undefined 
     }
     const end = at + raw.length;
     if (state === 'script') {
-      started?.words.push({ at, end, raw, isOne: isOne(raw) });
+      const word = givenFor(raw, home);
+      started?.words.push({ at, end, one: word !== undefined && isOne(word) ? word : undefined });
       continue;
     }
     if (state === 'other' || SETS_ONE_RE.test(raw)) continue;

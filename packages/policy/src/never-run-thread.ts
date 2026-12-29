@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { endThread, keepGoingFor, startThread, unrefTimer } from '@goodvibes/sandbox';
-import type { LongCheck, LongCheckAnswer } from './policy-gate-eval.ts';
+import type { ForAnyAnswer, ForAnyCheck, LongCheck, LongCheckAnswer } from './policy-gate-eval.ts';
 import type { FinishedWalk, WalkAsked } from './shell-ast/command-walk.ts';
 
 const BUNDLED_WORKER = '/$bunfs/root/packages/policy/src/never-run-worker-entry.js';
@@ -17,11 +17,14 @@ export interface Questions {
   readonly walk: WalkAsked;
   /** Whether something in it is never run, with the values that it uses. */
   readonly values: LongCheck;
+  /** What its scripts do whatever arguments they get. */
+  readonly forAny: ForAnyCheck;
 }
 
 export interface Answers {
   readonly walk: FinishedWalk;
   readonly values: LongCheckAnswer;
+  readonly forAny: ForAnyAnswer;
 }
 
 /** With `isFirst` it is about another command than before. */
@@ -75,11 +78,13 @@ export class OwnThread {
   /** It is at work, or has failed. */
   private isBusy = false;
 
-  constructor(private readonly stop: AbortSignal | undefined) {
+  /** With `isBeside` it is for something that nobody waits for: then the one that waits is left to whoever does, and the program can end meanwhile. */
+  constructor(private readonly stop: AbortSignal | undefined, private readonly isBeside = false) {
     const env = Object.fromEntries(Object.entries(process.env).flatMap(([name, value]) => (value === undefined ? [] : [[name, value] as const])));
-    const last = waiting && Bun.deepEquals(waiting.env, env) ? takeWaiting() : undefined;
+    const last = !isBeside && waiting && Bun.deepEquals(waiting.env, env) ? takeWaiting() : undefined;
     if (last) keepGoingFor(last.worker, true);
     this.thread = last ?? start(env);
+    if (isBeside) keepGoingFor(this.thread.worker, false);
   }
 
   /** Nothing comes back when it is stopped. */
@@ -106,7 +111,7 @@ export class OwnThread {
 
   /** The command is done with it, or was stopped: then what is still at work ends at once. */
   end(): void {
-    if (this.isBusy) void endThread(this.thread.worker);
+    if (this.isBusy || (this.isBeside && waiting)) void endThread(this.thread.worker);
     else letWait(this.thread);
   }
 }

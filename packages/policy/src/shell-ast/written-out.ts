@@ -98,6 +98,8 @@ export interface CarriedOut {
   readonly isWhole: boolean;
   /** And nothing of the scripts it runs. */
   readonly areScriptsWhole: boolean;
+  /** The folders for which it would help to know what its scripts do whatever arguments they get (`forAnyArguments`). */
+  readonly openForAny: readonly string[];
 }
 
 /**
@@ -4525,50 +4527,56 @@ interface FoundForAny extends ForArguments {
   readonly unfollowed: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
-/**
- * What it comes to when all of it is gone through at once, and what is found in steps before these are too many. The second is only found
- * out when other arguments come, in place of going through it in steps with these: so nobody waits longer for it.
- */
+/** What it comes to when all of it is gone through at once, and what is found in steps before these are too many. */
 interface KnownForAny {
   readonly atOnce: FoundForAny;
-  readonly inSteps: FoundForAny | 'depends on them' | undefined;
+  readonly inSteps: FoundForAny | 'depends on them';
 }
 
 /** What a command comes to whatever arguments its scripts get, by the folder it begins in. Nothing where that depends on them. */
 export type ForAny = ReadonlyMap<string, KnownForAny | undefined>;
 
 /** The command without the arguments of its scripts that are nothing but names to them. Two that are the same then can share a `ForAny`. */
-export const withoutArguments = (command: string): string | undefined => withAnyArguments(withoutMarks(command))?.command;
+export const withoutArguments = (command: string, home: string | undefined): string | undefined => withAnyArguments(withoutMarks(command), home)?.command;
+
+/** Finds out what the scripts of a command do whatever arguments they get. That takes about as long as `writtenOut`. */
+export function forAnyArguments(command: string, around: Surroundings, all = false): ForAny {
+  const forAny = new Map<string, KnownForAny | undefined>();
+  const any = withAnyArguments(withoutMarks(command), around.variable('HOME'));
+  const parsed: Parsed = new Map();
+  if (any) {
+    for (const folder of new Set(around.startsIn)) {
+      const reader = new AllAtOnce(around, parsed, command.length, false);
+      const atOnce = reader.carryOutForAny(any.command, folder, all);
+      forAny.set(folder, atOnce && !reader.isCut
+        ? { atOnce, inSteps: new Reader(around, parsed, command.length).carryOutForAny(any.command, folder, all) ?? 'depends on them' }
+        : undefined);
+    }
+  }
+  return forAny;
+}
 
 /**
  * What a command comes to where that isn't seen in it as it is written. With `all`, what is seen in it as well. In `forAny` stands what is
- * known of its scripts for any arguments, and what is found out about that here is put there.
+ * known of its scripts for any arguments.
  */
-export function writtenOut(command: string, around: Surroundings, all = false, forAny?: Map<string, KnownForAny | undefined>): CarriedOut {
+export function writtenOut(command: string, around: Surroundings, all = false, forAny?: ForAny): CarriedOut {
   const found = new Map<string, Set<string>>();
   const unfollowed = new Map<string, Set<string>>();
   const addAll = (to: Map<string, Set<string>>, from: ReadonlyMap<string, ReadonlySet<string>>): void => {
     for (const [cwd, commands] of from) to.set(cwd, new Set([...to.get(cwd) ?? [], ...commands]));
   };
-  const any = forAny && withAnyArguments(withoutMarks(command));
+  const any = forAny && withAnyArguments(withoutMarks(command), around.variable('HOME'));
   const isScript = (path: string, folder: string): boolean =>
     (path.startsWith('/') || !isUnknown(folder)) && around.script(posix.resolve(path.startsWith('/') ? '/' : folder, path)) !== undefined;
   /** Whether what was found out for any arguments holds with these. */
-  const holds = (known: KnownForAny['inSteps']): boolean => {
+  const holds = (known: KnownForAny['inSteps'] | undefined): boolean => {
     if (!known || known === 'depends on them' || !any || !holdsWith(known, any.given, isGoneThrough, isScript)) return false;
     addAll(found, known.found);
     addAll(unfollowed, known.unfollowed);
     return true;
   };
-  /** Finds out what its scripts do whatever arguments they get. */
-  const findForAny = (folder: string, isInSteps: boolean): void => {
-    const known = forAny?.get(folder);
-    if (!forAny || !any || (isInSteps ? !known || known.inSteps : forAny.has(folder))) return;
-    const reader = isInSteps ? new Reader(around, parsed, command.length) : new AllAtOnce(around, parsed, command.length, false);
-    const result = reader.carryOutForAny(any.command, folder, all);
-    if (known) forAny.set(folder, { ...known, inSteps: result ?? 'depends on them' });
-    else forAny.set(folder, result && !reader.isCut ? { atOnce: result, inSteps: undefined } : undefined);
-  };
+  const openForAny: string[] = [];
   let isWhole = true;
   let areScriptsWhole = true;
   const parsed: Parsed = new Map();
@@ -4581,7 +4589,6 @@ export function writtenOut(command: string, around: Surroundings, all = false, f
       return !reader.isCut;
     };
     // Something is only known for any arguments where a script wasn't read to its end in steps.
-    findForAny(folder, true);
     const isKnown = holds(forAny?.get(folder)?.inSteps);
     const inSteps = new Reader(around, parsed, command.length);
     if (!isKnown && isReadBy(inSteps)) continue;
@@ -4589,7 +4596,7 @@ export function writtenOut(command: string, around: Surroundings, all = false, f
     const byItself = { ...around, script: () => undefined };
     const hasScripts = isKnown || inSteps.hasScripts;
     if (hasScripts) {
-      findForAny(folder, false);
+      if (!forAny?.has(folder)) openForAny.push(folder);
       // Nobody can hand in a script in smaller parts, so one that is too much is judged by what was found in it until then.
       areScriptsWhole = (holds(forAny?.get(folder)?.atOnce) || isReadBy(new AllAtOnce(around, parsed, command.length, false))) && areScriptsWhole;
     }
@@ -4600,5 +4607,5 @@ export function writtenOut(command: string, around: Surroundings, all = false, f
     return Array.from({ length: Math.ceil(commands.length / COMMANDS_TOGETHER) }, (_, i) =>
       ({ commands: commands.slice(i * COMMANDS_TOGETHER, (i + 1) * COMMANDS_TOGETHER), cwd, isUnfollowed }));
   });
-  return { found: [...inParts(found, false), ...inParts(unfollowed, true)], isWhole, areScriptsWhole };
+  return { found: [...inParts(found, false), ...inParts(unfollowed, true)], isWhole, areScriptsWhole, openForAny };
 }

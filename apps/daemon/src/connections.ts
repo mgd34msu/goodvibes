@@ -264,12 +264,14 @@ export class Connections {
     if (!now?.spec || now.address !== asked.address || now.format !== asked.format) return;
     const { native } = this.options;
     const { problem, needsKey } = checked;
-    const { address, format } = placeAfter(asked, checked);
-    const isSame = address === now.address && format === now.format;
-    const known = isSame && !needsKey ? native.connectionModels(id)?.models ?? [] : [];
-    // Without an answer it stays as it was typed, to be asked again.
-    if (!checked.isUnanswered) await writeTo(this.options, now, { id, name: now.name, address, format });
-    native.connectionChanged(id, [...checked.models, ...[...problem === undefined ? [] : known, ...now.models].map((model) => ({ id: model }))]);
+    // Without an answer it stays as it was typed, to be asked again, and what is known about its models stays too.
+    if (!checked.isUnanswered) {
+      const { address, format } = placeAfter(asked, checked);
+      const isSame = address === now.address && format === now.format;
+      const known = isSame && !needsKey ? native.connectionModels(id)?.models ?? [] : [];
+      await writeTo(this.options, now, { id, name: now.name, address, format });
+      native.connectionChanged(id, [...checked.models, ...[...problem === undefined ? [] : known, ...now.models].map((model) => ({ id: model }))], problem);
+    }
     if (problem !== undefined) this.problems.set(id, { problem, needsKey, foundAt: Date.now() });
   }
 

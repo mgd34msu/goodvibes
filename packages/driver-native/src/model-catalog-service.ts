@@ -990,12 +990,13 @@ export class ModelCatalogService {
     return saved?.account === account ? saved : undefined;
   }
 
-  /** Drops what is known about the models of a provider that is gone or was changed. */
-  forgetList(providerId: string): void {
+  /** Drops what is known about the models of a provider that is gone or was changed. `error`: why its list could not be read just now. */
+  forgetList(providerId: string, error?: string): void {
     const pid = providerId.toLowerCase();
     this.providerLastCommittedSeq.set(pid, this.nextProviderSeq(pid));
     this.providerCaches.delete(pid);
-    this.lastReports.delete(pid);
+    if (error === undefined) this.lastReports.delete(pid);
+    else this.lastReports.set(pid, { providerId: pid, count: 0, source: 'none', added: 0, removed: 0, error });
     const path = this.getProviderCachePath(pid);
     if (path) {
       try { rmSync(path, { force: true }); } catch { /* non-fatal */ }

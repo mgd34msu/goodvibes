@@ -706,14 +706,17 @@ export class NativeAgentDriver implements AgentDriver {
     return saved && { models: saved.models.map((model) => model.slice(id.length + 1)), readAt: saved.fetchedAt };
   }
 
-  /** Takes over what was just read of a connection, so that its models are there at once, or forgets one that is gone. */
-  connectionChanged(id: string, listed: readonly ListedModel[] = []): void {
+  /**
+   * Takes over what was just read of a connection, so that its models are there at once, or forgets one that is gone.
+   * `problem`: why its list could not be read, for the model picker.
+   */
+  connectionChanged(id: string, listed: readonly ListedModel[] = [], problem?: string): void {
     this.providerHealth.clearProvider(id);
     forgetRefusals();
     this.modelCatalog.inputs.forget(id);
     const spec = this.loadCustomProviders().find((p) => p.id === id);
     if (!spec || listed.length === 0) {
-      this.modelCatalog.forgetList(id);
+      this.modelCatalog.forgetList(id, problem);
       return;
     }
     this.modelCatalog.keepList(id, [...new Set(listed.map((model) => `${id}/${model.id}`))], connectionMark(spec));

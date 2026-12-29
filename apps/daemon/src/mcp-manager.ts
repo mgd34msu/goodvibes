@@ -755,6 +755,16 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   // (started during `client.start()` outside `activeMcpToolCallStorage.run(...)`) can restore
   // the exact AsyncLocalStorage context when handling server-initiated `elicitation/create` requests.
   const activeMcpCallsByServer = new Map<string, ActiveMcpToolCallContext[]>();
+  /** The calls with a question that stands on a card. */
+  const callsThatAsk = new Set<ActiveMcpToolCallContext>();
+
+  /** The program that works in a chat, unless it is GoodVibes' own agent or a channel writes in the chat. */
+  const outsideProgramIn = (sessionId: string): DriverId | undefined => {
+    if (engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other') return undefined;
+    // Another program can be chosen while this one still answers.
+    const driverId = activeDriverSessions.get(sessionId)?.session.driverId ?? sink.getSession(sessionId)?.driverId;
+    return driverId === 'native' ? undefined : driverId;
+  };
 
   const resolveFallbackMcpCall = (serverId: string): ActiveMcpToolCallContext | undefined => {
     const list = activeMcpCallsByServer.get(serverId);
@@ -765,8 +775,10 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       (entry) => entry.sessionId === first.sessionId && entry.workspaceRoot === first.workspaceRoot,
     );
     if (!sameSession) {
-      // Fail closed when multiple distinct sessions have concurrent in-flight calls on the same MCP server
-      return undefined;
+      // The server doesn't say which of these calls it asks for, but the answer reaches the right one in any chat. The
+      // likeliest is the newest that hasn't asked yet. Only what goes to the user anyway can stand in another chat.
+      if (live.daemonStopped || sink.isClosed() || !list.every((entry) => outsideProgramIn(entry.sessionId))) return undefined;
+      return list.findLast((entry) => !callsThatAsk.has(entry)) ?? list.at(-1);
     }
     return {
       sessionId: first.sessionId,
@@ -837,10 +849,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     const call = activeMcpToolCallStorage.getStore();
     if (!call || live.daemonStopped || sink.isClosed()) return mcpElicitationHandler(req);
     const sess = sink.getSession(call.sessionId);
-    const fromChannel = engine.getSessionOverrides(call.sessionId)?.turnInputParty?.party === 'other';
-    // Another program can be chosen while this one still answers.
-    const driverId = activeDriverSessions.get(call.sessionId)?.session.driverId ?? sess?.driverId;
-    if (!sess || !driverId || driverId === 'native' || fromChannel) return mcpElicitationHandler(req);
+    const driverId = outsideProgramIn(call.sessionId);
+    if (!sess || !driverId) return mcpElicitationHandler(req);
 
     const mode = req.rawParams['mode'];
     const prompt: McpPrompt = {
@@ -855,6 +865,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     const callId = `elicit_${req.serverName}_${String(req.requestId)}_${Date.now().toString(36)}`;
     const askedBy = `${programAsking(driverId)} · ${req.serverName}`;
     const { summary, questions } = mcpPromptRequest(prompt, callId, askedBy);
+    callsThatAsk.add(call);
     const asked = await engine.askOwner({
       sessionId: call.sessionId,
       turnId: sess.activeTurnId ?? `elicit_${String(req.requestId)}`,
@@ -866,7 +877,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       scopes: ['once'],
       questions,
       signal: call.signal,
-    });
+    }).finally(() => { callsThatAsk.delete(call); });
     if (call.signal?.aborted) return { action: 'cancel' };
     return mcpPromptAnswer(prompt, asked.allowed ? 'once' : 'no', asked.answers);
   };

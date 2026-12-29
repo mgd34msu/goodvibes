@@ -705,6 +705,28 @@ describe('Storage Engine: migrations, WAL read worker, retention, and vacuum', (
     }
   });
 
+  test('what reads first and writes then does not fail when another thread writes in between', () => {
+    const dir = createTempDir('gv-second-writer-');
+    const path = join(dir, 'goodvibes.db');
+    const sink = new EventSink(path);
+    const other = new Database(path);
+    try {
+      const count = sink.db.query<{ n: number }, []>("SELECT count(*) AS n FROM settings WHERE key = 'mine'");
+      sink.db.transaction(() => {
+        expect(count.get()?.n).toBe(0);
+        try {
+          other.exec("INSERT INTO settings (key, value_json, updated_at) VALUES ('theirs', '1', 0)");
+        } catch { /* it can wait and try again */ }
+        sink.db.exec("INSERT INTO settings (key, value_json, updated_at) VALUES ('mine', '1', 0)");
+      })();
+      expect(count.get()?.n).toBe(1);
+    } finally {
+      other.close();
+      sink.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('event retention & archival: policy validation, cursor monotonicity on empty events, gap accuracy, chunked passes, active-turn exclusion & redacted .jsonl.gz archives', async () => {
     const dir = createTempDir('gv-p4-retention-');
     const outsideDir = createTempDir('gv-p4-outside-');

@@ -92,6 +92,10 @@
       "types": "./src/message-parts.ts",
       "default": "./src/message-parts.ts"
     },
+    "./month-names": {
+      "types": "./src/month-names.ts",
+      "default": "./src/month-names.ts"
+    },
     "./no-answer": {
       "types": "./src/no-answer.ts",
       "default": "./src/no-answer.ts"

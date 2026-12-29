@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Copy, Download, ExternalLink, FileCode2, FolderOpen, Square, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { fileSizeText, fileText, type AttachmentRecord, type MessageRecord } from '@goodvibes/contracts';
@@ -42,46 +42,73 @@ function extractSafeWorkspaceHintPath(hint: string): string | undefined {
   return trimmed;
 }
 
-/** Extract fenced code/SVG/JSON/Markdown artifacts AND file attachments from session messages cleanly. */
+/**
+ * What is in each message, as long as it is on the page. While a reply is written only its message is another one with each
+ * piece of it, so only that is looked through again.
+ */
+const foundIn = new WeakMap<MessageRecord, readonly SessionArtifact[]>();
+
+/** The attached files and the pieces of code of a message. A piece of code without a name has no title here. */
+function artifactsOf(msg: MessageRecord): readonly SessionArtifact[] {
+  const known = foundIn.get(msg);
+  if (known) return known;
+  const out: SessionArtifact[] = [];
+  for (const att of Array.isArray(msg.attachments) ? msg.attachments : []) {
+    if (!att || typeof att !== 'object') continue;
+    const mime = typeof att.mimeType === 'string' ? att.mimeType.trim() : '';
+    const name = typeof att.name === 'string' && att.name.trim() ? att.name : 'attachment';
+    const docKind = detectDocumentKind(mime, name);
+    const attPath = typeof att.path === 'string' && att.path.trim() ? att.path.trim() : undefined;
+    out.push({
+      id: `${msg.id}_att_${att.id}`,
+      title: `Attachment: ${name}`,
+      language: docKind ?? (attachedPictureType(att) || isSafeAttachmentImageMime(mime) ? 'image' : 'text'),
+      content: typeof att.dataBase64 === 'string' && att.dataBase64 ? `data:${mime || (docKind ? getDocumentMimeType(docKind) : 'application/octet-stream')};base64,${att.dataBase64}` : (att.path ?? name),
+      messageId: msg.id,
+      isAttachment: true,
+      source: { sessionId: msg.sessionId, attachment: att },
+      ...(attPath ? { filePath: attPath } : {}),
+    });
+  }
+  let idx = 0;
+  for (const { lang, note, code, isWhole } of msg.role === 'assistant' && typeof msg.content === 'string' ? codeBlocks(msg.content) : []) {
+    if (!isWhole || code.trim().length < 8) continue;
+    idx += 1;
+    const hintPath = extractSafeWorkspaceHintPath(note);
+    out.push({
+      id: `${msg.id}_art_${idx}`,
+      title: note,
+      language: lang || 'text',
+      content: code,
+      messageId: msg.id,
+      isAttachment: false,
+      ...(hintPath ? { filePath: hintPath } : {}),
+    });
+  }
+  foundIn.set(msg, out);
+  return out;
+}
+
+/** The attached files and the pieces of code of a chat, in the order they came. */
 export function extractSessionArtifacts(messages: readonly MessageRecord[]): SessionArtifact[] {
   const out: SessionArtifact[] = [];
   for (const msg of messages) {
-    for (const att of Array.isArray(msg.attachments) ? msg.attachments : []) {
-      if (!att || typeof att !== 'object') continue;
-      const mime = typeof att.mimeType === 'string' ? att.mimeType.trim() : '';
-      const name = typeof att.name === 'string' && att.name.trim() ? att.name : 'attachment';
-      const docKind = detectDocumentKind(mime, name);
-      const attPath = typeof att.path === 'string' && att.path.trim() ? att.path.trim() : undefined;
-      out.push({
-        id: `${msg.id}_att_${att.id}`,
-        title: `Attachment: ${name}`,
-        language: docKind ?? (attachedPictureType(att) || isSafeAttachmentImageMime(mime) ? 'image' : 'text'),
-        content: typeof att.dataBase64 === 'string' && att.dataBase64 ? `data:${mime || (docKind ? getDocumentMimeType(docKind) : 'application/octet-stream')};base64,${att.dataBase64}` : (att.path ?? name),
-        messageId: msg.id,
-        isAttachment: true,
-        source: { sessionId: msg.sessionId, attachment: att },
-        ...(attPath ? { filePath: attPath } : {}),
-      });
-    }
-    if (msg.role !== 'assistant' || typeof msg.content !== 'string' || !msg.content) continue;
-    let idx = 0;
-    for (const { lang, note, code, isWhole } of codeBlocks(msg.content)) {
-      if (!isWhole || code.trim().length < 8) continue;
-      idx += 1;
-      const hintPath = extractSafeWorkspaceHintPath(note);
-      out.push({
-        id: `${msg.id}_art_${idx}`,
-        title: note || `${(lang || 'text').toUpperCase()}, piece ${out.length + 1}`,
-        language: lang || 'text',
-        content: code,
-        messageId: msg.id,
-        isAttachment: false,
-        ...(hintPath ? { filePath: hintPath } : {}),
-      });
-    }
+    for (const art of artifactsOf(msg)) out.push(art.title ? art : { ...art, title: `${art.language.toUpperCase()}, piece ${out.length + 1}` });
   }
   return out;
 }
+
+const ArtifactRow = memo(function ArtifactRow({ id, title, language, isShown, onShow }: Pick<SessionArtifact, 'id' | 'title' | 'language'> & {
+  readonly isShown: boolean;
+  readonly onShow: (id: string) => void;
+}) {
+  return (
+    <button type="button" className={`gv-nav-item ${isShown ? 'active' : ''}`} aria-current={isShown ? 'true' : undefined} data-row={id} onClick={() => onShow(id)}>
+      <span className="gv-truncate">{title}</span>
+      <span className="gv-pill">{language}</span>
+    </button>
+  );
+});
 
 /** What an attached file says that has no viewer of its own. */
 function textOfAttachment(artifact: SessionArtifact): string | undefined {
@@ -274,18 +301,8 @@ export function ArtifactsPanel(props: {
         ) : (
           <div className="gv-artifacts-layout">
             <div className="gv-artifacts-list">
-              {artifacts.map((art) => (
-                <button
-                  key={art.id}
-                  type="button"
-                  className={`gv-nav-item ${active?.id === art.id ? 'active' : ''}`}
-                  aria-current={active?.id === art.id ? 'true' : undefined}
-                  data-row={art.id}
-                  onClick={() => setSelectedId(art.id)}
-                >
-                  <span className="gv-truncate">{art.title}</span>
-                  <span className="gv-pill">{art.language}</span>
-                </button>
+              {artifacts.map(({ id, title, language }) => (
+                <ArtifactRow key={id} id={id} title={title} language={language} isShown={active?.id === id} onShow={setSelectedId} />
               ))}
             </div>
             {active && (

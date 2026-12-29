@@ -501,7 +501,7 @@ export function registerProviderRpcs(
     description: 'List connected and persisted offline/reconnecting out-of-process MCP servers and their pinned tool digests',
     inputSchema: z.object({}).optional(),
     handler: async () => {
-      const secretValues = daemon.secretValuesProvider();
+      const secretValues = secrets.withoutServers(daemon.secretValuesProvider());
       const formatRedactedTarget = (
         url: string | null | undefined,
         command: readonly string[] | null | undefined,
@@ -1491,7 +1491,7 @@ export function registerProviderRpcs(
         extraEndpoints,
         ...(isRestrictedDevice ? { env: {} } : {}),
       });
-      const secretValues = daemon.secretValuesProvider();
+      const secretValues = secrets.withoutServers(daemon.secretValuesProvider());
       const sanitizeDiscoveredUrl = (rawUrl: string): string => {
         try {
           const parsed = new URL(rawUrl);
@@ -2035,7 +2035,7 @@ export function registerProviderRpcs(
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const rawHealth = nativeDriver?.providerHealth.readHealth() ?? {};
-      const safeHealth = redactValue(rawHealth, 'local', { secretValues: daemon.secretValuesProvider() });
+      const safeHealth = redactValue(rawHealth, 'local', { secretValues: secrets.withoutServers(daemon.secretValuesProvider()) });
       return { health: safeHealth };
     },
   });

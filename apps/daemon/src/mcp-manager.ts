@@ -475,8 +475,9 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   } = daemon;
   const mcpServerStates: Map<string, McpServerConnectionState> =
     daemon.mcpServerStates ?? new Map<string, McpServerConnectionState>();
+  /** An MCP server can run at an address that is entered for another service too, such as Home Assistant's. */
   const getSecretValues = (): readonly string[] =>
-    typeof daemon.secretValuesProvider === 'function' ? daemon.secretValuesProvider() : [];
+    typeof daemon.secretValuesProvider === 'function' ? secrets.withoutServers(daemon.secretValuesProvider()) : [];
   const rawBaseDelay = daemon.options?.mcpReconnectBaseDelayMs;
   const rawMaxDelay = daemon.options?.mcpReconnectMaxDelayMs;
   const reconnectBaseDelayMs =
@@ -1172,6 +1173,10 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             onUnauthorized: (why) => {
               if (client instanceof McpHttpClient) noteRefusal(cfg.id, client, why, sentKeyHeader);
             },
+            onLetIn: () => {
+              beingLookedUp.delete(client);
+              noteNeeds(cfg.id, client, {});
+            },
             oauthToken: signInIsForAnother || replacesSignIn ? undefined : storedSignIn.load(),
             onOAuthTokenRefreshed: (renewed) => {
               storedSignIn.keepRenewed(renewed);
@@ -1476,8 +1481,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     if (!state || state.needsSignIn || state.needsKey || beingLookedUp.has(client)) return;
     beingLookedUp.add(client);
     void outsideCalls(() => needsOf(refused, client.config, hasKey)).then((needs) => {
-      beingLookedUp.delete(client);
-      if (needs) noteNeeds(id, client, needs, refused);
+      // Unless the server let GoodVibes in again meanwhile.
+      if (beingLookedUp.delete(client) && needs) noteNeeds(id, client, needs, refused);
     });
   };
 

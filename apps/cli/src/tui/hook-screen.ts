@@ -79,9 +79,10 @@ export class HookScreen extends PagesScreen<HookPage> {
   }
 
   private setEnd(id: string, timeout: number | null): void {
-    this.screen.editor = undefined;
+    const close = this.closeOnceTaken();
     this.attempt(async () => {
       await this.call('hooks.update', { id, timeout });
+      close();
       await reloadList(this.tui, this.list, this.isShown);
     }, `It ${hookEndText(timeout ?? undefined)}`);
   }

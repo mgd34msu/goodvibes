@@ -257,9 +257,9 @@ async function resolveSafeOAuthDestination(rawUrl: string, opts?: OAuthFetchOpti
       signal: opts.signal,
     });
   }
-  // Public internet OAuth endpoints MUST always use HTTPS even when allowHttp is enabled for local/approved endpoints.
+  // Everywhere else it is HTTPS, also with allowHttp. That may be a computer in the user's own network, too.
   if (parsed.protocol !== 'https:') {
-    throw new Error(`An address for signing in that is on the internet has to begin with https://: ${rawUrl}`);
+    throw new Error(`The address for signing in has to begin with https://, except on this computer and at an MCP server in your own network: ${rawUrl}`);
   }
   if (!useRealTransport && !opts?.dnsLookupFn) {
     return { url: assertSafePublicHttpsUrl(rawUrl), addresses: [] };

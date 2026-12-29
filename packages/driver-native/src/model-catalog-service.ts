@@ -1232,7 +1232,7 @@ export class ModelCatalogService {
       return (b.releaseDate ?? '').localeCompare(a.releaseDate ?? '') || a.id.localeCompare(b.id);
     });
 
-    const anyConfiguredStale = providers.some((p) => p.configured && this.isStale(this.savedList(p)));
+    const anyConfiguredStale = providers.some((p) => p.configured && (p.isUnanswered || this.isStale(this.savedList(p))));
     const stale = this.isModelsDevStale() || anyConfiguredStale;
 
     return {
@@ -1431,7 +1431,7 @@ export class ModelCatalogService {
       const pid = spec.id.toLowerCase();
       const subscription = SUBSCRIPTION_PROVIDERS.has(pid);
       const prev = this.savedList(spec);
-      if (!force && prev && !this.isStale(prev)) {
+      if (!force && prev && !spec.isUnanswered && !this.isStale(prev)) {
         this.lastReports.set(pid, {
           providerId: pid,
           count: prev.models.length,

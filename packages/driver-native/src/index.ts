@@ -15,7 +15,7 @@ import {
 import { concludedAnswer, mapLimit, type JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactKnownValues } from '@goodvibes/redaction';
-import { NoAnswerError, type DnsLookupFn } from '@goodvibes/sandbox';
+import { NoAnswerError, wasConnectionLost, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
   getToolJsonSchema,
   type CoreToolDefinition,
@@ -404,6 +404,8 @@ export class NativeAgentDriver implements AgentDriver {
   readonly providerHealth: ProviderHealthTracker;
   readonly contextWindows: ContextWindowRegistry;
   readonly modelCatalog: ModelCatalogService;
+  /** Asks the server of a connection how its address has to be written, and ends when that is taken over. */
+  untilConnectionIsKnown: ((id: string) => Promise<void>) | undefined;
   private readonly modelFiles = new ModelFiles();
   readonly cacheHits = new CacheHitTracker();
   readonly geminiCache: GeminiExplicitCacheManager;
@@ -1932,6 +1934,12 @@ export class NativeAgentDriver implements AgentDriver {
               let recoveredFromPrimary: ParsedLlmResponse | undefined;
               let effectivePrimaryErr: unknown = primaryErr;
 
+              // The server is there now, and was sent this where its address and format had only been guessed.
+              if (!deliveredOutput && (primaryErr instanceof ProviderHttpError || wasConnectionLost(primaryErr))
+                && this.loadCustomProviders().some(({ id, isUnanswered }) => isUnanswered && id === resolvedProvider)) {
+                await doneOrAborted(this.untilConnectionIsKnown?.(resolvedProvider!) ?? Promise.resolve(), localAbort.signal);
+                localAbort.signal.throwIfAborted();
+              }
               const hasNewKeys = this.providerHealth.changes !== keysSeen;
               const madeKeys = this.options.resolveEndpoint?.(resolvedModel) ? undefined
                 : resolvedProvider === 'anthropic-vertex' ? this.vertexAuth

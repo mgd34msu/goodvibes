@@ -58,13 +58,18 @@ const LIMITS: Readonly<Partial<Record<NodeJS.Architecture, Readonly<Record<numbe
   },
 };
 const limits = Object.entries(LIMITS[process.arch] ?? {});
+/** By this, a signal that was sent here is known. */
+const MARK = 0x676f6f64;
+/** Only on arm64: what the kernel gives there isn't the program's own while a debugger is told that a call begins or ends. */
+const OWN_SEVENTH = String.raw`
+    sub { substr($had, 56, 8) = $read->(312, 8) if $at_call; return 0 },`;
 
 /**
  * How the helper gets to know that the folder of a program was moved. $went: programs have gone to other folders, and so often it is still
  * to be looked where they are. %ways: by the number of a program, the numbers of the folders that are watched for it. $has_moved: one of
  * these is somewhere else now. %gone: who was looked for already without a folder that the command sees. %near: the folders that programs
- * are in, open here. %found: those of the ones that are led. @late: which folder it is, and who is still to be led there. @to_set_back: see
- * "limit_socket".
+ * are in, open here. %found: those of the ones that are led. @late: which folder it is, and who is still to be led there. %held: those that
+ * only a debugger can lead there, and when that is tried. @to_set_back: see "limit_socket".
  */
 export const PERL_PLACES = String.raw`
 # The programs of the command that see what it sees, and the path of the folder that each is in, or on its way to. With $each, each is seen
@@ -157,9 +162,10 @@ sub own_around {
 `;
 
 /**
- * It is read when a folder is first moved like that. The calls of `ptrace`: 7 has a process go on, 9 for one instruction, and 17 without
- * this one, 0x4204 reads its registers and 0x4205 sets them, 0x4206 takes hold of it, 0x4207 stops it, 0x420a reads which signals it
- * holds back and 0x420b sets them.
+ * It is read when a folder is first moved like that. The calls of `ptrace`: 7 has a process go on, 9 for one instruction, 24 up to where
+ * its next call begins or ends, and 17 without this one, 0x4201 says which of these two it is, 0x4202 reads what has stopped it and
+ * 0x4203 sets that, 0x4204 reads its registers and 0x4205 sets them, 0x4206 takes hold of it, 0x4207 stops it, 0x420a reads which signals
+ * it holds back and 0x420b sets them.
  */
 export const PERL_MOVED_FOLDERS = String.raw`
 my (%ahead, %since, %limits) = ();
@@ -183,7 +189,7 @@ sub stop_those {
         $has_more = 1;
         # One that is led already makes no call of its own, and the one that it is made to make can wait for this process.
         push @new, $_->[0] unless $led{$_->[0]};
-        push @in, $_ if stop($_->[0], $_->[2]) && !$_->[2];
+        push @in, $_ if (stop($_->[0], $_->[2]) || holder_of($_->[0])) && !$_->[2];
       }
     });
     # Until it has stopped, it can still start another one.
@@ -202,17 +208,22 @@ sub stop {
   my ($who, $behind) = @_;
   if (!$led{$who}) {
     %ahead = () unless %led;
-    # What it waits in, and for how long it has slept on which processor, can only be read before.
-    my %one = (call => text_of("/proc/$who/syscall"));
-    if ($one{call} =~ /\A(\d+)/ && @{$limits{$1} // []}) {
-      $one{slept} = text_of("/proc/$who/sched");
-      $one{on} = (split ' ', text_of("/proc/$who/stat") =~ s/\A.*\) //sr)[36];
-    }
+    my $one = what_it_waits_in($who);
     return 0 unless syscall($n{ptrace}, 0x4206, $who, 0, 0) == 0 && syscall($n{ptrace}, 0x4207, $who, 0, 0) == 0;
-    $led{$who} = \%one;
+    $led{$who} = $one;
   }
   $led{$who}{behind} = $behind;
   return 1;
+}
+# And for how long it has slept on which processor. It can only be read before the program is stopped.
+sub what_it_waits_in {
+  my ($who) = @_;
+  my %one = (call => text_of("/proc/$who/syscall"));
+  if ($one{call} =~ /\A(\d+)/ && @{$limits{$1} // []}) {
+    $one{slept} = text_of("/proc/$who/sched");
+    $one{on} = (split ' ', text_of("/proc/$who/stat") =~ s/\A.*\) //sr)[36];
+  }
+  return \%one;
 }
 # While it starts another one, it can also be in state D. It is as well when it has started one that has its memory until that has ended or
 # is another program, and it waits for that.
@@ -299,9 +310,14 @@ sub limit_left {
   # Below everything that the program has on its stack.
   my $to = $stack - 256 & ~63;
   my $text = pack('q2', int($limit / 1_000_000_000), $limit % 1_000_000_000) . ($more eq '' ? '' : substr($more, 0, 16) . pack 'Q', $to);
-  my ($from, $there) = (pack('P Q', $text, length $text), pack 'Q2', $to, length $text);
-  return if syscall($n{process_vm_writev}, $who, $from, 1, $there, 1, 0) != length $text;
+  return if !put_into($who, $to, $text);
   return $more eq '' ? $to : $to + 16;
+}
+# Writes into the memory of a program.
+sub put_into {
+  my ($who, $at, $text) = @_;
+  my ($from, $to) = (pack('P Q', $text, length $text), pack 'Q2', $at, length $text);
+  return syscall($n{process_vm_writev}, $who, $from, 1, $to, 1, 0) == length $text;
 }
 # The time that is set for a socket becomes the rest of it, until the program waits again.
 sub limit_socket {
@@ -380,6 +396,7 @@ sub how_far_ahead {
 # And with it those that waited behind it.
 sub let_go {
   my $one = delete $led{$_[0]};
+  let_go($one->{helps}) if $one->{helps} && $led{$one->{helps}};
   return if $one->{behind} && !$one->{had};
   # As numbers: "syscall" gives the place of a text.
   for my $who (map { $_ + 0 } grep { !$led{$led{$_}{behind} // ''} } keys %led) {
@@ -402,8 +419,9 @@ sub next_call {
   # Buffers of their own, see "memory".
   my ($all, $signals) = ("\0" x 272, "\0" x 8);
   substr($_, 0, 1) = "\0" for $all, $signals;
+  my $came;
   if (!$one->{had}) {
-    return 0 unless $one->{has_to_go} && registers($who, 0x4204, $all) && syscall($n{ptrace}, 0x420a, $who, 8, $signals) == 0;
+    return 0 unless ($one->{has_to_go} || $one->{helps}) && registers($who, 0x4204, $all) && syscall($n{ptrace}, 0x420a, $who, 8, $signals) == 0;
     $one->{call_at} = call_in($who, unpack 'Q*', $all) // return 0;
     # All but 5.
     my $held = pack 'Q', ~(1 << 4);
@@ -413,25 +431,219 @@ sub next_call {
     my $page = registers($who, 0x4204, $all) ? (unpack 'Q*', $all)[${result}] : ~0;
     return 0 if $page > ~4095;
     $one->{page} = $page;
+  } elsif ($one->{helps}) {
+    return 0 unless registers($who, 0x4204, $all);
+    $came = (unpack 'q*', $all)[${result}];
+  }
+  $one->{asks} = !$one->{page} && ($one->{has_to_go} || $one->{helps}) and return make_call_in($who, $one, 'mmap', 0, 4096, 3, 0x22, ~0, 0);
+  if ($one->{helps}) {
+    while (my $step = shift @{$one->{steps}}) { return 1 if $step->($came) }
+    # Whether that one is where it should be is seen at once.
+    $held{$one->{helps}}{at} = 0 if $held{$one->{helps}};
+    let_go(delete $one->{helps});
+    $went = 2;
   }
   # Meanwhile the folder can have been moved once more, also to where it was before. That is another disk then.
   if ($one->{has_to_go}) {
-    $one->{asks} = !$one->{page} and return make_call_in($who, $one, 'mmap', 0, 4096, 3, 0x22, ~0, 0);
-    my $path = "$one->{to}\0";
-    my ($from, $to) = (pack('P Q', $path, length $path), pack 'Q2', $one->{page}, length $path);
     $one->{has_to_go} = 0;
-    return make_call_in($who, $one, 'chdir', $one->{page}) if syscall($n{process_vm_writev}, $who, $from, 1, $to, 1, 0) == length $path;
+    return make_call_in($who, $one, 'chdir', $one->{page}) if put_into($who, $one->{page}, "$one->{to}\0");
   }
   my $page = delete $one->{page} or return 0;
   return make_call_in($who, $one, 'munmap', $page, 4096);
 }
 sub make_call_in {
-  my ($who, $one, $name, @given) = @_;
-  my @now = unpack 'Q*', substr $one->{had}, 0, ${length};
-  @now[${call}, ${next}, (${given.join(', ')})[0 .. $#given]] = ($n{$name}, $one->{call_at}, @given);
-  $now[${inside}] = ~0 if ${inside} >= 0;
-  my $all = pack 'Q*', @now;
+  my ($who, $one, @call) = @_;
+  my $all = with_call($one->{had}, $one->{call_at}, @call);
   return registers($who, 0x4205, $all) && syscall($n{ptrace}, 9, $who, 0, 0) == 0;
+}
+# These registers, but for a call to the kernel that is made at this place. By its name or its number.
+sub with_call {
+  my ($had, $at, $name, @given) = @_;
+  my @now = unpack 'Q*', substr $had, 0, ${length};
+  @now[${call}, ${next}, (${given.join(', ')})[0 .. $#given]] = ($n{$name} // $name, $at, @given);
+  $now[${inside}] = ~0 if ${inside} >= 0;
+  return pack 'Q*', @now;
+}
+# The debugger that holds a program, or 0.
+sub holder_of { return text_of("/proc/$_[0]/status") =~ /^TracerPid:\s*(\d+)/m ? $1 + 0 : 0 }
+# The kernel lets only one process hold a program. So where a debugger holds it, that one is held for a moment, and is made to do for the
+# program what this process does for others.
+sub lead_held {
+  for my $who (map { $_ + 0 } keys %held) {
+    my ($one, $cwd) = ($held{$who}, "/proc/$who/cwd");
+    next if $led{$who} || clock() < $one->{at};
+    my ($at, $holder) = (readlink $cwd, holder_of($who));
+    my $open = defined $at && is_lost($who, $at) ? $found{which_file($cwd)} : undef;
+    my $to = defined $open ? path_shown($open) : undef;
+    if (!$holder || !defined $to) {
+      delete $held{$who};
+      push @late, [which_file($cwd), $who] if defined $to;
+      next;
+    }
+    # That one can be on its way to another folder itself, or be made to do this for another one.
+    next if $led{$holder};
+    # Where it couldn't be done, it can't be until the program goes on.
+    my $stays = text_of("/proc/$who/status") =~ /^State:\s*t.*^voluntary_ctxt_switches:\s*(\d+)/ms ? $1 : -1;
+    next if $stays >= 0 && $stays == ($one->{stays} // -1);
+    $one->{wait} = 0 if ($one->{stays} // -1) >= 0;
+    $one->{stays} = $stays;
+    $one->{at} = clock() + ($one->{wait} = $one->{wait} ? $one->{wait} < 500_000_000 ? $one->{wait} * 2 : 1_000_000_000 : 5_000_000);
+    my $is_idle = text_of("/proc/$holder/stat") =~ /\A.*\) S/s;
+    stop($holder) or next;
+    $led{$who} = { to => $to };
+    @{$led{$holder}}{'helps', 'steps'} = ($who, []);
+    push @{$led{$holder}{steps}}, steps_for($holder, $who, $is_idle);
+  }
+  lead_late() if @late;
+}
+# What a debugger does for the one that it holds, call by call: each step gets what came of the last call, and is 1 when it has made
+# another one. The debugger still finds everything that it would have found, and the program is as it was. At some moments it can't be
+# done. Then it is left for later. $is_idle: the debugger was waiting for something.
+sub steps_for {
+  my ($who, $its, $is_idle) = @_;
+  my ($one, $that) = @led{$who, $its};
+  my ($steps, $page, $event, $is_stopped, $has_waited, $signal, $at_call, $in_call, $about, $is_known, $end, $had, $given_first, $signals, $call_at, $its_page) = $one->{steps};
+  my $later = sub { @$steps = (); return 0 };
+  my $ask = sub { return make_call_in($who, $one, @_) || $later->() };
+  my $trace = sub { my ($what, @given) = @_; return $ask->('ptrace', $what, $its, @given) };
+  my $read = sub { my ($at, $length) = @_; local $asker = $who; return memory($page + $at, $length) // "\0" x $length };
+  # On its page: what it is told of the program, from 128 on where the registers are and these, and from 1024 on the rest.
+  my $registers = sub {
+    my ($what, $all) = @_;
+    put_into($who, $page + 128, pack('Q2', $page + 256, ${length}) . "\0" x 112 . ($all // '')) or return $later->();
+    return $trace->($what, 1, $page + 128);
+  };
+  # What has happened to the program, without taking that from the debugger. 1: only when something has.
+  my $look = sub { return $ask->('waitid', 1, $its, $page, 0x41000006 | $_[0], 0) };
+  # Why it has stopped, 0 when it has ended, or nothing.
+  my $seen = sub {
+    my ($is, $what, $status) = unpack 'l x4 l x12 l', $read->(0, 28);
+    return $is ? $what == 4 || $what == 5 ? $status : 0 : undef;
+  };
+  # Whether such a number says that it is stopped at a call, with the mark that some debuggers have asked for, or without. 0x4201 tells then
+  # whether that call begins (1) or has ended (2).
+  my $is_at_call = sub { return ($_[0] & ~0x80) == 5 };
+  # Has the program go on with these registers, up to the next instruction (9), or to the same place of a call where it was (24).
+  my $does = sub {
+    my ($how, $which) = @_;
+    return sub {
+      my $all = $which->() or return 0;
+      my ($pass, @go) = 0;
+      @go = (
+        sub { return $trace->($how, 0, $pass) },
+        sub { return $look->(0) },
+        sub { $event = $seen->() or return $later->(); return $trace->(0x4201, 0, $page + 1024) },
+        sub {
+          return 0 if $how == 9 ? $event == 5 : $is_at_call->($event) && ord $read->(1024, 1) == $at_call;
+          # Something was there before.
+          $pass = $event >> 8 || $is_at_call->($event) ? 0 : $event;
+          unshift @$steps, @go;
+          return 0;
+        },
+      );
+      unshift @$steps, @go, sub { return $registers->(0x4204) };
+      return $registers->(0x4205, $all);
+    };
+  };
+  my $makes = sub { return with_call($had, $call_at, @_) };
+  my $is_there = sub { return text_of("/proc/$its/stat") =~ /\A.*\) t/s };
+  return (
+    sub { ($page, $is_stopped) = ($one->{page}, $is_there->()); return $look->(1) },
+    sub {
+      return $later->() if $_[0];
+      $event = $seen->();
+      return 0 if $is_stopped || defined $event;
+      unshift @$steps, sub {
+        # Only some debuggers hold a program in a way that lets it be stopped. For others it gets a signal that they let through, and that
+        # does nothing.
+        if ($_[0]) { $signal = signal_for($its); return $later->() unless $signal && send_to($its, $signal) }
+        for (1 .. 200) { last if $is_there->(); select undef, undef, undef, 0.0001 }
+        return $look->(1);
+      }, sub { return defined($event = $seen->()) ? 0 : $later->() };
+      %$that = (%$that, %{what_it_waits_in($its)});
+      $has_waited = 1;
+      return $trace->(0x4207, 0, 0);
+    },
+    sub { return defined $event && !$event ? $later->() : $trace->(0x4202, 0, $page) },
+    sub { $about = $read->(0, 128); return $_[0] ? $later->() : $trace->(0x4201, 0, $page + 1024) },
+    sub {
+      $that->{since} = since_when($its, $that) if $has_waited;
+      my ($code, $value) = unpack 'x8 l x12 Q', $about;
+      $at_call = $is_at_call->($code) ? ord $read->(1024, 1) : 0;
+      $is_known = !defined $event;
+      # In a call that starts a thread, a program (1, 3, 5) or another one in its place (4): that ends first, when the debugger has seen all
+      # of it. It can't with one that waits for the other's end, or when it ends the program, or when it is held up as a whole.
+      $in_call = $code > 255 && $code != 0x8005;
+      return $later->() if $in_call && !($is_known && $is_idle && $code =~ /\A(?:261|773|1029|1285)\z/);
+      # How it is left in the end: at the same place of the call, where it has stopped, or so that it is stopped once more.
+      $end =$at_call ? 'call' : $is_known || $event == 5 ? 'stop' : $event == 0x8005 || $signal && $event == $signal && $value == ${MARK} ? 'again' : return $later->();
+      return $registers->(0x4204);
+    },
+    sub {
+      return $later->() if $_[0];
+      # A program for another kind of processor.
+      if ((unpack 'x8 Q', $read->(128, 16))[0] != ${length}) { delete $held{$its}; return $later->() }
+      $had = $read->(256, 272);
+      $given_first = text_of("/proc/$its/syscall") =~ /\A\d+ 0x([0-9a-f]+)/ ? hex $1 : 0;
+      return $trace->(0x420a, 8, $page + 1024);
+    },
+    sub {
+      $signals = $read->(1024, 8);
+      $call_at = $_[0] ? return $later->() : call_in($its, unpack 'Q*', $had) // return $later->();
+      put_into($who, $page + 1024, pack 'Q', ~(1 << 4)) or return $later->();
+      return $trace->(0x420b, 8, $page + 1024);
+    },
+    $does->(9, sub { return $in_call ? substr $had, 0, ${length} : '' }),
+    sub { $had = $read->(256, 272) if $in_call; return 0 },
+    # Where a call begins, one that does nothing comes in its place.
+${inside < 0 ? String.raw`
+    sub {
+      return 0 if $at_call != 1;
+      put_into($who, $page + 1024, pack 'Q2 L', $page + 1040, 4, $n{getppid});
+      return $trace->(0x4205, 0x404, $page + 1024);
+    },
+    $does->(9, sub { return $at_call == 1 ? substr $had, 0, ${length} : '' }),${OWN_SEVENTH}` : String.raw`
+    $does->(9, sub { return '' if $at_call != 1; my $all = substr $had, 0, ${length}; substr($all, ${8 * inside}, 8) = pack 'Q', $n{getppid}; return $all }),`}
+    $does->(9, sub { return $makes->('mmap', 0, 4096, 3, 0x22, ~0, 0) }),${inside < 0 ? OWN_SEVENTH : ''}
+    sub {
+      my $is = unpack 'Q', $read->(${256 + 8 * result}, 8);
+      $its_page = $is if !$_[0] && $is <= ~4095;
+      return 0;
+    },
+    $does->(9, sub { return $its_page && put_into($its, $its_page, "$that->{to}\0") ? $makes->('chdir', $its_page) : '' }),
+    $does->(9, sub { return $its_page ? $makes->('munmap', $its_page, 4096) : '' }),
+    # It begins once more. Or another one ends, with what the one before was given first: the kernel takes that from here when it makes that
+    # one once more.
+    $does->(24, sub { return $end ne 'call' ? '' : $at_call == 1 ? $makes->(unpack 'Q', substr $had, ${8 * (inside < 0 ? call : inside)}, 8) : $makes->('getppid', $given_first) }),
+    sub {
+      make_again($its, $had) if $has_waited && $end ne 'stop';
+      return $registers->(0x4205, substr $had, 0, ${length});
+    },
+    sub { put_into($who, $page + 1024, $signals); return $trace->(0x420b, 8, $page + 1024) },
+    sub {
+      # That it is stopped here once more leaves it to the debugger how it goes on. And the kernel only looks then whether a call is to be
+      # made again.
+      return $trace->(0x4207, 0, 0) if $end eq 'call' || $end eq 'again' && !$signal;
+      return send_to($its, $signal) && 0 if $end eq 'again';
+      put_into($who, $page, $about);
+      return $trace->(0x4203, 0, $page);
+    },
+    # The debugger isn't told once more of what it knows already.
+    sub { return $end eq 'again' ? $trace->(7, 0, 0) : $is_known ? $ask->('wait4', $its, 0, 0x40000001, 0) : 0 },
+  );
+}
+# One that debuggers let through without a word: 23 and 28, and 17. A program that waits for one of these itself gets another one.
+sub signal_for {
+  my $about = text_of("/proc/$_[0]/status");
+  my ($held, $caught) = map { $about =~ /^$_:\s*([0-9a-f]+)/m ? hex $1 : 0 } 'SigBlk', 'SigCgt';
+  for my $kept ($held | $caught, $held) { for (23, 28, 17) { return $_ unless $kept >> $_ - 1 & 1 } }
+  return 0;
+}
+sub send_to {
+  my ($who, $signal) = @_;
+  my $group = text_of("/proc/$who/status") =~ /^Tgid:\s*(\d+)/m ? $1 + 0 : return 0;
+  my $about = pack 'l3 x12 Q x96', $signal, 0, -1, ${MARK};
+  return syscall($n{rt_tgsigqueueinfo}, $group, $who, $signal, $about) == 0;
 }
 # Where a program has an instruction that calls the kernel.
 sub call_in {
@@ -487,7 +699,9 @@ sub lead_late {
       push @{$ways{$_} //= []}, @$way for @who;
       # Moved once more before that was watched.
       next unless is_same_file("/proc/self/fd/$open", "$view$to");
-      @{$led{$_}}{'to', 'has_to_go'} = ($to, 1) for grep { is_same_file("/proc/$_/cwd", "$view$to") && stop($_) } @who;
+      for (grep { is_same_file("/proc/$_/cwd", "$view$to") } @who) {
+        if (stop($_)) { @{$led{$_}}{'to', 'has_to_go'} = ($to, 1) } elsif (holder_of($_)) { $held{$_} = { at => 0 } }
+      }
       last;
     }
     $went = 2;
@@ -725,7 +939,7 @@ const stopThose = (isOne) => {
         hasMore = true;
         // One that is led already makes no call of its own, and the one that it is made to make can wait for this process.
         if (!led.has(one.who)) others.push(one.who);
-        if (stop(one.who, one.behind) && !one.behind) all.push(one);
+        if ((stop(one.who, one.behind) || holderOf(one.who)) && !one.behind) all.push(one);
       }
     }
     // Until it has stopped, it can still start another one.
@@ -739,17 +953,21 @@ const withThreads = ({ who, at }) => [{ who, at }, ...namesIn("/proc/" + who + "
 const stop = (who, behind) => {
   if (!led.has(who)) {
     if (!led.size) ahead.clear();
-    // What it waits in, and for how long it has slept on which processor, can only be read before.
-    const one = { call: (readText("/proc/" + who + "/syscall") ?? "").split(" ") };
-    if (limits.get(one.call[0])?.length) {
-      one.slept = readText("/proc/" + who + "/sched") ?? "";
-      one.on = Number((readText("/proc/" + who + "/stat") ?? "").replace(/^.*\) /s, "").split(" ")[36]);
-    }
+    const one = whatItWaitsIn(who);
     if (!does("ptrace", 0x4206, who, 0, 0) || !does("ptrace", 0x4207, who, 0, 0)) return false;
     led.set(who, one);
   }
   led.get(who).behind = behind;
   return true;
+};
+// And for how long it has slept on which processor. It can only be read before the program is stopped.
+const whatItWaitsIn = (who) => {
+  const one = { call: (readText("/proc/" + who + "/syscall") ?? "").split(" ") };
+  if (limits.get(one.call[0])?.length) {
+    one.slept = readText("/proc/" + who + "/sched") ?? "";
+    one.on = Number((readText("/proc/" + who + "/stat") ?? "").replace(/^.*\) /s, "").split(" ")[36]);
+  }
+  return one;
 };
 // While it starts another one, it can also be in state D. It is as well when it has started one that has its memory until that has ended or
 // is another program, and it waits for that.
@@ -843,10 +1061,14 @@ const limitLeft = (who, one, stack, how, flags, is) => {
     text.writeBigInt64LE(BigInt(Math.floor(limit / 1e9)), 0);
     text.writeBigInt64LE(BigInt(Math.floor(limit % 1e9)), 8);
     if (more) { more.copy(text, 16, 0, 16); text.writeBigUInt64LE(to, 32); }
-    const [from, there] = [new BigUint64Array([BigInt(ptr(text)), BigInt(text.length)]), new BigUint64Array([to, BigInt(text.length)])];
-    if (call("process_vm_writev", who, from, 1, there, 1, 0) !== text.length) return;
+    if (!putInto(who, to, text)) return;
     return more ? to + 16n : to;
   } finally { asker = asks; }
+};
+// Writes into the memory of a program.
+const putInto = (who, at, bytes) => {
+  const [from, to] = [new BigUint64Array([BigInt(ptr(bytes)), BigInt(bytes.byteLength)]), new BigUint64Array([at, BigInt(bytes.byteLength)])];
+  return call("process_vm_writev", who, from, 1, to, 1, 0) === bytes.byteLength;
 };
 // The time that is set for a socket becomes the rest of it, until the program waits again.
 const limitSocket = (who, one, is, which) => {
@@ -918,8 +1140,9 @@ const waitsNoMore = (who) => {
 };
 // And with it those that waited behind it.
 const letGo = (who) => {
-  const { behind, had } = led.get(who);
+  const { behind, had, helps } = led.get(who);
   led.delete(who);
+  if (led.has(helps)) letGo(helps);
   if (behind && !had) return;
   for (const [other, one] of [...led].filter(([, one]) => !led.has(one.behind))) {
     if (one.waits) waitsNoMore(other);
@@ -933,9 +1156,10 @@ const registers = (who, what, all) => {
 };
 // The next call that it makes for that, or false. The path gets a page of its own there: any other place can be in use by one of its threads.
 const nextCall = (who, one) => {
+  let came;
   if (!one.had) {
     const [had, signals] = [new BigUint64Array(34), new BigUint64Array(1)];
-    if (!one.hasToGo || !registers(who, 0x4204, had) || !does("ptrace", 0x420a, who, 8, signals)) return false;
+    if (!(one.hasToGo || one.helps) || !registers(who, 0x4204, had) || !does("ptrace", 0x420a, who, 8, signals)) return false;
     one.callAt = callIn(who, had);
     // All but 5.
     if (one.callAt === undefined || !does("ptrace", 0x420b, who, 8, new BigUint64Array([~(1n << 4n)]))) return false;
@@ -944,29 +1168,212 @@ const nextCall = (who, one) => {
     const now = new BigUint64Array(34);
     if (!registers(who, 0x4204, now) || now[${result}] > 0xfffffffffffff000n) return false;
     Object.assign(one, { page: now[${result}], asks: false });
+  } else if (one.helps) {
+    const now = new BigUint64Array(34);
+    if (!registers(who, 0x4204, now)) return false;
+    came = BigInt.asIntN(64, now[${result}]);
+  }
+  if (!one.page && (one.hasToGo || one.helps)) {
+    one.asks = true;
+    return makeCallIn(who, one, "mmap", 0n, 4096n, 3n, 0x22n, ~0n, 0n);
+  }
+  if (one.helps) {
+    const { value } = one.steps.next(came);
+    if (value && makeCallIn(who, one, ...value)) return true;
+    // Whether that one is where it should be is seen at once.
+    if (held.has(one.helps)) held.get(one.helps).at = 0;
+    if (led.has(one.helps)) letGo(one.helps);
+    one.helps = undefined;
+    went = 2;
   }
   // Meanwhile the folder can have been moved once more, also to where it was before. That is another disk then.
   if (one.hasToGo) {
-    if (!one.page) {
-      one.asks = true;
-      return makeCallIn(who, one, "mmap", 0n, 4096n, 3n, 0x22n, ~0n, 0n);
-    }
-    const path = Buffer.from(one.to + "\0", "latin1");
-    const [from, to] = [new BigUint64Array([BigInt(ptr(path)), BigInt(path.length)]), new BigUint64Array([one.page, BigInt(path.length)])];
     one.hasToGo = false;
-    if (call("process_vm_writev", who, from, 1, to, 1, 0) === path.length) return makeCallIn(who, one, "chdir", one.page);
+    if (putInto(who, one.page, Buffer.from(one.to + "\0", "latin1"))) return makeCallIn(who, one, "chdir", one.page);
   }
   const { page } = one;
   if (!page) return false;
   one.page = undefined;
   return makeCallIn(who, one, "munmap", page, 4096n);
 };
-const makeCallIn = (who, one, name, ...given) => {
-  const now = one.had.slice();
-  [now[${call}], now[${next}]] = [BigInt(n[name]), one.callAt];
-  given.forEach((value, i) => { now[[${given.join(', ')}][i]] = value; });
+const makeCallIn = (who, one, ...made) => registers(who, 0x4205, withCall(one.had, one.callAt, ...made)) && does("ptrace", 9, who, 0, 0);
+// These registers, but for a call to the kernel that is made at this place. By its name or its number.
+const withCall = (had, at, name, ...given) => {
+  const now = had.slice();
+  [now[${call}], now[${next}]] = [BigInt(n[name] ?? name), at];
+  given.forEach((value, i) => { now[[${given.join(', ')}][i]] = BigInt(value); });
   if (${inside} >= 0) now[${inside}] = ~0n;
-  return registers(who, 0x4205, now) && does("ptrace", 9, who, 0, 0);
+  return now;
+};
+// The debugger that holds a program, or 0.
+const holderOf = (who) => Number(/^TracerPid:\s*(\d+)/m.exec(readText("/proc/" + who + "/status") ?? "")?.[1] ?? 0);
+// Those that only a debugger can lead to their folder, and when that is tried. The kernel lets only one process hold a program. So where a
+// debugger holds it, that one is held for a moment, and is made to do for the program what this process does for others.
+const held = new Map();
+const leadHeld = () => {
+  for (const [who, one] of [...held]) {
+    if (led.has(who) || performance.now() < one.at) continue;
+    const [at, holder, is] = [readlink("/proc/" + who + "/cwd"), holderOf(who), folderNow({ who })];
+    const open = at !== null && isLost(who, at) ? found.get(is) : undefined;
+    const to = open === undefined ? undefined : pathShown(open);
+    if (!holder || to === undefined) {
+      held.delete(who);
+      if (to !== undefined) late.push({ is, whom: [who] });
+      continue;
+    }
+    // That one can be on its way to another folder itself, or be made to do this for another one.
+    if (led.has(holder)) continue;
+    // Where it couldn't be done, it can't be until the program goes on.
+    const [, stays] = /^State:\s*t.*^voluntary_ctxt_switches:\s*(\d+)/ms.exec(readText("/proc/" + who + "/status") ?? "") ?? [];
+    if (stays !== undefined && stays === one.stays) continue;
+    if (one.stays !== undefined) one.wait = undefined;
+    one.stays = stays;
+    one.wait = Math.min(1000, (one.wait ?? 2.5) * 2);
+    one.at = performance.now() + one.wait;
+    const isIdle = /^.*\) S/s.test(readText("/proc/" + holder + "/stat") ?? "");
+    if (!stop(holder)) continue;
+    led.set(who, { to });
+    Object.assign(led.get(holder), { helps: who, steps: stepsFor(holder, who, isIdle) });
+  }
+  if (late.length) leadLate();
+};
+// What a debugger does for the one that it holds: the calls that it makes, each of which gives what came of it. The debugger still finds
+// everything that it would have found, and the program is as it was. At some moments it can't be done. Then it is left for later. "isIdle":
+// the debugger was waiting for something.
+const stepsFor = function* (who, its, isIdle) {
+  const [{ page }, that] = [led.get(who), led.get(its)];
+  const trace = (what, ...given) => ["ptrace", what, its, ...given];
+  const get = (at, length) => {
+    const asks = asker;
+    asker = who;
+    try { return memory(page + BigInt(at), length) ?? Buffer.alloc(length); } finally { asker = asks; }
+  };
+  // On its page: what it is told of the program, from 128 on where the registers are and these, and from 1024 on the rest.
+  const registersOf = (what, all) => {
+    putInto(who, page + 128n, new BigUint64Array([page + 256n, ${length}n]));
+    if (all) putInto(who, page + 256n, all.subarray(0, ${length / 8}));
+    return trace(what, 1, page + 128n);
+  };
+  // Why it has stopped, 0 when it has ended, or nothing, without taking that from the debugger. 1: only when something has happened.
+  const look = function* (when) {
+    if (yield ["waitid", 1, its, page, 0x41000006 | when, 0]) return 0;
+    const is = get(0, 28);
+    return is.readInt32LE(0) ? [4, 5].includes(is.readInt32LE(8)) ? is.readInt32LE(24) : 0 : undefined;
+  };
+  // Whether it is stopped at a call that begins (1) or has ended (2), by a number that says so with the mark that some debuggers have asked
+  // for, or without.
+  const placeOf = function* (number) {
+    if ((number & ~0x80) !== 5) return 0;
+    yield trace(0x4201, 0, page + 1024n);
+    return get(1024, 1)[0];
+  };
+  // Has the program go on with these registers, up to the next instruction (9), or to the same place of a call where it was (24).
+  const does = function* (how, all) {
+    yield registersOf(0x4205, all);
+    for (let pass = 0; ;) {
+      yield trace(how, 0, pass);
+      const now = yield* look(0);
+      if (!now) return;
+      if (how === 9 ? now === 5 : (yield* placeOf(now)) === atCall && atCall) break;
+      // Something was there before.
+      pass = now >> 8 || (now & 127) === 5 ? 0 : now;
+    }
+    if (yield registersOf(0x4204)) return;
+    return new BigUint64Array(new Uint8Array(get(256, 272)).buffer);
+  };
+  const isThere = () => /^.*\) t/s.test(readText("/proc/" + its + "/stat") ?? "");
+  const isStopped = isThere();
+  let [event, signal] = [yield* look(1), 0];
+  const hasWaited = event === undefined && !isStopped;
+  if (hasWaited) {
+    Object.assign(that, whatItWaitsIn(its));
+    // Only some debuggers hold a program in a way that lets it be stopped. For others it gets a signal that they let through, and that does
+    // nothing.
+    if (yield trace(0x4207, 0, 0)) {
+      signal = signalFor(its);
+      if (!signal || !sendTo(its, signal)) return;
+    }
+    for (let i = 0; i < 200 && !isThere(); i += 1) call("ppoll", 0, 0, within(100_000n), 0, 0);
+    event = yield* look(1);
+    if (event === undefined) return;
+  }
+  if (event === 0 || (yield trace(0x4202, 0, page))) return;
+  if (hasWaited) that.since = sinceWhen(its, that);
+  const about = get(0, 128);
+  const code = about.readInt32LE(8);
+  const atCall = yield* placeOf(code);
+  const isKnown = event === undefined;
+  // In a call that starts a thread, a program (1, 3, 5) or another one in its place (4): that ends first, when the debugger has seen all of
+  // it. It can't with one that waits for the other's end, or when it ends the program, or when it is held up as a whole.
+  const inCall = code > 255 && code !== 0x8005;
+  if (inCall && !(isKnown && isIdle && [1, 3, 4, 5].some((one) => code === (one << 8 | 5)))) return;
+  // How it is left in the end: at the same place of the call, where it has stopped, or so that it is stopped once more.
+  const isSentHere = signal && event === signal && about.readBigUInt64LE(24) === ${MARK}n;
+  const end = atCall ? "call" : isKnown || event === 5 ? "stop" : event === 0x8005 || isSentHere ? "again" : "";
+  if (!end || (yield registersOf(0x4204))) return;
+  // A program for another kind of processor.
+  if (get(128, 16).readBigUInt64LE(8) !== ${length}n) { held.delete(its); return; }
+  let had = new BigUint64Array(new Uint8Array(get(256, 272)).buffer);
+  const [, givenFirst = 0] = /^\d+ (0x[0-9a-f]+)/.exec(readText("/proc/" + its + "/syscall") ?? "") ?? [];
+  if (yield trace(0x420a, 8, page + 1024n)) return;
+  const [signals, callAt] = [get(1024, 8), callIn(its, had)];
+  if (callAt === undefined || !putInto(who, page + 1024n, new BigUint64Array([~(1n << 4n)]))) return;
+  yield trace(0x420b, 8, page + 1024n);
+  if (inCall) had = yield* does(9, had);
+  if (!had) return;
+  const makes = (...made) => withCall(had, callAt, ...made);
+  // Where a call begins, one that does nothing comes in its place.
+  if (atCall === 1) {
+    const instead = had.slice();
+${inside < 0 ? String.raw`
+    if (!putInto(who, page + 1024n, new BigUint64Array([page + 1040n, 4n, BigInt(n.getppid)]))) return;
+    yield trace(0x4205, 0x404, page + 1024n);` : String.raw`
+    instead[${inside}] = BigInt(n.getppid);`}
+    const now = yield* does(9, instead);
+    if (!now) return;
+    ${inside < 0 ? 'had[7] = now[7];' : ''}
+  }
+  const now = yield* does(9, makes("mmap", 0, 4096, 3, 0x22, ~0n, 0));
+  if (!now) return;${inside < 0 ? String.raw`
+  // What the kernel gives there isn't its own while a debugger is told that a call begins or ends.
+  if (atCall) had[7] = now[7];` : ''}
+  const itsPage = now[${result}];
+  if (itsPage <= 0xfffffffffffff000n) {
+    if (putInto(its, itsPage, Buffer.from(that.to + "\0", "latin1")) && !(yield* does(9, makes("chdir", itsPage)))) return;
+    if (!(yield* does(9, makes("munmap", itsPage, 4096)))) return;
+  }
+  // It begins once more. Or another one ends, with what the one before was given first: the kernel takes that from here when it makes that
+  // one once more.
+  if (end === "call" && !(yield* does(24, atCall === 1 ? makes(had[${inside < 0 ? call : inside}]) : makes("getppid", givenFirst)))) return;
+  if (hasWaited && end !== "stop") makeAgain(its, had);
+  yield registersOf(0x4205, had);
+  putInto(who, page + 1024n, signals);
+  yield trace(0x420b, 8, page + 1024n);
+  if (end === "stop") {
+    putInto(who, page, about);
+    yield trace(0x4203, 0, page);
+  // That it is stopped here once more leaves it to the debugger how it goes on. And the kernel only looks then whether a call is to be made
+  // again.
+  } else if (end === "again" && signal) sendTo(its, signal);
+  else yield trace(0x4207, 0, 0);
+  if (end === "again") yield trace(7, 0, 0);
+  // The debugger isn't told once more of what it knows already.
+  else if (isKnown) yield ["wait4", its, 0, 0x40000001, 0];
+};
+// One that debuggers let through without a word: 23 and 28, and 17. A program that waits for one of these itself gets another one.
+const signalFor = (who) => {
+  const about = readText("/proc/" + who + "/status") ?? "";
+  const [kept, caught] = ["SigBlk", "SigCgt"].map((name) => BigInt("0x" + (new RegExp("^" + name + ":\\s*([0-9a-f]+)", "m").exec(about)?.[1] ?? "0")));
+  for (const all of [kept | caught, kept]) for (const one of [23, 28, 17]) if (!(all >> BigInt(one - 1) & 1n)) return one;
+  return 0;
+};
+const sendTo = (who, signal) => {
+  const group = Number(/^Tgid:\s*(\d+)/m.exec(readText("/proc/" + who + "/status") ?? "")?.[1] ?? 0);
+  const about = Buffer.alloc(128);
+  about.writeInt32LE(signal, 0);
+  about.writeInt32LE(-1, 8);
+  about.writeBigUInt64LE(${MARK}n, 24);
+  return group > 0 && does("rt_tgsigqueueinfo", group, who, signal, about);
 };
 // Where a program has an instruction that calls the kernel.
 const callIn = (who, now) => {
@@ -1022,7 +1429,10 @@ const leadLate = () => {
       for (const who of whom) ways.set(who, [...ways.get(who) ?? [], ...way]);
       // Moved once more before that was watched.
       if (!isSameFile("/proc/self/fd/" + open, view + to)) continue;
-      for (const who of whom) if (isSameFile("/proc/" + who + "/cwd", view + to) && stop(who)) Object.assign(led.get(who), { to, hasToGo: true });
+      for (const who of whom.filter((one) => isSameFile("/proc/" + one + "/cwd", view + to))) {
+        if (stop(who)) Object.assign(led.get(who), { to, hasToGo: true });
+        else if (holderOf(who)) held.set(who, { at: 0 });
+      }
       break;
     }
     went = 2;

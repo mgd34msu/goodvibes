@@ -79,6 +79,8 @@ export interface Surroundings {
   readonly script: (path: string) => string | undefined;
   /** Whether a command with these words clearly isn't one that the text is read for. */
   readonly isHarmless: (words: readonly string[], cwd: string) => boolean;
+  /** Whether what stands there is one of the computer's own programs, which only its administrator can change. */
+  readonly isOfTheSystem: (path: string) => boolean;
   /** The folders it can begin in. */
   readonly startsIn: readonly string[];
   /** Told of the work as it is done, in steps. It can break the reading off with an error. */
@@ -99,7 +101,7 @@ export interface CarriedOut {
   readonly isWhole: boolean;
   /** And nothing of the scripts it runs. */
   readonly areScriptsWhole: boolean;
-  /** The folders for which it would help to know what its scripts do whatever arguments they get (`forAnyArguments`). */
+  /** The folders for which it isn't known what its scripts do whatever arguments they get (`forAnyArguments`), or doesn't hold with these. */
   readonly openForAny: readonly string[];
 }
 
@@ -263,6 +265,22 @@ const LOOK_INTO_ARGUMENTS = new Set([
 const LOOK_INTO_INPUT = new Set(['base64', 'xargs']);
 /** These start what stands behind their own options. */
 const STARTS_THE_REST_RE = /^(?:command|builtin|exec|nohup|setsid)$/;
+/** What stands behind their first argument is none of their options. */
+const OPTIONS_IN_FRONT_RE = /^(?:command|builtin|exec|nohup|setsid|echo|printf|set)$/;
+/** They tell nothing but whether something is so, or end something, and with an option as well. */
+const TELLS_WHETHER_RE = /^(?:\[|test|expr|:|true|false|exit|return|break|continue)$/;
+/** Of what these print something is known. */
+const PRINTS_WHAT_IS_KNOWN_RE = /^(?:echo|printf|cat|basename|dirname|which|type|base64|shopt|umask|ulimit)$/;
+/** Whether a program does the same when a word that was a name is an option. */
+function isSameWithOption(program: string, option: string): boolean {
+  if (!isGoneThrough(program) || TELLS_WHETHER_RE.test(program)) return true;
+  if (program === 'echo') return !/^-[neE]+$/.test(option);
+  return QUIET.has(program) && !PRINTS_WHAT_IS_KNOWN_RE.test(program) && printsNothing(program, [option]) === printsNothing(program, ['x']);
+}
+/** What every program gets, and none works on. */
+const ONLY_SAYS_WHERE = new Set(['PATH', 'PWD', 'OLDPWD']);
+/** An address, and a letter of any other alphabet: neither can come to a folder or to an option. */
+const NAMES_NO_FOLDER_RE = /^(?:https?|mailto):[^\s'"`$\\;|<>(){}]*$|[^\0-\x7F\uE000-\uF8FF]/gi;
 /** Whether something is known about a program of that name, so that it is another matter than one that nothing is known about. */
 function isGoneThrough(given: string): boolean {
   const name = given.toLowerCase();
@@ -560,6 +578,8 @@ const MOST_LISTS_WITHIN = 32;
 const EXTENDED = '__gv_extglob__';
 /** The folders that `pushd` put aside, the last one first, each in its line. */
 const PILE = '__gv_folders__';
+/** It is there when a variable with something big in it can be handed on to the programs that are started. */
+const HANDS_ON = '__gv_hands_on__';
 const MOST_PILED = 9;
 const below = (pile: string): string => pile.slice(pile.indexOf('\n') + 1);
 
@@ -842,6 +862,8 @@ class Reader {
   /** How often something came to what names can mean everywhere. What was found out before that has to be found out again. */
   protected changes = 0;
   protected startFolder = '/';
+  /** The command itself. */
+  private given = '';
   /** It is read for whatever arguments its scripts get. What depends on one of these is noted there, or breaks the reading off. */
   protected withArguments: DoneWithArguments | undefined;
   private readonly anyNumber = new Map<string, string>();
@@ -867,6 +889,7 @@ class Reader {
   carryOutForAny(command: string, folder: string, all: boolean): FoundForAny | undefined {
     const withArguments = new DoneWithArguments();
     this.withArguments = withArguments;
+    this.given = command;
     this.texts.hasAnyArguments = true;
     try {
       this.carryOut(command, folder, all);
@@ -874,9 +897,10 @@ class Reader {
       if (err instanceof NotForAny) return undefined;
       throw err;
     }
-    const { started, scripts, asked, written, isCut } = withArguments;
+    const { started, scripts, asked, written, isCut, isReadAsWords, optionOf } = withArguments;
     const { functions, aliases } = this.done.asked;
-    return { found: this.found, unfollowed: this.unfollowed, started, scripts, asked, written, isCut, names: new Set([...functions.given, ...aliases.given]) };
+    const names = new Set([...functions.given, ...aliases.given]);
+    return { found: this.found, unfollowed: this.unfollowed, started, scripts, asked, written, isCut, isReadAsWords, optionOf, names };
   }
 
   /** Carries it out, unless that was done with the same around it: then what came of it is known. */
@@ -983,10 +1007,15 @@ class Reader {
     return this.texts.anyOf(['', MADE_OF_ONE, ...isUnknown(text) ? [`${UNKNOWN}${MADE_OF_ONE}`] : []]);
   }
 
-  /** With other separators than blanks an argument can be split as well: into any number of pieces. */
+  /** An argument with blanks in it comes to any number of words, and with other separators than blanks to any number of its pieces. */
   private splitUp(text: string, world: World, isWhole = false): string {
-    const between = this.isOfAny(text) ? /[\w@%+=:,./-]/.exec(this.separators(world))?.[0] : undefined;
-    if (between === undefined) return text;
+    if (!this.isOfAny(text)) return text;
+    const separators = this.separators(world);
+    const between = /[\w@%+=:,./-]/.exec(separators)?.[0];
+    if (between === undefined) {
+      return !separators.includes(' ') ? text
+        : this.texts.mapped(text, world.ways, (each) => joined((isWhole ? wordsOf(each) : [each]).flatMap((word) => word.split(/\s+/)).map((word) => this.wordsOfOne(word))), true);
+    }
     const some = this.texts.anyOf(['', MADE_OF_ONE, `${MADE_OF_ONE}${between}${MADE_OF_ONE}`]);
     const split = (each: string): string => {
       if (!hasArgument(each)) return each;
@@ -994,6 +1023,16 @@ class Reader {
       return each.replace(ARGUMENTS_RE, some);
     };
     return this.texts.mapped(text, world.ways, (each) => (isWhole ? joined(wordsOf(each).map(split)) : split(each)), isWhole);
+  }
+
+  /** What a word with an argument in it comes to when that can have blanks in it. */
+  private wordsOfOne(word: string): string {
+    if (!hasArgument(word)) return word;
+    const ones = word.match(ARGUMENTS_RE) ?? [];
+    const number = this.anyNumberOf(ones.includes(MADE_OF_ONE) ? MADE_OF_ONE : ANY_ARGUMENT);
+    if (word === ones[0]) return number;
+    const [front = '', back = ''] = [word.split(ARGUMENTS_RE)[0], word.split(ARGUMENTS_RE).at(-1)];
+    return this.texts.either(this.texts.meeting(), [word, joined([`${front}${ones[0] ?? ''}`, number, `${ones.at(-1) ?? ''}${back}`])], true);
   }
 
   /** Any number of words like that one. */
@@ -1041,7 +1080,10 @@ class Reader {
 
   /** What is left of such a list when words were taken from its front, as many as there were or fewer. */
   private restOf(list: readonly string[]): string[] {
-    return this.anyWordOf(list) === '' ? [] : [this.anyNumberOf(list.every((word) => this.isAnyAlone(word)) ? ANY_ARGUMENT : MADE_OF_ONE)];
+    if (this.anyWordOf(list) === '') return [];
+    // Only the arguments among them are kept.
+    if ([...this.texts.wordsIn(joined(list)) ?? []].some((word) => word !== '' && !hasArgument(word) && !this.texts.isOfNothing(word))) throw new NotForAny();
+    return [this.anyNumberOf(list.every((word) => this.isAnyAlone(word)) ? ANY_ARGUMENT : MADE_OF_ONE)];
   }
 
   /** Writes down that something is started under that name. */
@@ -1056,12 +1098,26 @@ class Reader {
     }
   }
 
+  /** Whether an argument stands where that program can take it for an option. */
+  private canBeOption(base: string, args: readonly string[]): boolean {
+    for (const [i, arg] of args.entries()) {
+      if (this.texts.any(arg, 'begins with an argument', (piece) => wordsOf(piece).some((word) => word.startsWith(ANY_ARGUMENT)))) return true;
+      if (arg === '--') return false;
+      const isNoOption = !hasPlaces(arg) && !isUnknown(arg) && !arg.startsWith('-') && !args[i - 1]?.startsWith('-');
+      if (isNoOption && (OPTIONS_IN_FRONT_RE.test(base) || SHELLS.has(base))) return false;
+    }
+    return false;
+  }
+
   /** Breaks it off where a program looks into arguments that can be any. */
   private lookedInto(name: string, base: string, args: readonly string[], world: World): void {
     if (!this.withArguments) return;
     this.canBeStarted(name, world);
     if (LOOK_INTO_INPUT.has(base)) this.notOfAny(world.input);
     if (!args.some((arg) => this.isOfAny(arg))) return;
+    if (this.canBeOption(base, args)) for (const each of this.texts.wordsIn(name) ?? ['rm']) this.withArguments.optionOf.add(programOf(each));
+    // It can part its lines at any sign.
+    if ((base === 'mapfile' || base === 'readarray') && args.some((arg) => hasPlaces(arg) || /^-\w*d/.test(arg))) this.notOfAny(world.input);
     if (LOOK_INTO_ARGUMENTS.has(base) || (/^[ef]?grep$/.test(base) && args.some((arg) => this.isOfOne(arg)))) throw new NotForAny();
     // A piece of one can be an option that has the others read otherwise.
     if (base === 'echo' && args.some((arg) => this.isOfOne(arg)) && args.some((arg) => this.texts.any(arg, 'escape', (piece) => piece.includes('\\')))) throw new NotForAny();
@@ -1225,6 +1281,9 @@ class Reader {
     const itself = isFromValue ? STARTS_ITSELF_RE.exec(source)?.[0] : undefined;
     if (itself !== undefined) this.keep(itself, UNKNOWN_FOLDER);
     if (itself !== undefined || !source.trim()) return world;
+    if (text !== this.given && this.isOfAny(source)) {
+      this.withArguments?.readAsCommands(source, (mark) => this.isOfAny(mark) || this.texts.any(mark, 'quotes', (piece) => /["'`\\]/.test(piece)));
+    }
     const parsed = this.parsed.get(source) ?? this.parse(source);
     this.namesKsh ||= source.includes('ksh');
     this.hasReferences ||= HAS_REFERENCES_RE.test(source);
@@ -2216,7 +2275,9 @@ class Reader {
         const whole = folder.includes('/dev') ? this.putTogether([folder, '/', path]) : path;
         if (this.texts.canMatter(whole)) this.note([':'], world, { op, path: whole });
         const own = this.plain(path);
-        if ((number === '' || number === '1') && !IS_STDOUT_RE.test(own)) output = { path: KEEPS_NOTHING_RE.test(own) ? '' : own, isAdded: op.includes('>>'), place: target };
+        // Behind `>&` a number is something that is open already.
+        const isFile = op !== '>&' || this.texts.any(path, 'a file', (piece) => !/^(?:\d+-?|-)?$/.test(piece) && piece !== UNSET);
+        if ((number === '' || number === '1') && !IS_STDOUT_RE.test(own)) output = { path: !isFile || KEEPS_NOTHING_RE.test(own) ? '' : own, isAdded: op.includes('>>'), place: target };
       }
     }
     if (output) Object.assign(world, { printed: '', isHeard: output.path !== '' });
@@ -2527,7 +2588,7 @@ class Reader {
     return this.withScript(name, world, (script, own) => (!script ? this.say(own, undefined) : this.child(own, this.forChild(own), (inside) => {
       inside.args = this.argsFor(args);
       return this.text(script.text, inside, script.isNew);
-    })));
+    })), args);
   }
 
   /** The text that such a program has a shell carry out, as in `su -c '…'`. */
@@ -2788,16 +2849,31 @@ class Reader {
     return this.namesSet.isNowhere(name, !this.isAsAWhole);
   }
 
-  /** A script by its path: one that this command wrote before, or one that is there. */
-  private withScript(path: string, world: World, then: (script: { readonly text: string; readonly isNew: boolean } | undefined, inside: World) => World): World {
-    if (hasPlaces(path)) return this.settled(path, world, (each, inside) => this.withScript(each, inside, then), (mark) => this.canLeadTo(mark, path, world, true));
+  /** A script by its path: one that this command wrote before, or one that is there. `args`: what it is started with, unless it is only read in. */
+  private withScript(
+    path: string,
+    world: World,
+    then: (script: { readonly text: string; readonly isNew: boolean } | undefined, inside: World) => World,
+    args?: readonly string[],
+  ): World {
+    if (hasPlaces(path)) return this.settled(path, world, (each, inside) => this.withScript(each, inside, then, args), (mark) => this.canLeadTo(mark, path, world, true));
     return this.ifThere(this.contentOf(path, world), world, (own, inside) => {
       if (own !== undefined) return then({ text: own, isNew: true }, inside);
       if (inside.isElsewhere || isUnknown(path)) return then(undefined, inside);
       const folder = this.known(this.get(inside, 'PWD') ?? UNKNOWN);
-      if (hasPlaces(folder) && !path.startsWith('/')) return this.settled(folder, inside, (each, there) => then(this.scriptIn(path, each), there), () => true);
-      return then(this.scriptIn(path, folder), inside);
+      const found = (cwd: string, there: World): World => then(args && this.isOnlyAProgram(path, args, cwd, there) ? undefined : this.scriptIn(path, cwd), there);
+      return hasPlaces(folder) && !path.startsWith('/') ? this.settled(folder, inside, found, () => true) : found(folder, inside);
     });
+  }
+
+  /**
+   * One of the computer's own programs isn't read when it is started by its name, and by its path neither, although it is a script, unless
+   * it is given something big, or something that is carried out. In which folder it is started makes no difference, as by its name.
+   */
+  private isOnlyAProgram(path: string, args: readonly string[], folder: string, world: World): boolean {
+    if (this.isOfAny(path) || this.isOfAny(folder) || !this.around.isOfTheSystem(posix.resolve(path.startsWith('/') ? '/' : folder, path))) return false;
+    if (world.input !== undefined && (this.isOfAny(world.input) || this.texts.canMatter(world.input))) return false;
+    return !world.variables.get(HANDS_ON) && this.isNothingBig(args);
   }
 
   private scriptIn(path: string, folder: string): { readonly text: string; readonly isNew: boolean } | undefined {
@@ -2864,7 +2940,7 @@ class Reader {
       return this.text(text, inside, isNew);
     }));
     if (isText) return start(first, this.isPut, world);
-    if (!isRead) return this.withScript(this.plain(first ?? ''), world, (script, own) => start(script?.text, script?.isNew ?? true, own));
+    if (!isRead) return this.withScript(this.plain(first ?? ''), world, (script, own) => start(script?.text, script?.isNew ?? true, own), others);
     return this.ifThere(world.input, world, (input, own) => {
       if (input !== undefined || own.inputPath === undefined) return start(input, true, own);
       return this.withScript(this.plain(this.known(own.inputPath)), own, (script, inside) => start(script?.text, true, inside));
@@ -3462,6 +3538,13 @@ class Reader {
 
   protected put(world: World, name: string, variable: Variable): void {
     world.put(name, variable);
+    if (!variable.isExported || name === HANDS_ON || ONLY_SAYS_WHERE.has(name) || world.variables.peek(HANDS_ON)) return;
+    if (!this.isNothingBig([...variable.items.values()])) this.put(world, HANDS_ON, { items: new Map([['0', '1']]), isExported: true });
+  }
+
+  /** Whether none of them names anything big, from whichever folder. */
+  private isNothingBig(texts: readonly string[]): boolean {
+    return !texts.some((text) => this.isOfAny(text)) && this.isHarmless([HANDS_ON, ...texts.map((text) => text.replace(NAMES_NO_FOLDER_RE, 'x'))], [UNKNOWN_FOLDER]);
   }
 
   /**
@@ -3790,7 +3873,9 @@ class Reader {
       words.add('$');
       return at + 1;
     }
-    this.parameter(name, world, isQuoted, words, put);
+    // A number is one word, whichever it is.
+    if (/^[?$]$/.test(name) && !/\d/.test(this.separators(world))) words.add(UNKNOWN);
+    else this.parameter(name, world, isQuoted, words, put);
     return at + 1 + name.length;
   }
 
@@ -4669,7 +4754,9 @@ class AllAtOnce extends Reader {
     // What it is given to read is carried out whatever else it is given.
     if (world.input !== undefined && this.carriesOutInput(words, world.input)) super.note([words[0] ?? '', ...IN_FRONT.has(programOf(words[0] ?? '')) ? ['-s'] : []], world);
     const [name = '', ...args] = words;
-    const own = !this.isTooWide(words) ? words : hasPlaces(name) ? this.inOne(words) : [name, ...this.inOne(args)];
+    // What is always there goes together with each of the others.
+    const always = DOES_IT_ITSELF[programOf(name)] ? args.filter((arg) => !hasPlaces(arg)) : [];
+    const own = !this.isTooWide(words) ? words : hasPlaces(name) ? this.inOne(words) : [name, ...always, ...this.inOne(always.length > 0 ? args.filter(hasPlaces) : args)];
     // One name with blanks in it doesn't name what stands behind these.
     const named = DOES_IT_ITSELF[programOf(own[0] ?? '')] ? own.map((word) => (isList(word) ? word : this.texts.over(word, 'one name', (text) => text.replace(/\s+/g, '_')))) : own;
     super.note(named, world.input === undefined ? world : Object.assign(world.copy(), { input: undefined }), redirect);
@@ -4720,12 +4807,13 @@ interface KnownForAny {
 export type ForAny = ReadonlyMap<string, KnownForAny | undefined>;
 
 /** The command without the arguments of its scripts that are nothing but names to them. Two that are the same then can share a `ForAny`. */
-export const withoutArguments = (command: string, home: string | undefined): string | undefined => withAnyArguments(withoutMarks(command), home)?.command;
+export const withoutArguments = (command: string, home: string | undefined, onlyNames: boolean): string | undefined =>
+  withAnyArguments(withoutMarks(command), home, onlyNames)?.command;
 
 /** Finds out what the scripts of a command do whatever arguments they get. That takes about as long as `writtenOut`. */
-export function forAnyArguments(command: string, around: Surroundings, all = false): ForAny {
+export function forAnyArguments(command: string, around: Surroundings, all = false, onlyNames = false): ForAny {
   const forAny = new Map<string, KnownForAny | undefined>();
-  const any = withAnyArguments(withoutMarks(command), around.variable('HOME'));
+  const any = withAnyArguments(withoutMarks(command), around.variable('HOME'), onlyNames);
   const parsed: Parsed = new Map();
   if (any) {
     for (const folder of new Set(around.startsIn)) {
@@ -4743,18 +4831,20 @@ export function forAnyArguments(command: string, around: Surroundings, all = fal
  * What a command comes to where that isn't seen in it as it is written. With `all`, what is seen in it as well. In `forAny` stands what is
  * known of its scripts for any arguments.
  */
-export function writtenOut(command: string, around: Surroundings, all = false, forAny?: ForAny): CarriedOut {
+export function writtenOut(command: string, around: Surroundings, all = false, forAny?: ForAny, onlyNames = false): CarriedOut {
   const found = new Map<string, Set<string>>();
   const unfollowed = new Map<string, Set<string>>();
   const addAll = (to: Map<string, Set<string>>, from: ReadonlyMap<string, ReadonlySet<string>>): void => {
     for (const [cwd, commands] of from) to.set(cwd, new Set([...to.get(cwd) ?? [], ...commands]));
   };
-  const any = forAny && withAnyArguments(withoutMarks(command), around.variable('HOME'));
+  /** What its scripts get when it begins in that folder. With `CDPATH` a `cd` leads elsewhere. */
+  const givenIn = (folder: string): readonly string[] | undefined =>
+    withAnyArguments(withoutMarks(command), around.variable('HOME'), onlyNames, isUnknown(folder) || around.variable('CDPATH') ? undefined : folder)?.given;
   const isScript = (path: string, folder: string): boolean =>
     (path.startsWith('/') || !isUnknown(folder)) && around.script(posix.resolve(path.startsWith('/') ? '/' : folder, path)) !== undefined;
   /** Whether what was found out for any arguments holds with these. */
-  const holds = (known: KnownForAny['inSteps'] | undefined): boolean => {
-    if (!known || known === 'depends on them' || !any || !holdsWith(known, any.given, isGoneThrough, isScript)) return false;
+  const holds = (known: KnownForAny['inSteps'] | undefined, given: readonly string[] | undefined): boolean => {
+    if (!known || known === 'depends on them' || !given || !holdsWith(known, given, isGoneThrough, isScript, isSameWithOption)) return false;
     addAll(found, known.found);
     addAll(unfollowed, known.unfollowed);
     return true;
@@ -4772,16 +4862,19 @@ export function writtenOut(command: string, around: Surroundings, all = false, f
       return !reader.isCut;
     };
     // Something is only known for any arguments where a script wasn't read to its end in steps.
-    const isKnown = holds(forAny?.get(folder)?.inSteps);
+    const knownForAny = forAny?.get(folder);
+    const given = knownForAny && givenIn(folder);
+    const isKnown = holds(knownForAny?.inSteps, given);
     const inSteps = new Reader(around, parsed, command.length);
     if (!isKnown && isReadBy(inSteps)) continue;
     // A script does what it does: no command is made of the words in it that isn't there.
     const byItself = { ...around, script: () => undefined };
     const hasScripts = isKnown || inSteps.hasScripts;
     if (hasScripts) {
-      if (!forAny?.has(folder)) openForAny.push(folder);
+      const isKnownAtOnce = holds(knownForAny?.atOnce, given);
+      if (!forAny?.has(folder) || (knownForAny && !isKnownAtOnce)) openForAny.push(folder);
       // Nobody can hand in a script in smaller parts, so one that is too much is judged by what was found in it until then.
-      areScriptsWhole = (holds(forAny?.get(folder)?.atOnce) || isReadBy(new AllAtOnce(around, parsed, command.length, false))) && areScriptsWhole;
+      areScriptsWhole = (isKnownAtOnce || isReadBy(new AllAtOnce(around, parsed, command.length, false))) && areScriptsWhole;
     }
     if (!hasScripts || !isReadBy(new Reader(byItself, parsed, command.length))) isWhole = isReadBy(new AllAtOnce(byItself, parsed, command.length, true)) && isWhole;
   }

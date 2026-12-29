@@ -37,7 +37,7 @@ import {
   SORT_SHORT_VALUE_CHARS,
 } from './option-flag-specs.ts';
 import type { ShellNode, ShellRedirect } from './parser.ts';
-import { lookAtDisk } from './on-disk.ts';
+import { isThere, lookAtDisk } from './on-disk.ts';
 import { remembered } from './remembered.ts';
 import { withTemporaryFolders } from './temporary-folder.ts';
 import {
@@ -167,6 +167,29 @@ const canBeGoneInto = lookAtDisk('can be gone into', (folder) => {
 export const isFolder: (path: string) => boolean = lookAtDisk('is a folder', (path) => {
   try { return statSync(path).isDirectory(); } catch { return false; }
 });
+
+/**
+ * Whether that is one of the programs that the computer came with, or that its packages brought: one that only its administrator can
+ * change. What is in `/usr/local` is put there by hand.
+ */
+export const isOfTheSystem: (path: string) => boolean = lookAtDisk('is of the system', (path) => {
+  // What is taken for a path here can be any text.
+  const real = isThere(path) ? realPathOf(path) : '';
+  if (!/^\/usr\/(?!local\/)/.test(real)) return false;
+  for (let at = real; ; at = dirname(at)) {
+    if (canBeChanged(at)) return false;
+    if (at === '/') return true;
+  }
+});
+
+function canBeChanged(path: string): boolean {
+  try {
+    accessSync(path, constants.W_OK);
+    return true;
+  } catch (err) {
+    return !(err instanceof Error && 'code' in err && (err.code === 'EACCES' || err.code === 'EROFS'));
+  }
+}
 
 type ShellPathClassification =
   | { readonly kind: 'home'; readonly resolved: string }

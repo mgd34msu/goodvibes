@@ -33,6 +33,12 @@ describe('mod-templates scopes, shadowing, YAML frontmatter, recursive compositi
     expect(fallback).toBe('Hi {{toString}} {{1}} anon fallback ');
   });
 
+  test('fills in names in any script', () => {
+    const raw = '{{ Größe }}, {{first name}}, ${größe:-M}, {{ margin: 0 }}';
+    expect(extractTemplateVariables(raw)).toEqual(['Größe', 'first name', 'größe']);
+    expect(renderTemplateBody(raw, { ['Größe'.normalize('NFD')]: 'L', 'first name': 'Ann' })).toBe('L, Ann, M, {{ margin: 0 }}');
+  });
+
   test('supports project vs global scopes with shadowing, recursive {{template:name}}, conflict errors, and RPCs', async () => {
     const db = new Database(':memory:');
     try {

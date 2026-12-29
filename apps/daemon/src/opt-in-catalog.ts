@@ -817,6 +817,7 @@ export function createDefaultOptInCatalog(deps: {
         getTimeZone: deps.getTimeZone,
         isNonOwnerSession: deps.isNonOwnerSession,
         isServiceStarting: deps.isServiceStarting,
+        isEnding: deps.isEnding,
         isOn: areSchedulesAndWatchersOn,
         ...(deps.subscribeSetting ? { onSwitch: (listener) => deps.subscribeSetting!(SCHEDULES_AND_WATCHERS.key, listener) } : {}),
       });

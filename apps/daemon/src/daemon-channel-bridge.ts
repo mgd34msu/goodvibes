@@ -798,6 +798,7 @@ export function createDaemonChannelBridge(deps: {
   ): Promise<boolean> => {
     const run = await getClusterBridges()?.startOnLeader({ project, title: `Schedule: ${sched.name}`, prompt: sched.prompt, signal: runCtx?.signal });
     if (!run) return false;
+    runCtx?.hasBegun();
     markTriggerOrigin(run.sessionId);
     runCtx?.addNote(`On ${run.label}`);
     const onAbort = (): void => {
@@ -866,6 +867,7 @@ export function createDaemonChannelBridge(deps: {
     }
     if (live.daemonStopped || sink.isClosed() || runCtx?.signal.aborted || daemonShutdownAbort.signal.aborted) return;
     const session = engine.createSession({ projectId: project.id, title: `Schedule: ${sched.name}` });
+    runCtx?.hasBegun();
     tellWarnings(session.id);
     markTriggerOrigin(session.id);
     const schedReason = `Schedule: ${sched.name}`;

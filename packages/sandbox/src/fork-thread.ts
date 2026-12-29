@@ -61,6 +61,11 @@ class ForkThread {
     else if (this.programs.has(id)) this.send({ kind: 'follow', id, pid, own });
   }
 
+  noteLook(pid: number): void {
+    const own = this.programs.size > 0 ? numbersOnMac(pid)?.own : undefined;
+    if (own !== undefined) this.send({ kind: 'look', pid, own });
+  }
+
   isFollowed(id: string): boolean {
     return this.programs.has(id);
   }
@@ -101,6 +106,9 @@ export function prepareToFollow(id: string): void {
 
 /** For when it has been started. */
 export const followProgram = (id: string, pid: number): void => thread?.follow(id, pid);
+
+/** For when GoodVibes itself has started this one to look at something with it, such as `ps`. It starts nothing. */
+export const noteLook = (pid: number): void => thread?.noteLook(pid);
 
 /** Whether everything that this program starts is seen. */
 export const isFollowed = (id: string): boolean => thread?.isFollowed(id) ?? false;

@@ -28,6 +28,7 @@ import {
   stripDynamicLinkerEnv,
 } from './env.ts';
 import { endCommand, endLeftGroup } from './ending-commands.ts';
+import { noteLook } from './fork-thread.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
 import type { ForGit } from './git-box.ts';
 import { listenForPushes } from './git-pushes.ts';
@@ -164,6 +165,8 @@ export interface ContainedRunOptions {
   readonly homeFolder?: string | undefined;
   /** For a command that starts no other program by its name. */
   readonly noOtherPrograms?: boolean | undefined;
+  /** For what GoodVibes itself looks at processes with. */
+  readonly isLook?: boolean | undefined;
   /** A folder of GoodVibes' own in place of the home folder and `XDG_CONFIG_HOME`: a program finds its settings there. */
   readonly settingsFolder?: string | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
@@ -544,6 +547,7 @@ export async function runContained(
       ?? startWithOutputs((out, err) => startIn(cwd, () => (options.typedByUser ? start(out, err) : startExpendable(() => start(out, err)))));
     // From here on it runs beside what is done here.
     const hasRunOut = watchMemory();
+    if (options.isLook) noteLook(proc.pid);
     if (early) countCommand();
     const told = Promise.withResolvers<number>();
     // When nothing of the command runs any more. The process of the sandbox ends when the kernel has taken down its mounts as well.

@@ -3,9 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { homedir, userInfo } from 'node:os';
 import { z } from 'zod';
 import {
-  chatsOf, defineModule, type GoodVibesModule, isTimeZone, MOD_OWNER_PROFILE_DDL, type ModuleContext, textPiece, unrefTimer, userTimeZone,
+  chatsOf, defineModule, type GoodVibesModule, isTimeZone, MOD_OWNER_PROFILE_DDL, type ModuleContext, textPiece, userTimeZone,
 } from '@goodvibes/contracts';
-import type { JudgmentPort } from '@goodvibes/judgment';
+import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { redactExportText } from '@goodvibes/redaction';
 import { postalAddressBattery, profilePersonLineBattery } from './batteries.ts';
 
@@ -110,7 +110,6 @@ const INTL_STREET_PREFIX_RE = /\b(?:rue|avenue|boulevard|calle|carrer|via|viale|
 const INTL_STREET_SUFFIX_RE = /\b[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ'-]{2,40}(?:stra(?:ß|ss)e|gasse|platz|weg|allee|straat|laan|gatan|gränd|veien|gate|dori|chome)\s+\d{1,5}[A-Za-z]?\b/i;
 const UK_POSTCODE_RE = /\b(?:[A-PR-UWYZ][A-HK-Y]?\d[A-Z\d]?)\s+\d[ABD-HJLNP-UW-Z]{2}\b/;
 const CA_POSTCODE_RE = /\b[ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTV-Z]\s+\d[ABCEGHJ-NPRSTV-Z]\d\b/;
-const NOTE_CLASSIFICATION_TIMEOUT_MS = 10_000;
 
 function isPostalAddressText(text: string): boolean {
   return (
@@ -897,47 +896,20 @@ export class OwnerProfileStore {
     let isProfileFact = text.trim().length >= 8;
     const port = this.options?.judgmentPort?.();
     if (port) {
-      const controller = new AbortController();
-      const timer = setTimeout(
-        () => controller.abort(new DOMException('Owner profile note classification timed out', 'TimeoutError')),
-        NOTE_CLASSIFICATION_TIMEOUT_MS,
-      );
-      unrefTimer(timer);
-      const onCallerAbort = (): void => controller.abort(options?.signal?.reason);
-      if (options?.signal) {
-        if (options.signal.aborted) controller.abort(options.signal.reason);
-        else options.signal.addEventListener('abort', onCallerAbort, { once: true });
+      const [fact, address] = await Promise.all([
+        withCallLimit(port, CALL_LIMIT_MS, options?.signal, (signal) =>
+          profilePersonLineBattery.run(port, { line: text }, { site: 'mod-owner-profile.person-line', signal })).catch(() => undefined),
+        withCallLimit(port, CALL_LIMIT_MS, options?.signal, (signal) =>
+          postalAddressBattery.run(port, { text }, { site: 'mod-owner-profile.postal-address', signal })).catch(() => undefined),
+      ]);
+      if (fact?.readings.is_profile_fact.outcome === 'act') {
+        isProfileFact = fact.readings.is_profile_fact.verdict === 'yes';
       }
-      try {
-        try {
-          const p = await profilePersonLineBattery.run(
-            port,
-            { line: text },
-            { site: 'mod-owner-profile.person-line', signal: controller.signal },
-          );
-          if (p.readings.is_profile_fact.outcome === 'act') {
-            isProfileFact = p.readings.is_profile_fact.verdict === 'yes';
-          }
-        } catch { /* fallback to heuristic */ }
-        try {
-          const a = await postalAddressBattery.run(
-            port,
-            { text },
-            { site: 'mod-owner-profile.postal-address', signal: controller.signal },
-          );
-          if (a.readings.is_postal_address.outcome === 'act') {
-            isPostalAddress = isPostalAddress || a.readings.is_postal_address.verdict === 'yes';
-          } else {
-            // Battery abstained/escalated: fail closed so non-US postal addresses cannot leak as `open`.
-            postalAddressUncertain = true;
-          }
-        } catch {
-          // Battery failed/timed out: fail closed so non-US postal addresses cannot leak as `open`.
-          postalAddressUncertain = true;
-        }
-      } finally {
-        clearTimeout(timer);
-        options?.signal?.removeEventListener('abort', onCallerAbort);
+      if (address?.readings.is_postal_address.outcome === 'act') {
+        isPostalAddress ||= address.readings.is_postal_address.verdict === 'yes';
+      } else {
+        // Without a sure answer it counts as one, so that no address is told.
+        postalAddressUncertain = true;
       }
     }
     return {

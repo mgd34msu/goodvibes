@@ -172,10 +172,39 @@ sub name_nameless {
     $target = entry_at($above, $to_name, open_in($view, $above) // return, 1);
   }
   return unless defined $target;
-  # 18: one that the command has not from "make_nameless".
-  if (syscall($n{linkat}, -100, $open, -100, $target, 0x400) != 0) { return $! == 18 ? undef : $! + 0 }
+  if (syscall($n{linkat}, -100, $open, -100, $target, 0x400) != 0) {
+    # 18: one that the command has not from "make_nameless".
+    return $! + 0 if $! != 18;
+    $path = ($s[3] ? find_name(@s) : undef) // return;
+    my $done = put_link(0, \$path, $to_folder, $to_at);
+    return $done if defined $done;
+    # What stays in its folder is left to the kernel, which only does it for a name.
+    my ($here, $its, $there, $to_name) = (path_at(0, \$path), path_at($to_folder, $to_at));
+    my ($in, $to_in) = map { open_in($view, $_) // return } $here, $there // return;
+    return syscall($n{linkat}, $in, $its, $to_in, $to_name, 0) == 0 ? 0 : $! + 0;
+  }
   if ($f) { delete $f->{carried}{$name}; renew($f, $name, $is_over_own) }
   return 0;
+}
+# For an open file whose own name is gone, as after it was moved: another one that it has in the folders of the command.
+sub find_name {
+  my ($disk, $number) = @_;
+  my @all = values %apart_from;
+  my @in = map { [@$_{'real', 'seen'}] } grep { my $f = $_; !grep { index($f->{seen}, "$_->{seen}/") == 0 } @all } @all;
+  my $left = 100_000;
+  while (my $next = shift @in) {
+    my ($real, $seen) = @$next;
+    opendir my $names, $real or next;
+    while (defined(my $name = readdir $names)) {
+      next if $name =~ /\A\.\.?\z/;
+      return unless $left--;
+      my @s = lstat "$real/$name" or next;
+      next if $s[0] != $disk;
+      if (-d _) { push @in, ["$real/$name", "$seen/$name"] }
+      elsif ($s[1] == $number) { return "$seen/$name" }
+    }
+  }
+  return;
 }
 `;
 
@@ -306,7 +335,7 @@ const nameNameless = (folder, at, toFolder, toAt, flags) => {
   const s = stat(open);
   if (!hasOwn || found?.[0].isGit || !s) return;
   // By its name it is found like any other. One that was made without a name isn't known by those it has got since.
-  const path = s.links ? pathThrough(open) : undefined;
+  let path = s.links ? pathThrough(open) : undefined;
   if (path !== undefined) return putLink(0n, path, toFolder, toAt);
   // A folder that the command has just made is found by its name in the real one.
   for (let i = 0; i < 64 && readChanges(); i += 1);
@@ -315,9 +344,35 @@ const nameNameless = (folder, at, toFolder, toAt, flags) => {
   const target = found ? entryIn(found, 1) : entryAt(to, 1);
   if (!target) return;
   const isOverOwn = found && mark(found[0].at + "/" + found[1]) === false;
-  // 18: one that the command has not from makeNameless.
-  if (!does("linkat", -100, open, -100, target, 0x400)) return error === 18 ? undefined : error;
+  if (!does("linkat", -100, open, -100, target, 0x400)) {
+    // 18: one that the command has not from makeNameless.
+    if (error !== 18) return error;
+    path = s.links ? findName(s) : undefined;
+    if (path === undefined) return;
+    const done = putLink(0n, path, toFolder, toAt);
+    if (done !== undefined) return done;
+    // What stays in its folder is left to the kernel, which only does it for a name.
+    const [from, there] = [pathAt(0n, path), pathAt(toFolder, toAt)];
+    const [inside, toInside] = [from, there].map((place) => (place ? openIn(view, place.above) : -1));
+    if (inside < 0 || toInside < 0) return;
+    return does("linkat", inside, from.name, toInside, there.name, 0) ? 0 : error;
+  }
   if (found) { found[0].carried.delete(found[1]); renew(found[0], found[1], isOverOwn); }
   return 0;
+};
+// For an open file whose own name is gone, as after it was moved: another one that it has in the folders of the command.
+const findName = ({ disk, number }) => {
+  const all = [...apartFrom.values()];
+  const within = all.filter((f) => !all.some(({ seen }) => f.seen.startsWith(seen + "/"))).map((f) => [f.real, f.seen]);
+  let left = 100_000;
+  for (const [real, seen] of within) {
+    for (const name of namesIn(real)) {
+      if (!left--) return;
+      const s = lstat(real + "/" + name);
+      if (s?.disk !== disk) continue;
+      if (s.isFolder) within.push([real + "/" + name, seen + "/" + name]);
+      else if (s.number === number) return seen + "/" + name;
+    }
+  }
 };
 `;

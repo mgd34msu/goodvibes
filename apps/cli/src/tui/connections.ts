@@ -66,7 +66,8 @@ class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, Connec
     if (this.isOver()) return;
     this.endTest();
     const { from } = this.screen;
-    from.statusNotice = notice;
+    // What the list has to say of what was loaded meanwhile stays.
+    from.statusNotice = notice ?? from.statusNotice;
     this.tui.activeWorkspaceModal = from;
     this.renderNow();
   }
@@ -340,6 +341,7 @@ export function connectionOnScreen(screen: ConnectionScreen): PagesOnScreen {
 
 export function openConnection(tui: TuiSessionState, actions: Actions, from: ProvidersScreen, wanted: Connection | 'new'): void {
   const isNew = wanted === 'new';
+  if (!from.refreshing) from.statusNotice = undefined;
   const screen: ConnectionScreen = {
     kind: 'connection',
     from,

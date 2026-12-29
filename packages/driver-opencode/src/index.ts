@@ -728,6 +728,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       server,
       sessionId: () => remoteSessionId,
       isShown: (id) => userMessageIds.has(id),
+      hasShown: () => userMessageIds.size > 0,
       isAtWork: (signal) => isReplyAtWork(signal),
       stopReply: () => { void stopReply(); },
       notePart,

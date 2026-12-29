@@ -22,8 +22,6 @@ type Fields = Readonly<Record<string, unknown>>;
 
 /** How long OpenCode may take to begin the answer to a message of its own. */
 const BEGIN_WAIT_MS = 10_000;
-/** So far back a message that GoodVibes knows is looked for, in messages of the user's side. */
-const MOST_MISSED = 20;
 
 const record = (value: unknown): Fields =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Fields) : {};
@@ -86,6 +84,8 @@ export class OpenCodeOwnReplies {
     readonly sessionId: () => string;
     /** Whether a message of the user's side is one a turn has shown already. */
     readonly isShown: (messageId: string) => boolean;
+    /** Whether there is such a message at all. */
+    readonly hasShown: () => boolean;
     /** Whether OpenCode works on a reply in this conversation; undefined when it does not say. */
     readonly isAtWork: (signal: AbortSignal) => Promise<boolean | undefined>;
     /** Ends what OpenCode does now. */
@@ -259,16 +259,11 @@ export class OpenCodeOwnReplies {
     const { server, sessionId } = this.input;
     const isOfUser = ({ info }: OpenCodeMessage): boolean => info['role'] === 'user';
     const isKnown = ({ info }: OpenCodeMessage): boolean => this.isKnown(String(info['id']));
-    let unknown = 0;
-    const isLastKnown = (message: OpenCodeMessage): boolean => {
-      if (!isOfUser(message)) return false;
-      if (isKnown(message)) return true;
-      unknown += 1;
-      return unknown === MOST_MISSED;
-    };
-    let read = await readMessagesFrom(server, sessionId(), isLastKnown, signal);
+    let read = this.written.size > 0 || this.input.hasShown()
+      ? await readMessagesFrom(server, sessionId(), (message) => isOfUser(message) && isKnown(message), signal)
+      : [];
     // Without a known one nobody can tell what is new, apart from the last.
-    if (!read[0] || !isKnown(read[0])) read = await readMessagesFrom(server, sessionId(), isOfUser, signal);
+    if (!read[0]) read = await readMessagesFrom(server, sessionId(), isOfUser, signal);
     const from = read.findIndex((message) => isOfUser(message) && !isKnown(message));
     return from < 0 ? [] : read.slice(from);
   }

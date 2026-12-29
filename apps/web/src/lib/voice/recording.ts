@@ -227,8 +227,7 @@ export class SentRecording {
         }
         const part = this.parts[index];
         const sound = new Blob(part?.pieces);
-        // The first piece begins the recording, so no other may be there before it
-        if (part && sound.size > offset && !way.isPieceMissing && way.pieces < (this.isAnythingSent ? MOST_ON_THE_WAY : 1)) {
+        if (part && sound.size > offset && !way.isPieceMissing && way.pieces < MOST_ON_THE_WAY) {
           const end = Math.min(sound.size, offset + PIECE_BYTES);
           this.sendPiece(way, end, {
             recordingId: this.id,
@@ -254,12 +253,15 @@ export class SentRecording {
 
   private sendPiece(way: Way, end: number, piece: RecordingPiece): void {
     way.pieces += 1;
+    // The first piece begins the recording. One that comes before it is refused, and goes again.
+    const isAhead = !this.isAnythingSent && piece.offset > 0;
     void callUntilAnswered<{ readonly received: number }>(this.client, 'voice.recordings.add', piece).then(({ received }) => {
       this.isAnythingSent = true;
       way.received = Math.max(way.received, received);
       if (received < end) way.isPieceMissing = true;
     }, (why: unknown) => {
-      way.failure ??= { why };
+      if (isAhead) way.isPieceMissing = true;
+      else way.failure ??= { why };
     }).finally(() => {
       way.pieces -= 1;
       this.wake();

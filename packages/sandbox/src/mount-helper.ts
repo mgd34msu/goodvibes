@@ -782,7 +782,9 @@ sub is_for_kernel {
   my @at = @{$paths_of{$number} // return 0};
   return 0 if $number == $n{unlinkat} && $given[2] & 0x200 || !grep { (text_at($given[$_]) // '') =~ m{/\z} } @at;
   return 1 unless grep { defined $_ && $number == $_ } @n{'rename', 'renameat', 'renameat2'};
-  return !is_folder_at($at[0] ? $given[0] : 0xffffff9c, $given[$at[0]]);
+  # Of two that change places, each has to be a folder only when its own path says so.
+  @at = defined $n{renameat2} && $number == $n{renameat2} && $given[4] & 2 ? grep { (text_at($given[$_]) // '') =~ m{/\z} } @at : $at[0];
+  return !!grep { !is_folder_at($_ ? $given[$_ - 1] : 0xffffff9c, $given[$_]) } @at;
 }
 
 sub act {
@@ -2624,8 +2626,12 @@ const pathsOf = new Map([["unlink mknod", 0], ["unlinkat mknodat symlink", 1], [
 // and what is wrong with every other one says the kernel.
 const isForKernel = (number, given) => {
   const at = pathsOf.get(number);
-  if (!at || (number === n.unlinkat && given[2] & 0x200n) || !at.some((i) => textAt(given[i])?.endsWith("/"))) return false;
-  return ![n.rename, n.renameat, n.renameat2].includes(number) || !isFolderAt(at[0] ? given[0] : 0xffffff9cn, given[at[0]]);
+  const isWithSlash = (i) => Boolean(textAt(given[i])?.endsWith("/"));
+  if (!at || (number === n.unlinkat && given[2] & 0x200n) || !at.some(isWithSlash)) return false;
+  if (![n.rename, n.renameat, n.renameat2].includes(number)) return true;
+  // Of two that change places, each has to be a folder only when its own path says so.
+  const folders = number === n.renameat2 && given[4] & 2n ? at.filter(isWithSlash) : at.slice(0, 1);
+  return folders.some((i) => !isFolderAt(i ? given[i - 1] : 0xffffff9cn, given[i]));
 };
 
 /** The error for the command, 0 for none, undefined to let the call go on. With a value: an object. true: answered already. */

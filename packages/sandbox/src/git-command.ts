@@ -555,11 +555,27 @@ esac`;
 /** What one of these has set for a branch is saved before the next Git goes on. So GoodVibes has to know that it has ended, unless it only reads. */
 const MAY_SET = `    case $gv_name in
       branch)
-        case " $* " in
-          *' -u'* | *' --set-upstream'*) gv_waits=1 ;;
-          *' branch ' | *' -'[alrv]* | *' --all '* | *' --contains '* | *' --format'* | *' --list '* | *' --merged '* | *' --points-at '* | *' --remotes '* | *' --show-current '* | *' --sort'*) ;;
-          *) gv_waits=1 ;;
-        esac
+        # Without an option that lists branches, it makes the one that is named, also with -v.
+        gv_own=$(($# - gv_left))
+        gv_of=
+        gv_lists=
+        gv_names=
+        for gv_arg do
+          gv_own=$((gv_own - 1))
+          case $gv_own:$gv_of$gv_arg in
+            -*:'- '*) gv_of= ;;
+            -*:--sort | -*:--format) gv_lists=1 gv_of='- ' ;;
+            -*:--all | -*:--remotes | -*:--list | -*:--show-current | -*:--sort=* | -*:--format=*) gv_lists=1 ;;
+            -*:--contains* | -*:--no-contains* | -*:--merged* | -*:--no-merged* | -*:--points-at*) gv_lists=1 ;;
+            -*:--verbose | -*:--quiet | -*:--color* | -*:--no-color | -*:--column* | -*:--no-column | -*:--abbrev* | -*:--no-abbrev | -*:--ignore-case) ;;
+            # Letters can be joined, as in -vu.
+            -*:--* | -*:-*[uUmMcCdDtf]*) gv_waits=1 ;;
+            -*:-*[alr]*) gv_lists=1 ;;
+            -*:-*) ;;
+            -*) gv_names=1 ;;
+          esac
+        done
+        [ -z "$gv_names" ] || [ -n "$gv_lists" ] || gv_waits=1
         ;;
       config)
         case " $* " in

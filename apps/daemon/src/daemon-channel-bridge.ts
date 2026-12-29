@@ -357,6 +357,7 @@ export function createDaemonChannelBridge(deps: {
   const handleCiFailure: DaemonChannelBridge['handleCiFailure'] = (target, checks = []) => {
     if (sink.isClosed()) return;
     const capturedCiWatch = live.ciWatchService;
+    capturedCiWatch?.takeInHand(target);
     if (live.daemonStopped) {
       capturedCiWatch?.putRepairOff(target.id);
       return;
@@ -378,6 +379,7 @@ export function createDaemonChannelBridge(deps: {
         about: `ci:${target.id}`,
         requiredAnyScopes: ['admin', 'session:read'],
       });
+      capturedCiWatch?.noteHeard(target.id);
     };
     /** Ends the repair that has begun, so that the next failure can have one. */
     let endRepair: (() => void) | undefined;
@@ -400,17 +402,19 @@ export function createDaemonChannelBridge(deps: {
       const mayRepair = Boolean(ciWatch && failingChecks && !target.failureWaits && !target.isFromBackup && !ciWatch.whyNoRepair(target.id, target.policyRevision));
       if (!mayRepair) ciWatch?.holdFailure(target.id);
       const failure = ciWatch?.failureOf(target, checks);
-      const isTold = mayRepair && failure !== undefined && ciWatch?.knownFailures.find(failure.runs).isTold === true;
+      const isTold = target.wasHeard || (mayRepair && failure !== undefined && ciWatch?.knownFailures.find(failure.runs).isTold === true);
       if (ciWatch && failure && machines) {
         const lookUp = async (): Promise<CiFailure> => ciWatch.failureOf(target, (await ciWatch.check(target.id)).checks);
         const isMine = await machines.takeCiFailure(failure, mayRepair, lookUp);
         if (live.daemonStopped || sink.isClosed()) return;
         if (!isMine) {
+          ciWatch.noteHeard(target.id);
           if (mayRepair) ciWatch.countRepairElsewhere(target.id);
           return;
         }
       }
-      if (!isTold) push(target.isFromBackup ? `It may be repaired where your backup comes from, so no repair begins here. ${summary}` : summary);
+      if (isTold) capturedCiWatch?.noteHeard(target.id);
+      else push(target.isFromBackup ? `It may be repaired where your backup comes from, so no repair begins here. ${summary}` : summary);
       if (!mayRepair || !project || !ciWatch || !failure || live.ciWatchService !== ciWatch) return;
       // Fail closed: never launch an un-fenced/unbudgeted autonomous CI repair turn without an allowed continuation.
       const contRes = ciWatch.beginContinuation({

@@ -1640,8 +1640,8 @@ export function buildScreenFrame(
     if (room > 1) saidRows.push(...firstLines(said, saidWidth, room));
   }
 
-  // An open window or search takes every key, so none stops anything until it is closed.
-  const isStopFree = !state.modal && !state.search?.active;
+  // An open window, the search and the hidden field for a secret take every key, so none stops anything until they are closed.
+  const isStopFree = !state.modal && !state.search?.active && !state.secretPrompt?.inField;
   const pushRunningRow = (glyph: string, phrase: string, elapsed: string, keyShown: RunningKey | undefined): void => {
     const keyHint = keyShown && isStopFree
       ? `${renderKeycapPill(keyShown.key, tokens, colorOn)} ${fg(tokens.textFaint)}${keyShown.does}${rst}`

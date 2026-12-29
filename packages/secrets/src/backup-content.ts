@@ -163,7 +163,7 @@ type SameFile = Readonly<z.infer<typeof SameFileSchema>>;
  * it, and these versions don't look at it.
  */
 export const ManifestSchema = z.object({
-  /** How much is in the archive at most. */
+  /** How much is in the archive at most, unless files grew while it was made. */
   bytes: z.number().int().nonnegative().optional(),
   links: z.array(LinkSchema).default([]),
   sameFiles: z.array(SameFileSchema).default([]),

@@ -13,6 +13,7 @@ import {
   BundlePinRefusal,
   checkMinRuntimeVersion,
   DEFAULT_PLUGIN_RUNTIME_VERSION,
+  deletionsEnded,
   fetchAndVerifyBundle,
   fetchCatalog,
   installVerifiedBundle,
@@ -98,6 +99,7 @@ async function uninstallWithoutService(dataDir: string, id: string, trustStore: 
       }
     }
     if (gone) await removePluginFolders(dataDir, gone.kind, gone.id);
+    await deletionsEnded();
     return true;
   } finally {
     homeLock.release();
@@ -956,6 +958,7 @@ export async function handlePluginSubcommand(input: {
         return emitNotDone('Nothing was installed', err, isPin ? 'pin_refusal' : 'install_failed', isPin ? 2 : 1);
       } finally {
         arrived?.close();
+        await deletionsEnded();
       }
     }
 

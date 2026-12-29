@@ -1,4 +1,5 @@
 /** A schedule as pages of the terminal app, opened from the list of schedules: its switch, what it does and its history, or the form for a new one. */
+import type { ClientRuntimeState } from '@goodvibes/client-runtime';
 import {
   CRON_HELP,
   DATE_LANGUAGE,
@@ -14,7 +15,6 @@ import {
   scheduleRunText,
   SCHEDULES_AND_WATCHERS,
   WEEKDAYS,
-  type FleetNodeRecord,
   type ListedScheduleRun,
   type ScheduleDraft,
   type ScheduleList,
@@ -385,15 +385,15 @@ export function openSchedule(tui: TuiSessionState, { renderNow }: Actions, list:
   else screen.show();
 }
 
-const runsIn = (fleet: readonly FleetNodeRecord[]): string =>
-  fleet.filter(({ id }) => id.startsWith(SCHEDULE_NODE_PREFIX)).map(({ id, updatedAt }) => `${id} ${updatedAt}`).join();
+const newsOf = ({ fleet, listChanges }: Pick<ClientRuntimeState, 'fleet' | 'listChanges'>): string =>
+  `${listChanges?.schedules} ${fleet.filter(({ id }) => id.startsWith(SCHEDULE_NODE_PREFIX)).map(({ id, updatedAt }) => `${id} ${updatedAt}`).join()}`;
 
-/** Shows it when a schedule ran while they are open. Without `before` something may have run while there was no connection. */
-export function refreshSchedules(tui: TuiSessionState, { renderNow }: Actions, before?: readonly FleetNodeRecord[]): void {
+/** Shows it when a schedule ran, changed or came while they are open. Without `before` that may have been while there was no connection. */
+export function refreshSchedules(tui: TuiSessionState, { renderNow }: Actions, before?: ClientRuntimeState): void {
   const open = tui.activeWorkspaceModal;
   const list = open?.kind === 'inspector' ? open : open instanceof ScheduleScreen ? open.list : undefined;
   if (list?.resourceKind !== 'schedules') return;
-  if (before && runsIn(before) === runsIn(tui.client.getState().fleet)) return;
+  if (before && newsOf(before) === newsOf(tui.client.getState())) return;
   if (open instanceof ScheduleScreen) {
     open.refresh();
     return;

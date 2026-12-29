@@ -21,7 +21,7 @@ export function useProjectRemotes(client: GoodVibesClient | null, isConnected: b
   const load = (why: WhyRead = { isByPerson: true }): void => {
     if (isProject) void read<ProjectRemotes>('remotes', 'git.remotes', { cwd }, (remotes) => setKnown({ client, cwd, remotes }), why);
   };
-  useReadingByItself(client, isConnected, changes, load, `${cwd} ${useReturns()}`);
+  useReadingByItself(client, isConnected, changes, load, cwd, useReturns());
   const isKnown = known !== undefined && known.client === client && known.cwd === cwd;
   return {
     remotes: isKnown ? known.remotes : !isProject || reading?.problem !== undefined ? NONE : undefined,

@@ -93,7 +93,8 @@ function cookiesFor(file: string, url: URL): string | undefined {
     if (name === undefined || line.startsWith('# ') || (isSecure === 'TRUE' && url.protocol !== 'https:') || (Number(until) > 0 && Number(until) < now)) return [];
     const host = domain.replace(/^\./, '').toLowerCase();
     const isHere = url.hostname === host || (domain.startsWith('.') && url.hostname.endsWith(`.${host}`));
-    return isHere && url.pathname.startsWith(path) ? [`${name}=${value.trimEnd()}`] : [];
+    // One for `/git` isn't one for `/gitea`.
+    return isHere && `${url.pathname}/`.startsWith(`${path.replace(/\/$/, '')}/`) ? [`${name}=${value.trimEnd()}`] : [];
   });
   return found.length > 0 ? found.join('; ') : undefined;
 }

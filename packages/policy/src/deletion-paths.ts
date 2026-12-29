@@ -138,10 +138,11 @@ export function findDeletions(req: DeletionRequest): Deletions {
     }
     if (prog.args[at] === 'worktree' && prog.args[at + 1] === 'remove') {
       const worktrees = operandsOf(prog, at + 2);
-      named(worktrees, prog, cwd, machine);
-      // Git also takes the end of its path for a worktree that is somewhere else.
-      const elsewhere = machine ? undefined : worktrees.find(({ value }) => !/^[/~]/.test(value) && !existsSync(resolve(cwd, value)));
-      if (elsewhere) refused ??= isInUnknownFolder(elsewhere.value);
+      // Git itself removes nothing but a worktree, so this isn't sent back. Where a path isn't certain, none is shown: for a
+      // worktree that is somewhere else Git also takes the end of its path.
+      const isCertain = (worktree: Operand): boolean => unnamed(worktree) === undefined && (/^(?:\/|~(?:\/|$))/.test(worktree.value)
+        || (!prog.cwdOpaque && (machine !== undefined || existsSync(resolve(cwd, worktree.value)))));
+      if (worktrees.every(isCertain)) named(worktrees, prog, cwd, machine);
       return;
     }
     const isClean = prog.args[at] === 'clean';

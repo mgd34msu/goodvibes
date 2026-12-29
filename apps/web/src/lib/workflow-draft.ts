@@ -70,7 +70,6 @@ export interface WorkflowDraft {
 }
 
 const listText = (items: readonly string[] = []): string => items.join(', ');
-const listOf = (text: string): readonly string[] => text.split(',').map((item) => item.trim()).filter((item) => item !== '');
 const inputText = (input: SavedStep['toolInput']): string => (input ? JSON.stringify(input) : '');
 
 /** One more step, called by the first number that is free. */
@@ -202,7 +201,26 @@ const toolInputOf = ({ id, toolInputJson, saved }: DraftStep): SavedStep['toolIn
   return input as Record<string, unknown>;
 };
 
-const itemsOf = (text: string, saved: readonly string[] | undefined): readonly string[] => (saved && text === listText(saved) ? saved : listOf(text));
+/** A comma ends an item, but not inside one that was saved with it, such as "yes, now". */
+function itemsOf(text: string, saved: readonly string[] = []): readonly string[] {
+  if (text === listText(saved)) return saved;
+  const parts = text.split(',');
+  const withComma = saved.filter((item) => item.includes(',')).sort((a, b) => b.length - a.length);
+  const items: string[] = [];
+  for (let at = 0, next = 0; at < parts.length; at = next) {
+    next = at + 1;
+    let item = parts[at]!.trim();
+    for (const whole of withComma) {
+      const end = at + whole.split(',').length;
+      if (parts.slice(at, end).join(',').trim() !== whole) continue;
+      item = whole;
+      next = end;
+      break;
+    }
+    if (item) items.push(item);
+  }
+  return items;
+}
 
 function placementOf(step: DraftStep): SavedStep['placement'] {
   const { nodeId, needsText, affinity, mayRunHere } = step;

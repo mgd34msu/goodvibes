@@ -223,6 +223,8 @@ export class PowerManager {
   private readonly configUnsubscribes: Array<() => void> = [];
   private unregisterExitHooks: (() => void) | null = null;
   private transition: Promise<void> = Promise.resolve();
+  /** Called whenever what `status` says may be different now. */
+  onChanged: (() => void) | undefined;
 
   constructor(options: PowerManagerOptions = {}) {
     this.options = options;
@@ -1305,6 +1307,7 @@ export class PowerManager {
   }
 
   private emitState(): void {
+    this.onChanged?.();
     try {
       this.options.onStateChanged?.(this.status());
     } catch {

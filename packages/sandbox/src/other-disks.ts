@@ -1,4 +1,4 @@
-import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync, type Stats } from 'node:fs';
 import { rm, rmdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { startForAfterEnd } from './backends.ts';
@@ -15,9 +15,12 @@ import { keepsAll } from './sync-tree.ts';
 const mountedAt = (): ReadonlySet<string> => new Set(readFileSync('/proc/self/mountinfo', 'utf8').split('\n').map((line) =>
   (line.split(' ', 5)[4] ?? '').replace(/\\([0-7]{3})/g, (_, code: string) => String.fromCharCode(Number.parseInt(code, 8)))));
 
+const isOwn = (st: Stats, notForOthers: number): boolean =>
+  st.isDirectory() && st.uid === process.getuid?.() && (st.mode & 0o300) === 0o300 && (st.mode & notForOthers) === 0;
+
 const isOwnFolder = (path: string, notForOthers: number): boolean => {
   const st = lstatSync(path, { throwIfNoEntry: false });
-  return st?.isDirectory() === true && st.uid === process.getuid?.() && (st.mode & 0o300) === 0o300 && (st.mode & notForOthers) === 0;
+  return st !== undefined && isOwn(st, notForOthers);
 };
 
 /** Whether nobody but the person can change what is in it. */
@@ -97,7 +100,13 @@ const [ALONE, WITHOUT_WAITING] = [2, 4];
 
 /** Whether nobody has it locked. The disk can be shared with a container, where processes have other numbers. */
 function isLeft(path: string, lock: Lock): boolean {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY);
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY);
+  } catch {
+    // Another command has just cleared it away.
+    return false;
+  }
   try {
     return lock(fd, ALONE | WITHOUT_WAITING);
   } finally {
@@ -119,45 +128,58 @@ const seenTo = new Set<string>();
 const own = `${process.pid}-${Date.now()}`;
 let made = 0;
 
-/**
- * Makes an empty store in such a place, where a helper for Landlock makes them too. Null if it can't be there. `end` takes it
- * away, and the place with the last one.
- */
-export function makeStore(place: string, lock: Lock): { readonly at: string; readonly end: () => void } | null {
+interface OwnStore {
+  readonly at: string;
+  /** Takes it away, and the place with the last one. */
+  readonly end: () => void;
+}
+
+/** Null if it can't be there. Throws also if the last command there takes the place away meanwhile. */
+function tryToMake(place: string, lock: Lock): OwnStore | null {
   try {
     mkdirSync(place, { mode: 0o700 });
   } catch {
     // It is there, or it can't be made.
   }
   // On some disks, everything can be read by others.
-  if (!isOwnFolder(place, 0o022)) {
+  if (!isOwn(lstatSync(place), 0o022)) {
     void rmdir(place).catch(() => {});
     return null;
   }
+  for (const name of readdirSync(place)) {
+    const pid = /^(\d+)-\d+$/.exec(name)?.[1];
+    if (pid && !isRunning(Number(pid)) && isLeft(join(place, name), lock)) void rm(join(place, name), { recursive: true, force: true }).catch(() => {});
+  }
+  const at = join(place, `${own}${made += 1}`);
+  mkdirSync(at, { mode: 0o700 });
+  const fd = openSync(at, constants.O_RDONLY | constants.O_DIRECTORY);
+  lock(fd, ALONE);
   try {
-    for (const name of readdirSync(place)) {
-      const pid = /^(\d+)-\d+$/.exec(name)?.[1];
-      if (pid && !isRunning(Number(pid)) && isLeft(join(place, name), lock)) void rm(join(place, name), { recursive: true, force: true }).catch(() => {});
-    }
-    const at = join(place, `${own}${made += 1}`);
-    // The last command there may just be taking the place away.
-    mkdirSync(at, { recursive: true, mode: 0o700 });
-    const fd = openSync(at, constants.O_RDONLY | constants.O_DIRECTORY);
-    lock(fd, ALONE);
     // The disk can be the one of a project.
     writeFileSync(join(at, '.gitignore'), '*\n');
-    if (!seenTo.has(place)) {
-      seenTo.add(place);
-      startForAfterEnd(['sh', '-c', 'cat > /dev/null; rm -rf "$1/$2"*; rmdir "$1"', 'sh', place, own]);
-    }
-    return {
-      at,
-      end: () => {
-        closeSync(fd);
-        void rm(at, { recursive: true, force: true }).then(() => rmdir(place)).catch(() => {});
-      },
-    };
   } catch {
-    return null;
+    // The disk may be full. The command sees that itself.
+  }
+  if (!seenTo.has(place)) {
+    seenTo.add(place);
+    startForAfterEnd(['sh', '-c', 'cat > /dev/null; rm -rf "$1/$2"*; rmdir "$1"', 'sh', place, own]);
+  }
+  return {
+    at,
+    end: () => {
+      closeSync(fd);
+      void rm(at, { recursive: true, force: true }).then(() => rmdir(place)).catch(() => {});
+    },
+  };
+}
+
+/** Makes an empty store in such a place, where a helper for Landlock makes them too. Null if it can't be there. */
+export function makeStore(place: string, lock: Lock): OwnStore | null {
+  for (let left = 3; ; left -= 1) {
+    try {
+      return tryToMake(place, lock);
+    } catch {
+      if (left === 0) return null;
+    }
   }
 }

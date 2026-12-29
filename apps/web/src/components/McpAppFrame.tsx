@@ -141,6 +141,7 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
   const [forAgent, setForAgent] = useState('');
   const [source, setSource] = useState('');
   const [isReadingSource, setReadingSource] = useState(false);
+  const [sourceProblem, setSourceProblem] = useState<string>();
   const lastWish = useRef(0);
 
   const at = { serverName: server, ...(sessionId ? { sessionId } : {}) };
@@ -366,10 +367,11 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
       return;
     }
     setReadingSource(true);
+    setSourceProblem(undefined);
     try {
       setSource(htmlOf(await callWithStepUp('mcp.apps.readResource', { ...at, uri })) ?? '');
     } catch (error) {
-      if (!isStepUpCancelledError(error)) setProblem(errMsg(error));
+      if (!isStepUpCancelledError(error)) setSourceProblem(errMsg(error));
     } finally {
       setReadingSource(false);
     }
@@ -477,6 +479,7 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
           )}
         </div>
       )}
+      {sourceProblem && <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>{whyNotDone('The source could not be loaded', sourceProblem)}</div>}
       {source && <TextInBlocks text={source} maxHeight={240} />}
     </div>
   );

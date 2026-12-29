@@ -13,6 +13,7 @@ import type { ServiceStart } from './service-start.ts';
 import { adoptUmaskOfShell } from './shell-umask.ts';
 import { relaunchUntilItRuns } from './start-watched.ts';
 import { isDaemonSupervised, resolveGoodVibesV4Home, START_AGAIN } from './supervised.ts';
+import { NotStartedError } from './why-not-started.ts';
 
 export interface ResolveDaemonWebDistDirOptions {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
@@ -144,7 +145,7 @@ export async function runDaemonCli(start: ServiceStart | undefined): Promise<voi
       endProgram(START_AGAIN);
     }
     // What a person has to know, without where in the program it has happened.
-    if (err instanceof HomeLockBusyError || err instanceof HomeLockUnavailableError) {
+    if (err instanceof HomeLockBusyError || err instanceof HomeLockUnavailableError || err instanceof NotStartedError) {
       console.error(`[goodvibes-daemon] ${err.message}`);
       endProgram(1);
     }

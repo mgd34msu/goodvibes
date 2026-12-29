@@ -223,26 +223,18 @@ class RemoteScreen extends PagesScreen<Page> {
     if (best !== undefined && this.address === before) this.keepingRows(() => { this.address = best; });
   }
 
-  private change(doing: string, act: () => Promise<string>): void {
+  /** `pages`: those that are over once it is done. */
+  private change(doing: string, act: () => Promise<string>, pages = 0): void {
+    const back = this.backFromHere(pages);
     this.work(doing, async () => {
       try {
-        return await withModule(this.tui, REMOTE_ACCESS_MODULE, act);
+        const said = await withModule(this.tui, REMOTE_ACCESS_MODULE, act);
+        back();
+        return said;
       } finally {
         this.loadAll();
       }
     });
-  }
-
-  private toStart(): void {
-    const pages = this.screen.path.length - 1;
-    if (!this.isOver() && pages > 0) this.back(pages);
-  }
-
-  /** Back to the list that was changed. */
-  private toList(at: 'addresses' | 'passkeys' | 'keys'): void {
-    const { path } = this.screen;
-    const pages = path.length - 1 - path.findIndex(({ page }) => page.at === at);
-    if (!this.isOver() && pages > 0 && pages < path.length) this.back(pages);
   }
 
   private isEnded(key: AccessKey): boolean {
@@ -260,33 +252,21 @@ class RemoteScreen extends PagesScreen<Page> {
         about: aboutRemovingDevice(page.device.name),
         label: 'Remove it',
         back: () => this.back(),
-        act: () => this.change('Removing it', async () => {
-          const said = await removeDevice(this.call, page.device);
-          this.toStart();
-          return said;
-        }),
+        act: () => this.change('Removing it', () => removeDevice(this.call, page.device), 2),
       });
       case 'takeBack': return askFirst({
         title: `Stop lending "${page.lent.name}"?`,
         about: aboutTakingBack(page.lent.name),
         label: 'Stop it',
         back: () => this.back(),
-        act: () => this.change('Stopping it', async () => {
-          const said = await takeBackDevice(this.call, page.lent);
-          this.toStart();
-          return said;
-        }),
+        act: () => this.change('Stopping it', () => takeBackDevice(this.call, page.lent), 1),
       });
       case 'endCode': return askFirst({
         title: 'End this code?',
         about: aboutEndingCode(this.nameOf(page.code)),
         label: 'End it',
         back: () => this.back(),
-        act: () => this.change('Ending it', async () => {
-          const said = await endRelayCode(this.call, page.code.id);
-          this.toStart();
-          return said;
-        }),
+        act: () => this.change('Ending it', () => endRelayCode(this.call, page.code.id), 1),
       });
       case 'addresses': return this.addressesView();
       case 'removeAddress': return this.removeAddressView(page.address);
@@ -296,11 +276,7 @@ class RemoteScreen extends PagesScreen<Page> {
         about: aboutRemovingPasskey(page.passkey),
         label: 'Remove it',
         back: () => this.back(),
-        act: () => this.change('Removing it', async () => {
-          const { said } = await removePasskey(this.call, page.passkey);
-          this.toList('passkeys');
-          return said;
-        }),
+        act: () => this.change('Removing it', async () => (await removePasskey(this.call, page.passkey)).said, 1),
       });
       case 'keys': return this.keysView();
       case 'key': return this.keyView(page.key);
@@ -309,23 +285,22 @@ class RemoteScreen extends PagesScreen<Page> {
         about: aboutEndingAccessKey(page.key, true),
         label: 'Make it',
         back: () => this.back(),
-        act: () => this.change('Making it', async () => {
-          const { made, said } = await replaceAccessKey(this.call, page.key);
-          this.toList('keys');
-          this.showKey(made, page.key);
-          return said;
-        }),
+        act: () => {
+          const back = this.backFromHere(2);
+          this.change('Making it', async () => {
+            const { made, said } = await replaceAccessKey(this.call, page.key);
+            back();
+            this.showKey(made, page.key);
+            return said;
+          });
+        },
       });
       case 'endKey': return this.isEnded(page.key) ? ended(page.key.surface) : askFirst({
         title: `End the key for ${page.key.surface}?`,
         about: aboutEndingAccessKey(page.key, false),
         label: 'End it',
         back: () => this.back(),
-        act: () => this.change('Ending it', async () => {
-          const { said } = await endAccessKey(this.call, page.key);
-          this.toList('keys');
-          return said;
-        }),
+        act: () => this.change('Ending it', async () => (await endAccessKey(this.call, page.key)).said, 2),
       });
     }
   }
@@ -377,11 +352,7 @@ class RemoteScreen extends PagesScreen<Page> {
       about: aboutRemovingAddress(address),
       label: 'Remove it',
       back: () => this.back(),
-      act: () => this.change('Removing it', async () => {
-        const said = await removeOwnAddress(this.call, address);
-        this.toList('addresses');
-        return said;
-      }),
+      act: () => this.change('Removing it', () => removeOwnAddress(this.call, address), 1),
     });
   }
 

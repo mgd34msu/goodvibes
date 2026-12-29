@@ -2002,7 +2002,7 @@ export class SessionEngine {
           return { allowed: false, scope: 'once', reason: unavailableAfterHook };
         }
         if (input.signal?.aborted) {
-          return { allowed: false, scope: 'once', reason: 'Approval request cancelled during pre-tool hook' };
+          return { allowed: false, scope: 'once', reason: 'It was stopped while its hooks ran.' };
         }
         if (hookRes.updatedInput) {
           effectiveRawInput = { ...(effectiveRawInput ?? {}), ...hookRes.updatedInput };
@@ -2068,7 +2068,7 @@ export class SessionEngine {
           };
         }
       } catch (err) {
-        return { allowed: false, scope: 'once', reason: `Pre-tool hook failed: ${err instanceof Error ? err.message : String(err)}` };
+        return { allowed: false, scope: 'once', reason: `The hooks before this call failed: ${err instanceof Error ? err.message : String(err)}` };
       }
     }
     const overrides = this.getSessionOverrides(input.sessionId);
@@ -2972,7 +2972,7 @@ export class SessionEngine {
             if (controller.signal.aborted) {
               this.settleTurnCancelled(sessionId, turnId, assistantMessageId, '');
             } else {
-              this.settleTurnFailed(sessionId, turnId, assistantMessageId, `Pre-turn hook error: ${err instanceof Error ? err.message : String(err)}`);
+              this.settleTurnFailed(sessionId, turnId, assistantMessageId, `The hooks before this reply failed: ${err instanceof Error ? err.message : String(err)}`);
             }
           }
           this.sink.markOutboxDone(row.id);

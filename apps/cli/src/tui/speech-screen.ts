@@ -198,11 +198,12 @@ class SpeechScreen extends PagesScreen<Page> {
       this.say(failedNotice('Fill it in first.'));
       return;
     }
+    const back = this.backFromHere();
     this.work('Saving', async () => {
       const said = await saveSpeechService(this.call, id, typed);
       if (this.typed === typed) this.typed = {};
       await this.load();
-      if (!this.isOver() && this.page.at === 'service' && !this.isFilledIn(this.page) && !this.screen.editor) this.back();
+      if (!this.isFilledIn(this.page) && !this.screen.editor) back();
       return said;
     });
   }

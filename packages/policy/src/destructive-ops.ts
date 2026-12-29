@@ -640,8 +640,8 @@ function commandsIn(text: string): string[] {
     // Within a word they are part of a name. What stands before the sign is looked at after it, as few places have one.
     .replace(/\{(?<![^\s;&|"']\{)(?=\s)|\}(?<![^\s;&|]\})(?![^\s;&|"'])/g, ' ; ')
     .replace(/__GV_PARAM_(\d+)__/g, (_, idx: string) => savedParams[Number.parseInt(idx, 10)] ?? '')
-    // `\;` ends the command of `find -exec`.
-    .split(/\\?(?:&&|\|\||[;|\r\n])/);
+    // `\;` ends the command of `find -exec`. In `2>&1` and `&>log` the sign belongs to where the output goes.
+    .split(/\\?(?:&&|\|\||[;|\r\n]|(?<![<>\\])&(?!>))/);
 }
 
 export function hasCatastrophicRm(command: string, defaultCwd = process.cwd()): boolean {

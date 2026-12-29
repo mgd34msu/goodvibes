@@ -2,10 +2,11 @@
 import { dlopen, FFIType } from 'bun:ffi';
 import { BEGUN, ForkWatch, SENT, type Beginning } from './mac-forks.ts';
 
-/** After `begin`, each does what `ForkWatch` does under its name. */
+/** After `begin`, each does what `ForkWatch` does under its name; `look` is its `noteLook`. */
 export type ForkMessage =
   | { readonly kind: 'begin'; readonly beginning: Beginning }
   | { readonly kind: 'follow'; readonly id: string; readonly pid: number; readonly own: bigint }
+  | { readonly kind: 'look'; readonly pid: number; readonly own: bigint }
   | { readonly kind: 'forget'; readonly id: string }
   | { readonly kind: 'running'; readonly ending: readonly string[] }
   | { readonly kind: 'end' };
@@ -47,6 +48,7 @@ function heed(message: ForkMessage): void {
       }
       break;
     case 'follow': watch?.follow(message.id, message); break;
+    case 'look': watch?.noteLook(message); break;
     case 'forget': watch?.forget(message.id); break;
     case 'running': self.postMessage(watch?.running(message.ending) ?? []); break;
     case 'end':

@@ -6,6 +6,7 @@ import {
   invitedLines, loadCalendarEvents, notInFileText, notReadText, OWN_ADDRESS, repeatProblem,
   type CalendarEvent, type Calendars, type CalendarStretch, type EventAnswer, type EventDraft, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
+import { monthFormat } from '@goodvibes/contracts/month-names';
 import type { Asker } from '../lib/asking-in-turn.ts';
 import { calendarFiles, saveCalendarFile, useCalendarFile } from '../lib/calendar-file.ts';
 import { firstWeekday } from '../lib/first-weekday.ts';
@@ -28,10 +29,7 @@ const WEEKDAYS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
 const NOTHING_SEEN: CalendarStretch = { events: [], isPartial: false, notRead: [] };
 
 const isInvitation = ({ attendees = [] }: CalendarEvent): boolean => attendees.length > 0;
-/** The months here are the Gregorian ones. Persian writes its dates in a calendar whose months begin on other days. */
-const monthName = (date: Date): string => date.toLocaleString(undefined, {
-  month: 'long', year: 'numeric', ...(new Intl.DateTimeFormat().resolvedOptions().calendar === 'persian' ? { calendar: 'gregory' } : {}),
-});
+const MONTH = monthFormat({ month: 'long', year: 'numeric' });
 /** None of this is shown while the calendar is off, so once it is here again, that it was off is out of date. */
 const whileOn = (reading: Reading | undefined): Reading | undefined => (reading?.isOff ? undefined : reading);
 
@@ -158,7 +156,7 @@ export function CalendarEvents({
   const { events, isPartial, notRead } = seen[asked] ?? NOTHING_SEEN;
   const areAllHere = isRead(reading) && (!isPartial || isRead(restReading)) && notRead.length === 0;
   const rows = events.slice(0, drawn);
-  const stretch = view === 'month' ? monthName(first) : `${monthName(first)} to ${monthName(new Date(after.getTime() - 1))}`;
+  const stretch = view === 'month' ? MONTH.format(first) : `${MONTH.format(first)} to ${MONTH.format(after.getTime() - 1)}`;
 
   const invitation = events.find(isInvitation);
   /** For every invitation there is one, or for none. */

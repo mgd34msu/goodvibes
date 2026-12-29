@@ -142,7 +142,8 @@ class DecisionCheckScreen extends PagesScreen<Page> {
   private limitRow(which: 'most' | 'hours', label: string, help?: string): Row {
     const { volume } = this.checks;
     const before = volume ? limitAsTyped(volume, {})[which] : '';
-    const typed = (text: string) => volume && limitAsTyped(volume, { [which]: text });
+    // The other limit may be changed while this one is typed in
+    const typed = (text: string) => this.checks.volume && limitAsTyped(this.checks.volume, { [which]: text });
     return {
       id: which,
       label,

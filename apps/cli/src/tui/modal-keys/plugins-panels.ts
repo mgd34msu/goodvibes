@@ -29,6 +29,7 @@ import {
   getPanelKey,
   TRUST_TIERS,
   type PluginBundleSummaryEntry,
+  type PluginManagerListItem,
   type PluginModalEntry,
   type PluginPanelModalEntry,
   type PluginStatusRow,
@@ -332,6 +333,12 @@ export async function openPanelsWorkspaceModal(
   }
 }
 
+/** A plugin and a bundle may have the same id. */
+const nameOfItem = (item: PluginManagerListItem): string => {
+  const { id, kind = 'plugin' } = item.entryKind === 'plugin' ? item.plugin : item.bundle;
+  return `${item.entryKind} ${kind} ${id}`;
+};
+
 function showPluginRows(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -339,10 +346,13 @@ function showPluginRows(
   plugins: readonly PluginModalEntry[],
   bundles: readonly PluginBundleSummaryEntry[],
 ): void {
+  const selected = filterPluginManagerItems(wm.plugins, wm.bundles, wm.query)[wm.selectedIndex];
   wm.plugins = [...plugins];
   wm.bundles = [...bundles];
   const items = filterPluginManagerItems(wm.plugins, wm.bundles, wm.query);
-  wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, items.length - 1));
+  // Another one that comes or goes above the selected row moves it.
+  const at = selected ? items.findIndex((item) => nameOfItem(item) === nameOfItem(selected)) : -1;
+  wm.selectedIndex = at >= 0 ? at : Math.max(0, Math.min(wm.selectedIndex, items.length - 1));
   followSelectedLog(tui, actions, wm);
   actions.renderNow();
 }
@@ -663,7 +673,7 @@ function changeText(actions: Pick<TuiSessionActions, 'renderNow'>, wm: PanelsMod
 export const typeInPanel = (actions: Pick<TuiSessionActions, 'renderNow'>, wm: PanelsModal, text: string): boolean =>
   changeText(actions, wm, typedInLine(wm, text));
 
-/** The pages whose plugin is still doing what was pressed last. */
+/** What was pressed on the pages of plugins and isn't done yet. */
 const running = new WeakMap<TuiSessionState, Set<string>>();
 
 function invokePanelActionAndRefresh(
@@ -675,15 +685,15 @@ function invokePanelActionAndRefresh(
   payload?: unknown,
 ): void {
   const hostGen = tui.hostGen;
-  const page = `${hostGen}:${panelKey}`;
-  const pages = running.get(tui) ?? new Set();
-  running.set(tui, pages);
-  if (pages.has(page)) {
-    wm.statusNotice = 'The plugin still works on what you pressed before.';
+  const pressed = `${hostGen}:${panelKey}:${actionId}`;
+  const pressedBefore = running.get(tui) ?? new Set();
+  running.set(tui, pressedBefore);
+  if (pressedBefore.has(pressed)) {
+    wm.statusNotice = 'The plugin still works on this.';
     actions.renderNow();
     return;
   }
-  pages.add(page);
+  pressedBefore.add(pressed);
   wm.statusNotice = 'Waiting for the plugin…';
   actions.renderNow();
   void tui.client
@@ -707,7 +717,7 @@ function invokePanelActionAndRefresh(
       wm.statusNotice = sanitizeDisplayText(failure(err, 'It did not work'));
       actions.renderNow();
     })
-    .finally(() => pages.delete(page));
+    .finally(() => pressedBefore.delete(pressed));
 }
 
 export function handlePanelsModalKey(

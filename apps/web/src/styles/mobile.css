@@ -297,6 +297,9 @@
   .gv-dest-root { padding: 16px 14px calc(20px + env(safe-area-inset-bottom, 0px)); }
 }
 
+/* With several questions above it the message box doesn't fit in a low window, and its buttons are reached by scrolling */
+@media (max-height: 600px) { .gv-main { overflow-y: auto; } }
+
 /* A phone that lies on its side has less room above and below */
 @media (max-height: 420px) {
   .gv-chat-scroll { padding-block: 8px; }

@@ -119,32 +119,33 @@ class MeasurementScreen extends PagesScreen<Page> {
     return [
       { id: 'on', label: WORDS.switch, right: isOn ? 'on' : 'off', decides: true, run: () => this.turnSending(status) },
       this.field({ id: 'address', label: 'Address', value: endpoint, help: `For example ${WORDS.example}` }, (address) => {
-        if (address || !isOn) this.save(status, { address });
+        if (address || !isOn) this.save({ address });
         else this.say(failedNotice('Stop sending first, then remove the address.'));
       }),
       this.field({ id: 'key', label: 'Key', value: '', whenEmpty: hasKey ? 'stored' : 'none', help: WORDS.aboutKey, isSecret: true }, (key) => {
-        if (key) this.save(status, { key: typedSecret(key) });
+        if (key) this.save({ key: typedSecret(key) });
       }),
-      ...(hasKey ? [{ id: 'noKey', label: 'Remove the key', isDanger: true, decides: true, run: () => this.save(status, { key: null }) }] : []),
-      this.field({ id: 'name', label: WORDS.name, value: serviceName }, (name) => { if (name) this.save(status, { name }); }),
+      ...(hasKey ? [{ id: 'noKey', label: 'Remove the key', isDanger: true, decides: true, run: () => this.save({ key: null }) }] : []),
+      this.field({ id: 'name', label: WORDS.name, value: serviceName }, (name) => { if (name) this.save({ name }); }),
       ...(isOn ? [{ id: 'now', label: 'Send now', decides: true, run: () => this.sendNow() }] : []),
     ];
   }
 
-  private save(status: SendingStatus, typed: TypedSending, isOn = status.enabled, said = 'Saved'): void {
+  private save(typed: TypedSending, isOn?: boolean, said = 'Saved'): void {
     this.work('Saving', async () => {
-      this.put(await saveSending(this.call, status, typed, isOn));
+      this.put(await saveSending(this.call, typed, isOn));
       return said;
     });
   }
 
   private turnSending(status: SendingStatus): void {
     if (status.enabled) {
-      this.save(status, {}, false, WORDS.isNotSent);
+      this.save({}, false, WORDS.isNotSent);
       return;
     }
     if (status.endpoint) {
-      this.save(status, {}, true, WORDS.isOn);
+      // Switched on for the address that is shown
+      this.save({ address: status.endpoint }, true, WORDS.isOn);
       return;
     }
     this.edit({
@@ -154,7 +155,7 @@ class MeasurementScreen extends PagesScreen<Page> {
       save: (_, text) => {
         if (!text.trim()) return;
         this.screen.editor = undefined;
-        this.save(status, { address: text }, true, WORDS.isOn);
+        this.save({ address: text }, true, WORDS.isOn);
       },
     });
   }

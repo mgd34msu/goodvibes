@@ -37,7 +37,7 @@ import {
 import { hasArrivedInDiscord, hasArrivedInSlack, hasArrivedOnNtfy, SLACK_MESSAGE, type Asked } from './arrived.ts';
 import { channelInWords, channelNamed, type NamedChannel } from './named-channel.ts';
 import { AGAIN_AFTER_MS, deliver, pause, type Delivery, type DeliveryOptions, type Route, type Sent } from './outgoing.ts';
-import { asSentence, errorText, LISTEN_SENTENCES, lookedUp, mayPass, movedText, noAnswerOf, noneSaved, refusalOf, refusalSaid, serviceName, TokenRefusedError } from './refusals.ts';
+import { asSentence, errorText, isOwnWord, LISTEN_SENTENCES, lookedUp, mayPass, movedText, noAnswerOf, noneSaved, refusalOf, refusalSaid, serviceName, TokenRefusedError } from './refusals.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { sizeInSlack, SlackNames, toSlack } from './slack-text.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
@@ -412,6 +412,8 @@ function extractTargetSecrets(target: string): string[] {
           : 0;
       for (let i = Math.max(0, startIdx); i < segments.length; i += 1) {
         const seg = segments[i]!;
+        // Hidden as well, `webhook` in an address would leave a hole in "The webhook refused it".
+        if (isOwnWord(seg)) continue;
         if (seg.length >= 4) secrets.push(seg);
         try {
           const decoded = decodeURIComponent(seg);

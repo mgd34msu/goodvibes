@@ -454,7 +454,7 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
         name: 'db',
         does: 'Check or repair the database, or go back to before the last update',
         usage: [
-          'goodvibes db check                          Say whether this version can read the data, or a newer one has used it',
+          'goodvibes db check                          Say whether the data is damaged, or a newer version has used it',
           'goodvibes db restore                        Put the data back as it was before the last update, with what was done',
           '                                            since, to install the version before again. This works as long as the',
           '                                            new version has not yet run without a failure',

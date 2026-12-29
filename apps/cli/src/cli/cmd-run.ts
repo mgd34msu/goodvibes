@@ -231,8 +231,8 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     if (resumedCode !== null) return { kind: 'exit', exitCode: resumedCode };
   }
 
-  // In `--ssh` mode, bind the session's project to an empty non-Git directory inside the
-  // ephemeral standalone home so turn auto-checkpointing and `/undo`/`/retry` NEVER create,
+  // In `--ssh` mode, bind the session's project to an empty non-Git directory beside the
+  // session's own data so turn auto-checkpointing and `/undo`/`/retry` NEVER create,
   // prune, or restore Git checkpoints against the operator's local working tree.
   let project: StartedIn;
   if (parsed.sshTarget) {

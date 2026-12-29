@@ -129,7 +129,7 @@ function ConnectionForm(props: {
       const found = await checkConnection(call, question, turn.signal);
       if (turn.signal.aborted) return;
       setCheck(found);
-      setDraft((now) => ({ ...now, address: found.address, format: found.format }));
+      if (!found.isUnanswered) setDraft((now) => ({ ...now, address: found.address, format: found.format }));
     } catch (err) {
       if (!turn.signal.aborted) say(err);
     } finally {

@@ -6,20 +6,12 @@ import {
   lastTryLine, MEASURED_TIMES, MEASUREMENT_WORDS as WORDS, measurementsFileName, saveSending, sendingAsTyped, sendNow, sentLine, type SendingStatus,
 } from '@goodvibes/client-runtime/measurements';
 import { usePlaceState } from '../lib/page-place.ts';
+import { savedAs } from '../lib/save-file.ts';
 import { quietly } from '../lib/step-up-rpc.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field, KeyField, WARNING } from './FormField.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
-
-function saveAsFile(name: string, content: unknown): void {
-  const url = URL.createObjectURL(new Blob([JSON.stringify(content, null, 2)], { type: 'application/json' }));
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = name;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 export function MeasurementsSent({ client, call, isConnected, status, onStatus, onNotify }: {
   readonly client: GoodVibesClient | null;
@@ -41,9 +33,10 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
   const typed = { address, name, key };
   const { endpoint, newKey, isChanged } = sendingAsTyped(status, typed);
 
-  const save = (isOn: boolean, said: string): void => {
+  const save = (said: string, isOn?: boolean): void => {
     void act(async () => {
-      onStatus(await saveSending(call, status, typed, isOn));
+      // Switched on for the address that is shown
+      onStatus(await saveSending(call, isOn ? { ...typed, address: endpoint } : typed, isOn));
       setAddress((now) => (now === address ? undefined : now));
       setName((now) => (now === name ? undefined : now));
       setKey((now) => (now === key ? undefined : now));
@@ -59,7 +52,7 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
           label={WORDS.switch}
           isOn={status.enabled}
           disabled={isOff || (!status.enabled && !endpoint)}
-          onChange={(isOn) => save(isOn, isOn ? WORDS.isOn : WORDS.isNotSent)}
+          onChange={(isOn) => save(isOn ? WORDS.isOn : WORDS.isNotSent, isOn)}
         />
       </div>
       <span className="gv-muted" style={{ fontSize: 12 }}>{WORDS.about}</span>
@@ -92,7 +85,7 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
           type="button"
           className="gv-btn gv-btn-accent"
           disabled={isOff || !isChanged || (!endpoint && (status.enabled || Boolean(newKey)))}
-          onClick={() => save(status.enabled, 'Saved.')}
+          onClick={() => save('Saved.')}
         >
           Save
         </button>
@@ -119,8 +112,9 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
           className="gv-btn"
           disabled={isOff}
           onClick={() => void act(async () => {
-            saveAsFile(measurementsFileName(hours), await quietly(client!)('observe.exportOtlp', { windowHours: hours }));
-            return 'Saved as a file.';
+            const content = await quietly(client!)('observe.exportOtlp', { windowHours: hours });
+            const file = new Blob([JSON.stringify(content, null, 2)], { type: 'application/json' });
+            return await savedAs(measurementsFileName(hours), file) ?? 'Saved as a file.';
           })}
         >
           <Download size={12} /> Save as a file

@@ -8,6 +8,7 @@ import {
   type GiftDraft, type GoodVibesClient, type Occasion, type OccasionDraft, type OccasionGift, type OccasionKind, type OccasionPlan,
   type OccasionReminders, type Occasions, type PlanDraft,
 } from '@goodvibes/client-runtime';
+import { monthFormat } from '@goodvibes/contracts/month-names';
 import { usePlaceState } from '../lib/page-place.ts';
 import { isUpToDate, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
@@ -23,7 +24,8 @@ const SMALL = { fontSize: 12 } as const;
 const PLAIN = { color: 'var(--text)' } as const;
 const KINDS = Object.entries(OCCASION_KINDS) as ReadonlyArray<[OccasionKind, string]>;
 const REMINDERS = Object.entries(OCCASION_REMINDERS) as ReadonlyArray<[OccasionReminders, string]>;
-const MONTHS = Array.from({ length: 12 }, (_, month) => new Date(2024, month, 1).toLocaleDateString(undefined, { month: 'long' }));
+const MONTH = monthFormat({ month: 'long' });
+const MONTHS = Array.from({ length: 12 }, (_, month) => MONTH.format(new Date(2024, month, 1)));
 
 /** What is typed for a new date and a new plan. */
 export interface TypedDates {

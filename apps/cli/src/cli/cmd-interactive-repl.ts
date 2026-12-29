@@ -442,6 +442,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     writeInline(`\n${lines.join('\n')}\n`);
     if (!isPromptNext) repaintPromptFn?.();
   };
+  /** To be called before what is typed for a card that was not answered here is taken for something else. */
+  let onCardOver: ((card: ApprovalRecord) => void) | null = null;
   const approvalShownAtById = new Map<string, number>();
   const questionProgress: QuestionProgress = new Map();
   /** The cards whose answer is on its way, and those the service has it for. */
@@ -718,9 +720,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (typedSecret?.askedBy === id) {
         typedSecret.isOver = true;
         writeInline('\nThis question is over. Press Enter to go back.\n');
-      } else if (scope !== undefined && writeNextCard()) {
+      } else {
+        const isShownStill = id === lastCardId && !answeredHere.has(id) && !answersOnTheWay.has(id);
+        if (isShownStill) onCardOver?.(env.event.approval);
         // An answer has a scope. Without one the reply ends, and all its cards with it.
-        repaintPromptFn?.();
+        if (scope === undefined) return;
+        if (isShownStill) writeInline('\nThis question is over.\n');
+        if (writeNextCard() || isShownStill) repaintPromptFn?.();
       }
     } else if (env.event.type === 'queue.enqueued') {
       writeInline(renderQueuedTray(activeClient.getState().queuedBySession[state.activeSessionId] ?? [], theme));
@@ -882,6 +888,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const isEmpty = rl.line === '' && longLines?.isEmpty !== false;
       isAnswerLeft = isTyped && (inlineAccessible && !longLines || (asked?.id === promptId && !asked.wasWriting && !isEmpty));
     };
+    onCardOver = (card) => {
+      const begun = (longLines?.begun ?? rl.line).trim();
+      if (!isTyped || begun === '') return;
+      isAnswerLeft ||= card.questions?.length ? asked?.id === `${card.id}:${nextQuestionIndex(card)}` && !asked.wasWriting : /^[yawAn]$/.test(begun);
+    };
     const questionNow = (): string | null => {
       noteAsked();
       return asked?.id ?? null;
@@ -892,6 +903,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (rlClosed || modalActive || ((runningCommand || shellCommand) && !lineAsked)) return;
       if (inlineAccessible) {
         writeInline('gv> ');
+        longLines?.showAgain();
       } else {
         rl.prompt(true);
       }
@@ -914,14 +926,27 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeEcho(isHidden ? `${prompt}${text.slice(prompt.length).replace(/[^\r\n]/g, '•')}` : text);
       };
       if (isTyped && !inlineAccessible) {
+        const goOn = (): void => {
+          if (rlClosed) return;
+          process.stdin.setRawMode(true);
+          rl.resume();
+          rl.prompt(true);
+        };
         pastes = new PastesInLine(rl, process.stdin, typedAhead.length, (text) => { process.stdout.write(text); }, persistedHistory);
         onPrinted = () => {
           if (isShellPromptShown) process.stdout.write(`${rl.prevRows ? `\x1b[${rl.prevRows}A` : ''}\r\x1b[J`);
           isShellPromptShown = false;
           rl.prevRows = 0;
         };
-        // Readline stops reading when the program goes on after Ctrl+Z.
-        rl.on('SIGCONT', () => rl.resume());
+        // On Ctrl+Z readline stops only this program. A script that started it goes on waiting then, and nobody has the terminal.
+        rl.on('SIGTSTP', () => {
+          rl.pause();
+          process.stdin.setRawMode(false);
+          process.once('SIGCONT', goOn);
+          process.kill(0, 'SIGTSTP');
+          // Without a shell above it nothing stops.
+          goOn();
+        });
       }
     }
     longLines?.on('typed', () => {
@@ -1533,16 +1558,17 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeInline('\n');
         return invokePicker({
           title: `Run This on the Other Computer? ${summary}`,
+          // What is typed is looked for in the ids too, so that `y` and `n` find their answer first.
           items: [
-            { id: 'deny', label: "Don't run it", category: 'No' },
-            { id: 'allow', label: 'Run it this once', category: 'Yes' },
+            { id: 'no', label: "Don't run it", category: 'No' },
+            { id: 'yes', label: 'Run it this once', category: 'Yes' },
           ],
           theme: getEffectiveTheme(),
           out: writeInline,
           accessible: inlineAccessible,
         });
       });
-      return choice?.id === 'allow';
+      return choice?.id === 'yes';
     };
 
     const openCommandPaletteModal = async (): Promise<void> => {

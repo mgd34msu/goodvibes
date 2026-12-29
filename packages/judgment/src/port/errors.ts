@@ -69,6 +69,11 @@ export type JudgmentFailureReason = keyof typeof JUDGMENT_FAILURE_REASONS;
 export const isJudgmentFailureReason = (value: unknown): value is JudgmentFailureReason =>
   typeof value === 'string' && Object.hasOwn(JUDGMENT_FAILURE_REASONS, value);
 
+/** What a server does whose answer leads to another address. That goes on however often it is asked. */
+export const sendsElsewhere = (status: number | undefined): string | undefined =>
+  (status !== undefined && status >= 300 && status < 400 ? `sends requests on to another address (HTTP ${status})` : undefined);
+export const ENTER_NEW_ADDRESS = 'Enter the one it has now in the settings, under Decision model.';
+
 export class JudgmentError extends Error {
   override readonly name = 'JudgmentError';
   readonly kind: JudgmentErrorKind;

@@ -2335,12 +2335,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     confirmAction: async (title: string, detail?: string): Promise<boolean> => {
       const choice = await openModalPicker({
         title,
+        // What is typed is looked for in the ids too, so that `y` and `n` find their answer first.
         items: [
-          { id: 'deny', label: "Don't do it", category: 'No', ...(detail ? { detail } : {}) },
-          { id: 'allow', label: 'Do it this once', category: 'Yes', ...(detail ? { detail } : {}) },
+          { id: 'no', label: "Don't do it", category: 'No', ...(detail ? { detail } : {}) },
+          { id: 'yes', label: 'Do it this once', category: 'Yes', ...(detail ? { detail } : {}) },
         ],
       });
-      return choice?.id === 'allow';
+      return choice?.id === 'yes';
     },
     getApprovalShownAt: (approvalId: string): number =>
       tui.shownApprovalId === approvalId ? tui.shownApprovalAt : 0,
@@ -3227,7 +3228,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     followHosts(tui, actions, st, prevState);
     if (reconnectedNow || st.listChanges?.mcpServers !== prevState.listChanges?.mcpServers) void refreshMcpServers(tui, renderNow);
     followSessions(tui, st, prevState);
-    if (reconnectedNow || isSwitched || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow || isSwitched ? undefined : prevState.fleet);
+    if (reconnectedNow || isSwitched || st.fleet !== prevState.fleet || st.listChanges !== prevState.listChanges) {
+      refreshSchedules(tui, actions, reconnectedNow || isSwitched ? undefined : prevState);
+    }
     if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);
     else if (st.listChanges?.models !== prevState.listChanges?.models) void refreshOpenModelList();
     if (reconnectedNow || st.listChanges?.pinnedModels !== prevState.listChanges?.pinnedModels) void followPinnedModels(tui, actions);

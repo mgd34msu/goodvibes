@@ -150,6 +150,8 @@ export interface McpServerConfig {
   readonly onOAuthTokenRefreshed?: ((token: McpOAuthTokenRecord) => Promise<void> | void) | undefined;
   /** The server refused a request: there is no sign-in, or it no longer holds. */
   readonly onUnauthorized?: ((why: McpUnauthorizedError | McpSignInOverError) => void) | undefined;
+  /** After a refusal it lets GoodVibes in again, with the same sign-in or key. */
+  readonly onLetIn?: (() => void) | undefined;
   readonly oauthOptions?: (OAuthFetchOptions & {
     readonly lockDir?: string | undefined;
     readonly loadLatestToken?: (() => Promise<McpOAuthTokenRecord | undefined> | McpOAuthTokenRecord | undefined) | undefined;
@@ -241,6 +243,12 @@ function computeToolsDigest(tools: ReadonlyArray<PinnableMcpTool>): string {
   return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }
 
+/** What a request asks for: a tool or a resource by its name, all else by its kind. */
+function askedIn(method: string, params: unknown): string {
+  const named = isPlainJsonObject(params) ? params[NAMED_MCP_METHODS[method] ?? ''] : undefined;
+  return typeof named === 'string' ? `${method} ${named}` : method;
+}
+
 function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -291,6 +299,7 @@ async function handleServerInitiatedRequest(
   serverId: string,
   msg: JsonRpcMessage,
   onElicitation: ElicitationHandler | undefined,
+  takenBack: AbortSignal,
 ): Promise<Record<string, unknown> | undefined> {
   if (msg.id === undefined || msg.id === null || typeof msg.method !== 'string') return undefined;
   if (msg.method === 'ping') return { jsonrpc: '2.0', id: msg.id, result: {} };
@@ -316,37 +325,66 @@ async function handleServerInitiatedRequest(
       error: { code: MCP_ERROR_CODES.INVALID_REQUEST, message: parsed.error },
     };
   }
-  try {
-    const res = await onElicitation(parsed.request);
-    if (res.action === 'accept') {
-      const validated = validateElicitationContent(parsed.request.requestedSchema, res.content ?? {});
-      if (!validated.ok) {
-        return {
-          jsonrpc: '2.0',
-          id: msg.id,
-          result: { action: 'decline' },
-        };
-      }
+  const res = await onElicitation(parsed.request, takenBack);
+  if (res.action === 'accept') {
+    const validated = validateElicitationContent(parsed.request.requestedSchema, res.content ?? {});
+    if (!validated.ok) {
       return {
         jsonrpc: '2.0',
         id: msg.id,
-        result: { action: 'accept', content: validated.content },
+        result: { action: 'decline' },
       };
     }
     return {
       jsonrpc: '2.0',
       id: msg.id,
-      result: { action: res.action },
+      result: { action: 'accept', content: validated.content },
     };
-  } catch (err) {
-    return {
-      jsonrpc: '2.0',
-      id: msg.id,
-      error: {
-        code: MCP_ERROR_CODES.INTERNAL_ERROR,
-        message: err instanceof Error ? err.message : String(err),
-      },
-    };
+  }
+  return {
+    jsonrpc: '2.0',
+    id: msg.id,
+    result: { action: res.action },
+  };
+}
+
+const MAX_OPEN_QUESTIONS = 16;
+
+/**
+ * What a server asks by itself over one connection. The user can take long to answer a question, so nothing else that the
+ * server says or asks waits for that.
+ */
+class ServerRequests {
+  private readonly open = new Map<string, AbortController>();
+
+  constructor(private readonly config: McpServerConfig) {}
+
+  answer(msg: JsonRpcMessage, send: (reply: Record<string, unknown>) => unknown): void {
+    const key = JSON.stringify(msg.id);
+    // A stream that is opened again can bring one that is asked already.
+    if (this.open.has(key)) return;
+    if (msg.method === 'elicitation/create' && this.open.size >= MAX_OPEN_QUESTIONS) {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Too many concurrent server-initiated requests' } });
+      return;
+    }
+    const takenBack = new AbortController();
+    this.open.set(key, takenBack);
+    void handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation, takenBack.signal)
+      .catch((err: unknown) => ({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: MCP_ERROR_CODES.INTERNAL_ERROR, message: err instanceof Error ? err.message : String(err) },
+      }))
+      .then((reply) => {
+        this.open.delete(key);
+        if (reply && !takenBack.signal.aborted) send(reply);
+      });
+  }
+
+  /** Servers give a question up after a while, most of them after a minute. */
+  hear(msg: JsonRpcMessage): void {
+    if (msg.method !== 'notifications/cancelled' || !isPlainJsonObject(msg.params)) return;
+    this.open.get(JSON.stringify(msg.params['requestId']))?.abort();
   }
 }
 
@@ -462,6 +500,8 @@ abstract class McpClientBase {
   /** By the token a call was sent with. */
   private readonly progressOf = new Map<string, CallProgress>();
   private lastProgressToken = 0;
+  /** What the server refused last for want of a sign-in or a key, until it lets GoodVibes in again. */
+  private refusal: { readonly asked: string; readonly isOfKey: boolean } | undefined;
 
   constructor(readonly config: McpServerConfig) {
     validateMcpServerId(config.id);
@@ -554,10 +594,25 @@ abstract class McpClientBase {
     this.config.onToolsChanged?.();
   }
 
-  protected refused(challenge: BearerChallenge | undefined, status?: 401 | 403): McpUnauthorizedError {
+  /** `asked`: the request it refused, by `askedIn`. */
+  protected refused(challenge: BearerChallenge | undefined, asked = '', status: 401 | 403 = 401): McpUnauthorizedError {
+    const { oauthToken, headers = {} } = this.config;
+    this.refusal = { asked, isOfKey: status === 401 && (oauthToken !== undefined || Object.keys(headers).length > 0) };
     const why = new McpUnauthorizedError(this.config.id, challenge, status);
     this.config.onUnauthorized?.(why);
     return why;
+  }
+
+  /**
+   * The server took a request. After a refusal that means something when it is the same request, or a call with the key or
+   * the sign-in it had refused: some servers want one only for some of what they offer.
+   */
+  protected letIn(method: string, params: unknown): void {
+    if (this.refusal === undefined) return;
+    const { asked, isOfKey } = this.refusal;
+    if (asked !== askedIn(method, params) && !(isOfKey && method === 'tools/call')) return;
+    this.refusal = undefined;
+    this.config.onLetIn?.();
   }
 
   protected renewSignIn(...asked: Parameters<typeof refreshMcpOAuthTokens>): Promise<McpOAuthTokenRecord> {
@@ -729,8 +784,6 @@ abstract class McpClientBase {
     return parseMcpReadResourceResult(validUri, await this.request('resources/read', { uri: validUri }), options);
   }
 }
-
-const MAX_PENDING_SERVER_REQUESTS = 16;
 
 function isValidJsonRpcRequest(msg: JsonRpcMessage): boolean {
   const validId = typeof msg.id === 'string' || (typeof msg.id === 'number' && Number.isFinite(msg.id)) || isLongNumber(msg.id);
@@ -1014,8 +1067,7 @@ export class McpStdioPluginClient extends McpClientBase {
   private stopWaiting?: (() => void) | undefined;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
-  private serverRequestChain: Promise<void> = Promise.resolve();
-  private queuedServerRequests = 0;
+  private readonly serverRequests = new ServerRequests(this.config);
   private lastErrorOutput = '';
   private hasRunOut = (): boolean => false;
 
@@ -1185,26 +1237,9 @@ export class McpStdioPluginClient extends McpClientBase {
     if (this.closed || this.proc !== proc || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
     const msg = parsed as JsonRpcMessage;
     this.hear(msg);
+    this.serverRequests.hear(msg);
     if (isValidJsonRpcRequest(msg)) {
-      if (this.queuedServerRequests >= MAX_PENDING_SERVER_REQUESTS) {
-        this.answerServer(proc, {
-          jsonrpc: '2.0',
-          id: msg.id,
-          error: { code: -32000, message: 'Too many concurrent server-initiated requests' },
-        });
-        return;
-      }
-      this.queuedServerRequests += 1;
-      this.serverRequestChain = this.serverRequestChain
-        .then(async () => {
-          if (this.proc !== proc || this.closed) return;
-          const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
-          if (reply) this.answerServer(proc, reply);
-        })
-        .catch(() => {})
-        .finally(() => {
-          this.queuedServerRequests = Math.max(0, this.queuedServerRequests - 1);
-        });
+      this.serverRequests.answer(msg, (reply) => this.answerServer(proc, reply));
       return;
     }
     if (typeof msg.id !== 'number' || !isValidJsonRpcResponse(msg)) return;
@@ -1350,8 +1385,7 @@ export class McpHttpSseClient extends McpClientBase {
   private sseAbort?: AbortController | undefined;
   private readonly pending = new Map<number, PendingRpc>();
   private oauthToken?: McpOAuthTokenRecord | undefined;
-  private serverRequestChain: Promise<void> = Promise.resolve();
-  private queuedServerRequests = 0;
+  private readonly serverRequests = new ServerRequests(this.config);
 
   constructor(
     config: McpServerConfig,
@@ -1594,32 +1628,9 @@ export class McpHttpSseClient extends McpClientBase {
     if (this.closed || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
     const msg = parsed as JsonRpcMessage;
     this.hear(msg);
+    this.serverRequests.hear(msg);
     if (isValidJsonRpcRequest(msg)) {
-      if (this.queuedServerRequests >= MAX_PENDING_SERVER_REQUESTS) {
-        if (this.messageEndpoint && !this.closed) {
-          void this.postRaw({
-            jsonrpc: '2.0',
-            id: msg.id,
-            error: { code: -32000, message: 'Too many concurrent server-initiated requests' },
-          })
-            .then((r) => cancelResponseBody(r))
-            .catch(() => {});
-        }
-        return;
-      }
-      this.queuedServerRequests += 1;
-      this.serverRequestChain = this.serverRequestChain
-        .then(async () => {
-          if (!this.messageEndpoint || this.closed) return;
-          const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
-          if (reply && this.messageEndpoint && !this.closed) {
-            await this.postRaw(reply).then((r) => cancelResponseBody(r)).catch(() => {});
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          this.queuedServerRequests = Math.max(0, this.queuedServerRequests - 1);
-        });
+      this.serverRequests.answer(msg, (reply) => this.postRaw(reply).then((r) => cancelResponseBody(r)).catch(() => {}));
       return;
     }
     if (typeof msg.id === 'number' && isValidJsonRpcResponse(msg)) {
@@ -1662,7 +1673,7 @@ export class McpHttpSseClient extends McpClientBase {
     return ep;
   }
 
-  private async postRaw(payload: unknown, tooLate = this.life.signal, allowOAuthRetry = true): Promise<Response> {
+  private async postRaw(payload: Readonly<Record<string, unknown>>, tooLate = this.life.signal, allowOAuthRetry = true): Promise<Response> {
     const endpoint = this.messageEndpoint;
     const abort = this.sseAbort;
     if (this.closed || !endpoint || !abort || abort.signal.aborted) {
@@ -1685,6 +1696,7 @@ export class McpHttpSseClient extends McpClientBase {
     if (this.closed || this.sseAbort !== abort || abort.signal.aborted || !this.messageEndpoint) {
       throw new Error(`MCP server "${this.config.id}" was stopped before the answer came`);
     }
+    const method = String(payload['method'] ?? '');
     const authTargetUrl = this.resolvePostOAuthTargetUrl();
     const accessTokenAtSend = this.oauthToken?.accessToken;
     const resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
@@ -1707,8 +1719,9 @@ export class McpHttpSseClient extends McpClientBase {
       if (allowOAuthRetry && !this.closed && this.sseAbort === abort && (await this.tryRefreshOAuthOn401(authTargetUrl, accessTokenAtSend))) {
         return this.postRaw(payload, tooLate, false);
       }
-      throw this.refused(challenge);
+      throw this.refused(challenge, askedIn(method, payload['params']));
     }
+    if (resp.ok) this.letIn(method, payload['params']);
     return resp;
   }
 
@@ -1978,7 +1991,8 @@ export class McpHttpClient extends McpClientBase {
     await cancelResponseBody(resp);
   }
 
-  private async readPostSseForId(resp: Response, targetId: number, call?: RunningCall): Promise<PostSseEnd> {
+  /** `requests`: those the server makes in this stream. Another stream can have some of the same numbers. */
+  private async readPostSseForId(resp: Response, targetId: number, requests: ServerRequests, call?: RunningCall): Promise<PostSseEnd> {
     if (!resp.body) return {};
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
@@ -2009,9 +2023,9 @@ export class McpHttpClient extends McpClientBase {
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
       const msg = parsed as JsonRpcMessage;
       this.hear(msg);
+      requests.hear(msg);
       if (isValidJsonRpcRequest(msg)) {
-        const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
-        if (reply) void this.postJsonRpcResponse(reply).catch(() => {});
+        requests.answer(msg, (reply) => this.postJsonRpcResponse(reply).catch(() => {}));
         return;
       }
       if (isValidJsonRpcResponse(msg) && (msg.id === targetId || (msg.id === undefined && matched === undefined))) {
@@ -2048,7 +2062,7 @@ export class McpHttpClient extends McpClientBase {
     return { matched, lastEventId, retryMs };
   }
 
-  private async resumePostSse(targetId: number, first: PostSseEnd, ended: AbortSignal, call?: RunningCall): Promise<JsonRpcMessage | undefined> {
+  private async resumePostSse(targetId: number, first: PostSseEnd, ended: AbortSignal, requests: ServerRequests, call?: RunningCall): Promise<JsonRpcMessage | undefined> {
     let lastEventId = sanitizeLastEventIdHeader(first.lastEventId);
     let { retryMs } = first;
     if (!lastEventId) return undefined;
@@ -2084,7 +2098,7 @@ export class McpHttpClient extends McpClientBase {
         await cancelResponseBody(resp);
         return undefined;
       }
-      const res = await this.readPostSseForId(resp, targetId, call);
+      const res = await this.readPostSseForId(resp, targetId, requests, call);
       if (res.matched) return res.matched;
       const nextLastEventId: string | undefined = sanitizeLastEventIdHeader(res.lastEventId) ?? (call ? lastEventId : undefined);
       if (!nextLastEventId) return undefined;
@@ -2179,14 +2193,14 @@ export class McpHttpClient extends McpClientBase {
       if (internalOpts?.allowOAuthRetry !== false && (await this.tryRefreshOAuthOn401(url, accessTokenAtSend))) {
         return this.send(method, params, { ...internalOpts, allowOAuthRetry: false });
       }
-      throw this.refused(challenge);
+      throw this.refused(challenge, askedIn(method, params));
     }
 
     if (resp.status === 403) {
       const challenge = parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? '');
       if (challenge?.error === 'insufficient_scope') {
         await cancelResponseBody(resp);
-        throw this.refused(challenge, 403);
+        throw this.refused(challenge, askedIn(method, params), 403);
       }
     }
 
@@ -2197,6 +2211,7 @@ export class McpHttpClient extends McpClientBase {
     }
 
     if (!resp.ok) throw await httpError(resp, this.config, this.oauthToken);
+    this.letIn(method, params);
 
     try {
       this.applySessionHeader(resp, isInit);
@@ -2212,12 +2227,13 @@ export class McpHttpClient extends McpClientBase {
 
     const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
     if (contentType.includes('text/event-stream') && resp.body) {
-      const first = await this.readPostSseForId(resp, id, call).catch((err: unknown) => {
+      const requests = new ServerRequests(this.config);
+      const first = await this.readPostSseForId(resp, id, requests, call).catch((err: unknown) => {
         if (!tooLate.aborted) this.checkIsAlive(0);
         else if (timeoutMs !== undefined) this.noticeSilence();
         throw err;
       });
-      const matched = first.matched ?? await this.resumePostSse(id, first, tooLate, call);
+      const matched = first.matched ?? await this.resumePostSse(id, first, tooLate, requests, call);
       if (!matched) {
         this.checkIsAlive(0);
         throw new Error(call ? connectionLostText(this.config.id) : `MCP server "${this.config.id}" ended the connection without an answer to "${method}"`);
@@ -2406,6 +2422,7 @@ export class McpHttpClient extends McpClientBase {
     let delayMs = 100;
     let lastEventId: string | undefined;
     const reconnectTimestamps: number[] = [];
+    const requests = new ServerRequests(this.config);
 
     try {
       while (!this.closed && !abort.signal.aborted) {
@@ -2456,10 +2473,8 @@ export class McpHttpClient extends McpClientBase {
             if (this.closed || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
             const msg = parsed as JsonRpcMessage;
             this.hear(msg);
-            if (isValidJsonRpcRequest(msg)) {
-              const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
-              if (reply) void this.postJsonRpcResponse(reply).catch(() => {});
-            }
+            requests.hear(msg);
+            if (isValidJsonRpcRequest(msg)) requests.answer(msg, (reply) => this.postJsonRpcResponse(reply).catch(() => {}));
           } catch { /* ignore */ }
         };
         // Many servers close a stream that is quiet for a while; one that was open for a moment only is not for us.

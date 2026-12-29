@@ -105,7 +105,6 @@ export {
   type ResolvedWorkspaceRoots,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-export { isSensitiveByOtherName, isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 export { allFilesIn } from './all-files.ts';
 export { ChatMemoryHere, type ChatMemory, type ItemToKeep, type KeptItem, type KindOfMemory } from './chat-memory.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';

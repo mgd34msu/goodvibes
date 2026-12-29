@@ -345,14 +345,20 @@ async function prepareBrowserWsProtocols(
   const authHeaders: Record<string, string> = {
     Authorization: `Bearer ${routeToken}`,
   };
+  let isUnanswered = false;
   if (isSameOrigin) {
     if ((sessionsUntil?.get(base) ?? 0) > Date.now()) return undefined;
+    const ask = (): Promise<Response> => fetchFn(`${base}/api/browser-session`, {
+      method: 'POST',
+      headers: authHeaders,
+      credentials: 'include',
+      ...(signal ? { signal } : {}),
+    });
     try {
-      const res = await fetchFn(`${base}/api/browser-session`, {
-        method: 'POST',
-        headers: authHeaders,
-        credentials: 'include',
-        ...(signal ? { signal } : {}),
+      // What is asked first after the network has changed is often lost.
+      const res = await ask().catch((err: unknown) => {
+        if (signal?.aborted) throw err;
+        return ask();
       });
       if (res.ok) {
         if (sessionsUntil) sessionsUntil.set(base, await sessionGoodUntil(res));
@@ -374,9 +380,9 @@ async function prepareBrowserWsProtocols(
       // Whose key is refused gets no connection with it, and hears that
       if (res.status !== 401) noteSignIn(ctx, String(saidIn(text).message ?? `HTTP ${res.status}`), connectGen);
     } catch {
-      if (!signal?.aborted || Object(signal.reason).name === 'TimeoutError') noteSignIn(ctx, 'No answer came', connectGen);
       if (signal?.aborted) return undefined;
       // Fall through to single-use WS ticket if browser-session exchange failed
+      isUnanswered = true;
     }
   }
   if (signal?.aborted) return undefined;
@@ -387,6 +393,8 @@ async function prepareBrowserWsProtocols(
       ...(signal ? { signal } : {}),
     });
     if (res.ok) {
+      // GoodVibes is there, so it is not just out of reach at this address, with a relay in its place.
+      if (isUnanswered) noteSignIn(ctx, 'No answer came', connectGen);
       const parsed = (await res.json().catch(() => null)) as { ok?: boolean; ticket?: string } | null;
       if (parsed?.ok && typeof parsed.ticket === 'string' && parsed.ticket.length > 0) {
         return ['goodvibes-v4', `gv-ticket.${parsed.ticket}`];

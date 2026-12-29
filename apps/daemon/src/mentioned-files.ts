@@ -2,7 +2,6 @@
  * The files that somebody names with an `@` in a message: their texts go to the agent behind it. Pictures, PDFs and Office
  * files go as if they had been attached.
  */
-import { lstatSync } from 'node:fs';
 import { eachMention, fileAttached, fileInMessage, fileLeftOut, NAMED_FILE, sentParts, type AttachmentRecord } from '@goodvibes/contracts';
 import { doInSteps, Pace } from '@goodvibes/sandbox';
 import {
@@ -10,8 +9,6 @@ import {
   attachedAs,
   countTokens,
   findNamedFile,
-  isSensitiveByOtherName,
-  isSensitiveWorkspaceFilePath,
   readTextPart,
   sameFileAs,
   tokensOfText,
@@ -33,7 +30,7 @@ export interface MessageToSend {
 export interface MentionedFilesOptions {
   /** The folder the agent works in, where the names begin. */
   readonly folder: string;
-  /** Whether the agent may read this file without asking for it. */
+  /** Whether no rule keeps this file from the agent. */
   readonly mayRead: (name: string) => Promise<boolean>;
   /** How many tokens the texts can take, given how many bytes there are. */
   readonly roomFor: (bytes: number) => Promise<number>;
@@ -43,14 +40,6 @@ export interface MentionedFilesOptions {
   readonly isOwnAgent: boolean;
   /** The files are on the computer of the user, and the agent works on another one. */
   readonly isElsewhere?: boolean | undefined;
-}
-
-async function find(folder: string, name: string): Promise<NamedFile | string | undefined> {
-  const found = findNamedFile(folder, name);
-  if (typeof found !== 'object') return found;
-  const file = lstatSync(found.path, { throwIfNoEntry: false });
-  const isSecret = isSensitiveWorkspaceFilePath(found.place) || (file && await isSensitiveByOtherName(folder, found.path, file));
-  return isSecret ? 'a file that may hold secrets' : found;
 }
 
 /** A file, or its beginning. A string says why there is none. */
@@ -83,7 +72,7 @@ export async function withMentionedFiles(
   const attachments = message.attachments.filter(({ id, name }) => !id.startsWith(NAMED_FILE) || attachedNames.has(name));
 
   const isGiven = new Set(given.map(({ name }) => name));
-  const looked = new Map<string, Awaited<ReturnType<typeof find>>>();
+  const looked = new Map<string, ReturnType<typeof findNamedFile>>();
   const files = new Map<string, NamedFile & { readonly name: string }>();
   const missing = new Map<string, string>();
   const pace = new Pace();
@@ -91,7 +80,7 @@ export async function withMentionedFiles(
     let why: readonly [name: string, why: string] | undefined;
     for (const name of names) {
       if (pace.isDue()) await pace.rest();
-      if (!looked.has(name)) looked.set(name, isGiven.has(name) ? undefined : await find(folder, name));
+      if (!looked.has(name)) looked.set(name, isGiven.has(name) ? undefined : findNamedFile(folder, name));
       const found = looked.get(name);
       if (typeof found === 'object') {
         const known = files.get(found.path);
@@ -111,7 +100,7 @@ export async function withMentionedFiles(
   const attached: string[] = [];
   for (const file of files.values()) {
     if (!(await mayRead(file.name))) {
-      missing.set(file.name, "the permission level doesn't let the agent read it by itself");
+      missing.set(file.name, "a rule doesn't let the agent read it");
       continue;
     }
     try {

@@ -1,5 +1,6 @@
 /** Dates to remember, the gifts there were for them, and plans: how the apps show, load and save them. */
 import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
+import { monthFormat } from '@goodvibes/contracts/month-names';
 import type { GoodVibesClient } from './client.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 
@@ -57,7 +58,8 @@ export const OCCASION_REMINDERS: Readonly<Record<OccasionReminders, string>> = {
 /** For a new date nobody has chosen that for. */
 export const REMINDERS_BY_ITSELF = 'As fits its kind and name';
 
-const DAY = new Intl.DateTimeFormat(DATE_LANGUAGE, { month: 'long', day: 'numeric', timeZone: 'UTC' });
+/** It comes on the same day of the Gregorian calendar each year, which is another day of another calendar in some years. */
+const DAY = monthFormat({ month: 'long', day: 'numeric', timeZone: 'UTC' });
 const WHOLE_DAY = new Intl.DateTimeFormat(DATE_LANGUAGE, { dateStyle: 'long', timeZone: 'UTC' });
 
 /** The day of a date, with its year where that is known. */

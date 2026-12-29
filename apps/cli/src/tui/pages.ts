@@ -207,11 +207,17 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
     this.renderNow();
   }
 
-  /** For something that is begun on the page shown now and takes a while. What this returns goes back from that page, unless the person has left it by then: the same page opened again is another one. */
-  protected backFromHere(pages = 1): () => void {
+  /**
+   * For something that is begun on the page shown now and takes a while. What this returns goes back from the last `pages` pages, also
+   * when the person is on the first of them again by then, but not from any other: the same page opened again is another one.
+   */
+  backFromHere(pages = 1): () => void {
     const { path } = this.screen;
-    const from = path.at(-1);
-    return () => { if (!this.isOver() && path.at(-1) === from) this.back(pages); };
+    const over = pages > 0 ? path.slice(-pages) : [];
+    return () => {
+      const shown = path.at(-1);
+      if (!this.isOver() && shown && over.includes(shown)) this.back(1 + over.indexOf(shown));
+    };
   }
 
   /** The same for what is typed: closes it once it was taken, unless something else is typed by then. */
@@ -629,9 +635,22 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   /** What `work` is doing now. */
   private doing: string | undefined;
 
+  /** The line that is typed in while a key is pressed, and where it stands. */
+  private typedIn: { readonly editor: PageEditor<unknown>; readonly on: unknown } | undefined;
+
+  /** For what Enter takes from a line. What this returns opens the line again with its text when that could not be used, unless something else is shown or typed by then. */
+  protected openAgain(): () => void {
+    const { screen, typedIn } = this;
+    return () => {
+      if (typedIn && !this.isOver() && !screen.editor && screen.path.at(-1) === typedIn.on) screen.editor = typedIn.editor;
+    };
+  }
+
   /** Does something that takes a while, once at a time, and says what came of it, also when the screen was closed meanwhile. */
   protected work(doing: string, work: () => Promise<string | PartlyDone>): void {
+    const openAgain = this.openAgain();
     if (this.doing !== undefined) {
+      openAgain();
       this.say(this.doing === doing ? `${doing}…` : stillDoing(this.doing));
       return;
     }
@@ -646,7 +665,10 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
         const { said, isPartly } = typeof done === 'string' ? { said: done, isPartly: false } : done;
         this.sayEnd((isPartly ? failedNotice : doneNotice)(said), said);
       },
-      (err: unknown) => this.sayFailure(err, doing),
+      (err: unknown) => {
+        openAgain();
+        this.sayFailure(err, doing);
+      },
     );
   }
 
@@ -680,8 +702,11 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   press(ev: ModalKeyEvent, nav: ModalNav): void {
     const { page } = this;
     this.isDropping = false;
-    const { selectedIndex: before, search } = this.screen;
-    if (!pressOnPage(this.screen, () => this.viewNow(this.page), this, ev, nav)) return;
+    const { selectedIndex: before, search, editor, path } = this.screen;
+    this.typedIn = editor && { editor, on: path.at(-1) };
+    const hasChanged = pressOnPage(this.screen, () => this.viewNow(this.page), this, ev, nav);
+    this.typedIn = undefined;
+    if (!hasChanged) return;
     const hasMoved = this.page === page && this.screen.selectedIndex !== before;
     if (hasMoved || this.screen.search !== search) this.isTouched = true;
     // At the end of what is loaded the selection stays where it is, and more is asked for.

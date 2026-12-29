@@ -196,6 +196,11 @@ function triggerReferencesExcludedTable(sql: string, excludedNames: ReadonlySet<
   return false;
 }
 
+const tooDamaged = (path: string, cause: unknown): Error => new Error(
+  `This file is damaged too badly to be repaired: ${path}. It was left as it is. If you have a backup, use it: goodvibes backup import <file> --force. Without one, give the damaged file another name, and GoodVibes makes a new one.`,
+  { cause },
+);
+
 function openStagedSourceDb(
   stagingDir: string,
   dbName: SalvageDatabaseName,
@@ -217,17 +222,14 @@ function openStagedSourceDb(
     return tryOpen(stagedSrcDb);
   } catch (err) {
     const firstMsg = err instanceof Error ? err.message : String(err);
-    if (!hasSidecars) {
-      throw new Error(`Unable to open staged SQLite database "${dbName}" for salvage: ${firstMsg}`);
-    }
+    if (!hasSidecars) throw tooDamaged(sourceBaseDbPath, err);
     warnings.push(`Primary open with WAL/journal sidecars failed (${firstMsg}); retrying base database file without sidecars.`);
     const fallbackPath = join(stagingDir, `${dbName}.base-only`);
     copyRegularFileNoFollow(sourceBaseDbPath, fallbackPath);
     try {
       return tryOpen(fallbackPath);
     } catch (fallbackErr) {
-      const fbMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
-      throw new Error(`Unable to open staged SQLite database "${dbName}" for salvage (with or without sidecars): ${fbMsg}`);
+      throw tooDamaged(sourceBaseDbPath, fallbackErr);
     }
   }
 }

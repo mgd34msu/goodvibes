@@ -54,7 +54,7 @@ class ProviderForm extends PagesScreen<'form'> {
     private readonly actions: Actions,
     /** Where Esc leads back to. */
     private readonly from: ProvidersScreen,
-    private readonly provider: ProviderModalEntry,
+    private provider: ProviderModalEntry,
     private readonly keyName: string,
   ) {
     super(tui, actions.renderNow, 'form');
@@ -109,8 +109,10 @@ class ProviderForm extends PagesScreen<'form'> {
   }
 
   private save(): void {
-    const { tui, actions, from, provider, keyName } = this;
+    const { tui, actions, from, provider, keyName, typed } = this;
     const changes = this.changes();
+    /** What was typed since. */
+    const typedSince = (): Record<string, string> => Object.fromEntries(Object.entries(this.typed).filter(([key, text]) => text !== typed[key]));
     if (Object.keys(changes).length === 0) {
       this.say(failedNotice('Change something first.'));
       return;
@@ -125,8 +127,16 @@ class ProviderForm extends PagesScreen<'form'> {
       } finally {
         this.isSaving = false;
       }
-      this.leave();
-      if (tui.hostGen === this.hostGen) await loadModelsOf(tui, actions, from, provider, savedAccess(provider.displayName, keyName, changes), note);
+      const saved = savedAccess(provider.displayName, keyName, changes);
+      const goesOn = this.screen.editor !== undefined || Object.keys(typedSince()).length > 0;
+      if (goesOn) this.say(doneNotice(note ? `${saved}. ${note}` : saved));
+      else this.leave();
+      if (tui.hostGen !== this.hostGen) return;
+      await loadModelsOf(tui, actions, from, provider, saved, note);
+      if (!goesOn) return;
+      this.provider = from.providers.find(({ id }) => id === provider.id) ?? provider;
+      this.typed = typedSince();
+      this.renderNow();
     });
   }
 }

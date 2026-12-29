@@ -104,7 +104,7 @@ export class SlackSocketModeClient {
   private stopped = false;
   private startGen = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private connectTimer: ReturnType<typeof setTimeout> | null = null;
+  private helloTimer: ReturnType<typeof setTimeout> | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private healthyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -196,11 +196,27 @@ export class SlackSocketModeClient {
     return this.connectInternal();
   }
 
-  private clearConnectionTimers(): void {
-    if (this.connectTimer) {
-      clearTimeout(this.connectTimer);
-      this.connectTimer = null;
+  /** Slack brings nothing before its hello, also when the connection is open and answers to every ping. */
+  private waitForHello(gen: number, wsRef: WebSocket): void {
+    this.endHelloTimeout();
+    this.helloTimer = setTimeout(() => {
+      this.helloTimer = null;
+      if (this.stopped || gen !== this.startGen || this.ws !== wsRef) return;
+      this.options.onStateChange?.('error', 'Slack did not answer for a minute.');
+      this.forceReconnectSocket('no hello');
+    }, SILENCE_MS);
+    unrefTimer(this.helloTimer);
+  }
+
+  private endHelloTimeout(): void {
+    if (this.helloTimer) {
+      clearTimeout(this.helloTimer);
+      this.helloTimer = null;
     }
+  }
+
+  private clearConnectionTimers(): void {
+    this.endHelloTimeout();
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
@@ -312,21 +328,11 @@ export class SlackSocketModeClient {
     }
     this.ws = ws;
 
-    // Nothing can be seen arriving before it is open.
-    this.connectTimer = setTimeout(() => {
-      this.connectTimer = null;
-      if (this.stopped || gen !== this.startGen || this.ws !== ws) return;
-      this.options.onStateChange?.('error', 'Slack did not answer for a minute.');
-      this.forceReconnectSocket('connect timeout');
-    }, SILENCE_MS);
-    unrefTimer(this.connectTimer);
+    this.waitForHello(gen, ws);
 
     ws.addEventListener('open', () => {
       if (this.ws !== ws) return;
-      if (this.connectTimer) {
-        clearTimeout(this.connectTimer);
-        this.connectTimer = null;
-      }
+      this.waitForHello(gen, ws);
       this.connected = true;
       this.resetIdleTimer(gen, ws);
       this.startPingKeepalive(gen, ws);
@@ -385,6 +391,7 @@ export class SlackSocketModeClient {
       sendAck(JSON.stringify({ envelope_id: env.envelope_id }));
     }
     if (env.type === 'hello') {
+      this.endHelloTimeout();
       this.isReady = true;
       this.reconnectAttempts = 0;
       this.options.onReady?.();

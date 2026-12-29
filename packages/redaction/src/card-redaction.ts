@@ -83,6 +83,27 @@ function stripPanDelimitersToDigits(raw: string): string {
   return raw.replace(PERCENT_SEP_RE, '').replace(/[^\d]/g, '');
 }
 
+/** So much of a text is searched for one pattern between two looks at the time. */
+const CHARS_A_STEP = 64 * 1024;
+/** What can be in a match of `flexInvisibleRegex` and `cvvBoundaryRegex` or count beside one, apart from the secret itself. */
+const COUNTS_RE = /[\d.,$€£¥₹₩\p{Cf}\p{Cs}]/u;
+
+/** Puts `instead` for each match of the pattern that was made for this secret, in pieces that can't cut a match in two. */
+function* withoutSecret(text: string, secret: string, pattern: RegExp, instead: string): Generator<void, string> {
+  const parts: string[] = [];
+  for (let at = 0; at < text.length;) {
+    let end = Math.min(text.length, at + CHARS_A_STEP);
+    while (end < text.length && (secret.includes(text[end - 1]!) || COUNTS_RE.test(text[end - 1]!))) {
+      end += 1;
+      if (end % CHARS_A_STEP === 0) yield;
+    }
+    parts.push(text.slice(at, end).replace(pattern, instead));
+    at = end;
+    yield;
+  }
+  return parts.join('');
+}
+
 /** So many numbers of a text are looked at between two looks at the time. */
 const RUNS_A_STEP = 256;
 
@@ -401,14 +422,10 @@ export class CardMaterialRedactor implements CardFieldGuard {
       cur = cur.split(secret).join('[REDACTED_CARD_FIELD]');
       yield;
       if (!hasInvisible || secret.length > 256) continue;
-      cur = cur.replace(CardMaterialRedactor.flexInvisibleRegex(secret, 'gu'), '[REDACTED_CARD_FIELD]');
-      yield;
+      cur = yield* withoutSecret(cur, secret, CardMaterialRedactor.flexInvisibleRegex(secret, 'gu'), '[REDACTED_CARD_FIELD]');
     }
     cur = yield* withoutPans(cur, longDigits);
-    for (const cvv of cvvs) {
-      yield;
-      cur = cur.replace(CardMaterialRedactor.cvvBoundaryRegex(cvv, 'gu'), '[REDACTED_CVV]');
-    }
+    for (const cvv of cvvs) cur = yield* withoutSecret(cur, cvv, CardMaterialRedactor.cvvBoundaryRegex(cvv, 'gu'), '[REDACTED_CVV]');
     return cur;
   }
 }

@@ -155,9 +155,20 @@ function noteCutOffSessions(db: Database, now: number): void {
   db.query('DELETE FROM settings WHERE key = ?').run(CUT_OFF_REPLIES);
 }
 
+/** What came here in an earlier backup and waits for the user, by the column that says so. */
+const FROM_EARLIER_BACKUP: Partial<Record<typeof CHAT_QUEUE_TABLES[number], readonly [column: string, isIt: string]>> = {
+  daemon_channel_texts: ['from_backup', 'from_backup = 1'],
+  mod_channel_waiting_messages: ['message_json', "message_json ->> '$.isFromBackup' IS NOT NULL"],
+  mod_channel_fetched_updates: ['update_json', "update_json ->> '$.isFromBackup' IS NOT NULL"],
+};
+
 /** What a chat still waits for in this home is brought there by the installation the copy is made of. */
 function forgetChatQueues(db: Database): void {
-  for (const table of CHAT_QUEUE_TABLES) if (sqlTableExists(db, table)) db.exec(`DELETE FROM ${table}`);
+  for (const table of CHAT_QUEUE_TABLES) {
+    if (!sqlTableExists(db, table)) continue;
+    const [column, isIt] = FROM_EARLIER_BACKUP[table] ?? [];
+    db.exec(`DELETE FROM ${table}${column !== undefined && sqlTableColumns(db, table).has(column) ? ` WHERE NOT (${isIt})` : ''}`);
+  }
   if (sqlTableExists(db, 'daemon_channel_replies')) db.exec("DELETE FROM daemon_channel_replies WHERE message_id <> ''");
 }
 

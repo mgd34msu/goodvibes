@@ -17,7 +17,7 @@ import { browserHome } from './browser-home.ts';
 import { libraryForCalledGit, withFirst } from './called-git.ts';
 import { databaseMounts } from './database-sockets.ts';
 import { isInSystemFolder, missingLinks, type ForGit } from './git-box.ts';
-import { globalSettings } from './global-settings.ts';
+import { globalSettings, SECOND_SETTINGS } from './global-settings.ts';
 import { closedAmongFiles, gitForClosedFiles } from './git-closed-files.ts';
 import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-finds-settings.ts';
 import { closedGitSettings, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
@@ -90,6 +90,8 @@ import { openWorktrees, rightsOfWorktrees, WorktreeCheck, type Worktrees } from 
 const OWN_PROGRAM_AT = '/run/goodvibes-program';
 /** Where a command sees the folder of `gitIdentityFolder`. */
 const GIT_SETTINGS_AT = '/run/goodvibes-git';
+/** The same in place of the settings of the computer, for a Git with another home folder. */
+const SYSTEM_GIT_SETTINGS_AT = '/run/goodvibes-git-system';
 /** The same for the folder of `gitForClosedFiles`. */
 const CLOSED_GIT_AT = '/run/goodvibes-closed-files';
 /** The same for the folder of `libraryForCalledGit`. */
@@ -1397,20 +1399,29 @@ function wrapCommand(
       // those out, or the person's own settings files are covered, it takes their place: Git gives up when it can't open them.
       const settingsAreCovered = options.withoutSystemGitSettings === true
         || (realHome !== '' && gitSettingsFiles(realHome).some((file) => isStrictlyInsideAnyRoot(file, hostBoundRoots)));
-      const gitIdentity = forGit?.settings ? null : gitIdentityFolder(
-        realHome, [realCwd, ...addedRwBinds, ...inOpenFolders, ...safeExtraRoPaths, ...around], { asSystemFile: !settingsAreCovered, at: GIT_SETTINGS_AT },
-      );
+      const shownToGit = [realCwd, ...addedRwBinds, ...inOpenFolders, ...safeExtraRoPaths, ...around];
+      const gitIdentity = forGit?.settings ? null : gitIdentityFolder(realHome, shownToGit, { asSystemFile: !settingsAreCovered, at: GIT_SETTINGS_AT });
       const callsGit = closedFiles.size > 0 ? libraryForCalledGit(realHome) : null;
       const closedGit = gitForClosedFiles(realHome, closedFiles, null, callsGit === null ? null : {});
       const ownSettings = sessionFolder && settingsAreCovered && !forGit?.settings ? globalSettings(gitIdentity, sessionFolder) : null;
       const settingsForGit = forGit?.settings ?? (gitIdentity || ownSettings ? join(GIT_SETTINGS_AT, '0') : null);
       const settingsCover = settingsAreCovered && realHome !== '' ? gitSettingsCover(realHome, settingsForGit) : null;
       const closedSettings = settingsCover === null ? new Set<string>() : closedGitSettings(realHome, resolveRealOrParent);
-      const covers = mountsOf([...postRwRoBinds, ...sensitiveCovers]).map((mount) => {
-        if (mount.source !== '/dev/null') return mount;
-        const source = closedSettings.has(mount.path) ? settingsCover : null;
-        return source === null ? mount : { ...mount, source };
+      const closing = mountsOf([...postRwRoBinds, ...sensitiveCovers]);
+      // Where a link can stand for the person's own file, Git finds the settings of the command by `HOME`, and changes them there. No variable
+      // says where they are then, so a program that gives Git another home folder, as many tests do, gets what lies in that one.
+      const homeSettings = join(realHome, '.gitconfig');
+      const areAtHome = settingsCover !== null && !forGit?.settings && standIns !== null
+        && overlayDirs.has(realHome) && protectedPaths.includes(homeSettings) && closing.some(({ path }) => path === homeSettings);
+      const covers = closing.map((mount): Mount => {
+        if (mount.source !== '/dev/null' || !closedSettings.has(mount.path) || settingsCover === null) return mount;
+        const { path } = mount;
+        if (!areAtHome || settingsForGit === null || !overlayDirs.has(dirname(path)) || !protectedPaths.includes(path)) return { ...mount, source: settingsCover };
+        // The second place counts as empty: it leads nowhere until the command writes there. Else Git would take it with every home folder.
+        return { kind: 'symlink', source: path === homeSettings ? settingsForGit : join(GIT_SETTINGS_AT, SECOND_SETTINGS), path };
       });
+      // There, the name and email come with the settings of the computer.
+      const forOtherHomes = areAtHome ? gitIdentityFolder(realHome, shownToGit, { asSystemFile: true, at: SYSTEM_GIT_SETTINGS_AT }) : null;
       const startOfCommand = text.startOf(closedGit ? withNamedGits(effectiveArgv, { folder: CLOSED_GIT_AT }) : effectiveArgv, sessionFolder
         ? { folder: join(sessionFolder, 'tmp'), shownAs: (name) => `/tmp/${name}` }
         : { shownAs: () => COMMAND_AT });
@@ -1418,6 +1429,7 @@ function wrapCommand(
         ...(text.path !== undefined && !sessionFolder ? [{ kind: 'ro-bind', source: text.path, path: COMMAND_AT } as const] : []),
         ...(ownSettings ? [{ kind: 'bind', source: ownSettings.folder, path: GIT_SETTINGS_AT, folder: true } as const]
           : gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: GIT_SETTINGS_AT } as const] : []),
+        ...(forOtherHomes ? [{ kind: 'ro-bind', source: forOtherHomes, path: SYSTEM_GIT_SETTINGS_AT } as const] : []),
         ...(closedGit ? [{ kind: 'ro-bind', source: closedGit, path: CLOSED_GIT_AT } as const] : []),
         ...(closedGit && callsGit ? [{ kind: 'ro-bind', source: dirname(callsGit), path: CALLED_GIT_AT } as const] : []),
         ...(options.settingsFolder ? [{ kind: 'ro-bind', source: options.settingsFolder, path: '/run/goodvibes-settings' } as const] : []),
@@ -1485,7 +1497,8 @@ function wrapCommand(
         // Where the home folder isn't there, programs that can't do without a cache get one for the session.
         Object.assign(variables, { TMPDIR: tmp, TEMP: tmp, TMP: tmp }, hasCache ? {} : { XDG_CACHE_HOME: '/tmp/.cache', npm_config_cache: '/tmp/.npm' });
       }
-      if (settingsAreCovered || forGit?.settings) variables['GIT_CONFIG_GLOBAL'] = settingsForGit ?? '/dev/null';
+      if (areAtHome) Object.assign(variables, forOtherHomes ? { GIT_CONFIG_SYSTEM: join(SYSTEM_GIT_SETTINGS_AT, '0') } : {});
+      else if (settingsAreCovered || forGit?.settings) variables['GIT_CONFIG_GLOBAL'] = settingsForGit ?? '/dev/null';
       else if (settingsForGit) variables['GIT_CONFIG_SYSTEM'] = settingsForGit;
       if (isOnTwoDisks) variables['GIT_DISCOVERY_ACROSS_FILESYSTEM'] = '1';
       if (options.settingsFolder) for (const name of ['HOME', 'XDG_CONFIG_HOME']) variables[name] = '/run/goodvibes-settings';

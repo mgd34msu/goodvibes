@@ -1,6 +1,6 @@
 # GoodVibes v4 Security Model
 
-GoodVibes v4.4.0 enforces defense in depth across its spine, drivers, tools, daemon, remote protocols, and all 37 opt-in modules, continuously verified by **19 automated CI validation checks** (`bun run validate`).
+GoodVibes v4.4.0 enforces defense in depth across its spine, drivers, tools, daemon, remote protocols, and all 37 opt-in modules.
 
 ---
 
@@ -82,7 +82,6 @@ GoodVibes v4.4.0 enforces defense in depth across its spine, drivers, tools, dae
 - **QuickJS-WASM Plugin Sandbox & Triple-Parser Macro Blocking**: Runs `untrusted` and `limited` plugins with zero host globals, triple-parser import-macro blocking (`TypeScript` AST + `Bun.Transpiler.scanImports` + `@ast-grep/napi`), confined `goodvibes plugin build`, transitive relative-only import validation confined to the plugin directory, caps of 64 MiB heap, 256 KiB stack and 10 s of computing at a stretch, Ed25519 manifest + code-digest signature verification, SHA-256 pinned USTAR bundle unpacking, and content-bound trust tiers (`plugin-trust.json`).
 - **MCP Pinning, OAuth 2.1 & Elicitation**: Pins discovered MCP tool schemas by SHA-256 digest (`McpToolPinStore`) to block rug-pull schema tampering, enforces SSRF checks across HTTP/SSE MCP transports and OAuth 2.1 discovery/DCR endpoints, and validates `elicitation/create` payloads against strict schema and policy rules.
 
-### Read-Only v3 Migration & Antigravity Safety Policy
+### Read-Only v3 Migration
 
 - **Read-Only One-Way v3 Migration (`packages/import-v3`)**: Never mutates v3 files by default; imports into isolated `~/.goodvibes/v4/goodvibes.db` and never auto-decrypts v3 encrypted secrets. Organizing loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/` happens only on explicit `--archive-v3` opt-in.
-- **Antigravity (`agy`) Safety Rule**: `packages/driver-antigravity` is tested only against local stubs (`spawnImpl`). No live or E2E testing is performed against Antigravity — enforced by AST check in `scripts/architecture-check.ts`.

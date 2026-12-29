@@ -38,7 +38,7 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 - `@goodvibes/driver-opencode` — OpenCode CLI harness.
 - `@goodvibes/driver-muse` — Muse CLI harness.
 - `@goodvibes/driver-acp` — Bidirectional ACP (Agent Client Protocol) JSON-RPC 2.0 driver, stdio host, and first-class presets (`claude-code-acp`, `cursor-agent`, `kiro-cli`, `pi-acp`).
-- `@goodvibes/driver-antigravity` — Antigravity (`agy`) driver with steer support and its own sign-in, via ACP; tested only against local `spawnImpl` stubs.
+- `@goodvibes/driver-antigravity` — Antigravity (`agy`) driver with steer support and its own sign-in, via ACP.
 
 ### 3. Shared Services, Protocols & SDK (`packages/`)
 

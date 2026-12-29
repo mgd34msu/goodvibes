@@ -41,6 +41,8 @@ export interface ConnectionAddress {
   readonly address: string;
   readonly format: ConnectionFormat;
   readonly key?: string | undefined;
+  /** In place of the key: what a request for this address carries. */
+  readonly sign?: ((url: string) => Record<string, string>) | undefined;
 }
 
 /** The check of an address, with what its list says about the models. */
@@ -205,12 +207,13 @@ async function readList(url: string, headers: Record<string, string>, net: Conne
 }
 
 /** The list with all its parts. */
-async function readWholeList(url: string, headers: Record<string, string>, net: ConnectionNet): Promise<Answer> {
-  const first = await readList(url, headers, net);
+async function readWholeList(url: string, headersFor: (url: string) => Record<string, string>, net: ConnectionNet): Promise<Answer> {
+  const first = await readList(url, headersFor(url), net);
   if (first.kind !== 'list') return first;
   const models = new Map(first.models.map((model) => [model.id, model]));
   for (let { next } = first; next !== undefined;) {
-    const part = await readList(`${url}${url.includes('?') ? '&' : '?'}${next}`, headers, net);
+    const partUrl = `${url}${url.includes('?') ? '&' : '?'}${next}`;
+    const part = await readList(partUrl, headersFor(partUrl), net);
     if (part.kind !== 'list') return part;
     const before = models.size;
     for (const model of part.models) models.set(model.id, model);
@@ -264,11 +267,11 @@ function modelsIn(body: unknown): ListAnswer | undefined {
 }
 
 /** Asks with the key as the format sends it, and when that is refused as most proxies take it. */
-async function readListAs({ address, format, key }: ConnectionAddress, net: ConnectionNet): Promise<Answer> {
+async function readListAs({ address, format, key, sign }: ConnectionAddress, net: ConnectionNet): Promise<Answer> {
   const url = listUrl(address, format);
-  const answer = await readWholeList(url, keyHeaders(format, key), net);
+  const answer = await readWholeList(url, sign ?? (() => keyHeaders(format, key)), net);
   if (answer.kind !== 'refused' || format === 'openai' || !key) return answer;
-  const second = await readWholeList(url, { ...(format === 'anthropic' ? ANTHROPIC_VERSION : {}), authorization: `Bearer ${key}` }, net);
+  const second = await readWholeList(url, () => ({ ...(format === 'anthropic' ? ANTHROPIC_VERSION : {}), authorization: `Bearer ${key}` }), net);
   // Messages in the Gemini format are sent with its own header alone.
   return format === 'gemini' && second.kind === 'list' ? answer : second;
 }
@@ -282,13 +285,13 @@ function tellingAnswer(answers: readonly Answer[]): Answer | undefined {
     .find((answer) => answer !== undefined);
 }
 
-function problemIn(answer: Answer | undefined, address: string, key: string | undefined): string {
+function problemIn(answer: Answer | undefined, address: string, key: string | undefined, isSigned = false): string {
   const { host } = new URL(address);
   switch (answer?.kind) {
     case 'silent': return answer.why;
     case 'refused':
     case 'failed': {
-      if (answer.kind === 'refused' && !key) return `${host} asks for a key.`;
+      if (answer.kind === 'refused' && !key && !isSigned) return `${host} asks for a key.`;
       const said = readableErrorBody(answer.text);
       return refusal(host, answer.status, said && redactKnownValues(said, key ? [key] : [])).message.replace(/(?<![.!?…])$/, '.');
     }
@@ -315,18 +318,18 @@ export class ConnectionListError extends Error {
 
 /** The models of a provider or connection that is set up; throws when they can't be read. */
 export async function readConnectionModels(connection: ConnectionAddress, net: ConnectionNet): Promise<readonly ListedModel[]> {
-  const { address, format, key } = connection;
+  const { address, format, key, sign } = connection;
   const answers: Answer[] = [];
   for (const at of [address, withVersion(address, format)]) {
     if (at === undefined) continue;
-    const answer = await readListAs({ address: at, format, key }, net);
+    const answer = await readListAs({ address: at, format, key, sign }, net);
     if (answer.kind === 'list' && answer.models.length > 0) return answer.models;
     answers.push(answer);
     if (['silent', 'refused', 'list'].includes(answer.kind)) break;
   }
   const answer = tellingAnswer(answers);
   const isKeptBack = answer?.kind === 'silent' ? answer.isThere : answer !== undefined && !['missing', 'other', 'list'].includes(answer.kind);
-  throw new ConnectionListError(problemIn(answer, address, key), answer?.kind === 'missing', isKeptBack);
+  throw new ConnectionListError(problemIn(answer, address, key, sign !== undefined), answer?.kind === 'missing', isKeptBack);
 }
 
 export interface ConnectionQuestion {

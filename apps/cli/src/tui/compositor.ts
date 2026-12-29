@@ -1091,6 +1091,8 @@ export interface ScreenFrame {
   readonly searchGoesOn?: boolean | undefined;
   /** The row of `historyLines` the search is at. */
   readonly searchRow?: number | undefined;
+  /** What is said below the chat for some seconds is so long that it takes rows from the chat. */
+  readonly isSaidInRows: boolean;
   readonly footerTargets?: readonly FooterHitTarget[] | undefined;
   readonly modalHitTargets?: readonly ModalScreenHitTarget[] | undefined;
   /** Approval ID whose full approval bar (header, detail, and action row) is unobstructed and visible on screen. */
@@ -2336,6 +2338,7 @@ export function buildScreenFrame(
     searchMatchCount,
     ...(searchGoesOn ? { searchGoesOn } : {}),
     ...(searchRow !== undefined ? { searchRow } : {}),
+    isSaidInRows: saidRows.length > 0,
     footerTargets,
     modalHitTargets,
     ...(visibleApprovalId !== undefined ? { visibleApprovalId } : {}),

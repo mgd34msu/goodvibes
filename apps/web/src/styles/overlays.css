@@ -392,6 +392,9 @@
     min-height: 240px;
     max-height: none;
   }
+
+  .gv-model-picker-modal > .gv-model-col { min-height: 200px; }
+  .gv-model-picker-modal > .gv-model-col:has(> .gv-banner-warn) { min-height: 320px; }
 }
 
 /* What a plugin wrote to its log */

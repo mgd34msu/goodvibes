@@ -64,6 +64,19 @@ const SEND_RE = /send(?:line)?(?:\s{1,20}(?:--\s{1,20})?|\(\s{0,20})('\\''|\\*["
 const QUESTION_END_RE = /(?:assword|assphrase|asscode)[^"'\n|$#>]{0,60}["'](?:[\s;{}()]|\\[nrt]?){0,60}(?:\w{1,40}\.)?$/i;
 const QUESTION_CHARS = 200;
 
+/** An answer without the line ends and spaces behind it, also those written as `\r`. It is read from its end, for which a long row of signs in it is no work. */
+function withoutLineEnds(answer: string): string {
+  let end = answer.length;
+  for (let before = -1; before !== end;) {
+    before = end;
+    while (/\s/.test(answer[end - 1] ?? '')) end -= 1;
+    if (!/[rn]/.test(answer[end - 1] ?? '') || answer[end - 2] !== '\\') continue;
+    end -= 2;
+    while (answer[end - 1] === '\\') end -= 1;
+  }
+  return answer.slice(0, end);
+}
+
 /** Finds passwords that a program types in when it is asked for them: `expect "password:"; send "...\r"`. */
 export function collectAnswerSpans(text: string, outSpans: RedactionSpan[]): void {
   for (const match of text.matchAll(SEND_RE)) {
@@ -72,7 +85,7 @@ export function collectAnswerSpans(text: string, outSpans: RedactionSpan[]): voi
     const start = index + match[0].length;
     const close = closingQuote(text, start, match[1]!);
     if (close === -1) continue;
-    const value = text.slice(start, close).replace(/(?:\\+[rn]|\s)+$/, '');
+    const value = withoutLineEnds(text.slice(start, close));
     // `send "$password\r"`, `send "[exec cat password.txt]\r"`
     if (value !== '' && !/\n|^\\*[$[]/.test(value)) outSpans.push({ start, end: start + value.length, replacement: '[REDACTED]', priority: 60 });
   }

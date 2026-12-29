@@ -94,13 +94,17 @@ sub name_socket_there {
   umask $was;
   return $error;
 }
-# A Git folder by its own path, and not by that of something in it.
-sub git_at {
+# A folder by its own path, and not by that of something in it.
+sub open_folder {
   my ($folder, $at) = @_;
   my $path = text_at($at) // return;
   $folder &= 0xffffffff;
   my $start = ord $path == 47 ? '' : readlink("/proc/$asker/" . ($folder == 0xffffff9c ? 'cwd' : "fd/$folder")) // return;
-  my $open = open_in($view, "$start/$path") // return;
+  return open_in($view, "$start/$path");
+}
+# The same for a Git folder.
+sub git_at {
+  my $open = &open_folder // return;
   my @s = stat "/proc/self/fd/$open";
   my $f = $known{$s[1]};
   return $f && $f->{git} && !$f->{free} && !$f->{is_copy} && $f->{disk} == $s[0] && may_make($f) && is_at_home() ? $f : undef;
@@ -116,28 +120,69 @@ sub is_writable {
   }
   return syscall($n{faccessat}, -100, $path, $mode & 7) == 0 ? 0 : $! + 0;
 }
+# The real folder where the command has its own one, or has something of its own around it. The folders in there are mounts of their
+# own for the command, and only what is made in the real ones can get a name in each of them.
+sub real_folder {
+  my $open = &open_folder // return;
+  my $here = "/proc/self/fd/$open";
+  my @s = stat $here;
+  return if !@s || !$has_own || syscall($n{faccessat}, -100, $here, 3) != 0 || !is_at_home();
+  my $f = $known{$s[1]};
+  return $f->{git} || $f->{free} ? undef : $f->{real} if $f && $f->{disk} == $s[0];
+  my $seen = readlink $here;
+  return unless grep { index("$seen/", "$_->{seen}/") == 0 } values %apart_from;
+  my $real = real_at($seen) // return;
+  my @r = stat $real;
+  return @r && $r[0] == $s[0] && $r[1] == $s[1] ? $real : undef;
+}
 # A file without a name in a folder, which "name_nameless" can give one.
 sub make_nameless {
   my ($id, $folder, $at, $flags, $mode) = @_;
-  my $f = git_at($folder, $at) or return;
+  my $f = git_at($folder, $at);
+  my $real = $f ? $f->{real} : real_folder($folder, $at) // return;
   my $was = umask umask_of();
-  my $open = syscall($n{openat}, -100, $f->{real}, $flags & ~$n{nofollow} | 0x80000, ($mode || 0) + 0);
+  my $open = syscall($n{openat}, -100, $real, $flags & ~$n{nofollow} | 0x80000, ($mode || 0) + 0);
   my $error = $! + 0;
   umask $was;
   return $error if $open < 0;
   my $value = hand_over($id, $open, $flags);
   return defined $value ? (0, $value) : ();
 }
-# Returns nothing if this is no file without a name.
+# Returns nothing if this is no open file.
 sub name_nameless {
   my ($folder, $at, $to_folder, $to_at, $flags) = @_;
   my $open;
   if ($flags & 0x1000 && (text_at($at) // '/') eq '') { $open = $folder & 0xffffffff }
-  elsif ($flags & 0x400 && (text_at($at) // '') =~ $OPEN_BY_PATH) { $open = $1 }
+  elsif ($flags & 0x400 && ((text_at($at) // '') =~ s{\A/dev/fd/}{/proc/self/fd/}r) =~ $OPEN_BY_PATH) { $open = $1 }
   else { return }
-  my ($f, $name, $is_closed) = place_of($to_folder, $to_at) or return;
-  return if !may_make($f, $is_closed) || is_only_its_own($f, $name);
-  return syscall($n{linkat}, -100, "/proc/$asker/fd/$open", -100, "$f->{real}/$name", 0x400) == 0 ? 0 : $! + 0;
+  my $path = path_of_open($open);
+  $open = "/proc/$asker/fd/$open";
+  my ($f, $name, $is_closed) = place_of($to_folder, $to_at);
+  if ($f && may_make($f, $is_closed) && !is_only_its_own($f, $name)) {
+    return syscall($n{linkat}, -100, $open, -100, "$f->{real}/$name", 0x400) == 0 ? 0 : $! + 0;
+  }
+  return if !$has_own || $f && $f->{git};
+  my @s = stat $open or return;
+  if ($s[3]) {
+    # It has a name, by which it is found like any other.
+    my ($above, $its) = path_at(0, $path // return) or return;
+    my $dir = open_in($view, $above) // return;
+    my @t = lstat "/proc/self/fd/$dir/$its";
+    return @t && $t[0] == $s[0] && $t[1] == $s[1] ? put_link(0, $path, $to_folder, $to_at) : undef;
+  }
+  # A folder that the command has just made is found by its name in the real one.
+  for (1 .. 64) { read_changes() or last }
+  my ($target, $is_over_own);
+  if ($f) { ($target, $is_over_own) = entry_in($f, $name, 1) }
+  else {
+    my ($above, $to_name) = path_at($to_folder, $to_at) or return;
+    $target = entry_at($above, $to_name, open_in($view, $above) // return, 1);
+  }
+  return unless defined $target;
+  # 18: one that the command has not from "make_nameless".
+  if (syscall($n{linkat}, -100, $open, -100, $target, 0x400) != 0) { return $! == 18 ? undef : $! + 0 }
+  if ($f) { delete $f->{carried}{$name}; renew($f, $name, $is_over_own) }
+  return 0;
 }
 `;
 
@@ -215,13 +260,17 @@ const nameSocketThere = (number, at, length) => {
   opened.push(socket);
   return withItsUmask(() => (does("bind", socket, text, text.length) ? 0 : error));
 };
-// A Git folder by its own path, and not by that of something in it.
-const gitAt = (given, at) => {
+// A folder by its own path, and not by that of something in it.
+const openFolder = (given, at) => {
   const path = textAt(at);
-  if (path === null) return;
+  if (path === null) return -1;
   const folder = Number(BigInt.asIntN(32, given));
   const start = path.startsWith("/") ? "" : readlink("/proc/" + asker + (folder === -100 ? "/cwd" : "/fd/" + folder));
-  const open = start === null ? -1 : openIn(view, start + "/" + path);
+  return start === null ? -1 : openIn(view, start + "/" + path);
+};
+// The same for a Git folder.
+const gitAt = (given, at) => {
+  const open = openFolder(given, at);
   const s = open < 0 ? null : stat("/proc/self/fd/" + open);
   const f = s ? known.get(folderKey(s)) : undefined;
   return f?.isGit && !f.isFree && !f.isCopy && mayMake(f, false) && isAtHome() ? f : undefined;
@@ -232,20 +281,54 @@ const isWritable = (folder, at, mode) => {
   if (!git && !(found && mayMake(found[0], found[2]))) return;
   return does("faccessat", -100, git ? git.real : found[0].real + "/" + found[1], mode & 7) ? 0 : error;
 };
+// The real folder where the command has its own one, or has something of its own around it. The folders in there are mounts of their
+// own for the command, and only what is made in the real ones can get a name in each of them.
+const realFolder = (folder, at) => {
+  const open = openFolder(folder, at);
+  const here = "/proc/self/fd/" + open;
+  const s = open < 0 ? null : stat(here);
+  if (!s || !hasOwn || !does("faccessat", -100, here, 3) || !isAtHome()) return;
+  const f = known.get(folderKey(s));
+  if (f) return f.isGit || f.isFree ? undefined : f.real;
+  const seen = readlink(here);
+  if (![...apartFrom.values()].some((own) => (seen + "/").startsWith(own.seen + "/"))) return;
+  const real = realAt(seen);
+  return real !== null && isSameFile(real, here) ? real : undefined;
+};
 // A file without a name in a folder, which nameNameless can give one.
 const makeNameless = (id, folder, at, flags, mode) => {
-  const f = gitAt(folder, at);
-  if (!f) return;
-  const open = withItsUmask(() => call("openat", -100, f.real, (flags & ~n.nofollow) | 0x80000, mode));
+  const real = gitAt(folder, at)?.real ?? realFolder(folder, at);
+  if (real === undefined) return;
+  const open = withItsUmask(() => call("openat", -100, real, (flags & ~n.nofollow) | 0x80000, mode));
   return open < 0 ? error : handOver(id, open, flags);
 };
-// Returns nothing if this is no file without a name.
+// Returns nothing if this is no open file.
 const nameNameless = (folder, at, toFolder, toAt, flags) => {
-  const path = flags & 0x1400 ? textAt(at) : null;
-  const open = path === null ? undefined : path === "" ? (flags & 0x1000 ? folder & 0xffffffffn : undefined) : flags & 0x400 ? OPEN_BY_PATH.exec(path)?.[1] : undefined;
-  if (open === undefined) return;
+  const text = flags & 0x1400 ? textAt(at) : null;
+  const number = text === null ? undefined : text === "" ? (flags & 0x1000 ? folder & 0xffffffffn : undefined) : flags & 0x400 ? OPEN_BY_PATH.exec(text.replace(/^\/dev\/fd\//, "/proc/self/fd/"))?.[1] : undefined;
+  if (number === undefined) return;
+  const [path, open] = [pathOfOpen(BigInt(number)), "/proc/" + asker + "/fd/" + number];
   const found = placeOf(toFolder, toAt);
-  if (!found || !mayMake(found[0], found[2]) || isOnlyItsOwn(found[0], found[1])) return;
-  return does("linkat", -100, "/proc/" + asker + "/fd/" + open, -100, found[0].real + "/" + found[1], 0x400) ? 0 : error;
+  if (found && mayMake(found[0], found[2]) && !isOnlyItsOwn(found[0], found[1])) return does("linkat", -100, open, -100, found[0].real + "/" + found[1], 0x400) ? 0 : error;
+  const s = stat(open);
+  if (!hasOwn || found?.[0].isGit || !s) return;
+  if (s.links) {
+    // It has a name, by which it is found like any other.
+    const place = path === undefined ? null : pathAt(0n, path);
+    const dir = place ? openIn(view, place.above) : -1;
+    const its = dir < 0 ? null : lstat("/proc/self/fd/" + dir + "/" + place.name);
+    return its && isSame(its, s) ? putLink(0n, path, toFolder, toAt) : undefined;
+  }
+  // A folder that the command has just made is found by its name in the real one.
+  for (let i = 0; i < 64 && readChanges(); i += 1);
+  const to = found ? null : pathAt(toFolder, toAt);
+  if (!found && (!to || (to.open = openIn(view, to.above)) < 0)) return;
+  const target = found ? entryIn(found, 1) : entryAt(to, 1);
+  if (!target) return;
+  const isOverOwn = found && mark(found[0].at + "/" + found[1]) === false;
+  // 18: one that the command has not from makeNameless.
+  if (!does("linkat", -100, open, -100, target, 0x400)) return error === 18 ? undefined : error;
+  if (found) { found[0].carried.delete(found[1]); renew(found[0], found[1], isOverOwn); }
+  return 0;
 };
 `;

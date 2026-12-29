@@ -54,7 +54,7 @@ export interface GitCommand {
   readonly setRights?: ((rights: LandlockRights, beside: string | null) => void) | undefined;
   /** What it has pushed. All of it is there once the command has ended. */
   readonly pushes: readonly GitPush[];
-  /** By settings file, how many errors came from Gits that could not write it themselves and whose settings GoodVibes has saved. */
+  /** By settings file, how many errors came from Gits that could not write it themselves and whose settings are saved. */
   readonly savedErrors?: ReadonlyMap<string, number> | undefined;
 }
 
@@ -549,6 +549,7 @@ esac`;
 const MAY_SET = `    case $gv_name in
       branch)
         case " $* " in
+          *' -u'* | *' --set-upstream'*) gv_waits=1 ;;
           *' branch ' | *' -'[alrv]* | *' --all '* | *' --contains '* | *' --format'* | *' --list '* | *' --merged '* | *' --points-at '* | *' --remotes '* | *' --show-current '* | *' --sort'*) ;;
           *) gv_waits=1 ;;
         esac

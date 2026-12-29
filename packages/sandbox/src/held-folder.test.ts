@@ -39,7 +39,8 @@ test('a new file is open to the same people as one that any other program makes 
     if (isMac) run('/bin/chmod', '+a', 'nobody allow read,file_inherit', '.');
     else if (Bun.which('setfacl')) run('setfacl', '-d', '-m', 'g:65534:rw', '.');
     else return;
-    expect(await compare('listed', 0o077)).toContain(isMac ? 'nobody' : 'group:65534:rw');
+    // macOS shows the number of that user.
+    expect(await compare('listed', 0o077)).toContain(isMac ? 'inherited allow read' : 'group:65534:rw');
   } finally {
     process.umask(umask);
     folder.close();

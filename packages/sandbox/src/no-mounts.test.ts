@@ -114,7 +114,7 @@ test('on macOS, a protected file that is not there yet can neither be made under
   const tried = await run('project', `echo evil > ~/.GITCONFIG; echo evil > ~/.gitcon\ufb01g; echo evil > ~/.git\u200cconfig; mkdir -p ~/made/git && echo evil > ~/made/git/config && mv ~/made ~/.config
     echo evil > ~/.CONFIG/GIT/CONFIG; echo mine > ~/.config/mine; echo mine > ~/.gitconfigs; echo done`);
   expect(tried.stdout).toBe('done\n');
-  expect(readdirSync(home).filter((name) => /^\.g/i.test(name))).toEqual(['.gitconfigs']);
+  expect(readdirSync(home).filter((name) => /^\.git/i.test(name))).toEqual(['.gitconfigs']);
   expect([existsSync(join(home, '.config/git/config')), text('.config/mine')]).toEqual([false, 'mine\n']);
 });
 

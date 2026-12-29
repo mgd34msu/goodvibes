@@ -1156,6 +1156,7 @@ export class PythonPtcKernelManager {
       ...(activity.command !== undefined ? { command: activity.command } : {}),
       ...(activity.targetPaths !== undefined ? { targetPaths: activity.targetPaths } : {}),
       temporaryFolders: activity.temporaryFolders,
+      whyNot: activity.whyNot,
       rawInput: args,
       ownsItsInput: tool.ownsItsInput,
       sandboxed: containment.hasOsContainment && containment.useSandbox,

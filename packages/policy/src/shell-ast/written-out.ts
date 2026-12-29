@@ -552,7 +552,7 @@ function setIn(pattern: string, from: number): { readonly place: PatternSet; rea
     if (pattern[at] === live(']') && at > first) return { place: { isNot, ranges, classes }, end: at, isOdd: isOdd || (isNot && pattern[first] === live(']')) };
     const [whole, kind, name = ''] = named() ?? [];
     if (whole !== undefined && kind !== undefined) {
-      const known = kind === ':' ? CLASSES[plain(name)] : undefined;
+      const known = kind === ':' && Object.hasOwn(CLASSES, plain(name)) ? CLASSES[plain(name)] : undefined;
       if (known) classes.push(known);
       else if (kind === '=' && [...name].length === 1) ranges.push(name.codePointAt(0)!, name.codePointAt(0)!);
       at += whole.length;

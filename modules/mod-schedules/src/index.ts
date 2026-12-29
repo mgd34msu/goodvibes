@@ -1828,25 +1828,29 @@ export function createSchedulesModule(
         return activeStore;
       };
       if (ticker) { ticker.stop(); ticker = null; }
+      /** One that was deleted while it ran or waited stays gone. */
+      const tellStatus = (schedule: ScheduleRecord, status: 'running' | 'idle' | 'done' | 'error'): void => {
+        if (!disposed && gen === setupGeneration && activeStore.get(schedule.id)) publishScheduleStatusEvent(ctx, schedule, status);
+      };
       if (options?.onDue) {
         const onDueCb = options.onDue;
         ticker = new ScheduleTicker(activeStore, {
           onDue: async (schedule, runCtx) => {
-            if (!disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, schedule, 'running');
+            tellStatus(schedule, 'running');
             // A one-time schedule is over with it.
             options?.onChanged?.();
             try {
               await onDueCb(schedule, runCtx);
-              if (!disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, schedule, 'done');
+              tellStatus(schedule, 'done');
             } catch (err) {
-              if (!disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, schedule, 'error');
+              tellStatus(schedule, 'error');
               throw err;
             }
           },
           getTimeZone: userZone,
           isOn,
           isEnding: options.isEnding,
-          onWaitingChanged: (schedule, isRunning) => publishScheduleStatusEvent(ctx, schedule, isRunning ? 'running' : 'idle'),
+          onWaitingChanged: (schedule, isRunning) => tellStatus(schedule, isRunning ? 'running' : 'idle'),
           maxTickIntervalMs: options.tickIntervalMs,
           maxConcurrentRuns: options.maxConcurrentRuns,
           maxConcurrentPerSchedule: options.maxConcurrentPerSchedule,
@@ -1854,21 +1858,22 @@ export function createSchedulesModule(
         });
         ticker.start({ wasTurnedOff: options.isServiceStarting?.() === false });
         stopListening?.();
-        stopListening = options.onSwitch?.(() => ticker?.followSwitch());
+        stopListening = options.onSwitch?.(() => {
+          ticker?.followSwitch();
+          ctx.listChanged?.('schedules');
+        });
         options.onTickerReady?.(ticker);
       }
       const changed = (): void => {
         ticker?.reschedule();
         options?.onChanged?.();
+        ctx.listChanged?.('schedules');
       };
       options?.onReady?.({
         list: () => assertActive().list(),
         turn: (id, isEnabled) => {
           assertActive().setEnabled(id, isEnabled, currentNow(), userZone());
           changed();
-          const schedule = activeStore.get(id);
-          // The open lists read themselves again.
-          if (schedule) publishScheduleStatusEvent(ctx, schedule, ticker?.isScheduleRunning(id) ? 'running' : 'idle');
         },
       });
       ctx.registerRpc({
@@ -2062,7 +2067,8 @@ export function createSchedulesModule(
         handler: async (p) => {
           const s = assertActive();
           const updated = s.markRun(p.id, p.atMs, 'dispatched', undefined, userZone());
-          if (updated && !disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, { id: p.id, name: p.id }, 'done');
+          const ran = s.get(p.id);
+          if (updated && ran) tellStatus(ran, 'done');
           return { updated };
         },
       });

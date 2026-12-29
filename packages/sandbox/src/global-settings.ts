@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { noteNeeded, ownPlace } from './kept-folders.ts';
 
@@ -11,7 +11,7 @@ export interface GlobalSettings {
   readonly folder: string;
   /** Where kept scripts and covers for this copy can be. */
   readonly beside: string;
-  /** For when the command has ended. Gives what to say when it has changed something. */
+  /** For when the command has ended. Gives what to say when it has set something. */
   release(): readonly string[];
 }
 
@@ -32,6 +32,28 @@ const stateOf = (folder: string): string => ['', ...readdirSync(folder).sort()].
 function isUnchanged({ folder, state }: Copy): boolean {
   try {
     return stateOf(folder) === state;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether a file in it says something else than its source. Git also writes one anew when it sets what was set already, and a command
+ * can close the folder or give it other permissions. What a command has put in a file's place is not waited for.
+ */
+function saysOther(folder: string, source: string | null): boolean {
+  try {
+    return (source === null ? ['0'] : readdirSync(source)).some((name) => {
+      const before = source === null ? Buffer.alloc(0) : readFileSync(join(source, name));
+      const file = openSync(join(folder, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        // Git leaves the quotation marks out where it can, so what says the same is never longer.
+        const says = (text: Buffer): string => text.toString('latin1').replaceAll('"', '');
+        return fstatSync(file).size > before.length || says(readFileSync(file)) !== says(before);
+      } finally {
+        closeSync(file);
+      }
+    });
   } catch {
     return false;
   }
@@ -77,10 +99,11 @@ export function globalSettings(source: string | null, sessionFolder: string): Gl
     folder: own.folder,
     beside,
     release: () => {
-      const wasChanged = !isUnchanged(own);
-      const again = wasChanged ? fillAgain(own, source) : own;
+      const wasTouched = !isUnchanged(own);
+      const isSet = wasTouched && saysOther(own.folder, source);
+      const again = wasTouched ? fillAgain(own, source) : own;
       if (again) ready.push(again);
-      return wasChanged
+      return isSet
         ? ['What `git config --global` set here counted for this command only, because your own Git settings are closed to commands. '
           + '`git config` without `--global` sets it for the repository.']
         : [];

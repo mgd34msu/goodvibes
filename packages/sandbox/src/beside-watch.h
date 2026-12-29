@@ -143,9 +143,10 @@ static void hand_to(long who, size stack, long fd, unsigned flags) {
       result = make_call(&one, FCNTL, (size)got, flags & NOT_FOR_OTHERS ? LOWEST_NOT_FOR_OTHERS : LOWEST, 0, 0);
       make_call(&one, CLOSE, (size)got, 0, 0, 0);
     }
+    /* The other program may start the file at once, and the system starts none that somebody still has open for writing. */
+    call(CLOSE, fd, 0, 0, 0, 0);
     let_on(&one, result < 0 ? -NO_ACCESS : result);
-  }
-  call(CLOSE, fd, 0, 0, 0, 0);
+  } else call(CLOSE, fd, 0, 0, 0, 0);
 }
 
 static void open_for(const struct step *step, size stack, size at, size path, size flags, size mode) {

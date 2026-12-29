@@ -131,6 +131,17 @@ export function placeBehindLinks(ctx: MultiWorkspaceContextLike, path: string): 
   }
 }
 
+/** Why no tool goes there, for a call that is only described yet. `undefined` also where the path has no link in it. */
+export function whyNotThere(ctx: MultiWorkspaceContextLike, path: string): string | undefined {
+  try {
+    const { roots, behind } = lookBehindLinks(ctx, path);
+    return behind && whyNotBehindLinks(path, behind, roots);
+  } catch {
+    // What is wrong with the workspace is said when the tool runs.
+    return undefined;
+  }
+}
+
 /**
  * What a path of the agent's leads to, for the tools that read and change files. Links inside the folders of the workspace
  * and from one to another are followed. `folder`: the real path of a folder.

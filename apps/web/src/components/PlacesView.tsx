@@ -112,6 +112,7 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
             projects={projects}
             activeProjectId={activeProjectId}
             fleet={state.fleet}
+            changes={state.listChanges?.schedules}
             onNotify={onNotify}
             onModuleOff={() => setSchedulesOff(true)}
           />

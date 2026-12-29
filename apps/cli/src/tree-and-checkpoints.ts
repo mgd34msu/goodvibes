@@ -1,7 +1,7 @@
 import { describeLeftAlone, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { firstChars, shownMessage, type CheckpointRecord, type OwnTurnReason } from '@goodvibes/contracts';
 import type { SlashCommandContext } from './commands.ts';
-import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
+import { plainLines, sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { CHAT_OVER_SSH } from './tui/setting-switches.ts';
 
 export interface SessionTreeNodeSummary {
@@ -262,7 +262,7 @@ export async function runTreeSlashCommand(args: readonly string[], ctx: SlashCom
       ? res.summary
       : (typeof summaryObj?.summary === 'string' ? summaryObj.summary : 'The summary was made.');
     const resolvedBranch = res?.branchId ?? summaryObj?.branchId ?? branchId;
-    ctx.write(`Summary of ${resolvedBranch ? `the branch ${sanitizeDisplayText(resolvedBranch)}` : 'this branch'}:\n${sanitizeDisplayText(summaryText)}\n`);
+    ctx.write(`Summary of ${resolvedBranch ? `the branch ${sanitizeDisplayText(resolvedBranch)}` : 'this branch'}:\n${plainLines(summaryText).join('\n')}\n`);
     return;
   }
 

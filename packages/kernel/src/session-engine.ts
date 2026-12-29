@@ -1896,6 +1896,7 @@ export class SessionEngine {
     readonly targetPaths?: readonly string[] | undefined;
     readonly placesThere?: ReadonlyMap<string, string> | undefined;
     readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
+    readonly whyNot?: (() => string | undefined) | undefined;
     readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
     /** For the input that a hook has made of `rawInput`. */
     readonly describe?: DescribeCall | undefined;
@@ -1958,7 +1959,7 @@ export class SessionEngine {
     let effectiveCommand = input.command;
     let effectiveSummary = input.summary;
     let effectiveTargetPaths = input.targetPaths;
-    let { placesThere, temporaryFolders } = input;
+    let { placesThere, temporaryFolders, whyNot } = input;
     let isCallOnCard = true;
     let effectiveOutgoingFields = input.outgoingFields;
     let effectiveExactMatchFields = input.exactMatchFields;
@@ -2011,7 +2012,7 @@ export class SessionEngine {
           const ownSummary = hookRes.updatedInput['summary'];
           isCallOnCard = !isAnother || (described !== undefined && typeof ownSummary !== 'string');
           if (described) {
-            ({ label: effectiveSummary, command: effectiveCommand, targetPaths: effectiveTargetPaths, placesThere, temporaryFolders } = described);
+            ({ label: effectiveSummary, command: effectiveCommand, targetPaths: effectiveTargetPaths, placesThere, temporaryFolders, whyNot } = described);
             const shown = this.activeToolMeta.get(metaKey)?.shown;
             if (shown) this.emitToolCall(input.sessionId, input.turnId, { ...shown, label: described.label, detail: described.detail });
           }
@@ -2187,6 +2188,9 @@ export class SessionEngine {
         ...networkFor(decision.isolateNetwork, runsLikeMax),
       };
     }
+
+    const cannot = whyNot?.();
+    if (cannot !== undefined) return { allowed: false, scope: 'once', reason: cannot, ...hookExtras };
 
     // Nobody can answer in a session a schedule or an incoming event started.
     if (input.autonomous && !input.interactiveOwnerPresent) {

@@ -12,7 +12,7 @@ import {
   handleMcpServeCommand,
   handleMcpSubcommand,
 } from '../cli-mcp-commands.ts';
-import { handlePluginSubcommand } from '../plugin-command.ts';
+import { handlePluginSubcommand, saidByPluginCommand } from '../plugin-command.ts';
 import { sanitizeDisplayText, stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import type { runInteractivePicker } from '../tui/palette.ts';
 import type { TypedAhead } from '../tui/typed-ahead.ts';
@@ -72,17 +72,7 @@ export async function tryInvokePluginSlashCommand(input: {
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
       workspaceRoot: input.cwd,
     });
-    const lines = Array.isArray(res?.output)
-      ? res.output.map((line) => sanitizeDisplayText(String(line)))
-      : [];
-    if (lines.length > 0) {
-      input.out(`${lines.join('\n')}\n`);
-    } else if (res?.result !== undefined) {
-      const formatted = typeof res.result === 'string'
-        ? sanitizeDisplayText(res.result)
-        : sanitizeDisplayText(JSON.stringify(res.result, null, 2));
-      input.out(`${formatted}\n`);
-    }
+    input.out(`${saidByPluginCommand(`/${match.name.replace(/^\/+/, '')}`, res)}\n`);
   } catch (err) {
     input.errOut(`${sanitizeDisplayText(whyNotDone(`Plugin command "/${match.name}" failed`, err))}\n`);
   }

@@ -226,7 +226,7 @@ export async function snapshotControlsInternalImpl(
     const resolvedLive = effectiveSnapHref
       ? await host.resolveLiveUrlWithUserinfoMarker(effectiveSnapHref, pageId, page.sessionId)
       : null;
-    // C3: Re-verify page liveness and monotonic secret containment epoch after ALL awaits so a
+    // Re-verify page liveness and monotonic secret containment epoch after ALL awaits so a
     // closed page can NEVER be resurrected in `host.pages`/`host.controlSnapshots` or leak raw text.
     const livePage = host.pages.get(pageId);
     if (!livePage || host.cdpClients.get(pageId) !== cdp) {

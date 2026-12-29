@@ -152,7 +152,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     call ? AbortSignal.any([daemon.daemonShutdownAbort.signal, call.signal]) : daemon.daemonShutdownAbort.signal;
 
   // =========================================================================
-  // E1: Multi-Repo Workspaces (`session.workspace.attach` / `detach`)
+  // Multi-Repo Workspaces (`session.workspace.attach` / `detach`)
   // =========================================================================
 
   ctx.registerRpc({
@@ -282,7 +282,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
   });
 
   // =========================================================================
-  // E2: Durable Turn Signals & Non-Linear Session Trees
+  // Durable Turn Signals & Non-Linear Session Trees
   // =========================================================================
 
   ctx.registerRpc({
@@ -448,7 +448,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
   });
 
   // =========================================================================
-  // E3: Dynamic ACP Registry (`acp.agents.*`)
+  // Dynamic ACP Registry (`acp.agents.*`)
   // =========================================================================
 
   /** Says whether the program of an agent is on this computer. */
@@ -613,7 +613,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
   });
 
   // =========================================================================
-  // E4: MCP Apps (`mcp.apps.readResource`, `mcp.apps.callTool`)
+  // MCP Apps (`mcp.apps.readResource`, `mcp.apps.callTool`)
   // =========================================================================
 
   ctx.registerRpc({

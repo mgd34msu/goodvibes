@@ -948,17 +948,20 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           isShellPromptShown = false;
           rl.prevRows = 0;
         };
+        const goOnAfterStop = (): void => {
+          // What stands above the cursor now is no longer the line but what the shell has shown since.
+          rl.prevRows = 0;
+          goOn();
+        };
         // On Ctrl+Z readline stops only this program. A script that started it goes on waiting then, and nobody has the terminal.
         rl.on('SIGTSTP', () => {
           rl.pause();
           process.stdin.setRawMode(false);
-          process.off('SIGCONT', goOn);
-          process.once('SIGCONT', goOn);
+          process.off('SIGCONT', goOnAfterStop);
+          process.once('SIGCONT', goOnAfterStop);
           process.kill(0, 'SIGTSTP');
-          // What stands above the cursor now is no longer the line but what the shell has shown since.
-          rl.prevRows = 0;
-          // Without a shell above it nothing stops.
-          goOn();
+          // Without a shell above it nothing stops, and the line is still there. After a stop SIGCONT is heard before this.
+          setImmediate(goOn);
         });
       }
     }

@@ -730,6 +730,11 @@ sub cut {
   return if $name eq '' || $name eq '.' || $name eq '..';
   return (as_seen($folder, substr $path, 0, $cut + 1), $name);
 }
+sub is_folder_at {
+  my ($folder, $at) = @_;
+  my ($above, $name) = cut($folder, text_at($at) // return 1) or return 1;
+  return lstat("$above$name") && -d _;
+}
 sub as_seen {
   my ($folder, $path) = @_;
   if (ord $path == 47) {
@@ -1164,6 +1169,8 @@ sub make_file {
   }
   for ($flags & 0100 ? 1 .. 5 : ()) {
     my $asked = path_at($at) // last;
+    # With a slash at its end, a path is that of a folder.
+    last if $asked =~ m{/\z};
     # "openat2" is for programs that say which links they follow.
     $asked = end_of($folder, $asked) unless $flags & (0200 | $n{nofollow}) || unpack('x16 l', $request) == $n{openat2};
     my ($f, $name, $dir, $is_closed) = place_in($folder, $asked) or last;
@@ -1554,8 +1561,8 @@ sub name_socket {
   my $address = memory($at, $length);
   return unless defined $address && unpack('S', $address) == 1;
   my $path = unpack 'Z*', substr $address, 2;
-  # A name that isn't in any folder.
-  return if $path eq '';
+  # A name that isn't in any folder, or that of a folder.
+  return if $path =~ m{(?:\A|/)\z};
   my ($f, $name, $dir) = place_in(0xffffff9c, $path) or return;
   return if $f->{never}{$name} || no_more_there($f);
   return 98 if is_there($f, $name, $dir);

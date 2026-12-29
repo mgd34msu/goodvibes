@@ -32,6 +32,7 @@ interface CommitUnderWay {
   readonly hookRun: HooksUnderWay | undefined;
   /** Ends the waiting for other work at the index, as long as Git has not begun. */
   readonly waits: AbortController;
+  hasBegun: boolean;
   stoppedBy: 'You' | 'GoodVibes' | null;
 }
 
@@ -119,11 +120,13 @@ export class UserCommits {
     look = Promise.resolve();
     const note = readCommitNote(place.gitDir);
     if (note?.outcome) {
-      this.ended.set(place.worktree, { outcome: note.outcome, isCutOff: note.isCutOff ?? false });
+      const { outcome, leftTree } = note;
+      this.ended.set(place.worktree, { outcome, isCutOff: note.isCutOff ?? false });
+      if (leftTree !== undefined && 'result' in outcome) void this.next(place, () => this.seeToTheIndex(cwd, place, note, leftTree, outcome));
     } else if (note) {
       const { id, startedAt, hooks, runFolder, git } = note;
       const hookRun = runFolder === undefined ? undefined : new HooksUnderWay(runFolder, hooks.programs, git === undefined ? undefined : Number.parseInt(git, 10));
-      const under: CommitUnderWay = { id, startedAt, hooks, hookRun, waits: new AbortController(), stoppedBy: null };
+      const under: CommitUnderWay = { id, startedAt, hooks, hookRun, waits: new AbortController(), hasBegun: true, stoppedBy: null };
       const isUnderWay = isStillCommitting(note);
       if (isUnderWay) this.underWay.set(place.worktree, under);
       const end = this.next(place, () => this.seeToItsEnd(cwd, place, note, under));
@@ -133,14 +136,24 @@ export class UserCommits {
     return look;
   }
 
+  /** Does what a service before this one had no time for: it ended while other work at the index was under way. */
+  private async seeToTheIndex(cwd: string, place: Place, note: CommitNote, leftTree: string, outcome: Extract<CommitOutcome, { result: unknown }>): Promise<void> {
+    try {
+      if (!await unstageHookChanges(cwd, leftTree, outcome.result.sha, this.containment, this.ending.signal)) return;
+      this.end(place, { ...note, leftTree: undefined }, { outcome, isCutOff: false });
+    } catch (err) {
+      this.end(place, { ...note, leftTree: undefined }, { outcome: { id: note.id, error: err instanceof Error ? err.message : String(err) }, isCutOff: false });
+    }
+  }
+
   private async seeToItsEnd(cwd: string, place: Place, note: CommitNote, under: CommitUnderWay): Promise<void> {
     while (isStillCommitting(note)) await new Promise((go) => { setTimeout(go, LOOK_AGAIN_MS); });
-    const { id } = note;
+    const { id, meant } = note;
     try {
       const made = await findCommitOf(cwd, note, this.containment);
-      if (made && note.meant) await unstageHookChanges(cwd, note.meant, made.sha, this.containment);
+      const isDone = !made || !meant || await unstageHookChanges(cwd, meant, made.sha, this.containment, this.ending.signal);
       const refusal = made ? undefined : describeRefusal(under);
-      this.end(place, note, made
+      this.end(place, isDone ? note : { ...note, leftTree: meant }, made
         ? { outcome: { id, result: describeCommit(made, under, true) }, isCutOff: false }
         : { outcome: { id, error: refusal ?? 'GoodVibes ended during this commit. Nothing was committed.' }, isCutOff: refusal === undefined || under.stoppedBy === 'GoodVibes' });
     } catch (err) {
@@ -168,7 +181,8 @@ export class UserCommits {
         : undefined;
       const startedAt = Date.now();
       const waits = new AbortController();
-      under = { id, startedAt, hooks, hookRun, waits, stoppedBy: null };
+      const committing: CommitUnderWay = { id, startedAt, hooks, hookRun, waits, hasBegun: false, stoppedBy: null };
+      under = committing;
       this.underWay.set(place.worktree, under);
       // From here on, `dispose()` stops it.
       this.ending.signal.throwIfAborted();
@@ -176,14 +190,19 @@ export class UserCommits {
       const begun: CommitNote = { id, startedAt, parent: head.ok ? head.stdout.trim() : null, hooks, runFolder: hookRun?.folder };
       note = begun;
       writeCommitNote(place.gitDir, begun);
-      const made = await commitStaged(cwd, message, {
+      const { leftTree, ...made } = await commitStaged(cwd, message, {
         ...this.containment,
         hookRun,
         date: commitDate(startedAt),
         waits: waits.signal,
+        ending: this.ending.signal,
+        onBegin: () => {
+          waits.signal.throwIfAborted();
+          committing.hasBegun = true;
+        },
         onStart: (pid, meant) => writeCommitNote(place.gitDir, { ...begun, git: processName(pid) ?? undefined, meant }),
       });
-      return this.end(place, note, { outcome: { id, result: describeCommit(made, under) }, isCutOff: false });
+      return this.end(place, { ...note, leftTree }, { outcome: { id, result: describeCommit(made, under) }, isCutOff: false });
     } catch (err) {
       const error = (under && describeRefusal(under)) ?? (err instanceof Error ? err.message : String(err));
       return this.end(place, note, { outcome: { id, error }, isCutOff: this.ending.signal.aborted });
@@ -215,16 +234,19 @@ export class UserCommits {
     };
   }
 
-  /** Ends the hook that runs. It may put things in order first, unless `force` is set. Says whether there was one to stop. */
+  /**
+   * Ends the hook that runs. It may put things in order first, unless `force` is set. A commit that still waits for other work
+   * at the index isn't made. Says whether there was something to stop.
+   */
   stop(rawCwd: string, force: boolean): boolean {
     const cwd = assertSafeWorkspaceDir(rawCwd, 'git working directory');
     const place = this.placeOf(cwd);
     if (place) void this.look(cwd, place);
     const under = place && this.underWay.get(place.worktree);
-    if (!under?.hookRun) return false;
+    if (!under || (under.hasBegun && !under.hookRun)) return false;
     under.stoppedBy ??= 'You';
     under.waits.abort(new Error('You stopped the commit. Nothing was committed.'));
-    under.hookRun.stop(force);
+    under.hookRun?.stop(force);
     return true;
   }
 

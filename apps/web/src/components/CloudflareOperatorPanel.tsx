@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { useSwitchings } from '../lib/client-store.ts';
 import type { CloudflarePlaces, CloudflareStatus, Named } from '../lib/cloudflare.ts';
 import { usePlaceState } from '../lib/page-place.ts';
-import { useReadings, type WhyRead } from '../lib/readings.ts';
+import { isRead, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { CloudflareAccess } from './CloudflareAccess.tsx';
@@ -138,7 +138,15 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
           <Tab id="names" shown={tab}>
             {zone
               ? <CloudflareNames {...part} key={zone.id} zone={zone} />
-              : <div className="gv-muted">{zones.length > 0 ? 'Choose a domain above first.' : 'This account has no domain.'}</div>}
+              : zones.length > 0 || places?.selectedAccount?.id === account.id
+                ? (
+                  <div className="gv-muted">
+                    {/* What could not be read stands above. */}
+                    {zones.length > 0 ? 'Choose a domain above first.' : places?.warnings.length ? 'No domain of this account is known.' : 'This account has no domain.'}
+                  </div>
+                )
+                // What is there is still of the account before.
+                : <ReadingLine reading={isRead(readings['places']) ? undefined : readings['places']} what="The domains of this account" onLoad={() => void readPlaces({ isByPerson: true })} />}
           </Tab>
           <Tab id="access" shown={tab}><CloudflareAccess {...part} key={account.id} accountId={account.id} /></Tab>
           <Tab id="workers" shown={tab}><CloudflareWorkers {...part} key={account.id} accountId={account.id} /></Tab>

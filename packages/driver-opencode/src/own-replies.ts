@@ -340,6 +340,7 @@ export class OpenCodeOwnReplies {
     const sessionID = this.input.sessionId();
     // The user can have written again after its end, which is the beginning of the next one.
     const next = own.isOver ? own.kept.splice(own.kept.findLastIndex(({ type }) => type === 'session.idle') + 1) : [];
+    const shown = new Set(own.kept.flatMap(({ data }) => words(record(data['info'])['id']) ?? []));
     const events = new ReadableStream<Uint8Array>({
       start: (controller) => {
         const show = ({ type, data }: OpenCodeEvent): void => {
@@ -359,7 +360,8 @@ export class OpenCodeOwnReplies {
     });
     if (own.isOver) {
       this.own = undefined;
-      this.takeAgain(next);
+      // OpenCode tells of a message once more when it has worked out what was changed after it. That begins nothing.
+      this.takeAgain(next.filter(({ data }) => !shown.has(words(record(data['info'])['id']) ?? '')));
     }
     return { messageId: own.messageId, events, isOver: () => own.isOver, isCut: () => own.isCut === true };
   }

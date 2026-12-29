@@ -36,6 +36,8 @@ export interface CloudflareStatus {
   readonly enabled: boolean;
   /** `operationalToken` is the key that GoodVibes has made for itself. */
   readonly configured: { readonly apiToken: boolean; readonly operationalToken: boolean; readonly tunnel: boolean };
+  /** What Cloudflare calls that key. */
+  readonly operationalTokenName?: string | undefined;
   readonly config: { readonly daemonHostname: string; readonly daemonBaseUrl: string; readonly tunnelName: string };
   readonly warnings: readonly string[];
   readonly deployed: readonly DeployedThing[];

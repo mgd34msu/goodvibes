@@ -348,26 +348,59 @@ function fittedPlaces(content: string, places: readonly EditMatchSpan[], { find,
   return { places: fitted, fit: { isMoved: texts.some((one) => one !== undefined && one !== replace), unclear } };
 }
 
-/** The number that a line has once the new texts are at these places. */
-function lineAfter(content: string, places: readonly EditMatchSpan[], replace: string, before: number): number {
-  let [seen, line, after] = [0, 1, before];
+/** Where the lines of a text are in the one that takes its place: those that both have, and the others about where they were. */
+function linesIn(text: string, given: string): (line: number) => number {
+  const [old, now] = [text.split(/\r?\n/), given.split(/\r?\n/)];
+  const most = Math.min(old.length, now.length);
+  let [first, last] = [0, 0];
+  while (first < most && old[first] === now[first]) first += 1;
+  while (last < most - first && old.at(-1 - last) === now.at(-1 - last)) last += 1;
+  return (line) => {
+    if (line < first) return line;
+    const end = now.length - last;
+    if (line >= old.length - last) return line - old.length + now.length;
+    const same = now.indexOf(old[line] ?? '', first);
+    return same >= 0 && same < end ? same : Math.min(line, Math.max(first, end - 1));
+  };
+}
+
+/** The numbers that these lines have once the new texts are at these places. All of them in one go: there can be thousands of both. */
+function linesAfter(content: string, places: readonly EditMatchSpan[], replace: string, lines: readonly number[]): ReadonlyMap<number, number> {
+  const after = new Map<number, number>();
+  const left = [...new Set(lines)].sort((a, b) => b - a);
+  const next = (most: number, now: (line: number) => number): void => {
+    for (let one = left.at(-1); one !== undefined && one <= most; one = left.at(-1)) {
+      after.set(one, now(one));
+      left.pop();
+    }
+  };
+  let [seen, line, moved] = [0, 1, 0];
   for (const { start, end, text, replacement } of places) {
+    if (left.length === 0) break;
     line += breaksIn(content.slice(seen, start));
-    if (line >= before) break;
-    const taken = breaksIn(text);
-    // A line that is replaced itself is where the new text of that place is.
-    after += breaksIn(replacement ?? replace) - Math.min(taken, before - line);
-    line += taken;
     seen = end;
+    next(line - 1, (one) => one + moved);
+    const given = replacement ?? replace;
+    const taken = breaksIn(text);
+    // Behind a line break at its end, the line of the next text begins.
+    const last = line + taken - (text.endsWith('\n') ? 1 : 0);
+    if ((left.at(-1) ?? Infinity) <= last) {
+      const isBehindText = content.slice(content.lastIndexOf('\n', start - 1) + 1, start).trim() !== '';
+      const placed = linesIn(text, given);
+      next(last, (one) => line + moved + (one === line && isBehindText ? 0 : placed(one - line)));
+    }
+    line += taken;
+    moved += breaksIn(given) - taken;
   }
+  next(Infinity, (one) => one + moved);
   return after;
 }
 
 interface PutText {
   readonly text: string;
   readonly fit: Fit;
-  /** The number that a line of the file has now. */
-  readonly lineNow: (before: number) => number;
+  /** The numbers that lines of the file have now. */
+  readonly linesNow: (before: readonly number[]) => ReadonlyMap<number, number>;
 }
 
 /** Every place with exactly this text, and the file with the new one at some of them. */
@@ -380,7 +413,7 @@ export function exactPlaces(content: string, texts: EditTexts): {
     places: placesWith(file.text, find, true),
     put: (chosen) => {
       const { places, fit } = fittedPlaces(file.text, chosen, { find, replace: texts.replace, sameIn: 'words' });
-      return { text: put(places), fit, lineNow: (before) => lineAfter(file.text, places, texts.replace, before) };
+      return { text: put(places), fit, linesNow: (before) => linesAfter(file.text, places, texts.replace, before) };
     },
   };
 }

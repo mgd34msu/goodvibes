@@ -87,9 +87,16 @@ export interface WayTo {
 
 /** The cookies in a file that a browser or `git-cookie-authdaemon` has written which are for this address. */
 function cookiesFor(file: string, url: URL): string | undefined {
+  let lines: readonly string[];
+  try {
+    lines = readFileSync(file, 'utf8').split('\n');
+  } catch {
+    // Git goes on without them, such as with settings that came from another computer without the file.
+    return undefined;
+  }
   const now = Date.now() / 1000;
   const found = new Map<string, { readonly host: string; readonly folder: string; readonly isSent: boolean; readonly text: string }>();
-  for (const line of readFileSync(file, 'utf8').split('\n')) {
+  for (const line of lines) {
     const [domain = '', isForAll = '', path = '', isSecure, until, name, value = ''] = line.replace(/^#HttpOnly_/, '').split('\t');
     if (name === undefined || line.startsWith('# ')) continue;
     const host = domain.replace(/^\./, '').toLowerCase();

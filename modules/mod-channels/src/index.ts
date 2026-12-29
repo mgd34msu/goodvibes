@@ -37,7 +37,7 @@ import {
 import { hasArrivedInDiscord, hasArrivedInSlack, hasArrivedOnNtfy, SLACK_MESSAGE, type Asked } from './arrived.ts';
 import { channelInWords, channelNamed, type NamedChannel } from './named-channel.ts';
 import { AGAIN_AFTER_MS, deliver, pause, type Delivery, type DeliveryOptions, type Route, type Sent } from './outgoing.ts';
-import { asSentence, errorText, isOwnWord, LISTEN_SENTENCES,lookedUp, mayPass, movedText, noAnswerOf, noneSaved, refusalOf, refusalSaid, serviceName, TokenRefusedError } from './refusals.ts';
+import { asSentence, errorText, isOwnWord, LISTEN_SENTENCES, lookedUp, mayPass, movedText, noAnswerOf, noneSaved, refusalOf, refusalSaid, serviceName, TokenRefusedError } from './refusals.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { sizeInSlack, SlackNames, toSlack } from './slack-text.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';

@@ -872,6 +872,7 @@ export function PersonalView(props: {
               setCalendars(now);
               note('calendar');
             }}
+            onNews={() => void loadTab('calendar', { isChanged: true })}
             onModuleOff={(err) => note('calendar', err)}
             ownerEmail={storedOwner.email ?? ''}
             ownerReading={readings['owner']}

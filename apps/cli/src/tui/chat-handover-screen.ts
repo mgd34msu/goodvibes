@@ -424,7 +424,7 @@ class HandoverScreen extends PagesScreen<Page> {
             signal,
             onPacked: async ({ name, sizeBytes }) => {
               show({ name, totalBytes: sizeBytes });
-              coming.file = await beginDownload(name);
+              coming.file = await beginDownload(name, sizeBytes);
             },
             onBytes: (doneBytes) => show({ doneBytes }),
           });

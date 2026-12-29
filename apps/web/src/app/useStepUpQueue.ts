@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   nextStepUpPromptId,
@@ -157,6 +157,10 @@ export function useStepUpQueue(params: UseStepUpQueueParams): UseStepUpQueueResu
   }, [cancelAllAppStepUps]);
 
   const activeGlobalStepUpMatchesHost = activeGlobalStepUp?.isCurrent() === true;
+  // The connection it was asked over is gone, so it can't be answered any more: the next question has its turn
+  useEffect(() => {
+    if (activeGlobalStepUp && !activeGlobalStepUpMatchesHost) handleGlobalStepUpCancel(activeGlobalStepUp);
+  }, [activeGlobalStepUp, activeGlobalStepUpMatchesHost, handleGlobalStepUpCancel]);
   const activeStepUpPrompt = (activeGlobalStepUpMatchesHost ? activeGlobalStepUp?.prompt : null) ?? appPendingStepUpPrompt;
 
   const handleActiveStepUpVerified = useCallback(async (assertion: string, verifiedPromptId?: string): Promise<void> => {

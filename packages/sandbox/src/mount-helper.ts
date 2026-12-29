@@ -173,8 +173,8 @@ close $told;
 if ($stays) { syscall($n{close}, $_) for 3, 4 }
 rights(1 << 18 | 1 << 19 | 1 << 21);
 syscall($n{prctl}, 4, 0, 0, 0, 0);
-# %led, %went: see "moved-folders.ts".
-our ($listener, $changes, $must_look, $waits, @makers, %led, %went) = (-1, -1, 0);
+# %led: see "moved-folders.ts".
+our ($listener, $changes, $must_look, $waits, @makers, %led) = (-1, -1, 0);
 # Read here, because this process has nothing else to do while the other one makes the mounts.
 if ($watching || $is_early) { eval "$watcher; 1" or failed($@) }
 if ($is_early) {

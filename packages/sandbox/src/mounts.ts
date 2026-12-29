@@ -127,7 +127,7 @@ const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
       capset: 126, rt_sigqueueinfo: 129, utime: 132, mknod: 133, prctl: 157, mount: 165, umount2: 166, setxattr: 188, lsetxattr: 189, fsetxattr: 190, fgetxattr: 193, llistxattr: 195, flistxattr: 196, removexattr: 197, lremovexattr: 198, fremovexattr: 199,
       getdents64: 217, clock_gettime: 228, exit_group: 231, utimes: 235, inotify_add_watch: 254, openat: 257, mkdirat: 258, mknodat: 259, fchownat: 260, futimesat: 261, newfstatat: 262, unlinkat: 263,
       renameat: 264, linkat: 265, symlinkat: 266, readlinkat: 267, fchmodat: 268, faccessat: 269, ppoll: 271, unshare: 272, utimensat: 280, signalfd4: 289, eventfd2: 290, dup3: 292, pipe2: 293,
-      inotify_init1: 294, prlimit64: 302, setns: 308, process_vm_readv: 310, process_vm_writev: 311, renameat2: 316, seccomp: 317, memfd_create: 319, execveat: 322, copy_file_range: 326, statx: 332,
+      inotify_init1: 294, prlimit64: 302, setns: 308, process_vm_readv: 310, process_vm_writev: 311, kcmp: 312, renameat2: 316, seccomp: 317, memfd_create: 319, execveat: 322, copy_file_range: 326, statx: 332,
     },
   },
   arm64: {
@@ -136,7 +136,7 @@ const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
       setxattr: 5, lsetxattr: 6, fsetxattr: 7, fgetxattr: 10, llistxattr: 12, flistxattr: 13, removexattr: 14, lremovexattr: 15, fremovexattr: 16, eventfd2: 19, dup3: 24, fcntl: 25, inotify_init1: 26, inotify_add_watch: 27, ioctl: 29, flock: 32, mknodat: 33, mkdirat: 34, unlinkat: 35, symlinkat: 36, linkat: 37, renameat: 38, umount2: 39, mount: 40,
       truncate: 45, ftruncate: 46, faccessat: 48, chdir: 49, fchdir: 50, fchmod: 52, fchmodat: 53, fchownat: 54, fchown: 55, openat: 56, close: 57, pipe2: 59, getdents64: 61, lseek: 62, read: 63, write: 64, ppoll: 73, signalfd4: 74, readlinkat: 78, newfstatat: 79, utimensat: 88,
       capset: 91, exit_group: 94, unshare: 97, clock_gettime: 113, ptrace: 117, kill: 129, rt_sigaction: 134, rt_sigprocmask: 135, rt_sigqueueinfo: 138, setpgid: 154, getpgid: 155, umask: 166, prctl: 167, getppid: 173, socket: 198, socketpair: 199, bind: 200,
-      sendmsg: 211, recvmsg: 212, munmap: 215, clone: 220, execve: 221, mmap: 222, wait4: 260, prlimit64: 261, setns: 268, process_vm_readv: 270, process_vm_writev: 271, renameat2: 276, seccomp: 277, memfd_create: 279, execveat: 281, copy_file_range: 285, statx: 291,
+      sendmsg: 211, recvmsg: 212, munmap: 215, clone: 220, execve: 221, mmap: 222, wait4: 260, prlimit64: 261, setns: 268, process_vm_readv: 270, process_vm_writev: 271, kcmp: 272, renameat2: 276, seccomp: 277, memfd_create: 279, execveat: 281, copy_file_range: 285, statx: 291,
     },
   },
 };

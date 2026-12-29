@@ -8,6 +8,7 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   requestUntilSilent,
+  withinLimit,
 } from '@goodvibes/sandbox';
 import { readWebPage } from '@goodvibes/tools-core';
 import { CdpSessionClient } from './cdp-client.ts';
@@ -1393,7 +1394,8 @@ export async function openPageImpl(
       host.recordBrowserExposure(normalizedSessionId, currentUrl.origin, host.sanitizeUrlForTaint(currentUrl, normalizedSessionId));
     }
 
-    await host.startBrowserIfNeeded();
+    // It goes on starting for the next page when nobody waits any more.
+    await withinLimit(host.startBrowserIfNeeded(), stop);
     if (openGen !== host.getClearGen()) {
       throw new Error('Browser controller cleared while opening page');
     }

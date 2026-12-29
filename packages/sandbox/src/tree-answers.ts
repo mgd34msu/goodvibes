@@ -19,7 +19,8 @@
  * worktree alone (`config.worktree`).
  *
  * A folder of these is marked with `in_trees`: `worktrees` itself has `trees` (the name of the session's own worktree, or
- * nothing), the folder of a worktree has `tree` (its name), and one in it has `inside` (that worktree).
+ * nothing), the folder of a worktree has `tree` (its name), and one in it has `inside` (that worktree). The one with the tables of
+ * a repository with reftable has `is_tables` as well.
  *
  * The program around it has `tree_at` (a path to such a folder that this process can use), `tree_path` (its real one),
  * `begin_tree`, `real_at` (the way to any real path), `may_change`, `make_scratch` and `tell_kept`. Perl reads this part only
@@ -124,8 +125,16 @@ sub is_kept {
 }
 # Whether nothing but a file is made there. Git would take a rebase for begun by such a folder, and run what is in it.
 sub is_shut { my ($f) = @_; return defined $f->{trees} || is_of_another($f->{inside} || $f) }
-# Git changes two of the folders in such a worktree from another one: when a branch gets another name, for example.
-sub is_closed_to { my ($t, $rest) = @_; return $rest !~ m{\A/(?:logs|refs)(?:/|\z)} && is_of_another($t) }
+# Git changes these folders in such a worktree from another one: when a branch gets another name, for example.
+sub is_closed_to { my ($t, $rest) = @_; return $rest !~ m{\A/(?:logs|refs|reftable)(?:/|\z)} && is_of_another($t) }
+# One of the tables in which a repository can keep its branches and history (reftable) that isn't in the list yet, or any more.
+# Git gives each its name that way, and deletes it once others have taken its place.
+sub is_free_table {
+  my ($f, $name) = @_;
+  return 0 if !$f->{is_tables} || $name eq 'tables.list';
+  my $list = small_text(tree_at($f) . '/tables.list') // return 0;
+  return !grep { $_ eq $name } split /\n/, $list;
+}
 
 # Git takes one of two worktrees at the same place for left over.
 sub is_taken_place {
@@ -243,7 +252,7 @@ sub remove_in_tree {
     return rmdir($path) ? 0 : $! + 0;
   }
   my $t = $f->{inside} || $f;
-  return 1 if !($name =~ /\.lock\z/ || $name eq 'locked') && is_kept($t);
+  return 1 if !($name =~ /\.lock\z/ || $name eq 'locked' || is_free_table($f, $name)) && is_kept($t);
   return unless $f->{never}{$name};
   lstat(tree_at($f) . "/$name") or return 2;
   return 20 if $is_folder;
@@ -253,9 +262,9 @@ sub remove_in_tree {
 sub move_in_tree {
   my ($f, $from, $to, $flags) = @_;
   my $path = tree_at($f) . "/$from";
-  my $is_there = lstat $path;
+  my $is_other = lstat $path && !-f _;
   return 1 if defined $f->{trees} || $f->{never}{$from}
-    || ($from !~ /\.lock\z/ || $is_there && !-f _ || !defined $f->{inside} && $to ne 'HEAD') && is_kept($f->{inside} || $f);
+    || ($is_other || $from !~ /\.lock\z/ && !is_free_table($f, $from) || !defined $f->{inside} && $to ne 'HEAD') && is_kept($f->{inside} || $f);
   return unless $f->{never}{$to};
   lstat $path or return 2;
   return 1 if !-f _ || $flags || !may_wish($f, $to);
@@ -393,8 +402,15 @@ const isShut = (f) => f.trees !== undefined || isOfAnother(f.inside ?? f);
 // Whether this is a file directly in the folder of a worktree that the command can't change. From another worktree, Git writes to
 // none that is there, and makes only locks, or a file that says why the worktree stays.
 const isOnlyItsOwn = (f, name) => Boolean(f.inTrees) && f.trees === undefined && !f.inside && !(name.endsWith(".lock") || name === "locked") && isOfAnother(f);
-// Git changes two of the folders in such a worktree from another one: when a branch gets another name, for example.
-const isClosedTo = (t, rest) => !/^\/(?:logs|refs)(?:\/|$)/.test(rest) && isOfAnother(t);
+// Git changes these folders in such a worktree from another one: when a branch gets another name, for example.
+const isClosedTo = (t, rest) => !/^\/(?:logs|refs|reftable)(?:\/|$)/.test(rest) && isOfAnother(t);
+// One of the tables in which a repository can keep its branches and history (reftable) that isn't in the list yet, or any more.
+// Git gives each its name that way, and deletes it once others have taken its place.
+const isFreeTable = (f, name) => {
+  if (!f.isTables || name === "tables.list") return false;
+  const list = smallText(treeAt(f) + "/tables.list");
+  return list !== null && !list.split("\n").includes(name);
+};
 const isTakenPlace = (t, path) => namesIn(treeAt(t.above)).some((id) => {
   if (id === t.tree) return false;
   const its = wholePath(t.above, id, smallText(treeAt(t.above) + "/" + id + "/gitdir"));
@@ -492,7 +508,7 @@ const removeInTree = (f, name, isFolder) => {
     for (const one of names) call("unlink", treeAt(t) + "/" + one);
     return does("rmdir", path) ? 0 : error;
   }
-  if (!(name.endsWith(".lock") || name === "locked") && isKept(f.inside ?? f)) return 1;
+  if (!(name.endsWith(".lock") || name === "locked" || isFreeTable(f, name)) && isKept(f.inside ?? f)) return 1;
   if (!f.never.has(name)) return;
   if (!lstat(treeAt(f) + "/" + name)) return 2;
   if (isFolder) return 20;
@@ -504,7 +520,7 @@ const moveInTree = (f, from, to, flags) => {
   const path = treeAt(f) + "/" + from;
   const s = lstat(path);
   if (f.trees !== undefined || f.never.has(from)) return 1;
-  if ((!from.endsWith(".lock") || (s && !s.isFile) || (!f.inside && to !== "HEAD")) && isKept(f.inside ?? f)) return 1;
+  if (((!from.endsWith(".lock") && !isFreeTable(f, from)) || (s && !s.isFile) || (!f.inside && to !== "HEAD")) && isKept(f.inside ?? f)) return 1;
   if (!f.never.has(to)) return;
   if (!s) return 2;
   if (!s.isFile || flags || !mayWish(f, to) || !takeOver(f, to, smallText(path) ?? "")) return 1;

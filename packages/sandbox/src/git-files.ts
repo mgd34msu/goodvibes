@@ -359,8 +359,15 @@ export class GitFiles {
   /** Before `finish`: others only have a lock for a moment, but may need what else GoodVibes does for them to be done with it. */
   *waitForLocks(): Steps<void> {
     const until = performance.now() + BRANCH_LOCK_WAIT_MS;
-    const isWaiting = (): boolean => [...this.same].some(([name, { copy }]) => isThere(`${join(this.there.at, name)}.lock`)
-      && !(name === 'index' && holders.get(this.real) === this) && stampOf(this.copyOf(name)) !== copy);
+    const isWaiting = (): boolean => {
+      try {
+        return [...this.same].some(([name, { copy }]) => isThere(`${join(this.there.at, name)}.lock`)
+          && !(name === 'index' && holders.get(this.real) === this) && stampOf(this.copyOf(name)) !== copy);
+      } catch {
+        // The command has closed the folder. Only after this, it is opened again.
+        return false;
+      }
+    };
     while (isWaiting() && performance.now() < until) yield A_MOMENT;
   }
 

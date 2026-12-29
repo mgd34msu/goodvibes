@@ -3,10 +3,10 @@
  * the new ones, and what it was trusted with in the trust store, until a newer version has started. So it runs again when the
  * newer one doesn't start, also after GoodVibes itself has started again.
  */
-import { existsSync, renameSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { doInSteps, removeTree } from '@goodvibes/sandbox';
-import { keptName, swapNames } from './bundle-swap.ts';
+import { doInSteps } from '@goodvibes/sandbox';
+import { deleteAside, keptName } from './bundle-swap.ts';
 import type { BundleKind } from './bundles.ts';
 import { resolveConfinedInstallDir } from './confinement.ts';
 import {
@@ -30,13 +30,9 @@ export interface KeptVersion {
 }
 
 function removeKept({ ecosystemDir }: PluginPlaces, kind: BundleKind, id: string): void {
-  const bundles = join(ecosystemDir, 'bundles');
-  const kept = join(bundles, keptName(`${kind}-${id}`));
-  if (!existsSync(kept)) return;
-  // `finishSwaps` deletes what has this name, so also what is left when this is cut off.
-  const gone = join(bundles, swapNames(`${kind}-${id}`).before);
-  renameSync(kept, gone);
-  void removeTree(gone).catch(() => { /* See above. */ });
+  const plugin = `${kind}-${id}`;
+  const kept = join(ecosystemDir, 'bundles', keptName(plugin));
+  if (existsSync(kept)) deleteAside(kept, plugin);
 }
 
 /** This version has started, so the one before it isn't needed any more. */

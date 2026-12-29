@@ -11,6 +11,7 @@ export const CHANGING_LISTS = [
   /** Also the commands for triggers. */
   'triggers',
   'watchers',
+  'schedules',
   'hooks',
   /** Also what was looked through, and what waits for a decision. */
   'memory',

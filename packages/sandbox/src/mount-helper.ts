@@ -759,13 +759,13 @@ sub answer {
   my $same = $who . substr $request, 8, 72;
   # Or it is being done at this moment, see "make_call".
   return $untold{$same}{id} = $id if ref $untold{$same};
-  my ($error, $value) = (delete $untold{$same});
+  my ($error, $value) = split / /, delete($untold{$same}) // '';
   ($error, $value) = act($id, $number, @given) unless defined $error;
   ($error, $value) = act($id, $number, @given) if ($error // 0) == 13 && open_project();
   return if defined $value && $value < 0;
   my $reply = pack 'Q q l L', $id, $value || 0, -($error || 0), defined $error ? 0 : 1;
   return if (defined $error || !$goes_nowhere) && ioctl $calls, 0xC0182101, $reply;
-  if (defined $error) { $untold{$same} = $error }
+  if (defined $error) { $untold{$same} = "$error " . ($value || 0) }
   # A kernel without Landlock (before 5.5) lets no call go on.
   elsif ($goes_nowhere ||= $! == 22) { make_call($id, $same, $number, @given) }
 }
@@ -833,7 +833,9 @@ sub hand_over {
   my ($id, $open, $flags) = @_;
   my ($value, $keep) = (undef, $flags & 0x80000);
   my $given = pack 'Q L4', $id, 2, $open, 0, $keep;
-  if (ioctl $calls, 0x40182103, $given) { $value = -1 }
+  # One that the command writes to is closed here before the answer: it may start the file at once, and Linux starts none that
+  # somebody still has open for writing.
+  if (!($flags & 3) && ioctl $calls, 0x40182103, $given) { $value = -1 }
   else {
     $given = pack 'Q L4', $id, 0, $open, 0, $keep;
     $value = ioctl $calls, 0x40182103, $given;
@@ -1424,7 +1426,7 @@ sub place_in_trees {
   if (defined $rest) {
     return if is_closed_to($found, $rest);
     my $t = $found;
-    $found = $t->{folders}{$rest} ||= { git => 1, in_trees => 1, inside => $t, never => {}, seen => "$t->{seen}$rest" };
+    $found = $t->{folders}{$rest} ||= { git => 1, in_trees => 1, inside => $t, never => {}, seen => "$t->{seen}$rest", is_tables => $rest eq '/reftable' };
     hold_in($found, $t, substr $rest, 1) or return;
     # There can be many of these: only for this call.
     push @opened, delete $found->{open};
@@ -2125,8 +2127,8 @@ sub change {
   if (!defined $opened && (text_at($at) // '') =~ $OPEN_BY_PATH) { $opened = $1; $at = path_of_open($opened) // return }
   my ($f, $name, $is_closed) = place_of($folder, $at) or return;
   return if !$f->{git} || $is_closed || defined $f->{trees};
-  # When a branch is deleted, Git gives a new file in such a worktree the permissions of the old one.
-  return 1 if $f->{in_trees} && $name !~ /\.lock\z/ && is_of_another($f->{inside} || $f);
+  # When a branch is deleted, Git gives a new file in such a worktree the permissions of the old one. A new table gets its own.
+  return 1 if $f->{in_trees} && $name !~ /\.lock\z/ && !is_free_table($f, $name) && is_of_another($f->{inside} || $f);
   if ($is_link && -l "$f->{real}/$name") { return $change->("$f->{real}/$name", 1) ? 0 : $! + 0 }
   my $open = open_exactly_in($f->{real}, $name);
   return if $open < 0;
@@ -2630,7 +2632,9 @@ const umaskOf = () => parseInt(/^Umask:\s*(\d+)/m.exec(readText("/proc/" + asker
 const handOver = (id, open, flags) => {
   const given = (how) => { const all = Buffer.alloc(24); all.writeBigUInt64LE(id, 0); [how, open, 0, flags & 0x80000].forEach((one, i) => all.writeUInt32LE(one, 8 + 4 * i)); return all; };
   let value;
-  if (call("ioctl", listener, 0x40182103, given(2)) >= 0) value = true;
+  // One that the command writes to is closed here before the answer: it may start the file at once, and Linux starts none that
+  // somebody still has open for writing.
+  if (!(flags & 3) && call("ioctl", listener, 0x40182103, given(2)) >= 0) value = true;
   else {
     const number = call("ioctl", listener, 0x40182103, given(0));
     if (number >= 0) value = { value: number };
@@ -3351,7 +3355,7 @@ const placeInTrees = (path, s) => {
     if (isClosedTo(f, rest)) return;
     const t = f;
     t.folders ??= new Map();
-    f = t.folders.get(rest) ?? { isGit: true, inTrees: true, inside: t, never: new Map(), seen: t.seen + rest };
+    f = t.folders.get(rest) ?? { isGit: true, inTrees: true, inside: t, never: new Map(), seen: t.seen + rest, isTables: rest === "/reftable" };
     t.folders.set(rest, f);
     if (!holdIn(f, t, rest.slice(1))) return;
     // There can be many of these: only for this call.
@@ -4011,8 +4015,8 @@ const change = (folder, at, make, isLink, had) => {
   if (number !== undefined) { had = BigInt(number); at = pathOfOpen(had); if (at === undefined) return; }
   const found = placeOf(folder, at);
   if (!found?.[0].isGit || found[2] || found[0].trees !== undefined) return;
-  // When a branch is deleted, Git gives a new file in such a worktree the permissions of the old one.
-  if (found[0].inTrees && !found[1].endsWith(".lock") && isOfAnother(found[0].inside ?? found[0])) return 1;
+  // When a branch is deleted, Git gives a new file in such a worktree the permissions of the old one. A new table gets its own.
+  if (found[0].inTrees && !found[1].endsWith(".lock") && !isFreeTable(...found) && isOfAnother(found[0].inside ?? found[0])) return 1;
   const path = found[0].real + "/" + found[1];
   if (isLink && lstat(path)?.isLink) return make(path, true) ? 0 : error;
   const open = openExactlyIn(found[0].real, found[1]);

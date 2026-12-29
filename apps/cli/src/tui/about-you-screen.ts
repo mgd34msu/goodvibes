@@ -242,13 +242,13 @@ class AboutYouScreen extends PagesScreen<Page> {
   private save(): void {
     const { draft } = this;
     this.work('Saving', async () => {
-      await addOwnerNote(this.callOwner, draft);
+      const { said } = await addOwnerNote(this.callOwner, draft);
       if (this.draft === draft) {
         this.draft = NEW_NOTE;
         if (!this.isOver() && this.page.at === 'new') this.back();
       }
       void this.notes.reload();
-      return 'Added the note';
+      return said;
     });
   }
 

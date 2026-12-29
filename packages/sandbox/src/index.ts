@@ -150,6 +150,7 @@ export {
   listGoodVibesProductHomes,
   listV4GoodVibesWorktreeRoots,
   matchesForbiddenSystemPath,
+  OutsideWorkspaceError,
   realPath,
   resolvePathThroughSymlinks,
   startIn,

@@ -3228,7 +3228,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     followHosts(tui, actions, st, prevState);
     if (reconnectedNow || st.listChanges?.mcpServers !== prevState.listChanges?.mcpServers) void refreshMcpServers(tui, renderNow);
     followSessions(tui, st, prevState);
-    if (reconnectedNow || isSwitched || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow || isSwitched ? undefined : prevState.fleet);
+    if (reconnectedNow || isSwitched || st.fleet !== prevState.fleet || st.listChanges !== prevState.listChanges) {
+      refreshSchedules(tui, actions, reconnectedNow || isSwitched ? undefined : prevState);
+    }
     if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);
     else if (st.listChanges?.models !== prevState.listChanges?.models) void refreshOpenModelList();
     if (reconnectedNow || st.listChanges?.pinnedModels !== prevState.listChanges?.pinnedModels) void followPinnedModels(tui, actions);

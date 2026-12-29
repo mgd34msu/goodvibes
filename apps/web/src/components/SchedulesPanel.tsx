@@ -178,11 +178,13 @@ export function SchedulesPanel(props: {
   readonly projects: readonly ProjectRecord[];
   readonly activeProjectId?: string | undefined;
   readonly fleet: readonly FleetNodeRecord[];
+  /** Another number whenever one was made, changed or deleted. */
+  readonly changes: number | undefined;
   readonly onNotify: Notify;
   /** The part of the service that this page needs is turned off. */
   readonly onModuleOff: () => void;
 }) {
-  const { where, client, isConnected, projects, activeProjectId, fleet, onNotify, onModuleOff } = props;
+  const { where, client, isConnected, projects, activeProjectId, fleet, changes, onNotify, onModuleOff } = props;
   const [listed, setListed] = useState<ScheduleList>();
   const [openId, setOpenId] = usePlaceState<string | undefined>(`schedules.open ${where}`, undefined);
   const [deleting, setDeleting] = useState<Schedule>();
@@ -191,11 +193,11 @@ export function SchedulesPanel(props: {
     setOpenId(undefined);
     setDeleting(undefined);
   });
-  const changes = fleet.filter(({ id }) => id.startsWith(SCHEDULE_NODE_PREFIX)).map(({ id, updatedAt }) => `${id} ${updatedAt}`).join();
+  const runs = fleet.filter(({ id }) => id.startsWith(SCHEDULE_NODE_PREFIX)).map(({ id, updatedAt }) => `${id} ${updatedAt}`).join();
 
   const { readings: { schedules: reading }, read } = useReadings(client);
   const load = (why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => read<ScheduleList>('schedules', 'schedules.list', {}, setListed, why);
-  useReadingByItself(client, isConnected, changes, (why) => void load(why));
+  useReadingByItself(client, isConnected, `${changes} ${runs}`, (why) => void load(why));
   useModuleOff(reading, onModuleOff);
 
   const schedules = listed?.schedules ?? [];
@@ -258,7 +260,7 @@ export function SchedulesPanel(props: {
                     <Trash2 size={13} />
                   </button>
                 </div>
-                {isOpen && <ScheduleHistory client={client} isConnected={isConnected} scheduleId={s.id} changes={changes} />}
+                {isOpen && <ScheduleHistory client={client} isConnected={isConnected} scheduleId={s.id} changes={runs} />}
               </div>
             );
           })}

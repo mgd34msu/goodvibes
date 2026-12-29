@@ -108,7 +108,7 @@ describe('mod-hooks', () => {
       });
       const nrRes = await cmdEngine.dispatchAsync('pre-tool', 'exec', { cwd: process.cwd() });
       expect(nrRes.allowed).toBe(false);
-      expect(nrRes.reason).toContain('never-run');
+      expect(nrRes.reason).toContain('destructive delete blocked');
 
       // Bad workspace dir throws inside assertSafeWorkspaceDir -> caught & traced fail-closed!
       cmdEngine.clear();
@@ -939,12 +939,12 @@ describe('mod-hooks', () => {
         expect(res.allowed, `payload ${payload} must fail closed`).toBe(false);
         expect(res.decision, `payload ${payload} decision`).toBe('deny');
         expect(res.deniedBy).toBe('http-non-object-guard');
-        expect(res.reason).toMatch(/non-object JSON/i);
+        expect(res.reason).toMatch(/not a JSON object/);
 
         const trace = eng.listTraces(50).find((t) => t.target === targetTool);
         expect(trace, `payload ${payload} must record trace`).toBeDefined();
         expect(trace?.decision).toBe('deny');
-        expect(trace?.detail).toMatch(/non-object JSON/i);
+        expect(trace?.detail).toMatch(/not a JSON object/);
       }
 
       // P3-2: Timed-out command hook MUST fail closed even if exitCode === 0
@@ -963,10 +963,10 @@ describe('mod-hooks', () => {
       expect(timeoutRes.allowed).toBe(false);
       expect(timeoutRes.decision).toBe('deny');
       expect(timeoutRes.deniedBy).toBe('cmd-timeout-guard');
-      expect(timeoutRes.reason).toBe('Hook command timed out (fail-closed)');
+      expect(timeoutRes.reason).toMatch(/did not answer within|too long to answer/);
       const timeoutTrace = eng.listTraces(50).find((t) => t.target === 'timeout_tool');
       expect(timeoutTrace?.decision).toBe('deny');
-      expect(timeoutTrace?.detail).toBe('Hook command timed out (fail-closed)');
+      expect(timeoutTrace?.detail).toBe(timeoutRes.reason!);
     } finally {
       db.close();
     }
@@ -1099,7 +1099,7 @@ describe('mod-hooks', () => {
       });
       expect(plainPreRes.allowed).toBe(false);
       expect(plainPreRes.decision).toBe('deny');
-      expect(plainPreRes.reason).toMatch(/non-JSON Content-Type/i);
+      expect(plainPreRes.reason).toMatch(/not JSON but "text\/plain"/);
 
       // Non-blocking post-tool stage with text/plain cancels cleanly and allows
       eng.register({
@@ -1558,7 +1558,7 @@ describe('mod-hooks', () => {
       });
       expect(preAbortedRes.allowed).toBe(false);
       expect(preAbortedRes.decision).toBe('deny');
-      expect(preAbortedRes.reason).toMatch(/cancelled/i);
+      expect(preAbortedRes.reason).toMatch(/was stopped/);
       expect(dnsCalls).toBe(0);
       expect(fetchCalls).toBe(0);
 
@@ -1619,7 +1619,7 @@ describe('mod-hooks', () => {
       });
       expect(timeoutRes.allowed).toBe(false);
       expect(timeoutRes.decision).toBe('deny');
-      expect(timeoutRes.reason).toMatch(/timed out/i);
+      expect(timeoutRes.reason).toMatch(/did not answer within/);
       expect(dnsCalls).toBe(2);
       expect(fetchCalls).toBe(0);
 

@@ -123,7 +123,7 @@ Never run plain `bun test`; always use `bun run test` or `bun run validate` (`sc
 | `ddl:check` | `bun run ddl:check` | All 212 SQLite tables unique across production files (0 duplicates) |
 | `module-abi:check` | `bun run module-abi:check` | All 37 opt-in modules use `ModuleContext` ABI with zero cross-module queries and zero eager `mod_*` tables at boot |
 | `rpc-auth:check` | `bun run rpc-auth:check` | All 771 RPC methods classified across owner-only, admin, and scoped principals |
-| `rpc-surface:check` | `bun run rpc-surface:check` | Full client-to-daemon RPC surface coverage (`ui-planned=0`, `uncovered=0`) |
+| `rpc-surface:check` | `bun run rpc-surface:check` | Every RPC method classified by who calls it, and every method of the apps called by one of them (`ui-planned=0`) |
 | `shortcuts:check` | `bun run shortcuts:check` | Zero WebUI/TUI keyboard shortcut collisions and allowlisted `keydown` listeners |
 | `llms:check` | `bun run llms:check` | `docs/llms-full.txt` matches `bun run llms:generate` |
 | `typecheck` | `bun run typecheck` | Full `tsc -b` strict composite build |

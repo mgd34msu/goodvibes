@@ -129,12 +129,12 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       const bootDir = makeTempDir('gv-boot-daemon-');
       try {
         const daemonBin = join(bootDir, 'goodvibes-daemon');
-        writeFileSync(daemonBin, 'broken-4.4.0', 'utf8');
+        writeFileSync(daemonBin, 'broken-4.5.0', 'utf8');
         writeFileSync(`${daemonBin}.previous`, 'good-4.0.0', 'utf8');
         writePreviousVersionSidecar(daemonBin, '4.0.0');
         const preCoord = new BootRollbackCoordinator({
           dataDir: bootDir,
-          currentVersion: '4.4.0',
+          currentVersion: '4.5.0',
           targets: [{ label: 'goodvibes-daemon', path: daemonBin }],
         });
         preCoord.recordBootAttemptAndCheckRollback();
@@ -156,9 +156,9 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
         }
         expect(bootErr).toBeInstanceOf(BootRollbackTriggeredError);
         expect(readFileSync(daemonBin, 'utf8')).toBe('good-4.0.0');
-        expect(readFileSync(`${daemonBin}.previous`, 'utf8')).toBe('broken-4.4.0');
+        expect(readFileSync(`${daemonBin}.previous`, 'utf8')).toBe('broken-4.5.0');
         expect(existsSync(join(bootDir, 'owner.json'))).toBe(false);
-        expect(preCoord.getRejectedVersion()).toBe('4.4.0');
+        expect(preCoord.getRejectedVersion()).toBe('4.5.0');
       } finally {
         rmSync(bootDir, { recursive: true, force: true });
       }

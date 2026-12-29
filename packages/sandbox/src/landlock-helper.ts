@@ -829,7 +829,7 @@ sub lock_at {
 }
 sub allowed { my ($f, $name, $dir, $is_closed) = place_of(@_); return $f && !$is_closed ? ($f, $name, $dir) : () }
 
-# The same for a folder that the command has all rights to: one on the list, or anywhere in one.
+# The same for a folder that the command has all rights to: one on the list or from the store, or anywhere in one.
 sub in_writable {
   my ($folder, $at) = @_;
   my $path = path_at($at);
@@ -845,7 +845,7 @@ sub may_write {
   my ($dir) = @_;
   my $last = '';
   while (my @s = stat $dir) {
-    return 1 if (is_on_list(@s) // '') eq 'rw';
+    return 1 if (is_on_list(@s) // '') eq 'rw' || $given{id_of("$dir/.") // ''};
     return 0 if "$s[0] $s[1]" eq $last;
     ($dir, $last) = ("$dir/..", "$s[0] $s[1]");
   }

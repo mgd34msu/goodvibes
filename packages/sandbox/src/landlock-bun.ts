@@ -692,7 +692,7 @@ const lockAt = (folder, path) => {
 const placeOf = (folder, at) => { const path = textAt(at); return path === null ? null : placeIn(folder, path); };
 const allowed = (folder, at) => { const found = placeOf(folder, at); return found && !found.closed ? found : null; };
 
-// The same for a folder that the command has all rights to: one on the list, or anywhere in one.
+// The same for a folder that the command has all rights to: one on the list or from the store, or anywhere in one.
 const onList = (s) => {
   listed ??= new Map(rules.flatMap(([kind, path]) => { const s = kind === "rw" || kind === "ro" ? lstat(path) : null; return s ? [[folderKey(s), kind]] : []; }));
   return listed.get(folderKey(s));
@@ -700,7 +700,7 @@ const onList = (s) => {
 const mayWrite = (dir) => {
   let last = "";
   for (let s; (s = stat(dir)); dir += "/..") {
-    if (onList(s) === "rw") return true;
+    if (onList(s) === "rw" || givenAt(dir + "/.")) return true;
     const key = folderKey(s);
     if (key === last) return false;
     last = key;

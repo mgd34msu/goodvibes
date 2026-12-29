@@ -325,6 +325,7 @@ export {
   type StopChildOptions,
 } from './spawn.ts';
 export { byProgram, endToldPrograms, programName, waitingFor, type SayWaiting } from './told-to-end.ts';
+export { withinLimit } from './within-limit.ts';
 export {
   createContainedKeychainRunner,
   KEYCHAIN_ALLOWED_EXECUTABLES,

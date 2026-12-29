@@ -42,6 +42,7 @@ import { HeldFiles } from './held-files.ts';
 import {
   findLines, HunkFinder, linesNeeded, placeAlone, readPickedHunk, WholeFile, writePatchName, writePlace, type FoundHunk, type PatchName, type PickedHunk,
 } from './hunk-patch.ts';
+import { inTurn } from './index-turns.ts';
 import { createFolderLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { failedCommit, failedGit } from './not-committed.ts';
 import { restoreHiddenCheckpoint } from './restore.ts';
@@ -1619,6 +1620,10 @@ export async function stageFiles(cwd: string, paths: readonly string[], containm
   const absRoot = resolve(safeCwd);
   const safePaths = paths.map((p) => assertSafeGitPathspec(absRoot, p, 'git path', true));
   const c = pickContainment(containment);
+  return inTurn(safeCwd, () => stagePaths(safeCwd, absRoot, safePaths, c), c.signal);
+}
+
+async function stagePaths(safeCwd: string, absRoot: string, safePaths: readonly string[], c: VcsContainmentOptions): Promise<string | undefined> {
   const names = await findNameBytes(safeCwd, safePaths, c);
   const { open, closed } = await findClosedFiles(safeCwd, names, c);
   const notes: string[] = [];
@@ -1700,7 +1705,7 @@ export async function unstageFiles(cwd: string, paths: readonly string[], contai
   const absRoot = resolve(safeCwd);
   const safePaths = paths.map((p) => assertSafeGitPathspec(absRoot, p, 'git path', true));
   const c = pickContainment(containment);
-  await unstageNames(safeCwd, await findNameBytes(safeCwd, safePaths, c), c);
+  await inTurn(safeCwd, async () => unstageNames(safeCwd, await findNameBytes(safeCwd, safePaths, c), c), c.signal);
 }
 
 async function unstageNames(cwd: string, names: readonly Buffer[], c: VcsContainmentOptions): Promise<void> {
@@ -1740,17 +1745,40 @@ async function readStagedFolder(cwd: string, folder: string, c: VcsContainmentOp
   await keepLeftOutFiles(cwd, c, indexOpts, false);
 }
 
+type CommitStagedOptions = VcsContainmentOptions & {
+  readonly hookRun?: CommitHookRun | undefined;
+  /** The date of the commit, as Git takes it. */
+  readonly date?: string | undefined;
+  /** Told once Git runs. `meant` is the tree that is committed when only a part of what is staged is. */
+  readonly onStart?: ((pid: number, meant: string | undefined) => void) | undefined;
+};
+
 /** Commit what is staged in `cwd`. What is staged elsewhere in the repository stays staged. Hooks run only with a `hookRun`. */
-export async function commitStaged(
+export async function commitStaged(cwd: string, message: string, options?: CommitStagedOptions): Promise<{ readonly sha: string; readonly summary: string }> {
+  const c = pickContainment(options);
+  const { hookRun } = options ?? {};
+  return inTurn(cwd, async (letGo) => {
+    // Git has let go of the index before the first hook runs, and a hook can take its time.
+    const looking = hookRun && setInterval(() => {
+      if (!hookRun.running() && hookRun.ended().length === 0) return;
+      clearInterval(looking);
+      letGo();
+    }, LOOK_FOR_HOOK_MS);
+    try {
+      return await commitInTurn(cwd, message, options, letGo);
+    } finally {
+      clearInterval(looking);
+    }
+  }, c.signal);
+}
+
+const LOOK_FOR_HOOK_MS = 50;
+
+async function commitInTurn(
   cwd: string,
   message: string,
-  options?: VcsContainmentOptions & {
-    readonly hookRun?: CommitHookRun | undefined;
-    /** The date of the commit, as Git takes it. */
-    readonly date?: string | undefined;
-    /** Told once Git runs. `meant` is the tree that is committed when only a part of what is staged is. */
-    readonly onStart?: ((pid: number, meant: string | undefined) => void) | undefined;
-  },
+  options: CommitStagedOptions | undefined,
+  letGo: () => void,
 ): Promise<{ readonly sha: string; readonly summary: string }> {
   const c = pickContainment(options);
   const { hookRun, onStart } = options ?? {};
@@ -1769,7 +1797,10 @@ export async function commitStaged(
       const tree = hookRun ? await git(cwd, ['write-tree'], indexOpts) : undefined;
       const meant = tree?.ok ? tree.stdout.trim() : undefined;
       res = await git(cwd, args, { ...indexOpts, env: { ...indexEnv, ...dates }, submodules: [], hookRun, onStart: (pid) => onStart?.(pid, meant) });
-      if (res.ok && meant) await unstageHookChanges(cwd, meant, 'HEAD', c);
+      if (res.ok && meant) {
+        letGo();
+        await unstageHookChanges(cwd, meant, 'HEAD', c);
+      }
     } finally {
       if (!hookRun) removeTreeSync(tmpDir);
     }
@@ -1791,7 +1822,7 @@ export async function unstageHookChanges(cwd: string, meant: string, commit: str
   if (!top) return;
   const changed = await listNameBytes(top, ['diff-tree', '-r', '--name-only', meant, commit], c);
   if (changed.length === 0) return;
-  await unstageNames(top, changed, c).catch((err: unknown) => {
+  await inTurn(top, () => unstageNames(top, changed, c)).catch((err: unknown) => {
     throw new Error(`The commit is made, but files that a hook has changed still show as staged: ${err instanceof Error ? err.message : String(err)}`);
   });
 }
@@ -1820,6 +1851,10 @@ export async function revertFileChanges(
   const c = pickContainment(options);
   const safePath = assertSafeGitPathspec(absRoot, filePath, 'filePath', false);
   const oldPath = options?.oldPath !== undefined ? assertSafeGitPathspec(absRoot, options.oldPath, 'oldPath', false) : safePath;
+  await inTurn(safeCwd, () => revertInTurn(safeCwd, absRoot, safePath, oldPath, c), c.signal);
+}
+
+async function revertInTurn(safeCwd: string, absRoot: string, safePath: string, oldPath: string, c: VcsContainmentOptions): Promise<void> {
   const [name, oldName] = await findNameBytes(safeCwd, [safePath, oldPath], c) as [Buffer, Buffer];
   // Told to leave the submodules, Git doesn't go into one that is named here either.
   const checkOut = (source: readonly string[], bytes: Buffer): ReturnType<typeof git> => onNames([bytes], c, (where, opts) =>
@@ -1987,9 +2022,13 @@ async function findBeside(
   return made.length === 0 || await findLines(await readFile(false), made, 0) === only.place.newStart ? only : undefined;
 }
 
+/** Each one is looked for in what the one before it has left. */
 async function applyValidatedSingleHunk(cwd: string, patch: string, action: HunkAction, containment?: VcsContainmentOptions): Promise<void> {
-  const { label: actionLabel, applyArgs, modes, by } = action;
   const c = pickContainment(containment);
+  await inTurn(assertSafeWorkspaceDir(cwd, 'git working directory'), () => applyInTurn(cwd, patch, action, c), c.signal);
+}
+
+async function applyInTurn(cwd: string, patch: string, { label: actionLabel, applyArgs, modes, by }: HunkAction, c: VcsContainmentOptions): Promise<void> {
   const picked = await readPickedHunk(patch);
   const { oldName, newName, place, shown, isCut } = picked;
   const oldPath = oldName && assertSafeRelativePatchPath(oldName);

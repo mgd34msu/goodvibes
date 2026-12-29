@@ -3,7 +3,7 @@
  * that agents, plugins and other programs work in. What is left out on purpose is named with its reason.
  */
 import {
-  copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, symlinkSync, type Stats,
+  accessSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, symlinkSync, type Stats,
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setImmediate as othersFirst } from 'node:timers/promises';
@@ -144,7 +144,7 @@ function whyNotWholeFolder(path: string, inTop: string): string | undefined {
 const isUnfinished = (path: string): boolean => (path.startsWith('opened-files/') && hasUnfinishedName(path))
   || /^attachments\/[^/]+\/(?:unfinished-.*|seen-[0-9a-f]+\.new)$/s.test(path);
 
-const LeftOutSchema = z.object({
+export const LeftOutSchema = z.object({
   path: z.string(),
   /** Says it about the file or folder as "it", or in general. */
   reason: z.string(),
@@ -163,7 +163,7 @@ type SameFile = Readonly<z.infer<typeof SameFileSchema>>;
  * it, and these versions don't look at it.
  */
 export const ManifestSchema = z.object({
-  /** How much is in the archive at most. */
+  /** How much is in the archive at most, unless files grew while it was made. */
   bytes: z.number().int().nonnegative().optional(),
   links: z.array(LinkSchema).default([]),
   sameFiles: z.array(SameFileSchema).default([]),
@@ -233,7 +233,19 @@ class Content implements HomeContent {
     return `home/${validateAndNormalizeTarPath(name, false)}`;
   }
 
+  /** What can't be read is known before the list of what is left out goes into the backup. */
+  private isReadable(path: string, how: number): boolean {
+    try {
+      accessSync(join(this.home, ...path.split('/')), how);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') this.leave(path, whyUnreadable(err));
+      return false;
+    }
+  }
+
   file(path: string, there: Stats, folder: string): void {
+    if (!this.isReadable(path, constants.R_OK)) return;
     if (there.nlink > 1 && path.startsWith(`${ATTACHMENTS}/`)) {
       const id = `${there.dev}:${there.ino}`;
       const as = this.firstNames.get(id);
@@ -275,6 +287,7 @@ class Content implements HomeContent {
     const inTop = relative(top, at).split(sep).join('/');
     const why = isWorkedIn ? whyNotWholeFolder(path, inTop) : undefined;
     if (why !== undefined) return this.leave(path, why);
+    if (!this.isReadable(path, constants.R_OK | constants.X_OK)) return;
     let names: string[];
     try {
       names = readdirSync(at).sort();
@@ -402,6 +415,8 @@ export function makeLinks(stagedHomeDir: string, { links, sameFiles }: Pick<Mani
   for (const { path, as } of sameFiles) {
     if (!path.startsWith(`${ATTACHMENTS}/`) || !as.startsWith(`${ATTACHMENTS}/`)) throw new Error(`Refused a second name for "${as}" in the backup: "${path}"`);
     const [file, there] = [placeOf(path), placeOf(as)];
+    // It was deleted while the backup was made.
+    if (!existsSync(there)) continue;
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     try {
       linkSync(there, file);

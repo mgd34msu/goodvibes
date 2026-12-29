@@ -1,8 +1,19 @@
 import { unrefTimer } from '@goodvibes/contracts';
 import { freeMemory } from '@goodvibes/sandbox';
 import type { CdpSessionClient } from './cdp-client.ts';
-import type { BrowserControllerHost, FrameAddress, FrameAround, PlacedFrame } from './controller-host.ts';
-import { collectPageScript, isCardFieldControl, leftOutOf, SEEN_HELPER, type CollectedPage, type LeftOut, type RawDomControl } from './snapshot.ts';
+import type { BrowserControllerHost, FrameAddress, FrameAround, PageReading, PlacedFrame } from './controller-host.ts';
+import {
+  collectPageScript,
+  dropPartsScript,
+  isCardFieldControl,
+  leftOutOf,
+  nextPartScript,
+  SEEN_HELPER,
+  type CollectedPage,
+  type LeftOut,
+  type PartOfPage,
+  type RawDomControl,
+} from './snapshot.ts';
 import { assertSafeBrowserUrl } from './url-guard.ts';
 
 /** One node of Chromium's `Page.getFrameTree` answer. */
@@ -34,6 +45,40 @@ const COPIES_OF_A_PAGE = 16;
  * no address: whom they come from isn't known, and advertisements are often in such frames.
  */
 export const readPageScript = (withUnaddressed = true): string => collectPageScript(Math.floor(freeMemory() / COPIES_OF_A_PAGE), withUnaddressed);
+
+const answerOf = (evalRes: Record<string, unknown>): unknown => (evalRes['result'] as { readonly value?: unknown } | undefined)?.value;
+
+/** Reads a page or a frame with `readPageScript`. What of a long one is still in it is fetched part by part. Without an answer there is no `page`. */
+export async function readPage(
+  host: BrowserControllerHost,
+  cdp: CdpSessionClient,
+  script: string,
+  { reading, ...address }: FrameAddress & { readonly reading: PageReading },
+): Promise<{ readonly page?: CollectedPage; readonly frameUrl?: string | undefined; readonly frameId?: string | undefined }> {
+  const { evalRes, frameUrl, frameId } = await host.evaluateInIsolatedWorld(cdp, script, { ...address, reading });
+  const answer = answerOf(evalRes);
+  if (typeof answer !== 'string') return { frameUrl, frameId };
+  const page = JSON.parse(answer) as CollectedPage;
+  if (!page.rest) return { page, frameUrl, frameId };
+  const [id, parts] = [Number(page.rest.id), Number(page.rest.parts)];
+  const inFrame = { ...address, reading: { stop: reading.stop } };
+  const texts = [page.text ?? '', ...page.frameTexts ?? []];
+  const controls = [...page.controls ?? []];
+  try {
+    for (let i = 0; i < parts; i += 1) {
+      const part = answerOf((await host.evaluateInIsolatedWorld(cdp, nextPartScript(id), inFrame)).evalRes);
+      if (typeof part !== 'string') throw new Error('The page changed while it was read. Read it again.');
+      const { of = 0, text = '', controls: more = [] } = JSON.parse(part) as PartOfPage;
+      texts[of] += text;
+      for (const control of more) controls.push(control);
+    }
+  } catch (err) {
+    void host.evaluateInIsolatedWorld(cdp, dropPartsScript(id), address).catch(() => undefined);
+    throw err;
+  }
+  const [text, ...frameTexts] = texts;
+  return { page: { ...page, text: text!, frameTexts, controls }, frameUrl, frameId };
+}
 
 /** A frame with its content in the page itself, such as a mail that the mail service walls off from its page. */
 const isUnaddressed = (url: string): boolean => /^(?:about:srcdoc|blob:|data:)/.test(url);
@@ -167,7 +212,7 @@ async function readFrames(
     };
     try {
       const read = (async () => {
-        const result = await host.evaluateInIsolatedWorld(cdp, script, { ...address, reading: { ...reading, onBegin } });
+        const result = await readPage(host, cdp, script, { ...address, reading: { ...reading, onBegin } });
         // What has come into it while it was read is in the list of its frames only now.
         const tree = address.cdpSessionId !== undefined && address.frameId === undefined
           ? (await host.getAuthoritativeFrameInfo(cdp, address.cdpSessionId)).frameTree
@@ -175,11 +220,9 @@ async function readFrames(
         return { ...result, tree };
       })();
       const result = await Promise.race([read, silence]);
-      const raw = (result?.evalRes['result'] as { value?: unknown } | undefined)?.value;
-      if (!result || typeof raw !== 'string') throw new Error('no answer');
-      const { frameUrl = '' } = result;
+      if (!result?.page) throw new Error('no answer');
+      const { page: parsed, frameUrl = '' } = result;
       if (!isUnaddressed(frameUrl)) assertSafeBrowserUrl(frameUrl);
-      const parsed = JSON.parse(raw) as CollectedPage;
       const text = [parsed.text ?? '', ...(parsed.frameTexts ?? [])].map((t) => t.trim()).filter(Boolean).join('\n');
       const controls = Array.isArray(parsed.controls) ? parsed.controls : [];
       return {

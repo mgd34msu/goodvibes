@@ -335,7 +335,9 @@ export async function heldMessages(
     readonly reviews: ReadonlyArray<Omit<HeldMessage, 'text'> & { readonly content: string }>;
     readonly total?: number;
   };
-  const messages = reviews.map(({ content, ...message }): HeldMessage => ({ ...message, text: content }));
+  const messages = reviews.map(({ content, sender, ...message }): HeldMessage => ({
+    ...message, sender: sender.replace(/^(?:tg|discord):/, 'account '), text: content,
+  }));
   return waitingMessages(messages.filter((message) => isFromBackup === undefined || isFromBackup === Boolean(message.isFromBackup)), total, channelId);
 }
 

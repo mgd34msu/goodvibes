@@ -120,7 +120,7 @@ export function UnknownSenderMessages(props: PanelProps) {
         {(message) => (
           <div className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>
             <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-              <strong>{message.sender}</strong> · {channelName(message.channelId)} · <span className="gv-muted">{new Date(message.createdAt).toLocaleString()}</span>
+              <strong>From {message.sender}</strong> · {channelName(message.channelId)} · <span className="gv-muted">{new Date(message.createdAt).toLocaleString()}</span>
               <div className="gv-muted" style={{ whiteSpace: 'pre-wrap' }}><LongText id={`message ${message.id}`} text={message.text} chars={TEXT_CHARS} /></div>
             </div>
             <div className="gv-row" style={{ gap: 4, flexShrink: 0 }}>

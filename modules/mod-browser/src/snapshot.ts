@@ -1,4 +1,5 @@
 import { firstChars } from '@goodvibes/contracts';
+import { doAtOnce, type Steps } from '@goodvibes/sandbox';
 import type { CardFieldGuard } from './secret-fill.ts';
 import type { BrowserRefAction } from './url-guard.ts';
 
@@ -48,6 +49,8 @@ export interface LeftOut {
 export interface MissingOfPage extends LeftOut {
   /** The sites of frames that are still loading or did not answer; empty for one whose site isn't known yet. */
   readonly frames: readonly string[];
+  /** Only the beginning of the page has arrived. */
+  readonly isArriving: boolean;
 }
 
 export interface RawDomControl {
@@ -81,8 +84,19 @@ export interface CollectedPage {
   readonly controlCount?: number;
   /** The sites of frames that nothing has arrived for yet. */
   readonly waitingFrames?: readonly string[];
-  /** More of it is still to come. */
+  /** More of it is still to come, also if only a picture. */
   readonly loading?: boolean;
+  /** Text and controls are still to come. */
+  readonly arriving?: boolean;
+  /** What of a long page is not here: so many parts wait in the page until they are fetched one by one (`readPage`). */
+  readonly rest?: { readonly id: number; readonly parts: number };
+}
+
+/** A part of what a long page has: more controls, or more of a text, 0 for that of the page itself and the others for its frames. */
+export interface PartOfPage {
+  readonly controls?: readonly RawDomControl[];
+  readonly of?: number;
+  readonly text?: string;
 }
 
 export function leftOutOf(page: CollectedPage): LeftOut {
@@ -481,10 +495,14 @@ export const SEEN_HELPER = `function isSeen(el) {
     return win === window || !win.frameElement || isSeen(win.frameElement);
   }`;
 
+/** So much of a page goes over at once, which takes a few milliseconds. */
+const PART_CHARS = 1024 * 1024;
+
 /**
  * Self-contained DOM + open-shadow-DOM interactive control collector evaluated inside CDP: every control and the whole text.
  * Assigns deterministic unique CSS selectors (scoping nested open shadow roots with ` >>> `)
  * and detects form membership and submit controls. A page with more than `maxChars` characters is cut there, and the counts tell.
+ * What of a long page doesn't fit into one part waits in the page (`rest`).
  * Without `withUnaddressed` it leaves out frames that have no address of their own, such as those of advertisements in a shop.
  */
 export const collectPageScript = (maxChars: number, withUnaddressed = true): string => `(() => {
@@ -697,7 +715,7 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
           }
         } catch { /* cross-origin iframe skipped */ }
       }
-      if (!isInteractive(el)) continue;
+      if (!isInteractive(el) || el.__gv_isAdded) continue;
       controlCount += 1;
       if (controlChars > MAX_CHARS) continue;
       const tag = el.tagName.toLowerCase();
@@ -718,7 +736,7 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
         name: nameOf(el, root, labelFor),
         selector: uniqueSelector(el, hostSelectors),
         inputType,
-        autocomplete: el.getAttribute('autocomplete') || undefined,
+        autocomplete: (el.__gv_autocomplete ?? el.getAttribute('autocomplete')) || undefined,
         value: typeof el.value === 'string' ? el.value.slice(0, 160) : isRich ? el.innerText.trim().slice(0, 160) : undefined,
         disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
         checked: typeof el.checked === 'boolean' ? el.checked : undefined,
@@ -747,25 +765,63 @@ export const collectPageScript = (maxChars: number, withUnaddressed = true): str
     const part = text.length > room ? text.slice(0, room).replace(/[\\uD800-\\uDBFF]$/, '') : text;
     room -= part.length;
     return part;
+  }).filter((text, i) => i === 0 || text);
+  // A long page is handed over in parts: the service stands still while it takes over a message, so none is long.
+  const PART_CHARS = ${PART_CHARS};
+  const rest = [];
+  fitting.forEach((text, of) => {
+    for (let at = PART_CHARS; at < text.length; at += PART_CHARS) rest.push({ of, text: text.slice(at, at + PART_CHARS) });
   });
+  const batches = [];
+  let batchChars = PART_CHARS;
+  for (const control of results) {
+    if (batchChars >= PART_CHARS) {
+      batches.push([]);
+      batchChars = 0;
+    }
+    batches[batches.length - 1].push(control);
+    batchChars += control.name.length + control.selector.length + (control.value || '').length + 200;
+  }
+  for (const controls of batches.slice(1)) rest.push({ controls });
+  let id;
+  if (rest.length > 0) {
+    id = globalThis.__gv_reading = (globalThis.__gv_reading || 0) + 1;
+    globalThis['__gv_rest_' + id] = rest.map((part) => JSON.stringify(part));
+  }
+  const [text, ...inFrames] = fitting.map((each) => each.slice(0, PART_CHARS));
   return JSON.stringify({
     title: document.title || '',
     href: location.href || '',
-    text: fitting[0],
-    frameTexts: fitting.slice(1).filter(Boolean),
-    textLength: texts.reduce((sum, text) => sum + text.length, 0),
-    controls: results,
+    text,
+    frameTexts: inFrames,
+    textLength: texts.reduce((sum, each) => sum + each.length, 0),
+    controls: batches[0] || [],
     controlCount,
     waitingFrames,
     loading: document.readyState !== 'complete',
+    arriving: document.readyState === 'loading',
+    rest: id === undefined ? undefined : { id, parts: rest.length },
   });
 })()`;
+
+/** Takes the next part of a long page out of it. */
+export const nextPartScript = (id: number): string => `(() => {
+  const rest = globalThis.__gv_rest_${id};
+  const part = rest.shift();
+  if (rest.length === 0) delete globalThis.__gv_rest_${id};
+  return part;
+})()`;
+
+/** Lets go of the parts that nobody will fetch any more. */
+export const dropPartsScript = (id: number): string => `delete globalThis.__gv_rest_${id}`;
 
 /**
  * Build a ref-indexed `BrowserPageControlSnapshot` from raw DOM control records. Hides stored keys and
  * card data that GoodVibes itself filled into the page, and nothing else.
  */
-export function buildControlSnapshot(params: {
+export const buildControlSnapshot = (page: PageAsRead): BrowserPageControlSnapshot => doAtOnce(snapshotInSteps(page));
+
+export interface PageAsRead {
   readonly pageId: string;
   readonly sessionId?: string | undefined;
   readonly url: string;
@@ -778,11 +834,17 @@ export function buildControlSnapshot(params: {
   readonly secretContained?: boolean | undefined;
   readonly extraSensitiveSelectors?: ReadonlySet<string> | undefined;
   readonly missing?: MissingOfPage | undefined;
-}): BrowserPageControlSnapshot {
+}
+
+/** So many controls are worked through between two looks at the time. */
+export const CONTROLS_A_STEP = 64;
+
+/** The same, as work in small steps. */
+export function* snapshotInSteps(params: PageAsRead): Steps<BrowserPageControlSnapshot> {
   const scrub = (raw: string): string =>
     params.guard.redact(raw, params.sessionId, params.pageId);
 
-  const controls: BrowserControlSnapshot[] = params.rawControls.map((raw, idx) => {
+  const shown = (raw: RawDomControl, idx: number): BrowserControlSnapshot => {
     const cardField = isCardFieldControl(raw);
     const filledSecret = Boolean(params.extraSensitiveSelectors?.has(raw.selector));
     const sensitive = isSensitiveControl(raw) || cardField || filledSecret;
@@ -816,7 +878,12 @@ export function buildControlSnapshot(params: {
       ...(raw.frame !== undefined ? { frame: scrub(raw.frame) } : {}),
       ...(raw.unseen && cardField ? { place: 'hidden' } : raw.place !== undefined ? { place: raw.place } : {}),
     };
-  });
+  };
+  const controls: BrowserControlSnapshot[] = [];
+  for (const raw of params.rawControls) {
+    controls.push(shown(raw, controls.length));
+    if (controls.length % CONTROLS_A_STEP === 0) yield;
+  }
 
   return {
     pageId: params.pageId,

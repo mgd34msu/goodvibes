@@ -172,7 +172,8 @@ class RoomScreen extends PagesScreen<Page> {
   }
 
   private change(room: OpenRoom, doing: string, act: () => Promise<string>): void {
-    const back = this.page.at === 'room' ? undefined : this.backFromHere();
+    // Who leaves or joins stays on the page, where the other of the two is now
+    const back = this.page.at === 'who' ? undefined : this.backFromHere();
     this.work(doing, async () => {
       const said = await act();
       back?.();

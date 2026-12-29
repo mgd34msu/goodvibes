@@ -18,15 +18,17 @@ export interface FileText {
   readonly isLineCut: boolean;
   /** How many lines the whole text has, if it was read to its end. */
   readonly lines?: number | undefined;
+  /** What the last line says of the whole. */
+  readonly remark?: string | undefined;
 }
 
-export const asFileText = ({ lines: shown, last, total, isLineCut }: TextPart, lines = total): FileText =>
-  ({ text: shown.join('\n'), isWhole: last === lines && !isLineCut, isLineCut, lines });
+export const asFileText = ({ lines: shown, last, total, isLineCut }: TextPart, lines = total, remark?: string): FileText =>
+  ({ text: shown.join('\n'), isWhole: last === lines && !isLineCut, isLineCut, lines, remark });
 
-function beginningOf({ text, lines }: FileText, maxChars: number): FileText {
+function beginningOf({ text, lines, remark }: FileText, maxChars: number): FileText {
   const end = text.lastIndexOf('\n', maxChars);
   const isLineCut = end <= 0;
-  return { text: isLineCut ? firstChars(text, maxChars) : text.slice(0, end), isWhole: false, isLineCut, lines };
+  return { text: isLineCut ? firstChars(text, maxChars) : text.slice(0, end), isWhole: false, isLineCut, lines, remark };
 }
 
 /** What each gets of `room`: the small ones all they want, the others the same. */

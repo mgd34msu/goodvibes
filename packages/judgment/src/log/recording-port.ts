@@ -182,11 +182,11 @@ function asFailure(error: unknown, override?: CancellationOverride): JudgmentErr
   // a billing refusal must not look like Jev rejected the task itself.
   const sentence = reason === undefined ? FAILURE_MESSAGES[kind] : JUDGMENT_FAILURE_REASONS[reason];
   const http = status === undefined ? '' : `HTTP ${status}${status === 402 ? ': Payment Required' : ''}`;
-  const elsewhere = sendsElsewhere(status);
+  const elsewhere = reason === 'endpoint-moved' ? sendsElsewhere(status) : undefined;
   // A wait is called a rate limit only when a rate limit caused it.
   const diagnostic = retryAfterMs !== undefined ? (reason === 'rate-limited' ? rateLimitedNotice(retryAfterMs) : cooldownNotice(retryAfterMs, status))
-    : reason === 'endpoint-status' && status !== undefined
-      ? `The decision model's server ${elsewhere ? `${elsewhere}. ${ENTER_NEW_ADDRESS}` : `answered ${http}. Try again in a moment.`}`
+    : elsewhere ? `The decision model's server ${elsewhere}. ${ENTER_NEW_ADDRESS}`
+    : reason === 'endpoint-status' && status !== undefined ? `The decision model's server answered ${http}. Try again in a moment.`
     : status === undefined ? sentence
     : sentence.endsWith('.') ? `${sentence.slice(0, -1)} (${http}).` : `${sentence} (${http})`;
   const message = kind === 'rejected' && (status === 401 || status === 403)

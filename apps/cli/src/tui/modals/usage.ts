@@ -37,6 +37,8 @@ export interface UsagePriceForm {
   /** Missing until the machines have answered. */
   readonly known?: KnownUsagePrices | undefined;
   readonly draft: UsagePriceDraft;
+  /** What `draft` was before something was typed or chosen. */
+  readonly asRead: UsagePriceDraft;
   /** The id of the field that is being changed. */
   readonly field: string;
   /** The machines it is to be saved on. */

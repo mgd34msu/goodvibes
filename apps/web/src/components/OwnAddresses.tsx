@@ -60,14 +60,14 @@ export function OwnAddresses({ client, call, isConnected, changes, onNotify }: S
       <strong className="gv-row"><Globe size={13} /> {WORDS.title}</strong>
       <div className="gv-muted" style={SMALL}>{WORDS.about}</div>
       <form
-        className="gv-row"
+        className="gv-row-wrap"
         style={{ alignItems: 'flex-end' }}
         onSubmit={(event) => {
           event.preventDefault();
           if (typed.trim() && !isOff) void add();
         }}
       >
-        <span style={{ flex: 1, minWidth: 0 }}>
+        <span style={{ flex: '1 1 240px', minWidth: 0 }}>
           <Field label={WORDS.field}>
             <input {...AS_TYPED} className="gv-input gv-mono" placeholder={WORDS.example} value={typed} onChange={(event) => setTyped(event.target.value)} />
           </Field>

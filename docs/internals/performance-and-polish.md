@@ -29,7 +29,7 @@ Keyboard handling across the WebUI and TUI is governed by declarative registries
 | WebUI shortcut registry (`apps/web/src/lib/shortcut-registry.ts`) | `0` overlapping-scope chord collisions (`findShortcutCollisions().length === 0`) | `bun scripts/shortcuts-check.ts` |
 | TUI keybinding catalog (`apps/cli/src/tui/keybindings.ts` + `modal-key-contexts.ts`) | `0` conflicts across all default global and modal contexts (`KeybindingsManager.getConflicts().length === 0`) | `bun scripts/shortcuts-check.ts` |
 | TUI registry-backed help lines (`buildTuiShortcutsHelpLines()`) | Generated from live `KeybindingsManager` and includes `Ctrl+G p`, `d`, and `Ctrl+D` | `bun scripts/shortcuts-check.ts` |
-| WebUI global `window.addEventListener('keydown', ...)` AST guard | Strictly allowlisted to centralized dispatchers only (`modal-portal.ts`, `App.tsx`, `ChatView.tsx`) | `bun scripts/shortcuts-check.ts` |
+| WebUI global `window.addEventListener('keydown', ...)` AST guard | Strictly allowlisted to centralized dispatchers (`modal-portal.ts`, `App.tsx`, `ChatView.tsx`) and to files that watch presses without handling a shortcut (`one-press.ts`, `click-place.ts`, `type-ahead.ts`) | `bun scripts/shortcuts-check.ts` |
 | Modal focus-trap & `inert` isolation | Opening any modal marks `#root` and lower modals `inert`; `Tab`/`Shift+Tab` stay trapped inside the topmost dialog | `apps/web/e2e/perf-and-polish.e2e.ts` |
 | Stacked `Escape` dismissal | Pressing `Escape` dismisses strictly the topmost dialog layer (e.g., confirm alertdialog before Settings) and restores focus | `apps/web/e2e/perf-and-polish.e2e.ts` |
 | xterm key passthrough | While focus is inside `.gv-xterm-host` / `[data-terminal-surface="true"]`, global chords (`Ctrl+B`, `Ctrl+K`, etc.) pass through to the PTY without toggling the sidebar or opening Search and Actions | `apps/web/e2e/perf-and-polish.e2e.ts` |
@@ -42,7 +42,7 @@ The desktop shell (`apps/desktop/src-tauri`) embeds the production `apps/web/dis
 | --- | --- | --- |
 | Built frontend asset resolution | `apps/web/dist/index.html` exists; every local `src=` / `href=` resolves to a non-empty file inside `apps/web/dist/`; `tauri.conf.json` `build.frontendDist` matches | `bun scripts/desktop-bundle-check.ts` |
 | Zero first-paint flash | `"main"` window sets `"visible": false` in `tauri.conf.json` and `capabilities/default.json` grants `core:window:allow-show` so the shell reveals only after first paint | `bun scripts/desktop-bundle-check.ts` |
-| Hardened CSP | Permits `'self'`, `ws://127.0.0.1:*`, `http://127.0.0.1:*`, `wss:`, `https:` in `connect-src`, `'self'` in `default-src` / `script-src`, and forbids `object-src 'none'` | `bun scripts/desktop-bundle-check.ts` |
+| Hardened CSP | Permits `'self'`, `ws://127.0.0.1:*`, `http://127.0.0.1:*`, `wss:`, `https:` in `connect-src`, `'self'` in `default-src` / `script-src`, and forbids objects (`object-src 'none'`) | `bun scripts/desktop-bundle-check.ts` |
 | IPC capability parity | Every IPC command declared in `apps/desktop/src-tauri/build.rs` (including `get_daemon_boot_diagnostics` and `restart_local_daemon`) has a matching `allow-*` permission in `capabilities/default.json` | `bun scripts/desktop-bundle-check.ts` |
 | Rust shell quality | Zero test failures and zero compiler/Clippy warnings (`-D warnings`) | `cargo test`, `cargo clippy --all-targets -- -D warnings` |
 

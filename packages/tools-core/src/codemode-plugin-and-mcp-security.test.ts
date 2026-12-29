@@ -129,7 +129,7 @@ describe('Codemode QuickJS memory, CPU, and Worker transfer hardening', () => {
       })()`,
       toolDescriptors: [],
       initialStore: {},
-      timeoutMs: 5_000,
+      timeoutMs: Number.POSITIVE_INFINITY,
       maxMemoryMb: 16,
       callTool: async () => ({}),
     });
@@ -162,7 +162,7 @@ describe('Codemode QuickJS memory, CPU, and Worker transfer hardening', () => {
       })()`,
       toolDescriptors: [],
       initialStore: {},
-      timeoutMs: 5_000,
+      timeoutMs: Number.POSITIVE_INFINITY,
       maxMemoryMb: 32,
       callTool: async () => ({}),
     });

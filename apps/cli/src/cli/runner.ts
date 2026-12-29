@@ -305,7 +305,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     if (daemonRelayExit !== null) return daemonRelayExit;
 
     const lifecycle = createDaemonSessionLifecycleState();
-    const defaultHost = parsed.command === 'tui' ? (await import('./default-host.ts')).callDefaultHost(parsed, dataDir) : undefined;
+    const defaultHost = parsed.command === 'tui' ? (await import('./default-host.ts')).callDefaultHost({ parsed, options, dataDir }) : undefined;
     let onHost: ReadyOnHost | undefined;
 
     try {

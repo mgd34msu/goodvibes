@@ -453,7 +453,9 @@ export class RelayTunnelSession {
   }
 
   get largerMessages(): LargerMessages {
-    return { pieces: this.pieces, isUnfinished: this.joiner.pendingCount() > 0 };
+    // An answer that is wanted whole can be a message of several pieces, or come as a stream
+    const isHalfHere = ({ stream, streamStatus }: PendingTunnelRequest): boolean => !stream && streamStatus !== undefined;
+    return { pieces: this.pieces, isUnfinished: this.joiner.pendingCount() > 0 || [...this.pendingRequests.values()].some(isHalfHere) };
   }
 
   /** Bytes that have not left this device yet, 0 when the socket does not tell. */
@@ -1108,6 +1110,7 @@ export class RelayTunnelSession {
     const inner = joined.message;
     const pending = this.pendingRequests.get(inner.id);
     if (!pending) return;
+    if (inner.kind === 'stream-data' && !pending.stream) this.pieces += 1;
 
     if (inner.kind === 'response') {
       this.pendingRequests.delete(inner.id);

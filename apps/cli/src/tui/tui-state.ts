@@ -20,6 +20,7 @@ import {
   whyNotDone,
   type GoodVibesClient,
   type MailOnServer,
+  type MessageHere,
   type ModelLists,
   type SessionSuspensionSummary,
 } from '@goodvibes/client-runtime';
@@ -1707,11 +1708,14 @@ export function transcriptTrees(s: TuiSessionState): TurnTree[] {
 }
 
 /** The messages of the session on screen. */
-function activeMessages(s: TuiSessionState): readonly MessageRecord[] {
+function activeMessages(s: TuiSessionState): readonly MessageHere[] {
   return s.client.getState().messagesBySession[s.activeSessionId] ?? [];
 }
 
 const hasEnded = (m: MessageRecord): boolean => m.deliveryState !== 'streaming';
+
+/** Whether a reply has ended, and all of its text is here. */
+const isWhole = (m: MessageHere): boolean => hasEnded(m) && !m.isTextOnItsWay;
 
 /** Reads what is known of an agent: what arrived of it live, or else what was read back of it. */
 function agentWorkReader(s: TuiSessionState): (sessionId: string) => AgentWork | undefined {
@@ -1967,15 +1971,29 @@ export function syncMessages(s: TuiSessionState): void {
   const newest = messages[newestAt];
   const before = s.replyId !== null && s.replyId !== newest?.id ? messages.find((m) => m.id === s.replyId) : undefined;
   if (before) showReply(s, before, true);
-  if (newest && newestAt < shown) showReply(s, newest, hasEnded(newest));
+  if (newest && newestAt < shown) showReply(s, newest, isWhole(newest));
   for (const m of messages.slice(shown)) showMessage(s, m, newest);
 }
 
-function showMessage(s: TuiSessionState, m: MessageRecord, newest: MessageRecord | undefined, tree?: TurnTree): void {
+/** Shows the replies whose text only came after their end. `before`: the messages as they were until now. */
+export function showLateTexts(s: TuiSessionState, before: readonly MessageHere[] | undefined): void {
+  const messages = activeMessages(s);
+  if (!before || before === messages) return;
+  const late = new Set(before.flatMap(({ id, isTextOnItsWay }) => (isTextOnItsWay ? [id] : [])));
+  if (late.size === 0) return;
+  const come = messages.filter(({ id, isTextOnItsWay }) => late.has(id) && !isTextOnItsWay);
+  if (come.length === 0) return;
+  const newest = messages.findLast((m) => m.role === 'assistant');
+  if (come.every((m) => m === newest)) syncMessages(s);
+  // The next reply stands below it already.
+  else hydrateSessionTranscript(s);
+}
+
+function showMessage(s: TuiSessionState, m: MessageHere, newest: MessageRecord | undefined, tree?: TurnTree): void {
   if (m.ownTurn) showOwnTurn(s, m);
   else if (m.isSummary) showSummary(s, m, tree);
   else if (m.role === 'user') showUserMessage(s, m);
-  else if (m.role === 'assistant') showReply(s, m, hasEnded(m) || m !== newest, tree);
+  else if (m.role === 'assistant') showReply(s, m, isWhole(m) || m !== newest, tree);
   else s.shownMessages.add(m.id);
 }
 

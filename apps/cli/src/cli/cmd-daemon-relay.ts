@@ -49,6 +49,14 @@ export function createDaemonSessionLifecycleState(): DaemonSessionLifecycleState
   };
 }
 
+/** Whether the chat opens over the whole terminal, and not line by line. */
+export function opensFullScreen({ options, parsed }: { readonly options: CliRunOptions; readonly parsed: ParsedCliArgs }): boolean {
+  return (options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY))
+    && !parsed.noAltScreen
+    && process.env['TERM'] !== 'dumb'
+    && !options.stdout;
+}
+
 /**
  * Handle `daemon`/`web`, `relay`, fail-closed `--ssh` driver/module checks, and stateful
  * live-daemon requirements (`auth login/poll`, `mcp oauth`, `pair`/`remote`).
@@ -193,10 +201,8 @@ export async function connectCliDaemonSession(input: {
   lifecycle.embeddedDaemon = conn.embeddedDaemon;
   lifecycle.ephemeralStandaloneDir = conn.ephemeralStandaloneDir;
 
-  const isLongLivedClient =
-    parsed.command === 'tui'
-    || (parsed.command === 'sessions' && parsed.subArgs[0] === 'resume')
-    || Boolean(parsed.watch);
+  const opensChat = parsed.command === 'tui' || (parsed.command === 'sessions' && parsed.subArgs[0] === 'resume');
+  const isLongLivedClient = opensChat || Boolean(parsed.watch);
   const derivedHttpBaseUrl = (() => {
     try {
       const u = new URL(wsUrl);
@@ -226,6 +232,8 @@ export async function connectCliDaemonSession(input: {
     compact: true,
     // `goodvibes run` hands on what comes in, with all of it
     ...(isLongLivedClient ? { showsFiles: false } : {}),
+    // Only the way to another computer can be slow
+    textsOnce: opensChat && parsed.sshTarget !== undefined && opensFullScreen({ options, parsed }),
   };
   const switchableClient = createSwitchableGoodVibesClient(
     isLongLivedClient ? new GoodVibesClient(clientOptions) : new CommandClient(clientOptions, input.errOut),

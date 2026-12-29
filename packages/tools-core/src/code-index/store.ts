@@ -25,7 +25,7 @@ import { askedAbout, hitOf, inDecidedOrder, MAX_EMBED_QUERY_CHARS, type FoundTex
 import { buildIndex, errorText, indexFile, someFiles, vectorsOfProvider, type CodeIndexBuildReport, type VectorSource } from './index-build.ts';
 import { askIndex, countsOf, stateOf, wordsToFind, type FoundFiles, type FoundPiece, type IndexAnswer, type IndexQuestion, type IndexState, type PieceRow } from './index-search.ts';
 import { CODE_INDEX_SCHEMA_VERSION, IndexTables } from './index-tables.ts';
-import { askIndexInThread, buildInThread, countsInThread, indexFileInThread, openIndexInThread, stateInThread } from './index-thread.ts';
+import { askIndexInThread, buildInThread, countsInThread, IndexLostError, indexFileInThread, openIndexInThread, stateInThread } from './index-thread.ts';
 import { encodeEmbeddingBlob, type VectorBackend } from './sqlite-vec-loader.ts';
 import {
   buildCodebaseForContext,
@@ -101,6 +101,8 @@ export interface CodeIndexStatus {
 interface Build {
   readonly done: Promise<CodeIndexBuildReport>;
   readonly stop: AbortController;
+  /** Ends what is done and begins from the start: for another model, or when the index was made anew. */
+  again: AbortController;
   /** How many wait for it. When all of them have stopped, it stops too. */
   callers: number;
   /** How many files it has looked at. */
@@ -122,6 +124,8 @@ export class CodeIndexStore {
   /** An index that is not on the disk. All others are only touched in the threads. */
   private readonly memory: { readonly db: Database; readonly tables: IndexTables } | undefined;
   private opening: Promise<void> | undefined;
+  /** What stands in its file can't be read any more. Another one takes its place when it is opened. */
+  private isDamaged = false;
   private isClosed = false;
   private build: Build | undefined;
   /** Single files are taken one after the other. */
@@ -156,28 +160,49 @@ export class CodeIndexStore {
   }
 
   private async openOnDisk(): Promise<void> {
-    const isOutdated = await this.answered(openIndexInThread({ dbPath: this.dbPath, dims: this.embeddings.getActive().dimensions }));
-    if (isOutdated && !this.isClosed) void this.takePart().catch(() => {});
-  }
-
-  /** When something is wrong with the index, or it has been deleted, it is opened again before the next question. */
-  private async answered<T>(answer: Promise<T>): Promise<T> {
+    const { isDamaged } = this;
+    // What a build has written until now goes with the damaged index.
+    if (isDamaged) this.build?.again.abort();
+    let isOutdated: boolean;
     try {
-      return await answer;
+      isOutdated = await openIndexInThread({ dbPath: this.dbPath, dims: this.embeddings.getActive().dimensions, isDamaged });
     } catch (err) {
       this.opening = undefined;
       throw err;
     }
+    this.isDamaged = false;
+    if (isOutdated && !this.isClosed) void this.takePart().catch(() => {});
+  }
+
+  /**
+   * After a problem the index is opened again before the next question. When it was deleted or is damaged, that makes another
+   * one, and `work` is done once more with it.
+   */
+  private async withIndex<T>(work: () => Promise<T>): Promise<T> {
+    for (let isAgain = false; ; isAgain = true) {
+      await this.open();
+      const { opening } = this;
+      try {
+        return await work();
+      } catch (err) {
+        const loss = err instanceof IndexLostError ? err.loss : undefined;
+        // Another question may have had it opened again meanwhile.
+        const isOpen = this.opening === opening;
+        if (isOpen) {
+          this.opening = undefined;
+          this.isDamaged = loss === 'damaged';
+        }
+        if (isAgain || (isOpen && !loss)) throw err;
+      }
+    }
   }
 
   private async state(): Promise<IndexState> {
-    await this.open();
-    return this.memory ? stateOf(this.memory.db) : this.answered(stateInThread(this.dbPath));
+    return this.memory ? stateOf(this.memory.db) : stateInThread(this.dbPath);
   }
 
   private async ask(state: IndexState, question: IndexQuestion): Promise<IndexAnswer> {
-    await this.open();
-    return this.memory ? askIndex(this.memory.db, question) : this.answered(askIndexInThread(this.dbPath, state, question));
+    return this.memory ? askIndex(this.memory.db, question) : askIndexInThread(this.dbPath, state, question);
   }
 
   setKeepCurrent(enabled: boolean): void {
@@ -190,7 +215,7 @@ export class CodeIndexStore {
 
   /** True once `buildFull()` has completed at least once (or for pre-existing populated DBs). */
   async hasCompletedBuild(): Promise<boolean> {
-    const { isBuilt, piecesAtMost } = await this.state();
+    const { isBuilt, piecesAtMost } = await this.withIndex(() => this.state());
     return isBuilt || piecesAtMost > 0;
   }
 
@@ -202,8 +227,10 @@ export class CodeIndexStore {
   }
 
   async status(): Promise<CodeIndexStatus> {
-    const state = await this.state();
-    const { chunks, files } = this.memory ? countsOf(this.memory.db) : await this.answered(countsInThread(this.dbPath, state));
+    const { state, chunks, files } = await this.withIndex(async () => {
+      const now = await this.state();
+      return { state: now, ...(this.memory ? countsOf(this.memory.db) : await countsInThread(this.dbPath, now)) };
+    });
     const provider = this.embeddings.getActive();
     const activeSpace = embeddingSpaceKey(provider);
     const storedSpace = state.space ?? null;
@@ -248,16 +275,18 @@ export class CodeIndexStore {
   }
 
   private async runSingleFile(relPathRaw: string, options: Parameters<CodeIndexStore['indexSingleFile']>[1]): Promise<'indexed' | 'unchanged' | 'removed' | 'skipped'> {
-    await this.open();
-    if (this.build) return 'skipped';
-    const stop = this.single = new AbortController();
-    const signal = AbortSignal.any([stop.signal, ...(options?.signal ? [options.signal] : [])]);
-    const work = { workspaceRoot: this.workspaceRoot, dbPath: this.dbPath, vectors: this.chosenVectors(signal, stop), signal };
     const isAnew = options?.forceReembed === true;
-    const { outcome, path, lacks } = this.memory
-      ? await indexFile({ ...work, tables: this.memory.tables }, relPathRaw, isAnew)
-      : await this.answered(indexFileInThread(work, relPathRaw, isAnew));
-    if (this.isClosed) return 'skipped';
+    const done = await this.withIndex(async () => {
+      if (this.build) return undefined;
+      const stop = this.single = new AbortController();
+      const signal = AbortSignal.any([stop.signal, ...(options?.signal ? [options.signal] : [])]);
+      const work = { workspaceRoot: this.workspaceRoot, dbPath: this.dbPath, vectors: this.chosenVectors(signal, stop), signal };
+      return this.memory
+        ? indexFile({ ...work, tables: this.memory.tables }, relPathRaw, isAnew)
+        : indexFileInThread(work, relPathRaw, isAnew);
+    });
+    if (!done || this.isClosed) return 'skipped';
+    const { outcome, path, lacks } = done;
     this.lacks ??= lacks;
     if (outcome === 'changed') throw new CodeSourceChangedError(path);
     return outcome;
@@ -298,7 +327,7 @@ export class CodeIndexStore {
 
   private beginBuild(): Build {
     const { promise, resolve: end, reject: fail } = Promise.withResolvers<CodeIndexBuildReport>();
-    const build: Build = { done: promise, stop: new AbortController(), callers: 0, files: 0, listeners: new Set() };
+    const build: Build = { done: promise, stop: new AbortController(), again: new AbortController(), callers: 0, files: 0, listeners: new Set() };
     this.build = build;
     this.single.abort();
     void this.runBuild(build).finally(() => {
@@ -338,12 +367,12 @@ export class CodeIndexStore {
     const sent: NonNullable<CodeIndexBuildReport['sent']>[number][] = [];
     try {
       for (;;) {
-        const otherModel = new AbortController();
-        const signal = AbortSignal.any([build.stop.signal, otherModel.signal]);
-        const work = { workspaceRoot: this.workspaceRoot, dbPath: this.dbPath, vectors: this.chosenVectors(signal, otherModel, say), signal };
-        const report = this.memory ? await buildIndex({ ...work, tables: this.memory.tables }, said) : await this.answered(buildInThread(work, said));
+        const again = build.again = new AbortController();
+        const signal = AbortSignal.any([build.stop.signal, again.signal]);
+        const work = { workspaceRoot: this.workspaceRoot, dbPath: this.dbPath, vectors: this.chosenVectors(signal, again, say), signal };
+        const report = await this.withIndex(async () => (this.memory ? buildIndex({ ...work, tables: this.memory.tables }, said) : buildInThread(work, said)));
         sent.push(...(report.sent ?? []));
-        if (otherModel.signal.aborted && !build.stop.signal.aborted) continue;
+        if (again.signal.aborted && !build.stop.signal.aborted) continue;
         this.lacks = report.lacks;
         if (!report.aborted) this.lastBuild = report;
         return { ...report, ...(sent.length > 0 ? { sent } : {}) };
@@ -416,6 +445,10 @@ export class CodeIndexStore {
 
   /** The best pieces before a decision model puts them in order. `forModel`: with some more than `limit` for it to choose from. */
   async find(query: string, limit: number, forModel: boolean, signal: AbortSignal | undefined): Promise<FoundCode> {
+    return this.withIndex(() => this.findNow(query, limit, forModel, signal));
+  }
+
+  private async findNow(query: string, limit: number, forModel: boolean, signal: AbortSignal | undefined): Promise<FoundCode> {
     const state = await this.state();
     const provider = this.embeddings.getActive();
     const activeSpace = embeddingSpaceKey(provider);

@@ -30,6 +30,9 @@ const NOT_STARTED = `[ "\${BASH_VERSION-}" ] || echo '${NEEDS_BASH}' >&2
  * the `ssh` of the sandbox, which has none of the person's keys. For a Git of GoodVibes itself, `isOwn`, it goes nowhere: what that runs
  * in can let it get to them. The connections: 3 says how it goes, 4 is what Git sends, 5 what the server answers, and 6 what SSH has to
  * say.
+ *
+ * `cat` can't hand them on: the one of Ubuntu since 26.04 has the kernel move what comes from a connection into a pipe, and that keeps
+ * the pipe locked while it waits for more. Git would wait for ever to read what is in there already.
  */
 export const sshScript = (isOwn: boolean): string => `#!/bin/sh
 gv_other() {
@@ -56,12 +59,12 @@ printf 'IN %s\\n' "$gv_token $gv_id" >&4
 printf 'OUT %s\\n' "$gv_token $gv_id" >&5
 printf 'ERR %s\\n' "$gv_token $gv_id" >&6
 exec 7<&0
-cat <&7 >&4 3>&- 5>&- 6>&- &
+dd bs=65536 <&7 >&4 2> /dev/null 3>&- 5>&- 6>&- &
 gv_in=$!
 exec 4>&- 7<&-
-cat <&6 >&2 3>&- 5>&- &
+dd bs=65536 <&6 >&2 2> /dev/null 3>&- 5>&- &
 gv_err=$!
-cat <&5 3>&- 6>&-
+dd bs=65536 <&5 2> /dev/null 3>&- 6>&-
 wait "$gv_err"
 read -r gv_code <&3
 kill "$gv_in" 2> /dev/null

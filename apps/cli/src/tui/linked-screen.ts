@@ -115,11 +115,14 @@ class LinkedScreen extends PagesScreen<Page> {
         about: WORDS.aboutEnding,
         label: 'End it',
         back: () => this.back(),
-        act: () => this.change('Ending it', async () => {
-          const { said } = await endLink(this.call, page.link);
-          this.toLinks();
-          return said;
-        }),
+        act: () => {
+          const back = this.backFromHere(2);
+          this.change('Ending it', async () => {
+            const { said } = await endLink(this.call, page.link);
+            back();
+            return said;
+          });
+        },
       });
     }
   }

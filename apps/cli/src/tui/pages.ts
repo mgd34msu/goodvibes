@@ -207,11 +207,17 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
     this.renderNow();
   }
 
-  /** For something that is begun on the page shown now and takes a while. What this returns goes back from that page, unless the person has left it by then: the same page opened again is another one. */
-  protected backFromHere(pages = 1): () => void {
+  /**
+   * For something that is begun on the page shown now and takes a while. What this returns goes back from the last `pages` pages, also
+   * when the person is on the first of them again by then, but not from any other: the same page opened again is another one.
+   */
+  backFromHere(pages = 1): () => void {
     const { path } = this.screen;
-    const from = path.at(-1);
-    return () => { if (!this.isOver() && path.at(-1) === from) this.back(pages); };
+    const over = pages > 0 ? path.slice(-pages) : [];
+    return () => {
+      const shown = path.at(-1);
+      if (!this.isOver() && shown && over.includes(shown)) this.back(1 + over.indexOf(shown));
+    };
   }
 
   /** The same for what is typed: closes it once it was taken, unless something else is typed by then. */

@@ -25,6 +25,8 @@ export interface EventReader {
 export class EventFeed {
   /** It has got everything in the log up to here. */
   private seq: number | undefined;
+  /** The event of which it has got only some parts. Reading a long one again for each part would take longer than sending it. */
+  private begun: EventEnvelope | undefined;
   /** It gets events as they come. Otherwise from the log. */
   private isUpToDate = false;
   private isReading = false;
@@ -49,7 +51,7 @@ export class EventFeed {
     try {
       while (!this.isUpToDate && !this.isOver) {
         if (this.reader.hasRoom()) {
-          await this.readNext();
+          if (!this.begun || this.giveWhole(this.begun)) await this.readNext();
           this.letGoOn();
         } else if (this.isCalled) {
           this.isCalled = false;
@@ -70,7 +72,7 @@ export class EventFeed {
     this.isUpToDate = this.reader.hasRoom();
     this.isBehind = !this.isUpToDate;
     if (this.isBehind || this.giveWhole(envelope)) return;
-    // The rest comes from the log
+    // What comes after it is read from the log
     this.isUpToDate = false;
     this.isBehind = !this.isOver;
   }
@@ -93,17 +95,20 @@ export class EventFeed {
   end(): void {
     this.isOver = true;
     this.isUpToDate = false;
+    this.begun = undefined;
     this.letGoOn();
   }
 
   /** Gives the event with all its parts, unless there is no more room before the last. */
   private giveWhole(envelope: EventEnvelope): boolean {
     this.seq = envelope.seq;
+    this.begun = envelope;
     while (!this.reader.give(envelope)) {
       if (!this.isOver && this.reader.hasRoom()) continue;
       this.seq = envelope.seq - 1;
       return false;
     }
+    this.begun = undefined;
     return true;
   }
 

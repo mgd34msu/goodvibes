@@ -33,7 +33,7 @@ export function needsKnownAccount(kind: string, target: string): boolean {
 /** The account ID as it is saved, from the sender a listener or webhook reports or the ID the user entered. */
 export function accountId(kind: string, sender: string): string {
   if (kind === 'whatsapp') return normalizeWhatsAppPhone(sender);
-  return sender.trim().replace(/^discord:/, '');
+  return sender.trim().replace(/^(?:discord|tg):/, '');
 }
 
 export function isKnownAccount(

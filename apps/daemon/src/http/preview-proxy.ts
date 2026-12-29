@@ -285,10 +285,13 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
           if (value !== null) out.set(name, value);
         }
         // Only on to another page of the same dev server, never away from it. A path of a proxy in front stays.
-        const location = headers.get('location');
-        const next = location !== null && URL.canParse(location, asked) ? new URL(location, asked) : undefined;
+        const location = [301, 302, 303, 307, 308].includes(status) ? headers.get('location') : null;
+        const next = location === null ? null : URL.parse(location, asked.href);
         if (next?.protocol === 'http:' && Number(next.port || 80) === port && ['localhost', '127.0.0.1', '[::1]'].includes(next.hostname)) {
           out.set('location', `?${new URLSearchParams({ port: String(port), host, path: next.pathname + next.search }).toString()}`);
+        } else if (location !== null) {
+          await body?.cancel();
+          return refuse(502, 'PREVIEW_LEADS_AWAY', `The page leads on to ${next?.host || 'another address'}, which can't be shown here.`);
         }
         return apart(new Response(body, { status, headers: out }));
       } catch (err) {

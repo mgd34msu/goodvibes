@@ -1183,13 +1183,14 @@ export async function hasFirstCommit(cwd: string, containment?: VcsContainmentOp
   return exitCode !== 1;
 }
 
-/** What a person has to do before agents can have worktrees of the project in `cwd`; undefined when it is ready. */
+/** What a person has to do before agents can have worktrees of the project in `cwd`; undefined when it is ready. Fails when its folder is gone. */
 export async function whatWorktreesNeed(cwd: string, containment?: VcsContainmentOptions): Promise<string | undefined> {
+  const hasCommit = await hasFirstCommit(cwd, containment);
   if (discoverRepoLayout(cwd).gitDir === undefined) {
     return 'This project is not in a Git repository, and an agent gets a copy of what is committed there. '
       + 'Make a repository in its folder and commit the files, then try again.';
   }
-  return await hasFirstCommit(cwd, containment) ? undefined : NEEDS_FIRST_COMMIT;
+  return hasCommit ? undefined : NEEDS_FIRST_COMMIT;
 }
 
 export async function createWorktree(input: {

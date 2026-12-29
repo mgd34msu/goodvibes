@@ -5,7 +5,7 @@ import type { ManagedChromiumManager } from './chromium-launcher.ts';
 import type { FrameTreeNode } from './frames.ts';
 import type { OpenedTabs } from './opened-tabs.ts';
 import type { PageTrail } from './page-trail.ts';
-import type { CardFieldGuard, SecretFillBatchResult, SecretFillTarget } from './secret-fill.ts';
+import type { CardDataHider, CardFieldGuard, SecretFillBatchResult, SecretFillTarget } from './secret-fill.ts';
 import type { BrowserControlSnapshot, BrowserPageControlSnapshot } from './snapshot.ts';
 import type { BrowserFetchLike, BrowserPageSession } from './url-guard.ts';
 
@@ -165,6 +165,8 @@ export interface BrowserControllerHost {
   hasActiveSecretContainment(pageId: string): boolean;
   resolveSnapshotSessionId(pageId: string, pageSessionId?: string): string | undefined;
   scrubForPage(text: string, pageId: string, sessionId?: string): string;
+  /** For many texts at once, or a long one. */
+  hiderForPage(pageId: string, sessionId?: string): CardDataHider;
   resolveSafeDestination(rawUrl: string): Promise<ResolvedDestination>;
   resolveSafeUrl(rawUrl: string): Promise<URL>;
   cdpServiceFetch(

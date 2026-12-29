@@ -142,11 +142,15 @@ async function fieldKinds(
   const fields = new Map<RawDomControl, string>();
   const asked = new Map<string, AskedField>();
   const pace = new Pace();
+  let hider = host.hiderForPage(page.pageId, page.sessionId);
   for (const ctrl of controls) {
-    if (pace.isDue()) await pace.rest();
+    if (pace.isDue()) {
+      await pace.rest();
+      hider = host.hiderForPage(page.pageId, page.sessionId);
+    }
     const { tag, autocomplete, name, inputType = 'text' } = ctrl;
     if (tag !== 'input' || autocomplete || !name || SAYS_WHAT_IT_TAKES.has(inputType)) continue;
-    const field = { name: host.scrubForPage(name, page.pageId, page.sessionId), inputType };
+    const field = { name: hider.hide(name), inputType };
     const key = JSON.stringify(field);
     fields.set(ctrl, key);
     asked.set(key, field);
@@ -173,7 +177,7 @@ export async function snapshotControlsInternalImpl(
     pageId: string,
     readerSessionId: string | undefined,
     allowInternalContainedText: boolean,
-    shownText?: (snap: BrowserPageControlSnapshot) => string,
+    shownText?: (snap: BrowserPageControlSnapshot) => Steps<string>,
     stop?: AbortSignal,
   ): Promise<BrowserPageControlSnapshot> {
     if (readerSessionId !== undefined) {
@@ -198,14 +202,11 @@ export async function snapshotControlsInternalImpl(
       const redactedSnap: BrowserPageControlSnapshot = secretContained
         ? { ...rawSnap, textExcerpt: '[REDACTED_LIVE_SECRET_PAGE]' }
         : rawSnap;
-      host.recordUntrustedRead(
-        page,
-        readerSessionId,
-        page.url,
-        secretContained
-          ? [redactedSnap.url, redactedSnap.title].filter(Boolean).join('\n')
-          : [rawSnap.url, rawSnap.title, shownText?.(rawSnap) ?? firstChars(rawSnap.textExcerpt, KEPT_TEXT_CHARS)].filter(Boolean).join('\n'),
-      );
+      const read = secretContained ? ''
+        : shownText ? await doInSteps(shownText(rawSnap), stop)
+          : firstChars(rawSnap.textExcerpt, KEPT_TEXT_CHARS);
+      if (!host.pages.has(pageId)) throw new Error('The page was closed while it was read. Open it again.');
+      host.recordUntrustedRead(page, readerSessionId, page.url, [redactedSnap.url, redactedSnap.title, read].filter(Boolean).join('\n'));
       host.controlSnapshots.set(pageId, { ...redactedSnap, textExcerpt: '' });
       return secretContained && !allowInternalContainedText ? redactedSnap : rawSnap;
     }
@@ -299,11 +300,12 @@ export async function snapshotControlsInternalImpl(
       const snap: BrowserPageControlSnapshot = isContained ? { ...rawSnap, textExcerpt: '[REDACTED_LIVE_SECRET_PAGE]' } : rawSnap;
       const read = isContained
         ? yield* wordsOf(snap.controls, false)
-        : shownText?.(rawSnap) ?? [firstChars(rawSnap.textExcerpt, KEPT_TEXT_CHARS), yield* wordsOf(rawSnap.controls, true)].join('\n');
+        : shownText ? yield* shownText(rawSnap) : [firstChars(rawSnap.textExcerpt, KEPT_TEXT_CHARS), yield* wordsOf(rawSnap.controls, true)].join('\n');
       const inFrames: { readonly url: string; readonly beginning: string }[] = [];
       for (const { url, text } of isContained ? [] : shownFrames) {
         yield;
-        inFrames.push({ url, beginning: firstChars(host.scrubForPage(text, pageId, livePage.sessionId), KEPT_TEXT_CHARS) });
+        const shownInFrame = yield* host.hiderForPage(pageId, livePage.sessionId).hideInSteps(text);
+        inFrames.push({ url, beginning: firstChars(shownInFrame, KEPT_TEXT_CHARS) });
       }
       yield;
       return { rawSnap, snap, known, selectors, frameControls, isKept, read, inFrames };

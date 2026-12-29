@@ -5,6 +5,7 @@ import {
   goOnNow,
   nameOfProgram,
   placeChat,
+  removeLeftWorktrees,
   stateWords,
   waitText,
   whyNotDone,
@@ -247,15 +248,9 @@ class ChatScreen extends PagesScreen<Page> {
   private removeWorktrees(left: LeftWorktree[]): void {
     const said = left.length === 1 ? 'The worktree is removed.' : 'The worktrees are removed.';
     this.work('Removing', async () => {
-      for (let next = left[0]; next; next = left[0]) {
-        const { worktreePath, branchName } = next;
-        const { worktreeRemoved } = await this.call('session.delete', {
-          sessionId: this.listed.id, forceDeleteWorktree: true, worktreePath, ...(branchName ? { branchName } : {}),
-        }) as { readonly worktreeRemoved?: boolean | undefined };
-        if (!worktreeRemoved) throw new Error(`The worktree at ${worktreePath} was not removed.`);
-        // Should the next one fail, only what is still there is asked about again.
-        left.shift();
-      }
+      // What is still there afterwards is asked about again.
+      await removeLeftWorktrees(left, async (which) =>
+        await this.call('session.delete', { sessionId: this.listed.id, ...which }) as { readonly worktreeRemoved?: boolean | undefined });
       if (!this.isOver()) this.leave();
       return said;
     });

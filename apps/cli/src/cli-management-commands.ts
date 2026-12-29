@@ -977,28 +977,26 @@ export async function handleDaemonManagementCommand(input: {
         }
       } catch { /* ignore unreadable ~/.ssh/config */ }
     }
+    // Nothing when that is switched off, and the reason when it isn't known.
+    const ask = <T>(method: string): Promise<T | undefined | string> => client.call<T>(method, {})
+      .catch((err: unknown) => (isUnknownMethod(err) ? undefined : `no answer (${err instanceof Error ? err.message : String(err)})`));
     const [devices, tailscale, cluster] = await Promise.all([
-      client.call<{ devices: ReadonlyArray<{ readonly revokedAt?: number }> }>('remote.listDevices', {}).catch(() => ({ devices: [] })),
+      ask<{ readonly devices: ReadonlyArray<{ readonly revokedAt?: number }> }>('remote.listDevices'),
       discoverTailscale(client),
-      client.call<{ nodes: Array<{ id: string; name: string; status: string }> }>('cluster.listNodes', {}).catch(() => ({ nodes: [] })),
+      ask<{ readonly nodes: readonly unknown[] }>('cluster.listNodes'),
     ]);
-    const report = {
-      daemonUrl: httpBase,
-      wsUrl,
-      pairedDevices: devices.devices.filter(({ revokedAt }) => revokedAt === undefined).length,
-      sshConfigHosts,
-      tailscale: tailscale?.report ?? null,
-      clusterNodes: cluster.nodes.length,
-    };
+    const pairedDevices = typeof devices === 'string' ? null : devices?.devices.filter(({ revokedAt }) => revokedAt === undefined).length ?? 0;
+    const clusterNodes = typeof cluster === 'string' ? null : cluster?.nodes.length ?? 0;
+    const report = { daemonUrl: httpBase, wsUrl, pairedDevices, sshConfigHosts, tailscale: tailscale?.report ?? null, clusterNodes };
     out(parsed.output === 'json'
       ? `${JSON.stringify(report, null, 2)}\n`
       : [
           `Address:         ${sanitizeDisplayText(httpBase)}`,
           `For apps:        ${sanitizeDisplayText(wsUrl)}`,
-          `Paired devices:  ${report.pairedDevices}`,
+          `Paired devices:  ${typeof devices === 'string' ? sanitizeDisplayText(devices) : devices ? pairedDevices : 'switched off'}`,
           `SSH hosts:       ${sshConfigHosts.length > 0 ? sshConfigHosts.map(sanitizeDisplayText).join(', ') : 'none in ~/.ssh/config'}`,
           `Tailscale:       ${sanitizeDisplayText(tailscale?.words ?? 'switched off')}`,
-          `Group:           ${report.clusterNodes === 0 ? 'no other machines' : report.clusterNodes === 1 ? '1 machine' : `${report.clusterNodes} machines`}`,
+          `Group:           ${typeof cluster === 'string' ? sanitizeDisplayText(cluster) : !cluster ? 'switched off' : clusterNodes === 0 ? 'no other machines' : clusterNodes === 1 ? '1 machine' : `${clusterNodes} machines`}`,
           '',
         ].join('\n'));
     return 0;

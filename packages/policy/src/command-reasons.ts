@@ -69,8 +69,9 @@ export const worksFromElsewhere = (spot: string, command: string): string => (
 export const runsFromElsewhere = (command: string, spot?: string): string => (
   `"${command}" takes what it runs from elsewhere${spot === undefined ? '' : ` ("${spot}")`}, and that can't be checked.`);
 
-export const fileUnchecked = (file: string, command?: string): string => (
-  `"${file}"${command === undefined ? '' : `, which "${command}" runs,`} can't be checked.`);
+export const fileUnchecked = (file: string, command?: string): string => (isGiven(file)
+  ? `What ${command === undefined ? 'it' : `"${command}"`} is given to run can't be checked.`
+  : `"${file}"${command === undefined ? '' : `, which "${command}" runs,`} can't be checked.`);
 
 export const fileChangedBefore = (file: string): string => `"${file}" is changed by the same command before it runs.`;
 

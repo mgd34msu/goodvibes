@@ -1,6 +1,6 @@
 import { firstChars } from '@goodvibes/contracts';
 import { doAtOnce, type Steps } from '@goodvibes/sandbox';
-import type { CardFieldGuard } from './secret-fill.ts';
+import type { CardDataHider, CardFieldGuard } from './secret-fill.ts';
 import type { BrowserRefAction } from './url-guard.ts';
 
 export interface BrowserControlSnapshot {
@@ -841,8 +841,9 @@ export const CONTROLS_A_STEP = 64;
 
 /** The same, as work in small steps. */
 export function* snapshotInSteps(params: PageAsRead): Steps<BrowserPageControlSnapshot> {
-  const scrub = (raw: string): string =>
-    params.guard.redact(raw, params.sessionId, params.pageId);
+  const cardDataNow = (): CardDataHider => params.guard.hider(params.sessionId, params.pageId);
+  let hider = cardDataNow();
+  const scrub = (raw: string): string => hider.hide(raw);
 
   const shown = (raw: RawDomControl, idx: number): BrowserControlSnapshot => {
     const cardField = isCardFieldControl(raw);
@@ -882,15 +883,19 @@ export function* snapshotInSteps(params: PageAsRead): Steps<BrowserPageControlSn
   const controls: BrowserControlSnapshot[] = [];
   for (const raw of params.rawControls) {
     controls.push(shown(raw, controls.length));
-    if (controls.length % CONTROLS_A_STEP === 0) yield;
+    if (controls.length % CONTROLS_A_STEP !== 0) continue;
+    yield;
+    // A card can be stored in between.
+    hider = cardDataNow();
   }
+  const textExcerpt = yield* hider.hideInSteps(params.textExcerpt);
 
   return {
     pageId: params.pageId,
     url: scrub(params.url),
     title: firstChars(scrub(params.title || 'Untitled page'), 200),
     capturedAt: Date.now(),
-    textExcerpt: scrub(params.textExcerpt),
+    textExcerpt,
     controls,
     ...(params.missing ? { missing: params.missing } : {}),
   };

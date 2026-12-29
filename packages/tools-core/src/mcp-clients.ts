@@ -617,7 +617,10 @@ abstract class McpClientBase {
 
   protected renewSignIn(...asked: Parameters<typeof refreshMcpOAuthTokens>): Promise<McpOAuthTokenRecord> {
     return refreshMcpOAuthTokens(...asked).catch((err: unknown) => {
-      if (err instanceof McpSignInOverError) this.config.onUnauthorized?.(err);
+      if (err instanceof McpSignInOverError) {
+        this.refusal = { asked: '', isOfKey: true };
+        this.config.onUnauthorized?.(err);
+      }
       throw err;
     });
   }
@@ -2062,7 +2065,8 @@ export class McpHttpClient extends McpClientBase {
     return { matched, lastEventId, retryMs };
   }
 
-  private async resumePostSse(targetId: number, first: PostSseEnd, ended: AbortSignal, requests: ServerRequests, call?: RunningCall): Promise<JsonRpcMessage | undefined> {
+  /** `asked`: the request it is the answer to, by `askedIn`. */
+  private async resumePostSse(targetId: number, asked: string, first: PostSseEnd, ended: AbortSignal, requests: ServerRequests, call?: RunningCall): Promise<JsonRpcMessage | undefined> {
     let lastEventId = sanitizeLastEventIdHeader(first.lastEventId);
     let { retryMs } = first;
     if (!lastEventId) return undefined;
@@ -2088,7 +2092,7 @@ export class McpHttpClient extends McpClientBase {
       }));
       if (resp.status === 401) {
         await cancelResponseBody(resp);
-        throw this.refused(parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? ''));
+        throw this.refused(parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? ''), asked);
       }
       if (resp.status >= 300 && resp.status < 400) {
         await cancelResponseBody(resp);
@@ -2233,7 +2237,7 @@ export class McpHttpClient extends McpClientBase {
         else if (timeoutMs !== undefined) this.noticeSilence();
         throw err;
       });
-      const matched = first.matched ?? await this.resumePostSse(id, first, tooLate, requests, call);
+      const matched = first.matched ?? await this.resumePostSse(id, askedIn(method, params), first, tooLate, requests, call);
       if (!matched) {
         this.checkIsAlive(0);
         throw new Error(call ? connectionLostText(this.config.id) : `MCP server "${this.config.id}" ended the connection without an answer to "${method}"`);

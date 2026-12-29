@@ -3,7 +3,9 @@ import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import {
+  holdOfKeys,
   isSwitchOn,
+  keyHoldReason,
   MAY_ONLY,
   notAllowed,
   notEntered,
@@ -100,6 +102,30 @@ export function peerOutboundTokenCandidateKeys(link: {
     `peers.${id}.token`,
     `peer_link.${id}.token`,
   ];
+}
+
+/** The token that a linked computer made for this one. Throws `notStored` when there is none here, or else why it can't be read. */
+export async function storedPeerToken(
+  { id, label }: { readonly id: string; readonly label: string },
+  saved: {
+    readonly read: (key: string) => Promise<string | undefined>;
+    readonly has: (key: string) => boolean;
+    readonly outsideKey: (key: string) => OutsideKey | undefined;
+  },
+  notStored: string,
+): Promise<string> {
+  let isStored = false;
+  let notGiven: string | undefined;
+  for (const key of peerOutboundTokenCandidateKeys({ id })) {
+    const token = (await saved.read(key).catch(() => undefined))?.trim();
+    if (token) return token;
+    if (!saved.has(key)) continue;
+    isStored = true;
+    const hold = holdOfKeys([saved.outsideKey(key)]);
+    notGiven ??= hold && keyHoldReason(hold);
+  }
+  if (!isStored) throw new Error(notStored);
+  throw new Error(`The token for "${label}" can't be read from where it is kept.${notGiven === undefined ? '' : ` ${notGiven}`}`);
 }
 
 function stripSecretUriPrefixes(raw: string): string {
@@ -1403,13 +1429,6 @@ export function createDefaultOptInCatalog(deps: {
         deps.onDeviceRevoked ? (linkId) => deps.onDeviceRevoked!(linkId, 'peer') : undefined,
         deps.getCallerPrincipal,
       );
-      const resolveStoredPeerOutboundToken = async (link: PeerLinkRecord): Promise<string | undefined> => {
-        for (const key of peerOutboundTokenCandidateKeys(link)) {
-          const val = (await vaultSecretResolverAsync(key))?.trim();
-          if (val) return val;
-        }
-        return undefined;
-      };
       return {
         manifest: {
           ...inner.manifest,
@@ -1496,12 +1515,11 @@ export function createDefaultOptInCatalog(deps: {
                       if (!link || !link.enabled || link.revokedAt !== undefined) {
                         throw new Error('This computer is no longer linked.');
                       }
-                      resolvedToken = await resolveStoredPeerOutboundToken(link);
-                      if (!resolvedToken) {
-                        throw new Error(
-                          `The token of "${link.label}" is not stored here yet. Enter it in Places, Machines, Linked Computers.`,
-                        );
-                      }
+                      resolvedToken = await storedPeerToken(
+                        link,
+                        { read: vaultSecretResolverAsync, has: hasVaultKey, outsideKey },
+                        `The token of "${link.label}" is not stored here yet. Enter it in Places, Machines, Linked Computers.`,
+                      );
                     }
                     const innerHandler = reg.handler as (args: unknown, given: typeof call) => Promise<unknown>;
                     try {

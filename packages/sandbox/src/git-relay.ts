@@ -13,6 +13,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { becomePerson, secretsOf, type AsPerson } from './git-as-person.ts';
+import { asHandedOn, inShort } from './git-many-settings.ts';
 import { makePipe } from './held-folder.ts';
 import { HELPER } from './mount-helper.ts';
 import { quote } from './shell.ts';
@@ -527,14 +528,27 @@ let ownPrograms: string | undefined;
 export const programsOfGit = (): string =>
   (ownPrograms ??= new TextDecoder().decode(runBackendSyncProbe(['git', '--exec-path'], { stdout: 'pipe', stderr: 'ignore' }).stdout).trim());
 
-/** The settings among the arguments of Git, as it hands them on to other Git runs. Those start the programs in `filters` themselves. */
-const handedOn = (args: readonly string[], filters: string): string => {
+/**
+ * The settings among the arguments of Git, as it hands them on to other Git runs. Those start the programs in `filters` themselves. When
+ * there are too many for that, most of them are in the file `rest`.
+ */
+const handedOn = (args: readonly string[], filters: string, rest: string): string => {
   const direct = (_all: string, name: string, file = ''): string => {
     const program = `/bin/sh ${quote(join(filters, name))}`;
     return file ? `${program.replace(/%/g, '%%')}${file}` : program;
   };
-  return args.flatMap((arg, i) => (args[i - 1] === '-c' ? [`'${arg.replace(ASKED, direct).replace(/['!]/g, (c) => `'\\${c}'`)}'`] : [])).join(' ');
+  return inShort(args.flatMap((arg, i) => (args[i - 1] === '-c' ? ['-c', arg.replace(ASKED, direct)] : [])), rest)
+    .flatMap((arg, i) => (i % 2 === 1 ? [asHandedOn(arg)] : [])).join(' ');
 };
+
+/**
+ * For a shell, before it starts a sandbox for something: the file with the rest isn't in sight in there. Git would pass over it, or end at
+ * it where a sandbox only closes files. What is in the file keeps Git from starting programs outside of any sandbox, so it isn't missed.
+ */
+export const WITHOUT_REST = `case \${GIT_CONFIG_PARAMETERS-} in
+  *"'include.path"*) GIT_CONFIG_PARAMETERS=\${GIT_CONFIG_PARAMETERS%"'include.path"*} ;;
+esac
+`;
 
 /** Those of the safety flags that keep Git from signing in and from going the way to a server that the person has set. */
 const KEEPS_FROM_SERVERS = /^(?:(?:credential|http|protocol|remote)\.|core\.(?:askpass|gitproxy|sshcommand)=)/i;
@@ -547,11 +561,14 @@ export const betweenFolders = [
   [`lfs.${BETWEEN_FOLDERS}.path`, '/bin/sh'], [`lfs.${BETWEEN_FOLDERS}.args`, "-c 'unset GIT_COMMON_DIR; exec git-lfs standalone-file'"],
 ] as const;
 
-/** What is handed on to the programs of the person, for `GIT_CONFIG_PARAMETERS`: they reach servers as in a terminal. */
-export const settingsForPerson = (flags: readonly string[], filters: string, { settings }: AsPerson): string => handedOn([
+/**
+ * What is handed on to the programs of the person, for `GIT_CONFIG_PARAMETERS`: they reach servers as in a terminal. In `folder` is what they
+ * start, and what is too much for this.
+ */
+export const settingsForPerson = (flags: readonly string[], folder: string, { settings }: AsPerson): string => handedOn([
   ...flags.filter((flag, i) => !KEEPS_FROM_SERVERS.test(flags[flag === '-c' ? i + 1 : i] ?? '')),
   ...(settings.includes(BETWEEN_FOLDERS) ? [] : betweenFolders.flatMap(([key, value]) => ['-c', `${key}=${value}`])),
-], filters);
+], folder, join(folder, 'rest-person'));
 
 /** Puts into `filters` what makes a program of the person run as theirs. `start` has `before` as its environment. */
 export function letRunAsPerson(filters: string, person: AsPerson, flags: readonly string[], before: Readonly<Record<string, string>>): void {
@@ -574,7 +591,7 @@ export function makeRelay(
   const pipeFolders = [pipes, ...(joins ? [joins.joins] : [])];
   for (const path of [folder, ...pipeFolders]) mkdirSync(path, { mode: 0o700 });
   writeFileSync(join(folder, 'ask'), ASK, { flag: 'wx', mode: 0o600 });
-  writeFileSync(join(filters, 'settings'), handedOn(flags, filters), { flag: 'wx', mode: 0o600 });
+  writeFileSync(join(filters, 'settings'), handedOn(flags, filters, join(filters, 'rest')), { flag: 'wx', mode: 0o600 });
   if (person && before) letRunAsPerson(filters, person, flags, before);
   const secrets = person ? secretsOf(person) : {};
   for (const name of ['calls', 'free']) makePipe(join(pipes, name));

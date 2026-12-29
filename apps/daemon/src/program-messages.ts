@@ -51,6 +51,10 @@ const textIn = (fields: Fields, ...names: readonly string[]): string | undefined
   return undefined;
 };
 
+/** The content of an empty file, when one of these fields is there and has nothing in it. */
+const emptyIn = (fields: Fields, ...names: readonly string[]): '' | undefined =>
+  (names.some((name) => typeof fields[name] === 'string') ? '' : undefined);
+
 /** What a model thought, which programs send back with its answers. It is not for the next one. */
 const THOUGHTS: ReadonlySet<string> = new Set(['thinking', 'redacted_thinking', 'reasoning', 'reasoning_content']);
 
@@ -80,7 +84,7 @@ function openAiPart(value: unknown): Part | undefined {
     case 'file':
     case 'input_file': {
       const file = kind === 'file' ? fieldsOf(part['file']) : part;
-      const source = textIn(file, 'file_data', 'file_url');
+      const source = textIn(file, 'file_data', 'file_url') ?? (textIn(file, 'file_id') ? undefined : emptyIn(file, 'file_data'));
       if (source !== undefined) return { kind: 'file', source, name: textIn(file, 'filename') };
       break;
     }
@@ -161,10 +165,11 @@ function a2aPart(value: unknown): Part {
   if (part['data'] !== undefined) return JSON.stringify(part['data']);
   // The first versions keep a file in a field of its own, the newer ones in the part itself.
   const file = part['file'] === undefined ? part : fieldsOf(part['file']);
-  const source = textIn(file, 'bytes', 'uri', 'raw', 'url');
+  const source = textIn(file, 'bytes', 'uri', 'raw', 'url') ?? emptyIn(file, 'bytes', 'raw');
   if (source === undefined) {
     const kind = textIn(part, 'kind', 'type') ?? '';
-    return file !== part || kind === 'file' ? hasNothing('file') : notTaken(kind);
+    const isFilePart = file !== part || kind === 'file' || ['raw', 'url', 'filename'].some((name) => name in part);
+    return isFilePart ? hasNothing('file') : notTaken(kind);
   }
   const mimeType = textIn(file, 'mimeType', 'mediaType');
   return { kind: 'file', source, name: textIn(file, 'name', 'filename'), mimeType };
@@ -267,7 +272,7 @@ async function readFile(dataDir: string, file: SentFile, number: number, stop: A
     const mimeType = loose.mediaType ?? said ?? 'application/octet-stream';
     if (file.kind === 'picture' && loose.mediaType === undefined && mimeType !== 'image/svg+xml') {
       await rm(loose.path, { force: true });
-      throw new Error(said?.startsWith('image/') ? `Its content is no "${said}" and no other picture that GoodVibes knows.`
+      throw new Error(said?.startsWith('image/') ? `It came as "${said}", but its content is no picture that GoodVibes knows.`
         : said ? `It is no picture that GoodVibes knows, but "${said}".`
         : 'It is no picture that GoodVibes knows.');
     }

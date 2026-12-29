@@ -57,7 +57,8 @@ export interface UseDeepLinksParams {
   readonly pendingApprovalAction: PendingApprovalActionState | null;
   readonly setPendingApprovalAction: Dispatch<SetStateAction<PendingApprovalActionState | null>>;
   readonly setConfirmDenyApproval: Dispatch<SetStateAction<ConfirmDenyApprovalState | null>>;
-  readonly setDestination: (next: Destination) => void;
+  /** `path` is the place in the address, where it says more than the page. */
+  readonly setDestination: (next: Destination, path?: string) => void;
   readonly setActiveSessionId: Dispatch<SetStateAction<string | undefined>>;
   readonly setSidebarOpen: Dispatch<SetStateAction<boolean>>;
   readonly setPlacesInitialTab: Dispatch<SetStateAction<TabDeepLinkRequest<'mcp' | 'phone' | WayIn> | undefined>>;
@@ -134,13 +135,14 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
             // Restricted history API
           }
         };
+        const isInAddress = normalizeDeepLinkPath(window.location.hash) === stripped;
         // Loaded again later, the page stays on the host it is on by then
         setHash(stripped, '#/chat');
         // What the link shows is on that host and nowhere else
         void onSwitchHost(hostId).then((isThere) => {
           if (!isThere || !subroute || subroute.startsWith('host/')) return;
           const nextHash = queryStr ? `#/${subroute}?${queryStr}` : `#/${subroute}`;
-          if (!subroute.startsWith('session/')) setHash('chat', `#/${subroute}`);
+          if (isInAddress && !subroute.startsWith('session/')) setHash('chat', `#/${subroute}`);
           applyDeepLinkHash(nextHash, opts);
         });
         return;
@@ -251,7 +253,7 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
       if (clean === 'plugins' || clean.startsWith('plugins/')) {
         const panelKey = parsePluginPageDeepLink(clean);
         onSelectPluginPage?.(panelKey);
-        setDestination('plugins');
+        setDestination('plugins', panelKey && clean);
         if (isMobileViewport(960)) setSidebarOpen(false);
         return;
       }

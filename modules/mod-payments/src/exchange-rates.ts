@@ -55,16 +55,16 @@ export class ExchangeRates {
 
   /**
    * What one unit of the currency is in dollars, or nothing when the bank has no rate for it from the last seven days. A purchase
-   * waits for the bank only when no rate is kept that still counts. Otherwise the new ones are there for the next purchase.
+   * waits for the bank only when no rates are kept that still count. Otherwise the new ones are there for the next purchase.
    */
   async toUsd(currency: string): Promise<number | undefined> {
     if (currency === 'USD') return 1;
     if (this.areOfToday()) return this.keptToUsd(currency);
     const reading = this.reading ??= this.read().finally(() => { this.reading = undefined; });
-    const kept = this.keptToUsd(currency);
-    if (kept !== undefined) {
+    // The euro is in every list. A currency that isn't in one that still counts isn't in the new one either.
+    if (this.keptToUsd('EUR') !== undefined) {
       reading.catch(() => { /* The next purchase asks again. */ });
-      return kept;
+      return this.keptToUsd(currency);
     }
     await reading;
     return this.stop.signal.aborted ? undefined : this.keptToUsd(currency);

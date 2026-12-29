@@ -1205,7 +1205,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         return {
           allowed: false,
           prompt: input.prompt,
-          reason: res.reason ?? `Blocked by pre-turn hook${res.deniedBy ? ` "${res.deniedBy}"` : ''}`,
+          reason: res.reason || `${res.deniedBy ? `The hook "${res.deniedBy}"` : 'A hook'} refused this without a reason.`,
         };
       }
       const pluginRes = await pluginHost.runHooks('pre-turn', {
@@ -1218,7 +1218,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         return {
           allowed: false,
           prompt: input.prompt,
-          reason: pluginRes.reason ?? 'Blocked by plugin pre-turn hook',
+          reason: pluginRes.reason ?? 'A hook of a plugin refused this without a reason.',
         };
       }
       let nextPrompt = input.prompt;
@@ -1375,9 +1375,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     cleanupRefs.claudeDriver = claudeDriver;
     if (nativeDriver) {
       nativeDriver.modelCatalog.onChanged = () => {
-        if (live.daemonStopped) return;
-        auth.broadcastCustomEvent({ type: 'list.updated', list: 'models' });
-        connections?.listsChanged();
+        if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'list.updated', list: 'models' });
+      };
+      nativeDriver.modelCatalog.onConnectionAnswered = (id) => {
+        if (!live.daemonStopped) connections?.answered(id);
       };
     }
     // An unlocked password manager gives many keys one right after the other. They are told together, and never in the
@@ -2358,7 +2359,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     });
     if (startupErr instanceof BootRollbackTriggeredError) await leaveEntryToVersionBefore();
     if (goesBack !== undefined) throw new BootRollbackTriggeredError(goesBack);
-    throw await whyNotStarted(startupErr, { host, port: requestedPort, dbPath });
+    throw await whyNotStarted(startupErr, { host, port: requestedPort, dbPath, dataDir });
   }
 }
 

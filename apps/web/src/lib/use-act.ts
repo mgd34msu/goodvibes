@@ -1,7 +1,6 @@
 import { useRef, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { isStepUpCancelledError } from './step-up-rpc.ts';
-import { useClientCalls, type Notify } from './use-client-calls.ts';
+import { useClientCalls, useWhyFailed, type Notify } from './use-client-calls.ts';
 import { useIsThere } from './use-on-change.ts';
 
 /**
@@ -23,6 +22,7 @@ export function useAct(client: GoodVibesClient | null, onNotify: Notify, onReset
     setBusy(false);
     onReset?.();
   });
+  const whyFailed = useWhyFailed();
   const isThere = useIsThere();
   const clientNow = useRef(client);
   clientNow.current = client;
@@ -30,8 +30,7 @@ export function useAct(client: GoodVibesClient | null, onNotify: Notify, onReset
     if (isBusy) return false;
     setBusy(true);
     const isDone = await run(() => work().catch((err: unknown) => {
-      // Said also when the page was closed before the answer came, for it would be taken for done
-      const why = isStepUpCancelledError(err) ? (err as Error).cause : err;
+      const why = whyFailed(err);
       if (why && !isThere.current && clientNow.current === client) tellError(why);
       throw err;
     }), (done) => {

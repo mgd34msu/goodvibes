@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { ensurePrivateSafeTmpCwd, realPath, runContained, stopChildGracefully } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
 import { CdpSessionClient } from './cdp-client.ts';
+import { forgetPagesWithCard } from './session-files.ts';
 
 /** Says in the command line of a browser which GoodVibes started it. Chromium takes no notice of it. */
 const STARTER_FLAG = '--goodvibes-starter=';
@@ -55,8 +56,10 @@ export async function endLeftBrowser(profileDir: string, seen?: ReadonlyMap<numb
     controlAddress(profileDir),
     GRACE_MS,
   )));
+  if (processes.size === 0 || left.length !== onProfile.length) return;
   // Chromium does not start on a lock that was made under another name of this computer.
-  if (processes.size > 0 && left.length === onProfile.length) rmSync(join(profileDir, 'SingletonLock'), { force: true });
+  rmSync(join(profileDir, 'SingletonLock'), { force: true });
+  forgetPagesWithCard(profileDir);
 }
 
 /** Lets the browser close itself, which keeps what a page has set last, such as a sign-in. A signal doesn't. */

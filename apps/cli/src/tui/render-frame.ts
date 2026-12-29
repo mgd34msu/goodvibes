@@ -6,6 +6,7 @@ import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { copiedHomeNotice } from '../copied-home.ts';
 import { hasCommand, opensHere } from '../limited-rights.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
+import { widthBelowChat } from './below-chat.ts';
 import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
 import { closedMatches } from './closed-matches.ts';
 import type { CompositorModalState, SlashCompletionOverlayState } from './compositor.ts';
@@ -60,7 +61,7 @@ import { typedHostText } from './modal-keys/hosts.ts';
 import { wrapLines } from './surface-kit.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
 import { cursorIn, cursorKey } from './typed-line.ts';
-import { TREE_KEYS_HINT } from './work-tree.ts';
+import { TREE_KEYS_HINT, treeKeysHint } from './work-tree.ts';
 import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
 import {
   blockStarts,
@@ -825,7 +826,7 @@ function drawFrame(s: TuiSessionState): void {
 
   const [askedByPlugin, ...askedLater] = pluginQuestions(s);
   const effectiveStatusMessage =
-    (s.statusMessage === TREE_KEYS_HINT && !s.workTreeFocus.isFocused() ? undefined : s.statusMessage)
+    (s.statusMessage !== TREE_KEYS_HINT ? s.statusMessage : s.workTreeFocus.isFocused() ? treeKeysHint(widthBelowChat(cols)) : undefined)
     ?? (askedByPlugin
       ? `The plugin ${sanitizeDisplayText(askedByPlugin.pluginId)} waits for your answer${askedLater.length > 0 ? `, and ${askedLater.length} more` : ''}: ${firstChars(sanitizeDisplayText(askedByPlugin.prompt), 80)}`
       : undefined);

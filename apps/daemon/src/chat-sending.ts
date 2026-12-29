@@ -352,7 +352,8 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
         try {
           remote = await takenIn(moving, other.call('session.handoff.commit', { sha256: chat.file.sha256 }));
         } catch (err) {
-          show(moving, { isTakenIn: false }, true);
+          // When it is stopped here, nobody knows whether the other computer has it already.
+          if (!signal.aborted) show(moving, { isTakenIn: false }, true);
           // Something was cleared away there in the meantime.
           if (wasIncomplete || !(err instanceof RefusedThereError) || err.code !== 'CHAT_FILES_MISSING') throw err;
           wasIncomplete = true;

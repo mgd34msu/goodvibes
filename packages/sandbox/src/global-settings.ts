@@ -50,8 +50,8 @@ function saysOther(folder: string, source: string | null): boolean {
       const before = source === null ? Buffer.alloc(0) : readFileSync(join(source, name));
       const file = openSync(join(folder, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
-        // Git leaves the quotation marks out where it can, so what says the same is never longer.
-        const says = (text: Buffer): string => text.toString('latin1').replaceAll('"', '');
+        // Git leaves the quotation marks out where it can, so what says the same is never longer. The case of a name means nothing.
+        const says = (text: Buffer): string => text.toString('latin1').replaceAll('"', '').replace(/^\t[\w-]+/gm, (name) => name.toLowerCase());
         return fstatSync(file).size > before.length || says(readFileSync(file)) !== says(before);
       } finally {
         closeSync(file);

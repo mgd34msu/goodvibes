@@ -22,8 +22,9 @@ export interface FileText {
   readonly remark?: string | undefined;
 }
 
-export const asFileText = ({ lines: shown, last, total, isLineCut }: TextPart, lines = total, remark?: string): FileText =>
-  ({ text: shown.join('\n'), isWhole: last === lines && !isLineCut, isLineCut, lines, remark });
+export const asFileText = ({ lines: shown, last, total, isLineCut, sizeBytes }: TextPart, lines = total, remark?: string): FileText =>
+  // An empty file counts as one line, and none of its lines is in the part.
+  ({ text: shown.join('\n'), isWhole: sizeBytes === 0 || (last === lines && !isLineCut), isLineCut, lines, remark });
 
 function beginningOf({ text, lines, remark }: FileText, maxChars: number): FileText {
   const end = text.lastIndexOf('\n', maxChars);

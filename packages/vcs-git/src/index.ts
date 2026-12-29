@@ -1183,13 +1183,14 @@ export async function hasFirstCommit(cwd: string, containment?: VcsContainmentOp
   return exitCode !== 1;
 }
 
-/** What a person has to do before agents can have worktrees of the project in `cwd`; undefined when it is ready. */
+/** What a person has to do before agents can have worktrees of the project in `cwd`; undefined when it is ready. Fails when its folder is gone. */
 export async function whatWorktreesNeed(cwd: string, containment?: VcsContainmentOptions): Promise<string | undefined> {
+  const hasCommit = await hasFirstCommit(cwd, containment);
   if (discoverRepoLayout(cwd).gitDir === undefined) {
     return 'This project is not in a Git repository, and an agent gets a copy of what is committed there. '
       + 'Make a repository in its folder and commit the files, then try again.';
   }
-  return await hasFirstCommit(cwd, containment) ? undefined : NEEDS_FIRST_COMMIT;
+  return hasCommit ? undefined : NEEDS_FIRST_COMMIT;
 }
 
 export async function createWorktree(input: {
@@ -1764,12 +1765,13 @@ type CommitStagedOptions = VcsContainmentOptions & {
   readonly date?: string | undefined;
   /** Told once Git runs. `meant` is the tree that is committed when only a part of what is staged is. */
   readonly onStart?: ((pid: number, meant: string | undefined) => void) | undefined;
+  /** Ends the waiting for other work at the index. A commit that has begun goes on. */
+  readonly waits?: AbortSignal | undefined;
 };
 
 /** Commit what is staged in `cwd`. What is staged elsewhere in the repository stays staged. Hooks run only with a `hookRun`. */
 export async function commitStaged(cwd: string, message: string, options?: CommitStagedOptions): Promise<{ readonly sha: string; readonly summary: string }> {
-  const c = pickContainment(options);
-  const { hookRun } = options ?? {};
+  const { hookRun, waits = options?.signal } = options ?? {};
   return inTurn(cwd, async (letGo) => {
     // Git has let go of the index before the first hook runs, and a hook can take its time.
     const looking = hookRun && setInterval(() => {
@@ -1782,7 +1784,7 @@ export async function commitStaged(cwd: string, message: string, options?: Commi
     } finally {
       clearInterval(looking);
     }
-  }, c.signal);
+  }, waits);
 }
 
 const LOOK_FOR_HOOK_MS = 50;

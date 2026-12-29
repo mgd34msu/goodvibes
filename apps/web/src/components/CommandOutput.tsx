@@ -3,6 +3,7 @@ import { useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Copy, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { AnsiText, plainNote } from '../lib/ansi-renderer.tsx';
 import { safeCopyText } from '../lib/copy-text.ts';
 import { hasSignedOutSince } from '../lib/kept-drafts.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
@@ -20,7 +21,7 @@ function OutputWindow({ name, text, onClose }: Output & { readonly onClose: () =
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap({ open: true, backdropRef, dialogRef, portalTarget, onEscape: onClose });
   const copy = async (): Promise<void> => {
-    setCopied(await safeCopyText(text) ? 'Copied.' : "This browser didn't copy it. Select it and copy it by hand.");
+    setCopied(await safeCopyText(plainNote(text)) ? 'Copied.' : "This browser didn't copy it. Select it and copy it by hand.");
   };
   return renderInModalPortal(
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={onClose}>
@@ -38,7 +39,7 @@ function OutputWindow({ name, text, onClose }: Output & { readonly onClose: () =
           <strong style={{ overflowWrap: 'anywhere' }}>{name}</strong>
           <button type="button" className="gv-icon-btn" aria-label="Close" onClick={onClose}><X size={15} /></button>
         </div>
-        <pre className="gv-code" tabIndex={0} style={{ minHeight: 0, overflowY: 'auto', overflowWrap: 'anywhere' }}>{text}</pre>
+        <pre className="gv-code" tabIndex={0} style={{ minHeight: 0, overflowY: 'auto', overflowWrap: 'anywhere' }}><AnsiText text={text} /></pre>
         <div className="gv-row">
           <button type="button" className="gv-btn" onClick={() => void copy()}><Copy size={12} /> Copy</button>
           {copied && <span role="status" style={{ fontSize: 12 }}>{copied}</span>}

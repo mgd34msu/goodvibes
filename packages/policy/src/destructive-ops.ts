@@ -640,8 +640,34 @@ function commandsIn(text: string): string[] {
     // Within a word they are part of a name. What stands before the sign is looked at after it, as few places have one.
     .replace(/\{(?<![^\s;&|"']\{)(?=\s)|\}(?<![^\s;&|]\})(?![^\s;&|"'])/g, ' ; ')
     .replace(/__GV_PARAM_(\d+)__/g, (_, idx: string) => savedParams[Number.parseInt(idx, 10)] ?? '')
-    // `\;` ends the command of `find -exec`. In `2>&1` and `&>log` the sign belongs to where the output goes.
-    .split(/\\?(?:&&|\|\||[;|\r\n]|(?<![<>\\])&(?!>))/);
+    // `\;` ends the command of `find -exec`.
+    .split(/\\?(?:&&|\|\||[;|\r\n])/)
+    .flatMap(splitAtAmpersands);
+}
+
+/** In `2>&1` and `&>log` the sign belongs to where the output goes, and in `rm "R&D" b` to a name. */
+function splitAtAmpersands(text: string): string[] {
+  if (!text.includes('&')) return [text];
+  const commands: string[] = [];
+  let begin = 0;
+  let isProgramNamed = false;
+  /** The one that a name behind the program began with. */
+  let quote: string | undefined;
+  for (const { 0: sign, index } of text.matchAll(/\b(?:rm|chmod)\s|["']|(?<![<>\\])&(?!>)/g)) {
+    if (sign === '&') {
+      if (quote !== undefined) continue;
+      commands.push(text.slice(begin, index));
+      begin = index + 1;
+      isProgramNamed = false;
+    } else if (sign !== '"' && sign !== "'") {
+      isProgramNamed = true;
+    } else if (sign === quote) {
+      quote = undefined;
+    } else if (quote === undefined && isProgramNamed && /[^\s&]/.test(text.charAt(index + 1))) {
+      quote = sign;
+    }
+  }
+  return [...commands, text.slice(begin)];
 }
 
 export function hasCatastrophicRm(command: string, defaultCwd = process.cwd()): boolean {
@@ -650,7 +676,7 @@ export function hasCatastrophicRm(command: string, defaultCwd = process.cwd()): 
   for (const seg of commandsIn(command)) {
     if (!seg.includes('rm')) continue;
     const tokens = seg.trim().split(/\s+/).filter(Boolean);
-    const rmIdx = tokens.findIndex((t) => t === 'rm' || t === '/bin/rm' || t === '/usr/bin/rm');
+    const rmIdx = tokens.findIndex((t) => /^\\?["']?(?:(?:\/usr)?\/bin\/)?rm$/.test(t));
     if (rmIdx < 0) continue;
     let hasRecursive = false;
     let afterDoubleDash = false;
@@ -917,7 +943,7 @@ export function hasCatastrophicChmod(command: string, defaultCwd = process.cwd()
   for (const seg of commandsIn(command)) {
     if (!seg.includes('chmod')) continue;
     const tokens = seg.trim().split(/\s+/).filter(Boolean);
-    const chmodIdx = tokens.findIndex((t) => t === 'chmod' || t === '/bin/chmod' || t === '/usr/bin/chmod');
+    const chmodIdx = tokens.findIndex((t) => /^\\?["']?(?:(?:\/usr)?\/bin\/)?chmod$/.test(t));
     if (chmodIdx < 0) continue;
     let recursive = false;
     let hasReference = false;

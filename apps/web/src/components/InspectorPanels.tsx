@@ -1421,7 +1421,7 @@ export function InspectorPanels(props: {
                 {!isConnected ? 'Not connected. Dev servers are shown as soon as the connection is there.'
                   : devServers.isFailed ? 'GoodVibes couldn’t look for dev servers. It tries again by itself.'
                     : devServers.servers === undefined ? 'Looking for dev servers…'
-                      : 'No dev server runs at the moment. One that starts is shown here by itself.'}
+                      : 'No dev server runs at one of the usual ports, such as 3000, 5173 or 8080. One that starts there is shown here by itself.'}
               </div>
             ) : (
               <>

@@ -738,6 +738,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       skipUnregisteredOutboxKinds: true,
     });
     cleanupRefs.engine = engine;
+    // The service may have stopped while the decision model did not answer.
+    engine.endModelFailure();
     engine.setApprovalTruthCallback(({ decisionId, approved }) => {
       if (!decisionId) return;
       decisionLog.attach(decisionId, {

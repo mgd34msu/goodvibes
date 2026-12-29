@@ -143,9 +143,11 @@ export class TranscriptProjection {
     return JSON.stringify(settleParts(addTextPart(parts, row.content.length, unstored, now), row.content + unstored, final, now));
   }
 
+  /** One that is there already only says something else from now on. */
   addNote(note: SessionNote): void {
     this.db.query(
-      'INSERT OR IGNORE INTO session_notes (session_id, id, after_message_id, tone, text, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      `INSERT INTO session_notes (session_id, id, after_message_id, tone, text, created_at) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (session_id, id) DO UPDATE SET tone = excluded.tone, text = excluded.text`,
     ).run(note.sessionId, note.id, note.afterMessageId ?? null, note.tone, note.text, note.createdAt);
     this.db.query(
       'DELETE FROM session_notes WHERE session_id = ? AND rowid NOT IN (SELECT rowid FROM session_notes WHERE session_id = ? ORDER BY rowid DESC LIMIT ?)',

@@ -154,7 +154,11 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
     known.set(key, watch);
     return watch;
   });
-  for (const key of [...known.keys()]) if (!watchKeys.includes(key)) known.delete(key);
+  for (const [key, watch] of [...known]) {
+    if (watchKeys.includes(key)) continue;
+    watch.drop();
+    known.delete(key);
+  }
   const isSkipped = (endpointIndex: number): boolean => watches[endpointIndex]!.isSilent || cooldowns[endpointIndex]! > Date.now();
 
   let answersNow = !watches.every(watch => watch.isSilent);
@@ -280,7 +284,6 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
           if (entry === undefined) throw new JudgmentError('invalid-request', 'invalid judgment target order');
           const { target, endpointIndex } = entry;
           const watch = watches[endpointIndex]!;
-          if (watch.isSilent) watch.wasWanted();
           if (isSkipped(endpointIndex)) { skippedTarget = true; continue; }
           const targetModel = endpointIndex === 0 ? requestedModel : target.model;
           // Split only as far as this target needs, so another target's limits never cut its request.

@@ -524,6 +524,8 @@ export type TranscriptBlock =
     readonly replyId?: string | undefined;
     /** The command that is still writing this. */
     readonly command?: RunningCommand | undefined;
+    /** The note of the session that says this. */
+    readonly noteId?: string | undefined;
   }
   /** A message of the user's; with `sent`, one the session does not have yet. */
   | {
@@ -2568,11 +2570,13 @@ export function showEndedCommand(s: TuiSessionState, sessionId: string, running:
   keepNote(s, { sessionId, id, text: commandText(running, room, note), tone: 'plain' });
 }
 
-/** Show a note that came from the daemon, unless it was shown from here. */
-export function showKeptNote(s: TuiSessionState, note: SessionNote): void {
-  if (s.shownNotes.has(note.id)) return;
-  s.shownNotes.add(note.id);
-  appendTextToTranscript(s, note.text, note.tone === 'error');
+/** Show a note that came from the daemon, unless it was shown from here. One that says something else now changes where it is. */
+export function showKeptNote(s: TuiSessionState, { id, text, tone }: SessionNote): void {
+  const isIt = (b: TranscriptBlock): boolean => b.kind === 'lines' && b.noteId === id;
+  if (s.shownNotes.has(id) && !s.transcriptBlocks.some(isIt)) return;
+  s.shownNotes.add(id);
+  const lines = textRows(s, text, tone === 'error');
+  putBlock(s, { kind: 'lines', lines, renderedCount: lines.length, noteId: id }, isIt);
 }
 
 /** Draw what has arrived of the running reply again, for a terminal that changed size under it. */

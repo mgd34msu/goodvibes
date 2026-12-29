@@ -28,8 +28,6 @@ export class AnswerWatch {
   private silent = false;
   /** Only a test was answered since the model was last silent. */
   private onlyTested = false;
-  private wantedSinceTest = false;
-  private isTesting = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
 
   ownedBy(owner: AnswerWatchOwner): void {
@@ -84,17 +82,17 @@ export class AnswerWatch {
   gaveNoAnswer(): void {
     if (this.silent) return;
     this.silent = true;
-    this.wantedSinceTest = false;
     // A model that answers a test but no real question is not tried again sooner than any other.
     this.testIn(this.onlyTested ? TEST_EVERY_MS : FIRST_TEST_AFTER_MS);
     for (const release of [...this.waiting.keys()]) release();
     this.owner?.onSilent();
   }
 
-  /** Something would have asked the model, but took its fallback because the model does not answer. */
-  wasWanted(): void {
-    this.wantedSinceTest = true;
-    if (this.silent && !this.isTesting && this.timer === undefined) void this.testNow();
+  /** The model is no longer set, so it is not tested any more. */
+  drop(): void {
+    this.owner = undefined;
+    clearTimeout(this.timer);
+    this.timer = undefined;
   }
 
   private speaksAgain(): void {
@@ -110,24 +108,21 @@ export class AnswerWatch {
   private testIn(ms: number): void {
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      // Without a reply that may ask it soon the model is left alone; the next one that wants it starts the tests again.
-      if (this.wantedSinceTest || this.owner?.runningSince() !== undefined) void this.testNow();
+      void this.testNow();
     }, ms);
     (this.timer as { unref?: () => void }).unref?.();
   }
 
   private async testNow(): Promise<void> {
     if (this.owner === undefined) return;
-    this.isTesting = true;
-    this.wantedSinceTest = false;
     const startedAt = performance.now();
     const answers = await this.owner.test().catch(() => false);
-    this.isTesting = false;
     if (!this.silent) return;
     if (answers) {
       this.onlyTested = true;
       this.speaksAgain();
-    } else {
+      this.owner?.onAnswer();
+    } else if (this.owner !== undefined) {
       this.testIn(Math.max(0, TEST_EVERY_MS - (performance.now() - startedAt)));
     }
   }

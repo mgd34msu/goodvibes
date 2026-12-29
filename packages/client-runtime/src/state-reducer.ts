@@ -789,8 +789,10 @@ function mergeAgentRuns(known: readonly AgentRunRecord[], incoming: readonly Age
 function mergeNotes(known: readonly SessionNote[], incoming: readonly SessionNote[], messages: readonly MessageRecord[]): readonly SessionNote[] {
   const shown = new Set(messages.map((m) => m.id));
   const ids = new Set(incoming.map((n) => n.id));
+  // One that told of a failure only changes once that is over.
+  const over = new Map(known.filter((n) => n.tone !== 'error').map((n) => [n.id, n]));
   return [
-    ...incoming.filter((n) => n.afterMessageId === undefined || shown.has(n.afterMessageId)),
+    ...incoming.filter((n) => n.afterMessageId === undefined || shown.has(n.afterMessageId)).map((n) => over.get(n.id) ?? n),
     ...known.filter((n) => !ids.has(n.id)),
   ];
 }
@@ -1183,8 +1185,10 @@ export function applySessionEvent(
       return putInReply(state, ev.sessionId, { kind: 'workflow', run: ev.run }, effectiveTs, eventSeq);
     case 'session.noted': {
       const notes = getOwn(state.notesBySession, ev.note.sessionId) ?? [];
-      if (notes.some((n) => n.id === ev.note.id)) return state;
-      return { ...state, notesBySession: setOwnRecordEntry(state.notesBySession ?? {}, ev.note.sessionId, [...notes, ev.note]) };
+      const at = notes.findIndex((n) => n.id === ev.note.id);
+      if (at >= 0 && notes[at]!.text === ev.note.text) return state;
+      const next = at < 0 ? [...notes, ev.note] : notes.with(at, ev.note);
+      return { ...state, notesBySession: setOwnRecordEntry(state.notesBySession ?? {}, ev.note.sessionId, next) };
     }
     case 'session.suggested':
       return { ...state, suggestionBySession: setOwnRecordEntry(state.suggestionBySession ?? {}, ev.sessionId, ev.suggestion) };

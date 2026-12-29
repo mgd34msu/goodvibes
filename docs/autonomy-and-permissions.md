@@ -31,7 +31,7 @@ The stop counts for every chat that has none of its own. A chat has its own when
 
 ### Without a decision model
 
-With no decision model set, `medium` and `high` act like `max`. The same goes for one that is set but doesn't answer: GoodVibes waits for it once, 30 seconds at most, tells you, and goes on without it everywhere. Meanwhile it tests in the background whether the model answers, and goes back to it as soon as it does. If a managed policy allows no level as high as `max`, they act like `low` instead.
+With no decision model set, `medium` and `high` act like `max`. The same goes for one that is set but doesn't answer: GoodVibes waits for it once, 30 seconds at most, tells you, and goes on without it everywhere. Meanwhile it tests in the background whether the model answers, and goes back to it as soon as it does. The red line in the chat then changes to one that says the failure is past. If a managed policy allows no level as high as `max`, they act like `low` instead.
 
 ### Runs nobody is watching
 

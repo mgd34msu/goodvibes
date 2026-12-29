@@ -56,7 +56,7 @@ import {
 import { ownLevelsOf, SELECT_SESSIONS, withOwnLevels } from './own-level.ts';
 import * as treeDurable from './session-tree-and-durable.ts';
 import { newestMessageId, TranscriptProjection } from './transcript-projection.ts';
-import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
+import { listFailureNotes, listNotes, readAgentRuns, withTranscript } from './transcript.ts';
 import { PluginValues } from './plugin-values.ts';
 import { StepwiseWrites } from './stepwise-writes.ts';
 import { bringsVeryLongText, eventToStore } from './stored-events.ts';
@@ -116,6 +116,7 @@ import {
   addThinkingPart,
   agentRows,
   firstChars,
+  modelFailureNoteId,
 } from '@goodvibes/contracts';
 
 export { buildFts5MatchQuery };
@@ -3061,6 +3062,22 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const kept: SessionNote = { ...note, ...(afterMessageId ? { afterMessageId } : {}), createdAt: Date.now() };
     this.commit([{ event: { type: 'session.noted', note: kept }, sessionId: note.sessionId }]);
     return kept;
+  }
+
+  /** Say after the newest message that the decision model fails, once there however often it does and answers again meanwhile. */
+  addFailureNote(sessionId: string, text: string): void {
+    const afterMessageId = newestMessageId(this.db, sessionId);
+    const note: SessionNote = {
+      sessionId, id: modelFailureNoteId(afterMessageId ?? ''), ...(afterMessageId ? { afterMessageId } : {}), tone: 'error', text, createdAt: Date.now(),
+    };
+    this.commit([{ event: { type: 'session.noted', note }, sessionId }]);
+  }
+
+  /** Have the notes about a failure of the decision model that is over say `text`, where they are. */
+  changeFailureNotes(text: string): void {
+    const changed = listFailureNotes(this.db);
+    if (changed.length === 0) return;
+    this.commit(changed.map((note) => ({ event: { type: 'session.noted', note: { ...note, tone: 'plain', text } }, sessionId: note.sessionId })));
   }
 
   /**

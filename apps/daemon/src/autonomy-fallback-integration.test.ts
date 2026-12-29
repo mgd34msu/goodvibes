@@ -917,6 +917,12 @@ describe('& + model-free autonomy fallback', () => {
         expect(failureNotes).toHaveLength(1);
         const failingGet = await callRpc<AutonomyGetResult>(daemon.url, daemon.token, 'autonomy.get', {});
         expect(failingGet.result).toMatchObject({ effectiveLevel: 'max', decisionModelAvailable: false, fallbackActive: true });
+
+        // Once that is over, the chat says so where it said that the model fails.
+        await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'decision.baseUrl', value: '' });
+        expect(daemon.sink.listNotes(sess.id)).toMatchObject([
+          { tone: 'plain', text: 'For a time the decision model did not answer, and Medium and High acted like Max.' },
+        ]);
       } finally {
         failingJudgeServer.stop(true);
       }

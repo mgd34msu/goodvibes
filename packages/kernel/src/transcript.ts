@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import {
   addCosts,
+  modelFailureNoteId,
   partsOf,
   startingCalls,
   type AgentRunRecord,
@@ -21,18 +22,25 @@ function all<TRow>(db: Database, sql: string, ...params: string[]): TRow[] {
   }
 }
 
-export function listNotes(db: Database, sessionId: string): SessionNote[] {
-  return all<{ id: string; after_message_id: string | null; tone: string; text: string; created_at: number }>(
-    db, 'SELECT id, after_message_id, tone, text, created_at FROM session_notes WHERE session_id = ? ORDER BY rowid', sessionId,
+const readNotes = (db: Database, where: string, ...params: string[]): SessionNote[] =>
+  all<{ session_id: string; id: string; after_message_id: string | null; tone: string; text: string; created_at: number }>(
+    db, `SELECT session_id, id, after_message_id, tone, text, created_at FROM session_notes WHERE ${where} ORDER BY rowid`, ...params,
   ).map((r) => ({
     id: r.id,
-    sessionId,
+    sessionId: r.session_id,
     ...(r.after_message_id ? { afterMessageId: r.after_message_id } : {}),
     tone: r.tone === 'error' ? 'error' : 'plain',
     text: r.text,
     createdAt: r.created_at,
   }));
-}
+
+export const listNotes = (db: Database, sessionId: string): SessionNote[] => readNotes(db, 'session_id = ?', sessionId);
+
+/** What chats say about a failure of the decision model that was not over yet. The ids alone are read of all others. */
+export const listFailureNotes = (db: Database): SessionNote[] => readNotes(
+  db,
+  `rowid IN (SELECT rowid FROM session_notes WHERE id GLOB '${modelFailureNoteId('*')}') AND tone = 'error'`,
+);
 
 /** Give replies from before their order was kept the best order there is. */
 function withParts(db: Database, sessionId: string, messages: readonly MessageRecord[]): MessageRecord[] {

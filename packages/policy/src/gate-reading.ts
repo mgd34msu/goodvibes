@@ -171,6 +171,9 @@ export function modelFailureText(reason: string): string {
   return `${why} Until it answers again, Medium and High act like Max.`;
 }
 
+/** What stands there instead once that is over. */
+export const PAST_MODEL_FAILURE = 'For a time the decision model did not answer, and Medium and High acted like Max.';
+
 const MUTATING_FETCH_BODY_KEYS: ReadonlySet<string> = new Set([
   'body',
   'data',

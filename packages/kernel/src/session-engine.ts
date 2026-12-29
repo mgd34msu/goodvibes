@@ -45,7 +45,6 @@ import {
   answerProblem,
   firstChars,
   isWaitRow,
-  modelFailureNoteId,
   PLACE_WAIT,
   RefusedError,
   ruleNoteId,
@@ -57,6 +56,7 @@ import {
   grantOwnerApproval,
   keptAnswerFor,
   modelFailureText,
+  PAST_MODEL_FAILURE,
   PolicyGate,
   runsOnAnotherMachine,
   type KeptAnswer,
@@ -458,15 +458,22 @@ export class SessionEngine {
   noteModelAnswers(answers: boolean): void {
     this.isModelSilent = !answers;
     this.policy.noteModelAnswers(answers);
-    if (answers) this.modelFailureShown.clear();
+    if (answers) this.endModelFailure();
     else for (const sessionId of this.activeAbortControllers.keys()) this.showModelFailure(sessionId, 'targets-slow');
+  }
+
+  /** What the chats say about a failure of the decision model is past, unless it lasts. */
+  endModelFailure(): void {
+    if (this.disposed || this.sink.isClosed() || this.policy.isModelFailing()) return;
+    this.modelFailureShown.clear();
+    this.sink.changeFailureNotes(PAST_MODEL_FAILURE);
   }
 
   private showModelFailure(sessionId: string, reason: string): void {
     const shownIn = this.userSessionOf(sessionId);
     if (this.modelFailureShown.has(shownIn)) return;
     this.modelFailureShown.add(shownIn);
-    this.addNote({ sessionId: shownIn, id: modelFailureNoteId(Date.now()), text: modelFailureText(reason), tone: 'error' });
+    this.sink.addFailureNote(shownIn, modelFailureText(reason));
   }
 
   /** Dynamically wire or clear the predicate indicating whether a session is terminated (e.g. via `fleet.kill` / `fleet.interrupt` / `fleet.stop`). */
@@ -2161,7 +2168,7 @@ export class SessionEngine {
     }
     const runsLikeMax = decision.action === 'allow' && decision.modelUnavailableReason !== undefined;
     if (!this.policy.isModelFailing()) {
-      this.modelFailureShown.clear();
+      if (this.modelFailureShown.size > 0) this.endModelFailure();
     } else if (decision.action === 'allow' && decision.modelUnavailableReason !== undefined) {
       this.showModelFailure(input.sessionId, decision.modelUnavailableReason);
     }

@@ -122,6 +122,7 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
     live.currentJudgmentPort = nextPort;
     live.currentDecisionTarget = nextTarget;
     if (nextPort === undefined) {
+      for (const watch of watches.values()) watch.drop();
       watches.clear();
       deps.onAnswering(true);
     }

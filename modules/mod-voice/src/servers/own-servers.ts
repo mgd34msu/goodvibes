@@ -41,7 +41,7 @@ export interface OpenServer {
 }
 
 const reasonOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
-const isGone = (): Error => new Error('This speech server is no longer in the settings');
+const isGone = (): Error => new Error('It isn\'t set up on this computer');
 
 export class OwnServers {
   /** Why a server can't be used, until it answers again. */
@@ -66,8 +66,12 @@ export class OwnServers {
     return this.all().find((one) => one.id === id);
   }
 
+  hasKey(id: string): boolean {
+    return this.kept.hasKey(id);
+  }
+
   nameOf(id: string): string {
-    return this.find(id)?.name ?? 'A speech server that is no longer in the settings';
+    return this.find(id)?.name ?? 'your speech server';
   }
 
   /** With `isWhole` each has been asked before, however long that takes. */
@@ -107,9 +111,10 @@ export class OwnServers {
     return id;
   }
 
-  async remove(id: string): Promise<boolean> {
+  /** What was chosen on another machine comes from there. */
+  async remove(id: string, isElsewhere = false): Promise<boolean> {
     if (!this.find(id)) return false;
-    this.kept.unchoose(id);
+    if (!isElsewhere) this.kept.unchoose(id);
     this.store(this.all().filter((one) => one.id !== id));
     await this.kept.setKey(id, null);
     this.problems.delete(id);

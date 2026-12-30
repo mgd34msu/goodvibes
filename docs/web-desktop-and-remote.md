@@ -60,7 +60,7 @@ The Tauri v2 Desktop shell (`apps/desktop/src-tauri`) wraps `apps/web` with stri
 Everything that was said stands in the chat, and you can type during a call too. The agent knows that it is spoken with, so it answers briefly and leaves out tables and code. When it works for longer, it says that it is at it and stays on the line; you can go on talking. Approvals and questions come as cards in the chat, as always, and you answer them by pressing. On other pages, a line shows the call and leads back to its chat. A browser is on one call at a time; a call that you begin in another window ends the one before.
 
 - **On a phone**, the call keeps the screen on. With the screen locked or another app in front it goes on as far as the browser lets it, and says so when you weren't heard meanwhile. While a phone call comes in, it is on hold and goes on afterwards. The button of a headset stops the speaking or mutes you. When the network changes, the call goes on by itself. The microphone needs an address with `https`, as for dictation.
-- **Without a speech service**, the browser writes down what you say and reads the answers aloud, where it can. The panel offers to set up a service right there.
+- **Without a speech service**, the browser writes down what you say and reads the answers aloud, where it can. The desktop app on Linux can't, so a call there needs a speech service. The panel offers to set up a service right there.
 
 #### The Parts
 
@@ -75,7 +75,7 @@ Under **Voice** in the settings, and under **Speech Services** in the terminal a
 
 #### Your Own Speech Server
 
-A server that you run yourself, on this computer or in your own network, needs only its address, such as `192.168.1.20:8000`, and a key when it wants one. Nothing has to be installed or changed on the server: GoodVibes asks it what it can do and shows it. There can be several, as hearing and speaking are often two programs. It then does what you choose it for: dictation, reading aloud, calls, and the voice of the assistant.
+A server that you run yourself, on this computer or in your own network, needs only its address, such as `192.168.1.20:8000`, and a key when it wants one. Nothing has to be installed or changed on the server: GoodVibes asks it what it can do and shows it. There can be several, as hearing and speaking are often two programs. It then does what you choose it for: dictation, reading aloud, calls, and the voice of the assistant. The other machines of your [group](#what-the-machines-of-a-group-share) use it too. One at an address that only means this computer, such as `127.0.0.1`, stays here.
 
 GoodVibes knows servers with the interface of OpenAI, such as Speaches, vLLM, Kokoro and LocalAI, the server of whisper.cpp, the one of Piper, and simple ones for Whisper. To find out what a server has, GoodVibes sends each request once without content. An address that only has the name of the computer gets `/v1` in front of the paths. A server may have only a part of this:
 
@@ -224,7 +224,7 @@ Enable only the remote transport modules you need via `/modules` or **Settings â
   - A machine is called after its computer. When several computers have the same name, the later ones get a number, such as `laptop 2`, and keep it. **Renameâ€¦** at a machine, also at the one you use, gives it a name of your own, which every machine of the group then shows. Leave the name empty to call it after its computer again.
   - Cryptographic group membership, sealed envelopes, key-epoch rotation, and revocation handling.
   - Leader election with fencing monotonicity and CRDT-based authority and configuration replication. A machine that joins brings its own `never-run` rules along; from then on the rules of all of them hold on every machine.
-  - <a id="what-the-machines-of-a-group-share"></a>What you set up on one machine of the group is there on all of them, and what you change or remove goes to all of them too: the keys and passwords you saved, the connections to model servers, the mailboxes and calendars, the channels, the cards with their limits, shipping addresses and orders. A machine that was off gets it when it is back.
+  - <a id="what-the-machines-of-a-group-share"></a>What you set up on one machine of the group is there on all of them, and what you change or remove goes to all of them too: the keys and passwords you saved, the connections to model servers, your speech servers, the mailboxes and calendars, the channels, the cards with their limits, shipping addresses and orders. A machine that was off gets it when it is back.
     - A machine that joins keeps what it has. When it has another key, mailbox or channel under the same name as the group, each keeps its own until you change one of them.
     - The features that are switched on are the same on all machines: when a machine joins, those of both sides are on everywhere. The settings for the decision model, the search in your chats, and speech come to a machine that joins, or from it when the group has none yet.
     - What belongs to one computer stays there: its own access tokens, its SSH keys, the sign-ins of the programs on it such as Claude Code and Codex, its MCP servers with their keys, and whatever leads to an address on the computer itself, such as `localhost`.

@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from 'react';
 import { isRefused, refusalOf, whyNotLoaded, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { RefusalCode } from '@goodvibes/contracts';
 import { askingInTurn, isPasskeyMissing, sayingAwaited, type Asker } from './asking-in-turn.ts';
-import { useSwitchings } from './client-store.ts';
+import { useSwitchings } from './changes.ts';
 import { isRpcNotFound } from './rpc-helpers.ts';
 import { isStepUpCancelledError, isStepUpRequiredError, unwrapStepUpRawClient } from './step-up-rpc.ts';
 import { useIsShown, useOnChange } from './use-on-change.ts';

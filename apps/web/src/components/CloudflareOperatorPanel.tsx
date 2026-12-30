@@ -1,6 +1,6 @@
 /** Reaching GoodVibes through Cloudflare, and what there is in the account at Cloudflare. */
 import { useEffect, useState } from 'react';
-import { useSwitchings } from '../lib/client-store.ts';
+import { useSwitchings } from '../lib/changes.ts';
 import type { CloudflarePlaces, CloudflareStatus, Named } from '../lib/cloudflare.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { isUpToDate, useReadings, type Reading, type WhyRead } from '../lib/readings.ts';

@@ -12,7 +12,7 @@ import {
   ASSISTANT_SHAPES,
   MAX_ASSISTANT_NAME,
 } from './assistant-calls.ts';
-import { AnsweringModelsSchema } from './speech-servers.ts';
+import { AnsweringModelsSchema } from './voice-settings.ts';
 
 export * from './assistant-calls.ts';
 

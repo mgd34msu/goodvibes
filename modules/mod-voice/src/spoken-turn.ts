@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { codeFence, cutAt, endOfSentence, endOfWords, endsCode, lastChars, mayEndCode, spokenText, type CodeFence } from '@goodvibes/contracts';
-import type { InsteadOf } from '@goodvibes/contracts/speech-servers';
+import type { InsteadOf } from '@goodvibes/contracts/voice-settings';
 import { NoSpeechServiceError, NoVoiceError } from './providers/voices.ts';
 
 /** Reading a reply aloud while it is still being written, sentence by sentence. */

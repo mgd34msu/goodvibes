@@ -1,6 +1,7 @@
 /** Which services can speak and understand speech, and hearing one of them read a text. */
 import { useEffect, useRef, useState } from 'react';
 import { SPEECH_WORDS, speechServiceName, VOICE_MODULE, type SpeechService } from '@goodvibes/client-runtime';
+import { useChangesOf } from '../lib/changes.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
@@ -18,7 +19,7 @@ export function ReadAloud({ client, call, isConnected, onNotify }: ScreenPart) {
   const playing = useRef<HTMLAudioElement>(undefined);
   const { readings, read } = useReadings(client);
   const load = (why: WhyRead): void => void read<{ readonly providers: readonly SpeechService[] }>('voices', 'voice.providers', {}, ({ providers }) => setServices(providers), why);
-  useReadingByItself(client, isConnected, undefined, load);
+  useReadingByItself(client, isConnected, useChangesOf('speech'), load);
 
   const stop = (): void => {
     playing.current?.pause();
@@ -69,7 +70,7 @@ export function ReadAloud({ client, call, isConnected, onNotify }: ScreenPart) {
         <Field label="Speech service">
           <select className="gv-select" value={chosen} onChange={(event) => setService(event.target.value)}>
             <option value="">{SPEECH_WORDS.anyReader}</option>
-            {speakers.map(({ id }) => <option key={id} value={id}>{speechServiceName(id)}</option>)}
+            {speakers.map(({ id }) => <option key={id} value={id}>{speechServiceName(id, services)}</option>)}
           </select>
         </Field>
         <Field label="Name of the voice, if you want a certain one">

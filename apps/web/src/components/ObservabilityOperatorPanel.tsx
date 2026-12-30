@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { MEASUREMENT_WORDS, MEASURING_MODULE, type SendingStatus } from '@goodvibes/client-runtime/measurements';
 import type { SessionRecord } from '@goodvibes/contracts';
-import { useSwitchings } from '../lib/client-store.ts';
+import { useSwitchings } from '../lib/changes.ts';
 import { useReadings } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';

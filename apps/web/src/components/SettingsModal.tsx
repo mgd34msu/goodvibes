@@ -6,15 +6,12 @@ import {
   projectPlace,
   ruleLine,
   savedRuleNotice,
-  SPEECH_WORDS,
-  speechServiceName,
   storeKeys,
   whyNotLoaded,
   type ClientRuntimeState,
   type GoodVibesClient,
   type ModelLists,
   type SavedRules,
-  type SpeechService,
 } from '@goodvibes/client-runtime';
 import {
   deletedKeyNote,
@@ -31,7 +28,6 @@ import {
 import { isSwitchedOn, START_AGAIN } from '@goodvibes/contracts/failed-modules';
 import { PROGRAM_SWITCHES, programOfKey } from '@goodvibes/contracts/programs';
 import { savedAccess } from '@goodvibes/contracts/provider-settings';
-import { SPEECH_LANGUAGE_SETTING, speechLanguage, speechLanguageChoices, speechLanguageName } from '@goodvibes/contracts/speech-language';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { getDesktopInfo, type DesktopInfo } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
@@ -49,7 +45,6 @@ import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { COLOR_THEMES, type UiTheme } from '../lib/themes.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useWhyFailed } from '../lib/use-client-calls.ts';
-import { useOnChange } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { useSubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
 import { useWantedRow } from '../lib/use-wanted-row.ts';
@@ -79,7 +74,6 @@ import {
   type ProviderEntry,
   type SettingsSection,
 } from './settings-sections.ts';
-import { SpeechServices } from './SpeechServices.tsx';
 import { SubscriptionCard } from './SubscriptionCard.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 import { Tab } from './Tab.tsx';
@@ -99,6 +93,9 @@ const PluginsManagerTab = lazy(() =>
 );
 const DriversAndContextPanel = lazy(() =>
   import('./DriversAndContextPanel.tsx').then((m) => ({ default: m.DriversAndContextPanel })),
+);
+const VoiceSettings = lazy(() =>
+  import('./VoiceSettings.tsx').then((m) => ({ default: m.VoiceSettings })),
 );
 const DesktopShellSettings = lazy(() =>
   import('./DesktopShellSettings.tsx').then((m) => ({ default: m.DesktopShellSettings })),
@@ -208,18 +205,8 @@ export function SettingsModal(props: {
   const [typedToolRounds, setTypedToolRounds] = useState<string>();
   const maxToolRoundsInput = typedToolRounds ?? storedToolRounds;
   const [savingMaxToolRounds, setSavingMaxToolRounds] = useState(false);
-  const [voiceProviders, setVoiceProviders] = useState<readonly SpeechService[]>([]);
-  const [voicePrefProvider, setVoicePrefProvider] = useState('');
-  const [storedVoiceName, setStoredVoiceName] = useState('');
-  const [typedVoiceName, setTypedVoiceName] = useState<string>();
-  const voicePrefName = typedVoiceName ?? storedVoiceName;
-  /** Counts the choices of a voice and a language: what was read before one of them doesn't go over it. */
-  const voiceChoices = useRef(0);
-  const [voiceLanguage, setVoiceLanguage] = useState('');
-  const [savingVoice, setSavingVoice] = useState(false);
   const [showMemProvenance, setShowMemProvenance] = useState<boolean>(() => safeGetLocalStorage('gv_show_memory_provenance') === '1');
   const usageReqGenRef = useRef(0);
-  const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
   const activeSessionIdRef = useRef<string | undefined>(activeSessionId);
@@ -228,21 +215,7 @@ export function SettingsModal(props: {
   const hostGenRef = useRef(0);
   const [hostEpoch, setHostEpoch] = useState(0);
 
-  const stopActiveAudio = (): void => {
-    if (activeAudioRef.current) {
-      try {
-        activeAudioRef.current.pause();
-        activeAudioRef.current.src = '';
-      } catch {
-        // ignore audio cleanup failures
-      }
-      activeAudioRef.current = null;
-    }
-  };
-
   const mountedRef = useRef(true);
-  const openRef = useRef(open);
-  openRef.current = open;
   const [confirmSecurityAction, setConfirmSecurityAction] = useState<{
     readonly title: string;
     readonly message: string;
@@ -339,7 +312,6 @@ export function SettingsModal(props: {
       hostGenRef.current += 1;
       setHostEpoch(hostGenRef.current);
       usageReqGenRef.current += 1;
-      stopActiveAudio();
       setConfirmSecurityAction(null);
       setModules([]);
       setProviders([]);
@@ -353,11 +325,6 @@ export function SettingsModal(props: {
       setStoredToolRounds('200');
       setTypedToolRounds(undefined);
       setSavingMaxToolRounds(false);
-      setVoiceProviders([]);
-      setVoicePrefProvider('');
-      setStoredVoiceName('');
-      setTypedVoiceName(undefined);
-      setSavingVoice(false);
     }
   }, [client]);
 
@@ -369,7 +336,6 @@ export function SettingsModal(props: {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      stopActiveAudio();
     };
   }, []);
 
@@ -377,14 +343,10 @@ export function SettingsModal(props: {
     if (!open) {
       chatGptSignIn.drop();
       copilotSignIn.drop();
-      stopActiveAudio();
       setConfirmYoloMode(false);
       setConfirmSecurityAction(null);
       setProviderToSet(null);
     }
-    return () => {
-      stopActiveAudio();
-    };
   }, [open]);
 
   useEffect(() => {
@@ -407,9 +369,6 @@ export function SettingsModal(props: {
 
   const readModules = (): void => {
     void read<{ modules: ModuleEntry[] }>('modules', 'modules.list', {}, (r) => setModules(r.modules));
-  };
-  const readVoiceProviders = (): void => {
-    void read<{ providers: SpeechService[] }>('voiceProviders', 'voice.providers', {}, (r) => setVoiceProviders(r.providers));
   };
   const readRules = (isByPerson = false): void => {
     void read<{ rules: PolicyRuleEntry[] }>('rules', 'permissions.rules.list', {}, (r) => setRules(r.rules), { isByPerson });
@@ -465,17 +424,6 @@ export function SettingsModal(props: {
       readRules();
       readNeverRun();
     }
-    if (hasVoice) {
-      readVoiceProviders();
-      const choices = voiceChoices.current;
-      void read<{ value: unknown }>('voiceProvider', 'settings.get', { key: 'voice.ttsProvider' }, (r) => {
-        if (voiceChoices.current === choices) setVoicePrefProvider(typeof r.value === 'string' ? r.value : '');
-      });
-      void read<{ value: unknown }>('voiceName', 'settings.get', { key: 'voice.ttsVoice' }, (r) => setStoredVoiceName(typeof r.value === 'string' ? r.value : ''));
-      void read<{ value: unknown }>('voiceLanguage', 'settings.get', { key: SPEECH_LANGUAGE_SETTING }, (r) => {
-        if (voiceChoices.current === choices) setVoiceLanguage(speechLanguage(r.value) ?? '');
-      });
-    }
     if (hasStored) {
       void read<{ value: unknown }>('toolRounds', 'settings.get', { key: 'agent.maxToolRounds' }, ({ value: raw }) => {
         const parsed = typeof raw === 'number'
@@ -490,11 +438,10 @@ export function SettingsModal(props: {
       unsubPlugins();
       usageReqGenRef.current += 1;
     };
-  }, [open, client, state.connection, isEverythingHere, hasVoice, hasStored]);
+  }, [open, client, state.connection, isEverythingHere, hasStored]);
 
   // The lists of the models change with the keys, and a password manager can have given one by now.
   useFollowing(String(state.listChanges?.models), { isShown: open && client !== null && state.connection === 'connected' }, async () => {
-    if (hasVoice && readings['voiceProviders']?.isOff !== true) readVoiceProviders();
     await refreshProviders();
   });
 
@@ -502,9 +449,6 @@ export function SettingsModal(props: {
   useEffect(() => {
     if (open && client && state.connection === 'connected' && mayCall(rights, 'modules.list')) readModules();
   }, [open, client, state.connection, state.failedModules, state.listChanges?.modules, rights]);
-  useOnChange([state.listChanges?.modules], () => {
-    if (open && client && state.connection === 'connected' && hasVoice) readVoiceProviders();
-  });
 
   useEffect(() => {
     if (!open || state.connection !== 'connected' || !activeSessionId || !isEverythingHere) return;
@@ -523,9 +467,7 @@ export function SettingsModal(props: {
     onError: notifyRpcErr,
   };
 
-  const isVoiceOff = readings['voiceProviders']?.isOff === true;
   const isPairingOff = isRead(readings['modules']) && modules.some(({ id, enabled }) => id === 'mod-remote-access' && !enabled);
-  const voiceChoiceProblem = [readings['voiceProvider'], readings['voiceName']].find((reading) => reading?.problem !== undefined);
   const q = search.trim().toLowerCase();
   const filteredModules = modules.filter((m) => !q || m.name.toLowerCase().includes(q) || m.description.toLowerCase().includes(q) || m.id.includes(q));
   const { initialRow } = props;
@@ -1226,144 +1168,9 @@ export function SettingsModal(props: {
             )}</Tab>
 
             <Tab id="voice" shown={section}>{section === 'voice' && hasVoice && (
-              <div className="gv-dest-stack">
-                <div className="gv-card">
-                  <div className="gv-row-between">
-                    <strong>Language You Speak</strong>
-                    <select
-                      aria-label="Language You Speak"
-                      className="gv-select"
-                      value={voiceLanguage}
-                      disabled={!client || state.connection !== 'connected'}
-                      onChange={async (e) => {
-                        const prev = voiceLanguage;
-                        const next = e.target.value;
-                        const reqClient = client;
-                        const reqHostGen = hostGenRef.current;
-                        voiceChoices.current += 1;
-                        setVoiceLanguage(next);
-                        try {
-                          await callWithStepUp('settings.set', { key: SPEECH_LANGUAGE_SETTING, value: next });
-                        } catch (err) {
-                          if (isCurrentHost(reqClient, reqHostGen)) setVoiceLanguage(prev);
-                          tellFailed(err, reqClient, reqHostGen);
-                        }
-                      }}
-                    >
-                      <option value="">Automatic ({speechLanguageName(speechLanguage(navigator.language) ?? 'en-US')})</option>
-                      {speechLanguageChoices().map(({ tag, name }) => <option key={tag} value={tag}>{name}</option>)}
-                    </select>
-                  </div>
-                  <div className="gv-muted" style={{ fontSize: 12 }}>
-                    For the microphone and the wake word. Automatic takes the language of the browser you speak to.
-                  </div>
-                  {readings['voiceLanguage'] && <ReadingLine reading={readings['voiceLanguage']} what="The language that is chosen" />}
-                </div>
-                <div className="gv-card">
-                  <strong>{SPEECH_WORDS.title}</strong>
-                  <div className="gv-muted" style={{ fontSize: 12 }}>{SPEECH_WORDS.about}</div>
-                  {!isVoiceOff && <ReadingLine reading={readings['voiceProviders']} what="The speech services" />}
-                  {voiceChoiceProblem && <ReadingLine reading={voiceChoiceProblem} what="The service and the voice that are chosen" />}
-                  {isVoiceOff && (
-                    <SwitchedOff client={client} call={callWithStepUp} moduleId="mod-voice" onOn={readVoiceProviders} onError={notifyRpcErr}>
-                      {SPEECH_WORDS.isOff}
-                    </SwitchedOff>
-                  )}
-                  <SpeechServices where="settings" client={client} call={callWithStepUp} services={voiceProviders} onNotify={onNotify} onSaved={readVoiceProviders} />
-                  <Field label={SPEECH_WORDS.reader}>
-                    <select
-                      className="gv-select"
-                      value={voicePrefProvider}
-                      onChange={async (e) => {
-                        const prev = voicePrefProvider;
-                        const v = e.target.value;
-                        const reqClient = client;
-                        const reqHostGen = hostGenRef.current;
-                        voiceChoices.current += 1;
-                        setVoicePrefProvider(v);
-                        if (!reqClient) return;
-                        try {
-                          await callWithStepUp('settings.set', { key: 'voice.ttsProvider', value: v });
-                        } catch (err) {
-                          if (isCurrentHost(reqClient, reqHostGen)) setVoicePrefProvider(prev);
-                          tellFailed(err, reqClient, reqHostGen);
-                        }
-                      }}
-                    >
-                      <option value="">{SPEECH_WORDS.anyReader}</option>
-                      {voiceProviders.filter((v) => v.supportsTts).map((v) => <option key={v.id} value={v.id}>{speechServiceName(v.id)}</option>)}
-                    </select>
-                  </Field>
-                  <Field label={SPEECH_WORDS.voice}>
-                    <input {...AS_TYPED} className="gv-input" value={voicePrefName} onChange={(e) => setTypedVoiceName(e.target.value)} />
-                  </Field>
-                  <div className="gv-row">
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      disabled={!client || state.connection !== 'connected' || savingVoice || typedVoiceName === undefined}
-                      onClick={async () => {
-                        const reqClient = client;
-                        if (!reqClient || state.connection !== 'connected' || savingVoice) return;
-                        const reqHostGen = hostGenRef.current;
-                        const nextProvider = voicePrefProvider;
-                        const nextVoice = voicePrefName.trim();
-                        setSavingVoice(true);
-                        try {
-                          await callWithStepUp('settings.set', { key: 'voice.ttsProvider', value: nextProvider });
-                          if (!isSameHost(reqClient, reqHostGen)) return;
-                          await callWithStepUp('settings.set', { key: 'voice.ttsVoice', value: nextVoice });
-                          if (isCurrentHost(reqClient, reqHostGen)) {
-                            setStoredVoiceName(nextVoice);
-                            setTypedVoiceName((now) => (now === typedVoiceName ? undefined : now));
-                            onNotify('Saved the voice', 'success');
-                          }
-                        } catch (err) {
-                          tellFailed(err, reqClient, reqHostGen);
-                        } finally {
-                          if (isCurrentHost(reqClient, reqHostGen)) setSavingVoice(false);
-                        }
-                      }}
-                    >
-                      {savingVoice ? 'Saving…' : 'Save'}
-                    </button>
-                    <button
-                      type="button"
-                      className="gv-btn gv-btn-accent"
-                      onClick={async () => {
-                        const reqClient = client;
-                        if (!reqClient) return;
-                        const reqHostGen = hostGenRef.current;
-                        try {
-                          const res = await reqClient.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', {
-                            text: 'GoodVibes voice is ready.',
-                            language: navigator.language,
-                            ...(voicePrefProvider ? { provider: voicePrefProvider } : {}),
-                            ...(voicePrefName.trim() ? { voice: voicePrefName.trim() } : {}),
-                          });
-                          if (!isCurrentHost(reqClient, reqHostGen) || !openRef.current) return;
-                          stopActiveAudio();
-                          const audio = new Audio(`data:${res.mimeType};base64,${res.audioBase64}`);
-                          activeAudioRef.current = audio;
-                          audio.onended = () => {
-                            if (activeAudioRef.current === audio) activeAudioRef.current = null;
-                          };
-                          await audio.play();
-                        } catch (err) {
-                          if (isCurrentHost(reqClient, reqHostGen) && openRef.current) notifyRpcErr(err);
-                        }
-                      }}
-                    >
-                      Hear It
-                    </button>
-                  </div>
-                </div>
-                <WakeWord
-                  writer="A speech service from above"
-                  onSwitched={(isOn) => void callWithStepUp('settings.set', { key: 'voice.wake.enabled', value: isOn }).catch(() => {})}
-                  onNotify={onNotify}
-                />
-              </div>
+              <Suspense fallback={null}>
+                <VoiceSettings client={client} call={callWithStepUp} isConnected={state.connection === 'connected'} onNotify={onNotify} drivers={state.drivers} />
+              </Suspense>
             )}</Tab>
             {section === 'voice' && !hasVoice && (
               <div className="gv-dest-stack">

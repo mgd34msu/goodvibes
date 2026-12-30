@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   acpSelection,
   firstChars,
+  isSpeechSetting,
   isSwitchOn,
   keyHoldReason,
   LOOK_FOR_UPDATES,
@@ -1287,7 +1288,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       }
       if (key === 'modules.enabled') bootRollback.noteRunningModules();
       if (isOfPinnedModels(key)) pinnedModelsNotice.changed();
-      const list = LISTS_OF_SETTINGS.get(key);
+      const list = isSpeechSetting(key) ? 'speech' : LISTS_OF_SETTINGS.get(key);
       if (list) registry.listChanged(list);
       const subs = settingSubscribers.get(key);
       if (!subs) return;

@@ -17,6 +17,7 @@ import {
 import type { SpeechVoice, SpeechVoices } from '@goodvibes/contracts';
 import { speechLanguage } from '@goodvibes/contracts/speech-language';
 import { languageOfTag } from '@goodvibes/contracts/text-language';
+import { useChangesOf } from '../lib/changes.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
@@ -31,9 +32,11 @@ interface VoiceRow extends SpeechVoice {
   readonly service: string;
 }
 
-export function VoiceChooser({ client, call, isConnected, onNotify, value, onChoose }: ScreenPart & {
-  /** Null is the voice of all other chats. */
+export function VoiceChooser({ client, call, isConnected, onNotify, value, unset, onChoose }: ScreenPart & {
+  /** Null is the voice of all other chats, or what `unset` says. */
   readonly value: ChosenVoice | null;
+  /** For a place that shows the chosen voice and its speed itself. */
+  readonly unset?: { readonly name: string; readonly about: string } | undefined;
   readonly onChoose: (voice: ChosenVoice | null) => void;
 }) {
   const [services, setServices] = useState<readonly SpeechService[]>();
@@ -57,7 +60,7 @@ export function VoiceChooser({ client, call, isConnected, onNotify, value, onCho
       }
     }, why);
   };
-  useReadingByItself(client, isConnected, undefined, load);
+  useReadingByItself(client, isConnected, useChangesOf('speech'), load);
 
   const stop = (): number => {
     const { turn, audio } = playing.current;
@@ -82,6 +85,7 @@ export function VoiceChooser({ client, call, isConnected, onNotify, value, onCho
       .map((voice): VoiceRow => ({ ...voice, service, id: `${service} ${voice.voice}` })),
   })), [services, lists, language, typed]);
 
+  const nameOf = (id: string): string => speechServiceName(id, services);
   const speed = value?.speed ?? 1;
   const choose = (service: string, voice: string): void => onChoose({ service, voice, ...(speed === 1 ? {} : { speed }) });
   const hear = async (service: string, voice: SpeechVoice): Promise<void> => {
@@ -144,13 +148,13 @@ export function VoiceChooser({ client, call, isConnected, onNotify, value, onCho
 
   return (
     <div className="gv-dest-stack">
-      <button type="button" className="gv-nav-item" aria-pressed={value === null} onClick={() => onChoose(null)}>
-        <span>{WORDS.asOthers} <span className="gv-muted">{WORDS.asOthersAbout}</span></span>
+      <button type="button" className="gv-nav-item" style={{ whiteSpace: 'normal' }} aria-pressed={value === null} onClick={() => onChoose(null)}>
+        <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{unset?.name ?? WORDS.asOthers} <span className="gv-muted">{unset?.about ?? WORDS.asOthersAbout}</span></span>
         {value === null && <Check size={14} style={{ flexShrink: 0 }} />}
       </button>
-      {value && (
+      {value && !unset && (
         <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
-          <strong style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{chosenVoiceName(value, lists[value.service]?.voices)}</strong>
+          <strong style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{chosenVoiceName(value, lists[value.service]?.voices, services)}</strong>
           <span className="gv-row">
             <select
               className="gv-select"
@@ -205,17 +209,17 @@ export function VoiceChooser({ client, call, isConnected, onNotify, value, onCho
           <div className="gv-long-list" style={{ gap: 2, maxHeight: 'min(45vh, 420px)' }}>
             {found.map(({ service, rows }) => (
               <div key={service}>
-                {ready.length > 1 && <div className="gv-section-label">{speechServiceName(service)}</div>}
-                {!lists[service] && <ReadingLine reading={readings[service]} what={`The voices of ${speechServiceName(service)}`} onLoad={() => load({ isByPerson: true })} />}
+                {ready.length > 1 && <div className="gv-section-label">{nameOf(service)}</div>}
+                {!lists[service] && <ReadingLine reading={readings[service]} what={`The voices of ${nameOf(service)}`} onLoad={() => load({ isByPerson: true })} />}
                 <ListParts rows={rows}>{(voice) => row(service, voice)}</ListParts>
                 {!wanted && lists[service]?.areAll === false && rows.length === 0 && (
-                  <div className="gv-muted" style={{ fontSize: 12 }}>{speechServiceName(service)} doesn't say which voices it has. Type the name of one.</div>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>{nameOf(service)} doesn't say which voices it has. Type the name of one.</div>
                 )}
               </div>
             ))}
             {wanted && ready.map((service) => lists[service]?.areAll === false && !lists[service].voices.some(({ voice }) => voice === wanted) && (
               <div key={`typed ${service}`}>
-                <div className="gv-section-label">{speechServiceName(service)}</div>
+                <div className="gv-section-label">{nameOf(service)}</div>
                 {row(service, unlistedVoice(wanted))}
               </div>
             ))}

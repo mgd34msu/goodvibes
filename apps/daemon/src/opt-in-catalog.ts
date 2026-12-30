@@ -902,6 +902,12 @@ export function createDefaultOptInCatalog(deps: {
         ...(deps.onTriggerBusEvent ? { onBusEvent: deps.onTriggerBusEvent } : {}),
         whenStarted: deps.whenStarted,
         isEnding: deps.isEnding,
+        forAgent: {
+          isNonOwnerSession: deps.isNonOwnerSession,
+          getTimeZone: deps.getTimeZone,
+          projectName: (projectId) => deps.listProjects?.().find(({ id }) => id === projectId)?.name,
+          onUntrustedRead: recordUntrustedModuleRead,
+        },
       });
     }),
     entry('mod-ci-watch', async () => {

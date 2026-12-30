@@ -173,6 +173,7 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'ssh_exec',
   'ssh_hosts',
   'tailscale_status',
+  'triggers_list',
   'workflows_delete',
   'workflows_list',
   'workflows_run',

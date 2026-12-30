@@ -1927,15 +1927,33 @@ function showReply(s: TuiSessionState, m: MessageRecord, isOver: boolean, tree =
     s.replyId = m.id;
     return;
   }
+  showReplyEnd(s, m, known);
+  if (s.replyId === m.id) s.replyId = null;
+}
+
+/** Show how a reply ended below it. `known` is the end that stands there now. */
+function showReplyEnd(s: TuiSessionState, m: MessageRecord, known: TranscriptBlock | undefined): void {
   const end: ReplyEnd = {
     ...(m.usage ? { usage: m.usage } : {}),
     word: endWord(m),
     ...(m.error ? { error: m.error } : {}),
   };
   if (known?.kind !== 'end' || known.end.usage !== end.usage || known.end.word !== end.word || known.end.error !== end.error) {
-    putBlock(s, { kind: 'end', endOf: m.id, end, renderedCount: 0 }, known && isEnd, s.transcriptBlocks.findLastIndex(isIts));
+    putBlock(s, { kind: 'end', endOf: m.id, end, renderedCount: 0 }, known && ((b) => b === known), s.transcriptBlocks.findLastIndex(isReplyBlock(m.id)));
   }
-  if (s.replyId === m.id) s.replyId = null;
+}
+
+/** What a reply used stands below the part of it that goes on, and no longer below the one before. */
+function moveUsage(s: TuiSessionState, messages: readonly MessageRecord[], newest: MessageRecord | undefined): void {
+  if (newest?.turnId === undefined) return;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i]!;
+    if (m.role !== 'assistant') continue;
+    if (m.turnId !== newest.turnId) return;
+    if (m === newest || m.usage) continue;
+    const known = s.transcriptBlocks.findLast((b) => b.kind === 'end' && b.endOf === m.id);
+    if (known?.kind === 'end' && known.end.usage) showReplyEnd(s, m, known);
+  }
 }
 
 type CardBlock = Extract<TranscriptBlock, { kind: 'card' }>;
@@ -2008,6 +2026,7 @@ export function syncMessages(s: TuiSessionState): void {
   if (before) showReply(s, before, true);
   if (newest && newestAt < shown) showReply(s, newest, isWhole(newest));
   for (const m of messages.slice(shown)) showMessage(s, m, newest);
+  moveUsage(s, messages, newest);
 }
 
 /** Shows the replies whose text only came after their end. `before`: the messages as they were until now. */

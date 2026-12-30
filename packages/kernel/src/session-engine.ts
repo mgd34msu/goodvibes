@@ -1552,6 +1552,17 @@ export class SessionEngine {
     return this.replyParts.goOnBelow(sessionId, turnId);
   }
 
+  /** The model gave no answer to what stands at the end of the running reply, but calls of it go on. The rest as `goOnBelow`. */
+  goOnAfterFailure(sessionId: string, turnId: string, error: unknown): MessageRecord | undefined {
+    if (this.disposed || this.sink.isClosed() || this.isSupersededTurn(sessionId, turnId)) return undefined;
+    return this.replyParts.goOnAfterFailure(sessionId, turnId, this.whyItFailed(error));
+  }
+
+  private whyItFailed(error: unknown): string {
+    if (isStorageError(error)) return withReason('The agent could not go on', error, dirname(this.sink.db.filename));
+    return error instanceof Error ? error.message : String(error);
+  }
+
   /**
    * Puts a message at the end of a chat that is neither to the agent nor from its reply. A reply that is being written there
    * finishes what it is at where it is, and goes on below the message with its next step.
@@ -2055,8 +2066,15 @@ export class SessionEngine {
     this.clearToolMetaForTurn(sessionId, turnId);
     if (this.isSupersededTurn(sessionId, turnId)) return;
     const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'error');
+    const above = this.sink.endsAtFailureAbove(sessionId, assistantMessageId);
     this.sink.commit([
-      { event: { type: 'turn.failed', sessionId, turnId, assistantMessageId, error, ...(isUnanswered ? { isUnanswered } : {}) }, sessionId },
+      ...(above?.entries ?? []),
+      {
+        event: {
+          type: 'turn.failed', sessionId, turnId, assistantMessageId: above?.messageId ?? assistantMessageId, error, ...(isUnanswered ? { isUnanswered } : {}),
+        },
+        sessionId,
+      },
       fleetUpdate.entry,
     ]);
     void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'failed', content: error })).catch(() => {});
@@ -3310,9 +3328,7 @@ export class SessionEngine {
         };
       }
       const wasStopped = controller.signal.aborted;
-      const errMsg = isStorageError(error)
-        ? withReason('The agent could not go on', error, dirname(this.sink.db.filename))
-        : error instanceof Error ? error.message : String(error);
+      const errMsg = this.whyItFailed(error);
       const isUnanswered = isStorageError(error) || this.isUnanswered?.(error) === true;
       let isGivenUp = false;
       return () => {

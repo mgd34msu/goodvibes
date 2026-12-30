@@ -4,7 +4,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  firstChars, ownTurnName, RefusedError, settleParts, unrefTimer,
+  failedReply, firstChars, ownTurnName, RefusedError, settleParts, unrefTimer, writtenOf,
   type MessageRecord, type SessionNote, type SessionRecord, type ToolActivitySummary,
 } from '@goodvibes/contracts';
 import { failedThere, heldBackThere, lostThere, stillComes, unlinkedThere } from '@goodvibes/contracts/agent-elsewhere';
@@ -28,7 +28,6 @@ import {
 import { isRemoved, type ChatsElsewhere } from './chats-elsewhere.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
 import { readPlaces } from './cluster-started-from.ts';
-import { failedReply, writtenOf } from './failed-reply.ts';
 import { machineName } from './mesh-asker.ts';
 import { isAdminPrincipal } from './principal-isolation.ts';
 import { noteReadOutside } from './workflow-sources.ts';

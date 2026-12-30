@@ -4,7 +4,7 @@
  */
 import { statSync } from 'node:fs';
 import {
-  AttachmentRecordSchema, AutonomyLevelSchema, DriverIdSchema, OptionValueSchema, PermissionModeSchema, type AttachmentRecord, type MessageRecord,
+  AttachmentRecordSchema, AutonomyLevelSchema, DriverIdSchema, OptionValueSchema, PermissionModeSchema, writtenOf, type AttachmentRecord, type MessageRecord,
 } from '@goodvibes/contracts';
 import { orAborted } from '@goodvibes/driver-core';
 import { HERE, type MessageForElsewhere, type PlaceOfTurn, type SentBy, type TurnsElsewhere } from '@goodvibes/kernel';
@@ -13,7 +13,6 @@ import { z } from 'zod';
 import { readPieceAt } from './arriving-files.ts';
 import { replyOf } from './cluster-agent-replies.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
-import { writtenOf } from './failed-reply.ts';
 import { ChosenSchema } from './handoff-security.ts';
 import { machineName } from './mesh-asker.ts';
 import { heldFilePath } from './seen-files.ts';

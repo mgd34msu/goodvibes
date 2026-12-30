@@ -72,17 +72,21 @@ import {
   ASSISTANT_ELSEWHERE,
   AUTONOMY_LEVELS,
   CUT_OFF_REPLIES,
+  failedReply,
   foldedSearchTerms,
   foldSearchText,
   holdsEveryTerm,
+  isStillEmpty,
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
   RPC_RESEND_WITHIN_MS,
+  upToFailure,
   upToMessage,
   withoutOpenCalls,
   withProgress,
   withToolAttachments,
   WORKFLOW_NODE_PREFIX,
+  writtenOf,
   type AcpAgentRecord,
   type AgentRunRecord,
   type ApprovalRecord,
@@ -2542,12 +2546,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     ).get(sessionId, turnId)!.count > 1;
   }
 
-  /** All that the reply of a turn says. */
+  /** All that the reply of a turn says, without the reasons why a request in it got no answer. */
   textOfReply(sessionId: string, turnId: string): string {
-    this.flushStreamingDeltas([sessionId]);
-    return this.db.query<{ content: string }, [string, string]>(
-      "SELECT content FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' ORDER BY created_at, rowid",
-    ).all(sessionId, turnId).map(({ content }) => content).filter((content) => content.trim()).join('\n\n');
+    return this.partsOfReply(sessionId, turnId).map(writtenOf).filter((text) => text.trim()).join('\n\n');
   }
 
   /** What was first sent after a reply, and not into it. */
@@ -2959,16 +2960,62 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     while (above && above.id !== reply.id) above = above.parentId === undefined ? undefined : this.getMessage(above.parentId);
     if (!above) return undefined;
     const now = Math.max(Date.now(), parent.createdAt + 1);
-    if (!reply.content && !reply.thinking && !reply.tools?.length && !reply.parts?.length && !reply.attachments?.length) {
+    if (isStillEmpty(reply)) {
       this.commit([{ event: { type: 'message.moved', sessionId, messageId: reply.id, parentId: parent.id, at: now }, sessionId }]);
       return { ...reply, parentId: parent.id, createdAt: now, updatedAt: now };
     }
-    const { driverId, model } = reply;
+    return this.goOnInNext(reply, turnId, upToMessage(reply, now), now);
+  }
+
+  /**
+   * The model gave no answer to what stands at the end of the running reply, but calls of it go on. The reason stands there, and
+   * the reply goes on in a message of its own below. Gives that one, and nothing when the reply has said nothing since the last
+   * time this happened: then it goes on where it is, and the newest reason stands above it.
+   */
+  goOnAfterFailure(sessionId: string, turnId: string, error: string): MessageRecord | undefined {
+    this.flushStreamingDeltas([sessionId]);
+    const reply = this.replyOfTurn(sessionId, turnId);
+    if (reply?.deliveryState !== 'streaming') return undefined;
+    const above = isStillEmpty(reply) && reply.parentId !== undefined ? this.getMessage(reply.parentId) : undefined;
+    if (above?.turnId === turnId && above.deliveryState === 'failed') {
+      const { parts } = above;
+      const message: MessageRecord = { ...above, ...failedReply(writtenOf(above), error), ...(parts ? { parts } : {}), updatedAt: Date.now() };
+      this.commit([{ event: { type: 'message.upserted', message }, sessionId }]);
+      return undefined;
+    }
+    const newest = newestMessageId(this.db, sessionId);
+    const now = Math.max(Date.now(), reply.createdAt + 1, ((newest === undefined ? undefined : this.getMessage(newest))?.createdAt ?? 0) + 1);
+    return this.goOnInNext(reply, turnId, upToFailure(reply, error, now), now);
+  }
+
+  /**
+   * A reply that fails right below a request that had got no answer either, with nothing said in between, ends there: the reason
+   * stands once. Gives the message it ends in and what takes the empty one away, and nothing for any other reply.
+   */
+  endsAtFailureAbove(sessionId: string, messageId: string): { readonly messageId: string; readonly entries: readonly CommitEntry[] } | undefined {
+    const reply = this.getMessage(messageId);
+    if (reply?.parentId === undefined || !isStillEmpty(reply)) return undefined;
+    const above = this.getMessage(reply.parentId);
+    if (above?.turnId !== reply.turnId || above?.deliveryState !== 'failed' || newestMessageId(this.db, sessionId) !== messageId) return undefined;
+    if (this.db.query('SELECT 1 FROM session_notes WHERE session_id = ? AND after_message_id = ?').get(sessionId, messageId)) return undefined;
+    const { event } = this.rewindEntry(sessionId, above.id);
+    if (event.type !== 'session.rewound' || event.removedCount !== 1) return undefined;
+    const { usage = above.usage } = reply;
+    const message: MessageRecord = { ...above, ...(usage ? { usage } : {}), content: writtenOf(above), deliveryState: 'streaming', updatedAt: Date.now() };
+    return {
+      messageId: above.id,
+      entries: [{ event: { ...event, isOfReply: true }, sessionId }, { event: { type: 'message.upserted', message }, sessionId }],
+    };
+  }
+
+  /** The reply is over in this message, as `ended`, and goes on in one below the newest. */
+  private goOnInNext(reply: MessageRecord, turnId: string, ended: MessageRecord, now: number): MessageRecord {
+    const { sessionId, driverId, model } = reply;
     const next: MessageRecord = {
       id: randomUUID(), sessionId, turnId, role: 'assistant', content: '', ...(driverId ? { driverId } : {}), ...(model ? { model } : {}),
       deliveryState: 'streaming', tools: [], parts: [], createdAt: now, updatedAt: now,
     };
-    this.commit([{ event: { type: 'message.upserted', message: upToMessage(reply, now) }, sessionId }, ...this.asNewestMessage(next)], [], () => {
+    this.commit([{ event: { type: 'message.upserted', message: ended }, sessionId }, ...this.asNewestMessage(next)], [], () => {
       this.db.query(`
         UPDATE outbox SET payload_json = json_set(payload_json, '$.assistantMessageId', ?)
         WHERE kind = 'run_turn' AND session_id = ? AND status IN ('pending', 'running') AND json_extract(payload_json, '$.turnId') = ?

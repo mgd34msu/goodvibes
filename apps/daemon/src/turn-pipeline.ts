@@ -2535,9 +2535,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           let hasWritten = false;
           /** An outside program can say that it has read a message before that is in the chat. Then this was the newest one. */
           let isBelow: string | undefined;
-          const goOnBelow = (): string | undefined => {
+          const goOnBelow = (failure?: { readonly error: unknown }): string | undefined => {
             if (!isCurrentTurnActive()) return undefined;
-            const below = engine.goOnBelow(ctx.session.id, ctx.turnId)?.id;
+            const below = (failure ? engine.goOnAfterFailure(ctx.session.id, ctx.turnId, failure.error) : engine.goOnBelow(ctx.session.id, ctx.turnId))?.id;
             isBelow = below === undefined && driver.id !== 'native' ? sink.newestMessageId(ctx.session.id) : undefined;
             if (below === undefined) return undefined;
             replyId = newestKnown = below;
@@ -2625,7 +2625,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (isPromptSent && program.seenThrough !== seenBefore) program.seenThrough = id;
               goOnBelow();
             },
-            onTakenIn: goOnBelow,
+            onTakenIn: () => goOnBelow(),
+            onUnanswered: (error) => {
+              endRetry('error');
+              return goOnBelow({ error });
+            },
             onSpoken: () => {
               if (isCurrentTurnActive()) daemon.channelReplies.hasSpoken(ctx.session.id, ctx.turnId);
             },

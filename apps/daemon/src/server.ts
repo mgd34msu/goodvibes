@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   acpSelection,
+  ASSISTANT_CHAT_ID,
   firstChars,
   isSpeechSetting,
   isSwitchOn,
@@ -211,6 +212,7 @@ import { forgetOldDecisions } from './old-decisions.ts';
 import { OwnTurns } from './own-turns.ts';
 import { OutsidePrograms } from './outside-programs.ts';
 import { OwnChoices } from './own-choices.ts';
+import { notSent, PassedMessages } from './passed-messages.ts';
 import { ProgramActivities } from './program-activity.ts';
 import { ProgramAccounts } from './program-accounts.ts';
 import { ProgramAdditions } from './program-additions.ts';
@@ -810,7 +812,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       placeOf: (method, params, call, key) => {
         if (!daemonCtxRef) return undefined;
         const answer = daemonCtxRef.assistantCards.answer(method, params, call) ?? live.assistantBrowsers?.answer(method, params, call);
-        return answer ? { answer } : placeOfAssistantCall(sink, daemonCtxRef.assistantMachines, method, params, call, key);
+        return answer ? { answer } : placeOfAssistantCall(sink, daemonCtxRef.assistantMachines, method, params, call, key, dataDir);
       },
       onListChanged: (list) => {
         if (live.daemonStopped) return;
@@ -1796,6 +1798,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isEnding: () => live.daemonStopped || sink.isClosed(),
       projects: async () => knownProjects.list(),
       ownChoices,
+      passed: new PassedMessages(sink),
+      tellNotSent: (message, why) => engine.addNote({ sessionId: ASSISTANT_CHAT_ID, id: `not_sent_${message.id}`, text: notSent(message, why), tone: 'error' }),
     });
     const assistantCards = new AssistantCards({ sink, live }, (method, params) => registry.invoke(method, params));
     const assistantBrowsers = new AssistantBrowsers({ sink, live, engine, assistantMachines }, {

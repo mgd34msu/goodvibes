@@ -4,7 +4,7 @@
  */
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { changedHere, joinedWith, type AssistantChange, type AssistantCopy, type InParts, type PartRules, type PartTimes } from '@goodvibes/contracts';
+import { changedHere, joinedWith, type AssistantChange, type AssistantCopy, type ChangeMark, type InParts, type PartRules, type PartTimes } from '@goodvibes/contracts';
 import { z } from 'zod';
 
 /** Its files have a list of their own: a large one doesn't keep a message waiting on its way to another machine. */
@@ -237,6 +237,19 @@ export class AssistantStore implements AssistantCopy {
     const seq = Number(cursor.slice(at + 1)) || 0;
     const last = this.db.query<{ last_seq: number }, []>(`SELECT last_seq FROM ${this.place}`).get()!.last_seq;
     return seq > last ? 0 : seq;
+  }
+
+  /** Where these rows stand now. */
+  placeNow(): string {
+    return `${this.storeId}:${this.db.query<{ last_seq: number }, []>(`SELECT last_seq FROM ${this.place}`).get()!.last_seq}`;
+  }
+
+  changedAfter(place: string): ChangeMark[] {
+    return this.db.query<ChangeMark, [number]>(`SELECT kind, id, rev FROM ${this.rows} WHERE seq > ?`).all(this.placeOf(place));
+  }
+
+  has(changes: readonly ChangeMark[]): boolean {
+    return changes.every(({ kind, id, rev }) => (this.known(kind, id)?.rev ?? -1) >= rev);
   }
 
   changesSince(cursor: string | undefined, maxBytes: number): ReturnType<AssistantCopy['changesSince']> {

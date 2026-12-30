@@ -2,7 +2,9 @@
 import { createHash } from 'node:crypto';
 import { ASSISTANT_CHAT_ID, type AssistantMachines, type RpcCall } from '@goodvibes/contracts';
 import type { EventSink, PlaceOfCall } from '@goodvibes/kernel';
+import { addPiece, FilePieceSchema } from './arriving-files.ts';
 import { requestPrincipalStorage } from './auth-principals.ts';
+import { messageIn } from './passed-messages.ts';
 import { isRestrictedDevicePrincipal } from './principal-isolation.ts';
 
 /** Those that change the chat they name, or what it does. */
@@ -42,18 +44,31 @@ export function isForAssistant(sink: Asked, method: string, params: unknown): bo
  * A message gets its id from the call that sends it. When a machine goes off before it has said that it took the message,
  * the app sends it to another one, and the chat has it once.
  */
-function withId(params: object, key: string | undefined): object {
-  if (key === undefined || textIn(params, 'messageId') !== undefined) return params;
-  const messageId = createHash('sha256').update(`${key}\0${textIn(params, 'content') ?? ''}`).digest('hex').slice(0, 32);
-  return { ...params, messageId };
+function withId(method: string, given: unknown, key: string | undefined): unknown {
+  if (key === undefined) return given;
+  const content = given !== null && typeof given === 'object' ? textIn(given, 'content') ?? '' : '';
+  return messageIn(method, given, () => createHash('sha256').update(`${key}\0${content}`).digest('hex').slice(0, 32))?.params ?? given;
+}
+
+/**
+ * A file for a message stays here too, as the message does until all machines have it: it couldn't go to the next one
+ * without its file.
+ */
+async function keepPiece(dataDir: string, params: unknown): Promise<void> {
+  const piece = FilePieceSchema.safeParse(params).data;
+  if (piece) await addPiece(dataDir, ASSISTANT_CHAT_ID, piece);
 }
 
 export function placeOfAssistantCall(
-  sink: Asked, machines: Pick<AssistantMachines, 'isHere' | 'passOn'>, method: string, given: unknown, call: RpcCall, key: string | undefined,
+  sink: Asked, machines: Pick<AssistantMachines, 'isHere' | 'passOn'>, method: string, given: unknown, call: RpcCall, key: string | undefined, dataDir: string,
 ): PlaceOfCall | undefined {
   if (!isForAssistant(sink, method, given)) return undefined;
-  const params = method === 'turn.send' ? withId(given as object, key) : given;
+  const params = withId(method, given, key);
   // What a device may do in this chat is known here. Its message waits in the chat, and goes along with it.
   if (machines.isHere() || isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())) return { params };
+  if (method === 'session.addFile') {
+    // It comes from the other machine as well, only later.
+    keepPiece(dataDir, params).catch((err: unknown) => console.warn('[goodvibes-daemon] A file for the assistant could not be kept here as well:', err));
+  }
   return { answer: machines.passOn(method, params, call.signal) };
 }

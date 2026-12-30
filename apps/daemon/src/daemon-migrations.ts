@@ -484,6 +484,15 @@ CREATE TABLE IF NOT EXISTS daemon_assistant_files (
 CREATE INDEX IF NOT EXISTS idx_daemon_assistant_files_hash ON daemon_assistant_files (hash);
 `;
 
+/** What the user has written here for the assistant on another machine, until the chat has it on this one too. */
+const DAEMON_PASSED_MESSAGES_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_passed_messages (
+  id TEXT PRIMARY KEY,
+  method TEXT NOT NULL,
+  params_json TEXT NOT NULL
+);
+`;
+
 const KNOWN_PROGRAM_CONVERSATIONS_SQL = `
 INSERT OR IGNORE INTO daemon_program_conversations (program, native_id, session_id)
 SELECT program, json_extract(conversation_json, '$.resume.sessionId'), session_id
@@ -1015,6 +1024,14 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: DAEMON_CHANNEL_REPLIES_OF_SEVERAL_DDL,
     up(db) {
       runStatements(db, DAEMON_CHANNEL_REPLIES_OF_SEVERAL_DDL);
+    },
+  },
+  {
+    version: 24,
+    name: 'daemon_passed_messages_v24',
+    checksumSource: DAEMON_PASSED_MESSAGES_DDL,
+    up(db) {
+      runStatements(db, DAEMON_PASSED_MESSAGES_DDL);
     },
   },
 ];

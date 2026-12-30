@@ -11,6 +11,8 @@ import {
   type AssistantCopy,
   type AssistantMachines,
   type AttachmentRecord,
+  type ChangeMark,
+  type FollowedCopy,
   type MessagePart,
   type MessageRecord,
   type OneUseSecretPromptRecord,
@@ -81,7 +83,7 @@ export function filesOf(messages: readonly { readonly attachments?: readonly Att
   return [...new Set(messages.flatMap(({ attachments = [] }) => attachments.flatMap(({ storedAs }) => storedAs ?? [])))];
 }
 
-export class AssistantChatCopy implements AssistantCopy, LiveRows {
+export class AssistantChatCopy implements FollowedCopy, LiveRows {
   private hearers = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private repeating: ReturnType<typeof setTimeout> | undefined;
@@ -146,6 +148,21 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
     if (this.daemon.assistantMachines.isHere() && changes.some(({ kind }) => kind === 'queued')) this.daemon.engine.drainSessionQueue(ASSISTANT_CHAT_ID);
   }
 
+  place(): string {
+    this.look();
+    return this.store.placeNow();
+  }
+
+  /** The others get it at once with this, and not only when it is looked at next. */
+  changedAfter(place: string): ChangeMark[] {
+    this.look();
+    return this.store.changedAfter(place);
+  }
+
+  has(changes: readonly ChangeMark[]): boolean {
+    return this.store.has(changes);
+  }
+
   onChange(listener: () => void): () => void {
     this.hearers += 1;
     const stop = this.store.onChange(listener);
@@ -177,7 +194,8 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
   private lookSoon(hasEnded = false): void {
     if (this.hearers === 0 || (this.timer !== undefined && !hasEnded)) return;
     clearTimeout(this.timer);
-    const every = hasEnded ? EVERY_MS : Math.max(EVERY_MS, this.daemon.sink.copiedChat.lengthInWriting() / LENGTH_PER_MS);
+    // Another machine that had to take over now would write a whole reply once more.
+    const every = hasEnded ? 0 : Math.max(EVERY_MS, this.daemon.sink.copiedChat.lengthInWriting() / LENGTH_PER_MS);
     this.timer = setTimeout(() => {
       this.timer = undefined;
       // Something more may be stored after what was told of.

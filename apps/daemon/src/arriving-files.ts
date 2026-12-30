@@ -12,6 +12,7 @@ import { mediaTypeOf } from '@goodvibes/documents/picture-types';
 import { unfinishedPath } from '@goodvibes/documents/whole-files';
 import { freeSpaceIn, realPath } from '@goodvibes/sandbox';
 import { beginningOfFile, bytesOfFile, type KeptFile } from '@goodvibes/tools-core';
+import { z } from 'zod';
 import { attachmentFilesDir, isPictureOrPdf, placeForCommands } from './attachment-files.ts';
 import { withKeyedLock } from './auth-principals.ts';
 import { base64Chars, heldFilePath, keepWholeFile, seenFilePath } from './seen-files.ts';
@@ -20,16 +21,17 @@ const PREFIX = 'arriving-';
 /** A file whose rest has not come for so long is given up. Its sender begins anew. */
 const GIVEN_UP_AFTER_MS = 7 * 24 * 60 * 60_000;
 
-export interface FilePiece {
+export const FilePieceSchema = z.object({
   /** The same for all pieces of a file. */
-  readonly fileId: string;
-  readonly name: string;
-  readonly sizeBytes: number;
+  fileId: z.string().min(1).max(256),
+  name: z.string().min(1).max(512),
+  sizeBytes: z.number().int().nonnegative(),
   /** Where in the file it belongs. */
-  readonly offset: number;
+  offset: z.number().int().nonnegative(),
   /** Missing when the file is not to be sent after all. What came of it is removed then. */
-  readonly dataBase64?: string | undefined;
-}
+  dataBase64: z.string().optional(),
+});
+export type FilePiece = Readonly<z.infer<typeof FilePieceSchema>>;
 
 export interface ArrivedPart {
   /** How much of the file is here. The next piece begins there. */

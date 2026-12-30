@@ -20,7 +20,7 @@ function service(projects: readonly KnownProject[]) {
   const now = { isAwayOn: false, endsWithNext: false };
   const machines = {
     isHere: () => true, onMove: () => () => {}, onMachineBack: () => () => {}, where: () => undefined, cutOffFrom: () => undefined,
-    projects: async () => projects, wake: async () => ({ is: 'unreachable', why: 'Nobody near it is on.' }),
+    chosenHere: () => ({}), keepChosen: <T,>(wanted: T) => wanted, projects: async () => projects, wake: async () => ({ is: 'unreachable', why: 'Nobody near it is on.' }),
   };
   const daemon = {
     sink: { getSession: (id: string) => sessions.get(id), getProject: (id: string) => ({ id, assistant: id === 'assistant' }), isClosed: () => false },

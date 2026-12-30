@@ -114,7 +114,7 @@ import {
 import { waitForAgent } from './agent-wait.ts';
 import { looksIn } from './assistant-looks.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { addPiece, attachFromDisk, readPiece, storedFiles } from './arriving-files.ts';
+import { addPiece, attachFromDisk, FilePieceSchema, readPiece, storedFiles } from './arriving-files.ts';
 import { pictureToShow, shownFile } from './attachment-files.ts';
 import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
 import { changeLevelOf } from './chat-level.ts';
@@ -164,6 +164,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     activeDriverSessions,
     idleDriverSessions,
     programActivities,
+    cutOffWork,
     programServers,
     programAccounts,
     programAdditions,
@@ -1069,16 +1070,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     method: 'session.addFile',
     riskClass: 'write',
     description: 'Send one piece of a file that is too large to stand in a message; the answer to the last one names it for `attachments`',
-    inputSchema: z.object({
-      sessionId: z.string().min(1),
-      /** The same for all pieces of the file. */
-      fileId: z.string().min(1).max(256),
-      name: z.string().min(1).max(512),
-      sizeBytes: z.number().int().nonnegative(),
-      offset: z.number().int().nonnegative(),
-      /** Left out, what came of the file is removed: it is not to be sent after all. */
-      dataBase64: z.string().optional(),
-    }),
+    inputSchema: FilePieceSchema.extend({ sessionId: z.string().min(1) }),
     handler: async ({ sessionId, ...piece }) => {
       assertSessionScope(sessionId);
       const session = sink.getSession(sessionId);
@@ -1267,6 +1259,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     return { content, attachments, send };
   };
 
+  /** The message with this id when the chat has it: it was sent before, and nobody heard of it. */
+  const sentBefore = (sessionId: string, messageId: string | undefined) => {
+    if (messageId === undefined) return undefined;
+    const sent = sink.getMessage(messageId);
+    if (sent) return { queued: false, messageId, ...(sent.turnId ? { turnId: sent.turnId } : {}) };
+    return sink.listQueued(sessionId).some(({ id }) => id === messageId) ? { queued: true, messageId } : undefined;
+  };
+
   ctx.registerRpc({
     method: 'turn.send',
     riskClass: 'write',
@@ -1287,11 +1287,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const targetSession = sink.getSession(p.sessionId);
       if (!targetSession) throw noSuchChat();
       const { messageId } = p;
-      if (messageId !== undefined) {
-        const sent = sink.getMessage(messageId);
-        if (sent) return { queued: false, messageId, ...(sent.turnId ? { turnId: sent.turnId } : {}) };
-        if (sink.listQueued(p.sessionId).some(({ id }) => id === messageId)) return { queued: true, messageId };
-      }
+      const known = sentBefore(p.sessionId, messageId);
+      if (known) return known;
       if (targetSession.status === 'closed') throw new Error(CHAT_IS_CLOSED);
       const { content, attachments, send } = await readyToSend(targetSession, p);
       if (p.intoReply && !isOwnCommand(p.sessionId, p.content)) {
@@ -1337,6 +1334,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (p.inCopy && caller?.sessionId !== undefined) throw notAllowed(whyNot(caller));
       const session = sink.getSession(p.sessionId);
       if (!session) throw noSuchChat();
+      const known = p.inCopy ? undefined : sentBefore(p.sessionId, p.newMessageId);
+      if (known) return known;
       const messages = sink.listMessages(p.sessionId);
       const named = messages.find(({ id }) => id === p.messageId);
       if (!named) throw noSuchMessage();
@@ -1410,7 +1409,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     inputSchema: z.object({ sessionId: z.string().min(1), turnId: z.string().min(1).optional() }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
-      const isIt = p.turnId === undefined || sink.getSession(p.sessionId)?.activeTurnId === p.turnId || engine.isCutOffByPause(p.sessionId, p.turnId);
+      let isIt = p.turnId === undefined;
+      // One that was cut off goes on as another one, which may have begun before the one who stops it has heard of that.
+      for (let { turnId } = p; turnId !== undefined && !isIt; turnId = isIt ? undefined : await cutOffWork.turnAfter(p.sessionId, turnId)) {
+        isIt = sink.getSession(p.sessionId)?.activeTurnId === turnId || engine.isCutOffByPause(p.sessionId, turnId);
+      }
       if (!isIt) return { ok: true, cancelled: false };
       // A program can take some seconds to end; the session shows it until then.
       return { ok: true, cancelled: programActivities.stop(p.sessionId).cancelled };
@@ -1443,6 +1446,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertSessionScope(p.sessionId);
       const session = sink.getSession(p.sessionId);
       if (!session) throw noSuchChat();
+      const known = p.goesOnWith === undefined ? sentBefore(p.sessionId, p.messageId) : undefined;
+      if (known) return known.queued ? { steeredInPlace: false, steered: false, messageId } : { steeredInPlace: true, messageId };
       if (session.status === 'closed') throw new Error(CHAT_IS_CLOSED);
       if (pausedFleetSessions.has(p.sessionId)) {
         throw new Error(CHAT_IS_PAUSED);

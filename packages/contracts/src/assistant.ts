@@ -298,9 +298,22 @@ export interface AssistantCopy {
   onChange(listener: () => void): () => void;
 }
 
+/** Which change of a row this is, without the row. */
+export const ChangeMarkSchema = AssistantChangeSchema.pick({ kind: true, id: true, rev: true });
+export type ChangeMark = z.infer<typeof ChangeMarkSchema>;
+
+/** One that also says what a call has changed, so that another machine knows when it has all of that. */
+export interface FollowedCopy extends AssistantCopy {
+  /** Where its changes stand now. */
+  place(): string;
+  changedAfter(place: string): ChangeMark[];
+  /** Whether these changes are here, or later ones of the same rows. */
+  has(changes: readonly ChangeMark[]): boolean;
+}
+
 /** What the assistant tells the part that knows the machines, for as long as its module is on. */
 export interface AssistantPart {
-  readonly copy: AssistantCopy;
+  readonly copy: FollowedCopy;
   /** The files in its folder and those of its chat, which go beside the rest, so that a large one holds up no message. */
   readonly files: AssistantCopy;
   /** Settles once `files` has all that has changed on this disk. */

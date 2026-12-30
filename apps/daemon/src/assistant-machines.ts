@@ -4,15 +4,16 @@
  * user has chosen the other. It goes from one to the other between two replies, once the other one has everything. Two
  * that can't see each other may both have it. When they meet again, one of them keeps it, and what both did becomes one.
  */
-import { randomUUID } from 'node:crypto';
 import {
   ASSISTANT_CALLS,
+  ChangeMarkSchema,
   RefusedError,
   STOPPED_CODE,
   StoppedError,
   computerTimeZone,
   type AssistantMachines,
   type AssistantPart,
+  type ChangeMark,
   type KnownProject,
   type RefusalCode,
   type RpcOutcome,
@@ -24,6 +25,7 @@ import { z } from 'zod';
 import { ARRIVED_CALL } from './assistant-channels.ts';
 import { machineName } from './mesh-asker.ts';
 import type { OwnChoices } from './own-choices.ts';
+import { messageIn, type PassedMessage, type PassedMessages } from './passed-messages.ts';
 
 /** What is copied, and the call that is passed on, under these names. */
 const COPY = 'assistant';
@@ -50,6 +52,8 @@ export const PassedSchema = z.object({ method: z.string().min(1), params: z.unkn
 export const DoneSchema = z.object({
   /** It has gone on to another machine meanwhile. */
   isNotHere: z.boolean().optional(),
+  /** What it has changed in the chat, the list and the settings. */
+  changed: z.array(ChangeMarkSchema).optional(),
   result: z.unknown().optional(),
   error: z.object({ code: z.string(), message: z.string() }).optional(),
 });
@@ -66,6 +70,9 @@ export interface AssistantMachinesPort {
   isEnding(): boolean;
   projects(): Promise<readonly KnownProject[]>;
   readonly ownChoices: Pick<OwnChoices, 'ofAssistant' | 'keepOfAssistant'>;
+  readonly passed: PassedMessages;
+  /** Says in the chat that a message which was taken for sent isn't. */
+  tellNotSent(message: PassedMessage, why: string): void;
 }
 
 export const asDone = (outcome: RpcOutcome): Done => (
@@ -77,9 +84,15 @@ export function resultOf({ result, error }: Done): unknown {
   throw new RefusedError(error.code as RefusalCode, error.message);
 }
 
-/** A message gets its id where the user writes it, so that it is in the chat once although its answer was lost on the way. */
-const withId = (method: string, params: unknown): unknown => (
-  method === 'turn.send' && params && typeof params === 'object' ? { messageId: randomUUID(), ...params } : params);
+/** These say how something is to be from now on, so that it is the same when they are done once more. */
+const MAY_COME_TWICE: ReadonlySet<string> = new Set([
+  ASSISTANT_CALLS.change, ASSISTANT_CALLS.setPicture, ASSISTANT_CALLS.markRead, ASSISTANT_CALLS.setItemState,
+  'session.update', 'session.setOverrides', 'session.tightenCeiling', 'autonomy.set', 'permissions.setMode', 'exposure.clear',
+  'queue.edit', 'queue.delete', 'turn.cancel',
+]);
+
+const lostDuring = (svc: ClusterService, nodeId: string): Error => (
+  new Error(`The link to ${machineName(svc, nodeId)} was lost while this was done there. Look whether it was, and try again if not.`));
 
 export class GroupAssistant implements AssistantMachines {
   private svc: ClusterService | undefined;
@@ -102,6 +115,9 @@ export class GroupAssistant implements AssistantMachines {
   private readonly comers = new Set<(machine: { readonly nodeId: string; readonly name: string }) => void>();
   /** Those who wait until it is clear where the assistant is. */
   private readonly lookers = new Set<() => void>();
+  /** Those who wait until something of another machine is here too. */
+  private readonly takers = new Set<() => void>();
+  private hasSentKept = false;
 
   constructor(private readonly port: AssistantMachinesPort) {
     void port.whenStarted().then(() => { if (!this.svc && this.place === 'unclear') this.move('here'); });
@@ -124,6 +140,9 @@ export class GroupAssistant implements AssistantMachines {
     this.startCopying();
     this.tell();
     void this.checkAbility();
+    if (!this.hadChat || this.hasSentKept) return;
+    this.hasSentKept = true;
+    void this.sendKept();
   }
 
   connect(svc: ClusterService | null): void {
@@ -168,6 +187,7 @@ export class GroupAssistant implements AssistantMachines {
         void this.checkAbility();
       }),
       svc.rows.onTaken(PLACE_KIND, () => this.look()),
+      known.onWays(() => this.look()),
     );
     this.startCopying();
     if (!this.isInGroup(svc) && this.place === 'unclear') this.move('here');
@@ -190,6 +210,7 @@ export class GroupAssistant implements AssistantMachines {
           this.place = 'unclear';
         }
         part.copy.take(changes);
+        for (const taker of [...this.takers]) taker();
         if (before === undefined) return;
         if (part.chat() !== undefined) {
           this.wasHere = false;
@@ -501,8 +522,47 @@ export class GroupAssistant implements AssistantMachines {
     return this.cutOffFrom() ?? (lost && { nodeId: lost.id, name: machineName(svc, lost.id) });
   }
 
-  async passOn(method: string, given: unknown, signal: AbortSignal | undefined): Promise<unknown> {
-    const params = withId(method, given);
+  async passOn(method: string, params: unknown, signal: AbortSignal | undefined): Promise<unknown> {
+    const message = messageIn(method, params);
+    if (!message) return this.haveDone(method, params, signal);
+    if (method === ARRIVED_CALL) return this.haveDone(method, message.params, signal);
+    // While the whole chat is still on its way here, nobody waits until this message is in it.
+    const { promise: isTaken, resolve: take } = Promise.withResolvers<unknown>();
+    let hasAnswer = false;
+    const isDone = this.send(message, (result) => {
+      hasAnswer = true;
+      take(result);
+    });
+    isDone.catch((err: unknown) => { if (hasAnswer) this.tellNotSent(message, err); });
+    return Promise.race([isDone, isTaken]);
+  }
+
+  /** Goes on also when the app it was written in is closed meanwhile. */
+  private async send(message: PassedMessage, answered?: (result: unknown) => void): Promise<unknown> {
+    const { passed } = this.port;
+    passed.keep(message);
+    try {
+      return await this.haveDone(message.method, message.params, undefined, answered);
+    } finally {
+      if (!this.port.isEnding()) passed.drop(message.id);
+    }
+  }
+
+  /** What was written here before GoodVibes ended, and isn't known to be in the chat. */
+  private async sendKept(): Promise<void> {
+    await this.port.whenStarted();
+    if (this.port.isEnding()) return;
+    for (const message of this.port.passed.all()) void this.send(message).catch((err: unknown) => this.tellNotSent(message, err));
+  }
+
+  private tellNotSent(message: PassedMessage, err: unknown): void {
+    if (!this.port.isEnding()) this.port.tellNotSent(message, err instanceof Error ? err.message : String(err));
+  }
+
+  /** `answered` is called as soon as it is done there, when it may take a while until that is here too. */
+  private async haveDone(method: string, params: unknown, signal: AbortSignal | undefined, answered?: (result: unknown) => void): Promise<unknown> {
+    const message = messageIn(method, params);
+    const isRepeatable = message !== undefined || MAY_COME_TWICE.has(method);
     for (;;) {
       const nodeId = await this.whenClear(signal);
       if (nodeId === undefined) return resultOf(asDone(await this.port.invoke(method, params)));
@@ -510,25 +570,49 @@ export class GroupAssistant implements AssistantMachines {
       if (!svc) continue;
       const changed = this.nextLook(signal);
       changed.catch(() => {});
+      let isElsewhere = false;
       try {
         const done = DoneSchema.parse(await svc.known.call(nodeId, PASSED_CALL, { method, params }, signal));
-        if (!done.isNotHere) return resultOf(done);
+        if (!done.isNotHere) {
+          if (done.error) return resultOf(done);
+          const isComing = !svc.copies.isHeard(COPY, nodeId);
+          if (isComing) answered?.(done.result);
+          // Only a message is worth the wait for everything that comes before it.
+          if ((isComing && !message) || await this.isHereToo(nodeId, done.changed ?? [], signal)) return resultOf(done);
+          isElsewhere = true;
+        }
       } catch (err) {
         if (!(err instanceof RefusedError) || err.code !== 'LINK_LOST') throw err;
-        // Whether it was done there is not known. A message is found again by its id.
-        if (method !== 'turn.send' && method !== ARRIVED_CALL) {
-          throw new Error(`The link to ${machineName(svc, nodeId)} was lost while this was done there. Look whether it was, and try again if not.`);
-        }
+        if (!isRepeatable) throw lostDuring(svc, nodeId);
       }
-      await changed;
+      if (!isElsewhere) await changed;
+      else if (!isRepeatable) throw lostDuring(svc, nodeId);
+    }
+  }
+
+  /**
+   * Settles when this machine has what that one has done, so that nothing is lost should it go off now. False when another
+   * one has the assistant before that.
+   */
+  private async isHereToo(nodeId: string, changed: readonly ChangeMark[], signal: AbortSignal | undefined): Promise<boolean> {
+    for (;;) {
+      const { svc, part } = this;
+      if (!part || part.copy.has(changed)) return true;
+      if (!svc || this.isHere() || ![undefined, nodeId].includes(this.holder(svc))) return false;
+      await this.nextLook(signal, this.takers);
     }
   }
 
   private async doPassed({ method, params }: z.infer<typeof PassedSchema>): Promise<Done> {
     if (!method.startsWith('assistant.') && !this.port.isForChat(method, params)) throw new Error(`"${method}" has nothing to do with the assistant`);
+    const { part } = this;
     // Right after its start this machine doesn't know of any assistant yet.
-    if (this.part?.chat() === undefined || !this.isHere()) return { isNotHere: true };
-    return asDone(await this.port.invoke(method, params));
+    if (part?.chat() === undefined || !this.isHere()) return { isNotHere: true };
+    const before = part.copy.place();
+    const outcome = await this.port.invoke(method, params);
+    // Without an answer it is passed on again, to the machine that has the assistant by then.
+    if (this.port.isEnding() && !outcome.ok) return new Promise(() => {});
+    return { ...asDone(outcome), ...(outcome.ok ? { changed: part.copy.changedAfter(before) } : {}) };
   }
 
   async whenClear(signal: AbortSignal | undefined): Promise<string | undefined> {
@@ -540,22 +624,23 @@ export class GroupAssistant implements AssistantMachines {
     }
   }
 
-  private nextLook(signal: AbortSignal | undefined): Promise<void> {
+  private nextLook(signal: AbortSignal | undefined, ...also: readonly Set<() => void>[]): Promise<void> {
+    const waiting = [this.lookers, ...also];
     return new Promise((resolve, reject) => {
       const done = (): void => {
-        this.lookers.delete(done);
+        for (const those of waiting) those.delete(done);
         signal?.removeEventListener('abort', stop);
         resolve();
       };
       const stop = (): void => {
-        this.lookers.delete(done);
+        for (const those of waiting) those.delete(done);
         reject(new StoppedError());
       };
       if (signal?.aborted) {
         stop();
         return;
       }
-      this.lookers.add(done);
+      for (const those of waiting) those.add(done);
       signal?.addEventListener('abort', stop, { once: true });
     });
   }

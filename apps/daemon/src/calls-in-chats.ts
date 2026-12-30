@@ -11,14 +11,16 @@ interface Steered {
   readonly steeredInPlace?: boolean;
 }
 
-export function chatsOfCalls({ sink, registry, live }: Pick<DaemonContext, 'sink' | 'registry' | 'live'>): ChatsOfCalls {
+export function chatsOfCalls(
+  { sink, registry, live, answersInCalls }: Pick<DaemonContext, 'sink' | 'registry' | 'live' | 'answersInCalls'>,
+): ChatsOfCalls {
   const call = async (method: string, params: object): Promise<unknown> => {
     const answer = await registry.invoke(method, params);
     if (!answer.ok) throw new Error(answer.message);
     return answer.result;
   };
   const send = async (sessionId: string, content: string): Promise<{ isTakenIn: boolean; messageId: string }> => {
-    const { messageId = '', steeredInPlace } = await call('turn.steer', { sessionId, content }) as Steered;
+    const { messageId = '', steeredInPlace } = await call('turn.steer', { sessionId, content, messageId: answersInCalls.newMessage() }) as Steered;
     return { isTakenIn: steeredInPlace === true, messageId };
   };
   const isIdle = (sessionId: string): boolean => {
@@ -53,7 +55,7 @@ export function chatsOfCalls({ sink, registry, live }: Pick<DaemonContext, 'sink
         const turnId = sink.getSession(sessionId)?.activeTurnId;
         if (turnId) await call('turn.cancel', { sessionId, turnId });
         await untilIdle(sessionId);
-        const again = await call('turn.resend', { sessionId, messageId, content: whole }) as Steered;
+        const again = await call('turn.resend', { sessionId, messageId, content: whole, newMessageId: answersInCalls.newMessage() }) as Steered;
         return { isTakenIn: false, messageId: again.messageId ?? messageId };
       } catch {
         // Something else has begun in the chat, or that message is gone: then it is one of its own

@@ -112,6 +112,7 @@ import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
 import { fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
 import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import { PagesOfTurn } from './mcp-pages.ts';
+import type { AnsweredTurn } from './answers-in-calls.ts';
 import { asDriverChoice } from './model-choices.ts';
 import { keepConversation, storedConversation, withFileTexts } from './model-conversation.ts';
 import { folderInWorktree } from './project-places.ts';
@@ -331,6 +332,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     leftCalls,
     nextMessages,
     modelChoices,
+    answersInCalls,
     activeTurnPowerReasons,
     turnVirtualModelOverridesStorage,
     skillsDeltaTrackers,
@@ -1573,21 +1575,36 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
      */
     class BegunAnew extends Error {}
     /** What a reply has before its program starts, and does not get a second time when another one starts in its place. */
-    interface Prepared { recall?: string; checkpointOf?: string; notesOnFiles: number }
+    interface Prepared {
+      recall?: string;
+      checkpointOf?: string;
+      notesOnFiles: number;
+      /** Something of the answer is there. */
+      hasAnswered?: boolean;
+      /** The model that was to answer in the call, and why it doesn't. */
+      without?: { readonly session: SessionRecord; readonly why: string };
+    }
     // Wire SessionEngine's TurnExecutor to the unified AgentDriver pipeline
-    engine.setTurnExecutor((ctx) => workForSession(ctx.session.id, async () => {
+    engine.setTurnExecutor((asked) => workForSession(asked.session.id, async () => {
       const prepared: Prepared = { notesOnFiles: 0 };
-      for (let current = ctx; ;) {
+      for (let ctx = asked; ;) {
+        const inCall = prepared.without ? undefined : answersInCalls.forTurn(ctx);
         try {
-          return await answer(current, prepared);
+          return await answer(inCall ?? ctx, prepared);
         } catch (err) {
           const session = err instanceof BegunAnew ? sink.getSession(ctx.session.id) : undefined;
-          if (!session) throw err;
-          current = { ...ctx, session, options: session.options };
+          if (session) {
+            ctx = { ...asked, session, options: session.options };
+            continue;
+          }
+          const isOver = prepared.hasAnswered || ctx.signal.aborted || live.daemonStopped || sink.isClosed();
+          if (isOver || !inCall || inCall.session.model === ctx.session.model) throw err;
+          // The model for calls can't answer right now, so that of the chat does.
+          prepared.without = { session: inCall.session, why: err instanceof Error ? err.message : String(err) };
         }
       }
     }));
-    const answer = async (ctx: TurnExecutionContext, prepared: Prepared): Promise<void> => {
+    const answer = async (ctx: AnsweredTurn, prepared: Prepared): Promise<void> => {
       live.activeTurnCount += 1;
       activeTurnSignalsByTurnId.set(ctx.turnId, ctx.signal);
       activeTurnSignalsBySessionId.set(ctx.session.id, { turnId: ctx.turnId, signal: ctx.signal });
@@ -1739,6 +1756,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const accountSettings = programAccounts.startNow(program)?.fingerprint;
           // A program that asks for the reply can say how much thinking it wants for it.
           const reasoning = daemon.askedReplies.get(ctx.userMessageId)?.wishes.effort
+            ?? ctx.effort
             ?? ov?.reasoningEffort
             ?? chosen.reasoningEffort
             ?? sink.getSetting<string | undefined>(effortSettingKey(driver.id, acpAgentId), undefined)
@@ -2581,6 +2599,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const note = modelChoices.leaveOut(ctx.session.id, ctx.session.model, refused, why);
             if (note) sayNote(`options-refused-${ctx.turnId}-${refused.map(({ id }) => id).join('-')}`, note);
           };
+          const hasBegun = (): void => {
+            if (prepared.hasAnswered) return;
+            prepared.hasAnswered = true;
+            if (prepared.without) answersInCalls.tellInstead(ctx.session, prepared.without.session, prepared.without.why);
+          };
           const pages = new PagesOfTurn(daemon.mcpClients, sink, { sessionId: ctx.session.id, turnId: ctx.turnId });
           // GoodVibes' own agent says itself what its calls brought.
           if (driver.id !== 'native') callsToServers = daemon.execution?.mcpGateway.beginReply(ctx.session.id, ctx.turnId);
@@ -2673,11 +2696,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             },
             onDelta: (delta) => {
               if (!isCurrentTurnActive()) return;
+              hasBegun();
               endRetry('done');
               engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, delta);
             },
             onThinkingDelta: (delta) => {
               if (!isCurrentTurnActive()) return;
+              hasBegun();
               endRetry('done');
               engine.emitThinkingDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, delta);
             },
@@ -2733,6 +2758,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             },
             onToolCall: (tool) => {
               if (!isCurrentTurnActive()) return;
+              hasBegun();
               endRetry('done');
               callsToServers?.showRow(tool);
               engine.emitToolCall(ctx.session.id, ctx.turnId, pages.withPage(tool));

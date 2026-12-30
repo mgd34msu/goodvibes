@@ -1289,6 +1289,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       attachments: z.array(AttachmentRecordSchema).optional(),
       inCopy: z.boolean().optional(),
       restoreWorkspace: z.boolean().optional(),
+      /** The id of the message that takes its place. */
+      newMessageId: z.string().min(1).max(128).optional(),
     }),
     handler: async (p, call) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
@@ -1310,6 +1312,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const send = await readyToSend(session, {
         content: p.content ?? content,
         attachments: p.attachments ?? attachments,
+        messageId: p.newMessageId,
         // Sent again as it is, it is still nobody's message.
         ...(p.content === undefined && earlier.happened ? { happened: earlier.happened } : {}),
       });
@@ -1365,6 +1368,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       content: z.string().min(1),
       attachments: z.array(AttachmentRecordSchema).optional(),
       goesOnWith: z.string().min(1).optional(),
+      /** Its id, unless the running reply takes it in. */
+      messageId: z.string().min(1).max(128).optional(),
     }),
     handler: async (p) => {
      // Counted from before any wait: a Stop from here on also holds for this steer.
@@ -1386,7 +1391,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertNotStopped();
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
       const ds = activeDriverSessions.get(p.sessionId);
-      const steerOpts = { explicitOwnerTurn: true };
+      const steerOpts = { explicitOwnerTurn: true, messageId: p.messageId };
       // One of a program's own commands needs a turn to itself, so it comes after this one.
       const typed = ds && ds.session.driverId !== 'native' ? programCommand(p.content) : undefined;
       if (typed && session.status !== 'idle' && ds?.session.commands?.()?.some(({ name }) => name === typed.name)) {

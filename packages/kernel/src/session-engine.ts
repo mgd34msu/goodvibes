@@ -1162,7 +1162,7 @@ export class SessionEngine {
     sessionId: string,
     content: string,
     attachments?: readonly AttachmentRecord[] | undefined,
-    options?: { readonly explicitOwnerTurn?: boolean | undefined } | undefined,
+    options?: { readonly explicitOwnerTurn?: boolean | undefined; readonly messageId?: string | undefined } | undefined,
   ): { readonly messageId: string; readonly steered: boolean } {
     const session = this.sink.getSession(sessionId);
     if (!session) throw noSuchChat();
@@ -1172,12 +1172,14 @@ export class SessionEngine {
 
     if (session.status === 'idle' && this.mayTurnBegin(sessionId)) {
       const explicitOwnerTurn = options?.explicitOwnerTurn ?? true;
-      const { userMessageId } = this.startTurnInternal(session, trimmed, undefined, explicitOwnerTurn, attachments);
+      const { userMessageId } = this.startTurnInternal(
+        session, trimmed, undefined, explicitOwnerTurn, attachments, undefined, undefined, options?.messageId,
+      );
       return { messageId: userMessageId, steered: false };
     }
 
     const item: QueuedMessageRecord = {
-      id: randomUUID(),
+      id: options?.messageId ?? randomUUID(),
       sessionId,
       content: trimmed,
       ...(attachments && attachments.length > 0 ? { attachments: [...attachments] } : {}),

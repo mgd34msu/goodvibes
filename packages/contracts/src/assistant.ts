@@ -12,6 +12,7 @@ import {
   ASSISTANT_SHAPES,
   MAX_ASSISTANT_NAME,
 } from './assistant-calls.ts';
+import { AnsweringModelsSchema } from './speech-servers.ts';
 
 export * from './assistant-calls.ts';
 
@@ -152,6 +153,8 @@ export const AssistantSettingsSchema = z.object({
   instructions: z.string().max(MAX_OWN_WORDS),
   /** Null: it speaks with the voice of all other chats. */
   voice: AssistantVoiceSchema.nullable(),
+  /** The models that answer when the user calls it. Without one it is the model for calls with every chat. */
+  answering: AnsweringModelsSchema.nullable().optional(),
   /** Paused, it answers in its chat and does nothing by itself. */
   isPaused: z.boolean(),
   /** `HH:MM` in the user's time zone; null for no briefing. */

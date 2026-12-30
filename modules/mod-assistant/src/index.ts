@@ -40,6 +40,8 @@ export interface AssistantModuleHost extends AssistantHost {
   readonly channels: () => readonly { readonly id: string; readonly name: string }[];
   /** Makes a picture small enough to be shown everywhere. */
   readonly smallPicture: (bytes: Uint8Array) => Promise<AssistantPicture>;
+  /** The chat of an agent, as an app on this machine can open it. Fails when it is only on machines that can't be reached. */
+  readonly chatOf: (agentSessionId: string) => Promise<{ readonly sessionId: string }>;
 }
 
 export interface AssistantModuleOptions {
@@ -236,6 +238,13 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
       description: 'Settle an entry of the list, let it go, or open it again',
       inputSchema: z.object({ id: z.string().min(1).max(256), state: z.enum(['open', 'done', 'dropped']) }),
       handler: (p, call) => passedOn(ASSISTANT_CALLS.setItemState, p, call?.signal, () => active().setItemState(p.id, p.state)),
+    });
+    ctx.registerRpc({
+      method: 'assistant.chatOf',
+      riskClass: 'admin',
+      description: 'Find the chat of an agent of the assistant, on whichever of the user\'s machines it is',
+      inputSchema: z.object({ id: z.string().min(1).max(256) }),
+      handler: ({ id }) => host().chatOf(id),
     });
   };
 

@@ -23,6 +23,7 @@ import {
   type DriverId,
   type PluginStep,
   type ProjectRecord,
+  type RpcOutcome,
   type SessionRecord,
   type SharedListHandle,
   type ShareList,
@@ -113,6 +114,7 @@ import {
   toPrincipalKey,
   type SessionScopeLookup,
 } from './auth-principals.ts';
+import { AgentChats } from './agent-chats.ts';
 import { AnswersAhead } from './answers-ahead.ts';
 import { AnswersInCalls } from './answers-in-calls.ts';
 import { connectAgents } from './assistant-agents.ts';
@@ -814,7 +816,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       untilKept: (run) => secrets.following(run),
       placeOf: (method, params, call, key) => {
         if (!daemonCtxRef) return undefined;
-        const answer = daemonCtxRef.assistantCards.answer(method, params, call) ?? live.assistantBrowsers?.answer(method, params, call);
+        const answer = daemonCtxRef.assistantCards.answer(method, params, call) ?? live.assistantBrowsers?.answer(method, params, call)
+          ?? daemonCtxRef.agentChats.answer(method, params, call, key);
         return answer ? { answer } : placeOfAssistantCall(sink, daemonCtxRef.assistantMachines, method, params, call, key, dataDir);
       },
       onListChanged: (list) => {
@@ -929,6 +932,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const finishedTurns = new FinishedTurns(sink, (turn) => channelBridge.announceFinished(turn), isShownOnly);
     const programActivities = new ProgramActivities(engine, sink, activeDriverSessions, idleDriverSessions, finishedTurns, (event) => {
       cleanupRefs.auth?.broadcastCustomEvent({ ...event });
+      daemonCtxRef?.agentChats.tell(event);
     });
     const ownTurns = new OwnTurns(
       engine,
@@ -1807,20 +1811,27 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       passed: new PassedMessages(sink),
       tellNotSent: (message, why) => engine.addNote({ sessionId: ASSISTANT_CHAT_ID, id: `not_sent_${message.id}`, text: notSent(message, why), tone: 'error' }),
     });
-    const assistantCards = new AssistantCards({ sink, live }, (method, params) => registry.invoke(method, params));
+    const assistantCards = new AssistantCards({ sink, live, assistantMachines }, (method, params) => registry.invoke(method, params));
     const pageContexts = new PageContexts();
+    /** For another machine, which can stop it. */
+    const invokeUntil = async (method: string, params: unknown, signal: AbortSignal, key?: string): Promise<RpcOutcome> => {
+      const callId = randomUUID();
+      const stop = (): void => { registry.stopCall('owner', callId); };
+      signal.addEventListener('abort', stop, { once: true });
+      try {
+        return await registry.invoke(method, params, key, undefined, 'owner', callId);
+      } finally {
+        signal.removeEventListener('abort', stop);
+      }
+    };
     const assistantBrowsers = new AssistantBrowsers({ sink, live, engine, assistantMachines, pageContexts }, {
-      invoke: async (method, params, signal) => {
-        const callId = randomUUID();
-        const stop = (): void => { registry.stopCall('owner', callId); };
-        signal.addEventListener('abort', stop, { once: true });
-        try {
-          return await registry.invoke(method, params, undefined, undefined, 'owner', callId);
-        } finally {
-          signal.removeEventListener('abort', stop);
-        }
-      },
+      invoke: (method, params, signal) => invokeUntil(method, params, signal),
       changed: () => registry.listChanged('browser'),
+    });
+    const agentChats = new AgentChats({ sink, live, assistantMachines }, {
+      invoke: (method, params, key, signal) => invokeUntil(method, params, signal, key),
+      onlyReads: (method) => registry.onlyReads(method),
+      tellApps: (event, beside, whenFull) => auth.broadcastCustomEvent({ ...event }, { adminOnly: true, beside, whenFull: whenFull && { ...whenFull } }),
     });
     live.assistantBrowsers = assistantBrowsers;
     const waysToMachines = new WaysToMachines({
@@ -1887,6 +1898,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       ownTurns,
       assistantMachines,
       assistantCards,
+      agentChats,
       onAssistantPart: (part) => {
         assistantMachines.setPart(part);
         assistantCards.note();
@@ -1897,6 +1909,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         assistantCards.connect(svc);
         assistantBrowsers.connect(svc);
         connectAgents(live, svc);
+        agentChats.connect(svc);
         knownProjects.connect(svc);
         projectStands.connect(svc);
         sharedLists.connect(svc);

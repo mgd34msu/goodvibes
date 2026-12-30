@@ -463,7 +463,7 @@ export function deviceAuthKindFromToken(rawToken: string): DeviceAuthKind | unde
 export interface ActiveLiveWsClient {
   readonly getPrincipal: () => AuthPrincipal | undefined;
   readonly revalidatePrincipal?: (() => AuthPrincipal | null) | undefined;
-  readonly sendCustomEvent: (envelope: Readonly<Record<string, unknown>>) => boolean;
+  readonly sendCustomEvent: (envelope: Readonly<Record<string, unknown>>, whenFull?: Readonly<Record<string, unknown>>) => boolean;
   /** Tells the app that the service stops. */
   readonly close: () => void;
 }
@@ -1216,7 +1216,7 @@ export interface ActiveSseClient {
   readonly relayCode?: string | undefined;
   principal?: AuthPrincipal | undefined;
   readonly revalidatePrincipal?: (() => AuthPrincipal | null) | undefined;
-  readonly sendCustomEvent?: ((envelope: Readonly<Record<string, unknown>>) => boolean) | undefined;
+  readonly sendCustomEvent?: ((envelope: Readonly<Record<string, unknown>>, whenFull?: Readonly<Record<string, unknown>>) => boolean) | undefined;
   readonly close: () => void;
 }
 
@@ -1355,6 +1355,10 @@ export interface DaemonAuthManager {
       readonly allowPeer?: boolean | undefined;
       readonly allowGuest?: boolean | undefined;
       readonly adminOnly?: boolean | undefined;
+      /** For an event of a chat that is on another machine: what stands beside it there. */
+      readonly beside?: { readonly eventId: string; readonly ts: number; readonly sessionId: string } | undefined;
+      /** What an app that has much to read first gets in the place of `event` once it has room. */
+      readonly whenFull?: Readonly<Record<string, unknown>> | undefined;
     },
   ): number;
   sweepExpiredBrowserSessions(): void;
@@ -1796,11 +1800,14 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
       readonly allowPeer?: boolean | undefined;
       readonly allowGuest?: boolean | undefined;
       readonly adminOnly?: boolean | undefined;
+      readonly beside?: { readonly eventId: string; readonly ts: number; readonly sessionId: string } | undefined;
+      readonly whenFull?: Readonly<Record<string, unknown>> | undefined;
     },
   ): number => {
-    const same = { seq: 0, eventId: `live_${randomUUID().slice(0, 12)}`, ts: deps.clockNow() };
+    const same = { seq: 0, eventId: `live_${randomUUID().slice(0, 12)}`, ts: deps.clockNow(), ...opts?.beside };
     const envelopeFor = (principal: AuthPrincipal): Readonly<Record<string, unknown>> =>
       ({ ...same, event: typeof event === 'function' ? event(principal) : event });
+    const whenFull = opts?.whenFull && { ...same, event: opts.whenFull };
     const matchesRecipient = (principal: AuthPrincipal | undefined): principal is AuthPrincipal => {
       if (!principal) return false;
       if (!opts?.allowGuest && principal.kind === 'guest') return false;
@@ -1826,7 +1833,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
           ? wsClient.revalidatePrincipal() ?? undefined
           : wsClient.getPrincipal();
         if (!matchesRecipient(livePrincipal)) continue;
-        if (wsClient.sendCustomEvent(envelopeFor(livePrincipal))) delivered += 1;
+        if (wsClient.sendCustomEvent(envelopeFor(livePrincipal), whenFull)) delivered += 1;
       } catch {
         // Ignore broken client delivery
       }
@@ -1838,7 +1845,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
           ? sseClient.revalidatePrincipal() ?? undefined
           : sseClient.principal;
         if (!matchesRecipient(livePrincipal)) continue;
-        if (sseClient.sendCustomEvent(envelopeFor(livePrincipal))) delivered += 1;
+        if (sseClient.sendCustomEvent(envelopeFor(livePrincipal), whenFull)) delivered += 1;
       } catch {
         // Ignore broken SSE client delivery
       }

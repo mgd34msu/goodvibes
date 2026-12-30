@@ -25,6 +25,7 @@ import {
   approvedText,
   askedElsewhereLine,
   askerElsewhere,
+  asKnownHere,
   ASSISTANT_SUGGESTIONS,
   backgroundWorkLine,
   chooseProgramModel,
@@ -256,6 +257,8 @@ export function ChatView(props: {
   readonly activeSession?: SessionRecord | undefined;
   /** The user has just made this session here, so there is nothing to wait for. */
   readonly isFresh?: boolean | undefined;
+  /** A chat is about to be shown that isn't known yet. */
+  readonly isOpening?: boolean | undefined;
   /** Why the messages of the session could not be loaded. */
   readonly loadError?: string | undefined;
   readonly onLoadAgain?: (() => void) | undefined;
@@ -282,6 +285,7 @@ export function ChatView(props: {
     hostId = 'default',
     activeSession,
     isFresh = false,
+    isOpening = false,
     loadError,
     onLoadAgain,
     activeCwd,
@@ -357,7 +361,7 @@ export function ChatView(props: {
     : storeOlderCount;
   // Without a session: while the list of them is on its way, or the app is about to open one of it.
   const isLoading = !stateProp && !isFresh && !isLoaded
-    && (activeSessionId !== undefined || storeHasChats || isFirstConnecting);
+    && (activeSessionId !== undefined || isOpening || storeHasChats || isFirstConnecting);
   const isNewChat = !isLoading && olderCount === 0 && messages.every(holdsOnlyStarted);
   const queued = stateProp
     ? (activeSessionId ? (stateProp.queuedBySession[activeSessionId] ?? []) : [])
@@ -1014,7 +1018,7 @@ export function ChatView(props: {
 
   const mention = useBegunMention(composer, setComposer);
   const isPartMissing = useIsPartMissing();
-  const isNamingFile = mention.begun !== undefined && !!client && connection === 'connected'
+  const isNamingFile = mention.begun !== undefined && !!client && connection === 'connected' && !activeSession?.machine
     && slashMatches.length === 0 && closedListAt !== composer && !isPartMissing;
   const [earlyKey, setEarlyKey] = useState<EarlyKey>();
   useEffect(() => { setEarlyKey(undefined); }, [composer, mention.begun, activeSessionId, isNamingFile]);
@@ -1404,7 +1408,7 @@ export function ChatView(props: {
     ? acpAgents.find((agent) => agent.id === selectedAcpAgentId)?.displayName ?? selectedAcpAgentId
     : PROGRAM_NAMES[activeDriverId];
   /** Why the program of the conversation takes no message now. */
-  const programTrouble = activeSession && accountTrouble(programAccounts, program, activeSession.projectId);
+  const programTrouble = activeSession && !activeSession.machine && accountTrouble(programAccounts, program, activeSession.projectId);
   const chooseModel = async (modelId: string | undefined): Promise<void> => {
     const sid = activeSessionId ?? await onEnsureSession();
     if (!sid || !client) return;
@@ -1522,9 +1526,10 @@ export function ChatView(props: {
   }, []);
   const handleForkAtRef = useRef(handleForkAt);
   handleForkAtRef.current = handleForkAt;
-  const handleForkAtStable = useCallback((msg: MessageRecord) => {
+  const forkAt = useCallback((msg: MessageRecord) => {
     void handleForkAtRef.current(msg);
   }, []);
+  const handleForkAtStable = activeSession?.machine ? undefined : forkAt;
   const handleSpeakRef = useRef(speakMessage);
   handleSpeakRef.current = speakMessage;
   const handleSpeakStable = useCallback((text: string) => {
@@ -1725,7 +1730,8 @@ export function ChatView(props: {
                   aria-hidden="true"
                 />
               )}
-              {messages.slice(start, end).map((m, localIdx) => {
+              {messages.slice(start, end).map((message, localIdx) => {
+                const m = asKnownHere(message, activeSession);
                 const idx = start + localIdx;
                 const missingText = missing.get(m.id);
                 const notes = replyNotes.get(m.id);

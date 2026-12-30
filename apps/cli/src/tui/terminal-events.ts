@@ -278,8 +278,8 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
   } else if (action.openFile) {
     openMessageFile(tui, actions, action.openFile);
   } else if (action.openAbout) {
-    const problem = openAbout(tui, actions, action.openAbout);
-    if (problem !== undefined) actions.setTransientStatus(problem);
+    const isInScreen = (): boolean => tui.modal !== null || tui.activeWorkspaceModal !== null;
+    openAbout(tui, actions, action.openAbout, { say: (text) => actions.setTransientStatus(text), isLeft: isInScreen });
   } else {
     if (action.scrollToRow !== undefined) scrollToTreeRow(tui, action.scrollToRow);
     if (!action.handled) return false;

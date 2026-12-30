@@ -52,6 +52,8 @@ export const ASSISTANT_CALLS = {
   saveItem: 'assistant.saveItem',
   /** `{ id, state: 'open' | 'done' | 'dropped' }` → AssistantItem */
   setItemState: 'assistant.setItemState',
+  /** `{ id: the session of an agent }` → `{ sessionId }`: its chat as it can be opened, here or on the machine that has it. Fails naming that one when it can't be reached. */
+  chatOf: 'assistant.chatOf',
 } as const;
 
 export const MACHINE_CALLS = {

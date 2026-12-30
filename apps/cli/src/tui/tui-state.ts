@@ -3,6 +3,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   agentsStartedBy,
   approvalsIn,
+  asKnownHere,
   askedElsewhereLine,
   backgroundWorkLine,
   elsewhereLine,
@@ -1796,7 +1797,7 @@ function refreshTrees(s: TuiSessionState): void {
   for (const tree of trees) {
     const i = at.get(tree.id);
     if (i === undefined) continue;
-    const message = messages[i]!;
+    const message = asKnownHere(messages[i]!, session);
     readReply(s, tree, message, () => updateTurnTree(tree, message, {
       model: session.model ?? session.driverId,
       thinking: st.thinkingByMessage[message.id] ?? message.thinking ?? '',

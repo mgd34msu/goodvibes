@@ -51,6 +51,28 @@ export async function askWhileThere(
   }
 }
 
+/**
+ * Settles as soon as one of these machines can be reached, also over another one, or it is clear that none can be right now.
+ * Somebody waits for it, so one that is off is waited for no longer than it takes one to answer.
+ */
+export async function lookNow(svc: ClusterService, nodeIds: readonly string[]): Promise<void> {
+  const isThere = (): boolean => nodeIds.some((nodeId) => svc.known.isAnswering(nodeId));
+  const others = svc.otherMemberIds();
+  let looked = 0;
+  await new Promise<void>((resolve) => {
+    if (isThere() || others.length === 0) resolve();
+    else {
+      for (const nodeId of others) {
+        // Each says with whom it is linked as soon as it is linked with this one.
+        void svc.meetPeer(nodeId).then((isLinked) => (isLinked ? svc.copies.untilHeard('group', nodeId) : undefined)).then(() => {
+          looked += 1;
+          if (looked === others.length || isThere()) resolve();
+        });
+      }
+    }
+  });
+}
+
 interface Question {
   readonly nodeId: string;
   readonly settle: (answer?: unknown) => void;

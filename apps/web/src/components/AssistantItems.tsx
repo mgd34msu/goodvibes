@@ -79,14 +79,9 @@ function NewItem({ client, onNotify, onAdded }: Pick<Page, 'client' | 'onNotify'
   );
 }
 
-/** The chats this window knows, so that only one that is there is offered. */
-const useIsThere = (store: ClientStore, sessionId: string | undefined): boolean =>
-  useClientStore(store, ({ sessions }) => sessionId !== undefined && sessions.some(({ id }) => id === sessionId));
-
-function ItemRow({ item, here, store, edited, onEdit, onSave, onState }: {
+function ItemRow({ item, here, edited, onEdit, onSave, onState }: {
   readonly item: AssistantItem;
   readonly here: AssistantHere;
-  readonly store: ClientStore;
   readonly edited: ItemDraft | undefined;
   readonly onEdit: (draft: ItemDraft | undefined) => void;
   readonly onSave: (draft: ItemDraft) => void;
@@ -94,7 +89,6 @@ function ItemRow({ item, here, store, edited, onEdit, onSave, onState }: {
 }) {
   const { title, note, state, about, agentSessionId } = item;
   const isOpen = isOpenItem(item);
-  const isAgentThere = useIsThere(store, agentSessionId);
   const line = itemLine(item);
   const problem = edited && itemProblem(edited);
   return (
@@ -109,9 +103,9 @@ function ItemRow({ item, here, store, edited, onEdit, onSave, onState }: {
         {needsYouNow(item) && !edited &&<div className="gv-item-line needs-you">It can’t go on without you</div>}
         {line && !edited && <div className="gv-item-line">{line}</div>}
         {note && !edited && <div className="gv-item-line" style={{ whiteSpace: 'pre-wrap' }}><LongText id={`item ${item.id}`} text={note} chars={NOTE_CHARS} /></div>}
-        {(isAgentThere || (about && about.source !== 'agent' && about.source !== 'chat')) && !edited && (
+        {(agentSessionId || (about && about.source !== 'agent' && about.source !== 'chat')) && !edited && (
           <div className="gv-item-links">
-            {isAgentThere && agentSessionId && (
+            {agentSessionId && (
               <button type="button" className="gv-about-open" onClick={() => here.openAbout({ source: 'agent', id: agentSessionId })}>Open Agent</button>
             )}
             {about && about.source !== 'agent' && about.source !== 'chat' && (
@@ -153,9 +147,8 @@ function ItemRow({ item, here, store, edited, onEdit, onSave, onState }: {
   );
 }
 
-function Items({ client, isConnected, onNotify, here, store, isOver, changes }: Page & {
+function Items({ client, isConnected, onNotify, here, isOver, changes }: Page & {
   readonly here: AssistantHere;
-  readonly store: ClientStore;
   readonly isOver: boolean;
   readonly changes: number | string | undefined;
 }) {
@@ -184,7 +177,6 @@ function Items({ client, isConnected, onNotify, here, store, isOver, changes }: 
           <ItemRow
             item={item}
             here={here}
-            store={store}
             edited={edited?.id === item.id ? edited.draft : undefined}
             onEdit={(draft) => setEdited(draft && { id: item.id, draft })}
             onSave={(draft) => save(item, draft)}
@@ -213,7 +205,7 @@ function Lists({ here, store, ...page }: Page & { readonly here: AssistantHere; 
         <button type="button" className={`gv-segmented-btn ${isOver ? '' : 'active'}`} aria-pressed={!isOver} onClick={() => setOver(false)}>Open</button>
         <button type="button" className={`gv-segmented-btn ${isOver ? 'active' : ''}`} aria-pressed={isOver} onClick={() => setOver(true)}>Done</button>
       </div>
-      <Items key={String(isOver)} {...page} here={here} store={store} isOver={isOver} changes={`${changes ?? ''} ${added}`} />
+      <Items key={String(isOver)} {...page} here={here} isOver={isOver} changes={`${changes ?? ''} ${added}`} />
     </>
   );
 }

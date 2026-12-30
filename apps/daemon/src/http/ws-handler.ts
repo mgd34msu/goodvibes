@@ -301,9 +301,9 @@ export function createBunWebsocketHandler(
       const liveWsClient: ActiveLiveWsClient = {
         getPrincipal: () => ws.data.principal,
         revalidatePrincipal: revalidateWsPrincipal,
-        sendCustomEvent: (note: Note): boolean => {
+        sendCustomEvent: (note: Note, whenFull?: Note): boolean => {
           if (!revalidateWsPrincipal()) return false;
-          notes.send(note);
+          notes.send(note, whenFull);
           return true;
         },
         close: () => detachAndClose(1001, 'GoodVibes is stopping.'),

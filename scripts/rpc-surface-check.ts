@@ -56,6 +56,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'approval.resolve': 'ui',
   'assistant.briefNow': 'ui',
   'assistant.change': 'ui',
+  'assistant.chatOf': 'ui',
   'assistant.items': 'ui',
   'assistant.markRead': 'ui',
   'assistant.picture': 'ui',

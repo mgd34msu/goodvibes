@@ -18,7 +18,7 @@ import { FilePicker } from './file-picker.ts';
 import { withModule } from './modal-keys/loaders.ts';
 import { oneLine } from './modals/mail.ts';
 import { failedNotice } from './modals/notice.ts';
-import { openChat, openChatOfAgent } from './open-chat.ts';
+import { openChat } from './open-chat.ts';
 import { headed, KeptRows, ROW_CHARS, switchedOff } from './page-parts.ts';
 import { PagedRows } from './paged-rows.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
@@ -327,13 +327,12 @@ class AssistantScreen extends PagesScreen<Page> {
     const line = itemLine(item);
     const written = note === undefined ? undefined : this.notes.get(item) ?? { text: note };
     if (written) this.notes.set(item, written);
-    const isAgentThere = agentSessionId !== undefined && this.client.getState().sessions.some(({ id }) => id === agentSessionId);
     const set = (now: 'open' | 'done' | 'dropped', said: string): (() => void) => () => this.setState(item, now, said);
     return {
       title: 'On its list',
       lines: [{ text: title }, ...(line ? [{ text: line }] : []), ...(needsYouNow(item) ? [{ text: 'It can’t go on without you.', isWarning: true }] : [])],
       rows: [
-        ...(isAgentThere ? [{ id: 'agent', label: 'Open Agent', run: () => this.openAgent(agentSessionId) }] : []),
+        ...(agentSessionId === undefined ? [] : [{ id: 'agent', label: 'Open Agent', run: () => this.openAbout({ source: 'agent', id: agentSessionId }) }]),
         ...(about && canOpenAbout(about) && about.source !== 'agent'
           ? [{ id: 'about', label: openAboutLabel(about), detail: about.title, run: () => this.openAbout(about) }] : []),
         ...(isOpenItem(item) ? [
@@ -347,13 +346,7 @@ class AssistantScreen extends PagesScreen<Page> {
   }
 
   private openAbout(about: AssistantAbout): void {
-    const problem = openAbout(this.tui, this.actions, about, () => this.show());
-    if (problem !== undefined) this.say(failedNotice(problem));
-  }
-
-  private openAgent(sessionId: string): void {
-    this.actions.closeModal(null);
-    void openChatOfAgent(this.tui, this.actions, sessionId, [...this.tui.openedFrom, this.tui.activeSessionId]);
+    openAbout(this.tui, this.actions, about, { goBack: () => this.show(), say: (text) => this.say(text), isLeft: this.isOver });
   }
 
   private setState(item: AssistantItem, state: 'open' | 'done' | 'dropped', said: string): void {

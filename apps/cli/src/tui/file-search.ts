@@ -3,7 +3,7 @@ import { whyNotDone } from '@goodvibes/client-runtime';
 import { begunMention, completeMention, firstMarked, listedAs, mentionOf, typedName } from '@goodvibes/contracts/mentions';
 import { findFilesHere, type FilePage } from '../mentioned-files.ts';
 import type { SlashCompletionOverlayState } from './compositor.ts';
-import { isAnswering, sessionFolderHere, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
+import { getActiveSession, isAnswering, sessionFolderHere, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
 
 const PAGE = 30;
 /** The most that one question can ask for. */
@@ -30,7 +30,7 @@ export interface FileSearch {
 }
 
 function wantedFiles(s: TuiSessionState): (Wanted & { /** As it stands there. */ readonly begun: string }) | undefined {
-  if (s.closed || s.modal || s.activeWorkspaceModal || s.search.active || s.deps.sshActive || isAnswering(s)) return undefined;
+  if (s.closed || s.modal || s.activeWorkspaceModal || s.search.active || s.deps.sshActive || isAnswering(s) || getActiveSession(s).machine) return undefined;
   const text = s.composer.getDisplayText();
   // In a command such as `!npm i @types/node`, it names no file.
   const begun = text.startsWith('!') ? undefined : begunMention(text, s.composer.getCursor());

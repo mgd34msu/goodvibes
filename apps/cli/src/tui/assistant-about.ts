@@ -5,12 +5,21 @@ import { openCalendarScreen } from './calendar-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
 import { openMachineScreen } from './machine-screen.ts';
 import { openMailScreen } from './mail-screen.ts';
-import { openChatOfAgent } from './open-chat.ts';
+import { failedNotice } from './modals/notice.ts';
+import { openAssistantsAgent, openChatOfAgent } from './open-chat.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { openWatchedChecks } from './watched-checks-screen.ts';
 
-/** `goBack` shows again what it was opened from. Without it the chat is there again. Gives why it can't be opened. */
-export function openAbout(tui: TuiSessionState, actions: TuiSessionActions, { source, id }: AssistantAbout, goBack?: () => void): string | undefined {
+interface OpenedFrom {
+  /** Shows it again. Without it the chat is there again. */
+  readonly goBack?: (() => void) | undefined;
+  /** Says there that something is looked for, or why it can't be opened. */
+  readonly say: (text: string) => void;
+  /** Whether the person has gone on from there meanwhile. */
+  readonly isLeft: () => boolean;
+}
+
+export function openAbout(tui: TuiSessionState, actions: TuiSessionActions, { source, id }: AssistantAbout, { goBack, say, isLeft }: OpenedFrom): void {
   const close = goBack ?? ((): void => actions.closeModal(null));
   const over = { ...actions, closeModal: close };
   switch (source) {
@@ -23,10 +32,10 @@ export function openAbout(tui: TuiSessionState, actions: TuiSessionActions, { so
     case 'chat': break;
     default:
       if (id === undefined) void actions.openWorkspaceModal('schedules');
+      else if (source === 'agent') void openAssistantsAgent(tui, actions, id, { say, isLeft, leave: () => actions.closeModal(null) });
       else if (tui.client.getState().sessions.some((session) => session.id === id)) {
         actions.closeModal(null);
         void openChatOfAgent(tui, actions, id, [...tui.openedFrom, tui.activeSessionId]);
-      } else return chatNotHere(source, tui.assistant.state);
+      } else say(failedNotice(chatNotHere(source, tui.assistant.state)));
   }
-  return undefined;
 }

@@ -25,14 +25,17 @@ export function MissingTurnRow({ text }: { readonly text: string }) {
 export function FromHere({ message, isBusy, onForkAt, onRequestRewind }: {
   readonly message: MessageRecord;
   readonly isBusy: boolean;
-  readonly onForkAt: (msg: MessageRecord) => void;
+  /** Not for a chat on another computer, where the new one would be too. */
+  readonly onForkAt: ((msg: MessageRecord) => void) | undefined;
   readonly onRequestRewind: (msg: MessageRecord) => void;
 }) {
   return (
     <div className="gv-msg-actions">
-      <button type="button" className="gv-icon-btn" title="New chat from here" disabled={isBusy} onClick={() => onForkAt(message)}>
-        <GitBranch size={13} />
-      </button>
+      {onForkAt && (
+        <button type="button" className="gv-icon-btn" title="New chat from here" disabled={isBusy} onClick={() => onForkAt(message)}>
+          <GitBranch size={13} />
+        </button>
+      )}
       <button type="button" className="gv-icon-btn" title="Go back to this message" onClick={() => onRequestRewind(message)}>
         <RotateCcw size={13} />
       </button>
@@ -55,7 +58,7 @@ export function OwnTurnRow(props: {
   readonly onRegisterRef: (messageId: string, el: HTMLElement | null) => void;
   /** Goes to the row of the helper that this call started, when that row is loaded. */
   readonly helperRow: (callId: string) => (() => void) | undefined;
-  readonly onForkAt: (msg: MessageRecord) => void;
+  readonly onForkAt: ((msg: MessageRecord) => void) | undefined;
   readonly onRequestRewind: (msg: MessageRecord) => void;
 }) {
   const { message, ownTurn, index, totalCount, isFolded, isSearchHit, branchActionBusy, trailingCard } = props;

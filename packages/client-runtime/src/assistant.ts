@@ -9,7 +9,10 @@ import type {
   StartAssistant,
   WakeAnswer,
 } from '@goodvibes/contracts';
+import { chatNotHere } from './assistant-words.ts';
+import type { GoodVibesClient } from './client.ts';
 import type { ProgramRpcCall } from './program-models.ts';
+import { isRefused, isUnknownMethod } from './rpc-error.ts';
 
 export const loadAssistant = async (call: ProgramRpcCall): Promise<AssistantState> =>
   await call(ASSISTANT_CALLS.state, {}) as AssistantState;
@@ -50,6 +53,17 @@ export const setAssistantItemState = async (
   { id }: Pick<AssistantItem, 'id'>,
   state: 'open' | 'done' | 'dropped',
 ): Promise<AssistantItem> => await call(ASSISTANT_CALLS.setItemState, { id, state }) as AssistantItem;
+
+/** The chat of an agent, which can be on another machine of the user. Fails with what to say when it is gone, or can't be reached. */
+export async function findAgentChat(client: Pick<GoodVibesClient, 'call' | 'getState'>, id: string, state: AssistantState | undefined): Promise<string> {
+  const chat = client.getState().sessions.find((session) => session.id === id);
+  if (chat && !chat.machine) return id;
+  try {
+    return (await client.call<{ readonly sessionId: string }>(ASSISTANT_CALLS.chatOf, { id })).sessionId;
+  } catch (err) {
+    throw isRefused(err, 'SESSION_NOT_FOUND') || isUnknownMethod(err) ? new Error(chatNotHere('agent', state)) : err;
+  }
+}
 
 /** The user's projects on all of their machines, also on those that are off. */
 export const loadProjectsEverywhere = async (call: ProgramRpcCall): Promise<readonly KnownProject[]> =>

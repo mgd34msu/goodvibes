@@ -1,6 +1,6 @@
 /** Reads the assistant, and again whenever something about it changes, for every part of the page that shows it. Shows nothing itself. */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { changeAssistant, chatNotHere, loadAssistant, loadAssistantPicture, withSettings, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { changeAssistant, chatNotHere, findAgentChat, loadAssistant, loadAssistantPicture, withSettings, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AssistantAbout, AssistantSettings, AssistantState } from '@goodvibes/contracts';
 import { ASSISTANT_MODULE, ASSISTANT_NAME, FIRST_LOOK } from '@goodvibes/contracts/assistant-calls';
 import { askFor } from '../lib/asked-for.ts';
@@ -121,6 +121,17 @@ function Keeper({ store, client, isConnected, onNavigate, onOpenSession, onOpenS
       case 'date': return show('personal', 'occasions');
       case 'check': return show('work', 'ci');
       case 'machine': return show('places', 'infra');
+      case 'agent':
+        // One on another machine opens once this window has it, unless the user has gone elsewhere meanwhile
+        if (id !== undefined) {
+          const from = location.hash;
+          void run(async (c) => {
+            const chat = await findAgentChat(c, id, state);
+            if (chat !== id || !isChat) await c.loadBeside(chat);
+            return chat;
+          }, (chat) => { if (location.hash === from) onOpenSession(chat); });
+        }
+        return;
       default:
         if (isChat) onOpenSession(id);
         else if (source === 'chat') open();

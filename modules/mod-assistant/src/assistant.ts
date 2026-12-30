@@ -103,6 +103,8 @@ export interface AssistantHost {
   beginWaiting(): void;
   /** What an agent is called and which machine it was at work on, when that is off now. */
   agentAway(agentSessionId: string): AssistantItem['away'];
+  /** Whether there is a chat of this agent on any of the machines. */
+  hasAgent(agentSessionId: string): boolean;
   /** Begins a look in a chat of its own, with this id. `outside` is what its prompt has from outside. */
   look(chat: AssistantChat, look: {
     readonly id: string;
@@ -471,8 +473,11 @@ export class Assistant {
   /** With what is known of the agents that work on them, for whoever reads them. */
   private asTheyStand(items: readonly AssistantItem[]): AssistantItem[] {
     return items.map((item) => {
-      const away = item.agentSessionId !== undefined && (item.state === 'working' || item.state === 'needsYou') ? this.host.agentAway(item.agentSessionId) : undefined;
-      return away ? { ...item, away } : item;
+      const { agentSessionId, ...rest } = item;
+      if (agentSessionId === undefined) return item;
+      const away = item.state === 'working' || item.state === 'needsYou' ? this.host.agentAway(agentSessionId) : undefined;
+      if (away) return { ...item, away };
+      return this.host.hasAgent(agentSessionId) ? item : rest;
     });
   }
 

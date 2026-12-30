@@ -9,7 +9,7 @@ import {
   SquarePlus,
   WifiOff,
 } from 'lucide-react';
-import type { PluginText, ProjectRecord, SessionRecord } from '@goodvibes/contracts';
+import type { PluginText, SessionRecord } from '@goodvibes/contracts';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import { isDesktopShell, isTauriDesktop, openNewDesktopWindow } from '../lib/desktop-bridge.ts';
 import { lazy } from '../lib/lazy-part.ts';
@@ -28,7 +28,8 @@ const AssistantInBar = lazy(() => import('../components/AssistantPlace.tsx').the
 export interface AppTopbarProps {
   readonly destination: Destination;
   readonly activeSession: SessionRecord | undefined;
-  readonly activeProject: ProjectRecord | undefined;
+  /** Its project, or the computer it is on when that is another one. */
+  readonly activePlace: { readonly name: string } | undefined;
   readonly activeFleetCount: number;
   readonly inspectorOpen: boolean;
   readonly pluginLines?: readonly PluginText[] | undefined;
@@ -44,7 +45,7 @@ export function AppTopbar(props: AppTopbarProps) {
   const {
     destination,
     activeSession,
-    activeProject,
+    activePlace,
     activeFleetCount,
     inspectorOpen,
     pluginLines = [],
@@ -79,7 +80,7 @@ export function AppTopbar(props: AppTopbarProps) {
           {isAssistant ? <Suspense fallback={null}><AssistantInBar shows="who" /></Suspense> : (
             <>
               <span className="gv-topbar-title gv-truncate" title={title}>{title}</span>
-              {activeProject && <span className="gv-pill gv-topbar-secondary" title={activeProject.name}>{activeProject.name}</span>}
+              {activePlace && <span className="gv-pill gv-topbar-secondary" title={activePlace.name}>{activePlace.name}</span>}
               {activeSession?.branchName && <span className="gv-pill gv-topbar-secondary" title={activeSession.branchName}>{activeSession.branchName}</span>}
             </>
           )}

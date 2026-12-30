@@ -50,6 +50,7 @@ function service() {
     sayOutside: () => {},
     beginWaiting: () => {},
     agentAway: () => undefined,
+    hasAgent: () => true,
     look: async (_chat, { id, prompt }) => { looks.push({ id, titles: [...prompt.matchAll(/^## \d+\. (.*)$/gm)].map(([, title = '']) => title), state: 'works' }); },
     stateOf: (id) => looks.find((look) => look.id === id)?.state ?? 'gone',
     forget: () => {},

@@ -58,7 +58,7 @@ import { ownLevelsOf, SELECT_SESSIONS, withOwnLevels } from './own-level.ts';
 import { rowToProject, SELECT_ALL_PROJECTS, type ProjectRow } from './project-rows.ts';
 import * as treeDurable from './session-tree-and-durable.ts';
 import { leadsToLeaf, newestMessageId, TranscriptProjection } from './transcript-projection.ts';
-import { listFailureNotes, listNotes, readAgentRuns, withTranscript } from './transcript.ts';
+import { listFailureNotes, listNotes, readAgentRun, readAgentRuns, withTranscript } from './transcript.ts';
 import { PluginValues } from './plugin-values.ts';
 import { StepwiseWrites } from './stepwise-writes.ts';
 import { bringsVeryLongText, eventToStore } from './stored-events.ts';
@@ -3339,6 +3339,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** The work of agents and workflow steps a session's replies started, by their session ids. */
   getAgentRuns(sessionId: string, agentIds: readonly string[]): AgentRunRecord[] {
     return readAgentRuns(this.db, sessionId, this.listMessages(sessionId), agentIds);
+  }
+
+  /** The work of one agent, and after it that of those it has started in turn. */
+  getAgentRun(agentId: string): AgentRunRecord[] {
+    this.flushStreamingDeltas([agentId]);
+    return readAgentRun(this.db, agentId);
   }
 
   listNotes(sessionId: string): SessionNote[] {

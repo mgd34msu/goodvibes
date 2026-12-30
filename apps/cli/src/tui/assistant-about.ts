@@ -36,6 +36,6 @@ export function openAbout(tui: TuiSessionState, actions: TuiSessionActions, { so
       else if (tui.client.getState().sessions.some((session) => session.id === id)) {
         actions.closeModal(null);
         void openChatOfAgent(tui, actions, id, [...tui.openedFrom, tui.activeSessionId]);
-      } else say(failedNotice(chatNotHere(source, tui.assistant.state)));
+      } else say(failedNotice(chatNotHere(source)));
   }
 }

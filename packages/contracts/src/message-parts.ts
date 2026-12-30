@@ -224,6 +224,12 @@ interface OrderedMessage {
   readonly parts?: Parts | undefined;
 }
 
+/** The agents and workflow steps that a message has started, by their sessions. */
+export const startedSessions = ({ parts = [] }: { readonly parts?: Parts | undefined }): string[] => parts.flatMap((part) => {
+  if (part.kind === 'agent') return [part.sessionId];
+  return part.kind === 'workflow' ? part.run.steps.flatMap(({ sessionId }) => (sessionId ? [sessionId] : [])) : [];
+});
+
 const STARTING_TOOLS: Readonly<Record<string, 'agent' | 'workflow'>> = { delegate: 'agent', workflows_run: 'workflow' };
 
 /** The calls that did no more than start an agent or a workflow the reply also lists, by id. */

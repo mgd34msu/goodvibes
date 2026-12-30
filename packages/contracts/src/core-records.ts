@@ -354,6 +354,14 @@ export const AgentRunRecordSchema = z.object({
   finishedAt: z.number().int().optional(),
   /** Its work, when that was asked for: its first reply, which can be written in several messages. */
   messages: z.array(MessageRecordSchema).min(1).optional(),
+  /** The other computer of the user that it works or worked on, when its session isn't on this one. */
+  machine: z.object({
+    name: z.string(),
+    /** It can't be reached right now, so this is how the agent stood last. */
+    isAway: z.literal(true).optional(),
+    /** The agent waits for the user, who is asked on a card. */
+    asksUser: z.literal(true).optional(),
+  }).optional(),
 });
 export type AgentRunRecord = z.infer<typeof AgentRunRecordSchema>;
 

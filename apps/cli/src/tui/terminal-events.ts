@@ -69,7 +69,7 @@ import { afterLeader, keyOfAction } from './modal-key-contexts.ts';
 import { JUST_SHOWN_MS, PRESS_AGAIN_MS } from './one-press.ts';
 import { openFleetScreen } from './fleet-screen.ts';
 import { browserInHeader, handBackBrowser, openBrowserView } from './open-browsers.ts';
-import { openChatOfAgent } from './open-chat.ts';
+import { openAssistantsAgent, openChatOfAgent } from './open-chat.ts';
 import { filterPickerItems } from './palette.ts';
 import { clickConnection, pasteIntoConnection } from './connections.ts';
 import { togglePin } from './pinned-models.ts';
@@ -266,7 +266,9 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
         .then((outcome) => actions.setTransientStatus(formatCopyReceipt(outcome, named(blk))))
         .catch((err: unknown) => actions.setTransientStatus(whyNotDone(`Could not copy ${named(blk)}`, err))));
   } else if (action.openAgentId) {
-    void openChatOfAgent(tui, actions, action.openAgentId, [...tui.openedFrom, tui.activeSessionId]);
+    if (getActiveSession(tui).assistant) {
+      void openAssistantsAgent(tui, actions, action.openAgentId, { say: actions.setTransientStatus, leave: () => {}, isLeft: () => false });
+    } else void openChatOfAgent(tui, actions, action.openAgentId, [...tui.openedFrom, tui.activeSessionId]);
   } else if (action.openTable) {
     openFullTable(tui, actions, action.openTable);
   } else if (action.takeWay) {

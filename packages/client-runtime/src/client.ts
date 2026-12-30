@@ -1,4 +1,5 @@
 import type {
+  AgentRunRecord,
   EventEnvelope,
   MessageRecord,
   SessionDetailSnapshot,
@@ -86,6 +87,7 @@ import {
   getOwn,
   renewOlderMessages,
   setOwnRecordEntry,
+  withAgentsElsewhere,
   withMachineAway,
   type ClientRuntimeState,
 } from './state-reducer.ts';
@@ -116,6 +118,8 @@ const CONNECTION_ANSWER_MS = 10_000;
 const CONNECT_AGAIN_MS = 1_000;
 /** How much of a session one answer brings when all of it is wanted, so that no session is too large to be sent. */
 const LARGEST_PART_CHARS = 16 * 1024 * 1024;
+/** One call asks for at most so many agents. */
+const AGENTS_AT_ONCE = 64;
 /** What comes in pieces, many of them a second. */
 const PIECES: ReadonlySet<string | undefined> = new Set(['turn.delta', 'turn.thinking_delta', 'turn.delta_ack', 'turn.tool_progress', 'pty.output']);
 
@@ -192,6 +196,9 @@ export class GoodVibesClient {
   private connectingAgain: Promise<boolean> | undefined;
   /** Goes up when sessions asked for before must not be shown any more: after a logout, a disconnect, a change of computer. */
   private sourceEpoch = 0;
+  /** How often agents on other machines were asked for, and the newest question that has its answer. */
+  private agentsAsked = 0;
+  private agentsAnswered = 0;
   private readonly transport: ClientTransportContext;
   private readonly options: ClientWireOptions;
 
@@ -1204,6 +1211,19 @@ export class GoodVibesClient {
   /** The same for one whose texts are needed beside the session the app shows. It comes without the contents of its files. */
   loadBeside(sessionId: string): Promise<SessionDetailSnapshot> {
     return this.loadNow(sessionId);
+  }
+
+  /** Asks how these agents of a session stand, which are on other machines, so that nothing is told of them here by itself. */
+  async loadAgentsElsewhere(sessionId: string, agentIds: readonly string[]): Promise<void> {
+    const t = this.transport;
+    const epoch = this.sourceEpoch;
+    const asked = this.agentsAsked += 1;
+    const parts = Array.from({ length: Math.ceil(agentIds.length / AGENTS_AT_ONCE) }, (_, i) => agentIds.slice(i * AGENTS_AT_ONCE, (i + 1) * AGENTS_AT_ONCE));
+    const answers = await Promise.all(parts.map((part) => (
+      this.call<{ readonly agents: readonly AgentRunRecord[] }>('session.agentRuns', { sessionId, agentIds: part, onlyElsewhere: true }))));
+    if (t.closed || this.sourceEpoch !== epoch || asked < this.agentsAnswered) return;
+    this.agentsAnswered = asked;
+    this.setState(withAgentsElsewhere(t.state, sessionId, answers.flatMap(({ agents }) => agents)));
   }
 
   private loadNow(sessionId: string): Promise<SessionDetailSnapshot> {

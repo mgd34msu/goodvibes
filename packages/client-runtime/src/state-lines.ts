@@ -1,6 +1,7 @@
 /** What a screen says of a session from the state. Keeping the state needs none of this, so the web app gets it with the chat. */
 import {
   mayCall,
+  type AgentRunRecord,
   type FleetNodeRecord,
   type LimitedRights,
   type MessageRecord,
@@ -8,7 +9,7 @@ import {
   type OneUseSecretPromptRecord,
   type SessionRecord,
 } from '@goodvibes/contracts';
-import { agentOfCall } from '@goodvibes/contracts/message-parts';
+import { agentOfCall, startedSessions } from '@goodvibes/contracts/message-parts';
 import { nameProgramWork } from '@goodvibes/contracts/programs';
 import { getOwn, type ClientRuntimeState } from './state-reducer.ts';
 
@@ -43,17 +44,44 @@ export function isStopping(state: ClientRuntimeState, sessionId: string): boolea
   return getOwn(state.activityBySession, sessionId)?.isStopping === true;
 }
 
-const isBusy = ({ status }: SessionRecord): boolean => status === 'running' || status === 'waiting_approval';
+const isBusy = ({ status }: Pick<SessionRecord | AgentRunRecord, 'status'>): boolean => status === 'running' || status === 'waiting_approval';
 
 /** The chats of the agents that a session has started, first those at work and then the newest. */
 export const agentsStartedBy = (state: ClientRuntimeState, sessionId: string): readonly SessionRecord[] =>
   state.sessions.filter((one) => one.parentSessionId === sessionId)
     .sort((a, b) => Number(isBusy(b)) - Number(isBusy(a)) || b.createdAt - a.createdAt);
 
-/** The chat of the agent that a call of the session starts or waits for, as long as that agent is at work. */
-export function agentAtWork(state: ClientRuntimeState, sessionId: string, label: string): SessionRecord | undefined {
-  const agent = agentOfCall(label, agentsStartedBy(state, sessionId));
-  return agent && isBusy(agent) ? agent : undefined;
+/** The chat of an agent, or how one gets on whose chat is on another machine. */
+export type KnownAgent = SessionRecord | AgentRunRecord;
+
+const isRun = (agent: KnownAgent): agent is AgentRunRecord => 'sessionId' in agent;
+export const beganAt = (agent: KnownAgent): number => (isRun(agent) ? agent.startedAt : agent.createdAt);
+
+/** Whether all that happens in this chat is told here. That of an agent on another machine has to be loaded for that. */
+const isTold = (state: ClientRuntimeState, { id, machine }: SessionRecord): boolean =>
+  !machine || (!machine.isAway && getOwn(state.loadedSessions, id) === true);
+
+/** The agents that the messages of a session have started and of which nothing is told here by itself, as they are on other machines. */
+export function agentsToAskFor(state: ClientRuntimeState, sessionId: string): string[] {
+  const told = new Set(state.sessions.filter((one) => isTold(state, one)).map(({ id }) => id));
+  return [...new Set((getOwn(state.messagesBySession, sessionId) ?? []).flatMap(startedSessions))].filter((id) => !told.has(id));
+}
+
+/** The agent that a call of the session starts or waits for, as long as it is at work. */
+export function agentAtWork(state: ClientRuntimeState, sessionId: string, label: string): KnownAgent | undefined {
+  const here = agentsStartedBy(state, sessionId).filter((one) => isTold(state, one));
+  const elsewhere = (getOwn(state.agentRunsBySession, sessionId) ?? []).filter((run) => run.machine && !here.some(({ id }) => id === run.sessionId));
+  const agents = [...here, ...elsewhere]
+    .sort((a, b) => Number(isBusy(b)) - Number(isBusy(a)) || beganAt(b) - beganAt(a))
+    .map((agent) => ({ id: isRun(agent) ? agent.sessionId : agent.id, title: agent.title, agent }));
+  const found = agentOfCall(label, agents)?.agent;
+  return found && isBusy(found) ? found : undefined;
+}
+
+/** How an agent at work gets on, in a few words. */
+export function workWord(agent: KnownAgent): 'working' | 'waiting for you' | 'out of reach' {
+  if (agent.machine?.isAway) return 'out of reach';
+  return agent.status === 'waiting_approval' || (isRun(agent) && agent.machine?.asksUser) ? 'waiting for you' : 'working';
 }
 
 /** Says between two replies what the session's program goes on with by itself; nothing when it does not. */

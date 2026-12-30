@@ -60,7 +60,7 @@ export async function openAssistantsAgent(
   if (!client.getState().sessions.some((session) => session.id === id && !session.machine)) say('Opening the chat…');
   const isPast = (): boolean => tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== sessionSwitchGen || isLeft();
   try {
-    const sessionId = await findAgentChat(client, id, tui.assistant.state);
+    const sessionId = await findAgentChat(client, id);
     if (isPast()) return;
     leave();
     await openChatOfAgent(tui, actions, sessionId, [...tui.openedFrom, tui.activeSessionId]);

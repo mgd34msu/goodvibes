@@ -130,8 +130,7 @@ export function aboutLine(about: AssistantAbout, at: number): string {
 export const openAboutLabel = ({ source }: AssistantAbout): string => ABOUT[source].open;
 
 /** Said when the chat of an agent or a run can't be opened here: it was deleted, or it is on another machine of the user. */
-export const chatNotHere = (source: AssistantSource, state: AssistantState | undefined): string =>
-  `The chat of this ${source === 'agent' ? 'agent' : 'run'} is ${state?.machine ? 'not on this machine' : 'no longer there'}.`;
+export const chatNotHere = (source: AssistantSource): string => `The chat of this ${source === 'agent' ? 'agent' : 'run'} can't be found here.`;
 
 /** Whether an entry of its list can't go on without the user, who can do something about it now. */
 export const needsYouNow = ({ state, away }: AssistantItem): boolean => state === 'needsYou' && !away;

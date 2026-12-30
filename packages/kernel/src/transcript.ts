@@ -3,6 +3,7 @@ import {
   addCosts,
   modelFailureNoteId,
   partsOf,
+  startedSessions,
   startingCalls,
   type AgentRunRecord,
   type MessageRecord,
@@ -56,11 +57,6 @@ function withParts(db: Database, sessionId: string, messages: readonly MessageRe
   }));
 }
 
-const startedSessions = (message: MessageRecord): string[] => (message.parts ?? []).flatMap((p) => {
-  if (p.kind === 'agent') return [p.sessionId];
-  return p.kind === 'workflow' ? p.run.steps.flatMap((s) => (s.sessionId ? [s.sessionId] : [])) : [];
-});
-
 const MAX_AGENT_DEPTH = 8;
 const MAX_TASK_CHARS = 400;
 
@@ -83,17 +79,9 @@ function statusWithoutReply(db: Database, sessionId: string): AgentRunRecord['st
   return found?.failed ? 'failed' : 'cancelled';
 }
 
-/**
- * The agents and workflow steps these messages started, and those they started in turn. Each comes
- * with its work when `withWork` asks for it or it did not end well, since those are shown open.
- */
-function listAgentRuns(
-  db: Database,
-  messages: readonly MessageRecord[],
-  withWork: (sessionId: string, message: MessageRecord) => boolean,
-): AgentRunRecord[] {
-  const runs = new Map<string, AgentRunRecord>();
-  const read = (sessionId: string, wanted: boolean, depth: number): AgentRunRecord | undefined => {
+/** Reads an agent and those it started in turn into `runs`, each with its work when that is wanted or it did not end well. */
+function runReader(db: Database, runs: Map<string, AgentRunRecord>): (sessionId: string, wanted: boolean, depth?: number) => AgentRunRecord | undefined {
+  const read = (sessionId: string, wanted: boolean, depth = 0): AgentRunRecord | undefined => {
     const known = runs.get(sessionId);
     if (known || depth > MAX_AGENT_DEPTH) return known;
     const [session] = all<{ title: string; created_at: number; updated_at: number }>(
@@ -128,9 +116,30 @@ function listAgentRuns(
     runs.set(sessionId, run);
     return run;
   };
+  return read;
+}
+
+/**
+ * The agents and workflow steps these messages started, and those they started in turn. Each comes
+ * with its work when `withWork` asks for it or it did not end well, since those are shown open.
+ */
+function listAgentRuns(
+  db: Database,
+  messages: readonly MessageRecord[],
+  withWork: (sessionId: string, message: MessageRecord) => boolean,
+): AgentRunRecord[] {
+  const runs = new Map<string, AgentRunRecord>();
+  const read = runReader(db, runs);
   for (const message of messages) {
-    for (const id of startedSessions(message)) read(id, withWork(id, message), 0);
+    for (const id of startedSessions(message)) read(id, withWork(id, message));
   }
+  return [...runs.values()];
+}
+
+/** An agent as its own session tells of it, with its work, and after it those it started in turn. */
+export function readAgentRun(db: Database, sessionId: string): AgentRunRecord[] {
+  const runs = new Map<string, AgentRunRecord>();
+  runReader(db, runs)(sessionId, true);
   return [...runs.values()];
 }
 

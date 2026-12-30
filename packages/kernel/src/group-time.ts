@@ -167,6 +167,20 @@ function startOfComputer(): string | undefined {
   }
 }
 
+const TIMES: ReadonlySet<string> = new Set(['createdAt', 'updatedAt', 'startedAt', 'finishedAt', 'endedAt', 'progressSince', 'suspendedAt', 'wakeAt', 'ts']);
+
+/** What another machine says of a chat, with all times in it moved `by` as much as the clock here is ahead of the one there. */
+export function withTimesMoved<T>(said: T, by: number): T {
+  if (by === 0) return said;
+  const move = (value: unknown, key?: string): unknown => {
+    if (typeof value === 'number') return key !== undefined && TIMES.has(key) ? value + by : value;
+    if (Array.isArray(value)) return value.map((one) => move(one));
+    if (value === null || typeof value !== 'object') return value;
+    return Object.fromEntries(Object.entries(value).map(([name, one]) => [name, move(one, name)]));
+  };
+  return move(said) as T;
+}
+
 const times = new WeakMap<Database, GroupTime>();
 
 /** The time by which everything goes that is kept in this database, also while the machines aren't linked. */

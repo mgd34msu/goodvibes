@@ -342,8 +342,8 @@ export const AgentRunRecordSchema = z.object({
   costIs: z.enum(COST_KINDS).optional(),
   startedAt: z.number().int(),
   finishedAt: z.number().int().optional(),
-  /** Its work, when that was asked for. */
-  message: MessageRecordSchema.optional(),
+  /** Its work, when that was asked for: its first reply, which can be written in several messages. */
+  messages: z.array(MessageRecordSchema).min(1).optional(),
 });
 export type AgentRunRecord = z.infer<typeof AgentRunRecordSchema>;
 

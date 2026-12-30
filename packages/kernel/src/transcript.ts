@@ -104,22 +104,26 @@ function listAgentRuns(
       db, `SELECT SUBSTR(content, 1, ${MAX_TASK_CHARS}) AS content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY created_at, rowid LIMIT 1`, sessionId,
     );
     // An agent's part in this ends with its first reply; anything after that was asked of it directly.
-    const [row] = all<RawMessageRowWithTree>(
-      db, "SELECT * FROM messages WHERE session_id = ? AND role = 'assistant' ORDER BY created_at, rowid LIMIT 1", sessionId,
-    );
-    const message = row && withParts(db, sessionId, [rowToMessageWithTree(row)])[0]!;
-    const status = message ? RUN_STATUS[message.deliveryState] ?? 'running' : statusWithoutReply(db, sessionId);
+    // That one goes on in a further message below each that was written into it.
+    const rows = all<RawMessageRowWithTree>(db, `
+      WITH first AS (SELECT id, turn_id FROM messages WHERE session_id = ?1 AND role = 'assistant' ORDER BY created_at, rowid LIMIT 1)
+      SELECT * FROM messages
+      WHERE session_id = ?1 AND role = 'assistant' AND (id = (SELECT id FROM first) OR turn_id = (SELECT turn_id FROM first))
+      ORDER BY created_at, rowid`, sessionId);
+    const work = withParts(db, sessionId, rows.map(rowToMessageWithTree));
+    const last = work.at(-1);
+    const status = last ? RUN_STATUS[last.deliveryState] ?? 'running' : statusWithoutReply(db, sessionId);
     const shown = wanted || status !== 'completed';
     const own: AgentRunRecord = { sessionId, title: session.title, status, tools: 0, startedAt: session.created_at };
     runs.set(sessionId, own);
-    const nested = message ? startedSessions(message).flatMap((id) => read(id, shown, depth + 1) ?? []) : [];
+    const nested = work.flatMap(startedSessions).flatMap((id) => read(id, shown, depth + 1) ?? []);
     const run: AgentRunRecord = {
       ...own,
       ...(asked ? { task: asked.content } : {}),
-      tools: (message?.tools?.length ?? 0) - (message ? startingCalls(message).size : 0) + nested.reduce((sum, n) => sum + n.tools, 0),
-      ...addCosts(...(message?.usage ? [message.usage] : []), ...nested),
-      ...(status !== 'running' ? { finishedAt: message?.updatedAt ?? session.updated_at } : {}),
-      ...(message && shown ? { message } : {}),
+      tools: [...work.map((message) => (message.tools?.length ?? 0) - startingCalls(message).size), ...nested.map(({ tools }) => tools)].reduce((sum, n) => sum + n, 0),
+      ...addCosts(...work.flatMap(({ usage }) => usage ?? []), ...nested),
+      ...(status !== 'running' ? { finishedAt: last?.updatedAt ?? session.updated_at } : {}),
+      ...(last && shown ? { messages: work } : {}),
     };
     runs.set(sessionId, run);
     return run;
@@ -150,5 +154,5 @@ export function withTranscript(db: Database, detail: SessionDetailSnapshot, part
 /** Agents a session's replies started, by their ids, with their work. */
 export function readAgentRuns(db: Database, sessionId: string, messages: readonly MessageRecord[], agentIds: readonly string[]): AgentRunRecord[] {
   const wanted = new Set(agentIds);
-  return listAgentRuns(db, withParts(db, sessionId, messages), (id) => wanted.has(id)).filter((r) => r.message);
+  return listAgentRuns(db, withParts(db, sessionId, messages), (id) => wanted.has(id)).filter((r) => r.messages);
 }

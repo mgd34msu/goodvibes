@@ -12,6 +12,7 @@ import {
 import {
   emitPluginEvent,
   endHooks,
+  hasPluginHooks,
   invokePluginCommand,
   invokePluginPanelAction,
   renderPluginPanel,
@@ -670,6 +671,11 @@ export class PluginRuntimeHost {
     takesNoChange?: string,
   ): Promise<PluginHookRunResult> {
     return runPluginHooks(this.internalCtx, stage, payload, signal, takesNoChange);
+  }
+
+  /** Whether a plugin has something to say at this stage. */
+  hasHooks(stage: PluginHookStage, target: string): boolean {
+    return hasPluginHooks(this.internalCtx, stage, target);
   }
 
   /**

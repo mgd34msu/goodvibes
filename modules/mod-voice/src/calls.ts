@@ -32,6 +32,8 @@ import { TtsTextChunker } from './spoken-turn.ts';
 const PAUSES = { question: 320, sentence: 500, untold: 700, open: 1_000 } as const;
 /** The app tells of a silence of this length, so that the text is there when the thought is over. */
 const QUIET_MS = 200;
+/** The same when the answer is begun already then. */
+const QUIET_AHEAD_MS = 128;
 /** Whoever goes on so soon after the thought was taken for over makes longer pauses than most. */
 const WENT_ON_WITHIN_MS = 1_500;
 const MOST_PATIENCE = 2;
@@ -77,6 +79,15 @@ export interface ChatsOfCalls {
    * `isTakenIn` the reply that is being written goes on with it, and isn't stopped for it.
    */
   readonly send: (sessionId: string, text: string, goesOn?: SentThought) => Promise<{ readonly isTakenIn: boolean; readonly messageId: string }>;
+  /** Whether nothing was written in the chat after this message. */
+  readonly isNewest: (sessionId: string, messageId: string) => boolean;
+  /**
+   * Begins the answer to what was said, which is perhaps not over yet. Nothing of it is shown or done until that is sent,
+   * and another text takes its place.
+   */
+  readonly beginAhead: (sessionId: string, text: string) => void;
+  /** The person goes on, or says nothing after all. */
+  readonly dropAhead: (sessionId: string) => void;
   /** Tells everything that happens in a chat, the words of its replies as soon as they are there. */
   readonly follow: (sessionId: string, onEvent: (event: SessionEvent) => void) => () => void;
   /** The voice that was chosen for this one chat, such as the assistant's. */
@@ -107,6 +118,8 @@ export interface CallServices {
   readonly voiceOf: (sessionId: string) => VoiceOfChat;
   /** The language of a text, or the one of the person when it doesn't tell. */
   readonly languageOf: (text: string, ofPerson: string | undefined) => string;
+  /** Whether an answer is begun in every pause, before it is known that the thought is over. */
+  readonly isAhead: () => boolean;
   /** Keeps what was said and could not be written down, or was cut off. */
   readonly keep: (pcm: Buffer, language: string | undefined) => void;
   /** The device whose request is being worked on. */
@@ -207,8 +220,10 @@ class SpokenCall {
       begins: () => this.begins(),
       isItself: (text) => isOwnVoice(text, this.aloud.heardNow, this.hasHeardItself),
       isUnderstood: (utterance, text) => this.isUnderstood(utterance, text),
+      goesOn: () => services.chats.dropAhead(sessionId),
       isOver: (utterance, text) => this.send(utterance, text),
       isNothing: (utterance, isItself) => {
+        services.chats.dropAhead(sessionId);
         this.goesOn = undefined;
         this.hasHeardItself ||= isItself;
         this.tell({ type: 'nothing', utterance, isOwnVoice: isItself });
@@ -219,7 +234,7 @@ class SpokenCall {
         this.tell({ type: 'problem', of: 'hearing', text: reasonOf(err) });
       },
     };
-    this.hearing = server ? new LiveHearing(server.open, QUIET_MS, language, writeDown, server.writesDown, {
+    this.hearing = server ? new LiveHearing(server.open, services.isAhead() ? QUIET_AHEAD_MS : QUIET_MS, language, writeDown, server.writesDown, {
       ...listener,
       hears: (isSpeaking) => { this.tell({ type: 'hears', isSpeaking }); },
       isBegun: (utterance, text) => { this.tell({ type: 'heard', utterance, text: this.wholeOf(text), isSent: false }); },
@@ -331,9 +346,12 @@ class SpokenCall {
     if (this.goesOn && now - this.sentAt < WENT_ON_WITHIN_MS) this.patience = Math.min(MOST_PATIENCE, this.patience * 1.25);
   }
 
-  /** What it goes on with. Nothing when the agent has done something for that meanwhile. */
+  /** What it goes on with. Nothing when the agent has done something for that meanwhile, or something else was written after it. */
   private firstHalf(): Thought | undefined {
-    return this.goesOn && this.goesOn === this.lastThought && !this.goesOn.isActedOn ? this.goesOn : undefined;
+    const { goesOn } = this;
+    if (!goesOn || goesOn !== this.lastThought || goesOn.isActedOn) return undefined;
+    const { messageId } = goesOn;
+    return messageId === undefined || this.services.chats.isNewest(this.begun.sessionId, messageId) ? goesOn : undefined;
   }
 
   private wholeOf(text: string): string {
@@ -345,6 +363,8 @@ class SpokenCall {
     this.tell({ type: 'heard', utterance, text: this.wholeOf(text), isSent: false });
     const ending = endingOf(text, this.services.languageOf(text, this.begun.language));
     this.hasFullStops ||= ending === 'question' || ending === 'sentence';
+    // With the reply to its first half in the way there is nothing to begin yet
+    if (this.services.isAhead() && !this.firstHalf()) this.services.chats.beginAhead(this.begun.sessionId, text);
     return (this.services.waits?.pause ?? PAUSES[ending === 'untold' && this.hasFullStops ? 'open' : ending]) * this.patience;
   }
 
@@ -372,6 +392,7 @@ class SpokenCall {
           this.reply = replyFrom(reply.turnId, reply.end);
         }
       } catch (err) {
+        this.services.chats.dropAhead(this.begun.sessionId);
         if (this.lastThought === thought) this.isAwaited = false;
         this.tell({ type: 'problem', of: 'sending', text: reasonOf(err), said });
       }
@@ -558,13 +579,15 @@ class SpokenCall {
   // The rest
 
   /** What the agent has to be told in this turn, or nothing when it knows. */
-  noteFor(turnId: string): string | undefined {
+  noteFor(turnId: string, isAhead: boolean): string | undefined {
     const notes = [
       ...(this.toldTurn === turnId ? [] : [CALL_NOTE]),
       ...(this.cutShort === undefined ? [] : [cutShortNote(this.cutShort)]),
     ];
-    this.toldTurn = turnId;
-    this.cutShort = undefined;
+    if (!isAhead) {
+      this.toldTurn = turnId;
+      this.cutShort = undefined;
+    }
     return notes.length > 0 ? notes.join('\n\n') : undefined;
   }
 
@@ -583,6 +606,7 @@ class SpokenCall {
     this.endSilence();
     this.unfollow();
     this.aloud.end();
+    this.services.chats.dropAhead(this.begun.sessionId);
     const unsent = this.hearing.finish(isCutOff);
     if (unsent) this.keep(unsent);
     this.answer?.();
@@ -593,7 +617,9 @@ class SpokenCall {
 /** The calls that go on. */
 export class SpokenCalls {
   /** For `BegunCall`. */
-  readonly quietMs = QUIET_MS;
+  get quietMs(): number {
+    return this.services.isAhead() ? QUIET_AHEAD_MS : QUIET_MS;
+  }
   private readonly all = new Map<string, SpokenCall>();
 
   constructor(private readonly services: CallServices) {}
@@ -664,9 +690,12 @@ export class SpokenCalls {
     return true;
   }
 
-  /** What the agent of a chat has to be told in this turn. Nothing when nobody is on a call with it, or it knows. */
-  noteFor(sessionId: string, turnId: string): string | undefined {
-    return this.ofChat(sessionId)?.noteFor(turnId);
+  /**
+   * What the agent of a chat has to be told in this turn. Nothing when nobody is on a call with it, or it knows.
+   * @param isAhead the turn may never come, so it isn't told yet
+   */
+  noteFor(sessionId: string, turnId: string, isAhead = false): string | undefined {
+    return this.ofChat(sessionId)?.noteFor(turnId, isAhead);
   }
 
   /** Another model answers than the one that was chosen for calls. */

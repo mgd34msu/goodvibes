@@ -36,12 +36,13 @@ export class AnswersInCalls {
     return `${FROM_CALL}${randomUUID()}`;
   }
 
-  /** The turn on the model that was chosen for calls. Nothing when the chat's own model answers it as it is. */
+  /** The turn as it is answered in a call, when it is one of a message that was said there. */
   forTurn(turn: TurnExecutionContext): AnsweredTurn | undefined {
     return turn.userMessageId.startsWith(FROM_CALL) ? this.withChosen(turn) : undefined;
   }
 
-  private withChosen(turn: TurnExecutionContext): AnsweredTurn | undefined {
+  /** The turn on the model that was chosen for calls. Nothing when the chat's own model answers it as it is. */
+  withChosen(turn: TurnExecutionContext): AnsweredTurn | undefined {
     const { session, options = [] } = turn;
     const program = this.modelChoices.programOf(session);
     const key = programKey(program.driverId, program.acpAgentId);

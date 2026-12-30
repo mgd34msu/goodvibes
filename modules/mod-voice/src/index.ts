@@ -225,7 +225,14 @@ const OPENAI = 'OpenAI';
 const textOf = (answer: { readonly text?: unknown }): unknown => answer.text;
 
 const thereAreNoChats = (): never => { throw new Error('There are no chats here to call'); };
-const NO_CHATS: ChatsOfCalls = { send: async () => thereAreNoChats(), follow: thereAreNoChats, ownVoiceOf: () => undefined };
+const NO_CHATS: ChatsOfCalls = {
+  send: async () => thereAreNoChats(),
+  isNewest: () => false,
+  beginAhead: () => {},
+  dropAhead: () => {},
+  follow: thereAreNoChats,
+  ownVoiceOf: () => undefined,
+};
 
 /**
  * Speaks a text in as many requests as the service needs for it. The sounds are MP3, of which one may follow the other,
@@ -357,6 +364,7 @@ export class VoiceService {
       },
       readAloud: ({ voice, ...sentence }) => this.speak({ ...sentence, chosen: voice }),
       voiceOf: (sessionId) => this.voiceOfChat(sessionId),
+      isAhead: () => this.setting(VOICE_SETTINGS.early) === true,
       languageOf: (text, ofPerson) => spokenLanguage(text, text, this.languagesOfPerson(ofPerson)).tag,
       keep: (pcm, language) => {
         const id = `call_${randomUUID()}`;

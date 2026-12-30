@@ -51,6 +51,8 @@ export interface Listener {
   readonly isItself: (text: string) => boolean;
   /** This is what was said up to now. Gives how long it has to be quiet for the thought to be over. */
   readonly isUnderstood: (utterance: number, text: string) => number;
+  /** That was only a pause. */
+  readonly goesOn: () => void;
   readonly isOver: (utterance: number, text: string) => void;
   /** Nobody spoke, or only GoodVibes itself. */
   readonly isNothing: (utterance: number, isItself: boolean) => void;
@@ -143,6 +145,7 @@ export class Hearing implements Ear {
   private goesOn(one: Utterance): void {
     const { trial } = one;
     if (!trial) return;
+    this.listener.goesOn();
     one.trial = undefined;
     clearTimeout(trial.timer);
     if (trial.upTo - one.from >= bytesOf(WHOLE_PART_MS)) {

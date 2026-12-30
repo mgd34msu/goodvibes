@@ -61,19 +61,20 @@ function Keeper({ store, client, isConnected, onNavigate, onOpenSession, onOpenS
     return () => { isLeft = true; };
   }, [client, isConnected, wanted, picture?.id]);
 
-  const change = useStableCallback((settings: Partial<AssistantSettings>): void => {
-    if (!state) return;
+  const change = useStableCallback(async (settings: Partial<AssistantSettings>): Promise<boolean> => {
+    if (!state) return false;
     saved.current ??= state;
     changed.current += 1;
     const turn = changed.current;
     setState((now) => now && withSettings(now, settings));
-    void run((c) => changeAssistant(callOf(c), settings), (answer) => {
+    const isSaved = await run((c) => changeAssistant(callOf(c), settings), (answer) => {
       if (saved.current) saved.current = answer;
-    }).then(() => {
-      if (turn !== changed.current) return;
+    });
+    if (turn === changed.current) {
       setState(saved.current);
       saved.current = undefined;
-    });
+    }
+    return isSaved;
   });
   const put = useStableCallback((next: AssistantState): void => {
     changed.current += 1;

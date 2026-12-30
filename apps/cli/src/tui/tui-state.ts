@@ -2,6 +2,7 @@ import { lstatSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   agentsStartedBy,
+  approvalsIn,
   askedElsewhereLine,
   backgroundWorkLine,
   elsewhereLine,
@@ -1269,9 +1270,7 @@ export function isTurnRunning(s: TuiSessionState): boolean {
 
 /** The card on screen, when an external program asks a question with it. */
 export function openQuestionCard(s: TuiSessionState): ApprovalRecord | undefined {
-  const shown = s.client.getState().approvals.find(
-    (a) => a.sessionId === s.activeSessionId && !s.resolvingApprovalIds.has(a.id),
-  );
+  const shown = approvalsIn(s.client.getState().approvals, s.activeSessionId).find((a) => !s.resolvingApprovalIds.has(a.id));
   return shown?.questions?.length ? shown : undefined;
 }
 

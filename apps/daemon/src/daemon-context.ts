@@ -79,6 +79,7 @@ import type {
 } from '@goodvibes/tools-core';
 import type { AnswersAhead } from './answers-ahead.ts';
 import type { AnswersInCalls } from './answers-in-calls.ts';
+import type { AssistantCards } from './assistant-cards.ts';
 import type { AssistantHandoff } from './assistant-handoff.ts';
 import type { AssistantPlace } from './assistant-place.ts';
 import type { AssistantWork } from './assistant-work.ts';
@@ -110,6 +111,7 @@ import type { LentDevices } from './lent-devices.ts';
 import type { ModelChoices } from './model-choices.ts';
 import type { ContextEdits } from './model-conversation.ts';
 import type { NextMessages } from './next-message.ts';
+import type { UseOwnTool } from './own-tools.ts';
 import type { OwnTurns } from './own-turns.ts';
 import type { OutsidePrograms } from './outside-programs.ts';
 import type { ProgramActivities } from './program-activity.ts';
@@ -795,11 +797,15 @@ export interface DaemonContext {
     extraOverrides?: NarrowSessionCeilingOverrides,
   ) => void;
   spawnDelegatedSession: (req: SpawnDelegatedSessionRequest) => Promise<SpawnDelegatedSessionResult>;
+  /** Runs one of GoodVibes' own tools for an outside program, judged as it is for GoodVibes' own agent. */
+  useOwnTool: UseOwnTool;
   // Distributed cluster, handoff v2, share/rooms, and OIDC services
   clusterBridges?: DaemonClusterBridges | undefined;
   handoffV2?: DaemonHandoffV2Service | undefined;
   /** Which of the user's machines the assistant works on, and what the others have. Without a group it is always this one. */
   assistantMachines: AssistantMachines;
+  /** What its looks and agents ask the user on this machine and on the others. */
+  assistantCards: AssistantCards;
   /** Called with what the assistant tells of itself when its module comes on, and with nothing when it goes off. */
   onAssistantPart: (part: AssistantPart | undefined) => void;
   /** Whatever the machines of the group share is told here when there is a way to them, and with null when there is none any more. */

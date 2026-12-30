@@ -19,6 +19,8 @@ export interface KeepsServers {
   readonly key: (id: string) => Promise<string | undefined>;
   /** Null removes it. */
   readonly setKey: (id: string, key: string | null) => Promise<void>;
+  /** No part of speech is done by it any more. */
+  readonly unchoose: (id: string) => void;
 }
 
 /** For a service that stores nothing. */
@@ -28,6 +30,7 @@ export const KEEPS_NO_SERVERS: KeepsServers = {
   hasKey: () => false,
   key: async () => undefined,
   setKey: async () => {},
+  unchoose: () => {},
 };
 
 /** One that can be asked for something. */
@@ -38,7 +41,7 @@ export interface OpenServer {
 }
 
 const reasonOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
-const isGone = (): Error => new Error('This speech server is no longer in the settings');
+const isGone = (): Error => new Error('It isn\'t set up on this computer');
 
 export class OwnServers {
   /** Why a server can't be used, until it answers again. */
@@ -49,9 +52,10 @@ export class OwnServers {
   constructor(
     private readonly kept: KeepsServers,
     private readonly open: (server: SpeechServer, key: string | undefined, signal: AbortSignal | undefined) => Promise<ServerAt>,
-    /** Something about them is new. */
-    private readonly onChange: () => void,
   ) {}
+
+  /** Something about them is new. */
+  onChange: () => void = () => {};
 
   all(): readonly SpeechServer[] {
     const stored = this.kept.read();
@@ -62,14 +66,21 @@ export class OwnServers {
     return this.all().find((one) => one.id === id);
   }
 
+  hasKey(id: string): boolean {
+    return this.kept.hasKey(id);
+  }
+
   nameOf(id: string): string {
-    return this.find(id)?.name ?? 'A speech server that is no longer in the settings';
+    return this.find(id)?.name ?? 'your speech server';
   }
 
   /** With `isWhole` each has been asked before, however long that takes. */
   async known(isWhole: boolean): Promise<readonly KnownSpeechServer[]> {
-    const looks = this.all().map(({ id }) => this.look(id));
-    if (isWhole) await Promise.all(looks);
+    if (isWhole) await Promise.all(this.all().map(({ id }) => this.look(id)));
+    return this.listed();
+  }
+
+  listed(): readonly KnownSpeechServer[] {
     return this.all().map((one) => ({ ...one, hasKey: this.kept.hasKey(one.id), problem: this.problems.get(one.id) }));
   }
 
@@ -87,7 +98,7 @@ export class OwnServers {
     const isSame = before?.address === address;
     const server: SpeechServer = {
       id,
-      name: name?.trim() || before?.name || new URL(address).hostname,
+      name: (name ?? before?.name)?.trim() || new URL(address).hostname,
       address,
       ...(isSame && before.can ? { can: before.can } : {}),
     };
@@ -100,8 +111,10 @@ export class OwnServers {
     return id;
   }
 
-  async remove(id: string): Promise<boolean> {
+  /** What was chosen on another machine comes from there. */
+  async remove(id: string, isElsewhere = false): Promise<boolean> {
     if (!this.find(id)) return false;
+    if (!isElsewhere) this.kept.unchoose(id);
     this.store(this.all().filter((one) => one.id !== id));
     await this.kept.setKey(id, null);
     this.problems.delete(id);

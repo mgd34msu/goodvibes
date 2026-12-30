@@ -156,6 +156,9 @@ export interface CommitEntry {
   readonly at?: number | undefined;
 }
 
+/** What the assistant and its agents ask the user on other machines. */
+export type AskedElsewhere = Omit<Extract<SessionEvent, { type: 'approvals.elsewhere' }>, 'type'>;
+
 type StartedTurn = Omit<Extract<SessionEvent, { type: 'turn.started' }>, 'type' | 'branchId' | 'goesOnFrom'>;
 
 export interface OutboxEffectInput {
@@ -335,6 +338,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   readonly computerName: () => string | undefined;
   /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
   private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
+  /** What is asked on the user's other machines and can be answered here. Each of them keeps its own. */
+  private askedElsewhere: AskedElsewhere = { approvals: [], secretPrompts: [] };
   private eventsSincePrune = 0;
   /** Ends when the archive that is being written is on the disk and its events are deleted. */
   private archiving: Promise<void> | undefined;
@@ -1878,6 +1883,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'secret_prompt.resolved':
         this.openSecretPrompts.delete(event.promptId);
         break;
+      case 'approvals.elsewhere':
+        this.askedElsewhere = event;
+        break;
       case 'fleet.upserted': {
         const f = event.node;
         this.db.query(`
@@ -2919,6 +2927,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return [...this.openSecretPrompts.values()];
   }
 
+  /** What waits for the user on their other machines, as it is shown here. It is in none of the lists of what is asked on this one. */
+  listAskedElsewhere(): AskedElsewhere {
+    return this.askedElsewhere;
+  }
+
   listApprovals(pendingOnly = true): ApprovalRecord[] {
     const sql = pendingOnly
       ? 'SELECT * FROM approvals WHERE status = \'pending\' ORDER BY created_at, rowid'
@@ -3100,8 +3113,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       drivers: this.driverStatuses,
       projects: this.allProjects(),
       sessions: this.listSessions(),
-      approvals: this.listApprovals(true),
-      secretPrompts: [...this.openSecretPrompts.values()],
+      approvals: [...this.listApprovals(true), ...this.askedElsewhere.approvals],
+      secretPrompts: [...this.openSecretPrompts.values(), ...this.askedElsewhere.secretPrompts],
       failedModules: this.failedModules,
       copiedHome: this.copiedHome,
       endsAfter: this.endsAfter,
@@ -3282,7 +3295,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         computerName: this.computerName(),
         drivers: this.driverStatuses,
         previews: this.previewTargets,
-        secretPrompts: [...this.openSecretPrompts.values()],
+        approvals: [...data.approvals, ...this.askedElsewhere.approvals],
+        secretPrompts: [...this.openSecretPrompts.values(), ...this.askedElsewhere.secretPrompts],
         failedModules: this.failedModules,
         copiedHome: this.copiedHome,
         endsAfter: this.endsAfter,

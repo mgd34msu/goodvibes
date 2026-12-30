@@ -1,5 +1,5 @@
 import {
-  approvalChoices, approvedText, limitedLine, listedChats, modeOfChat, scopeText, unofferedApprovalText, type ClientRuntimeState, type GoodVibesClient,
+  approvalChoices, approvalsIn, approvedText, limitedLine, listedChats, modeOfChat, scopeText, unofferedApprovalText, type ClientRuntimeState, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
@@ -373,7 +373,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     if (!trimmed) return;
     const curSid = hooks.getSessionId();
 
-    const pendingApproval = activeClient.getState().approvals.find((a) => a.sessionId === curSid);
+    const [pendingApproval] = approvalsIn(activeClient.getState().approvals, curSid);
     // A capital A is an answer only where the card offers always; otherwise it is text.
     if (pendingApproval && (trimmed === 'y' || trimmed === 'a' || trimmed === 'w' || trimmed === 'n'
       || (trimmed === 'A' && approvalChoices(pendingApproval).includes('always')))) {

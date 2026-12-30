@@ -46,8 +46,8 @@ export interface AssistantModuleOptions {
   readonly origin: string;
   /** `changed` tells the open screens. */
   readonly host: (changed: () => void) => AssistantModuleHost;
-  /** The assistant when the module comes on, and null when it goes off. */
-  readonly onReady: (assistant: Assistant | null) => void;
+  /** The assistant and the list of its files when the module comes on, and null when it goes off. */
+  readonly onReady: (made: { readonly assistant: Assistant; readonly files: AssistantStore } | null) => void;
   /** Resolves when the start of the service is over. */
   readonly whenStarted: () => Promise<void>;
 }
@@ -327,11 +327,10 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
       registerCalls(ctx);
       registerTools(ctx);
       if (!options) return;
-      const store = new AssistantStore(db, options.origin);
       around = options.host(() => ctx.listChanged?.('assistant'));
-      const mine = new Assistant(store, around);
+      const mine = new Assistant(new AssistantStore(db, options.origin), around);
       assistant = mine;
-      options.onReady(mine);
+      options.onReady({ assistant: mine, files: new AssistantStore(db, options.origin, 'files') });
       void options.whenStarted().then(() => mine.begin(), () => {});
     },
     dispose() {

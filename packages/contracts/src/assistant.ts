@@ -12,7 +12,7 @@ import {
   ASSISTANT_SHAPES,
   MAX_ASSISTANT_NAME,
 } from './assistant-calls.ts';
-import { AnsweringModelsSchema } from './speech-servers.ts';
+import { AnsweringModelsSchema } from './voice-settings.ts';
 
 export * from './assistant-calls.ts';
 
@@ -288,6 +288,10 @@ export interface AssistantCopy {
 /** What the assistant tells the part that knows the machines, for as long as its module is on. */
 export interface AssistantPart {
   readonly copy: AssistantCopy;
+  /** The files in its folder and those of its chat, which go beside the rest, so that a large one holds up no message. */
+  readonly files: AssistantCopy;
+  /** Settles once `files` has all that has changed on this disk. */
+  filesLookedThrough(): Promise<void>;
   /** Its chat, once the user has set it up on any machine. It has the same id on all of them, so that two of them become one. */
   chat(): string | undefined;
   /** The machine it works on whenever that one is on. */
@@ -320,6 +324,11 @@ export interface AssistantMachines {
    * at, the sent mails and the orders say it.
    */
   cutOffFrom(): { readonly nodeId: string; readonly name: string; readonly lastOnAt?: number | undefined } | undefined;
+  /**
+   * A machine that can't be reached and may be at what the assistant has begun here at `since` too: the one this has taken
+   * it over from, or one that knew of it before the two lost sight of each other.
+   */
+  mayBeAtItToo(since: number): { readonly nodeId: string; readonly name: string } | undefined;
   /** Has the machine it works on do a call that was made here. Does it here when the assistant has come here meanwhile. */
   passOn(method: string, params: unknown, signal: AbortSignal | undefined): Promise<unknown>;
   projects(): Promise<readonly KnownProject[]>;

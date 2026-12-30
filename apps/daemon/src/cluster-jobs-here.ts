@@ -454,7 +454,7 @@ export class JobsHere {
     });
     tellWarnings(session.id);
     if (isSchedule) daemon.markTriggerOrigin(session.id);
-    if (params['isForAssistant'] === true) daemon.live.assistantHandoff?.noteAgentFromElsewhere(session.id);
+    if (params['isForAssistant'] === true) daemon.live.assistantHandoff?.noteAgentFromElsewhere(session.id, job.frame.sessionId);
     const depth = params['depth'];
     if (typeof depth === 'number') {
       // How deep it is counts for the agents it starts. It takes a place among those of the machine that sent it.

@@ -6,6 +6,7 @@ import {
   ApprovalAnswerSchema,
   ApprovalScopeSchema,
   asOneMessage,
+  ASSISTANT_CHAT_ID,
   AttachmentRecordSchema,
   AutonomyLevelSchema,
   autonomyLevelToPermissionMode,
@@ -1051,7 +1052,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (file === undefined || (file.dataBase64 === undefined && file.storedAs === undefined)) throw new Error(`This message has no such file: ${p.fileId}`);
       // As it is, for everybody: a file with something cut out of its bytes is broken.
       const { dataBase64 } = p.offset ? file : await withContent(dataDir, p.sessionId, file);
-      return dataBase64 === undefined ? readPiece(dataDir, p.sessionId, file, p.offset ?? 0) : { dataBase64 };
+      if (dataBase64 !== undefined) return { dataBase64 };
+      if (p.sessionId === ASSISTANT_CHAT_ID) daemon.live.assistantPlace?.files.assertHere(file);
+      return readPiece(dataDir, p.sessionId, file, p.offset ?? 0);
     },
   });
 

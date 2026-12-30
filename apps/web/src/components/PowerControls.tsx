@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { Moon, Plus } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { useSwitchings } from '../lib/client-store.ts';
+import { useSwitchings } from '../lib/changes.ts';
 import { isRead, isUpToDate, useReadings } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';

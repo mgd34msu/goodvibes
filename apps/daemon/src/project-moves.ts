@@ -30,6 +30,8 @@ export class ProjectMoves {
     const before = sink.getSession(sessionId);
     const project = sink.listProjects().find(({ id }) => id === projectId);
     if (!before) return undefined;
+    // It has a folder of its own, which is the same on all of the user's machines.
+    if (before.assistant) throw new Error('Your assistant works in a folder of its own. Tell it the name of the project, and it hands the work off there.');
     if (!project) throw new Error('This project is not there any more.');
     if (before.projectId === projectId) {
       this.wait(sessionId, undefined);

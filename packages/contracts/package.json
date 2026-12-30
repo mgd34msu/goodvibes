@@ -224,6 +224,10 @@
       "types": "./src/version.ts",
       "default": "./src/version.ts"
     },
+    "./voice-settings": {
+      "types": "./src/voice-settings.ts",
+      "default": "./src/voice-settings.ts"
+    },
     "./wav": {
       "types": "./src/wav.ts",
       "default": "./src/wav.ts"

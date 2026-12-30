@@ -173,6 +173,7 @@ export function sharedPayments(db: Database, on: {
           );
           if (purchase) on.windows().keepSentOrder(purchase);
         })();
+        if (purchase) on.windows().endSame(purchase, order.createdAt);
         return 'put';
       },
       remove: (id) => {

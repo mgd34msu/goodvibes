@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { AssistantAboutSchema, HappenedSchema } from './assistant.ts';
 import { AUTONOMY_LEVELS, PERMISSION_MODES } from './autonomy.ts';
 import { COPIED_PARTS, type CopiedHome } from './copied-home.ts';
-import { SessionWorkspaceRootSchema } from './execution-schemas.ts';
+import { AskingMachineSchema, SessionWorkspaceRootSchema } from './execution-schemas.ts';
 import type { FailedModule } from './failed-modules.ts';
 import { OWN_TURN_KINDS, OWN_TURN_RESULTS } from './own-turn.ts';
 import {
@@ -430,6 +430,8 @@ export const ApprovalRecordSchema = z.object({
   decisionReason: z.string().optional(),
   createdAt: z.number().int(),
   resolvedAt: z.number().int().optional(),
+  /** Set when it is asked on another machine, which gets the answer. Its chat isn't on this one. */
+  elsewhere: AskingMachineSchema.optional(),
 });
 export type ApprovalRecord = z.infer<typeof ApprovalRecordSchema>;
 

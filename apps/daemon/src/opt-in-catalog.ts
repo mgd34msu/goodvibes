@@ -12,6 +12,7 @@ import {
   PermissionModeSchema,
   SCHEDULES_AND_WATCHERS,
   SignInNeededError,
+  settingsOfService,
   SPEECH_SERVERS_SETTING,
   speechServerKey,
   whyNotRead,
@@ -492,6 +493,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly powerManagerOptions?: PowerManagerOptions | undefined;
   readonly readSetting?: ((key: string) => unknown) | undefined;
   readonly writeSetting?: ((key: string, value: unknown) => void) | undefined;
+  /** Takes back what was chosen, on all machines of the group. */
+  readonly unsetSetting?: ((key: string) => void) | undefined;
   readonly subscribeSetting?: ((key: string, cb: (newValue: unknown) => void) => () => void) | undefined;
   readonly onCiFailure?: ((target: CiWatchTarget, checks?: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
   readonly ciRepairSessions?: CiRepairSessions | undefined;
@@ -1274,20 +1277,21 @@ export function createDefaultOptInCatalog(deps: {
           outsideKey,
           deps.chatsOfCalls,
           {
-            kept: {
-              read: () => deps.readSetting?.(SPEECH_SERVERS_SETTING),
-              write: (servers) => deps.writeSetting?.(SPEECH_SERVERS_SETTING, servers),
-              hasKey: (id) => hasVaultKey(speechServerKey(id)),
-              key: (id) => vaultSecretResolverAsync(speechServerKey(id)),
-              setKey: async (id, key) => {
-                await resolvedSecretPort?.setAll({ [speechServerKey(id)]: key });
-              },
+            read: () => deps.readSetting?.(SPEECH_SERVERS_SETTING),
+            write: (servers) => deps.writeSetting?.(SPEECH_SERVERS_SETTING, servers),
+            hasKey: (id) => hasVaultKey(speechServerKey(id)),
+            key: (id) => vaultSecretResolverAsync(speechServerKey(id)),
+            setKey: async (id, key) => {
+              await resolvedSecretPort?.setAll({ [speechServerKey(id)]: key });
+            },
+            unchoose: (id) => {
+              for (const key of settingsOfService(id, (name) => deps.readSetting?.(name))) deps.unsetSetting?.(key);
             },
           },
         );
         deps.onVoiceReady?.(service);
         return service;
-      });
+      }, deps.shareList);
     }),
     entry('mod-payments', async () => {
       const { createPaymentsModule } = await import('@goodvibes/mod-payments');

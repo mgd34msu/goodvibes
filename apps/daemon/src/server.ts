@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   acpSelection,
   firstChars,
+  isSpeechSetting,
   isSwitchOn,
   keyHoldReason,
   LOOK_FOR_UPDATES,
@@ -113,6 +114,7 @@ import {
 } from './auth-principals.ts';
 import { AnswersAhead } from './answers-ahead.ts';
 import { AnswersInCalls } from './answers-in-calls.ts';
+import { AssistantCards } from './assistant-cards.ts';
 import { ARRIVED_CALL, chosenChannels } from './assistant-channels.ts';
 import { isForAssistant, placeOfAssistantCall } from './assistant-chat-calls.ts';
 import { isOnlyShown } from './assistant-chat-copy.ts';
@@ -799,7 +801,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         unregisterRoute: (method, path) => { registeredModuleHttpRoutes.delete(`${method} ${path}`); },
       },
       untilKept: (run) => secrets.following(run),
-      placeOf: (method, params, call, key) => daemonCtxRef && placeOfAssistantCall(sink, daemonCtxRef.assistantMachines, method, params, call, key),
+      placeOf: (method, params, call, key) => {
+        if (!daemonCtxRef) return undefined;
+        const answer = daemonCtxRef.assistantCards.answer(method, params, call.signal);
+        return answer ? { answer } : placeOfAssistantCall(sink, daemonCtxRef.assistantMachines, method, params, call, key);
+      },
       onListChanged: (list) => {
         if (live.daemonStopped) return;
         if (list === 'watchers') copiedHome.changed();
@@ -1287,7 +1293,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       }
       if (key === 'modules.enabled') bootRollback.noteRunningModules();
       if (isOfPinnedModels(key)) pinnedModelsNotice.changed();
-      const list = LISTS_OF_SETTINGS.get(key);
+      const list = isSpeechSetting(key) ? 'speech' : LISTS_OF_SETTINGS.get(key);
       if (list) registry.listChanged(list);
       const subs = settingSubscribers.get(key);
       if (!subs) return;
@@ -1768,7 +1774,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     const started = Promise.withResolvers<void>();
     const ownNodeId = (): string => live.clusterService?.group.nodeId ?? sink.serviceId ?? 'here';
-    const knownProjects = new KnownProjects({ sink, policy }, ownNodeId, computer);
+    const knownProjects = new KnownProjects({ sink, policy }, ownNodeId, computer, () => registry.listChanged('machines'));
     const projectStands = new ProjectStands({ sink, policy }, ownNodeId);
     const assistantMachines = new GroupAssistant({
       nodeId: ownNodeId,
@@ -1778,6 +1784,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isEnding: () => live.daemonStopped || sink.isClosed(),
       projects: async () => knownProjects.list(),
     });
+    const assistantCards = new AssistantCards({ sink, live }, (method, params) => registry.invoke(method, params));
     const waysToMachines = new WaysToMachines({
       sink, live, host, managedPolicy, tailscaleOrigins, getBoundPort, relayUrl: readConfiguredRelayUrl, onSetting: subscribeSetting,
     });
@@ -1839,9 +1846,14 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       sharedChats,
       ownTurns,
       assistantMachines,
-      onAssistantPart: (part) => assistantMachines.setPart(part),
+      assistantCards,
+      onAssistantPart: (part) => {
+        assistantMachines.setPart(part);
+        assistantCards.note();
+      },
       connectMachines: (svc) => {
         assistantMachines.connect(svc);
+        assistantCards.connect(svc);
         knownProjects.connect(svc);
         projectStands.connect(svc);
         sharedLists.connect(svc);
@@ -1972,6 +1984,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       collectDriverMcpSpecs: () => [],
       narrowSessionCeiling: () => {},
       spawnDelegatedSession: async () => { throw new Error('Turn pipeline not initialized'); },
+      useOwnTool: async () => { throw new Error('Turn pipeline not initialized'); },
     };
     daemonCtxRef = daemonCtx;
     attachDistributedAndExecutionServices(daemonCtx, cleanupRefs);
@@ -1997,6 +2010,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     clearCoreToolSessionRef = turnPipeline.clearCoreToolSession;
     daemonCtx.narrowSessionCeiling = turnPipeline.narrowSessionCeiling;
     daemonCtx.spawnDelegatedSession = turnPipeline.spawnDelegatedSession;
+    daemonCtx.useOwnTool = turnPipeline.useOwnTool;
 
     turnPipeline.wireLifecycleHooks();
     turnPipeline.registerCoreTools();
@@ -2333,6 +2347,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       idleDriverSessions,
       channelReplies,
       handOverChats: () => daemonCtxRef?.clusterBridges?.messages.handOver(),
+      handOverAssistantFiles: () => assistantMachines.handOverFiles(),
       handOverAssistant: () => assistantMachines.handOver(),
       nativeDriver,
       claudeDriver,

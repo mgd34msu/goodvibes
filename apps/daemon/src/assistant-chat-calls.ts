@@ -22,13 +22,18 @@ const textIn = (params: object, name: string): string | undefined => {
   return typeof value === 'string' ? value : undefined;
 };
 
+/** The card or the request for a password that a call answers. */
+export function answeredCard(method: string, params: unknown): string | undefined {
+  if (!ANSWERS.has(method) || params === null || typeof params !== 'object') return undefined;
+  return textIn(params, 'approvalId') ?? textIn(params, 'promptId') ?? textIn(params, 'id');
+}
+
 /** Whether a call changes the chat of the assistant, or answers something it has asked in it. */
 export function isForAssistant(sink: Asked, method: string, params: unknown): boolean {
   if (params === null || typeof params !== 'object') return false;
   // A copy of the chat is a chat of its own, on the machine where the user makes it.
   if (CHANGES_CHAT.has(method)) return textIn(params, 'sessionId') === ASSISTANT_CHAT_ID && !('inCopy' in params && params.inCopy === true);
-  if (!ANSWERS.has(method)) return false;
-  const id = textIn(params, 'approvalId') ?? textIn(params, 'promptId') ?? textIn(params, 'id');
+  const id = answeredCard(method, params);
   return id !== undefined
     && (sink.getApproval(id)?.sessionId === ASSISTANT_CHAT_ID || sink.listSecretPrompts().some((prompt) => prompt.id === id && prompt.sessionId === ASSISTANT_CHAT_ID));
 }

@@ -142,6 +142,18 @@ export class GroupCopies {
     }
   }
 
+  /** Whether all that this linked machine has of the source was taken here since it was linked. */
+  isHeard(name: string, nodeId: string): boolean {
+    return this.takenAll.has(`${name}\0${nodeId}`);
+  }
+
+  /** Settles when that is so, or its link is lost. */
+  async untilHeard(name: string, nodeId: string): Promise<void> {
+    while (this.link?.linked().includes(nodeId) && !this.isHeard(name, nodeId)) {
+      await new Promise<void>((resolve) => { this.waiting.add(resolve); });
+    }
+  }
+
   receive(senderId: string, raw: unknown): void {
     const read = CopyFrameSchema.safeParse(raw);
     if (!read.success) return;

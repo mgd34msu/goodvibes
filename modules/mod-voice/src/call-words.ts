@@ -82,7 +82,7 @@ export function endingOf(text: string, language: string): 'question' | 'sentence
   return /[.!۔।॥။።。．！｡]$/.test(said) ? 'sentence' : 'untold';
 }
 
-export const CALL_NOTE ='[On a Call]\n'
+export const CALL_NOTE = '[On a Call]\n'
   + 'The user is talking with you. What they say is written down for you, so a name or a rare word can be wrong, and your answer is read aloud to them while you write it. '
   + 'Answer the way one speaks: in the language they speak, briefly, in plain whole sentences, with what matters most first. Write no tables, lists, headings, links or code, '
   + 'unless they ask for something that has to be read. A block of code is not read aloud, so say in a sentence that it is in the chat. '

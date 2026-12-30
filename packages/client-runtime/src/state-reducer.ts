@@ -295,20 +295,13 @@ function removeResyncSessionId(
   };
 }
 
-function sanitizeSecretPromptRecord(prompt: OneUseSecretPromptRecord): OneUseSecretPromptRecord {
-  return {
-    id: prompt.id,
-    sessionId: prompt.sessionId,
-    ...(prompt.userSessionId !== undefined ? { userSessionId: prompt.userSessionId } : {}),
-    ...(prompt.turnId !== undefined ? { turnId: prompt.turnId } : {}),
-    label: prompt.label,
-    ...(prompt.description !== undefined ? { description: prompt.description } : {}),
-    status: prompt.status,
-    expiresAt: prompt.expiresAt,
-    createdAt: prompt.createdAt,
-    ...(prompt.resolvedAt !== undefined ? { resolvedAt: prompt.resolvedAt } : {}),
-  };
-}
+const PROMPT_FIELDS: ReadonlySet<string> = new Set<keyof OneUseSecretPromptRecord>([
+  'id', 'sessionId', 'userSessionId', 'turnId', 'label', 'description', 'status', 'expiresAt', 'createdAt', 'resolvedAt', 'elsewhere',
+]);
+
+/** Without anything else that came along, such as what was entered. */
+const sanitizeSecretPromptRecord = (prompt: OneUseSecretPromptRecord): OneUseSecretPromptRecord =>
+  Object.fromEntries(Object.entries(prompt).filter(([field]) => PROMPT_FIELDS.has(field))) as OneUseSecretPromptRecord;
 
 export function createInitialClientState(): ClientRuntimeState {
   return {
@@ -1694,6 +1687,12 @@ export function applySessionEvent(
             : { ...s, status: s.activeTurnId ? 'running' : 'idle', updatedAt: effectiveTs })),
       };
     }
+    case 'approvals.elsewhere':
+      return {
+        ...state,
+        approvals: [...state.approvals.filter(({ elsewhere }) => !elsewhere), ...ev.approvals],
+        pendingSecretPrompts: [...state.pendingSecretPrompts.filter(({ elsewhere }) => !elsewhere), ...ev.secretPrompts.map(sanitizeSecretPromptRecord)],
+      };
     case 'checkpoint.created': {
       const prev = getOwn(state.checkpointsBySession, ev.checkpoint.sessionId) ?? [];
       return {

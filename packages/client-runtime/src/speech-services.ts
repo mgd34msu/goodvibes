@@ -1,4 +1,6 @@
-/** The services that write down speech or read text aloud: what each needs, and which one reads. The same in the web app and the terminal. */
+/** The services that write down speech or read text aloud, and what each needs. The same in the web app and the terminal. */
+import type { SpeechServerStands } from '@goodvibes/contracts/speech-servers';
+import { isSpeechServerId } from '@goodvibes/contracts/voice-settings';
 import type { ProgramRpcCall } from './program-models.ts';
 import { filledIn, type AccessField } from './sign-in-fields.ts';
 import { storeKeys } from './stored-keys.ts';
@@ -10,15 +12,29 @@ export interface SpeechService {
   readonly supportsStt: boolean;
   readonly supportsTts: boolean;
   readonly available: boolean;
+  /** Of a server of the user's own. */
+  readonly name?: string | undefined;
+  /** It says when somebody begins and stops to speak. */
+  readonly hearsLive?: boolean | undefined;
+  /** To choose from. Empty when it takes one and doesn't say which it has, and missing when there is nothing to choose. */
+  readonly writingModels?: readonly string[] | undefined;
+  readonly speakingModels?: readonly string[] | undefined;
+  readonly server?: SpeechServerStands | undefined;
 }
 
 export const SPEECH_WORDS = {
   title: 'Speech Services',
-  about: 'They write down what you say into the microphone and read answers aloud. Without the name of a voice, a service takes one for the language of the text.',
+  about: 'They write down what you say into the microphone and read answers aloud.',
   isOff: 'Voice is switched off.',
-  reader: 'Service that reads aloud',
   anyReader: 'First one that is ready',
-  voice: 'Name of the voice',
+  own: 'Your own speech server',
+  aboutOwn: 'One you run yourself, on this computer or at home. GoodVibes asks it what it can do.',
+  ownAddress: 'Address',
+  ownAddressExample: '192.168.1.20:8000',
+  ownName: 'Name',
+  aboutOwnName: 'Without one, it goes by its address.',
+  aboutOwnKey: 'Only when the server wants one.',
+  asking: 'is being asked what it can do…',
 } as const;
 
 const ON_THIS_COMPUTER = 'Of the program you run yourself.';
@@ -40,12 +56,15 @@ const SERVICES: Readonly<Record<string, { readonly name: string; readonly needs:
   'local-piper': { name: 'Piper (local)', needs: [{ key: 'GOODVIBES_PIPER_URL', label: 'Address', help: ON_THIS_COMPUTER }] },
 };
 
-export const speechServiceName = (id: string): string => SERVICES[id]?.name ?? id;
+/** Only those who know the services can name one of the user's own. */
+export const speechServiceName = (id: string, services: readonly SpeechService[] = []): string => (
+  SERVICES[id]?.name ?? services.find((one) => one.id === id)?.name ?? (isSpeechServerId(id) ? 'your own speech server' : id)
+);
 
 export const speechServiceNeeds = (id: string): readonly AccessField[] => SERVICES[id]?.needs ?? [];
 
-export const speechServiceDoes = ({ supportsStt, supportsTts }: SpeechService): string =>
-  [supportsStt ? 'writes down speech' : '', supportsTts ? 'reads aloud' : ''].filter(Boolean).join(', ');
+export const speechServiceDoes = ({ supportsStt, hearsLive, supportsTts }: SpeechService): string =>
+  [supportsStt ? 'writes down speech' : '', hearsLive ? 'hears live' : '', supportsTts ? 'reads aloud' : ''].filter(Boolean).join(', ');
 
 export const speechServiceStands = ({ available }: SpeechService): string => (available ? 'ready' : 'not set up');
 
@@ -59,22 +78,23 @@ export async function saveSpeechService(call: ProgramRpcCall, id: string, typed:
   return [`Saved for ${speechServiceName(id)}.`, note].filter(Boolean).join(' ');
 }
 
-/** Which service reads aloud, and with which voice. Both are empty as long as nobody has chosen. */
-export interface ReadingVoice {
-  readonly service: string;
-  readonly voice: string;
+/** What a server of the user's own can do, after its name. Empty when it can't be used, as its problem says why. */
+export const ownServerLine = (service: SpeechService): string =>
+  service.available ? speechServiceDoes(service) : service.server?.problem === undefined ? SPEECH_WORDS.asking : '';
+
+/** The servers of the user's own are asked again what they can do. What is new comes as a change of the list `speech`. */
+export const askOwnServers = (call: ProgramRpcCall): Promise<unknown> => call('voice.servers', { look: true });
+
+/** Without a key it keeps the one it has; null removes that. Gives its id. */
+export async function saveOwnServer(call: ProgramRpcCall, server: {
+  readonly id?: string | undefined;
+  readonly address: string;
+  readonly name: string;
+  readonly key?: string | null | undefined;
+}): Promise<string> {
+  const { id, address, name, key } = server;
+  const saved = await call('voice.server.save', { ...(id ? { id } : {}), address, name, ...(key === undefined ? {} : { key }) }) as { readonly id: string };
+  return saved.id;
 }
 
-const SETTINGS = { service: 'voice.ttsProvider', voice: 'voice.ttsVoice' } as const satisfies Record<keyof ReadingVoice, string>;
-
-export async function readReadingVoice(call: ProgramRpcCall): Promise<ReadingVoice> {
-  const stored = async (key: string): Promise<string> => {
-    const { value } = await call('settings.get', { key }) as { readonly value?: unknown };
-    return typeof value === 'string' ? value : '';
-  };
-  const [service, voice] = await Promise.all([stored(SETTINGS.service), stored(SETTINGS.voice)]);
-  return { service, voice };
-}
-
-export const chooseReadingVoice = (call: ProgramRpcCall, which: keyof ReadingVoice, value: string): Promise<unknown> =>
-  call('settings.set', { key: SETTINGS[which], value });
+export const removeOwnServer = (call: ProgramRpcCall, id: string): Promise<unknown> => call('voice.server.remove', { id });

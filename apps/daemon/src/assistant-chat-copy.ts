@@ -6,6 +6,7 @@
 import {
   ASSISTANT_CHAT_ID,
   ASSISTANT_ELSEWHERE,
+  unrefTimer,
   type AssistantChange,
   type AssistantCopy,
   type AssistantMachines,
@@ -24,6 +25,7 @@ import type { DaemonContext } from './daemon-context.ts';
 /** How often it goes to the other machines while a reply grows. A long one goes less often, so that it doesn't fill a slow line. */
 const EVERY_MS = 300;
 const LENGTH_PER_MS = 100;
+const REPEATS_STATE_AFTER_MS = 2_000;
 /** When so many messages come at once, an app that shows the chat reads it again. */
 const MANY_MESSAGES = 50;
 
@@ -82,6 +84,7 @@ export function filesOf(messages: readonly { readonly attachments?: readonly Att
 export class AssistantChatCopy implements AssistantCopy, LiveRows {
   private hearers = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private repeating: ReturnType<typeof setTimeout> | undefined;
   private lookedAt = 0;
   /** Those that the chat shows here, while they are given to another machine. */
   private shown: ReadonlySet<string> | undefined | null = null;
@@ -122,6 +125,7 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
   dispose(): void {
     for (const end of this.endings.splice(0)) end();
     clearTimeout(this.timer);
+    clearTimeout(this.repeating);
     if (this.store.live === this) this.store.live = undefined;
   }
 
@@ -293,9 +297,23 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
     if (files.length > 0) this.onFiles?.(files);
     if (isBetween) this.readAnew();
     if (!isHere) return;
-    // The others are told what it does here, not what another machine believes.
-    if (all.some(({ kind }) => kind === CHAT_STATE)) copiedChat.noteChange(CHAT_STATE, ONE_ROW);
+    if (all.some(({ kind }) => kind === CHAT_STATE)) this.repeatStateSoon();
     this.weaveIn(added.map(({ id }) => keyInCopiedId(id)));
+  }
+
+  /**
+   * The others are told what it does here, not what another machine believes. That one may still be at work itself and say
+   * the same of itself, until its reply has ended.
+   */
+  private repeatStateSoon(): void {
+    this.repeating ??= setTimeout(() => {
+      this.repeating = undefined;
+      const { sink, assistantMachines } = this.daemon;
+      if (sink.isClosed() || !assistantMachines.isHere()) return;
+      sink.copiedChat.noteChange(CHAT_STATE, ONE_ROW);
+      this.look();
+    }, REPEATS_STATE_AFTER_MS);
+    unrefTimer(this.repeating);
   }
 
   /** When both machines had the assistant, its chat goes on with what either has written. */

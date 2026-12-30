@@ -3,7 +3,7 @@
  * down what was said, sends it into the chat and has the answer read aloud while it is still being written.
  */
 
-import type { InsteadOf } from './speech-servers.ts';
+import type { InsteadOf } from './voice-settings.ts';
 
 export const SPOKEN_CALLS = {
   /** `BeginCall` → `BegunCall`. There is one call for a chat: where it was made before, it is over. */

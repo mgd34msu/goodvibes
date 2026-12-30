@@ -7,12 +7,14 @@ import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { readJsonBytes } from '@goodvibes/sandbox';
 import {
+  getToolJsonSchema,
   mcpFiles,
   parseToolInput,
   toolFailureText,
   type McpReadResourceOptions,
   type McpResourceContentItem,
   type ToolFile,
+  type ToolRunOutput,
 } from '@goodvibes/tools-core';
 import { keepToolFile } from './arriving-files.ts';
 import {
@@ -34,6 +36,7 @@ import { GatewayCalls, type GatewayCallContext } from './mcp-gateway-calls.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readRequestPieces, UnreadPieces, type HttpRequestHelpers } from './http/shared.ts';
 import { folderWithoutChat, toolNamed } from './mcp-pages.ts';
+import { ownServerName, ownToolShownAs, ownToolsFor } from './own-tools.ts';
 import { projectFolderOf } from './work-project.ts';
 
 // ---------------------------------------------------------------------------
@@ -97,6 +100,8 @@ interface GatewayTokenRecord {
   readonly tokenDigest: Buffer;
   readonly sessionId: string;
   readonly serverName: string;
+  /** The server is GoodVibes itself. */
+  readonly isOwn: boolean;
   secretEpoch: number;
   readonly createdAt: number;
 }
@@ -121,7 +126,10 @@ function sha256Digest(value: string): Buffer {
   return createHash('sha256').update(value, 'utf8').digest();
 }
 
-const CHAT_IS_OVER = 'The chat this program works for has ended.';
+const recordOf = (value: unknown): Record<string, unknown> =>
+  (value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {});
+
+const CHAT_IS_OVER ='The chat this program works for has ended.';
 
 function jsonRpcError(id: string | number | null, code: number, message: string): Response {
   return Response.json(
@@ -246,7 +254,9 @@ export class McpUpstreamGateway {
     const calls: CallsOfTurn = new CallsOfTurn({
       toolNamed: (shownAs) => {
         const tool = toolNamed(mcpClients, shownAs);
-        return tool && toolOfServer(tool.serverId, tool.name);
+        if (tool) return toolOfServer(tool.serverId, tool.name);
+        const own = ownToolShownAs(this.daemon, sessionId, shownAs);
+        return own && toolOfServer(ownServerName(this.daemon), own);
       },
       keepFile: (name, bytes) => keepToolFile(dataDir, sessionId, name, bytes),
       addToReply: (files) => { engine.addFilesToReply(sessionId, turnId, files); },
@@ -282,8 +292,8 @@ export class McpUpstreamGateway {
     return `http://127.0.0.1:${port}`;
   }
 
-  /** Mint or return the current valid per-(sessionId, serverName) loopback gateway token. */
-  getOrMintToken(sessionId: string, serverName: string): {
+  /** Mint or return the current valid per-(sessionId, serverName) loopback gateway token. `isOwn`: GoodVibes itself is the server. */
+  getOrMintToken(sessionId: string, serverName: string, isOwn = false): {
     readonly token: string;
     readonly url: string;
     readonly sseUrl: string;
@@ -292,7 +302,7 @@ export class McpUpstreamGateway {
   } | null {
     const baseUrl = this.resolveLoopbackBaseUrl();
     if (!baseUrl) return null;
-    if (!VALID_SERVER_NAME_RE.test(serverName) || !this.daemon.mcpClients.has(serverName)) {
+    if (!VALID_SERVER_NAME_RE.test(serverName) || (!isOwn && !this.daemon.mcpClients.has(serverName))) {
       return null;
     }
     const sess = this.daemon.sink.getSession(sessionId);
@@ -303,7 +313,7 @@ export class McpUpstreamGateway {
     const key = this.compositeKey(sessionId, serverName);
     const liveEpoch = this.getEffectiveSecretEpoch(serverName);
     const existing = this.tokensByKey.get(key);
-    if (existing && existing.secretEpoch === liveEpoch) {
+    if (existing && existing.secretEpoch === liveEpoch && existing.isOwn === isOwn) {
       const encoded = encodeURIComponent(serverName);
       return {
         token: existing.token,
@@ -324,6 +334,7 @@ export class McpUpstreamGateway {
       tokenDigest,
       sessionId,
       serverName,
+      isOwn,
       secretEpoch: liveEpoch,
       createdAt: this.daemon.clockNow(),
     };
@@ -440,10 +451,9 @@ export class McpUpstreamGateway {
   buildExternalDriverMcpSpecs(sessionId: string): DriverMcpServerSpec[] {
     const out: DriverMcpServerSpec[] = [];
     const project = projectFolderOf(this.daemon.sink, sessionId);
-    for (const [serverName, entry] of this.daemon.mcpClients.entries()) {
-      if (entry.project !== undefined && entry.project !== project) continue;
-      const minted = this.getOrMintToken(sessionId, serverName);
-      if (!minted) continue;
+    const add = (serverName: string, isOwn: boolean): void => {
+      const minted = this.getOrMintToken(sessionId, serverName, isOwn);
+      if (!minted) return;
       out.push({
         id: serverName,
         url: minted.url,
@@ -451,6 +461,10 @@ export class McpUpstreamGateway {
           Authorization: `Bearer ${minted.token}`,
         },
       });
+    };
+    if (ownToolsFor(this.daemon, sessionId).length > 0) add(ownServerName(this.daemon), true);
+    for (const [serverName, entry] of this.daemon.mcpClients.entries()) {
+      if (entry.project === undefined || entry.project === project) add(serverName, false);
     }
     return out;
   }
@@ -492,6 +506,80 @@ export class McpUpstreamGateway {
     return entry;
   }
 
+  /** Has a call of a program run, shows at that call in the chat how far it is, and keeps the files it brings there. */
+  private async answerCall(
+    { sessionId, serverName }: GatewayTokenRecord,
+    toolName: string,
+    { id, params, input }: { readonly id: string | number | null; readonly params: Record<string, unknown>; readonly input: Record<string, unknown> },
+    { signal, onProgress }: GatewayCallContext,
+    run: (shown: { readonly callId: string | undefined; readonly onProgress: GatewayCallContext['onProgress'] }) => Promise<ToolRunOutput>,
+  ): Promise<Response> {
+    const { engine, sink } = this.daemon;
+    const activeTurnId = sink.getSession(sessionId)?.activeTurnId ?? null;
+    const ownCallId = callIdOfProgram(params['_meta']);
+    const asked = this.callsNow(sessionId, ownCallId)?.ask(toolOfServer(serverName, toolName), input, ownCallId);
+    let callWithProgress: string | undefined;
+    const tellProgress = (said: string, since?: number): void => {
+      onProgress?.(said, since);
+      if (activeTurnId === null) return;
+      callWithProgress ??= asked?.callId ?? callWithTool(sink.runningCalls(sessionId, activeTurnId), toolName);
+      if (callWithProgress !== undefined) engine.emitToolProgress(sessionId, activeTurnId, callWithProgress, said, since);
+    };
+    let brought: readonly ToolFile[] = [];
+    const res = await run({ callId: asked?.callId, onProgress: onProgress || activeTurnId !== null ? tellProgress : undefined }).then((given) => {
+      brought = given.files ?? [];
+      return given;
+    }).finally(() => { asked?.end(brought); });
+    return jsonRpcResult(id, {
+      content: [
+        { type: 'text', text: res.ok ? res.output : toolFailureText(toolName, res) },
+        ...await mcpFiles(res, signal),
+      ],
+      isError: !res.ok,
+    });
+  }
+
+  /** GoodVibes itself is the server, for a program that works as the assistant. */
+  private async answerAsOwnServer(record: GatewayTokenRecord, { id = null, method = '', params: given }: JsonRpcRequest, ctx: GatewayCallContext): Promise<Response> {
+    const { sessionId, serverName } = record;
+    if (method === 'initialize') {
+      return jsonRpcResult(id, {
+        protocolVersion: '2025-03-26',
+        capabilities: { tools: {} },
+        serverInfo: { name: serverName, version: this.daemon.version },
+      });
+    }
+    const listed = RESOURCE_LISTS.get(method);
+    if (listed !== undefined) return jsonRpcResult(id, { [listed]: [] });
+    const own = ownToolsFor(this.daemon, sessionId);
+    if (method === 'tools/list') {
+      return jsonRpcResult(id, {
+        tools: own.map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          inputSchema: getToolJsonSchema(tool),
+          annotations: { readOnlyHint: tool.riskClass === 'read' },
+        })),
+      });
+    }
+    if (method !== 'tools/call') return jsonRpcError(id, METHOD_NOT_FOUND, `Unsupported MCP gateway method "${method}"`);
+    const params = recordOf(given);
+    const { name } = params;
+    const tool = own.find((one) => one.name === name);
+    if (!tool) return jsonRpcError(id, -32602, `There is no tool "${String(name)}" here.`);
+    const { status } = this.daemon.sink.getSession(sessionId) ?? {};
+    if (status === undefined || status === 'closed' || status === 'suspended') {
+      this.deleteRecord(record);
+      return jsonRpcError(id, -32000, CHAT_IS_OVER);
+    }
+    const input = recordOf(params['arguments']);
+    return this.answerCall(record, tool.name, { id, params, input }, ctx, ({ callId, onProgress }) => (
+      this.daemon.useOwnTool({ sessionId, toolName: tool.name, input, callId, signal: ctx.signal, onProgress })
+        // What was refused, or didn't work, is an answer for the model too.
+        .catch((err: unknown) => ({ ok: false, output: '', error: err instanceof Error ? err.message : String(err) }))
+    ));
+  }
+
   private async handleGatewayJsonRpc(
     record: GatewayTokenRecord,
     rpcReq: JsonRpcRequest,
@@ -505,6 +593,7 @@ export class McpUpstreamGateway {
     if (method === 'ping') {
       return jsonRpcResult(id, {});
     }
+    if (record.isOwn) return this.answerAsOwnServer(record, rpcReq, { signal, onProgress });
     const { client, toolNames } = await this.serverOf(record, method === 'tools/call' || method === 'resources/read', signal);
 
     if (method === 'initialize') {
@@ -617,40 +706,20 @@ export class McpUpstreamGateway {
       if (!parsedArgs.success) {
         return jsonRpcError(id, -32602, `Invalid arguments: ${parsedArgs.problem}`);
       }
-      const { activeTurnId } = sess;
-      const ownCallId = callIdOfProgram(params['_meta']);
-      const asked = this.callsNow(record.sessionId, ownCallId)
-        ?.ask(toolOfServer(record.serverName, readToolNameSuffix(tool.name, record.serverName)), argsObj, ownCallId);
-      let callWithProgress: string | undefined;
-      const tellProgress = (said: string, since?: number): void => {
-        onProgress?.(said, since);
-        if (activeTurnId === null) return;
-        callWithProgress ??= asked?.callId ?? callWithTool(this.daemon.sink.runningCalls(record.sessionId, activeTurnId), requestedName);
-        if (callWithProgress !== undefined) this.daemon.engine.emitToolProgress(record.sessionId, activeTurnId, callWithProgress, said, since);
-      };
-      let brought: readonly ToolFile[] = [];
-      const res = await tool.execute(parsedArgs.data, {
-        sessionId: record.sessionId,
-        workspaceRoot,
-        ...(wsCtx?.additionalWorkspaceRoots ? { additionalWorkspaceRoots: wsCtx.additionalWorkspaceRoots } : {}),
-        ...(wsCtx?.readOnlyWorkspaceRoots ? { readOnlyWorkspaceRoots: wsCtx.readOnlyWorkspaceRoots } : {}),
-        signal,
-        ...(onProgress || activeTurnId !== null ? { onProgress: tellProgress } : {}),
-        exposure: this.daemon.exposure,
-        taintLedger: this.daemon.policy.taintLedger,
-        requireOsContainment: this.daemon.policy.requiresOsContainment(),
-        ...(isolateNetwork ? { isolateNetwork: true } : {}),
-      }).then((given) => {
-        brought = given.files ?? [];
-        return given;
-      }).finally(() => { asked?.end(brought); });
-      return jsonRpcResult(id, {
-        content: [
-          { type: 'text', text: res.ok ? res.output : toolFailureText(requestedName, res) },
-          ...await mcpFiles(res, signal),
-        ],
-        isError: !res.ok,
-      });
+      return this.answerCall(record, readToolNameSuffix(tool.name, record.serverName), { id, params, input: argsObj }, { signal, onProgress }, ({ onProgress: tellProgress }) => (
+        tool.execute(parsedArgs.data, {
+          sessionId: record.sessionId,
+          workspaceRoot,
+          ...(wsCtx?.additionalWorkspaceRoots ? { additionalWorkspaceRoots: wsCtx.additionalWorkspaceRoots } : {}),
+          ...(wsCtx?.readOnlyWorkspaceRoots ? { readOnlyWorkspaceRoots: wsCtx.readOnlyWorkspaceRoots } : {}),
+          signal,
+          ...(tellProgress ? { onProgress: tellProgress } : {}),
+          exposure: this.daemon.exposure,
+          taintLedger: this.daemon.policy.taintLedger,
+          requireOsContainment: this.daemon.policy.requiresOsContainment(),
+          ...(isolateNetwork ? { isolateNetwork: true } : {}),
+        })
+      ));
     }
     if (method === 'resources/read') {
       const params = rpcReq.params && typeof rpcReq.params === 'object' && !Array.isArray(rpcReq.params)

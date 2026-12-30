@@ -26,6 +26,9 @@ export const DURABLE_HOME_FILES: readonly string[] = [
 const PLUGIN_HOMES = 'plugin-homes';
 /** The folders that conversations and contracts have of a project for themselves. What is not committed is nowhere else. */
 const WORKTREES = 'worktrees';
+/** The folder of the assistant, and the files for it that haven't come whole from another computer. */
+const ASSISTANT = 'assistant';
+const COMING_FOR_ASSISTANT = 'assistant-incoming';
 /** The profiles of the agent's browser, with the sign-ins. */
 const BROWSER = 'browser';
 /** The profiles of the accounts of other programs, where they are in the home folder. */
@@ -33,7 +36,7 @@ const PROGRAM_PROFILES: readonly string[] = ['profiles', 'providers'];
 const CODE_INDEXES = 'code-indexes';
 
 /** What programs work in. They make links as they like, and have folders that they fill again. */
-const WORKED_IN: readonly string[] = [PLUGIN_HOMES, WORKTREES, BROWSER, ...PROGRAM_PROFILES, 'ssh-workspace'];
+const WORKED_IN: readonly string[] = [PLUGIN_HOMES, WORKTREES, ASSISTANT, BROWSER, ...PROGRAM_PROFILES, 'ssh-workspace'];
 
 /** What is attached to conversations: a folder for each, and one for the pictures and PDFs that tools gave the model. */
 const ATTACHMENTS = 'attachments';
@@ -47,7 +50,7 @@ const FILE_CHANGES = 'file-changes';
 
 export const DURABLE_HOME_DIRS: readonly string[] = [
   'compaction-snapshots', 'ecosystem', 'skills', 'saved-blocks', 'themes', 'archives', 'opened-files', 'unsent-images', 'being-written',
-  'unsent-mails', 'cli-history', 'models', FILE_CHANGES, ATTACHMENTS, ...DICTATIONS, ...WORKED_IN,
+  'unsent-mails', 'cli-history', 'models', FILE_CHANGES, ATTACHMENTS, COMING_FOR_ASSISTANT, ...DICTATIONS, ...WORKED_IN,
 ];
 
 /** What a version that was undone has left beside a database, with what the version now has no place for. */
@@ -135,7 +138,7 @@ function whyNotWholeFolder(path: string, inTop: string): string | undefined {
   const [top = ''] = path.split('/', 1);
   const name = path.slice(path.lastIndexOf('/') + 1);
   if (CACHE_NAMES.has(name) || (top === PLUGIN_HOMES && CACHES.has(inTop)) || (top === BROWSER && BROWSER_CACHE.test(inTop))) return IS_CACHE;
-  if (top === WORKTREES && name === INSTALLED) return FILLED_AGAIN;
+  if ((top === WORKTREES || top === ASSISTANT) && name === INSTALLED) return FILLED_AGAIN;
   if (path === 'profiles/antigravity/program') return 'GoodVibes can fetch this program again';
   return undefined;
 }
@@ -307,7 +310,7 @@ class Content implements HomeContent {
       return;
     }
     if (isWorkedIn && inTop !== '' && names.includes(CACHE_TAG)) return this.leave(path, IS_CACHE);
-    if (path.startsWith(`${WORKTREES}/`) && names.includes(PYTHON_TAG)) return this.leave(path, FILLED_AGAIN);
+    if (/^(?:worktrees|assistant)\//.test(path) && names.includes(PYTHON_TAG)) return this.leave(path, FILLED_AGAIN);
     if (names.length === 0) this.entries.push({ type: 'directory', path: this.nameInArchive(path, 0), mode: 0o700 });
     for (const name of names) {
       const childPath = `${path}/${name}`;

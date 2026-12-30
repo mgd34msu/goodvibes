@@ -453,6 +453,18 @@ CREATE TABLE IF NOT EXISTS daemon_copied_calls (
 CREATE INDEX IF NOT EXISTS idx_daemon_copied_calls_owner ON daemon_copied_calls (owner_id, call_id);
 `;
 
+/** The files of the assistant as they were on this disk when they were last looked at, to tell what was changed here from what another machine has. */
+const DAEMON_ASSISTANT_FILES_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_assistant_files (
+  name TEXT PRIMARY KEY,
+  hash TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  mode INTEGER NOT NULL,
+  changed_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_daemon_assistant_files_hash ON daemon_assistant_files (hash);
+`;
+
 const KNOWN_PROGRAM_CONVERSATIONS_SQL = `
 INSERT OR IGNORE INTO daemon_program_conversations (program, native_id, session_id)
 SELECT program, json_extract(conversation_json, '$.resume.sessionId'), session_id
@@ -968,6 +980,14 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: DAEMON_COPIED_CALLS_DDL,
     up(db) {
       runStatements(db, DAEMON_COPIED_CALLS_DDL);
+    },
+  },
+  {
+    version: 22,
+    name: 'daemon_assistant_files_v22',
+    checksumSource: DAEMON_ASSISTANT_FILES_DDL,
+    up(db) {
+      runStatements(db, DAEMON_ASSISTANT_FILES_DDL);
     },
   },
 ];

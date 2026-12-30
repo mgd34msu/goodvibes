@@ -73,6 +73,9 @@ export const ASSISTANT_WORDS = {
   aboutWorks: 'When this is off, it only answers.',
   mainMachine: 'Main machine',
   aboutMainMachine: 'It works there whenever that machine is on. When it is off, another machine of the group goes on in the same chat.',
+  inCalls: 'Model in calls',
+  aboutInCalls: 'What answers when you speak with it. What you type is still answered by the model of its chat.',
+  asInCalls: 'As in all calls',
   memory: 'Memory',
   aboutMemory: 'What GoodVibes remembers of you, for the assistant and all other chats. You can read, change and delete it.',
 } as const;

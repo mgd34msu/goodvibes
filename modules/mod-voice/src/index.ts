@@ -19,6 +19,9 @@ import {
   type GoodVibesModule,
   type InsteadOf,
   type OutsideKey,
+  type SharedListHandle,
+  type ShareList,
+  type SpeechServerStands,
   type SpeechVoices,
 } from '@goodvibes/contracts';
 import { diagnoseRecorderFailure } from '@goodvibes/contracts/recorder-failure';
@@ -69,11 +72,12 @@ import { oggOpusParts } from './providers/opus.ts';
 import type { TakesPiece } from './providers/pieces.ts';
 import { piperVoiceFor, type PiperVoices } from './providers/piper-voices.ts';
 import { voicesByName } from './providers/voice-lists.ts';
-import { NoSpeechServiceError, NoVoiceError, serviceVoice, type ServiceVoice, type SpeechService } from './providers/voices.ts';
+import { MODELS_TO_CHOOSE, NoSpeechServiceError, NoVoiceError, serviceVoice, type ServiceVoice, type SpeechService } from './providers/voices.ts';
 import type { ServerAt } from './servers/kinds.ts';
 import { OPENAI_LIKE } from './servers/openai-like.ts';
 import type { OpensEar } from './live-hearing.ts';
 import { KEEPS_NO_SERVERS, OwnServers, type KeepsServers } from './servers/own-servers.ts';
+import { sharedServers } from './servers/shared-servers.ts';
 import { PIPER_SERVER, piperVoicesAt } from './servers/piper.ts';
 import { WHISPER_SERVER } from './servers/whisper.ts';
 import {
@@ -105,9 +109,11 @@ export interface VoiceProviderStatus {
   readonly name?: string | undefined;
   /** It says when somebody begins and stops to speak. */
   readonly hearsLive?: boolean | undefined;
-  /** To choose from, as far as it says. */
+  /** To choose from. Empty when it takes one and doesn't say which it has, and missing when there is nothing to choose. */
   readonly writingModels?: readonly string[] | undefined;
   readonly speakingModels?: readonly string[] | undefined;
+  /** Of a server of the user's own. It is `available` once it has said what it can do. */
+  readonly server?: SpeechServerStands | undefined;
 }
 
 export interface VoiceCaptureStatus {
@@ -222,6 +228,9 @@ const isOpenAiItself = (url: URL): boolean => /(?:^|\.)api\.openai\.com$/.test(u
 /** Another server at the address for OpenAI goes by its host. */
 const OPENAI = 'OpenAI';
 
+/** Those that are told one language, not several: developers.openai.com/api/docs/guides/speech-to-text */
+const OLDER_WRITERS = /^(?:whisper-|gpt-4o-)/;
+
 const textOf = (answer: { readonly text?: unknown }): unknown => answer.text;
 
 const thereAreNoChats = (): never => { throw new Error('There are no chats here to call'); };
@@ -313,19 +322,19 @@ export class VoiceService {
     private readonly outsideKey?: (key: string) => OutsideKey | undefined,
     /** The chats that can be called. */
     private readonly chats: ChatsOfCalls = NO_CHATS,
-    /** The speech servers of the user's own, and who is told when something about them is new. */
-    own: { readonly kept?: KeepsServers | undefined; readonly onChange?: (() => void) | undefined } = {},
+    /** The speech servers of the user's own. */
+    ownServers: KeepsServers = KEEPS_NO_SERVERS,
   ) {
     this.recordings = new Recordings(kept.dir, async (part) => (await this.soundToText(part)).text, kept.onChange, kept.device, kept.hasOnlyItsOwn);
     this.extraSecrets = extraSecrets;
-    this.servers = new OwnServers(own.kept ?? KEEPS_NO_SERVERS, async ({ name, address }, key, signal) => {
+    this.servers = new OwnServers(ownServers, async ({ name, address }, key, signal) => {
       const within = AbortSignal.any([this.disposeController.signal, ...(signal ? [signal] : [])]);
       const dest = await resolveProviderDestination(address, `the address of ${name}`, this.fetchImpl, this.dnsLookupFn, within);
       if (key && dest.url.protocol === 'http:' && !isAtHome(dest)) {
         throw new Error(`The key is not sent to ${dest.url.hostname} without encryption. Use an https:// address.`);
       }
       return this.serverAt(name, dest, within, key);
-    }, own.onChange ?? (() => {}));
+    });
     const validateSpokenProvider = (raw?: string): VoiceTtsProvider | undefined => {
       if (raw === undefined) return undefined;
       const trimmed = raw.trim().toLowerCase();
@@ -416,7 +425,14 @@ export class VoiceService {
 
   /** What reads a chat aloud: its own voice, as the assistant's has one, or the one of the voice settings. */
   private voiceOfChat(sessionId: string | undefined): VoiceOfChat {
-    return (sessionId === undefined ? undefined : this.chats.ownVoiceOf(sessionId)) ?? this.chosenVoice();
+    const own = sessionId === undefined ? undefined : this.chats.ownVoiceOf(sessionId);
+    return own ? { model: this.modelChosenFor(own.provider), ...own } : this.chosenVoice();
+  }
+
+  /** The model that was chosen in the settings, when this is the service it was chosen for. */
+  private modelChosenFor(service: string | undefined): string | undefined {
+    const { provider, model } = this.chosenVoice();
+    return service !== undefined && normalizeVoiceTtsProvider(service) === provider ? model : undefined;
   }
 
   private chosen(key: string): string | undefined {
@@ -618,18 +634,22 @@ export class VoiceService {
     ];
   }
 
-  /** The servers of the user's own that have said what they can do. */
   private ownServices(): VoiceProviderStatus[] {
-    return this.servers.all().flatMap(({ id, name, can }) => (can && isOwnServer(id) ? [{
-      id,
-      name,
-      supportsStt: can.writesDown,
-      supportsTts: can.readsAloud,
-      available: true,
-      hearsLive: can.hearsLive,
-      writingModels: can.writingModels,
-      speakingModels: can.speakingModels,
-    }] : []));
+    return this.servers.listed().flatMap(({ id, name, can, address, hasKey, problem }) => {
+      // Only this kind goes by the model it is asked for
+      const modelsOf = (models: readonly string[] = []) => (models.length > 0 || can?.kind === 'openai' ? models : undefined);
+      return isOwnServer(id) ? [{
+        id,
+        name,
+        supportsStt: can?.writesDown === true,
+        supportsTts: can?.readsAloud === true,
+        available: can !== undefined,
+        hearsLive: can?.hearsLive === true,
+        writingModels: modelsOf(can?.writingModels),
+        speakingModels: modelsOf(can?.speakingModels),
+        server: { address, hasKey, problem },
+      }] : [];
+    });
   }
 
   async listProvidersAsync(): Promise<VoiceProviderStatus[]> {
@@ -639,7 +659,7 @@ export class VoiceService {
       const kept = this.outsideKey?.(key);
       return kept ? kept.problem === undefined : Boolean(await this.lookupAsync(key));
     };
-    const [openai, elevenlabs, deepgram, gSpeech, gApi, azKey, azReg, whisper, piper] = await Promise.all([
+    const [openai, elevenlabs, deepgram, gSpeech, gApi, azKey, azReg, whisper, piper, ofOpenAi] = await Promise.all([
       isThere('OPENAI_API_KEY'),
       isThere('ELEVENLABS_API_KEY'),
       isThere('DEEPGRAM_API_KEY'),
@@ -649,11 +669,15 @@ export class VoiceService {
       isThere('AZURE_SPEECH_REGION'),
       isThere('GOODVIBES_WHISPER_URL'),
       isThere('GOODVIBES_PIPER_URL'),
+      this.lookupAsync('OPENAI_BASE_URL'),
     ]);
+    const { writing, speaking } = MODELS_TO_CHOOSE;
+    // Which models another server at that address has, nobody has asked it
+    const isItself = !ofOpenAi || (URL.canParse(ofOpenAi) && isOpenAiItself(new URL(ofOpenAi)));
     return [
-      { id: 'openai', supportsStt: true, supportsTts: true, available: openai },
-      { id: 'elevenlabs', supportsStt: false, supportsTts: true, available: elevenlabs },
-      { id: 'deepgram', supportsStt: true, supportsTts: false, available: deepgram },
+      { id: 'openai', supportsStt: true, supportsTts: true, available: openai, ...(isItself ? { writingModels: writing.openai } : { writingModels: [], speakingModels: [] }) },
+      { id: 'elevenlabs', supportsStt: false, supportsTts: true, available: elevenlabs, speakingModels: speaking.elevenlabs },
+      { id: 'deepgram', supportsStt: true, supportsTts: false, available: deepgram, writingModels: writing.deepgram },
       { id: 'google', supportsStt: true, supportsTts: true, available: gSpeech || gApi },
       { id: 'azure', supportsStt: true, supportsTts: true, available: azKey && azReg },
       { id: 'local-whisper', supportsStt: true, supportsTts: false, available: whisper },
@@ -720,7 +744,7 @@ export class VoiceService {
     const isExact = input.chosen === undefined && input.provider !== undefined && input.provider !== 'auto';
     const wanted: VoiceOfChat = input.chosen ?? (input.provider === undefined
       ? { ...this.voiceOfChat(input.sessionId), ...(input.voice === undefined ? {} : { voice: input.voice }) }
-      : { provider: input.provider === 'auto' ? undefined : input.provider, voice: input.voice, model: input.model });
+      : { provider: input.provider === 'auto' ? undefined : input.provider, voice: input.voice, model: input.model ?? this.modelChosenFor(input.provider) });
     const chosen = normalizeVoiceTtsProvider(wanted.provider);
     const first = chosen ?? await this.firstSetUpAsync(this.readers());
     this.assertNotDisposed();
@@ -1227,6 +1251,7 @@ export class VoiceService {
         const res = await transcribeDeepgram({
           apiKey,
           audioBase64: cleanB64,
+          model: input.model,
           language,
           ...(input.mimeType ? { mimeType: input.mimeType } : {}),
           fetchImpl: this.fetchImpl,
@@ -1264,8 +1289,9 @@ export class VoiceService {
         });
       }
       const form = new FormData();
-      form.append('model', input.model ?? 'gpt-transcribe');
-      if (toWhisper) form.append('languages[]', toWhisper);
+      const model = input.model ?? 'gpt-transcribe';
+      form.append('model', model);
+      if (toWhisper) form.append(OLDER_WRITERS.test(model) ? 'language' : 'languages[]', toWhisper);
       form.append('file', new Blob([sound()], { type: mimeType }), audioFilenameForMimeType(mimeType));
       const resp = await this.serverAt(OPENAI, openaiDest, signal, apiKey, true).ask('POST', '/audio/transcriptions', { formData: form });
       return await readTranscript(OPENAI, resp, textOf);
@@ -1445,7 +1471,9 @@ export class VoiceService {
 
 export function createVoiceModule(
   serviceOrFactory: VoiceService | (() => VoiceService) = () => new VoiceService(),
+  shareList?: ShareList,
 ): GoodVibesModule {
+  let shared: SharedListHandle | undefined;
   let service: VoiceService | null = typeof serviceOrFactory === 'function' ? null : serviceOrFactory;
   let disposed = true;
   let generation = 0;
@@ -1476,6 +1504,11 @@ export function createVoiceModule(
       disposed = false;
       const initialSvc = getService();
       initialSvc.reopen();
+      shared = shareList?.(sharedServers(() => getService().servers));
+      initialSvc.servers.onChange = () => {
+        ctx.listChanged?.('speech');
+        shared?.changed();
+      };
       const ownServer = z.custom<OwnServerId>((id) => SpeechServerSchema.shape.id.safeParse(id).success, 'This is no speech server of yours');
       const reader = z.union([z.enum(TTS_PROVIDERS), ownServer]);
       const readerOrAny = z.union([z.enum(['auto', ...TTS_PROVIDERS]), ownServer]);
@@ -1747,7 +1780,7 @@ export function createVoiceModule(
       ctx.registerRpc({
         method: 'voice.servers',
         riskClass: 'read',
-        description: 'List the speech servers of your own, and what each can do. With look each is asked first, else that goes on meanwhile.',
+        description: 'List the speech servers of your own, and what each could do when it was asked last. With look each is asked again first.',
         inputSchema: z.object({ look: z.boolean().optional() }).optional(),
         handler: async (p) => ({ servers: await getService().servers.known(p?.look === true) }),
       });
@@ -1774,6 +1807,8 @@ export function createVoiceModule(
     async dispose() {
       const myGen = ++generation;
       disposed = true;
+      shared?.stop();
+      shared = undefined;
       const target = service;
       if (typeof serviceOrFactory === 'function') service = null;
       await target?.dispose();

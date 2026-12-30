@@ -1,0 +1,135 @@
+import { afterAll, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ASSISTANT_CHAT_ID } from '@goodvibes/contracts';
+import { EventSink, SessionEngine } from '@goodvibes/kernel';
+import { AssistantStore } from '@goodvibes/mod-assistant';
+import { assistantFolder } from '@goodvibes/sandbox';
+import { AssistantChatCopy } from './assistant-chat-copy.ts';
+import { runDaemonMigrations } from './daemon-migrations.ts';
+
+const dir = mkdtempSync(join(tmpdir(), 'gv-assistant-copy-'));
+const ends: (() => void)[] = [];
+afterAll(() => {
+  for (const end of ends) end();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const nextMoment = (): void => {
+  const now = Date.now();
+  while (Date.now() === now) { /* Two messages of one moment have no order between two machines. */ }
+};
+
+/** What of the assistant there is on one of the user's machines, with a program that never answers by itself. */
+function machine(name: string) {
+  const dataDir = join(dir, name);
+  mkdirSync(dataDir, { mode: 0o700 });
+  const sink = new EventSink(join(dataDir, 'goodvibes.db'));
+  runDaemonMigrations(sink);
+  const engine = new SessionEngine(sink, undefined, { deferOutboxDrain: true });
+  const own = { isHere: false };
+  const store = new AssistantStore(sink.db, name);
+  const daemon = {
+    sink, engine, dataDir,
+    exposure: { readAgain: () => {} },
+    assistantMachines: { isHere: () => own.isHere },
+    activeDriverSessions: new Map(),
+    idleDriverSessions: { closeOf: async () => {}, conversations: { programIds: () => [], delete: () => {} } },
+  } as unknown as ConstructorParameters<typeof AssistantChatCopy>[0];
+  const openChat = (): void => {
+    const { id: projectId } = engine.upsertProject({ id: 'assistant', assistant: true, name: 'Ada', path: assistantFolder(dataDir) });
+    engine.createSession({ id: ASSISTANT_CHAT_ID, projectId, title: 'Ada', assistant: true, driverId: 'claude-code' });
+  };
+  const copy = new AssistantChatCopy(daemon, store, openChat);
+  ends.push(() => {
+    copy.dispose();
+    engine.dispose();
+    sink.close();
+  });
+  const messages = () => sink.listMessages(ASSISTANT_CHAT_ID);
+  return {
+    own, sink, copy, openChat, messages,
+    folder: assistantFolder(dataDir),
+    send: (text: string): void => {
+      nextMoment();
+      engine.sendMessage(ASSISTANT_CHAT_ID, text);
+    },
+    /** A piece of the reply that is being written. */
+    write: (text: string): void => {
+      const { id, turnId } = messages().at(-1)!;
+      sink.commit([{ sessionId: ASSISTANT_CHAT_ID, event: { type: 'turn.delta', sessionId: ASSISTANT_CHAT_ID, turnId: turnId!, assistantMessageId: id, delta: text, offset: messages().at(-1)!.content.length } }]);
+    },
+    finish: (text: string): void => {
+      const { id, turnId } = messages().at(-1)!;
+      engine.settleTurnCompleted(ASSISTANT_CHAT_ID, turnId!, id, text);
+    },
+    said: () => messages().map(({ role, content, deliveryState }) => (role === 'user' ? content : `> ${content}${deliveryState === 'sent' ? '' : ` (${deliveryState})`}`)),
+  };
+}
+type Machine = ReturnType<typeof machine>;
+
+/** Each gets what the other has and it hasn't, in small parts, as over the link between two machines. */
+function linkOf(one: Machine, other: Machine): () => void {
+  const cursors: (string | undefined)[] = [undefined, undefined];
+  return () => {
+    for (let hasMore = true; hasMore;) {
+      hasMore = [[one, other], [other, one]].map(([from, to], at) => {
+        const { changes, cursor } = from!.copy.changesSince(cursors[at], 500);
+        cursors[at] = cursor;
+        to!.copy.take(changes);
+        return changes.length > 0;
+      }).includes(true);
+    }
+  };
+}
+
+test('what the assistant wrote on two machines that could not see each other is one chat afterwards, with each message once and in the order of time', () => {
+  const [laptop, desktop] = [machine('laptop'), machine('desktop')];
+  const exchange = linkOf(laptop, desktop);
+  laptop.own.isHere = true;
+  laptop.openChat();
+  laptop.send('first');
+  laptop.finish(`It is in ${laptop.folder}/notes.md`);
+  exchange();
+  expect(desktop.said()).toEqual(['first', `> It is in ${desktop.folder}/notes.md`]);
+
+  // Both have it now, and what either writes comes in turn.
+  desktop.own.isHere = true;
+  for (const n of [1, 2]) {
+    for (const [name, on] of [['laptop', laptop], ['desktop', desktop]] as const) {
+      on.send(`${n} on the ${name}`);
+      nextMoment();
+      on.finish(`answer ${n} of the ${name}`);
+    }
+  }
+  exchange();
+  desktop.own.isHere = false;
+  exchange();
+  const both = [1, 2].flatMap((n) => ['laptop', 'desktop'].flatMap((name) => [`${n} on the ${name}`, `> answer ${n} of the ${name}`]));
+  expect(laptop.said().slice(2)).toEqual(both);
+  expect(desktop.said().slice(2)).toEqual(both);
+});
+
+test('a reply shows on the other machine while it grows, and what its own machine wrote after all counts more than that it was cut off', () => {
+  const [laptop, desktop] = [machine('laptop-2'), machine('desktop-2')];
+  const exchange = linkOf(laptop, desktop);
+  laptop.own.isHere = true;
+  laptop.openChat();
+  laptop.send('Tell me a story');
+  laptop.write('Once upon');
+  exchange();
+  laptop.write(' a time');
+  exchange();
+  expect(desktop.said()).toEqual(['Tell me a story', '> Once upon a time (streaming)']);
+
+  // The Desktop takes it over, while the Laptop only can't be reached.
+  desktop.own.isHere = true;
+  desktop.sink.endWorkOfElsewhere(ASSISTANT_CHAT_ID);
+  desktop.copy.look({ isLeft: true, isAnew: true });
+  expect(desktop.said().at(-1)).toBe('> Once upon a time (cancelled)');
+  laptop.finish('Once upon a time there was a fox.');
+  exchange();
+  expect(desktop.said()).toEqual(['Tell me a story', '> Once upon a time there was a fox.']);
+  expect(laptop.said()).toEqual(desktop.said());
+});

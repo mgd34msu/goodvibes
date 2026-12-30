@@ -17,6 +17,10 @@ export function ProgramModelPicker(props: {
   readonly client: GoodVibesClient | null;
   readonly program: ProgramRef;
   readonly programName: string;
+  /** What uses the model, where that is no conversation. */
+  readonly what?: string | undefined;
+  /** What runs without a model, when that is not the program's own default. */
+  readonly unset?: string | undefined;
   readonly currentModel: string | undefined;
   readonly onClose: () => void;
   /** Without a model, the program's own default runs. */
@@ -24,10 +28,11 @@ export function ProgramModelPicker(props: {
   /** What can be set for the model of the conversation. */
   readonly options: ModelOptionsView | undefined;
   readonly onChooseOption: (id: string, value: string | null) => void;
-  readonly onOpenOptions: () => void;
+  /** Without it, only the thinking level can be chosen here. */
+  readonly onOpenOptions?: (() => void) | undefined;
   readonly onSignIn?: (() => void) | undefined;
 }) {
-  const { client, programName, currentModel, options, onClose, onSelectModel, onChooseOption, onOpenOptions, onSignIn } = props;
+  const { client, programName, what = 'This conversation', unset = `${programName}'s own default`, currentModel, options, onClose, onSelectModel, onChooseOption, onOpenOptions, onSignIn } = props;
   const { driverId, acpAgentId } = props.program;
   const [list, setList] = useState<ProgramModels | undefined>(undefined);
   const [isAsking, setIsAsking] = useState(true);
@@ -152,11 +157,11 @@ export function ProgramModelPicker(props: {
           )}
           {unlisted && (
             <div className="gv-banner-warn" role="status">
-              This conversation uses <code>{unlisted}</code>, which is not among the models {programName} lists for your account.
+              {what} uses <code>{unlisted}</code>, which is not among the models {programName} lists for your account.
             </div>
           )}
           <div className="gv-model-list" style={{ minHeight: Math.min(180, 36 * groups.reduce((rows, { models }) => rows + models.length, 1)) }}>
-            {!search.trim() && row('default', `${programName}'s own default`, undefined, !acpSelection(currentModel).model, undefined)}
+            {!search.trim() && row('default', unset, undefined, !acpSelection(currentModel).model, undefined)}
             {groups.map((group) => (
               <div key={group.name ?? 'all'}>
                 {group.name && <div className="gv-section-label">{group.name} ({group.models.length})</div>}
@@ -194,7 +199,7 @@ export function ProgramModelPicker(props: {
           </form>
         </div>
 
-        {options && (
+        {options && (thinking || onOpenOptions) && (
           <div className="gv-model-picker-footer">
             {thinking && (
               <>
@@ -219,9 +224,11 @@ export function ProgramModelPicker(props: {
                 </div>
               </>
             )}
-            <button type="button" className="gv-btn" onClick={onOpenOptions}>
-              <SlidersHorizontal size={12} /> All options
-            </button>
+            {onOpenOptions && (
+              <button type="button" className="gv-btn" onClick={onOpenOptions}>
+                <SlidersHorizontal size={12} /> All options
+              </button>
+            )}
           </div>
         )}
       </div>

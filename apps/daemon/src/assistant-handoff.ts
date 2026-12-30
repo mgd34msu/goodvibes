@@ -20,6 +20,12 @@ const WAITS = 'waits';
 /** The agents that work here for the assistant on another machine. */
 const FROM_ELSEWHERE = 'agentFromElsewhere';
 
+interface FromElsewhere {
+  readonly on: string;
+  /** Its session on the machine that sent it. */
+  readonly agentId: string;
+}
+
 interface Waiting extends Pick<DelegateToolRequest, 'title' | 'prompt' | 'driverId' | 'model'> {
   /** What the chat of its agent will be called by, so that no second one begins when GoodVibes ends at the wrong moment. */
   readonly sessionId: string;
@@ -66,9 +72,14 @@ export class AssistantHandoff {
     return this.stops.signal.aborted || this.daemon.live.daemonStopped || this.daemon.sink.isClosed();
   }
 
-  /** This session works for the assistant on another machine. */
-  noteAgentFromElsewhere(sessionId: string): void {
-    this.assistant.store.put(FROM_ELSEWHERE, sessionId, { on: this.assistant.store.origin });
+  /** This session works for the assistant on another machine, where its agent has the session `agentId`. */
+  noteAgentFromElsewhere(sessionId: string, agentId: string): void {
+    this.assistant.store.put(FROM_ELSEWHERE, sessionId, { on: this.assistant.store.origin, agentId } satisfies FromElsewhere);
+  }
+
+  /** The agent on another machine that is asked for in this session, or in one that started it. */
+  agentElsewhere(sessionId: string): string | undefined {
+    return this.assistant.store.get<FromElsewhere>(FROM_ELSEWHERE, this.daemon.engine.userSessionOf(sessionId))?.agentId;
   }
 
   /** Whether it is the assistant itself that hands something off in this session, one of its agents, or neither. */

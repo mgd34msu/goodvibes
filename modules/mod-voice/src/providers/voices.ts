@@ -84,6 +84,20 @@ const ELEVENLABS_MODELS: readonly (readonly [string, Tagged])[] = [
   ['eleven_v4', tagged('af am az bn bs ca et eu fa gl gu he hy is jv ka kk km kn lo lt lv mk ml mn mr my ne pa si sl sr su sw te th ur uz zu', (code) => code)],
 ];
 
+/**
+ * The models to choose from where a service has several, looked up on 2026-12-29: developers.openai.com/api/docs/guides/speech-to-text
+ * (the older ones are switched off on February 26, 2027), developers.deepgram.com/docs/models-languages-overview,
+ * elevenlabs.io/docs/overview/models.
+ */
+export const MODELS_TO_CHOOSE = {
+  writing: { openai: ['gpt-transcribe'], deepgram: ['nova-3', 'nova-2'] },
+  speaking: {
+    elevenlabs: [
+      'eleven_flash_v2_5', 'eleven_v4_turbo', 'eleven_v4', 'eleven_v3_conversational', 'eleven_v3', 'eleven_multilingual_v2', 'eleven_flash_v2',
+    ],
+  },
+} as const;
+
 /** What the voices of OpenAI read (developers.openai.com/api/docs/guides/text-to-speech). */
 const OPENAI_LANGUAGES = tagged(
   'af ar az bg bs ca cs da de el en es et fa fi fil fr gl he hi hr hu hy id is it ja kk kn ko lt lv mk mr ms nb ne nl pl pt ro ru sk sl sr sv sw '

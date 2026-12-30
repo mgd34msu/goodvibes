@@ -132,6 +132,16 @@ export const ONE_USE_SECRET_PROMPT_STATUSES = ['pending', 'submitted', 'cancelle
 export const OneUseSecretPromptStatusSchema = z.enum(ONE_USE_SECRET_PROMPT_STATUSES);
 export type OneUseSecretPromptStatus = z.infer<typeof OneUseSecretPromptStatusSchema>;
 
+/** Another machine of the user, on which the assistant or an agent of it asks something, and the chat there. */
+export const AskingMachineSchema = z.object({
+  nodeId: z.string().min(1),
+  name: z.string().min(1),
+  chat: z.string().optional(),
+  /** The agent it works for, by its session on the machine that sent the work there. */
+  agentId: z.string().optional(),
+});
+export type AskingMachine = z.infer<typeof AskingMachineSchema>;
+
 export const OneUseSecretPromptRecordSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
@@ -144,6 +154,8 @@ export const OneUseSecretPromptRecordSchema = z.object({
   expiresAt: z.number().int(),
   createdAt: z.number().int(),
   resolvedAt: z.number().int().optional(),
+  /** Set when it is asked on another machine, which gets the answer. */
+  elsewhere: AskingMachineSchema.optional(),
 });
 export type OneUseSecretPromptRecord = z.infer<typeof OneUseSecretPromptRecordSchema>;
 

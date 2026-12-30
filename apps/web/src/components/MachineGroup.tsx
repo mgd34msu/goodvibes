@@ -311,19 +311,6 @@ function WakeButton({ client, call, machine, isOff, onNotify, onDone }: {
   );
 }
 
-/** What there is on a machine, also on one that is off. */
-function ProjectsThere({ names, machine }: { readonly names: readonly string[]; readonly machine: string }) {
-  const [isOpen, setOpen] = useState(false);
-  return (
-    <div className="gv-muted" style={{ ...SMALL, overflowWrap: 'anywhere' }}>
-      <button type="button" className="gv-btn" aria-expanded={isOpen} aria-label={`Projects on ${machine}`} onClick={() => setOpen((now) => !now)}>
-        {names.length === 1 ? '1 project' : `${names.length} projects`}
-      </button>
-      {isOpen && <div style={{ marginTop: 4 }}>{names.join(', ')}</div>}
-    </div>
-  );
-}
-
 function MachineRow({ machine, machines, worker, isOff, wake, onConnect, onDisconnect, onWork, onRename, onRemove }: {
   readonly machine: GroupMachine;
   readonly machines: Machines;
@@ -341,6 +328,7 @@ function MachineRow({ machine, machines, worker, isOff, wake, onConnect, onDisco
 }) {
   const [address, setAddress] = usePlaceState<string | undefined>(`typed.machines.address ${machine.id}`, undefined);
   const [newName, setNewName] = usePlaceState<string | undefined>(`typed.machines.name ${machine.id}`, undefined);
+  const [areProjectsOpen, setProjectsOpen] = useState(false);
   const { name, isThis, isConnected, isDisconnected } = machine;
   const isAway = !isConnected && !isDisconnected;
   const waking = wakeOf(machines, machine);
@@ -355,6 +343,11 @@ function MachineRow({ machine, machines, worker, isOff, wake, onConnect, onDisco
         </span>
         <span className="gv-row-wrap" style={{ justifyContent: 'flex-end' }}>
           {waking && waking.whyNot === undefined && wake}
+          {projects.length > 0 && (
+            <button type="button" className="gv-btn" aria-expanded={areProjectsOpen} aria-label={`Projects on ${name}`} onClick={() => setProjectsOpen((isOpen) => !isOpen)}>
+              {projects.length === 1 ? '1 project' : `${projects.length} projects`}
+            </button>
+          )}
           {!isThis && isDisconnected && (
             <button type="button" className="gv-btn" disabled={isOff} aria-label={`Connect ${name}`} onClick={() => void onConnect()}>{WORDS.connectAgain}</button>
           )}
@@ -381,7 +374,7 @@ function MachineRow({ machine, machines, worker, isOff, wake, onConnect, onDisco
         />
       )}
       {waking?.whyNot && <div className="gv-muted" style={SMALL}>{waking.whyNot}</div>}
-      {projects.length > 0 && <ProjectsThere names={projects} machine={name} />}
+      {areProjectsOpen && projects.length > 0 && <div className="gv-muted" style={{ ...SMALL, overflowWrap: 'anywhere' }}>{projects.join(', ')}</div>}
       {worker && (
         <label className="gv-row" style={SMALL}>
           <Switch label={`${WORDS.takesWork}: ${name}`} isOn={!worker.draining} disabled={isOff} onChange={() => onWork(worker)} />

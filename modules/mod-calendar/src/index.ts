@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   chatsOf, computerTimeZone, defineModule, firstChars, hasToLookLike, HeldKeys, notEncrypted, notEntered, onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead,
   placesFor, SignInNeededError, userTimeZone, whyNotRead, type GoodVibesModule, type KeyLookUp, type OutsideKey, type RpcMethodRegistration,
+  type SharedListHandle, type ShareList,
 } from '@goodvibes/contracts';
 import type { PiecedText } from '@goodvibes/contracts/long-json';
 import { ChangeNotice, runSchemaMigrations } from '@goodvibes/kernel';
@@ -71,6 +72,7 @@ import {
 } from './ics-parts.ts';
 import { createIcsTimeReader, type IcsTime, type IcsTimeReader } from './ics-times.ts';
 import { CUT_RULE, exportEventsToIcs, foldIcsLine, writeIcs, type FileEvent } from './ics-writing.ts';
+import { sharedCalendars } from './shared-calendars.ts';
 import { asSyncError, CALENDAR_IS_GONE, CalendarSyncError, NotWantedError, partlySynced, refusedSync, SWITCHED_OFF } from './sync-errors.ts';
 import { accountOf, FIRST_CALENDAR, FROM_ENVIRONMENT, isFirstCalendar, SyncMarks, syncKey, type SyncedCalendar } from './sync-marks.ts';
 import { expandRruleOccurrences, MAX_RRULE_LENGTH, startsOfSeries, type DatedEvent } from './recurrence.ts';
@@ -843,7 +845,7 @@ export class CalendarStore {
   private disposed = false;
   private readonly notice: ChangeNotice;
   private readonly marks: SyncMarks;
-  private readonly calendars: AccountCalendars;
+  readonly calendars: AccountCalendars;
   private readonly keeper: CalendarKeeper;
   /** How often the events of each calendar were taken away. A sync that was begun before that ends. */
   private readonly timesCleared = new Map<string, number>();
@@ -3439,9 +3441,12 @@ export function createCalendarModule(
     /** Calls `listener` with the name of each secret that is stored or deleted, until what it returns is called. */
     readonly onSecretChanged?: ((listener: (key: string) => void) => () => void) | undefined;
     readonly writeInSteps?: WriteInSteps | undefined;
+    /** For what the other machines of the group are to have too. */
+    readonly shareList?: ShareList | undefined;
   },
 ): GoodVibesModule {
   let store: CalendarStore | null = null;
+  let shared: readonly SharedListHandle[] = [];
   let stopListening: (() => void) | undefined;
   const arrivingFiles = new ArrivingFiles();
   let disposed = true;
@@ -3450,7 +3455,13 @@ export function createCalendarModule(
     if (disposed || (expectedGen !== undefined && expectedGen !== generation)) {
       throw new Error(SWITCHED_OFF);
     }
-    if (!store) store = new CalendarStore(db, options);
+    store ??= new CalendarStore(db, {
+      ...options,
+      onChanged: () => {
+        options?.onChanged?.();
+        for (const list of shared) list.changed();
+      },
+    });
     return store;
   };
   return defineModule({
@@ -3487,6 +3498,8 @@ export function createCalendarModule(
       void options?.whenStarted?.().then(() => opened.keepInStep(), () => {});
       const listening = [options?.onSecretChanged?.((key) => opened.secretChanged(key)), options?.onOutsideKeys?.(() => opened.outsideKeysHeard())];
       stopListening = () => { for (const stop of listening) stop?.(); };
+      const { shareList } = options ?? {};
+      shared = shareList ? sharedCalendars(requireStore).map((list) => shareList(list)) : [];
       const chats = chatsOf({ ...options, isKnownSession: (id) => requireStore().isVerifiedSession(id) }, 'your calendar');
       const listAccounts = async () => {
         const active = requireStore();
@@ -3933,6 +3946,8 @@ export function createCalendarModule(
       arrivingFiles.clear();
       stopListening?.();
       stopListening = undefined;
+      for (const list of shared) list.stop();
+      shared = [];
       store?.dispose();
       store = null;
     },

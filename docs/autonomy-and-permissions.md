@@ -100,7 +100,7 @@ GoodVibes does not lock governance to a single vendor. You can point System One 
 
 What the decision model decided is kept on this computer for 30 days, and what you allowed or refused yourself for good. How well it decides is shown under **Settings → Diagnostics → Measurements and decisions** in the web app and under **How well it decides…** on the page of the decision model in the terminal app. There you also set from how many decisions on you want to be told.
 
-The other computers of your group take over the decision model and its fallbacks, but not their keys: give each computer its own. A server that is on one computer alone, such as `localhost`, stays set on that computer only.
+The other computers of your group take over the decision model, its fallbacks and [their keys](web-desktop-and-remote.md#what-the-machines-of-a-group-share). A server that is on one computer alone, such as `localhost`, stays set on that computer only.
 
 ### What the decision model is asked
 

@@ -48,6 +48,12 @@ const DECISION_ADDRESS_OF: Readonly<Record<string, string>> = {
   'decision.lowStakesAdapter': 'decision.lowStakesBaseUrl',
 };
 
+/** The group whose list of features this machine goes by. */
+const MODULES_SHARED_WITH = 'cluster.modulesSharedWith';
+
+/** Settings that only make sense together. */
+const BROUGHT_AS_A_WHOLE = ['decision.', 'embeddings.', 'voice.'];
+
 const isAddressOnThisComputer = (address: unknown): boolean =>
   typeof address === 'string' && URL.canParse(address.trim()) && isThisComputer(new URL(address.trim()).hostname);
 
@@ -69,8 +75,11 @@ export interface DaemonAuthoritySync {
   readonly syncClusterSetting: (key: string, value: unknown | undefined) => void;
   readonly syncClusterNeverRunRules: () => void;
   readonly bringNeverRunRules: () => void;
-  /** The pinned models of a machine that joins or begins a group go along. */
-  readonly bringModels: () => void;
+  /**
+   * What a machine that joins or begins a group brings along: its pinned models, the features that are on, and the models
+   * for decisions, search and speech as far as the group has none.
+   */
+  readonly bringSettings: () => void;
   readonly syncClusterDevices: (revokedDeviceId?: string) => void;
   readonly applyClusterStateToLocal: () => void;
 }
@@ -248,9 +257,27 @@ export function createDaemonAuthoritySync(deps: {
     syncClusterNeverRunRules();
   };
 
-  const bringModels = (): void => {
-    const entries = live.clusterService?.group.getConfigReplica().entries;
-    bringPinnedModels({ sink, notifySettingChanged, syncClusterSetting }, (setting) => entries?.[setting]?.deleted === false);
+  /** The features that are on here were added to those of this group. From then on the list of the group is the one here. */
+  const isInGroupWithModules = (cluster: ClusterService): boolean =>
+    sink.getSetting<unknown>(MODULES_SHARED_WITH, undefined) === cluster.group.getStatus().groupId;
+
+  const shareModules = (cluster: ClusterService, modules: readonly string[]): void => {
+    sink.setSetting(MODULES_SHARED_WITH, cluster.group.getStatus().groupId);
+    syncClusterSetting('modules.enabled', modules);
+  };
+
+  const bringSettings = (): void => {
+    const cluster = live.clusterService;
+    if (!cluster) return;
+    const { entries } = cluster.group.getConfigReplica();
+    bringPinnedModels({ sink, notifySettingChanged, syncClusterSetting }, (setting) => entries[setting]?.deleted === false);
+    for (const prefix of BROUGHT_AS_A_WHOLE) {
+      if (Object.values(entries).some(({ path, deleted }) => !deleted && path.startsWith(prefix))) continue;
+      for (const [name, value] of sink.settingsBelow(prefix)) syncClusterSetting(prefix + name, value);
+    }
+    const modules = entries['modules.enabled'];
+    const ofGroup = !modules?.deleted && Array.isArray(modules?.value) ? modules.value.filter((id) => typeof id === 'string') : [];
+    shareModules(cluster, [...new Set([...ofGroup, ...getEnabledModules()])]);
   };
 
   const syncClusterDevices = (revokedDeviceId?: string): void => {
@@ -419,6 +446,7 @@ export function createDaemonAuthoritySync(deps: {
     let hasNewLevel = false;
     let emitSettingsUpdated = false;
     let hasNeverRunRulesToShare = false;
+    let modulesToShare: readonly string[] | undefined;
     const moduleToggleTargets = new Map<string, boolean>();
     try {
       // 1. Apply replicated CRDT config entries to local daemon settings & live subsystems
@@ -603,7 +631,10 @@ export function createDaemonAuthoritySync(deps: {
         if (entry.path === 'modules.enabled') {
           if (!entry.deleted && Array.isArray(entry.value) && entry.value.every((v) => typeof v === 'string')) {
             const allowedList: string[] = [];
-            for (const modId of entry.value) {
+            // What was on here before stays on, and comes on on the other machines.
+            const wanted: readonly string[] = isInGroupWithModules(cluster) ? entry.value : [...new Set([...entry.value, ...getEnabledModules()])];
+            if (wanted !== entry.value) modulesToShare = wanted;
+            for (const modId of wanted) {
               if (!optInMap.has(modId)) continue;
               try {
                 assertModuleAllowedByManagedPolicy(modId);
@@ -688,7 +719,7 @@ export function createDaemonAuthoritySync(deps: {
           continue;
         }
 
-        // The address, model and format of a decision model come together or not at all. A key never comes with them.
+        // The address, model and format of a decision model come together or not at all. Its key comes with the other keys.
         const decisionAddress = DECISION_ADDRESS_OF[entry.path];
         if (decisionAddress !== undefined && !isForOtherComputers(entries[decisionAddress])) continue;
 
@@ -865,6 +896,7 @@ export function createDaemonAuthoritySync(deps: {
       isApplyingClusterState = false;
     }
     if (hasNeverRunRulesToShare) syncClusterNeverRunRules();
+    if (modulesToShare) shareModules(cluster, modulesToShare);
   };
 
   return {
@@ -873,7 +905,7 @@ export function createDaemonAuthoritySync(deps: {
     syncClusterSetting,
     syncClusterNeverRunRules,
     bringNeverRunRules,
-    bringModels,
+    bringSettings,
     syncClusterDevices,
     applyClusterStateToLocal,
   };

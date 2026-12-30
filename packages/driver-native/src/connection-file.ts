@@ -292,6 +292,30 @@ export function nameStoredKey(path: string, id: string, isStored: (keyName: stri
   });
 }
 
+/** Puts a connection into the file as another machine has it, under the id it has there. */
+export function putConnection(
+  path: string,
+  id: string,
+  { name, address, format, models, keyName, unchecked }: Pick<ConnectionEntry, 'name' | 'address' | 'format' | 'models' | 'keyName' | 'unchecked'>,
+): Promise<void> {
+  return changeFile(path, (read) => {
+    const list = read?.list ?? [];
+    const index = readEntries(list).findIndex((entry) => entry.id === id);
+    const { defaultModels: _models, unchecked: _unchecked, apiKeyEnv: _keyName, ...raw } = asRecord(list[index]) ?? {};
+    const next: Record<string, unknown> = {
+      ...raw,
+      id,
+      displayName: name,
+      protocol: format,
+      [addressField(raw)]: address,
+      ...(keyName ? { apiKeyEnv: keyName } : {}),
+      ...(models.length > 0 ? { defaultModels: models.map((model) => `${id}/${model}`) } : {}),
+      ...(unchecked ? { unchecked } : {}),
+    };
+    return { list: index < 0 ? [...list, next] : list.map((item, at) => (at === index ? next : item)), result: undefined };
+  });
+}
+
 /** Takes a connection out of the file. Returns what was there. */
 export function removeConnection(path: string, id: string): Promise<ConnectionEntry | undefined> {
   return changeFile(path, (read) => {

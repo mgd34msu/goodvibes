@@ -162,6 +162,7 @@ import { loadCustomProviders } from './connection-file.ts';
 export {
   connectionKeyName,
   nameStoredKey,
+  putConnection,
   readConnectionFile,
   removeConnection,
   writeConnection,

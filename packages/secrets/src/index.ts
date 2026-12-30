@@ -1158,6 +1158,8 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   onAwaiting: ((by: string) => (() => void) | undefined) | undefined;
   /** Hears when a name comes to those that are stored or goes from them. Another value under the same name changes nothing in the list. */
   onListChanged: (() => void) | undefined;
+  /** Hears when something was stored, changed or deleted, by this process or another one. */
+  onChanged: (() => void) | undefined;
   private readonly externalRefCacheTtlMs: number;
   private readonly externalRefCacheMaxEntries: number;
   private readonly nowFn: () => number;
@@ -2188,7 +2190,9 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     this.inFile = inFile;
     this.entries = entries;
     const names = Object.keys(entries);
-    if (names.length !== Object.keys(before).length || names.some((name) => !Object.hasOwn(before, name))) this.onListChanged?.();
+    const isOtherList = names.length !== Object.keys(before).length || names.some((name) => !Object.hasOwn(before, name));
+    if (isOtherList) this.onListChanged?.();
+    if (isOtherList || names.some((name) => entries[name]?.updatedAt !== before[name]?.updatedAt)) this.onChanged?.();
   }
 
   /** Reload from disk whenever another process modified `secrets.enc`. */
@@ -2508,6 +2512,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     }
     for (const entry of [...before.values(), ...entries.values()]) this.invalidateExternalRefCacheForValue(entry?.value);
     if ([...entries].some(([name, entry]) => (entry === undefined) !== (before.get(name) === undefined))) this.onListChanged?.();
+    this.onChanged?.();
     return before;
   }
 
@@ -2542,7 +2547,8 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
         after.set(name, value === null ? undefined : {
           value,
           scope: name !== key && previous ? previous.scope : scope,
-          updatedAt,
+          // Another time after every change tells what has changed.
+          updatedAt: Math.max(updatedAt, (previous?.updatedAt ?? 0) + 1),
         });
       }
     }

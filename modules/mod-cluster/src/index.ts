@@ -406,8 +406,6 @@ export class ClusterService {
   readonly earlier: EarlierMachines;
   /** What every machine of the group knows. */
   readonly rows: GroupRows;
-  /** The names of the keys that go to all machines of the group. */
-  readonly keyRows: GroupRows;
   readonly copies: GroupCopies;
   /** What the machines have each other do. */
   readonly calls = new GroupCalls();
@@ -550,7 +548,6 @@ export class ClusterService {
     this.workers.sync();
     const now = (): number => (options?.clock ?? Date).now();
     this.rows = new GroupRows(db, () => this.group.nodeId, now);
-    this.keyRows = new GroupRows(db, () => this.group.nodeId, now, 'mod_cluster_keys');
     this.copies = new GroupCopies(db, (err) => {
       if (!this.disposed) console.error('What another machine of the group has could not be copied:', err instanceof Error ? err.message : err);
     });
@@ -1091,7 +1088,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
         'mod_cluster_job_leases',
         'mod_cluster_job_claims',
         'mod_cluster_rows',
-        'mod_cluster_keys',
+        'mod_cluster_marks',
         'mod_cluster_copied',
       ]);
       getService().onChanged = () => ctx.listChanged?.('machines');

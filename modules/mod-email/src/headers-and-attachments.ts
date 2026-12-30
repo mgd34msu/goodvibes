@@ -1,6 +1,6 @@
 import type * as net from 'node:net';
 import type * as tls from 'node:tls';
-import { partHasLineBreak, partsNotRead, type OutsideKey, type PdfQuestion } from '@goodvibes/contracts';
+import { partHasLineBreak, partsNotRead, type OutsideKey, type PdfQuestion, type ShareList } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ReadApart } from '@goodvibes/kernel';
 import type { UntrustedContentLedger } from '@goodvibes/policy';
@@ -124,6 +124,8 @@ export interface EmailTransportOptions {
   readonly writeLarge?: ((write: () => void) => void) | undefined;
   /** Reads what takes long in a thread. */
   readonly readApart?: ReadApart | undefined;
+  /** For what the other machines of the group are to have too. */
+  readonly shareList?: ShareList | undefined;
 }
 
 export const VALID_FOLDERS: ReadonlySet<EmailFolder> = new Set(EMAIL_FOLDERS);

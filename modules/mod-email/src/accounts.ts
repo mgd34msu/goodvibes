@@ -274,6 +274,8 @@ export class EmailAccountRegistry {
     readonly tokenEndpoint?: string | undefined;
     readonly tenantId?: string | undefined;
     readonly credentials?: EmailAccountCredentials | undefined;
+    /** For an account as another machine of the group has it. Its sign-in is stored already. */
+    readonly times?: Pick<EmailAccountRecord, 'createdAt' | 'updatedAt'> | undefined;
   }): EmailAccountRecord {
     // Connecting a mailbox again, with a new password for instance, makes no second account. What is left out stays.
     const connected = given.id?.trim() ? undefined : this.accountOf(given);
@@ -312,7 +314,7 @@ export class EmailAccountRegistry {
 
     const existing = this.getAccount(id);
     // Each kind of mailbox signs in with something else.
-    if (existing && existing.provider !== input.provider && input.credentials === undefined) {
+    if (existing && existing.provider !== input.provider && input.credentials === undefined && input.times === undefined) {
       throw new Error(`To change the kind of "${existing.label}", enter how it signs in there.`);
     }
 
@@ -350,8 +352,8 @@ export class EmailAccountRegistry {
         validatedSmtpPort,
         validatedTokenEndpoint,
         normalizedTenantId,
-        now,
-        now,
+        input.times?.createdAt ?? now,
+        input.times?.updatedAt ?? now,
       );
 
       const retargeted = Boolean(
@@ -462,8 +464,12 @@ export class EmailAccountRegistry {
     return true;
   }
 
+  hasSignIn(id: string): boolean {
+    return this.secretStore?.get(`email.account.${id}`) !== undefined;
+  }
+
   /** The account a mailbox is connected as. */
-  private accountOf(mailbox: Mailbox): EmailAccountRecord | undefined {
+  accountOf(mailbox: Mailbox): EmailAccountRecord | undefined {
     return this.listAccounts().find((account) => isSameMailbox(account, mailbox));
   }
 

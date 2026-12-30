@@ -1799,7 +1799,7 @@ function refreshTrees(s: TuiSessionState): void {
       programServers: st.programServers,
       workOf,
       agentsOf,
-      ...(session.assistant ? { startedBy: s.assistant.name } : {}),
+      ...(session.assistant ? { startedBy: s.assistant.name, isOnMachines: s.assistant.state?.machine !== undefined } : {}),
     }));
   }
 }

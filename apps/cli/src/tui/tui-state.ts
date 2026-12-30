@@ -1798,6 +1798,7 @@ function refreshTrees(s: TuiSessionState): void {
       programServers: st.programServers,
       workOf,
       agentsOf,
+      ...(session.assistant ? { startedBy: s.assistant.name } : {}),
     }));
   }
 }

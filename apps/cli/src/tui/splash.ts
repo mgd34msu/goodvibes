@@ -1,6 +1,6 @@
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { centerDisplay, getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, truncateDisplay } from './width.ts';
+import { centerDisplay, getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, truncateDisplay, wrapAnsiLine } from './width.ts';
 
 /**
  * GoodVibes vaporwave splash banner.
@@ -138,7 +138,7 @@ export function buildSplashLines(
     rows.push({ text: metaLine('↩ Your last chat is in the menu, under Chats', columns), style: 'meta' });
   }
   if (opts.about) {
-    rows.push({ text: metaLine(sanitizeDisplayText(opts.about), columns), style: 'meta' });
+    for (const line of wrapAnsiLine(sanitizeDisplayText(opts.about), Math.max(1, columns - 4))) rows.push({ text: metaLine(line, columns), style: 'meta' });
   }
   if (contextBits.length > 0 || opts.workingDir || opts.lastSessionId || opts.about) {
     rows.push({ text: '', style: 'blank' });

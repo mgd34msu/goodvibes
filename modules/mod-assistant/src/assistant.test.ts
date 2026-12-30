@@ -40,6 +40,7 @@ function service() {
     forget: () => {},
     lastWritten: () => [],
     lastShown: () => undefined,
+    answeredAt: () => 0,
     unreadSince: () => 0,
     atWork: () => [],
     changed: () => {},
@@ -96,11 +97,7 @@ test('no new mail is lost when a look at it fails or GoodVibes ends during it, a
   looks[0]!.state = 'failed';
   assistant.goOn();
   await settled();
-  expect(looks).toHaveLength(1);
-  now.is += HOUR_MS;
-  assistant.goOn();
-  await settled();
-  // It may have been too much at once.
+  // One of them may be the reason.
   expect(looks.map((look) => look.titles).slice(1)).toEqual([titles.slice(0, 2)]);
 
   // It writes of one, and GoodVibes ends with that. The look didn't go on after the start.

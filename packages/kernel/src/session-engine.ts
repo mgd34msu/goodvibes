@@ -243,6 +243,8 @@ export interface SessionEngineOptions {
   /** The sessions that were paused when GoodVibes last ended. */
   readonly pausedSessions?: Iterable<string> | undefined;
   readonly isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
+  /** Whether the model could not be reached or takes nothing now, so that the error of a turn has nothing to do with what was asked. */
+  readonly isUnanswered?: ((error: unknown) => boolean) | undefined;
   /**
    * Puts what is large of the files that a call brought beside its reply. A reply is written again with every file it
    * gets, together with those it has.
@@ -391,6 +393,7 @@ export class SessionEngine {
   private isSessionPaused?: ((sessionId: string) => boolean) | undefined;
   private isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
   private readonly keepFiles: NonNullable<SessionEngineOptions['keepFiles']>;
+  private readonly isUnanswered: SessionEngineOptions['isUnanswered'];
   private approvalTruthCallback?: ((info: {
     readonly decisionId?: string | undefined;
     readonly approved: boolean;
@@ -439,6 +442,7 @@ export class SessionEngine {
     this.isSessionPaused = options?.isSessionPaused;
     this.isSessionTerminated = options?.isSessionTerminated;
     this.keepFiles = options?.keepFiles ?? ((_sessionId, files) => [...files]);
+    this.isUnanswered = options?.isUnanswered;
     this.bootDrainDeferred = options?.deferOutboxDrain === true;
     this.skipUnregisteredOutboxKinds = options?.skipUnregisteredOutboxKinds ?? this.bootDrainDeferred;
   }
@@ -1926,12 +1930,12 @@ export class SessionEngine {
     if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
 
-  settleTurnFailed(sessionId: string, turnId: string, messageId: string, error: string): void {
+  settleTurnFailed(sessionId: string, turnId: string, messageId: string, error: string, isUnanswered = false): void {
     const assistantMessageId = this.replyNow(sessionId, turnId, messageId);
-    this.storeEnd(sessionId, turnId, () => this.storeFailed(sessionId, turnId, assistantMessageId, error));
+    this.storeEnd(sessionId, turnId, () => this.storeFailed(sessionId, turnId, assistantMessageId, error, isUnanswered));
   }
 
-  private storeFailed(sessionId: string, turnId: string, assistantMessageId: string, error: string): void {
+  private storeFailed(sessionId: string, turnId: string, assistantMessageId: string, error: string, isUnanswered: boolean): void {
     if (this.pausedTurns.has(sessionId, turnId)) {
       this.settleTurnCancelled(sessionId, turnId, assistantMessageId, this.sink.getMessage(assistantMessageId)?.content ?? '');
       return;
@@ -1941,7 +1945,10 @@ export class SessionEngine {
     this.clearToolMetaForTurn(sessionId, turnId);
     if (this.isSupersededTurn(sessionId, turnId)) return;
     const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'error');
-    this.sink.commit([{ event: { type: 'turn.failed', sessionId, turnId, assistantMessageId, error }, sessionId }, fleetUpdate.entry]);
+    this.sink.commit([
+      { event: { type: 'turn.failed', sessionId, turnId, assistantMessageId, error, ...(isUnanswered ? { isUnanswered } : {}) }, sessionId },
+      fleetUpdate.entry,
+    ]);
     void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'failed', content: error })).catch(() => {});
     if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
@@ -3197,6 +3204,7 @@ export class SessionEngine {
       const errMsg = isStorageError(error)
         ? withReason('The agent could not go on', error, dirname(this.sink.db.filename))
         : error instanceof Error ? error.message : String(error);
+      const isUnanswered = isStorageError(error) || this.isUnanswered?.(error) === true;
       let isGivenUp = false;
       return () => {
         const current = this.sink.getSession(sessionId);
@@ -3235,7 +3243,7 @@ export class SessionEngine {
           }
           isGivenUp = true;
         }
-        if (current?.activeTurnId === turnId) this.settleTurnFailed(sessionId, turnId, assistantMessageId, errMsg);
+        if (current?.activeTurnId === turnId) this.settleTurnFailed(sessionId, turnId, assistantMessageId, errMsg, isUnanswered);
       };
     };
 

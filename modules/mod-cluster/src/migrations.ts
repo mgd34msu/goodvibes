@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { FORMER_WHOLES, partsOf } from './settings-in-parts.ts';
 
 const MOD_CLUSTER_MESH_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_cluster_identity (
@@ -120,6 +121,35 @@ const GROUP_ROWS_V7_DDL = `
   );
 `;
 
+interface FormerWhole {
+  readonly path: string;
+  readonly deleted: boolean;
+  readonly value?: unknown;
+  /** When it was changed; an edit that is still held has the other one. */
+  readonly updatedAt?: number;
+  readonly queuedAt?: number;
+}
+
+/**
+ * The features that are on, the never-run rules and the like were each one value for the group, of which only the last one
+ * was left. Each thing in them has a path of its own now. It comes out the same on every machine of the group.
+ */
+function settingsIntoParts(db: Database, table: string, column: string): void {
+  const wholes = [...FORMER_WHOLES].flatMap(([path, setting]) => {
+    const row = db.query<{ json: string }, [string]>(`SELECT ${column} AS json FROM ${table} WHERE path = ?`).get(path);
+    return row ? [{ setting, entry: JSON.parse(row.json) as FormerWhole }] : [];
+  });
+  const changedAt = ({ updatedAt, queuedAt }: FormerWhole): number => updatedAt ?? queuedAt ?? 0;
+  // The never-run rules had two names, and the list written last counted.
+  for (const { setting, entry } of wholes.sort((a, b) => changedAt(a.entry) - changedAt(b.entry))) {
+    db.query(`DELETE FROM ${table} WHERE path = ?`).run(entry.path);
+    if (entry.deleted) continue;
+    for (const [path, value] of partsOf(setting, entry.value)) {
+      db.query(`INSERT OR REPLACE INTO ${table} (path, ${column}) VALUES (?, ?)`).run(path, JSON.stringify({ ...entry, path, value }));
+    }
+  }
+}
+
 export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -185,6 +215,15 @@ export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: GROUP_ROWS_V7_DDL,
     up(db: Database): void {
       runStatements(db, GROUP_ROWS_V7_DDL);
+    },
+  },
+  {
+    version: 8,
+    name: 'mod_cluster_mesh_v8_settings_in_parts',
+    checksumSource: 'settings-in-parts: modules.enabled, drivers.providers, routing.tierModels, permissions.neverRun',
+    up(db: Database): void {
+      settingsIntoParts(db, 'mod_cluster_config_replica', 'entry_json');
+      settingsIntoParts(db, 'mod_cluster_config_held', 'edit_json');
     },
   },
 ];

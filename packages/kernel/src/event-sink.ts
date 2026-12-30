@@ -2503,6 +2503,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     ).get(sessionId, turnId)?.isCutOff === 1;
   }
 
+  /** Whether a turn failed only because its model gave no answer (`isUnanswered`), as far as the events of that time are still kept. */
+  wasUnanswered(sessionId: string, turnId: string): boolean {
+    return this.db.query<{ isUnanswered: number | null }, [string, string]>(
+      "SELECT json_extract(payload_json, '$.isUnanswered') AS isUnanswered FROM events WHERE session_id = ? AND type = 'turn.failed' AND json_extract(payload_json, '$.turnId') = ? ORDER BY seq DESC LIMIT 1",
+    ).get(sessionId, turnId)?.isUnanswered === 1;
+  }
+
   /** The reply of a turn, also when it is on another branch than the one the session shows. */
   replyOfTurn(sessionId: string, turnId: string): MessageRecord | undefined {
     const found = this.db.query<{ id: string }, [string, string]>(

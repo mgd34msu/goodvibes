@@ -94,6 +94,7 @@ export interface ClusterRuntimePort {
   readonly MemoryReplicationBridge: typeof ModCluster.MemoryReplicationBridge;
   readonly sendMeshExecutionFrame: typeof ModCluster.sendMeshExecutionFrame;
   readonly SessionReplicationManager: typeof ModCluster.SessionReplicationManager;
+  readonly settingsInParts: typeof ModCluster.settingsInParts;
 }
 
 export interface MemoryRuntimePort {

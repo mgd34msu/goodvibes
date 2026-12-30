@@ -524,6 +524,8 @@ export class JobsHere {
     }
     if (from) holdToStartedFrom(daemon, session.id, from);
     this.followAgent(job, session.id);
+    // The machine that sent it knows then that it has arrived, also when the link is lost before the agent writes anything.
+    this.beat(job);
     // The job runs at the level it has on the machine that sent it, or at this machine's when that is lower
     daemon.narrowSessionCeiling(session.id, undefined, {
       ...(permissionCeiling ? { permissionMode: permissionCeiling } : {}),

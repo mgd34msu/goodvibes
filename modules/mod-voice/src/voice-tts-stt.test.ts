@@ -888,6 +888,12 @@ process.stdout.write(Buffer.alloc(640));
 
     const expectedRisks: Readonly<Record<string, 'read' | 'write' | 'admin'>> = {
       'voice.providers': 'read',
+      'voice.voices': 'read',
+      'voice.call.start': 'write',
+      'voice.call.sound': 'write',
+      'voice.call.say': 'write',
+      'voice.call.next': 'write',
+      'voice.call.end': 'write',
       'voice.capture.backends': 'read',
       'voice.capture.noiseSuppressionSupport': 'read',
       'voice.capture.diagnoseFailure': 'read',

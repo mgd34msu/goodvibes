@@ -76,6 +76,7 @@ import {
   type SessionScopeLookup,
   type WorkspaceContainmentTools,
 } from './auth-principals.ts';
+import { chatsOfCalls } from './calls-in-chats.ts';
 import { commandFolder } from './command-folder.ts';
 import type { DaemonAuthoritySync } from './daemon-authority-sync.ts';
 import { canonicalizeWorktreePath } from './daemon-boot.ts';
@@ -829,6 +830,7 @@ export function populateOptInCatalog(deps: {
       }));
     },
     onVoiceReady: (voice) => { live.voice = voice; },
+    chatsOfCalls: chatsOfCalls(daemonCtx),
     onSshRuns: (areRunning) => {
       live.areSshCommandsRunning = areRunning;
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: SSH_RUNS_CHANGED }, { adminOnly: true });

@@ -504,7 +504,7 @@ function pcmOf(samples: Float32Array): Uint8Array {
   return pcm;
 }
 
-function samplesOf(pcm: Buffer): Float32Array {
+export function samplesOf(pcm: Buffer): Float32Array {
   const samples = new Float32Array(pcm.length / 2);
   for (let i = 0; i < samples.length; i += 1) samples[i] = pcm.readInt16LE(i * 2);
   return samples;

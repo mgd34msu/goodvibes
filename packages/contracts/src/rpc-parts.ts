@@ -53,6 +53,7 @@ export type RefusalCode =
   | 'ANSWERS_WRONG'
   | 'APPROVAL_NEEDED'
   | 'BRANCH_NOT_THERE'
+  | 'CALL_OVER'
   | 'CHANGED_SINCE'
   | 'CHANNEL_MOVED'
   | 'CHAT_FILES_MISSING'

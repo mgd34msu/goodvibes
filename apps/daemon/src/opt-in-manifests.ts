@@ -158,13 +158,14 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     name: 'Voice',
     version: '4.5.0',
     kind: 'tool-pack',
-    description: 'Speaking instead of typing, and answers read aloud, with a speech service or a program on this computer',
+    description: 'Speaking instead of typing, answers read aloud, and calls, with a speech service or a program on this computer',
     capabilities: [
-      'voice.providers', 'voice.synthesize', 'voice.transcribe',
+      'voice.providers', 'voice.voices', 'voice.synthesize', 'voice.transcribe',
       'voice.recordings.list', 'voice.recordings.add', 'voice.recordings.stop', 'voice.recordings.discard', 'voice.capture.backends',
       'voice.capture.noiseSuppressionSupport', 'voice.capture.diagnoseFailure', 'voice.capture.start',
       'voice.capture.stop', 'voice.capture.cancel', 'voice.capture.status', 'voice.spoken.stripMarkdown', 'voice.spoken.start',
       'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish', 'voice.spoken.status',
+      'voice.call.start', 'voice.call.sound', 'voice.call.say', 'voice.call.next', 'voice.call.end',
     ],
   },
   'mod-payments': {

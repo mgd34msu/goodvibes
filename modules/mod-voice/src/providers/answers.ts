@@ -69,6 +69,15 @@ async function readJson(resp: Response, maxBytes: number, unreadable: (said?: st
   throw unreadable(reasonIn(written));
 }
 
+/** Thousands of voices with all that is told about each. */
+const MAX_VOICES_BYTES = 32 * 1024 * 1024;
+
+/** The voices a service names. */
+export async function readVoices(who: string, resp: Response): Promise<object> {
+  await assertDone(who, resp);
+  return readJson(resp, MAX_VOICES_BYTES, (said) => new Error(`${who} answered, but not with its voices${said ? `: ${said}` : ''}`));
+}
+
 /** The answer of a service that puts the sound in a JSON text, where `soundIn` finds it. */
 export async function readSoundInJson(
   who: string, resp: Response, text: string, soundIn: (answer: object) => unknown,

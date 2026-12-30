@@ -60,7 +60,7 @@ import type { NoticeHooks, RemoteAccessService } from '@goodvibes/mod-remote-acc
 import type { ScheduleRecord, ScheduleRunContext, ScheduleSwitches } from '@goodvibes/mod-schedules';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
-import type { VoiceService } from '@goodvibes/mod-voice';
+import type { ChatsOfCalls, VoiceService } from '@goodvibes/mod-voice';
 import type { WatcherChange, WatcherRegistry } from '@goodvibes/mod-watchers';
 import type {
   WorkflowEngine,
@@ -446,6 +446,7 @@ export function createDefaultOptInCatalog(deps: {
   /** Each time what was dictated and is kept has changed. */
   readonly onRecordings?: (() => void) | undefined;
   readonly onVoiceReady?: ((voice: VoiceService) => void) | undefined;
+  readonly chatsOfCalls?: ChatsOfCalls | undefined;
   /** Each time a command on an SSH host begins, ends or goes from their list. */
   readonly onSshRuns?: ((areRunning: boolean) => void) | undefined;
   readonly onMemoryReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
@@ -1250,6 +1251,7 @@ export function createDefaultOptInCatalog(deps: {
             hasOnlyItsOwn: () => isRestrictedDevicePrincipal(requestPrincipalStorage.getStore()),
           },
           outsideKey,
+          deps.chatsOfCalls,
         );
         deps.onVoiceReady?.(service);
         return service;

@@ -1,8 +1,8 @@
 /** The pages that an agent has open in the browser, live. The user can take the browser over, use a page as if it were here, and hand it back. */
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type RefObject } from 'react';
 import { ArrowLeft, ArrowRight, ClipboardPaste, Keyboard, Maximize2, Minimize2, RotateCw, X } from 'lucide-react';
 import { isUnknownMethod, refusalOf, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { theAgent } from '@goodvibes/client-runtime/browsed-chats';
+import { theAgent, type AboutBrowser } from '@goodvibes/client-runtime/browsed-chats';
 import type { BrowserAct, BrowserState } from '@goodvibes/contracts/browser-view';
 import { safeCopyText } from '../lib/copy-text.ts';
 import { useIsServiceAway } from '../lib/lazy-part.ts';
@@ -96,12 +96,14 @@ function Address({ state, isUsed, onGo }: { readonly state: BrowserState | undef
   );
 }
 
-export function BrowserView({ client, chat, name, first, isAlone = false, onClose, onNotify }: {
+export function BrowserView({ client, chat, name, away, first, isAlone = false, onClose, onNotify }: {
   readonly client: GoodVibesClient;
   /** The chat whose agent has the pages open. Missing for the pages that no chat has opened. */
   readonly chat: string | undefined;
   /** What the agent is called that has the browser, where it isn't the one of the chat beside it. */
   readonly name?: string | undefined;
+  /** What is said of the pages while they are on a computer that can't be reached. */
+  readonly away?: AboutBrowser | undefined;
   /** The tab that is shown first. Without one it is that of the agent. */
   readonly first?: string | undefined;
   /** Nothing stands beside it. */
@@ -122,9 +124,11 @@ export function BrowserView({ client, chat, name, first, isAlone = false, onClos
   const { press, isBusy } = usePress(client, onNotify);
   const seen = useSeen();
   const isTight = useIsTight(box);
-  const isUsed = state?.control.who === 'here';
+  const isUsed = !away && state?.control.who === 'here';
+  /** Nothing can be done in a page on a computer that can't be reached. */
+  const onStage = useMemo(() => (state && away ? { ...state, control: { who: 'agent' as const }, field: undefined } : state), [state, away]);
   // A new version of GoodVibes waits until the user is done with the page.
-  useHoldPage(() => look.isInControl);
+  useHoldPage(() => look.isInControl && !away);
 
   useEffect(() => { if (first !== undefined) look.choose(first); }, [look, first]);
   useEffect(() => {
@@ -163,16 +167,19 @@ export function BrowserView({ client, chat, name, first, isAlone = false, onClos
 
   const { control, tabs = [], pageId, asks, isLoading, isWithoutPicture } = state ?? {};
   const who = theAgent(name);
-  const said = isUsed ? (control?.isAgentWaiting ? `You have the browser. ${who} waits until you hand it back.` : 'You have the browser.')
+  const said = away ? away.text
+    : isUsed ? (control?.isAgentWaiting ? `You have the browser. ${who} waits until you hand it back.` : 'You have the browser.')
     : control?.who === 'elsewhere' ? 'You have the browser in another window.'
       : asks !== undefined ? `${who} asks you: ${asks}` : `${who} has the browser.`;
   const empty = isAway ? 'GoodVibes can\'t be reached at the moment. The page comes back by itself once it can.'
     : isUnknownMethod(problem) ? 'The browser that GoodVibes opens pages in is switched off.'
+    : away ? undefined
     : problem !== undefined ? whyNotDone('The page can\'t be shown right now', problem)
       : state === undefined ? undefined
         : tabs.length === 0 ? 'No page is open any more.'
           : isWithoutPicture ? 'This page was read without a browser, so there is no picture of it.' : undefined;
-  const isShown = tabs.length > 0 && isWithoutPicture !== true;
+  const isShown = !away && tabs.length > 0 && isWithoutPicture !== true;
+  const canMove = !away && !isBusy;
 
   return (
     <section
@@ -187,8 +194,8 @@ export function BrowserView({ client, chat, name, first, isAlone = false, onClos
       onBlur={(event) => { if (event.target === typing.current) setWriting(false); }}
     >
       <div className="gv-browser-bar">
-        <button type="button" className="gv-icon-btn" title="Back" aria-label="Back" disabled={!state?.canGoBack || isBusy} onClick={() => goes({ kind: 'back' })}><ArrowLeft size={15} /></button>
-        <button type="button" className="gv-icon-btn" title="Forward" aria-label="Forward" disabled={!state?.canGoForward || isBusy} onClick={() => goes({ kind: 'forward' })}><ArrowRight size={15} /></button>
+        <button type="button" className="gv-icon-btn" title="Back" aria-label="Back" disabled={!state?.canGoBack || !canMove} onClick={() => goes({ kind: 'back' })}><ArrowLeft size={15} /></button>
+        <button type="button" className="gv-icon-btn" title="Forward" aria-label="Forward" disabled={!state?.canGoForward || !canMove} onClick={() => goes({ kind: 'forward' })}><ArrowRight size={15} /></button>
         <button
           type="button"
           className="gv-icon-btn"
@@ -244,28 +251,28 @@ export function BrowserView({ client, chat, name, first, isAlone = false, onClos
           ))}
         </div>
       )}
-      {isShown && (
+      {(isShown || away) && (
         <div className="gv-browser-who">
           <span role="status">{said}</span>
           <span className="gv-row">
-            {!isUsed && (
+            {!isUsed && !away && (
               <button type="button" className={`gv-btn ${control?.who === 'agent' ? 'gv-btn-accent' : ''}`} disabled={isBusy} onClick={() => press((asking) => look.takeOver(asking))}>
                 {control?.who === 'elsewhere' ? 'Use It Here Too' : 'Take Over'}
               </button>
             )}
-            {control?.who !== 'agent' && (
+            {(away ? away.canHandBack : control?.who !== 'agent') && (
               <button type="button" className="gv-btn gv-btn-accent" disabled={isBusy} onClick={() => press((asking) => look.handBack(asking))}>Hand Back</button>
             )}
           </span>
         </div>
       )}
-      <BrowserStage look={look} state={state} typing={typing}>
-        {(placed) => (
+      <BrowserStage look={look} state={onStage} typing={typing}>
+        {(placed) => (away ? <div className="gv-browser-over" data-over /> : (
           <>
             <BrowserQuestions look={look} placed={placed} onAnswered={write} onError={(err) => onNotify(errMsg(err), 'error')} />
             {empty !== undefined && !state?.box && !state?.files && <div className="gv-browser-over" data-over><p className="gv-browser-card">{empty}</p></div>}
           </>
-        )}
+        ))}
       </BrowserStage>
       {isUsed && isTouch && !pastes && (
         <div className="gv-browser-hands">

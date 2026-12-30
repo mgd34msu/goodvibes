@@ -1,6 +1,6 @@
 /** A chat, and beside it the pages that its agent has open in the browser. */
 import { Suspense, useEffect, useMemo, useState, type ComponentProps } from 'react';
-import { askedInBrowser, askedWithoutBrowser, browsersOf, haveBrowser, isAskedInBrowser, type ChatsBrowser } from '@goodvibes/client-runtime/browsed-chats';
+import { aboutBrowser, askedWithoutBrowser, browsersOf, isAskedInBrowser, pageWasOn, type ChatsBrowser } from '@goodvibes/client-runtime/browsed-chats';
 import { usesBrowser, type BrowsedChat } from '@goodvibes/contracts/browser-view';
 import { useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { lazy } from '../lib/lazy-part.ts';
@@ -21,21 +21,22 @@ type ChatProps = Omit<ComponentProps<typeof ChatView>, 'clientStore'> & { readon
 /** Says above the chat that its agent has pages open, what it asks the user to do there, or that the user has the browser. */
 function BrowserLines({ browsers, client, onNotify }: { readonly browsers: readonly ChatsBrowser[] } & Pick<ChatProps, 'client' | 'onNotify'>) {
   const { press, isBusy } = usePress(client, onNotify);
-  const isPlain = (each: ChatsBrowser): boolean => !isAskedInBrowser(each) && each.takenOverAt === undefined;
-  const plain = browsers.filter(isPlain);
+  const plain = browsers.filter((each) => aboutBrowser(each) === undefined);
   return (
     <div className="gv-browser-lines">
-      {browsers.filter((each) => !isPlain(each)).map((each) => {
+      {browsers.map((each) => {
         const { sessionId } = each;
-        const isAsked = isAskedInBrowser(each);
-        return (
+        const about = aboutBrowser(each);
+        return about && (
           <div key={sessionId} className="gv-row-between" role="status">
-            <span>{isAsked ? askedInBrowser(each) : haveBrowser(each)}</span>
+            <span>{about.text}</span>
             <span className="gv-row">
-              <button type="button" className={`gv-btn ${isAsked ? 'gv-btn-accent' : ''}`} onClick={() => showBrowser(sessionId)}>
-                {isAsked ? 'Open the Browser' : 'Show'}
-              </button>
-              {!isAsked && (
+              {about.canShow && (
+                <button type="button" className={`gv-btn ${about.isAsked ? 'gv-btn-accent' : ''}`} onClick={() => showBrowser(sessionId)}>
+                  {about.isAsked ? 'Open the Browser' : 'Show'}
+                </button>
+              )}
+              {about.canHandBack && (
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -87,8 +88,9 @@ export function ChatWithBrowser(props: ChatProps) {
   const lastUse = useClientStore(clientStore, ({ messagesBySession }) => (own === undefined ? undefined
     : messagesBySession[own.sessionId]?.findLast(({ tools }) => tools?.some(({ toolName }) => usesBrowser(toolName)))?.id));
   const isAsked = own !== undefined && isAskedInBrowser(own);
-  const leadsThere = lastUse !== undefined && !shown.has(id ?? '');
-  const atStep = useMemo(() => (leadsThere ? { messageId: lastUse, isAsked } : undefined), [leadsThere, lastUse, isAsked]);
+  const isGone = own?.away && pageWasOn(own.away);
+  const leadsThere = lastUse !== undefined && (isGone !== undefined || !shown.has(id ?? ''));
+  const atStep = useMemo(() => (leadsThere ? { messageId: lastUse, isAsked, isGone } : undefined), [leadsThere, lastUse, isAsked, isGone]);
   // One that was opened stays when its last page is closed, as the agent may open another.
   const [known, setKnown] = useState<ReadonlyMap<string, { readonly under: string; readonly agent?: string | undefined }>>(new Map());
   useEffect(() => {
@@ -102,6 +104,8 @@ export function ChatWithBrowser(props: ChatProps) {
   const open = opened.at(-1);
   const isOpen = open !== undefined && client !== null && seesPages;
   const others = isOpen ? browsers.filter(({ sessionId }) => sessionId !== open) : browsers;
+  const inView = browsers.find(({ sessionId, away }) => sessionId === open && away);
+  const away = useMemo(() => inView && aboutBrowser(inView), [inView]);
 
   return (
     <BrowserHere.Provider value={atStep}>
@@ -118,6 +122,7 @@ export function ChatWithBrowser(props: ChatProps) {
               client={client}
               chat={open}
               name={open === id ? undefined : known.get(open)?.agent}
+              away={away}
               onClose={() => hideBrowsers(opened)}
               onNotify={onNotify}
             />

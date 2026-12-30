@@ -112,7 +112,7 @@ describe('A session opened again', () => {
       const [agent] = saved.agentRunsBySession![main]!;
       expect(agent).toMatchObject({ title: 'helper', status: 'completed', tools: 1 });
       const { agents } = await again.call<{ agents: AgentRunRecord[] }>('session.agentRuns', { sessionId: main, agentIds: [agent!.sessionId] });
-      expect(agents[0]?.message?.parts?.map((p) => p.kind)).toEqual(['tool', 'text']);
+      expect(agents[0]?.messages?.map(({ parts }) => parts?.map((p) => p.kind))).toEqual([['tool', 'text']]);
       expect(agents[0]?.task).toContain('check b.ts');
 
       // The home folder is shortened there, so what comes after it begins earlier.
@@ -133,10 +133,10 @@ describe('A session opened again', () => {
       expect(onPhone.notesBySession?.[main]?.map((n) => n.id)).toEqual(['note-1']);
       const opened = await phone.loadSessionDetail(main);
       isWhole(opened.messages.at(-1)!);
-      expect(opened.agents).toMatchObject([{ title: 'helper', status: 'completed', tools: 1, message: { parts: [{ kind: 'tool' }, { kind: 'text' }] } }]);
+      expect(opened.agents).toMatchObject([{ title: 'helper', status: 'completed', tools: 1, messages: [{ parts: [{ kind: 'tool' }, { kind: 'text' }] }] }]);
       expect(opened.notes?.map((n) => n.id)).toEqual(['note-1']);
       const older = await phone.call<{ agents: AgentRunRecord[] }>('session.agentRuns', { sessionId: main, agentIds: [agent!.sessionId] });
-      expect(older.agents[0]?.message?.parts?.map((p) => p.kind)).toEqual(['tool', 'text']);
+      expect(older.agents[0]?.messages?.map(({ parts }) => parts?.map((p) => p.kind))).toEqual([['tool', 'text']]);
 
       // An agent started before there is any reply has a place too, and is nothing the model said.
       const fresh = (await client.call<SessionRecord>('session.create', { projectId: project, title: 'Fresh' })).id;

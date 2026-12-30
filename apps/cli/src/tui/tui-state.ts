@@ -1747,18 +1747,24 @@ function agentWorkReader(s: TuiSessionState): (sessionId: string) => AgentWork |
     const run = s.agentRuns.get(sessionId) ?? runs.get(sessionId);
     if (!session && !run) return undefined;
     const messages = st.messagesBySession[sessionId];
-    const first = messages?.find((m) => m.role === 'assistant');
     // Only its first reply was work for this session, and that may not be among the messages that are here.
-    const isFirst = first !== undefined && (run?.message
-      ? run.message.id === first.id && (hasEnded(first) || !hasEnded(run.message))
-      : run?.finishedAt === undefined || (hasEnded(first) && first.createdAt <= run.finishedAt));
-    const message = isFirst ? first : run?.message;
+    const known = run?.messages ?? [];
+    const here = messages?.find((m) => m.role === 'assistant');
+    const first = known[0] ?? (here && (run?.finishedAt === undefined || (hasEnded(here) && here.createdAt <= run.finishedAt)) ? here : undefined);
+    // It goes on in a further message below each that was written into it.
+    const live = first ? (messages ?? []).filter((m) => m.role === 'assistant' && (m.id === first.id || (m.turnId !== undefined && m.turnId === first.turnId))) : [];
+    const reply = [
+      ...known.map((m) => {
+        const now = live.find(({ id }) => id === m.id);
+        return now && (hasEnded(now) || !hasEnded(m)) ? now : m;
+      }),
+      ...live.filter(({ id }) => !known.some((m) => m.id === id)),
+    ];
     return {
       title: session?.title ?? run!.title,
       task: run?.task ?? messages?.find((m) => m.role === 'user')?.content,
       startedAt: session?.createdAt ?? run?.startedAt,
-      message,
-      thinking: message ? st.thinkingByMessage[message.id] ?? message.thinking ?? '' : '',
+      reply: reply.map((message) => ({ message, thinking: st.thinkingByMessage[message.id] ?? message.thinking ?? '' })),
       run,
       holds: session?.status === 'waiting_approval' ? 'waiting for you' : undefined,
     };

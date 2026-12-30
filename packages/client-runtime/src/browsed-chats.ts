@@ -1,5 +1,5 @@
 /** Which pages of the browser belong to a chat, and what the apps say of them. */
-import { ASK_USER_TOOL, usesBrowser, type BrowsedChat } from '@goodvibes/contracts/browser-view';
+import { ASK_USER_TOOL, usesBrowser, type BrowsedChat, type BrowserAway } from '@goodvibes/contracts/browser-view';
 import type { LimitedRights, MessageRecord, SessionRecord } from '@goodvibes/contracts';
 
 export interface ChatsBrowser extends BrowsedChat {
@@ -27,13 +27,13 @@ export function browsersOf(chats: readonly BrowsedChat[], sessions: readonly Ses
   return mine.length > 0 ? mine : NONE;
 }
 
-/** The agent can't go on without the user, who isn't there yet. */
-export const isAskedInBrowser = ({ asks, takenOverAt }: BrowsedChat): boolean => asks !== undefined && takenOverAt === undefined;
+/** The agent can't go on without the user, who isn't there yet and can get there. */
+export const isAskedInBrowser = ({ asks, takenOverAt, away }: BrowsedChat): boolean => asks !== undefined && takenOverAt === undefined && away === undefined;
 
 /** Who has the browser, at the beginning of a sentence. */
 export const theAgent = (agent: string | undefined): string => (agent === undefined ? 'The agent' : `The agent "${agent}"`);
 
-export const askedInBrowser = ({ agent, asks = '' }: ChatsBrowser): string => `${theAgent(agent)} asks you: ${asks}`;
+const askedInBrowser = ({ agent, asks = '' }: ChatsBrowser): string => `${theAgent(agent)} asks you: ${asks}`;
 
 /** On a connection that can't show the browser: what the agent asks the user to do there, as long as nothing has followed in the chat. */
 export function askedWithoutBrowser(rights: LimitedRights | undefined, messages: readonly MessageRecord[] | undefined): string | undefined {
@@ -45,11 +45,39 @@ export function askedWithoutBrowser(rights: LimitedRights | undefined, messages:
   const asked = steps.findLast(({ toolName }) => usesBrowser(toolName));
   const request = asked?.toolName !== ASK_USER_TOOL ? undefined : asked.status === 'running' ? asked.progress : asked.status === 'done' ? asked.detail : undefined;
   if (!request) return undefined;
-  return `${askedInBrowser({ sessionId: last.sessionId, pages: 1, title: '', asks: request })}${/[.!?…]$/.test(request) ? '' : '.'} `
+  return `${asSentence(askedInBrowser({ sessionId: last.sessionId, pages: 1, title: '', asks: request }))} `
     + 'The browser opens on the computer GoodVibes runs on, or on a device with full rights.';
 }
 
-export const haveBrowser = ({ agent }: ChatsBrowser): string => `You have the browser${agent === undefined ? '' : ` of the agent "${agent}"`}. The agent waits with its next step in it until you hand it back.`;
+const asSentence = (text: string): string => (/[.!?…]$/.test(text) ? text : `${text}.`);
+
+/** In place of the way to a page on a computer that can't be reached. */
+export const pageWasOn = ({ machine, isClosed }: BrowserAway): string => `The page was open on ${machine}, which is off${isClosed ? '' : ' or can\'t be reached'}.`;
+
+/** What the apps say of the pages of an agent. Those that need nothing of the user, and can be shown, need no words. */
+export interface AboutBrowser {
+  readonly text: string;
+  readonly isAsked: boolean;
+  readonly canShow: boolean;
+  readonly canHandBack: boolean;
+}
+
+export function aboutBrowser(browser: ChatsBrowser): AboutBrowser | undefined {
+  const { agent, asks, takenOverAt, away } = browser;
+  const isTaken = takenOverAt !== undefined;
+  const itsBrowser = `browser${agent === undefined ? '' : ` of the agent "${agent}"`}`;
+  if (away) {
+    const says = (text: string, canHandBack = false): AboutBrowser => ({ text, isAsked: false, canShow: false, canHandBack });
+    const { machine, isClosed, isHandedBack } = away;
+    if (isTaken && isClosed) return says(`You had the ${itsBrowser}. ${pageWasOn(away)}`);
+    if (isHandedBack) return says(`${theAgent(agent)} gets the browser on ${machine} back as soon as that computer can be reached.`);
+    if (isTaken) return says(`You have the ${itsBrowser} on ${machine}, which can't be reached right now.`, true);
+    if (asks !== undefined) return says(`${asSentence(askedInBrowser(browser))} ${pageWasOn(away)}`);
+    return says(`The ${itsBrowser} is on ${machine}, which can't be reached right now.`);
+  }
+  if (isTaken) return { text: `You have the ${itsBrowser}. The agent waits with its next step in it until you hand it back.`, isAsked: false, canShow: true, canHandBack: true };
+  return asks === undefined ? undefined : { text: askedInBrowser(browser), isAsked: true, canShow: true, canHandBack: false };
+}
 
 /** The part of an address of the web app that opens a chat with the browser beside it. */
 export const browserPath = (chat: string, browser: string): string => `/#/session/${encodeURIComponent(chat)}?browser=${encodeURIComponent(browser)}`;

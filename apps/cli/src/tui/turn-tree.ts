@@ -88,8 +88,8 @@ export function createTurnTree(id: string): TurnTree {
 
 const isSameWork = (a: AgentWork | undefined, b: AgentWork | undefined): boolean => a === b || (
   a !== undefined && b !== undefined
-  && a.message === b.message && a.thinking === b.thinking && a.run === b.run
-  && a.title === b.title && a.task === b.task && a.startedAt === b.startedAt && a.holds === b.holds
+  && a.reply.length === b.reply.length && a.reply.every(({ message, thinking }, i) => message === b.reply[i]!.message && thinking === b.reply[i]!.thinking)
+  && a.run === b.run && a.title === b.title && a.task === b.task && a.startedAt === b.startedAt && a.holds === b.holds
 );
 
 /** Bring a tree up to date with its message, and with the agents working for it. */

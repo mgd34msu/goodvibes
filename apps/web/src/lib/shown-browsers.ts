@@ -7,6 +7,8 @@ export interface BrowserAtStep {
   readonly messageId: string;
   /** The agent asks the user to go on there. */
   readonly isAsked: boolean;
+  /** What is said instead when the page is on a computer that can't be reached. */
+  readonly isGone?: string | undefined;
 }
 
 /** For what is drawn within a chat, while its agent has a page open that the user can be shown. */

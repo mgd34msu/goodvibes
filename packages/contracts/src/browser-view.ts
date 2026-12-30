@@ -7,7 +7,7 @@
  * - `browser.view.leave`: `{ viewId, isGone? }`. A window that is closed, or, with `isGone`, may only be loading again.
  * - `browser.view.takeOver`: `{ viewId, chat? }` → BrowserControl. From then on this window may use the pages of the chat,
  *   and the agent's next step waits.
- * - `browser.view.handBack`: `{ chat? }`. The agent goes on, whichever window took over.
+ * - `browser.view.handBack`: `{ chat? }` → BrowserHandedBack. The agent goes on, whichever window took over.
  * - `browser.view.act`: BrowserActs → BrowserActed
  * - `browser.view.addFile`: BrowserFilePiece → `{ received, isWhole }`. A piece of a file the page asked for.
  */
@@ -31,6 +31,23 @@ export interface BrowsedChat {
   /** For a chat on another of the user's machines, which the apps don't know: the one it works for, and what it is called. */
   readonly under?: string | undefined;
   readonly agent?: string | undefined;
+  /** The pages are on another of the user's machines, which can't be reached now. */
+  readonly away?: BrowserAway | undefined;
+}
+
+export interface BrowserAway {
+  /** What that machine is called. */
+  readonly machine: string;
+  /** GoodVibes has ended there, and its pages were closed with it. Without this nobody knows whether they are still open. */
+  readonly isClosed?: boolean | undefined;
+  /** The user has handed the browser back meanwhile. The agent gets it as soon as that machine can be reached again. */
+  readonly isHandedBack?: boolean | undefined;
+}
+
+export interface BrowserHandedBack {
+  readonly handedBack: boolean;
+  /** When it isn't handed back yet: why, and when it will be. */
+  readonly note?: string | undefined;
 }
 
 export interface BrowserTab {

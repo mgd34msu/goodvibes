@@ -59,9 +59,11 @@ export interface AgentWork {
   readonly title: string;
   readonly task?: string | undefined;
   readonly startedAt?: number | undefined;
-  /** Its first reply; missing while it has not begun, and for older agents until it is asked for. */
-  readonly message?: MessageRecord | undefined;
-  readonly thinking: string;
+  /**
+   * Its first reply, in the messages it is written in, each with what the model thought. There are none while it has not
+   * begun, and for older agents until they are asked for.
+   */
+  readonly reply: ReadonlyArray<{ readonly message: MessageRecord; readonly thinking: string }>;
   readonly run?: AgentRunRecord | undefined;
   /** Why it isn't at work just now, though it isn't done. */
   readonly holds?: 'waiting for you' | undefined;
@@ -286,11 +288,16 @@ const RUN_RESULT: Readonly<Record<RunStatus, readonly ResultPart[]>> = {
 
 const CUT_OFF: readonly ResultPart[] = [{ text: 'cut off', tone: 'plain' }];
 
-const statusOf = ({ message, run }: AgentWork): RunStatus =>
-  (message ? RUN_STATUS[message.deliveryState] ?? 'running' : run?.status ?? 'running');
+/** The message its reply ends in, or goes on in. */
+const lastOf = ({ reply }: AgentWork): MessageRecord | undefined => reply.at(-1)?.message;
+
+const statusOf = (work: AgentWork): RunStatus => {
+  const last = lastOf(work);
+  return last ? RUN_STATUS[last.deliveryState] ?? 'running' : work.run?.status ?? 'running';
+};
 
 const endOf = (work: AgentWork, status: RunStatus): number | undefined =>
-  (status === 'running' ? undefined : work.message?.updatedAt ?? work.run?.finishedAt ?? work.startedAt ?? 0);
+  (status === 'running' ? undefined : lastOf(work)?.updatedAt ?? work.run?.finishedAt ?? work.startedAt ?? 0);
 
 /** What is done on a lane just now, or was last. */
 function stepOn(lane: string, work: readonly LaneEvent[]): string | undefined {
@@ -325,9 +332,8 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
     return uses.get(sessionId);
   };
 
-  /** What one message wrote and did, on `lane`. */
-  const writeMessage = (out: LaneEvent[], message: MessageRecord, thinking: string, lane: string, depth: number): Sum => {
-    const sum = newSum();
+  /** What one message wrote and did, on `lane`. It adds to `sum`. */
+  const writeMessage = (out: LaneEvent[], message: MessageRecord, thinking: string, lane: string, depth: number, sum = newSum()): Sum => {
     addCost(sum, message.usage);
     const isOver = message.deliveryState !== 'streaming';
     const parts = partsOf(message);
@@ -464,12 +470,13 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
   /** The work done in a session of its own, or what is known of it without that. */
   const writeWork = (out: LaneEvent[], sessionId: string, lane: string, rowId: string, depth: number): Sum => {
     const work = workOf(sessionId);
-    if (work?.message && depth < MAX_DEPTH) return writeMessage(out, work.message, work.thinking, lane, depth + 1);
     const sum = newSum();
-    if (work?.run) {
+    if (work && work.reply.length > 0 && depth < MAX_DEPTH) {
+      for (const { message, thinking } of work.reply) writeMessage(out, message, thinking, lane, depth + 1, sum);
+    } else if (work?.run) {
       sum.tools = work.run.tools;
       addCost(sum, work.run);
-      if (!work.message) missing.set(rowId, sessionId);
+      if (work.reply.length === 0) missing.set(rowId, sessionId);
     }
     return sum;
   };
@@ -497,7 +504,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
     const status = statusOf(work);
     const inner: LaneEvent[] = [];
     const sum = writeWork(inner, sessionId, sessionId, id, depth);
-    if (status === 'failed') writeError(inner, sessionId, work.message?.error, sum);
+    if (status === 'failed') writeError(inner, sessionId, lastOf(work)?.error, sum);
     const endedAt = endOf(work, status);
     out.push({
       kind: 'spawn',
@@ -506,7 +513,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
       lane: sessionId,
       label: work.title,
       note: firstLine(work.task),
-      closedNote: status === 'running' ? stepOn(sessionId, inner) : status === 'failed' ? firstLine(work.message?.error) : undefined,
+      closedNote: status === 'running' ? stepOn(sessionId, inner) : status === 'failed' ? firstLine(lastOf(work)?.error) : undefined,
       agentId: sessionId,
       ...factsOf(sum),
       ...agentStands(work, status),
@@ -519,7 +526,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
   /** How an agent is getting on. */
   const agentStands = (work: AgentWork, status: RunStatus): RowFacts => (status === 'running' && work.holds
     ? { result: [{ text: work.holds, tone: 'live' }] }
-    : { ...timesOf(work.startedAt, endOf(work, status)), result: work.message?.isCutOff ? CUT_OFF : RUN_RESULT[status] });
+    : { ...timesOf(work.startedAt, endOf(work, status)), result: lastOf(work)?.isCutOff ? CUT_OFF : RUN_RESULT[status] });
 
   /** The row of an agent in a reply that did not start it. */
   const agentRow = (sessionId: string, id: string, lane: string): Bead | undefined => {

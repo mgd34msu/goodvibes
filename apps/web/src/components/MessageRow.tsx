@@ -186,6 +186,7 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
 function ShowBrowser({ message: { id, sessionId } }: { readonly message: MessageRecord }) {
   const here = useContext(BrowserHere);
   if (here?.messageId !== id) return null;
+  if (here.isGone !== undefined) return <div className="gv-muted" style={{ margin: '4px 0 6px 6px', fontSize: 'var(--text-sm)' }}>{here.isGone}</div>;
   return (
     <button
       type="button"

@@ -578,9 +578,8 @@ describe('component parity & defect regression proofs', () => {
     expect(chatUnavailableHtml).toContain('GoodVibes can&#x27;t keep this command off the network.');
     expect(chatUnavailableHtml).toContain('api.github.com');
     expect(chatUnavailableHtml).toContain('Approve Once');
-    expect(chatUnavailableHtml).not.toContain('Approve Once (Offline)');
-    expect(chatUnavailableHtml).not.toContain('Approve Once Offline');
-    expect(chatUnavailableHtml).not.toContain('Approve Once (With Network)');
+    expect(chatUnavailableHtml).not.toContain('>Offline');
+    expect(chatUnavailableHtml).not.toContain('Approve Online');
     expect(chatUnavailableHtml).not.toContain('This command runs without the network.');
 
     const workUnavailableHtml = renderToStaticMarkup(
@@ -597,8 +596,8 @@ describe('component parity & defect regression proofs', () => {
     expect(workUnavailableHtml).toContain('GoodVibes can&#x27;t keep this command off the network.');
     expect(workUnavailableHtml).toContain('api.github.com');
     expect(workUnavailableHtml).toContain('Approve Once');
-    expect(workUnavailableHtml).not.toContain('Approve Once (Offline)');
-    expect(workUnavailableHtml).not.toContain('Approve Once (With Network)');
+    expect(workUnavailableHtml).not.toContain('>Offline');
+    expect(workUnavailableHtml).not.toContain('Approve Online');
     expect(workUnavailableHtml).not.toContain('This command runs without the network.');
 
     const isolatedState = {
@@ -635,7 +634,7 @@ describe('component parity & defect regression proofs', () => {
     );
     expect(workIsolatedHtml).toContain('This command runs without the network.');
     expect(workIsolatedHtml).toContain('registry.npmjs.org');
-    expect(workIsolatedHtml).toContain('Approve Once (With Network)');
-    expect(workIsolatedHtml).toContain('Approve Once (Offline)');
+    expect(workIsolatedHtml).toContain('>Approve Online<');
+    expect(workIsolatedHtml).toContain('>Offline<');
   });
 });

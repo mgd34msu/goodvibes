@@ -151,6 +151,7 @@ import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { beginCall, callSound } from '../lib/voice/begin-call.ts';
 import { callNow, useCallNow } from '../lib/voice/call-now.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
+import { ApprovalAnswers } from './ApprovalAnswers.tsx';
 import { ApprovalNetwork } from './ApprovalNetwork.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { AssistantGreeting, HappenedRow } from './AssistantRows.tsx';
@@ -1915,8 +1916,6 @@ export function ChatView(props: {
             const appSession = sessions.find((s) => s.id === app.sessionId);
             const isOtherSession = app.sessionId !== activeSessionId;
             const isHotkeyTarget = hotkeyApproval?.id === app.id;
-            const namesKeys = isHotkeyTarget && !isTouch;
-            const choices = approvalChoices(app);
             return (
               <div
                 key={app.id}
@@ -1954,63 +1953,11 @@ export function ChatView(props: {
                     onDecline={() => void resolveApprovalWithStepUp(app.id, app.sessionId, false)}
                   />
                 ) : (
-                <div className="gv-row-wrap">
-                  {app.networkIsolated && (
-                    <button
-                      type="button"
-                      className="gv-btn gv-btn-accent"
-                      onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'once', true)}
-                    >
-                      Approve Once (With Network)
-                    </button>
-                  )}
-                  {choices.includes('once') && (
-                    <button
-                      type="button"
-                      className={`gv-btn ${app.networkIsolated ? '' : 'gv-btn-accent'}`}
-                      onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'once')}
-                    >
-                      {namesKeys
-                        ? (app.networkIsolated ? 'Approve Once Offline (y)' : 'Approve Once (y)')
-                        : (app.networkIsolated ? 'Approve Once (Offline)' : 'Approve Once')}
-                    </button>
-                  )}
-                  {choices.includes('session') && (
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'session')}
-                    >
-                      {namesKeys ? 'Approve for This Chat (a)' : 'Approve for This Chat'}
-                    </button>
-                  )}
-                  {choices.includes('workspace') && (
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'workspace')}
-                    >
-                      {namesKeys ? 'Approve for This Project (w)' : 'Approve for This Project'}
-                    </button>
-                  )}
-                  {choices.includes('always') && (
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      title="Don't ask for this again, in any chat"
-                      onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'always')}
-                    >
-                      Approve Always
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="gv-btn gv-btn-danger"
-                    onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, false)}
-                  >
-                    {namesKeys ? 'Deny (n)' : 'Deny'}
-                  </button>
-                </div>
+                  <ApprovalAnswers
+                    approval={app}
+                    namesKeys={isHotkeyTarget && !isTouch}
+                    onAnswer={(...answer) => void resolveApprovalWithStepUp(app.id, app.sessionId, ...answer)}
+                  />
                 )}
               </div>
             );

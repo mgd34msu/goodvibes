@@ -92,7 +92,7 @@ function makeStubDriver(
 }
 
 describe('Daemon Security, Multi-User Isolation & Cross-Domain Wiring', () => {
-  test('STATIC_MANIFESTS capability parity across all 37 opt-in daemon modules', async () => {
+  test('STATIC_MANIFESTS capability parity across all 38 opt-in daemon modules', async () => {
     const tmp = makeTempDir('gv-manifest-parity-');
     try {
       const sink = new EventSink(':memory:');
@@ -105,7 +105,7 @@ describe('Daemon Security, Multi-User Isolation & Cross-Domain Wiring', () => {
       const catalogIds = catalog.map((e) => e.manifest.id).sort();
       const staticIds = Object.keys(STATIC_MANIFESTS).sort();
       expect(catalogIds).toEqual(staticIds);
-      expect(catalogIds.length).toBe(37);
+      expect(catalogIds.length).toBe(38);
 
       const registry = new ModuleRegistry(sink);
       for (const entry of catalog) {

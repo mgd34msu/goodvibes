@@ -142,7 +142,7 @@ At every stop the `never-run` list, OS sandboxing (unless you switch it off in t
 
 ### Runs Everywhere You Work
 
-- **37 opt-in modules, MCP & QuickJS plugins:** Lazily loaded `ModuleContext` extensions with live enable/disable toggles (`/modules`), out-of-process MCP servers and unified MCP Gateway over stdio/HTTP/SSE with OAuth 2.1, SHA-256 tool schema pinning, and elicitation, plus Ed25519-signed capability bundles and virtual `@goodvibes/plugin-sdk` running inside QuickJS-WASM (`goodvibes plugin`).
+- **38 opt-in modules, MCP & QuickJS plugins:** Lazily loaded `ModuleContext` extensions with live enable/disable toggles (`/modules`), out-of-process MCP servers and unified MCP Gateway over stdio/HTTP/SSE with OAuth 2.1, SHA-256 tool schema pinning, and elicitation, plus Ed25519-signed capability bundles and virtual `@goodvibes/plugin-sdk` running inside QuickJS-WASM (`goodvibes plugin`).
 - **Chat, mobile & remote access:** Pair your phone via QR (`goodvibes pair`) with WebAuthn passkey step-up, let the agent ask it for a picture or its location, connect over LAN, Tailscale, Cloudflare Zero Trust, or zero-knowledge E2EE Noise-NK relay (`goodvibes relay serve`), or chat via Telegram, Slack, Discord, WhatsApp, and Matrix.
 - **Editors & scripts:** Run as an ACP agent in editors (`goodvibes acp`) or an MCP server (`goodvibes mcp serve`), or script headless runs with `goodvibes run "..." --output json` and deterministic [exit codes](docs/exit-codes.md).
 - **Multi-machine:** Attach over SSH (`goodvibes --ssh <target>`), manage multiple hosts concurrently (`MultiEnvironmentConnectionPool` / `/hosts`), or link daemons into a cryptographically authenticated Cluster Mesh.
@@ -165,10 +165,10 @@ At every stop the `never-run` list, OS sandboxing (unless you switch it off in t
 | [docs/providers-and-models.md](docs/providers-and-models.md) | 54 built-in providers, your own proxies and model servers, live `models.dev` refresh, subscription OAuth, synthetic `multi/` pools, and CLI harnesses |
 | [docs/autonomy-and-permissions.md](docs/autonomy-and-permissions.md) | 6-stop Autonomy Slider, what the decision model is asked, bounded shell AST walker, `never-run` rails, and exposure taint |
 | [docs/web-desktop-and-remote.md](docs/web-desktop-and-remote.md) | Web UI loopback auto-connect, Tauri Desktop app, Multi-Host Pool, QR pairing, Noise-NK E2EE relay, WebAuthn step-up, Cloudflare Zero Trust, Tailscale, Linked Computers, and Cluster Mesh |
-| [docs/modules-and-mcp.md](docs/modules-and-mcp.md) | All 37 opt-in modules, MCP pinning/OAuth 2.1/elicitation, skills, hooks, and QuickJS-isolated signed plugins |
+| [docs/modules-and-mcp.md](docs/modules-and-mcp.md) | All 38 opt-in modules, MCP pinning/OAuth 2.1/elicitation, skills, hooks, and QuickJS-isolated signed plugins |
 | [docs/cli-flags.md](docs/cli-flags.md) | Complete CLI subcommands, headless `goodvibes run`, and flag reference |
 | [docs/exit-codes.md](docs/exit-codes.md) | Standard process exit codes across all binaries |
-| [docs/architecture.md](docs/architecture.md) | Monorepo layout (28 packages, 37 modules, 4 apps), spine layering, event sourcing, wire protocol, and 19 automated CI checks |
+| [docs/architecture.md](docs/architecture.md) | Monorepo layout (28 packages, 38 modules, 4 apps), spine layering, event sourcing, wire protocol, and 19 automated CI checks |
 | [docs/security.md](docs/security.md) | Threat model, shell AST walker, OS sandboxing, SSRF containment, OS-keychain vault, passwords and keys kept out of logs, Git hardening, per-principal isolation, and Antigravity safety policy |
 | [docs/llms-full.txt](docs/llms-full.txt) | Generated single-file reference index for LLMs (`bun run llms:generate`) |
 

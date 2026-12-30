@@ -27,6 +27,7 @@
     "@goodvibes/import-v3": "workspace:*",
     "@goodvibes/judgment": "workspace:*",
     "@goodvibes/kernel": "workspace:*",
+    "@goodvibes/mod-assistant": "workspace:*",
     "@goodvibes/mod-bookmarks": "workspace:*",
     "@goodvibes/mod-browser": "workspace:*",
     "@goodvibes/mod-calendar": "workspace:*",

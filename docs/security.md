@@ -1,6 +1,6 @@
 # GoodVibes v4 Security Model
 
-GoodVibes v4.5.0 enforces defense in depth across its spine, drivers, tools, daemon, remote protocols, and all 37 opt-in modules.
+GoodVibes v4.5.0 enforces defense in depth across its spine, drivers, tools, daemon, remote protocols, and all 38 opt-in modules.
 
 ---
 

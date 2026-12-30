@@ -1178,6 +1178,12 @@ export function createDaemonChannelBridge(deps: {
     });
   };
 
+  /** Whether it is an agent of the assistant's, or a chat in which it looks at something: what comes of these the assistant says. */
+  const isToldByAssistant = (sessionId: string): boolean => {
+    const chat = live.assistant?.chat;
+    return chat !== undefined && chat.sessionId !== sessionId && engine.userSessionOf(sessionId) === chat.sessionId;
+  };
+
   const attachRuntimeEventSubscription: DaemonChannelBridge['attachRuntimeEventSubscription'] = () => {
     // Seed sessionCwdCache for any sessions persisted before daemon restart so `post-session` hooks always see `cwd`
     const folders = new Map(sink.allProjects().map(({ id, path }) => [id, path]));
@@ -1323,7 +1329,7 @@ export function createDaemonChannelBridge(deps: {
             about: `approval:${ev.approval.id}`,
             requiredAnyScopes: ['admin'],
           });
-        } else if (ev.type === 'turn.failed') {
+        } else if (ev.type === 'turn.failed' && !isToldByAssistant(ev.sessionId)) {
           dispatchScopedPush({
             title: 'The agent could not finish',
             body: ev.error.trim() || 'No reason was given.',
@@ -1341,9 +1347,9 @@ export function createDaemonChannelBridge(deps: {
   };
 
   const announceFinished: DaemonChannelBridge['announceFinished'] = ({ sessionId, turnId, content }) => {
-    if (!live.remoteAccessService) return;
+    if (!live.remoteAccessService || isToldByAssistant(sessionId)) return;
     dispatchScopedPush({
-      title: 'The agent is done',
+      title: live.assistant?.isChat(sessionId) ? live.assistant.settings.name : 'The agent is done',
       body: content.trim() || 'Open the chat to see what it did.',
       data: { kind: 'completion', sessionId, turnId },
       about: `chat:${sessionId}`,

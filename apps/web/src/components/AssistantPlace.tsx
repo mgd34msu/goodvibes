@@ -67,13 +67,17 @@ export function AssistantPlace({ where, isActive }: { readonly where: 'sidebar' 
 function Head({ here, store }: { readonly here: AssistantHere; readonly store: ClientStore }) {
   const { state, name, look, picture } = here;
   const does = useDoes(store, state);
-  const line = state?.chat ? assistantLine(state, does) : '';
+  const line = state?.chat ? assistantLine(state, does) : [];
   return (
     <button type="button" className="gv-assistant-who" title={state?.chat ? `Customize ${name}` : name} disabled={!state?.chat} onClick={here.openSettings}>
       <AssistantFace look={look} picture={picture} size={30} mood={moodOf(state, does)} />
       <span className="gv-assistant-texts">
         <span className="gv-assistant-name gv-truncate">{name}</span>
-        {line && <span className="gv-assistant-last gv-truncate">{line}</span>}
+        {line.length > 0 && (
+          <span className="gv-assistant-last gv-assistant-now">
+            {line.map((part, i) => <span key={i} className="gv-truncate">{i > 0 ? `· ${part}` : part}</span>)}
+          </span>
+        )}
       </span>
     </button>
   );

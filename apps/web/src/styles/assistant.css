@@ -97,6 +97,9 @@
 .gv-assistant-who:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .gv-assistant-who .gv-assistant-texts { line-height: 17px; }
 .gv-assistant-who .gv-assistant-name { font-size: var(--text-base); letter-spacing: -0.01em; }
+/* One line high: what has no room left in it goes as a whole */
+.gv-assistant-now { display: flex; flex-wrap: wrap; column-gap: 4px; height: 17px; overflow: hidden; }
+.gv-assistant-now > span { max-width: 100%; }
 
 /* In its chat */
 .gv-assistant-greeting { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; }
@@ -183,13 +186,14 @@
 .gv-item-links { display: flex; gap: 14px; padding-top: 2px; font-size: 12px; }
 .gv-item-check .gv-item-hover, .gv-item-check:hover .gv-item-empty { display: none; }
 .gv-item-check:hover .gv-item-hover { display: inline; }
-.gv-item-line { font-size: 12px; color: var(--text-3); }
+.gv-item-line { font-size: 12px; color: var(--text-3); text-wrap: pretty; }
 .gv-item-line.needs-you { color: var(--warn); }
 
 @media (max-width: 900px) {
   .gv-assistant-place, .gv-assistant-room { height: 56px; }
-  .gv-assistant-who { flex: 1 1 0; padding-left: 0; }
+  .gv-assistant-who { flex: 1 1 0; padding-inline: 0; }
   /* The room around its buttons, which are larger for a finger, isn't taken from the words */
+  .gv-topbar:has(.gv-assistant-who) .gv-topbar-group { column-gap: 0; }
   .gv-item-row { gap: 2px; }
   /* Beside the figure its buttons would stand below each other */
   .gv-assistant-look > :first-child { grid-row: auto; }

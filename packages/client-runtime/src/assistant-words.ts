@@ -70,18 +70,18 @@ export function assistantDoes(sessions: readonly SessionRecord[], chatId: string
   return sessions.find(({ id }) => id === chatId)?.status === 'running' ? 'writes' : undefined;
 }
 
-/** What it does right now, for the line below its name. Nothing when there is nothing to say. */
-export function assistantLine(state: AssistantState, chat: AssistantDoes, now = Date.now()): string {
+/** What it does right now, and on which machine if that isn't this one, for the line below its name. */
+export function assistantLine(state: AssistantState, chat: AssistantDoes, now = Date.now()): readonly string[] {
   const { doing, machine, nextLookAt, settings } = state;
   const [first, ...more] = doing;
-  const does = chat === 'asks' ? 'Waits for your answer'
+  const does = chat === 'asks' ? 'Waits for you'
     : chat === 'writes' ? 'Writing…'
-    : first ? `${first.title}${more.length > 0 ? ` and ${more.length} more` : ''}`
-      : settings.isPaused ? 'Paused, it only answers'
-        // Within a day the time alone says when
-        : nextLookAt !== undefined && nextLookAt > now ? `Next look ${nextLookAt - now < DAY_MS ? clockTime(nextLookAt) : momentText(nextLookAt, now)}` : '';
+      : first ? `${first.title}${more.length > 0 ? ` and ${more.length} more` : ''}`
+        : settings.isPaused ? 'Paused'
+          // Within a day the time alone says when, and later the day is enough
+          : nextLookAt !== undefined && nextLookAt > now ? `Next look ${nextLookAt - now < DAY_MS ? clockTime(nextLookAt) : nearDay(nextLookAt, now)}` : '';
   const on = machine && !machine.isThisOne ? `On ${machine.name}` : '';
-  return [does, on].filter(Boolean).join(' · ');
+  return [does, on].filter(Boolean);
 }
 
 /** The first words of a message in one line, without the marks of its formatting, as `AssistantState` gives them. */

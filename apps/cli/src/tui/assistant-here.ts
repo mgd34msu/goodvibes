@@ -149,7 +149,7 @@ export class AssistantHere {
     const { sessions, assistantProject } = tui.client.getState();
     const inChat = assistantDoes(sessions, this.chatId);
     const { text, needsUser } = placeLine(state, inChat);
-    const does = state?.chat ? assistantLine(state, inChat) : '';
+    const does = state?.chat ? assistantLine(state, inChat) : [];
     const isWorking = inChat !== undefined || (state?.doing.length ?? 0) > 0;
     return {
       name,
@@ -157,9 +157,9 @@ export class AssistantHere {
       text: state ? text : !assistantProject ? 'Set it up' : isOff ? 'Switched off' : problem === undefined ? '' : 'It could not be loaded',
       needsUser,
       unread: state?.unread ?? 0,
-      does,
+      does: does.join(' · '),
       // The beginning of what it works on still says something, that of a time doesn't
-      doesShort: isWorking ? does : state?.settings.isPaused ? 'Paused' : '',
+      doesShort: (isWorking || state?.settings.isPaused ? does[0] : undefined) ?? '',
       isSetUp: state?.chat !== undefined,
       isOpen: this.isItsChat(tui),
       problem,

@@ -14,6 +14,7 @@ import {
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
+import { BrowserViews } from './browser-views.ts';
 import { ANSWER_LIMIT_MS, type CdpSessionClient } from './cdp-client.ts';
 import {
   ManagedChromiumManager,
@@ -34,12 +35,14 @@ import {
 import { bankStepImpl, type BankCheckPages, type BankStep, type BankStepResult } from './bank-step.ts';
 import { readCheckoutFrames, type CheckoutFrames } from './checkout-frames.ts';
 import type { BrowserControllerHost, CdpTargetEntry, FrameAddress, PageReading, PlacedFrame } from './controller-host.ts';
+import { FilesForPages } from './files-for-pages.ts';
 import { findFrameNode, framesWithCardFields, type FrameTreeNode } from './frames.ts';
 import { HELD_CHECK_MS, isHeld, PageHeldError, unlessHeld } from './held-page.ts';
 import type { ActionReport, OpenedTabs, OpenedTabsReport } from './opened-tabs.ts';
 import { PageBoxOpenError, type PageBox } from './page-box.ts';
 import type { PageOrigin, PageTrail } from './page-trail.ts';
 import { describePage, HIDDEN_TEXT, type PageInWords, type PageView } from './page-view.ts';
+import { PageWindows } from './page-windows.ts';
 import {
   clearPagesImpl,
   closePageImpl,
@@ -128,6 +131,8 @@ export class BrowserController {
   private readonly startBrowserWhenNeeded: boolean;
   private readonly historyFolder?: string | undefined;
   private browserStartFailure: { readonly reason: string; readonly at: number } | null = null;
+  /** What the user sees of the pages, and does in them. */
+  readonly views: BrowserViews;
 
   constructor(
     private readonly exposure?: ExposureTracker,
@@ -148,8 +153,12 @@ export class BrowserController {
       readonly startBrowserWhenNeeded?: boolean | undefined;
       /** For what of a browser's history has to be copied to be read. */
       readonly historyFolder?: string | undefined;
+      /** For the files that the user gives to a page. Whatever is in it goes. */
+      readonly filesFolder?: string | undefined;
     },
   ) {
+    const host = (): BrowserControllerHost => this.getHost();
+    this.views = new BrowserViews(host, new PageWindows(host), new FilesForPages(options?.filesFolder), (pageId) => this.close(pageId));
     this.startBrowserWhenNeeded = Boolean(options?.startBrowserWhenNeeded);
     this.historyFolder = options?.historyFolder;
     const rawCdp = options?.cdpBaseUrl ?? process.env['GOODVIBES_BROWSER_CDP_URL'];
@@ -756,6 +765,9 @@ export class BrowserController {
       releaseAllChildTargetOwners: (ownerToken, childTargetIds, excludePrimaryTargetId) =>
         this.releaseAllChildTargetOwners(ownerToken, childTargetIds, excludePrimaryTargetId),
       storePage: (page) => this.storePage(page),
+      pageClosed: (page, openedBy) => this.views.closed(page, openedBy),
+      hasOwnWindows: () => this.hasOwnWindows(),
+      densityOf: (pageId) => this.views.densityOf(pageId),
       recordUntrustedRead: (page, readerSessionId, rawUrl, taintText) =>
         this.recordUntrustedRead(page, readerSessionId, rawUrl, taintText),
       assertPageOwnedBySession: (pageId, callerSessionId) => this.assertPageOwnedBySession(pageId, callerSessionId),
@@ -767,7 +779,7 @@ export class BrowserController {
 
   private storePage(page: BrowserPageSession): void {
     if (this.pages.size >= PAGES_ALWAYS_OPEN && freeMemory() < PAGE_MEMORY_BYTES) {
-      const kept = new Set([...this.bankChecks.values()].flatMap(({ pages }) => pages));
+      const kept = new Set([...[...this.bankChecks.values()].flatMap(({ pages }) => pages), ...this.views.inUse()]);
       const [longestUnused] = [...this.pages.values()]
         .filter(({ pageId }) => !kept.has(pageId) && !this.hasActiveSecretContainment(pageId))
         .sort((a, b) => a.updatedAt - b.updatedAt);
@@ -779,6 +791,11 @@ export class BrowserController {
     }
     this.getOrInitSecretContainmentEpoch(page.pageId);
     this.pages.set(page.pageId, page);
+    this.views.opened(page);
+  }
+
+  private hasOwnWindows(): boolean {
+    return this.chromiumManager.runsWithoutWindow === true;
   }
 
   async open(url: string, sessionId?: string, stop?: AbortSignal): Promise<BrowserPageSession> {
@@ -1143,11 +1160,15 @@ export class BrowserController {
 
   closePagesForSession(sessionId: string): number {
     for (const [pageId, page] of this.closedForMemory) if (page.sessionId === sessionId) this.closedForMemory.delete(pageId);
-    return closePagesForSessionImpl(this.getHost(), sessionId);
+    const closed = closePagesForSessionImpl(this.getHost(), sessionId);
+    this.views.forgetChat(sessionId);
+    return closed;
   }
 
   async clear(): Promise<void> {
     this.closedForMemory.clear();
-    return clearPagesImpl(this.getHost());
+    const cleared = clearPagesImpl(this.getHost());
+    this.views.clear();
+    return cleared;
   }
 }

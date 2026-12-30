@@ -77,6 +77,7 @@ import type {
   McpToolPinStore,
   ToolRegistry,
 } from '@goodvibes/tools-core';
+import type { AssistantHandoff } from './assistant-handoff.ts';
 import type { AssistantWork } from './assistant-work.ts';
 import type { DaemonAuthManager, WorkspaceContainmentTools } from './auth-principals.ts';
 import type { DaemonAutoUpdater, DaemonAutoUpdaterOptions } from './auto-updater.ts';
@@ -118,11 +119,13 @@ import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewPipes } from './preview-pipes.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import type { ProjectPlaces } from './project-places.ts';
+import type { ProjectStands } from './project-stands.ts';
 import type { RunningHooks } from './running-hooks.ts';
 import type { ServiceStart } from './service-start.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 import type { SharedChats } from './shared-chats.ts';
 import type { SharedLists } from './shared-lists.ts';
+import type { WaysToMachines } from './ways-to-machines.ts';
 import type { TailscaleOrigins } from './tailscale-origins.ts';
 import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
@@ -472,6 +475,8 @@ export interface DaemonLiveServices {
   assistant: Assistant | null;
   /** Follows for it what works without the user. */
   assistantWork: AssistantWork | null;
+  /** Hands work off for it, into any project on any machine. */
+  assistantHandoff: AssistantHandoff | null;
   /** On registered SSH hosts. */
   areSshCommandsRunning: boolean;
   readonly optInRuntimes: DaemonOptInRuntimes;
@@ -788,11 +793,15 @@ export interface DaemonContext {
   onAssistantPart: (part: AssistantPart | undefined) => void;
   /** Whatever the machines of the group share is told here when there is a way to them, and with null when there is none any more. */
   connectMachines: (svc: ClusterService | null) => void;
+  /** How an app on a paired device gets to each machine of the group. */
+  waysToMachines: WaysToMachines;
   /** What the user sets up on one machine of the group and has on all of them. */
   sharedLists: SharedLists;
   shareList: ShareList;
   /** The project here that is the same as one of another machine. */
   projectHere: (projectId: string) => string | undefined;
+  /** Which work on a project only one of the machines has. */
+  projectStands: Pick<ProjectStands, 'standOf' | 'missingOn'>;
   shareAndRooms?: DaemonShareAndRoomsService | undefined;
   oidcAuth?: DaemonOidcAuthService | undefined;
   // Execution runtime, MCP gateway, and external protocol services

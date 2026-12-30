@@ -13,7 +13,7 @@ import { useReadingByItself, useReadings } from '../lib/readings.ts';
 import { squarePicture } from '../lib/square-picture.ts';
 import { useClientCalls } from '../lib/use-client-calls.ts';
 import { AssistantFace } from './AssistantFace.tsx';
-import { AssistantAway, Briefing, ChannelChoices, FigureChoices, LookButtons, LooksAt, useChannels, type AssistantPart } from './AssistantParts.tsx';
+import { AssistantAway, Briefing, ChannelChoices, FigureChoices, LookButtons, LooksAt, NotSetUp, useChannels, type AssistantPart } from './AssistantParts.tsx';
 import { Field } from './FormField.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
 import { VoiceChooser } from './VoiceChooser.tsx';
@@ -249,26 +249,7 @@ function Customize({ here, state, onClose, ...page }: CustomizeProps & { readonl
 /** The section of the settings. Before it is set up, the way to do that. */
 export function AssistantSettings({ onClose, ...page }: CustomizeProps) {
   const here = useAssistant();
-  if (!here?.state) return <AssistantAway here={here} client={page.client} onNotify={page.onNotify} />;
+  if (!here?.state) return <AssistantAway here={here} client={page.client} onNotify={page.onNotify} onLeave={onClose} />;
   if (here.state.chat) return <Customize {...page} here={here} state={here.state} onClose={onClose} />;
-  return (
-    <div className="gv-card">
-      <div className="gv-setting-row">
-        <span>
-          The assistant isn’t set up yet
-          <small>One lasting chat with an agent that also works between your messages: it keeps an eye on your mail, your calendar and your checks, and writes to you when something matters.</small>
-        </span>
-        <button
-          type="button"
-          className="gv-btn gv-btn-accent"
-          onClick={() => {
-            onClose();
-            here.openList();
-          }}
-        >
-          Set It Up
-        </button>
-      </div>
-    </div>
-  );
+  return <NotSetUp onSetUp={() => { onClose(); here.openList(); }} />;
 }

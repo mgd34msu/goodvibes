@@ -2,7 +2,10 @@ import { Database } from 'bun:sqlite';
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { hostname } from 'node:os';
 import { z } from 'zod';
-import { defineModule, MAY_ONLY, notAllowed, RefusedError, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
+import {
+  defineModule, MAY_ONLY, notAllowed, RefusedError, unrefTimer,
+  type GoodVibesModule, type SharedListHandle, type ShareList,
+} from '@goodvibes/contracts';
 import { runStatements } from '@goodvibes/sandbox';
 import {
   canonicalNativePushEndpoint,
@@ -43,6 +46,8 @@ import {
 } from './relay-reachability.ts';
 import { PASSKEY_NOT_OVER_RELAY, StepUpService } from './step-up-service.ts';
 import { decodeCosePublicKey } from './step-up-webauthn.ts';
+import { sharedDevices, sharedPasskeys, sharedPlaces } from './shared-devices.ts';
+import { VapidPairs } from './vapid-pairs.ts';
 
 export * from './handoff-posture.ts';
 export * from './native-push.ts';
@@ -74,7 +79,35 @@ export interface PairedDeviceRecord {
   readonly scopes: readonly string[];
   readonly createdAt: number;
   readonly revokedAt?: number | undefined;
+  /** It was paired with another machine of the group. */
+  readonly isFromGroup?: true | undefined;
+  /** When an app on it was last connected with this machine. */
+  readonly lastSeenAt?: number | undefined;
 }
+
+interface PairedDeviceRow {
+  readonly id: string;
+  readonly name: string;
+  readonly principal_id: string;
+  readonly scopes_json: string;
+  readonly revoked_at: number | null;
+  readonly created_at: number;
+  readonly is_from_group: number;
+  readonly last_seen_at: number | null;
+}
+
+const PAIRED_DEVICES = 'SELECT id, name, principal_id, scopes_json, revoked_at, created_at, is_from_group, last_seen_at FROM mod_paired_devices';
+
+const asPairedDevice = (r: PairedDeviceRow): PairedDeviceRecord => ({
+  id: r.id,
+  name: r.name,
+  principalId: r.principal_id,
+  scopes: JSON.parse(r.scopes_json) as string[],
+  createdAt: r.created_at,
+  ...(r.revoked_at === null ? {} : { revokedAt: r.revoked_at }),
+  ...(r.is_from_group ? { isFromGroup: true } : {}),
+  ...(r.last_seen_at === null ? {} : { lastSeenAt: r.last_seen_at }),
+});
 
 export interface PushSubscriptionRecord {
   readonly id: string;
@@ -99,6 +132,8 @@ const OWN_RELAY_CODES = 'A paired device only has to do with its own codes for t
 
 /** The reason that stands with a pairing which the device ended itself. */
 export const SIGNED_OUT = 'signed out';
+/** For one that was removed, or signed out, on another machine of the group, which tells the others why. */
+export const REMOVED_ELSEWHERE = 'removed on another machine';
 
 export class VapidKeypairUnreadableError extends Error {
   constructor() {
@@ -118,6 +153,9 @@ export class RemoteAccessService {
   readonly authority: PairingAuthorityStore;
   readonly companionTokens: CompanionTokenManager;
   readonly continuations: NativeContinuationStore;
+  readonly vapidPairs: VapidPairs;
+  /** Called when a device is told at another place than before, or at one less. */
+  onPlacesChanged: (() => void) | undefined;
   private readonly secretStore?: RelaySecretStorePort | undefined;
   private readonly notifier: PushNotifier;
   private relayCodeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -155,6 +193,7 @@ export class RemoteAccessService {
     },
   ) {
     this.secretStore = options?.secretStore;
+    this.vapidPairs = new VapidPairs(options?.secretStore, () => this.getOrCreateVapidKeys());
     runStatements(this.db, `
       CREATE TABLE IF NOT EXISTS mod_pairing_codes (
         id TEXT PRIMARY KEY,
@@ -199,7 +238,8 @@ export class RemoteAccessService {
     ensurePushSubscriptionPlatformColumns(this.db);
     this.notifier = new PushNotifier(this.db, {
       now: this.nowFn,
-      vapidKeys: () => this.getOrCreateVapidKeys(),
+      vapidKeys: (madeWith) => this.vapidPairs.madeWith(madeWith),
+      onPlacesChanged: () => this.onPlacesChanged?.(),
       secrets: options?.secretStore,
       extraSecrets: options?.getExtraSecrets ?? (() => []),
       dispatcher: pushDispatcher,
@@ -913,37 +953,19 @@ export class RemoteAccessService {
 
   listDevices(options?: { readonly includeRevoked?: boolean | undefined }): PairedDeviceRecord[] {
     const which = options?.includeRevoked === false ? 'WHERE revoked_at IS NULL' : '';
-    return this.db.query<
-      { id: string; name: string; principal_id: string; scopes_json: string; revoked_at: number | null; created_at: number },
-      []
-    >(`SELECT id, name, principal_id, scopes_json, revoked_at, created_at FROM mod_paired_devices ${which} ORDER BY created_at DESC`).all().map((r) => ({
-      id: r.id,
-      name: r.name,
-      principalId: r.principal_id,
-      scopes: JSON.parse(r.scopes_json) as string[],
-      createdAt: r.created_at,
-      ...(r.revoked_at !== null ? { revokedAt: r.revoked_at } : {}),
-    }));
+    return this.db.query<PairedDeviceRow, []>(`${PAIRED_DEVICES} ${which} ORDER BY created_at DESC`).all().map(asPairedDevice);
+  }
+
+  /** An app on the device is connected with this machine. */
+  noteSeen(deviceId: string): void {
+    this.db.query('UPDATE mod_paired_devices SET last_seen_at = ? WHERE id = ?').run(this.nowFn(), deviceId);
   }
 
   getDevice(deviceId: string): PairedDeviceRecord | null {
     const clean = deviceId.trim();
     if (!clean) return null;
-    const r = this.db.query<
-      { id: string; name: string; principal_id: string; scopes_json: string; revoked_at: number | null; created_at: number },
-      [string]
-    >(
-      'SELECT id, name, principal_id, scopes_json, revoked_at, created_at FROM mod_paired_devices WHERE id = ?',
-    ).get(clean);
-    if (!r) return null;
-    return {
-      id: r.id,
-      name: r.name,
-      principalId: r.principal_id,
-      scopes: JSON.parse(r.scopes_json) as string[],
-      createdAt: r.created_at,
-      ...(r.revoked_at !== null ? { revokedAt: r.revoked_at } : {}),
-    };
+    const row = this.db.query<PairedDeviceRow, [string]>(`${PAIRED_DEVICES} WHERE id = ?`).get(clean);
+    return row ? asPairedDevice(row) : null;
   }
 
   getDeviceScopes(deviceId: string): {
@@ -1037,20 +1059,44 @@ export class RemoteAccessService {
     return { valid: true, scopes: JSON.parse(r.scopes_json) as string[], principalId: r.principal_id };
   }
 
-  /**
-   * Ends the pairing of the device that was given this token, because it signs out. The devices that were paired with a code
-   * from its screen stay, as if they had been paired where it was paired itself.
-   */
+  /** Ends the pairing of the device that was given this token, because it signs out. */
   signOutDevice(bearerToken: string): boolean {
-    const device = this.db.query<{ id: string; minted_by: string | null }, [string]>(
-      'SELECT id, minted_by FROM mod_paired_devices WHERE token_hash = ? AND revoked_at IS NULL',
+    const device = this.db.query<{ id: string }, [string]>(
+      'SELECT id FROM mod_paired_devices WHERE token_hash = ? AND revoked_at IS NULL',
     ).get(sha256Hex(bearerToken));
-    if (!device) return false;
-    this.db.query('UPDATE mod_paired_devices SET minted_by = ? WHERE minted_by = ?').run(device.minted_by, device.id);
-    return this.revokeDevice(device.id, SIGNED_OUT);
+    return device ? this.revokeDevice(device.id, SIGNED_OUT) : false;
   }
 
-  revokeDevice(deviceId: string, reason = 'revoked by owner'): boolean {
+  /** Why the pairing of a device has ended: it signed out itself, or it was removed, here or on another machine of the group. */
+  endOf(deviceId: string): 'signed-out' | 'removed-here' | 'removed-elsewhere' | undefined {
+    const reason = this.db.query<{ reason: string }, [string]>('SELECT reason FROM mod_pairing_revocations WHERE device_id = ?').get(deviceId)?.reason;
+    if (reason === undefined) return this.getDevice(deviceId)?.revokedAt === undefined ? undefined : 'removed-here';
+    return reason === SIGNED_OUT ? 'signed-out' : reason === REMOVED_ELSEWHERE ? 'removed-elsewhere' : 'removed-here';
+  }
+
+  /**
+   * Ends the pairing of a device that another machine of the group says was removed, and of those that were paired from its
+   * screen. Those can still be here although it isn't: a machine that was out of sight may have let them in.
+   */
+  endRemovedDevice(deviceId: string, hasSignedOut: boolean): void {
+    if (this.isDeviceActive(deviceId)) {
+      this.revokeDevice(deviceId, hasSignedOut ? SIGNED_OUT : undefined);
+      return;
+    }
+    if (hasSignedOut) return;
+    for (const { id } of this.db.query<{ id: string }, [string]>('SELECT id FROM mod_paired_devices WHERE minted_by = ? AND revoked_at IS NULL').all(deviceId)) {
+      this.revokeDevice(id, 'cascade-revoked');
+    }
+  }
+
+  /**
+   * Those that were paired with a code from its screen go with it. When it only signs out they stay, as if they had been
+   * paired where it was paired itself, and with `isAlone` they aren't touched.
+   */
+  revokeDevice(deviceId: string, reason = 'revoked by owner', { isAlone = false }: { readonly isAlone?: boolean | undefined } = {}): boolean {
+    if (reason === SIGNED_OUT) {
+      this.db.query('UPDATE mod_paired_devices SET minted_by = (SELECT minted_by FROM mod_paired_devices WHERE id = ?1) WHERE minted_by = ?1').run(deviceId);
+    }
     const now = this.nowFn();
     const revokedIds: string[] = [];
     const revokedPrincipals: string[] = [];
@@ -1070,7 +1116,7 @@ export class RemoteAccessService {
         this.continuations.revokeByDevice(deviceId);
 
         // Full multi-level BFS cascade revoke over all descendants (`minted_by`)
-        const queue: string[] = [deviceId];
+        const queue: string[] = isAlone ? [] : [deviceId];
         const visited = new Set<string>([deviceId]);
         while (queue.length > 0) {
           const parentId = queue.shift()!;
@@ -1178,9 +1224,10 @@ export class RemoteAccessService {
     };
     if (existing) {
       this.db.query(
-        'UPDATE mod_push_subscriptions SET p256dh = ?, auth = ?, platform = ?, device_token = ?, topic = ?, created_at = ? WHERE id = ?',
+        'UPDATE mod_push_subscriptions SET p256dh = ?, auth = ?, platform = ?, device_token = ?, topic = ?, vapid_key = NULL, created_at = ? WHERE id = ?',
       ).run(p256dh ?? null, auth ?? null, platform, deviceToken ?? null, topic ?? null, now, existing.id);
       endFormer(existing.id);
+      this.onPlacesChanged?.();
       return {
         id: existing.id, deviceId: dev.id, endpoint, platform,
         ...(deviceToken ? { deviceToken } : {}), ...(topic ? { topic } : {}), createdAt: now, isNew: false,
@@ -1191,6 +1238,7 @@ export class RemoteAccessService {
       'INSERT INTO mod_push_subscriptions (id, device_id, endpoint, p256dh, auth, platform, device_token, topic, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(id, dev.id, endpoint, p256dh ?? null, auth ?? null, platform, deviceToken ?? null, topic ?? null, now);
     endFormer(id);
+    this.onPlacesChanged?.();
     return {
       id, deviceId: dev.id, endpoint, platform,
       ...(deviceToken ? { deviceToken } : {}), ...(topic ? { topic } : {}), createdAt: now, isNew: true,
@@ -1204,24 +1252,38 @@ export class RemoteAccessService {
     readonly deviceToken?: string | undefined;
     readonly topic?: string | undefined;
   }): { readonly removed: number } {
+    let endpoint: string | undefined;
     if (input.endpoint?.trim()) {
-      const endpoint = validateUnregisterPushEndpoint(input.endpoint);
-      const res = this.db.query(
-        'DELETE FROM mod_push_subscriptions WHERE device_id = ? AND endpoint = ?',
-      ).run(input.deviceId, endpoint);
-      return { removed: res.changes };
-    }
-    if (input.platform && input.deviceToken?.trim()) {
+      endpoint = validateUnregisterPushEndpoint(input.endpoint);
+    } else if (input.platform && input.deviceToken?.trim()) {
       const deviceToken = validateNativePushDeviceToken(input.platform, input.deviceToken);
-      const topic = validateNativePushTopic(input.topic);
-      const endpoint = canonicalNativePushEndpoint(input.platform, deviceToken, topic);
-      const res = this.db.query(
-        'DELETE FROM mod_push_subscriptions WHERE device_id = ? AND endpoint = ?',
-      ).run(input.deviceId, endpoint);
-      return { removed: res.changes };
+      endpoint = canonicalNativePushEndpoint(input.platform, deviceToken, validateNativePushTopic(input.topic));
     }
-    const res = this.db.query('DELETE FROM mod_push_subscriptions WHERE device_id = ?').run(input.deviceId);
-    return { removed: res.changes };
+    const { changes: removed } = endpoint === undefined
+      ? this.db.query('DELETE FROM mod_push_subscriptions WHERE device_id = ?').run(input.deviceId)
+      : this.db.query('DELETE FROM mod_push_subscriptions WHERE device_id = ? AND endpoint = ?').run(input.deviceId, endpoint);
+    if (removed > 0) this.onPlacesChanged?.();
+    return { removed };
+  }
+
+  /**
+   * How a paired device gets to this machine over the relay: a code of its own, which its app keeps. With the id of a code
+   * that still works it needs no other one, and there is no `pairing` then.
+   */
+  async wayOverRelay({ deviceId, relayUrl, knownId }: {
+    readonly deviceId: string;
+    readonly relayUrl: string;
+    readonly knownId?: string | undefined;
+  }): Promise<{ readonly id: string; readonly pairing?: string | undefined } | undefined> {
+    const device = this.getDevice(deviceId);
+    if (!device || device.revokedAt !== undefined) return undefined;
+    if (knownId !== undefined && this.relayCodes.list().some((code) => code.id === knownId && code.deviceId === deviceId)) return { id: knownId };
+    const identity = await this.relayIdentity.getOrCreate();
+    const { record, code } = this.relayCodes.mint({ deviceId, name: device.name });
+    return {
+      id: record.id,
+      pairing: encodeNamedPairing({ p: 1, u: relayUrl, r: identity.rendezvousId, k: identity.publicKeyBase64Url, c: code }, undefined, { allowLoopback: true }),
+    };
   }
 
   /** One try, for whoever waits to hear how it went. */
@@ -1581,9 +1643,14 @@ export function createRemoteAccessModule(
     readonly isStepUpRequired?: (() => boolean) | undefined;
     readonly authoritySigningKey?: Uint8Array | string | undefined;
     readonly trustedAuthorityIds?: readonly string[] | undefined;
+    /** Has the other machines of the group know the same devices. */
+    readonly shareList?: ShareList | undefined;
+    /** Hears when devices came from another machine of the group, or were removed there. */
+    readonly onDevicesOfGroup?: (() => void) | undefined;
   },
 ): GoodVibesModule {
   let service: RemoteAccessService | null = null;
+  let shared: readonly SharedListHandle[] = [];
   let unsubRevoked: (() => void) | null = null;
   let unsubCompanionRevoked: (() => void) | null = null;
   let unsubDevices: (() => void) | null = null;
@@ -1717,12 +1784,32 @@ export function createRemoteAccessModule(
       ctx.getStorageNamespace?.()?.registerOwnedTables(MOD_REMOTE_ACCESS_OWNED_TABLES);
       const svc = getService();
       onServiceReady?.(svc);
-      const tellOfDevices = (): void => ctx.listChanged?.('devices');
+      const { shareList } = options ?? {};
+      const [devices, places, passkeys] = shared = shareList ? [
+        shareList(sharedDevices(db, getService, (deviceId) => { svc.revokeDevice(deviceId, REMOVED_ELSEWHERE, { isAlone: true }); }, () => {
+          // They wait for their device.
+          places?.changed();
+          passkeys?.changed();
+          options?.onDevicesOfGroup?.();
+        })),
+        shareList(sharedPlaces(db, getService)),
+        shareList(sharedPasskeys(db, getService)),
+      ] : [];
+      const tellOfDevices = (): void => {
+        ctx.listChanged?.('devices');
+        devices?.changed();
+        // What was theirs ends with them.
+        places?.changed();
+      };
       unsubDevices = svc.authority.onChange(tellOfDevices);
+      svc.onPlacesChanged = () => places?.changed();
       // The open pages say that this is switched off, until they read the devices again
       tellOfDevices();
       svc.companionTokens.onListChanged = () => ctx.listChanged?.('accessKeys');
-      svc.stepUp.passkeyChanges.onListChanged = () => ctx.listChanged?.('passkeys');
+      svc.stepUp.passkeyChanges.onListChanged = () => {
+        ctx.listChanged?.('passkeys');
+        passkeys?.changed();
+      };
       svc.relayCodes.changes.onListChanged = () => {
         ctx.listChanged?.('relay');
         svc.endRelayCodesInTime();
@@ -2514,6 +2601,8 @@ export function createRemoteAccessModule(
       });
     },
     dispose() {
+      for (const { stop } of shared) stop();
+      shared = [];
       unsubRevoked?.();
       unsubRevoked = null;
       unsubCompanionRevoked?.();

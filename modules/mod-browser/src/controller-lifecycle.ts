@@ -17,6 +17,7 @@ import type { AttachedChildTarget, BrowserControllerHost } from './controller-ho
 import { OpenedTabs } from './opened-tabs.ts';
 import { PageBoxOpenError } from './page-box.ts';
 import { PageTrail } from './page-trail.ts';
+import { OWN_WINDOW } from './page-windows.ts';
 import {
   buildPageNetworkGuardScript,
   evaluateCdpInterceptedRequest,
@@ -181,7 +182,7 @@ export async function tryOpenViaCdpImpl(
           }
           const created = openTabId !== undefined
             ? { targetId: openTabId }
-            : await candidateBrowserCdp.sendRoot('Target.createTarget', { url: 'about:blank' });
+            : await candidateBrowserCdp.sendRoot('Target.createTarget', { url: 'about:blank', ...(host.hasOwnWindows() ? { newWindow: true, ...OWN_WINDOW } : {}) });
           const createdTargetId = typeof created['targetId'] === 'string' && created['targetId']
             ? created['targetId']
             : undefined;
@@ -1505,6 +1506,7 @@ export function closePageImpl(
     host.controlRefs.delete(pageId);
     host.fieldKinds.delete(pageId);
     host.cardMarks.delete(pageId);
+    const openedBy = host.pageTrails.get(pageId)?.origin().openedBy;
     host.pageTrails.delete(pageId);
     host.pageTexts.delete(pageId);
     host.openedTabs.delete(pageId);
@@ -1579,7 +1581,9 @@ export function closePageImpl(
     } else if (cleanupCb) {
       void cleanupCb().catch(() => {});
     }
-    return host.pages.delete(pageId);
+    const wasOpen = host.pages.delete(pageId);
+    if (page) host.pageClosed(page, openedBy);
+    return wasOpen;
   }
 
   /** Close all open browser pages owned by `sessionId` and disarm any live guard material armed for `sessionId`. */

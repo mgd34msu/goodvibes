@@ -204,6 +204,7 @@ import { ProgramActivities } from './program-activity.ts';
 import { ProgramAccounts } from './program-accounts.ts';
 import { ProgramAdditions } from './program-additions.ts';
 import { ProgramConversations } from './program-conversations.ts';
+import { ProjectStands } from './project-stands.ts';
 import { ProgramServers } from './program-servers.ts';
 import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
@@ -233,6 +234,7 @@ import { completeServiceEntry } from './service-entry.ts';
 import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
 import { markedList, SharedLists } from './shared-lists.ts';
+import { WaysToMachines } from './ways-to-machines.ts';
 import { IS_STARTING, KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { isDaemonSupervised, resolveGoodVibesV4Home } from './supervised.ts';
 import { TailscaleOrigins } from './tailscale-origins.ts';
@@ -390,6 +392,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     dateReminders: null,
     assistant: null,
     assistantWork: null,
+    assistantHandoff: null,
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
@@ -946,8 +949,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       getBoundPort,
       isDaemonStopped: () => live.daemonStopped,
       tailscaleOrigins,
+      getOriginsOfGroup: () => daemonCtxRef?.waysToMachines.origins() ?? [],
       isShareLinkActive: (id) => daemonCtxRef?.shareAndRooms?.isShareLinkActive(id) ?? false,
-      onSignedOut: (isGone) => { live.mailFiles?.forget(isGone); },
+      onSignedOut: (isGone) => {
+        live.mailFiles?.forget(isGone);
+        live.activeBrowserHandle?.views.forgetDevices(isGone);
+      },
       shareSignIns: {
         restore: (cookie) => daemonCtxRef?.shareAndRooms?.restoreShareSignIn(cookie) ?? null,
         forget: (cookie) => daemonCtxRef?.shareAndRooms?.forgetShareSignIn(cookie),
@@ -1747,12 +1754,16 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const started = Promise.withResolvers<void>();
     const ownNodeId = (): string => live.clusterService?.group.nodeId ?? sink.serviceId ?? 'here';
     const knownProjects = new KnownProjects({ sink, policy }, ownNodeId, computer);
+    const projectStands = new ProjectStands({ sink, policy }, ownNodeId);
     const assistantMachines = new GroupAssistant({
       nodeId: ownNodeId,
       invoke: (method, params) => registry.invoke(method, params),
       whenStarted: () => started.promise,
       isEnding: () => live.daemonStopped || sink.isClosed(),
       projects: async () => knownProjects.list(),
+    });
+    const waysToMachines = new WaysToMachines({
+      sink, live, host, managedPolicy, tailscaleOrigins, getBoundPort, relayUrl: readConfiguredRelayUrl, onSetting: subscribeSetting,
     });
     let programConversations: ProgramConversations | undefined;
     let programAdditions: ProgramAdditions | undefined;
@@ -1814,11 +1825,15 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       connectMachines: (svc) => {
         assistantMachines.connect(svc);
         knownProjects.connect(svc);
+        projectStands.connect(svc);
         sharedLists.connect(svc);
+        waysToMachines.connect(svc);
       },
+      waysToMachines,
       sharedLists,
       shareList,
       projectHere: (projectId) => knownProjects.idHere(projectId),
+      projectStands,
       get programConversations() {
         return (programConversations ??= new ProgramConversations(daemonCtx));
       },

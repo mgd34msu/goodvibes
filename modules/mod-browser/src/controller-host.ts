@@ -184,6 +184,12 @@ export interface BrowserControllerHost {
     excludePrimaryTargetId?: string,
   ): string[];
   storePage(page: BrowserPageSession): void;
+  /** A page is closed. `openedBy` is the page that had opened its tab. */
+  pageClosed(page: BrowserPageSession, openedBy: string | undefined): void;
+  /** The browser is the service's own and runs without a window that a person could see. */
+  hasOwnWindows(): boolean;
+  /** How many pixels a picture has for each pixel of the page. More than one while the user looks at it on a sharp screen. */
+  densityOf(pageId: string): number;
   recordUntrustedRead(
     page: BrowserPageSession,
     readerSessionId: string | undefined,

@@ -26,6 +26,7 @@ import {
   type WorkflowRunView,
   type WorkflowStepView,
 } from '@goodvibes/contracts';
+import { usesBrowser } from '@goodvibes/contracts/browser-view';
 import type { ToolBody } from './code-rows.ts';
 import { replaceInlineDataImages } from './inline-images.ts';
 import {
@@ -190,6 +191,7 @@ export function toolBead(
     ...(output ? { output } : {}),
     ...(opens && !output ? { body } : {}),
     ...(opensItself ? { opensItself } : {}),
+    ...(usesBrowser(tool.toolName) ? { isInBrowser: true } : {}),
   };
 }
 

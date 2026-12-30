@@ -57,6 +57,7 @@ import {
   permissionModeToAutonomyLevel,
   providerStandingLine,
   REASONING_CHOICES,
+  isWrittenByUser,
   shownMessage,
   splitCommandLine,
   toBranchName,
@@ -269,6 +270,11 @@ export type WorkspaceModalKind =
   | 'calendar'
   | 'dates'
   | 'check-ins'
+  /** Its chat, or what sets it up. */
+  | 'assistant'
+  | 'assistant-list'
+  | 'assistant-settings'
+  | 'watched-checks'
   | 'saved-links'
   | 'about-you'
   | 'home'
@@ -469,14 +475,14 @@ function lastTurn(
   messages: readonly MessageRecord[],
   options: { readonly withSteered: boolean; readonly isTyped: boolean },
 ): { readonly start: number; readonly typed: readonly MessageRecord[] } | undefined {
-  let start = messages.findLastIndex((m) => m.role === 'user' && !(options.isTyped && m.ownTurn));
+  let start = messages.findLastIndex((m) => (options.isTyped ? isWrittenByUser(m) : m.role === 'user'));
   if (start < 0) return undefined;
   for (; start > 0; start -= 1) {
     const before = messages[start - 1]!;
     const isSameTurn = before.turnId !== undefined && before.turnId === messages[start]!.turnId;
     if (!isSameTurn && !(options.withSteered && before.isSteered)) break;
   }
-  return { start, typed: messages.slice(start).filter((m) => m.role === 'user' && !m.ownTurn) };
+  return { start, typed: messages.slice(start).filter(isWrittenByUser) };
 }
 
 export function defineCommand(cmd: SlashCommandDef): SlashCommandDef {

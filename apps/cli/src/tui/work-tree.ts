@@ -1,6 +1,6 @@
 import { dirname } from 'node:path';
 import type { KeptOfChat } from '@goodvibes/client-runtime';
-import { costText, type Cost, type ProgramServerRef, type ToolOutputInfo } from '@goodvibes/contracts';
+import { costText, type AssistantAbout, type Cost, type ProgramServerRef, type ToolOutputInfo } from '@goodvibes/contracts';
 import { inTurn, NOTHING_TO_DO, privateFile, type Steps } from '../files-beside.ts';
 import { readPrivateJson, whyNotReadable, type PrivateJson } from '../private-state-file.ts';
 import type { UnansweredMessage } from '../send-message.ts';
@@ -185,6 +185,8 @@ export type LaneEvent =
       readonly server?: ProgramServerRef | undefined;
       /** The file this row stands for. */
       readonly file?: MessageFile | undefined;
+      /** It used a page in the browser. */
+      readonly isInBrowser?: boolean | undefined;
     }
   | ({ readonly kind: 'spawn'; readonly parent: string; readonly lane: string } & LaneName)
   /** A lane drawn as one row of its parent. */
@@ -441,7 +443,7 @@ export const treeKeysHint = (width: number): string =>
 
 export interface PaintedWorkTreeBlock {
   readonly id: string;
-  readonly kind: 'turn' | 'lane' | 'bead' | 'table' | 'code' | 'way' | 'file';
+  readonly kind: 'turn' | 'lane' | 'bead' | 'table' | 'code' | 'way' | 'file' | 'about';
   readonly startRow: number;
   readonly endRow: number;
   /** What copying it gives. A tool call only has its name here; what it gave back may have to be fetched. */
@@ -451,6 +453,8 @@ export interface PaintedWorkTreeBlock {
   readonly processId?: string | undefined;
   readonly server?: ProgramServerRef | undefined;
   readonly file?: MessageFile | undefined;
+  /** What a message of the assistant is about. */
+  readonly about?: AssistantAbout | undefined;
   /** The turn or agent this row is part of; `←` on a closed row folds that. */
   readonly ownerId?: string | undefined;
   /** The calls a shared row stands for, and whether they are listed under it. */
@@ -1081,6 +1085,7 @@ export interface WorkTreeKeyAction {
   readonly openProcessId?: string | undefined;
   readonly openServer?: ProgramServerRef | undefined;
   readonly openFile?: MessageFile | undefined;
+  readonly openAbout?: AssistantAbout | undefined;
   readonly openTable?: FullTable | undefined;
   readonly takeWay?: OfferedWay | undefined;
   /** Code in a reply was folded or unfolded, so replies outside a turn's tree have to be drawn again. */
@@ -1153,7 +1158,7 @@ export class WorkTreeFocusController {
     if (blocks.length === 0) return false;
     const last = (anchorRow === undefined ? undefined : blocks.findLast((b) => b.startRow <= anchorRow)) ?? blocks.at(-1)!;
     // Of what can be done about a failed reply, the first thing is the likeliest.
-    this.focusedId = ((last.offers && blocks.find((b) => b.offers)) ?? last).id;
+    this.focusedId = ((last.offers && blocks.find((b) => b.offers?.replyId === last.offers?.replyId)) ?? last).id;
     this.revision += 1;
     return true;
   }
@@ -1329,6 +1334,9 @@ export class WorkTreeFocusController {
     }
     if (current?.offers && (key.name === 'return' || key.name === 'right')) {
       return key.name === 'return' ? { handled: true, takeWay: current.offers } : { handled: true };
+    }
+    if (current?.about && (key.name === 'return' || key.name === 'right')) {
+      return key.name === 'return' ? { handled: true, openAbout: current.about } : { handled: true };
     }
     if (current?.table && (key.name === 'return' || key.name === 'right')) {
       return key.name === 'return' ? { handled: true, openTable: current.table } : { handled: true };

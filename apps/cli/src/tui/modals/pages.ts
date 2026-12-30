@@ -32,13 +32,17 @@ export interface PageLine {
 
 export interface PageRow {
   readonly id: string;
-  /** Stands above it, over this row and those that follow without one. */
+  /** Stands above it, over this row and those that follow without one. Empty for a gap. */
   readonly heading?: string | undefined;
   readonly label: string;
   readonly detail?: string | undefined;
   readonly right?: string | undefined;
   readonly isMuted?: boolean | undefined;
   readonly isDanger?: boolean | undefined;
+  /** Shown in front of it, for a row that is about a color. */
+  readonly color?: string | undefined;
+  /** Somebody has to do something about it. */
+  readonly isWarning?: boolean | undefined;
 }
 
 export interface PageView {
@@ -296,6 +300,7 @@ export function buildPagesModal(input: PageToDraw): SurfaceLayer {
         label: text(row.label),
         ...(row.detail ? { desc: text(row.detail) } : {}),
         ...(row.right ? { right: text(row.right) } : {}),
+        ...(row.color || row.isWarning ? { mark: '●', markFg: row.color ?? tokens.warning } : {}),
         muted: row.isMuted === true,
         danger: row.isDanger === true,
         selected: !editor && idx === selected,

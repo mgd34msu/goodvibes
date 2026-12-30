@@ -9,7 +9,7 @@ import { allowedOrigins, tunnelOrigin } from './remote-origins.ts';
 type Known = Pick<DaemonContext, 'sink' | 'live' | 'host' | 'managedPolicy' | 'tailscaleOrigins' | 'getBoundPort'>;
 
 /** Those with https:// first, and among them what opens from everywhere. None when only this computer can open it. */
-async function addressesForDevices({ sink, live, host, managedPolicy, tailscaleOrigins, getBoundPort }: Known): Promise<string[]> {
+export async function addressesForDevices({ sink, live, host, managedPolicy, tailscaleOrigins, getBoundPort }: Known): Promise<string[]> {
   if (managedPolicy?.limits?.allowRemoteAccess === false) return [];
   await tailscaleOrigins?.look({ isAnew: true });
   const cloudflare = live.cloudflareService?.manager;

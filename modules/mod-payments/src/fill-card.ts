@@ -53,6 +53,13 @@ export interface CheckoutFrames {
  * Structural browser checkout port — zero import coupling to `@goodvibes/mod-browser`.
  */
 export interface CheckoutBrowserEngine {
+  /** What the user does in the browser themselves. While they have it, what an agent does there waits. */
+  readonly views?: {
+    beforeStep(chat: string, step: {
+      readonly signal?: AbortSignal | undefined;
+      readonly onProgress?: ((said: string, since?: number) => void) | undefined;
+    }): Promise<{ readonly wasBusy: boolean } | undefined>;
+  } | undefined;
   cardFieldGuard(): CardFieldGuard;
   getPageUrl(pageId: string): string | undefined;
   getLivePageUrl?(pageId: string): Promise<string | undefined>;

@@ -1291,6 +1291,8 @@ export interface DaemonAuthDeps {
   readonly isDaemonStopped: () => boolean;
   /** Not where GoodVibes may not be reached from other devices. */
   readonly tailscaleOrigins?: TailscaleOrigins | undefined;
+  /** Where the pages of the other machines of the group come from: an app goes on with this one when its own is off. */
+  readonly getOriginsOfGroup?: (() => readonly string[]) | undefined;
   readonly getRedactionContext?: (() => ExportRedactionContext) | undefined;
   readonly isShareLinkActive?: ((shareId: string) => boolean) | undefined;
   /** Called when devices are signed out or removed. `isGone` says of a `passkeyHolder` whether it is one of them. */
@@ -2111,7 +2113,8 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     const name = deps.getCloudflareService?.()?.manager.nameInUse();
     return [...readAllowedRemoteOrigins(deps.sink), ...(name ? [`https://${name}`] : [])];
   };
-  const readAllowedOrigins = (): string[] => [...readSetOrigins(), ...deps.tailscaleOrigins?.known ?? []];
+  const originsOfGroup = (): readonly string[] => deps.getOriginsOfGroup?.() ?? [];
+  const readAllowedOrigins = (): string[] => [...readSetOrigins(), ...deps.tailscaleOrigins?.known ?? [], ...originsOfGroup()];
 
   const extractValidatedHostHeaderHostname = (hostHeader: string | null): string | null => {
     if (!hostHeader) return null;
@@ -2206,7 +2209,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
       if (isLoopbackHostName(page.hostname) || isPreviewOrigin(deps.sink, page)) return undefined;
     }
     const set = readSetOrigins();
-    const isAllowed = isAllowedMcpOrigin(origin, set) && (mcpHost === null || isAllowedMcpHost(mcpHost, set));
+    const isAllowed = isAllowedMcpOrigin(origin, [...set, ...originsOfGroup()]) && (mcpHost === null || isAllowedMcpHost(mcpHost, set));
     return isAllowed ? undefined : tailscaleOrigins.look();
   };
 

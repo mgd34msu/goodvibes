@@ -388,6 +388,8 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly writesPath?: boolean | undefined;
   /** Why a session doesn't get the tool, or with an input why not this call. */
   readonly whyWithheld?: ((sessionId: string, input?: unknown) => string | undefined) | undefined;
+  /** The tool as this session gets it, when it takes something else there. Its name and its class are the same. */
+  readonly forSession?: ((sessionId: string) => CoreToolDefinition<TInput> | undefined) | undefined;
   /** For a tool with commands that run on SSH hosts: on which one this call does. */
   readonly hostOf?: ModuleToolRegistration['hostOf'];
   /** Whether this call only runs with `confirmedByUser`. */
@@ -596,6 +598,10 @@ export interface DelegateToolRequest {
   readonly model?: string | undefined;
   readonly targetNodeId?: string | undefined;
   readonly placement?: DelegateToolPlacement | undefined;
+  /** The project it is in, as the user calls it, on any of their machines. Only the assistant and its agents name one. */
+  readonly project?: string | undefined;
+  /** The entry of the assistant's list that it is about. */
+  readonly item?: string | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -606,6 +612,12 @@ export interface DelegateToolResponse {
   readonly worktreePath?: string | undefined;
   readonly branchName?: string | undefined;
   readonly hostNodeId?: string | undefined;
+}
+
+/** The work waits for a machine that is off, and begins by itself once it is on. `notYet` says so. */
+export interface DelegatedForLater {
+  readonly notYet: string;
+  readonly summary: string;
 }
 
 export interface DelegateWaitRequest {
@@ -642,7 +654,9 @@ export function createBuiltinCoreTools(options?: {
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly runContainedImpl?: typeof runContained | undefined;
-  readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse>) | undefined;
+  readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse | DelegatedForLater>) | undefined;
+  /** Whether a session is one of the assistant's own, or an agent of it: those hand work off into any project of the user. */
+  readonly handsOffAs?: ((sessionId: string) => 'assistant' | 'agent' | undefined) | undefined;
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
   readonly titleOfAgent?: ((sessionId: string) => string | undefined) | undefined;
   readonly readAttachment?: ((sessionId: string, idAndName: string, signal: AbortSignal | undefined) => Promise<AttachedFile | undefined>) | undefined;
@@ -1577,6 +1591,12 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
+  const delegateInput = {
+    title: z.string().trim().min(1).max(120).describe('Short descriptive role or task title for the subagent'),
+    prompt: z.string().trim().min(1).describe('Full instructions for the child subagent'),
+    driverId: z.string().optional().describe('Optional driver override (native, claude-code, codex, opencode, muse, acp)'),
+    model: z.string().optional().describe('Optional model override for the child subagent'),
+  };
   const delegateTool: CoreToolDefinition<{
     title: string;
     prompt: string;
@@ -1585,24 +1605,26 @@ export function createBuiltinCoreTools(options?: {
     targetNodeId?: string | undefined;
     requiredCapabilities?: readonly string[] | undefined;
     fallbackLocal?: boolean | undefined;
+    project?: string | undefined;
+    item?: string | undefined;
   }> = {
     name: 'delegate',
     riskClass: 'exec',
     description: 'Spawn an isolated child subagent session in the Fleet tree to run a parallel or specialized task (with optional remote cluster placement).',
     inputSchema: z.object({
-      title: z.string().trim().min(1).max(120).describe('Short descriptive role or task title for the subagent'),
-      prompt: z.string().trim().min(1).describe('Full instructions for the child subagent'),
-      driverId: z.string().optional().describe('Optional driver override (native, claude-code, codex, opencode, muse, acp)'),
-      model: z.string().optional().describe('Optional model override for the child subagent'),
+      ...delegateInput,
       targetNodeId: z.string().trim().min(1).max(128).optional().describe('Optional name or id of another machine of the user\'s group that is to do it'),
       requiredCapabilities: z.array(z.string().trim().min(1).max(64)).max(32).optional().describe('Optional required cluster worker capabilities'),
       fallbackLocal: z.boolean().optional().describe('Whether to fall back to local execution when no matching remote node is available'),
     }),
+    forSession: (sessionId) => {
+      const as = options?.handsOffAs?.(sessionId);
+      return as && delegateAnywhere[as];
+    },
     describeActivity(input) {
-      return {
-        label: startsAgentLabel(input.title),
-        detail: input.targetNodeId ? `${input.driverId ?? 'native'} @ ${input.targetNodeId}` : (input.driverId ?? 'native'),
-      };
+      const program = input.driverId ?? 'native';
+      const place = input.targetNodeId ? `${program} @ ${input.targetNodeId}` : program;
+      return { label: startsAgentLabel(input.title), detail: input.project ? `${input.project}, ${place}` : place };
     },
     async execute(input, ctx) {
       if (!options?.onDelegate) {
@@ -1628,10 +1650,28 @@ export function createBuiltinCoreTools(options?: {
         ...(input.model ? { model: input.model } : {}),
         ...(input.targetNodeId ? { targetNodeId: input.targetNodeId } : {}),
         ...(placement ? { placement } : {}),
+        ...(input.project ? { project: input.project } : {}),
+        ...(input.item ? { item: input.item } : {}),
         signal: ctx.signal,
       });
-      return { ok: true, output: agentBegun(res), summary: res.summary };
+      return { ok: true, output: 'notYet' in res ? res.notYet : agentBegun(res), summary: res.summary };
     },
+  };
+  /** For the assistant and its agents, which name a project and leave it to GoodVibes to find the machine. */
+  const handingOff = (folder: string, more: z.ZodRawShape = {}): typeof delegateTool => ({
+    ...delegateTool,
+    description: 'Have an agent work on something beside you, in any project of the user, on the machine that has it. Of several machines it takes one that is on, and says so when another one has work that this one lacks. '
+      + 'When the only ones that have it are off, GoodVibes turns one on where that can be done, and the work begins by itself once it is on.',
+    inputSchema: z.object({
+      ...delegateInput,
+      project: z.string().trim().min(1).optional().describe(`The project it is in, as the user calls it. Without it the agent works in ${folder}`),
+      ...more,
+      targetNodeId: z.string().trim().min(1).max(128).optional().describe('The machine that is to do it, by its name. Only when it has to be that one'),
+    }),
+  });
+  const delegateAnywhere: Readonly<Record<'assistant' | 'agent', typeof delegateTool>> = {
+    assistant: handingOff('your own folder', { item: z.string().trim().min(1).optional().describe('The ID of the entry of your list it is about') }),
+    agent: handingOff('the same project as you'),
   };
 
   const delegateWaitTool: CoreToolDefinition<{ childSessionId: string; timeoutMs?: number | undefined }> = {
@@ -1786,17 +1826,18 @@ export class ToolRegistry {
   /** With a session, only a tool of its project that is not kept for pages. */
   get(name: string, sessionId?: string): CoreToolDefinition | undefined {
     const tool = this.tools.get(name);
-    if (sessionId === undefined) return tool;
-    if (tool?.isForPagesOnly) return undefined;
-    if (tool?.project === undefined) return tool;
-    return tool.project === this.projectOf?.(sessionId) ? tool : undefined;
+    if (sessionId === undefined || !tool) return tool;
+    if (tool.isForPagesOnly) return undefined;
+    if (tool.project !== undefined && tool.project !== this.projectOf?.(sessionId)) return undefined;
+    return tool.forSession?.(sessionId) ?? tool;
   }
 
   /** With a session, only the tools that session gets. */
   list(sessionId?: string): CoreToolDefinition[] {
     const known = [...this.tools.values()];
     if (sessionId === undefined) return known;
-    const all = known.filter((tool) => !tool.isForPagesOnly && tool.whyWithheld?.(sessionId) === undefined);
+    const all = known.filter((tool) => !tool.isForPagesOnly && tool.whyWithheld?.(sessionId) === undefined)
+      .map((tool) => tool.forSession?.(sessionId) ?? tool);
     if (all.every((tool) => tool.project === undefined)) return all;
     const project = this.projectOf?.(sessionId);
     return all.filter((tool) => tool.project === undefined || tool.project === project);
@@ -1814,9 +1855,12 @@ export class ToolRegistry {
     options?: {
       readonly judgmentPort?: JudgmentPort | undefined;
       readonly signal?: AbortSignal | undefined;
+      /** The session that makes the call, for a tool that takes something else there. */
+      readonly sessionId?: string | undefined;
     },
   ): Promise<AutoRepairResult> {
-    const tool = this.tools.get(name);
+    const known = this.tools.get(name);
+    const tool = (options?.sessionId !== undefined ? known?.forSession?.(options.sessionId) : undefined) ?? known;
     if (!tool) return { args: rawArgs, repairs: [], warnings: [], unknownParamHints: [] };
     const repaired = await repairToolCall(name, rawArgs, getToolJsonSchema(tool), options);
     await tool.beforeJudging?.(repaired.args, options?.signal).catch(() => { /* the call itself says what is wrong */ });

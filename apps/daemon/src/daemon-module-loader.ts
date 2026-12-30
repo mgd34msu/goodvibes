@@ -626,6 +626,16 @@ export function populateOptInCatalog(deps: {
     sharedCardRedactor,
     optInRuntimes: live.optInRuntimes,
     onBrowserReady: (ctrl) => { live.activeBrowserHandle = ctrl; },
+    onBrowserHandedBack: (sessionId, told) => {
+      const chat = sink.isClosed() || live.daemonStopped ? undefined : sink.getSession(sessionId);
+      if (!chat) return;
+      engine.startOwnTurn(sessionId, {
+        messageId: `browser_${randomUUID()}`,
+        driverId: chat.driverId,
+        reason: { isHeld: false, causes: [{ kind: 'browser', result: 'finished' }] },
+        content: told,
+      });
+    },
     onPaymentsReady: (handle) => {
       live.activePaymentsHandle = handle;
       messageSharing?.purchasesChanged();
@@ -1003,6 +1013,8 @@ export function populateOptInCatalog(deps: {
     onDevicePaired: () => {
       authoritySync.syncClusterDevices();
     },
+    // What they may do can be different now.
+    onDevicesOfGroup: () => { auth.invalidateAuthCache(); },
     onDeviceRevoked: (deviceId, authKind) => {
       auth.revokeBrowserSessions(deviceId, authKind);
       auth.disconnectWsDevice(deviceId, authKind);

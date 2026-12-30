@@ -641,6 +641,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (begun) writeInline(begun);
       if (message.role === 'assistant') {
         writeInline(`\n${renderMarkdownAnsi(text, theme, undefined, { accessible: inlineAccessible, inlineImages: false })}\n`);
+      } else if (message.happened) {
+        writeInline(`\n${ansiWrap(theme.muted, sanitizeDisplayText(text))}\n`);
       } else {
         writeInline(`\n${message.role === 'user' ? `${ansiWrap(theme.muted, 'You wrote elsewhere:')}\n` : ''}${plainLines(text).join('\n')}\n`);
       }

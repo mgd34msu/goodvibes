@@ -298,8 +298,8 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
     rows: [
       {
         id: 'project',
-        label: 'Project',
-        right: channelProjectText(channel, projects),
+        label: tui.assistant.inChannels ? 'Who answers there' : 'Project',
+        right: channelProjectText(channel, projects, tui.assistant.inChannels),
         run: (visit) => visit.open({ at: 'project' }, 1 + projects.findIndex(({ id }) => id === projectId)),
       },
       ...(signIn ? [{ id: 'signIn', label: `Sign-in for ${signIn.name}…`, right: missing ? 'missing' : undefined, run: (visit: ChannelVisit) => visit.signIn(signIn) }] : []),
@@ -483,12 +483,18 @@ function heldView(message: HeldMessage | undefined, label: string): View {
 function projectView({ label, projectId }: MessagingChannel, { search }: ChannelScreen, tui: TuiSessionState): View {
   const { projects } = tui.client.getState();
   const query = search.trim().toLowerCase();
+  const { inChannels: assistant } = tui.assistant;
   const choose = (id: string | null, name: string): Row['run'] => (visit) => {
     visit.back();
-    visit.change({ projectId: id }, `${label} works in ${name}`);
+    visit.change({ projectId: id }, id === null && assistant ? `${name} answers in ${label}` : `${label} works in ${name}`);
   };
   const rows: Row[] = [
-    { id: 'auto', label: 'Auto', detail: 'the project you used last', ...(projectId ? {} : { right: '✓' }), run: choose(null, 'the project you used last') },
+    {
+      id: 'auto',
+      ...(assistant ? { label: assistant } : { label: 'Auto', detail: 'the project you used last' }),
+      ...(projectId ? {} : { right: '✓' }),
+      run: choose(null, assistant ? tui.assistant.name : 'the project you used last'),
+    },
     ...projects.map((project): Row => ({
       id: project.id,
       label: project.name,
@@ -498,7 +504,7 @@ function projectView({ label, projectId }: MessagingChannel, { search }: Channel
     })),
   ];
   return {
-    title: `${label}: project`,
+    title: assistant ? `${label}: who answers` : `${label}: project`,
     lines: projectId && !projects.some(({ id }) => id === projectId) ? [{ text: 'The project it had is no longer in GoodVibes.', isWarning: true }] : [],
     search,
     rows: rows.filter((row) => !query || row.label.toLowerCase().includes(query) || row.detail?.toLowerCase().includes(query)),

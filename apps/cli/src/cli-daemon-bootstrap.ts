@@ -52,6 +52,7 @@ import { CommandClient } from './command-client.ts';
 import { withWayOut } from './host-keys.ts';
 import { clearKilledServices, newPassingFolder, notePassingService, removePassingFolder } from './passing-services.ts';
 import { savedAtHome } from './saved-at-home.ts';
+import { webUiUrl } from './web-address.ts';
 
 export interface DiscoveryFile {
   readonly pid?: number | undefined;
@@ -109,11 +110,6 @@ function isLoopbackHttpUrl(rawUrl: string): boolean {
   } catch {
     return false;
   }
-}
-
-/** The address to open in a browser: passkeys work at localhost, but at no address like 127.0.0.1. */
-function webUiUrl(daemonUrl: string): string {
-  return daemonUrl.replace(/\/$/, '').replace(/^http:\/\/(?:127\.0\.0\.1|\[::1\])(?=[:/]|$)/, 'http://localhost');
 }
 
 /** For an address that other devices open too. */

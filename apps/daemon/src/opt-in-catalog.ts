@@ -399,6 +399,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly onClusterStateMutated?: ((method?: string) => void) | undefined;
   readonly onPaymentsReady?: ((handle: PaymentsRuntimeHandle | null) => void) | undefined;
   readonly onBrowserReady?: ((ctrl: BrowserController | null) => void) | undefined;
+  /** The user has done in the browser what the agent of a chat asked them to, and the chat goes on by itself with `told`. */
+  readonly onBrowserHandedBack?: ((sessionId: string, told: string) => void) | undefined;
   readonly sharedCardRedactor?: CardMaterialRedactor | undefined;
   readonly optInRuntimes?: DaemonOptInRuntimes | undefined;
   readonly getHostCeiling?: (() => PermissionMode) | undefined;
@@ -476,6 +478,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly getClusterRoutes?: (() => unknown) | undefined;
   readonly onPeerLinksReady?: ((store: PeerLinkStore | null) => void) | undefined;
   readonly onDevicePaired?: (() => void) | undefined;
+  /** Hears when devices came from another machine of the group, or were removed there. */
+  readonly onDevicesOfGroup?: (() => void) | undefined;
   readonly onDeviceRevoked?: ((deviceId: string, authKind?: 'device' | 'peer') => void) | undefined;
   readonly getCallerPrincipal?: (() => import('@goodvibes/mod-remote-access').RemoteAccessCallerPrincipal | undefined) | undefined;
   readonly onTriggersReady?: ((engine: TriggerEngine | null) => void) | undefined;
@@ -1067,7 +1071,10 @@ export function createDefaultOptInCatalog(deps: {
         startBrowserWhenNeeded: true,
         isNeverRun: deps.isProgramNeverRun,
         historyFolder,
+        filesFolder: deps.dataDir === undefined ? undefined : join(deps.dataDir, 'cache', 'browser-files'),
       }), {
+        device: () => passkeyHolder(requestPrincipalStorage.getStore()),
+        onHandedBack: deps.onBrowserHandedBack,
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
@@ -1742,6 +1749,8 @@ export function createDefaultOptInCatalog(deps: {
           isStillSo: deps.noticeHooks?.isStillSo,
           onArrived: deps.noticeHooks?.onArrived,
           onUndelivered: deps.noticeHooks?.onUndelivered,
+          shareList: deps.shareList,
+          onDevicesOfGroup: deps.onDevicesOfGroup,
         },
       );
       return {

@@ -2,6 +2,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { changeAssistant, loadAssistant, loadAssistantPicture, withSettings, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AssistantAbout, AssistantSettings, AssistantState } from '@goodvibes/contracts';
+import { ASSISTANT_MODULE, ASSISTANT_NAME, FIRST_LOOK } from '@goodvibes/contracts/assistant-calls';
 import { askFor } from '../lib/asked-for.ts';
 import { callOf } from '../lib/asking-in-turn.ts';
 import { showAssistant } from '../lib/assistant-here.ts';
@@ -72,16 +73,28 @@ function Keeper({ store, client, isConnected, onNavigate, onOpenSession, onOpenS
     setState(next);
   });
   const readNow = useStableCallback((): void => { void read({ isByPerson: true }); });
+  const reading = readings['assistant'];
+  const isOff = reading?.isOff === true;
+  /** Its project is there from when it was set up, also while it is switched off. */
+  const nameThere = useClientStore(store, ({ assistantProject }) => assistantProject?.name);
+  const [isSwitchingOn, setSwitchingOn] = useState(false);
+  const begins = !isOff || nameThere !== undefined ? undefined : isSwitchingOn ? 'switchingOn' : 'new';
+  /** On a fresh installation somebody who goes there wants to have it, so there is nothing to switch on first. */
+  const openList = useStableCallback((): void => {
+    onNavigate('assistant');
+    if (begins !== 'new') return;
+    setSwitchingOn(true);
+    void run((c) => c.call('modules.setEnabled', { moduleId: ASSISTANT_MODULE, enabled: true }), () => read({ isByPerson: true })).finally(() => setSwitchingOn(false));
+  });
   const open = useStableCallback((): void => {
     if (state?.chat) onOpenSession(state.chat.sessionId);
-    else onNavigate('assistant');
+    else openList();
   });
   const call = useStableCallback((): void => {
     if (!client || !state?.chat) return;
     beginCall({ client, sessionId: state.chat.sessionId });
     onOpenSession(state.chat.sessionId);
   });
-  const openList = useStableCallback((): void => onNavigate('assistant'));
   const openSettings = useStableCallback((): void => onOpenSettings());
   const openTab = (page: Destination, tab: string, id?: string): void => {
     onNavigate(page);
@@ -106,12 +119,15 @@ function Keeper({ store, client, isConnected, onNavigate, onOpenSession, onOpenS
     }
   });
 
-  const reading = readings['assistant'];
   const address = picture?.id === wanted ? picture?.address : undefined;
-  const isOff = reading?.isOff === true;
+  const shown = isOff ? undefined : state;
+  const name = shown?.settings.name ?? nameThere ?? ASSISTANT_NAME;
+  const looksLike = shown?.settings.look ?? (begins ? FIRST_LOOK : undefined);
   useLayoutEffect(() => {
-    showAssistant({ state: isOff ? undefined : state, picture: address, reading, change, put, load: readNow, open, call, openList, openSettings, openMemory, openChannels, openAbout });
-  }, [state, isOff, address, reading, change, put, readNow, open, call, openList, openSettings, openMemory, openChannels, openAbout]);
+    showAssistant({
+      state: shown, name, look: looksLike, picture: address, reading, begins, change, put, load: readNow, open, call, openList, openSettings, openMemory, openChannels, openAbout,
+    });
+  }, [shown, name, looksLike, address, reading, begins, change, put, readNow, open, call, openList, openSettings, openMemory, openChannels, openAbout]);
   useEffect(() => () => showAssistant(undefined), []);
   return null;
 }

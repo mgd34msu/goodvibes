@@ -308,14 +308,25 @@ export function createDaemonChannelBridge(deps: {
     }
   };
 
+  /** Whether it is of something all machines of the group have, so that one of them tells of it. */
+  const isOfAllMachines = ({ about, data }: DeviceNews): boolean => {
+    if (/^(?:assistant|mail):/.test(about)) return true;
+    const sessionId = data?.['sessionId'];
+    return typeof sessionId === 'string' && sink.getSession(engine.userSessionOf(sessionId))?.assistant === true;
+  };
+
   /** What each device that may know of it is told. */
-  const noticesOf = (remote: RemoteAccessService, { title, body, data, about, requiredAnyScopes }: DeviceNews): readonly Notice[] => {
+  const noticesOf = (remote: RemoteAccessService, news: DeviceNews): readonly Notice[] => {
+    const { title, body, data, about, requiredAnyScopes } = news;
+    const isForAll = isOfAllMachines(news);
     const exportCtx = buildDefaultExportRedactionContext({
       profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
     });
     const safeData = data && (redactValue(data, 'export', exportCtx) as typeof data);
     return remote.listDevices({ includeRevoked: false }).flatMap((d) => {
       if (d.revokedAt !== undefined || !requiredAnyScopes.some((scope) => d.scopes.includes(scope))) return [];
+      // A device that was paired with another machine and never used here has no page of what is only here.
+      if (d.isFromGroup && d.lastSeenAt === undefined && !isForAll) return [];
       // One with all rights sees the same in the app, too.
       const hasAllRights = d.scopes.includes('admin');
       const shown = (text: string, maxChars: number): string => {

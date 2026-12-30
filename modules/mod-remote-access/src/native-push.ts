@@ -12,7 +12,7 @@ import {
 } from 'node:crypto';
 import { z } from 'zod';
 import type { ModuleContext } from '@goodvibes/contracts';
-import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { isRestrictedHost, readBoundedJsonStrict } from '@goodvibes/sandbox';
 import { askPushService, lastsSeconds, type PushDelivery, type PushRequestOptions } from './push-service.ts';
 import { base64UrlDecode } from './relay-crypto.ts';
@@ -93,6 +93,15 @@ const WAITING_PUSHES_DDL = `
   );
 `;
 
+/**
+ * Which devices were paired with another machine of the group, and with the pair of which machine a browser was asked
+ * whether it takes notifications: its public key, or nothing for the one of this machine.
+ */
+const DEVICES_OF_THE_GROUP_DDL = `
+  ALTER TABLE mod_paired_devices ADD COLUMN is_from_group INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE mod_push_subscriptions ADD COLUMN vapid_key TEXT;
+`;
+
 const MOD_PUSH_PLATFORM_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -118,6 +127,14 @@ const MOD_PUSH_PLATFORM_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: WAITING_PUSHES_DDL,
     up(db: Database): void {
       db.exec(WAITING_PUSHES_DDL);
+    },
+  },
+  {
+    version: 3,
+    name: 'devices_of_the_group_v3',
+    checksumSource: DEVICES_OF_THE_GROUP_DDL,
+    up(db: Database): void {
+      runStatements(db, DEVICES_OF_THE_GROUP_DDL);
     },
   },
 ];

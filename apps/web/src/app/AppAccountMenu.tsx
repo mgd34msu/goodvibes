@@ -1,13 +1,22 @@
+import { useState } from 'react';
 import {
+  BookOpen,
+  Bug,
+  ChevronRight,
+  CircleHelp,
+  ExternalLink,
   Keyboard,
   LogOut,
+  Megaphone,
   Settings,
   Smartphone,
   Sparkles,
 } from 'lucide-react';
 import type { ClientRuntimeState, EnvironmentPoolRecord } from '@goodvibes/client-runtime';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { KeyName } from '../components/KeyName.tsx';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
+import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { hasSettings, type Rights } from '../lib/rights.ts';
 import { MOD_KEY } from '../lib/shortcut-registry.ts';
 
@@ -34,6 +43,68 @@ const CONNECTION_WORDS: Readonly<Record<ClientRuntimeState['connection'], string
   reconnecting: 'Connecting again',
   disconnected: 'Not connected',
 };
+
+const PROJECT_PAGE = 'https://github.com/mgd34msu/goodvibes';
+const HELP_PAGES = [
+  ['Documentation', BookOpen, `${PROJECT_PAGE}/blob/main/docs/README.md`],
+  ["What's new", Megaphone, `${PROJECT_PAGE}/releases`],
+  ['Report a bug', Bug, `${PROJECT_PAGE}/issues/new?body=${encodeURIComponent(`\n\nGoodVibes ${GOODVIBES_VERSION}`)}`],
+] as const;
+
+/** Beside the menu, and on a narrow page below its own row. */
+function HelpMenu({ onClose, onOpenShortcuts }: { readonly onClose: () => void; readonly onOpenShortcuts: () => void }) {
+  const [isOpen, setIsOpen] = useState(false);
+  return (
+    <>
+      <button
+        type="button"
+        className={`gv-nav-item ${isOpen ? 'active' : ''}`}
+        role="menuitem"
+        aria-haspopup="menu"
+        aria-expanded={isOpen}
+        onPointerEnter={(e) => { if (e.pointerType === 'mouse') setIsOpen(true); }}
+        // A click with the mouse comes after it was opened by pointing at it.
+        onClick={(e) => setIsOpen((now) => !now || (e.nativeEvent as PointerEvent).pointerType === 'mouse')}
+      >
+        <span className="gv-row"><CircleHelp size={14} /> Help</span>
+        <ChevronRight size={14} className="gv-help-sign" />
+      </button>
+      {isOpen && (
+        <div className="gv-help-menu" role="menu" aria-label="Help">
+          <button
+            type="button"
+            className="gv-nav-item"
+            role="menuitem"
+            onClick={() => {
+              onClose();
+              onOpenShortcuts();
+            }}
+          >
+            <span className="gv-row"><Keyboard size={14} /> Keyboard shortcuts</span>
+            <KeyName>?</KeyName>
+          </button>
+          {HELP_PAGES.map(([label, Icon, url]) => (
+            <button
+              key={label}
+              type="button"
+              className="gv-nav-item"
+              role="menuitem"
+              onClick={() => {
+                onClose();
+                void openExternalUrl(url);
+              }}
+            >
+              <span className="gv-row"><Icon size={14} /> {label}</span>
+              <ExternalLink size={12} style={{ color: 'var(--text-3)' }} />
+            </button>
+          ))}
+          <div className="gv-account-menu-divider" />
+          <div className="gv-account-menu-head">GoodVibes {GOODVIBES_VERSION}</div>
+        </div>
+      )}
+    </>
+  );
+}
 
 export function AppAccountMenu(props: AppAccountMenuProps) {
   const {
@@ -83,18 +154,7 @@ export function AppAccountMenu(props: AppAccountMenuProps) {
           <span className="gv-row"><Smartphone size={14} /> Devices and pairing</span>
         </button>
       )}
-      <button
-        type="button"
-        className="gv-nav-item"
-        role="menuitem"
-        onClick={() => {
-          onClose();
-          onOpenShortcuts();
-        }}
-      >
-        <span className="gv-row"><Keyboard size={14} /> Keyboard shortcuts</span>
-        <KeyName>?</KeyName>
-      </button>
+      <HelpMenu onClose={onClose} onOpenShortcuts={onOpenShortcuts} />
 
       <div className="gv-account-menu-divider" />
 

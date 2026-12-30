@@ -1920,8 +1920,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'checkpoint.created': {
         const c = event.checkpoint;
         this.db.query(
-          'INSERT OR REPLACE INTO checkpoints (id, session_id, turn_id, group_id, repo_path, project_id, ref_name, commit_sha, label, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        ).run(c.id, c.sessionId, c.turnId ?? null, c.groupId ?? null, c.repoPath ?? null, c.projectId ?? null, c.refName, c.commitSha, c.label, c.createdAt);
+          'INSERT OR REPLACE INTO checkpoints (id, session_id, turn_id, message_id, group_id, repo_path, project_id, ref_name, commit_sha, label, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ).run(c.id, c.sessionId, c.turnId ?? null, c.messageId ?? null, c.groupId ?? null, c.repoPath ?? null, c.projectId ?? null, c.refName, c.commitSha, c.label, c.createdAt);
         break;
       }
       case 'checkpoints.updated':
@@ -2343,6 +2343,18 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.db.query<{ status: string }, [string]>(
       'SELECT status FROM approvals WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
     ).get(sessionId)?.status === 'denied';
+  }
+
+  /** Whether the user has written into the reply of this turn since a card of it came that was still open when GoodVibes ended. */
+  hasWrittenSinceOpenCard({ sessionId, turnId }: Pick<CutOffTurn, 'sessionId' | 'turnId'>): boolean {
+    return this.db.query<{ found: number }, [string, string, string]>(`
+      SELECT 1 AS found FROM messages m
+      WHERE m.session_id = ?1 AND m.turn_id = ?2 AND m.role = 'user' AND m.happened_json IS NULL
+        AND m.rowid > (SELECT MIN(rowid) FROM messages WHERE session_id = ?1 AND turn_id = ?2)
+        AND m.created_at >= (
+          SELECT MIN(created_at) FROM approvals WHERE session_id = ?1 AND turn_id = ?2 AND (status = 'pending' OR decision_reason = ?3)
+        ) LIMIT 1
+    `).get(sessionId, turnId, STARTED_AGAIN) !== null;
   }
 
   getApproval(approvalId: string): ApprovalRecord | undefined {

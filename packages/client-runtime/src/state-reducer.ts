@@ -800,14 +800,15 @@ function mergeNotes(known: readonly SessionNote[], incoming: readonly SessionNot
 /** An agent that is still working goes on from its reply so far. */
 function withRunningAgents(state: ClientRuntimeState, agents: readonly AgentRunRecord[] | undefined): ClientRuntimeState {
   let next = state;
-  for (const { sessionId, status, message } of agents ?? []) {
-    if (status !== 'running' || !message) continue;
+  for (const { sessionId, status, messages } of agents ?? []) {
+    if (status !== 'running' || !messages) continue;
     const isBehind = getOwn(next.behindSessions, sessionId) === true;
     const held = isBehind ? [] : getOwn(next.messagesBySession, sessionId) ?? [];
-    if (held.some((m) => m.id === message.id)) continue;
+    const missing = messages.filter(({ id }) => !held.some((m) => m.id === id));
+    if (missing.length === 0) continue;
     next = {
       ...next,
-      messagesBySession: setOwnRecordEntry(next.messagesBySession, sessionId, [...held, message]),
+      messagesBySession: setOwnRecordEntry(next.messagesBySession, sessionId, [...held, ...missing].toSorted((a, b) => a.createdAt - b.createdAt)),
       ...(isBehind ? {
         behindSessions: deleteOwnRecordEntry(next.behindSessions!, sessionId),
         loadedSessions: deleteOwnRecordEntry(next.loadedSessions ?? {}, sessionId),

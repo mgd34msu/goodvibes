@@ -36,8 +36,8 @@ export class CodexTurn {
   stopping: { readonly as: 'cancelled' | Error; readonly finished: Promise<void> } | undefined;
   /** Set while Codex has ended one turn for its goal and has not begun the next. */
   isBetween = false;
-  /** The user has written into the reply. */
-  isSteered = false;
+  /** What the user has written into the reply and the model has not come to yet, in the order it was sent. */
+  readonly unread: string[] = [];
   /** Codex has said that the reply came to its end, though it was to be stopped. */
   isComplete = false;
   /** Set once it was stopped and what it has started is being ended, which the end of the turn waits for. */
@@ -203,9 +203,10 @@ export class CodexTurn {
   private noteRead(item: Fields): void {
     const { id } = item;
     if (item['type'] !== 'userMessage' || id === this.lastRead) return;
-    const isSteer = this.isSteered && (this.lastRead !== undefined || this.content !== '');
+    const isFirst = this.lastRead === undefined && this.content === '';
     this.lastRead = id;
-    if (isSteer) this.tell((callbacks) => { callbacks.onTakenIn?.(); });
+    const read = isFirst ? [] : this.unread.splice(0, 1);
+    if (read.length > 0) this.tell((callbacks) => { callbacks.onTakenIn?.(read); });
   }
 
   private onItemStart(item: Fields): void {

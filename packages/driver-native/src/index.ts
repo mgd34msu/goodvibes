@@ -443,6 +443,8 @@ export class NativeAgentDriver implements AgentDriver {
   /** Asks the server of a connection how its address has to be written, and ends when that is taken over. */
   untilConnectionIsKnown: ((id: string) => Promise<void>) | undefined;
   private readonly modelFiles = new ModelFiles();
+  /** Whether a server leaves out the event that ends an answer, by its address and the model. */
+  private readonly leftOutEnds = new Map<string, boolean>();
   readonly cacheHits = new CacheHitTracker();
   readonly geminiCache: GeminiExplicitCacheManager;
   readonly rateLimitTracker = new HeaderRateLimitTracker();
@@ -555,6 +557,11 @@ export class NativeAgentDriver implements AgentDriver {
   /** Return live header-derived provider rate-limit usage limits. */
   async probeUsage(options?: { readonly providerId?: string | undefined }): Promise<DriverUsageLimits> {
     return this.rateLimitTracker.toDriverUsageLimits(options?.providerId ? { providerId: options.providerId } : undefined);
+  }
+
+  /** What the session has here goes on, and the next one of that id is another. Whoever asks for this stops it. */
+  letGoOf(sessionId: string): void {
+    this.activeSessions.delete(sessionId);
   }
 
   /** Stop and evict a live in-memory session by `sessionId`. */
@@ -1692,6 +1699,34 @@ export class NativeAgentDriver implements AgentDriver {
           callbacks.onNote?.(note);
         };
 
+        /** Whether a server that ended an answer without saying so ends the others like this, too. When that is not known it is sent a short message. */
+        const leavesOutEnd = async (ep: NativeProviderEndpoint, mdl: string, signal: AbortSignal): Promise<boolean> => {
+          const server = `${ep.baseUrl} ${mdl}`;
+          if (this.leftOutEnds.get(server)) return true;
+          let isLeftOut = false;
+          let hasThought = false;
+          try {
+            const { usage } = await invokeWithEndpoint(
+              { ...ep, leavesOutEnd: () => Promise.resolve(isLeftOut = true) },
+              mdl,
+              [{ role: 'user', content: 'Answer with "ok".' }],
+              [],
+              { onDelta: () => {}, onThinkingDelta: () => { hasThought = true; } },
+              { noCacheWrite: true, canRetry: () => false, signal, wished: { longest: 16 } },
+            );
+            if (usage) countUsage(usage, mdl, ep);
+            reportUsage();
+          } catch (error) {
+            if (isAbortLikeError(error, signal)) throw error;
+            // A refusal says nothing about how its answers end.
+            if (error instanceof ProviderHttpError && error.statusCode < 500) return this.leftOutEnds.get(server) === undefined;
+            // It had no more than thoughts when its short answer was over.
+            isLeftOut = hasThought && error instanceof ProviderHttpError;
+          }
+          this.leftOutEnds.set(server, isLeftOut);
+          return isLeftOut;
+        };
+
         const invokeWithEndpoint = async (
           ep: NativeProviderEndpoint,
           mdl: string,
@@ -1712,6 +1747,7 @@ export class NativeAgentDriver implements AgentDriver {
           const extraSecrets = this.getEffectiveSecretValues();
           const effectiveRetryOpts = extra?.canRetry ? { ...retryOpts, canRetry: extra.canRetry } : retryOpts;
           const callSignal = extra?.signal ?? localAbort.signal;
+          const to: NativeProviderEndpoint = ep.leavesOutEnd ? ep : { ...ep, leavesOutEnd: () => leavesOutEnd(ep, mdl, callSignal) };
           const window = this.contextWindows.resolve(mdl);
           const isWindowKnown = window.provenance !== 'fallback' && window.provenance !== 'accepted_floor';
           const asked = extra?.wished;
@@ -1731,7 +1767,7 @@ export class NativeAgentDriver implements AgentDriver {
             const ask = (longestAnswer: number | undefined): Promise<ParsedLlmResponse> => {
               if (ep.kind === 'anthropic') {
                 return callAnthropic(
-                  ep,
+                  to,
                   mdl,
                   msgs,
                   wireTools,
@@ -1758,7 +1794,7 @@ export class NativeAgentDriver implements AgentDriver {
               }
               if (ep.kind === 'google') {
                 return callGemini(
-                  ep,
+                  to,
                   mdl,
                   msgs,
                   wireTools,
@@ -1775,7 +1811,7 @@ export class NativeAgentDriver implements AgentDriver {
                 );
               }
               return callOpenAi(
-                ep,
+                to,
                 mdl,
                 msgs,
                 wireTools,
@@ -1817,6 +1853,7 @@ export class NativeAgentDriver implements AgentDriver {
               if (stated && ep.kind !== 'anthropic' && !wished?.longest) answerOfProvider.set(mdl, stated.answer);
               return shorter;
             });
+            if (response.finishReason) this.leftOutEnds.set(`${ep.baseUrl} ${mdl}`, false);
             if (response.usage?.inputTokens && (ep.kind === 'anthropic' || answerOfProvider.has(mdl))) {
               countedPerEstimated.set(mdl, response.usage.inputTokens / (estimatedTokens || estimate()));
             }

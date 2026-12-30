@@ -92,6 +92,7 @@ export const foldersSchema = <T extends z.ZodType>(repository: T) => z.object({
       commitSha: ShaSchema,
       label: z.string(),
       turnId: z.string().optional(),
+      messageId: z.string().optional(),
       groupId: z.string().optional(),
       createdAt: z.number().int(),
     })),
@@ -361,6 +362,7 @@ export async function describeHandoffFolders(
           commitSha: cp.commitSha,
           label: cp.label,
           ...(cp.turnId ? { turnId: cp.turnId } : {}),
+          ...(cp.messageId ? { messageId: cp.messageId } : {}),
           ...(cp.groupId ? { groupId: cp.groupId } : {}),
           createdAt: cp.createdAt,
         });

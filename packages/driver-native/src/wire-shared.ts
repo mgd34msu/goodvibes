@@ -82,6 +82,8 @@ export interface NativeProviderEndpoint {
   readonly isConnection?: boolean | undefined;
   /** It takes requests without a key. */
   readonly isKeyless?: boolean | undefined;
+  /** Finds out whether its answers all end without the event that says so. Asked when one has. */
+  readonly leavesOutEnd?: (() => Promise<boolean>) | undefined;
 }
 
 /** Whether a request can be sent: there is a key, or none is needed. */
@@ -90,11 +92,13 @@ export function canReach(endpoint: NativeProviderEndpoint): boolean {
 }
 
 /**
- * Proxies and local servers often leave out the event that ends a reply. Theirs is whole when the stream
- * ends in order; one that breaks off ends with an error.
+ * Whether an answer is whole whose stream ended in order, but without the event that says so. Proxies and local servers
+ * often leave that out. A proxy that loses the connection to the model ends its stream in the same way, so with a text it
+ * counts how the server ends its other answers. What is cut off in a tool call shows in the call.
  */
-export function mayLackFinalEvent(endpoint: NativeProviderEndpoint): boolean {
-  return endpoint.isConnection === true || endpoint.localOnly === true;
+export async function isWholeWithoutEnd(endpoint: NativeProviderEndpoint, answer: { readonly text: string; readonly hasCalls: boolean }): Promise<boolean> {
+  if (!endpoint.isConnection && !endpoint.localOnly) return false;
+  return answer.hasCalls || (answer.text !== '' && (await endpoint.leavesOutEnd?.() ?? true));
 }
 
 export interface ThinkingBlockRecord {

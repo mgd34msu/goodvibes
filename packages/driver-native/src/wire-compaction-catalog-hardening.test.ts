@@ -159,6 +159,32 @@ describe('driver-native wire, compaction, routing, discovery & catalog hardening
     expect(gemRes.usage?.cacheReadTokens).toBe(0);
   });
 
+  test('the text of a connection that never says when an answer is over is whole, and one that is cut off at a server that says it is not', async () => {
+    const say = (content: string, finish: string | null): string => `data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: finish }] })}\n\n`;
+    const asked: string[] = [];
+    const ask = async (saysEnd: boolean) => {
+      const driver = new NativeAgentDriver({
+        tools: new ToolRegistry(),
+        maxRetries: 0,
+        dnsLookupFn: publicDns,
+        resolveEndpoint: () => ({ kind: 'openai', name: 'Mine', isConnection: true, baseUrl: 'https://api.openai.com/v1', apiKey: 'test-key' }),
+        fetchImpl: async (_url, init) => {
+          const isShort = String(init?.body).includes('Answer with \\"ok\\".');
+          asked.push(isShort ? 'short' : 'message');
+          return sseResponse([say(isShort ? 'ok' : 'It is half', isShort && saysEnd ? 'stop' : null)]);
+        },
+      });
+      const session = await driver.startSession({ sessionId: `ends-${saysEnd}`, cwd: tmpdir(), model: 'openai/one' });
+      const callbacks = { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true };
+      const answer = async (): Promise<string> => (await session.sendTurn('How far is it?', callbacks, new AbortController().signal)).content;
+      return { answer };
+    };
+    const mute = await ask(false);
+    expect([await mute.answer(), await mute.answer()]).toEqual(['It is half', 'It is half']);
+    expect(asked.splice(0)).toEqual(['message', 'short', 'message']);
+    await expect((await ask(true)).answer()).rejects.toThrow('Mine ended its answer before it was complete.');
+  });
+
   test('D4-M8 & D4-M11: reactive compaction abort during onPostCompact preserves usage & streamed text; failed repair round cleans orphaned [Completion Repair]', async () => {
     const ac = new AbortController();
     let callCount = 0;

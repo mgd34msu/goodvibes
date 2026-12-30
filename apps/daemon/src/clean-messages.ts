@@ -193,6 +193,8 @@ export function* cleanMessageInSteps(message: MessageRecord, ctx: ExportRedactio
 }
 
 export function* cleanAgentRunInSteps(run: AgentRunRecord, ctx: ExportRedactionContext): Generator<void, AgentRunRecord> {
-  const { message, ...rest } = run;
-  return { ...cleanValue(rest, ctx), ...(message ? { message: yield* cleanShownMessageInSteps(message, ctx) } : {}) };
+  const { messages, ...rest } = run;
+  const cleaned: MessageRecord[] = [];
+  for (const message of messages ?? []) cleaned.push(yield* cleanShownMessageInSteps(message, ctx));
+  return { ...cleanValue(rest, ctx), ...(messages ? { messages: cleaned } : {}) };
 }

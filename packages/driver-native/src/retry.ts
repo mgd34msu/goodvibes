@@ -56,7 +56,12 @@ export class ProviderHttpError extends Error {
   }
 }
 
-export const TRANSIENT_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504, 529]);
+/** An answer ended in its middle. Like one whose connection was lost, a reply that has done nothing yet begins anew with it. */
+export class BrokenOffError extends ProviderHttpError {
+  readonly retryable: boolean = true;
+}
+
+export const TRANSIENT_HTTP_STATUSES =new Set([408, 429, 500, 502, 503, 504, 529]);
 export const MAX_HONOURED_RETRY_AFTER_MS = 60_000;
 export const DEFAULT_MAX_RETRIES = 3;
 export const DEFAULT_INITIAL_RETRY_DELAY_MS = 1_000;
@@ -343,7 +348,7 @@ export async function withRetry<T>(
       lastError = err;
       if (attempt >= maxRetries) {
         // The kernel would otherwise start the whole reply over, and with it every one of these tries.
-        if (attempt > 0 && err instanceof NoAnswerError) Object.assign(err, { retryable: false });
+        if (attempt > 0 && (err instanceof NoAnswerError || err instanceof BrokenOffError)) Object.assign(err, { retryable: false });
         throw err;
       }
       if (options.signal?.aborted) throw err;

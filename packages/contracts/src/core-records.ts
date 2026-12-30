@@ -342,8 +342,8 @@ export const AgentRunRecordSchema = z.object({
   costIs: z.enum(COST_KINDS).optional(),
   startedAt: z.number().int(),
   finishedAt: z.number().int().optional(),
-  /** Its work, when that was asked for. */
-  message: MessageRecordSchema.optional(),
+  /** Its work, when that was asked for: its first reply, which can be written in several messages. */
+  messages: z.array(MessageRecordSchema).min(1).optional(),
 });
 export type AgentRunRecord = z.infer<typeof AgentRunRecordSchema>;
 
@@ -447,6 +447,8 @@ export const CheckpointRecordSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
   turnId: z.string().optional(),
+  /** The reply of that turn went on in this message then, below what was written to it. Without it, the turn began. */
+  messageId: z.string().optional(),
   groupId: z.string().min(1).optional(),
   repoPath: z.string().min(1).optional(),
   projectId: z.string().min(1).optional(),

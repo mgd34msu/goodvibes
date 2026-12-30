@@ -25,7 +25,7 @@ import {
 import type { ClusterClock } from './clock.ts';
 import { AddressCards } from './address-cards.ts';
 import { EarlierMachines, LEAD } from './earlier-machines.ts';
-import { DEFAULT_ELECTION_TIMING, providerSurface, surfaceIdFor, type ClusterConsumerGate } from './election.ts';
+import { compareKeepers, DEFAULT_ELECTION_TIMING, providerSurface, surfaceIdFor, type ClusterConsumerGate } from './election.ts';
 import { Farewells, HEARD_MS } from './farewells.ts';
 import { GroupCalls } from './group-calls.ts';
 import { GroupCopies } from './group-copies.ts';
@@ -570,7 +570,10 @@ export class ClusterService {
     // Refresh worker node liveness whenever verified encrypted mesh traffic arrives from a peer.
     this.unsubEnvelopeLiveness = this.group.onEnvelope((env) => {
       if (this.disposed || !env.senderId) return;
+      const wasSilent = this.links.isSilent(env.senderId, DEFAULT_ELECTION_TIMING.peerTimeoutMs);
       this.links.heard(env.senderId);
+      // Before anything of what it has said is done.
+      if (wasSilent) this.known.back(env.senderId);
       this.earlier.receive(env);
       if (env.kind === ADDRESSES_KIND) this.cards.hear(env.payload);
       try {
@@ -684,6 +687,21 @@ export class ClusterService {
   /** The same after trying once more at this very moment. */
   reachPeer(peerId: string): Promise<void> {
     return this.links.reach(peerId);
+  }
+
+  /** Links with that machine at this very moment, and gives whether it is there. */
+  meetPeer(peerId: string): Promise<boolean> {
+    return this.links.meet(peerId);
+  }
+
+  /** How often this machine was asleep, or stood still for so long that the others may have taken it for off. */
+  timesAsleep(): number {
+    return this.links.timesAsleep();
+  }
+
+  /** Whether a connection to that machine is open, also one over which nothing has come for a while. */
+  hasLinkTo(peerId: string): boolean {
+    return this.wsMesh?.connectedPeerIds().includes(peerId) === true;
   }
 
   /** The machines that are connected and have been heard of lately; one that is frozen keeps its connection open. */
@@ -941,6 +959,11 @@ export class ClusterService {
   /** The same, or the machine that is to have it while nobody has. */
   assistantHolderOrNext(): string | undefined {
     return this.group.leadOrNextOf(surfaceIdFor(ASSISTANT));
+  }
+
+  /** Below 0 when the first of two machines that both have the assistant keeps it. It is the one the election settles on too. */
+  compareAssistantKeepers(...both: [a: Parameters<typeof compareKeepers>[0], b: Parameters<typeof compareKeepers>[1]]): number {
+    return compareKeepers(...both, surfaceIdFor(ASSISTANT));
   }
 
   /** Before this machine ends: another one has it from now on. */

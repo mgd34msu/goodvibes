@@ -17,6 +17,7 @@ import {
   momentOfText,
   unrefTimer,
   type AssistantAbout,
+  type AssistantChange,
   type AssistantItem,
   type AssistantItemState,
   type AssistantMachines,
@@ -212,6 +213,8 @@ interface KeptPicture extends AssistantPicture {
   readonly id: string;
 }
 
+const LOOKED_AT_ELSEWHERE = 'You look at this on another computer now. Do nothing more about it here.';
+
 /** What each kind of row holds, by its name. */
 const SETTINGS = 'settings';
 const PICTURE = 'picture';
@@ -345,6 +348,11 @@ export class Assistant {
     // One that another version has written differently is as at the beginning, the others stay.
     const strange = new Set(whole.error.issues.map(({ path }) => String(path[0])));
     return AssistantSettingsSchema.parse({ ...Object.fromEntries(Object.entries(kept).filter(([name]) => !strange.has(name))), ...pick(FIRST_SETTINGS, strange) });
+  }
+
+  /** The settings that count for all machines, as another one gets them. */
+  settingsForOthers(): AssistantChange | undefined {
+    return this.store.changeOf(SETTINGS, ONE);
   }
 
   get chat(): AssistantChat | undefined {
@@ -702,6 +710,18 @@ export class Assistant {
     return this.host.stateOf(id) === 'waits' ? 'waits' : 'works';
   }
 
+  /**
+   * To be awaited before a step of a reply or a look: this machine may have been asleep, and another one be at it now.
+   * Undefined when there is nothing to wait for. Fails when that is so for a look.
+   */
+  beforeStep(sessionId: string): Promise<void> | undefined {
+    const { machines } = this.host;
+    if (machines.isSure() || !(this.isChat(sessionId) || this.wasLook(sessionId))) return undefined;
+    return machines.untilSure(this.stop.signal).then(() => {
+      if (this.wasLook(sessionId) && !this.isLook(sessionId)) throw new Error(LOOKED_AT_ELSEWHERE);
+    });
+  }
+
   isChat(sessionId: string): boolean {
     return this.store.get<AssistantChat>(CHAT, ONE)?.sessionId === sessionId;
   }
@@ -726,7 +746,7 @@ export class Assistant {
     readonly isUrgent: boolean;
   }): void {
     const look = this.store.get<Look>(LOOK, lookId);
-    if (!look && this.wasLook(lookId)) throw new Error('You look at this on another computer now. Do nothing more about it here.');
+    if (!look && this.wasLook(lookId)) throw new Error(LOOKED_AT_ELSEWHERE);
     if (!look) throw new Error('This tool is for the chats in which you look at something by yourself. Write what you have to say as your reply.');
     // The same call can be made again after a restart.
     const id = `say_${shortHash(`${lookId}\0${text}`)}`;
@@ -784,7 +804,8 @@ export class Assistant {
 
   private async step(): Promise<void> {
     const { chat, host: { machines } } = this;
-    if (!chat) return;
+    // Another machine may be at all of this since this one fell asleep.
+    if (!chat || !machines.isSure()) return;
     this.stopLost();
     if (machines.isSaidHere()) {
       this.sayAll(chat);

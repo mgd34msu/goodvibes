@@ -760,6 +760,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const pausedFleetSessions = new PausedSessions(sink);
     const engine = new SessionEngine(sink, policy, {
       isSessionPaused: (sessionId) => pausedFleetSessions.has(sessionId),
+      mayBegin: (sessionId) => sessionId !== ASSISTANT_CHAT_ID || daemonCtxRef?.assistantMachines.isSure() !== false,
       pausedSessions: pausedFleetSessions,
       keepFiles: (sessionId, files) => files.flatMap((file) => keepLargeFiles(dataDir, sessionId, [file], SMALL_FILE_CHARS)),
       isUnanswered,
@@ -1491,7 +1492,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       stateOf: (sessionId) => daemonCtxRef?.clusterBridges?.jobStateOf(sessionId),
       goOn: () => daemonCtxRef?.clusterBridges?.goOnWithJobs(),
     }, channelReplies, (sessionId) => live.workflowsEngine?.goesOnIn(sessionId) === true || live.contractsEngine?.goesOnIn(sessionId) === true,
-    (session) => live.assistantWork?.isWaitedFor(session) === true);
+    (session) => live.assistantWork?.isWaitedFor(session) === true,
+    (turnId) => assistantMachines.tookOver([turnId]));
     settleAfterImport(sink, engine, idleDriverSessions.conversations, (sessionId) => pausedFleetSessions.has(sessionId));
     const sharedChats = new SharedChats({
       sink,

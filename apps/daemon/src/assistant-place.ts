@@ -2,15 +2,19 @@
  * Follows the chat of the assistant and what it has started: when it rests, and that nothing begins in it here while another
  * machine is at work in it. When that one can't be reached any more, what it was at goes on here.
  */
-import { ASSISTANT_ELSEWHERE, type AssistantPart, type MessageRecord, type SessionEvent, type StateOfLook } from '@goodvibes/contracts';
-import { readRunTurn } from '@goodvibes/kernel';
+import { ASSISTANT_ELSEWHERE, PURCHASE_TOOL, withoutMiddle, type AssistantChange, type AssistantPart, type MessageRecord, type SessionEvent, type StateOfLook } from '@goodvibes/contracts';
+import { readRunTurn, type EndOfLeftCall } from '@goodvibes/kernel';
 import type { Assistant, AssistantChat } from '@goodvibes/mod-assistant';
 import type { AssistantAbility } from './assistant-ability.ts';
 import type { AssistantChatCopy } from './assistant-chat-copy.ts';
 import type { AssistantFiles } from './assistant-files.ts';
 import type { ChannelReplies } from './channel-replies.ts';
+import { MAX_SHOWN_CHARS } from './cluster-jobs-elsewhere.ts';
 import { askAgain } from './cut-off-work.ts';
 import type { DaemonContext } from './daemon-context.ts';
+
+/** These calls do nothing themselves, so nothing is lost when they end with their reply. */
+const ONLY_WAITS: ReadonlySet<string> = new Set(['delegate_wait', 'request_user_secret', 'payments_window_open']);
 
 /** What can change what the assistant does right now, or lets it go on. */
 const MOVES_IT: ReadonlySet<SessionEvent['type']> = new Set<SessionEvent['type']>([
@@ -24,7 +28,7 @@ export class AssistantPlace implements AssistantPart {
   private letGo: (() => void) | undefined;
 
   constructor(
-    private readonly daemon: Pick<DaemonContext, 'sink' | 'engine' | 'live' | 'assistantMachines' | 'cutOffWork' | 'nativeDriver' | 'idleDriverSessions'>,
+    private readonly daemon: Pick<DaemonContext, 'sink' | 'engine' | 'execution' | 'live' | 'assistantMachines' | 'cutOffWork' | 'nativeDriver' | 'idleDriverSessions'>,
     private readonly assistant: Assistant,
     /** The chat, the list and the settings, as they go to the other machines. */
     readonly copy: AssistantChatCopy,
@@ -91,8 +95,12 @@ export class AssistantPlace implements AssistantPart {
 
   private hold(): void {
     const { chat } = this.assistant;
-    const { sink, engine, assistantMachines } = this.daemon;
+    const { sink, assistantMachines } = this.daemon;
     if (assistantMachines.isChatHere()) {
+      if (!assistantMachines.isSure()) {
+        if (chat) this.keepResting(chat.sessionId);
+        return;
+      }
       if (chat && sink.hasSetting(ASSISTANT_ELSEWHERE)) {
         this.takeOver(chat.sessionId);
         this.channelReplies.takeOver(chat.sessionId);
@@ -103,9 +111,15 @@ export class AssistantPlace implements AssistantPart {
       else this.letGo?.();
       return;
     }
-    if (!chat || this.letGo) return;
+    if (!chat) return;
     if (!sink.hasSetting(ASSISTANT_ELSEWHERE)) sink.setSetting(ASSISTANT_ELSEWHERE, {});
-    void engine.whileNoTurnBegins(chat.sessionId, () => new Promise<void>((resolve) => {
+    this.keepResting(chat.sessionId);
+  }
+
+  /** No turn begins in the chat until `letGo`. */
+  private keepResting(sessionId: string): void {
+    if (this.letGo) return;
+    void this.daemon.engine.whileNoTurnBegins(sessionId, () => new Promise<void>((resolve) => {
       this.letGo = () => {
         this.letGo = undefined;
         resolve();
@@ -128,20 +142,34 @@ export class AssistantPlace implements AssistantPart {
       const turn = readRunTurn(sink.getSetting<{ readonly turn?: unknown }>(ASSISTANT_ELSEWHERE, {}).turn);
       const reply = sink.lastMessage(sessionId, ({ role, isUnasked }) => role === 'assistant' && !isUnasked);
       sink.deleteSetting(ASSISTANT_ELSEWHERE);
+      const open = this.openIn(sessionId, () => true);
       const asked = sink.endWorkOfElsewhere(sessionId, on === undefined ? undefined : `${on} can't be reached any more, so nothing waits for this answer`);
       this.copy.endPrompts(() => true);
       // Should that machine have gone on after all, what it did counts.
       this.copy.look({ isLeft: true, isAnew: true });
       // When this machine has left the group, that one goes on with the assistant, and this one rests.
       if (on === undefined && this.assistant.settings.isPaused) return;
-      this.goOnWith(sessionId, reply?.deliveryState === 'streaming' ? reply : undefined, turn, asked, on);
+      this.goOnWith(sessionId, reply?.deliveryState === 'streaming' ? reply : undefined, turn, asked, on, open);
     })();
     // What the user has sent meanwhile, on any machine.
     engine.drainSessionQueue(sessionId);
   }
 
-  private goOnWith(sessionId: string, reply: MessageRecord | undefined, turn: ReturnType<typeof readRunTurn>, asked: string | undefined, on: string | undefined): void {
-    const { engine, cutOffWork } = this.daemon;
+  /** The cards and the requests for a password that wait in the chat for an answer on these machines. */
+  private openIn(sessionId: string, isOf: (origin: string | undefined) => boolean): string[] {
+    const { sink } = this.daemon;
+    return [...sink.listApprovals(true), ...sink.listSecretPrompts()]
+      .filter((asked) => asked.sessionId === sessionId && isOf(this.copy.askedOn(asked.id))).map(({ id }) => id);
+  }
+
+  /** `open` is what waited for an answer there, and `asked` the words of it. */
+  private goOnWith(
+    sessionId: string, reply: MessageRecord | undefined, turn: ReturnType<typeof readRunTurn>, asked: string | undefined, on: string | undefined,
+    open: readonly string[],
+  ): void {
+    const { sink, engine, cutOffWork, assistantMachines } = this.daemon;
+    // What waits here for its turn may have had one there.
+    if (on !== undefined) assistantMachines.tookOver(sink.listQueued(sessionId).map(({ id }) => id));
     if (reply?.turnId !== undefined) {
       cutOffWork.takeOver({
         ...(turn?.turnId === reply.turnId ? turn : { explicitOwnerTurn: false, beganByItself: false, isStopped: false }),
@@ -152,6 +180,7 @@ export class AssistantPlace implements AssistantPart {
         on,
       });
     } else if (on !== undefined && asked !== undefined) {
+      assistantMachines.tookOver(open);
       engine.sendMessage(sessionId, askAgain(on, asked), {
         explicitOwnerTurn: false,
         beganByItself: false,
@@ -168,14 +197,79 @@ export class AssistantPlace implements AssistantPart {
     const { sink } = this.daemon;
     sink.db.transaction(() => {
       const reply = sink.listStreamingMessages(sessionId).findLast(({ id, role }) => role === 'assistant' && this.copy.writtenOn(id) === origin);
+      const open = this.openIn(sessionId, (askedOn) => askedOn === origin);
       const asked = sink.endWorkOfElsewhere(
         sessionId, `${on} can't be reached any more, so nothing waits for this answer`,
         (kind, id) => (kind === 'card' ? this.copy.askedOn(id) : this.copy.writtenOn(id)) === origin,
       );
       this.copy.endPrompts((askedOn) => askedOn === origin);
       this.copy.look({ isLeft: true });
-      this.goOnWith(sessionId, reply, undefined, asked, on);
+      this.goOnWith(sessionId, reply, undefined, asked, on, open);
     })();
+  }
+
+  leaveTaken(ids: ReadonlySet<string>, on: string, isOwn: (id: string) => boolean): void {
+    const sessionId = this.chat();
+    if (sessionId === undefined) return;
+    const { sink, engine, execution, live, nativeDriver, idleDriverSessions } = this.daemon;
+    const turnId = this.replyAmong(sessionId, ids, isOwn);
+    const isLeft = ({ id, turnId: askedIn }: { readonly id: string; readonly turnId?: string | undefined }): boolean => (
+      turnId !== undefined || ids.has(id) || (askedIn !== undefined && ids.has(askedIn)));
+    const cards = sink.listApprovals(true)
+      .filter((card) => card.sessionId === sessionId && [undefined, this.origin].includes(this.copy.askedOn(card.id)) && isLeft(card));
+    const prompts = execution?.secretPrompts.listPendingPrompts(sessionId).filter(isLeft) ?? [];
+    if (turnId === undefined && cards.length + prompts.length === 0) return;
+    // Once this is over, the other machine may be the one that is at work in the chat.
+    this.keepResting(sessionId);
+    queueMicrotask(() => this.hold());
+
+    const endPurchases = (which: readonly string[]): void => { for (const id of which) live.activePaymentsHandle?.goesOnElsewhere(id); };
+    const unsent = (): readonly string[] => live.activePaymentsHandle?.windows.unsentIn(sessionId) ?? [];
+    endPurchases(turnId !== undefined ? unsent() : cards.filter(({ toolName }) => toolName === PURCHASE_TOOL).map(({ callId }) => callId));
+    for (const { id } of prompts) execution?.secretPrompts.cancelSecretPrompt(id);
+    const why = `${on} has gone on with this, so nothing waits for this answer any more`;
+    if (turnId !== undefined) {
+      const isOver = engine.leaveReply(sessionId, turnId, why, {
+        isOnlyWaiting: ({ toolName }) => ONLY_WAITS.has(toolName),
+        ended: (end) => this.tellOfCall(turnId, end, on),
+      });
+      if (isOver) {
+        nativeDriver?.letGoOf(sessionId);
+        idleDriverSessions.letGoOf(sessionId, isOver);
+        void isOver.then(() => endPurchases(unsent()));
+      }
+    }
+    engine.withdrawApprovals(new Set(cards.map(({ id }) => id)), why);
+  }
+
+  /** The reply that is being written or is paused here, when it is one of these, is to one of these messages, or goes on with such a reply. */
+  private replyAmong(sessionId: string, ids: ReadonlySet<string>, isOwn: (id: string) => boolean): string | undefined {
+    const { sink, engine } = this.daemon;
+    const here = sink.getSession(sessionId)?.activeTurnId ?? [...ids].find((id) => engine.isCutOffByPause(sessionId, id));
+    let turnId = here;
+    while (turnId !== undefined) {
+      if (ids.has(turnId)) return here;
+      const askedWith = sink.partsOfReply(sessionId, turnId)[0]?.parentId;
+      if (askedWith === undefined) return undefined;
+      if (ids.has(askedWith)) return here;
+      const about = sink.aboutMessage(askedWith);
+      if (!about?.happened?.goesOn || about.parentId === undefined) return undefined;
+      turnId = sink.getMessage(about.parentId)?.turnId;
+      // This machine has gone on with that one itself, so this is the newer one.
+      if (turnId !== undefined && isOwn(turnId)) return undefined;
+    }
+    return undefined;
+  }
+
+  /** The machine that has gone on with the reply knows only that this call had begun. */
+  private tellOfCall(turnId: string, { call, status, detail, error, output }: EndOfLeftCall, on: string): void {
+    const { assistantMachines } = this.daemon;
+    const here = assistantMachines.machineOf(this.origin)?.name ?? 'this computer';
+    const brought = output?.text || error || detail;
+    this.assistant.happened(`left:${turnId}:${call.callId}`, [
+      `"${call.label}" (${call.toolName}) was still at work on ${here} when you went on with your reply on ${on}. It is over now${status === 'error' ? ' and has failed' : ''}.`,
+      brought ? `This is what it gave:\n${withoutMiddle(brought, MAX_SHOWN_CHARS)}` : 'It gave nothing.',
+    ].join('\n'), { source: 'machine', text: `${status === 'error' ? 'Failed' : 'Done'} on ${here}: ${call.label}` });
   }
 
   dispose(): void {
@@ -195,6 +289,10 @@ export class AssistantPlace implements AssistantPart {
 
   isMainChosen(): boolean {
     return this.assistant.settings.isMainChosen === true;
+  }
+
+  settings(): AssistantChange | undefined {
+    return this.assistant.settingsForOthers();
   }
 
   async canAnswer(): Promise<boolean> {

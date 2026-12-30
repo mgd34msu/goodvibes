@@ -658,6 +658,10 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       await createDatedCheckpointRef(dir, b2, nowSec - 200, 'b2');
       await createDatedCheckpointRef(dir, b3, nowSec - 50, 'b3');
 
+      // Made in the middle of a long reply: these are counted by themselves and take the place of none of the others
+      const within = [1, 2, 3].map((n) => `refs/goodvibes/checkpoints/sess-b/cpr_${n}`);
+      for (const [n, ref] of within.entries()) await createDatedCheckpointRef(dir, ref, nowSec - 30 + n, `within ${n}`);
+
       // Policy: maxAgeMs = 14 days, maxRefsPerSession = 2, maxTotalRefs = 3
       // - aOldExpired fails age check -> deleted
       // - sess-a keeps top 2 (a4 @ -100, a3 @ -300); drops a2, a1
@@ -670,8 +674,8 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
         nowMs,
       });
 
-      expect(result.keptCount).toBe(3);
-      expect(new Set(result.deletedRefs)).toEqual(new Set([aOldExpired, a1, a2, a3, b1]));
+      expect(result.keptCount).toBe(5);
+      expect(new Set(result.deletedRefs)).toEqual(new Set([aOldExpired, a1, a2, a3, b1, within[0]!]));
 
       const remainingRes = await runContained(
         ['git', 'for-each-ref', '--format=%(refname)', 'refs/goodvibes/checkpoints'],
@@ -679,7 +683,7 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       );
       expect(remainingRes.exitCode).toBe(0);
       const remaining = remainingRes.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
-      expect(new Set(remaining)).toEqual(new Set([b3, a4, b2]));
+      expect(new Set(remaining)).toEqual(new Set([b3, a4, b2, within[1]!, within[2]!]));
 
       // Main branch ref must remain untouched
       expect((await listGitBranches(dir)).branches).toContain('main');

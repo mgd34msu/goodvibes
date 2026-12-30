@@ -34,7 +34,7 @@ import {
   finiteNumber,
   nonNegativeFiniteNumber,
   hasHeaderCaseInsensitive,
-  mayLackFinalEvent,
+  isWholeWithoutEnd,
   nonEmptyString,
   noteCallBegun,
   notePieceOfAnswer,
@@ -1069,8 +1069,7 @@ async function askAnthropic(
       const classified = await classifyResponseStream(resp);
       if (classified.kind === 'sse' && classified.stream) {
         await readSseLines(classified.stream, handleAnthropicEvent, { isFinished: () => sawMessageStop, isWhole });
-        const hasAnswer = text !== '' || callsTools();
-        if (!sawMessageStop && finishReason === undefined && !(hasAnswer && mayLackFinalEvent(endpoint))) throw brokenOffAnswer(endpoint);
+        if (!sawMessageStop && finishReason === undefined && !await isWholeWithoutEnd(endpoint, { text, hasCalls: callsTools() })) throw brokenOffAnswer(endpoint);
         for (const remaining of activeBlocks.values()) finalizeBlock(remaining);
         activeBlocks.clear();
       } else if (classified.kind === 'bedrock-eventstream' && classified.stream) {

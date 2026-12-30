@@ -295,6 +295,8 @@ interface CheckpointInput extends FilesInput {
   readonly sessionId: string;
   readonly turnNumber: number;
   readonly turnId?: string | undefined;
+  /** Set when the reply of that turn goes on in this message, and doesn't begin. */
+  readonly messageId?: string | undefined;
   readonly label?: string | undefined;
 }
 
@@ -552,7 +554,7 @@ async function nameCheckpoint(
     readDifferences().catch(() => undefined),
   ]);
 
-  const id = `cp_${randomUUID().slice(0, 12)}`;
+  const id = newCheckpointId(input);
   const refName = `refs/goodvibes/checkpoints/${sanitizeCheckpointSessionSegment(input.sessionId)}/${id}`;
   if (!addOwnRef(gitFolder, { ref: refName, commit: commitSha }, before)) {
     await run(['update-ref', '--stdin'], { ...c, input: Buffer.from(`${isStillThere(before)}create ${refName} ${commitSha}\n`) });
@@ -567,6 +569,7 @@ async function nameCheckpoint(
     id,
     sessionId: input.sessionId,
     ...(input.turnId ? { turnId: input.turnId } : {}),
+    ...(input.messageId ? { messageId: input.messageId } : {}),
     refName,
     commitSha,
     label: input.label ?? `Checkpoint ${input.turnNumber}${changed === undefined ? '' : ` (${changed} ${changed === 1 ? 'file' : 'files'} changed)`}`,
@@ -594,11 +597,18 @@ const DEFAULT_CHECKPOINT_MAX_REFS_PER_SESSION = 20;
 const DEFAULT_CHECKPOINT_MAX_TOTAL_REFS = 200;
 const DEFAULT_CHECKPOINT_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 const CHECKPOINT_REFS = 'refs/goodvibes/checkpoints';
+/** What the names of those begin with that were made in the middle of a reply. */
+const WITHIN_REPLY = 'cpr_';
+
+/** The name tells whether it was made when a turn began or in the middle of its reply, since that is how they are counted. */
+export const newCheckpointId = ({ messageId }: Pick<CheckpointRecord, 'messageId'>): string => (
+  `${messageId === undefined ? 'cp_' : WITHIN_REPLY}${randomUUID().slice(0, 12)}`);
 
 /**
  * Prune expired and excess hidden checkpoint refs (`refs/goodvibes/checkpoints/*`),
  * retaining the newest `maxRefsPerSession` per session and `maxTotalRefs` overall
- * within `maxAgeMs`.
+ * within `maxAgeMs`. Those made in the middle of replies are counted by themselves, so
+ * that a reply with many messages in it doesn't take away the ones from before it.
  */
 export async function pruneHiddenCheckpoints(
   repoRoot: string,
@@ -643,23 +653,25 @@ export async function pruneHiddenCheckpoints(
     const committerMs = (Number.parseInt(said, 10) || 0) * 1000;
     // One that nothing is known of may just have been made, so it counts as the newest of its second.
     const { createdAt, place } = known.get(refName) ?? { createdAt: committerMs + 999, place: -1 };
-    return { refName, sessionKey: name === undefined ? '__default__' : sessionKey, committerMs, createdAt, place };
+    const isWithinReply = name?.startsWith(WITHIN_REPLY) === true;
+    return { refName, sessionKey: name === undefined ? '__default__' : `${sessionKey}/${isWithinReply}`, isWithinReply, committerMs, createdAt, place };
   }).sort((a, b) => (b.createdAt - a.createdAt) || (a.place - b.place) || b.refName.localeCompare(a.refName));
 
   const old: string[] = [];
   const keptPerSession = new Map<string, number>();
-  let keptCount = 0;
-  for (const { refName, sessionKey, committerMs } of entries) {
+  const kept = { withinReplies: 0, others: 0 };
+  for (const { refName, sessionKey, isWithinReply, committerMs } of entries) {
+    const kind = isWithinReply ? 'withinReplies' : 'others';
     const sessionCount = keptPerSession.get(sessionKey) ?? 0;
-    if (nowMs - committerMs > maxAgeMs || sessionCount >= maxRefsPerSession || keptCount >= maxTotalRefs) {
+    if (nowMs - committerMs > maxAgeMs || sessionCount >= maxRefsPerSession || kept[kind] >= maxTotalRefs) {
       old.push(refName);
     } else {
       keptPerSession.set(sessionKey, sessionCount + 1);
-      keptCount += 1;
+      kept[kind] += 1;
     }
   }
   await deleteRefs(safeRepoRoot, old, c);
-  return { deletedRefs: [...brokenRefs, ...old], brokenRefs, keptCount };
+  return { deletedRefs: [...brokenRefs, ...old], brokenRefs, keptCount: kept.withinReplies + kept.others };
 }
 
 interface CheckpointRef {

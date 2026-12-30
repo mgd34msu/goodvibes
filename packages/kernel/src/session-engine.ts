@@ -74,7 +74,7 @@ import { copyContextEdits, copyTurns, keysOfTurns, withNewName, type Renamed } f
 import { hasSameLevels, ownLevelsIn } from './own-level.ts';
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 import { GO_ON_AFTER_PAUSE, PausedTurns } from './paused-turns.ts';
-import { ReplyParts } from './reply-parts.ts';
+import { ReplyParts, type ReplyPart } from './reply-parts.ts';
 import { withNothingHidden, withUnseenNamed } from './shown-question.ts';
 import { VERY_LONG_CHARS } from './stored-events.ts';
 import { copyToolMemory } from './tool-memory.ts';
@@ -208,6 +208,8 @@ export interface SessionLifecycleHooks {
   readonly onPostTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly status: 'completed' | 'cancelled' | 'failed'; readonly content: string; readonly cutOffFor?: CutOffFor | undefined }) => Promise<void> | void) | undefined;
   /** What a pause had cut off does not go on any more. `onPostTurn` came at the pause. */
   readonly onPausedTurnDropped?: ((ctx: { readonly sessionId: string }) => void) | undefined;
+  /** A reply goes on in a further message, below what was written to it. There is nothing in that one yet. */
+  readonly onReplyGoesOn?: ((part: ReplyPart) => void) | undefined;
   readonly onPreTool?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly toolName: string; readonly riskClass?: RiskClass | undefined; readonly summary: string; readonly workspaceRoot: string; readonly rawInput?: Readonly<Record<string, unknown>> | undefined; readonly takesNoChange?: string | undefined }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
   readonly onPostTool?: ((ctx: {
     readonly sessionId: string;
@@ -242,6 +244,8 @@ export interface EnqueueOutboxEffectOptions {
 
 export interface SessionEngineOptions {
   readonly isSessionPaused?: ((sessionId: string) => boolean) | undefined;
+  /** Asked right before a turn would begin. Whoever says no holds the session with `whileNoTurnBegins` by then, and so lets it go on. */
+  readonly mayBegin?: ((sessionId: string) => boolean) | undefined;
   /** The sessions that were paused when GoodVibes last ended. */
   readonly pausedSessions?: Iterable<string> | undefined;
   readonly isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
@@ -330,6 +334,24 @@ interface PendingApproval extends PendingApprovalFields {
   readonly detachAbort: () => void;
 }
 
+/** The end of a call whose reply goes on on another machine. */
+export interface EndOfLeftCall {
+  readonly call: ToolActivitySummary;
+  readonly status: 'done' | 'error' | 'cancelled';
+  readonly detail?: string | undefined;
+  readonly error?: string | undefined;
+  readonly output?: ToolOutput | undefined;
+}
+
+/** A reply that another machine has gone on with, as long as calls of it still run here. */
+interface LeftReply {
+  readonly sessionId: string;
+  readonly controller: AbortController;
+  readonly calls: Map<string, ToolActivitySummary>;
+  readonly ended: (end: EndOfLeftCall) => void;
+  readonly over: ReturnType<typeof Promise.withResolvers<void>>;
+}
+
 /** What comes to a session while no turn begins in it. */
 interface HeldSession {
   /** Done as soon as turns may begin again, before its queue goes on. */
@@ -345,6 +367,8 @@ const STOPPED_BEFORE_ANSWER = 'The agent was stopped before you answered';
 /** The same for the agent. */
 const OVER_BEFORE_ANSWER = 'It was over before the user answered.';
 
+const GOES_ON_ELSEWHERE = 'This reply goes on on another computer.';
+
 /** For a hook that says nothing itself. */
 const REFUSED_BY_HOOK = 'A hook refused this without a reason.';
 const ASKED_BY_HOOK = 'A hook wants you to confirm this.';
@@ -358,6 +382,7 @@ export class SessionEngine {
     readonly explicitOwnerTurn: boolean;
     readonly startedAt: number;
   }>();
+  private readonly leftReplies = new Map<string, LeftReply>();
   private readonly stops = new Map<string, number>();
   /** The turns that are being stopped for messages, with the ids of these messages. */
   private readonly steeredTurns = new Map<string, readonly string[]>();
@@ -394,6 +419,7 @@ export class SessionEngine {
   private elsewhere?: TurnsElsewhere | undefined;
   private onBranchBegins?: ((sessionId: string) => void) | undefined;
   private isSessionPaused?: ((sessionId: string) => boolean) | undefined;
+  private readonly mayBegin: SessionEngineOptions['mayBegin'];
   private isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
   private readonly keepFiles: NonNullable<SessionEngineOptions['keepFiles']>;
   private readonly isUnanswered: SessionEngineOptions['isUnanswered'];
@@ -440,10 +466,11 @@ export class SessionEngine {
 
   constructor(sink: EventSink, policy?: PolicyGate, options?: SessionEngineOptions) {
     this.sink = sink;
-    this.replyParts = new ReplyParts(sink);
+    this.replyParts = new ReplyParts(sink, (part) => { this.lifecycleHooks?.onReplyGoesOn?.(part); });
     this.policy = policy ?? new PolicyGate();
     this.pausedTurns = new PausedTurns(sink, options?.pausedSessions);
     this.isSessionPaused = options?.isSessionPaused;
+    this.mayBegin = options?.mayBegin;
     this.isSessionTerminated = options?.isSessionTerminated;
     this.keepFiles = options?.keepFiles ?? ((_sessionId, files) => [...files]);
     this.isUnanswered = options?.isUnanswered;
@@ -647,6 +674,7 @@ export class SessionEngine {
       try { entry.controller.abort(); } catch { /* ignore */ }
     }
     this.activeAbortControllers.clear();
+    this.endLeftReplies();
     this.activeTurnEffectIds.clear();
     this.waitingEffects.clear();
     this.activeToolMeta.clear();
@@ -998,6 +1026,7 @@ export class SessionEngine {
   deleteSession(sessionId: string): void {
     this.activeAbortControllers.get(sessionId)?.controller.abort();
     this.activeAbortControllers.delete(sessionId);
+    this.endLeftReplies(sessionId);
     this.stops.delete(sessionId);
     this.pausedTurns.take(sessionId);
     for (const [approvalId, pending] of [...this.pendingApprovals.entries()]) {
@@ -1135,7 +1164,7 @@ export class SessionEngine {
   }
 
   private mayTurnBegin(sessionId: string): boolean {
-    return !this.held.has(sessionId) && !this.isSessionPaused?.(sessionId);
+    return !this.held.has(sessionId) && !this.isSessionPaused?.(sessionId) && this.mayBegin?.(sessionId) !== false;
   }
 
   /**
@@ -1301,9 +1330,96 @@ export class SessionEngine {
     } else if (this.dropPausedTurn(sessionId)) {
       return true;
     }
+    const hadLeft = this.endLeftReplies(sessionId);
     const stopped = this.interruptTurn(sessionId);
     if (stopped) this.stops.set(sessionId, this.stopCount(sessionId) + 1);
-    return stopped;
+    return stopped || hadLeft;
+  }
+
+  /**
+   * Another machine has gone on with this reply, so it is over here and takes no further step. Nothing waits for an answer any
+   * more, and the session is free. The calls that run go on to their end, and `ended` hears of each. Those that are
+   * `isOnlyWaiting` end with the reply. Gives when the last call is over, and nothing when none runs.
+   */
+  leaveReply(sessionId: string, turnId: string, reason: string, { isOnlyWaiting, ended }: {
+    readonly isOnlyWaiting: (call: ToolActivitySummary) => boolean;
+    readonly ended: (end: EndOfLeftCall) => void;
+  }): Promise<void> | undefined {
+    const session = this.sink.getSession(sessionId);
+    if (session?.status === 'suspended') {
+      this.interruptTurn(sessionId);
+      return undefined;
+    }
+    if (session?.activeTurnId !== turnId) {
+      if (this.pausedTurns.has(sessionId, turnId)) this.dropPausedTurn(sessionId);
+      return undefined;
+    }
+    const asking = new Set([...this.pendingApprovals.keys()].flatMap((id) => {
+      const card = this.sink.getApproval(id);
+      return card?.turnId === turnId ? [card.callId] : [];
+    }));
+    const calls = new Map<string, ToolActivitySummary>();
+    for (const [key, { shown }] of this.activeToolMeta) {
+      if (!key.startsWith(SessionEngine.toolMetaKey(sessionId, turnId, '')) || shown?.status !== 'running') continue;
+      if (!asking.has(shown.callId) && !isOnlyWaiting(shown)) calls.set(shown.callId, shown);
+    }
+    const active = this.activeAbortControllers.get(sessionId);
+    const over = Promise.withResolvers<void>();
+    const goesOn = active?.turnId === turnId && calls.size > 0;
+    if (goesOn) {
+      this.activeAbortControllers.delete(sessionId);
+      this.leftReplies.set(turnId, { sessionId, controller: active.controller, calls, ended, over });
+    }
+    // Before the cards are gone, as nothing follows from that any more.
+    this.abortAndClearControllerForTurn(sessionId, turnId);
+    this.denyPendingApprovalsForTurn(sessionId, turnId, reason);
+    this.pausedTurns.take(sessionId);
+    const reply = this.sink.lastMessage(sessionId, (message) => message.role === 'assistant' && message.turnId === turnId);
+    const effectId = this.activeTurnEffectIds.get(SessionEngine.turnKey(sessionId, turnId));
+    if (reply) this.storeCancelled(sessionId, turnId, reply.id, this.replyParts.restOf(sessionId, turnId, reply.content), true);
+    if (effectId !== undefined) this.sink.markOutboxDone(effectId);
+    return goesOn ? over.promise : undefined;
+  }
+
+  /** Whether another machine has gone on with this reply while calls of it still run here. */
+  isLeft(turnId: string): boolean {
+    return this.leftReplies.has(turnId);
+  }
+
+  /** For a step of a reply that takes none any more: it waits until the calls that still run are over, and the reply with them. */
+  async untilLeftReplyIsOver(turnId: string): Promise<void> {
+    await this.leftReplies.get(turnId)?.over.promise;
+  }
+
+  /** What a call has brought whose reply goes on on another machine. */
+  endLeftCall(turnId: string, callId: string, end: Omit<EndOfLeftCall, 'call'>): void {
+    const left = this.leftReplies.get(turnId);
+    const call = left?.calls.get(callId);
+    if (!left || !call) return;
+    left.calls.delete(callId);
+    // It takes no step after this one.
+    if (left.calls.size === 0) this.endLeft(turnId, left);
+    if (end.status === 'cancelled') return;
+    this.emitLateToolResult(left.sessionId, callId, end.status, end, turnId);
+    left.ended({ ...end, call });
+  }
+
+  private endLeft(turnId: string, { controller, over }: LeftReply): void {
+    this.leftReplies.delete(turnId);
+    controller.abort();
+    over.resolve();
+  }
+
+  /** The user stops all that is at work in the session, also what a reply has left there. */
+  private endLeftReplies(sessionId?: string): boolean {
+    const its = [...this.leftReplies].filter(([, left]) => sessionId === undefined || left.sessionId === sessionId);
+    for (const [turnId, left] of its) this.endLeft(turnId, left);
+    return its.length > 0;
+  }
+
+  /** What had asked these questions goes on on another machine, and asks them there. */
+  withdrawApprovals(ids: ReadonlySet<string>, reason: string): void {
+    this.endApprovals(({ id }) => ids.has(id), reason);
   }
 
   /** Whether a pause cut off a turn of the session, or just this one. It goes on when the session is resumed. */
@@ -1881,10 +1997,16 @@ export class SessionEngine {
     reason: string,
     turnCompleted = false,
   ): void {
+    this.endApprovals((card) => card.sessionId === sessionId && (turnId === undefined || card.turnId === turnId)
+      && !(turnCompleted && this.pendingApprovals.get(card.id)?.outlivesTurn), reason);
+  }
+
+  /** Nobody waits any more for the answers to these cards. */
+  private endApprovals(isIts: (card: Pick<ApprovalRecord, 'id' | 'sessionId' | 'turnId'>) => boolean, reason: string): void {
     const now = Date.now();
     for (const [approvalId, pending] of [...this.pendingApprovals.entries()]) {
-      if (pending.sessionId !== sessionId || (turnId !== undefined && pending.turnId !== turnId)) continue;
-      if (turnCompleted && pending.outlivesTurn) continue;
+      const { sessionId } = pending;
+      if (!isIts({ id: approvalId, sessionId, turnId: pending.turnId })) continue;
       this.pendingApprovals.delete(approvalId);
       pending.detachAbort();
       if (!this.disposed && !this.sink.isClosed()) {
@@ -1917,8 +2039,8 @@ export class SessionEngine {
     if (!this.disposed && !this.sink.isClosed()) {
       try {
         for (const existing of this.sink.listApprovals(true)) {
-          if (existing.sessionId !== sessionId || (turnId !== undefined && existing.turnId !== turnId)) continue;
-          if (turnCompleted && this.pendingApprovals.get(existing.id)?.outlivesTurn) continue;
+          const { sessionId } = existing;
+          if (!isIts(existing)) continue;
           this.sink.commit([{
             event: {
               type: 'approval.resolved',
@@ -2024,7 +2146,8 @@ export class SessionEngine {
     });
   }
 
-  private storeCancelled(sessionId: string, turnId: string, assistantMessageId: string, partialContent: string): void {
+  /** `isCutOff`: it goes on on another machine. */
+  private storeCancelled(sessionId: string, turnId: string, assistantMessageId: string, partialContent: string, isCutOff = false): void {
     this.abortAndClearControllerForTurn(sessionId, turnId);
     this.denyPendingApprovalsForTurn(sessionId, turnId, STOPPED_BEFORE_ANSWER);
     this.clearToolMetaForTurn(sessionId, turnId);
@@ -2040,7 +2163,7 @@ export class SessionEngine {
       {
         event: {
           type: 'turn.cancelled', sessionId, turnId, assistantMessageId, partialContent,
-          ...(isSteered ? { isSteered } : {}), ...(isPaused ? { isPaused } : {}),
+          ...(isSteered ? { isSteered } : {}), ...(isPaused ? { isPaused } : {}), ...(isCutOff ? { isCutOff } : {}),
         },
         sessionId,
       },
@@ -2088,11 +2211,12 @@ export class SessionEngine {
    */
   drainSessionQueue(sessionId: string): boolean {
     if (this.disposed || this.sink.isClosed()) return false;
+    const mayBegin = this.mayBegin?.(sessionId) !== false;
     if (this.held.has(sessionId)) {
       this.whenTurnsMayBegin(sessionId, () => { this.drainSessionQueue(sessionId); });
       return false;
     }
-    if (this.isSessionPaused?.(sessionId)) return false;
+    if (!mayBegin || this.isSessionPaused?.(sessionId)) return false;
     if (this.isSessionTerminated?.(sessionId)) return false;
     const session = this.sink.getSession(sessionId);
     if (!session || session.status !== 'idle') return false;
@@ -2198,6 +2322,7 @@ export class SessionEngine {
     if (unavailableInit) {
       return { allowed: false, scope: 'once', reason: unavailableInit };
     }
+    if (this.isLeft(input.turnId)) return { allowed: false, scope: 'once', reason: GOES_ON_ELSEWHERE };
     if (input.signal?.aborted) {
       return { allowed: false, scope: 'once', reason: 'Approval request cancelled before evaluation' };
     }
@@ -2561,6 +2686,7 @@ export class SessionEngine {
     if (unavailable) {
       return { allowed: false, scope: 'once', reason: unavailable };
     }
+    if (this.isLeft(input.turnId)) return { allowed: false, scope: 'once', reason: GOES_ON_ELSEWHERE };
     if (input.signal?.aborted) {
       return { allowed: false, scope: 'once', reason: 'Approval request cancelled before evaluation' };
     }
@@ -2573,6 +2699,7 @@ export class SessionEngine {
       ...(prev?.callDetail !== undefined ? { callDetail: prev.callDetail } : {}),
       rawInput: prev?.rawInput,
       startedAt: prev?.startedAt ?? Date.now(),
+      ...(prev?.shown !== undefined ? { shown: prev.shown } : {}),
     });
     if (this.activeToolMeta.size > 1_000) {
       const oldest = this.activeToolMeta.keys().next().value;

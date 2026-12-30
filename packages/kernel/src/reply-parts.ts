@@ -23,6 +23,13 @@ const stepOf = (reply: MessageRecord): Step => {
   };
 };
 
+/** One of the messages of a reply that is written in several. */
+export interface ReplyPart {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly messageId: string;
+}
+
 const keyOf = (sessionId: string, turnId: string): string => `${sessionId}\0${turnId}`;
 
 export class ReplyParts {
@@ -33,7 +40,11 @@ export class ReplyParts {
   /** For a reply that has gone on below such a message: the first of those that its program takes for the one it writes in. */
   private readonly takenFor = new Map<string, string>();
 
-  constructor(private readonly sink: EventSink) {}
+  constructor(
+    private readonly sink: EventSink,
+    /** The reply goes on in `messageId`, which has nothing in it yet, below what was written to it or beside it. */
+    private readonly onGoesOn: (part: ReplyPart) => void = () => {},
+  ) {}
 
   /** The message that a reply goes on in, which began in `messageId`. */
   now(sessionId: string, turnId: string, messageId: string): string {
@@ -60,7 +71,13 @@ export class ReplyParts {
     this.goesOnIn.set(key, reply.id);
     this.steps.delete(key);
     this.takenFor.delete(key);
+    this.tell(sessionId, turnId, reply.id);
     return reply;
+  }
+
+  private tell(sessionId: string, turnId: string, messageId: string): void {
+    // The first one has only moved below what was written before it said anything.
+    if (this.sink.partsOfReply(sessionId, turnId)[0]?.id !== messageId) this.onGoesOn({ sessionId, turnId, messageId });
   }
 
   /** Something was written into the chat that is no part of the reply that runs there. */
@@ -112,6 +129,7 @@ export class ReplyParts {
     if (above === undefined || below === undefined || above === below) return;
     this.goesOnIn.set(key, below);
     if (!this.takenFor.has(key)) this.takenFor.set(key, above);
+    this.tell(sessionId, turnId, below);
   }
 
   /** `content` is what the program says it has written in its message. Gives what of that is new in the one the reply ends in. */

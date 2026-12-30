@@ -46,6 +46,10 @@ interface Outgoing {
   /** The last part went there, or is on its way. */
   hasTold: boolean;
   isDone: boolean;
+  /** The number of the part that is on its way, when it is the last one. */
+  last: number | undefined;
+  /** The number of the last part that arrived there and had all that was here when it was made. */
+  arrived: number;
 }
 
 const rowKey = ({ kind, id }: Pick<AssistantChange, 'kind' | 'id'>): string => `${kind}\0${id}`;
@@ -64,6 +68,8 @@ export class GroupCopies {
   private readonly silentSince = new Map<string, number>();
   private readonly waiting = new Set<() => void>();
   private link: CopyLink | undefined;
+  /** How many parts were made so far. */
+  private parts = 0;
 
   constructor(private readonly db: Database, private readonly failed: (err: unknown) => void) {}
 
@@ -150,6 +156,13 @@ export class GroupCopies {
     while (isBehind()) await this.settled(among ? LOOKS_AGAIN_MS : undefined);
   }
 
+  /** Settles when this linked machine has what is here right now, however much changes meanwhile, or its link is lost. */
+  async untilHasThis(name: string, nodeId: string): Promise<void> {
+    const key = `${name}\0${nodeId}`;
+    const { parts } = this;
+    for (let to = this.outgoing.get(key); to && !to.isDone && to.arrived <= parts; to = this.outgoing.get(key)) await this.settled();
+  }
+
   /** Until something has come of what is on its way, or so long. */
   private settled(withinMs?: number): Promise<void> {
     return new Promise((resolve) => {
@@ -216,7 +229,7 @@ export class GroupCopies {
     if (message.what === 'have') {
       // It has just been switched on there.
       if (this.lacks.delete(key)) this.ask(message.source, senderId);
-      this.outgoing.set(key, { cursor: message.cursor, waitsFor: undefined, hasTold: false, isDone: false });
+      this.outgoing.set(key, { cursor: message.cursor, waitsFor: undefined, hasTold: false, isDone: false, last: undefined, arrived: 0 });
       this.goOn(message.source, senderId);
       return;
     }
@@ -225,6 +238,10 @@ export class GroupCopies {
       if (!to || to.waitsFor !== message.cursor) return;
       to.waitsFor = undefined;
       to.cursor = message.cursor;
+      if (to.last !== undefined) {
+        to.arrived = to.last;
+        this.settle();
+      }
       this.goOn(message.source, senderId);
       return;
     }
@@ -285,6 +302,8 @@ export class GroupCopies {
         }
         return;
       }
+      this.parts += 1;
+      to.last = isAll ? this.parts : undefined;
       to.waitsFor = cursor;
       to.hasTold = isAll;
       this.send({ kind: 'group.copy', what: 'changes', source: name, changes: going, cursor, isAll }, nodeId);

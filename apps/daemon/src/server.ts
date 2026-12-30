@@ -760,6 +760,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const pausedFleetSessions = new PausedSessions(sink);
     const engine = new SessionEngine(sink, policy, {
       isSessionPaused: (sessionId) => pausedFleetSessions.has(sessionId),
+      mayBegin: (sessionId) => sessionId !== ASSISTANT_CHAT_ID || daemonCtxRef?.assistantMachines.isSure() !== false,
       pausedSessions: pausedFleetSessions,
       keepFiles: (sessionId, files) => files.flatMap((file) => keepLargeFiles(dataDir, sessionId, [file], SMALL_FILE_CHARS)),
       isUnanswered,

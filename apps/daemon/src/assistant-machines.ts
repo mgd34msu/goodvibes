@@ -3,10 +3,12 @@
  * whenever that one is on. One that has the program or the provider of its chat goes before one that hasn't, unless the
  * user has chosen the other. It goes from one to the other at once when that one has everything. What goes on in its chat
  * by then goes on to its end where it is, and the chat follows after that. Two that can't see each other may both have the
- * assistant. When they meet again, one of them keeps it, and what both did becomes one.
+ * assistant. When they meet again, one of them keeps it, and what both did becomes one. So one that was asleep or had lost
+ * sight of another begins nothing before it has asked the others whether it still has it.
  */
 import {
   ASSISTANT_CALLS,
+  AssistantChangeSchema,
   ChangeMarkSchema,
   RefusedError,
   STOPPED_CODE,
@@ -23,7 +25,7 @@ import {
   type StateOfLook,
   type WakeAnswer,
 } from '@goodvibes/contracts';
-import type { ClusterService } from '@goodvibes/mod-cluster';
+import { DEFAULT_ELECTION_TIMING, type ClusterService } from '@goodvibes/mod-cluster';
 import { z } from 'zod';
 import { ARRIVED_CALL } from './assistant-channels.ts';
 import { answeredCard } from './assistant-chat-calls.ts';
@@ -37,9 +39,16 @@ const COPY = 'assistant';
 const FILES = 'assistant.files';
 const PASSED_CALL = 'assistant';
 const LOOK_CALL = 'assistant.look';
+/** Asks a machine whether it has the assistant, and to give all that it has of it. */
+const STAND_CALL = 'assistant.stand';
+const GIVE_CALL = 'assistant.give';
 const PLACE_KIND = 'machine.assistant';
 /** No event says that a machine has fallen silent, or that its time to come back is over. */
 const LOOKS_EVERY_MS = 2_000;
+/** A machine that is there has said something by then when it is asked. */
+const ANSWERS_WITHIN_MS = DEFAULT_ELECTION_TIMING.contestWindowMs;
+/** Over a link that has held through a sleep it answers at once. After that the link is taken for dead, and a new one is tried. */
+const LINK_ANSWERS_MS = 1_000;
 /** A machine that is at a look says by itself when that has ended. It is only asked again in case it has forgotten it. */
 const ASKS_AGAIN_MS = 60_000;
 /** One that is off for months takes part in none of what the first of them say, so they may go. */
@@ -75,6 +84,21 @@ type OtherPlace = Place & { readonly nodeId: string };
 /** Whether that machine is at work in the chat, or hasn't given all of it to the others yet. */
 const hasItsChat = ({ isHere, chat }: Place): boolean => (chat === undefined ? isHere : chat !== 'elsewhere');
 const isAtChat = ({ isHere, chat }: Place): boolean => (chat === undefined ? isHere : chat === 'here');
+
+/** What two machines that may both have the assistant tell each other. Both settle by it which of them keeps it, and come to the same. */
+const StandSchema = z.object({
+  nodeId: z.string().min(1),
+  version: z.string().min(1),
+  isHere: z.boolean(),
+  /** False as long as it asks the others itself. */
+  isSure: z.boolean(),
+  canAnswer: z.boolean(),
+  /** The settings with the main machine, as they stand there. */
+  settings: AssistantChangeSchema.optional(),
+  /** The machines that are linked with it. */
+  sees: z.array(z.string()),
+});
+type Stand = z.infer<typeof StandSchema>;
 
 /** What another machine has said last about a look it is at. */
 interface AskedLook {
@@ -181,6 +205,11 @@ export class GroupAssistant implements AssistantMachines {
   /** Those who wait until something of another machine is here too. */
   private readonly takers = new Set<() => void>();
   private hasSentKept = false;
+  /** While the others are asked whether this machine still has the assistant. */
+  private doubt: Promise<void> | undefined;
+  /** How often this machine was asleep when they were asked last. */
+  private sleeps = 0;
+  private isTakingAgain = false;
 
   constructor(private readonly port: AssistantMachinesPort) {
     void port.whenStarted().then(() => { if (!this.svc && this.place === 'unclear') this.move('here'); });
@@ -216,6 +245,7 @@ export class GroupAssistant implements AssistantMachines {
     this.stopCopying = undefined;
     const hadLink = this.svc !== undefined;
     this.svc = svc ?? undefined;
+    this.doubt = undefined;
     this.goNow?.();
     if (!svc) {
       // The link was switched off, so the other machines are out of sight.
@@ -235,22 +265,37 @@ export class GroupAssistant implements AssistantMachines {
       },
       stop: () => this.leave(svc),
     });
-    const { group, known, calls } = svc;
+    const { group, known, calls, copies } = svc;
     const noticeMembers = (): void => { void this.noticeMembers(svc); };
     svc.onMembers.add(noticeMembers);
+    this.sleeps = svc.timesAsleep();
     const beat = setInterval(() => this.placeChat(), LOOKS_EVERY_MS);
     unrefTimer(beat);
+    /** Each of the two may have taken the other one for off, and the assistant with it. */
+    const met = (nodeId: string): void => {
+      this.tried.delete(nodeId);
+      this.ended.delete(nodeId);
+      this.askWhoHasIt(svc);
+      this.placeChat();
+    };
     this.stops.push(
       () => { svc.onMembers.delete(noticeMembers); },
       () => clearInterval(beat),
-      calls.handle(PASSED_CALL, (raw) => this.doPassed(PassedSchema.parse(raw))),
+      calls.handle(PASSED_CALL, (raw, _from, signal) => this.doPassed(PassedSchema.parse(raw), signal)),
       calls.handle(LOOK_CALL, (raw) => Promise.resolve(this.part?.stateOfLook(LookSchema.parse(raw).lookId) ?? 'gone')),
+      calls.handle(STAND_CALL, async (raw) => {
+        this.settleWith(svc, StandSchema.parse(raw));
+        return this.ownStand(svc);
+      }),
+      calls.handle(GIVE_CALL, async (_raw, nodeId) => {
+        this.part?.copy.place();
+        await Promise.all([copies.untilHasThis(COPY, nodeId), copies.untilHasThis('group', nodeId)]);
+      }),
       known.onMet((nodeId) => {
-        this.tried.delete(nodeId);
-        this.ended.delete(nodeId);
-        this.placeChat();
+        met(nodeId);
         for (const listener of [...this.comers]) listener({ nodeId, name: machineName(svc, nodeId) });
       }),
+      known.onBack(met),
       // Who has it may just have been said.
       group.onEnvelope(({ kind }) => {
         if (kind !== 'election') return;
@@ -310,10 +355,13 @@ export class GroupAssistant implements AssistantMachines {
   // ---------------------------------------------------------------------------
 
   /** The main machine that the user has chosen goes first, then those that can answer, and among equal ones the main machine. */
-  private claimOf(svc: ClusterService, nodeId: string): number {
+  private claimOf(svc: ClusterService, nodeId: string, canAnswer = this.canAnswerOn(svc, nodeId)): number {
     const isMain = nodeId === this.part?.mainMachine();
-    const canAnswer = (nodeId === this.own ? this.canAnswer : undefined) ?? this.placeOf(svc, nodeId)?.canAnswer;
     return (isMain && this.part?.isMainChosen() ? 4 : 0) + (canAnswer ? 2 : 0) + (isMain ? 1 : 0);
+  }
+
+  private canAnswerOn(svc: ClusterService, nodeId: string): boolean {
+    return (nodeId === this.own ? this.canAnswer : undefined) ?? this.placeOf(svc, nodeId)?.canAnswer ?? false;
   }
 
   /** Nothing says when the program of its chat is installed here or removed, so it is looked at with each round of the election. */
@@ -379,8 +427,169 @@ export class GroupAssistant implements AssistantMachines {
     const own = this.claimOf(svc, this.own);
     return this.beyond(svc).some(({ nodeId, isHere, isWaiting }) => {
       const claim = this.claimOf(svc, nodeId);
-      return claim === own ? isHere && this.place === 'here' && nodeId < this.own : claim > own && (isHere || isWaiting);
+      if (claim !== own) return claim > own && (isHere || isWaiting);
+      const version = svc.group.listMembers().find((member) => member.nodeId === nodeId)?.version ?? svc.group.version;
+      return isHere && this.place === 'here'
+        && svc.compareAssistantKeepers({ nodeId, version, claim }, { nodeId: this.own, version: svc.group.version, claim: own }) < 0;
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Whether this machine still has it
+  // ---------------------------------------------------------------------------
+
+  isSure(): boolean {
+    this.noticeSleep();
+    return this.doubt === undefined;
+  }
+
+  async untilSure(signal?: AbortSignal): Promise<void> {
+    while (!this.isSure()) await this.nextLook(signal);
+  }
+
+  private noticeSleep(): void {
+    const { svc } = this;
+    const sleeps = svc?.timesAsleep();
+    if (!svc || sleeps === undefined || sleeps === this.sleeps) return;
+    this.sleeps = sleeps;
+    this.askWhoHasIt(svc);
+  }
+
+  /** This machine may have lost the assistant without a word of it. Until that is clear, it begins nothing. */
+  private askWhoHasIt(svc: ClusterService): void {
+    const { part } = this;
+    if (part?.chat() === undefined || this.port.isEnding() || !this.isInGroup(svc) || svc.otherMemberIds().length === 0) return;
+    if (this.place !== 'here' && !this.hasChat && !part.isAtWork()) return;
+    // The one that was begun last counts.
+    const doubt: Promise<void> = this.askOthers(svc).catch((err: unknown) => {
+      console.warn('[goodvibes-daemon] The other machines could not be asked whether the assistant is still here:', err);
+    }).then(() => {
+      if (this.doubt !== doubt) return;
+      this.doubt = undefined;
+      this.placeChat();
+    });
+    this.doubt = doubt;
+    this.notice();
+  }
+
+  /** Settles when each other machine that is there has said how it stands, and all that it has is here too. */
+  private async askOthers(svc: ClusterService): Promise<void> {
+    /** How many ways to a machine are being tried. */
+    const open = new Map(svc.otherMemberIds().map((nodeId) => [nodeId, 1]));
+    const near: string[] = [];
+    const { promise: isClear, resolve } = Promise.withResolvers<void>();
+    const hear = (nodeId: string, stand: Stand | undefined): void => {
+      const left = (open.get(nodeId) ?? 0) - 1;
+      if (stand || left <= 0) open.delete(nodeId);
+      else open.set(nodeId, left);
+      if (stand) {
+        this.settleWith(svc, stand);
+        // It has compared the two already.
+        if (stand.isHere && this.place === 'here') this.lose();
+      }
+      // One that was there all the time knows which of the others are.
+      if (stand?.isSure) {
+        for (const [other, ways] of [...open]) {
+          if (stand.sees.includes(other)) {
+            open.set(other, ways + 1);
+            void this.askStand(svc, other, nodeId).then((answer) => hear(other, answer));
+          } else if (!svc.hasLinkTo(other)) open.delete(other);
+        }
+      }
+      if (open.size === 0) resolve();
+    };
+    for (const nodeId of [...open.keys()]) {
+      void this.standOf(svc, nodeId).then((stand) => {
+        if (stand) near.push(nodeId);
+        hear(nodeId, stand);
+      });
+    }
+    await isClear;
+    await Promise.all(near.map((nodeId) => this.catchUp(svc, nodeId)));
+  }
+
+  /** What that machine says, over a link that is there or one that is opened now; undefined when it can't be reached right now. */
+  private async standOf(svc: ClusterService, nodeId: string): Promise<Stand | undefined> {
+    const stand = svc.hasLinkTo(nodeId) ? await this.askStand(svc, nodeId, nodeId, LINK_ANSWERS_MS) : undefined;
+    if (stand) return stand;
+    if (await svc.meetPeer(nodeId)) return this.askStand(svc, nodeId);
+    // Whatever it was at is lost, and this machine needn't wait for it.
+    if (!svc.known.isAnswering(nodeId)) this.tried.add(nodeId);
+    return undefined;
+  }
+
+  private async askStand(svc: ClusterService, nodeId: string, over = nodeId, withinMs = ANSWERS_WITHIN_MS): Promise<Stand | undefined> {
+    const silence = this.lossOf(svc, over, withinMs);
+    // The machine in between doesn't say that the other one has fallen silent.
+    const signal = over === nodeId ? silence.signal : AbortSignal.any([silence.signal, AbortSignal.timeout(ANSWERS_WITHIN_MS)]);
+    try {
+      return StandSchema.parse(await svc.known.call(nodeId, STAND_CALL, this.ownStand(svc), signal, over));
+    } catch {
+      return undefined;
+    } finally {
+      silence.stop();
+    }
+  }
+
+  private ownStand(svc: ClusterService): Stand {
+    const settings = this.part?.settings();
+    return {
+      nodeId: this.own,
+      version: svc.group.version,
+      isHere: this.part?.chat() !== undefined && this.place === 'here',
+      isSure: this.doubt === undefined,
+      canAnswer: this.canAnswerOn(svc, this.own),
+      ...(settings ? { settings } : {}),
+      sees: svc.answeringPeerIds(),
+    };
+  }
+
+  /** If both have it, one of the two has it no more from now on. That one comes to the same with what this machine says. */
+  private settleWith(svc: ClusterService, { nodeId, version, isHere, canAnswer, settings }: Stand): void {
+    const { part } = this;
+    if (part?.chat() === undefined) return;
+    if (settings) part.copy.take([settings]);
+    if (!isHere || this.place !== 'here') return;
+    const other = { nodeId, version, claim: this.claimOf(svc, nodeId, canAnswer) };
+    if (svc.compareAssistantKeepers(other, { nodeId: this.own, version: svc.group.version, claim: this.claimOf(svc, this.own) }) < 0) this.lose();
+  }
+
+  /** The other machine has it already, so there is nothing to wait for. */
+  private lose(): void {
+    this.move('elsewhere');
+    this.tell();
+  }
+
+  /** Settles when this machine has all that linked one has by now, or that one can't be reached any more. */
+  private async catchUp(svc: ClusterService, nodeId: string): Promise<void> {
+    const loss = this.lossOf(svc, nodeId);
+    const { promise: isLost, resolve } = Promise.withResolvers<void>();
+    loss.signal.addEventListener('abort', () => resolve(), { once: true });
+    const hasAll = Promise.all([
+      svc.known.call(nodeId, GIVE_CALL, {}, loss.signal).catch(() => {}),
+      svc.copies.untilHeard(COPY, nodeId),
+      svc.copies.untilHeard('group', nodeId),
+    ]);
+    try {
+      await Promise.race([hasAll, isLost]);
+    } finally {
+      loss.stop();
+    }
+  }
+
+  /**
+   * The election has settled on this machine, and it has given the assistant up to one that has gone since, or that thought
+   * the same of this one. Without this it would be nowhere.
+   */
+  private takeAgain(svc: ClusterService): void {
+    if (this.place !== 'elsewhere' || this.leaving || this.isTakingAgain || this.doubt || this.part?.chat() === undefined) return;
+    if (svc.assistantHolder() !== this.own || this.holder(svc) !== undefined) return;
+    this.isTakingAgain = true;
+    void this.makeSure(svc).then(() => {
+      if (svc.assistantHolder() === this.own) this.take(svc);
+    }).catch(() => {
+      // It is looked at again with the next beat.
+    }).finally(() => { this.isTakingAgain = false; });
   }
 
   private take(svc: ClusterService): void {
@@ -511,6 +720,7 @@ export class GroupAssistant implements AssistantMachines {
         this.ended.add(nodeId);
         if (origin !== undefined) part?.endWorkOf(origin);
       }
+      this.takeAgain(svc);
       this.askAgain(svc);
     }
     this.notice();
@@ -592,6 +802,8 @@ export class GroupAssistant implements AssistantMachines {
   othersKnow(): Promise<void> | undefined {
     const { svc, part } = this;
     if (!svc || !part || !this.isInGroup(svc)) return undefined;
+    // What they are to know is only true when this machine still has the assistant.
+    if (!this.isSure()) return this.untilSure().then(() => this.othersKnow());
     part.copy.place();
     return svc.copies.untilFollowed(COPY);
   }
@@ -637,7 +849,7 @@ export class GroupAssistant implements AssistantMachines {
     const others = svc && this.isInGroup(svc) ? svc.otherMemberIds().toSorted() : [];
     const silent = others.filter((nodeId) => !svc!.known.isAnswering(nodeId));
     const lost = others.length > 0 ? this.others(svc!).filter((other) => this.isGone(svc!, other)).map(({ nodeId }) => nodeId) : [];
-    const now = JSON.stringify([this.place === 'here', this.hasChat, this.isSaidHere(), this.isUpToDate(), silent, lost]);
+    const now = JSON.stringify([this.place === 'here', this.hasChat, this.isSaidHere(), this.isUpToDate(), this.isSure(), silent, lost]);
     if (now === this.noticed) return;
     this.noticed = now;
     this.tellMovers();
@@ -673,6 +885,11 @@ export class GroupAssistant implements AssistantMachines {
   // ---------------------------------------------------------------------------
 
   isHere(): boolean {
+    return this.hasIt() && this.isSure();
+  }
+
+  /** Whether this machine has it as far as it knows. */
+  private hasIt(): boolean {
     if (this.part?.chat() === undefined) return true;
     if (!this.hadChat) {
       this.hadChat = true;
@@ -691,8 +908,9 @@ export class GroupAssistant implements AssistantMachines {
   }
 
   isChatHere(): boolean {
-    const isHere = this.isHere();
-    return this.part?.chat() === undefined ? isHere : this.hasChat;
+    this.noticeSleep();
+    const hasIt = this.hasIt();
+    return this.part?.chat() === undefined ? hasIt : this.hasChat;
   }
 
   chatIsOn(): string | undefined {
@@ -716,7 +934,7 @@ export class GroupAssistant implements AssistantMachines {
     const isHere = this.isHere();
     const { svc } = this;
     if (!svc || !this.isInGroup(svc)) return isHere;
-    return svc.copies.hasAll(COPY) && (isHere || this.holder(svc) !== undefined);
+    return this.isSure() && svc.copies.hasAll(COPY) && (isHere || this.holder(svc) !== undefined);
   }
 
   /** The machines that can be reached and are at work in the chat, the one that has the assistant first. */
@@ -730,6 +948,7 @@ export class GroupAssistant implements AssistantMachines {
     const isHere = this.isHere();
     const { svc, part } = this;
     if (!svc || part?.chat() === undefined) return isHere ? this.own : undefined;
+    if (!this.isSure()) return undefined;
     if (method !== ARRIVED_CALL && !this.port.isForChat(method, params)) return isHere ? this.own : this.holder(svc);
     const card = answeredCard(method, params);
     const origin = card === undefined ? undefined : part.askedOn(card);
@@ -792,7 +1011,7 @@ export class GroupAssistant implements AssistantMachines {
   where(): ReturnType<AssistantMachines['where']> {
     const { svc } = this;
     if (!svc || svc.otherMemberIds().length === 0) return undefined;
-    const nodeId = this.isHere() ? this.own : this.holder(svc);
+    const nodeId = this.hasIt() ? this.own : this.holder(svc);
     if (nodeId === undefined) return undefined;
     return { nodeId, name: machineName(svc, nodeId), isThisOne: nodeId === this.own, isMain: nodeId === this.part?.mainMachine() };
   }
@@ -928,12 +1147,26 @@ export class GroupAssistant implements AssistantMachines {
     }
   }
 
-  /** Aborts as soon as that machine can't be reached any more: what it was given is done by the one that takes over from it, and not only once its link has broken too. */
-  private lossOf(svc: ClusterService, nodeId: string): { readonly signal: AbortSignal; stop(): void } {
+  /**
+   * Aborts as soon as that machine can't be reached any more: what it was given is done by the one that takes over from it,
+   * and not only once its link has broken too. One that is only tried, as nothing was heard of it for a while, has `withinMs` to say something.
+   */
+  private lossOf(svc: ClusterService, nodeId: string, withinMs = 0): { readonly signal: AbortSignal; stop(): void } {
     const loss = new AbortController();
-    const check = (): void => { if (!svc.known.isAnswering(nodeId)) loss.abort(); };
+    let mayBeSilent = withinMs > 0;
+    const check = (): void => { if (!mayBeSilent && !svc.known.isAnswering(nodeId)) loss.abort(); };
+    const timer = mayBeSilent ? setTimeout(() => {
+      mayBeSilent = false;
+      check();
+    }, withinMs) : undefined;
     this.lookers.add(check);
-    return { signal: loss.signal, stop: () => { this.lookers.delete(check); } };
+    return {
+      signal: loss.signal,
+      stop: () => {
+        clearTimeout(timer);
+        this.lookers.delete(check);
+      },
+    };
   }
 
   /** Settles when this machine has what that one has done, so that nothing is lost should it go off now. False when it has gone off before that. */
@@ -949,8 +1182,11 @@ export class GroupAssistant implements AssistantMachines {
     }
   }
 
-  private async doPassed({ method, params, caller, isAgain }: z.infer<typeof PassedSchema>): Promise<Done> {
+  private async doPassed({ method, params, caller, isAgain }: z.infer<typeof PassedSchema>, signal: AbortSignal): Promise<Done> {
     if (!method.startsWith('assistant.') && !this.port.isForChat(method, params)) throw new Error(`"${method}" has nothing to do with the assistant`);
+    // It may have lain in the connection while this machine was asleep, and the one that sent it has taken it back since.
+    await this.untilSure(signal);
+    if (signal.aborted) throw new StoppedError();
     const { part } = this;
     // Right after its start this machine doesn't know of any assistant yet.
     if (part?.chat() === undefined || !this.isDoneHere(method, params)) return { isNotHere: true };

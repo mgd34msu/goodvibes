@@ -167,6 +167,13 @@ export function compareStableRank(a: ClusterRankable, b: ClusterRankable, surfac
   return compareHashThenId(a, b, surfaceId);
 }
 
+/** Which of two machines that both have a surface keeps it (< 0 means `a` does): the one with more of a claim to it, and then as in `compareStableRank`. */
+export function compareKeepers(
+  a: ClusterRankable & { readonly claim: number }, b: ClusterRankable & { readonly claim: number }, surfaceId: string,
+): number {
+  return b.claim - a.claim || compareStableRank(a, b, surfaceId);
+}
+
 /** Spread election ordering (< 0 means `a` wins): newest version -> fewest holdings -> stable hash -> nodeId. */
 export function compareSpreadRank(
   a: ClusterSpreadRankable,
@@ -714,11 +721,15 @@ export class ElectionNode {
   }
 
   private isHoldingLeaseActive(tracker: SurfaceTracker, nowMono = this.opts.clock.monotonicNow()): boolean {
-    if (tracker.state !== 'holding') return false;
-    if (tracker.leaseExpiresAtMono !== null && nowMono >= tracker.leaseExpiresAtMono) {
-      return false;
-    }
-    return true;
+    return tracker.state === 'holding' && !this.isLeaseOver(tracker, nowMono);
+  }
+
+  /**
+   * Whether this machine has said nothing of a surface it has for so long that another one may have taken it. One that has
+   * rules doesn't go with the time: its machine asks the others itself whether it still has it.
+   */
+  private isLeaseOver({ gate, leaseExpiresAtMono }: SurfaceTracker, nowMono: number): boolean {
+    return gate.rules === undefined && leaseExpiresAtMono !== null && nowMono >= leaseExpiresAtMono;
   }
 
   localHoldingsCount(): number {
@@ -854,6 +865,7 @@ export class ElectionNode {
   /**
    * Handle host wake from suspend: if the wall/sleep gap exceeded `peerTimeoutMs`,
    * stop any frozen held consumers and yield to `standby` BEFORE re-contesting on subsequent ticks.
+   * A surface with rules stays (`isLeaseOver`).
    */
   onWakeFromSuspend(gapMs: number): void {
     if (!this.started || this.disposed) return;
@@ -871,7 +883,11 @@ export class ElectionNode {
         if (tracker.state === 'fenced' || tracker.state === 'resigning') {
           continue;
         }
-        if (tracker.state === 'holding') {
+        if (tracker.state === 'holding' && tracker.gate.rules) {
+          tracker.holderNodeId = this.opts.nodeId;
+          tracker.leaseExpiresAtMono = this.lastTickMonoMs + this.timing.peerTimeoutMs;
+          this.announce(tracker);
+        } else if (tracker.state === 'holding') {
           void this.enqueueResign(tracker, 'suspend').catch(() => {});
         } else if (tracker.starting) {
           void this.enqueueTransition(tracker, 'standby').catch(() => {});
@@ -1008,11 +1024,7 @@ export class ElectionNode {
     if (!this.started || this.disposed) return;
     // Strictly enforce holding lease expiration BEFORE evaluating peers or renewing:
     // if a monotonic stall pushed us to or past `leaseExpiresAtMono`, step down immediately.
-    if (
-      tracker.state === 'holding' &&
-      tracker.leaseExpiresAtMono !== null &&
-      nowMono >= tracker.leaseExpiresAtMono
-    ) {
+    if (tracker.state === 'holding' && this.isLeaseOver(tracker, nowMono)) {
       tracker.peers.clear();
       tracker.holderNodeId = null;
       tracker.leaseExpiresAtMono = null;
@@ -1038,7 +1050,7 @@ export class ElectionNode {
       return;
     }
     if (tracker.state === 'holding') {
-      if (tracker.leaseExpiresAtMono !== null && nowMono >= tracker.leaseExpiresAtMono) {
+      if (this.isLeaseOver(tracker, nowMono)) {
         tracker.holderNodeId = null;
         tracker.leaseExpiresAtMono = null;
         void this.enqueueResign(tracker, 'suspend').catch(() => {});
@@ -1075,7 +1087,9 @@ export class ElectionNode {
 
   /** Which of two that both have the surface keeps it. */
   private compareHolders(a: ClusterRankable, b: ClusterRankable, surfaceId: string): number {
-    return -this.compareClaims(a, b, surfaceId) || compareStableRank(a, b, surfaceId);
+    const claimed = (machine: ClusterRankable): ClusterRankable & { readonly claim: number } => (
+      { ...machine, claim: this.opts.claimOf?.(surfaceId, machine.nodeId) ?? 0 });
+    return compareKeepers(claimed(a), claimed(b), surfaceId);
   }
 
   private isAble(surfaceId: string): boolean {
@@ -1113,7 +1127,7 @@ export class ElectionNode {
       Math.max(p.holdings, this.holdingsLedger.holdingsOf(p.nodeId, nowMono));
 
     if (tracker.state === 'holding') {
-      if (tracker.leaseExpiresAtMono !== null && nowMono >= tracker.leaseExpiresAtMono) {
+      if (this.isLeaseOver(tracker, nowMono)) {
         tracker.holderNodeId = null;
         tracker.leaseExpiresAtMono = null;
         void this.enqueueResign(tracker, 'suspend').catch(() => {});

@@ -1,4 +1,22 @@
+import { uptime } from 'node:os';
 import { unrefTimer } from '@goodvibes/contracts';
+
+/** The computer says to the second for how long it has been on, so two such times are off by less than two. */
+const UPTIME_STEP_MS = 2_000;
+const upMs = (): number => uptime() * 1000;
+let sleptMs = upMs() - performance.now();
+
+/**
+ * How much time has passed, whatever is done to the clock of the computer. Unlike `performance.now()` it goes on while the
+ * computer sleeps, on every system.
+ */
+export function elapsedMs(): number {
+  const passed = performance.now();
+  const sleptSince = upMs() - passed - sleptMs;
+  if (Math.abs(sleptSince) >= UPTIME_STEP_MS) sleptMs += sleptSince;
+  return passed + sleptMs;
+}
+
 /**
  * Dual wall + monotonic clock abstraction:
  * - `now()`: wall-clock epoch ms (envelope timestamps, display)

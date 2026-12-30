@@ -86,6 +86,7 @@ export class KnownMachines {
   private looks = 0;
   private isLooking = false;
   private readonly comers = new Set<(nodeId: string) => void>();
+  private readonly hearers = new Set<(nodeId: string) => void>();
   private readonly watchers = new Set<() => void>();
 
   constructor(private readonly port: KnownMachinesPort) {
@@ -126,6 +127,17 @@ export class KnownMachines {
   onMet(listener: (nodeId: string) => void): () => void {
     this.comers.add(listener);
     return () => { this.comers.delete(listener); };
+  }
+
+  /** That machine says something over its link again after it had been silent for so long that it counted as one that can't be reached. */
+  back(nodeId: string): void {
+    for (const hearer of [...this.hearers]) hearer(nodeId);
+  }
+
+  /** Called then, before what it says is heard. Gives the way to stop. */
+  onBack(listener: (nodeId: string) => void): () => void {
+    this.hearers.add(listener);
+    return () => { this.hearers.delete(listener); };
   }
 
   /** Called after a machine may have come on or gone off, also one that is only linked with another. Gives the way to stop. */
@@ -170,9 +182,8 @@ export class KnownMachines {
     return nodeId === this.port.nodeId || this.wayTo(nodeId, this.port.answering()) !== undefined;
   }
 
-  /** Has that machine do something, also when it isn't linked with this one but with another. */
-  call(nodeId: string, name: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
-    const over = this.wayTo(nodeId) ?? nodeId;
+  /** Has that machine do something, also when it isn't linked with this one but with another, `over`. */
+  call(nodeId: string, name: string, params: unknown, signal?: AbortSignal, over = this.wayTo(nodeId) ?? nodeId): Promise<unknown> {
     return over === nodeId ? this.port.calls.call(nodeId, name, params, signal)
       : this.port.calls.call(over, PASS_CALL, { to: nodeId, name, params }, signal, name);
   }

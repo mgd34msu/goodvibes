@@ -2302,6 +2302,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               .filter((s): s is AbortSignal => Boolean(s));
             const uniqueSignals = [...new Set(signals)];
             const effectiveSignal = uniqueSignals.length <= 1 ? uniqueSignals[0] : AbortSignal.any(uniqueSignals);
+            const whyNot = await live.assistant?.beforeStep(ctx.session.id)?.then(() => undefined, (err: unknown) => (err instanceof Error ? err.message : String(err)));
+            if (whyNot !== undefined) return { approved: false, scope: 'once' as const, reason: whyNot };
             // The model needn't be told of a step that isn't taken any more, and be asked for the next one.
             await engine.untilLeftReplyIsOver(ctx.turnId);
             if (live.daemonStopped || sink.isClosed() || effectiveSignal?.aborted || !stillAsked()) {
@@ -2827,7 +2829,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                   pendingToolResultHooks.delete(p);
                 });
               }
-              return p;
+              // The next step is to ask the model what comes after this.
+              return live.assistant?.beforeStep(ctx.session.id)?.then(() => p, () => p) ?? p;
             },
             onApproval: async (req, sig) => (await evaluateTurnApproval(req, sig)).approved,
             onApprovalDetailed: evaluateTurnApproval,

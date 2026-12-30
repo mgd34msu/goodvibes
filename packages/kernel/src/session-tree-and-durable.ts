@@ -701,15 +701,18 @@ export function listMessagesTreeAwareInDb(db: Database, sessionId: string): Mess
 const NEWEST_AT_ONCE = 20;
 
 /** What a message can be looked for by. Its text and its files, which can be many megabytes, are not read for that. */
-export type MessageMarks = Pick<MessageRecord, 'id' | 'role' | 'turnId' | 'model'>;
+export type MessageMarks = Pick<MessageRecord, 'id' | 'role' | 'turnId' | 'model'> & {
+  /** The assistant wrote it by itself, so it is no reply. */
+  readonly isUnasked: boolean;
+};
 
-type MarksRow = Pick<RawMessageRowWithTree, 'id' | 'role' | 'turn_id' | 'model' | 'parent_id' | 'branch_id' | 'created_at'> & { readonly rid: number };
-const MARKS = 'rowid AS rid, id, role, turn_id, model, parent_id, branch_id, created_at';
+type MarksRow = Pick<RawMessageRowWithTree, 'id' | 'role' | 'turn_id' | 'model' | 'parent_id' | 'branch_id' | 'created_at'> & { readonly rid: number; readonly unasked: number };
+const MARKS = 'rowid AS rid, id, role, turn_id, model, parent_id, branch_id, created_at, unasked_json IS NOT NULL AS unasked';
 
 /** The messages on the branch a session shows, newest first, and where each is stored. No more are read than are asked for, also in a very long chat. */
 function* newestMarks(db: Database, sessionId: string): Generator<{ readonly rid: number; readonly marks: MessageMarks }> {
-  const found = ({ rid, id, role, turn_id: turnId, model }: MarksRow): { readonly rid: number; readonly marks: MessageMarks } =>
-    ({ rid, marks: { id, role: role as MessageRecord['role'], ...(turnId ? { turnId } : {}), ...(model ? { model } : {}) } });
+  const found = ({ rid, id, role, turn_id: turnId, model, unasked }: MarksRow): { readonly rid: number; readonly marks: MessageMarks } =>
+    ({ rid, marks: { id, role: role as MessageRecord['role'], isUnasked: unasked === 1, ...(turnId ? { turnId } : {}), ...(model ? { model } : {}) } });
   const row = db.query<MarksRow, [string, string]>(`SELECT ${MARKS} FROM messages WHERE id = ? AND session_id = ?`);
   const leafId = db.query<{ active_leaf_id: string | null }, [string]>('SELECT active_leaf_id FROM sessions WHERE id = ?').get(sessionId)?.active_leaf_id;
   let last = leafId ? row.get(leafId, sessionId) : null;
@@ -733,8 +736,8 @@ function* newestMarks(db: Database, sessionId: string): Generator<{ readonly rid
   }
   if (last.parent_id || last.branch_id) return;
   // The branch can start from messages that were stored before sessions had any.
-  for (const { rid, id, role, turn_id, model, created_at } of shownMessageRows(db, sessionId).reverse()) {
-    if (!seen.has(id)) yield found({ rid, id, role, turn_id, model: model ?? null, created_at });
+  for (const { rid, id, role, turn_id, model, created_at, unasked_json } of shownMessageRows(db, sessionId).reverse()) {
+    if (!seen.has(id)) yield found({ rid, id, role, turn_id, model: model ?? null, created_at, unasked: unasked_json ? 1 : 0 });
   }
 }
 

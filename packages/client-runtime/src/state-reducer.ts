@@ -1353,7 +1353,8 @@ export function applySessionEvent(
           ...s,
           status: 'running',
           activeTurnId: ev.turnId,
-          ...(s.activeLeafId || ev.branchId ? { activeLeafId: ev.assistantMessageId } : {}),
+          // One that begins again stays where it is, and something can stand below it by now.
+          ...(!(restarted && s.activeLeafId) && (s.activeLeafId || ev.branchId) ? { activeLeafId: ev.assistantMessageId } : {}),
           updatedAt: effectiveTs,
         })),
         messagesBySession: setOwnRecordEntry(

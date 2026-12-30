@@ -53,6 +53,30 @@ describe('a reply that goes on below a message', () => {
     sink.close();
   });
 
+  test('below what the assistant writes beside it, each of its words stands once, whatever its program takes for its message', async () => {
+    const sink = new EventSink(':memory:');
+    const { engine, sessionId, turnId, first, end } = await running(sink);
+    const writeBeside = (id: string, content: string): void => {
+      const now = Date.now();
+      engine.addBeside({ id, sessionId, role: 'assistant', content, deliveryState: 'sent', unasked: { source: 'mail' }, createdAt: now, updatedAt: now });
+    };
+    writeBeside('rain', 'It rains in.');
+    engine.emitDelta(sessionId, turnId, first, 'I build');
+    writeBeside('bank', 'The bank wants an answer.');
+    engine.emitDelta(sessionId, turnId, first, ' it.');
+    engine.emitToolCall(sessionId, turnId, { callId: 'call_1', toolName: 'exec', label: 'Build', status: 'running', startedAt: 1 });
+    writeBeside('door', 'The door is open.');
+    engine.emitToolResult(sessionId, turnId, 'call_1', 'done', 'built');
+    for (const word of ['\n\n', 'It is', ' built.']) engine.emitDelta(sessionId, turnId, first, word);
+    engine.settleTurnCompleted(sessionId, turnId, first, 'I build it.\n\nIt is built.');
+    end();
+    expect(lines(sink.listMessages(sessionId))).toEqual([
+      'user: Build it.', 'assistant: It rains in.', 'assistant: I build it.', 'assistant: The bank wants an answer.', 'assistant: The door is open.', 'assistant: It is built.',
+    ]);
+    engine.dispose();
+    sink.close();
+  });
+
   test('one that has said nothing yet moves below the message, and a stop ends what still runs', async () => {
     const sink = new EventSink(':memory:');
     const { engine, sessionId, turnId, first, write, end } = await running(sink);

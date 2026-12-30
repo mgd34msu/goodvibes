@@ -116,7 +116,7 @@ export class AssistantPlace implements AssistantPart {
     const on = assistantMachines.cutOffFrom()?.name;
     sink.db.transaction(() => {
       const turn = readRunTurn(sink.getSetting<{ readonly turn?: unknown }>(ASSISTANT_ELSEWHERE, {}).turn);
-      const reply = sink.newestMessages(sessionId, ({ role }) => role === 'assistant')[0];
+      const reply = sink.lastMessage(sessionId, ({ role, isUnasked }) => role === 'assistant' && !isUnasked);
       sink.deleteSetting(ASSISTANT_ELSEWHERE);
       const asked = sink.endWorkOfElsewhere(sessionId, on === undefined ? undefined : `${on} can't be reached any more, so nothing waits for this answer`);
       this.copy.endPrompts();

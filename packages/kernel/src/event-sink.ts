@@ -57,7 +57,7 @@ import {
 import { ownLevelsOf, SELECT_SESSIONS, withOwnLevels } from './own-level.ts';
 import { rowToProject, SELECT_ALL_PROJECTS, type ProjectRow } from './project-rows.ts';
 import * as treeDurable from './session-tree-and-durable.ts';
-import { newestMessageId, TranscriptProjection } from './transcript-projection.ts';
+import { leadsToLeaf, newestMessageId, TranscriptProjection } from './transcript-projection.ts';
 import { listFailureNotes, listNotes, readAgentRuns, withTranscript } from './transcript.ts';
 import { PluginValues } from './plugin-values.ts';
 import { StepwiseWrites } from './stepwise-writes.ts';
@@ -1758,16 +1758,18 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             ).get(event.sessionId, event.userMessageId)
           : null;
         const effectiveBranchId = event.branchId ?? userRow?.branch_id ?? null;
+        // A reply that begins again stays where it is, and something can stand below it by now.
+        const endsBranch = !leadsToLeaf(this.db, event.sessionId, event.assistantMessageId);
         this.db.query(
-          "UPDATE sessions SET status = ?, active_turn_id = ?, active_leaf_id = CASE WHEN active_leaf_id IS NOT NULL OR ? IS NOT NULL THEN ? ELSE active_leaf_id END, updated_at = ? WHERE id = ? AND status NOT IN ('closed', 'suspended')",
-        ).run('running', event.turnId, effectiveBranchId, event.assistantMessageId, now, event.sessionId);
+          "UPDATE sessions SET status = ?1, active_turn_id = ?2, active_leaf_id = CASE WHEN ?7 AND (active_leaf_id IS NOT NULL OR ?3 IS NOT NULL) THEN ?4 ELSE active_leaf_id END, updated_at = ?5 WHERE id = ?6 AND status NOT IN ('closed', 'suspended')",
+        ).run('running', event.turnId, effectiveBranchId, event.assistantMessageId, now, event.sessionId, endsBranch ? 1 : 0);
         this.db.query(`
           INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, driver_id, delivery_state, tools_json, parts_json, model, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, 'assistant', '', ?, 'streaming', '[]', '[]', (SELECT model FROM sessions WHERE id = ?), ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             parts_json = excluded.parts_json, model = excluded.model, usage_json = NULL, error = NULL, is_steered = NULL, attachments_json = NULL,
             session_id = excluded.session_id, turn_id = excluded.turn_id,
-            parent_id = COALESCE(excluded.parent_id, messages.parent_id), branch_id = COALESCE(excluded.branch_id, messages.branch_id),
+            parent_id = COALESCE(messages.parent_id, excluded.parent_id), branch_id = COALESCE(excluded.branch_id, messages.branch_id),
             role = excluded.role, content = excluded.content, driver_id = excluded.driver_id,
             delivery_state = excluded.delivery_state, tools_json = excluded.tools_json, updated_at = excluded.updated_at
         `).run(event.assistantMessageId, event.sessionId, event.turnId, userRow ? event.userMessageId : null, effectiveBranchId, event.driverId, event.sessionId, now, now);
@@ -2518,12 +2520,18 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return found ? this.getMessage(found.id) : undefined;
   }
 
-  /** The messages the reply of a turn is written in, in their order: one that the user has written into has one more below each of those. */
+  /** The messages the reply of a turn is written in, in their order: one that something was written into or beside goes on in one more below that. */
   partsOfReply(sessionId: string, turnId: string): MessageRecord[] {
     this.flushStreamingDeltas([sessionId]);
     return this.db.query<treeDurable.RawMessageRowWithTree, [string, string]>(
       "SELECT * FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' ORDER BY created_at, rowid",
     ).all(sessionId, turnId).map(treeDurable.rowToMessageWithTree);
+  }
+
+  hasSeveralParts(sessionId: string, turnId: string): boolean {
+    return this.db.query<{ count: number }, [string, string]>(
+      "SELECT COUNT(*) AS count FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant'",
+    ).get(sessionId, turnId)!.count > 1;
   }
 
   /** All that the reply of a turn says. */
@@ -2536,12 +2544,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /** What was first sent after a reply, and not into it. */
   sentAfter({ sessionId, id, turnId }: Pick<MessageRecord, 'sessionId' | 'id' | 'turnId'>): MessageRecord | undefined {
-    const next = this.db.query<{ id: string; turnId: string | null }, [string, string]>(
-      "SELECT id, turn_id AS turnId FROM messages WHERE session_id = ? AND parent_id = ? AND role = 'user' ORDER BY created_at, rowid LIMIT 1",
-    );
+    const next = this.db.query<{ id: string; turnId: string | null; isUnasked: number }, [string, string]>(`
+      SELECT id, turn_id AS turnId, unasked_json IS NOT NULL AS isUnasked FROM messages
+      WHERE session_id = ? AND parent_id = ? AND (role = 'user' OR unasked_json IS NOT NULL) ORDER BY created_at, rowid LIMIT 1
+    `);
     let found = next.get(sessionId, id);
-    // GoodVibes can have ended before the reply took it in.
-    while (found && found.turnId !== null && found.turnId === turnId) found = next.get(sessionId, found.id);
+    // GoodVibes can have ended before the reply took it in, and the assistant can have written something by itself in between.
+    while (found && (found.isUnasked === 1 || (found.turnId !== null && found.turnId === turnId))) found = next.get(sessionId, found.id);
     return found ? this.getMessage(found.id) : undefined;
   }
 
@@ -2631,9 +2640,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return message;
   }
 
-  /** Whether nothing came after this reply. What was written into it, and it had not read when it was cut off, stands below it. */
+  /**
+   * Whether nothing came after this reply. What was written into it, and it had not read when it was cut off, stands below it,
+   * and so does what the assistant wrote by itself meanwhile.
+   */
   endsWithReply({ sessionId, turnId, assistantMessageId }: Pick<CutOffTurn, 'sessionId' | 'turnId' | 'assistantMessageId'>): boolean {
-    return this.lastMessage(sessionId, (message) => message.role !== 'user' || message.turnId !== turnId)?.id === assistantMessageId;
+    return this.lastMessage(sessionId, (message) => !message.isUnasked && (message.role !== 'user' || message.turnId !== turnId))?.id === assistantMessageId;
   }
 
   /** The user's newest messages in a session, oldest first, up to `maxChars` together. */

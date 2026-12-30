@@ -39,6 +39,9 @@ const ReplyThereSchema = z.object({
   isSteered: z.boolean().optional(),
   /** What it failed with, when the agent went on after that with a message that had come for it. */
   error: z.string().optional(),
+  /** When it began, and when it ended. It may only get to the other machine long after that. */
+  startedAt: z.number().optional(),
+  endedAt: z.number().optional(),
 });
 /** One reply with all its steps, as it is on the machine of the agent. Its text comes with those of the others. */
 export type ReplyThere = z.infer<typeof ReplyThereSchema>;
@@ -49,11 +52,13 @@ const StepThereSchema = z.object({ reply: z.number().int().nonnegative(), tool: 
 /** One step that has begun, has got further or has ended. */
 export type StepThere = z.infer<typeof StepThereSchema>;
 
-export function replyThere(reply: number, { parts = [], tools = [], deliveryState, error, isCutOff, isSteered }: MessageRecord): ReplyThere {
+export function replyThere(reply: number, { parts = [], tools = [], deliveryState, error, isCutOff, isSteered, createdAt, updatedAt }: MessageRecord): ReplyThere {
   return {
     reply,
     parts: parts.filter(isTextOrStep),
     tools,
+    startedAt: createdAt,
+    ...(deliveryState === 'streaming' ? {} : { endedAt: updatedAt }),
     ...(deliveryState === 'cancelled' ? { isCancelled: true } : {}),
     ...(isCutOff ? { isCutOff } : {}),
     ...(isSteered ? { isSteered } : {}),

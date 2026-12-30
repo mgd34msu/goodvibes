@@ -1071,7 +1071,12 @@ export class JobsElsewhere {
   private wholeReplies(agent: AgentElsewhere, raw: unknown): readonly ReplyThere[] {
     const ahead = this.aheadOf(agent.nodeId);
     const label = this.labelOf(agent.nodeId);
-    return readReplies(raw).map((reply) => ({ ...reply, tools: reply.tools.map((tool) => stepHere(tool, ahead, label)) }));
+    return readReplies(raw).map(({ startedAt, endedAt, ...reply }) => ({
+      ...reply,
+      tools: reply.tools.map((tool) => stepHere(tool, ahead, label)),
+      ...(startedAt === undefined ? {} : { startedAt: startedAt + ahead }),
+      ...(endedAt === undefined ? {} : { endedAt: endedAt + ahead }),
+    }));
   }
 
   /** Notes where the replies of the agent begin in what it has written, and their turns there. Whether there is anything new in that. */
@@ -1224,8 +1229,15 @@ export class JobsElsewhere {
     const steps = whole?.tools ?? known?.tools ?? [];
     if (!known && next && !content.trim() && steps.length === 0) return;
     const parts = whole?.parts ?? partsFor(known?.parts ?? [], known ? writtenOf(known) : '', content, now);
+    // It can have begun and ended there long before it gets here. In the chat it stays below what was there before it.
+    const begunAt = (): number => {
+      const above = sink.getMessage(sink.newestMessageId(agent.sessionId) ?? '');
+      return Math.min(now, Math.max(whole?.startedAt ?? now, above ? above.createdAt + 1 : 0));
+    };
+    const createdAt = known?.createdAt ?? begunAt();
+    const isOver = next !== undefined || state === 'sent' || state === 'failed' || state === 'cancelled';
     const message: MessageRecord = {
-      ...(known ?? { id: messageId, sessionId: agent.sessionId, role: 'assistant', createdAt: now }),
+      ...(known ?? { id: messageId, sessionId: agent.sessionId, role: 'assistant', createdAt }),
       ...(turnId === undefined ? {} : { turnId }),
       content,
       parts: [...parts],
@@ -1242,7 +1254,7 @@ export class JobsElsewhere {
             ...(failure.isResultToCome ? { isCutOff: true } : {}),
           }
         : state === 'streaming' ? { parts: underway(parts) } : {}),
-      updatedAt: now,
+      updatedAt: isOver && whole?.endedAt !== undefined ? Math.min(now, Math.max(whole.endedAt, createdAt)) : now,
     };
     if (known && Bun.deepEquals({ ...message, updatedAt: known.updatedAt }, known)) return;
     sink.commit(known ? [{ event: { type: 'message.upserted', message }, sessionId: agent.sessionId }] : sink.asNewestMessage(message));

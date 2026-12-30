@@ -2,10 +2,8 @@
 import { unrefTimer } from '@goodvibes/contracts';
 import type { DelegateWaitRequest, DelegateWaitResponse } from '@goodvibes/tools-core';
 import { lastReplyText } from './after-restart.ts';
+import { isAgentOf } from './agents-in-hand.ts';
 import type { DaemonContext } from './daemon-context.ts';
-
-/** How deep an agent of an agent of an agent is looked for. */
-const MAX_DEPTH = 16;
 
 type Ended = Pick<DelegateWaitResponse, 'sessionId' | 'status' | 'content'>;
 
@@ -22,15 +20,8 @@ export async function waitForAgent(daemon: DaemonContext, req: AgentWait): Promi
   const child = sink.getSession(req.childSessionId);
   if (!child) throw new Error(`Unknown child session: ${req.childSessionId}`);
   const waiting = req.parentSessionId === undefined ? undefined : sink.getSession(req.parentSessionId);
-  // Security invariant: a chat may only wait for sessions that descend from it. A program that the user has connected is
-  // no chat, and what it starts descends from none.
-  let isDescendant = req.parentSessionId === undefined || (!waiting && !child.parentSessionId);
-  let cursor: typeof child | undefined = child;
-  for (let depth = 0; depth < MAX_DEPTH && !isDescendant && cursor?.parentSessionId; depth += 1) {
-    if (cursor.parentSessionId === req.parentSessionId) isDescendant = true;
-    cursor = sink.getSession(cursor.parentSessionId);
-  }
-  if (!isDescendant) {
+  // Security invariant: a chat may only wait for sessions that descend from it.
+  if (req.parentSessionId !== undefined && !isAgentOf(daemon, req.parentSessionId, child)) {
     throw new Error(`Session "${req.childSessionId}" is not a delegated child of "${req.parentSessionId}"`);
   }
   /** What the agent has read counts as read by the one that gets its answer. */
@@ -118,7 +109,7 @@ export async function waitForAgent(daemon: DaemonContext, req: AgentWait): Promi
         finish({ sessionId: child.id, status: 'failed', content: env.event.error });
       } else if (env.event.type === 'turn.cancelled') {
         // Stopped for an instruction, it goes on with that; paused, it goes on when it is resumed.
-        if (!env.event.isSteered && !env.event.isPaused) finish({ sessionId: child.id, status: 'cancelled', content: env.event.partialContent });
+        if (!env.event.isSteered && !env.event.isPaused) finish({ sessionId: child.id, status: 'cancelled', content: lastReplyText(sink, child.id) || env.event.partialContent });
       } else if (env.event.type === 'session.deleted') {
         finish({ sessionId: child.id, status: 'deleted', content: '' });
       } else if (

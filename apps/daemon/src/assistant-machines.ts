@@ -131,8 +131,12 @@ export class GroupAssistant implements AssistantMachines {
         owner: () => this.part?.mainMachine(),
         isAble: () => this.part?.chat() !== undefined && !this.hasToLeave(svc),
         isReady: () => this.isReady(svc),
+        isFree: () => this.isFree(svc),
       },
-      start: async () => { this.take(svc); },
+      start: async () => {
+        await this.makeSure(svc);
+        this.take(svc);
+      },
       stop: () => this.leave(svc),
     });
     const { group, known, calls } = svc;
@@ -151,6 +155,7 @@ export class GroupAssistant implements AssistantMachines {
     );
     this.startCopying();
     if (!this.isInGroup(svc) && this.place === 'unclear') this.move('here');
+    this.tell();
   }
 
   /** The chat, the list, the settings and the files go to the other machines, and come from them. */
@@ -197,6 +202,21 @@ export class GroupAssistant implements AssistantMachines {
     const isHeldBeyond = this.beyond(svc).some(({ isHere }) => isHere);
     this.tell(hasAll && isHeldBeyond && this.part?.mainMachine() === this.own);
     return hasAll && !isHeldBeyond;
+  }
+
+  /** Whether no other machine that would answer has it. The one that has it may have come in sight again since the election heard of it last. */
+  private isFree(svc: ClusterService): boolean {
+    if (this.place === 'here') return true;
+    const answering = svc.answeringPeerIds();
+    return !this.others(svc).some(({ nodeId, isHere }) => isHere && answering.includes(nodeId));
+  }
+
+  /** Right before the assistant is taken: the machine that had it really can't be reached. Fails when it can. */
+  private async makeSure(svc: ClusterService): Promise<void> {
+    if (this.place === 'here') return;
+    const lost = this.others(svc).filter(({ nodeId, isHere }) => isHere && !svc.known.isOn(nodeId));
+    await Promise.all(lost.map(({ nodeId }) => svc.reachPeer(nodeId)));
+    if (!this.isReady(svc) || !this.isFree(svc)) throw new Error('The machine that has the assistant is in sight again');
   }
 
   /** What the other machines have said of themselves, also those that are off. */
@@ -319,8 +339,11 @@ export class GroupAssistant implements AssistantMachines {
   /** What this machine says of itself to all of the group. */
   private tell(isWaiting = false): void {
     const { svc } = this;
-    if (!svc || !this.isInGroup(svc) || this.part?.chat() === undefined) return;
-    const isHere = this.place === 'here';
+    if (!svc || !this.isInGroup(svc)) return;
+    const hasChat = this.part?.chat() !== undefined;
+    // What it said when it still had one would keep the others from taking it.
+    if (!hasChat && svc.rows.get(PLACE_KIND, this.own) === undefined) return;
+    const isHere = hasChat && this.place === 'here';
     svc.rows.put(PLACE_KIND, this.own, { isHere, isWaiting, ...(this.isCutOff && !isHere ? { isCutOff: true } : {}) } satisfies Place);
   }
 
@@ -335,8 +358,10 @@ export class GroupAssistant implements AssistantMachines {
 
   /** This machine has it without having been elected, for example because it was set up here just now, and another one was. */
   private noticeHolder(svc: ClusterService): void {
-    const holder = svc.assistantHolder();
-    if (this.place === 'here' && holder !== undefined && holder !== this.own && this.part?.chat() !== undefined) void this.leave(svc);
+    // One that is to have it waits until it is free.
+    const holder = svc.assistantHolderOrNext();
+    const hasToGo = holder === undefined ? this.hasToLeave(svc) : holder !== this.own;
+    if (this.place === 'here' && hasToGo && this.part?.chat() !== undefined) void this.leave(svc);
     this.look();
   }
 

@@ -25,7 +25,7 @@ import {
 import type { ClusterClock } from './clock.ts';
 import { AddressCards } from './address-cards.ts';
 import { EarlierMachines, LEAD } from './earlier-machines.ts';
-import { providerSurface, surfaceIdFor, type ClusterConsumerGate } from './election.ts';
+import { DEFAULT_ELECTION_TIMING, providerSurface, surfaceIdFor, type ClusterConsumerGate } from './election.ts';
 import { Farewells, HEARD_MS } from './farewells.ts';
 import { GroupCalls } from './group-calls.ts';
 import { GroupCopies } from './group-copies.ts';
@@ -679,9 +679,19 @@ export class ClusterService {
     return this.links.lookFor(peerId);
   }
 
+  /** The same after trying once more at this very moment. */
+  reachPeer(peerId: string): Promise<void> {
+    return this.links.reach(peerId);
+  }
+
   /** The machines that are connected and have been heard of lately; one that is frozen keeps its connection open. */
   connectedPeerIds(): string[] {
     return this.wsMesh?.connectedPeerIds().filter((peerId) => !this.links.isSilent(peerId)) ?? [];
+  }
+
+  /** Those of them that would still have what they lead, so one of them that is asked now answers. */
+  answeringPeerIds(): string[] {
+    return this.connectedPeerIds().filter((peerId) => !this.links.isSilent(peerId, DEFAULT_ELECTION_TIMING.peerTimeoutMs));
   }
 
   private ensureWsMesh(): WsMeshTransport {
@@ -718,6 +728,7 @@ export class ClusterService {
         this.cards.greet(peerId);
         this.copies.met(peerId);
         this.known.met(peerId);
+        this.group.announceLeads();
         // It may be the first of a group that has just been made.
         this.tellNetworkCards();
       });
@@ -916,6 +927,11 @@ export class ClusterService {
   /** The machine that has the assistant, as far as this one hears of it. */
   assistantHolder(): string | undefined {
     return this.group.leadOf(surfaceIdFor(ASSISTANT));
+  }
+
+  /** The same, or the machine that is to have it while nobody has. */
+  assistantHolderOrNext(): string | undefined {
+    return this.group.leadOrNextOf(surfaceIdFor(ASSISTANT));
   }
 
   /** Before this machine ends: another one has it from now on. */

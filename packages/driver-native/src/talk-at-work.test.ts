@@ -35,8 +35,8 @@ class ModelRequest {
     (await this.body.promise).enqueue(this.encoder.encode(line));
   }
 
-  say(content: string): Promise<void> {
-    return this.send({ content });
+  async say(content: string): Promise<void> {
+    for (const word of content.split(/(?<= )/)) await this.send({ content: word });
   }
 
   call(id: string, name: string): Promise<void> {

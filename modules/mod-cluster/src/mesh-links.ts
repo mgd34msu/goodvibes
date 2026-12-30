@@ -5,6 +5,7 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
 import { unrefTimer } from '@goodvibes/contracts';
+import { DEFAULT_ELECTION_TIMING } from './election.ts';
 import { OtherProgramError, type WsMeshPeerConfig } from './mesh-types.ts';
 
 const TICK_MS = 2_000;
@@ -14,6 +15,8 @@ const FIRST_DELAY_MS = 2_000;
 const MAX_DELAY_MS = 15_000;
 /** Within this time a machine that is there has tried to connect again, however often it failed before. */
 const LOOK_MS = MAX_DELAY_MS + 2 * TICK_MS;
+/** A machine that is asked something at once has answered by then, as in the election. */
+const ANSWERS_WITHIN_MS = DEFAULT_ELECTION_TIMING.contestWindowMs;
 
 const DEFAULT_PORT = 4890;
 
@@ -65,6 +68,8 @@ export class MeshLinks {
   /** When the link to a machine was lost. */
   private readonly lostAt = new Map<string, number>();
   private readonly lookers = new Set<{ readonly peerId: string; readonly done: () => void }>();
+  /** Those who wait for the attempt of this very moment. */
+  private readonly seekers = new Set<() => void>();
   /** When something that failed is tried again; the listener has the empty key. */
   private readonly retries = new Map<string, { readonly at: number; readonly delay: number }>();
   /** The machines it is just trying, each with that attempt. */
@@ -112,6 +117,7 @@ export class MeshLinks {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     this.tellLookers();
+    for (const settle of [...this.seekers]) settle();
   }
 
   keepListening(place: { readonly host: string; readonly port: number }): void {
@@ -251,9 +257,9 @@ export class MeshLinks {
     return [...this.peers.keys()].filter((peerId) => !connected.includes(peerId) && !this.closed.has(peerId) && !this.gone.has(peerId));
   }
 
-  isSilent(peerId: string): boolean {
+  isSilent(peerId: string, sinceMs = SILENT_MS): boolean {
     const link = this.links.get(peerId);
-    return link !== undefined && Date.now() - link.heardAt > SILENT_MS;
+    return link !== undefined && Date.now() - link.heardAt > sinceMs;
   }
 
   /** Whether this machine has begun, or was asleep, so lately that some of the others may be there without a link yet. */
@@ -276,6 +282,24 @@ export class MeshLinks {
     return new Promise((done) => { this.lookers.add({ peerId, done }); });
   }
 
+  /** The same after trying once more at this very moment, however lately that failed. */
+  async reach(peerId: string): Promise<void> {
+    await this.lookFor(peerId);
+    if (this.timer === null || !this.waitingFor(this.port.connectedPeerIds()).includes(peerId)) return;
+    await new Promise<void>((resolve) => {
+      const settle = (): void => {
+        clearTimeout(timer);
+        this.seekers.delete(settle);
+        resolve();
+      };
+      // One that is off doesn't even refuse.
+      const timer = setTimeout(settle, ANSWERS_WITHIN_MS);
+      unrefTimer(timer);
+      this.seekers.add(settle);
+      void this.dial(peerId).then(settle);
+    });
+  }
+
   connected(peerId: string): void {
     this.links.set(peerId, { since: Date.now(), heardAt: Date.now() });
     this.gone.delete(peerId);
@@ -283,6 +307,7 @@ export class MeshLinks {
     if (this.closed.has(peerId)) this.port.disconnect(peerId);
     this.watch();
     this.tellLookers();
+    for (const settle of [...this.seekers]) settle();
     this.port.changed();
   }
 

@@ -91,6 +91,8 @@ interface JobHere {
 
 export class JobsHere {
   private readonly jobs = new Map<string, JobHere>();
+  /** Settled once the agent has a session here, by the session it has on the machine that sent it. */
+  private readonly beginning = new Map<string, Promise<void>>();
 
   /** `link` is the last one there was while the link is off: a job goes on without it, and its result is kept. */
   constructor(
@@ -190,12 +192,17 @@ export class JobsHere {
       job.continueIn = sessionId;
       return;
     }
+    this.readWritten(job, sessionId);
+    this.followAgent(job, sessionId);
+  }
+
+  /** What the agent had written before this job followed it. */
+  private readWritten(job: JobHere, sessionId: string): void {
     for (const message of this.daemon.sink.listMessages(sessionId)) {
       if (message.role === 'assistant') job.written.set(message.id, writtenOf(message));
       else if (goesOnAfterRestart(message)) job.restarts += 1;
     }
     job.hasSeveralTurns = job.written.size > 1;
-    this.followAgent(job, sessionId);
   }
 
   /** A step goes on as in a workflow of this machine: in the session it was in. A tool is called again only when that does no harm. */
@@ -410,7 +417,57 @@ export class JobsHere {
     else keepReadTexts(this.daemon, sessionId, texts);
   }
 
+  /**
+   * Begins an agent, unless it was begun already: two machines that can't see each other both send the same work that has
+   * waited for this one. The later one hears what the agent does, as if it had been the first.
+   */
   private async beginAgent(job: JobHere): Promise<void> {
+    const { sessionId: agentId, workerNodeId } = job.frame;
+    for (let first = this.beginning.get(agentId); first; first = this.beginning.get(agentId)) await first;
+    if (job.isOver || this.isClosing()) return;
+    const begunIn = this.leases.workerSessionOf(agentId, workerNodeId);
+    if (begunIn !== undefined) {
+      this.joinAgent(job, begunIn);
+      return;
+    }
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.beginning.set(agentId, promise);
+    try {
+      await this.beginNewAgent(job);
+    } finally {
+      this.beginning.delete(agentId);
+      resolve();
+    }
+  }
+
+  /** The machine that sent this job hears of an agent that was begun for another one, also when that one is over. */
+  private joinAgent(job: JobHere, sessionId: string): void {
+    const { engine, sink, cutOffWork } = this.daemon;
+    const session = sink.getSession(sessionId);
+    if (!session) {
+      this.finishStopped(job, CHAT_DELETED);
+      return;
+    }
+    this.readWritten(job, sessionId);
+    this.followAgent(job, sessionId);
+    this.beat(job);
+    this.sendText(job, 0);
+    if (job.isStopped) this.stopWork(job, 'interrupt');
+    if (!cutOffWork.hasStarted) {
+      // Once it is settled what goes on after the start, `goOn` settles this one too.
+      job.isCutOff = true;
+      return;
+    }
+    const { stillToCome, lastReply } = leftOff(engine, session);
+    if (!stillToCome && !this.isPaused(job) && sink.listQueued(sessionId).length === 0) {
+      if (lastReply?.deliveryState === 'sent') this.replied(job, sessionId, lastReply.id, lastReply.content);
+      else if (lastReply?.deliveryState === 'cancelled') this.finishStopped(job, STOPPED);
+      else this.finish(job, false, undefined, lastReply?.error ?? SAID_NOTHING);
+    }
+    for (const control of job.waitingControls.splice(0)) this.control(control);
+  }
+
+  private async beginNewAgent(job: JobHere): Promise<void> {
     const { daemon } = this;
     const { frame } = job;
     const params = paramsOf(frame);

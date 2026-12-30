@@ -234,7 +234,7 @@ const textOf = (answer: { readonly text?: unknown }): unknown => answer.text;
 const thereAreNoChats = (): never => { throw new Error('There are no chats here to call'); };
 const NO_CHATS: ChatsOfCalls = {
   send: async () => thereAreNoChats(),
-  isNewest: () => false,
+  canGoOn: () => false,
   beginAhead: () => {},
   dropAhead: () => {},
   follow: thereAreNoChats,
@@ -1762,7 +1762,7 @@ export function createVoiceModule(
         method: 'voice.call.say',
         riskClass: 'write',
         description: 'Bring what was said in a call as text, from an app that understands speech itself. Without a text the answer only falls silent.',
-        inputSchema: z.object({ callId, utterance: count, text: z.string(), isOverSpeech: z.boolean().optional() }),
+        inputSchema: z.object({ callId, utterance: count, text: z.string(), isOverSpeech: z.boolean().optional(), begunMsAgo: count.optional() }),
         handler: async (p) => ({ taken: getService().calls.takeWords(p) }),
       });
       ctx.registerRpc({

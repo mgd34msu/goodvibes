@@ -1138,7 +1138,10 @@ export abstract class ClusterGroupStateBase {
         if (!each) this.broadcastEnvelope('election', msg);
         else for (const [peerId, told] of each) if (told) this.broadcastEnvelope('election', told, peerId);
       },
-      mayLead: (surfaceId) => this.leadRules?.mayLead(surfaceId) !== false && this.rulesOf(surfaceId)?.isReady() !== false,
+      mayLead: (surfaceId, isLeft) => {
+        const rules = this.rulesOf(surfaceId);
+        return this.leadRules?.mayLead(surfaceId) !== false && rules?.isReady() !== false && (isLeft || rules?.isFree() !== false);
+      },
       mayHandOn: (surfaceId, peerId) => !this.rulesOf(surfaceId) && this.leadRules?.mayHandOn(surfaceId, peerId) !== false,
       holdingsFor: (surfaceId) => this.leadRules?.holdingsFor(surfaceId),
       ownerOf: (surfaceId) => this.rulesOf(surfaceId)?.owner(),
@@ -1874,12 +1877,22 @@ export abstract class ClusterGroupStateBase {
     return this.election?.holderOf(surfaceId) ?? undefined;
   }
 
+  /** The same, or the machine that is to have it while nobody has. */
+  leadOrNextOf(surfaceId: string): string | undefined {
+    return this.election?.holderOrNextOf(surfaceId) ?? undefined;
+  }
+
   giveUpLead(surfaceId: string): void {
     this.election?.giveUp(surfaceId);
   }
 
   announceLead(surfaceId: string): void {
     this.election?.announceAgain(surfaceId);
+  }
+
+  /** Says at once, for a machine that is linked just now, what this one leads and what it doesn't. */
+  announceLeads(): void {
+    this.election?.announceEach();
   }
 
   /** Notify cluster election & timers that the host woke from sleep/suspend. */

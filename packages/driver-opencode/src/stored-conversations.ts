@@ -1,5 +1,5 @@
 /** The conversations OpenCode has stored, asked of one server that runs for that alone. */
-import { titleFrom, type ProgramConversation } from '@goodvibes/contracts';
+import { skillCallLabel, titleFrom, type ProgramConversation } from '@goodvibes/contracts';
 import {
   CannotListConversationsError,
   describeTaskList,
@@ -187,7 +187,7 @@ function putCall(said: StoredMessages, part: Fields, cwd: string, planId: string
     return;
   }
   const callId = String(part['id']);
-  said.call({ callId, toolName: tool, label: words(state['title']) ?? callLabel(tool === 'bash' ? 'shell' : tool, { ...input, path: input['filePath'] ?? input['path'] }) }, startedAt);
+  said.call({ callId, toolName: tool, label: skillCallLabel(tool, input) ?? words(state['title']) ?? callLabel(tool === 'bash' ? 'shell' : tool, { ...input, path: input['filePath'] ?? input['path'] }) }, startedAt);
   const nativeId = status === 'completed' && tool === 'task' ? leftBy(state['metadata']) : undefined;
   if (nativeId !== undefined) putLeft(said, left, callId, nativeId, endedAt);
   else if (status === 'completed') {

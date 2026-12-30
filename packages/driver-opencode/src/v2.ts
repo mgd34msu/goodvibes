@@ -12,6 +12,7 @@ import {
   type ApprovalQuestion,
   type AttachmentRecord,
   type OwnTurnCause,
+  skillCallLabel,
   type ToolOutput,
 } from '@goodvibes/contracts';
 import {
@@ -1839,6 +1840,8 @@ export const reasonOf = (error: unknown): string => firstChars(errorText(error),
 /** What a call is about, in the words of its input. */
 export function callLabel(name: string, input: Fields): string {
   if (name === 'shell') return shown(words(input['description']) ?? words(input['command']) ?? 'OpenCode shell');
+  const skill = skillCallLabel(name, input);
+  if (skill !== undefined) return shown(skill);
   const about = ['path', 'pattern', 'url', 'query', 'description', 'name'].flatMap((field) => words(input[field]) ?? [])[0];
   return about ? shown(`${name} ${about}`) : `OpenCode ${name}`;
 }

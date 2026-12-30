@@ -11,7 +11,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { defineModule, fileSizeText, firstChars, type GoodVibesModule, ledFromChannel, shortTitle } from '@goodvibes/contracts';
+import { defineModule, fileSizeText, firstChars, type GoodVibesModule, ledFromChannel, shortTitle, skillLabel } from '@goodvibes/contracts';
 import { textsInHead } from '@goodvibes/contracts/file-head';
 import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
@@ -2754,7 +2754,7 @@ export function createSkillsModule(
         }),
         activityLabel: (i) => {
           const { id = '', file } = i as { readonly id?: string; readonly file?: string };
-          return `Reading skill ${id}${file ? `: ${file}` : ''}`;
+          return skillLabel(id, file);
         },
         execute: async (i, toolCtx) => {
           const sessionId = toolCtx?.sessionId ?? '';

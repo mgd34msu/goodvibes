@@ -71,6 +71,7 @@ export * from './programs.ts';
 export * from './provider-settings.ts';
 export * from './schedules.ts';
 export * from './server-address.ts';
+export * from './skill-calls.ts';
 export * from './triggers.ts';
 export * from './program-conversations.ts';
 export * from './updates.ts';

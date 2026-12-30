@@ -1,4 +1,4 @@
-import { diffOutput, diffText, firstChars, type ToolOutput } from '@goodvibes/contracts';
+import { diffOutput, diffText, firstChars, skillCallLabel, type ToolOutput } from '@goodvibes/contracts';
 import { displayPath } from '@goodvibes/driver-core';
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -41,7 +41,7 @@ export function claudeToolLabel(name: string, input: unknown, cwd: string): stri
     case 'Agent':
       return oneLine(args['description']);
     default:
-      return undefined;
+      return skillCallLabel(name, args);
   }
 }
 

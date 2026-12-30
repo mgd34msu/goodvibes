@@ -476,7 +476,8 @@ pre.gv-reply-note {
   max-height: min(36vh, 320px);
   overflow-y: auto;
   max-width: var(--reading-width);
-  width: 100%;
+  /* As far from the edges as the message box */
+  width: calc(100% - 48px);
   margin: 0 auto 10px;
   padding: 10px 14px;
   border-radius: var(--radius-md);

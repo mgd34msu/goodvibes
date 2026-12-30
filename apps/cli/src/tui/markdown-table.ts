@@ -10,6 +10,7 @@ import type { CopySource, FullTable } from './cell-grid.ts';
 import type { ReplyCodeRow } from './code-rows.ts';
 import { formatEmphasis } from './emphasis.ts';
 import { ansiBold, ansiWrap, hexToFgSgr, type TuiThemePalette } from './themes.ts';
+import { ADDRESS_LIKE, addressIn, urlOf } from './web-addresses.ts';
 import { getDisplayWidth, wrapAnsiLine } from './width.ts';
 
 /** One rendered row of Markdown. Table rows also say how they copy and which columns are drawing. */
@@ -57,16 +58,29 @@ function formatLink(label: string, target: string, theme: TuiThemePalette): stri
   return isNamedByAddress ? name : `${name} (${target})`;
 }
 
-/** Code, or a link that is not a picture; the address may hold one pair of brackets and be followed by a title. */
-const CODE_OR_LINK_RE = /`([^`]+)`|(?<!!)\[((?:[^[\]]|\[[^[\]]{0,200}\]){1,500})\]\(<?((?:[^\s()<>]|\([^\s()<>]{0,500}\)){1,2048})>?(?:\s+"[^"]{0,500}")?\)/g;
+/** An address that stands in the text as it is. */
+function formatAddress(address: string, theme: TuiThemePalette): string {
+  const url = theme.accent ? urlOf(address) : undefined;
+  return url === undefined ? address : `\x1b]8;;${url}\x1b\\${ansiWrap(linkSgr(theme), address)}\x1b]8;;\x1b\\`;
+}
 
-/** `code`, **bold**, *italic* and [links](https://example.com) inside one line of Markdown. */
+/** Code, or a link that is not a picture; the address may hold one pair of brackets and be followed by a title. */
+const CODE_OR_NAMED_LINK_RE = /`([^`]+)`|(?<!!)\[((?:[^[\]]|\[[^[\]]{0,200}\]){1,500})\]\(<?((?:[^\s()<>]|\([^\s()<>]{0,500}\)){1,2048})>?(?:\s+"[^"]{0,500}")?\)/;
+/** Or an address alone, which can stand in angle brackets. */
+const CODE_OR_LINK_RE = new RegExp(`${CODE_OR_NAMED_LINK_RE.source}|<(https?:\\/\\/[^\\s<>]+)>|(${ADDRESS_LIKE})`, 'giu');
+
+/** `code`, **bold**, *italic*, [links](https://example.com) and addresses inside one line of Markdown. */
 export function formatMarkdownInline(text: string, theme: TuiThemePalette): string {
   // Stars around code or a link go with it, so those are put in once the rest is styled.
   const done: string[] = [];
-  const marked = text.replace(CODE_OR_LINK_RE, (_m, code: string | undefined, label: string, target: string) => {
-    done.push(code !== undefined ? ansiWrap(theme.code, code) : formatLink(label.replaceAll('`', ''), target, theme));
-    return `\0${done.length - 1}\0`;
+  const marked = text.replace(CODE_OR_LINK_RE, (
+    _m, code: string | undefined, label: string | undefined, target: string | undefined, inBrackets: string | undefined, like: string | undefined,
+  ) => {
+    const address = inBrackets ?? addressIn(like ?? '');
+    done.push(code !== undefined
+      ? ansiWrap(theme.code, code)
+      : label !== undefined && target !== undefined ? formatLink(label.replaceAll('`', ''), target, theme) : formatAddress(address, theme));
+    return `\0${done.length - 1}\0${like?.slice(address.length) ?? ''}`;
   });
   return formatEmphasis(marked, Boolean(theme.accent), done);
 }

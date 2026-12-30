@@ -1,6 +1,7 @@
 import { createEmptyCell, stringToLine, type Cell, type Line } from './cell-grid.ts';
 import type { MarkdownRow } from './markdown-table.ts';
 import type { RowGroup } from './row-group.ts';
+import { linkedText } from './web-addresses.ts';
 import { fitDisplayWidth, getDisplayWidth, stripAnsi, wrapAnsiLineDetailed } from './width.ts';
 
 /** A transcript line still to be wrapped, or a row already painted to the full width. */
@@ -200,7 +201,7 @@ export function computeWrappedTranscriptRows(rawLine: DrawnRow, cols: number): r
   const hang = hangWidth <= innerCols / 2 ? hangWidth : 0;
   // A quote bar or code frame runs down every row; under a bullet or number there is only space.
   const hangMark = hang > 0 && /^[│▎]/.test(hangText) ? hangText : ' '.repeat(hang);
-  const segs = wrapAnsiLineDetailed(rawLine, innerCols, hang);
+  const segs = wrapAnsiLineDetailed(linkedText(rawLine), innerCols, hang);
   const out: WrappedTranscriptRow[] = [];
   segs.forEach((seg, segIdx) => {
     const text = `${' '.repeat(TEXT_INDENT)}${segIdx > 0 ? hangMark : ''}${seg.text}`;

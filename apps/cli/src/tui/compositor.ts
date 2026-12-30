@@ -57,6 +57,7 @@ import type { GroupLink } from './row-group.ts';
 import { isLongText, textGroups } from './text-pieces.ts';
 import { TranscriptRows, type BlockStart, type FoundRow, type Place } from './transcript-rows.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './typed-ahead.ts';
+import { linkedText } from './web-addresses.ts';
 import { fitDisplayWidth, getDisplayWidth, segmentGraphemes, stripAnsi, truncateDisplay, wrapAnsiLine, wrapAnsiLineDetailed } from './width.ts';
 import { computeWrappedTranscriptRows, type DrawnRow, type TranscriptRow, type WrapCacheStats } from './wrap-cache.ts';
 
@@ -1248,7 +1249,10 @@ function messageCard(colsRaw: number, theme: TuiThemePalette, noColor: boolean) 
     (colorOn ? `  ${barFg}┃\x1b[0m${fill}  ${fitDisplayWidth(line, innerWidth)}  \x1b[0m` : `  ┃  ${line}`);
   const cap = (corner: string, edge: string): string => (colorOn ? `  ${barFg}${corner}\x1b[0m${capFillFg}${edge.repeat(fillWidth)}\x1b[0m` : '');
   const draw = (text: string): CardRow[] => stripAllAnsi(text).replace(/\r\n?/g, '\n').split('\n').flatMap((raw): CardRow[] => {
-    const parts = wrapAnsiLineDetailed(raw, innerWidth);
+    const parts = colorOn
+      // Where a row ends within an address, only its line ends: the card goes on in its color.
+      ? wrapAnsiLineDetailed(linkedText(raw), innerWidth).map((part) => ({ ...part, text: part.text.replaceAll('\x1b[0m', '\x1b[24m') }))
+      : wrapAnsiLineDetailed(raw, innerWidth);
     if (parts.length <= 1) return [{ text: place(parts[0]?.text ?? ''), isWrapped: false, width: 0 }];
     return parts.map((part, i) => ({
       text: place(part.text), isWrapped: true, width: getDisplayWidth(part.text), ...(i > 0 ? { join: part.wrapJoin ?? '' } : {}),

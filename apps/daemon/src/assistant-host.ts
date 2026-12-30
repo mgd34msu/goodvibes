@@ -42,7 +42,7 @@ export interface AssistantParts {
   readonly daemon: Pick<
     DaemonContext,
     'sink' | 'engine' | 'tools' | 'policy' | 'exposure' | 'live' | 'dataDir' | 'assistantMachines' | 'clusterBridges' | 'nativeDriver' | 'activeDriverSessions' | 'idleDriverSessions' | 'execution'
-    | 'cutOffWork' | 'isUnattended' | 'worksByItself' | 'whenToolsReady' | 'onAssistantPart' | 'projectStands'
+    | 'cutOffWork' | 'isUnattended' | 'worksByItself' | 'whenToolsReady' | 'onAssistantPart' | 'projectStands' | 'assistantCards'
   >;
   readonly begin: DaemonTurnPipeline['spawnDelegatedSession'];
   readonly tellDevices: DaemonChannelBridge['dispatchScopedPush'];

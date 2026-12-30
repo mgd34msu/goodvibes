@@ -1,4 +1,4 @@
-import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping, listedChats, nameOfProgram } from '@goodvibes/client-runtime';
+import { accountTrouble, approvalsIn, fleetNodeStatus, inferRouteKindFromUrl, isStopping, listedChats, nameOfProgram } from '@goodvibes/client-runtime';
 import { listedAgents, runningAgents, waitsWhilePaused } from '@goodvibes/client-runtime/agents-at-work';
 import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, NOTHING_SHOWN, shownMessage } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
@@ -780,9 +780,8 @@ function drawFrame(s: TuiSessionState): void {
   const files = shownFilesOnTheWay(s);
   const waiting = shownWaiting(s);
   const isBeingStopped = isStopping(st, s.activeSessionId);
-  const pendingApproval = st.approvals.find(
-    (a) => a.sessionId === s.activeSessionId && !s.resolvingApprovalIds.has(a.id),
-  );
+  const pendingApprovals = approvalsIn(st.approvals, s.activeSessionId).filter((a) => !s.resolvingApprovalIds.has(a.id));
+  const [pendingApproval] = pendingApprovals;
   const queued = st.queuedBySession[s.activeSessionId] ?? [];
   const theme = getTuiTheme(s);
   const cols = clampTerminalDimension(s.getSize().cols, 80, MAX_TERMINAL_DIMENSION, 1);
@@ -852,9 +851,7 @@ function drawFrame(s: TuiSessionState): void {
       gitDirty: s.gitDirty,
       // The chat that is open is not one of its own agents.
       activeFleetCount: runningAgents(st.fleet).filter(({ sessionId }) => sessionId !== s.activeSessionId).length,
-      pendingApprovals: st.approvals.filter(
-        (a) => a.sessionId === s.activeSessionId && !s.resolvingApprovalIds.has(a.id),
-      ).length,
+      pendingApprovals: pendingApprovals.length,
       queuedCount: queued.length,
       turnRunning: isTurnRunning(s),
       statusMessage: effectiveStatusMessage,

@@ -17,7 +17,7 @@ import {
   type QueuedMessageRecord,
   type ToolActivitySummary,
 } from '@goodvibes/contracts';
-import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
+import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, askerElsewhere, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
 import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { approvalDetailLines } from './approval-details.ts';
@@ -230,7 +230,9 @@ export function renderApprovalCard(
     }
     detailBlock = `${detailLines.join('\n')}\n`;
   }
+  const asker = askerElsewhere(approval);
   for (const extra of [
+    ...(asker ? [`Asked in: ${sanitizeDisplayText(asker)}`] : []),
     ...(approval.folder ? [`Folder: ${approval.folder}`] : []),
     ...(approval.reason ? [`Reason: ${approval.reason}`] : []),
   ]) {

@@ -23,6 +23,7 @@ import {
   approvalKind,
   approvedText,
   askedElsewhereLine,
+  askerElsewhere,
   ASSISTANT_SUGGESTIONS,
   backgroundWorkLine,
   chooseProgramModel,
@@ -1946,7 +1947,7 @@ export function ChatView(props: {
                 <div className="gv-approval-head">
                   <strong>{app.askedBy ? `${app.askedBy} asks` : 'Approval Required'} ({approvalKind(app)})</strong>
                   <span className="gv-row" style={{ gap: 6 }}>
-                    {isOtherSession && (
+                    {app.elsewhere ? <span className="gv-pill">{askerElsewhere(app)}</span> : isOtherSession && (
                       <button type="button" className="gv-pill" onClick={() => onSelectSession(app.sessionId)}>
                         Chat: {appSession?.title ?? app.sessionId}
                       </button>

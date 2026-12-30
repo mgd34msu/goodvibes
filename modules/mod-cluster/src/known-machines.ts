@@ -80,6 +80,7 @@ export class KnownMachines {
   private looks = 0;
   private isLooking = false;
   private readonly comers = new Set<(nodeId: string) => void>();
+  private readonly watchers = new Set<() => void>();
 
   constructor(private readonly port: KnownMachinesPort) {
     port.calls.handle(PASS_CALL, (raw, _from, signal) => {
@@ -119,6 +120,16 @@ export class KnownMachines {
   onMet(listener: (nodeId: string) => void): () => void {
     this.comers.add(listener);
     return () => { this.comers.delete(listener); };
+  }
+
+  /** Called after a machine may have come on or gone off, also one that is only linked with another. Gives the way to stop. */
+  onWays(listener: () => void): () => void {
+    this.watchers.add(listener);
+    const stopTaking = this.port.rows.onTaken(LINKS_KIND, listener);
+    return () => {
+      stopTaking();
+      this.watchers.delete(listener);
+    };
   }
 
   /** The link to that machine is lost. The others may hear of it later, or not have been there. */
@@ -232,5 +243,7 @@ export class KnownMachines {
   private tellLinks(lost?: string): void {
     if (!this.port.isInGroup()) return;
     this.port.rows.put(LINKS_KIND, this.port.nodeId, this.port.linked().filter((nodeId) => nodeId !== lost).sort());
+    // By then a lost link doesn't count any more.
+    queueMicrotask(() => { for (const watcher of [...this.watchers]) watcher(); });
   }
 }

@@ -1,13 +1,15 @@
 /** All that a question says, for the key `d`: the card itself has room for the beginning only. */
-import { approvalDetailLabel, approvalKind, approvalNetworkText, deletedPaths } from '@goodvibes/client-runtime';
+import { approvalDetailLabel, approvalKind, approvalNetworkText, askerElsewhere, deletedPaths } from '@goodvibes/client-runtime';
 import type { ApprovalRecord } from '@goodvibes/contracts';
 import { formatQuestionLines } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 
 export function approvalDetailLines(approval: ApprovalRecord): string[] {
   const networkText = approvalNetworkText(approval);
+  const asker = askerElsewhere(approval);
   const out = [
     ...(approval.askedBy ? [`Asked by:    ${sanitizeDisplayText(approval.askedBy)}`] : []),
+    ...(asker ? [`Asked in:    ${sanitizeDisplayText(asker)}`] : []),
     `Tool:        ${sanitizeDisplayText(approval.toolName)}`,
     `Kind:        ${sanitizeDisplayText(approvalKind(approval))}`,
     ...(networkText ? [`Network:     ${sanitizeDisplayText(networkText)}`] : []),

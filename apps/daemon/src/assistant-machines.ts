@@ -37,8 +37,10 @@ const PlaceSchema = z.object({
   isCutOff: z.boolean().optional(),
 });
 type Place = z.infer<typeof PlaceSchema>;
-const PassedSchema = z.object({ method: z.string().min(1), params: z.unknown() });
-const DoneSchema = z.object({
+/** A call that another machine does. */
+export const PassedSchema = z.object({ method: z.string().min(1), params: z.unknown() });
+/** What came of it there. */
+export const DoneSchema = z.object({
   /** It has gone on to another machine meanwhile. */
   isNotHere: z.boolean().optional(),
   result: z.unknown().optional(),
@@ -58,10 +60,10 @@ export interface AssistantMachinesPort {
   projects(): Promise<readonly KnownProject[]>;
 }
 
-const asDone = (outcome: RpcOutcome): Done => (
+export const asDone = (outcome: RpcOutcome): Done => (
   outcome.ok ? { result: outcome.result } : { error: { code: outcome.code, message: outcome.message } });
 
-function resultOf({ result, error }: Done): unknown {
+export function resultOf({ result, error }: Done): unknown {
   if (!error) return result;
   if (error.code === STOPPED_CODE) throw new StoppedError(error.message);
   throw new RefusedError(error.code as RefusalCode, error.message);

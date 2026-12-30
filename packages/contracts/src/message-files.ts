@@ -229,6 +229,16 @@ export const isWrittenByUser = ({ role, ownTurn, happened }: Pick<MessageRecord,
 export const isAskedFor = (message: Pick<MessageRecord, 'role' | 'ownTurn' | 'happened'>): boolean =>
   isWrittenByUser(message) || message.happened?.goesOn === true;
 
+/**
+ * The message with which the newest reply can be asked for again; none when nobody has asked for it. What the assistant was
+ * told of during the reply comes after that message.
+ */
+export function newestAsked(messages: readonly MessageRecord[]): MessageRecord | undefined {
+  const newest = messages.findLast(({ role }) => role === 'user');
+  if (!newest || isAskedFor(newest)) return newest;
+  return newest.turnId === undefined ? undefined : messages.findLast((message) => message.turnId === newest.turnId && isAskedFor(message));
+}
+
 /** Who wrote a message, for a list that shows it as one line. */
 export const whoWrote = (message: Pick<MessageRecord, 'role' | 'ownTurn' | 'happened'>): 'You' | 'GoodVibes' | 'Note' =>
   (message.role === 'assistant' ? 'GoodVibes' : isWrittenByUser(message) ? 'You' : 'Note');

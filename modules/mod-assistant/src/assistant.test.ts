@@ -38,10 +38,12 @@ function service() {
     openChat: () => ({ sessionId: 'assistant', projectId: 'assistant' }),
     isThere: () => true,
     hasMessage: (id) => messages.has(id),
-    isBusy: () => now.isBusy,
     isWriting: () => now.isBusy,
     write: (_chat, { id, text }) => put(id, text),
-    tell: (_chat, { id, happened }) => put(id, happened.text),
+    tell: async (_chat, { id, happened }) => {
+      if (!now.isBusy) put(id, happened.text);
+      return !now.isBusy;
+    },
     sayOutside: () => {},
     beginWaiting: () => {},
     look: async (_chat, { id, prompt }) => { looks.push({ id, titles: [...prompt.matchAll(/^## \d+\. (.*)$/gm)].map(([, title = '']) => title), state: 'works' }); },
@@ -80,7 +82,7 @@ test('the end of an agent is told once, also when GoodVibes ends right before or
   }
   expect(said()).toEqual(['"before" is done', '"after" is done']);
 
-  // Two that end during a reply are told of after it, together.
+  // Two that end during a reply that takes nothing in are told of after it, together.
   now.isBusy = true;
   assistant.happened('agent:3', 'It is done.', isDone('third'));
   assistant.happened('agent:4', 'It is done.', isDone('fourth'));

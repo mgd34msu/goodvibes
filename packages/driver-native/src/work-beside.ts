@@ -6,7 +6,7 @@ import type { AttachmentRecord } from '@goodvibes/contracts';
 import type { CallsBeside } from '@goodvibes/tools-core';
 import type { ConversationMessage } from './wire-shared.ts';
 
-/** What the user has written into a reply. */
+/** What the user has written into a reply, or GoodVibes tells of there. */
 export interface MessageIn {
   readonly id: string;
   /** What the model reads. */
@@ -16,6 +16,8 @@ export interface MessageIn {
   readonly attachments?: readonly AttachmentRecord[] | undefined;
   /** It interrupts: the text that is being written ends where it is. */
   readonly endsText?: boolean | undefined;
+  /** The user didn't write it: it tells of something that has happened. Nobody waits for an answer, so the next step reads it. */
+  readonly isNews?: boolean | undefined;
 }
 
 /** A message that waits for the next step of the work, and what the model has said to it already. */
@@ -45,6 +47,9 @@ const quoted = (text: string): string => `"""\n${text.trim()}\n"""`;
 
 const READ_AT_WORK = '[The user wrote this while you were at work. Answer it first, in a sentence or two, and go on with your work in the same answer: '
   + 'your next tool call comes right after your words. What you were asked for before still holds, unless the message says otherwise.]';
+
+const TOLD_AT_WORK = '[This has happened while you were at work. Say first, in a sentence or two, what the user has to know of it, and go on with your work in the same answer: '
+  + 'your next tool call comes right after your words. What you were asked for before still holds.]';
 
 const answeredBefore = (answer: string): string =>
   `[The user wrote this while you were at the step before, and you have answered it already. The user has read this answer, so don't say it again:\n${quoted(answer)}\n`
@@ -83,15 +88,16 @@ export class WorkBeside implements CallsBeside {
     return this.messages.length > 0;
   }
 
-  /** What the model has not said a word to yet. */
+  /** What of the user the model has not said a word to yet. */
   unanswered(): MessageIn[] {
-    return this.messages.filter(({ answered }) => answered === undefined);
+    return this.messages.filter(({ answered, isNews }) => answered === undefined && !isNews);
   }
 
-  /** The messages that wait, with what the model has said to them, for one more answer beside a step. `note` goes with the last. */
+  /** What the user has written and still waits, with what the model has said to it, for one more answer beside a step. `note` goes with the last. */
   conversation(note: string): ConversationMessage[] {
-    const newest = this.messages.at(-1);
-    return this.messages.flatMap(({ id, content, attachments, answered }): ConversationMessage[] => [
+    const written = this.messages.filter(({ isNews }) => !isNews);
+    const newest = written.at(-1);
+    return written.flatMap(({ id, content, attachments, answered }): ConversationMessage[] => [
       {
         id,
         role: 'user',
@@ -123,7 +129,7 @@ export class WorkBeside implements CallsBeside {
     while (!this.signal.aborted && this.messages.length === 0 && this.results.length === 0 && this.calls.size > 0) await this.bell.promise;
   }
 
-  /** Waits until the user has written something and a call that ends soon has ended. */
+  /** Waits until a message has come in and a call that ends soon has ended. */
   private async untilAsked(): Promise<void> {
     while (this.messages.length === 0) {
       if (this.signal.aborted) return new Promise<never>(() => {});
@@ -132,7 +138,7 @@ export class WorkBeside implements CallsBeside {
     await new Promise((resolve) => setTimeout(resolve, SOON_MS));
   }
 
-  /** Settles with `work`, or as soon as the user has written something: then it goes on beside the conversation. Gives whether it is done. */
+  /** Settles with `work`, or as soon as a message has come in: then it goes on beside the conversation. Gives whether it is done. */
   async doneOrAsked(work: Promise<void>): Promise<boolean> {
     return Promise.race([work.then(() => true), this.untilAsked().then(() => false)]);
   }
@@ -162,7 +168,7 @@ export class WorkBeside implements CallsBeside {
       toolCallId: callId,
       toolName,
       goesOn: true,
-      content: `[${isAsking ? 'This call waits for its approval' : 'This call is not over yet'}, and the user has written something. So it goes on beside the conversation, and its result comes by itself as soon as it is there. `
+      content: `[${isAsking ? 'This call waits for its approval' : 'This call is not over yet'}, and a message has come in. So it goes on beside the conversation, and its result comes by itself as soon as it is there. `
         + `Don't wait for it, and don't make the call again. bg_exec gives with the action "output" and the id ${callId} how far it is, and ends it with the action "stop".]`,
     };
   }
@@ -198,19 +204,19 @@ export class WorkBeside implements CallsBeside {
     this.results = [];
     this.messages = [];
     const goingOn = isOver ? '' : this.goingOn();
-    const noteOn = (answered: string | undefined, isNewest: boolean): string[] => {
+    const noteOn = ({ answered, isNews }: WaitingMessage, isNewest: boolean): string[] => {
       if (answered !== undefined) return [answeredBefore(answered)];
-      return isOver ? [] : [`${READ_AT_WORK}${isNewest ? goingOn : ''}`];
+      return isOver ? [] : [`${isNews ? TOLD_AT_WORK : READ_AT_WORK}${isNewest ? goingOn : ''}`];
     };
     return {
       results,
-      messages: messages.map(({ id, content, written, attachments, answered }, i): ConversationMessage => ({
-        id,
+      messages: messages.map((message, i): ConversationMessage => ({
+        id: message.id,
         role: 'user',
-        written,
-        content: [content, ...noteOn(answered, i === messages.length - 1)].join('\n\n'),
-        ...(attachments?.length ? { attachments } : {}),
-        takenIn: answered === undefined ? 'to-answer' : 'answered',
+        written: message.written,
+        content: [message.content, ...noteOn(message, i === messages.length - 1)].join('\n\n'),
+        ...(message.attachments?.length ? { attachments: message.attachments } : {}),
+        takenIn: message.answered === undefined ? 'to-answer' : 'answered',
       })),
     };
   }

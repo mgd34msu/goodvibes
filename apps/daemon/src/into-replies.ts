@@ -4,6 +4,7 @@ import {
   joinSpoken,
   noSuchChat,
   type AttachmentRecord,
+  type Happened,
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { SteerNotPossibleError, type DriverSession } from '@goodvibes/driver-core';
@@ -19,6 +20,8 @@ export interface MessageIntoReply {
   readonly messageId: string;
   /** It is the rest of this message, and both become one. */
   readonly goesOnWith?: string | undefined;
+  /** The user didn't write it: it tells GoodVibes' own agent what has happened. Every other program is told after its reply. */
+  readonly happened?: Happened | undefined;
   /** Throws once the reply was stopped. */
   readonly assertNotStopped: () => void;
 }
@@ -77,13 +80,14 @@ export class IntoReplies {
   }
 
   /** Gives a message to the reply that runs in its chat. */
-  async put({ sessionId, content, attachments = [], messageId, goesOnWith, assertNotStopped }: MessageIntoReply): Promise<IntoReply> {
+  async put({ sessionId, content, attachments = [], messageId, goesOnWith, happened, assertNotStopped }: MessageIntoReply): Promise<IntoReply> {
     const { sink } = this;
     const { activeDriverSessions, answersInCalls, dataDir, getActiveTurnSignal, live, nativeDriver, resolveSessionCwd, runPreTurnHooksForSteer } = this.daemon();
     const isRest = goesOnWith !== undefined;
     const before = this.takesIn(sessionId, isRest);
     if (!before) return 'not-possible';
     const isNative = before.driverId === 'native';
+    if (happened && !isNative) return 'not-possible';
     const hook = await runPreTurnHooksForSteer({ sessionId, cwd: resolveSessionCwd(sessionId), prompt: content });
     assertNotStopped();
     if (!hook.allowed) throw new Error(hook.reason ?? 'Steer blocked by pre-turn hook');
@@ -110,14 +114,16 @@ export class IntoReplies {
 
     const isSpoken = answersInCalls.isSpoken(messageId);
     const ofCall = answersInCalls.noteFor({ session, turnId, userMessageId: messageId }, false);
-    const prompt = ofCall ? `${ofCall}\n\n[User Request]\n${ready.text}` : ready.text;
+    const prompt = ofCall ? `${ofCall}\n\n${happened ? '' : '[User Request]\n'}${ready.text}` : ready.text;
     let storedAs: string | undefined;
     const store = (): string => {
-      storedAs ??= this.store({ sessionId, messageId, goesOnWith, content: written, attachments });
+      storedAs ??= this.store({ sessionId, messageId, goesOnWith, happened, content: written, attachments });
       return storedAs;
     };
     const giveTo = async (agent: DriverSession): Promise<void> => {
-      await agent.steer?.(prompt, ready.files, true, undefined, { messageId, written, endsText: isSpoken, onAccepted: () => { store(); } });
+      await agent.steer?.(prompt, ready.files, true, undefined, {
+        messageId, written: happened ? '' : written, endsText: isSpoken, isNews: happened !== undefined, onAccepted: () => { store(); },
+      });
     };
     try {
       if (isNative) {
@@ -151,7 +157,7 @@ export class IntoReplies {
     return { messageId: store() };
   }
 
-  private store({ sessionId, messageId, goesOnWith, content, attachments = [] }: Omit<MessageIntoReply, 'assertNotStopped'>): string {
+  private store({ sessionId, messageId, goesOnWith, happened, content, attachments = [] }: Omit<MessageIntoReply, 'assertNotStopped'>): string {
     const { sink } = this;
     const session = sink.isClosed() ? undefined : sink.getSession(sessionId);
     if (this.daemon().live.daemonStopped || !session) throw noSuchChat();
@@ -169,6 +175,7 @@ export class IntoReplies {
       role: 'user',
       content,
       ...(attachments.length > 0 ? { attachments: [...attachments] } : {}),
+      ...(happened ? { happened } : {}),
       driverId: session.driverId,
       deliveryState: 'sent',
       createdAt: now,

@@ -37,8 +37,8 @@ import {
   endWord,
   MAX_SESSION_NOTE_CHARS,
   firstChars,
-  isAskedFor,
   isWrittenByUser,
+  newestAsked,
   partsOf,
   partTexts,
   permissionModeToAutonomyLevel,
@@ -2524,12 +2524,11 @@ function drawBlock(s: TuiSessionState, block: TranscriptBlock): readonly Transcr
 function drawReplyEnd(s: TuiSessionState, { endOf, end: { usage, word, error } }: Extract<TranscriptBlock, { kind: 'end' }>): readonly TranscriptRow[] {
   const theme = getTuiTheme(s);
   const failedRows = (reason: string): readonly TranscriptRow[] => {
-    const asked = activeMessages(s).findLast((m) => m.role === 'user');
     return failedReplyRows({
       id: endOf,
       reason,
       isOfProgram: programOf(getActiveSession(s)) !== undefined,
-      canRetry: asked !== undefined && isAskedFor(asked),
+      canRetry: newestAsked(activeMessages(s)) !== undefined,
       isLimited: s.client.getState().rights !== undefined,
       key: keyOfAction(s.keybindings, 'work-tree.focus', `${ALT_KEY}+Up`),
     }, theme, s.deps.noColor, s.getSize().cols);

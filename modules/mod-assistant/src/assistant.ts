@@ -85,14 +85,15 @@ export interface AssistantHost {
   rename(chat: AssistantChat, name: string): void;
   isThere(sessionId: string): boolean;
   hasMessage(messageId: string): boolean;
-  /** Whether a message to it would wait in its chat, for the reply that is going on there. */
-  isBusy(chat: AssistantChat): boolean;
   /** Whether a reply is being written there. One that only waits for the user, or for others that work for it, isn't. */
   isWriting(chat: AssistantChat): boolean;
   /** Puts a message of the assistant into its chat, where a reply that is going on goes on below it. */
   write(chat: AssistantChat, message: UnaskedMessage): void;
-  /** Tells the assistant what has happened. It answers in its chat. */
-  tell(chat: AssistantChat, message: { readonly id: string; readonly content: string; readonly happened: Happened }): void;
+  /**
+   * Tells the assistant what has happened. It answers in its chat, and also takes it into a reply that is going on there, as
+   * while that waits for the user. Gives whether it has it: a reply that is just ending takes nothing in any more.
+   */
+  tell(chat: AssistantChat, message: { readonly id: string; readonly content: string; readonly happened: Happened }): Promise<boolean>;
   /** Tells the user outside the apps of a message that stands in the chat now. */
   sayOutside(chat: AssistantChat, message: UnaskedMessage, settings: AssistantSettings): void;
   /** Begins the work that waited for a machine which is on now. */
@@ -748,7 +749,8 @@ export class Assistant {
     const { chat } = this;
     if (!chat || !this.host.machines.isHere()) return;
     this.sayAll(chat);
-    this.tellAll(chat);
+    await this.tellAll(chat);
+    if (this.stop.signal.aborted) return;
     this.host.beginWaiting();
     const isLooking = this.settleLooks(chat);
     this.forgetLooks();
@@ -800,8 +802,8 @@ export class Assistant {
     };
   }
 
-  /** What has happened while a reply was being written is told together, so that it answers once. */
-  private tellAll(chat: AssistantChat): void {
+  /** What it could not be told of yet is told together, so that it answers once. */
+  private async tellAll(chat: AssistantChat): Promise<void> {
     const settle = ({ ids }: Told): void => this.store.together(() => {
       for (const id of ids) this.store.drop(TELL, id);
       this.store.drop(LAST, 'told');
@@ -811,11 +813,11 @@ export class Assistant {
     if (before && this.host.hasMessage(before.messageId)) settle(before);
     const all = this.store.list<ToTell>(TELL);
     const [first] = all;
-    if (!first || this.host.isBusy(chat)) return;
+    if (!first) return;
     const told: Told = { messageId: randomUUID(), ids: all.map(({ id }) => id) };
     this.store.put(LAST, 'told', told);
     const happened = all.map(({ value }) => value.happened);
-    this.host.tell(chat, {
+    const isTold = await this.host.tell(chat, {
       id: told.messageId,
       content: happenedText(all.map(({ value }) => value.what).join('\n\n')),
       happened: all.length === 1 ? first.value.happened : {
@@ -824,7 +826,7 @@ export class Assistant {
         ...(happened.some(({ needsUser }) => needsUser) ? { needsUser: true } : {}),
       },
     });
-    settle(told);
+    if (isTold && !this.stop.signal.aborted) settle(told);
   }
 
   /** What is urgent is said at once. The rest doesn't come into the middle of what the user is reading. */

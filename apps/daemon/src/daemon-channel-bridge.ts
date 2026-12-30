@@ -14,6 +14,7 @@ import { orAborted } from '@goodvibes/driver-core';
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubCheckRun } from '@goodvibes/forge-github';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
+import type { NewThing } from '@goodvibes/mod-assistant';
 import type { ArrivedFile } from '@goodvibes/mod-channels';
 import type { CiFailure, CiWatchTarget } from '@goodvibes/mod-ci-watch';
 import type { TurnInjectionHistory } from '@goodvibes/mod-knowledge';
@@ -31,6 +32,7 @@ import {
 } from '@goodvibes/policy';
 import { redactExportText, redactValue } from '@goodvibes/redaction';
 import { Pace } from '@goodvibes/sandbox';
+import { checkThing, notRunThing } from './assistant-sources.ts';
 import {
   buildDefaultExportRedactionContext,
   deleteSessionCeiling,
@@ -186,6 +188,8 @@ export function createDaemonChannelBridge(deps: {
     extraOverrides?: NarrowSessionCeilingOverrides,
   ) => void;
   readonly clearCoreToolSession: (sessionId: string) => void;
+  /** Something is new, and nobody's chat has told of it. */
+  readonly tellAssistant: (things: readonly NewThing[]) => void;
 }): DaemonChannelBridge {
   const {
     dataDir,
@@ -229,6 +233,7 @@ export function createDaemonChannelBridge(deps: {
     triggerReplyEnded,
     narrowSessionCeiling,
     clearCoreToolSession,
+    tellAssistant,
   } = deps;
 
   let sourceScreeningSeq = 0;
@@ -383,15 +388,17 @@ export function createDaemonChannelBridge(deps: {
     }
     const checkDetails = checks.length > 0 ? (live.optInRuntimes.ciWatch?.formatFailingCheckSummary(checks) ?? '') : '';
     const rawSummary = checkDetails || [target.failingChecks.join(', ') || 'CI check failed', target.lastJobLogExcerpt].filter(Boolean).join('\n\n');
-    const push = (body: string): void => {
-      dispatchScopedPush({
+    const push = (body: string): boolean => {
+      const devices = dispatchScopedPush({
         title: `CI failed: ${repo}@${target.ref}`,
         body,
         about: `ci:${target.id}`,
         requiredAnyScopes: ['admin', 'session:read'],
       });
       capturedCiWatch?.noteTold(target);
+      return devices > 0;
     };
+    let isAssistantTold = false;
     /** Ends the repair that has begun, so that the next failure can have one. */
     let endRepair: (() => void) | undefined;
     const handle = async (): Promise<void> => {
@@ -424,8 +431,11 @@ export function createDaemonChannelBridge(deps: {
           return;
         }
       }
+      let isShown = isTold;
       if (isTold) ciWatch?.noteTold(target);
-      else push(target.isFromBackup ? `It may be repaired where your backup comes from, so no repair begins here. ${summary}` : summary);
+      else isShown = push(target.isFromBackup ? `It may be repaired where your backup comes from, so no repair begins here. ${summary}` : summary);
+      isAssistantTold = true;
+      tellAssistant([checkThing(target, { runs: failure?.runs ?? [], summary, isShown })]);
       if (!mayRepair || !project || !ciWatch || !failure || live.ciWatchService !== ciWatch) return;
       // Fail closed: never launch an un-fenced/unbudgeted autonomous CI repair turn without an allowed continuation.
       const contRes = ciWatch.beginContinuation({
@@ -467,6 +477,7 @@ export function createDaemonChannelBridge(deps: {
       }
       if (run) {
         markTriggerOrigin(run.sessionId);
+        live.assistantWork?.followNow(run.sessionId);
         // It was called off while the machine was asked.
         if (!ciWatch.completeContinuation(continuation.id, 'running', run.sessionId)) run.stop();
         return;
@@ -505,7 +516,9 @@ export function createDaemonChannelBridge(deps: {
       if (live.daemonStopped || sink.isClosed()) return;
       const reason = err instanceof Error ? err.message : String(err);
       console.error(`[goodvibes-daemon] The failed CI run of ${repo}@${target.ref} could not be handled: ${reason}`);
-      push(`No agent repairs it: ${reason}`);
+      const summary = `No agent repairs it: ${reason}`;
+      const isShown = push(summary);
+      if (!isAssistantTold) tellAssistant([checkThing(target, { runs: [], summary, isShown })]);
       endRepair?.();
     }).then(() => {
       if (live.daemonStopped && !sink.isClosed()) capturedCiWatch?.putRepairOff(target.id);
@@ -798,6 +811,8 @@ export function createDaemonChannelBridge(deps: {
       || engine.getSessionOverrides(env.sessionId)?.turnInputParty?.party === 'other',
     );
     if (isUntrustedTriggerSource) return;
+    // A trigger for each finished reply would begin something new to look at with each look, without an end.
+    if ((ev.type === 'turn.completed' || ev.type === 'turn.failed') && live.assistant?.isLook(env.sessionId)) return;
     if (ev.type === 'turn.completed' || ev.type === 'turn.failed' || ev.type === 'approval.requested' || ev.type === 'checkpoint.created') {
       const payloadText = JSON.stringify(ev);
       const sourceSession = sink.getSession(env.sessionId);
@@ -822,6 +837,7 @@ export function createDaemonChannelBridge(deps: {
     sched: ScheduleRecord,
     project: ProjectRecord,
     runCtx: ScheduleRunContext | undefined,
+    hasBegun: () => void,
   ): Promise<boolean> => {
     const isOver = AbortSignal.any([daemonShutdownAbort.signal, ...(runCtx ? [runCtx.signal] : [])]);
     const run = await getClusterBridges()?.startOnLeader({ project, title: `Schedule: ${sched.name}`, prompt: sched.prompt, signal: isOver }).catch((err: unknown) => {
@@ -829,8 +845,9 @@ export function createDaemonChannelBridge(deps: {
       throw err;
     });
     if (!run) return false;
-    runCtx?.hasBegun();
+    hasBegun();
     markTriggerOrigin(run.sessionId);
+    live.assistantWork?.followNow(run.sessionId);
     runCtx?.addNote(`On ${run.label}`);
     const onAbort = (): void => {
       // When GoodVibes ends here, the work goes on there and is followed again after the next start.
@@ -847,9 +864,20 @@ export function createDaemonChannelBridge(deps: {
   };
 
   const handleScheduleDue: DaemonChannelBridge['handleScheduleDue'] = async (sched, runCtx) => {
+    let isThere = false;
+    try {
+      await runSchedule(sched, runCtx, () => { isThere = true; runCtx?.hasBegun(); });
+    } catch (err) {
+      if (!isThere) tellAssistant([notRunThing(runCtx?.runId ?? randomUUID(), `Schedule: ${sched.name}`, err instanceof Error ? err.message : String(err))]);
+      throw err;
+    }
+  };
+
+  /** `hasBegun` is called when its chat is there. */
+  const runSchedule = async (sched: ScheduleRecord, runCtx: ScheduleRunContext | undefined, hasBegun: () => void): Promise<void> => {
     if (live.daemonStopped || sink.isClosed() || runCtx?.signal.aborted || daemonShutdownAbort.signal.aborted) return;
     const project = resolveTargetProject(sched.projectId, `dispatch schedule "${sched.name}"`);
-    if (!isSurfaceLeader('schedules') && await runScheduleOnLeader(sched, project, runCtx)) return;
+    if (!isSurfaceLeader('schedules') && await runScheduleOnLeader(sched, project, runCtx, hasBegun)) return;
     if (live.daemonStopped || sink.isClosed() || runCtx?.signal.aborted || daemonShutdownAbort.signal.aborted) return;
     const hookAbortSentinel = Symbol('schedule-hook-abort');
     let tellWarnings: Awaited<ReturnType<typeof runPreSessionHooks>>;
@@ -898,7 +926,7 @@ export function createDaemonChannelBridge(deps: {
     }
     if (live.daemonStopped || sink.isClosed() || runCtx?.signal.aborted || daemonShutdownAbort.signal.aborted) return;
     const session = engine.createSession({ projectId: project.id, title: `Schedule: ${sched.name}` });
-    runCtx?.hasBegun();
+    hasBegun();
     tellWarnings(session.id);
     markTriggerOrigin(session.id);
     const schedReason = `Schedule: ${sched.name}`;
@@ -956,6 +984,7 @@ export function createDaemonChannelBridge(deps: {
           isPaused: (id) => engine.isCutOffByPause(id),
           onHang: () => {
             if (!live.daemonStopped && !sink.isClosed()) {
+              live.assistantWork?.noteHung(session.id);
               try { engine.cancelTurn(session.id); } catch { /* ignore */ }
             }
             fail(new Error(`Scheduled turn "${sched.name}" ${TURN_HUNG}`));

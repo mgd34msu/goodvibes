@@ -3,6 +3,7 @@ import { wavHeader } from '@goodvibes/contracts/wav';
 import { proxyTo, SILENCE_MS } from '@goodvibes/sandbox';
 import { roomForSound, type SpokenSound } from './answers.ts';
 import { isSameNetwork, KEPT_FOR_MS } from './kept-connections.ts';
+import { PiecesOfSound, type TakesPiece } from './pieces.ts';
 
 /*
  * Reading aloud with OpenAI itself. The models behind `/audio/speech` are switched off on January 6, 2027, and the one
@@ -24,7 +25,7 @@ const INSTRUCTIONS = 'You read texts aloud. Say the text of the user word for wo
 
 export type SpeechSocketFactory = (url: string, headers: Record<string, string>) => WebSocket;
 
-const openSocket: SpeechSocketFactory = (url, headers) => {
+export const openSocket: SpeechSocketFactory = (url, headers) => {
   const proxy = proxyTo(new URL(url).hostname);
   // The types know the socket of a browser, which takes no headers.
   return Reflect.construct(WebSocket, [url, { headers, ...(proxy ? { proxy } : {}) }]);
@@ -37,15 +38,24 @@ function voiceName(chosen: string | undefined): string {
 
 const LEAST_LETTERS = 20;
 
+const lettersOf = (raw: string): string => raw.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}]+/gu, '');
+
 /** Whether the model said the text, and not an answer to it. A few words don't tell. */
 export function isReadingOf(text: string, said: string): boolean {
-  const lettersOf = (raw: string): string => raw.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}]+/gu, '');
   const partsOf = (letters: string): Set<string> => new Set(Array.from({ length: Math.max(0, letters.length - 2) }, (_, i) => letters.slice(i, i + 3)));
   const letters = lettersOf(text);
   if (letters.length < LEAST_LETTERS) return true;
   const [wanted, given] = [partsOf(letters), partsOf(lettersOf(said))];
   const inBoth = [...wanted].filter((part) => given.has(part)).length;
   return (2 * inBoth) / (wanted.size + given.size) >= 0.5;
+}
+
+/** The same for the first words of it. Undefined as long as there are too few to tell. */
+function beginsReading(text: string, saidSoFar: string): boolean | undefined {
+  const [wanted, given] = [lettersOf(text), lettersOf(saidSoFar)];
+  // A short text can't be told from an answer by itself
+  if (wanted.length < LEAST_LETTERS) return true;
+  return given.length < LEAST_LETTERS ? undefined : isReadingOf(wanted.slice(0, given.length), given);
 }
 
 interface SpeechFault {
@@ -152,14 +162,17 @@ interface OpenAiSpeech {
   readonly socketFactory?: SpeechSocketFactory | undefined;
   readonly sockets?: SpeechSockets | undefined;
   readonly whyRefused: () => Promise<Error>;
+  /** Takes the sound while it is still being spoken. Then there is no answer. */
+  readonly onPiece?: TakesPiece | undefined;
 }
 
 /**
  * `baseUrl` is the one of the API: "https://api.openai.com/v1". A socket that is refused doesn't say why; `whyRefused`
  * finds it out.
  */
-export function synthesizeOpenAiSpeech(params: OpenAiSpeech): Promise<SpokenSound> {
+export function synthesizeOpenAiSpeech(params: OpenAiSpeech): Promise<SpokenSound | undefined> {
   const { baseUrl, signal, text, sockets } = params;
+  const pieces = params.onPiece && new PiecesOfSound(SAMPLE_RATE, params.onPiece);
   const voice = voiceName(params.voiceName);
   // OpenAI keeps the voice of a connection once it has spoken
   const use = [baseUrl.href, params.apiKey, voice].join(' ');
@@ -169,9 +182,16 @@ export function synthesizeOpenAiSpeech(params: OpenAiSpeech): Promise<SpokenSoun
       `wss://${baseUrl.host}${baseUrl.pathname.replace(/\/$/, '')}/realtime?model=${OPENAI_SPEECH_MODEL}`,
       { authorization: `Bearer ${params.apiKey}` },
     );
-    const sound: Buffer[] = [];
+    let sound: Buffer[] = [];
     let soundBytes = 0;
     let said: string | undefined;
+    /** The words so far. They come before their sound. */
+    let saidSoFar = '';
+    const handOn = (): void => {
+      if (!pieces || beginsReading(text, saidSoFar) !== true) return;
+      for (const piece of sound) pieces.push(piece);
+      sound = [];
+    };
     let isOpen = false;
     let hasAnswered = false;
     let silence: ReturnType<typeof setTimeout> | undefined;
@@ -226,7 +246,13 @@ export function synthesizeOpenAiSpeech(params: OpenAiSpeech): Promise<SpokenSoun
         const piece = Buffer.from(event.delta, 'base64');
         soundBytes += piece.length;
         if (soundBytes > roomForSound(text)) fail(new Error('OpenAI said much more than the text'));
-        else sound.push(piece);
+        else {
+          sound.push(piece);
+          handOn();
+        }
+      } else if (event.type === 'response.output_audio_transcript.delta' && typeof event.delta === 'string') {
+        saidSoFar += event.delta;
+        handOn();
       } else if (event.type === 'response.output_audio_transcript.done') {
         said = `${said ?? ''} ${String(event.transcript ?? '')}`;
       } else if (event.type === 'error') {
@@ -236,7 +262,11 @@ export function synthesizeOpenAiSpeech(params: OpenAiSpeech): Promise<SpokenSoun
         if (status !== 'completed') fail(details?.error ? faultError(details.error) : stoppedError(details?.reason));
         else if (soundBytes === 0) fail(new Error('OpenAI answered, but not with sound'));
         else if (said !== undefined && !isReadingOf(text, said)) fail(new Error('OpenAI answered the text instead of reading it aloud'));
-        else end(() => resolve({ mimeType: 'audio/wav', audioBase64: Buffer.concat([wavHeader(soundBytes, SAMPLE_RATE), ...sound]).toString('base64') }), true);
+        else if (pieces) {
+          for (const piece of sound) pieces.push(piece);
+          pieces.end();
+          end(() => resolve(undefined), true);
+        } else end(() => resolve({ mimeType: 'audio/wav', audioBase64: Buffer.concat([wavHeader(soundBytes, SAMPLE_RATE), ...sound]).toString('base64') }), true);
       }
     };
     socket.onerror = () => onLost();

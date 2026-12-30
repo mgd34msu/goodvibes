@@ -28,10 +28,10 @@ const placeLabel = (name: string, line: string, unread: number): string =>
 type Where = 'sidebar' | 'rail' | 'top';
 
 function Place({ here, store, where, isActive }: { readonly here: AssistantHere; readonly store: ClientStore; readonly where: Where; readonly isActive: boolean }) {
-  const { state, picture, reading } = here;
+  const { state, picture, reading, begins } = here;
   const isAnswering = isAtWork(useItsChat(store, state));
   const line = placeLine(state, isAnswering);
-  const text = state ? line.text : reading?.isOff ? 'Switched off' : reading?.problem ? 'It could not be loaded' : '';
+  const text = state ? line.text : begins ? 'Set it up' : reading?.isOff ? 'Switched off' : reading?.problem ? 'It could not be loaded' : '';
   const name = nameOf(here);
   const unread = state?.unread ?? 0;
   const face = (size: number) => <AssistantFace look={state?.settings.look} picture={picture} size={size} mood={moodOf(state, isAnswering)} />;

@@ -77,6 +77,7 @@ import type {
   McpToolPinStore,
   ToolRegistry,
 } from '@goodvibes/tools-core';
+import type { AssistantWork } from './assistant-work.ts';
 import type { DaemonAuthManager, WorkspaceContainmentTools } from './auth-principals.ts';
 import type { DaemonAutoUpdater, DaemonAutoUpdaterOptions } from './auto-updater.ts';
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
@@ -470,6 +471,8 @@ export interface DaemonLiveServices {
   dateReminders: OutsideReminders | null;
   /** Set up or not; null while its module is off. */
   assistant: Assistant | null;
+  /** Follows for it what works without the user. */
+  assistantWork: AssistantWork | null;
   /** On registered SSH hosts. */
   areSshCommandsRunning: boolean;
   readonly optInRuntimes: DaemonOptInRuntimes;

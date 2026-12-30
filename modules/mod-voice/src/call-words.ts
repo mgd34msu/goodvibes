@@ -42,7 +42,47 @@ const PHRASES: Readonly<Record<string, readonly [string, string, string]>> = {
 /** In another language than these it is only shown on the screen. */
 export const phraseIn = (tag: string, phrase: CallPhrase): string | undefined => PHRASES[languageOfTag(tag)]?.[ORDER.indexOf(phrase)];
 
-export const CALL_NOTE = '[On a Call]\n'
+/**
+ * Words that no thought ends with. Speech recognition may put a full stop behind them all the same. Those that can stand
+ * at the end ("Turn it on.") are not among them.
+ */
+const GOING_ON: Readonly<Record<string, string>> = {
+  en: 'and but or because the a an of if my your um uh er',
+  cs: 'a ale nebo protože že v na s z do pro o když ehm',
+  da: 'og men eller fordi at en et hvis øh',
+  de: 'und aber oder weil dass der den dem ein eine einen einem von für im am wenn mein dein äh ähm hm',
+  es: 'y e pero o u porque que el los las un una de del al en con por mi tu eh',
+  fi: 'ja mutta tai koska että jos öö',
+  fr: 'et mais ou parce que le la les un une de du des au dans sur pour avec si mon ma mes euh',
+  hu: 'és de vagy mert hogy a az egy ha öö',
+  id: 'dan tapi atau karena yang di ke dari untuk dengan kalau eh',
+  it: 'e ma o che il lo la i gli le un uno una di del della al in con per se ehm',
+  nb: 'og men eller fordi at en et hvis eh',
+  nl: 'en maar of omdat de het een van voor als mijn eh uhm',
+  pl: 'i a ale lub albo bo że w na z do dla o jeśli yyy eee',
+  pt: 'e mas ou porque que o a os as um uma de do da em no na com para por se é',
+  ro: 'și dar sau pentru că un o de la în pe cu dacă ăă',
+  ru: 'и а но или в на с к для о если э эм',
+  sk: 'a ale alebo pretože že v na s z do pre o keď ehm',
+  sv: 'och men eller att en ett eh',
+  tr: 've ama veya çünkü ki bir eğer ııı',
+  uk: 'і та а але або бо в у на з до для о якщо е',
+};
+const wordsAfter = new Map(Object.entries(GOING_ON).map(([language, words]) => [language, new Set(words.split(' '))]));
+
+/** How a text sounds that was just said: a question, a whole sentence, one in the middle, or without a sign of it. */
+export function endingOf(text: string, language: string): 'question' | 'sentence' | 'open' | 'untold' {
+  const said = text.trim().replace(/["'”’»」』)\]]+$/u, '');
+  const spoken = languageOfTag(language);
+  // Greek asks with a semicolon
+  if (/[?؟？\u037e]$/.test(said) || (spoken === 'el' && said.endsWith(';'))) return 'question';
+  if (/(?:\.\.|…|[,;:，、；：])$/.test(said)) return 'open';
+  const last = /([\p{L}\p{M}'’]+)[\s.!।。]*$/u.exec(said)?.[1]?.toLowerCase();
+  if (last !== undefined && wordsAfter.get(spoken)?.has(last)) return 'open';
+  return /[.!۔।॥။።。．！｡]$/.test(said) ? 'sentence' : 'untold';
+}
+
+export const CALL_NOTE ='[On a Call]\n'
   + 'The user is talking with you. What they say is written down for you, so a name or a rare word can be wrong, and your answer is read aloud to them while you write it. '
   + 'Answer the way one speaks: in the language they speak, briefly, in plain whole sentences, with what matters most first. Write no tables, lists, headings, links or code, '
   + 'unless they ask for something that has to be read. A block of code is not read aloud, so say in a sentence that it is in the chat. '

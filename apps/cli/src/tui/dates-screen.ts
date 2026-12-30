@@ -89,7 +89,7 @@ class DatesScreen extends PagesScreen<Page> {
   private planOf: string | undefined;
   private newPlan: PlanDraft = NEW_PLAN;
 
-  constructor(tui: TuiSessionState, private readonly actions: Actions) {
+  constructor(tui: TuiSessionState, private readonly actions: Actions, private readonly wanted?: string | undefined) {
     super(tui, actions.renderNow, { at: 'dates' });
   }
 
@@ -120,7 +120,9 @@ class DatesScreen extends PagesScreen<Page> {
         this.problem = undefined;
         if (date && gifts && this.openDate()?.id === date.id) this.gifts = { of: date.id, gifts };
       });
-      if (mayMove) this.beginAt(this.datesView().rows.findIndex(({ id }) => id === `due ${due[0]?.id}`));
+      const wanted = mayMove ? all.occasions.find(({ id }) => id === this.wanted) : undefined;
+      if (wanted) this.openDatePage(wanted);
+      else if (mayMove) this.beginAt(this.datesView().rows.findIndex(({ id }) => id === `due ${due[0]?.id}`));
       // The person has just opened it. Should it not get there, a device is told once more.
       if (isFirstLook && due.length > 0) noteRemindersShown(this.client, due).catch(() => {});
     } catch (err) {
@@ -525,6 +527,7 @@ class DatesScreen extends PagesScreen<Page> {
   }
 }
 
-export function openDatesScreen(tui: TuiSessionState, actions: Actions): void {
-  new DatesScreen(tui, actions).begin();
+/** Shows all of them, or the page of the one with this id. */
+export function openDatesScreen(tui: TuiSessionState, actions: Actions, dateId?: string): void {
+  new DatesScreen(tui, actions, dateId).begin();
 }

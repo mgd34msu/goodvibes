@@ -274,17 +274,17 @@ export function channelAccountLines(channel: MessagingChannel): string[] {
   ];
 }
 
-/** The project the messages of a channel go to. */
-export function channelProjectText({ projectId }: MessagingChannel, projects: readonly Pick<ProjectRecord, 'id' | 'name'>[]): string {
-  if (!projectId) return 'Auto';
+/** The project the messages of a channel go to, or the assistant once it is set up. */
+export function channelProjectText({ projectId }: MessagingChannel, projects: readonly Pick<ProjectRecord, 'id' | 'name'>[], assistant: string | undefined): string {
+  if (!projectId) return assistant ?? 'Auto';
   return projects.find(({ id }) => id === projectId)?.name ?? 'project is gone';
 }
 
 /** One channel in the list. A narrow window shows only the row, so the code to send and the project are in it too. */
-function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord[]): ResourceInspectorItem {
+function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord[], assistant: string | undefined): ResourceInspectorItem {
   const { id, kind, label, enabled, projectId, accountRequired } = channel;
   const code = waitingCode(channel);
-  const project = channelProjectText(channel, projects);
+  const project = channelProjectText(channel, projects, assistant);
   const accountLines = channelAccountLines(channel);
   const missing = missingSecretsText(channel);
   const problems = [missing && `${missing}.`, channel.listenProblem, channel.missedProblem].filter((text) => text !== undefined);
@@ -301,12 +301,13 @@ function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord
       ...problems,
       ...accountLines,
       ...(problems.length > 0 || accountLines.length > 0 ? [''] : []),
-      projectId ? (project === 'project is gone' ? 'Its project is no longer in GoodVibes.' : `Project: ${project}`) : 'Project: Auto, the one you used last',
+      projectId ? (project === 'project is gone' ? 'Its project is no longer in GoodVibes.' : `Project: ${project}`)
+        : assistant ? `Who answers there: ${assistant}` : 'Project: Auto, the one you used last',
       `Service: ${channelKindName(kind)}`,
       `ID: ${id}`,
       ...(enabled ? [] : ['It is turned off.']),
       '',
-      `Press Enter to choose its project${accountRequired ? ', add your account' : ''} or send a message.`,
+      `Press Enter to choose ${assistant ? 'who answers' : 'its project'}${accountRequired ? ', add your account' : ''} or send a message.`,
     ],
   };
 }
@@ -593,8 +594,8 @@ async function readResourceInspector(
       return {
         title: 'Channels',
         emptyMessage: 'No channel is set up yet.',
-        ...(list.length > 0 ? { primaryHint: 'project and more' } : {}),
-        items: list.map((channel) => channelItem(channel, projects)),
+        ...(list.length > 0 ? { primaryHint: tui.assistant.inChannels ? 'who answers and more' : 'project and more' } : {}),
+        items: list.map((channel) => channelItem(channel, projects, tui.assistant.inChannels)),
       };
     }
     case 'templates': {

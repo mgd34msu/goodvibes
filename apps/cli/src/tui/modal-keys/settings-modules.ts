@@ -512,7 +512,7 @@ export function handleSessionsModalKey(
   const listed = listRows(wm);
   const search = (query: string): void => {
     wm.query = query;
-    wm.selectedIndex = firstRow(wm, tui.activeSessionId);
+    wm.selectedIndex = firstRow(wm, tui);
     searchMessages(tui, actions, wm);
     actions.renderNow();
   };
@@ -537,7 +537,8 @@ export function handleSessionsModalKey(
   }
   if (nav === 'move-right') {
     const row = listed[wm.selectedIndex];
-    if (row && typeof row !== 'string') openChatScreen(tui, actions, wm, row, (chat) => goToListedChat(tui, actions, chat));
+    if (row === 'assistant') void actions.openWorkspaceModal('assistant-list');
+    else if (row && typeof row !== 'string') openChatScreen(tui, actions, wm, row, (chat) => goToListedChat(tui, actions, chat));
     return;
   }
   if (ev.ctrl && (ev.name === 'p' || ev.name === 'a')) {

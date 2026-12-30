@@ -141,6 +141,8 @@ export interface TriggerEngineOptions {
   readonly isolateNetwork?: boolean | undefined;
   /** Begins the chat of a trigger that has no command. */
   readonly onPromptTrigger?: ((chat: TriggeredChat) => Promise<void> | void) | undefined;
+  /** A command of a trigger failed or was refused, or its chat could not begin. `why` is what its history says. */
+  readonly onFailed?: ((firingId: string, rule: TriggerRule, why: string) => void) | undefined;
   /** GoodVibes ends, and what waits goes on after its next start. */
   readonly isEnding?: (() => boolean) | undefined;
 }
@@ -284,6 +286,7 @@ export class TriggerEngine {
   private readonly boundary?: 'required' | 'host-allowed' | undefined;
   private readonly isolateNetwork?: boolean | undefined;
   private readonly onPromptTrigger: TriggerEngineOptions['onPromptTrigger'];
+  private readonly onFailed: TriggerEngineOptions['onFailed'];
   private readonly isEnding: (() => boolean) | undefined;
   private readonly originSessionTtlMs: number;
   private readonly places: RunPlaces;
@@ -313,6 +316,7 @@ export class TriggerEngine {
     this.boundary = options?.boundary;
     this.isolateNetwork = options?.isolateNetwork;
     this.onPromptTrigger = options?.onPromptTrigger;
+    this.onFailed = options?.onFailed;
     this.isEnding = options?.isEnding;
     const rawCap = options?.maxConcurrentTriggerRuns ?? DEFAULT_MAX_CONCURRENT_TRIGGER_RUNS;
     this.places = new RunPlaces(Math.max(
@@ -498,7 +502,11 @@ export class TriggerEngine {
       await this.onPromptTrigger?.({ rule, firingId, source, isOver: () => this.isOver(), hasBegun });
       hasBegun();
     } catch (err) {
-      if (!isBegun && !this.isOver()) this.updateFiringStatus(firingId, 'not_run', firstChars(err instanceof Error ? err.message : String(err), 240));
+      if (!isBegun && !this.isOver()) {
+        const why = err instanceof Error ? err.message : String(err);
+        this.updateFiringStatus(firingId, 'not_run', firstChars(why, 240));
+        this.onFailed?.(firingId, rule, why);
+      }
     } finally {
       leave();
     }
@@ -536,6 +544,7 @@ export class TriggerEngine {
     } finally {
       this.running.delete(firingId);
       this.updateFiringStatus(firingId, status, detail);
+      if ((status === 'grant_failed' || status === 'grant_refused') && !this.isOver()) this.onFailed?.(firingId, rule, detail ?? '');
       leave();
     }
   }

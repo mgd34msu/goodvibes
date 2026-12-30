@@ -12,7 +12,8 @@ import {
   PermissionModeSchema,
   SCHEDULES_AND_WATCHERS,
   SignInNeededError,
-  SPEECH_LANGUAGE_SETTING,
+  SPEECH_SERVERS_SETTING,
+  speechServerKey,
   whyNotRead,
   type GoodVibesModule,
   type HookRunWatcher,
@@ -394,9 +395,12 @@ export function createDefaultOptInCatalog(deps: {
   }) | undefined;
   readonly onOnePasswordReady?: (() => void) | undefined;
   readonly onTriggerBusEvent?: ((env: import('@goodvibes/contracts').EventEnvelope) => void) | undefined;
+  readonly onTriggerFailed?: ((firingId: string, rule: Pick<import('@goodvibes/mod-triggers').TriggerRule, 'name'>, why: string) => void) | undefined;
   readonly onClusterStateMutated?: ((method?: string) => void) | undefined;
   readonly onPaymentsReady?: ((handle: PaymentsRuntimeHandle | null) => void) | undefined;
   readonly onBrowserReady?: ((ctrl: BrowserController | null) => void) | undefined;
+  /** The user has done in the browser what the agent of a chat asked them to, and the chat goes on by itself with `told`. */
+  readonly onBrowserHandedBack?: ((sessionId: string, told: string) => void) | undefined;
   readonly sharedCardRedactor?: CardMaterialRedactor | undefined;
   readonly optInRuntimes?: DaemonOptInRuntimes | undefined;
   readonly getHostCeiling?: (() => PermissionMode) | undefined;
@@ -525,8 +529,10 @@ export function createDefaultOptInCatalog(deps: {
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
   readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
   readonly onMailsChanged?: (() => void) | undefined;
+  readonly onMailCameIn?: ((mail: import('@goodvibes/mod-email').MailThatCameIn) => void) | undefined;
   readonly onMailFilesReady?: ((openings: import('@goodvibes/mod-email').FileOpenings) => void) | undefined;
   readonly onCalendarChanged?: (() => void) | undefined;
+  readonly onCalendarNews?: ((news: readonly import('@goodvibes/mod-calendar').CalendarNews[]) => void) | undefined;
   readonly onOccasionsChanged?: (() => void) | undefined;
   /** Resolves when the start is over. */
   readonly whenStarted?: (() => Promise<void>) | undefined;
@@ -883,6 +889,7 @@ export function createDefaultOptInCatalog(deps: {
         projectFolder: (projectId) => deps.listProjects?.().find((p) => p.id === projectId)?.path,
         commandFolder: deps.commandFolder,
         onPromptTrigger: deps.onPromptTrigger,
+        onFailed: deps.onTriggerFailed,
         ...(deps.onTriggerBusEvent ? { onBusEvent: deps.onTriggerBusEvent } : {}),
         whenStarted: deps.whenStarted,
         isEnding: deps.isEnding,
@@ -1064,7 +1071,10 @@ export function createDefaultOptInCatalog(deps: {
         startBrowserWhenNeeded: true,
         isNeverRun: deps.isProgramNeverRun,
         historyFolder,
+        filesFolder: deps.dataDir === undefined ? undefined : join(deps.dataDir, 'cache', 'browser-files'),
       }), {
+        device: () => passkeyHolder(requestPrincipalStorage.getStore()),
+        onHandedBack: deps.onBrowserHandedBack,
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
@@ -1209,6 +1219,7 @@ export function createDefaultOptInCatalog(deps: {
         onAccounts: deps.onEmailAccounts,
         shareList: deps.shareList,
         onMailsChanged: deps.onMailsChanged,
+        onMailCameIn: deps.onMailCameIn,
         device: () => passkeyHolder(requestPrincipalStorage.getStore()),
         onOpenings: deps.onMailFilesReady,
         writeLarge: deps.writeLarge,
@@ -1232,6 +1243,7 @@ export function createDefaultOptInCatalog(deps: {
         resolveCallerSessionId: deps.resolveCallerSessionId,
         getTimeZone: deps.getTimeZone,
         onChanged: deps.onCalendarChanged,
+        onNews: deps.onCalendarNews,
         shareList: deps.shareList,
         whenStarted: deps.whenStarted,
         onSecretChanged: deps.onSecretChanged,
@@ -1251,7 +1263,7 @@ export function createDefaultOptInCatalog(deps: {
           resolveSecretAsync,
           vaultSecretResolverAsync,
           hasVaultKey,
-          () => deps.readSetting?.(SPEECH_LANGUAGE_SETTING),
+          (key) => deps.readSetting?.(key),
           undefined,
           {
             dir: deps.dataDir === undefined ? undefined : join(deps.dataDir, 'voice-recordings'),
@@ -1261,6 +1273,17 @@ export function createDefaultOptInCatalog(deps: {
           },
           outsideKey,
           deps.chatsOfCalls,
+          {
+            kept: {
+              read: () => deps.readSetting?.(SPEECH_SERVERS_SETTING),
+              write: (servers) => deps.writeSetting?.(SPEECH_SERVERS_SETTING, servers),
+              hasKey: (id) => hasVaultKey(speechServerKey(id)),
+              key: (id) => vaultSecretResolverAsync(speechServerKey(id)),
+              setKey: async (id, key) => {
+                await resolvedSecretPort?.setAll({ [speechServerKey(id)]: key });
+              },
+            },
+          },
         );
         deps.onVoiceReady?.(service);
         return service;

@@ -1525,7 +1525,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'session.updated': {
         const s = event.session;
         const isNewAgent = event.type === 'session.created' && event.agent;
-        if (isNewAgent && s.parentSessionId) {
+        if (isNewAgent && !event.isAside && s.parentSessionId) {
           this.transcript.agentStarted(s.parentSessionId, s.id, now);
         }
         this.db.query(`

@@ -32,7 +32,23 @@ export class AssistantPlace implements AssistantPart {
         queueMicrotask(() => assistant.goOn());
       }),
     );
+  }
+
+  /** To be called once the part that knows the machines has this. Until it is clear where the assistant is, nothing begins. */
+  begin(): void {
     this.hold();
+    this.holdLooks();
+  }
+
+  /** What a restart has cut off goes on here only when the assistant is here, so that waits until it is clear. */
+  private holdLooks(): void {
+    const { assistantMachines, engine } = this.daemon;
+    const looks = this.assistant.looksHere();
+    if (looks.length === 0 || assistantMachines.isHere()) return;
+    const stop = new AbortController();
+    this.endings.push(() => stop.abort());
+    const isClear = assistantMachines.whenClear(stop.signal).catch(() => {});
+    for (const lookId of looks) void engine.whileNoTurnBegins(lookId, () => isClear, () => {}).catch(() => {});
   }
 
   private isOfIt(event: SessionEvent, sessionId: string, chat: AssistantChat | undefined): boolean {

@@ -13,6 +13,7 @@ import { picturesWithin } from '@goodvibes/documents/pictures';
 import type { AssistantModuleHost, AssistantModuleOptions, LookState } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
 import { AssistantPlace } from './assistant-place.ts';
+import { AssistantWork } from './assistant-work.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
@@ -32,7 +33,8 @@ const SAID = "content <> '' AND delivery_state <> 'streaming' AND own_turn_json 
 export interface AssistantParts {
   readonly daemon: Pick<
     DaemonContext,
-    'sink' | 'engine' | 'policy' | 'exposure' | 'live' | 'dataDir' | 'assistantMachines' | 'nativeDriver' | 'idleDriverSessions' | 'execution' | 'whenToolsReady' | 'onAssistantPart'
+    'sink' | 'engine' | 'tools' | 'policy' | 'exposure' | 'live' | 'dataDir' | 'assistantMachines' | 'clusterBridges' | 'nativeDriver' | 'idleDriverSessions' | 'execution'
+    | 'cutOffWork' | 'isUnattended' | 'worksByItself' | 'whenToolsReady' | 'onAssistantPart'
   >;
   readonly begin: DaemonTurnPipeline['spawnDelegatedSession'];
   readonly tellDevices: DaemonChannelBridge['dispatchScopedPush'];
@@ -56,8 +58,9 @@ function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () 
     if (session.status === 'running' || session.activeTurnId || sink.listQueued(lookId).length > 0) return 'works';
     const reply = sink.lastMessage(lookId);
     if (reply?.role !== 'assistant' || reply.deliveryState === 'failed') return 'failed';
-    // The user has stopped it, or GoodVibes ended and it did not go on.
-    return reply.deliveryState === 'cancelled' && reply.turnId !== undefined && sink.wasCutOff(lookId, reply.turnId) ? 'failed' : 'done';
+    // The user has stopped it, or GoodVibes ended.
+    if (reply.deliveryState !== 'cancelled' || reply.turnId === undefined || !sink.wasCutOff(lookId, reply.turnId)) return 'done';
+    return daemon.cutOffWork.isOpen(lookId) ? 'works' : 'failed';
   };
 
   return {
@@ -94,9 +97,11 @@ function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () 
     },
     hasMessage: (messageId) => sink.db.query('SELECT 1 FROM messages WHERE id = ?1 UNION ALL SELECT 1 FROM queued_messages WHERE id = ?1').get(messageId) !== null,
 
-    write: ({ sessionId }, { id, text, about, lookId }) => {
+    isBusy: ({ sessionId }) => {
       const session = sink.getSession(sessionId);
-      if (!session || session.activeTurnId || session.status === 'running' || session.status === 'waiting_approval') return false;
+      return !session || Boolean(session.activeTurnId) || session.status === 'running' || session.status === 'waiting_approval';
+    },
+    write: ({ sessionId }, { id, text, about, lookId }) => {
       // What the look has read is behind these words.
       exposure.inherit(lookId, sessionId);
       policy.taintLedger.inherit(lookId, sessionId);
@@ -104,7 +109,6 @@ function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () 
       sink.commit(sink.asNewestMessage({
         id, sessionId, role: 'assistant', content: text, deliveryState: 'sent', unasked: about, createdAt: now, updatedAt: now,
       }));
-      return true;
     },
     tell: ({ sessionId }, { id, content, happened }) => {
       engine.sendMessage(sessionId, content, { explicitOwnerTurn: false, beganByItself: false, messageId: id, happened });
@@ -195,8 +199,11 @@ export function assistantOptions(parts: AssistantParts): AssistantModuleOptions 
     onReady: (assistant) => {
       place?.dispose();
       place = assistant ? new AssistantPlace(daemon, assistant, tellApps) : undefined;
+      daemon.live.assistantWork?.dispose();
+      daemon.live.assistantWork = assistant && new AssistantWork(daemon, assistant);
       daemon.live.assistant = assistant;
       daemon.onAssistantPart(place);
+      place?.begin();
     },
     whenStarted: () => daemon.whenToolsReady([]),
   };

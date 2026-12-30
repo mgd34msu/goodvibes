@@ -9,6 +9,8 @@ export interface AssistantHere {
   /** Its picture as a data address, when it has one and that is loaded. */
   readonly picture: string | undefined;
   readonly reading: Reading | undefined;
+  /** There was never one here, and its part of GoodVibes is off like everything optional, or being switched on. */
+  readonly begins: 'new' | 'switchingOn' | undefined;
   /** Changes its settings. They show at once, and are as they were again when the service refuses that. */
   readonly change: (settings: Partial<AssistantSettings>) => void;
   /** Shows what another call has answered, before the service tells of it. */
@@ -17,6 +19,7 @@ export interface AssistantHere {
   readonly load: () => void;
   /** Its chat, or the page to set it up while there is none. */
   readonly open: () => void;
+  /** Its list, or the same page. */
   readonly openList: () => void;
   readonly openSettings: () => void;
   readonly openMemory: () => void;

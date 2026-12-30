@@ -1,5 +1,6 @@
 import { nameOfProgram, SECRET_WANTED, secretPromptIn, stateWords } from '@goodvibes/client-runtime';
 import { DATE_LANGUAGE, firstChars, type OneUseSecretPromptRecord } from '@goodvibes/contracts';
+import { ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
 import { START_AGAIN } from '@goodvibes/contracts/failed-modules';
 import { foldSearchText } from '@goodvibes/contracts/search-text';
 import type { SurfaceLayer } from '../cell-grid.ts';
@@ -173,8 +174,29 @@ export function filterSessionModalEntries(
 /** So many rows, with the line to search with, the list itself needs before there is room for others above it. */
 const LEAST_ROWS_OF_LIST = 5;
 
+/** The assistant, whose one chat stands above all others. */
+export interface ListedAssistant {
+  readonly name: string;
+  readonly color: string | undefined;
+  /** What was written last, or what is to be known first. */
+  readonly text: string;
+  readonly needsUser: boolean;
+  readonly unread: number;
+  /** What it does right now, and the same where there is less room. */
+  readonly does: string;
+  readonly doesShort: string;
+  readonly isSetUp: boolean;
+  /** Its chat is the one that is open. */
+  readonly isOpen: boolean;
+  readonly problem?: string | undefined;
+}
+
 /** The screens about chats that rows above the list lead to. */
 const ABOUT_CHAT_SCREENS = {
+  assistant: {
+    label: ASSISTANT_NAME,
+    about: 'One lasting chat with an agent that also works between your messages.',
+  },
   'chat-handover': {
     label: 'Move, save or take in a chat…',
     about: 'Move a chat to GoodVibes on another computer, save it as a file, or take in one from a file.',
@@ -187,11 +209,31 @@ const ABOUT_CHAT_SCREENS = {
 export type ChatScreen = keyof typeof ABOUT_CHAT_SCREENS;
 export const CHAT_SCREENS = Object.keys(ABOUT_CHAT_SCREENS) as readonly ChatScreen[];
 
+/** Its name in its color, the first words of the last message, and how many no screen has shown yet. */
+const assistantRow = ({ name, color, text, needsUser, unread, isOpen }: ListedAssistant, tokens: TuiThemeTokens): KitRow => ({
+  ...(isOpen ? { mark: '●', markFg: tokens.success } : {}),
+  spans: [
+    { text: name, bold: true, ...(color ? { fg: color } : {}) },
+    ...(text ? [{ text: `  ${text}`, fg: needsUser ? tokens.warning : tokens.textMuted }] : []),
+  ],
+  ...(unread > 0 ? { right: `${unread} unread`, rightFg: tokens.brand } : {}),
+});
+
+const aboutAssistant = ({ name, color, text, needsUser, does, problem }: ListedAssistant, tokens: TuiThemeTokens): InsetLine[] => [
+  { text: name, style: { fg: color ?? tokens.text, bold: true } },
+  ...(does ? [{ text: does, style: { fg: tokens.textMuted } }] : []),
+  ...(problem ? [{ text: problem, style: { fg: tokens.warning } }] : []),
+  { text: '' },
+  { text, style: { fg: needsUser ? tokens.warning : tokens.textMuted } },
+];
+
 export function buildSessionPickerModal(input: {
   /** Only those that fit the search. */
   readonly sessions: readonly SessionModalEntry[];
   /** What the rows above them lead to. These are the first ones to select. */
   readonly screens?: readonly ChatScreen[] | undefined;
+  /** What the row of the assistant says. */
+  readonly assistant?: ListedAssistant | undefined;
   /** False on a connection where conversations of other programs can't be taken in. */
   readonly canImport?: boolean | undefined;
   /** How many archived ones there are, when they can be shown instead of the others. */
@@ -214,7 +256,7 @@ export function buildSessionPickerModal(input: {
 }): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
   const filtered = input.sessions;
-  const { screens = [] } = input;
+  const { screens = [], assistant } = input;
   const firstChat = screens.length;
   const clamped = Math.max(0, Math.min(firstChat + filtered.length - 1, input.selectedIndex));
   const screen = screens[clamped];
@@ -226,6 +268,7 @@ export function buildSessionPickerModal(input: {
     hints: [
       ['↑↓', 'move'],
       ['⏎', screen ? 'choose' : 'switch'],
+      ...(screen === 'assistant' && assistant?.isSetUp ? [['→', 'its list, customize']] satisfies KitHint[] : []),
       ...(focused ? [['→', focused.hasBranches ? 'rename, compare, delete' : 'rename, delete'], ['ctrl+p', focused.pinned ? 'unpin' : 'pin'], ['ctrl+a', focused.archived ? 'unarchive' : 'archive']] satisfies KitHint[] : []),
       ...(input.archivedCount === undefined ? [] : [['tab', input.isArchive ? 'chats' : 'archived']] satisfies KitHint[]),
       ['ctrl+n', 'new chat'],
@@ -245,7 +288,12 @@ export function buildSessionPickerModal(input: {
     ], frame.r);
   }
 
-  const screenRows = screens.map((kind, idx): KitRow => ({ label: ABOUT_CHAT_SCREENS[kind].label, selected: idx === clamped, hitId: `session:${idx}`, of: kind }));
+  const screenRows = screens.map((kind, idx): KitRow => ({
+    ...(kind === 'assistant' && assistant ? assistantRow(assistant, tokens) : { label: ABOUT_CHAT_SCREENS[kind].label }),
+    selected: idx === clamped,
+    hitId: `session:${idx}`,
+    of: kind,
+  }));
   // They stay in sight however far the chats are scrolled, except in a window with hardly any room for them.
   const isAbove = screenRows.length > 0 && frame.bottom - frame.top + 1 >= LEAST_ROWS_OF_LIST + screenRows.length;
   const bodyTop = frame.top + 2 + (isAbove ? screenRows.length : 0);
@@ -276,7 +324,8 @@ export function buildSessionPickerModal(input: {
   if (twoCol) {
     const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
     frame.hintRight = scrollCountText(res.above, res.below);
-    const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(4, frame.bottom - bodyTop + 1));
+    const aboutTop = frame.top + 2;
+    const p = inset(frame.canvas, listX1 + 3, aboutTop, frame.r - (listX1 + 3) + 1, Math.max(4, frame.bottom - aboutTop + 1));
     const lines: InsetLine[] = focused
       ? [
           { text: focused.title, style: { fg: tokens.text, bold: true } },
@@ -295,13 +344,15 @@ export function buildSessionPickerModal(input: {
           ...(focused.matches ? [{ text: '' }, { text: `${focused.matches} in messages`, style: { fg: tokens.brand } }] : []),
           ...(focused.excerpt ? [{ text: focused.excerpt, style: { fg: tokens.textMuted } }] : []),
         ]
-      : [{ text: screen ? ABOUT_CHAT_SCREENS[screen].about : 'Choose a chat to go to it, or press Ctrl+N for a new one.', style: { fg: tokens.textFaint } }];
+      : screen === 'assistant' && assistant?.isSetUp ? aboutAssistant(assistant, tokens)
+        : [{ text: screen ? ABOUT_CHAT_SCREENS[screen].about : 'Choose a chat to go to it, or press Ctrl+N for a new one.', style: { fg: tokens.textFaint } }];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
     const about = focused?.excerpt ?? (focused && [
       nameOfProgram(focused.driverId), focused.model, focused.branchName, stateWords(focused.status), focused.updatedAt && new Date(focused.updatedAt).toLocaleString(DATE_LANGUAGE),
     ].filter(Boolean).join(' · '));
-    drawNarrowList(frame, rows, bodyTop, { text: about ?? (screen ? ABOUT_CHAT_SCREENS[screen].about : ''), style: { fg: tokens.textMuted } });
+    const aboutScreen = screen === 'assistant' && assistant?.isSetUp ? [assistant.does, assistant.text].filter(Boolean).join(' · ') : screen && ABOUT_CHAT_SCREENS[screen].about;
+    drawNarrowList(frame, rows, bodyTop, { text: about ?? aboutScreen ?? '', style: { fg: tokens.textMuted } });
   }
   return finishModal(frame);
 }

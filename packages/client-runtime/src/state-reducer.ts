@@ -991,6 +991,7 @@ export function applySessionEvent(
       if (ev.agent && ev.session.parentSessionId) {
         const { agent: _agent, ...rest } = ev;
         const created = { ...rest, session: { ...ev.session, agent: true as const } };
+        if (ev.isAside) return applySessionEvent(state, created, isEphemeral, eventSeq, eventTs);
         const part: MessagePart = { kind: 'agent', sessionId: ev.session.id };
         return putInReply(applySessionEvent(state, created, isEphemeral, eventSeq, eventTs), ev.session.parentSessionId, part, effectiveTs, eventSeq);
       }

@@ -95,6 +95,8 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
       'browser.snapshotControls', 'browser.actRef', 'browser.click', 'browser.type', 'browser.screenshot',
       'browser.evaluate', 'browser.cookies', 'browser.assessSafety',
       'browser.remediateFailure', 'browser.history.profiles', 'browser.history.read', 'browser.list', 'browser.close',
+      'browser.view.chats', 'browser.view.next', 'browser.view.leave', 'browser.view.takeOver', 'browser.view.handBack',
+      'browser.view.act', 'browser.view.addFile',
     ],
   },
   'mod-skills': {
@@ -166,6 +168,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
       'voice.capture.stop', 'voice.capture.cancel', 'voice.capture.status', 'voice.spoken.stripMarkdown', 'voice.spoken.start',
       'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish', 'voice.spoken.status',
       'voice.call.start', 'voice.call.sound', 'voice.call.say', 'voice.call.next', 'voice.call.end',
+      'voice.servers', 'voice.server.save', 'voice.server.remove',
     ],
   },
   'mod-payments': {

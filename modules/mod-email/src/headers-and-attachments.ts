@@ -88,6 +88,8 @@ export interface MailThatCameIn {
   /** Where its text begins; the whole of it when it isn't very long. */
   readonly text: string;
   readonly receivedAt: number;
+  /** When it came into the mailbox, where that is known. `receivedAt` can be what its sender says. */
+  readonly arrivedAt?: number | undefined;
   readonly messageId?: string | undefined;
 }
 

@@ -468,13 +468,20 @@ async function connectPinnedAnyAddress(
   throw lastError ?? new Error('All resolved upstream addresses failed');
 }
 
+/** Hands on what a page sends. In Bun, `pipe` can miss that there is room again, and a large file then stays half way for good. */
+async function handOn(from: IncomingMessage, to: ReturnType<typeof httpRequest>): Promise<void> {
+  for await (const piece of from) {
+    if (!to.write(piece)) await new Promise<void>((resolve) => { to.once('drain', resolve); });
+  }
+  to.end();
+}
+
 async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<PinningBrowserProxyHandle> {
   const openSockets = new Set<Socket>();
   const server: HttpServer = createHttpServer((req: IncomingMessage, res: ServerResponse) => {
     let upstreamReq: ReturnType<typeof httpRequest> | null = null;
     let upstreamSock: Socket | null = null;
     let clientClosed = false;
-    req.pause();
     const teardownUpstream = (): void => {
       if (upstreamReq && !upstreamReq.destroyed) {
         try { upstreamReq.destroy(); } catch { /* ignore */ }
@@ -591,8 +598,7 @@ async function startPinningBrowserProxy(dnsLookupFn?: DnsLookupFn): Promise<Pinn
           sendPlainError(502, 'Upstream connection failed');
           teardownUpstream();
         });
-        req.pipe(upstream);
-        req.resume();
+        void handOn(req, upstream).catch(teardownUpstream);
       } catch {
         sendPlainError(502, 'Proxy request failed');
         teardownUpstream();
@@ -886,6 +892,7 @@ export class ManagedChromiumManager {
   private launchGen = 0;
   private stopping = new AbortController();
   private statusState: ManagedChromiumStatus = { running: false, cdpConnected: false };
+  private isHeadless = false;
   private internalCdpBaseUrl: string | undefined = undefined;
   private internalWsEndpoint: string | undefined = undefined;
   private readonly defaultProfilesRoot: string;
@@ -910,6 +917,11 @@ export class ManagedChromiumManager {
 
   getStatus(): ManagedChromiumStatus {
     return this.statusState;
+  }
+
+  /** Nobody can see its windows, so that they can be opened and put away as it suits. */
+  get runsWithoutWindow(): boolean {
+    return this.statusState.running && this.isHeadless;
   }
 
   /** Ends the browser that a killed GoodVibes left behind. */
@@ -1145,6 +1157,7 @@ export class ManagedChromiumManager {
       throw new Error('Managed Chromium launch cancelled by shutdown.');
     }
     this.child = child;
+    this.isHeadless = headless;
     const sessionFiles = new SessionFiles(profileDir);
     this.sessionFiles = sessionFiles;
 

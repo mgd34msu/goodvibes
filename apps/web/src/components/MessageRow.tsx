@@ -358,7 +358,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
           <Pencil size={13} />
         </button>
       )}
-      {m.role === 'assistant' && !isTurnActive && ownTurn?.isAsked !== false && (
+      {m.role === 'assistant' && !isTurnActive && !m.unasked && ownTurn?.isAsked !== false && (
         <button
           type="button"
           className="gv-icon-btn"

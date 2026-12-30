@@ -1293,9 +1293,7 @@ export function applySessionEvent(
     }
     case 'queue.enqueued': {
       const prev = (getOwn(state.queuedBySession, ev.item.sessionId) ?? []).filter((q) => q.id !== ev.item.id);
-      const shifted = ev.item.position === 0
-        ? prev.map((q) => ({ ...q, position: q.position + 1 }))
-        : prev;
+      const shifted = prev.map((q) => (q.position >= ev.item.position ? { ...q, position: q.position + 1 } : q));
       const next = [...shifted, ev.item].sort((a, b) => a.position - b.position || a.createdAt - b.createdAt);
       return { ...state, queuedBySession: setOwnRecordEntry(state.queuedBySession, ev.item.sessionId, next) };
     }

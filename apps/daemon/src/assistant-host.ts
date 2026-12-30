@@ -10,6 +10,7 @@ import {
   shortTitle,
   userTimeZone,
   type AssistantPicture,
+  type MessageRecord,
   type SessionEvent,
 } from '@goodvibes/contracts';
 import { isLost } from '@goodvibes/documents/pages';
@@ -39,6 +40,9 @@ const PICTURE_SIDE = 512;
 const PICTURE_BYTES = 1_000_000;
 
 /** Those of a chat that a person reads as the words of one of the two. */
+const isSaid = ({ role, content, deliveryState, ownTurn, happened, isSummary }: MessageRecord): boolean => (
+  (role === 'user' || role === 'assistant') && content !== '' && deliveryState !== 'streaming' && !ownTurn && !happened && !isSummary);
+/** The same in the rows. */
 const SAID = "content <> '' AND delivery_state <> 'streaming' AND own_turn_json IS NULL AND happened_json IS NULL AND is_summary IS NOT 1";
 
 const ENDS: ReadonlySet<SessionEvent['type']> = new Set(['turn.completed', 'turn.failed', 'turn.cancelled']);
@@ -218,12 +222,9 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
       `SELECT created_at AS at, content AS text FROM messages WHERE session_id = ? AND role = 'assistant' AND ${SAID} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
     ).all(sessionId, count).reverse(),
     lastShown: ({ sessionId }) => {
-      const last = sink.db.query<{ messageId: string; role: string; text: string; at: number }, [string, number]>(
-        `SELECT id AS messageId, role, substr(content, 1, ?2) AS text, created_at AS at FROM messages
-         WHERE session_id = ?1 AND role IN ('user', 'assistant') AND ${SAID} ORDER BY created_at DESC, rowid DESC LIMIT 1`,
-      ).get(sessionId, LAST_CHARS * 2);
+      const last = sink.newestMessages(sessionId, isSaid).find(isSaid);
       return last ? {
-        messageId: last.messageId, text: firstChars(plainWords(last.text), LAST_CHARS), at: last.at, isFromUser: last.role === 'user',
+        messageId: last.id, text: firstChars(plainWords(firstChars(last.content, LAST_CHARS * 2)), LAST_CHARS), at: last.createdAt, isFromUser: last.role === 'user',
       } : undefined;
     },
     timeOf: (messageId) => sink.db.query<{ at: number }, [string]>('SELECT created_at AS at FROM messages WHERE id = ?').get(messageId)?.at,

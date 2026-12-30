@@ -400,11 +400,12 @@ function executeSessionDetail(
       attachments_json: string | null;
       own_turn_json: string | null;
       happened_json: string | null;
+      begins_branch_json: string | null;
       position: number;
       created_at: number;
     }>(
       db,
-      'SELECT id, session_id, content, attachments_json, own_turn_json, happened_json, position, created_at FROM queued_messages WHERE session_id = ? ORDER BY position ASC, created_at ASC',
+      'SELECT id, session_id, content, attachments_json, own_turn_json, happened_json, begins_branch_json, position, created_at FROM queued_messages WHERE session_id = ? ORDER BY position ASC, created_at ASC',
       [sessionId],
     ).map((r) => {
       let attachments: AttachmentRecord[] | undefined;
@@ -425,6 +426,7 @@ function executeSessionDetail(
         ...(attachments ? { attachments } : {}),
         ...(r.own_turn_json ? { ownTurn: JSON.parse(r.own_turn_json) as QueuedMessageRecord['ownTurn'] } : {}),
         ...(r.happened_json ? { happened: JSON.parse(r.happened_json) as QueuedMessageRecord['happened'] } : {}),
+        ...(r.begins_branch_json ? { beginsBranch: JSON.parse(r.begins_branch_json) as QueuedMessageRecord['beginsBranch'] } : {}),
         position: r.position,
         createdAt: r.created_at,
       };

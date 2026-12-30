@@ -21,6 +21,19 @@ export function noRoundLeft(used: number | null, of: number | null): string {
     : 'This contract has no rounds to fix it. Change the contract to give it some.';
 }
 
+const named = (titles: readonly string[]): string => titles.map((title) => `"${title}"`).join(', ');
+
+export const notDoneBefore = (title: string, open: readonly string[]): string =>
+  `"${title}" comes after ${named(open)}, which ${open.length > 1 ? 'aren\'t' : 'isn\'t'} completed yet. Complete or skip ${open.length > 1 ? 'those' : 'that'} first.`;
+
+/** @param way from the task it was to come after back to the one that was changed, each after the next */
+export function comesAfterAlready(way: readonly string[]): string {
+  const [first = '', ...rest] = way;
+  const [last = ''] = rest.slice(-1);
+  const between = rest.slice(0, -1);
+  return `"${last}" can't come after "${first}", because "${first}" comes after "${last}" already${between.length > 0 ? `, by way of ${named(between)}` : ''}.`;
+}
+
 /** What stands for an attempt until it ends. */
 export const NOTHING_SAID_YET = 'It has said nothing yet.';
 

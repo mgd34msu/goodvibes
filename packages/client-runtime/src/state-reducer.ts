@@ -34,6 +34,7 @@ import type {
 import {
   addTextPart,
   addThinkingPart,
+  isEndCutOff,
   putPart,
   settleParts,
   withDivision,
@@ -905,8 +906,10 @@ function messageOfCall(messages: readonly MessageHere[], turnId: string, callId?
 }
 
 /** The calls that went on above the message a reply ended in get no result any more. */
-const withoutOpenCallsOf = (messages: readonly MessageHere[], turnId: string, at: number): readonly MessageHere[] => messages.map((m) => {
-  const tools = m.turnId === turnId ? withoutOpenCalls(m.tools, at) : m.tools;
+const withoutOpenCallsOf = (
+  messages: readonly MessageHere[], ev: Extract<SessionEvent, { type: 'turn.completed' | 'turn.cancelled' | 'turn.failed' }>, at: number,
+): readonly MessageHere[] => messages.map((m) => {
+  const tools = m.turnId === ev.turnId ? withoutOpenCalls(m.tools, at, isEndCutOff(ev)) : m.tools;
   return tools === m.tools || !tools ? m : { ...m, tools };
 });
 
@@ -1516,6 +1519,7 @@ export function applySessionEvent(
             ...(ev.detail !== undefined ? { detail: ev.detail } : {}),
             ...(ev.error !== undefined ? { error: ev.error } : {}),
             ...(ev.output !== undefined ? { output: ev.output } : {}),
+            ...(ev.isCutOff ? { isCutOff: ev.isCutOff } : {}),
             finishedAt: ev.finishedAt,
           };
         });
@@ -1551,7 +1555,7 @@ export function applySessionEvent(
         ? setOwnRecordEntry(
             state.messagesBySession,
             ev.sessionId,
-            withoutOpenCallsOf(prev, ev.turnId, effectiveTs).map((m) =>
+            withoutOpenCallsOf(prev, ev, effectiveTs).map((m) =>
               m.id === ev.assistantMessageId
                 ? { ...withParts(m, (parts) => settleParts(parts, m.content, ev.content, effectiveTs)), content: ev.content, deliveryState: 'sent' as const, updatedAt: Math.max(m.updatedAt, effectiveTs) }
                 : m,
@@ -1581,7 +1585,7 @@ export function applySessionEvent(
         ? setOwnRecordEntry(
             state.messagesBySession,
             ev.sessionId,
-            withoutOpenCallsOf(prev, ev.turnId, effectiveTs).map((m) =>
+            withoutOpenCallsOf(prev, ev, effectiveTs).map((m) =>
               m.id === ev.assistantMessageId
                 ? { ...withParts(m, (parts) => settleParts(parts, m.content, ev.partialContent, effectiveTs)), content: ev.partialContent, deliveryState: 'cancelled' as const, ...(ev.isSteered ? { isSteered: true } : {}), ...(ev.isCutOff || ev.isPaused || m.isCutOff ? { isCutOff: ev.isCutOff === true || ev.isPaused === true } : {}), updatedAt: Math.max(m.updatedAt, effectiveTs) }
                 : m,
@@ -1611,7 +1615,7 @@ export function applySessionEvent(
         ? setOwnRecordEntry(
             state.messagesBySession,
             ev.sessionId,
-            withoutOpenCallsOf(prev, ev.turnId, effectiveTs).map((m) =>
+            withoutOpenCallsOf(prev, ev, effectiveTs).map((m) =>
               m.id === ev.assistantMessageId
                 ? {
                     ...withParts(m, (parts) => settleParts(parts, m.content, undefined, effectiveTs)),

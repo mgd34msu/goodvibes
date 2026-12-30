@@ -76,6 +76,7 @@ import {
   foldedSearchTerms,
   foldSearchText,
   holdsEveryTerm,
+  isEndCutOff,
   isStillEmpty,
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
@@ -846,22 +847,25 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /**
    * What was at work in this session, on another machine or before a restart, isn't any more: the reply that was being
-   * written is cut off, and its cards go. Gives what those have asked.
+   * written is cut off, and its cards go. Gives what those have asked. With `isIts` only what that is true for has ended, and
+   * what else is at work in the session goes on.
    */
-  endWorkOfElsewhere(sessionId: string, decisionReason = STARTED_AGAIN): string | undefined {
+  endWorkOfElsewhere(
+    sessionId: string, decisionReason = STARTED_AGAIN, isIts?: (kind: 'card' | 'message', id: string) => boolean,
+  ): string | undefined {
     const now = Date.now();
-    const cards = this.listApprovals(true).filter((card) => card.sessionId === sessionId);
+    const cards = this.listApprovals(true).filter((card) => card.sessionId === sessionId && isIts?.('card', card.id) !== false);
     this.commit([
       ...cards.map((approval): CommitEntry => ({
         sessionId, event: { type: 'approval.resolved', approval: { ...approval, status: 'denied', decisionReason, resolvedAt: now } },
       })),
-      ...this.listStreamingMessages(sessionId).map(({ id, turnId, content }): CommitEntry => ({
+      ...this.listStreamingMessages(sessionId).filter(({ id }) => isIts?.('message', id) !== false).map(({ id, turnId, content }): CommitEntry => ({
         sessionId,
         event: { type: 'turn.cancelled', sessionId, turnId: turnId ?? id, assistantMessageId: id, partialContent: content, isCutOff: true },
       })),
     ]);
     const session = this.getSession(sessionId);
-    if (session && (session.activeTurnId || session.status === 'running' || session.status === 'waiting_approval')) {
+    if (session && !isIts && (session.activeTurnId || session.status === 'running' || session.status === 'waiting_approval')) {
       this.commit([{ sessionId, event: { type: 'session.updated', session: { ...session, status: 'idle', activeTurnId: null, updatedAt: now } } }]);
     }
     const asked = cards.flatMap(({ questions, summary }) => questions?.map(({ question }) => question) ?? [summary]);
@@ -1587,13 +1591,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   /** The calls that went on above the message a reply ended in get no result any more. */
-  private endOpenCalls({ sessionId, turnId, assistantMessageId }: { readonly sessionId: string; readonly turnId: string; readonly assistantMessageId: string }, now: number): void {
+  private endOpenCalls(event: Extract<SessionEvent, { type: 'turn.completed' | 'turn.cancelled' | 'turn.failed' }>, now: number): void {
+    const { sessionId, turnId, assistantMessageId } = event;
     const above = this.db.query<{ id: string; tools_json: string }, [string, string, string]>(
       "SELECT id, tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND id <> ? AND role = 'assistant' AND INSTR(tools_json, '\"goesOn\":true') > 0",
     ).all(sessionId, turnId, assistantMessageId);
     for (const { id, tools_json: json } of above) {
       const tools = JSON.parse(json) as ToolActivitySummary[];
-      const ended = withoutOpenCalls(tools, now);
+      const ended = withoutOpenCalls(tools, now, isEndCutOff(event));
       if (ended !== tools) this.db.query('UPDATE messages SET tools_json = ? WHERE id = ?').run(JSON.stringify(ended), id);
     }
   }
@@ -1842,6 +1847,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
               ...(event.detail !== undefined ? { detail: event.detail } : {}),
               ...(event.error !== undefined ? { error: event.error } : {}),
               ...(event.output !== undefined ? { output: event.output } : {}),
+              ...(event.isCutOff ? { isCutOff: event.isCutOff } : {}),
             };
             this.db.query(`UPDATE messages SET tools_json = ?, ${CHANGED_WHILE_RUNNING_SQL} WHERE id = ?`)
               .run(JSON.stringify(tools), now, msgRow.id);

@@ -1,4 +1,4 @@
-/** What the user does in the chat of the assistant is done on the machine it works on, wherever they do it. */
+/** What the user does in the chat of the assistant is done on the machine that is at work in it, wherever they do it. */
 import { createHash } from 'node:crypto';
 import { ASSISTANT_CHAT_ID, type AssistantMachines, type RpcCall } from '@goodvibes/contracts';
 import type { EventSink, PlaceOfCall } from '@goodvibes/kernel';
@@ -57,11 +57,11 @@ async function keepPiece(dataDir: string, params: unknown): Promise<void> {
 }
 
 export function placeOfAssistantCall(
-  sink: Asked, machines: Pick<AssistantMachines, 'isHere' | 'passOn'>, method: string, given: unknown, call: RpcCall, key: string | undefined, dataDir: string,
+  sink: Asked, machines: Pick<AssistantMachines, 'isDoneHere' | 'passOn'>, method: string, given: unknown, call: RpcCall, key: string | undefined, dataDir: string,
 ): PlaceOfCall | undefined {
   if (!isForAssistant(sink, method, given)) return undefined;
   const params = withId(method, given, key);
-  if (machines.isHere()) return { params };
+  if (machines.isDoneHere(method, params)) return { params };
   if (method === 'session.addFile') {
     // It comes from the other machine as well, only later.
     keepPiece(dataDir, params).catch((err: unknown) => console.warn('[goodvibes-daemon] A file for the assistant could not be kept here as well:', err));
@@ -77,10 +77,10 @@ export function noteStored(sink: Pick<EventSink, 'getSession' | 'commit'>, sessi
 
 interface PlaceOfChat {
   readonly sink: Pick<EventSink, 'getSession'>;
-  readonly assistantMachines: Pick<AssistantMachines, 'isHere'>;
+  readonly assistantMachines: Pick<AssistantMachines, 'isChatHere'>;
 }
 
-/** The assistant has gone to another machine while a call in its chat waited here. */
+/** The chat has gone to another machine while a call in it waited here. */
 class GoneElsewhereError extends Error {
   constructor() {
     super('Your assistant works on another computer now, and this can only be done there.');
@@ -88,17 +88,17 @@ class GoneElsewhereError extends Error {
 }
 
 export const hasGoneElsewhere = ({ sink, assistantMachines }: PlaceOfChat, sessionId: string): boolean => (
-  sink.getSession(sessionId)?.assistant === true && !assistantMachines.isHere());
+  sink.getSession(sessionId)?.assistant === true && !assistantMachines.isChatHere());
 
 /**
- * To be called right before a chat is held, and right before it is changed after that. The chat of an assistant that has
- * gone is held until it is back here, and the call would then change what is there by that time.
+ * To be called right before a chat is held, and right before it is changed after that. The chat of the assistant is held
+ * here once it has gone, until it is back, and the call would then change what is there by that time.
  */
 export function assertStillHere(place: PlaceOfChat, sessionId: string): void {
   if (hasGoneElsewhere(place, sessionId)) throw new GoneElsewhereError();
 }
 
-/** Does what a call asks for here, or on the machine to which the assistant has gone meanwhile. Not to be called with the lock of the chat. */
+/** Does what a call asks for here, or on the machine to which the chat of the assistant has gone meanwhile. Not to be called with the lock of the chat. */
 export async function whereItIs(
   { assistantMachines }: { readonly assistantMachines: Pick<AssistantMachines, 'passOn'> },
   method: string,

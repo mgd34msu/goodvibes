@@ -183,10 +183,10 @@ export class AssistantWork {
       && this.assistant.store.list<Run>(RUN).some(({ id }) => this.daemon.sink.getSession(id)?.parentSessionId === sessionId);
   }
 
-  /** Whether this goes on after a restart: its agents, and what it looks at while it works here. */
+  /** Whether this goes on after a restart: its agents, and what it looks at here, unless another machine has begun that anew. */
   isWaitedFor(session: SessionRecord): boolean {
-    return this.assistant.looksHere().includes(session.id) ? this.daemon.assistantMachines.isHere()
-      : this.isItsAgent(session) || (this.workerFor(session.id) !== undefined && this.assistant.store.get<Run>(RUN, session.id) !== undefined);
+    return this.assistant.looksHere().includes(session.id) || this.isItsAgent(session)
+      || (this.workerFor(session.id) !== undefined && this.assistant.store.get<Run>(RUN, session.id) !== undefined);
   }
 
   private note(event: SessionEvent): void {

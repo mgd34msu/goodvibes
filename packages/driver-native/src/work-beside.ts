@@ -66,6 +66,8 @@ export class WorkBeside implements CallsBeside {
   private messages: WaitingMessage[] = [];
   private results: ConversationMessage[] = [];
   private readonly calls = new Map<string, CallBeside>();
+  /** The ids of all there have been, also of those that are over. */
+  private readonly known = new Set<string>();
   private bell = Promise.withResolvers<void>();
   private isClosed = false;
   /** Hears of every message at once, while the model is at a step. */
@@ -158,6 +160,7 @@ export class WorkBeside implements CallsBeside {
   /** This call is not waited for any more. */
   add(call: CallBeside): void {
     this.calls.set(call.callId, call);
+    this.known.add(call.callId);
     void call.result.then((result) => {
       this.calls.delete(call.callId);
       const { content, isError, images } = result;
@@ -187,6 +190,10 @@ export class WorkBeside implements CallsBeside {
 
   list(): ReturnType<CallsBeside['list']> {
     return [...this.calls.values()];
+  }
+
+  knows(callId: string): boolean {
+    return this.known.has(callId);
   }
 
   progress(callId: string, bytes: number): string | undefined {

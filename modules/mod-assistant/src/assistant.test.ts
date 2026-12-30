@@ -25,6 +25,8 @@ function service() {
   const host = {
     machines: {
       isHere: () => true,
+      isSaidHere: () => true,
+      isUpToDate: () => true,
       onMove: () => () => {},
       where: () => undefined,
       projects: async () => [],

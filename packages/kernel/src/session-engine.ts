@@ -1732,6 +1732,7 @@ export class SessionEngine {
           ...(detail !== undefined ? { detail } : {}),
           ...(error !== undefined ? { error } : {}),
           finishedAt: Date.now(),
+          ...(status === 'cancelled' && this.pausedTurns.has(sessionId, turnId) ? { isCutOff: true } : {}),
           ...(kept ? { output: describeToolOutput(kept) } : {}),
           ...(output?.files?.length ? { attachments: this.keepFiles(sessionId, output.files) } : {}),
         },

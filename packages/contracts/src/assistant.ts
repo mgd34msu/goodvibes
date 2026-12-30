@@ -330,16 +330,29 @@ export interface AssistantPart {
   isMainChosen(): boolean;
   /** Whether it could answer on this machine: with the outside program of its chat, or the provider of its model. */
   canAnswer(): Promise<boolean>;
+  /** What this machine is called in the changes of `copy`. */
+  readonly origin: string;
   /** Whether a reply of it is being written on this machine, or it looks at something. */
   isAtWork(): boolean;
+  /** Whether something goes on in its chat on this machine: a reply, an open card, a purchase, or the browser that the user has. */
+  isChatAtWork(): boolean;
   /** Called at once when that has ended, before the next reply begins. Gives the way to stop. */
   onRest(listener: () => void): () => void;
   /**
-   * To be called right before the assistant goes to another machine: the copy says what it was at last. Settles once it says
+   * To be called right before its chat goes to another machine: the copy says what it was at last. Settles once it says
    * too which of its texts to chat channels have arrived.
    */
   leave(): Promise<void>;
+  /** Another machine that was at work in the chat too can't be reached any more: what it was at ends here. */
+  endWorkOf(origin: string): void;
+  /** Where a card or a request for a password in its chat waits for its answer; undefined when it is none that is known. */
+  askedOn(cardId: string): string | undefined;
+  /** How it stands with a look on this machine, for another one. */
+  stateOfLook(lookId: string): StateOfLook;
 }
+
+/** A look that `waits` goes on when the user has answered a card. One that is `gone` isn't known where it was begun, or that machine can't be reached. */
+export type StateOfLook = 'works' | 'waits' | 'gone';
 
 /** What the user has chosen for the assistant on one machine alone, because only that one has it. */
 export interface ChosenHere {
@@ -350,11 +363,32 @@ export interface ChosenHere {
 /** What the assistant asks the part that knows the machines. Without a group it is always here. */
 export interface AssistantMachines {
   /**
-   * Whether the assistant works on this machine now. On the others its chat, list and settings are shown and passed on.
-   * It changes only while the assistant is at rest, so nothing new begins once it is false. While GoodVibes starts it is
+   * Whether this machine has the assistant now: it begins its looks, its briefing and what is planned, and keeps its list and
+   * its settings, which the others show and pass on. It can become false at any moment, also while a reply or a look goes on
+   * here. Those go on to their end, so whoever asks what goes on in the chat asks `isChatHere`. While GoodVibes starts it is
    * false until it is clear which machine has it.
    */
   isHere(): boolean;
+  /**
+   * Whether its chat is at work on this machine: what is written in it is answered here, and what happens in it is told by
+   * this machine. That is where the assistant is, except right after it has gone from one machine to another. What goes on in
+   * the chat by then, a reply, an open card, a purchase or the browser that the user has, goes on to its end where it is, and
+   * only the next reply begins where the assistant is now.
+   */
+  isChatHere(): boolean;
+  /**
+   * Whether this machine is the one that speaks for the chat: it says there what the assistant has to say by itself, and tells
+   * the others what goes on in it. Two can be at work in it after they were apart, and then only one of them does that.
+   */
+  isSaidHere(): boolean;
+  /** Whether this machine does this call for the assistant. For what is said in the chat, and for the answer to a card in it, that needn't be the one that has the assistant. */
+  isDoneHere(method: string, params: unknown): boolean;
+  /** Whether this machine has all that the others have done for the assistant, as far as it can reach them. */
+  isUpToDate(): boolean;
+  /** How it stands with a look that another machine has begun. That machine is asked, and this says what it answered last. */
+  stateOfLook(origin: string, lookId: string): StateOfLook;
+  /** The machine with this name in the changes of the assistant. It `isLost` once it can't be reached any more, and what it was at goes on elsewhere then. */
+  machineOf(origin: string): { readonly name: string; readonly isLost: boolean } | undefined;
   /** The machine it works on now, as `AssistantState` shows it. */
   where(): AssistantState['machine'];
   /** The time zone of its main machine, when that is another one: the user's, as long as their profile names none. */
@@ -365,8 +399,8 @@ export interface AssistantMachines {
   keepChosen(wanted: StartAssistant): StartAssistant;
   /** The machine the assistant works on, as soon as that is clear; undefined when it is this one. */
   whenClear(signal: AbortSignal | undefined): Promise<string | undefined>;
-  /** Called when the assistant comes to this machine or goes from it. Gives the way to stop. */
-  onMove(listener: (isHere: boolean) => void): () => void;
+  /** Called when `isHere`, `isChatHere` or `isUpToDate` has changed. Gives the way to stop. */
+  onMove(listener: () => void): () => void;
   /**
    * The machine this one has taken the assistant over from although that one didn't hand it over, or was stopped in the
    * middle of something. Nobody knows what it did last: before a mail goes out or something is bought for an entry it may have been
@@ -378,7 +412,7 @@ export interface AssistantMachines {
    * it over from, or one that knew of it before the two lost sight of each other.
    */
   mayBeAtItToo(since: number): { readonly nodeId: string; readonly name: string } | undefined;
-  /** Has the machine it works on do a call that was made here. Does it here when the assistant has come here meanwhile. */
+  /** Has the machine that is to do it (`isDoneHere`) do a call that was made here. Does it here when that has become this one meanwhile. */
   passOn(method: string, params: unknown, signal: AbortSignal | undefined): Promise<unknown>;
   projects(): Promise<readonly KnownProject[]>;
   wake(nodeId: string, signal: AbortSignal | undefined): Promise<WakeAnswer>;

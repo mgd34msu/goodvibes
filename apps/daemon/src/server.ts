@@ -150,6 +150,7 @@ import { letGoOfFormerAccounts, takeOverSecretsOfNamedAccounts } from './former-
 import { FormerKeys } from './former-keys.ts';
 import { FormerSummaries } from './former-summaries.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
+import { isUnanswered } from './no-model-answer.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
 import { applyEventRetentionPolicyFromSettings, startDaemonIdleMaintenanceTimer } from './daemon-storage.ts';
 import { createDaemonChannelBridge } from './daemon-channel-bridge.ts';
@@ -754,6 +755,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isSessionPaused: (sessionId) => pausedFleetSessions.has(sessionId),
       pausedSessions: pausedFleetSessions,
       keepFiles: (sessionId, files) => files.flatMap((file) => keepLargeFiles(dataDir, sessionId, [file], SMALL_FILE_CHARS)),
+      isUnanswered,
       deferOutboxDrain: true,
       skipUnregisteredOutboxKinds: true,
     });

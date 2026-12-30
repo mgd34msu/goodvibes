@@ -84,10 +84,11 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
     if (session.status === 'waiting_approval' || session.status === 'suspended' || engine.isCutOffByPause(lookId)) return 'waits';
     if (session.status === 'running' || session.activeTurnId || sink.listQueued(lookId).length > 0) return 'works';
     const reply = sink.lastMessage(lookId);
-    if (reply?.role !== 'assistant' || reply.deliveryState === 'failed') return 'failed';
+    if (reply?.role !== 'assistant') return 'unanswered';
+    if (reply.deliveryState === 'failed') return reply.turnId !== undefined && sink.wasUnanswered(lookId, reply.turnId) ? 'unanswered' : 'failed';
     // The user has stopped it, or GoodVibes ended.
     if (reply.deliveryState !== 'cancelled' || reply.turnId === undefined || !sink.wasCutOff(lookId, reply.turnId)) return 'done';
-    return daemon.cutOffWork.isOpen(lookId) ? 'works' : 'failed';
+    return daemon.cutOffWork.isOpen(lookId) ? 'works' : 'unanswered';
   };
 
   return {
@@ -194,6 +195,9 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
       } : undefined;
     },
     timeOf: (messageId) => sink.db.query<{ at: number }, [string]>('SELECT created_at AS at FROM messages WHERE id = ?').get(messageId)?.at,
+    answeredAt: ({ sessionId }) => sink.db.query<{ at: number }, [string]>(
+      "SELECT updated_at AS at FROM messages WHERE session_id = ? AND role = 'assistant' AND delivery_state = 'sent' AND unasked_json IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    ).get(sessionId)?.at ?? 0,
     unreadSince: ({ sessionId }, at) => sink.db.query<{ count: number }, [string, number]>(
       "SELECT COUNT(*) AS count FROM messages WHERE session_id = ? AND created_at > ? AND role = 'assistant' AND delivery_state <> 'streaming' AND is_summary IS NOT 1",
     ).get(sessionId, at)!.count,

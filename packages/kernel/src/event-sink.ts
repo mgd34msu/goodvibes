@@ -2345,6 +2345,18 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     ).get(sessionId)?.status === 'denied';
   }
 
+  /** Whether the user has written into the reply of this turn since a card of it came that was still open when GoodVibes ended. */
+  hasWrittenSinceOpenCard({ sessionId, turnId }: Pick<CutOffTurn, 'sessionId' | 'turnId'>): boolean {
+    return this.db.query<{ found: number }, [string, string, string]>(`
+      SELECT 1 AS found FROM messages m
+      WHERE m.session_id = ?1 AND m.turn_id = ?2 AND m.role = 'user' AND m.happened_json IS NULL
+        AND m.rowid > (SELECT MIN(rowid) FROM messages WHERE session_id = ?1 AND turn_id = ?2)
+        AND m.created_at >= (
+          SELECT MIN(created_at) FROM approvals WHERE session_id = ?1 AND turn_id = ?2 AND (status = 'pending' OR decision_reason = ?3)
+        ) LIMIT 1
+    `).get(sessionId, turnId, STARTED_AGAIN) !== null;
+  }
+
   getApproval(approvalId: string): ApprovalRecord | undefined {
     const r = this.db.query<
       {

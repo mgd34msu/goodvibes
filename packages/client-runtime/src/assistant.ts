@@ -1,6 +1,14 @@
 /** The assistant, as the apps load and change it. */
 import { ASSISTANT_CALLS, MACHINE_CALLS } from '@goodvibes/contracts/assistant-calls';
-import type { AssistantItem, AssistantState, KnownProject, SaveItem, StartAssistant, WakeAnswer } from '@goodvibes/contracts';
+import type {
+  AssistantItem,
+  AssistantPicture,
+  AssistantState,
+  KnownProject,
+  SaveItem,
+  StartAssistant,
+  WakeAnswer,
+} from '@goodvibes/contracts';
 import type { ProgramRpcCall } from './program-models.ts';
 
 export const loadAssistant = async (call: ProgramRpcCall): Promise<AssistantState> =>
@@ -12,6 +20,13 @@ export const startAssistant = async (call: ProgramRpcCall, chosen: StartAssistan
 
 export const changeAssistant = async (call: ProgramRpcCall, changed: StartAssistant): Promise<AssistantState> =>
   await call(ASSISTANT_CALLS.change, changed) as AssistantState;
+
+/** Null when it has a figure. */
+export const loadAssistantPicture = async (call: ProgramRpcCall): Promise<AssistantPicture | null> =>
+  await call(ASSISTANT_CALLS.picture, {}) as AssistantPicture | null;
+
+export const setAssistantPicture = async (call: ProgramRpcCall, picture: AssistantPicture): Promise<AssistantState> =>
+  await call(ASSISTANT_CALLS.setPicture, picture) as AssistantState;
 
 /** The user has seen its messages up to this one. */
 export const markAssistantRead = async (call: ProgramRpcCall, upTo: string): Promise<AssistantState> =>

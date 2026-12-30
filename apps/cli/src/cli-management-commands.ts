@@ -21,6 +21,7 @@ import {
   groupProgramModels,
   isRefused,
   isUnknownMethod,
+  listedChats,
   loadProgramSetups,
   nameOfProgram,
   parseContractCriteria,
@@ -590,7 +591,7 @@ export async function handleDaemonManagementCommand(input: {
       cursor: snapshot.cursor,
       permissionMode: snapshot.permissionMode,
       defaultDriver: snapshot.defaultDriver,
-      sessions: snapshot.sessions.length,
+      sessions: listedChats(snapshot).length,
       activeFleet: runningAgents(snapshot.fleet).length,
       pendingApprovals: snapshot.approvals.length,
     };
@@ -774,7 +775,7 @@ export async function handleDaemonManagementCommand(input: {
     if (sub !== undefined && sub !== 'list') {
       return emitUsageError(`Unknown sessions subcommand "${sub}". Usage: goodvibes sessions [list|show <id>|resume <id>|export <id> [json|markdown] [file]|import [<program> [<id>...]] [--all]]`, parsed.output, out, errOut);
     }
-    const sessions = snapshot.sessions;
+    const sessions = listedChats(snapshot);
     if (parsed.output === 'json') { out(`${JSON.stringify({ sessions }, null, 2)}\n`); return 0; }
     for (const s of sessions) {
       out(`${sanitizeDisplayText(s.id)}  [${sanitizeDisplayText(s.driverId)}]  ${sanitizeDisplayText(stateWords(s.status)).padEnd(8)}  ${sanitizeDisplayText(s.title)}\n`);

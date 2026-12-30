@@ -7,7 +7,7 @@ import {
   type ApprovalScope,
   type EventEnvelope,
 } from '@goodvibes/contracts';
-import { approvalChoices, approvedText, goOnNow, limitedLine, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, goOnNow, limitedLine, listedChats, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
 import { programOf, setSessionModel } from '../program-models.ts';
 import { otherMessagesText } from '../tree-and-checkpoints.ts';
@@ -1796,9 +1796,8 @@ export function handleDaemonEvent(
       resetMidStreamBuffers(tui);
       tui.resolvingApprovalIds.clear();
       tui.pendingApprovalScopeConfirm = null;
-      const fallback = tui.client
-        .getState()
-        .sessions.find((s) => s.id !== deletedId && (!tui.deps.sshActive || s.driverId === 'native'));
+      const fallback = listedChats(tui.client.getState())
+        .find((s) => s.id !== deletedId && (!tui.deps.sshActive || s.driverId === 'native'));
       if (fallback) {
         actions.setSessionId(fallback.id);
         actions.setTransientStatus('The chat you were in was deleted. This is another one');

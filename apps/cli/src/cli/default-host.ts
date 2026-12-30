@@ -69,7 +69,7 @@ async function getReadyOnHost(opened: OpenHost, start: DefaultHostStart, isWindo
   lifecycle.connectAgain = () => createHostClient({ environmentId: host.id, ...access, isFullScreen: false });
   try {
     const place = await placeOnHost(client, snapshot, start.cwd);
-    const parsed = place.isSame ? start.parsed : withoutFolder(start.parsed, lastChat(snapshot.sessions) !== undefined);
+    const parsed = place.isSame ? start.parsed : withoutFolder(start.parsed, lastChat(snapshot) !== undefined);
     const ready = await prepareSessionAndMaybeRunHeadless({
       ...start,
       parsed,
@@ -164,7 +164,7 @@ export class DefaultHostCall {
       call.stop();
       return undefined;
     }
-    const isOnlyThere = parsed.resumeSessionId !== undefined || (parsed.continueLast === true && !lastChat(snapshot.sessions));
+    const isOnlyThere = parsed.resumeSessionId !== undefined || (parsed.continueLast === true && !lastChat(snapshot));
     // The full screen opens with the message, and sends it when it is known where to.
     if (!call.hasTried && (isOnlyThere || (says(parsed.prompt) && !opensFullScreen(start)))) {
       start.out(`Calling ${call.name}…\n`);

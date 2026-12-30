@@ -6,6 +6,7 @@ import {
   heldLevelText,
   isUnknownMethod,
   limitedLine,
+  listedChats,
   modeOfChat,
   nameOfProgram,
   ofThisChat,
@@ -1815,7 +1816,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           return fleetCmd ? { kind: 'run', cmd: fleetCmd } : null;
         }
         if (picked.id === '__modal:sessions') {
-          const sessions = activeClient.getState().sessions;
+          const sessions = listedChats(activeClient.getState());
           const sPicked = await invokePicker({
             title: 'Chats',
             items: sessions.map((s) => ({ id: s.id, label: s.title, category: nameOfProgram(s.driverId), detail: `${s.id} (${stateWords(s.status)})` })),

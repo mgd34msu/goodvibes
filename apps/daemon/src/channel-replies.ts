@@ -2,8 +2,9 @@
  * What goes to a chat channel: the reply to each message that came from it, and what the agent says in that
  * session later by itself. What the user writes in the app is answered in the app.
  */
-import { firstPart, shortTitle, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
+import { firstPart, shortTitle, type Happened, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
+import { goesOnAfterRestart } from './cut-off-work.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { instructionAfter } from './own-reply.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
@@ -23,8 +24,9 @@ export interface CutOffReply {
 }
 
 interface ChatTurn {
-  readonly chat: Chat;
-  /** The message it replies to; none when the program began the turn by itself. */
+  /** Where its reply is said: first in the chat that asked for it, or that the session goes on in. */
+  readonly chats: readonly Chat[];
+  /** The message it replies to; none when no message from a chat asked for it. */
   readonly messageId?: string | undefined;
 }
 
@@ -78,6 +80,8 @@ export class ChannelReplies {
     private readonly pluginHost: Pick<DaemonPluginHost, 'sendChannelMessage'>,
     /** Whether the session's program still works on something after its reply. */
     private readonly hasWork: (sessionId: string) => boolean,
+    /** The channels the user has chosen for what the assistant writes by itself, when this is its chat. */
+    private readonly chosenFor: (sessionId: string, isUrgent: boolean) => readonly string[] = () => [],
   ) {
     sink.keepWithEvents((event) => this.follow(event));
     engine.onLateReply(({ sessionId, turnId, text }) => {
@@ -108,7 +112,7 @@ export class ChannelReplies {
         })();
       } else {
         // One that was still to begin when GoodVibes ended begins now.
-        this.turns.set(turnId, { chat, messageId });
+        this.turns.set(turnId, { chats: this.withChosen(sessionId, messageId, chat), messageId });
       }
     }
     this.sendWaiting();
@@ -218,9 +222,32 @@ export class ChannelReplies {
   private sayCutOff(sessionId: string, { to, reply }: CutOffReply): Chat | undefined {
     const asked = this.chatOf(sessionId, to.id);
     if (asked) this.forget(sessionId, to.id);
-    const chat = asked ?? (to.ownTurn ? this.chatOf(sessionId, LATER) : undefined);
-    if (chat) this.say(chat, reply.content, sessionId, reply.turnId ?? reply.id);
+    const chat = asked ?? (to.ownTurn || to.happened ? this.chatOf(sessionId, LATER) : undefined);
+    this.sayIn(this.withChosen(sessionId, to.id, chat), reply.content, sessionId, reply.turnId ?? reply.id);
     return chat;
+  }
+
+  /** Where a reply is said: in this chat, and what the assistant answers to something that has happened also in the channels chosen for that. */
+  private withChosen(sessionId: string, messageId: string, chat: Chat | undefined): readonly Chat[] {
+    const happened = this.chosenFor(sessionId, true).length > 0 ? this.happenedBehind(sessionId, messageId) : undefined;
+    const chosen = happened ? this.chosenFor(sessionId, happened.needsUser === true) : [];
+    return [...(chat ? [chat] : []), ...chosen.filter((channelId) => channelId !== chat?.channelId).map((channelId) => ({ channelId, sender: '' }))];
+  }
+
+  /** What has happened that this message tells of, or the one before it when it only has the agent go on. */
+  private happenedBehind(sessionId: string, messageId: string): Happened | undefined {
+    const goesOn = (id: string): boolean => {
+      const message = this.sink.getMessage(id);
+      return message?.ownTurn !== undefined || goesOnAfterRestart(message);
+    };
+    const about = this.sink.aboutMessage(messageId);
+    if (about?.happened || !goesOn(messageId)) return about?.happened;
+    let isBefore = false;
+    return this.sink.lastMessage(sessionId, ({ id, role }) => {
+      if (id === messageId) isBefore = true;
+      else if (isBefore && role === 'user') return !goesOn(id);
+      return false;
+    })?.happened;
   }
 
   private cutOffIn(sessionId: string, turnId: string): CutOffReply | undefined {
@@ -258,20 +285,21 @@ export class ChannelReplies {
       // A reply that is paused is said once it has gone on, also after a restart.
       if (event.isPaused) return;
       const turn = this.end(event) ?? this.endPaused(event);
-      if (turn?.messageId === undefined) return;
+      const [chat] = turn?.messageId === undefined ? [] : turn.chats;
+      if (!chat) return;
       const instruction = instructionAfter(this.sink, event);
-      if (instruction) this.expect(sessionId, instruction.id, turn.chat);
-      else this.say(turn.chat, '[GoodVibes] The agent was stopped.', sessionId, turnId);
+      if (instruction) this.expect(sessionId, instruction.id, chat);
+      else this.say(chat, '[GoodVibes] The agent was stopped.', sessionId, turnId);
       return;
     }
     const turn = this.end(event);
     if (!turn) return;
     if (event.type === 'turn.completed') {
-      this.say(turn.chat, event.content, sessionId, turnId);
+      this.sayIn(turn.chats, event.content, sessionId, turnId);
       return;
     }
     const reason = event.error.trim();
-    this.say(turn.chat, reason ? `[GoodVibes] The agent could not finish: ${shortTitle(reason, 400)}` : '[GoodVibes] The agent could not finish.', sessionId, turnId);
+    this.sayIn(turn.chats, reason ? `[GoodVibes] The agent could not finish: ${shortTitle(reason, 400)}` : '[GoodVibes] The agent could not finish.', sessionId, turnId);
   }
 
   private begin({ sessionId, turnId, goesOnFrom, userMessageId: messageId }: Extract<SessionEvent, { type: 'turn.started' }>): void {
@@ -284,15 +312,15 @@ export class ChannelReplies {
     const asked = arriving ?? this.chatOf(sessionId, messageId);
     if (asked) {
       this.expect(sessionId, LATER, asked);
-      this.turns.set(turnId, { chat: asked, messageId });
+      this.turns.set(turnId, { chats: this.withChosen(sessionId, messageId, asked), messageId });
       return;
     }
     const chat = this.chatOf(sessionId, LATER);
-    if (!chat) return;
-    if (this.sink.aboutMessage(messageId)?.ownTurn) {
-      this.turns.set(turnId, { chat });
-      return;
-    }
+    const about = this.sink.aboutMessage(messageId);
+    const isFromNobody = Boolean(about?.ownTurn || about?.happened);
+    const chats = this.withChosen(sessionId, messageId, isFromNobody ? chat : undefined);
+    if (chats.length > 0) this.turns.set(turnId, { chats });
+    if (isFromNobody || chats.length > 0 || !chat) return;
     // The user goes on in the app. What the chat asked for and is still at work is told there all the same, but
     // nothing more is said to someone else.
     const isOthers = this.engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other';
@@ -313,7 +341,7 @@ export class ChannelReplies {
     const chat = messageId && this.chatOf(sessionId, messageId);
     if (!chat) return undefined;
     this.forget(sessionId, messageId);
-    return { chat, messageId };
+    return { chats: [chat], messageId };
   }
 
   private chatOf(sessionId: string, messageId: string): Chat | undefined {
@@ -342,6 +370,10 @@ export class ChannelReplies {
   private forget(sessionId: string, messageId: string): void {
     this.sink.db.query('DELETE FROM daemon_channel_replies WHERE session_id = ? AND message_id = ?').run(sessionId, messageId);
     if (messageId !== LATER) this.awaitedChanged?.();
+  }
+
+  private sayIn(chats: readonly Chat[], text: string, sessionId: string, turnId: string): void {
+    for (const chat of chats) this.say(chat, text, sessionId, turnId);
   }
 
   private say({ channelId, sender }: Chat, text: string, sessionId: string, turnId: string): void {

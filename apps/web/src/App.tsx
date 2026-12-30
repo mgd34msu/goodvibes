@@ -172,6 +172,7 @@ export {
   buildClientRoutes, normalizeHttpBaseUrl, performSignOutReset, type AppPaletteContext, type AppSlashCommandContext, type SignOutResetHooks,
 };
 
+const AbovePage = lazy(() => import('./components/AbovePage.tsx').then((m) => ({ default: m.AbovePage })));
 const AssistantKeeper = lazy(() => import('./components/AssistantKeeper.tsx').then((m) => ({ default: m.AssistantKeeper })));
 const AssistantPage = lazy(() => import('./components/AssistantPage.tsx').then((m) => ({ default: m.AssistantPage })));
 const AfterStart = lazy(() => import('./components/AfterStart.tsx').then((m) => ({ default: m.AfterStart })));
@@ -179,8 +180,6 @@ const AppSidebar = lazy(() => import('./app/AppSidebar.tsx').then((m) => ({ defa
 const LazyCommandPaletteHost = lazy(() => import('./app/LazyCommandPaletteHost.tsx').then((m) => ({ default: m.LazyCommandPaletteHost })));
 const ConfirmDialog = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })));
 const ConnectionGate = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConnectionGate })));
-const CopiedHomeBanner = lazy(() => import('./components/CopiedHome.tsx').then((m) => ({ default: m.CopiedHomeBanner })));
-const DateReminders = lazy(() => import('./components/DateReminders.tsx').then((m) => ({ default: m.DateReminders })));
 const DesktopHosts = lazy(() => import('./components/DesktopHosts.tsx').then((m) => ({ default: m.DesktopHosts })));
 const PluginPromptModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.PluginPromptModal })));
 const ShareLinkOpening = lazy(() => import('./components/ShareLinkOpening.tsx').then((m) => ({ default: m.ShareLinkOpening })));
@@ -1579,8 +1578,15 @@ export function App() {
           )}
           {isAfterStart && (
             <Suspense fallback={null}>
-              <CopiedHomeBanner client={activeClientState} store={clientStore} isConnected={connection === 'connected'} onNotify={notify} />
-              <DateReminders client={activeClientState} store={clientStore} isConnected={connection === 'connected'} onNotify={notify} />
+              <AbovePage
+                connectionId={hostMountKey}
+                shownChatId={destination === 'chat' ? activeSessionId : undefined}
+                onOpenChat={openChat}
+                client={activeClientState}
+                store={clientStore}
+                isConnected={connection === 'connected'}
+                onNotify={notify}
+              />
             </Suspense>
           )}
 

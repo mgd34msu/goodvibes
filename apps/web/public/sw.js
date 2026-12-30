@@ -18,7 +18,7 @@ const OWN_CACHE_PREFIXES = ['goodvibes-'];
 /** The page keeps all its files here (`keep-parts.ts`), about 270 for each version. */
 const MAX_ASSET_ENTRIES = 900;
 const SHELL_NETWORK_WAIT_MS = 1500;
-const HASHED_ASSET_RE = /^\/assets\/.+-[A-Za-z0-9_-]{3,}\.(?:js|mjs|css|woff2|png|svg|webp|jpg|jpeg|wasm|map)$/i;
+const HASHED_ASSET_RE = /^\/assets\/.+-[A-Za-z0-9_-]{3,}\.(?:js|mjs|css|woff2|png|svg|webp|jpg|jpeg|wasm|map|f16)$/i;
 
 const NEVER_CACHE_PREFIXES = [
   '/api',

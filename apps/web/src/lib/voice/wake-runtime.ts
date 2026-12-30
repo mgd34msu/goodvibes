@@ -1,5 +1,6 @@
 import { errMsg } from '../rpc-helpers.ts';
-import { ONE_CHANNEL, microphoneProblem, onAndroid } from './microphone-problem.ts';
+import { ONE_CHANNEL, microphoneProblem } from './microphone-problem.ts';
+import { onAndroid } from './recognition.ts';
 import {
   DEFAULT_WAKE_PHRASES,
   WAKE_PHRASE_STORAGE_KEY,

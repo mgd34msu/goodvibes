@@ -1,0 +1,75 @@
+/* The call with the agent of a chat. Loaded with the first one. */
+.gv-call {
+  max-width: var(--reading-width);
+  width: 100%;
+  margin: 0 auto 8px;
+  padding: 10px 12px 10px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  font-size: var(--text-sm);
+}
+
+.gv-call-buttons { flex: none; }
+.gv-call-buttons .gv-btn { white-space: nowrap; }
+.gv-call-length { font-variant-numeric: tabular-nums; }
+
+/* It grows with the voice of the user */
+.gv-call-level {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  margin: 4px 6px 4px 2px;
+  border-radius: 50%;
+  background: var(--accent);
+  transform: scale(calc(0.8 + 0.9 * var(--level, 0)));
+}
+
+.gv-call-level[data-phase='thinking'],
+.gv-call-level[data-phase='speaking'] { animation: gv-call-breathe 1.2s ease-in-out infinite; }
+.gv-call-level[data-phase='muted'],
+.gv-call-level[data-phase='away'],
+.gv-call-level[data-phase='taken'],
+.gv-call-level[data-phase='starting'] { background: var(--text-3); }
+
+@keyframes gv-call-breathe {
+  50% { opacity: 0.45; transform: scale(1.25); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gv-call-level { animation: none !important; transform: none; }
+}
+
+/* About four lines, and the last ones in view */
+.gv-call-words {
+  margin: 0;
+  max-height: 6em;
+  overflow-y: auto;
+  font-size: var(--text-md);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.gv-call-words.of-user { color: var(--text-2); }
+
+.gv-call-bar {
+  max-width: none;
+  width: auto;
+  margin: 8px 12px 0;
+  padding: 6px 8px 6px 12px;
+}
+
+.gv-call-open {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}

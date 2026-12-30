@@ -270,7 +270,7 @@ export class AssistantHandoff {
       assistant.happened(`wake:${nodeId}:${waiting.map(({ id }) => id).join(',')}:${Date.now()}`, [
         `${name} was sent the signal that turns it on, and hasn't come. The user has to turn it on.`,
         `Until then this waits: ${waiting.map(({ title, id }) => `"${title}" [${id}]`).join(', ')}. It begins by itself.`,
-      ].join('\n'), { source: 'agent', text: `${name} did not turn on` });
+      ].join('\n'), { source: 'agent', text: `${name} did not turn on`, needsUser: true });
     }).catch(() => {});
     const first = await Promise.race([answer, inAMoment()]);
     return first?.is === 'unreachable' ? first.why : undefined;

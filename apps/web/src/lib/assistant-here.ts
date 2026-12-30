@@ -23,6 +23,8 @@ export interface AssistantHere {
   readonly load: () => void;
   /** Its chat, or the page to set it up while there is none. */
   readonly open: () => void;
+  /** Opens its chat and calls it. */
+  readonly call: () => void;
   /** Its list, or the same page. */
   readonly openList: () => void;
   readonly openSettings: () => void;

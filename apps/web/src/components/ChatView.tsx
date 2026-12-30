@@ -34,6 +34,7 @@ import {
   isSameDay,
   isStopping,
   levelOfChat,
+  listedChats,
   newIdempotencyKey,
   NotReachedError,
   replyToStop,
@@ -330,6 +331,8 @@ export function ChatView(props: {
   const storeServiceId = useClientStore(effectiveStore, (known) => known.serviceId);
   const storeRights = useClientStore(effectiveStore, (known) => known.rights);
   const storeIsLoaded = useClientStore(effectiveStore, (known) => known.isLoaded);
+  // The app opens none of the assistant's own by itself.
+  const storeHasChats = useClientStore(effectiveStore, (known) => listedChats(known).length > 0);
 
   const connection = stateProp ? stateProp.connection : storeConnection;
   const rights = stateProp ? stateProp.rights : storeRights;
@@ -353,7 +356,7 @@ export function ChatView(props: {
     : storeOlderCount;
   // Without a session: while the list of them is on its way, or the app is about to open one of it.
   const isLoading = !stateProp && !isFresh && !isLoaded
-    && (activeSessionId !== undefined || sessions.length > 0 || isFirstConnecting);
+    && (activeSessionId !== undefined || storeHasChats || isFirstConnecting);
   const isNewChat = !isLoading && olderCount === 0 && messages.every(holdsOnlyStarted);
   const queued = stateProp
     ? (activeSessionId ? (stateProp.queuedBySession[activeSessionId] ?? []) : [])

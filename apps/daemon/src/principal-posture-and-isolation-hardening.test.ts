@@ -1272,6 +1272,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
         mailFiles: null,
         dateReminders: null,
         assistant: null,
+        assistantPlace: null,
         assistantWork: null,
         assistantHandoff: null,
         areSshCommandsRunning: false,

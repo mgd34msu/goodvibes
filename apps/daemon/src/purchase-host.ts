@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { firstChars, isPurchaseWait, PURCHASE_TOOL, PURCHASE_WAIT, type ApprovalRecord, type BankAsksNote, type ToolActivitySummary } from '@goodvibes/contracts';
+import { firstChars, isPurchaseWait, PURCHASE_TOOL, PURCHASE_WAIT, type ApprovalRecord, type AssistantMachines, type BankAsksNote, type ToolActivitySummary } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { PurchaseHost } from '@goodvibes/mod-payments';
 import type { ChannelReplies } from './channel-replies.ts';
@@ -28,6 +28,8 @@ export function createPurchaseHost(deps: {
   readonly worksByItself: (sessionId: string) => boolean;
   readonly subscribeSetting: (key: string, listener: () => void) => () => void;
   readonly started: () => Promise<void>;
+  readonly stopped: AbortSignal;
+  readonly assistantMachines: Pick<AssistantMachines, 'whenClear'>;
   readonly purchaseChats: Pick<PurchaseChats, 'linkedChats' | 'noteAsked' | 'askedIn' | 'isOneOfSeveral'>;
   readonly changed: () => void;
   /** Tells the apps that are open and the user's devices that the bank checks a payment. */
@@ -171,6 +173,11 @@ export function createPurchaseHost(deps: {
     },
     changed: () => { if (!isStopped()) deps.changed(); },
     started: deps.started,
+    goesOnHere: async (sessionId) => {
+      // Its agents stay where they are.
+      if (!live.assistant?.isChat(sessionId) && !live.assistant?.isLook(sessionId)) return true;
+      return await deps.assistantMachines.whenClear(deps.stopped) === undefined;
+    },
     isEnding: isStopped,
   };
 }

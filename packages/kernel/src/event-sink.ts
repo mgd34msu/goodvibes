@@ -220,6 +220,9 @@ export function readTurnContinuation(value: unknown): TurnContinuation | undefin
   return typeof crashes === 'number' ? { continuesReply: continuesReply === true, crashes } : undefined;
 }
 
+/** Why nobody can answer a card any more. */
+const STARTED_AGAIN = 'GoodVibes started again before you answered';
+
 /** What `turnAtWork` gives, after it was stored or has come from another machine. */
 export function readRunTurn(value: unknown): Omit<CutOffTurn, 'asked' | 'on'> | undefined {
   if (!value || typeof value !== 'object') return undefined;
@@ -636,7 +639,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             ...(a.detail !== null ? { detail: a.detail } : {}),
             ...readApprovalExtra(a.extra_json),
             status: 'denied',
-            decisionReason: 'GoodVibes started again before you answered',
+            decisionReason: STARTED_AGAIN,
             createdAt: a.created_at,
             resolvedAt: now,
           },
@@ -708,7 +711,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     // With those of an earlier end, when GoodVibes ended again before they went on. Kept before the turns end below.
     const cutOffTurns = [
       ...this.keptCutOffTurns().filter(({ sessionId, assistantMessageId }) =>
-        sessionById.get(sessionId)?.status === 'idle' && this.lastMessage(sessionId)?.id === assistantMessageId),
+        (sessionId === elsewhere || sessionById.get(sessionId)?.status === 'idle') && this.lastMessage(sessionId)?.id === assistantMessageId),
       ...cutOffNow,
     ];
     this.keepCutOffTurns(cutOffTurns);
@@ -821,10 +824,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   /**
-   * The machine that was at work in this session can't be reached any more: the reply it was writing is cut off, and its
-   * cards go. Gives what those have asked.
+   * What was at work in this session, on another machine or before a restart, isn't any more: the reply that was being
+   * written is cut off, and its cards go. Gives what those have asked.
    */
-  endWorkOfElsewhere(sessionId: string, decisionReason: string): string | undefined {
+  endWorkOfElsewhere(sessionId: string, decisionReason = STARTED_AGAIN): string | undefined {
     const now = Date.now();
     const cards = this.listApprovals(true).filter((card) => card.sessionId === sessionId);
     this.commit([

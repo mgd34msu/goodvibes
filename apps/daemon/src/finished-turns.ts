@@ -22,8 +22,14 @@ export class FinishedTurns {
   private readonly bySession = new Map<string, Finished>();
   private readonly progressTurns = new Set<string>();
 
-  constructor(sink: EventSink, private readonly announce: (turn: FinishedTurn) => void) {
-    sink.subscribe(({ event }) => {
+  constructor(
+    sink: EventSink,
+    private readonly announce: (turn: FinishedTurn) => void,
+    /** The chat of the assistant while it works on another machine, which announces what it finishes. */
+    isShownOnly: (sessionId: string) => boolean = () => false,
+  ) {
+    sink.subscribe(({ event, sessionId }) => {
+      if (sessionId !== undefined && isShownOnly(sessionId)) return;
       switch (event.type) {
         case 'turn.started': {
           const ownTurn = sink.aboutMessage(event.userMessageId)?.ownTurn;

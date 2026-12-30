@@ -383,7 +383,7 @@ export class SharedChats implements ChatSharer {
     for (const { session_id: sessionId, sender_key } of bound) {
       const sender = sender_key ?? '';
       const session = sink.getSession(sessionId);
-      if (senders.has(sender) || !session || session.status === 'closed' || engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other') continue;
+      if (senders.has(sender) || !session || session.status === 'closed' || session.assistant || engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other') continue;
       senders.add(sender);
       const line = chatLine({ channelId, sender }, '');
       const readFrom = exposure.get(sessionId).map(({ surface, origin }) => ({ surface, origin }));
@@ -443,9 +443,9 @@ export class SharedChats implements ChatSharer {
   private begunHere(): Begun {
     const goesOn = this.port.goesOnAfterRestart();
     const { db } = this.port.sink;
-    return this.port.replies.awaited().flatMap(({ messageId: id, channelId, sender }) => {
+    return this.port.replies.awaited().flatMap(({ sessionId, messageId: id, channelId, sender }) => {
       const place = this.placeOf(channelId);
-      if (place === undefined) return [];
+      if (place === undefined || this.isAssistants(sessionId)) return [];
       const waiting = db.query<{ content: string }, [string]>('SELECT content FROM queued_messages WHERE id = ?').get(id)?.content;
       const line = chatLine({ channelId, sender }, '');
       return [{ id, place, sender, goesOn, ...(waiting === undefined ? {} : { text: waiting.startsWith(line) ? waiting.slice(line.length) : waiting }) }];
@@ -518,6 +518,11 @@ export class SharedChats implements ChatSharer {
   }
 
   /** The chat this session goes on in, when another machine has it too. What other people write stays here. */
+  /** Its chat is whole on all machines, and it goes on with the messages of a machine that goes off. */
+  private isAssistants(sessionId: string): boolean {
+    return this.port.sink.getSession(sessionId)?.assistant === true;
+  }
+
   private sharedChatOf(sessionId: string): (Chat & { readonly place: string }) | undefined {
     const machines = this.port.machines();
     const bound = machines && this.port.sink.db.query<{ channelId: string; sender: string | null }, [string]>(
@@ -525,7 +530,7 @@ export class SharedChats implements ChatSharer {
     ).get(sessionId);
     const place = bound ? this.placeOf(bound.channelId) : undefined;
     if (!bound || place === undefined || machines.othersWith(place).length === 0) return undefined;
-    if (this.port.engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other') return undefined;
+    if (this.isAssistants(sessionId) || this.port.engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other') return undefined;
     return { channelId: bound.channelId, sender: bound.sender ?? '', place };
   }
 

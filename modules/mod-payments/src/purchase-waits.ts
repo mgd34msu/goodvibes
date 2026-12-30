@@ -55,6 +55,8 @@ export interface PurchaseHost {
   readonly changed: () => void;
   /** Resolves when the service has started up. */
   readonly started: () => Promise<void>;
+  /** Whether what this session was at before a restart goes on here, once that is known. Another machine may have taken it over. */
+  readonly goesOnHere: (sessionId: string) => Promise<boolean>;
   /** The service is being ended. */
   readonly isEnding: () => boolean;
 }
@@ -164,10 +166,13 @@ export class PurchaseWaits {
   async resume(): Promise<void> {
     if (this.windows.listAgentWaits().length === 0) return;
     await this.host.started();
-    if (this.isDisposed) return;
-    for (const win of this.windows.listAgentWaits()) {
-      if (!this.waiting.has(win.id)) this.begin(win, this.add(win.id));
-    }
+    await Promise.all(this.windows.listAgentWaits().map(async ({ id, sessionId }) => {
+      const isHere = await this.host.goesOnHere(sessionId);
+      const win = this.isDisposed ? null : this.windows.getWindow(id);
+      if (win?.state !== 'pending_approval' || this.waiting.has(id)) return;
+      if (isHere) this.begin(win, this.add(id));
+      else this.windows.cancelWindow(id, 'The assistant went on on another computer.');
+    }));
   }
 
   /** When a purchase that waits is bought without an answer, as things are now. */

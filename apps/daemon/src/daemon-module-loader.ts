@@ -650,9 +650,12 @@ export function populateOptInCatalog(deps: {
       worksByItself: daemonCtx.worksByItself,
       subscribeSetting,
       started: () => daemonCtx.whenToolsReady([]),
+      stopped: daemonCtx.daemonShutdownAbort.signal,
+      assistantMachines: daemonCtx.assistantMachines,
       purchaseChats,
       changed: () => {
         messageSharing?.purchasesChanged();
+        live.assistantPlace?.lookRest();
         auth.broadcastCustomEvent({ type: 'purchases.updated' }, { adminOnly: true });
       },
       tellOfBank: (bankAsks) => {

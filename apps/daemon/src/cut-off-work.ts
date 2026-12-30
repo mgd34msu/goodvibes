@@ -20,8 +20,14 @@ const CONTINUE_HERE = 'Go on here with the reply that was cut off on ';
 const continueHere = (on: string, asked: string | undefined): string => [
   `${CONTINUE_HERE}${on}, which can't be reached any more. What you had started there by then may be done, half done or still at work: look before you do anything again that changes something.`,
   'Before you send a mail or buy anything for it, look at the sent mails and the orders. If you cannot find out, tell me and leave it.',
-  ...(asked === undefined ? [] : [`You were waiting for my answer to ${asked}. I can't answer that any more, so ask again if you still need it.`]),
+  ...(asked === undefined ? [] : [stillNeeded(asked)]),
 ].join(' ');
+
+const stillNeeded = (asked: string): string => `You were waiting for my answer to ${asked}. I can't answer that any more, so ask again if you still need it.`;
+
+/** The same when its reply had ended there, and only a question was left. */
+export const askAgain = (on: string, asked: string): string => (
+  `${on} can't be reached any more. ${stillNeeded(asked)} Before you buy anything, look at the orders.`);
 
 /** Whether a turn goes on with a reply that a restart, or the end of another machine, cut off. */
 export const goesOnAfterRestart = (message: MessageRecord | undefined): boolean => (
@@ -126,8 +132,8 @@ export class CutOffWork {
     this.started.resolve();
   }
 
-  /** The machine `on` can't be reached any more, and the assistant goes on here with the reply it was writing there. */
-  takeOver(turn: CutOffTurn & { readonly on: string }): void {
+  /** The assistant goes on here with the reply it was writing on another machine, or here before it was clear that it is here. */
+  takeOver(turn: CutOffTurn): void {
     this.sink.keepCutOffTurn(turn);
     if (!this.cutOff) {
       this.takenOver.push(turn);

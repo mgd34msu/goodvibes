@@ -8,6 +8,7 @@ import {
   ASSISTANT_ELSEWHERE,
   type AssistantChange,
   type AssistantCopy,
+  type AssistantMachines,
   type AttachmentRecord,
   type MessagePart,
   type MessageRecord,
@@ -27,7 +28,7 @@ type Change = Parameters<LiveRows['write']>[0][number];
 type Settings = NonNullable<Parameters<DaemonContext['engine']['setSessionOverrides']>[1]>;
 
 /** The chat of the assistant while it works on another machine: that one does what follows from what happens in it. */
-export const isOnlyShown = ({ assistantMachines }: Pick<DaemonContext, 'assistantMachines'>, sessionId: string | undefined): boolean => (
+export const isOnlyShown = ({ assistantMachines }: { readonly assistantMachines: Pick<AssistantMachines, 'isHere'> }, sessionId: string | undefined): boolean => (
   sessionId === ASSISTANT_CHAT_ID && !assistantMachines.isHere());
 
 const asEntry = (event: SessionEvent, at?: number): CommitEntry => ({ sessionId: ASSISTANT_CHAT_ID, event, ...(at !== undefined ? { at } : {}) });
@@ -39,12 +40,12 @@ const isSame = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.s
 
 const isOwnPart = ({ kind }: MessagePart): boolean => kind === 'agent' || kind === 'workflow';
 
-function endOf({ id, turnId, sessionId, content, deliveryState, error, isSteered }: MessageRecord): SessionEvent | undefined {
+function endOf({ id, turnId, sessionId, content, deliveryState, error, isSteered }: MessageRecord, isCutOff: boolean): SessionEvent | undefined {
   if (turnId === undefined) return undefined;
   const turn = { sessionId, turnId, assistantMessageId: id };
   switch (deliveryState) {
     case 'sent': return { type: 'turn.completed', ...turn, content };
-    case 'cancelled': return { type: 'turn.cancelled', ...turn, partialContent: content, ...(isSteered ? { isSteered } : {}) };
+    case 'cancelled': return { type: 'turn.cancelled', ...turn, partialContent: content, ...(isSteered ? { isSteered } : {}), ...(isCutOff ? { isCutOff } : {}) };
     case 'failed': return { type: 'turn.failed', ...turn, error: error ?? content };
     default: return undefined;
   }
@@ -140,13 +141,14 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
     };
   }
 
-  /** Tells the other machines what has changed in the chat. `isLeft`: another machine has left it so. */
-  look(isLeft = false): boolean {
+  /** Tells the other machines what has changed in the chat. `isLeft`: another machine has left it so. `isAnew`: also what it does now, which they may have otherwise. */
+  look({ isLeft = false, isAnew = false }: { readonly isLeft?: boolean; readonly isAnew?: boolean } = {}): boolean {
     const { store, daemon: { sink, assistantMachines } } = this;
     this.lookedAt = performance.now();
     if (sink.isClosed()) return false;
     let hasChanged = false;
     store.together(() => {
+      if (isAnew) sink.copiedChat.noteChange(CHAT_STATE, ONE_ROW);
       for (const { kind, id } of sink.copiedChat.takeChanges()) {
         // What it does right now, the machine it works on says.
         if (kind === CHAT_STATE && !assistantMachines.isHere()) continue;
@@ -184,7 +186,12 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
     if (kind === CHAT_STATE) return { ...row, turn: sink.turnAtWork(ASSISTANT_CHAT_ID) };
     if (kind !== 'message') return row;
     if (this.shown === null) this.shown = sink.copiedChat.shownIds();
-    return this.shown && !this.shown.has(keyInCopiedId(id)) ? { ...row, isAside: true } : row;
+    const { delivery_state: state, turn_id: turnId } = row.row;
+    return {
+      ...row,
+      ...(this.shown && !this.shown.has(keyInCopiedId(id)) ? { isAside: true } : {}),
+      ...(state === 'cancelled' && typeof turnId === 'string' && sink.wasCutOff(ASSISTANT_CHAT_ID, turnId) ? { isCutOff: true } : {}),
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -195,7 +202,6 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
   write(all: readonly Change[]): void {
     const { sink, assistantMachines } = this.daemon;
     const { copiedChat } = sink;
-    const isHere = assistantMachines.isHere();
     if (!sink.getSession(ASSISTANT_CHAT_ID)) {
       const isDeleted = all.some(({ kind, value }) => kind === CHAT_SETTINGS && value === undefined);
       if (isDeleted || all.every(({ value }) => value === undefined)) return;
@@ -206,9 +212,12 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
       return;
     }
 
+    // A chat that is new here is none of this machine's, and that is only known once it is there.
+    const isHere = assistantMachines.isHere();
     const rows = all.filter(({ kind }) => kind !== 'prompt' && (kind !== CHAT_STATE || !isHere));
     const messages = rows.filter(({ kind }) => kind === 'message');
     const ids = messages.map(({ id }) => keyInCopiedId(id));
+    const cutOff = new Set(messages.filter(({ value }) => hasMark(value, 'isCutOff')).map(({ id }) => keyInCopiedId(id)));
     const before = new Map(ids.map((id) => [id, messages.length > MANY_MESSAGES ? undefined : sink.getMessage(id)]));
     const putIn = (): void => {
       // The messages in the order they were written in, and what it does now at the end.
@@ -227,7 +236,7 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
     const told = [
       ...(isReadAgain ? [] : ids.flatMap((id) => {
         const message = sink.getMessage(id);
-        return message ? this.eventsOf(before.get(id), message, isHere) : [];
+        return message ? this.eventsOf(before.get(id), message, { isHere, isCutOff: cutOff.has(id) }) : [];
       })),
       ...this.eventsOfQueue(rows, queuedBefore),
       ...[...cards].flatMap((id) => {
@@ -255,7 +264,7 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
     if (!isHere) return;
     // The others are told what it does here, not what another machine believes.
     if (all.some(({ kind }) => kind === CHAT_STATE)) copiedChat.noteChange(CHAT_STATE, ONE_ROW);
-    this.weaveIn(messages.flatMap(({ value }, at) => (before.get(ids[at]!) === undefined && value !== undefined && !isAside(value) ? ids[at]! : [])));
+    this.weaveIn(messages.flatMap(({ value }, at) => (before.get(ids[at]!) === undefined && value !== undefined && !hasMark(value, 'isAside') ? ids[at]! : [])));
   }
 
   /** When both machines had the assistant, its chat goes on with what either has written. */
@@ -290,7 +299,9 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
     if (project && project.name !== session.title) engine.upsertProject({ id: project.id, path: project.path, assistant: true, name: session.title });
   }
 
-  private eventsOf(before: MessageRecord | undefined, message: MessageRecord, isHere: boolean): CommitEntry[] {
+  private eventsOf(
+    before: MessageRecord | undefined, message: MessageRecord, { isHere, isCutOff }: { readonly isHere: boolean; readonly isCutOff: boolean },
+  ): CommitEntry[] {
     const { sink } = this.daemon;
     const { id, sessionId, role, turnId, deliveryState, driverId } = message;
     const whole = asEntry({ type: 'message.upserted', message });
@@ -298,7 +309,7 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
     if (isHere || role !== 'assistant' || turnId === undefined) return [whole];
     const wasWritten = before?.deliveryState === 'streaming';
     if (deliveryState !== 'streaming') {
-      const end = before === undefined || wasWritten ? endOf(message) : undefined;
+      const end = before === undefined || wasWritten ? endOf(message, isCutOff) : undefined;
       return end ? [whole, asEntry(end)] : [whole];
     }
     if (before && wasWritten) return growthOf(before, message)?.map((event) => asEntry(event)) ?? [whole];
@@ -348,5 +359,7 @@ const promptEnded = (promptId: string): SessionEvent => ({
   type: 'secret_prompt.resolved', sessionId: ASSISTANT_CHAT_ID, promptId, status: 'cancelled', resolvedAt: Date.now(),
 });
 
-const isAside = (value: unknown): boolean => (value as { readonly isAside?: unknown }).isAside === true;
+/** `isAside`: the chat doesn't show it, as it is on another branch. `isCutOff`: the reply ended because its machine did. */
+const hasMark = (value: unknown, mark: 'isAside' | 'isCutOff'): boolean => (
+  value !== null && typeof value === 'object' && (value as Readonly<Record<string, unknown>>)[mark] === true);
 const writtenAt = ({ value }: Change): number => (isCopiedRow(value) ? Number(value.row['created_at']) : 0);

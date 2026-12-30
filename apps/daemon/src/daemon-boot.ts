@@ -1198,9 +1198,11 @@ export function createDaemonAutoUpdater(deps: {
   readonly dataDir: string;
   readonly runningModules: () => readonly string[];
   readonly isDaemonIdle: () => boolean;
+  /** Whether another machine is at work in this chat. */
+  readonly isShownOnly: (sessionId: string) => boolean;
   readonly getStopDaemon: () => (() => Promise<void>) | undefined;
 }): DaemonAutoUpdater {
-  const { options, sink, live, bootRollback, dataDir, runningModules, isDaemonIdle, getStopDaemon } = deps;
+  const { options, sink, live, bootRollback, dataDir, runningModules, isDaemonIdle, isShownOnly, getStopDaemon } = deps;
   const defaultUpdaterBinaryPath = options.autoUpdate?.binaryPath
     ? resolveRuntimeBinaryPath(options.autoUpdate.binaryPath)
     : resolveDefaultRollbackTargets(options, dataDir)?.[0]?.path;
@@ -1221,7 +1223,7 @@ export function createDaemonAutoUpdater(deps: {
       if (live.daemonStopped || sink.isClosed()) return ['daemon:stopping'];
       const active: string[] = [];
       for (const s of sink.listSessions()) {
-        if (s.status === 'running' || s.status === 'waiting_approval') {
+        if ((s.status === 'running' || s.status === 'waiting_approval') && !isShownOnly(s.id)) {
           active.push(`session:${s.id}`);
         }
       }

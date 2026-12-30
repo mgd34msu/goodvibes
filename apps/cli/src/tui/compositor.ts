@@ -1764,7 +1764,7 @@ export function buildScreenFrame(
   const { turnRunning, throbberKey } = state.header;
   const placeholderText = turnRunning
     // In the chat of an agent Esc goes back
-    ? `Type a follow-up (queued)${throbberKey && isStopFree ? ` or press ${throbberKey.key === 'esc' ? 'Esc' : 'Ctrl+C'} to cancel` : ''}`
+    ? `Write while it works${throbberKey && isStopFree ? `, or press ${throbberKey.key === 'esc' ? 'Esc' : 'Ctrl+C'} to stop` : ''}`
     : state.nextMessage
       ? `Tab: ${state.nextMessage}`
       : assistant ? `Write to ${safeTitle}`

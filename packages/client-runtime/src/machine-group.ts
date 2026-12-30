@@ -234,7 +234,7 @@ export function machineLine({ workers }: Machines, { id, isThis, isConnected, is
   if (isConnected) return 'connected';
   const { isOn, lastOnAt } = workers.find((worker) => worker.id === id) ?? {};
   if (isOn) return 'connected with another machine of the group';
-  if (lastOnAt !== undefined) return `not connected, last on ${lastUsedText(lastOnAt)}`;
+  if (lastOnAt !== undefined) return Date.now() - lastOnAt < 30_000 ? 'not connected, on until just now' : `not connected, last on ${lastUsedText(lastOnAt)}`;
   return isTried ? 'not connected; GoodVibes keeps trying' : 'not connected';
 }
 

@@ -1769,7 +1769,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     const started = Promise.withResolvers<void>();
     const ownNodeId = (): string => live.clusterService?.group.nodeId ?? sink.serviceId ?? 'here';
-    const knownProjects = new KnownProjects({ sink, policy }, ownNodeId, computer);
+    const knownProjects = new KnownProjects({ sink, policy }, ownNodeId, computer, () => registry.listChanged('machines'));
     const projectStands = new ProjectStands({ sink, policy }, ownNodeId);
     const assistantMachines = new GroupAssistant({
       nodeId: ownNodeId,
@@ -1973,6 +1973,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       collectDriverMcpSpecs: () => [],
       narrowSessionCeiling: () => {},
       spawnDelegatedSession: async () => { throw new Error('Turn pipeline not initialized'); },
+      useOwnTool: async () => { throw new Error('Turn pipeline not initialized'); },
     };
     daemonCtxRef = daemonCtx;
     attachDistributedAndExecutionServices(daemonCtx, cleanupRefs);
@@ -1998,6 +1999,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     clearCoreToolSessionRef = turnPipeline.clearCoreToolSession;
     daemonCtx.narrowSessionCeiling = turnPipeline.narrowSessionCeiling;
     daemonCtx.spawnDelegatedSession = turnPipeline.spawnDelegatedSession;
+    daemonCtx.useOwnTool = turnPipeline.useOwnTool;
 
     turnPipeline.wireLifecycleHooks();
     turnPipeline.registerCoreTools();
@@ -2334,6 +2336,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       idleDriverSessions,
       channelReplies,
       handOverChats: () => daemonCtxRef?.clusterBridges?.messages.handOver(),
+      handOverAssistantFiles: () => assistantMachines.handOverFiles(),
       handOverAssistant: () => assistantMachines.handOver(),
       nativeDriver,
       claudeDriver,

@@ -24,6 +24,7 @@ import { machineName } from './mesh-asker.ts';
 
 /** What is copied, and the call that is passed on, under these names. */
 const COPY = 'assistant';
+const FILES = 'assistant.files';
 const PASSED_CALL = 'assistant';
 const PLACE_KIND = 'machine.assistant';
 
@@ -149,11 +150,12 @@ export class GroupAssistant implements AssistantMachines {
     if (!this.isInGroup(svc) && this.place === 'unclear') this.move('here');
   }
 
-  /** The chat, the list and the settings go to the other machines, and come from them. */
+  /** The chat, the list, the settings and the files go to the other machines, and come from them. */
   private startCopying(): void {
     const { svc, part } = this;
     if (!svc || !part) return;
-    this.stopCopying = svc.copies.add(COPY, {
+    const stopFiles = svc.copies.add(FILES, part.files);
+    const stopRest = svc.copies.add(COPY, {
       changesSince: (cursor, maxBytes) => part.copy.changesSince(cursor, maxBytes),
       onChange: (listener) => part.copy.onChange(listener),
       take: (changes) => {
@@ -173,6 +175,10 @@ export class GroupAssistant implements AssistantMachines {
         }
       },
     });
+    this.stopCopying = () => {
+      stopFiles();
+      stopRest();
+    };
   }
 
   private isInGroup(svc: ClusterService): boolean {
@@ -184,7 +190,7 @@ export class GroupAssistant implements AssistantMachines {
   // ---------------------------------------------------------------------------
 
   private isReady(svc: ClusterService): boolean {
-    const hasAll = !svc.isLookingForPeers() && svc.copies.hasAll(COPY);
+    const hasAll = !svc.isLookingForPeers() && svc.copies.hasAll(COPY) && svc.copies.hasAll(FILES);
     const isHeldBeyond = this.beyond(svc).some(({ isHere }) => isHere);
     this.tell(hasAll && isHeldBeyond && this.part?.mainMachine() === this.own);
     return hasAll && !isHeldBeyond;
@@ -231,6 +237,18 @@ export class GroupAssistant implements AssistantMachines {
 
   private async goAway(svc: ClusterService): Promise<void> {
     const { part } = this;
+    let isInHurry = false;
+    if (part && !this.port.isEnding()) {
+      // A large file takes a while. Until it is there, the assistant works here.
+      await new Promise<void>((resolve) => {
+        this.goNow = () => {
+          isInHurry = true;
+          resolve();
+        };
+        void this.giveFiles(svc).then(resolve);
+      });
+      this.goNow = undefined;
+    }
     await new Promise<void>((resolve) => {
       let stopHearing = (): void => {};
       const go = (): void => {
@@ -244,7 +262,7 @@ export class GroupAssistant implements AssistantMachines {
         this.move('elsewhere');
         resolve();
       };
-      if (!part?.isAtWork() || this.port.isEnding()) {
+      if (!part?.isAtWork() || isInHurry || this.port.isEnding()) {
         go();
         return;
       }
@@ -252,7 +270,21 @@ export class GroupAssistant implements AssistantMachines {
       stopHearing = part.onRest(go);
     });
     await svc.copies.untilTaken(COPY);
+    // What the last reply has made.
+    if (!this.port.isEnding()) await this.giveFiles(svc);
     this.tell();
+  }
+
+  /** Settles when the other machines have all files as they are now. */
+  private async giveFiles(svc: ClusterService): Promise<void> {
+    await this.part?.filesLookedThrough();
+    await svc.copies.untilTaken(FILES);
+  }
+
+  /** Before GoodVibes ends, once no reply runs any more: as much as there is time for. What is left comes with the next start. */
+  async handOverFiles(): Promise<void> {
+    const { svc } = this;
+    if (svc && this.place === 'here' && svc.otherMemberIds().length > 0) await this.giveFiles(svc);
   }
 
   /** Before GoodVibes ends, once no reply runs any more: another machine goes on at once. */
@@ -346,6 +378,13 @@ export class GroupAssistant implements AssistantMachines {
       return [{ nodeId, name: machineName(svc, nodeId), lastOnAt: svc.known.lastOnAt(nodeId) }];
     });
     return lost.sort((a, b) => (b.lastOnAt ?? 0) - (a.lastOnAt ?? 0))[0];
+  }
+
+  mayBeAtItToo(since: number): ReturnType<AssistantMachines['mayBeAtItToo']> {
+    const { svc } = this;
+    if (!svc) return undefined;
+    const lost = svc.rows.list(PLACE_KIND).find(({ id }) => id !== this.own && !svc.known.isOn(id) && (svc.known.lastOnAt(id) ?? 0) >= since);
+    return this.cutOffFrom() ?? (lost && { nodeId: lost.id, name: machineName(svc, lost.id) });
   }
 
   async passOn(method: string, given: unknown, signal: AbortSignal | undefined): Promise<unknown> {

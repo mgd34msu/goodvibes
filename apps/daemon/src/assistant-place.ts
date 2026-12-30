@@ -6,6 +6,7 @@ import { ASSISTANT_ELSEWHERE, type AssistantPart, type SessionEvent } from '@goo
 import { readRunTurn } from '@goodvibes/kernel';
 import type { Assistant, AssistantChat } from '@goodvibes/mod-assistant';
 import type { AssistantChatCopy } from './assistant-chat-copy.ts';
+import type { AssistantFiles } from './assistant-files.ts';
 import type { ChannelReplies } from './channel-replies.ts';
 import { askAgain } from './cut-off-work.ts';
 import type { DaemonContext } from './daemon-context.ts';
@@ -26,12 +27,15 @@ export class AssistantPlace implements AssistantPart {
     private readonly assistant: Assistant,
     /** The chat, the list and the settings, as they go to the other machines. */
     readonly copy: AssistantChatCopy,
+    readonly files: AssistantFiles,
     private readonly channelReplies: Pick<ChannelReplies, 'takeUp'>,
     changed: () => void,
   ) {
     const { sink, assistantMachines } = daemon;
+    copy.onFiles = (hashes) => files.await(hashes);
     this.endings.push(
       () => copy.dispose(),
+      () => files.dispose(),
       assistantMachines.onMove(() => this.hold()),
       // Another machine can have set it up.
       assistant.store.onChange(() => { if (!this.letGo) this.hold(); }),
@@ -83,7 +87,10 @@ export class AssistantPlace implements AssistantPart {
         this.takeOver(chat.sessionId);
         this.channelReplies.takeUp(chat.sessionId);
       }
-      this.letGo?.();
+      // What it goes on with can need a file that has just come.
+      const arriving = this.letGo && this.files.atWork();
+      if (arriving) void arriving.then(() => { if (assistantMachines.isHere()) this.letGo?.(); });
+      else this.letGo?.();
       return;
     }
     if (!chat || this.letGo) return;
@@ -168,6 +175,10 @@ export class AssistantPlace implements AssistantPart {
   onRest(listener: () => void): () => void {
     this.resting.add(listener);
     return () => { this.resting.delete(listener); };
+  }
+
+  filesLookedThrough(): Promise<void> {
+    return this.files.lookThrough();
   }
 
   leave(): void {

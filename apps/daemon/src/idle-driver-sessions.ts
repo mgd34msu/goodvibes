@@ -8,7 +8,7 @@ import {
 } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { ActiveDriverSessionEntry } from './daemon-context.ts';
-import { DriverConversations, instructionsHash, type ReopenableConversation } from './driver-reopen.ts';
+import { DriverConversations, type ReopenableConversation } from './driver-reopen.ts';
 
 /** Idle time before a program is closed when its conversation can be reopened. */
 const IDLE_MS = 2 * 60_000;
@@ -95,7 +95,7 @@ export class IdleDriverSessions {
       place: entry.place,
       cwd: entry.cwd,
       isNonOwner: entry.isNonOwner,
-      instructionsHash: instructionsHash(entry.systemPrompt),
+      instructionsHash: entry.instructionsHash,
       resume,
       ...(entry.isWorkStopped ? { isWorkStopped: true } : {}),
       lastMessageId: entry.seenThrough,

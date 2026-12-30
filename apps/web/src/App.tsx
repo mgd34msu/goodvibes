@@ -1535,18 +1535,13 @@ export function App() {
 
         <main className="gv-main">
           <AppTopbar
-            hostMountKey={hostMountKey}
-            rights={rights}
             destination={destination}
             activeSession={activeSession}
             activeProject={activeProject}
-            connection={connection}
-            autonomyLevel={chatLevel}
             activeFleetCount={activeFleetCount}
             inspectorOpen={inspectorOpen}
             pluginLines={pluginScreen.lines}
             onToggleSidebar={toggleSidebar}
-            onChangeAutonomy={handleAutonomyChange}
             onOpenPalette={() => setPaletteOpen(true)}
             onOpenArtifacts={() => setArtifactsOpen(true)}
             onOpenInspector={openInspector}
@@ -1663,6 +1658,7 @@ export function App() {
               activeCwd={activeCwd}
               reasoningEffort={chatEffort}
               onChangeReasoningEffort={isEverythingHere ? (effort) => pickReasoningEffort(effort, activeSession) : undefined}
+              onChangeAutonomy={isEverythingHere ? handleAutonomyChange : undefined}
               onSlashCommand={handleSlashCommand}
               onNotify={notify}
               onSelectSession={(id, opts) => { selectSession(id, opts); navigate('chat'); }}

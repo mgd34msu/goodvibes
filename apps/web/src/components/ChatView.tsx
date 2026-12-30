@@ -49,6 +49,7 @@ import {
   type ApprovalRecord,
   type ApprovalAnswer,
   type ApprovalScope,
+  type AutonomyLevel,
   type DriverId,
   type MessageRecord,
   type ProgramCommands,
@@ -139,6 +140,7 @@ import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
 import { ApprovalNetwork } from './ApprovalNetwork.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
+import { AutonomyChoice } from './AutonomyChoice.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
 import { ConversationTotal } from './ConversationTotal.tsx';
 import { DeletedPaths } from './DeletedPaths.tsx';
@@ -244,6 +246,8 @@ export function ChatView(props: {
   readonly reasoningEffort: ReasoningChoice;
   /** Missing where it can't be changed. */
   readonly onChangeReasoningEffort?: ((effort: ReasoningChoice) => void) | undefined;
+  /** Missing where it can't be changed. */
+  readonly onChangeAutonomy?: ((level: AutonomyLevel) => Promise<void>) | undefined;
   readonly onSlashCommand: (cmd: string) => Promise<boolean>;
   readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
   readonly onSelectSession: (sessionId: string, opts?: { readonly freshlyCreated?: boolean | undefined }) => void;
@@ -265,6 +269,7 @@ export function ChatView(props: {
     activeCwd,
     reasoningEffort,
     onChangeReasoningEffort,
+    onChangeAutonomy,
     onSlashCommand,
     onNotify,
     onSelectSession,
@@ -2443,6 +2448,12 @@ export function ChatView(props: {
                   <ChevronDown size={13} />
                 </button>
               )}
+              <AutonomyChoice
+                level={autonomyLevel}
+                chatKey={`${hostId}/${activeSessionId ?? ''}`}
+                isOff={connection !== 'connected' || !onChangeAutonomy}
+                onChange={(level) => onChangeAutonomy?.(level)}
+              />
               <div className="gv-composer-actions">
                 {isTurnActive && activeSessionId && (
                   <>

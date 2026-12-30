@@ -941,7 +941,6 @@ export function SettingsModal(props: {
                   <AutonomySlider
                     hostEpoch={hostEpoch}
                     value={state.autonomyLevel}
-                    variant="full"
                     disabled={state.connection !== 'connected'}
                     onChange={async (level) => {
                       const reqClient = client;

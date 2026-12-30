@@ -13,15 +13,22 @@ const ConfirmDialog = lazy(() =>
   import('./Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })),
 );
 
+/** How long the chosen level stays in view before a slider that was opened for the choice closes. */
+const SHOWN_AFTER_CHOICE_MS = 1_500;
+
 export function AutonomySlider(props: {
   readonly value: AutonomyLevel;
   readonly onChange: (level: AutonomyLevel) => void | Promise<void>;
-  readonly variant: 'compact' | 'full';
   readonly disabled?: boolean | undefined;
   readonly hostEpoch?: string | number | undefined;
+  /** Given in a menu, which has its own title: called shortly after a level was chosen. */
+  readonly onDone?: (() => void) | undefined;
 }): ReactNode {
   const [draftLevel, setDraftLevel] = useState<AutonomyLevel | null>(null);
   const [pendingYolo, setPendingYolo] = useState(false);
+  const [choices, setChoices] = useState(0);
+  const onDoneRef = useRef(props.onDone);
+  onDoneRef.current = props.onDone;
   const mountedRef = useRef(true);
   const dispatchEpochRef = useRef(0);
   const disabledRef = useRef(Boolean(props.disabled));
@@ -72,6 +79,15 @@ export function AutonomySlider(props: {
     }
   }, [props.disabled]);
 
+  useEffect(() => {
+    if (choices === 0 || draftLevel !== null || pendingYolo) return undefined;
+    const timer = setTimeout(() => {
+      // A level that still waits to be sent counts as a choice again once it is sent.
+      if (queuedLevelRef.current === null) onDoneRef.current?.();
+    }, SHOWN_AFTER_CHOICE_MS);
+    return () => clearTimeout(timer);
+  }, [choices, draftLevel, pendingYolo]);
+
   const displayedLevel = draftLevel ?? props.value;
   const index = Math.max(0, AUTONOMY_LEVELS.indexOf(displayedLevel));
   const spec = AUTONOMY_LEVEL_SPECS[index] ?? AUTONOMY_LEVEL_SPECS[2]!;
@@ -103,6 +119,7 @@ export function AutonomySlider(props: {
         if (queued && queued !== next && mountedRef.current && !disabledRef.current && dispatchEpochRef.current === reqEpoch) {
           dispatchSerialized(queued);
         }
+        if (queued) setChoices((n) => n + 1);
       });
   }, []);
 
@@ -110,6 +127,7 @@ export function AutonomySlider(props: {
     (next: AutonomyLevel): void => {
       setDraftLevel(null);
       if (props.disabled) return;
+      setChoices((n) => n + 1);
       const hasPendingTransition = inFlightRef.current || queuedLevelRef.current !== null;
       if (next === props.value && !hasPendingTransition) return;
       if (next === 'yolo') {
@@ -133,12 +151,11 @@ export function AutonomySlider(props: {
   return (
     <>
       <div
-        className={`gv-autonomy-slider ${props.variant} ${isYolo ? 'is-yolo' : ''}`}
+        className={`gv-autonomy-slider ${isYolo ? 'is-yolo' : ''}`}
         data-level={index}
         style={style}
-        title={`${spec.label} — ${spec.description}`}
       >
-        {props.variant === 'full' && (
+        {!props.onDone && (
           <div className="gv-row-between">
             <span className="gv-row">
               {isYolo ? <Flame size={15} /> : <Shield size={15} />}
@@ -146,12 +163,6 @@ export function AutonomySlider(props: {
             </span>
             <span className="gv-autonomy-badge">{spec.label}</span>
           </div>
-        )}
-
-        {props.variant === 'compact' && (
-          <span className="gv-autonomy-badge" aria-hidden="true">
-            {isYolo ? 'YOLO!' : `Auto: ${spec.shortLabel}`}
-          </span>
         )}
 
         <div className="gv-autonomy-track-wrap">
@@ -194,27 +205,23 @@ export function AutonomySlider(props: {
           />
         </div>
 
-        {props.variant === 'full' && (
-          <>
-            <div className="gv-autonomy-stops" role="group" aria-label="Autonomy stops">
-              {AUTONOMY_LEVEL_SPECS.map((stop) => (
-                <button
-                  key={stop.level}
-                  type="button"
-                  disabled={props.disabled}
-                  className={`gv-autonomy-stop-btn ${stop.level === displayedLevel ? 'active' : ''}`}
-                  aria-pressed={stop.level === displayedLevel}
-                  onClick={() => commitLevel(stop.level)}
-                >
-                  {stop.shortLabel}
-                </button>
-              ))}
-            </div>
-            <div className="gv-muted" style={{ fontSize: 12 }}>
-              {spec.description}
-            </div>
-          </>
-        )}
+        <div className="gv-autonomy-stops" role="group" aria-label="Autonomy stops">
+          {AUTONOMY_LEVEL_SPECS.map((stop) => (
+            <button
+              key={stop.level}
+              type="button"
+              disabled={props.disabled}
+              className={`gv-autonomy-stop-btn ${stop.level === displayedLevel ? 'active' : ''}`}
+              aria-pressed={stop.level === displayedLevel}
+              onClick={() => commitLevel(stop.level)}
+            >
+              {stop.shortLabel}
+            </button>
+          ))}
+        </div>
+        <div className="gv-muted" style={{ fontSize: 12 }}>
+          {spec.description}
+        </div>
       </div>
 
       {pendingYolo && (

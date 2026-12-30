@@ -6,19 +6,6 @@
   flex-direction: column;
   gap: 6px;
   min-width: 0;
-}
-
-.gv-autonomy-slider.compact {
-  flex-direction: row;
-  align-items: center;
-  gap: 8px;
-  padding: 3px 10px;
-  border-radius: var(--radius-full);
-  border: 1px solid var(--line-strong);
-  background: var(--surface);
-}
-
-.gv-autonomy-slider.full {
   width: 100%;
   padding: 12px 14px;
   border-radius: var(--radius-md);
@@ -37,11 +24,6 @@
   position: relative;
   display: flex;
   align-items: center;
-  width: 128px;
-  height: 20px;
-}
-
-.gv-autonomy-slider.full .gv-autonomy-track-wrap {
   width: 100%;
   height: 26px;
 }
@@ -50,16 +32,11 @@
   position: absolute;
   left: 0;
   right: 0;
-  height: 5px;
+  height: 7px;
   border-radius: 999px;
-  background: var(--surface-2);
+  background: var(--canvas);
   overflow: hidden;
   pointer-events: none;
-}
-
-.gv-autonomy-slider.full .gv-autonomy-track-bg {
-  height: 7px;
-  background: var(--canvas);
 }
 
 .gv-autonomy-track-fill {

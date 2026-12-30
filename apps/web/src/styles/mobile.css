@@ -151,21 +151,6 @@
     display: none;
   }
 
-  .gv-autonomy-slider.compact {
-    flex-shrink: 0;
-    padding: 3px 8px;
-    gap: 6px;
-  }
-
-  .gv-autonomy-slider.compact .gv-autonomy-track-wrap {
-    width: 66px;
-    height: 28px;
-  }
-
-  .gv-autonomy-slider.compact .gv-autonomy-range {
-    height: 28px;
-  }
-
   .gv-chat-root[data-state='new'] {
     justify-content: flex-start;
     padding-bottom: 0;
@@ -250,7 +235,6 @@
   }
 
   .gv-autonomy-track-wrap,
-  .gv-autonomy-slider.full .gv-autonomy-track-wrap,
   .gv-autonomy-range {
     height: 44px;
   }

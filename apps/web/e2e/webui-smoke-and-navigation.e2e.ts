@@ -21,8 +21,8 @@ async function openDestination(page: Page, label: 'Chat' | 'Work' | 'Library' | 
 }
 
 async function waitForConnected(page: Page): Promise<void> {
-  // Topbar autonomy range slider becomes enabled only when WebSocket connection === 'connected'
-  await expect(page.locator('header.gv-topbar input.gv-autonomy-range')).toBeEnabled({ timeout: 15_000 });
+  // The level can be changed only when WebSocket connection === 'connected'
+  await expect(page.locator('.gv-composer-autonomy-btn')).toBeEnabled({ timeout: 15_000 });
   await expect(page.locator('.gv-conn-banner')).toHaveCount(0);
 }
 
@@ -63,9 +63,7 @@ test.describe('WebUI smoke, navigation, autonomy slider, and responsive layout',
       await expect.poll(() => page.url()).not.toContain('token=');
       expect(page.url()).not.toContain(daemon.token);
 
-      // Verify live WebSocket connection status badge inside sidebar.
       await ensureSidebarVisible(page);
-      await expect(page.locator('aside.gv-sidebar .gv-pill-ok')).toHaveText('connected');
 
       // On phone viewport, close drawer via backdrop and verify touch target dimensions.
       if (isPhone) {
@@ -154,7 +152,7 @@ test.describe('WebUI smoke, navigation, autonomy slider, and responsive layout',
       await expect
         .poll(async () => (await daemon.rpc<AutonomyStateResponse>('autonomy.get')).level)
         .toBe('high');
-      await expect(page.locator('header.gv-topbar .gv-autonomy-badge')).toHaveText('Auto: High');
+      await expect(page.locator('.gv-composer-autonomy-btn')).toHaveText('Auto: High');
 
       // Close Settings modal cleanly.
       await page.keyboard.press('Escape');
@@ -164,8 +162,7 @@ test.describe('WebUI smoke, navigation, autonomy slider, and responsive layout',
       //    and verify autonomy level persisted in the live daemon and UI.
       await page.reload();
       await waitForConnected(page);
-      await expect(page.locator('header.gv-topbar .gv-autonomy-badge')).toHaveText('Auto: High');
-      await expect(page.locator('header.gv-topbar input.gv-autonomy-range')).toHaveValue('3');
+      await expect(page.locator('.gv-composer-autonomy-btn')).toHaveText('Auto: High');
 
       if (isPhone) {
         await assertNoHorizontalOverflow(page, 'Post-reload (phone)');
@@ -193,8 +190,6 @@ test.describe('WebUI smoke, navigation, autonomy slider, and responsive layout',
       // Open bare http://127.0.0.1:<port>/ with NO ?token= — must auto-connect cleanly!
       await page.goto(`${daemon.url}/`);
       await waitForConnected(page);
-      await ensureSidebarVisible(page);
-      await expect(page.locator('aside.gv-sidebar .gv-pill-ok')).toHaveText('connected');
 
       networkGuard.assertNoBlockedRequests();
       expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join('\n')}`).toEqual([]);

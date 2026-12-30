@@ -9,39 +9,29 @@ import {
   SquarePlus,
   WifiOff,
 } from 'lucide-react';
-import type { ConnectionState } from '@goodvibes/client-runtime';
-import type { AutonomyLevel, PluginText, ProjectRecord, SessionRecord } from '@goodvibes/contracts';
+import type { PluginText, ProjectRecord, SessionRecord } from '@goodvibes/contracts';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import { isDesktopShell, isTauriDesktop, openNewDesktopWindow } from '../lib/desktop-bridge.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { pluginLinesAbove } from '../lib/plugin-ui-state.ts';
 import { applyPwaUpdate, promptPwaInstall, usePwaState } from '../lib/pwa.ts';
-import { mayDoEverything, type Rights } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { MOD_KEY } from '../lib/shortcut-registry.ts';
 import { useWithKey } from '../lib/touch-keyboard.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
-const AutonomySlider = lazy(() =>
-  import('../components/AutonomySlider.tsx').then((m) => ({ default: m.AutonomySlider })),
-);
 const DesktopHostSwitcher = lazy(() =>
   import('../components/DesktopHostSwitcher.tsx').then((m) => ({ default: m.DesktopHostSwitcher })),
 );
 
 export interface AppTopbarProps {
-  readonly hostMountKey: string;
-  readonly rights?: Rights;
   readonly destination: Destination;
   readonly activeSession: SessionRecord | undefined;
   readonly activeProject: ProjectRecord | undefined;
-  readonly connection: ConnectionState;
-  readonly autonomyLevel: AutonomyLevel;
   readonly activeFleetCount: number;
   readonly inspectorOpen: boolean;
   readonly pluginLines?: readonly PluginText[] | undefined;
   readonly onToggleSidebar: () => void;
-  readonly onChangeAutonomy: (level: AutonomyLevel) => Promise<void>;
   readonly onOpenPalette: () => void;
   readonly onOpenArtifacts: () => void;
   readonly onOpenInspector: (tab?: InspectorTab) => void;
@@ -51,18 +41,13 @@ export interface AppTopbarProps {
 
 export function AppTopbar(props: AppTopbarProps) {
   const {
-    hostMountKey,
-    rights,
     destination,
     activeSession,
     activeProject,
-    connection,
-    autonomyLevel,
     activeFleetCount,
     inspectorOpen,
     pluginLines = [],
     onToggleSidebar,
-    onChangeAutonomy,
     onOpenPalette,
     onOpenArtifacts,
     onOpenInspector,
@@ -137,16 +122,6 @@ export function AppTopbar(props: AppTopbarProps) {
       </div>
 
       <div className="gv-topbar-group">
-        <Suspense fallback={<span className="gv-autonomy-badge">{autonomyLevel === 'yolo' ? 'YOLO!' : `Auto: ${autonomyLevel}`}</span>}>
-          <AutonomySlider
-            key={hostMountKey}
-            hostEpoch={`${hostMountKey}/${activeSession?.id ?? ''}`}
-            value={autonomyLevel}
-            variant="compact"
-            disabled={connection !== 'connected' || !mayDoEverything(rights)}
-            onChange={onChangeAutonomy}
-          />
-        </Suspense>
         <button
           type="button"
           className="gv-icon-btn gv-topbar-secondary"

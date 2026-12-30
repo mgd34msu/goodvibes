@@ -451,9 +451,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-
-  /* The slider gets shorter before the buttons go to the second line */
-  .gv-topbar .gv-autonomy-track-wrap { width: clamp(60px, 100cqi - 508px, 128px); }
 }
 
 .gv-topbar-title {

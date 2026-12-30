@@ -697,10 +697,11 @@ pre.gv-reply-note {
   .gv-model-options-inline { display: inline-flex; align-items: center; gap: 3px; color: var(--text-3); }
 }
 
-.gv-composer-model-btn:hover {
+.gv-composer-model-btn:hover:enabled {
   background: var(--surface-2);
   color: var(--text);
 }
+.gv-composer-model-btn:disabled { opacity: 0.55; cursor: default; }
 
 .gv-composer-harness-select {
   field-sizing: content;

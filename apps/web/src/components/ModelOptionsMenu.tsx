@@ -1,12 +1,11 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { X } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import type { ModelOptionsView, OptionGroup } from '@goodvibes/client-runtime';
-import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { OptionsMenu } from './OptionsMenu.tsx';
 
 /** A longer list of choices can be searched. */
 const ROWS_AT_A_GLANCE = 12;
 
-/** The options of a conversation's model: beside the button that opens them, and on a phone a sheet from below. */
+/** The options of a conversation's model. */
 export function ModelOptionsMenu(props: {
   readonly view: ModelOptionsView;
   readonly anchor: HTMLElement | null;
@@ -15,55 +14,29 @@ export function ModelOptionsMenu(props: {
   readonly onClose: () => void;
 }) {
   const { view, anchor, onChoose, onOpened, onClose } = props;
-  const portalTarget = useModalPortalTarget();
-  const backdropRef = useRef<HTMLDivElement | null>(null);
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap({ open: true, backdropRef, dialogRef, portalTarget, layer: 'default', onEscape: onClose });
   useEffect(onOpened, [onOpened]);
 
-  const place = anchor?.getBoundingClientRect();
-  const position = {
-    '--gv-options-right': `${place ? Math.max(8, window.innerWidth - place.right) : 8}px`,
-    '--gv-options-bottom': `${place ? window.innerHeight - place.top + 6 : 8}px`,
-  } as CSSProperties;
-
-  return renderInModalPortal(
-    <div ref={backdropRef} className="gv-options-backdrop" onClick={onClose}>
-      <div
-        ref={dialogRef}
-        tabIndex={-1}
-        className="gv-options-menu"
-        style={position}
-        role="dialog"
-        aria-modal="true"
-        aria-label="Model options"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="gv-row-between gv-options-head">
-          <strong>Model options</strong>
-          <button type="button" className="gv-icon-btn" aria-label="Close model options" onClick={onClose}><X size={14} /></button>
-        </div>
-        {view.note && <p className="gv-muted gv-options-note" role="status">{view.note}</p>}
-        {view.groups.map((group) => <ChoiceGroup key={group.id} group={group} onChoose={onChoose} />)}
-        {view.switches.map((option) => (
-          <button
-            key={option.id}
-            type="button"
-            role="switch"
-            aria-checked={option.isOn}
-            className="gv-option-row"
-            onClick={() => onChoose(option.id, !option.isOn)}
-          >
-            <span className="gv-option-text">
-              <span>{option.name}</span>
-              {option.detail && <small className="gv-muted">{option.detail}</small>}
-            </span>
-            <span className="gv-switch" aria-checked={option.isOn} aria-hidden="true"><span className="gv-switch-thumb" /></span>
-          </button>
-        ))}
-      </div>
-    </div>,
-    portalTarget,
+  return (
+    <OptionsMenu title="Model options" anchor={anchor} onClose={onClose}>
+      {view.note && <p className="gv-muted gv-options-note" role="status">{view.note}</p>}
+      {view.groups.map((group) => <ChoiceGroup key={group.id} group={group} onChoose={onChoose} />)}
+      {view.switches.map((option) => (
+        <button
+          key={option.id}
+          type="button"
+          role="switch"
+          aria-checked={option.isOn}
+          className="gv-option-row"
+          onClick={() => onChoose(option.id, !option.isOn)}
+        >
+          <span className="gv-option-text">
+            <span>{option.name}</span>
+            {option.detail && <small className="gv-muted">{option.detail}</small>}
+          </span>
+          <span className="gv-switch" aria-checked={option.isOn} aria-hidden="true"><span className="gv-switch-thumb" /></span>
+        </button>
+      ))}
+    </OptionsMenu>
   );
 }
 

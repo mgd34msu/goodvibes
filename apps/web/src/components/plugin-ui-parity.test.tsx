@@ -852,17 +852,13 @@ describe('Plugin pageSlot persistence, sign-out/host-switch clearing, setStatus/
 
     const topbarHtml = renderToStaticMarkup(
       <AppTopbar
-        hostMountKey="default:1"
         destination="chat"
         activeSession={undefined}
         activeProject={undefined}
-        connection="connected"
-        autonomyLevel="medium"
         activeFleetCount={0}
         inspectorOpen={false}
         pluginLines={statuses}
         onToggleSidebar={() => {}}
-        onChangeAutonomy={async () => {}}
         onOpenPalette={() => {}}
         onOpenArtifacts={() => {}}
         onOpenInspector={() => {}}

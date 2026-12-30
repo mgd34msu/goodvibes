@@ -24,7 +24,7 @@ async function ensureSidebarVisible(page: Page): Promise<void> {
 }
 
 async function waitForConnected(page: Page): Promise<void> {
-  await expect(page.locator('header.gv-topbar input.gv-autonomy-range')).toBeEnabled({ timeout: 15_000 });
+  await expect(page.locator('.gv-composer-autonomy-btn')).toBeEnabled({ timeout: 15_000 });
   await expect(page.locator('.gv-conn-banner')).toHaveCount(0);
 }
 
@@ -48,9 +48,8 @@ test.describe('Live session/project creation, approvals, and remote pairing flow
       await page.goto(`${daemon.url}/?token=${encodeURIComponent(daemon.token)}`);
       await waitForConnected(page);
 
-      // 1. Verify live WebSocket status badge and create a workspace project in the sidebar.
+      // 1. Create a workspace project in the sidebar.
       await ensureSidebarVisible(page);
-      await expect(page.locator('aside.gv-sidebar .gv-pill-ok')).toHaveText('connected');
 
       const projectInput = page.locator('aside.gv-sidebar input[placeholder="/path/to/repo"]');
       await projectInput.fill(daemon.dataDir);
@@ -207,8 +206,6 @@ test.describe('Live session/project creation, approvals, and remote pairing flow
       // Companion browser connects live over WebSocket.
       await waitForConnected(companionPage);
       companionPaired = true;
-      await ensureSidebarVisible(companionPage);
-      await expect(companionPage.locator('aside.gv-sidebar .gv-pill-ok')).toHaveText('connected');
 
       // 4. Verify live daemon recorded the paired device.
       await expect

@@ -49,7 +49,7 @@ test.describe('PWA manifest, Service Worker lifecycle, offline status, and Phone
 
       // 2. Open live WebUI, verify PWA <head> tags and active Service Worker registration
       await page.goto(`${daemon.url}/?token=${encodeURIComponent(daemon.token)}`);
-      await expect(page.locator('header.gv-topbar input.gv-autonomy-range')).toBeEnabled({ timeout: 15_000 });
+      await expect(page.locator('.gv-composer-autonomy-btn')).toBeEnabled({ timeout: 15_000 });
 
       const headMeta = await page.evaluate(() => ({
         manifestHref: document.querySelector('link[rel="manifest"]')?.getAttribute('href'),

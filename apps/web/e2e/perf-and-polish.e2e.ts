@@ -19,7 +19,7 @@ async function openDestination(
 }
 
 async function waitForConnected(page: Page): Promise<void> {
-  await expect(page.locator('header.gv-topbar input.gv-autonomy-range')).toBeEnabled({ timeout: 15_000 });
+  await expect(page.locator('.gv-composer-autonomy-btn')).toBeEnabled({ timeout: 15_000 });
   await expect(page.locator('.gv-conn-banner')).toHaveCount(0);
 }
 

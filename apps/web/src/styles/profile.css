@@ -1,0 +1,90 @@
+/* The profile: who the user is, and what they used GoodVibes and the other programs for */
+
+.gv-profile { --activity-none: color-mix(in srgb, var(--text) 9%, var(--surface)); }
+
+.gv-profile-head { position: relative; display: flex; flex-direction: column; align-items: center; gap: 8px; padding-top: 12px; text-align: center; }
+.gv-profile-head > h2 {
+  margin: 6px 0 0;
+  max-width: 100%;
+  font-size: 32px;
+  line-height: 40px;
+  font-weight: var(--weight-semibold);
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+.gv-profile-head > p { margin: 0; max-width: 60ch; color: var(--text-2); white-space: pre-line; overflow-wrap: anywhere; }
+.gv-profile-edit { position: absolute; top: 0; right: 0; }
+.gv-profile-face {
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  width: 96px;
+  height: 96px;
+  border-radius: 50%;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 38px;
+  font-weight: var(--weight-semibold);
+}
+.gv-profile-face > img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.gv-profile-links { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 16px; }
+.gv-profile-links a { display: inline-flex; align-items: center; gap: 5px; color: var(--text-2); font-size: var(--text-sm); text-decoration: none; }
+.gv-profile-links a:hover { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+.gv-profile-links a:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: 3px; }
+
+.gv-profile-form { max-width: 560px !important; }
+.gv-profile-form textarea { resize: vertical; }
+.gv-profile-form .gv-row > .gv-input { flex: 1; min-width: 0; }
+
+.gv-profile-figures { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0; margin: 0; padding-inline: 0; }
+.gv-profile-figures > div { display: flex; flex-direction: column-reverse; align-items: center; gap: 2px; padding: 4px 8px; text-align: center; }
+.gv-profile-figures > div + div { border-left: 1px solid var(--line); }
+.gv-profile-figures dt { color: var(--text-3); font-size: var(--text-sm); }
+.gv-profile-figures dd { margin: 0; font-size: var(--text-xl); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; }
+
+.gv-profile-list { display: flex; flex-direction: column; margin: 0; }
+.gv-profile-list > div { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; padding: 8px 0; border-top: 1px solid var(--line); }
+.gv-profile-list > div:first-child { border-top: 0; }
+.gv-profile-list dt { min-width: 0; color: var(--text-2); overflow-wrap: anywhere; }
+.gv-profile-list dd { flex: none; margin: 0; font-variant-numeric: tabular-nums; }
+
+.gv-activity { position: relative; }
+.gv-activity-scroll { overflow-x: auto; padding: 2px; scrollbar-width: none; }
+.gv-activity-scroll:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--radius-xs); }
+.gv-activity-days, .gv-activity-months { display: grid; grid-template-columns: repeat(var(--weeks), minmax(11px, 1fr)); gap: 3px; }
+.gv-activity-days { grid-template-rows: repeat(7, auto); grid-auto-flow: column; }
+.gv-activity-days > i { aspect-ratio: 1; }
+.gv-activity i { border-radius: 3px; }
+.gv-activity i[data-pointed] { box-shadow: 0 0 0 1.5px var(--text); }
+.gv-activity-months { height: 22px; padding-top: 6px; color: var(--text-3); font-size: 11.5px; line-height: 16px; white-space: nowrap; }
+.gv-activity-scale { display: flex; align-items: center; justify-content: flex-end; gap: 4px; color: var(--text-3); font-size: 11.5px; }
+.gv-activity-scale > i { width: 11px; height: 11px; border-radius: 3px; }
+.gv-activity-scale > i:first-of-type { margin-left: 3px; }
+.gv-activity-scale > i:last-of-type { margin-right: 3px; }
+
+.gv-profile i[data-level] { background: var(--activity-none); forced-color-adjust: none; }
+.gv-profile i[data-level='1'] { background: color-mix(in oklab, var(--accent) 34%, var(--activity-none)); }
+.gv-profile i[data-level='2'] { background: color-mix(in oklab, var(--accent) 56%, var(--activity-none)); }
+.gv-profile i[data-level='3'] { background: color-mix(in oklab, var(--accent) 78%, var(--activity-none)); }
+.gv-profile i[data-level='4'] { background: var(--accent); }
+
+.gv-activity-tip {
+  position: absolute;
+  z-index: 2;
+  bottom: calc(100% - var(--y) + 6px);
+  left: clamp(0px, calc(var(--x) - 120px), calc(100% - 240px));
+  width: 240px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+  text-align: center;
+  pointer-events: none;
+}
+
+@media (max-width: 720px) {
+  .gv-profile-head > h2 { font-size: 26px; line-height: 32px; }
+  /* Two in a row, and the first over the whole width */
+  .gv-profile-figures { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 14px; }
+  .gv-profile-figures > div:first-child { grid-column: 1 / -1; }
+  .gv-profile-figures > div:nth-child(even) { border-left: 0; }
+}

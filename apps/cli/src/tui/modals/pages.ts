@@ -55,8 +55,9 @@ export interface PageView {
   /**
    * What was written by someone, whole and with its lines. It scrolls when it is longer than the page.
    * `picture` is the same as a code to scan, made of characters; it is drawn instead where there is room for it.
+   * With `isChart` the `CHART_SHADES` in it stand out from the rest.
    */
-  readonly written?: { readonly text: string; readonly picture?: string | undefined } | undefined;
+  readonly written?: { readonly text: string; readonly picture?: string | undefined; readonly isChart?: boolean | undefined } | undefined;
   /** The lines of a change with their marks, in place of what was written. They scroll as well. */
   readonly diff?: readonly string[] | undefined;
   /** The line of `diff` that is shown first, as long as nobody has scrolled. */
@@ -100,6 +101,10 @@ interface PageToDraw extends PageToMeasure {
   readonly isLight?: boolean | undefined;
   readonly tokens?: TuiThemeTokens | undefined;
 }
+
+/** From a little to much. They tell it without colors too. */
+export const CHART_SHADES = ['░', '▒', '▓', '█'] as const;
+const SHADED = /[░▒▓█]+/gu;
 
 const LEAST_ROWS_SHOWN = 4;
 const LEAST_WRITTEN_ROWS = 3;
@@ -321,7 +326,11 @@ export function buildPagesModal(input: PageToDraw): SurfaceLayer {
     const shown = [...first, ...(diff
       ? roomLeft > 0 ? diffRows(diff, fromThere, width, roomLeft, tokens, false, false) : []
       : written.slice(fromThere, fromThere + roomLeft).map((line): InsetLine => ({ text: line, style })))];
-    shown.forEach((line, index) => frame.canvas.put(frame.l, writtenTop + index, line.text, line.style));
+    shown.forEach((line, index) => {
+      frame.canvas.put(frame.l, writtenTop + index, line.text, line.style);
+      if (!view.written?.isChart) return;
+      for (const { 0: shades, index: at } of line.text.matchAll(SHADED)) frame.canvas.put(frame.l + at, writtenTop + index, shades, { fg: tokens.primary });
+    });
     // ↓ goes through the rows first, so what is left of them is counted before the text
     if (from > 0 || rowsBelow === 0) frame.hintRight = scrollCountText(from, longestScroll - from) || frame.hintRight;
   }

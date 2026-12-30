@@ -272,7 +272,7 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
         if (isMobileViewport(960)) setSidebarOpen(false);
         return;
       }
-      if (clean === 'library' || clean === 'personal' || clean === 'places' || clean === 'assistant') {
+      if (clean === 'library' || clean === 'personal' || clean === 'places' || clean === 'assistant' || clean === 'profile') {
         if (clean === 'places') setPlacesInitialTab(undefined);
         setDestination(clean);
         if (isMobileViewport(960)) setSidebarOpen(false);

@@ -107,6 +107,7 @@ import { replyAsAsked } from './asked-program-reply.ts';
 import { MAX_IN_A_ROW } from './cut-off-work.ts';
 import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
 import { isReadOnlySession } from './command-folder.ts';
+import { CallsOfReply } from './calls-of-reply.ts';
 import type { CallsOfTurn } from './calls-to-servers.ts';
 import { addSummary } from './conversation-summary.ts';
 import type {
@@ -1577,6 +1578,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       let callsToServers: CallsOfTurn | undefined;
       let latestUsage: DriverTurnUsage | undefined;
       let usageRecordId: string | undefined;
+      /** The thinking level it is given at, once its program is asked. */
+      let thinking: string | undefined;
+      const callsMade = new CallsOfReply(daemon, ctx.session.id);
+      let isWhole = false;
       const turnStartedAt = Date.now();
       /** None when the reply is about to start once more. */
       let turnSpanStatus: 'ok' | 'error' | undefined = into ? undefined : 'error';
@@ -2518,6 +2523,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             into.answer = await (dSession as NativeDriverSession).answerAhead?.(turnPrompt, { attachments, userText: ctx.prompt, lastModel });
             return;
           }
+          thinking = liveSec.reasoning ?? '';
           const pendingToolResultHooks = new Set<Promise<unknown>>();
           // A driver can report a call again once it knows more of it.
           const countedCalls = new Set<string>();
@@ -2793,6 +2799,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             onMcpCall: (callId, call) => {
               if (!isCurrentTurnActive()) return;
               pages.note(callId, call);
+              callsMade.named(callId, call);
               callsToServers?.show(callId, call);
               const label = driver.id === 'native' ? undefined : labelOfOwnCall(daemon, ctx.session.id, call);
               if (label !== undefined) labels.set(callId, label);
@@ -2802,6 +2809,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               const label = labels.get(shown.callId);
               const tool = label === undefined ? shown : { ...shown, label };
               goesOn();
+              callsMade.shown(tool);
               callsToServers?.showRow(tool);
               engine.emitToolCall(ctx.session.id, ctx.turnId, pages.withPage(tool));
               if (activeFleetNodeId) {
@@ -2892,11 +2900,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               emitUsageIfChanged(result.usage);
             }
             // A pause that came after the end of the reply cut nothing off, so nothing goes on later.
-            const isWhole = (result.isComplete ?? !result.cancelled) && engine.isCutOffByPause(ctx.session.id, ctx.turnId);
+            const endedBefore = (result.isComplete ?? !result.cancelled) && engine.isCutOffByPause(ctx.session.id, ctx.turnId);
             const content = replyId === ctx.assistantMessageId || !hasWritten ? result.content : written;
-            if ((result.cancelled || ctx.signal.aborted) && !isWhole) {
+            if ((result.cancelled || ctx.signal.aborted) && !endedBefore) {
               engine.settleTurnCancelled(ctx.session.id, ctx.turnId, ctx.assistantMessageId, content);
             } else {
+              isWhole = true;
               engine.settleTurnCompleted(ctx.session.id, ctx.turnId, ctx.assistantMessageId, content);
             }
           }
@@ -2940,6 +2949,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           } catch { /* ignore span write failure */ }
         }
         if (latestUsage) usageRecordId = bookUsage(ctx.session.id, resolvedDriverId, loggedModel, latestUsage);
+        if (thinking !== undefined && !sink.isClosed()) {
+          try {
+            usageHistory.recordReply({ turnId: ctx.turnId, thinking, tookMs: Date.now() - turnStartedAt, isWhole, tools: callsMade.used() });
+          } catch { /* the reply is there without it */ }
+        }
         activeTurnSignalsByTurnId.delete(ctx.turnId);
         if (activeTurnSignalsBySessionId.get(ctx.session.id)?.turnId === ctx.turnId) {
           activeTurnSignalsBySessionId.delete(ctx.session.id);

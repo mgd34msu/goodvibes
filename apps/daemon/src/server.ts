@@ -201,6 +201,7 @@ import { DeviceRequests } from './device-requests.ts';
 import { createAskDeviceTool } from './device-tool.ts';
 import { hasConversation } from './driver-reopen.ts';
 import { DriverStatuses } from './driver-statuses.ts';
+import { createForgeTools } from './forge-tools.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { IntoReplies } from './into-replies.ts';
 import { LeftCalls } from './left-calls.ts';
@@ -2080,6 +2081,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           .some((principal) => principal?.kind === 'device' && principal.deviceId === deviceId)
         : undefined),
     }) as CoreToolDefinition);
+    for (const tool of createForgeTools({
+      invoke: (method, params) => registry.invoke(method, params),
+      chats: { isNonOwnerSession: (sessionId) => engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other' },
+    })) tools.register(tool);
     turnPipeline.wireTurnExecutor();
 
     const unsubRuntimeEvents = channelBridge.attachRuntimeEventSubscription();

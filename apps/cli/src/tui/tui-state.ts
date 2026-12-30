@@ -30,7 +30,7 @@ import {
 } from '@goodvibes/client-runtime';
 import type { TypedHost } from '@goodvibes/client-runtime/hosts';
 import { failedAtTheEnd } from '@goodvibes/client-runtime/turn-failure';
-import { UsageHistories, type UsageMachine } from '@goodvibes/client-runtime/usage-history';
+import { UsageActivities, UsageHistories, type UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import {
   autonomyLevelToPermissionMode,
   codeBlocks,
@@ -910,6 +910,8 @@ export interface TuiSessionState extends KeptChats {
   sayingItself: number;
   /** The usage history as the machines last gave it, also while its screen is closed. */
   readonly usage: UsageHistories;
+  /** The same for what stands on the profile. */
+  readonly activities: UsageActivities;
   readonly dateReminders: DateReminders;
   readonly assistant: AssistantHere;
   readonly openBrowsers: OpenBrowsers;
@@ -1235,6 +1237,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     endedWait: undefined,
     sayingItself: 0,
     usage: new UsageHistories(),
+    activities: new UsageActivities(),
     dateReminders: new DateReminders(),
     assistant: new AssistantHere(),
     openBrowsers: new OpenBrowsers(),

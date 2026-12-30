@@ -240,6 +240,7 @@ import { goToAssistant, openAssistantScreen, pauseAssistant } from './assistant-
 import { openCalendarScreen } from './calendar-screen.ts';
 import { openHandoverScreen } from './chat-handover-screen.ts';
 import { openAboutYouScreen } from './about-you-screen.ts';
+import { openProfileScreen } from './profile-screen.ts';
 import { openCheckInScreen } from './check-in-screen.ts';
 import { openCopiedHomeScreen } from './copied-home-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
@@ -1263,6 +1264,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'check-ins') { openCheckInScreen(tui, actions); return; }
     if (kind === 'saved-links') { openSavedLinksScreen(tui, actions); return; }
     if (kind === 'about-you') { openAboutYouScreen(tui, actions); return; }
+    if (kind === 'profile') { openProfileScreen(tui, actions); return; }
     if (kind === 'home') { openHomeScreen(tui, actions); return; }
     if (kind === 'ssh') { openSshScreen(tui, actions); return; }
     if (kind === 'cluster') { openMachineScreen(tui, actions); return; }
@@ -1613,6 +1615,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           category: 'Workspace',
           label: 'About You',
           description: 'Your name, email address and time zone, and the notes about you, each of which the agent is told or not.',
+          kind: 'action',
+          value: 'Open',
+        },
+        {
+          id: 'open:profile',
+          category: 'Workspace',
+          label: 'Profile',
+          description: 'Your name and links, a calendar of the tokens you used, your streaks and the plugins used most.',
           kind: 'action',
           value: 'Open',
         },
@@ -2596,13 +2606,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:linear', label: 'Issues on Linear', category: 'Screen', detail: 'The issues of all teams or of one, and new ones' },
       { id: '__modal:board', label: 'Board', category: 'Screen', detail: 'What is to be done, being done and finished: put work on it, move it, sort in new things' },
       { id: '__modal:proposals', label: 'Proposed Skills', category: 'Screen', detail: 'What GoodVibes would like to remember as a skill: read it, take it or turn it down' },
-      { id: '__modal:triggers', label: 'Triggers', category: 'Screen', detail: 'What starts by itself when something happens: see and stop what runs, and what it did' },
+      { id: '__modal:triggers', label: 'Triggers', category: 'Screen', detail: 'What starts by itself when something happens: make new ones, see and stop what runs, and what it did' },
       { id: '__modal:mail', label: 'Mail', category: 'Screen', detail: 'Read, answer and write mail, open or save the files that came with it, connect mailboxes' },
       { id: '__modal:calendar', label: 'Calendar', category: 'Screen', detail: 'Your events by days: add and change them, answer invitations, connect other calendars' },
       { id: '__modal:dates', label: DATES_ENTRY, category: 'Screen', detail: 'Birthdays and other dates GoodVibes reminds you of, the gifts for them, and your plans' },
       { id: '__modal:check-ins', label: 'Check-ins', category: 'Screen', detail: 'A journal of your days: write down how you are, read what you wrote before' },
       { id: '__modal:saved-links', label: 'Saved Links', category: 'Screen', detail: 'Web pages you or the agent saved, the bookmarks of the web app: find, open and add them' },
       { id: '__modal:about-you', label: 'About You', category: 'Screen', detail: 'Your name, email address and time zone, and the notes about you' },
+      { id: '__modal:profile', label: 'Profile', category: 'Screen', detail: 'Your name and links, a calendar of the tokens you used, your streaks and the plugins used most' },
       { id: '__modal:home', label: 'Home Assistant', category: 'Screen', detail: 'The devices in your home by their rooms, with switches' },
       { id: '__modal:purchases', label: 'Purchases', category: 'Screen', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it, with your cards, shipping addresses and limits for shops' },
       { id: '__modal:mcp', label: 'MCP Servers (/mcp)', category: 'Screen', detail: 'Servers that bring tools along: add, change and remove them, and sign in' },
@@ -2685,6 +2696,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:check-ins') { await openWorkspaceModal('check-ins'); return; }
     if (picked.id === '__modal:saved-links') { await openWorkspaceModal('saved-links'); return; }
     if (picked.id === '__modal:about-you') { await openWorkspaceModal('about-you'); return; }
+    if (picked.id === '__modal:profile') { await openWorkspaceModal('profile'); return; }
     if (picked.id === '__modal:home') { await openWorkspaceModal('home'); return; }
     if (picked.id === '__modal:purchases') { await openWorkspaceModal('purchases'); return; }
     if (picked.id === '__modal:usage') { await openWorkspaceModal('usage'); return; }

@@ -1,3 +1,4 @@
+import type { AssistantPicture } from '@goodvibes/contracts';
 import type { ProgramRpcCall } from './program-models.ts';
 
 /** The part of GoodVibes that keeps the person's own details and the notes about them. */
@@ -11,10 +12,16 @@ export interface OwnerDetails {
   readonly timezone?: string;
   /** The time zone that counts, when none can be read from what the person wrote. */
   readonly clockZone?: string;
+  /** A few words about themselves. */
+  readonly bio?: string;
+  /** The addresses of their pages elsewhere. An older GoodVibes has none. */
+  readonly links?: readonly string[];
+  /** The id of their picture, another one for each. */
+  readonly picture?: string;
 }
 
 /** What is changed of them; an empty text takes a detail out. */
-export type OwnerDetailsChange = Pick<OwnerDetails, 'displayName' | 'email' | 'timezone'>;
+export type OwnerDetailsChange = Pick<OwnerDetails, 'displayName' | 'email' | 'timezone' | 'bio' | 'links'>;
 
 /** Who gets to know the details. */
 export const OWNER_DETAILS_TOLD = 'The agent is told only your time zone. Your name and address are left out of chats you export and of the file you can save for support.';
@@ -26,6 +33,15 @@ export async function loadOwnerDetails(call: ProgramRpcCall): Promise<OwnerDetai
 
 export async function saveOwnerDetails(call: ProgramRpcCall, changed: OwnerDetailsChange): Promise<OwnerDetails> {
   return await call('owner.update', { ...changed }) as OwnerDetails;
+}
+
+export async function loadOwnerPicture(call: ProgramRpcCall): Promise<AssistantPicture | null> {
+  return await call('owner.picture', {}) as AssistantPicture | null;
+}
+
+/** `null` takes it away. */
+export async function setOwnerPicture(call: ProgramRpcCall, picture: AssistantPicture | null): Promise<OwnerDetails> {
+  return await call('owner.setPicture', { picture }) as OwnerDetails;
 }
 
 /** What stands below the time zone when schedules can't go by what is written there. */

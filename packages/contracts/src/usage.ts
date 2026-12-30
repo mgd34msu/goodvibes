@@ -188,6 +188,41 @@ export type UsageAnswer =
   | UsageHistory
   | (Pick<UsageHistory, 'mark' | 'programs' | 'reading' | 'isPeriodRead'> & { readonly unchanged: true });
 
+/** What one program used on one day. */
+export interface UsageDay extends UsageOwner {
+  /** The beginning of the day. */
+  readonly at: number;
+  readonly tokens: number;
+  readonly requests: number;
+  /** The requests at a faster speed than the standard one. */
+  readonly fast: number;
+}
+
+export interface UsageCount {
+  readonly name: string;
+  readonly count: number;
+}
+
+/** What the replies on one machine come to since GoodVibes counts them, also those in chats that are deleted. */
+export interface UsageReplies {
+  /** How long the longest one took. */
+  readonly longestMs?: number | undefined;
+  /** How many were given at each thinking level. */
+  readonly thinking: readonly UsageCount[];
+  readonly skills: readonly UsageCount[];
+  /** Calls of the tools of each plugin and MCP server. */
+  readonly plugins: readonly UsageCount[];
+}
+
+/** Everything that was used, day by day since the first record. */
+export interface UsageActivity extends Pick<UsageHistory, 'mark' | 'programs' | 'reading' | 'isPeriodRead'> {
+  readonly timeZone: string;
+  readonly days: readonly UsageDay[];
+  readonly replies: UsageReplies;
+}
+
+export type UsageActivityAnswer = UsageActivity | (Omit<UsageActivity, 'timeZone' | 'days'> & { readonly unchanged: true });
+
 /** US dollars for a million tokens. */
 export interface ModelRates {
   readonly input: number;

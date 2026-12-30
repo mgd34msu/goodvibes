@@ -143,11 +143,14 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'gitlab_mrs',
   'ha_call_service',
   'ha_list_states',
+  'issue_open',
   'jira_issues',
   'knowledge_alias_resolve',
   'knowledge_search',
   'linear_issues',
   'linear_teams',
+  'memory_change',
+  'memory_delete',
   'memory_save',
   'memory_search',
   'occasions_save',
@@ -162,6 +165,7 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'payments_window_open',
   'payments_window_status',
   'payments_window_submit_order',
+  'pull_request_open',
   'schedules_create',
   'schedules_delete',
   'schedules_list',
@@ -171,6 +175,7 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'ssh_exec',
   'ssh_hosts',
   'tailscale_status',
+  'triggers_list',
   'workflows_delete',
   'workflows_list',
   'workflows_run',
@@ -1318,6 +1323,11 @@ export class DaemonPluginHost {
       this.toolsByPlugin.set(tool.pluginId, owned);
     }
     owned.add(tool.name);
+  }
+
+  /** The plugin a tool comes from. */
+  pluginOfTool(name: string): string | undefined {
+    return this.toolOwners.get(name)?.pluginId;
   }
 
   private handleUnregisterTool(name: string, pluginId: string): void {

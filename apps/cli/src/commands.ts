@@ -278,6 +278,7 @@ export type WorkspaceModalKind =
   | 'watched-checks'
   | 'saved-links'
   | 'about-you'
+  | 'profile'
   | 'home'
   | 'purchases'
   | 'ssh'

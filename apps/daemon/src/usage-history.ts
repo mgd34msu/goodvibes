@@ -8,14 +8,14 @@ import { z } from 'zod';
 import { DRIVER_IDS, PROGRAM_NAMES, acpSelection, isSwitchOn, programKey, type DriverId } from '@goodvibes/contracts/programs';
 import {
   RECORDING_PROGRAMS, addCosts, sentFigures, sumFigures, usageSwitch,
-  type ConversationUsage, type Cost, type OwnPrice, type RecordingProgram, type UsageAnswer, type UsageConversation, type UsagePrices,
-  type UsageProgramState, type UsageProject, type UsageRequest,
+  type ConversationUsage, type Cost, type OwnPrice, type RecordingProgram, type UsageActivityAnswer, type UsageAnswer, type UsageConversation,
+  type UsageHistory, type UsagePrices, type UsageProgramState, type UsageProject, type UsageRequest,
 } from '@goodvibes/contracts/usage';
 import type { DriverTurnUsage } from '@goodvibes/driver-core';
 import { isDriverAllowedByManagedPolicy } from '@goodvibes/policy';
 import { harnessProfileOf, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
-import { UsageHistoryThread, type NotedEntry, type ProgramFolders } from '@goodvibes/usage-history';
-import { UsageLedger, type LedgerRow, type ReplyUsage } from '@goodvibes/usage-history/ledger';
+import { UsageHistoryThread, type HistoryQuestion, type NotedEntry, type ProgramFolders, type StoredHistory } from '@goodvibes/usage-history';
+import { UsageLedger, type LedgerRow, type ReplyUsage, type ReplyWork } from '@goodvibes/usage-history/ledger';
 import type { DaemonContext } from './daemon-context.ts';
 import { projectOfFolder } from './work-project.ts';
 
@@ -67,6 +67,16 @@ export interface ProgramRecords {
   readonly folders: readonly string[];
 }
 
+interface RecordedProgram extends ProgramFolders {
+  readonly program: RecordingProgram;
+  readonly isCounted: boolean;
+}
+
+interface HowAsked {
+  readonly read?: boolean | undefined;
+  readonly known?: string | undefined;
+}
+
 /** Where a folder with records really is. In one that GoodVibes keeps, the program can put links from a sandbox: none is followed. */
 function placeOf(path: string): string {
   const within = harnessProfileOf(path) ?? path;
@@ -115,6 +125,10 @@ export class DaemonUsageHistory {
     (this.host.live.observeService ?? this.ledger).recordCost(id, costUsd);
   }
 
+  recordReply(work: ReplyWork): void {
+    this.ledger.recordReply(work);
+  }
+
   /** Those of these chats in which a reply was given here, also when they have been deleted since. */
   withReplies(sessionIds: readonly string[]): readonly string[] {
     return this.ledger.withReplies(sessionIds);
@@ -145,18 +159,49 @@ export class DaemonUsageHistory {
   }
 
   /** With `read`, the records are gone through once more, and the answer says how far that is. */
-  async history(request: UsageRequest, { read, known }: { readonly read?: boolean | undefined; readonly known?: string | undefined }): Promise<UsageAnswer> {
+  async history(request: UsageRequest, { read, known }: HowAsked): Promise<UsageAnswer> {
+    const recorded = await this.recorded(read, request.from);
+    const { figures, ...answer } = await this.thread.ask('history', { request, ...this.leftOut(recorded), known });
+    const shared = this.withPrograms(answer, recorded);
+    return figures ? {
+      ...request, ...shared, ...figures,
+      projects: this.withProjects(figures.projects),
+      conversations: this.withSessions(figures.conversations),
+      leftOutModels: this.leftOutModels(),
+    } : { ...shared, unchanged: true };
+  }
+
+  /** Everything that was used since the first record, by day, and what the replies here come to. */
+  async activity(timeZone: string, { read, known }: HowAsked): Promise<UsageActivityAnswer> {
+    const recorded = await this.recorded(read, 0);
+    const { days, ...answer } = await this.thread.ask('days', { timeZone, ...this.leftOut(recorded), known });
+    const shared = { ...this.withPrograms(answer, recorded), replies: this.ledger.replies() };
+    return days ? { ...shared, timeZone, days } : { ...shared, unchanged: true };
+  }
+
+  /** The programs with records of their own. With `isAnew`, those since `from` are gone through once more. */
+  private async recorded(isAnew: boolean | undefined, from: number): Promise<readonly RecordedProgram[]> {
     await this.prepare();
     const recorded = RECORDING_PROGRAMS.map((program) => ({ program, isCounted: this.isCounted(program), folders: this.foldersOf(program) }));
-    if (read) {
-      await this.thread.ask('startReading', recorded.filter(({ isCounted }) => isCounted), request.from);
+    if (isAnew) {
+      await this.thread.ask('startReading', recorded.filter(({ isCounted }) => isCounted), from);
       // Keeps the thread until the reading is over.
       this.thread.ask('readingEnded').catch(() => {});
     }
-    const leftOutModels = this.leftOutModels();
-    const leftOutPrograms = recorded.filter(({ isCounted }) => !isCounted).map(({ program }) => program);
-    const { figures, mark, reading, isPeriodRead, programs } = await this.thread.ask('history', { request, leftOutModels, leftOutPrograms, known });
+    return recorded;
+  }
 
+  private leftOut(recorded: readonly RecordedProgram[]): Pick<HistoryQuestion, 'leftOutModels' | 'leftOutPrograms'> {
+    return {
+      leftOutModels: this.leftOutModels(),
+      leftOutPrograms: recorded.filter(({ isCounted }) => !isCounted).map(({ program }) => program),
+    };
+  }
+
+  private withPrograms(
+    { mark, reading, isPeriodRead, programs }: Omit<StoredHistory, 'figures'>,
+    recorded: readonly RecordedProgram[],
+  ): Pick<UsageHistory, 'mark' | 'programs' | 'reading' | 'isPeriodRead'> {
     const states = new Map(programs.map((state) => [state.program, state]));
     const state = (program: string): UsageProgramState => ({
       ...states.get(program) ?? { program, status: 'none', unreadFiles: 0, unreadLines: 0 },
@@ -169,15 +214,7 @@ export class DaemonUsageHistory {
       return { ...state(program), ...(isCounted ? {} : { status: 'off' }), folders: present.length > 0 ? present : paths.slice(0, 1) };
     });
     const noted = [...states.keys()].filter((program) => program.startsWith('acp'));
-    const shared = {
-      mark, isPeriodRead, programs: [state('native'), ...recordedStates, ...noted.map(state)], ...(reading ? { reading } : {}),
-    };
-    return figures ? {
-      ...request, ...shared, ...figures,
-      projects: this.withProjects(figures.projects),
-      conversations: this.withSessions(figures.conversations),
-      leftOutModels,
-    } : { ...shared, unchanged: true };
+    return { mark, isPeriodRead, programs: [state('native'), ...recordedStates, ...noted.map(state)], ...(reading ? { reading } : {}) };
   }
 
   async listPrices(): Promise<UsagePrices> {

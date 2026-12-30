@@ -5,8 +5,8 @@ import { readBoundedJsonStrict } from './ssrf.ts';
 const MAX_REFUSAL_BYTES = 64 * 1024;
 const MAX_REASON_CHARS = 300;
 
-/** Where the number alone doesn't say it: what is wrong with a search, or why there can't be such a pull request. */
-const SAYS_WHY: ReadonlySet<number> = new Set([400, 409, 422]);
+/** Where the number alone doesn't say it: what is wrong with a search, why there can't be such a pull request, or that issues are switched off. */
+const SAYS_WHY: ReadonlySet<number> = new Set([400, 409, 410, 422]);
 
 /** All texts in a part of an answer, which can be one, several, or one for each field. */
 function textsIn(part: unknown): readonly string[] {

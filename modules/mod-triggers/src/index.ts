@@ -15,6 +15,7 @@ import {
 } from '@goodvibes/contracts';
 import { onceAfterImport, runSchemaMigrations, RunPlaces, type LeavePlace } from '@goodvibes/kernel';
 import { doAtOnce, doInSteps, Pace } from '@goodvibes/sandbox';
+import { triggersTool, type TriggersForAgent } from './agent-tool.ts';
 import { setupTriggerBusSubscriber } from './bus-subscriber.ts';
 import { MOD_TRIGGERS_MIGRATIONS } from './migrations.ts';
 import {
@@ -1281,6 +1282,7 @@ export function createTriggersModule(
     readonly resolveProject?: ProjectResolver | undefined;
     /** Resolves when the start of GoodVibes is over and what waited can go on. */
     readonly whenStarted?: (() => Promise<void>) | undefined;
+    readonly forAgent?: TriggersForAgent | undefined;
   },
 ): GoodVibesModule {
   let engine: TriggerEngine | null = null;
@@ -1330,6 +1332,7 @@ export function createTriggersModule(
       };
       onEngineReady?.(activeEngine);
       void Promise.resolve(options?.whenStarted?.()).then(() => activeEngine.goOnWaiting()).catch(() => {});
+      ctx.registerTool?.(triggersTool(assertActive, options?.forAgent));
       ctx.registerRpc({
         method: 'triggers.create',
         riskClass: 'admin',

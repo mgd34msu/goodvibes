@@ -51,6 +51,34 @@ export function askFirst({ title, about, label, back, act }: {
   };
 }
 
+/** The rows of a page to choose from that have what is typed in them. */
+export function foundRows(rows: readonly Row<unknown>[], typed: string): readonly Row<unknown>[] {
+  const query = typed.trim().toLowerCase();
+  return query ? rows.filter(({ label, detail }) => `${label.replace(/_/g, ' ')} ${label} ${detail ?? ''}`.toLowerCase().includes(query)) : rows;
+}
+
+/** The page that chooses the project something runs in. */
+export function projectPage({ projects, chosenId, search, choose }: {
+  readonly projects: ReadonlyArray<{ readonly id: string; readonly name: string; readonly path: string }>;
+  readonly chosenId: string | undefined;
+  readonly search: string;
+  readonly choose: (projectId: string | undefined) => void;
+}): View<unknown> {
+  const row = (id: string | undefined, label: string, detail?: string): Row<unknown> => ({
+    id: id ?? 'last',
+    label,
+    detail,
+    ...(id === chosenId ? { right: '✓' } : {}),
+    run: () => choose(id),
+  });
+  return {
+    title: 'Project it runs in',
+    lines: [],
+    search,
+    rows: foundRows([row(undefined, 'The project used last'), ...projects.map(({ id, name, path }) => row(id, name, path))], search),
+  };
+}
+
 /** The page of a part of GoodVibes that is switched off. */
 export const switchedOff = (about: string, run: () => void): View<unknown> => ({
   title: '',

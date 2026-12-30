@@ -21,6 +21,7 @@ import {
   sayMorePages,
   type SecretChanges,
   serviceMoved,
+  ServiceRefusedError,
   signInFor,
   SignInNeededError,
   usableKey,
@@ -59,6 +60,13 @@ export interface AzureDevOpsWorkItem {
   readonly url: string;
 }
 
+/** What a new work item of a project can be, such as a bug or a task, by name. */
+export interface AzureDevOpsWorkItemTypes {
+  readonly types: readonly string[];
+  /** What it is when none is chosen. */
+  readonly preset: string;
+}
+
 export interface AzureDevOpsSecretStorePort {
   get?(key: string): string | undefined;
   setAll(changes: SecretChanges): void;
@@ -80,8 +88,36 @@ const AZDO_PRS_PER_PAGE = 100;
 const AZDO_LATEST_CHANGES = 1_000;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
+/** The type a project plans its work with: a user story, a backlog item, a requirement or an issue, depending on its process. */
+const USUAL_TYPE = 'Microsoft.RequirementCategory';
+/** What GoodVibes is not for: test plans, requests for a review from Visual Studio and the like. */
+const HIDDEN_TYPES = 'Microsoft.HiddenCategory';
+/** Where the form of a bug has its text. It doesn't show the other field. */
+const TEXT_OF_BUG = 'Microsoft.VSTS.TCM.ReproSteps';
+const TEXT_OF_OTHERS = 'System.Description';
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+const rowsOf = (list: unknown): Record<string, unknown>[] => (Array.isArray(list) ? list.filter(isRecord) : []);
+const valuesOf = (answer: unknown): Record<string, unknown>[] => rowsOf(isRecord(answer) ? answer['value'] : undefined);
+const nameOf = (type: unknown): string => (isRecord(type) ? String(type['name'] ?? '') : '');
+
+const asHtml = (text: string): string =>
+  text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replace(/\r?\n/g, '<br>');
+
+/** `project` is the address of the project in a browser. */
+function workItemOf(item: Record<string, unknown>, project: string): AzureDevOpsWorkItem {
+  const fields = isRecord(item['fields']) ? item['fields'] : {};
+  const id = Number(item['id'] ?? 0);
+  return {
+    id,
+    title: String(fields['System.Title'] ?? ''),
+    state: String(fields['System.State'] ?? ''),
+    workItemType: String(fields['System.WorkItemType'] ?? ''),
+    url: `${project}/_workitems/edit/${id}`,
+  };
 }
 
 /** A name as a part of an address. Only what would lead to another place is refused: Azure DevOps says itself which names it has. */
@@ -230,7 +266,7 @@ export class AzureDevOpsForgeService {
   /** `readPage` picks what is needed out of a page of a list, or out of an answer that is shown with a link to `webBase`. */
   private async request<T>(
     path: string,
-    init?: { readonly method?: string; readonly body?: unknown; readonly onlyReads?: boolean },
+    init?: { readonly method?: string; readonly body?: unknown; readonly contentType?: string; readonly onlyReads?: boolean },
     readPage?: (json: unknown, webBase: string) => T,
   ): Promise<T> {
     const { token: pat, address } = signInFor('AZURE_DEVOPS_PAT', this.entered);
@@ -249,7 +285,7 @@ export class AzureDevOpsForgeService {
       const targetUrl = new URL(`${baseUrl}${path}`);
       const headers: Record<string, string> = {
         authorization: `Basic ${basicAuth}`,
-        'content-type': 'application/json',
+        'content-type': init?.contentType ?? 'application/json',
         accept: 'application/json',
       };
       const resp = await requestFromService('Azure DevOps', targetUrl, {
@@ -409,21 +445,62 @@ export class AzureDevOpsForgeService {
       const items = await this.request(
         `/${org}/${proj}/_apis/wit/workitems?ids=${ids.join(',')}&fields=System.Title,System.State,System.WorkItemType&errorPolicy=omit&api-version=7.1`,
         {},
-        (data, webBase) => (isRecord(data) && Array.isArray(data['value']) ? data['value'].filter(isRecord) : []).map((item) => {
-          const fields = isRecord(item['fields']) ? item['fields'] : {};
-          const id = Number(item['id'] ?? 0);
-          return {
-            id,
-            title: String(fields['System.Title'] ?? ''),
-            state: String(fields['System.State'] ?? ''),
-            workItemType: String(fields['System.WorkItemType'] ?? ''),
-            url: `${webBase}/${org}/${proj}/_workitems/edit/${id}`,
-          };
-        }),
+        (data, webBase) => valuesOf(data).map((item) => workItemOf(item, `${webBase}/${org}/${proj}`)),
       );
       const next = !byChange ? `below:${Math.min(...ids)}` : start + top < AZDO_LATEST_CHANGES ? `changed:${start + top}` : `below:${2 ** 31 - 1}`;
       return { items, nextCursor: ids.length === top ? next : undefined };
     }, (item) => item.id);
+  }
+
+  async workItemTypes(organization: string, project: string): Promise<AzureDevOpsWorkItemTypes> {
+    const at = `/${assertSegment(organization, 'organization')}/${assertSegment(project, 'project')}/_apis/wit`;
+    const read = <T>(what: string, pick: (rows: Record<string, unknown>[]) => T): Promise<T> =>
+      this.request(`${at}/${what}?api-version=7.1`, {}, (data) => pick(valuesOf(data)));
+    const [names, categories] = await Promise.all([
+      read('workitemtypes', (types) => types.filter((type) => type['isDisabled'] !== true).map(nameOf)),
+      read('workitemtypecategories', (rows) => new Map(rows.map((row) => [row['referenceName'], row]))),
+    ]);
+    const hidden = new Set(rowsOf(categories.get(HIDDEN_TYPES)?.['workItemTypes']).map(nameOf));
+    const types = names.filter((name) => !hidden.has(name));
+    const usual = nameOf(categories.get(USUAL_TYPE)?.['defaultWorkItemType']);
+    return { types, preset: types.includes(usual) ? usual : types[0] ?? '' };
+  }
+
+  /** `type` is the name of one that the project has. Without it, the item is what the project plans its work with. */
+  async createWorkItem(input: {
+    readonly organization: string;
+    readonly project: string;
+    readonly title: string;
+    readonly type?: string | undefined;
+    /** In Markdown. */
+    readonly description?: string | undefined;
+  }): Promise<AzureDevOpsWorkItem> {
+    const place = `/${assertSegment(input.organization, 'organization')}/${assertSegment(input.project, 'project')}`;
+    const type = input.type?.trim() || (await this.workItemTypes(input.organization, input.project)).preset;
+    const path = `${place}/_apis/wit/workitemtypes/${assertSegment(type, 'type of a work item')}?api-version=7.1`;
+    const textField = await this.request(path, {}, (known) => (
+      rowsOf(isRecord(known) ? known['fields'] : undefined).some((field) => field['referenceName'] === TEXT_OF_BUG) ? TEXT_OF_BUG : TEXT_OF_OTHERS
+    )).catch(async (err: unknown) => {
+      if (!(err instanceof ServiceRefusedError) || err.status !== 404) throw err;
+      const { types } = await this.workItemTypes(input.organization, input.project);
+      throw new Error(`"${firstChars(type, 120)}" is no type of a work item in this project at Azure DevOps. It has: ${types.join(', ')}.`);
+    });
+    const text = input.description?.trim() ? input.description : undefined;
+    const send = (more: ReadonlyArray<readonly [path: string, value: string]>): Promise<AzureDevOpsWorkItem> => this.request(
+      `${place}/_apis/wit/workitems/$${assertSegment(type, 'type of a work item')}?api-version=7.1`,
+      {
+        method: 'POST',
+        contentType: 'application/json-patch+json',
+        body: [['fields/System.Title', input.title] as const, ...more].map(([at, value]) => ({ op: 'add', path: `/${at}`, value })),
+      },
+      (made, webBase) => workItemOf(isRecord(made) ? made : {}, `${webBase}${place}`),
+    );
+    if (text === undefined) return send([]);
+    return send([[`fields/${textField}`, text], [`multilineFieldsFormat/${textField}`, 'Markdown']]).catch((err: unknown) => {
+      // A server of one's own may not know Markdown there yet.
+      if (!(err instanceof ServiceRefusedError) || err.status !== 400) throw err;
+      return send([[`fields/${textField}`, asHtml(text)]]);
+    });
   }
 }
 
@@ -459,6 +536,8 @@ export function createAzureDevOpsForgeModule(
         'azdo.prs.list',
         'azdo.prs.create',
         'azdo.workItems.list',
+        'azdo.workItems.create',
+        'azdo.workItemTypes.list',
         'azdo.webhooks.verify',
         'azdo.configure',
       ],
@@ -540,6 +619,41 @@ export function createAzureDevOpsForgeModule(
             recordRead(sid, `azdo:wit:${p.organization.trim()}/${p.project.trim()}`, summary);
           }
           return { workItems, nextCursor };
+        },
+      });
+
+      ctx.registerRpc({
+        method: 'azdo.workItemTypes.list',
+        riskClass: 'network',
+        description: 'List what a new work item of an Azure DevOps project can be, such as a bug or a task, with the type that is preset',
+        inputSchema: z.object({
+          organization: z.string().min(1).max(128),
+          project: z.string().min(1).max(128),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async (p, call) => {
+          const sid = chats.ofCall(p.sessionId);
+          const known = await service.until(call?.signal).workItemTypes(p.organization, p.project);
+          recordRead(sid, `azdo:types:${p.organization.trim()}/${p.project.trim()}`, known.types.join('\n'));
+          return known;
+        },
+      });
+
+      ctx.registerRpc({
+        method: 'azdo.workItems.create',
+        riskClass: 'network',
+        description: 'Create a work item in an Azure DevOps project, of a type it has, otherwise of the preset one. The description is Markdown',
+        inputSchema: z.object({
+          organization: z.string().min(1).max(128),
+          project: z.string().min(1).max(128),
+          title: z.string().trim().min(1).max(512),
+          type: z.string().trim().min(1).max(128).optional(),
+          description: z.string().max(65_536).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
+        handler: async (p) => {
+          chats.ofCall(p.sessionId);
+          return service.createWorkItem(p);
         },
       });
 

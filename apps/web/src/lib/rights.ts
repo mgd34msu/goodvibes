@@ -47,7 +47,7 @@ const LIBRARY = ['memory.list', 'knowledge.list', 'templates.list'] as const sat
 export function hasDestination(rights: Rights, destination: Destination): boolean {
   if (destination === 'library') return LIBRARY.some((call) => mayCall(rights, call));
   if (destination === 'plugins') return mayCall(rights, 'plugins.listPanels');
-  return (destination !== 'personal' && destination !== 'assistant') || mayDoEverything(rights);
+  return (destination !== 'personal' && destination !== 'assistant' && destination !== 'profile') || mayDoEverything(rights);
 }
 
 export const hasInspectorTab = (rights: Rights, tab: InspectorTab): boolean =>

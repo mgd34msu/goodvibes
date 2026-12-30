@@ -69,6 +69,8 @@ const LEVEL_NAMES: Readonly<Record<string, string>> = {
   ultra: 'Ultra',
 };
 
+export const thinkingLevelName = (level: string): string => LEVEL_NAMES[level] ?? level;
+
 /** The thinking levels of a model as an option; without any level there is none. */
 export function thinkingOption(
   levels: readonly string[],
@@ -82,7 +84,7 @@ export function thinkingOption(
     kind: 'choice',
     choices: [...new Set(levels)].map((id) => {
       const description = more.descriptions?.get(id);
-      return { id, name: LEVEL_NAMES[id] ?? id, ...(description ? { description } : {}) };
+      return { id, name: thinkingLevelName(id), ...(description ? { description } : {}) };
     }),
     ...(known(more.default) ? { default: more.default } : {}),
     ...(known(more.current) ? { current: more.current } : {}),

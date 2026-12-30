@@ -14,6 +14,7 @@ import {
 } from './syntax-highlighter.ts';
 import { isLongText, PIECE_CHARS, PIECE_LINES, rowsOfLine, textGroups, type TextPiece } from './text-pieces.ts';
 import type { TuiThemeTokens } from './themes.ts';
+import { linkedCells } from './web-addresses.ts';
 import { getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
 
 /**
@@ -140,7 +141,7 @@ interface CodeRowOptions {
 function codeRows(text: Line, { width, indent, lead, fill, tag }: CodeRowOptions): Line[] {
   const end = Math.max(indent + lead.length + 2, width - RIGHT_MARGIN);
   const room = Math.max(2, end - indent - lead.length);
-  return wrapCells(text, room).map((piece, i) => {
+  return wrapCells(linkedCells(text), room).map((piece, i) => {
     const head = i === 0 ? lead : blank(lead.length, fill);
     const row = [...blank(indent), ...head, ...piece.map((c) => ({ ...c, bg: c.bg || fill }))];
     const pad = blank(end - row.length, fill);
@@ -550,7 +551,7 @@ function thinkingRows(lines: Iterable<string>, width: number, look: CodeLook, mo
       c.fg = look.tokens.textMuted;
       c.italic = true;
     }
-    wrapCells(cells, Math.max(2, width - RIGHT_MARGIN - bar.length)).forEach((piece, i) => {
+    wrapCells(linkedCells(cells), Math.max(2, width - RIGHT_MARGIN - bar.length)).forEach((piece, i) => {
       const [row] = codeRows(piece, { width, indent: 0, lead: bar, fill: '' });
       const first = row!.find((c) => c.chrome !== true);
       if (first && i > 0) first.wrapJoin = '';

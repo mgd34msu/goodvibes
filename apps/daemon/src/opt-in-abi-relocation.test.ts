@@ -20,7 +20,7 @@ import { ExposureTracker } from '@goodvibes/policy';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 
 const EXPECTED_GROUP_B_TABLES: Readonly<Record<string, readonly string[]>> = {
-  'mod-owner-profile': ['mod_owner_profile', 'mod_owner_profile_notes'],
+  'mod-owner-profile': ['mod_owner_profile', 'mod_owner_profile_notes', 'mod_owner_profile_page'],
   'mod-payments': [
     'mod_payment_profiles',
     'mod_payment_ledger',

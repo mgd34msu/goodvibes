@@ -261,7 +261,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     kind: 'tool-pack',
     description: 'Who you are and what you like, for the agent to go by; what you export can leave it out',
     capabilities: [
-      'owner.get', 'owner.update', 'owner.notes.add', 'owner.notes.list',
+      'owner.get', 'owner.update', 'owner.picture', 'owner.setPicture', 'owner.notes.add', 'owner.notes.list',
       'owner.notes.classify', 'owner.undo', 'owner.contextBlock', 'owner.anonymize',
     ],
   },
@@ -351,7 +351,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.5.0',
     kind: 'forge',
     description: 'Merge requests, their checks, and issues at GitLab',
-    capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.pipelines.list', 'gitlab.issues.list'],
+    capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.pipelines.list', 'gitlab.issues.list', 'gitlab.issues.create'],
   },
   'forge-forgejo': {
     id: 'forge-forgejo',
@@ -359,14 +359,14 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.5.0',
     kind: 'forge',
     description: 'Pull requests, their checks, and issues at Forgejo and Gitea',
-    capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list'],
+    capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list', 'forgejo.issues.create'],
   },
   'forge-bitbucket': {
     id: 'forge-bitbucket',
     name: 'Bitbucket',
     version: '4.5.0',
     kind: 'forge',
-    description: 'Pull requests, checks and issues at Bitbucket, in the cloud or on a server of your own',
+    description: 'Pull requests and their checks at Bitbucket, in the cloud or on a server of your own',
     capabilities: ['bitbucket.prs.list', 'bitbucket.prs.create', 'bitbucket.checks.get', 'bitbucket.issues.list', 'bitbucket.webhooks.verify', 'bitbucket.configure'],
   },
   'forge-azure-devops': {
@@ -375,7 +375,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.5.0',
     kind: 'forge',
     description: 'Pull requests and work items at Azure DevOps',
-    capabilities: ['azdo.prs.list', 'azdo.prs.create', 'azdo.workItems.list', 'azdo.webhooks.verify', 'azdo.configure'],
+    capabilities: ['azdo.prs.list', 'azdo.prs.create', 'azdo.workItems.list', 'azdo.workItems.create', 'azdo.workItemTypes.list', 'azdo.webhooks.verify', 'azdo.configure'],
   },
   'tracker-linear': {
     id: 'tracker-linear',

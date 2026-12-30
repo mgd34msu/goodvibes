@@ -1,7 +1,7 @@
 /** What the programs used over time, asked of several machines and added up, as every client shows it. */
 import {
   addFigures, NO_USAGE, usageSlots,
-  type UsageAnswer, type UsageConversation, type UsageFigures, type UsageHistory, type UsageOwner,
+  type UsageActivity, type UsageConversation, type UsageFigures, type UsageHistory, type UsageOwner,
   type UsageProgramState, type UsageProject, type UsageReadingProgress, type UsageRequest, type UsageRow, type UsageSpeed,
 } from '@goodvibes/contracts/usage';
 import { isUnknownMethod } from './rpc-error.ts';
@@ -19,14 +19,17 @@ const KEPT_PERIODS = 8;
 
 export type UsageMachineStatus = 'asking' | 'firstReading' | 'refreshing' | 'done' | 'unreachable' | 'tooOld' | 'failed';
 
-export interface UsageMachineState {
+/** What every answer says of the records it comes from. */
+type AsRead = Pick<UsageHistory, 'mark' | 'programs' | 'reading' | 'isPeriodRead'>;
+
+export interface UsageMachineState<Answer = UsageHistory> {
   readonly id: string;
   readonly name: string;
   readonly status: UsageMachineStatus;
   readonly reading?: UsageReadingProgress | undefined;
   readonly error?: string | undefined;
   /** For the period asked for or, until its figures are there, for the one shown before. */
-  readonly history?: UsageHistory | undefined;
+  readonly history?: Answer | undefined;
 }
 
 const requestKey = ({ from, to, timeZone, by }: UsageRequest): string => [from, to, timeZone, by].join(' ');
@@ -35,17 +38,19 @@ export function isSameUsageRequest(a: UsageRequest, b: UsageRequest): boolean {
   return requestKey(a) === requestKey(b);
 }
 
-/** Asks machines for their history and goes on asking while they read. What they answered is kept for the next visit. */
-export class UsageHistories {
+/** Asks machines for what was used and goes on asking while they read. What they answered is kept for the next visit. */
+class UsageReadings<Request extends object, Answer extends Request & AsRead> {
   private visit = 0;
-  private current: readonly UsageMachineState[] = [];
+  private current: readonly UsageMachineState<Answer>[] = [];
   private readonly listeners = new Set<() => void>();
-  /** By machine and period, the latest last. */
-  private readonly kept = new WeakMap<UsageClient, Map<string, UsageHistory>>();
+  /** By machine and request, the latest last. */
+  private readonly kept = new WeakMap<UsageClient, Map<string, Answer>>();
   /** What was shown last of each machine. */
-  private readonly lastShown = new WeakMap<UsageClient, UsageHistory>();
+  private readonly lastShown = new WeakMap<UsageClient, Answer>();
 
-  readonly states = (): readonly UsageMachineState[] => this.current;
+  constructor(private readonly method: string, private readonly keyOf: (request: Request) => string) {}
+
+  readonly states = (): readonly UsageMachineState<Answer>[] => this.current;
 
   readonly subscribe = (listener: () => void): () => void => {
     this.listeners.add(listener);
@@ -53,14 +58,14 @@ export class UsageHistories {
   };
 
   /** Asks the machines, which go through the programs' records once more. */
-  show(machines: readonly UsageMachine[], request: UsageRequest): void {
+  show(machines: readonly UsageMachine[], request: Request): void {
     this.visit += 1;
     const { visit } = this;
     this.set(machines.map(({ id, name, client, isReachable }) => ({
       id,
       name,
       status: isReachable ? 'asking' : 'unreachable',
-      history: this.kept.get(client)?.get(requestKey(request)) ?? this.lastShown.get(client),
+      history: this.kept.get(client)?.get(this.keyOf(request)) ?? this.lastShown.get(client),
     })));
     for (const { id, client, isReachable } of machines) {
       if (isReachable) void this.follow(id, client, request, () => visit !== this.visit);
@@ -72,16 +77,16 @@ export class UsageHistories {
     this.visit += 1;
   }
 
-  private async follow(id: string, client: UsageClient, request: UsageRequest, isOver: () => boolean): Promise<void> {
+  private async follow(id: string, client: UsageClient, request: Request, isOver: () => boolean): Promise<void> {
     for (let wait = 0; ; wait = Math.min(wait * 2 || FIRST_LOOK_MS, LAST_LOOK_MS)) {
       if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
       if (isOver()) return;
-      const known = this.kept.get(client)?.get(requestKey(request));
-      let answer: UsageAnswer;
+      const known = this.kept.get(client)?.get(this.keyOf(request));
+      let answer: Answer | (AsRead & { readonly unchanged: true });
       try {
-        answer = await client.call('usage.history', {
+        answer = await client.call(this.method, {
           ...request, ...(known ? { known: known.mark } : {}), ...(wait === 0 ? { read: true } : {}),
-        }) as UsageAnswer;
+        }) as typeof answer;
       } catch (err) {
         if (isOver()) return;
         const isTooOld = isUnknownMethod(err);
@@ -104,25 +109,39 @@ export class UsageHistories {
     }
   }
 
-  private keep(client: UsageClient, history: UsageHistory): void {
-    const periods = this.kept.get(client) ?? new Map<string, UsageHistory>();
+  private keep(client: UsageClient, history: Answer): void {
+    const periods = this.kept.get(client) ?? new Map<string, Answer>();
     this.kept.set(client, periods);
     this.lastShown.set(client, history);
-    periods.delete(requestKey(history));
-    periods.set(requestKey(history), history);
+    periods.delete(this.keyOf(history));
+    periods.set(this.keyOf(history), history);
     for (const key of periods.keys()) {
       if (periods.size <= KEPT_PERIODS) break;
       periods.delete(key);
     }
   }
 
-  private change(id: string, change: Partial<UsageMachineState>): void {
+  private change(id: string, change: Partial<UsageMachineState<Answer>>): void {
     this.set(this.current.map((state) => state.id === id ? { ...state, ...change } : state));
   }
 
-  private set(states: readonly UsageMachineState[]): void {
+  private set(states: readonly UsageMachineState<Answer>[]): void {
     this.current = states;
     for (const listener of this.listeners) listener();
+  }
+}
+
+/** What was used in a period. */
+export class UsageHistories extends UsageReadings<UsageRequest, UsageHistory> {
+  constructor() {
+    super('usage.history', requestKey);
+  }
+}
+
+/** What was used on every day so far. */
+export class UsageActivities extends UsageReadings<Pick<UsageActivity, 'timeZone'>, UsageActivity> {
+  constructor() {
+    super('usage.activity', ({ timeZone }) => timeZone);
   }
 }
 
@@ -147,23 +166,41 @@ export interface JoinedUsage {
   readonly leftOutModels: readonly string[];
 }
 
-/** Adds machines up. Records that several of them read are taken from the newest whole reading; the others only fill its gaps. */
-export function joinUsage(states: readonly UsageMachineState[], request: UsageRequest): JoinedUsage | undefined {
-  const all = states.flatMap(({ id, name, history }) => history ? [{ id, name, history }] : []);
-  const isAnswered = all.some(({ history }) => isSameUsageRequest(history, request));
-  const shown = isAnswered ? request : all.at(-1)?.history;
-  if (!shown) return undefined;
-  const machines = all.filter(({ history }) => isSameUsageRequest(history, shown));
+interface AnsweredBy<Answer> {
+  readonly id: string;
+  readonly name: string;
+  readonly history: Answer;
+}
 
-  const readers = new Map<string, UsageHistory[]>();
+export interface UsedOnce<Answer> {
+  /** Every entry nobody else has, and of those that several have the one of the first in line. */
+  readonly pick: <T extends UsageOwner>(entriesOf: (history: Answer) => readonly T[], placeOf: (entry: T) => string) => (T & { readonly machineId: string })[];
+  /** Programs whose records more than one of the machines reads. */
+  readonly countedOnce: readonly string[];
+  readonly names: ReadonlyMap<string, string>;
+  readonly sources: readonly UsageProgramSource[];
+}
+
+/**
+ * For adding machines up. Records that several of them read are taken from the newest whole reading; the others only fill its
+ * gaps. `ownersOf` has every owner of an answer, each as often as it likes.
+ */
+export function usedOnce<Answer extends AsRead>(
+  machines: readonly AnsweredBy<Answer>[],
+  ownersOf: (history: Answer) => readonly UsageOwner[],
+): UsedOnce<Answer> {
+  const readers = new Map<string, Set<Answer>>();
   const ownerKey = ({ program, source }: UsageOwner): string => `${program} ${source}`;
   for (const { history } of machines) {
-    for (const count of history.counts) {
-      if (count.source !== undefined) readers.set(ownerKey(count), [...readers.get(ownerKey(count)) ?? [], history]);
+    for (const owner of ownersOf(history)) {
+      if (owner.source === undefined) continue;
+      const known = readers.get(ownerKey(owner));
+      if (known) known.add(history);
+      else readers.set(ownerKey(owner), new Set([history]));
     }
   }
-  const newestFirst = (program: string, histories: readonly UsageHistory[]): UsageHistory[] => {
-    const rank = (history: UsageHistory): readonly [number, number] => {
+  const newestFirst = (program: string, histories: readonly Answer[]): Answer[] => {
+    const rank = (history: Answer): readonly [number, number] => {
       const state = history.programs.find((known) => known.program === program);
       const isWhole = history.isPeriodRead && state?.status === 'read' && state.unreadFiles + state.unreadLines === 0;
       return [isWhole ? 1 : 0, state?.readAt ?? 0];
@@ -171,14 +208,13 @@ export function joinUsage(states: readonly UsageMachineState[], request: UsageRe
     return histories.map((history) => ({ history, rank: rank(history) }))
       .sort((a, b) => b.rank[0] - a.rank[0] || b.rank[1] - a.rank[1]).map(({ history }) => history);
   };
-  const shared = new Map([...readers].filter(([, histories]) => histories.length > 1)
-    .map(([key, histories]) => [key, newestFirst(key.slice(0, key.indexOf(' ')), histories)]));
+  const shared = new Map([...readers].filter(([, histories]) => histories.size > 1)
+    .map(([key, histories]) => [key, newestFirst(key.slice(0, key.indexOf(' ')), [...histories])]));
 
-  /** Every entry nobody else has, and of those that several have the one of the first in line. */
   const pick = <T extends UsageOwner>(
-    entriesOf: (history: UsageHistory) => readonly T[], placeOf: (entry: T) => string,
+    entriesOf: (history: Answer) => readonly T[], placeOf: (entry: T) => string,
   ): (T & { readonly machineId: string })[] => {
-    const taken = new Map<string, UsageHistory>();
+    const taken = new Map<string, Answer>();
     for (const [key, histories] of shared) {
       for (const history of histories) {
         for (const entry of entriesOf(history)) {
@@ -193,11 +229,28 @@ export function joinUsage(states: readonly UsageMachineState[], request: UsageRe
     }).map((entry) => ({ ...entry, machineId: id })));
   };
 
+  const sources = machines.flatMap(({ id, name, history }) => history.programs.map((state) => ({ ...state, machineId: id, machine: name })));
+  return {
+    pick,
+    countedOnce: [...new Set([...shared.keys()].map((key) => key.slice(0, key.indexOf(' '))))],
+    names: new Map(sources.map(({ program, name }) => [program, name])),
+    sources,
+  };
+}
+
+/** Adds machines up. */
+export function joinUsage(states: readonly UsageMachineState[], request: UsageRequest): JoinedUsage | undefined {
+  const all = states.flatMap(({ id, name, history }) => history ? [{ id, name, history }] : []);
+  const isAnswered = all.some(({ history }) => isSameUsageRequest(history, request));
+  const shown = isAnswered ? request : all.at(-1)?.history;
+  if (!shown) return undefined;
+  const machines = all.filter(({ history }) => isSameUsageRequest(history, shown));
+  const { pick, countedOnce, names, sources } = usedOnce(machines, ({ counts }) => counts);
+
   const conversationCounts = new Map<string, number>();
   for (const { program, conversations } of pick(({ counts }) => counts, () => '')) {
     conversationCounts.set(program, (conversationCounts.get(program) ?? 0) + conversations);
   }
-  const sources = machines.flatMap(({ id, name, history }) => history.programs.map((state) => ({ ...state, machineId: id, machine: name })));
   return {
     request: shown,
     slots: usageSlots(shown),
@@ -205,9 +258,9 @@ export function joinUsage(states: readonly UsageMachineState[], request: UsageRe
     projects: pick(({ projects }) => projects, ({ folder }) => folder ?? ''),
     conversations: pick(({ conversations }) => conversations, ({ id }) => id),
     conversationCounts,
-    names: new Map(sources.map(({ program, name }) => [program, name])),
+    names,
     sources,
-    countedOnce: [...new Set([...shared.keys()].map((key) => key.slice(0, key.indexOf(' '))))],
+    countedOnce,
     leftOutModels: [...new Set(machines.flatMap(({ history }) => history.leftOutModels))],
   };
 }

@@ -2,10 +2,10 @@
 import { randomUUID } from 'node:crypto';
 import type { PriceList } from '@goodvibes/driver-core/price-list';
 import type {
-  OwnPrice, SentFigures, UsagePrices, UsageProgramState, UsageReadingProgress, UsageRequest,
+  OwnPrice, SentFigures, UsageDay, UsagePrices, UsageProgramState, UsageReadingProgress, UsageRequest,
 } from '@goodvibes/contracts/usage';
 import type { UsageEntry } from './entry.ts';
-import { readConversationUsage, readHistory, type UsageFigureRows } from './history.ts';
+import { readConversationUsage, readDays, readHistory, type UsageFigureRows } from './history.ts';
 import { UsagePricing } from './pricing.ts';
 import { RecordReading, recordsState, type ProgramFolders } from './reading.ts';
 import { UsageStore } from './store.ts';
@@ -29,6 +29,15 @@ export interface StoredHistory {
   readonly isPeriodRead: boolean;
   /** Missing when the asker has them already. */
   readonly figures?: UsageFigureRows | undefined;
+}
+
+export interface DaysQuestion extends Omit<HistoryQuestion, 'request'> {
+  readonly timeZone: string;
+}
+
+export interface StoredDays extends Omit<StoredHistory, 'figures'> {
+  /** Missing when the asker has them already. */
+  readonly days?: readonly UsageDay[] | undefined;
 }
 
 /** Under this name stands how far GoodVibes' own notes were taken over. */
@@ -89,14 +98,30 @@ export class UsageEngine {
   }
 
   history({ request, leftOutModels, leftOutPrograms, known }: HistoryQuestion): StoredHistory {
-    const { reading } = this;
-    const mark = Bun.hash(JSON.stringify([this.launch, this.store.revision, request, leftOutModels, leftOutPrograms])).toString(36);
+    const read = this.howFar([request, leftOutModels, leftOutPrograms], request.from);
     return {
-      mark,
+      ...read,
+      ...(known === read.mark ? {} : { figures: readHistory(this.store, request, { models: leftOutModels, programs: leftOutPrograms }) }),
+    };
+  }
+
+  /** What was used on every day since the first record. */
+  days({ timeZone, leftOutModels, leftOutPrograms, known }: DaysQuestion): StoredDays {
+    const read = this.howFar(['days', timeZone, leftOutModels, leftOutPrograms], 0);
+    return {
+      ...read,
+      ...(known === read.mark ? {} : { days: readDays(this.store, timeZone, { models: leftOutModels, programs: leftOutPrograms }) }),
+    };
+  }
+
+  /** How far the records from `from` on have been gone through, with the mark of the answer to a question. */
+  private howFar(question: readonly unknown[], from: number): Omit<StoredHistory, 'figures'> {
+    const { reading } = this;
+    return {
+      mark: Bun.hash(JSON.stringify([this.launch, this.store.revision, ...question])).toString(36),
       programs: this.store.programs().map((program) => recordsState(this.store, program)),
       ...(reading ? { reading: reading.progress() } : {}),
-      isPeriodRead: !reading || (reading.isPeriodRead && reading.since <= request.from),
-      ...(known === mark ? {} : { figures: readHistory(this.store, request, { models: leftOutModels, programs: leftOutPrograms }) }),
+      isPeriodRead: !reading || (reading.isPeriodRead && reading.since <= from),
     };
   }
 

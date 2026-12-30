@@ -95,7 +95,7 @@ export const NOT_OVER_SSH: ReadonlySet<WorkspaceModalKind> = new Set([
   'changes', 'mcp', 'modules', 'plugins', 'checkpoints', 'worktrees', 'memory', 'knowledge', 'skills', 'hooks', 'workflows', 'schedules',
   'channels', 'templates', 'browser', 'ssh', 'cluster', 'forges', 'jira', 'linear', 'board', 'proposals', 'triggers', 'remote', 'linked',
   'chat-handover', 'rooms', 'tailscale', 'measurements', 'outbox', 'copied-home', 'speech', 'keys', 'work', 'mail', 'calendar', 'dates',
-  'check-ins', 'saved-links', 'about-you', 'home', 'purchases', 'import', 'assistant', 'assistant-list', 'assistant-settings',
+  'check-ins', 'saved-links', 'about-you', 'profile', 'home', 'purchases', 'import', 'assistant', 'assistant-list', 'assistant-settings',
   'watched-checks',
 ]);
 

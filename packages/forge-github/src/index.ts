@@ -1057,8 +1057,8 @@ export class GitHubForgeService {
     );
   }
 
-  async createIssue(input: { readonly owner: string; readonly repo: string; readonly title: string; readonly body?: string | undefined; readonly labels?: readonly string[] | undefined }): Promise<{ readonly number: number; readonly title: string; readonly url: string }> {
-    const data = await this.requestJson<{ number: number; title: string; html_url: string }>(
+  async createIssue(input: { readonly owner: string; readonly repo: string; readonly title: string; readonly body?: string | undefined; readonly labels?: readonly string[] | undefined }): Promise<{ readonly number: number; readonly title: string; readonly state: string; readonly url: string }> {
+    const data = await this.requestJson<{ number: number; title: string; state?: string; html_url: string }>(
       `/repos/${safeSlug(input.owner, 'owner')}/${safeSlug(input.repo, 'repo')}/issues`,
       {
         method: 'POST',
@@ -1069,7 +1069,7 @@ export class GitHubForgeService {
         }),
       },
     );
-    return { number: data.number, title: data.title, url: data.html_url };
+    return { number: data.number, title: data.title, state: data.state ?? 'open', url: data.html_url };
   }
 
   async commentOnPullRequest(input: { readonly owner: string; readonly repo: string; readonly number: number; readonly body: string }): Promise<{ readonly id: number; readonly url: string }> {

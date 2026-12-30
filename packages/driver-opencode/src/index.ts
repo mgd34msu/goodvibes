@@ -89,7 +89,7 @@ import { pointsInCopy } from './rewound-copy.ts';
 import { openCodeConversations, type RunningOpenCode } from './stored-conversations.ts';
 import { isEndedCommand, OpenCodeShellCommands } from './shell-commands.ts';
 import { takeBack } from './take-back.ts';
-import { firstChars, programBusy, programClosed, programEnded, unrefTimer } from '@goodvibes/contracts';
+import { firstChars, programBusy, programClosed, programEnded, skillCallLabel, unrefTimer } from '@goodvibes/contracts';
 import {
   addOpenCodeStepUsage,
   allocateLoopbackPort,
@@ -1208,7 +1208,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
                 callbacks.onToolResult(callId, 'error', errText, errText, { kind: 'text', text: rawErr });
               });
             } else {
-              const rawTitle = firstNonEmptyString(stateRec?.['title']) ?? `OpenCode ${toolName}`;
+              const rawTitle = skillCallLabel(toolName, stateRec?.['input']) ?? firstNonEmptyString(stateRec?.['title']) ?? `OpenCode ${toolName}`;
               safeInvokeCallback(() => { callbacks.onMcpCall?.(callId, { toolName, arguments: stateRec?.['input'] }); });
               safeInvokeCallback(() => {
                 callbacks.onToolCall({

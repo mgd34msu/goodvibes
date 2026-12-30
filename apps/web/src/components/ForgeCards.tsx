@@ -4,8 +4,8 @@
  */
 import { useId, useRef, useState, type ReactNode } from 'react';
 import {
-  branchFor, FORGE_VERDICTS, FORGES, isRefused, type Forge, type ForgeCheck, type ForgeItem, type GoodVibesClient, type NewPullRequest,
-  type ProgramRpcCall, type Review,
+  branchFor, FORGE_VERDICTS, FORGES, isRefused, type Forge, type ForgeCheck, type ForgeIssues, type ForgeIssueTypes, type ForgeItem,
+  type GoodVibesClient, type NewPullRequest, type ProgramRpcCall, type Review,
 } from '@goodvibes/client-runtime';
 import type { ForgeId, ProjectRemotes } from '@goodvibes/contracts';
 import { askingInTurn, type Asker } from '../lib/asking-in-turn.ts';
@@ -69,7 +69,7 @@ const checkId = ({ id }: ShownCheck): string => id;
 const callOf = (from: Asker): ProgramRpcCall => (method, params, options) => from.call(method, params, options);
 const lower = (text: string): string => `${text.charAt(0).toLowerCase()}${text.slice(1)}`;
 
-/** This server has nothing of the kind, as a Bitbucket of one's own has no issues, or an older GoodVibes can't read it. */
+/** This server has nothing of the kind, as Bitbucket has no issues any more, or an older GoodVibes can't read it. */
 const isMissingThere = (reading: Reading | undefined): boolean => reading?.code === 'NOT_ON_THIS_SERVER' || reading?.isOff === true;
 
 const isTrouble = (reading: Reading | undefined): reading is Reading => reading !== undefined && reading.code !== 'BRANCH_NOT_THERE';
@@ -313,6 +313,24 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
               onNotify={onNotify}
             />
           )}
+          {i === 1 && forge.issues && (!isStillOut(list) || typed['issueTitle']) && (
+            <IssueForm
+              name={`${hostId}:${formName}:issue`}
+              typed={typed}
+              type={type}
+              forge={forge}
+              issues={forge.issues}
+              repository={repository}
+              client={client}
+              isConnected={isConnected}
+              onSend={client ? async (create) => {
+                const created = await sending(create(callOf(client)));
+                void loadList({ isChanged: true });
+                return created;
+              } : undefined}
+              onNotify={onNotify}
+            />
+          )}
         </div>
       ))}
       <details ref={signInPart} open={isSigningIn}>
@@ -521,6 +539,86 @@ function PullRequestForm({ name, forge, typed, type, from, into, onSend, onNotif
           />
           <span>
             <button type="submit" className="gv-btn gv-btn-accent" disabled={isSending || !onSend || !isReady}>{isSending ? 'Creating…' : 'Create'}</button>
+          </span>
+        </>
+      )}
+    </form>
+  );
+}
+
+function IssueForm({ name, typed, type, issues, repository, client, isConnected, onSend, onNotify }: FormProps & {
+  readonly issues: ForgeIssues;
+  readonly repository: string;
+  readonly client: GoodVibesClient | null;
+  readonly isConnected: boolean;
+  /** Makes it with `create`, and shows it in the list. */
+  readonly onSend: ((create: (call: ProgramRpcCall) => Promise<ForgeItem>) => Promise<ForgeItem>) | undefined;
+}) {
+  const { noun, readTypes, create } = issues;
+  const [isSending, send] = useSending(name, onNotify);
+  const [known, setKnown] = useState<ForgeIssueTypes & { readonly repository: string }>();
+  const { readings, load } = useReadings(client);
+  const title = typed['issueTitle'] ?? '';
+  const isOpen = title !== '';
+  const loadTypes = (why: WhyRead): void => {
+    if (!readTypes || !isOpen) return;
+    void load('types', async (from, isNewest) => {
+      const listed = await readTypes(callOf(from), repository);
+      if (!isNewest()) return false;
+      setKnown({ ...listed, repository });
+      return true;
+    }, why);
+  };
+  useReadingByItself(client, isConnected, undefined, loadTypes, `${isOpen} ${repository}`);
+  const types = known?.repository === repository ? known : undefined;
+  const chosen = typed['issueType'] ?? '';
+  const issueType = types && (types.types.includes(chosen) ? chosen : types.preset);
+  const submit = (): void => {
+    if (!onSend || title.trim() === '') return;
+    const isOut = takenOut({ issueTitle: title, issueText: typed['issueText'] });
+    void send(async () => {
+      const issue = { title: title.trim(), description: typed['issueText']?.trim() ?? '', type: issueType };
+      const created = await onSend((call) => create(call, repository, issue));
+      type(isOut);
+      return `Created ${noun === 'issue' ? `the issue ${created.name}` : created.name}: ${created.title}`;
+    });
+  };
+  return (
+    <form
+      data-kept
+      className="gv-dest-stack"
+      style={{ gap: 6 }}
+      data-testid="forge-new-issue"
+      onSubmit={(event) => {
+        event.preventDefault();
+        submit();
+      }}
+    >
+      <input
+        className="gv-input"
+        aria-label={`Title of a new ${noun}`}
+        placeholder={`New ${noun}: title`}
+        value={title}
+        onChange={(event) => type(() => ({ issueTitle: event.target.value }))}
+      />
+      {isOpen && (
+        <>
+          {readings['types'] && <ReadingLine reading={readings['types']} what="The types" onLoad={() => loadTypes({ isByPerson: true })} />}
+          {types && (
+            <select className="gv-select" aria-label={`Type of the new ${noun}`} value={issueType} onChange={(event) => type(() => ({ issueType: event.target.value }))}>
+              {types.types.map((one) => <option key={one} value={one}>{one}</option>)}
+            </select>
+          )}
+          <textarea
+            className="gv-input"
+            rows={3}
+            aria-label={`Description of the new ${noun}`}
+            placeholder="Description (if you like)"
+            value={typed['issueText'] ?? ''}
+            onChange={(event) => type(() => ({ issueText: event.target.value }))}
+          />
+          <span>
+            <button type="submit" className="gv-btn gv-btn-accent" disabled={isSending || !onSend || title.trim() === ''}>{isSending ? 'Creating…' : 'Create'}</button>
           </span>
         </>
       )}

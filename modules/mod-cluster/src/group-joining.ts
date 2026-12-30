@@ -7,7 +7,6 @@ import { createHash } from 'node:crypto';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { z } from 'zod';
 import { firstChars } from '@goodvibes/contracts';
-import { MAX_AUTHORITY_CLOCK_SKEW_MS } from './authority-record.ts';
 import type { ClusterClock } from './clock.ts';
 import {
   deriveJoinVerifier,
@@ -220,7 +219,7 @@ export class GroupJoining {
 
   join(input: { readonly answer: string; readonly joinKey: string }): Promise<{ readonly members: readonly ClusterMemberView[] }> {
     return this.inTurn(async () => {
-      const { group, secretStore, clock } = this.options;
+      const { group, secretStore } = this.options;
       const answer = readText('answer', input.answer, AnswerSchema);
       if (answer.id !== group.nodeId) throw new Error('This answer is for another machine. Use it on the one whose request it answers.');
       if (this.groupName() !== null && group.getStatus().groupId === answer.groupId) return { members: group.listMembers() };
@@ -233,10 +232,6 @@ export class GroupJoining {
 
       const signed = await this.open(answer, pending.nodeKeys, input.joinKey);
       const { bundle, cards } = readSigned('answer', signed, AnswerBodySchema, (body) => body.bundle.senderPublicKeys.identityPublicPem);
-      const { issuedAt = 0 } = bundle.authorityDelta;
-      if (issuedAt > clock.now() + MAX_AUTHORITY_CLOCK_SKEW_MS) {
-        throw new Error('The clocks of the two machines are more than five minutes apart. Set them right, then join again.');
-      }
       const joined = group.joinFromAdmissionBundle({ nodeKeys: pending.nodeKeys, bundle });
       if (!joined.ok) {
         throw new Error('This answer can\'t be used. Let the machine of the group answer the same request once more.', { cause: new Error(joined.reason) });

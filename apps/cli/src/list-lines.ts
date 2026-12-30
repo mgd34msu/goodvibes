@@ -1,5 +1,5 @@
 /** What a person reads of the lists of the modules: on the command line, and in a chat that runs line by line. */
-import { stateWords } from '@goodvibes/client-runtime';
+import { clockOffText, stateWords, type WorkingMachine } from '@goodvibes/client-runtime';
 import { WATCHED_BRANCH_WORDS, watchedCheckWords, watchEndText, type WatchedCheck, type WatchEnd } from '@goodvibes/client-runtime/check-words';
 import { tailscaleText, type TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import { compareNames, firstChars, hookText, SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedHook, type ScheduleList } from '@goodvibes/contracts';
@@ -185,11 +185,14 @@ export const sshHostLines = (hosts: readonly ListedSshHost[]): string =>
     host.id, `${host.label} (${sshSignInText(host)})`,
   ]);
 
-export interface ListedMachine { readonly id: string; readonly label: string; readonly online: boolean; readonly draining: boolean }
+export interface ListedMachine extends Pick<WorkingMachine, 'id' | 'label' | 'draining' | 'clockOff'> { readonly online: boolean }
 
 export const machineLines = (machines: readonly ListedMachine[]): string =>
-  linesOf([...machines].sort((one, other) => compareNames(one.label, other.label)), 'No machine shares the work yet.', ({ id, label, online, draining }) => [
-    id, `${label}: ${online ? 'can be reached' : "can't be reached"}${draining ? ', takes no work from the others' : ''}`,
+  linesOf([...machines].sort((one, other) => compareNames(one.label, other.label)), 'No machine shares the work yet.', (machine) => [
+    machine.id,
+    [
+      `${machine.label}: ${machine.online ? 'can be reached' : "can't be reached"}`, clockOffText(machine), machine.draining ? 'takes no work from the others' : undefined,
+    ].filter(Boolean).join(', '),
   ]);
 
 export const machineForTaskLine = (machine: { readonly label: string } | null): string =>

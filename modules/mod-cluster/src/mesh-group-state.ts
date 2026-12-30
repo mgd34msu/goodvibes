@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { isCalledAfter, isSameName, ownNameBeside } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { runSchemaMigrations } from '@goodvibes/kernel';
+import { CLOCK_WAS_SET_MS, groupTimeOf, moveOf, runSchemaMigrations, type GroupTime, type TimeChange } from '@goodvibes/kernel';
 import { MOD_CLUSTER_MESH_MIGRATIONS } from './migrations.ts';
 import {
   authorityDigest,
@@ -30,7 +30,7 @@ import {
   type AuthorityKind,
   type SignedAuthorityDelta,
 } from './authority-record.ts';
-import { createSystemClusterClock, type ClusterClock } from './clock.ts';
+import { createSystemClusterClock, withGroupTime, type ClusterClock } from './clock.ts';
 import {
   assertNoRawSecretInReplica,
   classifyConfigPath,
@@ -86,6 +86,7 @@ import {
   type WireClusterEnvelope,
 } from './protocol-envelope.ts';
 import {
+  ASKS_THE_TIME,
   createEphemeralClusterSecretStore,
   MAX_AUTHORITY_CHUNK_PAYLOAD_BYTES,
   MAX_AUTHORITY_CHUNKS_PER_TRANSFER,
@@ -104,6 +105,7 @@ import {
   type InboundAuthAttempt,
   type InboundAuthDecision,
   type LeadRules,
+  type MeshTime,
   type OutboundAuthAttempt,
   type OutboundAuthDecision,
   type PersistedGroupMaterial,
@@ -130,7 +132,14 @@ export abstract class ClusterGroupStateBase {
   protected label: string;
   /** What the computer was called at the last start, if that has changed. */
   private formerLabel: string | undefined;
-  protected readonly clock: ClusterClock;
+  readonly time: GroupTime;
+  /** All that is noted and sent has the group's time. What only measures how long something takes goes by `elapsed()`. */
+  readonly clock: ClusterClock;
+  /** The machines that said what time they have when they were linked, and whether that was sure when both had settled on one. */
+  protected readonly goByGroupTime = new Map<string, boolean>();
+  /** The one that is saying it right now. */
+  private settling: string | undefined;
+  private readonly timeEnds: Array<() => void> = [];
   protected readonly secretStore: ClusterSecretStore;
   protected readonly graceWindowMs: number | undefined;
   protected transport: ClusterTransport | null = null;
@@ -149,7 +158,7 @@ export abstract class ClusterGroupStateBase {
   protected snapshotTransfers: ConfigSnapshotTransfers;
   protected readonly pendingConfigSnapshotPeers = new Map<string, number>();
   protected readonly snapshotsOut = new ConfigSnapshotsOut({
-    now: () => this.clock.now(),
+    now: () => this.clock.elapsed(),
     keyGeneration: () => this.keyring.getCurrentGeneration(),
     send: (chunk, nodeId) => this.sendConfigSnapshotChunk(chunk, nodeId),
     sendCurrent: (nodeId) => { this.sendConfigSnapshot(nodeId); },
@@ -172,6 +181,7 @@ export abstract class ClusterGroupStateBase {
   protected readonly envelopeListeners = new Set<(env: ClusterEnvelope) => void>();
   protected readonly peerDisconnectListeners = new Set<(peerId: string) => void>();
   protected readonly pendingPeerChallenges = new Map<string, string>();
+  /** `createdAt` as in `elapsed()`. */
   protected readonly pendingOutboundClientChallenges = new Map<
     string,
     Map<string, { readonly clientChallenge: string; readonly createdAt: number }>
@@ -183,17 +193,19 @@ export abstract class ClusterGroupStateBase {
   protected lastRejectionReason: string | null = null;
 
   constructor(protected readonly opts: ClusterGroupRuntimeOptions) {
-    this.clock = opts.clock ?? createSystemClusterClock();
+    this.time = groupTimeOf(opts.db, opts.clock);
+    this.clock = withGroupTime(opts.clock ?? createSystemClusterClock(), this.time);
     this.secretStore = opts.secretStore ?? createEphemeralClusterSecretStore();
     this.graceWindowMs = opts.graceWindowMs;
     this.version = opts.version ?? GOODVIBES_VERSION;
-    this.snapshotTransfers = new ConfigSnapshotTransfers(() => this.clock.now());
+    this.snapshotTransfers = new ConfigSnapshotTransfers(() => this.clock.elapsed());
     this.ensureSchema();
     this.keyring = this.createPersistedKeyring();
 
     const meta = this.loadLocalIdentity(opts.nodeId, opts.label);
     this.nodeId = meta.nodeId;
     this.label = meta.label;
+    this.time.isCalled(this.nodeId, true);
   }
 
   protected abstract verifyInboundPeerAuth(attempt: InboundAuthAttempt): InboundAuthDecision;
@@ -269,6 +281,10 @@ export abstract class ClusterGroupStateBase {
     readonly nextRevokedObservedAtMs: Map<string, number>;
   } {
     const observedBefore = this.computeNextRevokedObservedMap(doc, nowMs);
+    // How long ago something was removed is only known with the right time.
+    if (!this.time.isSure()) {
+      return { doc, nextCompactionHorizonMs: this.authorityCompactionHorizonMs, nextRevokedObservedAtMs: observedBefore };
+    }
     const { doc: compacted, compactedCount, recommendedHorizonMs } = compactAuthorityWithStats(
       doc,
       DEFAULT_AUTHORITY_COMPACTION_RETENTION_MS,
@@ -596,6 +612,93 @@ export abstract class ClusterGroupStateBase {
     return this.activeTransitionEpochs.has(this.groupSessionEpoch);
   }
 
+  /** Lets the times that were noted here by a wrong clock move with the time of this machine. */
+  protected holdTimes(): void {
+    if (this.material) this.time.isIn(this.material.groupId);
+    this.timeEnds.push(
+      this.time.hold('group', (change) => { if (change.by !== 0) this.moveTimes(change); }),
+      this.time.onChange(({ by }) => { this.linkAnew(by); }),
+    );
+  }
+
+  private moveTimes(change: TimeChange): void {
+    const now = this.clock.now();
+    const moved = (origin: string, at: number): number => at + moveOf(change, origin, at);
+    // Nothing that is signed for the group may be of a time that hasn't come.
+    const past = (origin: string, at: number): number => Math.min(moved(origin, at), now);
+    this.keyring.moveTimes(change.by);
+    const material = this.material && { ...this.material, keyEpochs: this.keyring.listKeys() };
+    const authority = this.authority && {
+      ...this.authority,
+      entries: Object.fromEntries(Object.entries(this.authority.entries).map(([key, entry]) => [key, {
+        ...entry,
+        ...(entry.createdAt === undefined ? {} : { createdAt: past(entry.origin, entry.createdAt) }),
+        ...(entry.revoked === undefined ? {} : { revoked: { ...entry.revoked, at: past(entry.origin, entry.revoked.at) } }),
+      }])),
+    };
+    const revokedObservedAtMs = new Map([...this.revokedObservedAtMs].map(([key, at]) => [key, past(this.nodeId, at)]));
+    const horizon = this.authorityCompactionHorizonMs;
+    const authorityCompactionHorizonMs = horizon > 0
+      ? Math.min(horizon, Math.max(0, now - DEFAULT_AUTHORITY_COMPACTION_RETENTION_MS) + MAX_AUTHORITY_CLOCK_SKEW_MS)
+      : horizon;
+    const configState = {
+      entries: Object.fromEntries(Object.entries(this.configState.entries).map(([path, entry]) => (
+        [path, { ...entry, updatedAt: moved(entry.origin, entry.updatedAt) }]))),
+    };
+    const heldEdits = new Map([...this.heldEdits].map(([path, edit]) => (
+      [path, { ...edit, queuedAt: moved(this.nodeId, edit.queuedAt) }])));
+    this.persistStagedState({
+      ...(material ? { material, writeVault: true } : {}),
+      ...(authority ? { authority, authorityCompactionHorizonMs, revokedObservedAtMs } : {}),
+      configState,
+      heldEdits,
+    });
+    this.material = material;
+    this.authority = authority;
+    this.authorityCompactionHorizonMs = authorityCompactionHorizonMs;
+    this.revokedObservedAtMs = revokedObservedAtMs;
+    this.configState = configState;
+    this.heldEdits = heldEdits;
+  }
+
+  /** The other machines this one is linked with still have the time it had. They are told the new one when they are linked again. */
+  private linkAnew(by: number): void {
+    const { transport, settling } = this;
+    if (by > CLOCK_WAS_SET_MS || by < 0) {
+      const others = (transport?.connectedPeerIds?.() ?? []).filter((nodeId) => nodeId !== settling);
+      queueMicrotask(() => { for (const nodeId of others) transport?.disconnectPeer?.(nodeId); });
+    }
+  }
+
+  /** From now on this machine and that one, which has just proved who it is, have the same time. */
+  protected settleTime(peerId: string, { ts, time, sentUpTo }: MeshTime): void {
+    this.settling = peerId;
+    try {
+      this.time.settle(ts, time);
+    } finally {
+      this.settling = undefined;
+    }
+    this.goByGroupTime.set(peerId, this.time.isSure());
+    this.keyring.begunWith(peerId, sentUpTo, this.clock.now());
+  }
+
+  /** That machine has another time than the one the two had settled on. They do it again when they are linked anew. */
+  protected settleAnew(peerId: string): void {
+    const { transport } = this;
+    if (this.goByGroupTime.has(peerId)) queueMicrotask(() => transport?.disconnectPeer?.(peerId));
+  }
+
+  /** Whether what comes from that machine says when it was sent by the group's time, and not by its own clock as with earlier versions. */
+  isInGroupTime(peerId: string): boolean {
+    return this.goByGroupTime.has(peerId);
+  }
+
+  /** What this machine says of its time to one that is being linked. */
+  protected toldTime(): MeshTime {
+    const ts = this.clock.now();
+    return { ts, time: this.time.tell(), sentUpTo: this.keyring.sentUpTo() };
+  }
+
   protected detachAndStopCurrentElection(): void {
     const strayElection = this.election;
     if (!strayElection) return;
@@ -620,7 +723,7 @@ export abstract class ClusterGroupStateBase {
     this.snapshotsOut.forget();
     this.fencingSyncEligiblePeers.clear();
     this.pendingLocalVersionBroadcast = false;
-    this.snapshotTransfers = new ConfigSnapshotTransfers(() => this.clock.now());
+    this.snapshotTransfers = new ConfigSnapshotTransfers(() => this.clock.elapsed());
   }
 
   protected trackElectionStop(stopPromise: Promise<void>): Promise<void> {
@@ -869,6 +972,7 @@ export abstract class ClusterGroupStateBase {
         if (input.synced !== undefined) {
           this.writeMeta('synced', input.synced === null ? null : input.synced ? 'true' : 'false');
         }
+        this.time.stamp();
       });
       tx();
     } catch (err) {
@@ -1324,11 +1428,11 @@ export abstract class ClusterGroupStateBase {
       this.pendingOutboundClientChallenges.delete(peerId);
       return;
     }
-    const now = this.clock.now();
+    const now = this.clock.elapsed();
     let peerMap = this.pendingOutboundClientChallenges.get(peerId);
     if (peerMap) {
       for (const [srvChallenge, entry] of [...peerMap.entries()]) {
-        if (now - entry.createdAt > MAX_DATAGRAM_SKEW_MS || now < entry.createdAt - MAX_DATAGRAM_SKEW_MS) {
+        if (now - entry.createdAt > MAX_DATAGRAM_SKEW_MS) {
           peerMap.delete(srvChallenge);
         }
       }
@@ -1367,7 +1471,7 @@ export abstract class ClusterGroupStateBase {
       targetNodeId: peerId,
       challenge,
       clientChallenge,
-      ts: now,
+      ...(challenge.startsWith(ASKS_THE_TIME) ? this.toldTime() : { ts: this.clock.now() }),
     };
     const signature = signWithIdentity(this.material.nodeKeys.identityPrivatePem, canonicalJson(unsigned));
     const frame = JSON.stringify({ ...unsigned, signature });
@@ -2044,6 +2148,7 @@ export abstract class ClusterGroupStateBase {
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise;
     this.disposed = true;
+    for (const end of this.timeEnds) end();
     this.groupSessionEpoch += 1;
     this.pendingLeavePromise = null;
     try {
@@ -2102,7 +2207,7 @@ export abstract class ClusterGroupStateBase {
         currentDetach?.();
         this.roles.bind(null);
         this.detachTransport();
-        this.snapshotTransfers = new ConfigSnapshotTransfers(() => this.clock.now());
+        this.snapshotTransfers = new ConfigSnapshotTransfers(() => this.clock.elapsed());
       }
     };
     this.disposePromise = run();

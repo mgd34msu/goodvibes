@@ -4,6 +4,7 @@ import type { ServerWebSocket } from 'bun';
 import { NoAnswerError, pinnedHttpRequestAnyAddress, resolveSafeServiceDestination, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
   ALLOWED_MESH_HELLO_FRAME_KEYS,
+  ASKS_THE_TIME,
   DEFAULT_PRE_AUTH_TIMEOUT_MS,
   MAX_AUTH_FAILURES_PER_CONN,
   MAX_HELLO_REPLIES_PER_CONN,
@@ -36,6 +37,7 @@ import {
   validateMeshNodeId,
 } from './mesh-framing.ts';
 import { unrefTimer } from '@goodvibes/contracts';
+import { elapsedMs } from '@goodvibes/kernel';
 
 const IP_LITERAL_HOST_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|\[?[0-9a-fA-F:]+\]?)$/;
 
@@ -792,7 +794,7 @@ export class WsMeshTransport implements ClusterTransport {
       typeof rawMaxUnauthPerIp === 'number' && Number.isFinite(rawMaxUnauthPerIp) && rawMaxUnauthPerIp >= 1
         ? Math.min(this.maxUnauthenticatedSockets, Math.floor(rawMaxUnauthPerIp))
         : MAX_UNAUTHENTICATED_INBOUND_PER_IP;
-    this.nowFn = options?.nowFn ?? (() => Date.now());
+    this.nowFn = options?.nowFn ?? elapsedMs;
   }
 
   setInboundAuthenticator(authenticator: InboundPeerAuthenticator | null): void {
@@ -1335,7 +1337,7 @@ export class WsMeshTransport implements ClusterTransport {
         const remotePeerId = isValidTransportPeerId(rawRemotePeerId)
           ? rawRemotePeerId
           : `inbound_${connId.slice(0, 8)}`;
-        const challenge = randomBytes(16).toString('base64url');
+        const challenge = `${ASKS_THE_TIME}${randomBytes(16).toString('base64url')}`;
         const upgraded = srv.upgrade(req, {
           data: {
             connId,
@@ -1790,7 +1792,7 @@ export class WsMeshTransport implements ClusterTransport {
         typeof rawWaitMs === 'number' && Number.isFinite(rawWaitMs)
           ? Math.min(MAX_WAIT_FOR_OPEN_MS, Math.max(100, Math.floor(rawWaitMs)))
           : 5_000;
-      const deadlineMs = Date.now() + timeoutMs;
+      const deadlineMs = performance.now() + timeoutMs;
 
       let openWs: WsLikeSocket | null = null;
       let openState: OutboundPeerSocketState | null = null;
@@ -1801,7 +1803,7 @@ export class WsMeshTransport implements ClusterTransport {
         checkStillCurrent();
         const target = dialTargets[i]!;
         const remainingAddresses = dialTargets.length - i;
-        const remainingBudgetMs = deadlineMs - Date.now();
+        const remainingBudgetMs = deadlineMs - performance.now();
         if (remainingBudgetMs <= 0) {
           lastDialError = notAnswered();
           break;
@@ -1883,6 +1885,10 @@ export class WsMeshTransport implements ClusterTransport {
                 state.preAuthChallenges = 0;
                 state.preAuthAuthorityNotices = 0;
                 state.preAuthArmedAt = null;
+                if (decision.isTimeMoved) {
+                  state.pendingQueue.length = 0;
+                  state.pendingQueueBytes = 0;
+                }
                 this.flushOutboundPending(peerId, state);
                 if (this.closed || this.outboundSockets.get(peerId) !== state || !state.authenticated) {
                   return;
@@ -2019,7 +2025,7 @@ export class WsMeshTransport implements ClusterTransport {
       }
 
       if (!openWs || !openState || !openCleanup) {
-        if (options?.saysWhatIsThere && await isOtherProgram(new URL(httpLike), uniqueAddresses, deadlineMs - Date.now())) {
+        if (options?.saysWhatIsThere && await isOtherProgram(new URL(httpLike), uniqueAddresses, deadlineMs - performance.now())) {
           checkStillCurrent();
           throw notGoodVibes();
         }
@@ -2049,7 +2055,7 @@ export class WsMeshTransport implements ClusterTransport {
         this.canAuthenticateOutboundPeer?.(peerId)
       ) {
         assertSocketStillLive();
-        const remainingMs = Math.max(100, deadlineMs - Date.now());
+        const remainingMs = Math.max(100, deadlineMs - performance.now());
         await new Promise<void>((resolveAuth, rejectAuth) => {
           let settled = false;
           const timer = setTimeout(() => {

@@ -5,6 +5,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { ASSISTANT_CHAT_ID, clockText, RefusedError, unrefTimer, type SessionEvent, type SessionRecord } from '@goodvibes/contracts';
+import { groupTimeOf, type GroupTime } from '@goodvibes/kernel';
 import type { Assistant, Kept } from '@goodvibes/mod-assistant';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { DelegateManageRequest, DelegateWaitRequest, DelegateWaitResponse } from '@goodvibes/tools-core';
@@ -14,6 +15,7 @@ import {
   agentInHand, agentsInHand, hasBeenTold, isAgentOf, listOfAgents, manageAgents, noSuchAgent, standOf, standText, wordsFor,
   type AgentInHand, type AgentsInHand, type AgentStand,
 } from './agents-in-hand.ts';
+import { assistantClock, type AssistantClock } from './assistant-clock.ts';
 import { noteTextsRead } from './assistant-work.ts';
 import { isRemoved } from './chats-elsewhere.ts';
 import { readPlaces, StartedFromSchema } from './cluster-started-from.ts';
@@ -50,7 +52,11 @@ interface AgentRow {
   readonly updatedAt: number;
   /** When it was so. */
   readonly at: number;
+  /** All times of it are by the clock of that machine, which was so much ahead of the time that all of them go by. */
+  readonly ahead: number;
 }
+
+const newestFirst = (a: AgentRow, b: AgentRow): number => b.at - b.ahead - (a.at - a.ahead);
 
 /** What waits for the machine of an agent. Without a message the agent is to stop. */
 interface ForAgent {
@@ -140,6 +146,8 @@ export class AssistantAgents {
   private readonly takingIn = new Map<string, Promise<string>>();
   private isSendingWaiting = false;
   private isAskedAgain = false;
+  private readonly time: GroupTime;
+  private readonly clock: AssistantClock;
 
   /** `changed` has the apps read the list of the assistant anew. */
   constructor(
@@ -148,6 +156,8 @@ export class AssistantAgents {
     private readonly timeZone: () => string,
     private readonly changed: () => void,
   ) {
+    this.time = groupTimeOf(daemon.sink.db);
+    this.clock = assistantClock(daemon);
     this.stopHearing = daemon.sink.subscribe(({ event }) => this.hear(event));
     this.connect(daemon.live.clusterService ?? null);
   }
@@ -288,9 +298,10 @@ export class AssistantAgents {
     const { live, sink } = this.daemon;
     if (this.isOff() || !this.svc?.group.isInGroup()) return;
     const ids = [...sink.agentsOf(ASSISTANT_CHAT_ID), ...live.assistantWork?.agentsAtWork() ?? [], ...live.assistantHandoff?.workers() ?? []];
+    const ahead = this.time.ahead();
     for (const id of ids) {
       const row = this.assistant.store.get<AgentRow>(AGENT, id);
-      if (!row || row.stand.isAtWork || row.updatedAt !== sink.getSession(id)?.updatedAt) this.toNote.add(id);
+      if (!row || row.stand.isAtWork || row.ahead !== ahead || row.updatedAt !== sink.getSession(id)?.updatedAt) this.toNote.add(id);
     }
     this.noteIn(0);
   }
@@ -310,6 +321,7 @@ export class AssistantAgents {
     const now: Omit<AgentRow, 'at'> = {
       nodeId, name: machineName(svc, nodeId), title: session.title, ...(agentId === undefined ? {} : { agentId }), ...(worksOn ? { worksOn } : {}),
       ...(hasGoneOn ? { hasGoneOn } : {}), stand, readFrom: readPlaces(exposure.get(id)), updatedAt: session.updatedAt,
+      ahead: this.time.ahead(),
     };
     if (at === 0 || JSON.stringify(known) !== JSON.stringify(now)) store.put(AGENT, id, { ...now, at: Date.now() } satisfies AgentRow);
   }
@@ -342,7 +354,7 @@ export class AssistantAgents {
     if (id === undefined) return undefined;
     const agentId = rows.find((row) => row.id === id)?.value.agentId ?? id;
     const started = rows.find((row) => row.id === agentId)?.value;
-    const working = rows.filter(({ value }) => value.agentId === agentId).map(({ value }) => value).sort((a, b) => b.at - a.at);
+    const working = rows.filter(({ value }) => value.agentId === agentId).map(({ value }) => value).sort(newestFirst);
     // The machine that has started it knows all of it, unless it has gone on elsewhere without that one. While that machine can't
     // be reached, the one the agent works on for it knows more.
     const further = working.find(({ hasGoneOn }) => hasGoneOn);
@@ -386,7 +398,7 @@ export class AssistantAgents {
     return known?.places.flatMap(({ nodeId, name }) => {
       const its = rows.filter(({ value }) => value.nodeId === nodeId);
       const row = its.find((one) => one.id === known.agentId)
-        ?? its.filter(({ value }) => value.agentId === known.agentId).sort((a, b) => b.value.at - a.value.at)[0];
+        ?? its.filter(({ value }) => value.agentId === known.agentId).sort((a, b) => newestFirst(a.value, b.value))[0];
       return row ? [{ nodeId, name, sessionId: row.id }] : [];
     }) ?? [];
   }
@@ -420,7 +432,7 @@ export class AssistantAgents {
 
   /** What agents that were started on other machines have done since then, for a briefing. */
   doneElsewhere(since: number): { readonly text: string; readonly readFrom: AgentRow['readFrom'] }[] {
-    return this.elsewhere().filter(({ row }) => row.updatedAt >= since)
+    return this.elsewhere().filter(({ row }) => this.clock.toHere(row.updatedAt - row.ahead) >= since)
       .map(({ title, row, at }) => ({ text: `"${title}" on ${at.name}: ${row.stand.isAtWork ? 'It still works.' : row.stand.state.text}`, readFrom: row.readFrom }));
   }
 
@@ -468,7 +480,7 @@ export class AssistantAgents {
     const rows = this.rows();
     const nodes = [...new Set(rows.map(({ value }) => value.nodeId))].filter((nodeId) => !this.isHere(nodeId));
     const answers = await Promise.all(nodes.map(async (nodeId) => ({ nodeId, list: (await this.ask(nodeId, { action: 'list' }).catch(() => undefined))?.list })));
-    const reached = answers.flatMap(({ list }) => list ?? []);
+    const reached = answers.flatMap(({ list }) => (list ? { ...list, agents: list.agents.map((agent) => ({ ...agent, updatedAt: this.time.toHere(agent.updatedAt) })) } : []));
     const all = new Map<string, AgentInHand>();
     for (const agent of [here, ...reached].flatMap(({ agents }) => agents)) {
       const other = all.get(agent.id);
@@ -479,7 +491,7 @@ export class AssistantAgents {
     const silent = new Set(answers.flatMap(({ nodeId, list }) => (list ? [] : [nodeId])));
     const away = this.elsewhere().filter(({ agentId, row }) => silent.has(row.nodeId) && !all.has(agentId))
       .map(({ agentId, title, row, at }): AgentInHand => ({
-        id: agentId, isAtWork: row.stand.isAtWork, updatedAt: row.updatedAt, readFrom: row.readFrom,
+        id: agentId, isAtWork: row.stand.isAtWork, updatedAt: this.time.toHere(row.updatedAt - row.ahead), readFrom: row.readFrom,
         text: `- ${agentId} "${title}" on ${at.name}${this.knownAt(at, row)}: ${standText(row.stand, row.at)}`,
       }));
     const known: AgentsInHand = {
@@ -489,10 +501,10 @@ export class AssistantAgents {
   }
 
   /** From when that is known, and when the machine was last on. */
-  private knownAt({ nodeId }: Place, { at }: AgentRow): string {
+  private knownAt({ nodeId }: Place, { at, ahead }: AgentRow): string {
     const zone = this.timeZone();
     const lastOn = this.svc?.known.lastOnAt(nodeId);
-    return `, as of ${clockText(at, zone)}${lastOn === undefined ? '' : ` (that computer was last on at ${clockText(lastOn, zone)})`}`;
+    return `, as of ${clockText(this.time.toHere(at - ahead), zone)}${lastOn === undefined ? '' : ` (that computer was last on at ${clockText(lastOn, zone)})`}`;
   }
 
   /** For this chat to read. */
@@ -515,7 +527,7 @@ export class AssistantAgents {
   private async tell(known: KnownAgent, message: string): Promise<string> {
     const { agentId, title } = known;
     const id = randomUUID();
-    const told: ForAgent = { agentId, title, message, at: Date.now() };
+    const told: ForAgent = { agentId, title, message, at: this.clock.now() };
     // It gets this also when GoodVibes ends now, or the assistant goes to another machine.
     this.assistant.store.put(TOLD, id, told);
     return await this.give(id, told, known) ?? [
@@ -531,7 +543,7 @@ export class AssistantAgents {
     store.together(() => { for (const { id } of before) store.drop(TOLD, id); });
     const taken = before.some(({ value }) => value.message !== undefined) ? ['What you told it, and what waited for its computer, doesn\'t go to it any more.'] : [];
     const id = randomUUID();
-    const told: ForAgent = { agentId, title, at: Date.now() };
+    const told: ForAgent = { agentId, title, at: this.clock.now() };
     store.put(TOLD, id, told);
     const said = await this.give(id, told, known);
     if (said === undefined && !row.stand.isAtWork) store.drop(TOLD, id);
@@ -732,7 +744,10 @@ export class AssistantAgents {
 
   async answer(ask: Ask, nodeId: string, signal: AbortSignal): Promise<Answer> {
     const { daemon, svc } = this;
-    if (ask.action === 'list') return { list: agentsInHand(daemon, ASSISTANT_CHAT_ID, svc && machineName(svc, svc.group.nodeId)) };
+    if (ask.action === 'list') {
+      const { agents, more } = agentsInHand(daemon, ASSISTANT_CHAT_ID, svc && machineName(svc, svc.group.nodeId));
+      return { list: { agents: agents.map((agent) => ({ ...agent, updatedAt: this.time.fromHere(agent.updatedAt) })), more } };
+    }
     const session = this.here(ask.agentId);
     if (!session) return { isUnknown: true };
     const { id } = session;

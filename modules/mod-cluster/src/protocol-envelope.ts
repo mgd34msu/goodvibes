@@ -16,8 +16,10 @@ import {
  * - Confidentiality: wire payloads are AES-256-GCM encrypted using HKDF-SHA-256 epoch `'aead'` subkeys
  *   with header-bound AAD (`v, groupId, gen, senderId, seq, sentAt, kind, nonce`). Plaintext never hits the wire.
  * - Integrity: outer HMAC-SHA-256 (`mac`) using HKDF-SHA-256 epoch `'mac'` subkey over canonical header + ciphertext.
- * - Replay & skew protection: rejects frames outside `MAX_DATAGRAM_SKEW_MS` (5 minutes) and rejects replayed
- *   `(senderId, nonce)` / `(senderId, seq)` pairs via a bounded replay cache populated ONLY after auth succeeds.
+ * - Replay & skew protection: rejects frames outside `MAX_DATAGRAM_SKEW_MS` (5 minutes) by the time of the group, which no
+ *   clock that is set changes (`group-time.ts`), and rejects replayed `(senderId, nonce)` / `(senderId, seq)` pairs via a
+ *   bounded replay cache populated ONLY after auth succeeds. A machine that remembers nothing of a sender, such as after a
+ *   restart, rejects all that this one had sent before the two were linked: the signed handshake says up to which `seq`.
  * - Dual-generation cutover with grace window: signs with `currentGen`; accepts `currentGen - 1` ONLY while
  *   unrevoked and within `graceWindowMs`. Evicting a member sets `revokePrevious: true`, immediately closing
  *   prior generations so the evicted peer cannot inject traffic.
@@ -190,6 +192,10 @@ export interface KeyEpochEntry {
   readonly revoked?: boolean | undefined;
 }
 
+export const movedKeyEpoch = (entry: KeyEpochEntry, by: number): KeyEpochEntry => ({
+  ...entry, createdAt: entry.createdAt + by, ...(entry.rotatedOutAt === undefined ? {} : { rotatedOutAt: entry.rotatedOutAt + by }),
+});
+
 export const SEQ_PERSIST_BLOCK = 10_000;
 
 export interface ClusterKeyringOptions {
@@ -226,6 +232,8 @@ export class ClusterKeyring {
   private readonly maxReplayEntries: number;
   private readonly maxReplaySenders: number;
   private readonly senderReplay = new Map<string, SenderReplayState>(); // `${senderId}:${gen}` -> sliding window state
+  /** Up to which number a machine had numbered its envelopes when it was linked and nothing was known here of those before. */
+  private readonly sentBefore = new Map<string, number>();
 
   constructor(initial?: readonly KeyEpochEntry[], options?: ClusterKeyringOptions) {
     const rawGrace = options?.graceWindowMs;
@@ -470,7 +478,32 @@ export class ClusterKeyring {
         seenNonces: new Map(state.seenNonces),
       });
     }
+    for (const [senderId, upTo] of this.sentBefore) copy.sentBefore.set(senderId, upTo);
     return copy;
+  }
+
+  /** The time of this machine has moved by so much. How long ago everything here was stays the same. */
+  moveTimes(by: number): void {
+    for (const [gen, entry] of this.keys) this.keys.set(gen, movedKeyEpoch(entry, by));
+    for (const state of this.senderReplay.values()) {
+      state.lastSeenAt += by;
+      for (const [nonce, at] of state.seenNonces) state.seenNonces.set(nonce, at + by);
+    }
+  }
+
+  /** The number of the last envelope this machine may have sent. All later ones have higher ones, also after a restart. */
+  sentUpTo(): number {
+    return this.nextSeq === null ? this.persistedSeqFloor : this.nextSeq - 1;
+  }
+
+  /**
+   * That machine has just proved who it is, and says up to which number it has sent envelopes. Where nothing is remembered
+   * of those any more, such as after a restart, they are taken for old ones from now on.
+   */
+  begunWith(senderId: string, upTo: number, nowMs: number): void {
+    this.pruneReplayCache(nowMs);
+    if ([...this.senderReplay.keys()].some((key) => key.startsWith(`${senderId}:`))) return;
+    this.sentBefore.set(senderId, Math.max(upTo, this.sentBefore.get(senderId) ?? 0));
   }
 
   getPersistedSeqFloor(): number {
@@ -607,7 +640,12 @@ export class ClusterKeyring {
     expectedGroupId: string,
     nowMs: number,
     options?: VerifyEnvelopeOptions,
-  ): { readonly ok: true; readonly envelope: ClusterEnvelope } | { readonly ok: false; readonly reason: string } {
+  ): { readonly ok: true; readonly envelope: ClusterEnvelope } | {
+    readonly ok: false;
+    readonly reason: string;
+    /** It comes from that machine, where it is later than here. */
+    readonly isAhead?: boolean;
+  } {
     if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) {
       return { ok: false, reason: 'Invalid verification timestamp' };
     }
@@ -667,9 +705,6 @@ export class ClusterKeyring {
         return { ok: false, reason: `Unexpected property "${key}" on encryptedPayload` };
       }
     }
-    if (Math.abs(nowMs - env.sentAt) > MAX_DATAGRAM_SKEW_MS) {
-      return { ok: false, reason: 'Envelope timestamp outside allowed 5-minute skew window' };
-    }
     // Dual-generation acceptance window with grace period and immediate revocation enforcement
     if (env.gen !== this.currentGen && env.gen !== this.currentGen - 1) {
       return {
@@ -720,6 +755,12 @@ export class ClusterKeyring {
     const b = Buffer.from(env.mac, 'utf8');
     if (a.length !== b.length || !timingSafeEqual(a, b)) {
       return { ok: false, reason: 'Envelope HMAC verification failed' };
+    }
+    if (Math.abs(nowMs - env.sentAt) > MAX_DATAGRAM_SKEW_MS) {
+      return { ok: false, reason: 'Envelope timestamp outside allowed 5-minute skew window', isAhead: env.sentAt > nowMs };
+    }
+    if (env.seq <= (this.sentBefore.get(env.senderId) ?? 0)) {
+      return { ok: false, reason: `Replay rejected for sender "${env.senderId}" (seq=${env.seq} was sent before this link)` };
     }
 
     let payload: unknown;

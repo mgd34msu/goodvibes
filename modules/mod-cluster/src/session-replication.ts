@@ -399,6 +399,8 @@ export interface SessionReplicationManagerOptions {
   readonly localNodeId: string;
   readonly localManagedPolicy?: ClusterManagedPolicy | null | undefined;
   readonly nowFn?: (() => number) | undefined;
+  /** How much time has passed, whatever is done to that clock. Without it that is what the clock says. */
+  readonly elapsedFn?: (() => number) | undefined;
   readonly isAuthorizedOwnerTransfer?: ((ctx: {
     readonly sessionId: string;
     readonly currentOwnerNodeId: string;
@@ -511,7 +513,7 @@ export class SessionReplicationManager {
     this.localManagedPolicy = options.localManagedPolicy;
     this.isAuthorizedOwnerTransfer = options.isAuthorizedOwnerTransfer;
     this.nowFn = options.nowFn ?? (() => Date.now());
-    this.chunkAssembler = new MeshFrameChunkAssembler(this.nowFn);
+    this.chunkAssembler = new MeshFrameChunkAssembler(options.elapsedFn ?? this.nowFn);
   }
 
   getSnapshot(sessionId: string): SessionReplicaSnapshot | null {

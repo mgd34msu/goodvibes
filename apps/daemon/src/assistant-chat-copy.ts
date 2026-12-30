@@ -18,7 +18,10 @@ import {
   type OneUseSecretPromptRecord,
   type SessionEvent,
 } from '@goodvibes/contracts';
-import { CHAT_SETTINGS, CHAT_STATE, copiedId, isCopiedRow, keyInCopiedId, ONE_ROW, readRunTurn, type CommitEntry, type CopiedRow } from '@goodvibes/kernel';
+import {
+  CHAT_SETTINGS, CHAT_STATE, copiedId, groupTimeOf, isCopiedRow, keyInCopiedId, moveOf, ONE_ROW, readRunTurn,
+  type CommitEntry, type CopiedRow, type GroupTime, type TimeChange,
+} from '@goodvibes/kernel';
 import type { AssistantStore, LiveKind, LiveRows } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
 import { attachmentFilesDir } from './attachment-files.ts';
@@ -98,6 +101,7 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
   /** The program that writes a reply right now doesn't know all messages before it. */
   private isOutdated = false;
   private readonly endings: (() => void)[] = [];
+  private readonly time: GroupTime;
   /** Called with the files that messages of another machine name. */
   onFiles: ((storedAs: readonly string[]) => void) | undefined;
   /** Called when a text to a chat channel has come here that is to be sent from here. */
@@ -137,6 +141,20 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
       }),
       engine.onOverridesChanged((sessionId) => { if (sessionId === ASSISTANT_CHAT_ID) this.lookSoon(); }),
     );
+    this.time = groupTimeOf(sink.db);
+    sink.copiedChat.goBy(() => this.time.toHere(this.time.now()));
+    this.endings.push(this.time.hold('chat', (change) => this.moveTimes(change)));
+  }
+
+  /** In the chat stands what the clock of this computer says. The machines give it to each other by the time all of them have. */
+  private moveTimes(change: TimeChange): void {
+    const { store, daemon: { sink: { copiedChat } } } = this;
+    // What was changed here before that is new for the others, and this isn't.
+    this.look();
+    copiedChat.moveTimes(change.to - change.from, change.by === 0 ? undefined : (
+      (kind, id, at) => moveOf(change, store.originOf(kind, id) ?? store.origin, at - change.from)));
+    copiedChat.forgetChanges();
+    this.showAnew();
   }
 
   dispose(): void {
@@ -265,12 +283,16 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
 
   read(kind: LiveKind, id: string): unknown {
     const { sink, engine } = this.daemon;
-    if (kind === 'prompt') return this.promptWith(id);
-    const row = sink.copiedChat.read(kind, id);
-    if (!row) return undefined;
-    if (kind === CHAT_SETTINGS) return { ...row, overrides: engine.getSessionOverrides(ASSISTANT_CHAT_ID) ?? null };
-    if (kind === CHAT_STATE) return { ...row, turn: sink.turnAtWork(ASSISTANT_CHAT_ID) };
-    if (kind === 'channelText') return { ...row, readAt: Date.now() };
+    const ahead = this.time.ahead();
+    if (kind === 'prompt') {
+      const prompt = this.promptWith(id);
+      return prompt && { ...prompt, ahead } satisfies OfClock<OneUseSecretPromptRecord>;
+    }
+    const found = sink.copiedChat.read(kind, id);
+    if (!found) return undefined;
+    if (kind === CHAT_SETTINGS) return { ...found, overrides: engine.getSessionOverrides(ASSISTANT_CHAT_ID) ?? null };
+    if (kind === CHAT_STATE) return { ...found, turn: sink.turnAtWork(ASSISTANT_CHAT_ID) };
+    const row: OfClock<CopiedRow> = { ...found, ahead };
     if (kind !== 'message') return row;
     if (this.shown === null) this.shown = sink.copiedChat.shownIds();
     const { delivery_state: state, turn_id: turnId } = row.row;
@@ -285,8 +307,23 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
   // From the other machines
   // ---------------------------------------------------------------------------
 
+  /** With its times by the clock of this machine. */
+  private asHere(change: Change): Change {
+    const { value } = change;
+    if (isPrompt(value)) {
+      const { ahead, ...prompt } = value;
+      const by = this.time.ahead() - ahead;
+      return { ...change, value: { ...prompt, createdAt: prompt.createdAt + by, expiresAt: prompt.expiresAt + by } satisfies OneUseSecretPromptRecord };
+    }
+    if (!isCopiedRow(value) || !('ahead' in value) || typeof value.ahead !== 'number') return change;
+    const here = this.daemon.sink.copiedChat.withTimes(value, this.time.ahead() - value.ahead);
+    // The machine that was to send this text may have done so since without being heard.
+    return { ...change, value: change.kind === 'channelText' ? { ...here, row: { ...here.row, from_machine_at: Date.now() } } : here };
+  }
+
   /** In the step that stores which changes these are. */
-  write(all: readonly Change[]): void {
+  write(given: readonly Change[]): void {
+    const all = given.map((change) => this.asHere(change));
     const { sink, assistantMachines } = this.daemon;
     const { copiedChat } = sink;
     if (!sink.getSession(ASSISTANT_CHAT_ID)) {
@@ -303,9 +340,7 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
     const isHere = assistantMachines.isChatHere();
     const state = all.find(({ kind }) => kind === CHAT_STATE);
     if (state) this.doneThere = isHere ? state : undefined;
-    const now = Date.now();
-    const rows = all.filter(({ kind }) => kind !== 'prompt' && (kind !== CHAT_STATE || !isHere))
-      .map((change) => (change.kind === 'channelText' ? { ...change, value: asTextFrom(change.value, now) } : change));
+    const rows = all.filter(({ kind }) => kind !== 'prompt' && (kind !== CHAT_STATE || !isHere));
     const messages = rows.filter(({ kind }) => kind === 'message');
     const ids = messages.map(({ id }) => keyInCopiedId(id));
     const cutOff = new Set(messages.filter(({ value }) => hasMark(value, 'isCutOff')).map(({ id }) => keyInCopiedId(id)));
@@ -506,14 +541,11 @@ const promptEnded = (promptId: string): SessionEvent => ({
   type: 'secret_prompt.resolved', sessionId: ASSISTANT_CHAT_ID, promptId, status: 'cancelled', resolvedAt: Date.now(),
 });
 
-/** A text to a chat channel that another machine is to send, or was sending, with that time by the clock of this one. */
-function asTextFrom(value: unknown, now: number): unknown {
-  if (!isCopiedRow(value)) return value;
-  const { row, readAt } = value as CopiedRow & { readonly readAt?: number };
-  const { tried_at: triedAt } = row;
-  const isTried = typeof triedAt === 'number' && typeof readAt === 'number';
-  return { row: { ...row, ...(isTried ? { tried_at: triedAt + now - readAt } : {}), from_machine_at: now } };
-}
+/** `ahead`: by how much the clock of the machine it comes from was ahead of the time that all of them go by. */
+type OfClock<T> = T & { readonly ahead: number };
+
+const isPrompt = (value: unknown): value is OfClock<OneUseSecretPromptRecord> => (
+  value !== null && typeof value === 'object' && 'expiresAt' in value && 'ahead' in value);
 
 /** `isAside`: the chat doesn't show it, as it is on another branch. `isCutOff`: the reply ended because its machine did. */
 const hasMark = (value: unknown, mark: 'isAside' | 'isCutOff'): boolean => (

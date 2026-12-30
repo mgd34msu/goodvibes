@@ -589,7 +589,7 @@ export class ElectionNode {
   private readonly givenUp = new Set<string>();
   private readonly holdingsLedger: ClusterHoldingsLedger;
   private heartbeatTimer: ClusterTimerHandle | null = null;
-  private lastTickWallMs: number | null = null;
+  private lastTickElapsedMs: number | null = null;
   private lastTickMonoMs: number | null = null;
   /** Monotonic reading of this node's last voluntary rebalance yield; damps multi-surface cascades. */
   private lastYieldMono: number | null = null;
@@ -669,7 +669,7 @@ export class ElectionNode {
   start(): void {
     if (this.started || this.disposed) return;
     this.started = true;
-    this.lastTickWallMs = this.opts.clock.now();
+    this.lastTickElapsedMs = this.opts.clock.elapsed();
     this.lastTickMonoMs = this.opts.clock.monotonicNow();
     this.heartbeatTimer = this.opts.clock.setInterval(() => this.tickAll(), this.timing.heartbeatIntervalMs);
     this.tickAll();
@@ -869,7 +869,7 @@ export class ElectionNode {
    */
   onWakeFromSuspend(gapMs: number): void {
     if (!this.started || this.disposed) return;
-    this.lastTickWallMs = this.opts.clock.now();
+    this.lastTickElapsedMs = this.opts.clock.elapsed();
     this.lastTickMonoMs = this.opts.clock.monotonicNow();
     if (gapMs >= this.timing.peerTimeoutMs) {
       this.holdingsLedger.forgetAll();
@@ -1000,19 +1000,19 @@ export class ElectionNode {
 
   private tickAll(): void {
     if (!this.started || this.disposed) return;
-    const nowWall = this.opts.clock.now();
+    const nowElapsed = this.opts.clock.elapsed();
     const nowMono = this.opts.clock.monotonicNow();
-    if (this.lastTickWallMs !== null && this.lastTickMonoMs !== null) {
-      const wallDelta = nowWall - this.lastTickWallMs;
+    if (this.lastTickElapsedMs !== null && this.lastTickMonoMs !== null) {
+      const elapsedDelta = nowElapsed - this.lastTickElapsedMs;
       const monoDelta = nowMono - this.lastTickMonoMs;
-      const suspendGapMs = wallDelta - monoDelta;
+      const suspendGapMs = elapsedDelta - monoDelta;
       const effectiveGapMs = Math.max(suspendGapMs, monoDelta);
       if (effectiveGapMs >= this.timing.peerTimeoutMs) {
         this.onWakeFromSuspend(effectiveGapMs);
         return;
       }
     }
-    this.lastTickWallMs = nowWall;
+    this.lastTickElapsedMs = nowElapsed;
     this.lastTickMonoMs = nowMono;
     for (const tracker of this.surfaces.values()) {
       if (!this.started || this.disposed) return;

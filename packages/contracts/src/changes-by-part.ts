@@ -135,6 +135,15 @@ function both(here: InParts, there: InParts, rules: PartRules): Pick<InParts, 'v
   return { value: putTogether(parts, rules), parts: times, isNewsHere, isNewsThere };
 }
 
+/** The same with times that are right, once `moveOf` says by how much one was wrong that this machine noted; undefined when all were right. */
+export function movedInTime(state: InParts, moveOf: (origin: string, at: number) => number): InParts | undefined {
+  const moved = ([at, origin]: ChangedAt): ChangedAt => [at + moveOf(origin, at), origin];
+  const parts = state.parts && Object.fromEntries(Object.entries(state.parts).map(([name, time]) => [name, moved(time)]));
+  // It is never older than one of its parts.
+  const rev = Math.max(moved(stateOf(state))[0], ...Object.values(parts ?? {}).map(([at]) => at));
+  return rev === state.rev && isSame(parts, state.parts) ? undefined : { ...state, rev, ...(parts ? { parts } : {}) };
+}
+
 /** How it is once this machine has heard of another state of it; undefined when that brings nothing. */
 export function joinedWith(here: InParts, there: InParts, origin: string, rules: PartRules): InParts | undefined {
   const { isNewsHere, isNewsThere, value, parts } = both(here, there, rules);

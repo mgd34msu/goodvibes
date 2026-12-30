@@ -103,6 +103,11 @@ export interface WorkingMachine {
   readonly lastOnAt?: number | undefined;
   /** Of one that is off: why it can't be turned on over the network now, and what helps. */
   readonly whyNoWake?: string | undefined;
+  /**
+   * Of one that is on and whose clock is wrong: by how many milliseconds it is ahead, or behind below 0. `than` names the
+   * machine it was compared with when nobody can know which of the two is wrong.
+   */
+  readonly clockOff?: { readonly by: number; readonly than?: string | undefined } | undefined;
 }
 
 export interface Machines {
@@ -242,7 +247,29 @@ export function machineLine({ workers }: Machines, { id, isThis, isConnected, is
 export const worksHereLine = ({ assistant }: Machines, { id }: GroupMachine): string | undefined =>
   (assistant?.machineId === id ? `${assistant.name} works here` : undefined);
 
-/** Whether the machine can be woken, and why not. Undefined for one that is on, and for a service that doesn't know of it. */
+const MINUTE_MS = 60_000;
+const SPANS = [['year', 365.25 * 24 * 60 * MINUTE_MS], ['day', 24 * 60 * MINUTE_MS], ['hour', 60 * MINUTE_MS]] as const;
+
+/** "its clock is 4 minutes behind"; with another machine: "its clock is 3 days ahead of that of Laptop". */
+export function clockOffText({ clockOff }: Pick<WorkingMachine, 'clockOff'>): string | undefined {
+  if (!clockOff) return undefined;
+  const { by, than } = clockOff;
+  const away = Math.abs(by);
+  const [unit, length] = SPANS.find((span) => away >= 2 * span[1]) ?? ['minute', MINUTE_MS];
+  const count = Math.round(away / length);
+  return `its clock is ${count} ${unit}${count === 1 ? '' : 's'} ${by < 0 ? 'behind' : 'ahead'}${than === undefined ? '' : `${by < 0 ? '' : ' of'} that of ${than}`}`;
+}
+
+/** Said beside a machine whose clock is wrong. */
+export function clockOffLine({ workers }: Machines, { id, isThis }: GroupMachine): string | undefined {
+  const { clockOff } = workers.find((worker) => worker.id === id) ?? {};
+  const text = clockOffText({ clockOff });
+  if (!clockOff || text === undefined) return undefined;
+  const help = clockOff.than === undefined ? `Set it in the settings of ${isThis ? 'this' : 'that'} computer.` : 'Set the one that is wrong, in the settings of its computer.';
+  return `I${text.slice(1)}. ${help}`;
+}
+
+/** Whether the machine can be woken, and why not.Undefined for one that is on, and for a service that doesn't know of it. */
 export function wakeOf({ workers }: Machines, { id, isThis, isConnected, isDisconnected }: GroupMachine): { readonly whyNot?: string | undefined } | undefined {
   // One the user has disconnected may well be on.
   const worker = isThis || isConnected || isDisconnected ? undefined : workers.find((one) => one.id === id);

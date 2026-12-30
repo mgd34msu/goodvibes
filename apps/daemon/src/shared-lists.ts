@@ -221,13 +221,13 @@ export class SharedLists {
     if (!svc?.group.isInGroup()) return;
     try {
       const here = list.here();
-      if (here) svc.rows.together(() => this.compare(svc.rows, list, here));
+      if (here) svc.rows.together(() => this.compare(svc, list, here));
     } catch (err) {
       this.failed('What was changed here could not be told to the other machines of the group', err);
     }
   }
 
-  private compare(rows: Rows, list: MarkedList, here: ReadonlyMap<string, string>): void {
+  private compare({ rows, group: { time } }: ClusterService, list: MarkedList, here: ReadonlyMap<string, string>): void {
     const kind = kindOf(list);
     const marks = this.marksOf(rows, kind);
     const isFirst = !rows.marks(BEGUN).has(kind);
@@ -252,7 +252,7 @@ export class SharedLists {
       }
       const isFormer = isFirst || mark?.isFormer === true;
       if (isFirst && list.changedAt) {
-        const [at, value, known] = [list.changedAt(id), list.read(id), rows.get(kind, id)];
+        const [at, value, known] = [time.fromHere(list.changedAt(id)), list.read(id), rows.get(kind, id)];
         // A machine that joins brings what the group has none of, also when there was one before.
         const isLast = known?.value === undefined || known.rev < at;
         if (isLast) rows.put(kind, id, { value }, Math.max(at, known ? known.rev + 1 : 0));

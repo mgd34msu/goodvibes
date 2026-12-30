@@ -103,6 +103,8 @@ export interface MemoryReplicationBridgeOptions {
   readonly localNodeId: string;
   readonly allowedScopes?: readonly ReplicableMemoryScope[] | undefined;
   readonly nowFn?: (() => number) | undefined;
+  /** How much time has passed, whatever is done to that clock. Without it that is what the clock says. */
+  readonly elapsedFn?: (() => number) | undefined;
   /** Sends a message of any length so that everything else gets past it. Without it, all of the message goes at once. */
   readonly send?: ((frame: MemoryDeltaFrame, targetPeer: string | '*') => void) | undefined;
 }
@@ -292,7 +294,7 @@ export class MemoryReplicationBridge {
     this.localNodeId = validateMeshNodeId(options.localNodeId, 'MemoryReplicationBridge localNodeId');
     this.allowedScopes = options.allowedScopes ? [...options.allowedScopes] : ['global', 'project'];
     this.nowFn = options.nowFn ?? (() => Date.now());
-    this.chunkAssembler = new MeshFrameChunkAssembler(this.nowFn);
+    this.chunkAssembler = new MeshFrameChunkAssembler(options.elapsedFn ?? this.nowFn);
     this.send = options.send;
   }
 

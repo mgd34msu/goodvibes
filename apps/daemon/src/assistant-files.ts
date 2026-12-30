@@ -1,7 +1,8 @@
 /**
  * The files of the assistant on all of the user's machines: those in its folder, and those that belong to messages of its
  * chat. Each goes in pieces to the machines that don't have it. One that was changed, or deleted, only on another machine
- * is changed or deleted here; one that was changed here meanwhile stays as it is and goes to the others.
+ * is changed or deleted here. One that was changed on both is on all of them as it was changed last. Before another machine
+ * changes or deletes one here, it is looked at whether that was changed here meanwhile.
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, createReadStream, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -11,7 +12,8 @@ import {
   ASSISTANT_CHAT_ID, eventWithFiles, type AssistantCopy, type AttachmentRecord, type EventEnvelope, type SessionEvent,
 } from '@goodvibes/contracts';
 import { unfinishedPath } from '@goodvibes/documents/whole-files';
-import type { AssistantStore, LiveKind, LiveRows } from '@goodvibes/mod-assistant';
+import { CLOCK_WAS_SET_MS, groupTimeOf, moveOf, setForwardBy, type GroupTime } from '@goodvibes/kernel';
+import type { AssistantStore, LiveKind, LiveRows, StoreClock } from '@goodvibes/mod-assistant';
 import { assistantFolder, escapesRelative, hasUnfinishedName, realPath, removeIfUnfinished, removeTree, unfinishedName } from '@goodvibes/sandbox';
 import { filesOf } from './assistant-chat-copy.ts';
 import { attachmentFilesDir } from './attachment-files.ts';
@@ -78,11 +80,32 @@ async function fileAt(path: string | undefined): Promise<FileHere | undefined> {
 const isSameFile = (a: Pick<FileHere, 'size' | 'at'> | undefined, b: Pick<FileHere, 'size' | 'at'> | undefined): boolean =>
   a?.size === b?.size && a?.at === b?.at;
 
+/** By how much the clock of this computer was set forward since the files were looked through last. */
+const CLOCK_SET = 'assistant.filesClockSet';
+const clockSetSince = (sink: Pick<DaemonContext['sink'], 'getSetting'>): number => sink.getSetting<number>(CLOCK_SET, 0);
+const noteClockSet = (sink: DaemonContext['sink'], by: number): void => sink.setSetting(CLOCK_SET, clockSetSince(sink) + by);
+
+/** The files say themselves when they were changed, by the clock of this computer. */
+export function clockOfFiles(sink: DaemonContext['sink']): StoreClock {
+  const time = groupTimeOf(sink.db);
+  return {
+    stamp: () => time.stamp(),
+    toCommon: (at) => time.fromHere(at),
+    toHere: (at) => time.toHere(at),
+    hold: (take) => void time.hold('files', (change) => {
+      take((origin, at) => moveOf(change, origin, at));
+      const by = setForwardBy(change);
+      if (Math.abs(by) >= CLOCK_WAS_SET_MS) noteClockSet(sink, by);
+    }),
+  };
+}
+
 export class AssistantFiles implements AssistantCopy, LiveRows {
   private readonly folder: string;
   /** The pieces of files that aren't here whole yet. */
   private readonly incoming: string;
   private readonly endings: (() => void)[];
+  private readonly time: GroupTime;
   private isOver = false;
   private last: Promise<void> = Promise.resolve();
   private next: Promise<void> | undefined;
@@ -102,6 +125,8 @@ export class AssistantFiles implements AssistantCopy, LiveRows {
     private readonly store: AssistantStore,
   ) {
     const { sink, engine, dataDir, assistantMachines } = daemon;
+    const time = groupTimeOf(sink.db);
+    this.time = time;
     this.folder = assistantFolder(dataDir);
     this.incoming = join(dataDir, 'assistant-incoming');
     store.live = this;
@@ -120,7 +145,17 @@ export class AssistantFiles implements AssistantCopy, LiveRows {
         void this.lookThrough();
       }),
       assistantMachines.onMachineBack(() => { void this.lookThrough(); }),
+      time.onChange((change) => {
+        if (Math.abs(setForwardBy(change)) >= CLOCK_WAS_SET_MS && assistantMachines.where() !== undefined) void this.lookThrough();
+      }),
     ];
+  }
+
+  /** When a file was changed last, by the clock as it is now. The disk may have that from before the clock was set. */
+  private changedAt({ at }: FileHere, setBy: number): number {
+    const now = this.time.toHere(this.time.now());
+    if (setBy > 0) return at + setBy <= now ? at + setBy : at;
+    return at > now ? at + setBy : at;
   }
 
   dispose(): void {
@@ -259,7 +294,8 @@ export class AssistantFiles implements AssistantCopy, LiveRows {
 
   /** Has the other machines know what has changed here since this was last looked at. */
   private async noteChanges(): Promise<void> {
-    const { store } = this;
+    const { store, daemon: { sink } } = this;
+    const setBy = clockSetSince(sink);
     const { inFolder, beside } = await this.filesThere();
     const known = this.known();
     const unread = new Set(this.unread);
@@ -279,8 +315,11 @@ export class AssistantFiles implements AssistantCopy, LiveRows {
         if (before?.hash === hash && row?.hash !== hash) return;
         const mode = before?.mode === file.mode ? row?.mode ?? file.mode : file.mode;
         if (row?.hash === hash && row.mode === mode && !unread.has(hash)) return;
+        const changedAt = this.changedAt(file, setBy);
+        // Another machine has changed it too, and after that: what it has takes the place of this one.
+        if (row && row.hash !== before?.hash && (store.changedAt(FILE, name) ?? 0) > changedAt) return;
         const shared: SharedFile = { hash, size: file.size, mode, at: file.at, given: randomUUID() };
-        store.put(FILE, name, shared);
+        store.put(FILE, name, shared, changedAt);
         for (let piece = 0; piece < piecesOf(file.size); piece += 1) store.touch(PIECE, pieceId(shared, piece));
         this.isUntidy = true;
       });
@@ -297,6 +336,7 @@ export class AssistantFiles implements AssistantCopy, LiveRows {
         this.isUntidy = true;
       });
     }
+    if (setBy !== 0) noteClockSet(sink, -setBy);
   }
 
   private async hashNow(name: string, file: FileHere, wasUnread: boolean): Promise<string | undefined> {

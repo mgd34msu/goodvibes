@@ -25,7 +25,7 @@ import {
   type StateOfLook,
   type WakeAnswer,
 } from '@goodvibes/contracts';
-import { DEFAULT_ELECTION_TIMING, type ClusterService } from '@goodvibes/mod-cluster';
+import type { ClusterService } from '@goodvibes/mod-cluster';
 import { z } from 'zod';
 import { ARRIVED_CALL } from './assistant-channels.ts';
 import { answeredCard } from './assistant-chat-calls.ts';
@@ -46,8 +46,6 @@ const GIVE_CALL = 'assistant.give';
 const PLACE_KIND = 'machine.assistant';
 /** No event says that a machine has fallen silent, or that its time to come back is over. */
 const LOOKS_EVERY_MS = 2_000;
-/** A machine that is there has said something by then when it is asked. */
-const ANSWERS_WITHIN_MS = DEFAULT_ELECTION_TIMING.contestWindowMs;
 /** Over a link that has held through a sleep it answers at once. After that the link is taken for dead, and a new one is tried. */
 const LINK_ANSWERS_MS = 1_000;
 /** A machine that is at a look says by itself when that has ended. It is only asked again in case it has forgotten it. */
@@ -311,6 +309,7 @@ export class GroupAssistant implements AssistantMachines {
         this.placeChat();
       }),
       known.onWays(() => this.placeChat()),
+      svc.clocks.onChange(() => this.part?.noteClock()),
     );
     this.startCopying();
     if (!this.isInGroup(svc) && this.place === 'unclear') this.move('here');
@@ -521,10 +520,10 @@ export class GroupAssistant implements AssistantMachines {
     return undefined;
   }
 
-  private async askStand(svc: ClusterService, nodeId: string, over = nodeId, withinMs = ANSWERS_WITHIN_MS): Promise<Stand | undefined> {
+  private async askStand(svc: ClusterService, nodeId: string, over = nodeId, withinMs = svc.answersWithinMs): Promise<Stand | undefined> {
     const silence = this.lossOf(svc, over, withinMs);
     // The machine in between doesn't say that the other one has fallen silent.
-    const signal = over === nodeId ? silence.signal : AbortSignal.any([silence.signal, AbortSignal.timeout(ANSWERS_WITHIN_MS)]);
+    const signal = over === nodeId ? silence.signal : AbortSignal.any([silence.signal, AbortSignal.timeout(svc.answersWithinMs)]);
     try {
       return StandSchema.parse(await svc.known.call(nodeId, STAND_CALL, this.ownStand(svc), signal, over));
     } catch {

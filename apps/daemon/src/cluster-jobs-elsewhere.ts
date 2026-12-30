@@ -9,7 +9,7 @@ import {
 } from '@goodvibes/contracts';
 import { failedThere, heldBackThere, lostThere, stillComes, unlinkedThere } from '@goodvibes/contracts/agent-elsewhere';
 import type { FleetControlVerb, FleetProcessNode } from '@goodvibes/fleet';
-import type { CommitEntry } from '@goodvibes/kernel';
+import { elapsedMs, type CommitEntry } from '@goodvibes/kernel';
 import type {
   ClusterJobLeaseManager,
   ClusterService,
@@ -247,7 +247,7 @@ export class JobsElsewhere {
   private readonly lost = new Map<string, JobLeaseRecord>();
   /** How far the clock of this machine is ahead of those of the others, measured since `since`. */
   private readonly clocks = new Map<string, { ahead: number; since: number }>();
-  private lastSweepAt = Date.now();
+  private lastSweepAt = elapsedMs();
 
   /** `link` is the last one there was while the link is off. */
   constructor(
@@ -260,7 +260,7 @@ export class JobsElsewhere {
   /** The link is on. */
   connect(link: ClusterLink): void {
     this.link = link;
-    this.lastSweepAt = Date.now();
+    this.lastSweepAt = elapsedMs();
     const { daemon } = this;
     const { leases } = link;
     this.detach.push(
@@ -674,15 +674,31 @@ export class JobsElsewhere {
 
   /** This machine was asleep or frozen itself: nothing could be heard of the others meanwhile. */
   noticeOwnAbsence(): void {
-    if (Date.now() - this.lastSweepAt > 2.5 * SWEEP_MS) this.leases.extendLeases(AFTER_AWAY_MS);
-    this.lastSweepAt = Date.now();
+    // When only the clock was set, no time has passed, and what goes by the clock is put right now.
+    this.svc.group.time.look();
+    if (elapsedMs() - this.lastSweepAt > 2.5 * SWEEP_MS) this.leases.extendLeases(AFTER_AWAY_MS);
+    this.lastSweepAt = elapsedMs();
+  }
+
+  /** The clock of this computer was set. How long ago everything was stays the same. */
+  clockSetForward(by: number): void {
+    if (by === 0) return;
+    this.leases.clockSetForward(by);
+    for (const step of this.steps.values()) step.heardAt += by;
+    for (const agent of this.agents.values()) agent.askedAt += by;
+    for (const [jobId, since] of this.unansweredSince) this.unansweredSince.set(jobId, since + by);
+    this.clocks.clear();
   }
 
   /**
-   * Something has come from that machine, which it sent at `sentAt` by its own clock. What was on its way for the shortest time
-   * tells best how far the two clocks are apart.
+   * Something has come from a machine with an earlier version, which it sent at `sentAt` by its own clock. What was on its way
+   * for the shortest time tells best how far the two clocks are apart. The others say it themselves.
    */
-  noticeClock(nodeId: string, sentAt: number): void {
+  noticeClock(nodeId: string, sentAt: number | undefined): void {
+    if (sentAt === undefined) {
+      this.clocks.delete(nodeId);
+      return;
+    }
     const now = Date.now();
     const known = this.clocks.get(nodeId);
     if (!known || now - known.since > MEASURED_FOR_MS || now - sentAt < known.ahead) this.clocks.set(nodeId, { ahead: now - sentAt, since: now });
@@ -690,7 +706,7 @@ export class JobsElsewhere {
 
   /** How far the clock of this machine is ahead of that one. Those that go by the same time differ by less than something is on its way. */
   private aheadOf(nodeId: string): number {
-    const ahead = this.clocks.get(nodeId)?.ahead ?? 0;
+    const ahead = this.clocks.get(nodeId)?.ahead ?? this.svc.clocks.aheadOf(nodeId) ?? 0;
     return Math.abs(ahead) < SAME_CLOCK_MS ? 0 : ahead;
   }
 

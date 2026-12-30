@@ -15,6 +15,7 @@ import type {
   FleetProcessNode,
   FleetRemoteControlPayload,
 } from '@goodvibes/fleet';
+import { setForwardBy } from '@goodvibes/kernel';
 import type { CiBranch, CiFailure } from '@goodvibes/mod-ci-watch';
 import type {
   ClusterJobLeaseManager,
@@ -356,6 +357,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       localNodeId,
       allowedScopes: ['global', 'project'],
       nowFn: daemon.clockNow,
+      elapsedFn: () => service.group.clock.elapsed(),
       send: (frame, targetPeer) => {
         for (const peerId of targetPeer === '*' ? service.getMeshStatus().connectedPeers : [targetPeer]) {
           try {
@@ -447,6 +449,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     if (!clusterRt) return;
     const leases = new clusterRt.ClusterJobLeaseManager(daemon.sink.db, {
       nowFn: daemon.clockNow,
+      elapsedFn: () => svc.group.clock.elapsed(),
       writeLarge: (write) => daemon.sink.writeLarge(write),
     });
     leases.labelOf = (nodeId) => machineName(svc, nodeId);
@@ -490,12 +493,14 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       localNodeId: svc.group.nodeId,
       localManagedPolicy: toClusterManagedPolicy(daemon),
       nowFn: daemon.clockNow,
+      elapsedFn: () => svc.group.clock.elapsed(),
     });
+    detachFns.push(svc.group.time.onChange((change) => elsewhere.clockSetForward(setForwardBy(change))));
 
     // Before anything a machine says is held against the time this one has been away.
     detachFns.push(svc.group.onEnvelope((env) => {
       elsewhere.noticeOwnAbsence();
-      elsewhere.noticeClock(env.senderId, env.sentAt);
+      elsewhere.noticeClock(env.senderId, svc.group.isInGroupTime(env.senderId) ? undefined : env.sentAt);
       if (env.kind === 'job.control') here.answerStop(env.senderId, env.payload);
       if (env.kind === 'job.heartbeat' && env.payload && typeof env.payload === 'object') {
         elsewhere.heardOf((env.payload as Record<string, unknown>)['jobId']);

@@ -9,6 +9,8 @@ import {
   aboutRemovingMachine,
   answerRequest,
   changeTakesWork,
+  clockOffLine,
+  clockOffText,
   connectMachine,
   createMachineGroup,
   disconnectMachine,
@@ -284,6 +286,7 @@ class MachineScreen extends PagesScreen<Page> {
           label: machine.name,
           detail: [
             this.waking.has(machine.id) ? 'waking…' : machineLine(machines, machine),
+            clockOffText(this.workerOf(machine) ?? {}),
             worksHereLine(machines, machine),
             this.workerOf(machine)?.draining ? 'takes no new work' : undefined,
           ].filter(Boolean).join(', '),
@@ -437,6 +440,7 @@ class MachineScreen extends PagesScreen<Page> {
     const waking = wakeOf(machines, machine);
     const projects = projectsOf(machines, machine);
     const assistant = worksHereLine(machines, machine);
+    const clock = clockOffLine(machines, machine);
     const connect: Row = isDisconnected
       ? { id: 'connect', label: WORDS.connectAgain, decides: true, run: () => this.connect(machine) }
       : isConnected
@@ -447,6 +451,7 @@ class MachineScreen extends PagesScreen<Page> {
       lines: [
         { text: `${machineLine(machines, machine)}${worker && (isThis || isConnected) ? `, ${Math.round(worker.loadScore)}% busy` : ''}` },
         ...(assistant ? [{ text: `${assistant}.` }] : []),
+        ...(clock ? [{ text: clock }] : []),
         ...(waking?.whyNot ? [{ text: waking.whyNot }] : []),
       ],
       rows: [

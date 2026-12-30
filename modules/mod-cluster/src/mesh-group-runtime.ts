@@ -94,6 +94,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
 
     try {
       this.restorePersistedState();
+      this.holdTimes();
       if (opts.transport) this.attachTransport(opts.transport);
       if (this.material && this.synced && !this.isMemberRevoked(this.nodeId) && this.heldEdits.size > 0) {
         try {
@@ -248,6 +249,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
       this.activeTransitionEpochs.delete(createEpoch);
     }
 
+    this.time.found(groupId);
     this.syncLocalMemberVersionIfNeeded();
     this.sendPendingPeerAuths();
     this.transport?.send('*', JSON.stringify({ kind: 'mesh.hello' }));
@@ -394,7 +396,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
         reason: 'Local joinVerifier does not match active group joinKeyFingerprint; refusing admission fail-closed',
       };
     }
-    const now = this.clock.now();
+    const now = this.clock.elapsed();
     this.globalAdmissionFailures = this.globalAdmissionFailures.filter((t) => now - t < ADMISSION_WINDOW_MS);
     if (
       this.globalAdmissionInFlight >= ADMISSION_GLOBAL_MAX_IN_FLIGHT ||
@@ -469,12 +471,13 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
 
     const postNow = this.clock.now();
     if (!secretsMatch(derived, this.material.joinVerifier)) {
-      this.pruneAdmissionFailures(postNow);
-      this.globalAdmissionFailures.push(postNow);
+      const failedAt = this.clock.elapsed();
+      this.pruneAdmissionFailures(failedAt);
+      this.globalAdmissionFailures.push(failedAt);
       const currentFailures = (this.admissionFailures.get(candidateNodeId) ?? []).filter(
-        (t) => postNow - t < ADMISSION_WINDOW_MS,
+        (t) => failedAt - t < ADMISSION_WINDOW_MS,
       );
-      currentFailures.push(postNow);
+      currentFailures.push(failedAt);
       if (this.admissionFailures.has(candidateNodeId)) {
         this.admissionFailures.delete(candidateNodeId);
       } else {
@@ -738,6 +741,8 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     ) {
       return { ok: false, reason: 'Admission bundle joinVerifier must be trimmed and match joinKeyFingerprint' };
     }
+    // Whatever the clock here says: it is at least as late as when a machine of the group has made this.
+    const madeAt = input.bundle.authorityDelta.issuedAt ?? 0;
     const emptyDoc: AuthorityDocument = { groupId: input.bundle.groupId, entries: {} };
     const applied = verifyAndApplyAuthorityDelta({
       doc: emptyDoc,
@@ -745,7 +750,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
       senderKeys: input.bundle.senderPublicKeys,
       localNodeId: this.nodeId,
       localAgreementPrivatePem: input.nodeKeys.agreementPrivatePem,
-      nowMs: this.clock.now(),
+      nowMs: Math.max(this.clock.now(), madeAt),
     });
     if (!applied.ok || !applied.unsealedKeyEpoch) {
       return { ok: false, reason: applied.reason ?? 'Admission bundle did not contain sealed group key for this node' };
@@ -890,6 +895,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
       }
     }
 
+    this.time.isIn(input.bundle.groupId, madeAt);
     const joinNowMs = this.clock.now();
     const nextRevokedObservedAtMs = this.computeNextRevokedObservedMap(applied.doc, joinNowMs, new Map());
     const maxSafeJoinHorizon =

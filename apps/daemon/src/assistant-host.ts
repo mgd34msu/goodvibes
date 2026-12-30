@@ -14,13 +14,15 @@ import {
 } from '@goodvibes/contracts';
 import { isLost } from '@goodvibes/documents/pages';
 import { picturesWithin } from '@goodvibes/documents/pictures';
+import { groupTimeOf } from '@goodvibes/kernel';
 import type { AssistantModuleHost, AssistantModuleOptions, LookState, OutsideText } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
 import { AssistantAbility } from './assistant-ability.ts';
 import { AssistantAgents } from './assistant-agents.ts';
 import { AssistantChatCopy } from './assistant-chat-copy.ts';
+import { assistantClock } from './assistant-clock.ts';
 import { dayForBriefing } from './assistant-day.ts';
-import { AssistantFiles } from './assistant-files.ts';
+import { AssistantFiles, clockOfFiles } from './assistant-files.ts';
 import { AssistantHandoff } from './assistant-handoff.ts';
 import { AssistantPlace } from './assistant-place.ts';
 import { readFromIn } from './assistant-sources.ts';
@@ -86,6 +88,7 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
   const { sink, engine, policy, exposure, live, dataDir } = daemon;
   const folder = assistantFolder(dataDir);
   const timeZone = (): string => timeZoneOf(daemon);
+  const clock = assistantClock(daemon);
 
   const stateOf = (lookId: string): LookState => {
     const session = sink.getSession(lookId);
@@ -212,35 +215,45 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
 
     lastWritten: ({ sessionId }, count) => sink.db.query<{ at: number; text: string }, [string, number]>(
       `SELECT created_at AS at, content AS text FROM messages WHERE session_id = ? AND role = 'assistant' AND ${SAID} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
-    ).all(sessionId, count).reverse(),
+    ).all(sessionId, count).map(({ at, text }) => ({ at: clock.fromOwn(at), text })).reverse(),
     lastShown: ({ sessionId }) => {
       const last = sink.newestMessages(sessionId, isSaid).find(isSaid);
       return last ? {
         messageId: last.id, text: firstChars(plainWords(firstChars(last.content, LAST_CHARS * 2)), LAST_CHARS), at: last.createdAt, isFromUser: last.role === 'user',
       } : undefined;
     },
-    timeOf: (messageId) => sink.db.query<{ at: number }, [string]>('SELECT created_at AS at FROM messages WHERE id = ?').get(messageId)?.at,
-    answeredAt: ({ sessionId }) => sink.db.query<{ at: number }, [string]>(
-      "SELECT updated_at AS at FROM messages WHERE session_id = ? AND role = 'assistant' AND delivery_state = 'sent' AND unasked_json IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1",
-    ).get(sessionId)?.at ?? 0,
+    timeOf: (messageId) => {
+      const message = sink.db.query<{ at: number }, [string]>('SELECT created_at AS at FROM messages WHERE id = ?').get(messageId);
+      return message ? clock.fromOwn(message.at) : undefined;
+    },
+    answeredAt: ({ sessionId }) => {
+      const reply = sink.db.query<{ at: number }, [string]>(
+        "SELECT updated_at AS at FROM messages WHERE session_id = ? AND role = 'assistant' AND delivery_state = 'sent' AND unasked_json IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1",
+      ).get(sessionId);
+      return reply ? clock.fromOwn(reply.at) : 0;
+    },
     unreadSince: ({ sessionId }, at) => sink.db.query<{ count: number }, [string, number]>(
       "SELECT COUNT(*) AS count FROM messages WHERE session_id = ? AND created_at > ? AND role = 'assistant' AND delivery_state <> 'streaming' AND is_summary IS NOT 1",
-    ).get(sessionId, at)!.count,
+    ).get(sessionId, clock.toOwn(at))!.count,
     atWork: ({ sessionId }) => [
       ...sink.db.query<{ id: string; title: string }, []>(
         "SELECT id, title FROM sessions WHERE is_agent = 1 AND status IN ('running', 'waiting_approval') ORDER BY created_at",
       ).all().filter(({ id }) => engine.userSessionOf(id) === sessionId).map(({ id, title }) => ({ sessionId: id, title })),
       ...live.assistantAgents?.atWorkElsewhere() ?? [],
     ],
-    day: (chat, since, signal) => dayForBriefing(daemon, chat, { since, now: Date.now(), zone: timeZone(), workspaceRoot: folder, signal }),
+    day: (chat, since, signal) => dayForBriefing(daemon, chat, { since, clock, zone: timeZone(), workspaceRoot: folder, signal }),
   };
 }
 
 export function assistantOptions(parts: AssistantParts): AssistantModuleOptions {
   const { daemon } = parts;
   let tellApps = (): void => {};
+  const origin = daemon.sink.serviceId ?? 'here';
+  groupTimeOf(daemon.sink.db).isCalled(origin);
   return {
-    origin: daemon.sink.serviceId ?? 'here',
+    origin,
+    clock: assistantClock(daemon),
+    clockOfFiles: clockOfFiles(daemon.sink),
     host: (changed) => {
       tellApps = changed;
       return createHost(parts, changed);

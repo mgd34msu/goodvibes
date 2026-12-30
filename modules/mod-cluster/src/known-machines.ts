@@ -5,6 +5,7 @@
 import { createSocket } from 'node:dgram';
 import { networkInterfaces } from 'node:os';
 import { unrefTimer, type WakeAnswer } from '@goodvibes/contracts';
+import type { GroupTime } from '@goodvibes/kernel';
 import { z } from 'zod';
 import { broadcastOf, MachineCardsSchema, ownNetworks, readOwnCards, type MachineCards, type NetworkCard, type OwnAddress } from './network-cards.ts';
 import type { GroupCalls } from './group-calls.ts';
@@ -69,10 +70,11 @@ export interface KnownMachinesPort {
   readonly nodeId: string;
   readonly rows: GroupRows;
   readonly calls: GroupCalls;
+  readonly time: Pick<GroupTime, 'toHere' | 'fromHere'>;
   isInGroup(): boolean;
   isMember(nodeId: string): boolean;
   nameOf(nodeId: string): string;
-  /** When something came from that machine itself last; 0 for never. */
+  /** When something came from that machine itself last, by the clock of this computer; 0 for never. */
   heardAt(nodeId: string): number;
   /** The machines that are linked with this one. */
   linked(): readonly string[];
@@ -155,13 +157,15 @@ export class KnownMachines {
   lost(nodeId: string): void {
     this.tellLinks(nodeId);
     const at = this.port.heardAt(nodeId);
-    if (at > (this.lastOnAt(nodeId, 0) ?? 0)) this.port.rows.put(SEEN_KIND, nodeId, at, at);
+    if (at <= (this.lastOnAt(nodeId, 0) ?? 0)) return;
+    const seenAt = this.port.time.fromHere(at);
+    this.port.rows.put(SEEN_KIND, nodeId, seenAt, seenAt);
   }
 
-  /** When any machine of the group last heard of that one; undefined when none ever has. */
+  /** When any machine of the group last heard of that one, as the clock of this computer has it; undefined when none ever has. */
   lastOnAt(nodeId: string, heardHere = this.port.heardAt(nodeId)): number | undefined {
-    const told = this.port.rows.get(SEEN_KIND, nodeId)?.value;
-    return Math.max(heardHere, typeof told === 'number' ? told : 0) || undefined;
+    const told = this.port.rows.get(SEEN_KIND, nodeId);
+    return Math.max(heardHere, told ? this.port.time.toHere(told.rev) : 0) || undefined;
   }
 
   /** The machine over which that one can be reached, itself when it is linked; undefined when there is no way. */

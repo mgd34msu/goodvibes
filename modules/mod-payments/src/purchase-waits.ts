@@ -103,6 +103,7 @@ export interface PurchaseLimits {
 }
 
 const NO_ANSWER = 'No answer came in time, so the agent buys it by itself.';
+const WENT_ON_ELSEWHERE = 'The assistant went on on another computer.';
 
 /** A timer that fires this late was held up by the machine's sleep, when nobody could answer. */
 const SLEPT_MS = 60_000;
@@ -184,8 +185,14 @@ export class PurchaseWaits {
       const win = this.isDisposed ? null : this.windows.getWindow(id);
       if (win?.state !== 'pending_approval' || this.waiting.has(id)) return;
       if (isHere) this.begin(win, this.add(id));
-      else this.windows.cancelWindow(id, 'The assistant went on on another computer.');
+      else this.windows.cancelWindow(id, WENT_ON_ELSEWHERE);
     }));
+  }
+
+  /** Another machine asks about this purchase now, as this one couldn't be reached. An order that is sent goes to its end here. */
+  goesOnElsewhere(windowId: string): void {
+    this.forget(windowId);
+    if (this.windows.isUnsent(windowId)) this.windows.cancelWindow(windowId, WENT_ON_ELSEWHERE);
   }
 
   /** When a purchase that waits is bought without an answer, as things are now. */

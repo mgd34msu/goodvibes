@@ -42,7 +42,7 @@ export function teller<M extends GivenMessage>(all: readonly M[], summedUp: read
     const { content, toolName, toolCalls } = m;
     if (m.takenIn !== undefined) {
       const { words, answer } = withoutNote(content);
-      return [{ role: m.written === '' ? 'GoodVibes' : 'user', content: words }, ...(answer ? [{ role: 'assistant' as const, content: answer }] : [])];
+      return [...(words ? [{ role: m.written === '' ? 'GoodVibes' as const : 'user' as const, content: words }] : []), ...(answer ? [{ role: 'assistant' as const, content: answer }] : [])];
     }
     // It is told with its call.
     if (m.endsCall !== undefined) return called.has(m.endsCall) ? [] : [{ role: 'tool', toolName, content }];

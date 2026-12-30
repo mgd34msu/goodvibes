@@ -408,7 +408,7 @@ export class AssistantWork {
   noticeWays(): void {
     if (this.isOff()) return;
     const { live: { clusterService }, sink } = this.daemon;
-    for (const [sessionId, nodeId] of [...this.awaited]) if (!clusterService?.known.isOn(nodeId)) this.isAwaitedNoMore(sessionId);
+    for (const [sessionId, nodeId] of [...this.awaited]) if (!clusterService?.known.isAnswering(nodeId)) this.isAwaitedNoMore(sessionId);
     for (const { jobId } of this.jobsHere()) this.look(jobRun(jobId));
     for (const { id, sessionId, summary } of sink.listApprovals(true)) if (this.rootOf(sessionId)?.sentFrom !== undefined) this.ask(id, sessionId, summary);
     for (const { id, sessionId, label } of sink.listSecretPrompts()) if (this.rootOf(sessionId)?.sentFrom !== undefined) this.ask(id, sessionId, label);
@@ -478,7 +478,7 @@ export class AssistantWork {
 
   /** Whether the assistant is told now. */
   private async tellEnd(id: string, { agentId, session, title, end: { how, short, isLost } }: EndedAgent): Promise<boolean> {
-    const { sink, exposure, policy, clusterBridges, assistantMachines, live: { clusterService } } = this.daemon;
+    const { sink, exposure, policy, clusterBridges, live: { clusterService } } = this.daemon;
     const { assistant } = this;
     const chat = assistant.chat && sink.getSession(assistant.chat.sessionId);
     if (!chat || this.telling.has(id)) return false;
@@ -486,7 +486,7 @@ export class AssistantWork {
     if (session) noteReadIn({ exposure, policy }, session.id, chat.id);
     const written = session ? lastReplyText(sink, session.id).trim() : '';
     const items = assistant.openItems().filter(({ agentSessionId }) => agentSessionId === agentId);
-    const isElsewhere = agentId !== session?.id || !assistantMachines.isHere();
+    const isElsewhere = agentId !== session?.id || !this.isReadHere();
     const on = isElsewhere && clusterService ? ` on ${machineName(clusterService, clusterService.group.nodeId)}` : '';
     const shown = await this.shownTo(chat, (session && clusterBridges?.answerFor(chat.id, session.id, written)) ?? written);
     this.telling.delete(id);
@@ -500,12 +500,18 @@ export class AssistantWork {
     return true;
   }
 
+  /** Whether the assistant reads what it is told now on this machine. A reply can still run here after it has gone to another one, and the next one runs there. */
+  private isReadHere(): boolean {
+    const { assistantMachines } = this.daemon;
+    return assistantMachines.isHere() && assistantMachines.isChatHere();
+  }
+
   /** An answer as the assistant reads it. */
   private async shownTo(chat: SessionRecord, answer: string): Promise<string> {
-    const { tools, assistantMachines, live: { clusterService } } = this.daemon;
+    const { tools, live: { clusterService } } = this.daemon;
     if (answer.length <= MAX_SHOWN_CHARS) return answer;
     // A file with all of it would be on this computer, and the assistant works on another one.
-    if (!assistantMachines.isHere() && clusterService) {
+    if (!this.isReadHere() && clusterService) {
       const half = MAX_SHOWN_CHARS / 2;
       const left = answer.length - MAX_SHOWN_CHARS;
       return `${firstChars(answer, half)}\n\n[${left} characters are left out here. All of it stands in the chat of the agent on ${machineName(clusterService, clusterService.group.nodeId)}.]\n\n${lastChars(answer, half)}`;

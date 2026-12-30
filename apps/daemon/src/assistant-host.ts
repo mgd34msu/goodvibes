@@ -11,7 +11,6 @@ import {
   userTimeZone,
   type AssistantPicture,
   type MessageRecord,
-  type SessionEvent,
 } from '@goodvibes/contracts';
 import { isLost } from '@goodvibes/documents/pages';
 import { picturesWithin } from '@goodvibes/documents/pictures';
@@ -45,8 +44,6 @@ const isSaid = ({ role, content, deliveryState, ownTurn, happened, isSummary }: 
   (role === 'user' || role === 'assistant') && content !== '' && deliveryState !== 'streaming' && !ownTurn && !happened && !isSummary);
 /** The same in the rows. */
 const SAID = "content <> '' AND delivery_state <> 'streaming' AND own_turn_json IS NULL AND happened_json IS NULL AND is_summary IS NOT 1";
-
-const ENDS: ReadonlySet<SessionEvent['type']> = new Set(['turn.completed', 'turn.failed', 'turn.cancelled']);
 
 export interface AssistantParts {
   readonly daemon: Pick<
@@ -114,23 +111,6 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
   const hasMessage = (messageId: string): boolean =>
     sink.db.query('SELECT 1 FROM messages WHERE id = ?1 UNION ALL SELECT 1 FROM queued_messages WHERE id = ?1').get(messageId) !== null;
 
-  /**
-   * The program that writes the reply doesn't know what was written beside it. Where the reply went on below that, the program
-   * counts as knowing everything up to there, so it is told with the next message only when that is taken back.
-   */
-  const tellProgramLater = (sessionId: string, turnId: string, messageId: string): void => {
-    const stop = sink.subscribe(({ event }) => {
-      if (!('turnId' in event) || event.turnId !== turnId || !ENDS.has(event.type)) return;
-      stop();
-      const program = daemon.activeDriverSessions.get(sessionId);
-      const knows = program?.seenThrough;
-      const before = sink.aboutMessage(messageId)?.parentId;
-      if (!program || knows === undefined || before === undefined) return;
-      const [last] = sink.newestMessages(sessionId, ({ id }) => id === messageId || id === knows);
-      if (last?.id === knows) program.seenThrough = before;
-    });
-  };
-
   return {
     get machines() {
       return daemon.assistantMachines;
@@ -160,11 +140,10 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
       exposure.inherit(lookId, sessionId);
       policy.taintLedger.inherit(lookId, sessionId);
       const now = Date.now();
-      const turnId = sink.getSession(sessionId)?.activeTurnId;
       engine.addBeside({
         id, sessionId, role: 'assistant', content: text, deliveryState: 'sent', unasked: about, createdAt: now, updatedAt: now,
       });
-      if (turnId) tellProgramLater(sessionId, turnId, id);
+      daemon.intoReplies.saidByItself({ id, sessionId, content: text });
     },
     tell: async ({ sessionId }, { id, content, happened }) => {
       if (!isBusy({ sessionId })) {

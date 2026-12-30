@@ -506,6 +506,8 @@ export interface SteeredMessage {
   readonly endsText?: boolean | undefined;
   /** The user didn't write it: GoodVibes tells of something that has happened. */
   readonly isNews?: boolean | undefined;
+  /** The agent itself wrote it to the user meanwhile, from something it looked at beside the reply. It only has to know of it. */
+  readonly isOwn?: boolean | undefined;
 }
 
 export interface DriverSession {

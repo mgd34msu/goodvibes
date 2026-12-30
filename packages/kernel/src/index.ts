@@ -141,6 +141,7 @@ export {
   UNNAMED_SESSION,
   type AskOwnerInput,
   type AskOwnerResult,
+  type EndOfLeftCall,
   type EnqueueOutboxEffectOptions,
   type OutboxEffectHandler,
   type OutboxHandlerOptions,

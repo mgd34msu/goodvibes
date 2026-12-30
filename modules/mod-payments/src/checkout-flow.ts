@@ -215,6 +215,7 @@ const WHERE_IT_STANDS: Readonly<Record<PurchaseWindowState, string>> = {
 /** Another app, the agent or the time was faster. */
 const notChanged = (state: PurchaseWindowState): Error => new Error(`Nothing was changed: this purchase ${WHERE_IT_STANDS[state]}.`);
 
+const UNSENT_WINDOW_STATES: readonly PurchaseWindowState[] = ['pending_approval', 'approved', 'filled'];
 const CANCELLABLE_WINDOW_STATES: readonly PurchaseWindowState[] = [
   'pending_approval',
   'awaiting_security_code',
@@ -518,6 +519,18 @@ export class PurchaseWindowManager {
       SELECT 1 FROM mod_payment_windows
       WHERE session_id = ? AND (state = 'filling' OR (state IN ('pending_approval', 'awaiting_security_code', 'approved', 'filled') AND expires_at > ?)) LIMIT 1
     `).get(sessionId, Date.now()) !== null;
+  }
+
+  /** The purchases of this session that nobody has sent an order for yet, and that no step is at right now. */
+  unsentIn(sessionId: string): string[] {
+    return this.db.query<{ id: string }, [string]>(
+      `SELECT id FROM mod_payment_windows WHERE session_id = ? AND state IN (${UNSENT_WINDOW_STATES.map((state) => `'${state}'`).join(', ')})`,
+    ).all(sessionId).map(({ id }) => id);
+  }
+
+  isUnsent(windowId: string): boolean {
+    const win = this.getWindow(windowId);
+    return win !== null && UNSENT_WINDOW_STATES.includes(win.state);
   }
 
   /** Until when a purchase waits for the user, and from when it may be bought without an answer. */

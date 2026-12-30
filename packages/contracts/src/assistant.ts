@@ -345,6 +345,12 @@ export interface AssistantPart {
   leave(): Promise<void>;
   /** Another machine that was at work in the chat too can't be reached any more: what it was at ends here. */
   endWorkOf(origin: string): void;
+  /**
+   * Another machine, `on`, has gone on with these replies, has done these messages again, or has asked these cards anew, as
+   * this one couldn't be reached. What this one is still at of that ends: it takes no further step and waits for no answer.
+   * `isOwn` says of which of them this machine has taken over itself.
+   */
+  leaveTaken(ids: ReadonlySet<string>, on: string, isOwn: (id: string) => boolean): void;
   /** Where a card or a request for a password in its chat waits for its answer; undefined when it is none that is known. */
   askedOn(cardId: string): string | undefined;
   /** How it stands with a look on this machine, for another one. */
@@ -376,6 +382,8 @@ export interface AssistantMachines {
    * only the next reply begins where the assistant is now.
    */
   isChatHere(): boolean;
+  /** The machine its chat is at work on, this one when it is here; undefined when none of those that can be reached is. */
+  chatIsOn(): string | undefined;
   /**
    * Whether this machine is the one that speaks for the chat: it says there what the assistant has to say by itself, and tells
    * the others what goes on in it. Two can be at work in it after they were apart, and then only one of them does that.
@@ -399,7 +407,7 @@ export interface AssistantMachines {
   keepChosen(wanted: StartAssistant): StartAssistant;
   /** The machine the assistant works on, as soon as that is clear; undefined when it is this one. */
   whenClear(signal: AbortSignal | undefined): Promise<string | undefined>;
-  /** Called when `isHere`, `isChatHere` or `isUpToDate` has changed. Gives the way to stop. */
+  /** Called when `isHere`, `isChatHere` or `isUpToDate` has changed, or another machine has fallen silent or answers again. Gives the way to stop. */
   onMove(listener: () => void): () => void;
   /**
    * The machine this one has taken the assistant over from although that one didn't hand it over, or was stopped in the
@@ -412,6 +420,11 @@ export interface AssistantMachines {
    * it over from, or one that knew of it before the two lost sight of each other.
    */
   mayBeAtItToo(since: number): { readonly nodeId: string; readonly name: string } | undefined;
+  /**
+   * This machine has gone on with these replies, has done these messages again, or has asked these cards anew, as the one that
+   * was at them couldn't be reached. That one is told as soon as it can be, so that only one of the two goes on.
+   */
+  tookOver(ids: readonly string[]): void;
   /** Has the machine that is to do it (`isDoneHere`) do a call that was made here. Does it here when that has become this one meanwhile. */
   passOn(method: string, params: unknown, signal: AbortSignal | undefined): Promise<unknown>;
   projects(): Promise<readonly KnownProject[]>;

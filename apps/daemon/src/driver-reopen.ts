@@ -27,6 +27,8 @@ export interface ReopenableConversation extends DriverConversationScope {
   readonly instructionsHash: string;
   /** The newest message the program has: once it is gone, the history no longer matches the conversation. */
   readonly lastMessageId: string;
+  /** What stands before that, and the program hasn't been told of: the assistant wrote it by itself beside a reply. */
+  readonly untold?: readonly string[] | undefined;
   /** The last message of each turn in `resume.turns`, by the message the turn began with. */
   readonly turnEnds: Readonly<Record<string, string>>;
 }
@@ -118,6 +120,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
     const known = parseKnown(resume?.['known']);
     const work = Array.isArray(resume?.['backgroundWork']) ? resume['backgroundWork'].flatMap(parseWork) : [];
     const turns = Array.isArray(resume?.['turns']) ? resume['turns'].flatMap(parseTurn) : [];
+    const untold = Array.isArray(row['untold']) ? row['untold'].filter((id) => typeof id === 'string') : [];
     const openCalls = Array.isArray(resume?.['openCalls']) ? resume['openCalls'].flatMap(parseOpenCall) : [];
     if (typeof cwd !== 'string' || typeof hash !== 'string' || typeof sessionId !== 'string') return undefined;
     return {
@@ -126,6 +129,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
       isNonOwner: isNonOwner === true,
       instructionsHash: hash,
       ...(row['isWorkStopped'] === true ? { isWorkStopped: true } : {}),
+      ...(untold.length > 0 ? { untold } : {}),
       lastMessageId,
       turnEnds: Object.fromEntries(
         Object.entries(row['turnEnds'] ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),

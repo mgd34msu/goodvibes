@@ -615,6 +615,8 @@ export interface PaymentsRuntimeHandle {
   readonly cardStore: CardMaterialStore;
   readonly redactor: CardMaterialRedactor;
   readonly windows: PurchaseWindowManager;
+  /** This purchase of the assistant is asked about and made on another computer now, so it is over here. */
+  readonly goesOnElsewhere: (windowId: string) => void;
   /** The user wrote in the chat of a session, which may answer a purchase that waits there, or the bank. */
   readonly userWrote: (sessionId: string, text: string) => void;
   /** The user wrote this some other way than as a message in the app, so it can be for the bank only. */
@@ -972,6 +974,7 @@ export function createPaymentsModule(
         cardStore,
         redactor,
         windows: w,
+        goesOnElsewhere: (windowId) => waits?.goesOnElsewhere(windowId),
         userWrote,
         wroteForBank: (sessionId, text) => bankChecks.wrote(sessionId, text),
         chatForCode: (text, writtenIn) => bankChecks.chatForCode(text, writtenIn),

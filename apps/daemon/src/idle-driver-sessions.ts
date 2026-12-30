@@ -98,6 +98,7 @@ export class IdleDriverSessions {
       instructionsHash: entry.instructionsHash,
       resume,
       ...(entry.isWorkStopped ? { isWorkStopped: true } : {}),
+      ...(entry.untold?.length ? { untold: entry.untold } : {}),
       lastMessageId: entry.seenThrough,
     }, turnEnds ?? (entry.turnMessageId === undefined ? undefined : { [entry.turnMessageId]: entry.seenThrough }));
   }
@@ -141,6 +142,21 @@ export class IdleDriverSessions {
     this.sessions.delete(sessionId);
     this.changed(sessionId);
     return this.end(sessionId, entry.session, entry.session.driverId, entry.acpAgentId);
+  }
+
+  /**
+   * What the program still does goes on until `isOver`, and then it is closed. The session goes on without it meanwhile: a next
+   * reply there has a program and a conversation of its own.
+   */
+  letGoOf(sessionId: string, isOver: Promise<void>): void {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) return;
+    const { session, acpAgentId } = entry;
+    this.cancelRelease(entry);
+    this.sessions.delete(sessionId);
+    this.conversations.delete(sessionId, programKey(session.driverId, acpAgentId));
+    this.changed(sessionId);
+    void isOver.then(() => session.stop()).catch(() => {});
   }
 
   /** Closes the program the session has, if any. */

@@ -84,6 +84,8 @@ export class CutOffWork {
     private readonly isTakenUp: (sessionId: string) => boolean = () => false,
     /** Whether the assistant waits for this agent, also after a restart. */
     private readonly isWaitedFor: (session: SessionRecord) => boolean = () => false,
+    /** Called when the reply of this turn, which another machine was at, really goes on here. */
+    private readonly wentOnHere: (turnId: string) => void = () => {},
   ) {}
 
   /** Whether `goOnWithJob` can be asked. */
@@ -328,9 +330,11 @@ export class CutOffWork {
         const text = [CONTINUE_REPLY, ...foundOut].join('\n\n');
         return this.engine.continueWork(sessionId, text, turn, continuation, WORK_GOES_ON);
       }
-      return this.engine.continueWork(sessionId, continueHere(on, asked), turn, continuation, {
+      const goesOn = this.engine.continueWork(sessionId, continueHere(on, asked), turn, continuation, {
         source: 'machine', text: `${on} can't be reached any more, so the reply goes on here`, goesOn: true,
       });
+      if (goesOn) this.wentOnHere(turn.turnId);
+      return goesOn;
     });
   }
 

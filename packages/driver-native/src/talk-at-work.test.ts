@@ -154,6 +154,32 @@ describe('talking to the agent while it works', () => {
     expect(summary).not.toMatch(/while you were at work|not over yet/);
   });
 
+  test('what the agent wrote by itself meanwhile interrupts nothing, and it knows of it before the user answers to it', async () => {
+    const built = Promise.withResolvers<string>();
+    const { next, begun, reply, write, kept, dispose } = await chat(() => built.promise);
+    const first = await next();
+    await first.call('call_1', 'build');
+    await first.end('tool_calls');
+    await begun;
+
+    await write('own', 'Your flight is cancelled. Shall I book the next one?', { written: '', isOwn: true });
+    await write('answer', 'Yes, that one.');
+    const second = await next();
+    expect(second.last).toMatch(/Your flight is cancelled[^]*Yes, that one\./);
+    built.resolve('no errors');
+    await second.say('I book it.');
+    await second.end();
+    const third = await next();
+    await third.say('It is built.');
+    await write('own-2', 'It rains at ten.', { written: '', isOwn: true });
+    await third.end();
+
+    // Nobody has to answer the second one, so the reply is over.
+    expect(await reply).toMatchObject({ content: 'I book it.\n\nIt is built.', cancelled: false });
+    expect(kept.flatMap(({ id, takenIn }) => (takenIn ? [`${id} ${takenIn}`] : []))).toEqual(['own answered', 'answer to-answer', 'own-2 answered']);
+    await dispose();
+  });
+
   test('a question that gets no answer ends nothing: the tool goes on, and the model is asked again with its result', async () => {
     const built = Promise.withResolvers<string>();
     const { next, begun, reply, write, unanswered, dispose } = await chat(() => built.promise);

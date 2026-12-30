@@ -851,6 +851,14 @@ export class ClusterJobLeaseManager {
     this.db.query('UPDATE mod_cluster_job_leases SET worker_session_id = ? WHERE job_id = ?').run(sessionId, jobId);
   }
 
+  /** The session here in which that agent of another machine works or has worked, whichever machine has asked for it. */
+  workerSessionOf(agentSessionId: string, workerNodeId: string): string | undefined {
+    return this.db.query<{ worker_session_id: string }, [string, string]>(`
+      SELECT worker_session_id FROM mod_cluster_job_leases
+      WHERE session_id = ? AND worker_node_id = ? AND worker_session_id IS NOT NULL ORDER BY claimed_at LIMIT 1
+    `).get(agentSessionId, workerNodeId)?.worker_session_id;
+  }
+
   /** Whether a session here worked on a job of another machine. */
   isWorkerSession(sessionId: string): boolean {
     return this.db.query<{ job_id: string }, [string]>(

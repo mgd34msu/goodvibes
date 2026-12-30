@@ -27,14 +27,21 @@ export const heldBackThere = (computer: string, isStep: boolean): string =>
 const FAILED = /^(The agent on .{1,300}? did not finish): ([^]+)$/;
 const NOT_FINISHED = /^(.{1,300}? (?:could not be reached any more(?: while it worked on this|(?=\. It had not said yet ))|is not linked with this computer any more|has finished this, and the text is in the session there))\. ([^]+)$/;
 
+const IS_LOST = /could not be reached any more(?: while it worked on this)?$/;
+const IS_UNLINKED = /is not linked with this computer any more$/;
+
 /**
- * What such a text says has happened, and the rest of it: with `hasFailed` in the words of the other computer. Undefined
- * for the reason of any other failure.
+ * What such a text says has happened, and the rest of it: with `hasFailed` in the words of the other computer. `ifAgain` is
+ * what comes of a further try. Undefined for the reason of any other failure.
  */
-export function aboutElsewhere(text: string): { readonly what: string; readonly more: string; readonly hasFailed: boolean } | undefined {
+export function aboutElsewhere(text: string): { readonly what: string; readonly more: string; readonly hasFailed: boolean; readonly ifAgain: string } | undefined {
   const failed = FAILED.exec(text);
   const [, what, more] = failed ?? NOT_FINISHED.exec(text) ?? [];
-  return what !== undefined && more !== undefined ? { what, more, hasFailed: failed !== null } : undefined;
+  if (what === undefined || more === undefined) return undefined;
+  const ifAgain = failed ? 'it runs there again.'
+    : IS_LOST.test(what) ? 'it runs there as soon as that computer can be reached.'
+      : IS_UNLINKED.test(what) ? 'it runs on this computer if the project is here.' : 'it runs there again.';
+  return { what, more, hasFailed: failed !== null, ifAgain: `If you try again, ${ifAgain}` };
 }
 
 /** Whether the answer can still come although the agent counts as failed here. */

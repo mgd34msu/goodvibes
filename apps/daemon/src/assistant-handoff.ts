@@ -234,7 +234,7 @@ export class AssistantHandoff {
     let called: ProjectMachine | undefined;
     // One that is on lacks only a link to this machine. Another one that is off is of no more use than that one.
     for (const machine of inOrder.some(({ isOn }) => isOn) ? [] : inOrder) {
-      const why = await this.call(machine);
+      const why = await this.call(machine, () => this.waitingFor(machine.nodeId));
       if (why === undefined) {
         called = machine;
         break;
@@ -272,20 +272,33 @@ export class AssistantHandoff {
     return first ? [first, ...machines.filter((machine) => machine !== first)] : [...machines];
   }
 
-  /** Turns a machine on. Gives why that can't be done, and doesn't wait until it is there. */
-  private async call({ nodeId, name }: ProjectMachine): Promise<string | undefined> {
+  /**
+   * One of the assistant's agents has more to do on a machine that can't be reached, which is turned on for that. Gives why
+   * that can't be done, and doesn't wait until it is there. `isWaiting` says whether it still waits for it.
+   */
+  async callFor(machine: Pick<ProjectMachine, 'nodeId' | 'name'>, title: string, isWaiting: () => boolean): Promise<string | undefined> {
+    if (this.daemon.live.clusterService?.known.isOn(machine.nodeId)) return `${machine.name} is on, but this machine can't reach it right now.`;
+    return this.call(machine, () => (isWaiting() ? [`more work for the agent "${title}"`] : []));
+  }
+
+  private waitingFor(nodeId: string): readonly string[] {
+    return this.waiting().flatMap(({ id }) => {
+      const item = this.itemOf(id);
+      return item?.machine?.nodeId === nodeId ? [`"${item.title}" [${id}]`] : [];
+    });
+  }
+
+  /** Turns a machine on. Gives why that can't be done, and doesn't wait until it is there. `waiting` names what waits for it. */
+  private async call({ nodeId, name }: Pick<ProjectMachine, 'nodeId' | 'name'>, waitingNow: () => readonly string[]): Promise<string | undefined> {
     const { assistant } = this;
     const answer = this.daemon.assistantMachines.wake(nodeId, this.stops.signal);
     void answer.then(({ is }) => {
       if (is !== 'called' || this.isOff()) return;
-      const waiting = this.waiting().flatMap(({ id }) => {
-        const item = this.itemOf(id);
-        return item?.machine?.nodeId === nodeId ? [item] : [];
-      });
+      const waiting = waitingNow();
       if (waiting.length === 0) return;
-      assistant.happened(`wake:${nodeId}:${waiting.map(({ id }) => id).join(',')}:${Date.now()}`, [
+      assistant.happened(`wake:${nodeId}:${randomUUID()}`, [
         `${name} was sent the signal that turns it on, and hasn't come. The user has to turn it on.`,
-        `Until then this waits: ${waiting.map(({ title, id }) => `"${title}" [${id}]`).join(', ')}. It begins by itself.`,
+        `Until then this waits: ${waiting.join(', ')}. It begins by itself.`,
       ].join('\n'), { source: 'agent', text: `${name} did not turn on`, needsUser: true });
     }).catch(() => {});
     const first = await Promise.race([answer, inAMoment()]);

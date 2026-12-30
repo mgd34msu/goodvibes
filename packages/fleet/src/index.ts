@@ -80,8 +80,9 @@ export interface FleetControlHandlers {
   readonly onKillNode?: ((node: FleetProcessNode) => void) | undefined;
   readonly onPauseNode?: ((node: FleetProcessNode) => void) | undefined;
   readonly onResumeNode?: ((node: FleetProcessNode) => Promise<boolean | void> | boolean | void) | undefined;
-  readonly onSteerNode?: ((node: FleetProcessNode, message: string) => Promise<boolean | void> | boolean | void) | undefined;
-  /** The user has stopped a chat of this computer in the list of agents. What stops one for another reason doesn't say so. */
+  /** `messageId` is the one the message is to have in its chat, where whoever sends it has to find it again. */
+  readonly onSteerNode?: ((node: FleetProcessNode, message: string, messageId?: string) => Promise<boolean | void> | boolean | void) | undefined;
+  /** The user has stopped a chat, for example in the list of agents. What stops one for another reason doesn't say so. */
   readonly onChatStoppedByUser?: ((sessionId: string) => void) | undefined;
   /** Optional remote cluster control hook invoked transparently when a node has `hostNodeId` set. */
   readonly onRemoteControl?: FleetRemoteControlHandler | undefined;
@@ -353,9 +354,9 @@ export class FleetCoordinator {
     return liveSubState === 'killed' || liveSubState === 'interrupted';
   }
 
-  /** The user has stopped `node` in the list of agents. */
+  /** The user has stopped `node`: in the list of agents, or the one of another machine in its chat. */
   noteStoppedByUser(node: FleetNodeRecord | FleetProcessNode | undefined): void {
-    const sessionId = node && !isRemoteFleetNode(node) ? this.resolveSessionNodeSessionId(node) : undefined;
+    const sessionId = node && this.resolveSessionNodeSessionId(node);
     if (sessionId !== undefined) this.handlers.onChatStoppedByUser?.(sessionId);
   }
 
@@ -2136,7 +2137,7 @@ export class FleetCoordinator {
    * Queue an operator steering message for a live conversational node, awaiting async
    * `onSteerNode` hooks and delivery before clearing `controlFailure` or stamping `Steered:`.
    */
-  async steerNodeAsync(nodeId: string, message: string): Promise<FleetProcessNode | undefined> {
+  async steerNodeAsync(nodeId: string, message: string, messageId?: string): Promise<FleetProcessNode | undefined> {
     const clean = message.trim();
     if (!clean) throw new Error('Steer message cannot be empty');
     const existing = this.sink.listFleetNodes().find((n) => n.id === nodeId);
@@ -2161,7 +2162,7 @@ export class FleetCoordinator {
     try {
       outcome = remote
         ? await dispatchRemoteControl(this.handlers.onRemoteControl, projected, 'steer', { text: clean })
-        : await this.handlers.onSteerNode!(projected, clean);
+        : await this.handlers.onSteerNode!(projected, clean, messageId);
     } catch (err) {
       this.recordSteerFailure(nodeId, meta, opControlGen, opSteerSeq, err);
       throw err;

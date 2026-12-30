@@ -252,14 +252,17 @@ export class ExternalProtocolsHandler {
   }
 
   private async goOnAfterRestart(run: TrackedExternalRun, cutOff: string, before: MessageRecord): Promise<void> {
-    const turnId = await this.daemon.cutOffWork.turnAfter(run.sessionId, cutOff);
+    const next = await this.daemon.cutOffWork.turnAfter(run.sessionId, cutOff);
+    // An agent on another machine is still at the same reply.
+    const isStillAtIt = this.daemon.clusterBridges?.turnElsewhere(run.sessionId) === cutOff;
+    const turnId = next ?? (isStillAtIt ? cutOff : undefined);
     const isCancelled = run.status === 'canceled';
     if (turnId === undefined) {
       if (!isCancelled) this.endRun(run, 'failed', RESTARTED);
     } else if (isCancelled) {
       OwnReply.follow(this.daemon, run.sessionId, { messageId: '', turnId }).stop();
     } else {
-      this.followReply(run, { messageId: '', turnId, before });
+      this.followReply(run, { messageId: '', turnId, ...(isStillAtIt ? {} : { before }) });
     }
   }
 

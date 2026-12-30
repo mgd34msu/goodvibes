@@ -145,6 +145,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       const unattended: string[] = [];
       const daemonPort: ClusterBridgeDaemonPort = {
         sink: daemon.sink,
+        dataDir: daemon.dataDir,
         sessionWaits: new SessionWaits(daemon.sink),
         engine: daemon.engine,
         policy: daemon.engine.policy,
@@ -343,6 +344,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
 
     const daemonPort: ClusterBridgeDaemonPort = {
       sink: daemon.sink,
+      dataDir: daemon.dataDir,
       sessionWaits: new SessionWaits(daemon.sink),
       engine: daemon.engine,
       policy: daemon.engine.policy,
@@ -611,6 +613,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       fallbackProj: { id: string; name: string; path: string; createdAt: number; updatedAt: number },
     ): ClusterBridgeDaemonPort => ({
       sink: d.sink,
+      dataDir: d.dataDir,
       sessionWaits: new SessionWaits(d.sink),
       engine: d.engine,
       policy: d.engine.policy,

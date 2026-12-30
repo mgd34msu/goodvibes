@@ -42,14 +42,14 @@ const chosenIn = (overrides: SessionOverrides): Pick<StartedFrom, 'reasoningEffo
   ...(overrides?.systemPrompt ? { systemPrompt: overrides.systemPrompt } : {}),
 });
 
-const placesOf = (exposures: readonly ConversationExposure[]): StartedFrom['exposure'] =>
+export const readPlaces = (exposures: readonly ConversationExposure[]): StartedFrom['exposure'] =>
   exposures.map(({ surface, origin }) => ({ surface, origin: firstChars(origin, MAX_ORIGIN_CHARS) }));
 
 /** `sessionId` stands here for the agent, and has taken over what the session that started it had read. */
 export function startedFrom(daemon: ClusterBridgeDaemonPort, sessionId: string): StartedFrom {
   const own = daemon.engine.getSessionOverrides(sessionId);
   return {
-    exposure: placesOf(daemon.exposure.get(sessionId)),
+    exposure: readPlaces(daemon.exposure.get(sessionId)),
     ...(own?.turnInputParty ? { turnInputParty: own.turnInputParty } : {}),
     ...chosenIn(own),
     isTriggerOrigin: daemon.isTriggerOrigin(sessionId),
@@ -86,7 +86,7 @@ export function stepStartedFrom(daemon: ClusterBridgeDaemonPort, context: Workfl
   return {
     exposure: places.size === 0 && hasReadOutside
       ? [{ surface: 'mcp', origin: `workflow:${context.runId}:inherited` }]
-      : placesOf([...places.values()]),
+      : readPlaces([...places.values()]),
     ...(turnInputParty ? { turnInputParty } : {}),
     ...chosen,
     isTriggerOrigin: true,

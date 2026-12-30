@@ -78,6 +78,7 @@ import { ReplyParts } from './reply-parts.ts';
 import { withNothingHidden, withUnseenNamed } from './shown-question.ts';
 import { VERY_LONG_CHARS } from './stored-events.ts';
 import { copyToolMemory } from './tool-memory.ts';
+import { HERE, type MessageForElsewhere, type PlaceOfTurn, type SentBy, type TurnsElsewhere } from './turns-elsewhere.ts';
 
 /**
  * Clean module-load AsyncLocalStorage snapshot used to detach global outbox draining
@@ -390,6 +391,7 @@ export class SessionEngine {
   private lifecycleHooks?: SessionLifecycleHooks | undefined;
   private newSessionOptions?: NewSessionOptions | undefined;
   private ownTurns?: OwnTurnOwner | undefined;
+  private elsewhere?: TurnsElsewhere | undefined;
   private onBranchBegins?: ((sessionId: string) => void) | undefined;
   private isSessionPaused?: ((sessionId: string) => boolean) | undefined;
   private isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
@@ -461,6 +463,10 @@ export class SessionEngine {
 
   setOwnTurnOwner(owner: OwnTurnOwner): void {
     this.ownTurns = owner;
+  }
+
+  setTurnsElsewhere(elsewhere: TurnsElsewhere): void {
+    this.elsewhere = elsewhere;
   }
 
   /** Called right before a turn on a new branch begins: what a program still has of the conversation is that of the old one. */
@@ -1040,6 +1046,8 @@ export class SessionEngine {
       readonly continuation?: TurnContinuation | undefined;
       /** No person wrote it: it tells the assistant what has happened. */
       readonly happened?: MessageRecord['happened'];
+      /** The id of its turn, for whoever knows it before. Only kept when that begins at once. */
+      readonly turnId?: string | undefined;
     },
   ): {
     readonly queued: boolean;
@@ -1057,10 +1065,15 @@ export class SessionEngine {
     if (after !== undefined && (session.status !== 'idle' || session.activeTurnId)) {
       throw new Error(`Cannot replace a message while the session is "${session.status}"`);
     }
+    const isBusy = session.status === 'running' || session.status === 'waiting_approval' || session.status === 'suspended' || !this.mayTurnBegin(sessionId);
+    const place = isBusy ? HERE : this.placeOf(sessionId, after === undefined ? beginsBranch && (beginsBranch.after ?? null) : after);
+    if (place.at === 'nowhere') throw new Error(place.why);
     if (after !== undefined || beginsBranch) this.dropIfTakenBack(sessionId, after ?? beginsBranch?.after ?? null);
+    // On a machine that has just come back, what has waited for it goes first.
+    const isBehindOthers = place.at === 'there' && this.sink.listQueued(sessionId).length > 0;
 
     // If a turn is running, suspended, or none may begin now, atomically enqueue — visible to EVERY client immediately.
-    if (session.status === 'running' || session.status === 'waiting_approval' || session.status === 'suspended' || !this.mayTurnBegin(sessionId)) {
+    if (isBusy || place.at === 'later' || isBehindOthers) {
       const item: QueuedMessageRecord = {
         id: options?.messageId ?? randomUUID(),
         sessionId,
@@ -1079,6 +1092,8 @@ export class SessionEngine {
       this.held.get(sessionId)?.sent.push(item.id);
       // A person who writes here waits only for this chat, so its turn no longer waits for others.
       if (!beganByItself && this.sink.takeOutOfWorkLine(sessionId)) void this.drainOutbox();
+      if (place.at === 'later') this.elsewhere?.waits(sessionId);
+      if (isBehindOthers) this.drainSessionQueue(sessionId);
       return { queued: true, messageId: item.id };
     }
 
@@ -1095,8 +1110,14 @@ export class SessionEngine {
       after,
       options?.happened,
       beginsBranch,
+      place,
+      options?.turnId,
     );
     return { queued: false, messageId: userMessageId, turnId };
+  }
+
+  private placeOf(sessionId: string, after?: string | null): PlaceOfTurn {
+    return this.elsewhere?.placeOf(sessionId, after) ?? HERE;
   }
 
   /** Starts a turn that goes on with work that was cut off; false when the session cannot take one now. */
@@ -1160,8 +1181,17 @@ export class SessionEngine {
     if (next) this.startQueued(session, next);
   }
 
-  private startQueued(session: SessionRecord, { id, content, attachments, happened, beginsBranch }: QueuedMessageRecord): void {
-    this.startTurnInternal(session, content, id, false, attachments, undefined, undefined, undefined, false, undefined, happened, beginsBranch);
+  /** False when it waits further, for another machine. */
+  private startQueued(session: SessionRecord, { id, content, attachments, happened, beginsBranch }: QueuedMessageRecord): boolean {
+    const place = this.placeOf(session.id, beginsBranch && (beginsBranch.after ?? null));
+    if (place.at === 'later') {
+      this.elsewhere?.waits(session.id);
+      return false;
+    }
+    this.startTurnInternal(session, content, id, false, attachments, undefined, undefined, undefined, false, undefined, happened, beginsBranch, place);
+    // When nothing goes on with it anywhere, what comes after it is next.
+    if (place.at !== 'here') this.drainSessionQueue(session.id);
+    return true;
   }
 
   /**
@@ -1206,11 +1236,8 @@ export class SessionEngine {
     if (!trimmed) throw new Error('Steer content cannot be empty');
 
     if (session.status === 'idle' && this.mayTurnBegin(sessionId)) {
-      const explicitOwnerTurn = options?.explicitOwnerTurn ?? true;
-      const { userMessageId } = this.startTurnInternal(
-        session, trimmed, undefined, explicitOwnerTurn, attachments, undefined, undefined, options?.messageId,
-      );
-      return { messageId: userMessageId, steered: false };
+      const { messageId } = this.sendMessage(sessionId, trimmed, { attachments, beganByItself: false, ...options });
+      return { messageId, steered: false };
     }
 
     const item: QueuedMessageRecord = {
@@ -1379,10 +1406,10 @@ export class SessionEngine {
     session: SessionRecord, content: string, dequeuedItemId?: string,
     explicitOwnerTurn = dequeuedItemId === undefined, attachments?: readonly AttachmentRecord[],
     continuation?: TurnContinuation, ownTurn?: Omit<OwnTurnRequest, 'content'>, messageId?: string, beganByItself = false,
-    after?: string | null, happened?: MessageRecord['happened'], asBranch?: QueuedMessageRecord['beginsBranch'],
+    after?: string | null, happened?: MessageRecord['happened'], asBranch?: QueuedMessageRecord['beginsBranch'], place: PlaceOfTurn = HERE,
+    turnId: string = randomUUID(),
   ): { readonly userMessageId: string; readonly assistantMessageId: string; readonly turnId: string } {
     const now = Date.now();
-    const turnId = randomUUID();
     const userMessageId = dequeuedItemId ?? ownTurn?.messageId ?? messageId ?? randomUUID();
     const driverId = ownTurn?.driverId ?? session.driverId;
     const assistantMessageId = randomUUID();
@@ -1399,7 +1426,7 @@ export class SessionEngine {
         : (activeLeaf && activeLeaf.sessionId === session.id ? activeLeaf : undefined) ?? this.sink.lastMessage(session.id);
     // A second beginning of the chat has to say that nothing comes before it.
     const activeBranchId = parentMessage?.branchId ?? (beginsBranch && !parentMessage ? randomUUID() : undefined);
-    const userMessage: MessageRecord = {
+    const userMessage = {
       id: userMessageId, sessionId: session.id, turnId,
       ...(parentMessage ? { parentId: parentMessage.id } : {}),
       ...(activeBranchId ? { branchId: activeBranchId } : {}),
@@ -1408,7 +1435,7 @@ export class SessionEngine {
       ...(ownTurn && !ownTurn.isTyped ? { ownTurn: storedOwnTurn(ownTurn.reason) } : {}),
       ...(happened ? { happened } : {}),
       createdAt: now, updatedAt: now,
-    };
+    } satisfies MessageRecord;
     const events: CommitEntry[] = after === undefined ? [] : [this.sink.rewindEntry(session.id, after)];
     const goesOnFrom = this.pausedTurns.take(session.id)?.turnId;
     if (dequeuedItemId) {
@@ -1420,6 +1447,13 @@ export class SessionEngine {
         event: { type: 'session.updated' as const, session: { ...session, activeLeafId: userMessageId, updatedAt: now }, branchSwitched: true as const },
         sessionId: session.id,
       }] : []),
+    );
+    if (place.at !== 'here') {
+      this.goOnElsewhere(session, userMessage, events, place, { explicitOwnerTurn, beganByItself }, beginsBranch);
+      return { userMessageId, assistantMessageId, turnId };
+    }
+    if (place.note !== undefined) this.addNote({ sessionId: session.id, id: `here_${turnId}`, text: place.note, tone: 'plain' });
+    events.push(
       {
         event: {
           type: 'turn.started',
@@ -1475,6 +1509,26 @@ export class SessionEngine {
     ]);
     void this.drainOutbox();
     return { userMessageId, assistantMessageId, turnId };
+  }
+
+  /** No turn begins here for this message. Its reply is written on another machine, or says why nobody can go on with it. */
+  private goOnElsewhere(
+    session: SessionRecord, message: MessageForElsewhere, events: readonly CommitEntry[],
+    place: Exclude<PlaceOfTurn, { readonly at: 'here' }>, by: SentBy, beginsBranch: boolean,
+  ): void {
+    const { turnId, driverId, branchId, createdAt } = message;
+    if (beginsBranch) this.onBranchBegins?.(session.id);
+    // The chat shows one of its branches.
+    this.sink.commit([...events, ...(session.activeLeafId || beginsBranch
+      ? [{ event: { type: 'session.updated' as const, session: { ...session, activeLeafId: message.id, updatedAt: createdAt } }, sessionId: session.id }]
+      : [])]);
+    const why = place.at === 'nowhere' ? place.why : this.elsewhere?.begin(message, by);
+    if (why === undefined) return;
+    const now = Date.now();
+    this.sink.commit(this.sink.asNewestMessage({
+      id: randomUUID(), sessionId: session.id, turnId, parentId: message.id, ...(branchId ? { branchId } : {}), role: 'assistant',
+      content: `Error: ${why}`, ...(driverId ? { driverId } : {}), deliveryState: 'failed', error: why, createdAt: now, updatedAt: now,
+    }));
   }
 
   // -------------------------------------------------------------------------
@@ -2035,10 +2089,7 @@ export class SessionEngine {
     }
     for (const next of queued) {
       const { id: messageId, ownTurn: reason } = next;
-      if (!reason) {
-        this.startQueued(session, next);
-        return true;
-      }
+      if (!reason) return this.startQueued(session, next);
       const driverId = this.sink.getQueuedChoice(messageId)?.driverId ?? session.driverId;
       const ownTurn = this.ownTurns?.ready(sessionId, { messageId, driverId, reason, content: next.content });
       if (ownTurn) {

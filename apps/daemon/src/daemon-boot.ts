@@ -32,7 +32,7 @@ import {
   NativeAgentDriver,
   type DecisionRouterTier,
 } from '@goodvibes/driver-native';
-import { FleetCoordinator, takesNoMessages, type FleetRemoteControlHandler } from '@goodvibes/fleet';
+import { FleetCoordinator, takesNoMessages, type FleetProcessNode, type FleetRemoteControlHandler } from '@goodvibes/fleet';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import { isAcpAgentAllowed, notInManagedPolicy, type ExposureTracker, type ManagedPolicy, type PolicyGate } from '@goodvibes/policy';
 import { assertSafeServiceBaseUrl, realPath } from '@goodvibes/sandbox';
@@ -1044,8 +1044,52 @@ export function createDaemonFleetCoordinator(deps: {
     engine.dropPausedTurn(sessionId);
   };
 
+  const takeMessage = async (node: FleetProcessNode, message: string, messageId: string = randomUUID()): Promise<boolean> => {
+    if (!node.sessionId) throw takesNoMessages(node);
+    const targetSessionId = node.sessionId;
+    // Counted from before any wait: a Stop from here on also holds for this steer.
+    const stops = engine.stopCount(targetSessionId);
+    const assertNotStopped = (): void => {
+      if (engine.stopCount(targetSessionId) !== stops) throw new SteerNotSentError();
+    };
+    return withKeyedLock(sessionMutationLocks, targetSessionId, async () => {
+      if (live.daemonStopped || sink.isClosed()) return false;
+      const sess = sink.getSession(targetSessionId);
+      if (!sess) throw noSuchChat();
+      if (sess.status === 'closed') throw new Error(CHAT_IS_CLOSED);
+      await assertSessionTurnDriverAllowed(sess, message);
+      assertNotStopped();
+      if (isAdminPrincipal(requestPrincipalStorage.getStore())) {
+        live.activePaymentsHandle?.wroteForBank(targetSessionId, message);
+        programActivities.elsewhere?.chats.noteByUser(targetSessionId, messageId);
+      }
+      const steerOpts = { explicitOwnerTurn: true, messageId };
+      if (pausedFleetSessions.has(targetSessionId)) {
+        // Priority-enqueue at position 0 (rather than tail) while paused
+        engine.steerMessage(targetSessionId, message, undefined, steerOpts);
+        return true;
+      }
+      const into = await intoReplies().put({ sessionId: targetSessionId, content: message, messageId, assertNotStopped });
+      if (typeof into === 'object') return true;
+      if (live.daemonStopped || sink.isClosed()) return false;
+      // The message as it was written: the hooks for it run once more when its own turn begins.
+      assertNotStopped();
+      if (into === 'ends') engine.sendMessage(targetSessionId, message, steerOpts);
+      // Interrupts the running reply, or starts one.
+      else engine.steerMessage(targetSessionId, message, undefined, steerOpts);
+      return true;
+    });
+  };
+
   const fleet = new FleetCoordinator(sink, {
-    ...(onRemoteControl ? { onRemoteControl } : {}),
+    ...(onRemoteControl ? {
+      onRemoteControl: async (node, verb, payload) => {
+        const { sessionId } = node;
+        // An agent that has ended goes on with a message as any other chat does, wherever it worked.
+        if (verb === 'steer' && sessionId !== undefined && !programActivities.elsewhere?.worksElsewhere(sessionId)) return takeMessage(node, payload?.text ?? '');
+        return onRemoteControl(node, verb, payload);
+      },
+    } : {}),
     pausedSessions: pausedFleetSessions,
     onStopNode: (node) => {
       if (node.sessionId) {
@@ -1093,39 +1137,7 @@ export function createDaemonFleetCoordinator(deps: {
       live.contractsEngine?.noteSessionChange(sid);
       return goesOn;
     },
-    onSteerNode: async (node, message) => {
-      if (!node.sessionId) throw takesNoMessages(node);
-      const targetSessionId = node.sessionId;
-      // Counted from before any wait: a Stop from here on also holds for this steer.
-      const stops = engine.stopCount(targetSessionId);
-      const assertNotStopped = (): void => {
-        if (engine.stopCount(targetSessionId) !== stops) throw new SteerNotSentError();
-      };
-      return withKeyedLock(sessionMutationLocks, targetSessionId, async () => {
-        if (live.daemonStopped || sink.isClosed()) return false;
-        const sess = sink.getSession(targetSessionId);
-        if (!sess) throw noSuchChat();
-        if (sess.status === 'closed') throw new Error(CHAT_IS_CLOSED);
-        await assertSessionTurnDriverAllowed(sess, message);
-        assertNotStopped();
-        if (isAdminPrincipal(requestPrincipalStorage.getStore())) live.activePaymentsHandle?.wroteForBank(targetSessionId, message);
-        const steerOpts = { explicitOwnerTurn: true };
-        if (pausedFleetSessions.has(targetSessionId)) {
-          // Priority-enqueue at position 0 (rather than tail) while paused
-          engine.steerMessage(targetSessionId, message, undefined, steerOpts);
-          return true;
-        }
-        const into = await intoReplies().put({ sessionId: targetSessionId, content: message, messageId: randomUUID(), assertNotStopped });
-        if (typeof into === 'object') return true;
-        if (live.daemonStopped || sink.isClosed()) return false;
-        // The message as it was written: the hooks for it run once more when its own turn begins.
-        assertNotStopped();
-        if (into === 'ends') engine.sendMessage(targetSessionId, message, steerOpts);
-        // Interrupts the running reply, or starts one.
-        else engine.steerMessage(targetSessionId, message, undefined, steerOpts);
-        return true;
-      });
-    },
+    onSteerNode: takeMessage,
   });
 
   return fleet;
@@ -1194,7 +1206,8 @@ export function attachDistributedAndExecutionServices(
 ): void {
   const clusterBridges = createDaemonClusterBridges(() => daemonCtx);
   daemonCtx.clusterBridges = clusterBridges;
-  daemonCtx.programActivities.stopElsewhere = clusterBridges.stopElsewhere;
+  daemonCtx.programActivities.elsewhere = clusterBridges;
+  daemonCtx.engine.setTurnsElsewhere(clusterBridges.chats);
   daemonCtx.handoffV2 = createDaemonHandoffV2Service(daemonCtx);
   daemonCtx.shareAndRooms = createDaemonShareAndRoomsService(daemonCtx);
   daemonCtx.oidcAuth = createDaemonOidcAuthService(daemonCtx);

@@ -63,9 +63,16 @@ export async function waitForAgent(daemon: DaemonContext, req: AgentWait): Promi
       ...(currentChild.branchName ? { branchName: currentChild.branchName } : {}),
     };
   };
-  if ((child.status === 'idle' || child.status === 'closed') && !child.activeTurnId && !engine.isCutOffByPause(child.id)) {
+  const chats = daemon.clusterBridges?.chats;
+  // That machine can be off for days, so nobody waits for it here.
+  if (chats?.awaitedBy(child.id) && !await chats.untilSent(child.id, req.signal)) {
+    const line = chats.lineOf(child.id);
+    if (line !== undefined) return { sessionId: child.id, status: 'waiting', content: `The agent has not gone on yet. ${line}.`, ...resolveChildWorktreeMeta() };
+  }
+  const now = sink.isClosed() ? child : sink.getSession(child.id) ?? child;
+  if ((now.status === 'idle' || now.status === 'closed') && !now.activeTurnId && !engine.isCutOffByPause(child.id)) {
     const last = readLastAssistant();
-    const status = child.status === 'closed' && last.status !== 'completed' ? 'cancelled' : last.status;
+    const status = now.status === 'closed' && last.status !== 'completed' ? 'cancelled' : last.status;
     live.assistantWork?.heard(child.id);
     return { sessionId: child.id, status, content: answerOf(status, last.content), ...resolveChildWorktreeMeta() };
   }
@@ -77,7 +84,7 @@ export async function waitForAgent(daemon: DaemonContext, req: AgentWait): Promi
       ...resolveChildWorktreeMeta(),
     };
   }
-  // The reply of an agent on another machine is no turn of this one.
+  // The end of a reply is not the end of an agent on another machine, which can go on with the next one there.
   const isElsewhere = daemon.clusterBridges?.worksElsewhere(child.id) === true;
   const untilDone = (): Promise<DelegateWaitResponse> => new Promise((resolveWait) => {
     let settled = false;
@@ -103,6 +110,7 @@ export async function waitForAgent(daemon: DaemonContext, req: AgentWait): Promi
     unrefTimer(timer);
     const unsub = sink.subscribe((env) => {
       if (env.sessionId !== child.id && !(env.event.type === 'session.deleted' && env.event.sessionId === child.id)) return;
+      if (isElsewhere && env.event.type.startsWith('turn.')) return;
       if (env.event.type === 'turn.completed') {
         finish({ sessionId: child.id, status: 'completed', content: lastReplyText(sink, child.id) });
       } else if (env.event.type === 'turn.failed') {

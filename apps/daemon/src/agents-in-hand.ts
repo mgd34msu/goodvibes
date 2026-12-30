@@ -1,6 +1,6 @@
 /** What an agent can do with the agents it has started: see how far each one is, tell it something, and stop it. */
 import { randomUUID } from 'node:crypto';
-import { firstChars, lastChars, noSuchChat, type SessionRecord } from '@goodvibes/contracts';
+import { callIn, firstChars, lastChars, noSuchChat, type SessionRecord } from '@goodvibes/contracts';
 import type { DelegateManageRequest } from '@goodvibes/tools-core';
 import { lastReplyText } from './after-restart.ts';
 import { howItEnded } from './assistant-work.ts';
@@ -16,6 +16,9 @@ const MAX_ENDED = 10;
 const SHORT_CHARS = 300;
 const LOOK_CHARS = 6_000;
 const STEPS = 6;
+
+/** Begins the ids of the messages that an agent has written to another one that was not at work. */
+const TOLD = 'told_';
 
 type Daemon = Pick<
   DaemonContext,
@@ -42,9 +45,10 @@ function forHowLong(since: number): string {
   return minutes < 120 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }
 
+/** One whose next message only waits for the machine it worked on is not at work. */
 function isAtWork({ clusterBridges, engine, sink }: Daemon, { id, status, activeTurnId }: SessionRecord): boolean {
-  return Boolean(activeTurnId) || (status !== 'idle' && status !== 'closed')
-    || engine.isCutOffByPause(id) || sink.listQueued(id).length > 0 || clusterBridges?.worksElsewhere(id) === true;
+  return Boolean(activeTurnId) || (status !== 'idle' && status !== 'closed') || engine.isCutOffByPause(id) || clusterBridges?.worksElsewhere(id) === true
+    || (sink.listQueued(id).length > 0 && !clusterBridges?.chats.awaitedBy(id));
 }
 
 /** What it and its own agents ask the user, on any machine. */
@@ -60,11 +64,12 @@ function askedOfUser({ sink }: Daemon, id: string): string[] {
 }
 
 function stateOf(daemon: Daemon, session: SessionRecord): string {
-  const { pausedFleetSessions, sink } = daemon;
+  const { clusterBridges, pausedFleetSessions, sink } = daemon;
   const { id } = session;
   if (!isAtWork(daemon, session)) {
     const last = sink.lastMessage(id, ({ role }) => role !== 'system');
-    return last?.role === 'assistant' ? howItEnded(sink, id, last).how : 'It has not begun.';
+    const waits = clusterBridges?.chats.lineOf(id);
+    return `${last?.role === 'assistant' ? howItEnded(sink, id, last).how : 'It has not begun.'}${waits ? ` ${waits}.` : ''}`;
   }
   const asked = askedOfUser(daemon, id);
   if (asked.length > 0) return `It waits for the user, who is asked on a card: ${asked.map((what) => firstChars(what, SHORT_CHARS)).join('; ')}`;
@@ -79,7 +84,7 @@ function stepsOf({ sink }: Daemon, { id }: SessionRecord): string[] {
   const reply = sink.lastMessage(id, ({ role }) => role === 'assistant');
   if (!reply) return [];
   const parts = reply.turnId === undefined ? [reply] : sink.partsOfReply(id, reply.turnId);
-  return parts.flatMap(({ tools }) => tools ?? []).map(({ label, status, startedAt }) => (
+  return parts.flatMap((part) => (part.tools ?? []).map((call) => callIn(part, call))).map(({ label, status, startedAt }) => (
     status === 'running' ? `${label} (now, for ${forHowLong(startedAt)})` : status === 'error' ? `${label} (failed)` : label
   ));
 }
@@ -122,45 +127,75 @@ function look(daemon: Daemon, agent: SessionRecord): string {
 
 async function tell(daemon: Daemon, startedBy: string, { id, title }: SessionRecord, message: string): Promise<string> {
   const { clusterBridges, engine, exposure, fleet, intoReplies, live, narrowSessionCeiling, pausedFleetSessions, policy, sessionMutationLocks, sink } = daemon;
+  // What the one that writes has read goes along with what it writes.
+  const passOn = (): void => {
+    if (!sink.getSession(startedBy)) return;
+    exposure.inherit(startedBy, id);
+    policy.taintLedger.inherit(startedBy, id);
+    narrowSessionCeiling(id, startedBy);
+  };
   if (clusterBridges?.worksElsewhere(id)) {
-    const node = await fleet.steerNodeAsync(`sub_${id}`, message);
-    return node ? `"${title}" gets this in the middle of its work.` : `This did not reach "${title}".`;
+    passOn();
+    const { waitsFor } = await clusterBridges.tellElsewhere(id, message);
+    return waitsFor === undefined ? `"${title}" gets this in the middle of its work.`
+      : `"${title}" works on ${waitsFor}, which can't be reached right now. It reads this once it can be and the reply it is at has ended.`;
   }
   // Counted from before any wait: a Stop from here on also holds for this message.
   const stops = engine.stopCount(id);
   const assertNotStopped = (): void => {
     if (engine.stopCount(id) !== stops) throw new Error(`"${title}" was stopped before it got this.`);
   };
-  return withKeyedLock(sessionMutationLocks, id, async () => {
+  // The assistant is told when one of its agents has ended.
+  const whenDone = live.assistant?.isChat(startedBy) ? 'You are told when it is done.' : 'Get its answer with `delegate_wait`.';
+  const said = await withKeyedLock(sessionMutationLocks, id, async () => {
     if (live.daemonStopped || sink.isClosed()) throw new Error('GoodVibes is stopping.');
     const agent = sink.getSession(id);
     if (!agent) throw noSuchChat();
-    // What the one that writes has read goes along with what it writes.
-    if (sink.getSession(startedBy)) {
-      exposure.inherit(startedBy, id);
-      policy.taintLedger.inherit(startedBy, id);
-      narrowSessionCeiling(id, startedBy);
-    }
+    passOn();
     const isRunning = isAtWork(daemon, agent);
     const into = isRunning ? await intoReplies.put({ sessionId: id, content: message, messageId: randomUUID(), assertNotStopped }) : 'not-possible';
     if (typeof into === 'object') return `"${title}" gets this in the middle of its work.`;
     if (live.daemonStopped || sink.isClosed()) throw new Error('GoodVibes is stopping.');
     assertNotStopped();
     fleet.clearSessionTerminated(id);
-    engine.sendMessage(id, message, { explicitOwnerTurn: false });
+    const place = isRunning ? undefined : clusterBridges?.chats.placeOf(id);
+    engine.sendMessage(id, message, { explicitOwnerTurn: false, messageId: `${TOLD}${randomUUID()}` });
     if (pausedFleetSessions.has(id)) return `The user has paused "${title}". It reads this once they let it go on.`;
     if (isRunning) return `"${title}" reads this when the reply it is at has ended.`;
-    // The assistant is told when one of its agents has ended.
-    return `"${title}" goes on with this. ${live.assistant?.isChat(startedBy) ? 'You are told when it is done.' : 'Get its answer with `delegate_wait`.'}`;
+    return clusterBridges?.chats.awaitedBy(id)
+      ?? [`"${title}" goes on with this.`, ...(place?.at === 'here' && place.note ? [place.note] : []), whenDone].join(' ');
   });
+  if (typeof said === 'string') return said;
+  const { name, called, isLinkOff } = said;
+  if (isLinkOff) return `"${title}" goes on with this on ${name} when the link to the other machines is on. It is off now. ${whenDone}`;
+  const why = await called;
+  return [
+    `"${title}" goes on with this on ${name} as soon as that machine can be reached.`,
+    ...(called ? [why ?? `${name} was sent the signal that turns it on over the network. You are told if it doesn't come.`] : []),
+    whenDone,
+  ].join(' ');
 }
 
 async function stop({ clusterBridges, fleet, live }: Daemon, { id, title }: SessionRecord): Promise<string> {
   // Whoever has stopped it needn't be told that it has ended.
   live.assistantWork?.heard(id);
-  if (clusterBridges?.stopElsewhere(id)) return `"${title}" is being stopped.`;
+  const isElsewhere = clusterBridges?.worksElsewhere(id) === true;
   const node = await fleet.interruptNodeAsync(`sub_${id}`);
-  return node ? `"${title}" is stopped. What it has done so far stays.` : `"${title}" has ended already.`;
+  if (!node) return `"${title}" has ended already.`;
+  return isElsewhere ? `"${title}" is being stopped.` : `"${title}" is stopped. What it has done so far stays.`;
+}
+
+/** It has ended, but can still go on by itself with what waits for its machine. */
+function stopWaiting({ clusterBridges, engine, sink }: Daemon, { id, title }: SessionRecord): string {
+  const name = clusterBridges?.chats.awaitedBy(id)?.name;
+  const waiting = name === undefined ? [] : sink.listQueued(id);
+  const told = waiting.filter((message) => message.id.startsWith(TOLD));
+  for (const message of told) engine.deleteQueuedMessage(id, message.id);
+  return [
+    `"${title}" has ended already.`,
+    ...(told.length > 0 ? [`What you told it doesn't go to ${name} any more.`] : []),
+    ...(waiting.length > told.length ? [`What others wrote to it still goes to ${name}.`] : []),
+  ].join(' ');
 }
 
 export async function manageAgents(daemon: Daemon, { parentSessionId, action, childSessionId, message }: DelegateManageRequest): Promise<string> {
@@ -183,6 +218,6 @@ export async function manageAgents(daemon: Daemon, { parentSessionId, action, ch
       if (!message?.trim()) throw new Error('`message` is missing: what is the agent to be told?');
       return tell(daemon, parentSessionId, agent, message.trim());
     case 'stop':
-      return isAtWork(daemon, agent) ? stop(daemon, agent) : `"${agent.title}" has ended already.`;
+      return isAtWork(daemon, agent) ? stop(daemon, agent) : stopWaiting(daemon, agent);
   }
 }

@@ -154,6 +154,12 @@ export interface JobControlFrame {
   readonly fencingEpoch: number;
   readonly action: JobControlAction;
   readonly steerMessage?: string | undefined;
+  /** Says of a message whether it has arrived. */
+  readonly steerId?: string | undefined;
+  /** The user wrote the message, and not the agent that started this one. */
+  readonly isByUser?: boolean | undefined;
+  /** What the agent that wrote the message has read from outside. */
+  readonly readFrom?: readonly { readonly surface: string; readonly origin: string }[] | undefined;
   readonly reason?: string | undefined;
   readonly issuedAt: number;
 }
@@ -857,6 +863,14 @@ export class ClusterJobLeaseManager {
       SELECT worker_session_id FROM mod_cluster_job_leases
       WHERE session_id = ? AND worker_node_id = ? AND worker_session_id IS NOT NULL ORDER BY claimed_at LIMIT 1
     `).get(agentSessionId, workerNodeId)?.worker_session_id;
+  }
+
+  /** The job of another machine that a session here has worked on, with that session. */
+  workerJob(jobId: string): { readonly sessionId: string; readonly agentSessionId: string; readonly ownerNodeId: string } | undefined {
+    return this.db.query<{ readonly sessionId: string; readonly agentSessionId: string; readonly ownerNodeId: string }, [string]>(`
+      SELECT worker_session_id AS sessionId, session_id AS agentSessionId, owner_node_id AS ownerNodeId
+      FROM mod_cluster_job_leases WHERE job_id = ? AND worker_session_id IS NOT NULL
+    `).get(jobId) ?? undefined;
   }
 
   /** All the sessions here in which that agent of another machine has worked. */
@@ -1636,6 +1650,9 @@ export class ClusterJobLeaseManager {
     readonly senderNodeId: string;
     readonly action: JobControlAction;
     readonly steerMessage?: string | undefined;
+    readonly steerId?: string | undefined;
+    readonly isByUser?: boolean | undefined;
+    readonly readFrom?: JobControlFrame['readFrom'];
     readonly reason?: string | undefined;
     readonly meshSender?: FrameSender | undefined;
     readonly dispatch?: ((frame: JobControlFrame) => void | Promise<void>) | undefined;
@@ -1677,6 +1694,9 @@ export class ClusterJobLeaseManager {
       fencingEpoch: lease.fencingEpoch,
       action: input.action,
       ...(input.steerMessage !== undefined ? { steerMessage: input.steerMessage.trim() } : {}),
+      ...(input.steerId !== undefined ? { steerId: input.steerId } : {}),
+      ...(input.isByUser ? { isByUser: true } : {}),
+      ...(input.readFrom?.length ? { readFrom: input.readFrom } : {}),
       ...(input.reason !== undefined ? { reason: input.reason.trim() } : {}),
       issuedAt: now,
     };

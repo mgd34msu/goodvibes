@@ -80,7 +80,7 @@ export const ChosenSchema = z.object({
 });
 export type Chosen = z.infer<typeof ChosenSchema>;
 
-export function chosenFor({ engine }: Pick<DaemonContext, 'engine'>, sessionId: string): Chosen {
+export function chosenFor({ engine }: { readonly engine: Pick<DaemonContext['engine'], 'getSessionOverrides'> }, sessionId: string): Chosen {
   const { reasoningEffort, systemPrompt, acpAgentId } = engine.getSessionOverrides(sessionId) ?? {};
   return { reasoningEffort: ReasoningEffortSchema.safeParse(reasoningEffort).data, instructions: systemPrompt, acpAgentId };
 }

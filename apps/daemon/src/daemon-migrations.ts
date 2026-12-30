@@ -494,6 +494,26 @@ CREATE TABLE IF NOT EXISTS daemon_passed_messages (
 );
 `;
 
+/**
+ * What agents of this machine have worked on elsewhere, and their replies that are shown here, each with its turn there.
+ * A copy of a chat has other messages, and the same turns.
+ */
+const DAEMON_AGENTS_ELSEWHERE_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_agents_elsewhere (
+  job_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  about_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_daemon_agents_elsewhere_session ON daemon_agents_elsewhere (session_id);
+CREATE TABLE IF NOT EXISTS daemon_replies_elsewhere (
+  job_id TEXT NOT NULL,
+  reply INTEGER NOT NULL,
+  turn_id TEXT NOT NULL,
+  PRIMARY KEY (job_id, reply)
+);
+CREATE INDEX IF NOT EXISTS idx_daemon_replies_elsewhere_turn ON daemon_replies_elsewhere (turn_id);
+`;
+
 const KNOWN_PROGRAM_CONVERSATIONS_SQL = `
 INSERT OR IGNORE INTO daemon_program_conversations (program, native_id, session_id)
 SELECT program, json_extract(conversation_json, '$.resume.sessionId'), session_id
@@ -1045,6 +1065,14 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN found_by TEXT');
       db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN from_machine_at INTEGER');
       db.exec('CREATE UNIQUE INDEX daemon_channel_texts_by_key ON daemon_channel_texts(key)');
+    },
+  },
+  {
+    version: 26,
+    name: 'daemon_agents_elsewhere_v26',
+    checksumSource: DAEMON_AGENTS_ELSEWHERE_DDL,
+    up(db) {
+      runStatements(db, DAEMON_AGENTS_ELSEWHERE_DDL);
     },
   },
 ];

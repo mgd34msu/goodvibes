@@ -4,7 +4,7 @@
  */
 import {
   addTextPart, MessagePartSchema, ToolActivitySummarySchema, withProgress,
-  type MessagePart, type MessageRecord, type ToolActivitySummary,
+  type MessagePart, type MessageRecord, type SessionEvent, type ToolActivitySummary,
 } from '@goodvibes/contracts';
 import { z } from 'zod';
 
@@ -37,6 +37,8 @@ const ReplyThereSchema = z.object({
   isCancelled: z.boolean().optional(),
   isCutOff: z.boolean().optional(),
   isSteered: z.boolean().optional(),
+  /** What it failed with, when the agent went on after that with a message that had come for it. */
+  error: z.string().optional(),
 });
 /** One reply with all its steps, as it is on the machine of the agent. Its text comes with those of the others. */
 export type ReplyThere = z.infer<typeof ReplyThereSchema>;
@@ -47,7 +49,7 @@ const StepThereSchema = z.object({ reply: z.number().int().nonnegative(), tool: 
 /** One step that has begun, has got further or has ended. */
 export type StepThere = z.infer<typeof StepThereSchema>;
 
-export function replyThere(reply: number, { parts = [], tools = [], deliveryState, isCutOff, isSteered }: MessageRecord): ReplyThere {
+export function replyThere(reply: number, { parts = [], tools = [], deliveryState, error, isCutOff, isSteered }: MessageRecord): ReplyThere {
   return {
     reply,
     parts: parts.filter(isTextOrStep),
@@ -55,6 +57,7 @@ export function replyThere(reply: number, { parts = [], tools = [], deliveryStat
     ...(deliveryState === 'cancelled' ? { isCancelled: true } : {}),
     ...(isCutOff ? { isCutOff } : {}),
     ...(isSteered ? { isSteered } : {}),
+    ...(deliveryState === 'failed' && error ? { error } : {}),
   };
 }
 
@@ -98,6 +101,17 @@ export const turnsElsewhere = (messages: readonly MessageRecord[]): ReadonlySet<
 export function repliesOf(messages: readonly MessageRecord[], jobId: string, since: number): readonly MessageRecord[] {
   const own = messages.filter(({ id }) => replyOf(id)?.jobId === jobId);
   return own.length > 0 ? own : messages.filter(({ id, createdAt }) => OLDER_REPLY.test(id) && createdAt >= since);
+}
+
+/**
+ * The end of a turn here whose reply was written on another machine, as it is now. `goesOn`: the agent goes on with it in
+ * another turn, as after a pause.
+ */
+export function endOfTurn(turnId: string, { id, sessionId, content, deliveryState, error = '' }: MessageRecord, goesOn: boolean): SessionEvent {
+  const turn = { sessionId, turnId, assistantMessageId: id };
+  if (deliveryState === 'failed') return { type: 'turn.failed', ...turn, error };
+  if (deliveryState === 'cancelled') return { type: 'turn.cancelled', ...turn, partialContent: content, ...(goesOn ? { isPaused: true } : {}) };
+  return { type: 'turn.completed', ...turn, content };
 }
 
 /** The parts of a reply that is being written. Those of one that has ended can hold their own text, and what is written next would not show. */

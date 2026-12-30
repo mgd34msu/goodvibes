@@ -1,6 +1,6 @@
 /** A chat, and beside it the pages that its agent has open in the browser. */
 import { Suspense, useEffect, useMemo, useState, type ComponentProps } from 'react';
-import { askedInBrowser, browsersOf, haveBrowser, isAskedInBrowser, type ChatsBrowser } from '@goodvibes/client-runtime/browsed-chats';
+import { askedInBrowser, askedWithoutBrowser, browsersOf, haveBrowser, isAskedInBrowser, type ChatsBrowser } from '@goodvibes/client-runtime/browsed-chats';
 import { usesBrowser, type BrowsedChat } from '@goodvibes/contracts/browser-view';
 import { useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { lazy } from '../lib/lazy-part.ts';
@@ -80,6 +80,7 @@ export function ChatWithBrowser(props: ChatProps) {
   const isOff = readings['chats']?.isOff === true || !seesPages;
   useEffect(() => { if (isOff) setChats(NOBODY); }, [isOff]);
   const browsers = useClientStore(clientStore, ({ sessions }) => browsersOf(chats, sessions, id), isSameList);
+  const askedWithout = useClientStore(clientStore, ({ rights, messagesBySession }) => askedWithoutBrowser(rights, id === undefined ? undefined : messagesBySession[id]));
 
   const shown = useShownBrowsers();
   const own = browsers.find(({ sessionId }) => sessionId === id);
@@ -106,6 +107,7 @@ export function ChatWithBrowser(props: ChatProps) {
     <BrowserHere.Provider value={atStep}>
       <div className="gv-chat-browser" data-open={isOpen || undefined}>
         <div className="gv-chat-side">
+          {askedWithout !== undefined && <div className="gv-browser-lines"><div role="status">{askedWithout}</div></div>}
           {others.length > 0 && <BrowserLines browsers={others} client={client} onNotify={onNotify} />}
           <ChatView {...props} />
         </div>

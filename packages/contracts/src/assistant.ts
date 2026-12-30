@@ -129,6 +129,7 @@ export type AssistantState = z.infer<typeof AssistantStateSchema>;
 export const StartAssistantSchema = AssistantSettingsSchema.partial();
 export type StartAssistant = z.infer<typeof StartAssistantSchema>;
 
+/** What `assistant.saveItem` takes. With an `id` it changes that one, as the user has left it: what is missing, such as its day, it has no longer. */
 export const SaveItemSchema = AssistantItemSchema
   .pick({ title: true, note: true, due: true, lookAt: true, project: true })
   .extend({ id: z.string().min(1).optional() });

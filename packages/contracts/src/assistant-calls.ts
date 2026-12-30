@@ -13,6 +13,10 @@ export const BRIEFING_TIME = '08:00';
 /** Those that aren't over. */
 export const isOpenItem = ({ state }: { readonly state: AssistantItemState }): boolean => state !== 'done' && state !== 'dropped';
 
+/** Where a notice about a message of the assistant leads: into its chat, to that message. For the `route` of a push. */
+export const assistantRoute = (sessionId: string, messageId: string): string =>
+  `#/session/${encodeURIComponent(sessionId)}?message=${encodeURIComponent(messageId)}`;
+
 /** The calls. Those that change something answer what it is afterwards. */
 export const ASSISTANT_CALLS = {
   /** `{}` → AssistantState */

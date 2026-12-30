@@ -207,6 +207,18 @@ export function startingCalls(message: {
   return calls;
 }
 
+/** How a reply that has no real end came to it, in the word beside it. The one that was stopped for an instruction has that below it. */
+export function endWord(reply: Pick<MessageRecord, 'deliveryState' | 'isSteered' | 'isCutOff'>): 'failed' | 'cancelled' | 'cut off' | undefined {
+  const { deliveryState, isSteered, isCutOff } = reply;
+  if (deliveryState === 'failed') return 'failed';
+  if (deliveryState !== 'cancelled' || isSteered) return undefined;
+  return isCutOff ? 'cut off' : 'cancelled';
+}
+
+/** The state of a call in the word beside it. Nobody has cancelled what was cut off with its reply. */
+export const callWord = <S extends ToolActivitySummary['status']>(status: S, isCutOff: boolean | undefined): S | 'cut off' => (
+  status === 'cancelled' && isCutOff ? 'cut off' : status);
+
 /** Up to 4.5.0 a look at an agent that was not done yet was kept as a failure, with this as its reason. */
 const NOT_DONE_YET = 'The agent still works.';
 

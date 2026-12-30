@@ -54,6 +54,7 @@ export interface RawMessageRowWithTree {
   readonly model?: string | null;
   readonly error?: string | null;
   readonly is_steered?: number | null;
+  readonly is_cut_off?: number | null;
   readonly own_turn_json?: string | null;
   readonly is_summary?: number | null;
   readonly is_from_elsewhere?: number | null;
@@ -112,6 +113,7 @@ export function rowToMessageWithTree(r: RawMessageRowWithTree): MessageRecord {
     ...(r.usage_json ? { usage: JSON.parse(r.usage_json) as TurnUsage } : {}),
     ...(r.model ? { model: r.model } : {}),
     ...(r.is_steered ? { isSteered: true } : {}),
+    ...(r.is_cut_off ? { isCutOff: true } : {}),
     ...(r.own_turn_json ? { ownTurn: JSON.parse(r.own_turn_json) as MessageRecord['ownTurn'] } : {}),
     ...(r.is_summary ? { isSummary: true } : {}),
     ...(r.is_from_elsewhere ? { isFromElsewhere: true } : {}),

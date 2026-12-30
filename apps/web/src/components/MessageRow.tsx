@@ -17,7 +17,7 @@ import { agentAtWork, formatElapsed, progressText, type GoodVibesClient } from '
 import { openStep, PROGRAM_NAMES, type AttachmentRecord, type FileInMessage, type MessageRecord, type OutputInMessage, type SessionNote, type SessionRecord, type ToolActivitySummary } from '@goodvibes/contracts';
 import { usesBrowser } from '@goodvibes/contracts/browser-view';
 import { sentParts } from '@goodvibes/contracts/message-files';
-import { agentNameIn, callIn, isWaitForAgent } from '@goodvibes/contracts/message-parts';
+import { agentNameIn, callIn, callWord, endWord, isWaitForAgent } from '@goodvibes/contracts/message-parts';
 import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { safeCopyText } from '../lib/copy-text.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-kind.ts';
@@ -79,6 +79,8 @@ function RunningTime({ since }: { readonly since: number }) {
 
 export interface ToolCallCardProps {
   readonly tool: ToolActivitySummary;
+  /** So was the reply it belongs to. */
+  readonly isCutOff?: boolean | undefined;
   readonly expanded: boolean;
   readonly onToggle: (callId: string) => void;
   readonly client?: GoodVibesClient | null | undefined;
@@ -141,7 +143,7 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
         <span className="gv-tool-right">
           {durationMs !== null && <span>{formatElapsed(durationMs)}</span>}
           {status === 'running' && <RunningTime since={agent?.createdAt ?? tool.startedAt} />}
-          <span className="gv-pill">{agent ? (agent.status === 'running' ? 'working' : 'waiting for you') : openEnd ?? tool.status}</span>
+          <span className="gv-pill">{agent ? (agent.status === 'running' ? 'working' : 'waiting for you') : openEnd ?? callWord(tool.status, props.isCutOff)}</span>
         </span>
       </button>
       {tool.status === 'running' && tool.progress && <div className="gv-tool-progress">{progressText(tool)}</div>}
@@ -323,6 +325,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
   const fileNames = useMemo(() => new Set(namedFiles.map(({ name }) => name)), [namedFiles]);
   const store = useActiveClientStore();
   const isStreaming = m.deliveryState === 'streaming';
+  const pill = isStreaming ? 'running' : endWord(m);
   /** The outside program that wrote it. */
   const program = !m.driverId || m.driverId === 'native' ? undefined : m.driverId === 'acp' ? 'ACP agent' : PROGRAM_NAMES[m.driverId];
   const items = useMemo(() => (
@@ -482,7 +485,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
       {items.map((item) => {
         if (item.kind === 'call') {
           const card = {
-            tool: item.tool, expanded: Boolean(expandedTools[item.key]), onToggle: onToggleTool, client, sessionId: m.sessionId, turnId: m.turnId, onNotify,
+            tool: item.tool, isCutOff: m.isCutOff, expanded: Boolean(expandedTools[item.key]), onToggle: onToggleTool, client, sessionId: m.sessionId, turnId: m.turnId, onNotify,
           };
           return (
             <Fragment key={item.key}>
@@ -573,7 +576,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
               {!isGoingOn && <div className="gv-message-meta">
                 <span className="gv-row-wrap">
                   {program}
-                  {m.deliveryState !== 'sent' && <span className="gv-pill">{isStreaming ? 'running' : m.deliveryState}</span>}
+                  {pill && <span className="gv-pill">{pill}</span>}
                 </span>
                 {actionButtons}
               </div>}

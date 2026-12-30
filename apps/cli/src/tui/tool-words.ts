@@ -220,12 +220,12 @@ const COUNTED = /(?<![\d.,:/-])\d{4,}(?=(?: of \d+)? (?:bytes|chars|characters|c
 export function describeResult(
   toolName: string,
   arg: string,
-  status: 'done' | 'error' | 'cancelled',
+  status: 'done' | 'error' | 'cancelled' | 'cut off',
   detail: string,
   error: string,
   output?: ToolOutputInfo,
 ): readonly ResultPart[] {
-  if (status === 'cancelled') return [{ text: 'cancelled', tone: 'plain' }];
+  if (status === 'cancelled' || status === 'cut off') return [{ text: status, tone: 'plain' }];
   // How an agent did is on its own row.
   if (status === 'done' && toolKey(toolName) === 'delegatewait') return [];
   // The id of a background command that was stopped says nothing.

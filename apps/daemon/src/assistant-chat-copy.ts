@@ -47,12 +47,15 @@ const isSame = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.s
 
 const isOwnPart = ({ kind }: MessagePart): boolean => kind === 'agent' || kind === 'workflow';
 
-function endOf({ id, turnId, sessionId, content, deliveryState, error, isSteered }: MessageRecord, isCutOff: boolean): SessionEvent | undefined {
+/** `isCutOff`: its machine or GoodVibes there went off. One that is cut off without that was paused. */
+function endOf({ id, turnId, sessionId, content, deliveryState, error, isSteered, isCutOff: isInTwo }: MessageRecord, isCutOff: boolean): SessionEvent | undefined {
   if (turnId === undefined) return undefined;
   const turn = { sessionId, turnId, assistantMessageId: id };
   switch (deliveryState) {
     case 'sent': return { type: 'turn.completed', ...turn, content };
-    case 'cancelled': return { type: 'turn.cancelled', ...turn, partialContent: content, ...(isSteered ? { isSteered } : {}), ...(isCutOff ? { isCutOff } : {}) };
+    case 'cancelled': return {
+      type: 'turn.cancelled', ...turn, partialContent: content, ...(isSteered ? { isSteered } : {}), ...(isCutOff ? { isCutOff } : isInTwo ? { isPaused: true } : {}),
+    };
     case 'failed': return { type: 'turn.failed', ...turn, error: error ?? content };
     default: return undefined;
   }

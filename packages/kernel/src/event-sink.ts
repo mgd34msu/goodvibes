@@ -1685,8 +1685,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         this.transcript.restarted(m.id);
         this.chatChanges.makeWayFor(m.id);
         this.db.query(`
-          INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, parts_json, usage_json, model, error, is_steered, own_turn_json, is_summary, is_from_elsewhere, happened_json, unasked_json, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, parts_json, usage_json, model, error, is_steered, is_cut_off, own_turn_json, is_summary, is_from_elsewhere, happened_json, unasked_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             own_turn_json = COALESCE(excluded.own_turn_json, messages.own_turn_json),
             happened_json = COALESCE(excluded.happened_json, messages.happened_json),
@@ -1707,7 +1707,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           m.id, m.sessionId, m.turnId ?? null, m.parentId ?? null, m.branchId ?? null, m.role, m.content,
           m.thinking ?? null, m.driverId ?? null, m.deliveryState, m.tools ? JSON.stringify(m.tools) : null,
           m.attachments ? JSON.stringify(m.attachments) : null, m.parts ? JSON.stringify(m.parts) : null,
-          m.usage ? JSON.stringify(m.usage) : null, m.model ?? null, m.error ?? null, m.isSteered ? 1 : null,
+          m.usage ? JSON.stringify(m.usage) : null, m.model ?? null, m.error ?? null, m.isSteered ? 1 : null, m.isCutOff ? 1 : null,
           m.ownTurn ? JSON.stringify(m.ownTurn) : null, m.isSummary ? 1 : null, m.isFromElsewhere ? 1 : null,
           m.happened ? JSON.stringify(m.happened) : null, m.unasked ? JSON.stringify(m.unasked) : null, m.createdAt, m.updatedAt,
         );
@@ -1766,7 +1766,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, driver_id, delivery_state, tools_json, parts_json, model, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, 'assistant', '', ?, 'streaming', '[]', '[]', (SELECT model FROM sessions WHERE id = ?), ?, ?)
           ON CONFLICT(id) DO UPDATE SET
-            parts_json = excluded.parts_json, model = excluded.model, usage_json = NULL, error = NULL, is_steered = NULL, attachments_json = NULL,
+            parts_json = excluded.parts_json, model = excluded.model, usage_json = NULL, error = NULL, is_steered = NULL, is_cut_off = NULL, attachments_json = NULL,
             session_id = excluded.session_id, turn_id = excluded.turn_id,
             parent_id = COALESCE(messages.parent_id, excluded.parent_id), branch_id = COALESCE(excluded.branch_id, messages.branch_id),
             role = excluded.role, content = excluded.content, driver_id = excluded.driver_id,
@@ -1853,8 +1853,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         break;
       case 'turn.cancelled':
         this.endOpenCalls(event, now);
-        this.db.query('UPDATE messages SET parts_json = COALESCE(?, parts_json), content = ?, delivery_state = \'cancelled\', is_steered = ?, updated_at = ? WHERE id = ?')
-          .run(this.settledParts(event, event.partialContent, now), event.partialContent, event.isSteered ? 1 : null, now, event.assistantMessageId);
+        this.db.query('UPDATE messages SET parts_json = COALESCE(?, parts_json), content = ?, delivery_state = \'cancelled\', is_steered = ?, is_cut_off = ?, updated_at = ? WHERE id = ?')
+          .run(
+            this.settledParts(event, event.partialContent, now), event.partialContent, event.isSteered ? 1 : null, event.isCutOff || event.isPaused ? 1 : null,
+            now, event.assistantMessageId,
+          );
         this.db.query("UPDATE sessions SET status = CASE WHEN status IN ('closed', 'suspended') THEN status ELSE 'idle' END, active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?")
           .run(now, event.sessionId, event.turnId);
         break;

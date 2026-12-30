@@ -3,8 +3,10 @@ import {
   addCosts,
   agentOfCall,
   callIn,
+  callWord,
   describeToolOutput,
   diffOutput,
+  endWord,
   filesOfCall,
   fileSizeText,
   holdsOnlyStarted,
@@ -146,6 +148,8 @@ export function toolBead(
   tool: ToolActivitySummary,
   lane: string,
   from?: { readonly sessionId: string; readonly turnId: string },
+  /** So was the reply it belongs to. */
+  isCutOff?: boolean,
 ): Bead {
   const detail = replaceInlineDataImages(tool.detail ?? '', tool.label);
   const error = replaceInlineDataImages(tool.error ?? '', tool.label);
@@ -172,7 +176,7 @@ export function toolBead(
   const said = tool.status === 'running' ? (tool.progress ? [{ text: progressText(tool), tone: 'live' } as const] : undefined)
     : openEnd ? [{ text: openEnd, tone: 'plain' } as const]
       : tool.status === 'done' && changed.length > 0 ? changed
-        : describeResult(tool.toolName, words.arg, tool.status, detail, error, tool.output);
+        : describeResult(tool.toolName, words.arg, callWord(tool.status, isCutOff), detail, error, tool.output);
   const result = tool.page && ended
     ? [...said ?? [], { text: `${said?.length ? ' · ' : ''}has a page in the web app`, tone: 'plain' } as const]
     : said;
@@ -276,6 +280,8 @@ const RUN_RESULT: Readonly<Record<RunStatus, readonly ResultPart[]>> = {
   failed: [{ text: '✕ failed', tone: 'error' }],
   cancelled: [{ text: 'cancelled', tone: 'plain' }],
 };
+
+const CUT_OFF: readonly ResultPart[] = [{ text: 'cut off', tone: 'plain' }];
 
 const statusOf = ({ message, run }: AgentWork): RunStatus =>
   (message ? RUN_STATUS[message.deliveryState] ?? 'running' : run?.status ?? 'running');
@@ -415,7 +421,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
           out.push(cache.bead(tool, `${lane}:${JSON.stringify(known)}`, () => serverBead(tool, server, lane, known)));
           return;
         }
-        const bead = cache.bead(tool, `${lane}:${isOver}`, () => toolBead(callIn(message, tool), lane, from));
+        const bead = cache.bead(tool, `${lane}:${isOver}:${message.isCutOff}`, () => toolBead(callIn(message, tool), lane, from, message.isCutOff));
         out.push(bead);
         writeFiles(filesOfCall(tool.callId));
         if (tool.status !== 'done') return;
@@ -507,7 +513,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
   /** How an agent is getting on. */
   const agentStands = (work: AgentWork, status: RunStatus): RowFacts => (status === 'running' && work.holds
     ? { result: [{ text: work.holds, tone: 'live' }] }
-    : { ...timesOf(work.startedAt, endOf(work, status)), result: RUN_RESULT[status] });
+    : { ...timesOf(work.startedAt, endOf(work, status)), result: work.message?.isCutOff ? CUT_OFF : RUN_RESULT[status] });
 
   /** The row of an agent in a reply that did not start it. */
   const agentRow = (sessionId: string, id: string, lane: string): Bead | undefined => {
@@ -711,8 +717,8 @@ function headResult(reply: MessageRecord, sum: Sum): readonly ResultPart[] {
     if (parts.length > 0) parts.push({ text: ' · ', tone: 'plain' });
     parts.push({ text, tone });
   };
-  if (reply.deliveryState === 'failed') say('failed', 'error');
-  if (reply.deliveryState === 'cancelled') say('cancelled');
+  const end = endWord(reply);
+  if (end) say(end, end === 'failed' ? 'error' : 'plain');
   if (sum.agents + sum.workflows > 0) {
     // The number of tools has a column of its own.
     if (sum.failedWorkflows > 0) say(`${countOf(sum.failedWorkflows, 'workflow')} failed`, 'error');

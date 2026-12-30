@@ -1583,7 +1583,7 @@ export function applySessionEvent(
             ev.sessionId,
             withoutOpenCallsOf(prev, ev.turnId, effectiveTs).map((m) =>
               m.id === ev.assistantMessageId
-                ? { ...withParts(m, (parts) => settleParts(parts, m.content, ev.partialContent, effectiveTs)), content: ev.partialContent, deliveryState: 'cancelled' as const, ...(ev.isSteered ? { isSteered: true } : {}), updatedAt: Math.max(m.updatedAt, effectiveTs) }
+                ? { ...withParts(m, (parts) => settleParts(parts, m.content, ev.partialContent, effectiveTs)), content: ev.partialContent, deliveryState: 'cancelled' as const, ...(ev.isSteered ? { isSteered: true } : {}), ...(ev.isCutOff || ev.isPaused || m.isCutOff ? { isCutOff: ev.isCutOff === true || ev.isPaused === true } : {}), updatedAt: Math.max(m.updatedAt, effectiveTs) }
                 : m,
             ),
           )

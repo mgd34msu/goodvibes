@@ -312,6 +312,8 @@ export const MessageRecordSchema = z.object({
   ownTurn: OwnTurnReasonSchema.optional(),
   /** The reply was stopped for the instruction that follows it. */
   isSteered: z.boolean().optional(),
+  /** Nobody cancelled it: GoodVibes or the computer it was written on went off, or the chat was paused. */
+  isCutOff: z.boolean().optional(),
   /** The chat was shortened for the model: this is what it reads instead of the messages from before. */
   isSummary: z.boolean().optional(),
   /** Written in the program's own app, or in the same chat on another computer, and put here later. It is no new reply. */

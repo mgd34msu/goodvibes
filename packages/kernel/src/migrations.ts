@@ -1261,6 +1261,14 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       ensureColumn(db, 'queued_messages', 'begins_branch_json', 'TEXT');
     },
   },
+  {
+    version: 36,
+    name: 'core_v4_replies_cut_off',
+    checksumSource: '-- additive:messages(is_cut_off)',
+    up(db) {
+      ensureColumn(db, 'messages', 'is_cut_off', 'INTEGER');
+    },
+  },
 ];
 
 /**

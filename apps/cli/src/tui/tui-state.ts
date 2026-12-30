@@ -34,6 +34,7 @@ import {
   autonomyLevelToPermissionMode,
   codeBlocks,
   costText,
+  endWord,
   MAX_SESSION_NOTE_CHARS,
   firstChars,
   isAskedFor,
@@ -515,7 +516,7 @@ export function isSessionScopedWorkspaceModal(wm: ActiveWorkspaceModal | null): 
 /** What stands under a reply that has ended. */
 interface ReplyEnd {
   readonly usage?: MessageRecord['usage'];
-  readonly state: MessageRecord['deliveryState'];
+  readonly word: ReturnType<typeof endWord>;
   readonly error?: string | undefined;
 }
 
@@ -1928,10 +1929,10 @@ function showReply(s: TuiSessionState, m: MessageRecord, isOver: boolean, tree =
   }
   const end: ReplyEnd = {
     ...(m.usage ? { usage: m.usage } : {}),
-    state: m.deliveryState,
+    word: endWord(m),
     ...(m.error ? { error: m.error } : {}),
   };
-  if (known?.kind !== 'end' || known.end.usage !== end.usage || known.end.state !== end.state || known.end.error !== end.error) {
+  if (known?.kind !== 'end' || known.end.usage !== end.usage || known.end.word !== end.word || known.end.error !== end.error) {
     putBlock(s, { kind: 'end', endOf: m.id, end, renderedCount: 0 }, known && isEnd, s.transcriptBlocks.findLastIndex(isIts));
   }
   if (s.replyId === m.id) s.replyId = null;
@@ -2520,7 +2521,7 @@ function drawBlock(s: TuiSessionState, block: TranscriptBlock): readonly Transcr
   return rows;
 }
 
-function drawReplyEnd(s: TuiSessionState, { endOf, end: { usage, state, error } }: Extract<TranscriptBlock, { kind: 'end' }>): readonly TranscriptRow[] {
+function drawReplyEnd(s: TuiSessionState, { endOf, end: { usage, word, error } }: Extract<TranscriptBlock, { kind: 'end' }>): readonly TranscriptRow[] {
   const theme = getTuiTheme(s);
   const failedRows = (reason: string): readonly TranscriptRow[] => {
     const asked = activeMessages(s).findLast((m) => m.role === 'user');
@@ -2536,8 +2537,8 @@ function drawReplyEnd(s: TuiSessionState, { endOf, end: { usage, state, error } 
   const cost = usage && costText(usage);
   return [
     ...(usage && s.showUsage ? [ansiWrap(theme.muted, `[usage: ${usage.inputTokens} in / ${usage.outputTokens} out${cost ? ` · ${cost}` : ''}]`)] : []),
-    ...(state === 'cancelled' ? [ansiWrap(theme.warning, '[Stopped]')] : []),
-    ...(state === 'failed' && error ? failedRows(error) : ['']),
+    ...(word === 'cancelled' || word === 'cut off' ? [ansiWrap(theme.warning, word === 'cancelled' ? '[Stopped]' : '[Cut off]')] : []),
+    ...(word === 'failed' && error ? failedRows(error) : ['']),
   ];
 }
 

@@ -27,7 +27,7 @@ function endOf(message: MessageHere): string {
     const { title, guidance } = classifyTurnFailure(failed.extractedError ?? '');
     how = `${title}. ${guidance}`;
   } else if (deliveryState === 'cancelled' && !isSteered) {
-    how = 'Reply stopped';
+    how = message.isCutOff ? 'Reply cut off' : 'Reply stopped';
   }
   return [how, words].filter(Boolean).join('\n');
 }

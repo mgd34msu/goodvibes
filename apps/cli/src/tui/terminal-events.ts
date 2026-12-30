@@ -278,7 +278,8 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
   } else if (action.openFile) {
     openMessageFile(tui, actions, action.openFile);
   } else if (action.openAbout) {
-    openAbout(tui, actions, action.openAbout);
+    const problem = openAbout(tui, actions, action.openAbout);
+    if (problem !== undefined) actions.setTransientStatus(problem);
   } else {
     if (action.scrollToRow !== undefined) scrollToTreeRow(tui, action.scrollToRow);
     if (!action.handled) return false;

@@ -110,7 +110,7 @@ export function WorkView(props: {
   const selectChat = useCallback((id: string) => onSelect.current(id), []);
   const { tab: requestedTab, seq: requestedSeq } = resolveTabDeepLink(initialTab);
   const [wantedSubTab, setSubTab] = usePlaceState<WorkSubTab>('work', () => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
-  const { pageRef, wanted } = useAskedTab('work', (asked) => setSubTab(asked === 'fleet' ? asked : 'automation'));
+  const { pageRef, wanted } = useAskedTab('work', () => setSubTab('automation'));
   const isEverythingHere = mayDoEverything(state.rights);
   const subTabs = SUB_TABS.filter(pagesFor(state.rights, SUB_TAB_CALLS));
   const subTab = pageFor(state.rights, SUB_TAB_CALLS, wantedSubTab);

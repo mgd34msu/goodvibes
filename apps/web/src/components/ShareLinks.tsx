@@ -149,7 +149,20 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
       {madeUrl !== undefined && (
         <>
           <div className="gv-row-wrap" data-testid="share-link-url-row">
-            <input className="gv-input gv-mono" style={{ flex: '1 1 180px', minWidth: 0 }} readOnly aria-label="The new link" value={madeUrl} onFocus={(event) => event.target.select()} />
+            <input
+              className="gv-input gv-mono"
+              style={{ flex: '1 1 180px', minWidth: 0 }}
+              readOnly
+              aria-label="The new link"
+              value={madeUrl}
+              // In Safari and the desktop app the click would put the cursor where it was pressed, and the link would not stay marked.
+              onMouseDown={(event) => {
+                if (document.activeElement === event.currentTarget) return;
+                event.preventDefault();
+                event.currentTarget.focus();
+              }}
+              onFocus={(event) => event.target.select()}
+            />
             <button type="button" className="gv-btn" onClick={() => void copy(madeUrl)}>Copy it</button>
             <WebLink className="gv-btn" href={madeUrl}>Open it</WebLink>
           </div>

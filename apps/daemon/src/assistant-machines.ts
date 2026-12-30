@@ -1188,8 +1188,11 @@ export class GroupAssistant implements AssistantMachines {
    */
   private lossOf(svc: ClusterService, nodeId: string, withinMs = 0): { readonly signal: AbortSignal; stop(): void } {
     const loss = new AbortController();
-    let mayBeSilent = withinMs > 0;
-    const check = (): void => { if (!mayBeSilent && !svc.known.isAnswering(nodeId)) loss.abort(); };
+    const isTried = withinMs > 0;
+    let mayBeSilent = isTried;
+    const check = (): void => {
+      if (!mayBeSilent && (!svc.known.isAnswering(nodeId) || (isTried && svc.isUnheard(nodeId)))) loss.abort();
+    };
     const timer = mayBeSilent ? setTimeout(() => {
       mayBeSilent = false;
       check();

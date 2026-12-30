@@ -1,6 +1,7 @@
 /** Has a linked machine of the group do something, and gives what came of it. What is asked and what is answered may have any length. */
 import { randomUUID } from 'node:crypto';
 import { RefusedError, type RefusalCode } from '@goodvibes/contracts';
+import { elapsedMs } from '@goodvibes/kernel';
 import { z } from 'zod';
 
 const CallFrameSchema = z.discriminatedUnion('what', [
@@ -29,6 +30,7 @@ type Send = (frame: GroupCallFrame, nodeId: string, lane: string) => void;
 
 interface Asked {
   readonly nodeId: string;
+  readonly at: number;
   readonly settle: (answer: { readonly result?: unknown; readonly error?: Error }) => void;
 }
 
@@ -40,6 +42,9 @@ export class GroupCalls {
   /** What is being done here for other machines, by machine and call. */
   private readonly running = new Map<string, AbortController>();
   private send: Send | undefined;
+
+  /** `onAnswer` hears of every answer before it is given, and when that was asked, by `elapsedMs`. */
+  constructor(private readonly onAnswer?: (nodeId: string, askedAt: number) => void) {}
 
   connect(send: Send): void {
     this.send = send;
@@ -75,6 +80,7 @@ export class GroupCalls {
       };
       const asked: Asked = {
         nodeId,
+        at: elapsedMs(),
         settle: ({ result, error }) => {
           this.asked.delete(id);
           signal?.removeEventListener('abort', stop);
@@ -110,6 +116,7 @@ export class GroupCalls {
     }
     const asked = this.asked.get(frame.id);
     if (asked?.nodeId !== senderId) return;
+    this.onAnswer?.(senderId, asked.at);
     const { error, result } = frame;
     if (!error) asked.settle({ result });
     // The codes are the same on every machine; what an app doesn't know it only shows.

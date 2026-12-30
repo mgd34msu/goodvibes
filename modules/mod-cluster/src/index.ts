@@ -421,7 +421,7 @@ export class ClusterService {
   readonly rows: GroupRows;
   readonly copies: GroupCopies;
   /** What the machines have each other do. */
-  readonly calls = new GroupCalls();
+  readonly calls = new GroupCalls((nodeId, askedAt) => this.links.hasAnswered(nodeId, askedAt));
   readonly known: KnownMachines;
   readonly clocks: MachineClocks;
   /** A machine that is there has said something by then when it is asked. */
@@ -519,6 +519,8 @@ export class ClusterService {
       connectedPeerIds: () => this.wsMesh?.connectedPeerIds() ?? [],
       connect: (peer, isAsked) => this.dialPeer(peer, isAsked),
       disconnect: (peerId) => this.wsMesh?.disconnectPeer(peerId),
+      ask: (peerId) => this.known.ask(peerId),
+      back: (peerId) => this.known.back(peerId),
       changed: () => this.tellChanged(),
       looked: () => { if (!this.disposed) this.known.noticeSilence(); },
     });
@@ -605,12 +607,12 @@ export class ClusterService {
     // Refresh worker node liveness whenever verified encrypted mesh traffic arrives from a peer.
     this.unsubEnvelopeLiveness = this.group.onEnvelope((env) => {
       if (this.disposed || !env.senderId) return;
-      const wasSilent = this.links.isSilent(env.senderId, DEFAULT_ELECTION_TIMING.peerTimeoutMs);
-      this.links.heard(env.senderId);
       // Before anything of what it has said is done.
-      if (wasSilent) this.known.back(env.senderId);
+      this.links.heard(env.senderId);
       this.earlier.receive(env);
       if (env.kind === ADDRESSES_KIND) this.cards.hear(env.payload);
+      // It may have said this before this machine slept, and be off since.
+      if (this.links.isUnheard(env.senderId)) return;
       try {
         if (env.kind === 'node.heartbeat' && env.payload && typeof env.payload === 'object' && !Array.isArray(env.payload)) {
           const rec = env.payload as Record<string, unknown>;
@@ -739,6 +741,11 @@ export class ClusterService {
   /** Whether a connection to that machine is open, also one over which nothing has come for a while. */
   hasLinkTo(peerId: string): boolean {
     return this.wsMesh?.connectedPeerIds().includes(peerId) === true;
+  }
+
+  /** Whether such a connection is there, and nothing has proved yet that it still holds since this machine was asleep. */
+  isUnheard(peerId: string): boolean {
+    return this.links.isUnheard(peerId);
   }
 
   /** The machines that are connected and have been heard of lately; one that is frozen keeps its connection open. */

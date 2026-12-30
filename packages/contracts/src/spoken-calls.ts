@@ -71,6 +71,8 @@ export interface CallWords {
   readonly utterance: number;
   readonly text: string;
   readonly isOverSpeech?: boolean | undefined;
+  /** So long ago the first word of it was said. */
+  readonly begunMsAgo?: number | undefined;
 }
 
 export interface CallNewsWanted {

@@ -25,9 +25,9 @@ export function chatsOfCalls(
   const ofCall = (sessionId: string, isAhead = false): object =>
     (isOnlyShown(daemon, sessionId) ? { inCall: { heard: live.voice?.calls.heardOf(sessionId, isAhead) } } : {});
   let isBegunElsewhere = false;
-  const send = async (sessionId: string, content: string): Promise<{ isTakenIn: boolean; messageId: string }> => {
-    const { messageId = '', steeredInPlace } = await call('turn.steer', { sessionId, content, messageId: answersInCalls.newMessage(), ...ofCall(sessionId) }) as Steered;
-    return { isTakenIn: steeredInPlace === true, messageId };
+  const send = async (sessionId: string, text: string): ReturnType<ChatsOfCalls['send']> => {
+    const { messageId = '', steeredInPlace } = await call('turn.steer', { sessionId, content: text, messageId: answersInCalls.newMessage(), ...ofCall(sessionId) }) as Steered;
+    return { isTakenIn: steeredInPlace === true, messageId, text };
   };
   const isIdle = (sessionId: string): boolean => {
     const session = sink.getSession(sessionId);
@@ -45,31 +45,46 @@ export function chatsOfCalls(
     look();
   });
 
-  const isNewest = (sessionId: string, messageId: string): boolean =>
-    (sink.listQueued(sessionId).at(-1)?.id ?? sink.lastMessage(sessionId, ({ role }) => role === 'user')?.id) === messageId;
+  const canGoOn = (sessionId: string, messageId: string): boolean => {
+    const waits = sink.listQueued(sessionId).at(-1);
+    if (waits) return waits.id === messageId;
+    const turnId = sink.getMessage(messageId)?.turnId;
+    // What the assistant has written by itself meanwhile is no part of the reply
+    const newest = sink.lastMessage(sessionId, (one) => one.role !== 'assistant' || turnId === undefined || one.turnId !== turnId);
+    if (newest?.id !== messageId) return false;
+    if (turnId === undefined || sink.getSession(sessionId)?.driverId !== 'native') return true;
+    // GoodVibes' own agent answers a thought anew with its second half. When the first went into a running reply, that would end its work
+    let isBefore = false;
+    const before = sink.lastMessage(sessionId, ({ id }) => {
+      const isIt = isBefore;
+      isBefore ||= id === messageId;
+      return isIt;
+    });
+    return before?.turnId !== turnId || sink.callsOfTurn(sessionId, turnId).length === 0;
+  };
 
   return {
-    isNewest,
+    canGoOn,
     send: async (sessionId, more, first) => {
       const whole = first && joinSpoken([first.text, more]);
-      if (!first || !whole || !isNewest(sessionId, first.messageId)) return send(sessionId, more);
+      if (!first || !whole || !canGoOn(sessionId, first.messageId)) return send(sessionId, more);
       const { messageId } = first;
       if (sink.listQueued(sessionId).some(({ id }) => id === messageId)) {
         // Unless its turn has just come
         const isEdited = await call('queue.edit', { sessionId, itemId: messageId, content: whole }).then(() => true, () => false);
-        if (isEdited) return { isTakenIn: false, messageId };
+        if (isEdited) return { isTakenIn: false, messageId, text: whole };
       }
       try {
         const { messageId: sent } = await call('turn.steer', { sessionId, content: more, goesOnWith: messageId, ...ofCall(sessionId, true) }) as Steered;
         if (sent) {
           ofCall(sessionId);
-          return { isTakenIn: true, messageId: sent };
+          return { isTakenIn: true, messageId: sent, text: whole };
         }
         const turnId = sink.getSession(sessionId)?.activeTurnId;
         if (turnId) await call('turn.cancel', { sessionId, turnId });
         await untilIdle(sessionId);
         const again = await call('turn.resend', { sessionId, messageId, content: whole, newMessageId: answersInCalls.newMessage(), ...ofCall(sessionId) }) as Steered;
-        return { isTakenIn: false, messageId: again.messageId ?? messageId };
+        return { isTakenIn: false, messageId: again.messageId ?? messageId, text: whole };
       } catch {
         // Something else has begun in the chat, or that message is gone: then it is one of its own
         return send(sessionId, more);

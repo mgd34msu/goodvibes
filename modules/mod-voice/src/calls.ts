@@ -38,8 +38,8 @@ const QUIET_AHEAD_MS = 128;
 /** Whoever goes on so soon after the thought was taken for over makes longer pauses than most. */
 const WENT_ON_WITHIN_MS = 1_500;
 const MOST_PATIENCE = 2;
-/** So much of an answer can be out before somebody who only paused hears that it has begun. */
-const HARDLY_HEARD_MS = 800;
+/** An answer can be there for so long before somebody who only paused hears or sees that it has begun. */
+const HARDLY_NOTICED_MS = 800;
 /** When the words of a reply stop for so long after a full stop, the sentence is spoken. The next words may be minutes away. */
 const SETTLED_AFTER_MS = 150;
 /** So long a question for news waits. The app asks again at once. */
@@ -78,12 +78,12 @@ export interface SentThought {
 /** The chats, as far as a call needs them. */
 export interface ChatsOfCalls {
   /**
-   * Sends what was said into the chat. With `goesOn` it is the second half of that message, and both become one. With
-   * `isTakenIn` the reply that is being written goes on with it, and isn't stopped for it.
+   * Sends what was said into the chat, and gives the message it stands in there. With `goesOn` it is the second half of that
+   * one, and both become one. With `isTakenIn` the reply that is being written goes on with it, and isn't stopped for it.
    */
-  readonly send: (sessionId: string, text: string, goesOn?: SentThought) => Promise<{ readonly isTakenIn: boolean; readonly messageId: string }>;
-  /** Whether nothing was written in the chat after this message. */
-  readonly isNewest: (sessionId: string, messageId: string) => boolean;
+  readonly send: (sessionId: string, text: string, goesOn?: SentThought) => Promise<SentThought & { readonly isTakenIn: boolean }>;
+  /** Whether a message can have a second half: only its own reply was written after it, and no other work ends with that. */
+  readonly canGoOn: (sessionId: string, messageId: string) => boolean;
   /**
    * Begins the answer to what was said, which is perhaps not over yet. Nothing of it is shown or done until that is sent,
    * and another text takes its place.
@@ -134,9 +134,15 @@ export interface CallServices {
 
 /** What was said last, as it went to the agent. */
 interface Thought {
-  readonly text: string;
+  text: string;
+  /** It goes on with this one. */
+  readonly first: Thought | undefined;
   /** Missing until the chat has it. */
   messageId?: string | undefined;
+  /** The first of an answer was there then, to be heard or to be read. */
+  answeredAt?: number | undefined;
+  /** The answer was whole then, or it was said that none comes. */
+  answeredInFullAt?: number | undefined;
   /** The agent has done something for it, which saying more can't take back. */
   isActedOn?: boolean;
 }
@@ -189,8 +195,6 @@ class SpokenCall {
   private goesOn: Thought | undefined;
   /** One thought goes into the chat after the other. */
   private sending: Promise<void> = Promise.resolve();
-  /** The first sound of the answer went to the app then. */
-  private answeredAt: number | undefined;
   /** What was said is with the agent, which has not begun to answer. */
   private isAwaited = false;
   private reply: FollowedReply | undefined;
@@ -257,7 +261,7 @@ class SpokenCall {
       make: (sentence) => services.readAloud({ ...sentence, voice: services.voiceOf(sessionId), language, without: this.without, onInstead }),
       tell: (item) => {
         if (item.type !== 'speech') return this.tell(item);
-        this.answeredAt ??= Date.now();
+        this.answerIsThere();
         const { speed } = services.voiceOf(sessionId);
         return this.tell({ ...item, ...(speed === undefined ? {} : { speed }) });
       },
@@ -327,9 +331,11 @@ class SpokenCall {
   }
 
   /** The browser has understood it itself. */
-  takeWords({ utterance, text, isOverSpeech }: CallWords): boolean {
+  takeWords({ utterance, text, isOverSpeech, begunMsAgo = 0 }: CallWords): boolean {
     const said = text.trim();
     if (!said) {
+      // Whoever wants to hear no more of the answer is done with it, and what they say next is something of its own
+      this.lastThought = undefined;
       this.hush();
       return true;
     }
@@ -338,18 +344,25 @@ class SpokenCall {
       return false;
     }
     if (!this.hearing.takeWords(utterance)) return true;
-    this.begins();
+    this.begins(Date.now() - begunMsAgo);
     this.send(utterance, said);
     return true;
   }
 
-  /** The person speaks. When that is before they have heard of an answer, the thought was not over. */
-  private begins(): void {
+  /** The person speaks. When that is before they can have noticed an answer, the thought was not over. */
+  private begins(at = Date.now()): void {
     this.endSilence();
-    const { lastThought, answeredAt } = this;
-    const now = Date.now();
-    this.goesOn = lastThought && now - (answeredAt ?? now) < HARDLY_HEARD_MS ? lastThought : undefined;
-    if (this.goesOn && now - this.sentAt < WENT_ON_WITHIN_MS) this.patience = Math.min(MOST_PATIENCE, this.patience * 1.25);
+    const { lastThought } = this;
+    const { answeredAt = at, answeredInFullAt = Infinity } = lastThought ?? {};
+    this.goesOn = at - answeredAt < HARDLY_NOTICED_MS && at < answeredInFullAt ? lastThought : undefined;
+    if (this.goesOn && at - this.sentAt < WENT_ON_WITHIN_MS) this.patience = Math.min(MOST_PATIENCE, this.patience * 1.25);
+  }
+
+  /** There is something of an answer to what was said last, or all of it. */
+  private answerIsThere(isInFull = false): void {
+    if (!this.lastThought) return;
+    this.lastThought.answeredAt ??= Date.now();
+    if (isInFull) this.lastThought.answeredInFullAt ??= Date.now();
   }
 
   /** What it goes on with. Nothing when the agent has done something for that meanwhile, or something else was written after it. */
@@ -357,7 +370,7 @@ class SpokenCall {
     const { goesOn } = this;
     if (!goesOn || goesOn !== this.lastThought || goesOn.isActedOn) return undefined;
     const { messageId } = goesOn;
-    return messageId === undefined || this.services.chats.isNewest(this.begun.sessionId, messageId) ? goesOn : undefined;
+    return messageId === undefined || this.services.chats.canGoOn(this.begun.sessionId, messageId) ? goesOn : undefined;
   }
 
   private wholeOf(text: string): string {
@@ -381,7 +394,7 @@ class SpokenCall {
   private send(utterance: number, said: string): void {
     const first = this.firstHalf();
     const { reply } = this;
-    const thought: Thought = { text: this.wholeOf(said) };
+    const thought: Thought = { text: this.wholeOf(said), first };
     this.lastThought = thought;
     this.goesOn = undefined;
     this.hush(first !== undefined);
@@ -393,19 +406,26 @@ class SpokenCall {
     this.tell({ type: 'heard', utterance, text: thought.text, isSent: true });
     this.watchSilence();
     this.sending = this.sending.then(async () => {
+      // Its first half may not have got there, and goes along then
+      const goesOn = first?.messageId === undefined ? undefined : { messageId: first.messageId, text: first.text };
+      const content = goesOn ? said : thought.text;
       try {
-        // Its first half may not have got there
-        const goesOn = first?.messageId === undefined ? undefined : { messageId: first.messageId, text: first.text };
-        const { isTakenIn, messageId } = await this.asCaller(() => this.services.chats.send(this.begun.sessionId, goesOn ? said : thought.text, goesOn));
+        const { isTakenIn, messageId, text } = await this.asCaller(() => this.services.chats.send(this.begun.sessionId, content, goesOn));
         thought.messageId = messageId;
+        thought.text = text;
         if (isTakenIn && reply && this.reply === reply) {
           this.isAwaited = false;
           this.reply = replyFrom(reply.turnId, reply.messageId, reply.end);
         }
       } catch (err) {
         this.services.chats.dropAhead(this.begun.sessionId);
-        if (this.lastThought === thought) this.isAwaited = false;
-        this.tell({ type: 'problem', of: 'sending', text: reasonOf(err), said });
+        if (this.lastThought?.first === thought) return;
+        if (this.lastThought === thought) {
+          this.isAwaited = false;
+          // The person sends it once more, or lets it go
+          this.lastThought = undefined;
+        }
+        this.tell({ type: 'problem', of: 'sending', text: reasonOf(err), said: content });
       }
       this.watchSilence();
     });
@@ -466,15 +486,18 @@ class SpokenCall {
         this.endReply(event.turnId, (reply) => {
           this.catchUp(reply, event.content);
           this.flush(reply);
+          if (!reply.isHushed) this.answerIsThere(true);
         });
         return;
       case 'turn.cancelled':
-        // Somebody has pressed Stop, or written something into it
+        // Somebody has pressed Stop, or written something into it. It ends as well for what is being said, before that has got there
+        if (this.reply?.isHushed !== true && this.lastThought?.messageId !== undefined) this.lastThought = undefined;
         this.endReply(event.turnId, (reply) => { if (!reply.isHushed) this.hush(true); });
         return;
       case 'turn.failed':
         this.endReply(event.turnId, (reply) => {
           this.flush(reply);
+          if (!reply.isHushed) this.answerIsThere(true);
           this.say('failed');
         });
         return;
@@ -559,6 +582,7 @@ class SpokenCall {
   private take(reply: FollowedReply, fresh: string): void {
     reply.end += fresh.length;
     if (fresh) reply.last = lastChars(fresh, LAST_CHARS);
+    if (!reply.isHushed && fresh.trim()) this.answerIsThere();
     this.write(reply, fresh);
   }
 
@@ -616,7 +640,6 @@ class SpokenCall {
       this.cutShort = heard.length > HEARD_CHARS ? `…${lastChars(heard, HEARD_CHARS).replace(/^\S*\s+/, '')}` : heard;
     }
     this.news = this.news.filter(({ type }) => type !== 'speech' && type !== 'more');
-    this.answeredAt = undefined;
     if (this.reply) this.reply.isHushed = true;
     this.endSilence();
   }

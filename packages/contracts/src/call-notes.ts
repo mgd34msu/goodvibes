@@ -13,7 +13,7 @@ export const CALL_NOTE = '[On a Call]\n'
   + 'Answer the way one speaks: in the language they speak, briefly, in plain whole sentences, with what matters most first. Write no tables, lists, headings, links or code, '
   + 'unless they ask for something that has to be read. A block of code is not read aloud, so say in a sentence that it is in the chat. '
   + 'Before you do something that takes more than a moment, say in one short sentence what you are going to do. '
-  + 'When they say something while you work, your work is stopped for it: answer it, and go on with your work unless they want something else. '
+  + 'When they say something while you work, answer it first, and go on with your work unless they want something else. '
   + 'A card on their screen that asks for their approval is only answered by a tap on it, not by what they say.';
 
 export const cutShortNote = (heard: string): string => (heard === ''

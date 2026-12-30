@@ -285,7 +285,7 @@ class MachineScreen extends PagesScreen<Page> {
           id: `machine:${machine.id}`,
           label: machine.name,
           detail: [
-            this.waking.has(machine.id) ? 'waking…' : machineLine(machines, machine),
+            this.waking.has(machine.id) ? 'waking…' : machineLine(machines, machine, this.client.serviceNow()),
             clockOffText(this.workerOf(machine) ?? {}),
             worksHereLine(machines, machine),
             this.workerOf(machine)?.draining ? 'takes no new work' : undefined,
@@ -449,7 +449,7 @@ class MachineScreen extends PagesScreen<Page> {
     return {
       title: name,
       lines: [
-        { text: `${machineLine(machines, machine)}${worker && (isThis || isConnected) ? `, ${Math.round(worker.loadScore)}% busy` : ''}` },
+        { text: `${machineLine(machines, machine, this.client.serviceNow())}${worker && (isThis || isConnected) ? `, ${Math.round(worker.loadScore)}% busy` : ''}` },
         ...(assistant ? [{ text: `${assistant}.` }] : []),
         ...(clock ? [{ text: clock }] : []),
         ...(waking?.whyNot ? [{ text: waking.whyNot }] : []),

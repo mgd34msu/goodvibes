@@ -199,6 +199,8 @@ export class GoodVibesClient {
   /** How often agents on other machines were asked for, and the newest question that has its answer. */
   private agentsAsked = 0;
   private agentsAnswered = 0;
+  /** By how much the clock here is ahead of the one on the computer of the service. */
+  private clockAhead = 0;
   private readonly transport: ClientTransportContext;
   private readonly options: ClientWireOptions;
 
@@ -275,6 +277,7 @@ export class GoodVibesClient {
       heartbeatTimer: null,
       relayCheckTimer: null,
       lastHeardAt: 0,
+      askedAt: 0,
       larger: null,
       snapshotResyncInFlight: false,
       openResolve: null,
@@ -305,6 +308,16 @@ export class GoodVibesClient {
 
   getState(): ClientRuntimeState {
     return this.transport.state;
+  }
+
+  /** The time on the computer of the service, by which all is dated that it tells. How long something has been going on is counted by it. */
+  serviceNow(): number {
+    return Date.now() - this.clockAhead;
+  }
+
+  /** The service has said what time it is, at some moment between the question and now. */
+  private noteServiceTime(askedAt: number, said: number | undefined): void {
+    if (said !== undefined) this.clockAhead = said < askedAt ? askedAt - said : Math.min(0, Date.now() - said);
   }
 
   get isClosed(): boolean {
@@ -640,6 +653,7 @@ export class GoodVibesClient {
     }
     if (t.ws && t.ws.readyState === WS_READY_STATE_OPEN) {
       t.snapshotResyncInFlight = true;
+      t.askedAt = Date.now();
       try {
         this.sendFrame({
           kind: 'subscribe',
@@ -707,6 +721,7 @@ export class GoodVibesClient {
         this.deliveredDeltaLen.clear();
         this.deliveredThinkingLen.clear();
         this.loadsAgain.clear();
+        this.noteServiceTime(t.askedAt, frame.snapshot.now);
         this.setState(applyShellSnapshot(t.state, frame.snapshot, isAfterGap));
         this.loadIfBehind();
         // A daemon that just started has not read the drivers' status yet.
@@ -817,6 +832,7 @@ export class GoodVibesClient {
         break;
       }
       case 'pong': {
+        this.noteServiceTime(frame.ts, frame.now);
         resolvePendingPongWaiters(t, true);
         break;
       }

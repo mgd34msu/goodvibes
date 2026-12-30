@@ -547,6 +547,7 @@ function takeMessages(ctx: ClientTransportContext, ws: WebSocket, onClosed: () =
 
 /** Asks for the events after the last one that is here. */
 export function subscribeFrame(ctx: ClientTransportContext): WsClientFrame {
+  ctx.askedAt = Date.now();
   return {
     kind: 'subscribe',
     ...(ctx.options.sessionId ? { sessionId: ctx.options.sessionId } : {}),

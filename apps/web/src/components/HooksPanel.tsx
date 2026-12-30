@@ -22,6 +22,7 @@ import {
 } from '@goodvibes/contracts/hook-runs';
 import { usePlaceState } from '../lib/page-place.ts';
 import { countOf, isUpToDate, useModuleOff, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { useServiceNow } from '../lib/service-now.ts';
 import { quietly } from '../lib/step-up-rpc.ts';
 import { useTypedPlace } from '../lib/typed-place.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
@@ -37,22 +38,17 @@ export function RunningHooks({ client, isConnected, onNotify }: {
 }) {
   const [hooks, setHooks] = useState<readonly RunningHook[]>([]);
   const [cannotRun, setCannotRun] = useState<readonly HooksThatCannotRun[]>([]);
-  const [now, setNow] = useState(Date.now);
   const { run } = useClientCalls(client, onNotify, () => {
     setHooks([]);
     setCannotRun([]);
   });
   const { readings, read, note } = useReadings(client);
-  const show = (next: readonly RunningHook[]): void => {
-    setNow(Date.now());
-    setHooks(next);
-  };
 
   useEffect(() => {
     if (!client || !isConnected) return;
     return followRunningHooks(client, quietly(client), {
       onHooks: (next) => {
-        show(next);
+        setHooks(next);
         note('running');
       },
       onCannotRun: setCannotRun,
@@ -60,11 +56,7 @@ export function RunningHooks({ client, isConnected, onNotify }: {
     });
   }, [client, isConnected]);
   const isAnyRunning = hooks.length > 0;
-  useEffect(() => {
-    if (!isAnyRunning) return;
-    const timer = setInterval(() => setNow(Date.now()), 1_000);
-    return () => clearInterval(timer);
-  }, [isAnyRunning]);
+  const now = useServiceNow(client, isAnyRunning);
 
   const reading = readings['running'];
   const line = reading && (
@@ -72,7 +64,7 @@ export function RunningHooks({ client, isConnected, onNotify }: {
       reading={reading}
       what="The hooks that run now"
       onLoad={() => void read<RunningHooksAnswer>('running', 'hooks.running', {}, (answer) => {
-        show(answer.hooks);
+        setHooks(answer.hooks);
         setCannotRun(answer.cannotRun ?? []);
       }, { isByPerson: true })}
     />

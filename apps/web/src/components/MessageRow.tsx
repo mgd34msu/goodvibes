@@ -1,4 +1,4 @@
-import { Fragment, Suspense, memo, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Fragment, Suspense, memo, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
 import {
   AppWindow,
   Brain,
@@ -27,6 +27,7 @@ import type { OwnTurnPlace } from '../lib/own-turns.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { inOrder, thinkingLine, withoutRepeats, wordsOf } from '../lib/reply-order.ts';
 import { WithFullRights } from '../lib/rights.ts';
+import { useServiceNow } from '../lib/service-now.ts';
 import { BrowserHere, showBrowser } from '../lib/shown-browsers.ts';
 import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
 import { AboutLine, ChatFace, DayLine } from './AssistantRows.tsx';
@@ -67,13 +68,8 @@ function resolveClientHttpBaseUrl(client: GoodVibesClient | null | undefined): s
 }
 
 /** How long a call has been running, by the second. */
-function RunningTime({ since }: { readonly since: number }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1_000);
-    return () => clearInterval(timer);
-  }, []);
-  const seconds = Math.floor((now - since) / 1_000);
+function RunningTime({ client, since }: { readonly client: GoodVibesClient | null | undefined; readonly since: number }) {
+  const seconds = Math.floor((useServiceNow(client) - since) / 1_000);
   return seconds < 1 ? null : <span>{seconds < 60 ? `${seconds}s` : formatElapsed(seconds * 1_000)}</span>;
 }
 
@@ -146,7 +142,7 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
         </span>
         <span className="gv-tool-right">
           {durationMs !== null && <span>{formatElapsed(durationMs)}</span>}
-          {status === 'running' && <RunningTime since={agent ? beganAt(agent) : tool.startedAt} />}
+          {status === 'running' && <RunningTime client={client} since={agent ? beganAt(agent) : tool.startedAt} />}
           <span className="gv-pill" title={awayOn && `It works on ${awayOn}, which can't be reached now`}>{work ?? openEnd ?? callWord(tool.status, tool.isCutOff ?? props.isCutOff)}</span>
         </span>
       </button>

@@ -1488,7 +1488,7 @@ export class KernelWsHub {
   ): Promise<void> {
     switch (frame.kind) {
       case 'ping':
-        this.sendFrame(client, { kind: 'pong', ts: frame.ts });
+        this.sendFrame(client, { kind: 'pong', ts: frame.ts, now: Date.now() });
         break;
       case 'subscribe': {
         const readDenied = client.adapter.authorize?.('shell.snapshot', 'read');

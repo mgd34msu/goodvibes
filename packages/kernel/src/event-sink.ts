@@ -3301,6 +3301,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const autonomyLevel = this.getAutonomyLevel();
     return {
       cursor: this.getCurrentSeq(),
+      now: Date.now(),
       serviceId: this.serviceId,
       computerName: this.computerName(),
       permissionMode,
@@ -3495,6 +3496,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       const data = await this.readWorker.getShellSnapshotData();
       return {
         ...data,
+        now: Date.now(),
         serviceId: this.serviceId,
         computerName: this.computerName(),
         drivers: this.driverStatuses,

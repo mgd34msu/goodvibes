@@ -1850,7 +1850,7 @@ export function handleDaemonEvent(
   } else if (env.event.type === 'queue.enqueued') {
     dropSentPrompt(tui, env.event.item.id);
   } else if (env.event.type === 'turn.started') {
-    tui.turnStartedAt = Date.now();
+    tui.turnStartedAt = tui.client.serviceNow();
   } else if (env.event.type === 'turn.completed' || env.event.type === 'turn.cancelled' || env.event.type === 'turn.failed') {
     tui.turnStartedAt = null;
     if (env.event.type === 'turn.completed') actions.refreshGitDirty();

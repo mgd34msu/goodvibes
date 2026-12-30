@@ -98,6 +98,7 @@ export async function dialSseRoute(
     headers['Last-Event-ID'] = String(ctx.state.cursor);
   }
   try {
+    ctx.askedAt = Date.now();
     const res = await fromService(streamFetch(ctx)(sseTargetUrl, {
       method: 'GET',
       headers,
@@ -179,6 +180,7 @@ export async function connectSse(
 
   let res: Response;
   try {
+    ctx.askedAt = Date.now();
     res = await fromService(fetchFn(sseTargetUrl, {
       method: 'GET',
       headers,

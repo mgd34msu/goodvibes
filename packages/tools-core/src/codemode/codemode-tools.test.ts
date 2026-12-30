@@ -42,7 +42,7 @@ describe('createCodemodeTools tool surface', () => {
 
     const withImages = createCodemodeTools({
       registry,
-      generateImages: async () => ({ images: [] }),
+      generateImages: async () => ({ model: 'openai/painter', files: [], without: [] }),
     });
     expect(withImages.map((t) => t.name)).toEqual(['codemode', 'codemode_classify', 'codemode_generate_images']);
   });

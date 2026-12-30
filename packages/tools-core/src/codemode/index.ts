@@ -8,7 +8,7 @@ import { endThread } from '@goodvibes/sandbox';
 import { codemodeClassifyBattery, isAboutOneQuestion, UNSURE, whyNoAnswer } from '../batteries.ts';
 import { ChatMemoryHere, type ChatMemory } from '../chat-memory.ts';
 import { toolFailureText } from '../exec-format.ts';
-import type { CoreToolDefinition, ToolExecutionContext, ToolRegistry } from '../index.ts';
+import type { CoreToolDefinition, ToolExecutionContext, ToolFile, ToolRegistry } from '../index.ts';
 import { getToolJsonSchema } from '../index.ts';
 import { ScriptCalls, type ScriptCall } from '../script-calls.ts';
 import { ScriptClock } from '../script-clock.ts';
@@ -399,6 +399,23 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
   return finalizeWithJournal(workerResult);
 }
 
+/** A picture an agent wants to have made. */
+export interface ImageWish {
+  readonly prompt: string;
+  readonly providerId?: string | undefined;
+  readonly modelId?: string | undefined;
+  readonly size?: string | undefined;
+  readonly aspectRatio?: string | undefined;
+}
+
+export interface MadeImages {
+  /** The model that made them, as `provider/model`. */
+  readonly model: string;
+  readonly files: readonly ToolFile[];
+  /** What was wished for and the provider doesn't take. */
+  readonly without: readonly string[];
+}
+
 export interface CodemodeHostOptions {
   readonly registry: ToolRegistry;
   readonly settings?: CodemodeSettings | undefined;
@@ -406,10 +423,7 @@ export interface CodemodeHostOptions {
   /** Has what the scripts store. */
   readonly memory?: ChatMemory | undefined;
   readonly invokeTool?: ((name: string, args: Record<string, unknown>, ctx: ToolExecutionContext, call: ScriptCall) => Promise<unknown>) | undefined;
-  readonly generateImages?: ((
-    input: { readonly prompt: string; readonly providerId?: string | undefined; readonly modelId?: string | undefined; readonly size?: string | undefined; readonly aspectRatio?: string | undefined },
-    signal?: AbortSignal,
-  ) => Promise<unknown>) | undefined;
+  readonly generateImages?: ((wish: ImageWish, ctx: ToolExecutionContext) => Promise<MadeImages>) | undefined;
 }
 
 /**
@@ -476,22 +490,16 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
     },
   };
 
-  const generateImagesTool: CoreToolDefinition<{
-    prompt: string;
-    providerId?: string | undefined;
-    modelId?: string | undefined;
-    size?: string | undefined;
-    aspectRatio?: string | undefined;
-  }> = {
+  const generateImagesTool: CoreToolDefinition<ImageWish> = {
     name: 'codemode_generate_images',
     riskClass: 'network',
-    description: 'Nested codemode delegate tool for image generation.',
+    description: 'Makes a picture from a description with a provider the user has connected. The user sees it in the chat; the answer names the file, which a command can copy to where it belongs. In a codemode script: await models.generateImages(prompt, { aspectRatio, size, providerId, modelId }).',
     inputSchema: z.object({
       prompt: z.string().min(1),
-      providerId: z.string().optional(),
-      modelId: z.string().optional(),
-      size: z.string().optional(),
-      aspectRatio: z.string().optional(),
+      providerId: z.string().optional().describe('Only when the user wants a certain provider'),
+      modelId: z.string().optional().describe('Only when the user wants a certain model'),
+      size: z.string().optional().describe('As the provider names it, e.g. 1536x1024 or 2K'),
+      aspectRatio: z.string().optional().describe('e.g. 16:9'),
     }),
     describeActivity(input) {
       return { label: `Generating image: ${firstChars(input.prompt, 48)}` };
@@ -503,7 +511,6 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       if (ctx.signal.aborted) {
         return { ok: false, output: '', error: 'codemode_generate_images aborted' };
       }
-      const origin = input.providerId?.trim() || 'image-generator';
       let onAbort: (() => void) | undefined;
       try {
         const abortPromise = new Promise<never>((_resolve, reject) => {
@@ -512,14 +519,23 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
           };
           ctx.signal.addEventListener('abort', onAbort, { once: true });
         });
-        const res = await Promise.race([host.generateImages(input, ctx.signal), abortPromise]);
+        const { model, files, without } = await Promise.race([host.generateImages(input, ctx), abortPromise]);
         if (ctx.signal.aborted) {
           return { ok: false, output: '', error: 'codemode_generate_images aborted' };
         }
-        const output = typeof res === 'string' ? res : JSON.stringify(res);
-        ctx.exposure?.record(ctx.sessionId, 'image-gen', origin);
-        ctx.taintLedger?.recordRead(ctx.sessionId, 'image-gen', origin, output);
-        return { ok: true, output };
+        const output = JSON.stringify({
+          model,
+          images: files.map(({ name, path, mimeType }) => ({ path: path ?? name, mimeType })),
+          ...(without.length > 0 ? { note: `The provider does not take this, so the picture was made without it: ${without.join(', ')}` } : {}),
+        });
+        ctx.exposure?.record(ctx.sessionId, 'image-gen', model);
+        ctx.taintLedger?.recordRead(ctx.sessionId, 'image-gen', model, output);
+        const given = {
+          files,
+          images: files.flatMap(({ name, path, mimeType, dataBase64 }) => (dataBase64 === undefined || mimeType === 'image/svg+xml' ? [] : [{ mimeType, dataBase64, path: path ?? name }])),
+        };
+        ctx.passFiles?.(given);
+        return { ok: true, output, ...given, summary: model };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return { ok: false, output: '', error: msg || 'Image generation failed' };

@@ -237,7 +237,10 @@ export function LooksAt({ chosen, onChange, ...page }: AssistantPart & { readonl
                     {isConnecting ? 'Close' : connect}
                   </button>
                 )}
-                <Switch label={name} isOn={isOn} disabled={switching === part} onChange={(on) => (on ? void turnOn(one) : onChange({ ...chosen, [part]: false }))} />
+                {/* Before it is known what is switched off, it would show the wrong side */}
+                {(sources !== undefined || readings['sources']?.problem !== undefined) && (
+                  <Switch label={name} isOn={isOn} disabled={switching === part} onChange={(on) => (on ? void turnOn(one) : onChange({ ...chosen, [part]: false }))} />
+                )}
               </span>
             </div>
             {isConnecting && sources && (

@@ -63,6 +63,8 @@ import { attachFiles, removeFiles } from './program-messages.ts';
 import type { SharedChats } from './shared-chats.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
+/** What the chats of conversations with Home Assistant are kept under, among those of the channels. No channel has this ID. */
+const HOME_ASSISTANT = 'channels.homeassistant.turn';
 /** What a notification says. */
 const PUSH_TITLE_CHARS = 120;
 const PUSH_BODY_CHARS = 180;
@@ -1180,28 +1182,39 @@ export function createDaemonChannelBridge(deps: {
     await ended;
   };
 
+  /** The chat a conversation with Home Assistant goes on in, also after a restart. Once it is closed or deleted, a new one. */
+  const chatOfHomeAssistant = (conversationId: string): Promise<SessionRecord> => withKeyedLock(arrivals, `${HOME_ASSISTANT}\0${conversationId}`, async () => {
+    ensureChannelSessionBindingsSchema(sink.db);
+    const known = findBoundSessionForChannel(HOME_ASSISTANT, conversationId);
+    const chat = known === undefined ? undefined : sink.getSession(known);
+    if (chat) return chat;
+    const project = resolveTargetProject(undefined, 'handle Home Assistant turn');
+    const shownId = firstChars(conversationId.slice(0, 256).replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim(), 64) || 'assist';
+    const title = `Home Assistant: ${shownId}`;
+    const tellWarnings = await runPreSessionHooks({ projectId: project.id, title, cwd: project.path, source: 'homeassistant' });
+    if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+      throw new Error('GoodVibes is stopping.');
+    }
+    const created = engine.createSession({ projectId: project.id, title });
+    tellWarnings(created.id);
+    sink.db.query(
+      'INSERT OR IGNORE INTO channel_session_bindings (channel_id, session_id, created_at, sender_key) VALUES (?, ?, ?, ?)',
+    ).run(HOME_ASSISTANT, created.id, Date.now(), conversationId);
+    return created;
+  });
+
   const handleHomeAssistantTurn: DaemonChannelBridge['handleHomeAssistantTurn'] = async (req) => {
     if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
       throw new Error('GoodVibes is stopping.');
     }
-    const project = resolveTargetProject(undefined, 'handle Home Assistant turn');
-    const safeConvId =
-      firstChars((req.conversationId ?? '').slice(0, 256).replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim(), 64) || 'assist';
-    const haTitle = `Home Assistant: ${safeConvId}`;
-    const tellWarnings = await runPreSessionHooks({
-      projectId: project.id,
-      title: haTitle,
-      cwd: project.path,
-      source: 'homeassistant',
-    });
-    if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-      throw new Error('GoodVibes is stopping.');
-    }
-    // What arrives from Home Assistant is the user, so it runs like a message typed here.
-    const sess = engine.createSession({ projectId: project.id, title: haTitle });
-    tellWarnings(sess.id);
+    const sess = await chatOfHomeAssistant(req.conversationId ?? '');
     return new Promise<string>((resolveReply, rejectReply) => {
       let settled = false;
+      const messageId = randomUUID();
+      /** Whether the reply to this message is the one that runs. The chat can be at work on something else, and this waits then. */
+      let isAnswering = false;
+      /** That reply was stopped to go on with an instruction or after a pause, so the next one is for this message too. */
+      let goesOn = false;
       const cleanup = (): void => {
         hangWatch.cancel();
         unsub();
@@ -1209,7 +1222,9 @@ export function createDaemonChannelBridge(deps: {
       };
       const safeCancelTurn = (): void => {
         if (!live.daemonStopped && !sink.isClosed()) {
-          try { engine.cancelTurn(sess.id); } catch { /* ignore if sink closed */ }
+          try {
+            if (!engine.deleteQueuedMessage(sess.id, messageId)) engine.cancelTurn(sess.id);
+          } catch { /* ignore if sink closed */ }
         }
       };
       const onShutdown = (): void => {
@@ -1237,15 +1252,23 @@ export function createDaemonChannelBridge(deps: {
         if (settled) return;
         hangWatch.onEnvelope(envelope);
         if (envelope.sessionId !== sess.id && !(envelope.event.type === 'session.deleted' && envelope.event.sessionId === sess.id)) return;
-        if (envelope.event.type === 'turn.completed') {
+        if (envelope.event.type === 'turn.started') {
+          isAnswering = goesOn || envelope.event.userMessageId === messageId;
+          goesOn = false;
+        } else if (envelope.event.type === 'turn.completed' && isAnswering) {
           settled = true;
           cleanup();
           resolveReply(envelope.event.content);
-        } else if (envelope.event.type === 'turn.failed') {
+        } else if (envelope.event.type === 'turn.failed' && isAnswering) {
           settled = true;
           cleanup();
           rejectReply(new Error(envelope.event.error));
-        } else if (envelope.event.type === 'turn.cancelled' && !envelope.event.isSteered && !envelope.event.isPaused) {
+        } else if (envelope.event.type === 'turn.cancelled' && isAnswering && (envelope.event.isSteered || envelope.event.isPaused)) {
+          goesOn = true;
+        } else if (
+          (envelope.event.type === 'turn.cancelled' && isAnswering)
+          || (envelope.event.type === 'queue.deleted' && envelope.event.itemId === messageId)
+        ) {
           settled = true;
           cleanup();
           rejectReply(new Error('Home Assistant turn cancelled'));
@@ -1260,7 +1283,8 @@ export function createDaemonChannelBridge(deps: {
         return;
       }
       try {
-        engine.sendMessage(sess.id, req.text, { explicitOwnerTurn: true });
+        // What arrives from Home Assistant is the user, so it runs like a message typed here.
+        engine.sendMessage(sess.id, req.text, { explicitOwnerTurn: true, messageId });
       } catch (err) {
         if (!settled) {
           settled = true;

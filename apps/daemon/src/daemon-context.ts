@@ -515,6 +515,10 @@ export interface SpawnDelegatedSessionRequest {
   readonly worktree?: boolean | undefined;
   readonly worktreePath?: string | undefined;
   readonly branchName?: string | undefined;
+  /** The folder it is started from, when no chat starts it and it isn't the project's own. */
+  readonly startIn?: string | undefined;
+  /** The level the user has named for it, in the place of the general one. */
+  readonly ownLevel?: PermissionMode | undefined;
   readonly targetNodeId?: string | undefined;
   readonly placement?: SpawnDelegatedSessionPlacement | undefined;
   /** The reply that asks for the agent was stopped: none begins any more. */

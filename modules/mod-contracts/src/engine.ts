@@ -63,6 +63,7 @@ import {
   verifyWorktreeAttemptArtifactsImpl,
   type ContractVerificationHost,
 } from './verification.ts';
+import { assertInOrder } from './task-order.ts';
 import { assertNotOver, CHANGED_WHILE_CHECKED, noSuchContract, OTHER_FOLDER, PROJECT_GONE } from './words.ts';
 
 export class ContractEngine {
@@ -641,6 +642,8 @@ export class ContractEngine {
   }): boolean {
     const contractId = this.openContractOf(taskId);
     if (contractId === undefined) return false;
+    const before = dependsOn && this.tasksAmong(dependsOn, contractId).filter((id) => id !== taskId);
+    if (before || status === 'completed') assertInOrder(this.listTasks(contractId), taskId, before, status);
     this.noteChange(contractId);
     return this.db.query(`
       UPDATE mod_contract_tasks
@@ -649,7 +652,7 @@ export class ContractEngine {
       WHERE id = ?
     `).run(
       title?.trim() || null,
-      dependsOn ? JSON.stringify(this.tasksAmong(dependsOn, contractId).filter((id) => id !== taskId)) : null,
+      before ? JSON.stringify(before) : null,
       status ?? null,
       evidence ?? null,
       Date.now(),

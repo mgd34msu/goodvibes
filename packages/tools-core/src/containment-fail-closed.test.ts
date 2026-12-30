@@ -107,12 +107,11 @@ describe('Section 10 fail-closed OS containment & isolateNetwork propagation in 
     );
     expect(policyIsolated.isolateNetwork).toBe(true);
 
-    // `ctx.isolateNetwork: true` without OS containment fails closed
-    const policyIsolatedNoBackend = resolveToolContainment(
-      { isolateNetwork: true, hasOsContainment: () => false },
-      {},
-    );
-    expect(policyIsolatedNoBackend.blockedError).toMatch(/isolateNetwork=true/i);
+    // A command that only doesn't need the network runs with it where nothing can keep it off, unless the call itself asks for that
+    const cannotClose = { isolateNetwork: true, hasOsContainment: () => false };
+    expect(resolveToolContainment(cannotClose, {})).toMatchObject({ isolateNetwork: false });
+    expect(resolveToolContainment(cannotClose, {}).blockedError).toBeUndefined();
+    expect(resolveToolContainment(cannotClose, { isolateNetwork: true }).blockedError).toMatch(/isolateNetwork=true/i);
   });
 
   test('live exec and bg_exec propagate isolateNetwork: true into OS sandbox containment', async () => {

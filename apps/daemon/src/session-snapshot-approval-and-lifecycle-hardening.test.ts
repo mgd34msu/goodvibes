@@ -1347,11 +1347,10 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     expect(ha1.ok).toBe(true);
     expect(ha2.ok).toBe(true);
     const haSessions = daemon.sink.listSessions().filter((s) => s.title.startsWith('Home Assistant:'));
-    expect(haSessions.length).toBeGreaterThanOrEqual(2);
-    for (const hs of haSessions) {
-      expect(hs.title.length).toBeLessThanOrEqual('Home Assistant: '.length + 64);
-      expect(hs.title).not.toMatch(/[\r\n]/);
-    }
+    // Both belong to one conversation, so they are in one chat, also when they come at the same time.
+    expect(haSessions).toHaveLength(1);
+    expect(haSessions[0]!.title.length).toBeLessThanOrEqual('Home Assistant: '.length + 64);
+    expect(haSessions[0]!.title).not.toMatch(/[\r\n]/);
 
     // handleChannelInbound rejects a closed target session without mutating exposure/taint
     const chProf = await rpc<{ readonly id: string }>(daemon.url, daemon.token, 'channels.upsertProfile', {

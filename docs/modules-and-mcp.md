@@ -88,7 +88,7 @@ A message you send from a chat channel runs at your level, as if you typed it in
 
 - **Slack, Discord, and WhatsApp set to accept any number (`*`)**: Only accounts you have added can write to GoodVibes. Until you add yours, nobody can, and the channel says so. When you set up the channel you get a code. Send it once in the channel from your own account. GoodVibes remembers that account as yours. The code works once, only for that channel, and the agent does not see it. You can also enter your account ID yourself (on WhatsApp, your phone number).
 - **Telegram**: The private chat you set up can write. In a group, only the sender IDs on the list can. With the review on, messages from other senders wait in **Places** → **Channels**, and on the channel's page in the terminal app, until you approve or reject them. One you approve is treated as text from outside, and its session is held to reading.
-- **ntfy, Home Assistant, and WhatsApp with your own number**: What arrives is you. There is nothing more to set up. With Home Assistant, that goes for typing and speaking.
+- **ntfy, Home Assistant, and WhatsApp with your own number**: What arrives is you. There is nothing more to set up. With Home Assistant, that goes for typing and speaking. A conversation there goes on in one chat of GoodVibes for as long as Home Assistant names it by the same ID, also after a restart. You can read it and write in it in the apps too. Once you close or delete that chat, the next sentence begins a new one.
 
 What you write while GoodVibes is off is answered when it starts again, each message once:
 
@@ -174,6 +174,8 @@ Manage servers interactively in `/mcp` or via the CLI (`goodvibes mcp list|impor
 ```sh
 goodvibes mcp serve [--mode <mode> | --autonomy <level>] [--cwd <dir>]
 ```
+
+Another program that starts this gets the tools of GoodVibes for that folder, at the level you give it here. With `delegate` it also starts agents, and with `delegate_wait` it waits for what they answer. An agent works in the GoodVibes that is running, in the project of the folder, and you see its chat in the apps. The level you gave goes for the agent too, whatever the general one is. When GoodVibes isn't running, the program is told so. When GoodVibes starts again while the program waits, the agent goes on, and the program gets its answer all the same.
 
 ---
 

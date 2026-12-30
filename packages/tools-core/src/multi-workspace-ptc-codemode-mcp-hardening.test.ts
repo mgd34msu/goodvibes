@@ -465,10 +465,10 @@ describe('Codemode cross-session replay isolation, Promise.all serialization & g
     const registry = new ToolRegistry();
     const tools = createCodemodeTools({
       registry,
-      generateImages: async (input, signal) => {
-        seenPrompts.push(input.prompt);
+      generateImages: async (wish, { signal }) => {
+        seenPrompts.push(wish.prompt);
         receivedSignal = signal;
-        return { url: `https://img.example/out.png?token=${secret}` };
+        return { model: 'openai/painter', files: [{ name: `${secret}.png`, mimeType: 'image/png', dataBase64: 'AAAA' }], without: [] };
       },
     });
     const genImg = tools.find((t) => t.name === 'codemode_generate_images')!;
@@ -489,6 +489,7 @@ describe('Codemode cross-session replay isolation, Promise.all serialization & g
     expect(receivedSignal).toBe(ac.signal);
     expect(seenPrompts[0]).toBe(`Draw ${secret}`);
     expect(res.output).toContain(secret);
+    expect(res.images).toEqual([{ mimeType: 'image/png', dataBase64: 'AAAA', path: `${secret}.png` }]);
     expect(exposure.isExposed('sess-img')).toBe(true);
     expect(taintLedger.getSources('sess-img').length).toBe(1);
 

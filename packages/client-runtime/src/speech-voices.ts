@@ -16,7 +16,7 @@ export interface ChosenVoice {
 export const VOICE_CHOICE_WORDS = {
   title: 'Voice',
   asOthers: 'The voice of all other chats',
-  asOthersAbout: 'It is chosen in Settings.',
+  asOthersAbout: 'The one under Voice in Settings.',
   speed: 'Speed',
   language: 'Language',
   anyLanguage: 'All languages',

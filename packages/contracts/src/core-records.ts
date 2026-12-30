@@ -358,6 +358,8 @@ export const QueuedMessageRecordSchema = z.object({
   ownTurn: OwnTurnReasonSchema.optional(),
   /** As on a message. */
   happened: HappenedSchema.optional(),
+  /** It takes the place of an earlier message, on a branch of its own that begins after this one, or at the beginning of the chat. */
+  beginsBranch: z.object({ after: z.string().min(1).optional() }).optional(),
   position: z.number().int().nonnegative(),
   createdAt: z.number().int(),
 });

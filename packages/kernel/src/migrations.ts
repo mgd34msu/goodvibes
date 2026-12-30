@@ -1253,6 +1253,14 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: COPIED_CHAT_DDL,
     up: (db) => runStatements(db, COPIED_CHAT_DDL),
   },
+  {
+    version: 35,
+    name: 'core_v4_messages_that_begin_a_branch',
+    checksumSource: '-- additive:queued_messages(begins_branch_json)',
+    up(db) {
+      ensureColumn(db, 'queued_messages', 'begins_branch_json', 'TEXT');
+    },
+  },
 ];
 
 /**

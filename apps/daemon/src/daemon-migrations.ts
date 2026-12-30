@@ -489,7 +489,8 @@ const DAEMON_PASSED_MESSAGES_DDL = `
 CREATE TABLE IF NOT EXISTS daemon_passed_messages (
   id TEXT PRIMARY KEY,
   method TEXT NOT NULL,
-  params_json TEXT NOT NULL
+  params_json TEXT NOT NULL,
+  caller_json TEXT
 );
 `;
 

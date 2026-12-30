@@ -433,7 +433,7 @@ function folderNamed(ctx: SlashCommandContext, args: readonly string[]): string 
 const SEE_STARTS = 'See how it goes in /mcp.';
 
 /** The session a command works on, with the program that answers it. */
-function answeredSession(ctx: SlashCommandContext): Pick<SessionRecord, 'id' | 'driverId' | 'model' | 'options' | 'reasoningEffort'> {
+function answeredSession(ctx: SlashCommandContext): Pick<SessionRecord, 'id' | 'driverId' | 'model' | 'options' | 'reasoningEffort' | 'assistant'> {
   return ctx.client.getState().sessions.find((session) => session.id === ctx.sessionId) ?? { id: ctx.sessionId, driverId: 'native' };
 }
 
@@ -830,6 +830,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const last = turn.typed.length === 0 || (turn.typed.length === 1 && turn.typed[0] === first)
           ? { content: first.content, attachments: [] }
           : await wholeTurn(ctx.client, turn.typed);
+        // The assistant has only one chat, so what was said there stays in it. A reply that failed has said nothing to keep.
+        const isKept = answeredSession(ctx).assistant === true && msgs.findLast(({ role, unasked }) => role === 'assistant' && !unasked)?.deliveryState !== 'failed';
         const said = await sayingItself(ctx, async () => {
           const sent = await sendFrom(ctx, 'turn.send', {
             content: replacement ? withOtherText(last.content, replacement) : last.content,
@@ -838,13 +840,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
               messageId: first.id,
               // GoodVibes had the reply before it go on, and does so again.
               asItWas: first.happened !== undefined && !replacement,
+              isKept,
               restoreWorkspace: whyFilesStay(ctx) === undefined,
               onRestored: (restored) => {
                 const leftAlone = formatLeftAlone(restored);
                 if (leftAlone) ctx.write(leftAlone);
               },
             },
-          }, replacement ? 'Sent the changed message.' : 'Sent it again.');
+          }, `${replacement ? 'Sent the changed message.' : 'Sent it again.'}${isKept ? ' What was there before is kept: /tree shows it.' : ''}`);
           if (sent !== undefined) await ctx.client.loadSessionDetail(ctx.sessionId).catch(() => {});
           return sent;
         });

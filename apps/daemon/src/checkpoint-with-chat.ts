@@ -1,6 +1,7 @@
 /** Going back to a checkpoint with a chat, by whichever call it is asked for. */
 import { noSuchChat, whyNotIdle, type CheckpointRecord } from '@goodvibes/contracts';
 import type { KeepSafetyCheckpoints } from '@goodvibes/vcs-git';
+import { assertStillHere, hasGoneElsewhere } from './assistant-chat-calls.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { CHAT_IS_DELETED, keepInSession } from './safety-checkpoints.ts';
@@ -33,12 +34,13 @@ export function whyOnlyFiles(sink: DaemonContext['sink'], sessionId: string, isE
  * of the session.
  */
 export async function goBackInChat<T extends { readonly driverRolledBack: boolean }>(
-  daemon: Pick<DaemonContext, 'engine' | 'sink' | 'live' | 'policy' | 'registry' | 'activeDriverSessions' | 'idleDriverSessions' | 'nativeDriver'>,
+  daemon: Pick<DaemonContext, 'engine' | 'sink' | 'live' | 'policy' | 'registry' | 'activeDriverSessions' | 'idleDriverSessions' | 'nativeDriver' | 'assistantMachines'>,
   sessionId: string,
   asked: { readonly rollbackTurns?: number | undefined; readonly forceFilesystemOnly?: boolean | undefined },
   find: () => Promise<WayBack<T>>,
 ): Promise<T & { readonly onlyFiles?: string }> {
   const { engine, sink, policy, registry, activeDriverSessions, idleDriverSessions, nativeDriver } = daemon;
+  assertStillHere(daemon, sessionId);
   return engine.whileNoTurnBegins(sessionId, async () => {
     const chat = sink.getSession(sessionId);
     if (!chat) throw noSuchChat();
@@ -70,6 +72,7 @@ export async function goBackInChat<T extends { readonly driverRolledBack: boolea
     const onlyFiles = takenBack || !sink.isClosed() ? whyOnlyFiles(sink, sessionId) : undefined;
     if (onlyFiles) return { ...restored, onlyFiles };
     if (!takenBack) return restored;
+    if (hasGoneElsewhere(daemon, sessionId)) return { ...restored, onlyFiles: 'Your assistant went to another computer before its chat went back too' };
     engine.takeBackTo(sessionId, takenBack.keepUpTo);
     const program = restored.driverRolledBack ? activeDriverSessions.get(sessionId) : undefined;
     if (program) {

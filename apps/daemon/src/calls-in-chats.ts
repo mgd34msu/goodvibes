@@ -3,6 +3,7 @@ import { joinSpoken, noSuchChat } from '@goodvibes/contracts';
 import type { ChatsOfCalls } from '@goodvibes/mod-voice';
 import { requestPrincipalStorage } from './auth-principals.ts';
 import { isOnlyShown } from './assistant-chat-copy.ts';
+import { untilIdle } from './chat-idle.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { assertPrincipalCanAccessSession } from './principal-isolation.ts';
 
@@ -29,21 +30,6 @@ export function chatsOfCalls(
     const { messageId = '', steeredInPlace } = await call('turn.steer', { sessionId, content: text, messageId: answersInCalls.newMessage(), ...ofCall(sessionId) }) as Steered;
     return { isTakenIn: steeredInPlace === true, messageId, text };
   };
-  const isIdle = (sessionId: string): boolean => {
-    const session = sink.getSession(sessionId);
-    return !session || (session.status === 'idle' && !session.activeTurnId);
-  };
-  const untilIdle = (sessionId: string): Promise<void> => new Promise((resolve) => {
-    const stop = sink.subscribe((envelope) => {
-      if (envelope.sessionId === sessionId) look();
-    });
-    const look = (): void => {
-      if (!isIdle(sessionId)) return;
-      stop();
-      resolve();
-    };
-    look();
-  });
 
   const canGoOn = (sessionId: string, messageId: string): boolean => {
     const waits = sink.listQueued(sessionId).at(-1);
@@ -82,7 +68,7 @@ export function chatsOfCalls(
         }
         const turnId = sink.getSession(sessionId)?.activeTurnId;
         if (turnId) await call('turn.cancel', { sessionId, turnId });
-        await untilIdle(sessionId);
+        await untilIdle(sink, sessionId);
         const again = await call('turn.resend', { sessionId, messageId, content: whole, newMessageId: answersInCalls.newMessage(), ...ofCall(sessionId) }) as Steered;
         return { isTakenIn: false, messageId: again.messageId ?? messageId, text: whole };
       } catch {

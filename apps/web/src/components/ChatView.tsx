@@ -1302,7 +1302,8 @@ export function ChatView(props: {
         sentAgainRef.current = { chatId: branch.id, messageId };
         onSelectSession(branch.id, { freshlyCreated: true });
       }
-      onNotify('Sent in a branch of its own. The chat before it is kept.', 'success');
+      // The assistant has only one chat, so it goes on there.
+      onNotify(branch ? 'Sent in a branch of its own. The chat before it is kept.' : 'Sent. What was there before is kept under Branches.', 'success');
     } catch (err) {
       if (
         !unmountedRef.current

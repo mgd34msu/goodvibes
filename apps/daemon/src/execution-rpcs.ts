@@ -51,6 +51,7 @@ import {
   whyNot,
   withKeyedLock,
 } from './auth-principals.ts';
+import { noteStored } from './assistant-chat-calls.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { readMcpResource, resourcesOf } from './mcp-gateway.ts';
 import { callOfPage, folderWithoutChat } from './mcp-pages.ts';
@@ -439,6 +440,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         summary: summaryText,
         createdAt: daemon.clockNow(),
       });
+      noteStored(sink, p.sessionId);
       return cleanRpcOutputForPrincipal(
         { ok: true, summary: saved },
         requestPrincipalStorage.getStore(),

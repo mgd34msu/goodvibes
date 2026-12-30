@@ -115,8 +115,10 @@ import { waitForAgent } from './agent-wait.ts';
 import { looksIn } from './assistant-looks.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { addPiece, attachFromDisk, FilePieceSchema, readPiece, storedFiles } from './arriving-files.ts';
+import { assertStillHere, noteStored, whereItIs } from './assistant-chat-calls.ts';
 import { pictureToShow, shownFile } from './attachment-files.ts';
 import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
+import { isIdle, untilIdle } from './chat-idle.ts';
 import { changeLevelOf } from './chat-level.ts';
 import { goBackInChat, whyOnlyFiles, type PutBackOptions } from './checkpoint-with-chat.ts';
 import { cleanValue } from './clean-messages.ts';
@@ -278,6 +280,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     await idleDriverSessions.closeOf(sessionId);
     await nativeDriver?.evictSession(sessionId).catch(() => {});
   };
+  // What a program or the agent still has of the conversation is not what stands there from now on. The turn begins at once.
+  engine.setBranchListener((sessionId) => {
+    void daemon.execution?.onSessionRewind(sessionId).catch(() => {});
+    void idleDriverSessions.closeOf(sessionId).catch(() => {});
+  });
 
   const projectMoves = new ProjectMoves(daemon);
 
@@ -816,16 +823,20 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       (val) => Boolean(val.upToMessageId) !== Boolean(val.clearAll === true),
       { message: 'Provide exactly one of upToMessageId or clearAll: true' },
     ),
-    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+    handler: async (p, call) => whereItIs(daemon, 'session.rewind', p, call?.signal, () => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const { sessionId, upToMessageId = null, restoreWorkspace } = p;
-      return engine.whileNoTurnBegins(sessionId, () => readyToRewind({ sessionId, upToMessageId, restoreWorkspace }), (restored) => ({
-        ok: true,
-        removedMessages: restored?.onlyFiles ? 0 : engine.takeBackTo(sessionId, upToMessageId),
-        workspaceRestored: false,
-        ...restored,
-      }));
-    }),
+      assertStillHere(daemon, sessionId);
+      return engine.whileNoTurnBegins(sessionId, () => readyToRewind({ sessionId, upToMessageId, restoreWorkspace }), (restored) => {
+        assertStillHere(daemon, sessionId);
+        return {
+          ok: true,
+          removedMessages: restored?.onlyFiles ? 0 : engine.takeBackTo(sessionId, upToMessageId),
+          workspaceRestored: false,
+          ...restored,
+        };
+      });
+    })),
   });
 
   ctx.registerRpc({
@@ -1227,7 +1238,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
 
   /**
    * Refuses a message that can't be sent, and makes the others ready. `send` then sends it without a wait: there or in a
-   * copy of the session, and with `after` in the place of all that comes after that message.
+   * copy of the session, and with a place in the place of all that comes after that message.
    */
   const readyToSend = async (
     session: SessionRecord,
@@ -1246,13 +1257,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     // For who sends it without seeing the message afterwards, as `goodvibes run` does.
     const filesNotWhole = sentParts(content).files
       .flatMap(({ name, isCut, missing }) => (isCut || missing !== undefined ? [{ name, isCut, missing }] : []));
-    const send = (sessionId: string, after?: string | null) => {
+    const send = (sessionId: string, place: Pick<NonNullable<Parameters<typeof engine.sendMessage>[2]>, 'after' | 'beginsBranch'> = {}) => {
       if (!message.happened) offerToPurchase(sessionId, message.content);
       const paused = pausedFleetSessions.has(sessionId);
       if (!paused) fleet.clearSessionTerminated(sessionId);
       const { happened, messageId } = message;
       const sent = nextMessages.typedBy(engine.sendMessage(sessionId, content, {
-        attachments, explicitOwnerTurn: happened === undefined || happened.goesOn === true, after, happened, messageId,
+        attachments, explicitOwnerTurn: happened === undefined || happened.goesOn === true, happened, messageId, ...place,
       }));
       return { ...sent, ...(paused ? { paused } : {}), ...(filesNotWhole.length > 0 ? { filesNotWhole } : {}) };
     };
@@ -1265,6 +1276,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     const sent = sink.getMessage(messageId);
     if (sent) return { queued: false, messageId, ...(sent.turnId ? { turnId: sent.turnId } : {}) };
     return sink.listQueued(sessionId).some(({ id }) => id === messageId) ? { queued: true, messageId } : undefined;
+  };
+
+  /** Stops the reply that runs, if one does, and waits until it has ended. */
+  const stopReply = async (sessionId: string): Promise<void> => {
+    if (isIdle(sink, sessionId)) return;
+    programActivities.stop(sessionId);
+    await untilIdle(sink, sessionId);
   };
 
   ctx.registerRpc({
@@ -1314,8 +1332,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     riskClass: 'write',
     description: 'Send a message in the place of an earlier one, in one step: that one and all after it are taken out of the session, '
       + 'with restoreWorkspace together with what was changed in the project since. With inCopy all of that stays, and the message goes out in a copy of the '
-      + 'session that ends before it. Without attachments it takes the files of the earlier one along. Without content the earlier one goes out again, as one '
-      + 'message with those that were sent into its reply',
+      + 'session that ends before it. The assistant has only one chat, so there it goes out on a branch of that chat, and a running reply is stopped for it. '
+      + 'Without attachments it takes the files of the earlier one along. Without content the earlier one goes out again, as one message with those that were '
+      + 'sent into its reply',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       messageId: z.string().min(1),
@@ -1328,13 +1347,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       /** The end of it was said in a call that another machine of the group has. */
       inCall: SaidInCallSchema.optional(),
     }),
-    handler: async (p, call) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+    handler: async (p, call) => whereItIs(daemon, 'turn.resend', p, call?.signal, () => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
-      if (p.inCopy && caller?.sessionId !== undefined) throw notAllowed(whyNot(caller));
       const session = sink.getSession(p.sessionId);
       if (!session) throw noSuchChat();
-      const known = p.inCopy ? undefined : sentBefore(p.sessionId, p.newMessageId);
+      const isBranch = session.assistant === true && p.inCopy === true;
+      if (p.inCopy && !isBranch && caller?.sessionId !== undefined) throw notAllowed(whyNot(caller));
+      const known = p.inCopy && !isBranch ? undefined : sentBefore(p.sessionId, p.newMessageId);
       if (known) return known;
       const messages = sink.listMessages(p.sessionId);
       const named = messages.find(({ id }) => id === p.messageId);
@@ -1359,20 +1379,27 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         // Sent again as it is, it is still nobody's message.
         ...(p.content === undefined && earlier.happened ? { happened: earlier.happened } : {}),
       });
-      if (p.inCopy) {
+      if (p.inCopy && !isBranch) {
         const copy = await forkSession(session, { title: `${session.title} (branch)`, upToMessageId }, call);
         return { ...send(copy.id), session: sanitizeSessionRecordForPrincipal(copy, caller, buildExportRedactionContext()) };
       }
       const { sessionId, restoreWorkspace } = p;
-      return engine.whileNoTurnBegins(sessionId, () => readyToRewind({ sessionId, upToMessageId, restoreWorkspace }), (restored) => {
+      const place = isBranch ? { beginsBranch: upToMessageId === null ? {} : { after: upToMessageId } } : { after: upToMessageId };
+      assertStillHere(daemon, sessionId);
+      return engine.whileNoTurnBegins(sessionId, async () => {
+        // The reply that runs belongs to what the chat leaves with this message.
+        if (isBranch) await stopReply(sessionId);
+        return readyToRewind({ sessionId, upToMessageId, restoreWorkspace });
+      }, (restored) => {
+        assertStillHere(daemon, sessionId);
         // The message did not go out, so this is one that failed, unlike a chat that only goes back.
         if (restored?.onlyFiles) {
           throw new Error(`The files are back as they were before this message, but it was not sent. ${live.daemonStopped || sink.isClosed()
             ? 'GoodVibes is stopping. Send it once more when it runs again.' : 'This chat was deleted meanwhile.'}`);
         }
-        return { ...send(sessionId, upToMessageId), ...(restored ? { restored } : {}) };
+        return { ...send(sessionId, place), ...(restored ? { restored } : {}) };
       });
-    }, p.inCopy ? call?.signal : undefined),
+    }, p.inCopy ? call?.signal : undefined)),
   });
 
   ctx.registerRpc({
@@ -1628,7 +1655,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       forceFilesystemOnly: z.boolean().optional(),
       singleRepoOnly: z.boolean().optional(),
     }),
-    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+    handler: async (p, call) => whereItIs(daemon, 'session.restoreCheckpoint', p, call?.signal, () => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       return goBackInChat(daemon, p.sessionId, p, async () => {
         const primaryCwd = resolveSessionCwd(p.sessionId);
@@ -1677,7 +1704,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         };
         return { checkpoint, putBack };
       });
-    }),
+    })),
   });
 
   ctx.registerRpc({
@@ -2044,6 +2071,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         if (removed) {
           liveNative?.removeContextEdit?.(removed.editId);
           pendingContextEdits.set(p.sessionId, edits);
+          noteStored(sink, p.sessionId);
         }
         const isInSummary = removed !== undefined && await isEditInSummary(sink, dataDir, p.sessionId, removed);
         return cleanRpcOutputForPrincipal({ ok: true, sessionId: p.sessionId, removed, isInSummary, edits }, caller, buildExportRedactionContext());
@@ -2126,6 +2154,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const existing = pendingContextEdits.get(p.sessionId) ?? [];
       existing.push(pendingEntry);
       pendingContextEdits.set(p.sessionId, existing);
+      noteStored(sink, p.sessionId);
       const isInSummary = await isEditInSummary(sink, dataDir, p.sessionId, pendingEntry);
       const addPayload = { ok: true, sessionId: p.sessionId, edit: pendingEntry, isInSummary, edits: existing };
       return cleanRpcOutputForPrincipal(addPayload, caller, buildExportRedactionContext());

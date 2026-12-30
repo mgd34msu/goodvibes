@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { ARRIVED_CALL } from './assistant-channels.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { LimitedCallerSchema, type LimitedCaller } from './limited-caller.ts';
 
 /**
  * The calls that send a message, and where its id stands. The chat has it once by that, however often it comes. One from a
@@ -42,8 +43,10 @@ export function notSent({ params: { content } }: PassedMessage, why: string): st
 export class PassedMessages {
   constructor(private readonly sink: DaemonContext['sink']) {}
 
-  keep({ id, method, params }: PassedMessage): void {
-    this.sink.db.query('INSERT OR REPLACE INTO daemon_passed_messages (id, method, params_json) VALUES (?, ?, ?)').run(id, method, JSON.stringify(params));
+  /** `caller` is missing when it was written with all rights. */
+  keep({ id, method, params }: PassedMessage, caller: LimitedCaller | undefined): void {
+    this.sink.db.query('INSERT OR REPLACE INTO daemon_passed_messages (id, method, params_json, caller_json) VALUES (?, ?, ?, ?)')
+      .run(id, method, JSON.stringify(params), caller ? JSON.stringify(caller) : null);
   }
 
   drop(id: string): void {
@@ -51,9 +54,12 @@ export class PassedMessages {
   }
 
   /** Those from before GoodVibes was started, in the order they were written in. */
-  all(): readonly PassedMessage[] {
-    return this.sink.db.query<{ readonly id: string; readonly method: string; readonly params_json: string }, []>(
-      'SELECT id, method, params_json FROM daemon_passed_messages ORDER BY rowid',
-    ).all().map(({ id, method, params_json }) => ({ id, method, params: ParamsSchema.parse(JSON.parse(params_json)) }));
+  all(): readonly { readonly message: PassedMessage; readonly caller: LimitedCaller | undefined }[] {
+    return this.sink.db.query<{ readonly id: string; readonly method: string; readonly params_json: string; readonly caller_json: string | null }, []>(
+      'SELECT id, method, params_json, caller_json FROM daemon_passed_messages ORDER BY rowid',
+    ).all().map(({ id, method, params_json, caller_json }) => ({
+      message: { id, method, params: ParamsSchema.parse(JSON.parse(params_json)) },
+      caller: caller_json === null ? undefined : LimitedCallerSchema.parse(JSON.parse(caller_json)),
+    }));
   }
 }

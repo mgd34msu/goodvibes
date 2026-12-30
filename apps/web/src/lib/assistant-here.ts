@@ -15,8 +15,8 @@ export interface AssistantHere {
   readonly reading: Reading | undefined;
   /** There was never one here, and its part of GoodVibes is off like everything optional, or being switched on. */
   readonly begins: 'new' | 'switchingOn' | undefined;
-  /** Changes its settings. They show at once, and are as they were again when the service refuses that. */
-  readonly change: (settings: Partial<AssistantSettings>) => void;
+  /** Changes its settings. They show at once, and are as they were again when the service refuses that. Gives whether they are saved. */
+  readonly change: (settings: Partial<AssistantSettings>) => Promise<boolean>;
   /** Shows what another call has answered, before the service tells of it. */
   readonly put: (state: AssistantState) => void;
   /** Reads it again after a press. */

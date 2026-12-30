@@ -246,7 +246,7 @@ export function usePagedList<T extends { readonly id: string }, A = undefined>(
 }
 
 /** A callback that stays the same between renders and runs the newest version, so rows are not drawn again for it. */
-export function useStableCallback<A extends readonly unknown[]>(fn: (...args: A) => void): (...args: A) => void {
+export function useStableCallback<A extends readonly unknown[], R>(fn: (...args: A) => R): (...args: A) => R {
   const latest = useRef(fn);
   latest.current = fn;
   return useCallback((...args: A) => latest.current(...args), []);

@@ -18,7 +18,26 @@ import { Field } from './FormField.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
 import { VoiceChooser } from './VoiceChooser.tsx';
 
-/** Text of the user's own, which is there only once it is saved. What is typed stays while something else is open. */
+/** What is typed stays while something else is open, and until it is saved. */
+function useTyped(name: string, onSave: (text: string) => Promise<boolean>): {
+  readonly typed: string | undefined;
+  readonly type: (text: string) => void;
+  readonly save: () => void;
+} {
+  const [typed, setTyped] = usePlaceState<string | undefined>(`typed.assistant.${name}`, undefined);
+  return {
+    typed,
+    type: setTyped,
+    save: () => {
+      if (typed === undefined) return;
+      void onSave(typed.trim()).then((isSaved) => {
+        if (isSaved) setTyped((now) => (now === typed ? undefined : now));
+      });
+    },
+  };
+}
+
+/** Text of the user's own, which is there only once it is saved. */
 function OwnWords({ name, label, help, example, saved, rows, onSave }: {
   readonly name: string;
   readonly label: string;
@@ -26,9 +45,9 @@ function OwnWords({ name, label, help, example, saved, rows, onSave }: {
   readonly example: string;
   readonly saved: string;
   readonly rows: number;
-  readonly onSave: (text: string) => void;
+  readonly onSave: (text: string) => Promise<boolean>;
 }) {
-  const [typed, setTyped] = usePlaceState<string | undefined>(`typed.assistant.${name}`, undefined);
+  const { typed, type, save } = useTyped(name, onSave);
   const text = typed ?? saved;
   return (
     <>
@@ -38,38 +57,27 @@ function OwnWords({ name, label, help, example, saved, rows, onSave }: {
           rows={rows}
           placeholder={example}
           value={text}
-          onChange={(event) => setTyped(event.target.value)}
+          onChange={(event) => type(event.target.value)}
         />
       </Field>
-      <button
-        type="button"
-        className="gv-btn"
-        disabled={text.trim() === saved.trim()}
-        onClick={() => {
-          onSave(text.trim());
-          setTyped(undefined);
-        }}
-      >
-        Save
-      </button>
+      <button type="button" className="gv-btn" disabled={text.trim() === saved.trim()} onClick={save}>Save</button>
     </>
   );
 }
 
-function NameField({ saved, onSave }: { readonly saved: string; readonly onSave: (name: string) => void }) {
-  const [typed, setTyped] = usePlaceState<string | undefined>('typed.assistant.name', undefined);
+function NameField({ saved, onSave }: { readonly saved: string; readonly onSave: (name: string) => Promise<boolean> }) {
+  const { typed, type, save } = useTyped('name', onSave);
   const name = (typed ?? saved).trim();
   return (
     <form
       onSubmit={(event) => {
         event.preventDefault();
-        if (name && name !== saved) onSave(name);
-        setTyped(undefined);
+        if (name && name !== saved) save();
       }}
     >
       <Field label="Name">
         <span className="gv-row">
-          <input className="gv-input" style={{ flex: 1 }} maxLength={MAX_ASSISTANT_NAME} value={typed ?? saved} onChange={(event) => setTyped(event.target.value)} />
+          <input className="gv-input" style={{ flex: 1 }} aria-label="Name" maxLength={MAX_ASSISTANT_NAME} value={typed ?? saved} onChange={(event) => type(event.target.value)} />
           <button type="submit" className="gv-btn" disabled={!name || name === saved}>Save</button>
         </span>
       </Field>

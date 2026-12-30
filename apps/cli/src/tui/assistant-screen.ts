@@ -401,14 +401,18 @@ class AssistantScreen extends PagesScreen<Page> {
 
   // Its settings
 
-  /** Shows a change at once and sends it. */
+  /** Shows a change at once and sends it. What was typed for one that can't be saved stands in its line again. */
   private change(changed: Partial<AssistantSettings>): void {
     const { assistant } = this.tui;
     const { state } = assistant;
     if (!state) return;
+    const openAgain = this.openAgain();
     this.saved ??= state;
     this.keepingRows(() => assistant.put(withSettings(state, changed)));
-    this.attempt(() => this.send(() => changeAssistant(this.call, changed)));
+    this.attempt(() => this.send(() => changeAssistant(this.call, changed)).catch((err: unknown) => {
+      openAgain();
+      throw err;
+    }));
   }
 
   private async send(ask: () => Promise<AssistantState>): Promise<void> {

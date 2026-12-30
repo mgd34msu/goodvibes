@@ -105,6 +105,7 @@ function createMockTuiClient(
 
   const client = {
     getState: () => state,
+    serviceNow: () => Date.now(),
     openDrivers: async () => {},
     subscribeState: (fn: (s: MockClientState) => void) => {
       stateListeners.add(fn);

@@ -67,6 +67,7 @@ function createFakeClient(
 
   const fake = {
     getState: () => getTypedState(),
+    serviceNow: () => Date.now(),
     getActiveRoute: () => ({ kind: 'loopback', url: 'ws://127.0.0.1:4878/ws' }),
     subscribeState: (fn: (s: FakeClientState) => void) => {
       stateListeners.add(fn);

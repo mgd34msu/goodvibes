@@ -149,7 +149,9 @@ async function tell(daemon: Daemon, startedBy: string, { id, title }: SessionRec
     fleet.clearSessionTerminated(id);
     engine.sendMessage(id, message, { explicitOwnerTurn: false });
     if (pausedFleetSessions.has(id)) return `The user has paused "${title}". It reads this once they let it go on.`;
-    return isRunning ? `"${title}" reads this when the reply it is at has ended.` : `"${title}" goes on with this. Its answer comes as before.`;
+    if (isRunning) return `"${title}" reads this when the reply it is at has ended.`;
+    // The assistant is told when one of its agents has ended.
+    return `"${title}" goes on with this. ${live.assistant?.isChat(startedBy) ? 'You are told when it is done.' : 'Get its answer with `delegate_wait`.'}`;
   });
 }
 

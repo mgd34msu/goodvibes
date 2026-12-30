@@ -59,6 +59,8 @@ export type RefusalCode =
   | 'CONTRACT_NOT_FOUND'
   | 'CUT_OFF_BY_END'
   | 'FORBIDDEN'
+  /** The link to another machine was lost before its answer came, so nobody knows here whether it was done. */
+  | 'LINK_LOST'
   | 'MESSAGE_NOT_FOUND'
   | 'NAME_TAKEN'
   | 'NEEDS_CLIENT_ID'

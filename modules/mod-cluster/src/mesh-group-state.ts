@@ -60,17 +60,22 @@ import {
   surfaceLabel,
   type ClusterConsumerGate,
   type ClusterRoleName,
+  type GateRules,
 } from './election.ts';
 import {
   CLUSTER_GROUP_MATERIAL_SECRET_KEY,
   generateSymmetricGroupKey,
   isValidSymmetricGroupKey,
   isValidX25519PublicPem,
+  isWrappedKeyEnvelope,
   keyCommitment,
+  openSealedEnvelope,
   sameEd25519PublicKey,
   sameX25519PublicKey,
+  sealForMember,
   secretsMatch,
   signWithIdentity,
+  type WrappedKeyEnvelope,
 } from './group-crypto.ts';
 import { hostNameIn, machineNamePath, withOwnNames, type GivenName } from './machine-names.ts';
 import {
@@ -117,6 +122,8 @@ import {
   parseValidConfigReplicaEntry,
   parseValidHeldConfigEdit,
 } from './mesh-framing.ts';
+
+const ROW_SEAL_CONTEXT = 'goodvibes-cluster-row-v1';
 
 export abstract class ClusterGroupStateBase {
   readonly nodeId: string;
@@ -1131,9 +1138,12 @@ export abstract class ClusterGroupStateBase {
         if (!each) this.broadcastEnvelope('election', msg);
         else for (const [peerId, told] of each) if (told) this.broadcastEnvelope('election', told, peerId);
       },
-      mayLead: (surfaceId) => this.leadRules?.mayLead(surfaceId) !== false,
-      mayHandOn: (surfaceId, peerId) => this.leadRules?.mayHandOn(surfaceId, peerId) !== false,
+      mayLead: (surfaceId) => this.leadRules?.mayLead(surfaceId) !== false && this.rulesOf(surfaceId)?.isReady() !== false,
+      mayHandOn: (surfaceId, peerId) => !this.rulesOf(surfaceId) && this.leadRules?.mayHandOn(surfaceId, peerId) !== false,
       holdingsFor: (surfaceId) => this.leadRules?.holdingsFor(surfaceId),
+      ownerOf: (surfaceId) => this.rulesOf(surfaceId)?.owner(),
+      mayTakeOver: (surfaceId) => this.rulesOf(surfaceId)?.isReady() !== false,
+      isAble: (surfaceId) => this.rulesOf(surfaceId)?.isAble() !== false,
     });
     for (const role of CLUSTER_ROLE_NAMES) {
       node.registerGate(
@@ -1189,6 +1199,23 @@ export abstract class ClusterGroupStateBase {
       }
     });
     this.pendingElectionStart = deferredStart;
+  }
+
+  private rulesOf(surfaceId: string): GateRules | undefined {
+    return this.extraGates.find(({ surface }) => surfaceIdFor(surface) === surfaceId)?.rules;
+  }
+
+  /** Seals a text so that only that machine of the group can read it. `about` is what it is, and has to be the same when it is opened. */
+  sealFor(nodeId: string, text: string, about: string): WrappedKeyEnvelope {
+    const member = this.listActiveAgreementMembers().find((one) => one.nodeId === nodeId);
+    if (!member) throw new Error('That machine is not in the group');
+    return sealForMember(member.agreementPublicPem, text, ROW_SEAL_CONTEXT, about);
+  }
+
+  /** Opens what another machine sealed for this one. Fails when it was sealed for another one or for something else. */
+  openSealed(sealed: unknown, about: string): string {
+    if (!this.material || !isWrappedKeyEnvelope(sealed)) throw new Error('This was not sealed for this machine');
+    return openSealedEnvelope(this.material.nodeKeys.agreementPrivatePem, sealed, ROW_SEAL_CONTEXT, about).toString('utf8');
   }
 
   registerGate(gate: ClusterConsumerGate): string {

@@ -105,8 +105,8 @@ export class AssistantFiles implements AssistantCopy, LiveRows {
     this.folder = assistantFolder(dataDir);
     this.incoming = join(dataDir, 'assistant-incoming');
     store.live = this;
-    store.onTaken = (kinds) => {
-      if (!kinds.has(FILE)) return;
+    store.onTaken = (taken) => {
+      if (!taken.has(FILE)) return;
       this.isUntidy = true;
       void this.run(false);
     };

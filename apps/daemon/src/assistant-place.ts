@@ -2,7 +2,10 @@
  * Follows the chat of the assistant and what it has started: when it rests, and that nothing begins in it here while another
  * machine is at work in it. When that one can't be reached any more, what it was at goes on here.
  */
-import { ASSISTANT_ELSEWHERE, PURCHASE_TOOL, withoutMiddle, type AssistantChange, type AssistantPart, type MessageRecord, type SessionEvent, type StateOfLook } from '@goodvibes/contracts';
+import {
+  ASSISTANT_CHAT_ID, ASSISTANT_ELSEWHERE, isWrittenByUser, PURCHASE_TOOL, withoutMiddle,
+  type AssistantChange, type AssistantPart, type MessageRecord, type SessionEvent, type StateOfLook,
+} from '@goodvibes/contracts';
 import { readRunTurn, type EndOfLeftCall } from '@goodvibes/kernel';
 import type { Assistant, AssistantChat } from '@goodvibes/mod-assistant';
 import type { AssistantAbility } from './assistant-ability.ts';
@@ -27,6 +30,8 @@ export class AssistantPlace implements AssistantPart {
   private readonly endings: (() => void)[] = [];
   /** Lets the turns in the chat begin again. */
   private letGo: (() => void) | undefined;
+  /** Another machine has given texts that are to be sent to channels from here. */
+  private hasTexts = false;
 
   constructor(
     private readonly daemon: Pick<DaemonContext, 'sink' | 'engine' | 'execution' | 'live' | 'assistantMachines' | 'cutOffWork' | 'nativeDriver' | 'idleDriverSessions' | 'programActivities'>,
@@ -40,14 +45,21 @@ export class AssistantPlace implements AssistantPart {
   ) {
     const { sink, assistantMachines } = daemon;
     copy.onFiles = (hashes) => files.await(hashes);
-    copy.onTexts = () => channelReplies.sendWaiting();
+    copy.onTexts = () => {
+      this.hasTexts = true;
+      this.sendTexts();
+    };
     this.endings.push(
       () => copy.dispose(),
       () => files.dispose(),
-      assistantMachines.onMove(() => this.hold()),
+      assistantMachines.onMove(() => {
+        this.hold();
+        this.sendTexts();
+      }),
       // Another machine can have set it up.
       assistant.store.onChange(() => { if (!this.letGo) this.hold(); }),
       sink.subscribe(({ event, sessionId }) => {
+        if (sessionId === ASSISTANT_CHAT_ID) this.noteAnswer(event);
         if (sessionId === undefined || !MOVES_IT.has(event.type) || !this.isOfIt(event, sessionId, assistant.chat)) return;
         changed();
         // Whoever else has something to do at the end of a reply does it while the chat is still here.
@@ -88,6 +100,28 @@ export class AssistantPlace implements AssistantPart {
     for (const lookId of looks) void engine.whileNoTurnBegins(lookId, () => isClear, () => {}).catch(() => {});
   }
 
+  /** Once it is known what of it this machine has sent itself. */
+  private sendTexts(): void {
+    if (!this.hasTexts || !this.daemon.assistantMachines.isUpToDate()) return;
+    this.hasTexts = false;
+    this.assistant.leaveOneOfEach();
+    this.channelReplies.sendWaiting();
+  }
+
+  /** The user writes something here: that answers what the assistant has written by itself since they wrote last. */
+  private noteAnswer(event: SessionEvent): void {
+    const isWaiting = event.type === 'queue.enqueued';
+    const written = isWaiting ? { ...event.item, role: 'user' as const } : event.type === 'message.upserted' ? event.message : undefined;
+    if (!written || !isWrittenByUser(written) || !this.copy.isFromHere(isWaiting ? 'queued' : 'message', written.id)) return;
+    let isAbove = isWaiting;
+    const before = this.daemon.sink.newestMessages(written.sessionId, (message) => {
+      if (message.id !== written.id) return isAbove ? isWrittenByUser(message) : message.createdAt < written.createdAt;
+      isAbove = true;
+      return false;
+    });
+    this.assistant.hasAnswered(before.flatMap(({ id, unasked, createdAt }) => (unasked && createdAt <= written.createdAt ? [id] : [])));
+  }
+
   private isOfIt(event: SessionEvent, sessionId: string, chat: AssistantChat | undefined): boolean {
     return event.type === 'session.deleted'
       ? this.assistant.isChat(sessionId) || this.assistant.isLook(sessionId)
@@ -104,6 +138,7 @@ export class AssistantPlace implements AssistantPart {
       }
       if (chat && sink.hasSetting(ASSISTANT_ELSEWHERE)) {
         this.takeOver(chat.sessionId);
+        this.assistant.leaveOneOfEach();
         this.channelReplies.takeOver(chat.sessionId);
       }
       // What it goes on with can need a file that has just come.
@@ -115,6 +150,7 @@ export class AssistantPlace implements AssistantPart {
     if (!chat) return;
     if (!sink.hasSetting(ASSISTANT_ELSEWHERE)) sink.setSetting(ASSISTANT_ELSEWHERE, {});
     this.keepResting(chat.sessionId);
+    this.copy.isElsewhere();
   }
 
   /** No turn begins in the chat until `letGo`. */

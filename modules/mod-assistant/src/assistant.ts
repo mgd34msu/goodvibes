@@ -39,6 +39,7 @@ import { notAmong, OutsideNotes, type OutsideSource, type OutsideText } from './
 import type { AssistantStore, Kept } from './store.ts';
 import { briefingPrompt, chatInstructions, happenedText, lookInstructions, lookPrompt, shortened, toldAgainText } from './texts.ts';
 import { isLookedAt, outsideOf, sortThing, type NewThing, type Thing } from './things.ts';
+import { ToldOnce, type Occasion, type Told as ToldOf } from './told-once.ts';
 
 const MINUTE_MS = 60_000;
 /** Without the decision model everything new is looked at together this often, and a look that got no answer is made again after it. */
@@ -67,6 +68,11 @@ export interface UnaskedMessage {
   readonly about: AssistantAbout;
   readonly isUrgent: boolean;
   readonly lookId: string;
+}
+
+/** One that is still to be put into the chat. */
+interface ToSay extends UnaskedMessage {
+  readonly told?: ToldOf | undefined;
 }
 
 /**
@@ -99,6 +105,10 @@ export interface AssistantHost {
   tell(chat: AssistantChat, message: { readonly id: string; readonly content: string; readonly happened: Happened }): Promise<boolean>;
   /** Tells the user outside the apps of a message that stands in the chat now. */
   sayOutside(chat: AssistantChat, message: UnaskedMessage, settings: AssistantSettings): void;
+  /** These messages tell the same, as two machines had the assistant. What of them waits to be sent outside goes out once. */
+  sayOnce(chat: AssistantChat, messageIds: readonly string[]): void;
+  /** Takes these messages out of the chat, as each has another one there that tells the same. */
+  takeBack(chat: AssistantChat, messageIds: readonly string[]): void;
   /** Begins the work that waited for a machine which is on now. */
   beginWaiting(): void;
   /** What an agent is called and which machine it was at work on, when that is off now. */
@@ -150,6 +160,7 @@ interface Look {
   readonly without?: Without | undefined;
   /** What was planned for its time, which is all it is about. */
   readonly planned?: string | undefined;
+  readonly occasions?: readonly Occasion[] | undefined;
   /** Its chat is there. */
   readonly hasBegun?: boolean | undefined;
   readonly hasSpoken?: boolean | undefined;
@@ -188,6 +199,8 @@ interface Moment {
 /** The user has asked for a briefing. It comes at that time. */
 interface Wish extends Moment {
   readonly without?: Without | undefined;
+  /** The name of what they asked for, once a try has failed. */
+  readonly name?: string | undefined;
 }
 
 /** Something that a look came to no answer about, and not because of what it is. Until then it isn't looked at again. */
@@ -282,6 +295,7 @@ export class Assistant {
   private lookSoon: ReturnType<typeof setTimeout> | undefined;
   private readonly failed: FailedLooks;
   private readonly outside: OutsideNotes;
+  private readonly told: ToldOnce;
   /** Those who wait here for the end of something planned. */
   private readonly awaited = new Map<string, { readonly resolve: () => void; readonly reject: (err: Error) => void }>();
   /** The looks that go on here. */
@@ -295,9 +309,11 @@ export class Assistant {
   ) {
     this.failed = new FailedLooks(store, () => this.now());
     this.outside = new OutsideNotes(store);
-    store.onTaken = () => {
+    this.told = new ToldOnce(store, (messageId) => host.hasMessage(messageId));
+    store.onTaken = (taken) => {
       this.unasked = undefined;
       this.titles = undefined;
+      this.told.taken(taken);
       host.changed();
       this.goOn();
     };
@@ -307,6 +323,7 @@ export class Assistant {
   begin(): void {
     if (this.hasBegun || this.stop.signal.aborted) return;
     this.hasBegun = true;
+    this.told.begin();
     this.followed = this.looksHere();
     this.endings.push(this.host.machines.onMove(() => {
       this.host.changed();
@@ -757,11 +774,14 @@ export class Assistant {
     const id = `say_${shortHash(`${lookId}\0${text}`)}`;
     if (this.store.knows(SAY, id)) return;
     const now = this.now();
-    const told = new Set(items);
+    const named = new Set(items);
     this.store.together(() => {
-      this.store.put(SAY, id, { id, text, about: this.aboutOf(lookId, look, about), isUrgent, lookId } satisfies UnaskedMessage);
+      const told = look.occasions && this.told.note({
+        messageId: id, lookId, at: now, isUrgent, occasions: look.occasions, named: new Set([...named, about === undefined ? undefined : look.things[about - 1]]),
+      });
+      this.store.put(SAY, id, { id, text, about: this.aboutOf(lookId, look, about), isUrgent, lookId, ...(told ? { told } : {}) } satisfies ToSay);
       this.store.put(LOOK, lookId, { ...look, hasSpoken: true } satisfies Look);
-      for (const item of this.itemsThat((each) => told.has(each.id))) this.store.put(ITEM, item.id, { ...item, toldAt: now, updatedAt: now });
+      for (const item of this.itemsThat((each) => named.has(each.id))) this.store.put(ITEM, item.id, { ...item, toldAt: now, updatedAt: now });
     });
     this.host.changed();
     this.goOn();
@@ -819,6 +839,7 @@ export class Assistant {
     }
     // Another machine may have settled a look of this one, or have begun it anew, and what is due here can be done there.
     if (!machines.isUpToDate()) return;
+    this.leaveOneOfEach();
     const isLooking = this.settleLooks(chat);
     if (!machines.isHere()) return;
     this.host.beginWaiting();
@@ -834,10 +855,10 @@ export class Assistant {
     // The user has asked for it, so it also comes while the assistant is paused.
     const wish = this.store.get<Wish>(LAST, 'briefingAsked');
     const now = this.now();
-    if (wish !== undefined && wish.at <= now) return this.brief(chat, undefined, wish.without);
+    if (wish !== undefined && wish.at <= now) return this.brief(chat, undefined, wish.without, wish.name ?? `asked:${wish.at}`);
     if (isPaused) return;
     const next = this.nextBriefing();
-    if (next && next.at <= now) return this.brief(chat, next.day, next.without);
+    if (next && next.at <= now) return this.brief(chat, next.day, next.without, `briefing:${next.day}`);
     const upNext = this.upNext(chat, now);
     // What comes in close together is looked at together, and an entry of the list has its own time.
     if (this.sorting && !this.mayLook && upNext.due.length === 0) return;
@@ -901,8 +922,8 @@ export class Assistant {
 
   /** What is urgent is said at once. The rest doesn't come into the middle of what the user is reading. */
   private sayAll(chat: AssistantChat): void {
-    for (const { id, value } of this.store.list<UnaskedMessage>(SAY)) {
-      if (!this.host.hasMessage(id)) {
+    for (const { id, value } of this.store.list<ToSay>(SAY)) {
+      if (!this.host.hasMessage(id) && !(value.told && this.told.isToldBesides(value.told))) {
         if (!value.isUrgent && this.host.isWriting(chat)) continue;
         this.host.write(chat, value);
         this.host.sayOutside(chat, value, this.settings);
@@ -912,6 +933,22 @@ export class Assistant {
     }
   }
 
+  /** Two machines that each had the assistant can have told the user of the same. Before something that waits is sent outside, this is looked at too. */
+  leaveOneOfEach(): void {
+    const { chat, host: { machines } } = this;
+    if (!chat || !machines.isSaidHere() || !machines.isUpToDate()) return;
+    for (const messageIds of this.told.same()) this.host.sayOnce(chat, messageIds);
+    const twice = this.told.twice();
+    if (twice.length > 0) this.host.takeBack(chat, twice);
+    this.told.compared();
+    if (twice.length > 0) this.host.changed();
+  }
+
+  /** The user has written to the assistant after these messages of its own. */
+  hasAnswered(messageIds: readonly string[]): void {
+    if (messageIds.length > 0) this.store.together(() => this.told.answered(messageIds));
+  }
+
   private async beginPlanned(chat: AssistantChat): Promise<void> {
     const planned = this.store.list<Planned>(PLANNED);
     if (planned.length === 0) return;
@@ -919,7 +956,9 @@ export class Assistant {
     for (const { id: which, value } of planned) {
       if (inHand.has(which) || this.againAt({ kind: 'planned', id: which }) > this.now() || this.stop.signal.aborted || !this.host.machines.isHere()) continue;
       const id = randomUUID();
-      const look: Look = { on: this.store.origin, things: [], items: [], beganAt: this.now(), planned: which };
+      const look: Look = {
+        on: this.store.origin, things: [], items: [], beganAt: this.now(), planned: which, occasions: this.told.beginWith([{ name: `planned:${which}` }]),
+      };
       this.store.put(LOOK, id, look);
       await this.beginLook(chat, id, look, { title: value.title, prompt: plannedPrompt(value, clockText(this.now(), this.host.timeZone())), outside: [] });
     }
@@ -1043,7 +1082,7 @@ export class Assistant {
   }
 
   /** A briefing that has failed. Whether the user needn't be told, as it goes on: something in it may have been the reason, and then it comes at once without that. */
-  private settleBriefing({ day, things, items, without }: Look, end: 'failed' | 'unanswered' | 'gone'): boolean {
+  private settleBriefing({ day, things, items, occasions = [], without }: Look, end: 'failed' | 'unanswered' | 'gone'): boolean {
     const now = this.now();
     const less: Without | undefined = without?.day ? undefined : { things: without?.things ?? things, day: without !== undefined || things.length === 0 };
     const next = end === 'gone' ? without : end === 'failed' ? less : undefined;
@@ -1053,33 +1092,36 @@ export class Assistant {
     for (const key of things) this.setThing(key, end === 'gone' ? 'look' : 'unsorted');
     if (!goesOn) this.store.put(LAST, 'together', { at: now } satisfies Moment);
     const againAt = end === 'failed' && next ? now : this.putOff({ kind: 'briefing', id: day ?? ONE }, end);
-    this.lookAgain(items, againAt);
+    this.lookAgain(items, occasions, againAt);
+    const name = occasions.find(({ of }) => of === undefined)?.name;
     if (day !== undefined) this.store.put(BRIEFING, day, { againAt, ...(next ? { without: next } : {}) } satisfies Briefing);
-    else if (goesOn) this.store.put(LAST, 'briefingAsked', { at: againAt, ...(next ? { without: next } : {}) } satisfies Wish);
+    else if (goesOn) this.store.put(LAST, 'briefingAsked', { at: againAt, ...(next ? { without: next } : {}), ...(name === undefined ? {} : { name }) } satisfies Wish);
     return goesOn;
   }
 
   private settleFailed(look: Look, end: 'failed' | 'unanswered' | 'gone'): void {
     const now = this.now();
+    const { occasions = [] } = look;
     for (const key of look.things) this.setThing(key, end === 'unanswered' ? 'unsorted' : 'look');
     if (end === 'failed') {
-      this.lookAgain(look.items, now);
+      this.lookAgain(look.items, occasions, now);
       const givenUp = this.failed.failed(piecesOf(look));
       if (givenUp) this.giveUp(givenUp);
       return;
     }
     for (const key of look.things) this.putOff(asThing(key), end);
-    for (const id of look.items) this.lookAgain([id], this.putOff(asItem(id), end));
+    for (const id of look.items) this.lookAgain([id], occasions, this.putOff(asItem(id), end));
     if (end === 'gone') return;
     this.failed.noAnswer();
     this.store.put(LAST, 'together', { at: now } satisfies Moment);
   }
 
-  private lookAgain(ids: readonly string[], at: number): void {
+  private lookAgain(ids: readonly string[], occasions: readonly Occasion[], at: number): void {
     const items = new Set(ids);
     for (const item of this.itemsThat((each) => items.has(each.id) && isOpenItem(each))) {
-      this.store.put(ITEM, item.id, { ...item, lookAt: at });
       const { id, due } = item;
+      this.store.put(ITEM, id, { ...item, lookAt: at });
+      this.told.isLater(id, occasions, at);
       if (due !== undefined && this.store.get<Brought>(BROUGHT, id)?.due === due) this.store.put(BROUGHT, id, { due, hasFailed: true } satisfies Brought);
     }
   }
@@ -1201,7 +1243,7 @@ export class Assistant {
     return this.openItems().filter((item) => (item.lookAt ?? NEVER) <= now || (this.momentOf(item) ?? NEVER) <= now);
   }
 
-  private async brief(chat: AssistantChat, day: string | undefined, without: Without | undefined): Promise<void> {
+  private async brief(chat: AssistantChat, day: string | undefined, without: Without | undefined, name: string): Promise<void> {
     const beganAt = this.now();
     const text = [
       without?.day ? WITHOUT_DAY : await this.host.day(chat, this.lastAt(LAST, 'briefed') || beganAt - DAY_MS, this.stop.signal),
@@ -1211,7 +1253,7 @@ export class Assistant {
       things: without ? [] : this.things().filter(({ id, value }) => value.state !== 'inLook' && !this.failed.has(asThing(id))),
       due: without?.day ? [] : this.dueItems(beganAt).filter(({ id }) => !this.failed.has(asItem(id))),
       withoutList: without?.day,
-      briefing: { day, text, without, beganAt },
+      briefing: { name, day, text, without, beganAt },
     });
   }
 
@@ -1220,7 +1262,9 @@ export class Assistant {
     readonly due: readonly AssistantItem[];
     readonly withoutList?: boolean | undefined;
     readonly missedBriefing?: boolean | undefined;
-    readonly briefing?: { readonly day: string | undefined; readonly text: string; readonly without: Without | undefined; readonly beganAt: number } | undefined;
+    readonly briefing?: {
+      readonly name: string; readonly day: string | undefined; readonly text: string; readonly without: Without | undefined; readonly beganAt: number;
+    } | undefined;
   }): Promise<void> {
     this.mayLook = false;
     const projects = await this.host.machines.projects();
@@ -1246,6 +1290,9 @@ export class Assistant {
       on: this.store.origin,
       things: things.map((thing) => thing.id),
       items: due.map((item) => item.id),
+      occasions: this.told.beginWith([
+        ...(briefing ? [{ name: briefing.name }] : []), ...things.map(({ id: of }) => ({ name: `thing:${of}`, of })), ...due.map((item) => this.told.timeOf(item, now)),
+      ]),
       beganAt: briefing?.beganAt ?? now,
       ...(briefing ? {
         isBriefing: true, ...(briefing.day !== undefined ? { day: briefing.day } : {}), ...(briefing.without ? { without: briefing.without } : {}),

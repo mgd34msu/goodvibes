@@ -55,7 +55,7 @@ export interface AssistantParts {
   >;
   readonly begin: DaemonTurnPipeline['spawnDelegatedSession'];
   readonly tellDevices: DaemonChannelBridge['dispatchScopedPush'];
-  readonly channelReplies: Pick<ChannelReplies, 'tellOutside' | 'takeOver' | 'letGo' | 'sendWaiting'>;
+  readonly channelReplies: Pick<ChannelReplies, 'tellOutside' | 'sayOnce' | 'takeOver' | 'letGo' | 'sendWaiting'>;
 }
 
 const timeZoneOf = ({ live, assistantMachines }: AssistantParts['daemon']): string =>
@@ -165,6 +165,8 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
         requiredAnyScopes: ['admin', 'session:read'],
       });
     },
+    sayOnce: ({ sessionId }, messageIds) => channelReplies.sayOnce(sessionId, messageIds.flatMap((id) => sink.getMessage(id)?.content ?? [])),
+    takeBack: (_chat, messageIds) => live.assistantPlace?.copy.takeOut(messageIds),
 
     look: async ({ sessionId, projectId }, { id, title, prompt, outside }) => {
       const chat = sink.getSession(sessionId);

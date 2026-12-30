@@ -88,8 +88,8 @@ export class AssistantStore implements AssistantCopy {
   /** Of this list of rows; another one, such as one from a backup, counts anew. */
   private readonly storeId: string;
   live: LiveRows | undefined;
-  /** Called with the kinds of what another machine gave. */
-  onTaken: ((kinds: ReadonlySet<string>) => void) | undefined;
+  /** Called with what another machine gave, by kinds. */
+  onTaken: ((taken: ReadonlyMap<string, readonly string[]>) => void) | undefined;
 
   private depth = 0;
   private hasNews = false;
@@ -141,6 +141,13 @@ export class AssistantStore implements AssistantCopy {
     return this.db.query<{ id: string; value_json: string }, [string]>(
       `SELECT id, value_json FROM ${this.rows} WHERE kind = ? AND is_deleted = 0 AND value_json IS NOT NULL ORDER BY seq`,
     ).all(kind).map(({ id, value_json }) => ({ id, value: JSON.parse(value_json) as T }));
+  }
+
+  /** Those of a kind whose ids begin with this. What follows it are letters and digits. */
+  under<T>(kind: string, start: string): Kept<T>[] {
+    return this.db.query<{ id: string; value_json: string }, [string, string]>(
+      `SELECT id, value_json FROM ${this.rows} WHERE kind = ?1 AND id > ?2 AND id < ?2 || '~' AND is_deleted = 0 AND value_json IS NOT NULL ORDER BY id`,
+    ).all(kind, start).map(({ id, value_json }) => ({ id, value: JSON.parse(value_json) as T }));
   }
 
   private known(kind: string, id: string): KnownRow | undefined {
@@ -298,7 +305,7 @@ export class AssistantStore implements AssistantCopy {
   }
 
   take(changes: readonly AssistantChange[]): void {
-    const kinds = new Set<string>();
+    const taken = new Map<string, string[]>();
     this.quietly(() => {
       const forOthers: { readonly kind: LiveKind; readonly id: string; readonly value: unknown }[] = [];
       for (const { kind, id, ...change } of changes) {
@@ -313,12 +320,14 @@ export class AssistantStore implements AssistantCopy {
         if (!now) continue;
         this.write(kind, id, now);
         if (isLive(kind)) forOthers.push({ kind, id, value: now.value });
-        kinds.add(kind);
+        const ids = taken.get(kind) ?? [];
+        ids.push(id);
+        taken.set(kind, ids);
       }
       if (forOthers.length > 0) this.live?.write(forOthers);
     });
-    if (kinds.size === 0) return;
-    this.onTaken?.(kinds);
+    if (taken.size === 0) return;
+    this.onTaken?.(taken);
     // A third machine may get it from here.
     this.tell();
   }

@@ -30,9 +30,10 @@ import {
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { FailedLooks, type Piece } from './failed-looks.ts';
 import { cantRead, MISSED_BRIEFING, momentHasCome, WITHOUT_DAY, WITHOUT_LIST, withoutThings } from './look-notes.ts';
+import { notAmong, OutsideNotes, type OutsideSource, type OutsideText } from './outside.ts';
 import type { AssistantStore, Kept } from './store.ts';
 import { briefingPrompt, chatInstructions, happenedText, lookInstructions, lookPrompt, shortened } from './texts.ts';
-import { isLookedAt, sortThing, type NewThing, type Thing } from './things.ts';
+import { isLookedAt, outsideOf, sortThing, type NewThing, type Thing } from './things.ts';
 
 const MINUTE_MS = 60_000;
 /** Without the decision model everything new is looked at together this often, and a look that got no answer is made again after it. */
@@ -92,8 +93,17 @@ export interface AssistantHost {
   sayOutside(chat: AssistantChat, message: UnaskedMessage, settings: AssistantSettings): void;
   /** Begins the work that waited for a machine which is on now. */
   beginWaiting(): void;
-  /** Begins a look in a chat of its own, with this id. */
-  look(chat: AssistantChat, look: { readonly id: string; readonly title: string; readonly prompt: string; readonly things: readonly Thing[] }): Promise<void>;
+  /** Begins a look in a chat of its own, with this id. `outside` is what its prompt has from outside. */
+  look(chat: AssistantChat, look: {
+    readonly id: string;
+    readonly title: string;
+    readonly prompt: string;
+    readonly outside: readonly OutsideText[];
+  }): Promise<void>;
+  /** What a chat counts as having read from outside. */
+  readIn(sessionId: string): readonly OutsideSource[];
+  /** It has read these too. */
+  noteRead(sessionId: string, texts: readonly OutsideText[]): void;
   stateOf(lookId: string): LookState;
   /** Stops a look that another machine makes now. */
   stop(lookId: string): void;
@@ -243,6 +253,7 @@ export class Assistant {
   private mayLook = false;
   private lookSoon: ReturnType<typeof setTimeout> | undefined;
   private readonly failed: FailedLooks;
+  private readonly outside: OutsideNotes;
   private readonly endings: (() => void)[] = [];
 
   constructor(
@@ -251,6 +262,7 @@ export class Assistant {
     private readonly now: () => number = Date.now,
   ) {
     this.failed = new FailedLooks(store, () => this.now());
+    this.outside = new OutsideNotes(store);
     store.onTaken = () => {
       this.unasked = undefined;
       this.titles = undefined;
@@ -452,7 +464,29 @@ export class Assistant {
       ...(newDue ? { due: newDue } : {}),
       ...(newLookAt !== undefined ? { lookAt: newLookAt } : {}),
       ...(newProject ? { project: newProject } : {}),
-    });
+    }, title === undefined && !note ? undefined : () => this.noteWrittenIn(sessionId, rest.id, about));
+  }
+
+  /**
+   * An entry was written in this chat. What the look has read from outside is behind it, or with `about` what that thing has
+   * and what the look has found beside the things. What the assistant's own chat has read, every look counts as read anyway.
+   */
+  noteWrittenIn(sessionId: string, itemId: string, about?: number): void {
+    const look = this.store.get<Look>(LOOK, sessionId);
+    const { chat } = this;
+    if (!look || !chat) return;
+    const sourcesOf = (key: string | undefined): OutsideSource[] => {
+      const thing = key === undefined ? undefined : this.store.get<Thing>(THING, key);
+      return thing ? outsideOf(thing) : [];
+    };
+    const found = notAmong(this.host.readIn(sessionId), this.host.readIn(chat.sessionId));
+    const key = about === undefined ? undefined : look.things[about - 1];
+    this.outside.add(itemId, key === undefined ? found : [...sourcesOf(key), ...notAmong(found,look.things.flatMap(sourcesOf))]);
+  }
+
+  /** These entries were read in this chat. */
+  noteRead(sessionId: string, items: readonly AssistantItem[]): void {
+    this.host.noteRead(sessionId, this.outside.in(items));
   }
 
   setItemState(id: string, state: AssistantItemState): AssistantItem {
@@ -1013,7 +1047,11 @@ export class Assistant {
     const names = [...things.map(({ value }) => value.title), ...due.map(({ title }) => title)];
     try {
       await this.host.look(chat, {
-        id, prompt, things: things.map(({ value }) => value), title: briefing ? 'Briefing' : names.length === 1 ? names[0]! : `${names.length} new things`,
+        id, prompt, title: briefing ? 'Briefing' : names.length === 1 ? names[0]! : `${names.length} new things`,
+        outside: [
+          ...things.flatMap(({ value }) => outsideOf(value).map((source) => ({ ...source, text: `${value.title}\n${value.text}` }))),
+          ...this.outside.in([...new Map([...due, ...about.open].map((item) => [item.id, item])).values()]),
+        ],
       });
     } catch (err) {
       if (this.stop.signal.aborted) return;

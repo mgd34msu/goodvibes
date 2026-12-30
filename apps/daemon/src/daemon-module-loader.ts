@@ -766,7 +766,7 @@ export function populateOptInCatalog(deps: {
       live.workflowsEngine = eng;
       daemonCtx.clusterBridges?.onWorkflowsReady(eng);
       // What the user has stopped is no news for them.
-      if (eng) eng.onOwnRunOver = (run, workflow) => { if (run.status !== 'cancelled') tellAssistant([workflowThing(run, workflow)]); };
+      if (eng) eng.onOwnRunOver = (run, workflow) => { if (run.status !== 'cancelled') tellAssistant([workflowThing(daemonCtx, run, workflow)]); };
     },
     whenToolsReady: (toolNames) => daemonCtx.whenToolsReady(toolNames),
     resolveWorkflowParentRunId: workflowRunOf,

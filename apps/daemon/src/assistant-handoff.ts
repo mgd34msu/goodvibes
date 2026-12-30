@@ -246,6 +246,7 @@ export class AssistantHandoff {
     const { agentSessionId: _agent, ...item } = before ?? { ...assistant.newItem(), title: req.title, about: { source: 'chat' as const } };
     const belongsTo = project ? { project: project.key } : {};
     assistant.keep({ ...item, state: 'waiting', machine: { nodeId: awaited.nodeId, name: awaited.name }, ...belongsTo }, () => {
+      if (!before && req.parentSessionId !== undefined) assistant.noteWrittenIn(req.parentSessionId, item.id);
       assistant.store.put(WAITS, item.id, {
         sessionId: randomUUID(), ...belongsTo, ...(nodeId !== undefined ? { nodeId } : {}),
         title: req.title, prompt: req.prompt, driverId: req.driverId, model: req.model, askedIn: req.parentSessionId,

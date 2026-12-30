@@ -12,7 +12,7 @@ import {
 } from '@goodvibes/contracts';
 import { isLost } from '@goodvibes/documents/pages';
 import { picturesWithin } from '@goodvibes/documents/pictures';
-import type { AssistantModuleHost, AssistantModuleOptions, LookState } from '@goodvibes/mod-assistant';
+import type { AssistantModuleHost, AssistantModuleOptions, LookState, OutsideText } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
 import { chosenChannels } from './assistant-channels.ts';
 import { AssistantChatCopy } from './assistant-chat-copy.ts';
@@ -20,6 +20,7 @@ import { dayForBriefing } from './assistant-day.ts';
 import { AssistantFiles } from './assistant-files.ts';
 import { AssistantHandoff } from './assistant-handoff.ts';
 import { AssistantPlace } from './assistant-place.ts';
+import { readFromIn } from './assistant-sources.ts';
 import { AssistantWork } from './assistant-work.ts';
 import type { ChannelReplies } from './channel-replies.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
@@ -91,6 +92,14 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
     return daemon.cutOffWork.isOpen(lookId) ? 'works' : 'unanswered';
   };
 
+  const noteRead = (sessionId: string, texts: readonly OutsideText[]): void => {
+    const known = new Set(policy.taintLedger.getSources(sessionId).map(({ surface, origin, text }) => [surface, origin, text].join('\0')));
+    for (const { surface, origin, text } of texts) {
+      exposure.record(sessionId, surface, origin);
+      if (!known.has([surface, origin, text].join('\0'))) policy.taintLedger.recordRead(sessionId, surface, origin, text);
+    }
+  };
+
   return {
     get machines() {
       return daemon.assistantMachines;
@@ -141,7 +150,7 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
       });
     },
 
-    look: async ({ sessionId, projectId }, { id, title, prompt, things }) => {
+    look: async ({ sessionId, projectId }, { id, title, prompt, outside }) => {
       const chat = sink.getSession(sessionId);
       await begin({
         parentSessionId: sessionId,
@@ -153,15 +162,11 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
         // Its folder is no repository, and it changes nothing there that another one would work on.
         worktree: false,
         session: { id, options: chat?.options, acpAgentId: engine.getSessionOverrides(sessionId)?.acpAgentId },
-        onSessionCreated: (lookId) => {
-          for (const { from, title: subject, text } of things) {
-            if (!from) continue;
-            exposure.record(lookId, from.surface, from.origin);
-            policy.taintLedger.recordRead(lookId, from.surface, from.origin, `${subject}\n${text}`);
-          }
-        },
+        onSessionCreated: (lookId) => noteRead(lookId, outside),
       });
     },
+    readIn: (sessionId) => readFromIn(exposure, sessionId),
+    noteRead,
     stateOf,
     stop: (lookId) => { engine.cancelTurn(lookId); },
     forget: (lookId) => {

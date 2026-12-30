@@ -1,7 +1,7 @@
 /** What a day has for the briefing of the assistant, beside its list and what came in: calendar, dates, agents, failures, open questions. */
 import { calendarDayIn, firstChars, momentIn, type SessionRecord } from '@goodvibes/contracts';
 import type { AssistantChat } from '@goodvibes/mod-assistant';
-import { howItEnded } from './assistant-work.ts';
+import { howItEnded, noteReadIn } from './assistant-work.ts';
 import type { DaemonContext } from './daemon-context.ts';
 
 /** As far as the briefing looks ahead for birthdays and the like. */
@@ -10,15 +10,21 @@ const DATES_DAYS = 7;
 const LINES = 60;
 const LINE_CHARS = 400;
 
-type Daemon = Pick<DaemonContext, 'sink' | 'tools' | 'live' | 'isUnattended'>;
+type Daemon = Pick<DaemonContext, 'sink' | 'tools' | 'live' | 'exposure' | 'policy' | 'isUnattended'>;
+
+interface Line {
+  readonly text: string;
+  /** The chat it comes from, when that is on this machine. */
+  readonly writtenIn?: string;
+}
 
 const oneLine = (text: string): string => firstChars(text.replaceAll(/\s+/g, ' ').trim(), LINE_CHARS);
 
 export async function dayForBriefing(
-  { sink, tools, live, isUnattended }: Daemon,
+  { sink, tools, live, exposure, policy, isUnattended }: Daemon,
   chat: AssistantChat,
   { since, now, zone, workspaceRoot, signal }: {
-    /** When the last briefing was written. */
+    /** When the work on the last briefing that came began. */
     readonly since: number;
     readonly now: number;
     readonly zone: string;
@@ -60,17 +66,19 @@ export async function dayForBriefing(
     ...[...sink.listApprovals(true), ...elsewhere.approvals].map((card) => ({ ...card, what: card.summary })),
     ...[...sink.listSecretPrompts(), ...elsewhere.secretPrompts].map((card) => ({ ...card, what: card.label })),
   ];
-  const parts: ReadonlyArray<readonly [string, readonly string[]]> = [
-    ['What your agents have done since the last briefing', agents.map((session) => `${nameOf(session)}: ${endOf(session)?.how ?? 'It still works.'}`)],
+  const parts: ReadonlyArray<readonly [string, readonly Line[]]> = [
+    ['What your agents have done since the last briefing', agents.map((session) => ({
+      text: `${nameOf(session)}: ${endOf(session)?.how ?? 'It still works.'}`, writtenIn: session.id,
+    }))],
     ['Chats of the user that could not finish since then', changed.flatMap((session) => {
       if (session.agent || session.assistant || isUnattended(session.id)) return [];
       const end = endOf(session);
-      return end?.hasFailed ? [`${nameOf(session)}: ${end.how}`] : [];
+      return end?.hasFailed ? [{ text: `${nameOf(session)}: ${end.how}`, writtenIn: session.id }] : [];
     })],
     ['Questions that stand on a card and wait for the user', cards.flatMap(({ sessionId, what, elsewhere: on }) => {
-      if (on) return [`"${on.chat ?? 'One of your agents'}" on ${on.name} asks: ${what}`];
+      if (on) return [{ text: `"${on.chat ?? 'One of your agents'}" on ${on.name} asks: ${what}` }];
       const session = sink.getSession(sessionId);
-      return session ? [`${nameOf(session)} asks: ${what}`] : [];
+      return session ? [{ text: `${nameOf(session)} asks: ${what}`, writtenIn: session.id }] : [];
     })],
   ];
   return [
@@ -78,7 +86,10 @@ export async function dayForBriefing(
     ...(dates === undefined ? [] : [`## Birthdays and other dates of the next ${DATES_DAYS} days\n${dates}`]),
     ...parts.filter(([, lines]) => lines.length > 0).map(([heading, lines]) => [
       `## ${heading}`,
-      ...lines.slice(0, LINES).map((line) => `- ${oneLine(line)}`),
+      ...lines.slice(0, LINES).map(({ text, writtenIn }) => {
+        if (writtenIn !== undefined && writtenIn !== chat.sessionId) noteReadIn({ exposure, policy }, writtenIn, chat.sessionId);
+        return `- ${oneLine(text)}`;
+      }),
       ...(lines.length > LINES ? [`(${lines.length - LINES} more)`] : []),
     ].join('\n')),
   ].join('\n\n') || '(nothing is known of it)';

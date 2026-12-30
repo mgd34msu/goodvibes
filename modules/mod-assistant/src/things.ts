@@ -2,6 +2,7 @@
 import { firstChars, type AssistantLooksAt, type AssistantSource } from '@goodvibes/contracts';
 import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { newThingBattery } from './batteries.ts';
+import type { OutsideSource } from './outside.ts';
 
 /** How much of a text the decision model gets. */
 const SORTED_CHARS = 2_000;
@@ -17,7 +18,9 @@ export interface NewThing {
   readonly text: string;
   readonly at: number;
   /** Which way the text came and who wrote it, when that is somebody outside. */
-  readonly from?: { readonly surface: 'email' | 'calendar' | 'ci'; readonly origin: string } | undefined;
+  readonly from?: OutsideSource | undefined;
+  /** For a text that an agent wrote: what that agent had read from outside. */
+  readonly readFrom?: readonly OutsideSource[] | undefined;
 }
 
 export interface Thing extends Omit<NewThing, 'key'> {
@@ -30,6 +33,9 @@ export interface Thing extends Omit<NewThing, 'key'> {
     /** A look is at it. */
     | 'inLook';
 }
+
+/** Where a thing comes from outside. */
+export const outsideOf = ({ from, readFrom = [] }: Thing): OutsideSource[] => [...(from ? [from] : []), ...readFrom];
 
 const SWITCH_OF: Partial<Record<AssistantSource, keyof AssistantLooksAt>> = {
   mail: 'mail', calendar: 'calendar', date: 'dates', check: 'checks', automation: 'automation',

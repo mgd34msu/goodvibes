@@ -31,6 +31,7 @@ import { listText, settingsText, type ListAround } from './texts.ts';
 export { Assistant, NOT_SET_UP, type AssistantChat, type AssistantHost, type LookState, type UnaskedMessage } from './assistant.ts';
 export { assistantDecisionBatteries, newThingBattery } from './batteries.ts';
 export { AssistantStore, type Kept, type LiveKind, type LiveRows } from './store.ts';
+export type { OutsideSource, OutsideText } from './outside.ts';
 export type { NewThing, Thing } from './things.ts';
 
 /** What the module asks of the service for its calls and tools, besides what the assistant itself does. */
@@ -237,11 +238,13 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
       inputSchema: z.object({ over: z.boolean().optional() }),
       whyWithheld: forAssistant,
       activityLabel: () => 'Looking at its list',
-      execute: async (input) => {
+      execute: async (input, toolCtx) => {
         const { over = false } = input as { over?: boolean };
         const { items, total } = active().items(over, 200, 0);
         const rest = total > items.length ? `\n(${total - items.length} more that are older)` : '';
-        return { output: `${listText(items, await listAround())}${rest}`, detail: total === 1 ? '1 entry' : `${total} entries` };
+        const output = `${listText(items, await listAround())}${rest}`;
+        active().noteRead(toolCtx.sessionId, items);
+        return { output, detail: total === 1 ? '1 entry' : `${total} entries` };
       },
     });
     ctx.registerTool?.({
@@ -267,6 +270,7 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
         const wanted = input as Parameters<Assistant['keepAsAssistant']>[1];
         const around = await listAround();
         const item = active().keepAsAssistant(toolCtx.sessionId, wanted.project ? { ...wanted, project: projectCalled(around.projects, wanted.project).key } : wanted);
+        active().noteRead(toolCtx.sessionId, [item]);
         return { output: `It stands on your list now:\n${listText([item], around)}`, detail: item.title };
       },
     });

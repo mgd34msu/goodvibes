@@ -523,13 +523,16 @@ class TriggerScreen extends PagesScreen<Page> {
     ];
   }
 
-  private triggerView({ id, name, eventType, projectId }: ListedTrigger): View {
+  private triggerView(trigger: ListedTrigger): View {
+    const { id, name, eventType, projectId, grantId } = trigger;
     const { rows, total = 0, problem } = this.history ?? {};
     const project = this.client.getState().projects.find((one) => one.id === projectId)?.name;
+    const runsNothing = grantId !== undefined && this.commands !== undefined && !commandOfTrigger(trigger, this.commands);
     return {
       title: name,
       lines: [
         { text: `${triggerEventText(eventType)}. It runs in ${project ?? (projectId === undefined ? 'the project of the event' : 'a project that is gone')}.` },
+        ...(runsNothing ? [{ text: triggerText(trigger, this.commands), isWarning: true }] : []),
         ...(problem === undefined ? [] : [{ text: whyNotDone('What it did could not be loaded', problem), isWarning: true }]),
         ...(rows ? (total === 0 ? [{ text: 'It has not run yet.' }] : []) : problem === undefined ? [{ text: 'What it did is loading…' }] : []),
       ],

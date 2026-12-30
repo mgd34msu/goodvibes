@@ -39,6 +39,9 @@
   color: var(--text);
 }
 
+/* All tabs of a page on one row, also in a window that isn't wide */
+.gv-dest-root .gv-btn[aria-pressed] { padding-inline: 7px; }
+
 .gv-dest-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));

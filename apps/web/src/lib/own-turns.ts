@@ -3,7 +3,7 @@ import { shownMessage } from '@goodvibes/contracts/message-files';
 import { MISSING_OWN_TURN_NOTE, ownTurnDetail } from '@goodvibes/contracts/own-turn';
 import { wordsOf } from './reply-order.ts';
 
-/** A message of a turn the program began by itself. */
+/** A message of a turn the program began by itself, or of the assistant that nobody asked for. */
 export interface OwnTurnPlace {
   /** Goes on in the reply before, because a helper of that reply has ended. */
   readonly isFolded: boolean;
@@ -20,9 +20,11 @@ export interface OwnTurnPlaces {
 }
 
 const NONE: OwnTurnPlaces = { byMessage: new Map(), goingOn: new Set(), empty: new Set() };
+/** What the assistant writes by itself, or when it was told what has happened. */
+const NOT_ASKED: OwnTurnPlace = { isFolded: false, isAsked: false };
 
 export function ownTurnPlaces(messages: readonly MessageRecord[], thinking: Readonly<Record<string, string>>): OwnTurnPlaces {
-  if (!messages.some(({ ownTurn }) => ownTurn)) return NONE;
+  if (!messages.some(({ ownTurn, happened, unasked }) => ownTurn ?? happened ?? unasked)) return NONE;
   const byMessage = new Map<string, OwnTurnPlace>();
   const goingOn = new Set<string>();
   const empty = new Set<string>();
@@ -40,7 +42,10 @@ export function ownTurnPlaces(messages: readonly MessageRecord[], thinking: Read
         calls = new Set();
         reply = undefined;
       }
-      place = ownTurn && { isFolded, isAsked: isFolded && (place?.isAsked ?? true) };
+      place = ownTurn ? { isFolded, isAsked: isFolded && (place?.isAsked ?? true) } : message.happened && NOT_ASKED;
+    } else if (message.unasked) {
+      byMessage.set(id, NOT_ASKED);
+      continue;
     } else if (role === 'assistant') {
       for (const { callId } of tools) calls.add(callId);
       const isEmpty = message.deliveryState === 'sent' && !message.content.trim() && tools.length === 0 && !message.thinking && !thinking[id];
@@ -59,6 +64,7 @@ export function ownTurnPlaces(messages: readonly MessageRecord[], thinking: Read
 function shownText(message: MessageRecord): string {
   if (message.role === 'assistant') return wordsOf(message);
   if (message.isSummary) return message.content;
+  if (message.happened) return message.happened.text;
   const detail = message.ownTurn && ownTurnDetail(message.ownTurn);
   return detail === undefined ? shownMessage(message) : `${shownMessage(message)}\n${detail}`;
 }

@@ -1,5 +1,5 @@
 /** The assistant in words: what it does right now, what a message of it is about, and what stands on its list. */
-import type { AssistantAbout, AssistantItem, AssistantSource, AssistantState, MessageRecord } from '@goodvibes/contracts';
+import { firstChars, type AssistantAbout, type AssistantItem, type AssistantSource, type AssistantState, type MessageRecord } from '@goodvibes/contracts';
 import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
 
 const DAY_MS = 86_400_000;
@@ -9,12 +9,15 @@ const dayStart = (at: number): number => new Date(at).setHours(0, 0, 0, 0);
 /** How many days from today a moment is on this device's clock: 0 for today, 1 for tomorrow. */
 const daysAway = (at: number, now: number): number => Math.round((dayStart(at) - dayStart(now)) / DAY_MS);
 
-const timeText = (at: number): string => new Date(at).toLocaleTimeString(DATE_LANGUAGE, { hour: 'numeric', minute: '2-digit' });
+/** "9:14 AM" */
+export const clockTime = (at: number): string => new Date(at).toLocaleTimeString(DATE_LANGUAGE, { hour: 'numeric', minute: '2-digit' });
 
-function dateText(at: number, now: number): string {
-  const isThisYear = new Date(at).getFullYear() === new Date(now).getFullYear();
-  return new Date(at).toLocaleDateString(DATE_LANGUAGE, { month: 'short', day: 'numeric', ...(isThisYear ? {} : { year: 'numeric' }) });
-}
+/** Without the year nobody takes it for another one: that long there are no two such dates. */
+const HALF_A_YEAR = 180;
+
+const dateText = (at: number, now: number): string => new Date(at).toLocaleDateString(DATE_LANGUAGE, {
+  month: 'short', day: 'numeric', ...(Math.abs(daysAway(at, now)) < HALF_A_YEAR ? {} : { year: 'numeric' }),
+});
 
 const nearDay = (at: number, now: number): string =>
   ({ '-1': 'yesterday', 0: 'today', 1: 'tomorrow' } as Readonly<Record<string, string>>)[daysAway(at, now)] ?? dateText(at, now);
@@ -24,15 +27,16 @@ export function dayLine(at: number, now = Date.now()): string {
   const away = daysAway(at, now);
   if (away === 0) return 'Today';
   if (away === -1) return 'Yesterday';
-  const isThisYear = new Date(at).getFullYear() === new Date(now).getFullYear();
-  return new Date(at).toLocaleDateString(DATE_LANGUAGE, { weekday: 'long', month: 'long', day: 'numeric', ...(isThisYear ? {} : { year: 'numeric' }) });
+  return new Date(at).toLocaleDateString(DATE_LANGUAGE, {
+    weekday: 'long', month: 'long', day: 'numeric', ...(Math.abs(away) < HALF_A_YEAR ? {} : { year: 'numeric' }),
+  });
 }
 
 export const isSameDay = (a: number, b: number): boolean => dayStart(a) === dayStart(b);
 
 /** "at 2:30 PM", "tomorrow at 8:00 AM", "Jan 1 at 9:00 AM". */
 export function momentText(at: number, now = Date.now()): string {
-  const time = `at ${timeText(at)}`;
+  const time = `at ${clockTime(at)}`;
   return daysAway(at, now) === 0 ? time : `${nearDay(at, now)} ${time}`;
 }
 
@@ -44,7 +48,7 @@ export const dueAt = (due: string): number => Date.parse(isDay(due) ? `${due}T00
 /** "today", "tomorrow", "Jan 1", and with a time "tomorrow at 9:30 AM". */
 export function dueText(due: string, now = Date.now()): string {
   const at = dueAt(due);
-  return isDay(due) ? nearDay(at, now) : `${nearDay(at, now)} at ${timeText(at)}`;
+  return isDay(due) ? nearDay(at, now) : `${nearDay(at, now)} at ${clockTime(at)}`;
 }
 
 /** What it does right now, for the line below its name. Nothing when there is nothing to say. */
@@ -54,9 +58,28 @@ export function assistantLine(state: AssistantState, isAnswering: boolean, now =
   const does = isAnswering ? 'Writing…'
     : first ? `${first.title}${more.length > 0 ? ` and ${more.length} more` : ''}`
       : settings.isPaused ? 'Paused, it only answers'
-        : nextLookAt !== undefined && nextLookAt > now ? `Looks again ${momentText(nextLookAt, now)}` : '';
+        // Within a day the time alone says when
+        : nextLookAt !== undefined && nextLookAt > now ? `Looks again ${nextLookAt - now < DAY_MS ? `at ${clockTime(nextLookAt)}` : momentText(nextLookAt, now)}` : '';
   const on = machine && !machine.isThisOne ? `On ${machine.name}` : '';
   return [does, on].filter(Boolean).join(' · ');
+}
+
+/** The first words of a message in one line, without the marks of its formatting. */
+export const plainWords = (text: string): string => firstChars(text, 400)
+  .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+  .replace(/^\s*(?:#{1,6}|>|[-*+]|\d+\.)\s+/gm, '')
+  .replace(/`+/g, '')
+  .replace(/(?<!\w)[*_~]{1,3}(?=\S)|(?<=\S)[*_~]{1,3}(?!\w)/g, '')
+  .replace(/\s+/g, ' ')
+  .trim();
+
+/** What stands below its name above the chats. `needsUser` for what can't go on without the user. */
+export function placeLine(state: AssistantState | undefined, isAnswering: boolean): { readonly text: string; readonly needsUser: boolean } {
+  if (!state) return { text: '', needsUser: false };
+  const { chat, needsYou, last } = state;
+  if (needsYou > 0) return { text: needsYou === 1 ? 'Something needs you' : `${needsYou} things need you`, needsUser: true };
+  const said = last && `${last.isFromUser ? 'You: ' : ''}${plainWords(last.text)}`;
+  return { text: !chat ? 'Set it up' : isAnswering ? 'Writing…' : said ?? 'Say hello', needsUser: false };
 }
 
 const ABOUT: Readonly<Record<AssistantSource, { readonly one: string; readonly named: string; readonly open: string }>> = {
@@ -71,10 +94,15 @@ const ABOUT: Readonly<Record<AssistantSource, { readonly one: string; readonly n
   briefing: { one: 'your day', named: '', open: 'Open Calendar' },
 };
 
-/** "About the mail “Your hosting renews”". */
-export function aboutLine({ source, title }: AssistantAbout): string {
-  const words = ABOUT[source];
-  return title ? `About ${words.named ? `${words.named} ` : ''}“${title}”` : `About ${words.one}`;
+/** Whether there is something to open. What was said in the chat stands there. */
+export const canOpenAbout = ({ source, id }: AssistantAbout): boolean => source !== 'chat' && !(source === 'agent' && id === undefined);
+
+/** Above a message it wrote by itself: "7:57 PM · Your hosting renews", beside the control that says it is a mail. */
+export function aboutLine(about: AssistantAbout, at: number): string {
+  const { source, title } = about;
+  const { one, named } = ABOUT[source];
+  const what = title && (canOpenAbout(about) ? title : `About ${named} “${title}”`);
+  return [clockTime(at), source === 'chat' ? undefined : source === 'briefing' ? 'Daily briefing' : what ?? `About ${one}`].filter(Boolean).join(' · ');
 }
 
 export const openAboutLabel = ({ source }: AssistantAbout): string => ABOUT[source].open;
@@ -94,9 +122,9 @@ export function itemLine(item: AssistantItem, now = Date.now()): string {
   return text && text[0]!.toUpperCase() + text.slice(1);
 }
 
-/** The first of the messages that no screen has shown yet: the assistant wrote the last `unread` ones it wrote. */
+/** The first of the messages that no screen has shown yet: the last `unread` ones it wrote. One that is still being written doesn't count. */
 export function firstUnread(messages: readonly MessageRecord[], unread: number): string | undefined {
   if (unread <= 0) return undefined;
-  const written = messages.filter(({ role, isSummary }) => role === 'assistant' && !isSummary);
+  const written = messages.filter(({ role, isSummary, deliveryState }) => role === 'assistant' && !isSummary && deliveryState !== 'streaming');
   return written[Math.max(0, written.length - unread)]?.id;
 }

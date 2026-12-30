@@ -54,6 +54,16 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'acp.agents.public': 'ui',
   'acp.agents.remove': 'ui',
   'approval.resolve': 'ui',
+  'assistant.briefNow': 'ui',
+  'assistant.change': 'ui',
+  'assistant.items': 'ui',
+  'assistant.markRead': 'ui',
+  'assistant.picture': 'ui',
+  'assistant.saveItem': 'ui',
+  'assistant.setItemState': 'ui',
+  'assistant.setPicture': 'ui',
+  'assistant.start': 'ui',
+  'assistant.state': 'ui',
   'auth.oidc.configure': 'ui',
   'auth.oidc.revokeUser': 'ui',
   'auth.oidc.unrevokeUser': 'ui',
@@ -780,6 +790,11 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'usage.prices': 'ui',
   'usage.setPrice': 'ui',
   'v3.import': 'ui',
+  'voice.call.end': 'ui',
+  'voice.call.next': 'ui',
+  'voice.call.say': 'ui',
+  'voice.call.sound': 'ui',
+  'voice.call.start': 'ui',
   'voice.capture.backends': 'ui',
   'voice.capture.cancel': 'ui',
   'voice.capture.diagnoseFailure': 'ui',
@@ -800,6 +815,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'voice.spoken.stripMarkdown': 'internal',
   'voice.synthesize': 'ui',
   'voice.transcribe': 'ui',
+  'voice.voices': 'ui',
   'watchers.list': 'ui',
   'watchers.notWatched': 'ui',
   'watchers.pause': 'ui',
@@ -926,21 +942,46 @@ function extractRegisteredRpcs(prodFiles: readonly string[], repoRoot: string): 
   return registered;
 }
 
-function collectStringLiteralRefs(files: readonly string[], targetMethods: ReadonlySet<string>): Map<string, Set<string>> {
+/** The methods that a list such as `export const SOME_CALLS = { state: 'some.state' }` gives a name, as `SOME_CALLS.state`. */
+function collectNamedMethods(files: readonly string[]): Map<string, string> {
+  const named = new Map<string, string>();
+  for (const file of files) {
+    const sourceText = readFileSync(file, 'utf8');
+    if (!/\bconst \w+_CALLS\b/.test(sourceText)) continue;
+    const visit = (node: ts.Node): void => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text.endsWith('_CALLS') && node.initializer) {
+        const list = ts.isAsExpression(node.initializer) ? node.initializer.expression : node.initializer;
+        for (const prop of ts.isObjectLiteralExpression(list) ? list.properties : []) {
+          if (!ts.isPropertyAssignment(prop) || !ts.isIdentifier(prop.name)) continue;
+          const method = readStringLiteralValue(prop.initializer);
+          if (method !== undefined) named.set(`${node.name.text}.${prop.name.text}`, method);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(parseSourceFile(file, sourceText));
+  }
+  return named;
+}
+
+function collectMethodRefs(files: readonly string[], targetMethods: ReadonlySet<string>, named: ReadonlyMap<string, string>): Map<string, Set<string>> {
   const refs = new Map<string, Set<string>>();
   for (const file of files) {
     const sourceText = readFileSync(file, 'utf8');
     const sf = parseSourceFile(file, sourceText);
     const visit = (node: ts.Node): void => {
-      if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-        if (targetMethods.has(node.text)) {
-          let filesForMethod = refs.get(node.text);
-          if (!filesForMethod) {
-            filesForMethod = new Set<string>();
-            refs.set(node.text, filesForMethod);
-          }
-          filesForMethod.add(file);
+      const method = ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)
+        ? node.text
+        : ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)
+          ? named.get(`${node.expression.text}.${node.name.text}`)
+          : undefined;
+      if (method !== undefined && targetMethods.has(method)) {
+        let filesForMethod = refs.get(method);
+        if (!filesForMethod) {
+          filesForMethod = new Set<string>();
+          refs.set(method, filesForMethod);
         }
+        filesForMethod.add(file);
       }
       ts.forEachChild(node, visit);
     };
@@ -978,8 +1019,9 @@ for (const rpc of registeredRpcs) {
 }
 
 const registeredMethodNames = new Set(registeredByMethod.keys());
-const clientRefs = collectStringLiteralRefs(clientFiles, registeredMethodNames);
-const testRefs = collectStringLiteralRefs(testFiles, registeredMethodNames);
+const namedMethods = collectNamedMethods(prodFiles);
+const clientRefs = collectMethodRefs(clientFiles, registeredMethodNames, namedMethods);
+const testRefs = collectMethodRefs(testFiles, registeredMethodNames, namedMethods);
 
 // 2. Validate exposure classification, ui-planned freeze, and UI caller requirement.
 const categoryCounts: Record<RpcExposure, number> = {

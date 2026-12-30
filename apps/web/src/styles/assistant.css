@@ -1,0 +1,198 @@
+/* The assistant: loaded with its parts, after the styles of the app */
+
+/* What it looks like */
+.gv-face { position: relative; display: inline-block; flex: none; line-height: 0; }
+.gv-face > svg { display: block; overflow: visible; }
+.gv-face > img { display: block; border-radius: 50%; object-fit: cover; }
+.gv-face-empty { display: block; width: 100%; height: 100%; border-radius: 50%; background: var(--surface-2); }
+
+/* At work it looks at something, and with less motion it holds still that way */
+.gv-face[data-mood='work'] .gv-face-eyes { transform: translate(3px, -3px); animation: gv-face-looks 3.6s ease-in-out infinite; }
+@keyframes gv-face-looks {
+  0%, 20% { transform: translate(3px, -3px); }
+  30%, 62% { transform: translate(-4px, 1px); }
+  72%, 100% { transform: translate(3px, -3px); }
+}
+.gv-face[data-mood='needsYou']::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 30%;
+  height: 30%;
+  max-width: 14px;
+  max-height: 14px;
+  border-radius: 50%;
+  background: var(--warn);
+}
+
+/* Its place above the chats */
+.gv-assistant-room { flex: none; height: 52px; margin: 6px 0 4px; }
+.gv-assistant-place {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 52px;
+  margin: 6px 0 4px;
+  padding: 0 10px 0 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--motion-fast) ease-out;
+}
+.gv-assistant-place:hover { background: color-mix(in srgb, var(--surface-2) 55%, transparent); }
+.gv-assistant-place.active { background: var(--surface-2); }
+.gv-assistant-place:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.gv-assistant-texts { display: flex; flex: 1; flex-direction: column; min-width: 0; line-height: 18px; }
+.gv-assistant-name { font-size: var(--text-sm); font-weight: var(--weight-medium); }
+.gv-assistant-last { font-size: var(--text-xs); color: var(--text-3); }
+.gv-assistant-last.needs-you { color: var(--warn); }
+
+.gv-assistant-unread {
+  flex: none;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: var(--radius-full);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 11px;
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+  text-align: center;
+}
+/* On the button of the narrow sidebar and of a phone's bar at the top */
+.gv-assistant-button { position: relative; }
+.gv-assistant-button > .gv-assistant-unread { position: absolute; top: -1px; right: -1px; min-width: 16px; padding: 0 4px; font-size: 10px; line-height: 16px; }
+
+/* Elsewhere the sidebar is in view */
+@media (min-width: 901px) { .gv-icon-btn.gv-assistant-button { display: none; } }
+
+/* The head of its chat and its list */
+.gv-assistant-who {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  margin: -3px 0;
+  padding: 3px 8px 3px 4px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+}
+.gv-assistant-who:hover { background: color-mix(in srgb, var(--surface-2) 55%, transparent); }
+.gv-assistant-who:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.gv-assistant-who .gv-assistant-texts { line-height: 17px; }
+.gv-assistant-who .gv-assistant-name { font-size: var(--text-base); letter-spacing: -0.01em; }
+
+/* In its chat */
+.gv-assistant-greeting { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; }
+.gv-day-line { padding: 6px 0 12px; font-size: var(--text-xs); color: var(--text-3); text-align: center; }
+.gv-about-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 26px;
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+.gv-about-line > span { min-width: 0; }
+.gv-about-open {
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+.gv-about-open:hover { text-decoration: underline; }
+.gv-about-open:focus-visible { outline: none; border-radius: var(--radius-xs); box-shadow: var(--focus-ring); }
+
+/* Setting it up, and Customize */
+.gv-assistant-setup { max-width: 560px !important; }
+.gv-assistant-look { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px 18px; }
+.gv-assistant-look > :first-child { grid-row: 1 / 3; }
+
+/* No part has more than seven, so no row breaks and all of them are of one size */
+.gv-look-choices { display: grid; grid-template-columns: repeat(7, minmax(0, 44px)); gap: 4px; }
+.gv-look-choice {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 1;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  cursor: pointer;
+}
+.gv-look-choice .gv-face { width: 78% !important; height: auto !important; }
+.gv-look-choice .gv-face > svg { width: 100%; height: auto; }
+.gv-look-choice:hover { background: color-mix(in srgb, var(--surface-2) 70%, transparent); }
+.gv-look-choice[aria-checked='true'] { background: var(--surface-2); box-shadow: inset 0 0 0 1.5px var(--accent); }
+.gv-look-choice:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.gv-look-color { width: 52%; aspect-ratio: 1; border-radius: 50%; }
+
+.gv-choice-row { display: flex; align-items: flex-start; gap: 10px; font-size: var(--text-sm); cursor: pointer; }
+.gv-choice-row > input { flex: none; margin: 3px 0 0; }
+.gv-choice-row > span { min-width: 0; overflow-wrap: anywhere; }
+.gv-choice-row small { display: block; font-size: 12px; color: var(--text-3); }
+.gv-choice-row > .gv-btn { flex: none; margin-left: auto; }
+
+.gv-setting-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: var(--text-sm); }
+.gv-setting-row > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.gv-setting-row > :last-child:not(:first-child) { flex: none; }
+.gv-setting-row small { display: block; font-size: 12px; color: var(--text-3); }
+
+.gv-input.gv-time { width: 124px; }
+
+/* Opened below the row it belongs to */
+.gv-connect-form { display: flex; flex-direction: column; gap: 10px; padding: 2px 0 6px 14px; }
+.gv-connect-form .gv-section-label { padding-inline: 0; }
+.gv-connect-form > .gv-btn, .gv-connect-form > form > .gv-btn { align-self: flex-start; }
+
+/* The row another page is opened for */
+.gv-dest-root [data-wanted] { background: var(--accent-soft); }
+
+/* Its list */
+.gv-item-row { display: flex; align-items: flex-start; gap: 10px; padding: 6px 0; }
+.gv-item-row > .gv-item-check { flex: none; }
+.gv-item-over { display: grid; place-items: center; width: 30px; height: 30px; color: var(--text-3); }
+.gv-item-buttons { display: flex; flex: none; gap: 2px; }
+.gv-item-texts { flex: 1; min-width: 0; padding-top: 4px; overflow-wrap: anywhere; }
+/* A browser draws the field for a time higher than the one for a day */
+.gv-item-when { display: flex; gap: 8px; }
+.gv-item-when .gv-input { flex: 1; }
+.gv-item-links { display: flex; gap: 14px; padding-top: 2px; font-size: 12px; }
+.gv-item-check .gv-item-hover, .gv-item-check:hover .gv-item-empty { display: none; }
+.gv-item-check:hover .gv-item-hover { display: inline; }
+.gv-item-line { font-size: 12px; color: var(--text-3); }
+.gv-item-line.needs-you { color: var(--warn); }
+
+@media (max-width: 900px) {
+  .gv-assistant-place, .gv-assistant-room { height: 56px; }
+  .gv-assistant-who { flex: 1 1 0; padding-left: 0; }
+  /* The room around its buttons, which are larger for a finger, isn't taken from the words */
+  .gv-item-row { gap: 2px; }
+  /* Beside the figure its buttons would stand below each other */
+  .gv-assistant-look > :first-child { grid-row: auto; }
+  .gv-assistant-look > :last-child { grid-column: 1 / -1; }
+  .gv-item-row > .gv-item-check { margin-left: -13px; }
+  .gv-item-over { width: 44px; height: 44px; }
+  .gv-item-texts { padding-top: 11px; }
+  .gv-item-buttons { gap: 0; margin-right: -13px; }
+}

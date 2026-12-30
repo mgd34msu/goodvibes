@@ -1,7 +1,7 @@
 import type { ModuleManifest } from '@goodvibes/contracts';
 
 /**
- * Static lightweight manifests for all 37 opt-in daemon modules.
+ * Static lightweight manifests for all 38 opt-in daemon modules.
  * Keeping manifests completely decoupled from runtime module imports allows
  * `modules.list` and daemon startup to advertise the full catalog with zero
  * eager module evaluation or SQLite DDL for disabled modules.
@@ -158,13 +158,14 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     name: 'Voice',
     version: '4.5.0',
     kind: 'tool-pack',
-    description: 'Speaking instead of typing, and answers read aloud, with a speech service or a program on this computer',
+    description: 'Speaking instead of typing, answers read aloud, and calls, with a speech service or a program on this computer',
     capabilities: [
-      'voice.providers', 'voice.synthesize', 'voice.transcribe',
+      'voice.providers', 'voice.voices', 'voice.synthesize', 'voice.transcribe',
       'voice.recordings.list', 'voice.recordings.add', 'voice.recordings.stop', 'voice.recordings.discard', 'voice.capture.backends',
       'voice.capture.noiseSuppressionSupport', 'voice.capture.diagnoseFailure', 'voice.capture.start',
       'voice.capture.stop', 'voice.capture.cancel', 'voice.capture.status', 'voice.spoken.stripMarkdown', 'voice.spoken.start',
       'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish', 'voice.spoken.status',
+      'voice.call.start', 'voice.call.sound', 'voice.call.say', 'voice.call.next', 'voice.call.end',
     ],
   },
   'mod-payments': {
@@ -199,6 +200,17 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     kind: 'tool-pack',
     description: 'Web links you keep, with notes and tags; the agent sees them without sign-in data',
     capabilities: ['bookmarks.save', 'bookmarks.update', 'bookmarks.list', 'bookmarks.search', 'bookmarks.delete'],
+  },
+  'mod-assistant': {
+    id: 'mod-assistant',
+    name: 'Assistant',
+    version: '4.5.0',
+    kind: 'tool-pack',
+    description: 'One lasting chat with an agent that also works between your messages: it looks at new mail, your calendar, dates, checks and schedules, keeps a list, writes a daily briefing and hands work to other agents',
+    capabilities: [
+      'assistant.state', 'assistant.start', 'assistant.change', 'assistant.picture', 'assistant.setPicture',
+      'assistant.markRead', 'assistant.briefNow', 'assistant.items', 'assistant.saveItem', 'assistant.setItemState',
+    ],
   },
   'mod-checkins': {
     id: 'mod-checkins',

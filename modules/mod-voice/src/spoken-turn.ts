@@ -13,6 +13,9 @@ const MAY_BEGIN_CODE = /[ \t]*(?:[-*+]?|\d{1,9}[.)]?|`{1,2}|`{3,}[^`]*|~{1,2}|~{
 
 /** Leaves blocks of code out of a text that comes in pieces. */
 export class StreamingCodeFenceFilter {
+  /** @param instead what is said in place of a block of code */
+  constructor(private readonly instead = '(code omitted)') {}
+
   private fence: CodeFence | undefined;
   private carry = '';
   private atLineStart = true;
@@ -38,7 +41,7 @@ export class StreamingCodeFenceFilter {
       if (end !== 'before') return '';
     }
     this.fence = codeFence(line);
-    return this.fence ? `${this.fence.lead} (code omitted) \n` : `${line}\n`;
+    return this.fence ? `${this.fence.lead} ${this.instead} \n` : `${line}\n`;
   }
 
   /** Whether the line has to be there as a whole before it is known what it is. */
@@ -103,14 +106,24 @@ export class StreamingCodeFenceFilter {
 export const stripMarkdownForSpeech = (raw: string): string => spokenText(raw).replace(/\s+/g, ' ').trim();
 
 export class TtsTextChunker {
-  private readonly fenceFilter = new StreamingCodeFenceFilter();
+  private readonly fenceFilter: StreamingCodeFenceFilter;
   private buffer = '';
+
+  constructor(insteadOfCode?: string) {
+    this.fenceFilter = new StreamingCodeFenceFilter(insteadOfCode);
+  }
 
   push(delta: string): string[] {
     const filtered = this.fenceFilter.push(delta);
     if (!filtered) return [];
     this.buffer += filtered;
     return this.extractChunks(false);
+  }
+
+  /** Nothing more has come for a moment, so a sentence that looks whole is taken for whole. */
+  settle(): string[] {
+    const text = this.buffer.replace(/["'”’»)\]*_]+$/u, '');
+    return text && endOfSentence(`${text} `) === text.length ? this.extractChunks(true) : [];
   }
 
   flush(): string[] {

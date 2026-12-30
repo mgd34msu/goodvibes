@@ -1,4 +1,4 @@
-import { cantBeRead, joinSpoken, refusal } from '@goodvibes/contracts';
+import { cantBeRead, joinSpoken, refusal, type SpeechVoice } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   pinnedHttpRequestAnyAddress,
@@ -7,8 +7,10 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { wavHeader } from '@goodvibes/contracts/wav';
-import { readSound, readSoundInJson, readTranscript, type SpokenSound } from './answers.ts';
+import { readSound, readSoundInJson, readTranscript, readVoices, type SpokenSound } from './answers.ts';
+import { mayKeepConnection } from './kept-connections.ts';
 import { oggOpus, readWebmOpus } from './opus.ts';
+import { azureVoices, elevenLabsVoices, googleVoices, listIn } from './voice-lists.ts';
 
 export type CloudVoiceFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -159,6 +161,12 @@ function assertResolvedCloudApiKey(apiKey: string, key: string): string {
   return trimmed;
 }
 
+function azureRegion(raw: string): string {
+  const region = raw.trim().toLowerCase();
+  if (!/^[a-z0-9-]{2,32}$/.test(region)) throw new Error('Invalid Azure Speech region');
+  return region;
+}
+
 /** How the services are named in what the person reads. */
 const GOOGLE = 'Google Cloud';
 const GEMINI = 'Google Gemini';
@@ -193,43 +201,46 @@ async function askService<T>(
   request: {
     readonly url: string;
     readonly headers: Record<string, string>;
-    readonly body: string | Uint8Array<ArrayBuffer>;
+    /** Nothing, to read something. */
+    readonly body?: string | Uint8Array<ArrayBuffer> | undefined;
     /** Sound is written down, which the service answers nothing to before it is done: that lasts longer the more there is. */
     readonly isListening?: boolean | undefined;
   },
   read: (resp: Response) => Promise<T>,
 ): Promise<T> {
   const { url, headers, body, isListening } = request;
-  const post = (within?: AbortSignal): Promise<Response> => cloudVoicePost(url, fetchImpl, dnsLookupFn, {
+  const send = (within?: AbortSignal): Promise<Response> => cloudVoiceRequest(url, fetchImpl, dnsLookupFn, {
     headers, body, signal: within, isOpenEnded: isListening,
   });
   try {
-    return await read(isListening ? await post(signal) : await requestUntilSilent(who, post, signal));
+    return await read(isListening ? await send(signal) : await requestUntilSilent(who, send, signal));
   } catch (err) {
     throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [apiKey]));
   }
 }
 
-async function cloudVoicePost(
+async function cloudVoiceRequest(
   url: string,
   fetchImpl: CloudVoiceFetch,
   dnsLookupFn: DnsLookupFn | undefined,
   init: {
     readonly headers: Record<string, string>;
-    readonly body: string | Uint8Array<ArrayBuffer>;
+    readonly body?: string | Uint8Array<ArrayBuffer> | undefined;
     readonly signal?: AbortSignal | undefined;
     /** It waits for as long as the service is there. */
     readonly isOpenEnded?: boolean | undefined;
   },
 ): Promise<Response> {
+  const method = init.body === undefined ? 'GET' : 'POST';
   if (fetchImpl === fetch) {
     const dest = await resolveSafePublicDestination(url, dnsLookupFn, { requireHttps: true, signal: init.signal });
     const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
-      method: 'POST',
+      method,
       headers: init.headers,
       body: init.body,
       signal: init.signal,
       isOpenEnded: init.isOpenEnded,
+      keepsConnection: mayKeepConnection(),
     });
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
@@ -241,10 +252,10 @@ async function cloudVoicePost(
     await resolveSafePublicDestination(url, dnsLookupFn, { requireHttps: true, signal: init.signal });
   }
   return fetchImpl(url, {
-    method: 'POST',
+    method,
     redirect: 'error',
     headers: init.headers,
-    body: init.body,
+    ...(init.body === undefined ? {} : { body: init.body }),
     ...(init.signal ? { signal: init.signal } : {}),
   });
 }
@@ -278,6 +289,42 @@ export async function synthesizeElevenLabs(params: {
       model_id: params.modelId ?? 'eleven_flash_v2_5',
     }),
   }, (resp) => readSound(ELEVENLABS, resp, 'audio/mpeg', params.text));
+}
+
+/** So many pages of a hundred voices are read at most, should a service never come to its last one. */
+const MAX_VOICE_PAGES = 100;
+
+export async function listElevenLabsVoices(given: string, access: ServiceAccess): Promise<SpeechVoice[]> {
+  const apiKey = assertResolvedCloudApiKey(given, 'ELEVENLABS_API_KEY');
+  const voices: SpeechVoice[] = [];
+  let next: string | undefined;
+  for (let page = 0; page < MAX_VOICE_PAGES; page += 1) {
+    const answer = await askService(ELEVENLABS, apiKey, access, {
+      url: `https://api.elevenlabs.io/v2/voices?page_size=100${next ? `&next_page_token=${encodeURIComponent(next)}` : ''}`,
+      headers: { 'xi-api-key': apiKey, accept: 'application/json' },
+    }, (resp) => readVoices(ELEVENLABS, resp));
+    voices.push(...elevenLabsVoices(answer));
+    const token = listIn(answer, 'has_more') === true ? listIn(answer, 'next_page_token') : undefined;
+    if (typeof token !== 'string' || !token || token === next) break;
+    next = token;
+  }
+  return voices;
+}
+
+export async function listGoogleCloudVoices(given: string, access: ServiceAccess): Promise<SpeechVoice[]> {
+  const apiKey = assertResolvedCloudApiKey(given, 'GOOGLE_CLOUD_SPEECH_API_KEY');
+  return googleVoices(await askService(GOOGLE, apiKey, access, {
+    url: 'https://texttospeech.googleapis.com/v1/voices',
+    headers: { 'x-goog-api-key': apiKey },
+  }, (resp) => readVoices(GOOGLE, resp)));
+}
+
+export async function listAzureSpeechVoices(given: string, inRegion: string, access: ServiceAccess): Promise<SpeechVoice[]> {
+  const apiKey = assertResolvedCloudApiKey(given, 'AZURE_SPEECH_KEY');
+  return azureVoices(await askService(AZURE, apiKey, access, {
+    url: `https://${azureRegion(inRegion)}.tts.speech.microsoft.com/cognitiveservices/voices/list`,
+    headers: { 'ocp-apim-subscription-key': apiKey },
+  }, (resp) => readVoices(AZURE, resp)));
 }
 
 /**
@@ -452,9 +499,8 @@ export async function synthesizeAzureSpeech(params: {
   readonly signal?: AbortSignal | undefined;
 }): Promise<SpokenSound> {
   const apiKey = assertResolvedCloudApiKey(params.apiKey, 'AZURE_SPEECH_KEY');
-  const region = params.region.trim().toLowerCase();
-  if (!/^[a-z0-9-]{2,32}$/.test(region)) throw new Error('Invalid Azure Speech region');
-  const voice = params.voiceName?.trim() || 'en-US-JennyNeural';
+  const region = azureRegion(params.region);
+  const voice =params.voiceName?.trim() || 'en-US-JennyNeural';
   const langMatch = /^([a-z]{2,3}-[A-Za-z]{2,4})(?=-)/.exec(voice);
   const xmlLang = langMatch?.[1] ?? 'en-US';
   const ssml = `<speak version='1.0' xml:lang='${escapeXmlForSsml(xmlLang)}'><voice name='${escapeXmlForSsml(voice)}'>${escapeXmlForSsml(params.text)}</voice></speak>`;
@@ -483,9 +529,8 @@ export async function transcribeAzureSpeech(params: {
   readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly text: string }> {
   const apiKey = assertResolvedCloudApiKey(params.apiKey, 'AZURE_SPEECH_KEY');
-  const region = params.region.trim().toLowerCase();
-  if (!/^[a-z0-9-]{2,32}$/.test(region)) throw new Error('Invalid Azure Speech region');
-  const lang = encodeURIComponent(params.language ?? 'en-US');
+  const region = azureRegion(params.region);
+  const lang =encodeURIComponent(params.language ?? 'en-US');
   const safeMimeType = sanitizeVoiceAudioMimeType(params.mimeType);
   const cleanB64 = validateStrictBase64Audio(params.audioBase64, 'Azure Speech STT');
   const { body, contentType } = forAzure(Buffer.from(cleanB64, 'base64'), safeMimeType);

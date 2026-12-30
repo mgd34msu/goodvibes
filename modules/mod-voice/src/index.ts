@@ -9,9 +9,13 @@ import {
   speechLanguage,
   speechRequests,
   spokenText,
+  type BeginCall,
+  type BegunCall,
   type EnteredKey,
   type GoodVibesModule,
   type OutsideKey,
+  type SpeechVoice,
+  type SpeechVoices,
 } from '@goodvibes/contracts';
 import { diagnoseRecorderFailure } from '@goodvibes/contracts/recorder-failure';
 import { spokenLanguage } from '@goodvibes/contracts/text-language';
@@ -35,12 +39,16 @@ import {
   type RecorderBackendKind,
   type RecorderCommandSpec,
 } from './capture/recorder.ts';
-import { Recordings, type SoundWriter } from './capture/recordings.ts';
+import { SpokenCalls, type ChatsOfCalls } from './calls.ts';
+import { Recordings, samplesOf, type SoundWriter } from './capture/recordings.ts';
 import { assertDone, PIPER, readSound, readTranscript, WHISPER, type SpokenSound } from './providers/answers.ts';
 import {
   SAFE_VOICE_AUDIO_MIME_RE,
   audioFilenameForMimeType,
   isMp4,
+  listAzureSpeechVoices,
+  listElevenLabsVoices,
+  listGoogleCloudVoices,
   synthesizeAzureSpeech,
   synthesizeElevenLabs,
   synthesizeGemini,
@@ -50,9 +58,11 @@ import {
   transcribeGoogleCloud,
   whisperLanguage,
 } from './providers/cloud-providers.ts';
-import { OPENAI_SPEECH_MODEL, synthesizeOpenAiSpeech, type SpeechSocketFactory } from './providers/openai-speech.ts';
+import { mayKeepConnection } from './providers/kept-connections.ts';
+import { OPENAI_SPEECH_MODEL, OPENAI_VOICES, SpeechSockets, synthesizeOpenAiSpeech, type SpeechSocketFactory } from './providers/openai-speech.ts';
 import { oggOpusParts } from './providers/opus.ts';
 import { piperVoiceFor, readPiperVoices, type PiperVoices } from './providers/piper-voices.ts';
+import { piperVoice, voicesByName, voicesOfServer } from './providers/voice-lists.ts';
 import { NoSpeechServiceError, NoVoiceError, serviceVoice, type ServiceVoice, type SpeechService } from './providers/voices.ts';
 import {
   MAX_SPOKEN_DELTA_CHARS,
@@ -63,6 +73,7 @@ import {
   type SpokenTurnStatus,
 } from './spoken-turn.ts';
 
+export * from './calls.ts';
 export * from './capture/noise-suppression.ts';
 export * from './capture/recorder.ts';
 export * from './capture/recordings.ts';
@@ -155,7 +166,7 @@ async function resolveOpenAiDestination(raw: string, fetchImpl: VoiceFetchLike, 
 export type VoiceTtsProvider = SpeechService | 'local-piper';
 
 /** When none is chosen, the first one that is set up speaks. */
-const TTS_PROVIDERS: readonly VoiceTtsProvider[] = ['local-piper', 'elevenlabs', 'google', 'azure', 'openai'];
+const TTS_PROVIDERS = ['local-piper', 'elevenlabs', 'google', 'azure', 'openai'] as const satisfies readonly VoiceTtsProvider[];
 
 /** Also its addresses for one part of the world ("eu.api.openai.com"). */
 const isOpenAiItself = (url: URL): boolean => /(?:^|\.)api\.openai\.com$/.test(url.hostname);
@@ -164,6 +175,9 @@ const isOpenAiItself = (url: URL): boolean => /(?:^|\.)api\.openai\.com$/.test(u
 const OPENAI = 'OpenAI';
 
 const textOf = (answer: { readonly text?: unknown }): unknown => answer.text;
+
+const thereAreNoChats = (): never => { throw new Error('There are no chats here to call'); };
+const NO_CHATS: ChatsOfCalls = { send: async () => thereAreNoChats(), follow: thereAreNoChats };
 
 /** Speaks a text in as many requests as the service needs for it. The sounds are MP3, of which one may follow the other. */
 async function inRequests(text: string, speak: (part: string) => Promise<SpokenSound>): Promise<SpokenSound> {
@@ -212,12 +226,14 @@ export interface StoppedCapture extends PushToTalkResult {
 export class VoiceService {
   readonly spokenSessions: StreamingVoiceSessionManager;
   readonly recordings: Recordings;
+  readonly calls: SpokenCalls;
   private readonly captures = new Map<string, Capture>();
   private readonly extraSecrets?: (() => readonly string[]) | undefined;
   private disposeController = new AbortController();
   private disposed = false;
   /** What the local Piper server has said, `voices` only when it knows how to. */
   private piperVoices: { readonly url: string; readonly voices: PiperVoices | undefined } | undefined;
+  private readonly speechSockets = new SpeechSockets();
 
   constructor(
     private readonly fetchImpl: VoiceFetchLike = fetch,
@@ -241,6 +257,8 @@ export class VoiceService {
     } = {},
     /** What is known of a key that another password manager keeps, without waiting for that one. */
     private readonly outsideKey?: (key: string) => OutsideKey | undefined,
+    /** The chats that can be called. */
+    chats: ChatsOfCalls = NO_CHATS,
   ) {
     this.recordings = new Recordings(kept.dir, async (part) => (await this.soundToText(part)).text, kept.onChange, kept.device, kept.hasOnlyItsOwn);
     this.extraSecrets = extraSecrets;
@@ -273,6 +291,32 @@ export class VoiceService {
         validateProvider: validateSpokenProvider,
       },
     );
+    this.calls = new SpokenCalls({
+      writeDown: async (sound) => (await this.soundToText(sound)).text,
+      readAloud: ({ provider, ...piece }) => this.synthesize({ ...piece, provider: validateSpokenProvider(provider) }),
+      languageOf: (text, ofPerson) => spokenLanguage(text, text, this.languagesOfPerson(ofPerson)).tag,
+      keep: (pcm, language) => {
+        const id = `call_${randomUUID()}`;
+        this.recordings.begin(id, language);
+        const sound = this.recordings.soundInto(id);
+        sound.write(samplesOf(pcm));
+        sound.end();
+        this.recordings.end(id);
+      },
+      device: kept.device ?? ((): string => 'owner'),
+      chats,
+    });
+  }
+
+  /** A call is begun, or taken up again. */
+  async startCall(call: BeginCall): Promise<BegunCall> {
+    this.assertNotDisposed();
+    this.calls.start(call);
+    const services = await this.listProvidersAsync();
+    return {
+      writesDown: services.some(({ supportsStt, available }) => supportsStt && available),
+      readsAloud: services.some(({ supportsTts, available }) => supportsTts && available),
+    };
   }
 
   private assertNotDisposed(): void {
@@ -410,6 +454,7 @@ export class VoiceService {
         ...(body !== undefined ? { body } : {}),
         signal: init.signal,
         isOpenEnded: init.isOpenEnded,
+        keepsConnection: mayKeepConnection(),
       });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
@@ -561,7 +606,18 @@ export class VoiceService {
       const known = voices ? piperVoiceFor(voices, tag) : {};
       if (known) return known;
     }
-    // Not asked yet, or a voice may have been added since.
+    let voices: PiperVoices | undefined;
+    try {
+      // Not asked yet, or a voice may have been added since.
+      voices = await this.readLocalVoices(url, signal);
+    } catch {
+      return {}; // The server doesn't answer. Reading aloud says why.
+    }
+    return voices ? piperVoiceFor(voices, tag) : {};
+  }
+
+  /** Nothing when the server doesn't know how to say which it has. */
+  private async readLocalVoices(url: string, signal: AbortSignal): Promise<PiperVoices | undefined> {
     const dest = await resolveProviderDestination(url, 'GOODVIBES_PIPER_URL', this.fetchImpl, this.dnsLookupFn, signal);
     const read = async (name: string): Promise<unknown> => {
       const resp = await requestUntilSilent(PIPER, (within) => this.requestService('GET', new URL(name, dest.url), dest, { signal: within }), signal);
@@ -571,16 +627,66 @@ export class VoiceService {
       } catch {
         return undefined; // Another kind of server
       }
-    };
-    let voices: PiperVoices | undefined;
-    try {
-      const [ofVoices, ofInfo] = await Promise.all([read('voices'), read('info')]);
-      voices = readPiperVoices(ofVoices, ofInfo);
-    } catch {
-      return {}; // The server doesn't answer. Reading aloud says why.
-    }
+    };    const [ofVoices, ofInfo] = await Promise.all([read('voices'), read('info')]);
+    const voices = readPiperVoices(ofVoices, ofInfo);
     this.piperVoices = { url, voices };
-    return voices ? piperVoiceFor(voices, tag) : {};
+    return voices;
+  }
+
+  /** The voices of a service that is set up, to choose one from. */
+  async listVoices(service: VoiceTtsProvider, given?: AbortSignal): Promise<SpeechVoices> {
+    this.assertNotDisposed();
+    const signal = AbortSignal.any([this.disposeController.signal, ...(given ? [given] : [])]);
+    const access = { fetchImpl: this.fetchImpl, dnsLookupFn: this.dnsLookupFn, signal };
+    switch (service) {
+      case 'elevenlabs': {
+        const apiKey = await this.lookupAsync('ELEVENLABS_API_KEY');
+        if (!apiKey) throw await this.nothingFor('ELEVENLABS_API_KEY');
+        return { voices: await listElevenLabsVoices(apiKey, access), areAll: true };
+      }
+      case 'google': {
+        const apiKey = (await this.lookupAsync('GOOGLE_CLOUD_SPEECH_API_KEY')) ?? (await this.lookupAsync('GOOGLE_API_KEY'));
+        if (!apiKey) throw await this.nothingFor('GOOGLE_CLOUD_SPEECH_API_KEY', 'GOOGLE_API_KEY');
+        return { voices: await listGoogleCloudVoices(apiKey, access), areAll: true };
+      }
+      case 'azure': {
+        const apiKey = await this.lookupAsync('AZURE_SPEECH_KEY');
+        const region = await this.lookupAsync('AZURE_SPEECH_REGION');
+        if (!apiKey || !region) throw await this.nothingFor(apiKey ? 'AZURE_SPEECH_REGION' : 'AZURE_SPEECH_KEY');
+        return { voices: await listAzureSpeechVoices(apiKey, region, access), areAll: true };
+      }
+      case 'local-piper': {
+        const url = await this.lookupAsync('GOODVIBES_PIPER_URL');
+        if (!url) throw await this.nothingFor('GOODVIBES_PIPER_URL');
+        const found = await this.readLocalVoices(url, signal);
+        return { voices: found?.voices.map(piperVoice) ?? [], areAll: found !== undefined };
+      }
+      case 'openai': {
+        const { apiKey, baseUrl } = await this.resolveOpenAiConfigAsync();
+        const dest = await resolveOpenAiDestination(baseUrl, this.fetchImpl, this.dnsLookupFn, signal);
+        if (isOpenAiItself(dest.url)) return { voices: voicesByName(OPENAI_VOICES), areAll: true };
+        return { voices: await this.voicesOfOwnServer(dest, apiKey, signal), areAll: false };
+      }
+    }
+  }
+
+  /** Some of the servers that are like OpenAI's say which voices they have. The others at least answer. */
+  private async voicesOfOwnServer(dest: ResolvedDestination, apiKey: string, signal: AbortSignal): Promise<readonly SpeechVoice[]> {
+    const url = new URL(`${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}/audio/voices${dest.url.search}`);
+    try {
+      const resp = await requestUntilSilent(dest.url.host, (within) => (
+        this.requestService('GET', url, dest, { headers: { authorization: `Bearer ${apiKey}` }, signal: within })
+      ), signal);
+      const answer = await readBoundedTextStrict(resp, MAX_VOICE_LIST_BYTES, 'The list of voices');
+      if (!resp.ok) return [];
+      try {
+        return voicesOfServer(JSON.parse(answer));
+      } catch {
+        return [];
+      }
+    } catch (err) {
+      throw new Error(this.scrub(err instanceof Error ? err.message : String(err), apiKey));
+    }
   }
 
   /** Without a name in `voice` the service speaks with its own one. */
@@ -693,6 +799,7 @@ export class VoiceService {
           voiceName: voice.name,
           signal: opSignal,
           socketFactory: this.socketFactory,
+          sockets: this.speechSockets,
           whyRefused: () => this.whyNoSpeech(openaiDest, apiKey, opSignal),
         });
       }
@@ -1077,6 +1184,8 @@ export class VoiceService {
       this.disposeController.abort(new Error(VOICE_SWITCHED_OFF));
     } catch { /* ignore */ }
     this.spokenSessions.dispose();
+    this.calls.dispose();
+    this.speechSockets.dispose();
     const active = this.activeCaptures();
     this.captures.clear();
     this.recordings.close();
@@ -1104,11 +1213,12 @@ export function createVoiceModule(
       kind: 'tool-pack',
       description: 'Local microphone push-to-talk with SpeexDSP WASM noise suppression, streaming spoken turns, and OpenAI / ElevenLabs / Deepgram / Google / Azure / Whisper / Piper providers',
       capabilities: [
-        'voice.providers', 'voice.synthesize', 'voice.transcribe',
+        'voice.providers', 'voice.voices', 'voice.synthesize', 'voice.transcribe',
         'voice.recordings.list', 'voice.recordings.add', 'voice.recordings.stop', 'voice.recordings.discard',
         'voice.capture.backends', 'voice.capture.noiseSuppressionSupport', 'voice.capture.diagnoseFailure', 'voice.capture.status',
         'voice.capture.start', 'voice.capture.stop', 'voice.capture.cancel',
         'voice.spoken.stripMarkdown', 'voice.spoken.status', 'voice.spoken.start', 'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish',
+        'voice.call.start', 'voice.call.sound', 'voice.call.say', 'voice.call.next', 'voice.call.end',
       ],
     },
     setup(ctx) {
@@ -1122,6 +1232,16 @@ export function createVoiceModule(
         description: 'List available STT/TTS voice runtimes',
         inputSchema: z.object({}).optional(),
         handler: async () => ({ providers: await getService().listProvidersAsync() }),
+      });
+      ctx.registerRpc({
+        method: 'voice.voices',
+        riskClass: 'read',
+        description: 'List the voices of a speech service that is set up, each with the languages it speaks',
+        inputSchema: z.object({ provider: z.enum(TTS_PROVIDERS) }),
+        handler: async (p, call): Promise<SpeechVoices> => {
+          const { voices, areAll } = await getService().listVoices(p.provider, call?.signal);
+          return { voices: voices.filter(({ voice }) => SAFE_VOICE_NAME_RE.test(voice)), areAll };
+        },
       });
       ctx.registerRpc({
         method: 'voice.synthesize',
@@ -1316,6 +1436,56 @@ export function createVoiceModule(
         description: 'Flush remaining speech chunks and close a spoken-turn session',
         inputSchema: z.object({ sessionId: z.string().min(1) }),
         handler: async (p) => getService().spokenSessions.finish(p.sessionId),
+      });
+      const callId = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/, 'Invalid call name');
+      const count = z.number().int().min(0);
+      ctx.registerRpc({
+        method: 'voice.call.start',
+        riskClass: 'write',
+        description: 'Call the agent of a chat: what is said is written down and sent into the chat, and the answers are read aloud while they are being written. There is one call for a chat; an earlier one is over then.',
+        inputSchema: z.object({
+          callId,
+          sessionId: z.string().min(1),
+          language: z.string().trim().max(64).optional(),
+          provider: z.enum(['auto', 'openai', 'elevenlabs', 'google', 'azure', 'local-piper']).optional(),
+          voice: z.string().trim().min(1).max(128).regex(SAFE_VOICE_NAME_RE, 'Invalid voice identifier').optional(),
+        }),
+        handler: async (p) => getService().startCall(p),
+      });
+      ctx.registerRpc({
+        method: 'voice.call.sound',
+        riskClass: 'write',
+        description: 'Bring a piece of what is said in a call: 16-bit PCM with 16,000 samples a second. With quietMs nobody has spoken for so long at the end of it.',
+        inputSchema: z.object({
+          callId,
+          utterance: count,
+          offset: count,
+          dataBase64: z.string().regex(/^[A-Za-z0-9+/]*={0,2}$/, 'Invalid Base64'),
+          quietMs: z.number().min(0).optional(),
+          isOverSpeech: z.boolean().optional(),
+        }),
+        handler: async (p) => getService().calls.takeSound(p),
+      });
+      ctx.registerRpc({
+        method: 'voice.call.say',
+        riskClass: 'write',
+        description: 'Bring what was said in a call as text, from an app that understands speech itself',
+        inputSchema: z.object({ callId, utterance: count, text: z.string().trim().min(1), isOverSpeech: z.boolean().optional() }),
+        handler: async (p) => ({ taken: getService().calls.takeWords(p) }),
+      });
+      ctx.registerRpc({
+        method: 'voice.call.next',
+        riskClass: 'write',
+        description: 'Wait for what comes next in a call: what was understood, and what is to be said',
+        inputSchema: z.object({ callId, after: count, played: count }),
+        handler: async (p, call) => ({ news: await getService().calls.next(p, call?.signal) }),
+      });
+      ctx.registerRpc({
+        method: 'voice.call.end',
+        riskClass: 'write',
+        description: 'End a call. The chat goes on.',
+        inputSchema: z.object({ callId }),
+        handler: async (p) => ({ ended: getService().calls.end(p.callId) }),
       });
     },
     async dispose() {

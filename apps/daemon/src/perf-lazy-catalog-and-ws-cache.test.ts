@@ -148,7 +148,7 @@ describe('Lazy opt-in-catalog module loading', () => {
 
     expect(runtimeOptInImports).toEqual([]);
     expect(nonLiteralDynamicImports).toEqual([]);
-    expect(Object.keys(STATIC_MANIFESTS).length).toBe(37);
+    expect(Object.keys(STATIC_MANIFESTS).length).toBe(38);
     for (const id of Object.keys(STATIC_MANIFESTS)) {
       expect(dynamicLiteralSpecs.has(`@goodvibes/${id}`)).toBe(true);
     }
@@ -173,7 +173,7 @@ describe('Lazy opt-in-catalog module loading', () => {
     );
     expect(listRes.ok).toBe(true);
     const optInListed = (listRes.result?.modules ?? []).filter((m) => !m.builtIn);
-    expect(optInListed.length).toBe(37);
+    expect(optInListed.length).toBe(38);
     expect(optInListed.every((m) => m.enabled === false)).toBe(true);
 
     const tablesBefore = daemon.sink.db

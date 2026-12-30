@@ -11,6 +11,7 @@ export type {
   EmailMessageRecord,
   EmailSenderFn,
   EmailTransportOptions,
+  MailThatCameIn,
   StoredEmailAttachment,
 } from './headers-and-attachments.ts';
 export { createPinnedMailLookup } from './pinned-transport.ts';

@@ -64,6 +64,8 @@ export * from './mail-writing.ts';
 export * from './occasions.ts';
 export * from './check-ins.ts';
 export * from './assistant.ts';
+export * from './assistant-items.ts';
+export * from './assistant-look.ts';
 export * from './assistant-words.ts';
 export * from './listed-chats.ts';
 export * from './owner-details.ts';

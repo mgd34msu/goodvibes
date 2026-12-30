@@ -79,6 +79,18 @@ export type EmailSenderFn = (msg: {
   readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
 }) => Promise<{ readonly messageId: string }>;
 
+/** A mail that has just come into an inbox. */
+export interface MailThatCameIn {
+  readonly id: string;
+  readonly accountId: string;
+  readonly fromAddr: string;
+  readonly subject: string;
+  /** Where its text begins; the whole of it when it isn't very long. */
+  readonly text: string;
+  readonly receivedAt: number;
+  readonly messageId?: string | undefined;
+}
+
 export interface EmailTransportOptions {
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
@@ -98,6 +110,8 @@ export interface EmailTransportOptions {
   readonly onAccounts?: ((accounts: readonly EmailAccountRecord[]) => void) | undefined;
   /** Called after stored mails were added, changed or taken away, once for all that happens in one go. */
   readonly onMailsChanged?: (() => void) | undefined;
+  /** Gets each mail that comes into an inbox, once. Those that were there when it was connected are none of them. */
+  readonly onMailCameIn?: ((mail: MailThatCameIn) => void) | undefined;
   readonly pollIntervalMs?: number | undefined;
   /** Resolves when the start is over. The mailboxes are asked for the first time then. */
   readonly whenStarted?: (() => Promise<void>) | undefined;

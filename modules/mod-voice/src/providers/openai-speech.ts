@@ -2,6 +2,7 @@ import { refusal, unrefTimer } from '@goodvibes/contracts';
 import { wavHeader } from '@goodvibes/contracts/wav';
 import { proxyTo, SILENCE_MS } from '@goodvibes/sandbox';
 import { roomForSound, type SpokenSound } from './answers.ts';
+import { isSameNetwork, KEPT_FOR_MS } from './kept-connections.ts';
 
 /*
  * Reading aloud with OpenAI itself. The models behind `/audio/speech` are switched off on January 6, 2027, and the one
@@ -11,7 +12,9 @@ import { roomForSound, type SpokenSound } from './answers.ts';
 
 export const OPENAI_SPEECH_MODEL = 'gpt-realtime-2.1-mini';
 const SAMPLE_RATE = 24_000;
-const VOICES = new Set(['alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse', 'marin', 'cedar']);
+/** The two newest first. */
+export const OPENAI_VOICES = ['marin', 'cedar', 'alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse'] as const;
+const VOICES: ReadonlySet<string> = new Set(OPENAI_VOICES);
 /** The voices that went with the old models, and the ones most like them. */
 const FORMER_VOICES: Readonly<Record<string, string>> = { nova: 'coral', onyx: 'ash', fable: 'ballad' };
 
@@ -84,22 +87,85 @@ function stoppedError(reason: unknown): Error {
   return new Error(`OpenAI did not read the text to its end${why}`);
 }
 
-/**
- * `baseUrl` is the one of the API: "https://api.openai.com/v1". A socket that is refused doesn't say why; `whyRefused`
- * finds it out.
- */
-export function synthesizeOpenAiSpeech(params: {
+/** OpenAI ends each connection after an hour. */
+const OLDEST_MS = 50 * 60_000;
+
+interface KeptSocket {
+  readonly socket: WebSocket;
+  readonly use: string;
+  readonly since: number;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
+/** The connections that are open and have nothing to do, so that the next sentence doesn't wait for a new one. */
+export class SpeechSockets {
+  private kept: KeptSocket[] = [];
+  private readonly firstKept = new WeakMap<WebSocket, number>();
+
+  /** @param use what it can be used for: one address, key and voice */
+  take(use: string): WebSocket | undefined {
+    const one = this.kept.find((kept) => kept.use === use);
+    if (!one) return undefined;
+    this.drop(one);
+    if (one.socket.readyState === 1 && isSameNetwork(one.since)) return one.socket;
+    one.socket.close();
+    return this.take(use);
+  }
+
+  keep(use: string, socket: WebSocket): void {
+    const first = this.firstKept.get(socket) ?? performance.now();
+    this.firstKept.set(socket, first);
+    if (performance.now() - first > OLDEST_MS) {
+      socket.close();
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.drop(one);
+      socket.close();
+    }, KEPT_FOR_MS);
+    unrefTimer(timer);
+    const one: KeptSocket = { socket, use, since: performance.now(), timer };
+    socket.onclose = socket.onerror = () => this.drop(one);
+    this.kept.push(one);
+  }
+
+  private drop(one: KeptSocket): void {
+    clearTimeout(one.timer);
+    one.socket.onclose = one.socket.onerror = null;
+    this.kept = this.kept.filter((kept) => kept !== one);
+  }
+
+  dispose(): void {
+    for (const one of this.kept) {
+      this.drop(one);
+      one.socket.close();
+    }
+  }
+}
+
+interface OpenAiSpeech {
   readonly apiKey: string;
   readonly baseUrl: URL;
   readonly text: string;
   readonly voiceName?: string | undefined;
   readonly signal: AbortSignal;
   readonly socketFactory?: SpeechSocketFactory | undefined;
+  readonly sockets?: SpeechSockets | undefined;
   readonly whyRefused: () => Promise<Error>;
-}): Promise<SpokenSound> {
-  const { baseUrl, signal, text } = params;
+}
+
+/**
+ * `baseUrl` is the one of the API: "https://api.openai.com/v1". A socket that is refused doesn't say why; `whyRefused`
+ * finds it out.
+ */
+export function synthesizeOpenAiSpeech(params: OpenAiSpeech): Promise<SpokenSound> {
+  const { baseUrl, signal, text, sockets } = params;
+  const voice = voiceName(params.voiceName);
+  // OpenAI keeps the voice of a connection once it has spoken
+  const use = [baseUrl.href, params.apiKey, voice].join(' ');
   return new Promise((resolve, reject) => {
-    const socket = (params.socketFactory ?? openSocket)(
+    const kept = sockets?.take(use);
+    const socket = kept ?? (params.socketFactory ?? openSocket)(
       `wss://${baseUrl.host}${baseUrl.pathname.replace(/\/$/, '')}/realtime?model=${OPENAI_SPEECH_MODEL}`,
       { authorization: `Bearer ${params.apiKey}` },
     );
@@ -107,18 +173,22 @@ export function synthesizeOpenAiSpeech(params: {
     let soundBytes = 0;
     let said: string | undefined;
     let isOpen = false;
+    let hasAnswered = false;
     let silence: ReturnType<typeof setTimeout> | undefined;
-    const end = (outcome: () => void): void => {
+    const end = (outcome: () => void, staysOpen = false): void => {
       clearTimeout(silence);
       signal.removeEventListener('abort', onAbort);
       socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
-      socket.close();
+      if (staysOpen && sockets && socket.readyState === 1) sockets.keep(use, socket);
+      else socket.close();
       outcome();
     };
     const fail = (error: Error): void => end(() => reject(error));
     const onAbort = (): void => fail(new Error('Voice synthesis aborted'));
     const onLost = (reason = ''): void => {
-      if (isOpen) fail(new Error(`OpenAI broke the connection off before the text was read to its end${reason && `: ${reason}`}`));
+      // It was closed in the moment it was used again
+      if (kept && !hasAnswered) end(() => synthesizeOpenAiSpeech({ ...params, sockets: undefined }).then(resolve, reject));
+      else if (isOpen) fail(new Error(`OpenAI broke the connection off before the text was read to its end${reason && `: ${reason}`}`));
       else end(() => void params.whyRefused().then(reject, reject));
     };
     const waitOn = (): void => {
@@ -127,7 +197,7 @@ export function synthesizeOpenAiSpeech(params: {
       unrefTimer(silence);
     };
 
-    socket.onopen = () => {
+    const ask = (): void => {
       isOpen = true;
       waitOn();
       socket.send(JSON.stringify({
@@ -137,11 +207,13 @@ export function synthesizeOpenAiSpeech(params: {
           instructions: INSTRUCTIONS,
           input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }],
           output_modalities: ['audio'],
-          audio: { output: { format: { type: 'audio/pcm', rate: SAMPLE_RATE }, voice: voiceName(params.voiceName) } },
+          audio: { output: { format: { type: 'audio/pcm', rate: SAMPLE_RATE }, voice } },
         },
       }));
     };
+    socket.onopen = ask;
     socket.onmessage = (message: MessageEvent<unknown>) => {
+      hasAnswered = true;
       waitOn();
       let event: SpeechEvent;
       try {
@@ -164,7 +236,7 @@ export function synthesizeOpenAiSpeech(params: {
         if (status !== 'completed') fail(details?.error ? faultError(details.error) : stoppedError(details?.reason));
         else if (soundBytes === 0) fail(new Error('OpenAI answered, but not with sound'));
         else if (said !== undefined && !isReadingOf(text, said)) fail(new Error('OpenAI answered the text instead of reading it aloud'));
-        else end(() => resolve({ mimeType: 'audio/wav', audioBase64: Buffer.concat([wavHeader(soundBytes, SAMPLE_RATE), ...sound]).toString('base64') }));
+        else end(() => resolve({ mimeType: 'audio/wav', audioBase64: Buffer.concat([wavHeader(soundBytes, SAMPLE_RATE), ...sound]).toString('base64') }), true);
       }
     };
     socket.onerror = () => onLost();
@@ -172,5 +244,6 @@ export function synthesizeOpenAiSpeech(params: {
     signal.addEventListener('abort', onAbort, { once: true });
     waitOn();
     if (signal.aborted) onAbort();
+    else if (kept) ask();
   });
 }

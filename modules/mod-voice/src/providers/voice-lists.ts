@@ -76,11 +76,34 @@ export const azureVoices = (answer: unknown): SpeechVoice[] => each(answer, Azur
     ...aboutOf(Gender?.toLowerCase()),
   }));
 
-const ServerVoice = z.union([text.transform((id) => ({ id, name: id })), z.object({ id: text, name: text.optional().catch(undefined) })]);
+const ServerVoice = z.union([text.transform((id) => ({ id })), z.object({ id: text }).passthrough(), z.object({ name: text }).passthrough()]);
 
-/** What some of the servers that are like OpenAI's answer to `GET /audio/voices`. */
-export const voicesOfServer = (answer: unknown): SpeechVoice[] => each(listIn(answer, 'voices') ?? answer, ServerVoice)
-  .map(({ id, name }) => ({ voice: id, name: name ?? id, languages: [], isForAll: true }));
+/** The voices of Kokoro tell their language and gender by their first two letters: "bf_emma". */
+const KOKORO_RE = /^([abefhijpz])([fm])_([a-z]+)$/;
+const KOKORO_LANGUAGES: Readonly<Record<string, string>> = {
+  a: 'en-US', b: 'en-GB', e: 'es-ES', f: 'fr-FR', h: 'hi-IN', i: 'it-IT', j: 'ja-JP', p: 'pt-BR', z: 'zh-CN',
+};
+
+/** What some of the servers that are like OpenAI's answer to `GET /audio/voices`: names, or more than that. */
+export const voicesOfServer = (answer: unknown): SpeechVoice[] =>
+  [...each(listIn(answer, 'voices') ?? answer, ServerVoice), ...each(listIn(answer, 'uploaded_voices'), ServerVoice)].flatMap((one) => {
+    const said = (field: string): string | undefined => {
+      const value = listIn(one, field);
+      return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+    };
+    const voice = said('id') ?? said('name');
+    if (voice === undefined) return [];
+    const [, language, gender, own] = KOKORO_RE.exec(voice) ?? [];
+    const languages = languagesOf([said('language') ?? (language && KOKORO_LANGUAGES[language])]);
+    const name = said('name');
+    return [{
+      voice,
+      name: own === undefined ? name ?? voice : capitalized(own),
+      languages,
+      ...(languages.length === 0 ? { isForAll: true } : {}),
+      ...aboutOf(said('gender') ?? (gender && (gender === 'f' ? 'female' : 'male'))),
+    }];
+  });
 
 /** By their plain names: "marin" is "Marin". */
 export const voicesByName = (names: Iterable<string>): SpeechVoice[] =>

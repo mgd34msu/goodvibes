@@ -1,13 +1,9 @@
 /**
- * Calls: the person talks with the agent of a chat, and hears its answers. The app sends the sound while the person
- * speaks. At each pause it is written down at once, so that the text is there already when the thought turns out to be
- * over. Then it goes into the chat as a message, and each finished sentence of the answer is read aloud while the rest is
- * still being written.
+ * Calls: the person talks with the agent of a chat, and hears its answers. What they say goes into the chat as a message
+ * when the thought is over, and each finished sentence of the answer is read aloud while the rest is still being written.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
-  LONGEST_PART_MS,
-  PART_MAY_END_MS,
   RefusedError,
   isOwnVoice,
   joinSpoken,
@@ -19,28 +15,28 @@ import {
   type CallNewsWanted,
   type CallSound,
   type CallWords,
+  type InsteadOf,
   type SessionEvent,
   type TakenSound,
 } from '@goodvibes/contracts';
-import { PCM_RATE, wavHeader } from '@goodvibes/contracts/wav';
-import { CALL_NOTE, cutShortNote, phraseIn, type CallPhrase } from './call-words.ts';
-import { Loudness, SILENCE_RMS, samplesOf, type SpeechPart } from './capture/recordings.ts';
+import { Aloud } from './aloud.ts';
+import { CALL_NOTE, cutShortNote, endingOf, phraseIn, type CallPhrase } from './call-words.ts';
+import type { SpeechPart } from './capture/recordings.ts';
+import { Hearing, type Ear, type Listener } from './hearing.ts';
+import { LiveHearing, type OpensEar } from './live-hearing.ts';
 import type { SpokenSound } from './providers/answers.ts';
-import { NoSpeechServiceError, NoVoiceError } from './providers/voices.ts';
+import { NoSpeechServiceError } from './providers/voices.ts';
 import { TtsTextChunker } from './spoken-turn.ts';
 
-/** After a sentence with an end the thought is over when nobody has spoken for so long. */
-const PAUSE_AFTER_SENTENCE_MS = 650;
-/** Whoever stops in the middle of a sentence is still thinking about its end. */
-const PAUSE_IN_SENTENCE_MS = 1_300;
+/** So long nobody has spoken when a thought is over, by how it ends. Without a full stop it may only be a service that never writes one. */
+const PAUSES = { question: 320, sentence: 500, untold: 700, open: 1_000 } as const;
+/** The app tells of a silence of this length, so that the text is there when the thought is over. */
+const QUIET_MS = 200;
 /** Whoever goes on so soon after the thought was taken for over makes longer pauses than most. */
 const WENT_ON_WITHIN_MS = 1_500;
-const MOST_PATIENCE = 2.5;
-/** From this length on a part is not written down once more when the person goes on after a pause. */
-const WHOLE_PART_MS = 15_000;
-/** So many pieces are read aloud ahead of the one that is played: enough for no gap, and few for nothing after an interruption. */
-const PIECES_AHEAD = 3;
-const PIECES_AT_ONCE = 2;
+const MOST_PATIENCE = 2;
+/** So much of an answer can be out before somebody who only paused hears that it has begun. */
+const HARDLY_HEARD_MS = 800;
 /** When the words of a reply stop for so long after a full stop, the sentence is spoken. The next words may be minutes away. */
 const SETTLED_AFTER_MS = 150;
 /** So long a question for news waits. The app asks again at once. */
@@ -50,43 +46,65 @@ const GONE_AFTER_MS = 60_000;
 /** Silence in which work goes on: after so long the person is told, and then after twice as long every time. */
 const STILL_AFTER_MS = 6_000;
 const STILL_AGAIN_AFTER_MS = 30_000;
-/** So much of what was spoken last tells the language of the next sentence. */
-const MESSAGE_CHARS = 2_000;
 /** So much of an answer tells the agent where it was interrupted. */
 const HEARD_CHARS = 120;
 
-const bytesOf = (ms: number): number => ms * (PCM_RATE / 1000) * 2;
 const reasonOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 const callOver = (): RefusedError => new RefusedError('CALL_OVER', 'This call is over');
-
-/** Whether it ends like a whole sentence. Three dots stand for a pause. */
-const isSentence = (text: string): boolean => /[.!?؟۔।॥။።。．！？｡]["'”’»」』)\]]*$/u.test(text) && !/\.\.["'”’»)\]]*$/u.test(text);
-
-function loudnessOf(sound: Buffer): Loudness {
-  const loudness = new Loudness(PCM_RATE);
-  loudness.add(samplesOf(sound));
-  return loudness;
-}
 
 /** What is done for a call is done as the one who is on it. */
 type AsCaller = <T>(work: () => T) => T;
 
-/** The chats, as far as a call needs them. */
-export interface ChatsOfCalls {
-  /** Sends what was said into the chat. With `isTakenIn` the reply that is being written goes on with it, and isn't stopped for it. */
-  readonly send: (sessionId: string, text: string) => Promise<{ readonly isTakenIn: boolean }>;
-  /** Tells everything that happens in a chat, the words of its replies as soon as they are there. */
-  readonly follow: (sessionId: string, onEvent: (event: SessionEvent) => void) => () => void;
+/** What reads the answers of a chat aloud. */
+export interface VoiceOfChat {
+  readonly provider?: string | undefined;
+  readonly model?: string | undefined;
+  readonly voice?: string | undefined;
+  /** 1 is as the voice speaks. */
+  readonly speed?: number | undefined;
 }
 
+/** A message that was sent out of a call. */
+export interface SentThought {
+  readonly messageId: string;
+  readonly text: string;
+}
+
+/** The chats, as far as a call needs them. */
+export interface ChatsOfCalls {
+  /**
+   * Sends what was said into the chat. With `goesOn` it is the second half of that message, and both become one. With
+   * `isTakenIn` the reply that is being written goes on with it, and isn't stopped for it.
+   */
+  readonly send: (sessionId: string, text: string, goesOn?: SentThought) => Promise<{ readonly isTakenIn: boolean; readonly messageId: string }>;
+  /** Tells everything that happens in a chat, the words of its replies as soon as they are there. */
+  readonly follow: (sessionId: string, onEvent: (event: SessionEvent) => void) => () => void;
+  /** The voice that was chosen for this one chat, such as the assistant's. */
+  readonly ownVoiceOf: (sessionId: string) => VoiceOfChat | undefined;
+}
+
+/** Hears that another service does it than the one that was chosen, and why. */
+type OnInstead = (instead: InsteadOf) => void;
+
 export interface CallServices {
-  readonly writeDown: (sound: SpeechPart) => Promise<string>;
-  readonly readAloud: (piece: Pick<BeginCall, 'language' | 'provider' | 'voice'> & {
+  readonly writeDown: (sound: SpeechPart, onInstead: OnInstead) => Promise<string>;
+  /**
+   * Reads aloud. What the service sends in pieces goes to `onPiece`, and then nothing is given back. Those that have
+   * failed are put into `without` with the reason, and aren't asked while they are in it.
+   */
+  readonly readAloud: (sentence: {
+    readonly without: Map<string, Error>;
+    readonly voice: VoiceOfChat;
+    readonly language: string | undefined;
     readonly text: string;
     /** What was spoken up to its end. */
     readonly message: string;
     readonly signal: AbortSignal;
-  }) => Promise<SpokenSound>;
+    readonly onPiece: (piece: SpokenSound) => void;
+    readonly onInstead: OnInstead;
+  }) => Promise<SpokenSound | undefined>;
+  /** What reads the answers of a chat aloud right now. */
+  readonly voiceOf: (sessionId: string) => VoiceOfChat;
   /** The language of a text, or the one of the person when it doesn't tell. */
   readonly languageOf: (text: string, ofPerson: string | undefined) => string;
   /** Keeps what was said and could not be written down, or was cut off. */
@@ -95,39 +113,16 @@ export interface CallServices {
   readonly device: () => string;
   readonly chats: ChatsOfCalls;
   /** For tests, which do not wait. */
-  readonly pauses?: { readonly afterSentence: number; readonly inSentence: number; readonly still: number } | undefined;
+  readonly waits?: { readonly pause: number; readonly still: number } | undefined;
 }
 
-/** One try to write down what was said up to a pause. */
-interface Trial {
-  readonly upTo: number;
-  readonly text: Promise<string>;
-  readonly stop: AbortController;
-  timer?: ReturnType<typeof setTimeout> | undefined;
-}
-
-/** One thing the person says, from the first word to the pause after the last one. */
-interface Utterance {
-  readonly index: number;
-  readonly isOverSpeech: boolean;
-  readonly sound: Buffer[];
-  bytes: number;
-  /** The texts of its parts that aren't written down again, and where the one after them begins. */
-  readonly texts: Promise<string>[];
-  from: number;
-  trial?: Trial | undefined;
-  /** It was over there. */
-  endedAt?: number | undefined;
-}
-
-/** A sentence to read aloud. */
-interface Piece {
+/** What was said last, as it went to the agent. */
+interface Thought {
   readonly text: string;
-  readonly stop: AbortController;
-  /** The card that it belongs to. */
-  readonly ofCard?: string | undefined;
-  isBegun?: boolean;
-  made?: { readonly sound?: SpokenSound | undefined; readonly noVoiceFor?: string | undefined } | undefined;
+  /** Missing until the chat has it. */
+  messageId?: string | undefined;
+  /** The agent has done something for it, which saying more can't take back. */
+  isActedOn?: boolean;
 }
 
 /** A reply that is being written. */
@@ -146,7 +141,7 @@ interface FollowedReply {
 }
 
 /** What the agent says of its code itself is enough, so nothing is said in place of it. */
-const newChunker = (): TtsTextChunker => new TtsTextChunker('');
+const newChunker = (): TtsTextChunker => new TtsTextChunker('', true);
 const replyFrom = (turnId: string, end = 0): FollowedReply =>
   ({ turnId, chunker: newChunker(), end, isHushed: false, unheard: end > 0 ? '' : undefined });
 
@@ -160,22 +155,28 @@ class SpokenCall {
   private lastNews = 0;
   /** Answers the question for news that waits. */
   private answer: (() => void) | undefined;
-  private utterance: Utterance | undefined;
+  private hearing: Ear;
+  /** What was told already of what was replaced. */
+  private readonly toldInstead = new Set<string>();
+  private readonly aloud: Aloud;
+  /** The services that have failed in this answer, and why, so that it doesn't go to and fro between two voices. */
+  private readonly without = new Map<string, Error>();
   private patience = 1;
   private sentAt = -Infinity;
+  /** The service writes full stops, so a text without one is not finished. */
+  private hasFullStops = false;
+  private lastThought: Thought | undefined;
+  /** What is being said goes on with that one: the person had only paused. */
+  private goesOn: Thought | undefined;
+  /** One thought goes into the chat after the other. */
+  private sending: Promise<void> = Promise.resolve();
+  /** The first sound of the answer went to the app then. */
+  private answeredAt: number | undefined;
   /** What was said is with the agent, which has not begun to answer. */
   private isAwaited = false;
   private reply: FollowedReply | undefined;
-  /** What is still to be read aloud, in its order. */
-  private pieces: Piece[] = [];
-  /** What the app was given to say last. */
-  private given: { readonly n: number; readonly text: string }[] = [];
-  private played = 0;
-  /** The speech service failed at this reply. The browser reads the rest of it. */
-  private hasFailed = false;
   /** GoodVibes' own voice has come back out of the loudspeaker in this call. */
   private hasHeardItself = false;
-  private message = '';
   /** The cards that wait for an answer. */
   private readonly cards = new Set<string>();
   /** The messages the assistant has sent by itself. */
@@ -196,9 +197,61 @@ class SpokenCall {
     readonly device: string,
     private readonly services: CallServices,
     private readonly onEnd: () => void,
+    /** A server that listens, and whether it writes down too. */
+    server?: { readonly open: OpensEar; readonly writesDown: boolean },
   ) {
-    this.unfollow = services.chats.follow(begun.sessionId, (event) => { if (!this.isOver) this.onEvent(event); });
+    const { sessionId, language } = begun;
+    const onInstead = (instead: InsteadOf): void => {
+      const { of, by, why } = instead;
+      if (this.toldInstead.size === this.toldInstead.add(`${of}\n${by}\n${why}`).size) return;
+      this.tell({ type: 'instead', instead });
+    };
+    const writeDown = (sound: SpeechPart): Promise<string> => services.writeDown(sound, onInstead);
+    const listener: Listener = {
+      begins: () => this.begins(),
+      isItself: (text) => isOwnVoice(text, this.aloud.heardNow, this.hasHeardItself),
+      isUnderstood: (utterance, text) => this.isUnderstood(utterance, text),
+      isOver: (utterance, text) => this.send(utterance, text),
+      isNothing: (utterance, isItself) => {
+        this.goesOn = undefined;
+        this.hasHeardItself ||= isItself;
+        this.tell({ type: 'nothing', utterance, isOwnVoice: isItself });
+        this.watchSilence();
+      },
+      isLost: (sound, err) => {
+        if (!(err instanceof NoSpeechServiceError)) this.keep(sound);
+        this.tell({ type: 'problem', of: 'hearing', text: reasonOf(err) });
+      },
+    };
+    this.hearing = server ? new LiveHearing(server.open, QUIET_MS, language, writeDown, server.writesDown, {
+      ...listener,
+      hears: (isSpeaking) => { this.tell({ type: 'hears', isSpeaking }); },
+      isBegun: (utterance, text) => { this.tell({ type: 'heard', utterance, text: this.wholeOf(text), isSent: false }); },
+      isSpeaking: () => this.aloud.isSpeaking,
+      onLost: (why) => {
+        if (this.isOver) return;
+        const before = this.hearing;
+        this.hearing = new Hearing(language, writeDown, listener);
+        before.finish(false);
+        this.tell({ type: 'listen', why: why.message });
+      },
+    }) : new Hearing(language, writeDown, listener);
+    this.aloud = new Aloud({
+      make: (sentence) => services.readAloud({ ...sentence, voice: services.voiceOf(sessionId), language, without: this.without, onInstead }),
+      tell: (item) => {
+        if (item.type !== 'speech') return this.tell(item);
+        this.answeredAt ??= Date.now();
+        const { speed } = services.voiceOf(sessionId);
+        return this.tell({ ...item, ...(speed === undefined ? {} : { speed }) });
+      },
+      onChange: () => this.watchSilence(),
+    });
+    this.unfollow = services.chats.follow(sessionId, (event) => { if (!this.isOver) this.onEvent(event); });
     this.isThere();
+  }
+
+  get isHeardByServer(): boolean {
+    return this.hearing instanceof LiveHearing;
   }
 
   /** The app has just asked for something. */
@@ -222,10 +275,7 @@ class SpokenCall {
   async next({ after, played }: CallNewsWanted, signal?: AbortSignal): Promise<readonly CallNews[]> {
     this.answer?.();
     this.news = this.news.filter(({ n }) => n > after);
-    if (played > this.played) {
-      this.played = played;
-      this.readOn();
-    }
+    if (!this.isOver) this.aloud.played(played);
     if (this.news.length === 0 && !this.isOver) await this.untilNews(signal);
     return this.news;
   }
@@ -248,167 +298,92 @@ class SpokenCall {
 
   // What the person says
 
-  takeSound({ utterance: index, offset, dataBase64, quietMs, isOverSpeech }: CallSound): TakenSound {
-    const before = this.utterance;
-    // One that was over before, sent once more
-    if (before && index < before.index) return { received: offset, endedAt: offset };
-    if (before?.index !== index) {
-      if (offset > 0) return { received: 0 };
-      if (before && before.endedAt === undefined) this.finishNow(before);
-      this.begins();
-      this.utterance = { index, sound: [], bytes: 0, texts: [], from: 0, isOverSpeech: isOverSpeech === true };
-    }
-    const one = this.utterance!;
-    if (one.endedAt !== undefined) return { received: one.endedAt, endedAt: one.endedAt };
-    if (offset > one.bytes) return { received: one.bytes };
-    const fresh = Buffer.from(dataBase64, 'base64').subarray(one.bytes - offset);
-    if (fresh.length > 0) {
-      this.goesOn(one);
-      one.sound.push(fresh);
-      one.bytes += fresh.length;
-      this.cutLong(one);
-    }
-    if (quietMs !== undefined && !one.trial) this.isQuiet(one, Date.now() - quietMs);
-    return { received: one.bytes };
-  }
-
-  /** The person speaks. When that is right after a thought was taken for over, it was not. */
-  private begins(): void {
-    this.endSilence();
-    if (Date.now() - this.sentAt < WENT_ON_WITHIN_MS && this.given.length === 0) this.patience = Math.min(MOST_PATIENCE, this.patience * 1.4);
-  }
-
-  private writeDown(one: Utterance, upTo: number, signal = new AbortController().signal): Promise<string> {
-    const sound = Buffer.concat(one.sound).subarray(one.from, upTo);
-    // Some services write down words where nobody has said any
-    const text = loudnessOf(sound).loudest < SILENCE_RMS ? Promise.resolve('') : this.services.writeDown({
-      audioBase64: Buffer.concat([wavHeader(sound.length, PCM_RATE), sound]).toString('base64'),
-      mimeType: 'audio/wav',
-      language: this.begun.language,
-      signal,
-    });
-    // Whoever waits for it hears of the error
-    text.catch(() => {});
-    return text;
-  }
-
-  /** Some speech services take no more than a minute at once. */
-  private cutLong(one: Utterance): void {
-    if (one.bytes - one.from < bytesOf(LONGEST_PART_MS)) return;
-    const loudness = loudnessOf(Buffer.concat(one.sound).subarray(one.from));
-    const upTo = one.from + bytesOf(loudness.quietest(PART_MAY_END_MS / 100, LONGEST_PART_MS / 100) * 100);
-    one.texts.push(this.writeDown(one, upTo));
-    one.from = upTo;
-  }
-
-  /** It was only a pause. */
-  private goesOn(one: Utterance): void {
-    const { trial } = one;
-    if (!trial) return;
-    one.trial = undefined;
-    clearTimeout(trial.timer);
-    if (trial.upTo - one.from >= bytesOf(WHOLE_PART_MS)) {
-      one.texts.push(trial.text);
-      one.from = trial.upTo;
-    } else {
-      trial.stop.abort(new Error('The person goes on'));
-    }
-  }
-
-  private isQuiet(one: Utterance, since: number): void {
-    const stop = new AbortController();
-    const trial: Trial = { upTo: one.bytes, stop, text: this.writeDown(one, one.bytes, stop.signal) };
-    one.trial = trial;
-    const isStillIt = (): boolean => one.trial === trial && one.endedAt === undefined;
-    void Promise.all([...one.texts, trial.text]).then((texts) => {
-      if (!isStillIt()) return;
-      const text = joinSpoken(texts);
-      const isOwn = one.isOverSpeech && this.isItself(text);
-      if (!text || isOwn) {
-        this.over(one);
-        this.isNothing(one, isOwn);
-        return;
-      }
-      this.tell({ type: 'heard', utterance: one.index, text, isSent: false });
-      const { afterSentence, inSentence } = this.services.pauses ?? { afterSentence: PAUSE_AFTER_SENTENCE_MS, inSentence: PAUSE_IN_SENTENCE_MS };
-      const pause = (isSentence(text) ? afterSentence : inSentence) * this.patience;
-      trial.timer = setTimeout(() => {
-        if (!isStillIt()) return;
-        this.over(one);
-        void this.send(one.index, text);
-      }, Math.max(0, since + pause - Date.now()));
-    }, (err: unknown) => {
-      if (!isStillIt()) return;
-      this.over(one);
-      this.isLost(one, err);
-      this.isNothing(one, false);
-    });
-  }
-
-  private over(one: Utterance): void {
-    clearTimeout(one.trial?.timer);
-    one.endedAt = one.trial?.upTo ?? one.bytes;
-  }
-
-  private isNothing(one: Utterance, isItsOwn: boolean): void {
-    this.hasHeardItself ||= isItsOwn;
-    this.tell({ type: 'nothing', utterance: one.index, isOwnVoice: isItsOwn });
-    this.readOn();
-  }
-
-  private isLost(one: Utterance, err: unknown): void {
-    if (!(err instanceof NoSpeechServiceError)) this.asCaller(() => this.services.keep(Buffer.concat(one.sound), this.begun.language));
-    this.tell({ type: 'problem', of: 'hearing', text: reasonOf(err) });
-  }
-
-  /** Nothing more of it comes, so nothing is waited for. */
-  private finishNow(one: Utterance): void {
-    one.trial?.stop.abort(new Error('Nothing more comes'));
-    one.trial = undefined;
-    this.over(one);
-    void Promise.all([...one.texts, this.writeDown(one, one.bytes)]).then(async (texts) => {
-      const text = joinSpoken(texts);
-      if (text && !(one.isOverSpeech && this.isItself(text))) await this.send(one.index, text);
-    }).catch((err: unknown) => this.isLost(one, err));
-  }
-
-  private isItself(text: string): boolean {
-    const spoken = this.given.filter(({ n }) => n >= this.played).map((piece) => piece.text).join(' ');
-    return isOwnVoice(text, spoken, this.hasHeardItself);
+  takeSound(sound: CallSound): TakenSound {
+    return this.hearing.take(sound);
   }
 
   /** The browser has understood it itself. */
-  takeWords({ utterance: index, text, isOverSpeech }: CallWords): boolean {
-    if (this.utterance && index <= this.utterance.index) return true;
-    if (isOverSpeech && this.isItself(text)) {
+  takeWords({ utterance, text, isOverSpeech }: CallWords): boolean {
+    const said = text.trim();
+    if (!said) {
+      this.hush();
+      return true;
+    }
+    if (isOverSpeech && isOwnVoice(said, this.aloud.heardNow, this.hasHeardItself)) {
       this.hasHeardItself = true;
       return false;
     }
+    if (!this.hearing.takeWords(utterance)) return true;
     this.begins();
-    this.utterance = { index, sound: [], bytes: 0, texts: [], from: 0, isOverSpeech: isOverSpeech === true, endedAt: 0 };
-    void this.send(index, text.trim());
+    this.send(utterance, said);
     return true;
   }
 
-  private async send(utterance: number, text: string): Promise<void> {
+  /** The person speaks. When that is before they have heard of an answer, the thought was not over. */
+  private begins(): void {
+    this.endSilence();
+    const { lastThought, answeredAt } = this;
+    const now = Date.now();
+    this.goesOn = lastThought && now - (answeredAt ?? now) < HARDLY_HEARD_MS ? lastThought : undefined;
+    if (this.goesOn && now - this.sentAt < WENT_ON_WITHIN_MS) this.patience = Math.min(MOST_PATIENCE, this.patience * 1.25);
+  }
+
+  /** What it goes on with. Nothing when the agent has done something for that meanwhile. */
+  private firstHalf(): Thought | undefined {
+    return this.goesOn && this.goesOn === this.lastThought && !this.goesOn.isActedOn ? this.goesOn : undefined;
+  }
+
+  private wholeOf(text: string): string {
+    const first = this.firstHalf();
+    return first ? joinSpoken([first.text, text]) : text;
+  }
+
+  private isUnderstood(utterance: number, text: string): number {
+    this.tell({ type: 'heard', utterance, text: this.wholeOf(text), isSent: false });
+    const ending = endingOf(text, this.services.languageOf(text, this.begun.language));
+    this.hasFullStops ||= ending === 'question' || ending === 'sentence';
+    return (this.services.waits?.pause ?? PAUSES[ending === 'untold' && this.hasFullStops ? 'open' : ending]) * this.patience;
+  }
+
+  private send(utterance: number, said: string): void {
+    const first = this.firstHalf();
     const { reply } = this;
-    this.hush(true);
-    this.message = text;
+    const thought: Thought = { text: this.wholeOf(said) };
+    this.lastThought = thought;
+    this.goesOn = undefined;
+    this.hush(first !== undefined);
+    this.aloud.message = thought.text;
+    this.tryAgain();
     this.sentAt = Date.now();
     this.stillCount = 0;
     this.isAwaited = true;
-    this.tell({ type: 'heard', utterance, text, isSent: true });
-    try {
-      const { isTakenIn } = await this.asCaller(() => this.services.chats.send(this.begun.sessionId, text));
-      if (isTakenIn && reply && this.reply === reply) {
-        this.isAwaited = false;
-        this.reply = replyFrom(reply.turnId, reply.end);
+    this.tell({ type: 'heard', utterance, text: thought.text, isSent: true });
+    this.sending = this.sending.then(async () => {
+      try {
+        // Its first half may not have got there
+        const goesOn = first?.messageId === undefined ? undefined : { messageId: first.messageId, text: first.text };
+        const { isTakenIn, messageId } = await this.asCaller(() => this.services.chats.send(this.begun.sessionId, goesOn ? said : thought.text, goesOn));
+        thought.messageId = messageId;
+        if (isTakenIn && reply && this.reply === reply) {
+          this.isAwaited = false;
+          this.reply = replyFrom(reply.turnId, reply.end);
+        }
+      } catch (err) {
+        if (this.lastThought === thought) this.isAwaited = false;
+        this.tell({ type: 'problem', of: 'sending', text: reasonOf(err), said });
       }
-    } catch (err) {
-      this.isAwaited = false;
-      this.tell({ type: 'problem', of: 'sending', text: reasonOf(err), said: text });
-    }
-    this.readOn();
+      this.watchSilence();
+    });
+  }
+
+  /** Every service may read the next answer. */
+  private tryAgain(): void {
+    this.without.clear();
+    this.aloud.tryAgain();
+  }
+
+  private keep(sound: Buffer): void {
+    this.asCaller(() => this.services.keep(sound, this.begun.language));
   }
 
   // What the agent says
@@ -416,10 +391,11 @@ class SpokenCall {
   private onEvent(event: SessionEvent): void {
     switch (event.type) {
       case 'turn.started':
+        clearTimeout(this.reply?.settles);
         this.reply = replyFrom(event.turnId);
         this.isAwaited = false;
-        this.hasFailed = false;
-        this.readOn();
+        this.tryAgain();
+        this.watchSilence();
         return;
       case 'turn.delta': {
         const from = event.offset ?? this.reply?.end ?? 0;
@@ -433,19 +409,21 @@ class SpokenCall {
         return;
       }
       case 'turn.tool_call':
+        if (this.reply?.turnId !== event.turnId) return;
+        if (this.lastThought) this.lastThought.isActedOn = true;
         // What stands before a step is said before it
-        if (this.reply?.turnId === event.turnId) this.flush(this.reply);
+        this.flush(this.reply);
         return;
       case 'turn.suspended':
         if (!this.reply || (event.turnId !== undefined && this.reply.turnId !== event.turnId)) return;
         this.reply.isWaiting = true;
         this.flush(this.reply);
-        this.readOn();
+        this.watchSilence();
         return;
       case 'turn.resumed':
         if (!this.reply) return;
         this.reply.isWaiting = false;
-        this.readOn();
+        this.watchSilence();
         return;
       case 'turn.completed':
         this.endReply(event.turnId, (reply) => {
@@ -455,7 +433,7 @@ class SpokenCall {
         return;
       case 'turn.cancelled':
         // Somebody has pressed Stop, or written something into it
-        this.endReply(event.turnId, (reply) => { if (!reply.isHushed) this.hush(false); });
+        this.endReply(event.turnId, (reply) => { if (!reply.isHushed) this.hush(true); });
         return;
       case 'turn.failed':
         this.endReply(event.turnId, (reply) => {
@@ -468,7 +446,7 @@ class SpokenCall {
         const { id, role, content, unasked } = event.message;
         if (role !== 'assistant' || !unasked || this.unasked.has(id)) return;
         this.unasked.add(id);
-        this.add(wholeText(content));
+        this.aloud.add(wholeText(content));
         return;
       }
       case 'approval.requested':
@@ -496,30 +474,31 @@ class SpokenCall {
     last(reply);
     clearTimeout(reply.settles);
     this.reply = undefined;
-    this.readOn();
+    this.watchSilence();
   }
 
   /** A card on the screen waits for an answer. Its questions are read out. */
   private asks(card: string, questions: readonly string[] = []): void {
     if (this.cards.has(card)) return;
     this.cards.add(card);
+    if (this.lastThought) this.lastThought.isActedOn = true;
     if (this.reply) this.flush(this.reply);
-    this.add(questions.flatMap(wholeText), card);
+    this.aloud.add(questions.flatMap(wholeText), card);
     this.say('question', card);
   }
 
   private isAnswered(card: string): void {
     this.cards.delete(card);
-    this.drop((piece) => piece.ofCard === card);
-    this.readOn();
+    this.aloud.drop((ofCard) => ofCard === card);
+    this.watchSilence();
   }
 
   private write(reply: FollowedReply, text: string): void {
     if (reply.isHushed || !text) return;
     if (reply.unheard === undefined) {
-      this.add(reply.chunker.push(text));
+      this.aloud.add(reply.chunker.push(text));
       clearTimeout(reply.settles);
-      reply.settles = setTimeout(() => { if (this.reply === reply && !reply.isHushed) this.add(reply.chunker.settle()); }, SETTLED_AFTER_MS);
+      reply.settles = setTimeout(() => { if (this.reply === reply && !reply.isHushed) this.aloud.add(reply.chunker.settle()); }, SETTLED_AFTER_MS);
       unrefTimer(reply.settles);
       return;
     }
@@ -531,62 +510,12 @@ class SpokenCall {
   }
 
   private flush(reply: FollowedReply): void {
-    if (!reply.isHushed) this.add(reply.chunker.flush());
+    if (!reply.isHushed) this.aloud.add(reply.chunker.flush());
   }
 
   private say(phrase: CallPhrase, ofCard?: string): void {
-    const text = phraseIn(this.services.languageOf(this.message, this.begun.language), phrase);
-    if (text !== undefined) this.add([text], ofCard);
-  }
-
-  private add(texts: readonly string[], ofCard?: string): void {
-    this.pieces.push(...texts.map((text) => ({ text, ofCard, stop: new AbortController() })));
-    this.readOn();
-  }
-
-  private drop(isIt: (piece: Piece) => boolean): void {
-    for (const piece of this.pieces) if (isIt(piece)) piece.stop.abort(new Error('Nobody listens to it any more'));
-    this.pieces = this.pieces.filter((piece) => !isIt(piece));
-  }
-
-  /** Has the next pieces made, and hands over those that are ready, in their order. */
-  private readOn(): void {
-    if (this.isOver) return;
-    const ahead = this.given.filter(({ n }) => n > this.played).length;
-    for (const piece of this.pieces.slice(0, Math.max(0, PIECES_AHEAD - ahead))) {
-      if (piece.isBegun) continue;
-      if (this.pieces.filter(({ isBegun, made }) => isBegun && !made).length >= PIECES_AT_ONCE) break;
-      this.make(piece);
-    }
-    while (this.pieces[0]?.made) {
-      const { text, made } = this.pieces.shift()!;
-      const n = this.tell({ type: 'speech', text, ...made });
-      this.given = [...this.given, { n, text }].slice(-PIECES_AHEAD * 2);
-    }
-    this.watchSilence();
-  }
-
-  private make(piece: Piece): void {
-    piece.isBegun = true;
-    this.message = lastChars(`${this.message} ${piece.text}`.trimStart(), MESSAGE_CHARS);
-    if (this.hasFailed) {
-      piece.made = {};
-      return;
-    }
-    const { language, provider, voice } = this.begun;
-    const { signal } = piece.stop;
-    void this.services.readAloud({ text: piece.text, message: this.message, language, provider, voice, signal }).then((sound) => ({ sound }), (err: unknown) => {
-      if (err instanceof NoVoiceError) return { noVoiceFor: err.language };
-      if (!(err instanceof NoSpeechServiceError) && !signal.aborted && !this.hasFailed) {
-        this.hasFailed = true;
-        this.tell({ type: 'problem', of: 'speaking', text: reasonOf(err) });
-      }
-      return {};
-    }).then((made) => {
-      if (signal.aborted) return;
-      piece.made = made;
-      this.readOn();
-    });
+    const text = phraseIn(this.services.languageOf(this.aloud.message, this.begun.language), phrase);
+    if (text !== undefined) this.aloud.add([text], ofCard);
   }
 
   private endSilence(): void {
@@ -596,9 +525,9 @@ class SpokenCall {
 
   /** Work without a word is told now and then, so that nobody thinks the line is dead. */
   private watchSilence(): void {
+    if (this.isOver) return;
     const isWorking = this.isAwaited || (this.reply !== undefined && !this.reply.isHushed && !this.reply.isWaiting);
-    const isSpeaking = this.pieces.length > 0 || this.given.some(({ n }) => n > this.played) || (this.utterance && this.utterance.endedAt === undefined);
-    if (!isWorking || isSpeaking || this.cards.size > 0) {
+    if (!isWorking || this.aloud.isSpeaking || this.hearing.isAtIt || this.cards.size > 0) {
       this.endSilence();
       return;
     }
@@ -607,23 +536,20 @@ class SpokenCall {
       this.still = undefined;
       this.stillCount += 1;
       this.say('still');
-    }, this.stillCount === 0 ? this.services.pauses?.still ?? STILL_AFTER_MS : STILL_AGAIN_AFTER_MS * 2 ** (this.stillCount - 1));
+    }, this.stillCount === 0 ? this.services.waits?.still ?? STILL_AFTER_MS : STILL_AGAIN_AFTER_MS * 2 ** (this.stillCount - 1));
     unrefTimer(this.still);
   }
 
-  /** Falls silent: what was not said yet of the reply isn't said any more. */
-  private hush(isInterrupted: boolean): void {
-    const [heard, unheard] = [this.given.filter(({ n }) => n <= this.played), this.given.filter(({ n }) => n > this.played)];
-    if (isInterrupted && unheard.length + this.pieces.length > 0) {
-      const all = [...heard, ...unheard.slice(0, 1)].map(({ text }) => text).join(' ');
-      this.cutShort = all.length > HEARD_CHARS ? `…${lastChars(all, HEARD_CHARS).replace(/^\S*\s+/, '')}` : all;
+  /** Falls silent: what was not said yet of the reply isn't said any more. @param isQuietly the agent need not know of it */
+  private hush(isQuietly = false): void {
+    const heard = this.aloud.hush();
+    if (heard !== undefined && !isQuietly) {
+      this.cutShort = heard.length > HEARD_CHARS ? `…${lastChars(heard, HEARD_CHARS).replace(/^\S*\s+/, '')}` : heard;
     }
-    this.drop(() => true);
-    this.given = [];
-    this.news = this.news.filter(({ type }) => type !== 'speech');
+    this.news = this.news.filter(({ type }) => type !== 'speech' && type !== 'more');
+    this.answeredAt = undefined;
     if (this.reply) this.reply.isHushed = true;
     this.endSilence();
-    this.played = this.tell({ type: 'hush' });
   }
 
   // The rest
@@ -653,17 +579,9 @@ class SpokenCall {
     clearTimeout(this.reply?.settles);
     this.endSilence();
     this.unfollow();
-    this.drop(() => true);
-    const one = this.utterance;
-    if (one && one.endedAt === undefined) {
-      if (isCutOff) {
-        one.trial?.stop.abort(new Error('The call has ended'));
-        this.over(one);
-        if (!one.isOverSpeech) this.asCaller(() => this.services.keep(Buffer.concat(one.sound), this.begun.language));
-      } else {
-        this.finishNow(one);
-      }
-    }
+    this.aloud.end();
+    const unsent = this.hearing.finish(isCutOff);
+    if (unsent) this.keep(unsent);
     this.answer?.();
     this.onEnd();
   }
@@ -671,9 +589,17 @@ class SpokenCall {
 
 /** The calls that go on. */
 export class SpokenCalls {
+  /** For `BegunCall`. */
+  readonly quietMs = QUIET_MS;
   private readonly all = new Map<string, SpokenCall>();
 
   constructor(private readonly services: CallServices) {}
+
+  /** Whether a call that goes on already is heard by a server. Nothing when there is none of that name. */
+  isHeardByServer(callId: string): boolean | undefined {
+    const call = this.all.get(callId);
+    return call && !call.isOver ? call.isHeardByServer : undefined;
+  }
 
   /** Whether a call is one of this device, or there is none of that name. */
   isFree(callId: string, device: string): boolean {
@@ -694,7 +620,8 @@ export class SpokenCalls {
     return call;
   }
 
-  start(begun: BeginCall): void {
+  /** @param server a server that listens, and whether it writes down too */
+  start(begun: BeginCall, server?: { readonly open: OpensEar; readonly writesDown: boolean }): void {
     const device = this.services.device();
     if (!this.isFree(begun.callId, device)) throw new Error('There is a call of this name already');
     const known = this.all.get(begun.callId);
@@ -706,7 +633,7 @@ export class SpokenCalls {
       // Until then the app can still ask why
       const timer = setTimeout(() => { if (this.all.get(begun.callId) === call) this.all.delete(begun.callId); }, GONE_AFTER_MS);
       unrefTimer(timer);
-    });
+    }, server);
     for (const other of this.all.values()) if (other.begun.sessionId === begun.sessionId) other.move();
     this.all.set(begun.callId, call);
   }

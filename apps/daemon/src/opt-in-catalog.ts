@@ -12,7 +12,8 @@ import {
   PermissionModeSchema,
   SCHEDULES_AND_WATCHERS,
   SignInNeededError,
-  SPEECH_LANGUAGE_SETTING,
+  SPEECH_SERVERS_SETTING,
+  speechServerKey,
   whyNotRead,
   type GoodVibesModule,
   type HookRunWatcher,
@@ -1260,7 +1261,7 @@ export function createDefaultOptInCatalog(deps: {
           resolveSecretAsync,
           vaultSecretResolverAsync,
           hasVaultKey,
-          () => deps.readSetting?.(SPEECH_LANGUAGE_SETTING),
+          (key) => deps.readSetting?.(key),
           undefined,
           {
             dir: deps.dataDir === undefined ? undefined : join(deps.dataDir, 'voice-recordings'),
@@ -1270,6 +1271,17 @@ export function createDefaultOptInCatalog(deps: {
           },
           outsideKey,
           deps.chatsOfCalls,
+          {
+            kept: {
+              read: () => deps.readSetting?.(SPEECH_SERVERS_SETTING),
+              write: (servers) => deps.writeSetting?.(SPEECH_SERVERS_SETTING, servers),
+              hasKey: (id) => hasVaultKey(speechServerKey(id)),
+              key: (id) => vaultSecretResolverAsync(speechServerKey(id)),
+              setKey: async (id, key) => {
+                await resolvedSecretPort?.setAll({ [speechServerKey(id)]: key });
+              },
+            },
+          },
         );
         deps.onVoiceReady?.(service);
         return service;

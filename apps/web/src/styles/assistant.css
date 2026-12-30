@@ -197,5 +197,7 @@
   .gv-item-row > .gv-item-check { margin-left: -13px; }
   .gv-item-over { width: 44px; height: 44px; }
   .gv-item-texts { padding-top: 11px; }
+  /* Side by side a day would be cut off */
+  .gv-item-texts .gv-item-when { flex-direction: column; }
   .gv-item-buttons { gap: 0; margin-right: -13px; }
 }

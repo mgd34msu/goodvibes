@@ -1,5 +1,5 @@
 /** The assistant in words: what it does right now, what a message of it is about, and what stands on its list. */
-import { firstChars, type AssistantAbout, type AssistantItem, type AssistantSource, type AssistantState, type MessageRecord } from '@goodvibes/contracts';
+import { firstChars, type AssistantAbout, type AssistantItem, type AssistantSource, type AssistantState, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
 
 const DAY_MS = 86_400_000;
@@ -51,11 +51,31 @@ export function dueText(due: string, now = Date.now()): string {
   return isDay(due) ? nearDay(at, now) : `${nearDay(at, now)} at ${clockTime(at)}`;
 }
 
+/** `asks` while a card stands in its chat, or in that of an agent it has started, and `writes` while it answers. */
+export type AssistantDoes = 'asks' | 'writes' | undefined;
+
+export function assistantDoes(sessions: readonly SessionRecord[], chatId: string | undefined): AssistantDoes {
+  if (chatId === undefined) return undefined;
+  const isItsOwn = (session: SessionRecord): boolean => {
+    const seen = new Set<string>();
+    let one: SessionRecord | undefined = session;
+    while (one && one.id !== chatId && !seen.has(one.id)) {
+      seen.add(one.id);
+      const parent: string | undefined = one.agent ? one.parentSessionId : undefined;
+      one = parent === undefined ? undefined : sessions.find(({ id }) => id === parent);
+    }
+    return one?.id === chatId;
+  };
+  if (sessions.some((session) => session.status === 'waiting_approval' && isItsOwn(session))) return 'asks';
+  return sessions.find(({ id }) => id === chatId)?.status === 'running' ? 'writes' : undefined;
+}
+
 /** What it does right now, for the line below its name. Nothing when there is nothing to say. */
-export function assistantLine(state: AssistantState, isAnswering: boolean, now = Date.now()): string {
+export function assistantLine(state: AssistantState, chat: AssistantDoes, now = Date.now()): string {
   const { doing, machine, nextLookAt, settings } = state;
   const [first, ...more] = doing;
-  const does = isAnswering ? 'Writing…'
+  const does = chat === 'asks' ? 'Waits for your answer'
+    : chat === 'writes' ? 'Writing…'
     : first ? `${first.title}${more.length > 0 ? ` and ${more.length} more` : ''}`
       : settings.isPaused ? 'Paused, it only answers'
         // Within a day the time alone says when
@@ -74,12 +94,13 @@ export const plainWords = (text: string): string => firstChars(text, 400)
   .trim();
 
 /** What stands below its name above the chats. `needsUser` for what can't go on without the user. */
-export function placeLine(state: AssistantState | undefined, isAnswering: boolean): { readonly text: string; readonly needsUser: boolean } {
+export function placeLine(state: AssistantState | undefined, does: AssistantDoes): { readonly text: string; readonly needsUser: boolean } {
   if (!state) return { text: '', needsUser: false };
   const { chat, needsYou, last } = state;
-  if (needsYou > 0) return { text: needsYou === 1 ? 'Something needs you' : `${needsYou} things need you`, needsUser: true };
+  // An agent that asks something can be at work on an entry that is counted already
+  if (needsYou > 0 || does === 'asks') return { text: needsYou > 1 ? `${needsYou} things need you` : 'Something needs you', needsUser: true };
   const said = last && `${last.isFromUser ? 'You: ' : ''}${last.text}`;
-  return { text: !chat ? 'Set it up' : isAnswering ? 'Writing…' : said ?? 'Say hello', needsUser: false };
+  return { text: !chat ? 'Set it up' : does === 'writes' ? 'Writing…' : said ?? 'Say hello', needsUser: false };
 }
 
 const ABOUT: Readonly<Record<AssistantSource, { readonly one: string; readonly named: string; readonly open: string }>> = {

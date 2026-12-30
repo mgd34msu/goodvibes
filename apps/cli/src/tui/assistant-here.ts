@@ -1,6 +1,6 @@
 /** The assistant as this window knows it: what it is called, what it does, and which of its messages were seen here. */
 import {
-  assistantLine, FIGURE_COLORS, firstUnread, isUnknownMethod, loadAssistant, markAssistantRead, placeLine, whyNotLoaded, type ProgramRpcCall,
+  assistantDoes, assistantLine, FIGURE_COLORS, firstUnread, isUnknownMethod, loadAssistant, markAssistantRead, placeLine, whyNotLoaded, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import type { AssistantSettings, AssistantState, MessageRecord } from '@goodvibes/contracts';
 import { ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
@@ -147,11 +147,10 @@ export class AssistantHere {
   listed(tui: TuiSessionState): ListedAssistant {
     const { state, name, color, isOff, problem } = this;
     const { sessions, assistantProject } = tui.client.getState();
-    const session = sessions.find(({ id }) => id === this.chatId);
-    const isAnswering = session?.status === 'running' || session?.status === 'waiting_approval';
-    const { text, needsUser } = placeLine(state, isAnswering);
-    const does = state?.chat ? assistantLine(state, isAnswering) : '';
-    const isWorking = isAnswering || (state?.doing.length ?? 0) > 0;
+    const inChat = assistantDoes(sessions, this.chatId);
+    const { text, needsUser } = placeLine(state, inChat);
+    const does = state?.chat ? assistantLine(state, inChat) : '';
+    const isWorking = inChat !== undefined || (state?.doing.length ?? 0) > 0;
     return {
       name,
       color,

@@ -31,7 +31,11 @@ function Keeper({ store, client, isConnected, onNavigate, onOpenSession, onOpenS
   const { run } = useClientCalls(client, onNotify);
   /** Counts what the user changes, so that an answer from before doesn't go over it. */
   const changed = useRef(0);
+  /** What the service said last, while changes are on their way to it. */
+  const saved = useRef<AssistantState>(undefined);
   useOnChange([client], () => {
+    changed.current += 1;
+    saved.current = undefined;
     setState(undefined);
     setPicture(undefined);
   });
@@ -57,18 +61,22 @@ function Keeper({ store, client, isConnected, onNavigate, onOpenSession, onOpenS
   }, [client, isConnected, wanted, picture?.id]);
 
   const change = useStableCallback((settings: Partial<AssistantSettings>): void => {
-    const before = state;
+    if (!state) return;
+    saved.current ??= state;
     changed.current += 1;
     const turn = changed.current;
     setState((now) => now && withSettings(now, settings));
     void run((c) => changeAssistant(callOf(c), settings), (answer) => {
-      if (turn === changed.current) setState(answer);
-    }).then((isDone) => {
-      if (!isDone && turn === changed.current) setState(before);
+      if (saved.current) saved.current = answer;
+    }).then(() => {
+      if (turn !== changed.current) return;
+      setState(saved.current);
+      saved.current = undefined;
     });
   });
   const put = useStableCallback((next: AssistantState): void => {
     changed.current += 1;
+    saved.current = undefined;
     setState(next);
   });
   const readNow = useStableCallback((): void => { void read({ isByPerson: true }); });

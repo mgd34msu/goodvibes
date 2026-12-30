@@ -25,6 +25,7 @@ import { filterPickerItems, type PickerItem } from './palette.ts';
 import {
   buildComposerPopupLayer,
   firstLines,
+  readableOn,
   tailText,
   type KitRow,
   type SurfaceHitTarget,
@@ -1333,7 +1334,7 @@ export function buildScreenFrame(
   const doesNow = sanitizeDisplayText((getDisplayWidth(assistant?.does ?? '') <= roomForDoes ? assistant?.does : assistant?.doesShort) ?? '');
   const does = shownTitle && doesNow && roomForDoes >= 6 ? ` · ${truncateDisplay(doesNow, roomForDoes)}` : '';
   const titlePart = shownTitle
-    ? `  ${assistant ? fg(assistant.color ?? tokens.text, { bold: true }) : fg(tokens.textMuted)}${shownTitle}${rst}${does ? `${fg(tokens.textMuted)}${does}${rst}` : ''}`
+    ? `  ${assistant ? fg(assistant.color ? readableOn(tokens.backgroundPanel, assistant.color) : tokens.text, { bold: true }) : fg(tokens.textMuted)}${shownTitle}${rst}${does ? `${fg(tokens.textMuted)}${does}${rst}` : ''}`
     : '';
   const leftFull = `${leftBase}${titlePart}`;
   const leftFullWidth = getDisplayWidth(stripAnsi(leftFull));
@@ -1641,7 +1642,7 @@ export function buildScreenFrame(
     const end = unread > 1 ? ` · ${unread} unread` : '';
     const start = `${sanitizeDisplayText(name)}: `;
     const words = truncateDisplay(singleLine(sanitizeDisplayText(text)), Math.max(8, cols - 6 - getDisplayWidth(start) - end.length));
-    footerPreRows.push(fitDisplayWidth(`   ${fg(color ?? tokens.accent, { bold: true })}${start}${rst}${fg(needsUser ? tokens.warning : tokens.textMuted)}${words}${end}${rst}`, cols));
+    footerPreRows.push(fitDisplayWidth(`   ${fg(color ? readableOn(tokens.backgroundPanel, color) : tokens.accent, { bold: true })}${start}${rst}${fg(needsUser ? tokens.warning : tokens.textMuted)}${words}${end}${rst}`, cols));
   }
 
   const widgets = state.pluginWidgets ?? [];

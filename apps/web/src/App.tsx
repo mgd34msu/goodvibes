@@ -1557,7 +1557,7 @@ export function App() {
           <AppTopbar
             destination={destination}
             activeSession={activeSession}
-            activeProject={activeProject}
+            activeProject={assistantProject && activeSession?.projectId === assistantProject.id ? assistantProject : activeProject}
             activeFleetCount={activeFleetCount}
             inspectorOpen={inspectorOpen}
             pluginLines={pluginScreen.lines}

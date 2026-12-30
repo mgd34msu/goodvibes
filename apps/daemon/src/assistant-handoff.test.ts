@@ -40,7 +40,7 @@ function service(projects: readonly KnownProject[]) {
   const start = () => {
     const host = {
       machines, timeZone: () => 'UTC', judgmentPort: () => undefined,
-      openChat: () => ({ sessionId: 'assistant', projectId: 'assistant' }), isThere: () => true, isBusy: () => true,
+      openChat: () => ({ sessionId: 'assistant', projectId: 'assistant' }), isThere: () => true, tell: async () => false,
       lastShown: () => undefined, unreadSince: () => 0, atWork: () => [], changed: () => {}, beginWaiting: () => handoff.beginWaiting(),
     } as Partial<Record<keyof AssistantHost, unknown>> as AssistantHost;
     const assistant = new Assistant(new AssistantStore(db, HERE), host);

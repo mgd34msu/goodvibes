@@ -43,6 +43,14 @@ export interface OpenServer {
 const reasonOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 const isGone = (): Error => new Error('It isn\'t set up on this computer');
 
+/** A key can stand in the address itself, as in "?token=…" or "user:password@". */
+function withoutKeyInAddress({ address, problem, ...server }: KnownSpeechServer): KnownSpeechServer {
+  const url = new URL(address);
+  for (const part of ['username', 'password', 'search', 'hash'] as const) url[part] = '';
+  const rest = speechServerAddress(url.href);
+  return { ...server, address: rest, problem: problem?.replaceAll(address, rest) };
+}
+
 export class OwnServers {
   /** Why a server can't be used, until it answers again. */
   private readonly problems = new Map<string, string>();
@@ -52,6 +60,8 @@ export class OwnServers {
   constructor(
     private readonly kept: KeepsServers,
     private readonly open: (server: SpeechServer, key: string | undefined, signal: AbortSignal | undefined) => Promise<ServerAt>,
+    /** Whether a device without full rights asks. */
+    private readonly isLimited: () => boolean = () => false,
   ) {}
 
   /** Something about them is new. */
@@ -77,7 +87,12 @@ export class OwnServers {
   /** With `isWhole` each has been asked before, however long that takes. */
   async known(isWhole: boolean): Promise<readonly KnownSpeechServer[]> {
     if (isWhole) await Promise.all(this.all().map(({ id }) => this.look(id)));
-    return this.listed();
+    return this.told();
+  }
+
+  /** What a device gets to read of them. */
+  told(): readonly KnownSpeechServer[] {
+    return this.isLimited() ? this.listed().map(withoutKeyInAddress) : this.listed();
   }
 
   listed(): readonly KnownSpeechServer[] {

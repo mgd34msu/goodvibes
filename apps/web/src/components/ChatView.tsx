@@ -66,7 +66,7 @@ import {
   type ReasoningChoice,
   type SessionRecord,
 } from '@goodvibes/contracts';
-import { isAskedFor, shownMessage, withOtherText } from '@goodvibes/contracts/message-files';
+import { isAskedFor, newestAsked, shownMessage, withOtherText } from '@goodvibes/contracts/message-files';
 import { holdsOnlyStarted } from '@goodvibes/contracts/message-parts';
 import { standsInMessage } from '@goodvibes/contracts/rpc-parts';
 import { costText, type Cost } from '@goodvibes/contracts/usage';
@@ -151,6 +151,7 @@ import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { beginCall, callSound } from '../lib/voice/begin-call.ts';
 import { callNow, useCallNow } from '../lib/voice/call-now.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
+import { ApprovalAnswers } from './ApprovalAnswers.tsx';
 import { ApprovalNetwork } from './ApprovalNetwork.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { AssistantGreeting, HappenedRow } from './AssistantRows.tsx';
@@ -219,9 +220,6 @@ const COST_NOTES: Readonly<Record<NonNullable<Cost['costIs']>, string>> = {
   estimated: 'The cost is worked out from the tokens at the prices of the providers’ APIs.',
   incomplete: 'Some of its tokens have no known price, so they are missing in the cost.',
 };
-
-/** The reply to it can be asked for again. It doesn't stand for a turn that a program began by itself, or for something the assistant was told of. */
-const isAsked = (message: MessageRecord | undefined): boolean => !message || isAskedFor(message);
 
 const PASSKEY_WANTED = 'Your confirmation with the passkey is still needed. Send the message again.';
 
@@ -1358,8 +1356,8 @@ export function ChatView(props: {
       && activeSessionIdRef.current === reqSessionId;
     try {
       const known = await history.messagesWith((loaded) => loaded.some((m) => m.role === 'user'));
-      const prompt = known?.findLast((m) => m.role === 'user');
-      if (!prompt || !isAskedFor(prompt) || !isStillActiveSession()) return;
+      const prompt = known && newestAsked(known);
+      if (!prompt || !isStillActiveSession()) return;
       // What the assistant has written by itself since stays, as another branch of its chat.
       const isKept = known?.at(-1)?.unasked !== undefined;
       await resend(prompt.id, isKept);
@@ -1559,7 +1557,7 @@ export function ChatView(props: {
         <TurnFailureRow
           errorText={errorText}
           retrying={retryingTurn}
-          onRetry={isAsked(messages.findLast((m) => m.role === 'user')) ? () => void handleRetryFailedTurn() : undefined}
+          onRetry={newestAsked(messages) || !messages.some((m) => m.role === 'user') ? () => void handleRetryFailedTurn() : undefined}
           onSwitchModel={() => setModelPickerOpen(true)}
           onSignIn={hasEverything ? signInToProgram : undefined}
           onOpenSettings={hasEverything ? (section) => (section === 'providers' ? openProviderSettings() : onOpenSettings(section)) : undefined}
@@ -1918,8 +1916,6 @@ export function ChatView(props: {
             const appSession = sessions.find((s) => s.id === app.sessionId);
             const isOtherSession = app.sessionId !== activeSessionId;
             const isHotkeyTarget = hotkeyApproval?.id === app.id;
-            const namesKeys = isHotkeyTarget && !isTouch;
-            const choices = approvalChoices(app);
             return (
               <div
                 key={app.id}
@@ -1957,63 +1953,11 @@ export function ChatView(props: {
                     onDecline={() => void resolveApprovalWithStepUp(app.id, app.sessionId, false)}
                   />
                 ) : (
-                <div className="gv-row-wrap">
-                  {app.networkIsolated && (
-                    <button
-                      type="button"
-                      className="gv-btn gv-btn-accent"
-                      onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'once', true)}
-                    >
-                      Approve Once (With Network)
-                    </button>
-                  )}
-                  {choices.includes('once') && (
-                    <button
-                      type="button"
-                      className={`gv-btn ${app.networkIsolated ? '' : 'gv-btn-accent'}`}
-                      onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'once')}
-                    >
-                      {namesKeys
-                        ? (app.networkIsolated ? 'Approve Once Offline (y)' : 'Approve Once (y)')
-                        : (app.networkIsolated ? 'Approve Once (Offline)' : 'Approve Once')}
-                    </button>
-                  )}
-                  {choices.includes('session') && (
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'session')}
-                    >
-                      {namesKeys ? 'Approve for This Chat (a)' : 'Approve for This Chat'}
-                    </button>
-                  )}
-                  {choices.includes('workspace') && (
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'workspace')}
-                    >
-                      {namesKeys ? 'Approve for This Project (w)' : 'Approve for This Project'}
-                    </button>
-                  )}
-                  {choices.includes('always') && (
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      title="Don't ask for this again, in any chat"
-                      onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'always')}
-                    >
-                      Approve Always
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="gv-btn gv-btn-danger"
-                    onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, false)}
-                  >
-                    {namesKeys ? 'Deny (n)' : 'Deny'}
-                  </button>
-                </div>
+                  <ApprovalAnswers
+                    approval={app}
+                    namesKeys={isHotkeyTarget && !isTouch}
+                    onAnswer={(...answer) => void resolveApprovalWithStepUp(app.id, app.sessionId, ...answer)}
+                  />
                 )}
               </div>
             );

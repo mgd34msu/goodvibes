@@ -98,7 +98,7 @@ import {
   withRetry,
 } from './retry.ts';
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
-import { isAsked, isCallMissing, noteStopped, StoppedByRules, withoutStopped } from './answer-end.ts';
+import { isCallMissing, noteStopped, StoppedByRules, withoutStopped } from './answer-end.ts';
 import { providerName } from './provider-error.ts';
 import type { KeySources } from './provider-keys.ts';
 import { AnswerAhead } from './answer-ahead.ts';
@@ -1845,13 +1845,13 @@ export class NativeAgentDriver implements AgentDriver {
               };
             }
             const { messages: written, all: news } = takenIn(false);
-            if (isAsked(written)) {
+            if (written.some((message) => message.takenIn === 'to-answer')) {
               goOnBelow();
               hasWords = false;
               isAskedForWords = false;
             }
             if (written.length > 0) {
-              request = [request, ...written.map((message) => message.written)].join('\n\n');
+              request = [request, ...written.map((message) => message.written)].filter(Boolean).join('\n\n');
               lastRound = round + maxRounds;
               failedToolRounds = 0;
               completionRepairsUsed = 0;
@@ -2944,6 +2944,7 @@ export class NativeAgentDriver implements AgentDriver {
             written: message?.written ?? prompt,
             attachments,
             endsText: message?.endsText,
+            isNews: message?.isNews,
           });
         },
         answerAhead: async (prompt: string, about: AboutTurn): Promise<AnswerAhead> => {

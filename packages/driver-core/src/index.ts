@@ -504,6 +504,8 @@ export interface SteeredMessage {
   readonly onAccepted: () => void;
   /** It interrupts: the text that is being written ends where it is. */
   readonly endsText?: boolean | undefined;
+  /** The user didn't write it: GoodVibes tells of something that has happened. */
+  readonly isNews?: boolean | undefined;
 }
 
 export interface DriverSession {

@@ -31,11 +31,13 @@ interface ChatOfTurn extends Chat {
   readonly since: number;
   /** The beginning of the message the reply is written in now, as far as the chat has it, or has nothing to do with it. */
   said: string;
+  /** It hears only what the reply says to something that has happened since `since`. */
+  readonly isForNews?: boolean | undefined;
 }
 
 interface ChatTurn {
   /** Where its reply is said: first in the chat that asked for it, or that the session goes on in. */
-  readonly chats: ChatOfTurn[];
+  chats: ChatOfTurn[];
   /** The message it is written in now. */
   writesIn: string;
   /** Nothing has been said yet to what was written last. */
@@ -270,13 +272,19 @@ export class ChannelReplies {
     const turn = this.turns.get(turnId);
     const written = turn?.isAwaited ? this.sink.replySoFar(turn.writesIn) : undefined;
     if (!turn || !written?.content.trim()) return;
-    const asked = turn.chats.filter(({ messageIds, since }) => messageIds.length > 0 && since <= written.createdAt);
+    const asked = turn.chats.filter(({ messageIds, isForNews, since }) => (messageIds.length > 0 || isForNews) && since <= written.createdAt);
     if (asked.length === 0) return;
     turn.isAwaited = false;
     this.sink.db.transaction(() => {
       this.sayRest(asked, written.content, sessionId, turnId);
       this.noteSaid(sessionId, asked, written.content);
     })();
+    this.haveHeard(turn, written);
+  }
+
+  /** Those that are told only of what has happened have this message now, and the work the reply goes on with is nothing to them. */
+  private haveHeard(turn: ChatTurn, { createdAt }: MessageRecord): void {
+    turn.chats = turn.chats.filter(({ isForNews, since }) => !isForNews || since > createdAt);
   }
 
   /**
@@ -349,7 +357,7 @@ export class ChannelReplies {
   /** Where a reply is said: in these chats, and what the assistant answers to something that has happened also in the channels chosen for that. */
   private withChosen(sessionId: string, messageId: string, chats: readonly ChatOfTurn[]): ChatOfTurn[] {
     const happened = this.chosenFor(sessionId, true).length > 0 ? this.happenedBehind(sessionId, messageId) : undefined;
-    const chosen = happened ? this.chosenFor(sessionId, happened.needsUser === true) : [];
+    const chosen = happened && !happened.isToldBefore ? this.chosenFor(sessionId, happened.needsUser === true) : [];
     return [...chats, ...chosen.filter((channelId) => !chats.some((chat) => chat.channelId === channelId)).map(asChosen)];
   }
 
@@ -472,10 +480,17 @@ export class ChannelReplies {
       this.join(from, message, turnId);
       return;
     }
+    if (message.happened) {
+      this.tellsOf(message, turnId);
+      return;
+    }
     const turn = this.turns.get(turnId);
     if (role !== 'assistant' || deliveryState !== 'streaming' || !turn || turn.writesIn === id) return;
     const above = this.sink.getMessage(turn.writesIn);
-    if (above) this.sayRest(this.above(above, turn.chats), above.content, sessionId, turnId);
+    if (above) {
+      this.sayRest(this.above(above, turn.chats), above.content, sessionId, turnId);
+      this.haveHeard(turn, above);
+    }
     turn.writesIn = id;
     turn.isAwaited = true;
     this.noteSaid(sessionId, turn.chats, '');
@@ -484,14 +499,30 @@ export class ChannelReplies {
   /** The chat has written something into a reply, and hears from there on what it says. */
   private join(chat: Chat, { id, sessionId, createdAt }: MessageRecord, turnId: string): void {
     this.joining.delete(id);
-    const writesIn = this.sink.turnAtWork(sessionId)?.assistantMessageId;
-    const turn = this.turns.get(turnId) ?? this.follows(sessionId, turnId, writesIn ?? '', []);
+    const turn = this.turns.get(turnId) ?? this.follows(sessionId, turnId, this.sink.replyOfTurn(sessionId, turnId)?.id ?? '', []);
+    turn.chats = turn.chats.filter(({ channelId, isForNews }) => !isForNews || channelId !== chat.channelId);
     const known = turn.chats.find(({ channelId }) => channelId === chat.channelId);
     const said = known ? known.said : this.sink.replySoFar(turn.writesIn)?.content ?? '';
     this.expect(sessionId, LATER, chat);
     this.expect(sessionId, id, chat, said);
     if (known) known.messageIds.push(id);
     else turn.chats.push({ ...chat, messageIds: [id], since: createdAt, said });
+  }
+
+  /** The assistant was told of this while it writes a reply, and what it says to that goes where it would without one. */
+  private tellsOf({ id, sessionId, createdAt }: MessageRecord, turnId: string): void {
+    const reply = this.sink.replyOfTurn(sessionId, turnId);
+    // One that begins with it is looked at when it begins.
+    if (!reply || reply.parentId === id) return;
+    const goesOnIn = this.chatOf(sessionId, LATER);
+    const hearing = this.withChosen(sessionId, id, goesOnIn ? [{ ...asChosen(goesOnIn.channelId), ...goesOnIn }] : []);
+    if (hearing.length === 0) return;
+    const turn = this.turns.get(turnId) ?? this.follows(sessionId, turnId, reply.id, []);
+    const said = this.sink.replySoFar(reply.id)?.content ?? '';
+    for (const chat of hearing) {
+      const hearsIt = turn.chats.some(({ channelId, isForNews, since }) => channelId === chat.channelId && (!isForNews || since > reply.createdAt));
+      if (!hearsIt) turn.chats.push({ ...chat, since: createdAt, said, isForNews: true });
+    }
   }
 
   /** The turn is over. Gives the chats that hear of it. */

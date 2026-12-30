@@ -70,7 +70,7 @@ export const ASSISTANT_WORDS = {
   aboutBriefing: 'Your day and what came in',
   briefNow: 'Brief Me Now',
   works: 'Works by itself',
-  aboutWorks: 'When this is off, it only answers.',
+  aboutWorks: 'When off, it only answers.',
   mainMachine: 'Main machine',
   aboutMainMachine: 'It works there whenever that machine is on. When it is off, another machine of the group goes on in the same chat.',
   inCalls: 'Model in calls',

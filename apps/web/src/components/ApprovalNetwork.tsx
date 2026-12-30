@@ -6,7 +6,7 @@ export function ApprovalNetwork({ approval }: { readonly approval: Parameters<ty
   return text === undefined ? null : (
     <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>
       <strong>{text}</strong>
-      {approval.networkIsolated && <div>“Approve Once (With Network)” holds for this one run.</div>}
+      {approval.networkIsolated && <div>“Approve Online” gives it the network for this one run.</div>}
     </div>
   );
 }

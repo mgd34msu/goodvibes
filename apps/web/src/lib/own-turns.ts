@@ -32,8 +32,16 @@ export function ownTurnPlaces(messages: readonly MessageRecord[], thinking: Read
   let calls = new Set<string>();
   let reply: string | undefined;
   let place: OwnTurnPlace | undefined;
+  let turnId: string | undefined;
   for (const message of messages) {
     const { id, role, ownTurn, tools = [] } = message;
+    /** It was told so while it wrote a reply, which goes on below that as what it was. */
+    const isInReply = message.happened !== undefined && message.turnId !== undefined && message.turnId === turnId;
+    if (!message.unasked) ({ turnId } = message);
+    if (isInReply) {
+      if (place) byMessage.set(id, place);
+      continue;
+    }
     if (role === 'user') {
       const isFolded = reply !== undefined && ownTurn !== undefined && ownTurn.causes.every(({ kind, result, callId }) => (
         kind === 'helper' && result !== 'update' && callId !== undefined && calls.has(callId)

@@ -209,6 +209,8 @@ export const HappenedSchema = AssistantAboutSchema.extend({
   needsUser: z.boolean().optional(),
   /** It only has the reply before it go on: whoever asked for that one has asked for the reply to this message too. */
   goesOn: z.boolean().optional(),
+  /** The assistant was told of it in a reply that is asked for again. What it said to that then has been to the channels chosen for news. */
+  isToldBefore: z.boolean().optional(),
 });
 export type Happened = z.infer<typeof HappenedSchema>;
 

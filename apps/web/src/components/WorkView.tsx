@@ -1,7 +1,7 @@
 import { memo, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Briefcase, Download, Plus, ShieldAlert } from 'lucide-react';
 import {
-  AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvedText, askerElsewhere, CANDIDATE_COUNTS, CANDIDATE_DRIVERS,
+  AGENT_WORDS, approvalDetailLabel, approvalKind, approvedText, askerElsewhere, CANDIDATE_COUNTS, CANDIDATE_DRIVERS,
   contractCandidates, fleetNodeStatus, isContractOver, isRefused, listedChats, nameOfProgram, newIdempotencyKey, parseContractCriteria, stateWords, TASK_NOT_CHANGED,
   type ChangeableContract, type ClientRuntimeState, type ContractChange as ContractChangeInput, type ContractTask, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
@@ -30,6 +30,7 @@ import {
   type TabDeepLinkRequest,
   type WorkSubTab,
 } from '../lib/work-deeplink.ts';
+import { ApprovalAnswers } from './ApprovalAnswers.tsx';
 import { ApprovalNetwork } from './ApprovalNetwork.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { AttemptComparison, type ContractAttemptView } from './AttemptComparison.tsx';
@@ -826,7 +827,6 @@ export function WorkView(props: {
           ) : (
             state.approvals.map((app) => {
               const isFocused = focusApprovalId === app.id;
-              const choices = approvalChoices(app);
               return (
                 <div
                   key={app.id}
@@ -862,36 +862,7 @@ export function WorkView(props: {
                       onDecline={() => void resolveWorkApproval(app.id, app.sessionId, false)}
                     />
                   ) : (
-                  <div className="gv-row-wrap">
-                    {app.networkIsolated && (
-                      <button
-                        type="button"
-                        className="gv-btn gv-btn-accent"
-                        onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'once', true)}
-                      >
-                        Approve Once (With Network)
-                      </button>
-                    )}
-                    {choices.includes('once') && (
-                      <button
-                        type="button"
-                        className={`gv-btn ${app.networkIsolated ? '' : 'gv-btn-accent'}`}
-                        onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'once')}
-                      >
-                        {app.networkIsolated ? 'Approve Once (Offline)' : 'Approve Once'}
-                      </button>
-                    )}
-                    {choices.includes('session') && (
-                      <button type="button" className="gv-btn" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'session')}>Approve for This Chat</button>
-                    )}
-                    {choices.includes('workspace') && (
-                      <button type="button" className="gv-btn" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'workspace')}>Approve for This Project</button>
-                    )}
-                    {choices.includes('always') && (
-                      <button type="button" className="gv-btn" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'always')}>Approve Always</button>
-                    )}
-                    <button type="button" className="gv-btn gv-btn-danger" onClick={() => void resolveWorkApproval(app.id, app.sessionId, false)}>Deny</button>
-                  </div>
+                    <ApprovalAnswers approval={app} onAnswer={(...answer) => void resolveWorkApproval(app.id, app.sessionId, ...answer)} />
                   )}
                 </div>
               );

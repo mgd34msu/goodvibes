@@ -18,6 +18,7 @@ import {
   type AutonomyLevel,
   type Cost,
   type DriverId,
+  type MessageRecord,
   type OptionValue,
   type PermissionMode,
   type ProjectRecord,
@@ -2451,11 +2452,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const currentInstructions = instructionsHash(program.systemPrompt);
           // What was said without the program, with another one or before a restart.
           const seen = recent.findIndex((m) => m.id === program.seenThrough);
+          /** Something can stand between the parts of its own reply. It knows all of them. */
+          const isOfItsReply = (m: MessageRecord): boolean =>
+            m.role === 'assistant' && !m.unasked && m.turnId !== undefined && m.turnId === recent[seen]?.turnId;
           const unseen = seen < 0
             ? []
             : recent.slice(seen + 1).filter((m) =>
                 m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && (m.content.trim() || m.attachments?.length)
-                && !handed.some((h) => h.id === m.id));
+                && !isOfItsReply(m) && !handed.some((h) => h.id === m.id));
           const hasMissedMessage = unseen.some((m) => m.unasked || (m.role === 'user' && !m.ownTurn));
           if (driver.id !== 'native' && !isHeld) {
             const catchUp = formatHandoffPrefix({

@@ -1409,7 +1409,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error(`The files are back as they were before this message, but it was not sent. ${live.daemonStopped || sink.isClosed()
             ? 'GoodVibes is stopping. Send it once more when it runs again.' : 'This chat was deleted meanwhile.'}`);
         }
-        return { ...send(sessionId, place), ...(restored ? { restored } : {}) };
+        const sent = send(sessionId, place);
+        if (named.turnId !== undefined && live.assistant?.isChat(sessionId)) {
+          live.assistant.tellAgain(sent.messageId, messages.filter((message) =>
+            message.turnId === named.turnId && message !== earlier && message.happened && !message.happened.goesOn));
+        }
+        return { ...sent, ...(restored ? { restored } : {}) };
       });
     }, p.inCopy ? call?.signal : undefined)),
   });

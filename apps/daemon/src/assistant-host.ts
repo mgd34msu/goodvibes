@@ -52,7 +52,7 @@ export interface AssistantParts {
     DaemonContext,
     'sink' | 'engine' | 'tools' | 'policy' | 'exposure' | 'live' | 'dataDir' | 'assistantMachines' | 'clusterBridges' | 'nativeDriver' | 'activeDriverSessions' | 'idleDriverSessions' | 'execution'
     | 'cutOffWork' | 'sessionWaits' | 'isUnattended' | 'worksByItself' | 'whenToolsReady' | 'onAssistantPart' | 'projectStands' | 'assistantCards'
-    | 'modelChoices' | 'pluginHost' | 'programAccounts'
+    | 'modelChoices' | 'pluginHost' | 'programAccounts' | 'intoReplies'
   >;
   readonly begin: DaemonTurnPipeline['spawnDelegatedSession'];
   readonly tellDevices: DaemonChannelBridge['dispatchScopedPush'];
@@ -115,6 +115,9 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
     return !session || Boolean(session.activeTurnId) || session.status === 'running' || session.status === 'waiting_approval';
   };
 
+  const hasMessage = (messageId: string): boolean =>
+    sink.db.query('SELECT 1 FROM messages WHERE id = ?1 UNION ALL SELECT 1 FROM queued_messages WHERE id = ?1').get(messageId) !== null;
+
   /**
    * The program that writes the reply doesn't know what was written beside it. Where the reply went on below that, the program
    * counts as knowing everything up to there, so it is told with the next message only when that is taken back.
@@ -153,9 +156,8 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
       const session = sink.getSession(sessionId);
       return session !== undefined && session.status !== 'closed';
     },
-    hasMessage: (messageId) => sink.db.query('SELECT 1 FROM messages WHERE id = ?1 UNION ALL SELECT 1 FROM queued_messages WHERE id = ?1').get(messageId) !== null,
+    hasMessage,
 
-    isBusy,
     isWriting: ({ sessionId }) => isBusy({ sessionId }) && !engine.onlyWaits(sessionId) && daemon.sessionWaits.of(sessionId) === undefined,
     write: ({ sessionId }, { id, text, about, lookId }) => {
       // What the look has read is behind these words.
@@ -168,8 +170,14 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
       });
       if (turnId) tellProgramLater(sessionId, turnId, id);
     },
-    tell: ({ sessionId }, { id, content, happened }) => {
-      engine.sendMessage(sessionId, content, { explicitOwnerTurn: false, beganByItself: false, messageId: id, happened });
+    tell: async ({ sessionId }, { id, content, happened }) => {
+      if (!isBusy({ sessionId })) {
+        engine.sendMessage(sessionId, content, { explicitOwnerTurn: false, beganByItself: false, messageId: id, happened });
+        return true;
+      }
+      // What can't join the reply is told after it.
+      await daemon.intoReplies.put({ sessionId, content, messageId: id, happened, assertNotStopped: () => {} }).catch(() => {});
+      return !sink.isClosed() && hasMessage(id);
     },
     sayOutside: ({ sessionId }, { id, text, isUrgent }, { name }) => {
       channelReplies.tellOutside(sessionId, text, isUrgent);

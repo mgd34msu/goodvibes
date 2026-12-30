@@ -1,6 +1,7 @@
 import { progressText } from '@goodvibes/client-runtime';
 import {
   addCosts,
+  agentNameIn,
   agentOfCall,
   callIn,
   callWord,
@@ -76,6 +77,8 @@ export interface ReplyLook {
   /** What came of the sign-ins that MCP servers of the programs need. */
   readonly programServers?: readonly ProgramServer[] | undefined;
   readonly workOf: (sessionId: string) => AgentWork | undefined;
+  /** The chat goes along between the user's machines, and an agent that isn't known here can be on another one. */
+  readonly isOnMachines?: boolean | undefined;
   /** The agents a session has started, first those at work and then the newest. */
   readonly agentsOf?: ((sessionId: string) => ReadonlyArray<{ readonly id: string; readonly title: string }>) | undefined;
   /** Who has started what no reply has, when that isn't the user. */
@@ -352,6 +355,8 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
       return agent ? [[callId, agent.id] as const] : [];
     }));
     const shownAgents = new Set(agentsHere.map(({ id }) => id));
+    /** What the calls that started them have named them, in the same order. */
+    const startedAs = [...hidden].flatMap((callId) => agentNameIn(tools.get(callId)?.label ?? '') ?? []);
     for (const tool of tools.values()) {
       if (hidden.has(tool.callId) || looksAfter.has(tool.callId) || tool.server) continue;
       sum.tools += 1;
@@ -434,7 +439,8 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
       } else if (part.kind === 'agent') {
         const work = workOf(part.sessionId);
         branchAt(work?.startedAt);
-        const { branch, status, sum: inner } = writeAgent(out, part.sessionId, lane, depth);
+        const calledAs = startedAs[agentsHere.findIndex(({ id }) => id === part.sessionId)];
+        const { branch, status, sum: inner } = writeAgent(out, part.sessionId, lane, depth, calledAs);
         branches.push(branch);
         sum.agents += 1;
         if (status === 'failed') sum.failedAgents += 1;
@@ -479,13 +485,13 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
   };
 
   const writeAgent = (
-    out: LaneEvent[], sessionId: string, parent: string, depth: number,
+    out: LaneEvent[], sessionId: string, parent: string, depth: number, calledAs = 'agent',
   ): { readonly branch: Branch; readonly status: RunStatus | undefined; readonly sum: Sum } => {
     const work = workOf(sessionId);
     const id = `spawn:${sessionId}`;
     if (!work) {
-      // Its session was deleted.
-      out.push({ kind: 'spawn', id, parent, lane: sessionId, label: 'agent', elapsedMs: 0, result: [{ text: 'deleted', tone: 'plain' }], foldsItself: true });
+      const where = look.isOnMachines ? 'its chat is not on this machine' : 'deleted';
+      out.push({ kind: 'spawn', id, parent, lane: sessionId, label: calledAs, result: [{ text: where, tone: 'plain' }], foldsItself: true });
       return { branch: { lane: sessionId, endedAt: 0 }, status: undefined, sum: newSum() };
     }
     const status = statusOf(work);

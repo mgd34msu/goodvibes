@@ -114,6 +114,15 @@ Full migration details: [docs/migration-v3.md](docs/migration-v3.md).
 
 ## How It Works in Practice
 
+### Your Own Assistant
+
+One lasting chat above all others, with an agent that also works between your messages. It looks at new mails, your calendar, dates, GitHub checks, and what schedules and agents have done, writes to you when something is worth it, and sends a briefing once a day. You choose its name, how it looks and talks, and its voice. ([what it does by itself](docs/modules-and-mcp.md#what-your-assistant-does-by-itself))
+
+- **On whichever of your machines is on:** It gives longer work to agents, in any project on any machine of your group, and [wakes the machine](docs/web-desktop-and-remote.md#wake-a-machine) when it is off. When the one it works on goes off, [another one goes on](docs/web-desktop-and-remote.md#when-the-machine-of-your-assistant-goes-off) in the same chat.
+- **Talk with it, and with the agent of any chat:** Press **Call** and speak; it answers aloud and falls silent when you speak. What listens, writes down, answers and speaks is [chosen part by part](docs/web-desktop-and-remote.md#talking-with-goodvibes), also from speech servers of your own.
+- **Work and talk at the same time:** What you write while a reply runs goes into it. GoodVibes' own agent answers at once, while its command or the agent it has started goes on.
+- **See the agent's browser:** The page it is at stands live beside the chat. **Take Over** to sign in or enter a code, and **Hand Back** lets it go on.
+
 ### Observable Autonomy & Process Control
 
 Agents run in parallel — in isolated git worktrees when needed — with hidden-ref checkpoints, rewind, and review loops before code lands. Up to 8 of the replies that begin by themselves (of schedules, triggers, workflow steps and agents of an agent) are at work at a time, and further ones wait for a free place. One that waits for your answer, for an agent or for a workflow takes no place. A message you write, here or in a chat channel, never waits for them. Every agent, hosted harness, contract, watcher, and schedule is tracked by the daemon and controllable with `goodvibes ps`:

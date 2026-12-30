@@ -40,11 +40,15 @@ export function sendWakeSignal(from: OwnAddress, cards: readonly Pick<NetworkCar
   return new Promise((resolve) => {
     const socket = createSocket('udp4');
     let open = cards.length * SIGNAL_PORTS.length;
+    let isOver = false;
     const end = (): void => {
+      if (isOver) return;
+      isOver = true;
       socket.close();
       resolve();
     };
-    socket.once('error', end);
+    // Also a second one, such as when the cable is pulled meanwhile.
+    socket.on('error', end);
     socket.bind(0, from.address, () => {
       socket.setBroadcast(true);
       for (const { address } of cards) {
@@ -179,7 +183,7 @@ export class KnownMachines {
     signal?.addEventListener('abort', () => come(), { once: true });
     try {
       for (let left = COMES_WITHIN_MS; left > 0 && !this.isOn(nodeId) && !signal?.aborted; left -= SIGNAL_EVERY_MS) {
-        void this.signal(nodeId);
+        void this.signal(nodeId).catch(() => {});
         for (const other of this.nearTo(nodeId)) void this.call(other, WAKE_CALL, { nodeId }, signal).catch(() => {});
         const { promise: isTime, resolve } = Promise.withResolvers<void>();
         const timer = setTimeout(resolve, SIGNAL_EVERY_MS);

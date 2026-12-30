@@ -101,7 +101,7 @@ test('going back to a message inside a reply with the files keeps what the reply
       callbacks.onDelta('And on.');
       await goesOn.promise;
       writeFileSync(join(folder, 'after.txt'), 'after\n');
-      return { content: 'And on.' };
+      return { content: 'And on.', cancelled: false };
     },
     async steer(_text, _attachments, _isTyped, _options, message) {
       steered.resolve(message!.messageId);

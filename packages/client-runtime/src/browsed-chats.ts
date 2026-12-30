@@ -18,8 +18,8 @@ export function browsersOf(chats: readonly BrowsedChat[], sessions: readonly Ses
     if (chat.sessionId === id) return [chat];
     const agent = byId.get(chat.sessionId);
     const seen = new Set<string>();
-    for (let at = startedBy(agent); at !== undefined && !seen.has(at); at = startedBy(byId.get(at))) {
-      if (at === id) return [{ ...chat, agent: agent?.title }];
+    for (let at = agent ? startedBy(agent) : chat.under; at !== undefined && !seen.has(at); at = startedBy(byId.get(at))) {
+      if (at === id) return [{ ...chat, agent: agent?.title ?? chat.agent }];
       seen.add(at);
     }
     return [];

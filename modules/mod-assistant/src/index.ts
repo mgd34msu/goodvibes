@@ -144,11 +144,16 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
       const { machines } = host();
       return machines.isHere() ? here() : await machines.passOn(method, params, signal) as T;
     };
-    /** The answer of another machine, with the machine as this one sees it. */
-    const stateAfter = async (method: string, params: unknown, signal: AbortSignal | undefined, here: () => AssistantState | Promise<AssistantState>): Promise<AssistantState> => {
-      const { machine: _machine, ...state } = await passedOn(method, params, signal, here);
+    /** The answer of another machine, with the machine as this one sees it, and with what the user has chosen for this one. */
+    const stateAfter = async (method: string, params: unknown, signal: AbortSignal | undefined, here: () => AssistantState | Promise<AssistantState>, chosen: StartAssistant = {}): Promise<AssistantState> => {
+      const { machine: _machine, settings, ...state } = await passedOn(method, params, signal, here);
       const machine = host().machines.where();
-      return { ...state, ...(machine ? { machine } : {}) };
+      const { voice, answering } = active().settings;
+      return {
+        ...state,
+        settings: { ...settings, voice: chosen.voice === undefined ? voice : chosen.voice, answering: chosen.answering === undefined ? answering : chosen.answering },
+        ...(machine ? { machine } : {}),
+      };
     };
     ctx.registerRpc({
       method: 'assistant.state',
@@ -162,14 +167,22 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
       riskClass: 'admin',
       description: 'Make the chat of the assistant, or take it up again',
       inputSchema: StartAssistantSchema,
-      handler: (p, call) => stateAfter(ASSISTANT_CALLS.start, p, call?.signal, () => active().start(p)),
+      handler: (p, call) => {
+        const wanted = active().forAll(p);
+        return stateAfter(ASSISTANT_CALLS.start, wanted, call?.signal, () => active().start(wanted), wanted);
+      },
     });
     ctx.registerRpc({
       method: 'assistant.change',
       riskClass: 'admin',
       description: 'Change how the assistant is called, looks, talks and works',
       inputSchema: StartAssistantSchema,
-      handler: (p, call) => stateAfter(ASSISTANT_CALLS.change, p, call?.signal, () => active().change(p)),
+      handler: (p, call) => {
+        const wanted = active().forAll(p);
+        // The other machines have nothing to do with it, and needn't be reached for it.
+        if (Object.keys(p).length > 0 && Object.keys(wanted).every((name) => name === 'isForAll')) return active().state();
+        return stateAfter(ASSISTANT_CALLS.change, wanted, call?.signal, () => active().change(wanted), wanted);
+      },
     });
     ctx.registerRpc({
       method: 'assistant.picture',

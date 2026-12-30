@@ -23,7 +23,15 @@ function service() {
     throw new Error('GoodVibes has ended');
   };
   const host = {
-    machines: { isHere: () => true, onMove: () => () => {}, where: () => undefined, projects: async () => [], cutOffFrom: () => undefined },
+    machines: {
+      isHere: () => true,
+      onMove: () => () => {},
+      where: () => undefined,
+      projects: async () => [],
+      cutOffFrom: () => undefined,
+      chosenHere: () => ({}),
+      keepChosen: <T>(wanted: T) => wanted,
+    },
     folder: '/home/me/assistant',
     timeZone: () => 'UTC',
     judgmentPort: () => undefined,

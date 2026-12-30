@@ -5,6 +5,7 @@ import {
   parseAutonomyLevel,
   PermissionModeSchema,
   permissionModeToAutonomyLevel,
+  settingsOfChoice,
   type DriverId,
   type GoodVibesModule,
 } from '@goodvibes/contracts';
@@ -34,6 +35,7 @@ import {
   isAllowedDecisionSecretKey,
   isAllowedEmbeddingsSecretKey,
 } from './judgment-wiring.ts';
+import { isChoice, type OwnChoices } from './own-choices.ts';
 import { bringPinnedModels } from './pinned-models.ts';
 
 type SharedConfigEntry = ReturnType<ClusterService['group']['getConfigReplica']>['entries'][string];
@@ -79,6 +81,11 @@ export interface DaemonAuthoritySync {
   readonly attachClusterTransportBridge: (svc: ClusterService) => void;
   readonly detachClusterTransportBridge: () => void;
   readonly syncClusterSetting: (key: string, value: unknown | undefined) => void;
+  /**
+   * Takes these settings back, because what they name is gone. What was chosen for this machine alone is as on the others
+   * again. `isElsewhere`: it was removed on another machine, which has told the group already.
+   */
+  readonly unsetGone: (keys: readonly string[], isElsewhere: boolean) => void;
   /** To be called when the user has switched a feature on or off. */
   readonly syncClusterFeature: (moduleId: string, isOn: boolean) => void;
   /** To be called when the user has added or removed the never-run rule with this pattern. */
@@ -94,6 +101,7 @@ export function createDaemonAuthoritySync(deps: {
   readonly policy: PolicyGate;
   readonly registry: ModuleRegistry;
   readonly live: DaemonLiveServices;
+  readonly ownChoices: OwnChoices;
   readonly auth: DaemonAuthManager;
   readonly daemonShutdownAbort: AbortController;
   readonly optInMap: Map<string, OptInModuleEntry>;
@@ -117,6 +125,7 @@ export function createDaemonAuthoritySync(deps: {
     policy,
     registry,
     live,
+    ownChoices,
     auth,
     daemonShutdownAbort,
     optInMap,
@@ -182,6 +191,20 @@ export function createDaemonAuthoritySync(deps: {
 
   /** `at` says when it was changed, if that wasn't now. */
   const share = (path: string, value: unknown, at?: number): void => {
+    if (!isChoice(path)) {
+      if (!ownChoices.has(path)) send(path, value, at);
+      return;
+    }
+    if (ownChoices.placeOf(value) === 'here') {
+      ownChoices.add(path);
+      return;
+    }
+    const wasOwn = ownChoices.drop(path);
+    send(path, value, at);
+    if (wasOwn) for (const name of settingsOfChoice(path)) send(name, sink.getSetting<unknown>(name, undefined), at);
+  };
+
+  const send = (path: string, value: unknown, at: number | undefined): void => {
     const now = inGroup();
     if (!now?.runtime.classifyConfigPath(path).replicate) return;
     try {
@@ -212,13 +235,15 @@ export function createDaemonAuthoritySync(deps: {
     const here = now.parts.partsOf(setting, value);
     for (const [path, part] of here) {
       const there = entries[path];
-      if (!there || there.deleted || JSON.stringify(there.value) !== JSON.stringify(part)) share(path, part, at);
+      const isSame = there && !there.deleted && JSON.stringify(there.value) === JSON.stringify(part);
+      if (!isSame || ownChoices.has(path)) share(path, part, at);
     }
-    for (const entry of Object.values(entries)) {
-      const part = entry.deleted || here.has(entry.path) ? undefined : now.parts.partAt(entry.path);
+    const known = Object.values(entries).filter(({ deleted }) => !deleted).map(({ path }) => path);
+    for (const path of new Set([...known, ...ownChoices.all()])) {
+      const part = here.has(path) ? undefined : now.parts.partAt(path);
       if (part?.setting !== setting) continue;
       // What can't be used here is missing here without having been taken out.
-      if (setting === 'routing.tierModels' || usableRoute(part.name, entry.value)) share(entry.path, undefined, at);
+      if (setting === 'routing.tierModels' || usableRoute(part.name, entries[path]?.value)) share(path, undefined, at);
     }
   };
 
@@ -234,6 +259,16 @@ export function createDaemonAuthoritySync(deps: {
     if (!live.clusterService) noteForLater('setting', key);
     else if (key === 'drivers.providers' || key === 'routing.tierModels') shareParts(key, value, at);
     else share(key, value, at);
+  };
+
+  const unsetGone = (keys: readonly string[], isElsewhere: boolean): void => {
+    const own = keys.filter((key) => ownChoices.has(key));
+    const gone = (isElsewhere ? own : keys).filter((key) => sink.deleteSetting(key));
+    for (const key of gone) {
+      notifySettingChanged(key, undefined);
+      if (!own.includes(key)) syncClusterSetting(key, undefined);
+    }
+    if (ownChoices.drop(...own)) applyClusterStateToLocal();
   };
 
   const syncClusterFeature = (moduleId: string, isOn: boolean, at?: number): void => {
@@ -281,14 +316,18 @@ export function createDaemonAuthoritySync(deps: {
   /** Before the other machines are linked again, so that what they have changed since then is compared with it. */
   const shareChangedWhileOff = (): void => {
     if (!sink.hasSetting(CHANGED_WHILE_OFF)) return;
-    for (const [noted, at] of Object.entries(sink.getSetting<Record<string, number>>(CHANGED_WHILE_OFF, {}))) {
+    const all = Object.entries(sink.getSetting<Record<string, number>>(CHANGED_WHILE_OFF, {}));
+    const unclear: typeof all = [];
+    for (const [noted, at] of all) {
       const [what] = noted.split(' ', 1);
       const name = noted.slice(what!.length + 1);
       if (what === 'feature') syncClusterFeature(name, getEnabledModules().includes(name), at);
       else if (what === 'rule') syncClusterNeverRunRule(name, at);
+      else if (ownChoices.isUnclear(name)) unclear.push([noted, at]);
       else syncClusterSetting(name, sink.getSetting<unknown>(name, undefined), at);
     }
-    sink.deleteSetting(CHANGED_WHILE_OFF);
+    if (unclear.length === 0) sink.deleteSetting(CHANGED_WHILE_OFF);
+    else if (unclear.length < all.length) sink.setSetting(CHANGED_WHILE_OFF, Object.fromEntries(unclear));
   };
 
   const syncClusterDevices = (revokedDeviceId?: string): void => {
@@ -489,9 +528,12 @@ export function createDaemonAuthoritySync(deps: {
     const parts = live.optInRuntimes.cluster?.settingsInParts;
     const { inGroup: isInGroup, groupId } = cluster.group.getStatus();
     if (!isInGroup || !parts) {
-      for (const key of [SHARED_WITH, CHANGED_WHILE_OFF]) if (!isInGroup && sink.hasSetting(key)) sink.deleteSetting(key);
+      if (isInGroup) return;
+      for (const key of [SHARED_WITH, CHANGED_WHILE_OFF]) if (sink.hasSetting(key)) sink.deleteSetting(key);
+      ownChoices.clear();
       return;
     }
+    ownChoices.look();
     // Before anything of the group takes its place.
     if (sink.getSetting<unknown>(SHARED_WITH, undefined) !== groupId) bringSettings(cluster);
     else shareChangedWhileOff();
@@ -503,6 +545,9 @@ export function createDaemonAuthoritySync(deps: {
     let needsEmbeddingsRefresh = false;
     let hasNewLevel = false;
     let emitSettingsUpdated = false;
+    const hasNoted = sink.hasSetting(CHANGED_WHILE_OFF);
+    /** What the user has chosen for this machine, also when nobody can say yet whether they have. */
+    const staysHere = (path: string): boolean => ownChoices.has(path) || (hasNoted && ownChoices.isUnclear(path));
     try {
       // 1. Apply replicated CRDT config entries to local daemon settings & live subsystems
       const replica = cluster.group.getConfigReplica();
@@ -595,7 +640,7 @@ export function createDaemonAuthoritySync(deps: {
       }
 
       const inParts = Object.values(entries).flatMap((entry) => {
-        const part = parts.partAt(entry.path);
+        const part = staysHere(entry.path) ? undefined : parts.partAt(entry.path);
         return part ? [{ ...part, entry }] : [];
       });
       const partsOf = (of: string): readonly PartOfGroup[] => inParts.filter(({ setting }) => setting === of);
@@ -617,7 +662,7 @@ export function createDaemonAuthoritySync(deps: {
         }
         if (!live.optInRuntimes.cluster?.classifyConfigPath(entry.path).replicate) continue;
         // These are about the machines of the group and read there.
-        if (entry.path.startsWith('machines.')) continue;
+        if (entry.path.startsWith('machines.') || staysHere(entry.path)) continue;
 
         if (entry.path === 'drivers.default') {
           if (entry.deleted) {
@@ -857,6 +902,7 @@ export function createDaemonAuthoritySync(deps: {
     attachClusterTransportBridge,
     detachClusterTransportBridge,
     syncClusterSetting: (key, value) => syncClusterSetting(key, value),
+    unsetGone,
     syncClusterFeature: (moduleId, isOn) => syncClusterFeature(moduleId, isOn),
     syncClusterNeverRunRule: (pattern) => syncClusterNeverRunRule(pattern),
     syncClusterDevices,

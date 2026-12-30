@@ -22,6 +22,7 @@ import {
   PURCHASE_WAIT,
   ReasoningEffortSchema,
   SCHEDULES_AND_WATCHERS,
+  settingsOfChoice,
   type AutonomyLevel,
   type DriverId,
   type ModuleContext,
@@ -1135,7 +1136,12 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     method: 'settings.set',
     riskClass: 'admin',
     description: 'Write a validated daemon setting and broadcast settings.updated',
-    inputSchema: z.object({ key: z.string().min(1), value: z.unknown().refine((v) => v !== undefined, 'value is required') }),
+    inputSchema: z.object({
+      key: z.string().min(1),
+      value: z.unknown().refine((v) => v !== undefined, 'value is required'),
+      /** It names another service for speech. The model and the voice that were chosen of the one before go in the same moment. */
+      isOtherService: z.boolean().optional(),
+    }),
     handler: async (p) => {
       if (p.key === 'modules.enabled') {
         if (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string')) {
@@ -1493,6 +1499,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       }
       if (p.key.startsWith('events.retention.')) valueToStore = validateEventRetentionSetting(sink, dataDir, p.key, p.value);
       sink.setSetting(p.key, valueToStore);
+      const ofFormerService = (p.isOtherService ? settingsOfChoice(p.key) : []).filter((key) => sink.deleteSetting(key));
       if (p.key.startsWith('events.retention.')) applyEventRetentionPolicyFromSettings(sink, dataDir, secretValuesProvider);
       if (p.key === 'update.releasesUrl') {
         if (typeof p.value === 'string' && p.value.trim() && autoUpdater.isEnabled()) {
@@ -1515,6 +1522,10 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       }
       notifySettingChanged(p.key, valueToStore);
       syncClusterSetting(p.key, valueToStore);
+      for (const key of ofFormerService) {
+        notifySettingChanged(key, undefined);
+        syncClusterSetting(key, undefined);
+      }
       if (p.key.startsWith('remote.relay')) {
         await reconcileRelayReachability();
       }

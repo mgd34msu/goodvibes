@@ -5,6 +5,7 @@
 import { ASSISTANT_ELSEWHERE, type AssistantPart, type SessionEvent } from '@goodvibes/contracts';
 import { readRunTurn } from '@goodvibes/kernel';
 import type { Assistant, AssistantChat } from '@goodvibes/mod-assistant';
+import type { AssistantAbility } from './assistant-ability.ts';
 import type { AssistantChatCopy } from './assistant-chat-copy.ts';
 import type { AssistantFiles } from './assistant-files.ts';
 import type { ChannelReplies } from './channel-replies.ts';
@@ -28,6 +29,7 @@ export class AssistantPlace implements AssistantPart {
     /** The chat, the list and the settings, as they go to the other machines. */
     readonly copy: AssistantChatCopy,
     readonly files: AssistantFiles,
+    private readonly ability: AssistantAbility,
     private readonly channelReplies: Pick<ChannelReplies, 'takeUp'>,
     changed: () => void,
   ) {
@@ -160,6 +162,15 @@ export class AssistantPlace implements AssistantPart {
     return this.assistant.settings.mainMachine;
   }
 
+  isMainChosen(): boolean {
+    return this.assistant.settings.isMainChosen === true;
+  }
+
+  async canAnswer(): Promise<boolean> {
+    const chat = this.chat();
+    return chat !== undefined && this.ability.canAnswerIn(chat);
+  }
+
   isAtWork(): boolean {
     const { daemon: { sink, live, assistantMachines }, assistant } = this;
     if (!assistantMachines.isHere()) return false;
@@ -167,8 +178,10 @@ export class AssistantPlace implements AssistantPart {
     const session = chat && sink.getSession(chat.sessionId);
     if (!session) return false;
     return session.status === 'running' || session.status === 'waiting_approval' || assistant.isLooking()
-      // A question can stand after the reply, and a purchase goes to its end where it was begun.
+      // A question can stand after the reply, the user can be in its browser or asked to go there, and a purchase goes to its
+      // end where it was begun.
       || sink.listApprovals(true).some(({ sessionId }) => sessionId === chat.sessionId)
+      || live.activeBrowserHandle?.views.isWithUser(chat.sessionId) === true
       || live.activePaymentsHandle?.windows.isBuyingIn(chat.sessionId) === true;
   }
 

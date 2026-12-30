@@ -476,8 +476,8 @@ export interface ClusterConsumerGate {
 }
 
 export interface GateRules {
-  /** The machine that has the surface whenever it is on. */
-  owner(): string | undefined;
+  /** How much a machine has a claim to the surface. The one that has more takes it from any other whenever it is on, whatever version they have. */
+  claimOf(nodeId: string): number;
   /** Whether this machine has what the surface is for. */
   isAble(): boolean;
   /** Whether it has all it needs to take the surface, when nobody has it or from the machine that has it. */
@@ -550,8 +550,8 @@ export interface ElectionNodeOptions {
   readonly mayHandOn?: ((surfaceId: string, nodeId: string) => boolean) | undefined;
   /** How much this machine counts as holding when it is settled who takes that surface; undefined for what it holds. */
   readonly holdingsFor?: ((surfaceId: string) => number | undefined) | undefined;
-  /** The machine that has this surface whenever it is on, whatever version the others have. */
-  readonly ownerOf?: ((surfaceId: string) => string | undefined) | undefined;
+  /** `claimOf` of the rules of this surface. */
+  readonly claimOf?: ((surfaceId: string, nodeId: string) => number) | undefined;
   /** Whether this machine has all it needs to take that surface from the one that has it. */
   readonly mayTakeOver?: ((surfaceId: string) => boolean) | undefined;
   /** Whether this machine has what that surface is for at all. */
@@ -1067,14 +1067,10 @@ export class ElectionNode {
     });
   }
 
-  /** Above 0 when `a` may take the surface from `b`: it belongs to that machine, or that one has a newer version. */
+  /** Above 0 when `a` may take the surface from `b`: that machine has more of a claim to it, or a newer version. */
   private compareClaims(a: ClusterRankable, b: ClusterRankable, surfaceId: string): number {
-    const owner = this.opts.ownerOf?.(surfaceId);
-    if (owner !== undefined && a.nodeId !== b.nodeId) {
-      if (a.nodeId === owner) return 1;
-      if (b.nodeId === owner) return -1;
-    }
-    return compareVersions(a.version, b.version);
+    const { claimOf } = this.opts;
+    return (claimOf ? claimOf(surfaceId, a.nodeId) - claimOf(surfaceId, b.nodeId) : 0) || compareVersions(a.version, b.version);
   }
 
   /** Which of two that both have the surface keeps it. */
@@ -1261,8 +1257,8 @@ export class ElectionNode {
     if (tracker.starting) return;
 
     const { rules } = tracker.gate;
-    // It belongs to this machine, or there is no other one that could take it.
-    const isSettled = isLeft && rules !== undefined && (rules.owner() === this.opts.nodeId || rebalanceEligiblePeers.length === 0);
+    // No other machine that could take it has as much of a claim to it.
+    const isSettled = isLeft && rules !== undefined && rebalanceEligiblePeers.every(({ nodeId }) => rules.claimOf(nodeId) < rules.claimOf(this.opts.nodeId));
     if (tracker.state !== 'contesting') {
       tracker.state = 'contesting';
       tracker.contestStartedMono = nowMono;

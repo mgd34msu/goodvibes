@@ -13,7 +13,7 @@ import {
   MAX_ASSISTANT_NAME,
 } from './assistant-calls.ts';
 import { PartTimesSchema } from './changes-by-part.ts';
-import { AnsweringModelsSchema } from './voice-settings.ts';
+import { AnsweringModelsSchema, type AnsweringModels } from './voice-settings.ts';
 
 export * from './assistant-calls.ts';
 
@@ -164,6 +164,8 @@ export const AssistantSettingsSchema = z.object({
   channels: z.array(AssistantChannelSchema),
   /** The machine it works on whenever that one is on. Missing without a group. */
   mainMachine: z.string().min(1).optional(),
+  /** The user has chosen that machine. Until they do, it is the one they set the assistant up on. */
+  isMainChosen: z.boolean().optional(),
 });
 export type AssistantSettings = z.infer<typeof AssistantSettingsSchema>;
 
@@ -188,7 +190,10 @@ export const AssistantStateSchema = z.object({
 export type AssistantState = z.infer<typeof AssistantStateSchema>;
 
 /** What `assistant.start` and `assistant.change` take. What is missing stays as it is. */
-export const StartAssistantSchema = AssistantSettingsSchema.partial();
+export const StartAssistantSchema = AssistantSettingsSchema.partial().extend({
+  /** The machine it was chosen on has kept what counts for that one alone. */
+  isForAll: z.boolean().optional(),
+});
 export type StartAssistant = z.infer<typeof StartAssistantSchema>;
 
 /** What `assistant.saveItem` takes. With an `id` it changes that one, as the user has left it: what is missing, such as its day, it has no longer. */
@@ -304,12 +309,22 @@ export interface AssistantPart {
   chat(): string | undefined;
   /** The machine it works on whenever that one is on. */
   mainMachine(): string | undefined;
+  /** Whether the user has chosen that one, so that it works there also when it can't answer there. */
+  isMainChosen(): boolean;
+  /** Whether it could answer on this machine: with the outside program of its chat, or the provider of its model. */
+  canAnswer(): Promise<boolean>;
   /** Whether a reply of it is being written on this machine, or it looks at something. */
   isAtWork(): boolean;
   /** Called at once when that has ended, before the next reply begins. Gives the way to stop. */
   onRest(listener: () => void): () => void;
   /** To be called right before the assistant goes to another machine: the copy says what it was at last. */
   leave(): void;
+}
+
+/** What the user has chosen for the assistant on one machine alone, because only that one has it. */
+export interface ChosenHere {
+  readonly voice?: AssistantVoice;
+  readonly answering?: AnsweringModels;
 }
 
 /** What the assistant asks the part that knows the machines. Without a group it is always here. */
@@ -323,7 +338,12 @@ export interface AssistantMachines {
   /** The machine it works on now, as `AssistantState` shows it. */
   where(): AssistantState['machine'];
   /** The time zone of its main machine, when that is another one: the user's, as long as their profile names none. */
-  mainZone(): string | undefined;  /** The machine the assistant works on, as soon as that is clear; undefined when it is this one. */
+  mainZone(): string | undefined;
+  /** What counts on this machine alone, such as a voice of the speech server that runs on it. */
+  chosenHere(): ChosenHere;
+  /** Takes note of such a choice that is made on this machine now, and gives what counts for all of them. */
+  keepChosen(wanted: StartAssistant): StartAssistant;
+  /** The machine the assistant works on, as soon as that is clear; undefined when it is this one. */
   whenClear(signal: AbortSignal | undefined): Promise<string | undefined>;
   /** Called when the assistant comes to this machine or goes from it. Gives the way to stop. */
   onMove(listener: (isHere: boolean) => void): () => void;

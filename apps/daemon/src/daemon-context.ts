@@ -79,6 +79,7 @@ import type {
 } from '@goodvibes/tools-core';
 import type { AnswersAhead } from './answers-ahead.ts';
 import type { AnswersInCalls } from './answers-in-calls.ts';
+import type { AssistantBrowsers } from './assistant-browsers.ts';
 import type { AssistantCards } from './assistant-cards.ts';
 import type { AssistantHandoff } from './assistant-handoff.ts';
 import type { AssistantPlace } from './assistant-place.ts';
@@ -486,6 +487,8 @@ export interface DaemonLiveServices {
   assistantWork: AssistantWork | null;
   /** Hands work off for it, into any project on any machine. */
   assistantHandoff: AssistantHandoff | null;
+  /** Shows the pages it has open on other machines here, and its pages here there. */
+  assistantBrowsers: AssistantBrowsers | null;
   /** On registered SSH hosts. */
   areSshCommandsRunning: boolean;
   readonly optInRuntimes: DaemonOptInRuntimes;
@@ -709,6 +712,8 @@ export interface DaemonContext {
   /** Aborted when the running reply of this session is stopped or paused. */
   readonly getActiveTurnSignal: (sessionId: string) => AbortSignal | undefined;
   readonly syncClusterSetting: (key: string, value: unknown | undefined) => void;
+  /** Takes these settings back, because what they name is gone. `isElsewhere`: it was removed on another machine. */
+  readonly unsetGone: (keys: readonly string[], isElsewhere: boolean) => void;
   readonly syncClusterFeature: (moduleId: string, isOn: boolean) => void;
   readonly syncClusterNeverRunRule: (pattern: string) => void;
   readonly syncClusterDevices: () => void;

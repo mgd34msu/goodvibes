@@ -1488,9 +1488,13 @@ export class ClusterJobLeaseManager {
     }
   }
 
-  /** The same for something that is only good for as long as the link is there: whoever sends it goes on by itself with the next one. */
-  sendWhileLinked(group: FrameSender, frame: GroupCopyFrame | GroupCallFrame, nodeId: string): void {
-    this.longFrames.send(group, frame, nodeId, { jobId: `${frame.kind} ${nodeId}`, hasTime: true, isKept: true });
+  /**
+   * The same for something that is only good for as long as the link is there: whoever sends it goes on by itself with the
+   * next one. What goes in one lane waits for what is long before it, and gets past what is long in another.
+   */
+  sendWhileLinked(group: FrameSender, frame: GroupCopyFrame | GroupCallFrame, nodeId: string, lane = ''): void {
+    if (group.waitingBytes && group.waitingBytes(nodeId) === undefined) throw new Error('The link to that machine was lost.');
+    this.longFrames.send(group, frame, nodeId, { jobId: `${frame.kind} ${nodeId} ${lane}`, hasTime: true, isKept: true });
   }
 
   /** Whether that machine takes messages of any length; undefined until it has said so. */

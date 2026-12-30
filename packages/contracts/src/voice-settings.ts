@@ -21,14 +21,17 @@ export const VOICE_SETTINGS = {
 /** Whether the screens for speech show this setting. */
 export const isSpeechSetting = (key: string): boolean => key === SPEECH_LANGUAGE_SETTING || Object.values<string>(VOICE_SETTINGS).includes(key);
 
+/** What is chosen of the service that this setting names, and belongs to that one alone: its model and its voice. */
+export function settingsOfChoice(key: string): readonly string[] {
+  const { writer, writingModel, reader, readingModel, voice } = VOICE_SETTINGS;
+  if (key === writer) return [writingModel];
+  return key === reader ? [readingModel, voice] : [];
+}
+
 /** The settings that belong to a service: where it was chosen, and what was chosen of it. They go when it is taken away. */
 export function settingsOfService(service: string, read: (key: string) => unknown): readonly string[] {
-  const { listener, writer, writingModel, reader, readingModel, voice } = VOICE_SETTINGS;
-  return [
-    ...(read(listener) === service ? [listener] : []),
-    ...(read(writer) === service ? [writer, writingModel] : []),
-    ...(read(reader) === service ? [reader, readingModel, voice] : []),
-  ];
+  const { listener, writer, reader } = VOICE_SETTINGS;
+  return [listener, writer, reader].filter((key) => read(key) === service).flatMap((key) => [key, ...settingsOfChoice(key)]);
 }
 
 /** The models that answer in calls, for each program by its `programKey`: what is missing there is as in the chat. */

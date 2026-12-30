@@ -10,11 +10,13 @@ import {
   shortTitle,
   userTimeZone,
   type AssistantPicture,
+  type SessionEvent,
 } from '@goodvibes/contracts';
 import { isLost } from '@goodvibes/documents/pages';
 import { picturesWithin } from '@goodvibes/documents/pictures';
 import type { AssistantModuleHost, AssistantModuleOptions, LookState, OutsideText } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
+import { AssistantAbility } from './assistant-ability.ts';
 import { chosenChannels } from './assistant-channels.ts';
 import { AssistantChatCopy } from './assistant-chat-copy.ts';
 import { dayForBriefing } from './assistant-day.ts';
@@ -40,11 +42,14 @@ const PICTURE_BYTES = 1_000_000;
 /** Those of a chat that a person reads as the words of one of the two. */
 const SAID = "content <> '' AND delivery_state <> 'streaming' AND own_turn_json IS NULL AND happened_json IS NULL AND is_summary IS NOT 1";
 
+const ENDS: ReadonlySet<SessionEvent['type']> = new Set(['turn.completed', 'turn.failed', 'turn.cancelled']);
+
 export interface AssistantParts {
   readonly daemon: Pick<
     DaemonContext,
     'sink' | 'engine' | 'tools' | 'policy' | 'exposure' | 'live' | 'dataDir' | 'assistantMachines' | 'clusterBridges' | 'nativeDriver' | 'activeDriverSessions' | 'idleDriverSessions' | 'execution'
-    | 'cutOffWork' | 'isUnattended' | 'worksByItself' | 'whenToolsReady' | 'onAssistantPart' | 'projectStands' | 'assistantCards'
+    | 'cutOffWork' | 'sessionWaits' | 'isUnattended' | 'worksByItself' | 'whenToolsReady' | 'onAssistantPart' | 'projectStands' | 'assistantCards'
+    | 'modelChoices' | 'pluginHost' | 'programAccounts'
   >;
   readonly begin: DaemonTurnPipeline['spawnDelegatedSession'];
   readonly tellDevices: DaemonChannelBridge['dispatchScopedPush'];
@@ -102,6 +107,28 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
     }
   };
 
+  const isBusy = ({ sessionId }: { readonly sessionId: string }): boolean => {
+    const session = sink.getSession(sessionId);
+    return !session || Boolean(session.activeTurnId) || session.status === 'running' || session.status === 'waiting_approval';
+  };
+
+  /**
+   * The program that writes the reply doesn't know what was written beside it. Where the reply went on below that, the program
+   * counts as knowing everything up to there, so it is told with the next message only when that is taken back.
+   */
+  const tellProgramLater = (sessionId: string, turnId: string, messageId: string): void => {
+    const stop = sink.subscribe(({ event }) => {
+      if (!('turnId' in event) || event.turnId !== turnId || !ENDS.has(event.type)) return;
+      stop();
+      const program = daemon.activeDriverSessions.get(sessionId);
+      const knows = program?.seenThrough;
+      const before = sink.aboutMessage(messageId)?.parentId;
+      if (!program || knows === undefined || before === undefined) return;
+      const [last] = sink.newestMessages(sessionId, ({ id }) => id === messageId || id === knows);
+      if (last?.id === knows) program.seenThrough = before;
+    });
+  };
+
   return {
     get machines() {
       return daemon.assistantMachines;
@@ -125,18 +152,18 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
     },
     hasMessage: (messageId) => sink.db.query('SELECT 1 FROM messages WHERE id = ?1 UNION ALL SELECT 1 FROM queued_messages WHERE id = ?1').get(messageId) !== null,
 
-    isBusy: ({ sessionId }) => {
-      const session = sink.getSession(sessionId);
-      return !session || Boolean(session.activeTurnId) || session.status === 'running' || session.status === 'waiting_approval';
-    },
+    isBusy,
+    isWriting: ({ sessionId }) => isBusy({ sessionId }) && !engine.onlyWaits(sessionId) && daemon.sessionWaits.of(sessionId) === undefined,
     write: ({ sessionId }, { id, text, about, lookId }) => {
       // What the look has read is behind these words.
       exposure.inherit(lookId, sessionId);
       policy.taintLedger.inherit(lookId, sessionId);
       const now = Date.now();
-      sink.commit(sink.asNewestMessage({
+      const turnId = sink.getSession(sessionId)?.activeTurnId;
+      engine.addBeside({
         id, sessionId, role: 'assistant', content: text, deliveryState: 'sent', unasked: about, createdAt: now, updatedAt: now,
-      }));
+      });
+      if (turnId) tellProgramLater(sessionId, turnId, id);
     },
     tell: ({ sessionId }, { id, content, happened }) => {
       engine.sendMessage(sessionId, content, { explicitOwnerTurn: false, beganByItself: false, messageId: id, happened });
@@ -232,6 +259,7 @@ export function assistantOptions(parts: AssistantParts): AssistantModuleOptions 
         made.assistant,
         new AssistantChatCopy(daemon, made.assistant.store, () => { openChat(daemon, made.assistant.settings.name); }),
         new AssistantFiles(daemon, made.files),
+        new AssistantAbility(daemon),
         parts.channelReplies,
         tellApps,
       );

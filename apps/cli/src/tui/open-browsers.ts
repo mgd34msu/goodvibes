@@ -1,7 +1,7 @@
 /** The pages that agents have open in the browser. The web app shows them; here is the way to it, and the one back to the agent. */
 import { isUnknownMethod, whyNotDone } from '@goodvibes/client-runtime';
 import {
-  askedInBrowser, browserPath, browsersOf, haveBrowser, isAskedInBrowser, type ChatsBrowser,
+  askedInBrowser, askedWithoutBrowser, browserPath, browsersOf, haveBrowser, isAskedInBrowser, type ChatsBrowser,
 } from '@goodvibes/client-runtime/browsed-chats';
 import type { SessionRecord } from '@goodvibes/contracts';
 import type { BrowsedChat } from '@goodvibes/contracts/browser-view';
@@ -64,6 +64,9 @@ export function browserStepRows(s: TuiSessionState, look: OfferedLook): readonly
 
 /** What stands at the end of the chat: that an agent can't go on without the user in the browser, or that the user has it. */
 export function browserRows(s: TuiSessionState, look: OfferedLook, key: string): readonly Line[] {
+  const { rights, messagesBySession } = s.client.getState();
+  const asked = askedWithoutBrowser(rights, messagesBySession[s.activeSessionId]);
+  if (asked !== undefined) return offeredRows({ replyId: `browser:${s.activeSessionId}`, reason: asked }, look)(asked);
   return browsersHere(s).filter((each) => !isPlain(each)).flatMap((each) => {
     const isAsked = isAskedInBrowser(each);
     const reason = isAsked ? askedInBrowser(each) : haveBrowser(each);

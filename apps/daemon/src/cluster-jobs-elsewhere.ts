@@ -38,7 +38,7 @@ const RESULT_FOR = 'rtold_';
 /** Begins the id of the message that brings that agent the result. */
 const LATE_RESULT = 'rlater_';
 /** So much of the result is in that message. Of a longer one there is the beginning, the end and a file with all of it. */
-const MAX_SHOWN_CHARS = 32 * 1024;
+export const MAX_SHOWN_CHARS = 32 * 1024;
 export const BETWEEN_REPLIES = '\n\n';
 /** For an agent here that waited for one whose machine was lost. */
 export const RESULT_TO_COME = '[If its result arrives after all, you get it as a message.]';
@@ -59,6 +59,10 @@ export function tellMayStillFinish({ sink, engine }: Pick<ClusterBridgeDaemonPor
   });
   return true;
 }
+
+/** Whether what becomes of the agent is told to the one that started it where its result comes in. */
+export const isToldLater = (sink: ClusterBridgeDaemonPort['sink'], sessionId: string, parentSessionId: string): boolean =>
+  sink.listNotes(sessionId).some(({ id }) => id === `${RESULT_FOR}${parentSessionId}`);
 
 export function newAgentMessageId(): string {
   return `${FROM_AGENT}${randomUUID().slice(0, 12)}`;
@@ -1004,12 +1008,20 @@ export class JobsElsewhere {
       narrowSessionCeiling(parentId, sessionId);
       const tell = (shown: string): void => {
         if (live.daemonStopped || sink.isClosed()) return;
+        const content = [`About the agent "${title}" (session ${sessionId}), whose result did not come before. ${text}`, shown].filter(Boolean).join('\n\n');
+        if (live.assistant?.isChat(parentId)) {
+          // It may work on another machine by now.
+          live.assistant.happened(messageId, content, {
+            source: 'agent', id: sessionId, title, text: `"${title}" ${result === 'finished' ? 'is done' : 'could not finish'}`,
+          });
+          return;
+        }
         try {
           engine.startOwnTurn(parentId, {
             messageId: `${messageId}_${parentId}`,
             driverId: parent.driverId,
             reason: { isHeld: false, causes: [{ kind: 'helper', result, ...ownTurnName(title) }] },
-            content: [`About the agent "${title}" (session ${sessionId}), whose result did not come before. ${text}`, shown].filter(Boolean).join('\n\n'),
+            content,
           });
         } catch (err) {
           engine.addNote({

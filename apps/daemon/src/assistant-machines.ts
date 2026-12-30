@@ -348,8 +348,7 @@ export class GroupAssistant implements AssistantMachines {
     return asDone(await this.port.invoke(method, params));
   }
 
-  /** The machine the assistant works on, as soon as that is clear; undefined when it is this one. */
-  private async whenClear(signal: AbortSignal | undefined): Promise<string | undefined> {
+  async whenClear(signal: AbortSignal | undefined): Promise<string | undefined> {
     for (;;) {
       if (this.isHere()) return undefined;
       const holder = this.svc && this.holder(this.svc);

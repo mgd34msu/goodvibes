@@ -54,6 +54,7 @@ import {
   whatWorktreesNeed,
 } from '@goodvibes/vcs-git';
 import { assistantOptions } from './assistant-host.ts';
+import { assistantTeller, calendarThing, dateThing, mailThing, notRunThing, workflowThing } from './assistant-sources.ts';
 import {
   authorizePrincipalSessionScope,
   buildDefaultExportRedactionContext,
@@ -547,6 +548,7 @@ export function populateOptInCatalog(deps: {
     return undefined;
   };
 
+  const tellAssistant = assistantTeller(daemonCtx);
   const messageSharing = daemonCtx.clusterBridges?.messages;
   const mailNotices = new MailNotices(sink, channelBridge, () => messageSharing);
   messageSharing?.addTaker(() => live.channelManager);
@@ -598,6 +600,7 @@ export function populateOptInCatalog(deps: {
       void refreshJudgmentAndCalibration().then(() => refreshEmbeddingProvidersAsync()).catch(() => {});
     },
     onTriggerBusEvent: channelBridge.handleTriggerBusEvent,
+    onTriggerFailed: (firingId, rule, why) => tellAssistant([notRunThing(firingId, `Trigger: ${rule.name}`, why)]),
     onClusterStateMutated: (method) => {
       // Before the group's list takes the place of the one here. The rules of this machine alone would wipe the group's.
       if (method === 'cluster.group.join') authoritySync.bringNeverRunRules();
@@ -757,6 +760,8 @@ export function populateOptInCatalog(deps: {
     onWorkflowsReady: (eng) => {
       live.workflowsEngine = eng;
       daemonCtx.clusterBridges?.onWorkflowsReady(eng);
+      // What the user has stopped is no news for them.
+      if (eng) eng.onOwnRunOver = (run, workflow) => { if (run.status !== 'cancelled') tellAssistant([workflowThing(run, workflow)]); };
     },
     whenToolsReady: (toolNames) => daemonCtx.whenToolsReady(toolNames),
     resolveWorkflowParentRunId: workflowRunOf,
@@ -1151,10 +1156,12 @@ export function populateOptInCatalog(deps: {
     onMailsChanged: () => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'mail.updated' }, { adminOnly: true });
     },
+    onMailCameIn: (mail) => tellAssistant([mailThing(mail)]),
     onMailFilesReady: (openings) => { live.mailFiles = openings; },
     onCalendarChanged: () => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'calendar.updated' }, { adminOnly: true });
     },
+    onCalendarNews: (news) => tellAssistant(news.map(calendarThing)),
     onOccasionsChanged: () => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'occasions.updated' }, { adminOnly: true });
     },
@@ -1172,13 +1179,14 @@ export function populateOptInCatalog(deps: {
     messageSharing,
     onOccasionDue: (due, reminders) => {
       if (live.daemonStopped || sink.isClosed()) return;
-      channelBridge.dispatchScopedPush({
+      const devices = channelBridge.dispatchScopedPush({
         title: due.length === 1 ? 'A date is coming up' : `${due.length} dates are coming up`,
         body: due.map(reminderText).join(' '),
         data: { kind: 'occasion-due' },
         about: `dates:${reminders}`,
         requiredAnyScopes: ['admin'],
       });
+      tellAssistant(due.map((date) => dateThing(date, devices > 0)));
     },
     onDateReminders: (reminders) => { live.dateReminders = reminders; },
     assistant: assistantOptions({ daemon: daemonCtx, begin: turnPipeline.spawnDelegatedSession, tellDevices: channelBridge.dispatchScopedPush }),

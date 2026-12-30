@@ -393,6 +393,7 @@ export function createDefaultOptInCatalog(deps: {
   }) | undefined;
   readonly onOnePasswordReady?: (() => void) | undefined;
   readonly onTriggerBusEvent?: ((env: import('@goodvibes/contracts').EventEnvelope) => void) | undefined;
+  readonly onTriggerFailed?: ((firingId: string, rule: Pick<import('@goodvibes/mod-triggers').TriggerRule, 'name'>, why: string) => void) | undefined;
   readonly onClusterStateMutated?: ((method?: string) => void) | undefined;
   readonly onPaymentsReady?: ((handle: PaymentsRuntimeHandle | null) => void) | undefined;
   readonly onBrowserReady?: ((ctrl: BrowserController | null) => void) | undefined;
@@ -518,8 +519,10 @@ export function createDefaultOptInCatalog(deps: {
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
   readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
   readonly onMailsChanged?: (() => void) | undefined;
+  readonly onMailCameIn?: ((mail: import('@goodvibes/mod-email').MailThatCameIn) => void) | undefined;
   readonly onMailFilesReady?: ((openings: import('@goodvibes/mod-email').FileOpenings) => void) | undefined;
   readonly onCalendarChanged?: (() => void) | undefined;
+  readonly onCalendarNews?: ((news: readonly import('@goodvibes/mod-calendar').CalendarNews[]) => void) | undefined;
   readonly onOccasionsChanged?: (() => void) | undefined;
   /** Resolves when the start is over. */
   readonly whenStarted?: (() => Promise<void>) | undefined;
@@ -876,6 +879,7 @@ export function createDefaultOptInCatalog(deps: {
         projectFolder: (projectId) => deps.listProjects?.().find((p) => p.id === projectId)?.path,
         commandFolder: deps.commandFolder,
         onPromptTrigger: deps.onPromptTrigger,
+        onFailed: deps.onTriggerFailed,
         ...(deps.onTriggerBusEvent ? { onBusEvent: deps.onTriggerBusEvent } : {}),
         whenStarted: deps.whenStarted,
         isEnding: deps.isEnding,
@@ -1201,6 +1205,7 @@ export function createDefaultOptInCatalog(deps: {
         } : {}),
         onAccounts: deps.onEmailAccounts,
         onMailsChanged: deps.onMailsChanged,
+        onMailCameIn: deps.onMailCameIn,
         device: () => passkeyHolder(requestPrincipalStorage.getStore()),
         onOpenings: deps.onMailFilesReady,
         writeLarge: deps.writeLarge,
@@ -1224,6 +1229,7 @@ export function createDefaultOptInCatalog(deps: {
         resolveCallerSessionId: deps.resolveCallerSessionId,
         getTimeZone: deps.getTimeZone,
         onChanged: deps.onCalendarChanged,
+        onNews: deps.onCalendarNews,
         whenStarted: deps.whenStarted,
         onSecretChanged: deps.onSecretChanged,
         writeInSteps: deps.writeInSteps,

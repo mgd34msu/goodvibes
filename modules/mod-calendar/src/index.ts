@@ -34,6 +34,7 @@ import {
   type SignedRequest,
 } from './accounts.ts';
 import { CalendarKeeper, hasPassed, SYNC_EVERY_MS, type SyncSource } from './calendar-keeper.ts';
+import { NewsOfCalendars, type CalendarNews } from './calendar-news.ts';
 import {
   assertSafeAttendeeEmail,
   assertSafeCaldavBaseUrl,
@@ -80,6 +81,7 @@ import {
 import { clockAsUtcMs, clockToMs, isValidCalendarDate, isValidIanaTimeZone, parseIcsZonedDateTime, zonedWallClockToUtcMs } from './timezone.ts';
 
 export * from './accounts.ts';
+export type { CalendarNews } from './calendar-news.ts';
 export * from './caldav.ts';
 export { exportEventsToIcs, foldIcsLine } from './ics-writing.ts';
 export { expandRruleOccurrences } from './recurrence.ts';
@@ -595,7 +597,7 @@ function createIcsEventReader(
  * Whether a series is certainly over at `fromMs`. That spares working out its dates: a calendar of some years holds thousands
  * of finished series. In doubt it says no.
  */
-function isSeriesOver(row: CalendarEventRow, fromMs: number): boolean {
+function isSeriesOver(row: Pick<CalendarEventRow, 'rrule' | 'rdates_json' | 'start_ms' | 'end_ms'>, fromMs: number): boolean {
   if (!row.rrule || row.rdates_json) return false;
   const lastsMs = Math.max(0, row.end_ms - row.start_ms);
   const until = /(?:^|;)UNTIL=(\d{4})(\d{2})(\d{2})(?:T(?:[01]\d|2[0-3])[0-5]\d[0-5]\dZ?)?(?:;|$)/.exec(row.rrule);
@@ -842,6 +844,7 @@ export class CalendarStore {
   private readonly disposeController = new AbortController();
   private disposed = false;
   private readonly notice: ChangeNotice;
+  private readonly news: NewsOfCalendars | undefined;
   private readonly marks: SyncMarks;
   private readonly calendars: AccountCalendars;
   private readonly keeper: CalendarKeeper;
@@ -879,6 +882,7 @@ export class CalendarStore {
       readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
       readonly getTimeZone?: (() => string | undefined) | undefined;
       readonly onChanged?: (() => void) | undefined;
+      readonly onNews?: ((news: readonly CalendarNews[]) => void) | undefined;
       /** Writes much bit by bit, without others waiting for the disk. */
       readonly writeInSteps?: WriteInSteps | undefined;
     },
@@ -886,7 +890,19 @@ export class CalendarStore {
     runSchemaMigrations(this.db, 'mod-calendar', MOD_CALENDAR_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
     });
-    this.notice = new ChangeNotice(this.options?.onChanged);
+    const { onChanged, onNews } = this.options ?? {};
+    this.news = onNews && new NewsOfCalendars(onNews, {
+      isStillToCome: (ev) => (ev.rrule || ev.rdates ? !isSeriesOver({
+        rrule: ev.rrule ?? null, rdates_json: ev.rdates ? JSON.stringify(ev.rdates) : null, start_ms: Date.parse(ev.startIso), end_ms: Date.parse(ev.endIso),
+      }, Date.now()) : Date.parse(ev.endIso) >= Date.now()),
+      wasTimeRead: (ev) => this.wasTimeRead(ev),
+      seriesOf: (ev) => ev.seriesUid ?? CalendarStore.seriesIdOf(ev),
+      describe: (events) => this.listForAgent(events),
+    });
+    this.notice = new ChangeNotice(() => {
+      onChanged?.();
+      this.news?.send();
+    });
     this.marks = new SyncMarks(this.db);
     this.calendars = new AccountCalendars(this.db);
     this.keeper = new CalendarKeeper(() => this.syncSources(), this.notice.changed);
@@ -1668,9 +1684,7 @@ export class CalendarStore {
         }))
       : undefined;
 
-    const existingRow = this.db.query<{ calendar_id: string; account_id: string | null }, [string]>(
-      'SELECT calendar_id, account_id FROM mod_calendar_events WHERE id = ?',
-    ).get(id);
+    const existingRow = this.db.query<CalendarEventRow, [string]>('SELECT * FROM mod_calendar_events WHERE id = ?').get(id);
     const incomingAccountId = input.accountId ?? null;
     if (existingRow) {
       if (existingRow.calendar_id !== calendarId) {
@@ -1754,8 +1768,27 @@ export class CalendarStore {
       input.seriesUid ?? null,
       input.subscriptionId ?? null,
     );
-    if (changes > 0) this.notice.changed();
-    return this.get(id)!;
+    const stored = this.get(id)!;
+    if (changes > 0) {
+      this.notice.changed();
+      if (this.sourceOf(stored) !== undefined) this.news?.stored(stored, existingRow ? this.mapRow(existingRow) : undefined);
+    }
+    return stored;
+  }
+
+  /** The feed, the account or the settings an event comes from. Undefined for one that is kept here. */
+  private sourceOf(ev: CalendarEventRecord): string | undefined {
+    return ev.subscriptionId ?? ev.accountId
+      ?? (CalendarStore.isFromEnvironment(ev) ? FROM_ENVIRONMENT[ev.id.startsWith('gcal_') ? 'google-oauth' : 'caldav'] : undefined);
+  }
+
+  /** Whether the calendar of an event was read before, in the time the event is in. */
+  private wasTimeRead(ev: CalendarEventRecord): boolean {
+    const source = this.sourceOf(ev);
+    if (source === undefined) return false;
+    return ev.subscriptionId !== undefined
+      ? this.accounts.listSubscriptions().some(({ id, lastSyncedAt }) => id === source && lastSyncedAt !== undefined)
+      : this.marks.isKept(source, ev.calendarId, Date.parse(ev.startIso));
   }
 
   get(id: string, sessionId?: string): CalendarEventRecord | null {
@@ -2178,6 +2211,8 @@ export class CalendarStore {
       const rows = next.all(accountId ?? null, calendarId, subscriptionId ?? null, lastRow, ROWS_AT_A_STRETCH);
       for (const row of rows) {
         if (isStillThere(row)) continue;
+        const gone = this.news && this.get(row.id);
+        if (gone) this.news?.gone(gone);
         this.remove(row.id, 'AND untrusted_external = 1');
         removed += 1;
       }
@@ -3434,6 +3469,8 @@ export function createCalendarModule(
     readonly getTimeZone?: (() => string | undefined) | undefined;
     /** Called after events, connected calendars or feeds changed, once for all that happens in one go. */
     readonly onChanged?: (() => void) | undefined;
+    /** Gets what has come, changed or gone in the connected calendars and the feeds since they were first read. */
+    readonly onNews?: ((news: readonly CalendarNews[]) => void) | undefined;
     /** Resolves when the start is over. From then on calendars and feeds are synced by themselves; without it only when asked. */
     readonly whenStarted?: (() => Promise<void>) | undefined;
     /** Calls `listener` with the name of each secret that is stored or deleted, until what it returns is called. */

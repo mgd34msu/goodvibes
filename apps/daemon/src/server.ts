@@ -110,6 +110,7 @@ import {
   type SessionScopeLookup,
 } from './auth-principals.ts';
 import { GroupAssistant } from './assistant-machines.ts';
+import { assistantTeller } from './assistant-sources.ts';
 import { BootRollbackCoordinator, BootRollbackTriggeredError } from './boot-rollback.ts';
 import { createDaemonAuthoritySync } from './daemon-authority-sync.ts';
 import {
@@ -385,6 +386,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     mailFiles: null,
     dateReminders: null,
     assistant: null,
+    assistantWork: null,
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
@@ -1437,7 +1439,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     }, {
       stateOf: (sessionId) => daemonCtxRef?.clusterBridges?.jobStateOf(sessionId),
       goOn: () => daemonCtxRef?.clusterBridges?.goOnWithJobs(),
-    }, channelReplies, (sessionId) => live.workflowsEngine?.goesOnIn(sessionId) === true || live.contractsEngine?.goesOnIn(sessionId) === true);
+    }, channelReplies, (sessionId) => live.workflowsEngine?.goesOnIn(sessionId) === true || live.contractsEngine?.goesOnIn(sessionId) === true,
+    (session) => live.assistantWork?.isWaitedFor(session) === true);
     settleAfterImport(sink, engine, idleDriverSessions.conversations, (sessionId) => pausedFleetSessions.has(sessionId));
     const sharedChats = new SharedChats({
       sink,
@@ -1720,6 +1723,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       triggerReplyEnded: provenance.triggerReplyEnded,
       narrowSessionCeiling: (sid, sourceSid, extra) => narrowSessionCeilingRef(sid, sourceSid, extra),
       clearCoreToolSession: (sid) => clearCoreToolSessionRef(sid),
+      tellAssistant: (things) => { if (daemonCtxRef) assistantTeller(daemonCtxRef)(things); },
     });
 
     const usageHistory = new DaemonUsageHistory({

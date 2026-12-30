@@ -62,11 +62,18 @@ export class CutOffWork {
     },
     /** Whether the workflow or the contract this session works for goes on in it by itself. */
     private readonly isTakenUp: (sessionId: string) => boolean = () => false,
+    /** Whether the assistant waits for this agent, also after a restart. */
+    private readonly isWaitedFor: (session: SessionRecord) => boolean = () => false,
   ) {}
 
   /** Whether `goOnWithJob` can be asked. */
   get hasStarted(): boolean {
     return this.cutOff !== undefined;
+  }
+
+  /** Whether it isn't decided yet that the reply of this session, which the end of GoodVibes cut off, goes on. */
+  isOpen(sessionId: string): boolean {
+    return this.cutOff === undefined || this.cutOff.has(sessionId);
   }
 
   /** The turn that goes on with the reply of this one, which the end of GoodVibes cut off. It is there once GoodVibes has started. */
@@ -300,11 +307,11 @@ export class CutOffWork {
     return session?.status === 'idle' && !this.engine.isCutOffByPause(sessionId) ? session : undefined;
   }
 
-  private mayGoOn({ id }: SessionRecord): boolean {
+  private mayGoOn(session: SessionRecord): boolean {
     if (!this.isSwitchedOn()) return false;
     // Nobody waits any more for the answer to a channel, an agent or a workflow step.
-    const isFromChannel = this.engine.getSessionOverrides(id)?.turnInputParty?.party === 'other';
-    return !isFromChannel && !this.sink.isAgentSession(id);
+    const isFromChannel = this.engine.getSessionOverrides(session.id)?.turnInputParty?.party === 'other';
+    return !isFromChannel && (!this.sink.isAgentSession(session.id) || this.isWaitedFor(session));
   }
 
   /** The conversation that ends with this message, if the session can still go on in it. */

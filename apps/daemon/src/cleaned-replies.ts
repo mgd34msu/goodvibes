@@ -102,7 +102,7 @@ export class CleanedReplies {
         this.begins(event.sessionId, event.run.runId);
         return [cleaned];
       case 'session.created':
-        if (event.agent && event.session.parentSessionId) this.begins(event.session.parentSessionId, event.session.id);
+        if (event.agent && !event.isAside && event.session.parentSessionId) this.begins(event.session.parentSessionId, event.session.id);
         return [cleaned];
       case 'turn.completed':
       case 'turn.cancelled':

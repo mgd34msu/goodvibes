@@ -33,17 +33,14 @@ import {
 import { createSystemClusterClock, type ClusterClock } from './clock.ts';
 import {
   assertNoRawSecretInReplica,
-  assertReplicableConfigSecretKey,
   classifyConfigPath,
   ConfigSnapshotTransfers,
   cutConfigSnapshot,
-  sealReplicatedSecretForMembers,
   SNAPSHOT_FIRST_CHUNKS,
   type ConfigReplicaEntry,
   type ConfigReplicaState,
   type ConfigSnapshotChunk,
   type HeldConfigEdit,
-  type SealedConfigSecretBundle,
 } from './config-replication.ts';
 import { ConfigSnapshotsOut } from './config-snapshots-out.ts';
 import {
@@ -148,7 +145,6 @@ export abstract class ClusterGroupStateBase {
   protected revokedObservedAtMs = new Map<string, number>();
   protected configState: ConfigReplicaState = { entries: {} };
   protected heldEdits = new Map<string, HeldConfigEdit>();
-  protected readonly secretRevisions = new Map<string, { readonly revision: number; readonly origin: string }>();
   protected synced = false;
   protected snapshotTransfers: ConfigSnapshotTransfers;
   protected readonly pendingConfigSnapshotPeers = new Map<string, number>();
@@ -513,20 +509,6 @@ export abstract class ClusterGroupStateBase {
         this.persistConfigReplica();
       }
 
-      const secretRevRows = this.opts.db
-        .query<{ secret_key: string; revision: number; origin: string }, []>(
-          'SELECT secret_key, revision, origin FROM mod_cluster_secret_revisions',
-        )
-        .all();
-      for (const r of secretRevRows) {
-        if (Number.isSafeInteger(r.revision) && r.revision >= 0) {
-          this.secretRevisions.set(r.secret_key, {
-            revision: r.revision,
-            origin: typeof r.origin === 'string' ? r.origin : '',
-          });
-        }
-      }
-
       this.synced = this.readMeta('synced') === 'true';
       this.authorityCompactionHorizonMs = this.readPersistedCompactionHorizon();
       if (this.isMemberRevoked(this.nodeId)) {
@@ -612,15 +594,6 @@ export abstract class ClusterGroupStateBase {
 
   protected isGroupTransitionInFlight(): boolean {
     return this.activeTransitionEpochs.has(this.groupSessionEpoch);
-  }
-
-  protected persistSecretRevision(secretKey: string, revision: number, origin: string): void {
-    this.opts.db
-      .query(
-        'INSERT INTO mod_cluster_secret_revisions (secret_key, revision, origin) VALUES (?, ?, ?) ON CONFLICT(secret_key) DO UPDATE SET revision = excluded.revision, origin = excluded.origin',
-      )
-      .run(secretKey, revision, origin);
-    this.secretRevisions.set(secretKey, { revision, origin });
   }
 
   protected detachAndStopCurrentElection(): void {
@@ -828,7 +801,6 @@ export abstract class ClusterGroupStateBase {
     readonly revokedObservedAtMs?: ReadonlyMap<string, number> | null | undefined;
     readonly configState?: ConfigReplicaState | undefined;
     readonly heldEdits?: ReadonlyMap<string, HeldConfigEdit> | undefined;
-    readonly clearSecretRevisions?: boolean | undefined;
     readonly clearFencingTokens?: boolean | undefined;
     readonly initialFencingTokens?: Readonly<Record<string, number>> | undefined;
     readonly synced?: boolean | null | undefined;
@@ -880,9 +852,6 @@ export abstract class ClusterGroupStateBase {
         }
         if (input.heldEdits !== undefined) {
           this.writeHeldEditsInTx(input.heldEdits);
-        }
-        if (input.clearSecretRevisions) {
-          this.opts.db.exec('DELETE FROM mod_cluster_secret_revisions');
         }
         if (input.clearFencingTokens) {
           this.opts.db.exec('DELETE FROM mod_cluster_fencing_tokens');
@@ -1767,44 +1736,6 @@ export abstract class ClusterGroupStateBase {
         // The link was lost. It gets everything when it is back.
       }
     }
-  }
-
-  /** Replicate a daemon secret to all active cluster members using per-member X25519 sealing. */
-  replicateSecret(secretKey: string, value: string): SealedConfigSecretBundle {
-    if (this.disposed) throw new Error(SWITCHED_OFF);
-    if (this.isGroupTransitionInFlight()) throw new Error('Cluster group transition is in flight');
-    if (!this.material || !this.authority) throw new Error('Node is not in a cluster group');
-    if (this.isMemberRevoked(this.nodeId)) {
-      throw new Error('Local node has been revoked from the cluster group');
-    }
-    const currentKey = this.keyring.getCurrentKey();
-    if (!currentKey || currentKey.revoked) {
-      throw new Error('ClusterKeyring has no active symmetric group key');
-    }
-    assertReplicableConfigSecretKey(secretKey);
-    const prevRevision = this.secretRevisions.get(secretKey)?.revision ?? 0;
-    if (prevRevision >= Number.MAX_SAFE_INTEGER) {
-      throw new Error(`Replicated secret revision space exhausted for "${secretKey}"`);
-    }
-    const clockRev = Math.min(Math.max(0, Math.floor(this.clock.now())), Number.MAX_SAFE_INTEGER - 1_000_000);
-    const nextRevision = Math.max(clockRev, prevRevision + 1);
-    const bundle = sealReplicatedSecretForMembers({
-      secretKey,
-      value,
-      revision: nextRevision,
-      origin: this.nodeId,
-      members: this.listActiveAgreementMembers(),
-    });
-    const sealedEnv = this.keyring.seal({
-      groupId: this.material.groupId,
-      senderId: this.nodeId,
-      kind: 'config.secret',
-      payload: bundle,
-      nowMs: this.clock.now(),
-    });
-    this.persistSecretRevision(secretKey, nextRevision, this.nodeId);
-    this.transport?.send('*', JSON.stringify(sealedEnv));
-    return bundle;
   }
 
   private sendConfigSnapshotChunk(chunk: ConfigSnapshotChunk, targetPeer: string | '*'): boolean {

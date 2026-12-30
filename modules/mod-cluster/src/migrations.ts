@@ -153,6 +153,9 @@ function settingsIntoParts(db: Database, table: string, column: string): void {
   }
 }
 
+/** A key goes to the machine that asks for it, so nothing counts any more which ones were sent with the settings. */
+const NO_KEYS_WITH_SETTINGS_V10_DDL = 'DROP TABLE IF EXISTS mod_cluster_secret_revisions;';
+
 export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -235,6 +238,14 @@ export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: ROWS_IN_PARTS_V9_DDL,
     up(db: Database): void {
       runStatements(db, ROWS_IN_PARTS_V9_DDL);
+    },
+  },
+  {
+    version: 10,
+    name: 'mod_cluster_mesh_v10_no_keys_with_settings',
+    checksumSource: NO_KEYS_WITH_SETTINGS_V10_DDL,
+    up(db: Database): void {
+      runStatements(db, NO_KEYS_WITH_SETTINGS_V10_DDL);
     },
   },
 ];

@@ -8,7 +8,6 @@ import {
   CLUSTER_GROUP_MATERIAL_SECRET_KEY,
   ClusterGroupRuntime,
   ClusterKeyring,
-  CONFIG_SECRET_SEAL_CONTEXT,
   ConfigSnapshotTransfers,
   createEphemeralClusterSecretStore,
   ElectionNode,
@@ -19,7 +18,6 @@ import {
   isValidConfigSnapshotChunk,
   isValidElectionMessage,
   MemoryClusterMesh,
-  sealForMember,
   SNAPSHOT_MAX_PENDING_TRANSFERS,
   surfaceIdFor,
   telegramSurface,
@@ -729,47 +727,9 @@ describe('mod-cluster regression suite', () => {
     }
   });
 
-  test('push.* secret keys (including push.vapid.keypair) are disallowed from cluster secret replication', async () => {
+  test('a setting for all machines can not point to the push.* keys of one of them', () => {
     expect(isReplicableConfigSecretKey('push.vapid.keypair')).toBe(false);
     expect(isReplicableConfigSecretKey('PUSH.VAPID.KEYPAIR')).toBe(false);
     expect(isReplicableConfigSecretKey('push.fcm.key')).toBe(false);
-
-    const clock = new FakeClusterClock(1_761_500_000_000);
-    const ctx = await setupThreeNodeMemoryCluster(clock);
-    try {
-      ctx.storeB.set('push.vapid.keypair', 'local-node-b-vapid-keypair');
-      expect(() => ctx.nodeA.replicateSecret('push.vapid.keypair', 'attacker-vapid-keypair')).toThrow(
-        /not permitted/i,
-      );
-
-      // Forged raw config.secret envelope targeting push.vapid.keypair MUST be rejected on nodeB
-      const rejBefore = ctx.nodeB.getTelemetry().rejectedFrames;
-      ctx.nodeA.sendEnvelope(
-        'config.secret',
-        {
-          secretKey: 'push.vapid.keypair',
-          revision: 999,
-          origin: 'node-a',
-          sealedByMember: {
-            'node-b': sealForMember(
-              ctx.keysB.agreementPublicPem,
-              JSON.stringify({
-                secretKey: 'push.vapid.keypair',
-                value: 'overwritten-vapid',
-                revision: 999,
-                origin: 'node-a',
-              }),
-              CONFIG_SECRET_SEAL_CONTEXT,
-              'node-a:push.vapid.keypair:999',
-            ),
-          },
-        },
-        'node-b',
-      );
-      expect(ctx.nodeB.getTelemetry().rejectedFrames).toBeGreaterThan(rejBefore);
-      expect(ctx.storeB.get('push.vapid.keypair')).toBe('local-node-b-vapid-keypair');
-    } finally {
-      await ctx.cleanup();
-    }
   });
 });

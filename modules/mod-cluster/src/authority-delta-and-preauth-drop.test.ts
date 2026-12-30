@@ -852,12 +852,6 @@ describe('mod-cluster regression suite', () => {
     const clock = new FakeClusterClock(1_762_500_000_000);
     const ctx = await setupThreeNodeMemoryCluster(clock);
     try {
-      expect(() => ctx.nodeA.replicateSecret('CLOUDFLARE_API_TOKEN', 'synthetic-cf-val')).toThrow(/not permitted/i);
-      expect(() => ctx.nodeA.replicateSecret('OP_SERVICE_ACCOUNT_TOKEN', 'synthetic-op-val')).toThrow(/not permitted/i);
-      expect(() => ctx.nodeA.replicateSecret('OTEL_EXPORTER_OTLP_AUTH_HEADER', 'synthetic-otel-val')).toThrow(
-        /not permitted/i,
-      );
-
       // daemon.timezone replicates across cluster peers
       ctx.nodeA.setReplicatedConfig('daemon.timezone', 'America/New_York');
       expect(ctx.nodeB.getConfigReplica().entries['daemon.timezone']?.value).toBe('America/New_York');

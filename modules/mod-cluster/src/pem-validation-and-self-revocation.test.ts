@@ -354,7 +354,6 @@ describe('mod-cluster regression suite', () => {
         ).toThrow(/revoked from the cluster group/i);
         expect(() => target.setReplicatedConfig('automation.rogue', true)).toThrow(/revoked from the cluster group/i);
         expect(() => target.sendConfigSnapshot('*')).toThrow(/revoked from the cluster group/i);
-        expect(() => target.replicateSecret('APP_TOKEN', 'dummy-placeholder')).toThrow(/revoked from the cluster group/i);
       };
 
       // 1. Live self-revoked node fails closed on ALL local mutation/replication ops

@@ -25,23 +25,19 @@ import {
   mergeConfigEntry,
   mergeConfigReplica,
   normalizeConfigReplicaEntry,
-  openReplicatedSecretForMember,
   parseValidConfigReplicaEntry,
   parseValidHeldConfigEdit,
   sealForMember,
-  sealReplicatedSecretForMembers,
   SignedAuthorityDeltaSchema,
   signWithIdentity,
   surfaceIdFor,
   verifyAndApplyAuthorityDelta,
   canonicalJson,
-  CONFIG_SECRET_SEAL_CONTEXT,
   type AuthorityDocument,
   type AuthorityEntry,
   type ConfigReplicaEntry,
   type ConfigReplicaState,
   type ConfigSnapshotChunk,
-  type SealedConfigSecretBundle,
   type SignedAuthorityDelta,
   type WireClusterEnvelope,
 } from './index.ts';
@@ -899,49 +895,10 @@ describe('Fail-closed config replica & sibling strict normalization', () => {
     expect(verifyRes.reason).toMatch(/Unexpected property "extra"/i);
     expect(SignedAuthorityDeltaSchema.safeParse(tamperedDelta).success).toBe(false);
 
-    // 3. WrappedKeyEnvelope & SealedConfigSecretBundle / SealedConfigSecretPayload reject extra properties
-    const validBundle = sealReplicatedSecretForMembers({
-      secretKey: 'OPENAI_CUSTOM_SYNTHETIC',
-      value: 'synthetic-secret-value',
-      revision: 1,
-      origin: 'node-a',
-      members: [{ nodeId: 'node-b', agreementPublicPem: keysB.agreementPublicPem }],
-    });
-    expect(isWrappedKeyEnvelope(validBundle.sealedByMember['node-b'])).toBe(true);
-    expect(isWrappedKeyEnvelope({ ...validBundle.sealedByMember['node-b'], extra: 'bad' })).toBe(false);
-
-    expect(() =>
-      openReplicatedSecretForMember({
-        bundle: { ...validBundle, extra: 'smuggled' } as unknown as SealedConfigSecretBundle,
-        localNodeId: 'node-b',
-        localAgreementPrivatePem: keysB.agreementPrivatePem,
-      }),
-    ).toThrow(/Unexpected property "extra"/i);
-
-    const forgedInnerSealed = sealForMember(
-      keysB.agreementPublicPem,
-      JSON.stringify({
-        secretKey: 'OPENAI_CUSTOM_SYNTHETIC',
-        value: 'synthetic-secret-value',
-        revision: 1,
-        origin: 'node-a',
-        extra: 'smuggled-inner',
-      }),
-      CONFIG_SECRET_SEAL_CONTEXT,
-      'node-a:OPENAI_CUSTOM_SYNTHETIC:1',
-    );
-    expect(() =>
-      openReplicatedSecretForMember({
-        bundle: {
-          secretKey: 'OPENAI_CUSTOM_SYNTHETIC',
-          revision: 1,
-          origin: 'node-a',
-          sealedByMember: { 'node-b': forgedInnerSealed },
-        },
-        localNodeId: 'node-b',
-        localAgreementPrivatePem: keysB.agreementPrivatePem,
-      }),
-    ).toThrow(/Unexpected property "extra"/i);
+    // 3. WrappedKeyEnvelope rejects extra properties
+    const sealed = sealForMember(keysB.agreementPublicPem, 'synthetic-secret-value', 'a test', 'node-a');
+    expect(isWrappedKeyEnvelope(sealed)).toBe(true);
+    expect(isWrappedKeyEnvelope({ ...sealed, extra: 'bad' })).toBe(false);
 
     // 4. ElectionMessage rejects extra properties on both announce and yield
     const sid = surfaceIdFor({ kind: 'custom', discriminator: 'r21-test' });

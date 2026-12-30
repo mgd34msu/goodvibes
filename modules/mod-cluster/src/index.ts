@@ -1111,7 +1111,6 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
         'mod_cluster_authority',
         'mod_cluster_config_replica',
         'mod_cluster_config_held',
-        'mod_cluster_secret_revisions',
         'mod_cluster_fencing_tokens',
         'mod_cluster_job_leases',
         'mod_cluster_job_claims',

@@ -982,7 +982,6 @@ describe('cluster authority, election, and transport security hardening', () => 
       ).toThrow(/transition is in flight/i);
       expect(() => rt.sendEnvelope('ping', { x: 1 })).toThrow(/transition is in flight/i);
       expect(() => rt.setReplicatedConfig('automation.blocked', 'v')).toThrow(/transition is in flight/i);
-      expect(() => rt.replicateSecret('provider.key', 'placeholder-val')).toThrow(/transition is in flight/i);
       expect(() => rt.sendConfigSnapshot('node-b')).toThrow(/transition is in flight/i);
 
       // handlePeerAuthenticated MUST NOT send authority delta or config snapshot during transition

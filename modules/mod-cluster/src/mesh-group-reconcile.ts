@@ -19,14 +19,11 @@ import {
 import {
   assertNoRawSecretInReplica,
   classifyConfigPath,
-  isReplicableConfigSecretKey,
   isValidConfigSnapshotChunk,
   mergeConfigReplica,
-  openReplicatedSecretForMember,
   SNAPSHOT_FIRST_CHUNKS,
   type ConfigReplicaState,
   type ConfigSnapshotChunk,
-  type SealedConfigSecretBundle,
   type SnapshotReceiveResult,
 } from './config-replication.ts';
 import { isConfigSnapshotNext, type ConfigSnapshotNext } from './config-snapshots-out.ts';
@@ -53,7 +50,6 @@ import {
 import {
   ALLOWED_AUTHORITY_SIGNED_CHUNK_FRAME_KEYS,
   ALLOWED_AUTHORITY_SIGNED_FRAME_KEYS,
-  ALLOWED_CONFIG_SECRET_BUNDLE_KEYS,
   ALLOWED_MESH_AUTH_FRAME_KEYS,
   ALLOWED_MESH_AUTH_OK_FRAME_KEYS,
   ALLOWED_MESH_CHALLENGE_FRAME_KEYS,
@@ -1853,10 +1849,6 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     let validatedSnapshotResult: Exclude<SnapshotReceiveResult, { readonly status: 'rejected' }> | undefined;
     /** What the settings are with those that came, and out of which it was made. */
     let merged: { readonly base: ConfigReplicaState; readonly result: ReturnType<typeof mergeConfigReplica> } | undefined;
-    let validatedSecret:
-      | { readonly secretKey: string; readonly value: string; readonly revision: number; readonly origin: string }
-      | null
-      | undefined;
     let validatedFencingSync: Record<string, number> | undefined;
 
     switch (env.kind) {
@@ -1979,89 +1971,6 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
         }
         break;
       }
-      case 'config.secret': {
-        const bundle = env.payload as Partial<SealedConfigSecretBundle> | null | undefined;
-        if (
-          !bundle ||
-          typeof bundle !== 'object' ||
-          Array.isArray(bundle) ||
-          typeof bundle.secretKey !== 'string' ||
-          typeof bundle.origin !== 'string' ||
-          typeof bundle.revision !== 'number' ||
-          !Number.isSafeInteger(bundle.revision) ||
-          bundle.revision < 0 ||
-          !bundle.sealedByMember ||
-          typeof bundle.sealedByMember !== 'object' ||
-          Array.isArray(bundle.sealedByMember)
-        ) {
-          this.rejectedFrames += 1;
-          this.lastRejectionReason = 'Malformed config.secret bundle';
-          return;
-        }
-        let unexpectedBundleKey: string | null = null;
-        for (const key of Object.getOwnPropertyNames(bundle)) {
-          if (!ALLOWED_CONFIG_SECRET_BUNDLE_KEYS.has(key)) {
-            unexpectedBundleKey = key;
-            break;
-          }
-        }
-        if (unexpectedBundleKey !== null) {
-          this.rejectedFrames += 1;
-          this.lastRejectionReason = `Unexpected property "${unexpectedBundleKey}" on config.secret bundle`;
-          return;
-        }
-        if (bundle.origin !== env.senderId) {
-          this.rejectedFrames += 1;
-          this.lastRejectionReason = `Rejected config.secret with spoofed origin "${bundle.origin}" (expected "${env.senderId}")`;
-          return;
-        }
-        try {
-          const opened = openReplicatedSecretForMember({
-            bundle: bundle as SealedConfigSecretBundle,
-            localNodeId: this.nodeId,
-            localAgreementPrivatePem: this.material.nodeKeys.agreementPrivatePem,
-          });
-          if (opened !== null) {
-            if (!isReplicableConfigSecretKey(opened.secretKey)) {
-              this.rejectedFrames += 1;
-              this.lastRejectionReason = `Disallowed config.secret key "${opened.secretKey}" rejected`;
-              return;
-            }
-            if (opened.secretKey !== bundle.secretKey || opened.origin !== env.senderId || opened.revision !== bundle.revision) {
-              this.rejectedFrames += 1;
-              this.lastRejectionReason = 'Sealed config.secret metadata mismatch with envelope sender or bundle';
-              return;
-            }
-            const lastVersion = this.secretRevisions.get(opened.secretKey);
-            const isNewerSecret =
-              lastVersion === undefined ||
-              opened.revision > lastVersion.revision ||
-              (opened.revision === lastVersion.revision &&
-                lastVersion.origin.length > 0 &&
-                opened.origin > lastVersion.origin);
-            if (!isNewerSecret && lastVersion !== undefined) {
-              this.rejectedFrames += 1;
-              this.lastRejectionReason = `Config secret revision downgrade rejected for "${opened.secretKey}" (${opened.revision}@${opened.origin} <= ${lastVersion.revision}@${lastVersion.origin})`;
-              return;
-            }
-            const maxAllowedSecretRevision = Math.min(
-              Number.MAX_SAFE_INTEGER - 1_000_000,
-              Math.max(this.clock.now() + MAX_DATAGRAM_SKEW_MS, (lastVersion?.revision ?? 0) + MAX_REVISION_JUMP),
-            );
-            if (opened.revision > maxAllowedSecretRevision) {
-              this.rejectedFrames += 1;
-              this.lastRejectionReason = `Config secret revision jump exceeds safe bound for "${opened.secretKey}" (${opened.revision} > ${maxAllowedSecretRevision})`;
-              return;
-            }
-          }
-          validatedSecret = opened;
-        } catch (err) {
-          this.rejectedFrames += 1;
-          this.lastRejectionReason = err instanceof Error ? err.message : 'Tampered or unaddressed sealed config secret';
-          return;
-        }
-        break;
-      }
       default:
         break;
     }
@@ -2162,50 +2071,6 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
           this.snapshotsOut.hear(env.senderId, env.payload as ConfigSnapshotNext);
         } catch {
           // The link was lost, and they go again when it is back.
-        }
-        break;
-      }
-      case 'config.secret': {
-        if (validatedSecret) {
-          try {
-            const lastVersion = this.secretRevisions.get(validatedSecret.secretKey);
-            const isNewerSecret =
-              lastVersion === undefined ||
-              validatedSecret.revision > lastVersion.revision ||
-              (validatedSecret.revision === lastVersion.revision &&
-                lastVersion.origin.length > 0 &&
-                validatedSecret.origin > lastVersion.origin);
-            if (!isNewerSecret && lastVersion !== undefined) {
-              applyFailed = true;
-              this.rejectedFrames += 1;
-              this.lastRejectionReason = `Config secret revision downgrade rejected for "${validatedSecret.secretKey}" (${validatedSecret.revision}@${validatedSecret.origin} <= ${lastVersion.revision}@${lastVersion.origin})`;
-              break;
-            }
-            const previousSecret = this.secretStore.get(validatedSecret.secretKey);
-            this.secretStore.set(validatedSecret.secretKey, validatedSecret.value, 'daemon-needed');
-            try {
-              this.persistSecretRevision(
-                validatedSecret.secretKey,
-                validatedSecret.revision,
-                validatedSecret.origin,
-              );
-            } catch (err) {
-              try {
-                if (previousSecret !== null) {
-                  this.secretStore.set(validatedSecret.secretKey, previousSecret, 'daemon-needed');
-                } else {
-                  this.secretStore.delete(validatedSecret.secretKey);
-                }
-              } catch {
-                // Best-effort rollback of vault secret if SQLite revision persistence fails.
-              }
-              throw err;
-            }
-          } catch (err) {
-            applyFailed = true;
-            this.rejectedFrames += 1;
-            this.lastRejectionReason = err instanceof Error ? err.message : 'Tampered or unaddressed sealed config secret';
-          }
         }
         break;
       }

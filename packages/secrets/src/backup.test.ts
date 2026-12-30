@@ -971,7 +971,6 @@ describe('Encrypted Home Backup & Import', () => {
       'mod_cluster_fencing_tokens',
       'mod_cluster_config_replica',
       'mod_cluster_config_held',
-      'mod_cluster_secret_revisions',
     ] as const;
 
     const srcDb = new Database(join(srcHome, 'goodvibes.db'));

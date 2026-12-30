@@ -1,11 +1,5 @@
 import { createHash } from 'node:crypto';
 import { hasRoomForText, LONGEST_TEXT } from '@goodvibes/sandbox';
-import {
-  isWrappedKeyEnvelope,
-  openSealedEnvelope,
-  sealForMember,
-  type WrappedKeyEnvelope,
-} from './group-crypto.ts';
 import { canonicalJson, MAX_DATAGRAM_SKEW_MS } from './protocol-envelope.ts';
 
 /**
@@ -18,13 +12,12 @@ import { canonicalJson, MAX_DATAGRAM_SKEW_MS } from './protocol-envelope.ts';
  * - The change made last counts, for each path by itself (see `mergeConfigEntry`). Settings that hold several things
  *   the user changes one by one have a path for each of them (see `settings-in-parts.ts`).
  * - Privacy guard: raw credential literals are refused in replicated config values; only
- *   `goodvibes://secrets/goodvibes/<key>` pointers may appear in config, while secret payloads
- *   cross the wire ONLY X25519-sealed per active member under `CONFIG_SECRET_SEAL_CONTEXT`.
+ *   `goodvibes://secrets/goodvibes/<key>` pointers may appear in config. A machine asks another one for the keys
+ *   themselves, and gets each sealed for itself alone (`MeshGroupState.sealFor`).
  * - Chunked snapshot transfer: 12 KiB chunks, of any number as long as there is memory for them, one transfer
  *   per sender, retires inconsistent/replayed transfer IDs.
  */
 
-export const CONFIG_SECRET_SEAL_CONTEXT = 'goodvibes-cluster-config-secret-v1';
 export const SECRET_POINTER_PREFIX = 'goodvibes://secrets/goodvibes/';
 
 export const REPLICATED_CONFIG_DOMAINS: readonly string[] = Object.freeze([
@@ -285,7 +278,7 @@ const DISALLOWED_REPLICATED_SECRET_EXACT: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Fail-closed policy check for secret keys allowed to replicate over `config.secret`:
+ * Fail-closed policy check for the secret keys that a replicated setting may point to:
  * blocks daemon-internal (`GOODVIBES_*`), local-vault namespaces (`payments.*`, `email.*`,
  * `calendar.*`, `channels.*`, `hooks.*`, `browser.*`, `mcp.*`, `remote.*`, `cluster.*`,
  * `cloudflare.*`, `CLOUDFLARE_*`, `OP_*`, `OTEL_*`, `push.*`, `HOME_ASSISTANT_*`,
@@ -309,12 +302,6 @@ export function isReplicableConfigSecretKey(secretKey: unknown): secretKey is st
     if (lower.endsWith(suffix)) return false;
   }
   return true;
-}
-
-export function assertReplicableConfigSecretKey(secretKey: unknown): asserts secretKey is string {
-  if (!isReplicableConfigSecretKey(secretKey)) {
-    throw new Error(`Secret key "${String(secretKey)}" is not permitted for cluster config secret replication`);
-  }
 }
 
 export function isSecretPointerRef(value: unknown): boolean {
@@ -463,20 +450,6 @@ export const ALLOWED_HELD_CONFIG_EDIT_KEYS: ReadonlySet<string> = new Set([
   'deleted',
   'value',
   'queuedAt',
-]);
-
-const ALLOWED_SEALED_CONFIG_SECRET_BUNDLE_KEYS: ReadonlySet<string> = new Set([
-  'secretKey',
-  'revision',
-  'origin',
-  'sealedByMember',
-]);
-
-const ALLOWED_SEALED_CONFIG_SECRET_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
-  'secretKey',
-  'value',
-  'revision',
-  'origin',
 ]);
 
 const ALLOWED_CONFIG_SNAPSHOT_CHUNK_KEYS: ReadonlySet<string> = new Set([
@@ -634,141 +607,6 @@ export function mergeConfigReplica(local: ConfigReplicaState, remote: ConfigRepl
     }
   }
   return { state: { entries: merged }, changedPaths: changed };
-}
-
-export interface SealedConfigSecretPayload {
-  readonly secretKey: string;
-  readonly value: string;
-  readonly revision: number;
-  readonly origin: string;
-}
-
-export interface SealedConfigSecretBundle {
-  readonly secretKey: string;
-  readonly revision: number;
-  readonly origin: string;
-  readonly sealedByMember: Readonly<Record<string, WrappedKeyEnvelope>>;
-}
-
-export function sealReplicatedSecretForMembers(params: {
-  readonly secretKey: string;
-  readonly value: string;
-  readonly revision: number;
-  readonly origin: string;
-  readonly members: ReadonlyArray<{ readonly nodeId: string; readonly agreementPublicPem: string }>;
-}): SealedConfigSecretBundle {
-  assertReplicableConfigSecretKey(params.secretKey);
-  if (!Number.isSafeInteger(params.revision) || params.revision < 0) {
-    throw new Error(`Invalid replicated secret revision: ${String(params.revision)}`);
-  }
-  if (!params.origin || typeof params.origin !== 'string') {
-    throw new Error('Replicated secret origin cannot be empty');
-  }
-  const sealedByMember: Record<string, WrappedKeyEnvelope> = {};
-  const payload = JSON.stringify({
-    secretKey: params.secretKey,
-    value: params.value,
-    revision: params.revision,
-    origin: params.origin,
-  } satisfies SealedConfigSecretPayload);
-  const sealAad = `${params.origin}:${params.secretKey}:${params.revision}`;
-  for (const member of params.members) {
-    sealedByMember[member.nodeId] = sealForMember(
-      member.agreementPublicPem,
-      payload,
-      CONFIG_SECRET_SEAL_CONTEXT,
-      sealAad,
-    );
-  }
-  return {
-    secretKey: params.secretKey,
-    revision: params.revision,
-    origin: params.origin,
-    sealedByMember,
-  };
-}
-
-export function openReplicatedSecretForMember(params: {
-  readonly bundle: SealedConfigSecretBundle;
-  readonly localNodeId: string;
-  readonly localAgreementPrivatePem: string;
-}): SealedConfigSecretPayload | null {
-  if (
-    !params.bundle ||
-    typeof params.bundle !== 'object' ||
-    Array.isArray(params.bundle) ||
-    !params.bundle.sealedByMember ||
-    typeof params.bundle.sealedByMember !== 'object' ||
-    Array.isArray(params.bundle.sealedByMember)
-  ) {
-    throw new Error('Malformed sealed config secret bundle');
-  }
-  for (const key of Object.getOwnPropertyNames(params.bundle)) {
-    if (!ALLOWED_SEALED_CONFIG_SECRET_BUNDLE_KEYS.has(key)) {
-      throw new Error(`Unexpected property "${key}" on sealed config secret bundle`);
-    }
-  }
-  if (!Object.prototype.hasOwnProperty.call(params.bundle.sealedByMember, params.localNodeId)) {
-    return null;
-  }
-  const env = params.bundle.sealedByMember[params.localNodeId];
-  if (!isWrappedKeyEnvelope(env)) {
-    throw new Error('Malformed wrapped key envelope in sealed config secret bundle');
-  }
-  if (
-    typeof params.bundle.secretKey !== 'string' ||
-    typeof params.bundle.origin !== 'string' ||
-    params.bundle.origin.length === 0 ||
-    typeof params.bundle.revision !== 'number' ||
-    !Number.isSafeInteger(params.bundle.revision) ||
-    params.bundle.revision < 0
-  ) {
-    throw new Error('Malformed sealed config secret bundle metadata');
-  }
-  const sealAad = `${params.bundle.origin}:${params.bundle.secretKey}:${params.bundle.revision}`;
-  const raw = openSealedEnvelope(
-    params.localAgreementPrivatePem,
-    env,
-    CONFIG_SECRET_SEAL_CONTEXT,
-    sealAad,
-  ).toString('utf8');
-  const parsedRaw = JSON.parse(raw) as unknown;
-  if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
-    throw new Error('Malformed sealed config secret payload');
-  }
-  for (const key of Object.getOwnPropertyNames(parsedRaw)) {
-    if (!ALLOWED_SEALED_CONFIG_SECRET_PAYLOAD_KEYS.has(key)) {
-      throw new Error(`Unexpected property "${key}" on sealed config secret payload`);
-    }
-  }
-  const parsed = parsedRaw as Partial<SealedConfigSecretPayload>;
-  if (
-    typeof parsed.secretKey !== 'string' ||
-    typeof parsed.value !== 'string' ||
-    typeof parsed.revision !== 'number' ||
-    !Number.isSafeInteger(parsed.revision) ||
-    parsed.revision < 0 ||
-    typeof parsed.origin !== 'string' ||
-    parsed.origin.length === 0
-  ) {
-    throw new Error('Malformed sealed config secret payload');
-  }
-  assertReplicableConfigSecretKey(parsed.secretKey);
-  if (parsed.secretKey !== params.bundle.secretKey) {
-    throw new Error(`Sealed config secret key mismatch ("${parsed.secretKey}" !== "${params.bundle.secretKey}")`);
-  }
-  if (parsed.origin !== params.bundle.origin) {
-    throw new Error(`Sealed config secret origin mismatch ("${parsed.origin}" !== "${params.bundle.origin}")`);
-  }
-  if (parsed.revision !== params.bundle.revision) {
-    throw new Error(`Sealed config secret revision mismatch (${parsed.revision} !== ${params.bundle.revision})`);
-  }
-  return {
-    secretKey: parsed.secretKey,
-    value: parsed.value,
-    revision: parsed.revision,
-    origin: parsed.origin,
-  };
 }
 
 /** Held queue for local config edits made before initial cluster sync completes. */

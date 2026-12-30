@@ -9,7 +9,6 @@ import {
   createEphemeralClusterSecretStore,
   encodeConfigSnapshotChunks,
   generateNodeKeyBundle,
-  sealReplicatedSecretForMembers,
   type ClusterEnvelope,
   type ClusterTransport,
   type KeyEpochEntry,
@@ -341,20 +340,7 @@ describe('mod-cluster held edits and payload validation', () => {
       expect(nodeB.getTelemetry().rejectedFrames).toBe(rejStart + 3);
       expect(seenEnvelopes.length).toBe(0);
 
-      // 4. Invalid built-in 'config.secret' (spoofed origin) -> rejected BEFORE acceptedFrames & listeners
-      const secretBundle = sealReplicatedSecretForMembers({
-        secretKey: 'OPENROUTER_API_KEY',
-        value: 'val-1',
-        revision: 1,
-        origin: 'spoofed-node',
-        members: [{ nodeId: 'node-b', agreementPublicPem: keysB.agreementPublicPem }],
-      });
-      deliverToB!('node-a', sealFromA('config.secret', secretBundle));
-      expect(nodeB.getTelemetry().acceptedFrames).toBe(accStart);
-      expect(nodeB.getTelemetry().rejectedFrames).toBe(rejStart + 4);
-      expect(seenEnvelopes.length).toBe(0);
-
-      // 5. Valid built-in 'config.delta' -> increments acceptedFrames AND fires envelopeListeners
+      // 4. Valid built-in 'config.delta' -> increments acceptedFrames AND fires envelopeListeners
       deliverToB!('node-a', sealFromA('config.delta', {
         entries: {
           'automation.good': {
@@ -371,7 +357,7 @@ describe('mod-cluster held edits and payload validation', () => {
       expect(seenEnvelopes.length).toBe(1);
       expect(nodeB.getConfigReplica().entries['automation.good']?.value).toBe('ok');
 
-      // 6. Valid 'authority.signed' wire frame increments acceptedFrames when applySignedAuthorityDelta returns { ok: true }
+      // 5. Valid 'authority.signed' wire frame increments acceptedFrames when applySignedAuthorityDelta returns { ok: true }
       const rotated = await nodeA.rotateKeys({ revokePrevious: false });
       const accBeforeAuth = nodeB.getTelemetry().acceptedFrames;
       deliverToB!('node-a', JSON.stringify({ kind: 'authority.signed', delta: rotated.authorityDelta }));

@@ -9,7 +9,6 @@ import {
   CLUSTER_ROLE_NAMES,
   ClusterGroupRuntime,
   ClusterKeyring,
-  CONFIG_SECRET_SEAL_CONTEXT,
   ConfigSnapshotTransfers,
   createEphemeralClusterSecretStore,
   ElectionNode,
@@ -27,7 +26,6 @@ import {
   openSealedEnvelope,
   revokeAuthorityEntry,
   sealForMember,
-  sealReplicatedSecretForMembers,
   SNAPSHOT_MAX_RETIRED_ENTRIES,
   SNAPSHOT_MAX_RETIRED_PER_SENDER,
   surfaceIdFor,
@@ -39,7 +37,6 @@ import {
   type ClusterConsumerGate,
   type ClusterEnvelope,
   type ElectionMessage,
-  type SealedConfigSecretBundle,
   type WsLikeSocket,
 } from './index.ts';
 
@@ -142,203 +139,34 @@ async function setupTwoNodeCluster(clock: FakeClusterClock): Promise<{
 }
 
 describe('mod-cluster regression suite', () => {
-  test('config.secret blocks privileged vault key overwrites, metadata mismatches & revision downgrades', async () => {
-    const clock = new FakeClusterClock(1_760_000_000_000);
-    const ctx = await setupTwoNodeCluster(clock);
-    try {
-      const originalMaterialB = ctx.storeB.get(CLUSTER_GROUP_MATERIAL_SECRET_KEY);
-      expect(originalMaterialB).not.toBeNull();
-      ctx.storeB.set('GOODVIBES_RELAY_IDENTITY', 'original-relay-jwk');
-      ctx.storeB.set('payments.card.c1', 'original-card-secret');
-      ctx.storeB.set('HOME_ASSISTANT_TOKEN', 'original-ha-secret');
-
-      // Direct unit check on policy helper
-      for (const blockedKey of [
-        CLUSTER_GROUP_MATERIAL_SECRET_KEY,
-        'goodvibes_cluster_group_material',
-        'GOODVIBES_RELAY_IDENTITY',
-        'payments.card.c1',
-        'email.account.1',
-        'calendar.account.1',
-        'channels.target.1',
-        'hooks.url.1',
-        'browser.profile.1',
-        'mcp.server.1',
-        'remote.identity',
-        'cluster.key',
-        'cloudflare.tunnel',
-        'HOME_ASSISTANT_TOKEN',
-        'HOMEASSISTANT_TOKEN',
-        'HA_TOKEN',
-        '__proto__',
-        'constructor',
-        'prototype',
-        'bad key with spaces',
-        '../escape',
-        '',
-      ]) {
-        expect(isReplicableConfigSecretKey(blockedKey)).toBe(false);
-        expect(() => ctx.nodeA.replicateSecret(blockedKey, 'evil-val')).toThrow();
-      }
-      expect(isReplicableConfigSecretKey('TELEGRAM_BOT_TOKEN')).toBe(true);
-
-      // Simulate a compromised peer A crafting raw `config.secret` envelopes bypassing sender-side checks
-      const craftAndSendSecret = (bundle: SealedConfigSecretBundle): void => {
-        ctx.nodeA.sendEnvelope('config.secret', bundle, 'node-b');
-      };
-
-      const sealRawForB = (payload: { secretKey: string; value: string; revision: number; origin: string }) =>
-        sealForMember(
-          ctx.keysB.agreementPublicPem,
-          JSON.stringify(payload),
-          CONFIG_SECRET_SEAL_CONTEXT,
-          `${payload.origin}:${payload.secretKey}:${payload.revision}`,
-        );
-
-      // 1. Attempt overwrite of GOODVIBES_CLUSTER_GROUP_MATERIAL
-      const rejBefore = ctx.nodeB.getTelemetry().rejectedFrames;
-      craftAndSendSecret({
-        secretKey: CLUSTER_GROUP_MATERIAL_SECRET_KEY,
-        revision: 100,
-        origin: 'node-a',
-        sealedByMember: {
-          'node-b': sealRawForB({
-            secretKey: CLUSTER_GROUP_MATERIAL_SECRET_KEY,
-            value: 'HIJACKED_MATERIAL',
-            revision: 100,
-            origin: 'node-a',
-          }),
-        },
-      });
-      expect(ctx.storeB.get(CLUSTER_GROUP_MATERIAL_SECRET_KEY)).toBe(originalMaterialB);
-
-      // 2. Attempt overwrite of GOODVIBES_RELAY_IDENTITY
-      craftAndSendSecret({
-        secretKey: 'GOODVIBES_RELAY_IDENTITY',
-        revision: 100,
-        origin: 'node-a',
-        sealedByMember: {
-          'node-b': sealRawForB({
-            secretKey: 'GOODVIBES_RELAY_IDENTITY',
-            value: 'HIJACKED_RELAY',
-            revision: 100,
-            origin: 'node-a',
-          }),
-        },
-      });
-      expect(ctx.storeB.get('GOODVIBES_RELAY_IDENTITY')).toBe('original-relay-jwk');
-
-      // 3. Attempt overwrite of payments.card.c1
-      craftAndSendSecret({
-        secretKey: 'payments.card.c1',
-        revision: 100,
-        origin: 'node-a',
-        sealedByMember: {
-          'node-b': sealRawForB({
-            secretKey: 'payments.card.c1',
-            value: 'HIJACKED_CARD',
-            revision: 100,
-            origin: 'node-a',
-          }),
-        },
-      });
-      expect(ctx.storeB.get('payments.card.c1')).toBe('original-card-secret');
-
-      // 4. Mismatched bundle.secretKey vs sealed payload secretKey
-      craftAndSendSecret({
-        secretKey: 'TELEGRAM_BOT_TOKEN',
-        revision: 10,
-        origin: 'node-a',
-        sealedByMember: {
-          'node-b': sealRawForB({
-            secretKey: 'OTHER_ALLOWED_KEY',
-            value: 'mismatched-val',
-            revision: 10,
-            origin: 'node-a',
-          }),
-        },
-      });
-      expect(ctx.storeB.get('TELEGRAM_BOT_TOKEN')).toBeNull();
-      expect(ctx.storeB.get('OTHER_ALLOWED_KEY')).toBeNull();
-
-      // 5. Mismatched origin vs authenticated env.senderId
-      craftAndSendSecret({
-        secretKey: 'TELEGRAM_BOT_TOKEN',
-        revision: 10,
-        origin: 'node-spoofed',
-        sealedByMember: {
-          'node-b': sealRawForB({
-            secretKey: 'TELEGRAM_BOT_TOKEN',
-            value: 'spoofed-origin-val',
-            revision: 10,
-            origin: 'node-spoofed',
-          }),
-        },
-      });
-      expect(ctx.storeB.get('TELEGRAM_BOT_TOKEN')).toBeNull();
-      expect(ctx.nodeB.getTelemetry().rejectedFrames).toBeGreaterThanOrEqual(rejBefore + 5);
-
-      // 6. Legitimate policy-replicable secret succeeds at rev 20, then lower/equal revision downgrades fail closed
-      const validRev20 = sealReplicatedSecretForMembers({
-        secretKey: 'TELEGRAM_BOT_TOKEN',
-        value: 'valid-secret-v20',
-        revision: 20,
-        origin: 'node-a',
-        members: [{ nodeId: 'node-b', agreementPublicPem: ctx.keysB.agreementPublicPem }],
-      });
-      craftAndSendSecret(validRev20);
-      expect(ctx.storeB.get('TELEGRAM_BOT_TOKEN')).toBe('valid-secret-v20');
-
-      const rejBeforeDowngrade = ctx.nodeB.getTelemetry().rejectedFrames;
-      const downgradeRev19 = sealReplicatedSecretForMembers({
-        secretKey: 'TELEGRAM_BOT_TOKEN',
-        value: 'downgraded-secret-v19',
-        revision: 19,
-        origin: 'node-a',
-        members: [{ nodeId: 'node-b', agreementPublicPem: ctx.keysB.agreementPublicPem }],
-      });
-      craftAndSendSecret(downgradeRev19);
-      const replayRev20 = sealReplicatedSecretForMembers({
-        secretKey: 'TELEGRAM_BOT_TOKEN',
-        value: 'replayed-secret-v20',
-        revision: 20,
-        origin: 'node-a',
-        members: [{ nodeId: 'node-b', agreementPublicPem: ctx.keysB.agreementPublicPem }],
-      });
-      craftAndSendSecret(replayRev20);
-      expect(ctx.storeB.get('TELEGRAM_BOT_TOKEN')).toBe('valid-secret-v20');
-      expect(ctx.nodeB.getTelemetry().rejectedFrames).toBe(rejBeforeDowngrade + 2);
-
-      // 7. Persisted revision survives node B restart -> downgrade STILL rejected after reload!
-      await ctx.nodeB.dispose();
-      const txB2 = ctx.mesh.attach('node-b');
-      const nodeBReloaded = new ClusterGroupRuntime({
-        db: ctx.dbB,
-        nodeId: 'node-b',
-        label: 'Beta',
-        version: '4.0.0',
-        secretStore: ctx.storeB,
-        clock,
-        transport: txB2,
-      });
-      try {
-        const downgradeAfterRestart = sealReplicatedSecretForMembers({
-          secretKey: 'TELEGRAM_BOT_TOKEN',
-          value: 'stale-after-restart-v15',
-          revision: 15,
-          origin: 'node-a',
-          members: [{ nodeId: 'node-b', agreementPublicPem: ctx.keysB.agreementPublicPem }],
-        });
-        craftAndSendSecret(downgradeAfterRestart);
-        expect(ctx.storeB.get('TELEGRAM_BOT_TOKEN')).toBe('valid-secret-v20');
-        expect(nodeBReloaded.getTelemetry().rejectedFrames).toBeGreaterThanOrEqual(1);
-      } finally {
-        await nodeBReloaded.dispose();
-        txB2.close();
-      }
-    } finally {
-      await ctx.cleanup();
+  test('a setting for all machines can not point to the keys of GoodVibes itself or of what one machine alone uses', () => {
+    for (const blockedKey of [
+      CLUSTER_GROUP_MATERIAL_SECRET_KEY,
+      'goodvibes_cluster_group_material',
+      'GOODVIBES_RELAY_IDENTITY',
+      'payments.card.c1',
+      'email.account.1',
+      'calendar.account.1',
+      'channels.target.1',
+      'hooks.url.1',
+      'browser.profile.1',
+      'mcp.server.1',
+      'remote.identity',
+      'cluster.key',
+      'cloudflare.tunnel',
+      'HOME_ASSISTANT_TOKEN',
+      'HOMEASSISTANT_TOKEN',
+      'HA_TOKEN',
+      '__proto__',
+      'constructor',
+      'prototype',
+      'bad key with spaces',
+      '../escape',
+      '',
+    ]) {
+      expect(isReplicableConfigSecretKey(blockedKey)).toBe(false);
     }
+    expect(isReplicableConfigSecretKey('TELEGRAM_BOT_TOKEN')).toBe(true);
   });
 
   test('openSealedEnvelope & sealForMember reject truncated 4-byte auth tag, non-12-byte IV & low-order X25519 keys', () => {

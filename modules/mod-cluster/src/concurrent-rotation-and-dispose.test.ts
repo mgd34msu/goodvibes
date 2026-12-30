@@ -415,11 +415,9 @@ describe('mod-cluster regression suite', () => {
       expect(rotated.authorityDelta.sealedKeyEpochs?.['node-a']).toBeDefined();
       expect(rotated.authorityDelta.sealedKeyEpochs?.['node-b']).toBeDefined();
 
-      // replicateSecret() MUST NOT seal secret to revoked node-c
-      const secretBundle = nodeA.replicateSecret('provider.shared_config_val', 'placeholder-non-secret-value-alpha');
-      expect(secretBundle.sealedByMember['node-c']).toBeUndefined();
-      expect(secretBundle.sealedByMember['node-a']).toBeDefined();
-      expect(secretBundle.sealedByMember['node-b']).toBeDefined();
+      // No key is sealed for the removed node-c
+      expect(() => nodeA.sealFor('node-c', 'placeholder-non-secret-value-alpha', 'a key')).toThrow();
+      expect(nodeA.sealFor('node-b', 'placeholder-non-secret-value-alpha', 'a key')).toBeDefined();
 
       // Re-admitting node-c under rotated join key MUST allocate a fresh slot (`node-c@<fp>`)
       const keysC2 = generateNodeKeyBundle();

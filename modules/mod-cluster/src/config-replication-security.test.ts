@@ -36,9 +36,7 @@ import {
   mergeConfigEntry,
   mergeConfigReplica,
   mergeVectorClocks,
-  openReplicatedSecretForMember,
   revokeAuthorityEntry,
-  sealReplicatedSecretForMembers,
   signWithIdentity,
   surfaceIdFor,
   verifyAndApplyAuthorityDelta,
@@ -49,7 +47,6 @@ import {
   type ConfigReplicaEntry,
   type ConfigReplicaState,
   type ElectionMessage,
-  type WrappedKeyEnvelope,
 } from './index.ts';
 
 function buildModuleRpcs(
@@ -712,30 +709,6 @@ describe('mod-cluster core P1/P2/P3 regression suite', () => {
         assertValidConfigReplicaEntry('surfaces.slack.mode', { ...entryA, origin: badOrigin }),
       ).toThrow(/Invalid config replica origin/);
     }
-
-    // openReplicatedSecretForMember throws on explicit falsy/null own property instead of returning null
-    const keysA = generateNodeKeyBundle();
-    const bundle = sealReplicatedSecretForMembers({
-      secretKey: 'OPENAI_API_KEY',
-      value: 'test-secret-value',
-      revision: 1,
-      origin: 'node-a',
-      members: [{ nodeId: 'node-a', agreementPublicPem: keysA.agreementPublicPem }],
-    });
-    const poisonedBundle = {
-      ...bundle,
-      sealedByMember: {
-        ...bundle.sealedByMember,
-        'node-b': null as unknown as WrappedKeyEnvelope,
-      },
-    };
-    expect(() =>
-      openReplicatedSecretForMember({
-        bundle: poisonedBundle,
-        localNodeId: 'node-b',
-        localAgreementPrivatePem: keysA.agreementPrivatePem,
-      }),
-    ).toThrow(/Malformed wrapped key envelope/);
 
     // ConfigSnapshotTransfers tuple keys prevent senderId:transferId colon collisions + initialEpoch / encode guards
     const transfersNaN = new ConfigSnapshotTransfers(() => 1000, Number.NaN);

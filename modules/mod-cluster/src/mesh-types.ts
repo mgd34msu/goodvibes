@@ -331,9 +331,3 @@ export const ALLOWED_MESH_AUTH_OK_FRAME_KEYS: ReadonlySet<string> = new Set([
   'signature',
 ]);
 
-export const ALLOWED_CONFIG_SECRET_BUNDLE_KEYS: ReadonlySet<string> = new Set([
-  'secretKey',
-  'revision',
-  'origin',
-  'sealedByMember',
-]);

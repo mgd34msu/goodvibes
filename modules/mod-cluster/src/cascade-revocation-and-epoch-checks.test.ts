@@ -24,7 +24,6 @@ import {
   type AuthorityDocument,
   type AuthorityEntry,
   type ClusterConsumerGate,
-  type ClusterSecretStore,
   type ClusterTransport,
   type KeyEpochEntry,
   type WsLikeSocket,
@@ -806,105 +805,6 @@ describe('mod-cluster regression suite', () => {
       await nodeA.dispose();
       if (nodeB) await nodeB.dispose();
       if (restartedB) await restartedB.dispose();
-      dbA.close();
-      dbB.close();
-    }
-  });
-
-  test('config.secret handler calls secretStore.set() BEFORE persistSecretRevision() so transient store failures allow retry', async () => {
-    const clock = new FakeClusterClock(1_768_000_400_000);
-    const dbA = new Database(':memory:');
-    const dbB = new Database(':memory:');
-    const storeA = createEphemeralClusterSecretStore();
-
-    const backingB = new Map<string, string>();
-    let failOnceForKey: string | null = 'provider.demo.apiKey';
-    const flakyStoreB: ClusterSecretStore = {
-      get: (key) => backingB.get(key) ?? null,
-      set: (key, value) => {
-        if (failOnceForKey === key) {
-          failOnceForKey = null;
-          throw new Error('Simulated transient secret store write failure');
-        }
-        backingB.set(key, value);
-      },
-      delete: (key) => backingB.delete(key),
-    };
-
-    const capturedFrames: string[] = [];
-    let deliverToB: ((fromPeerId: string, raw: string) => void) | null = null;
-    const transportA: ClusterTransport = {
-      send(_peerId, raw) {
-        capturedFrames.push(raw);
-        deliverToB?.('node-a', raw);
-      },
-      onMessage() {
-        return () => {};
-      },
-      close() {},
-    };
-    const transportB: ClusterTransport = {
-      send() {},
-      onMessage(handler) {
-        deliverToB = handler;
-        return () => {
-          deliverToB = null;
-        };
-      },
-      close() {},
-    };
-
-    const nodeA = new ClusterGroupRuntime({ db: dbA, nodeId: 'node-a', secretStore: storeA, clock, transport: transportA });
-    const nodeB = new ClusterGroupRuntime({ db: dbB, nodeId: 'node-b', secretStore: flakyStoreB, clock, transport: transportB });
-
-    try {
-      const created = await nodeA.createGroup({ name: 'Secret Store Order Group' });
-      const keysB = generateNodeKeyBundle();
-      const admitB = await nodeA.admitMember({
-        candidateNodeId: 'node-b',
-        candidateLabel: 'Node B',
-        candidateVersion: '4.0.0',
-        candidatePublicKeys: {
-          identityPublicPem: keysB.identityPublicPem,
-          agreementPublicPem: keysB.agreementPublicPem,
-        },
-        joinKey: created.joinKey,
-      });
-      expect(admitB.ok).toBe(true);
-      if (!admitB.ok) throw new Error('expected admit ok');
-      expect(nodeB.joinFromAdmissionBundle({ nodeKeys: keysB, bundle: admitB.bundle }).ok).toBe(true);
-
-      // Replicate a secret; first delivery fails inside flakyStoreB.set()
-      capturedFrames.length = 0;
-      const bundle = nodeA.replicateSecret('provider.demo.apiKey', 'placeholder-demo-secret-v1');
-      expect(capturedFrames.length).toBe(1);
-      expect(flakyStoreB.get('provider.demo.apiKey')).toBeNull();
-      expect(nodeB.getTelemetry().lastRejectionReason).toMatch(/transient secret store write failure/i);
-
-      // Revision MUST NOT have been persisted into SQLite when secretStore.set() failed
-      const persistedRowAfterFailure = dbB
-        .query<{ revision: number }, [string]>('SELECT revision FROM mod_cluster_secret_revisions WHERE secret_key = ?')
-        .get('provider.demo.apiKey');
-      expect(persistedRowAfterFailure).toBeNull();
-
-      // Re-deliver the same bundle revision (fresh wire envelope to avoid replay-nonce dedup) -> MUST succeed now!
-      const retryEnv = nodeA.sendEnvelope('config.secret', bundle);
-      expect(retryEnv.kind).toBe('config.secret');
-      expect(flakyStoreB.get('provider.demo.apiKey')).toBe('placeholder-demo-secret-v1');
-
-      const persistedRowAfterRetry = dbB
-        .query<{ revision: number }, [string]>('SELECT revision FROM mod_cluster_secret_revisions WHERE secret_key = ?')
-        .get('provider.demo.apiKey');
-      expect(persistedRowAfterRetry?.revision).toBe(bundle.revision);
-
-      // A third delivery at the same revision is now rejected as a downgrade
-      const beforeReject = nodeB.getTelemetry().rejectedFrames;
-      nodeA.sendEnvelope('config.secret', bundle);
-      expect(nodeB.getTelemetry().rejectedFrames).toBe(beforeReject + 1);
-      expect(nodeB.getTelemetry().lastRejectionReason).toMatch(/downgrade rejected/i);
-    } finally {
-      await nodeA.dispose();
-      await nodeB.dispose();
       dbA.close();
       dbB.close();
     }

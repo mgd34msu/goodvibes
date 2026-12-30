@@ -20,7 +20,6 @@ import {
   isLogicalMemberActive,
   isValidAuthorityEntry,
   issueAuthorityEntry,
-  MAX_ENVELOPE_BYTES,
   MAX_WIRE_FRAME_BYTES,
   MemoryClusterMesh,
   mergeAuthorityDocuments,
@@ -505,7 +504,7 @@ describe('mod-cluster regression suite', () => {
     }
   });
 
-  test('Oversized 30 KiB held config edit during joinFromAdmissionBundle falls back to chunked snapshot, preserves follow-up edits, initializes elections, and replicateSecret validates size before persisting revision', async () => {
+  test('Oversized 30 KiB held config edit during joinFromAdmissionBundle falls back to chunked snapshot, preserves follow-up edits and initializes elections', async () => {
     const clock = new FakeClusterClock(1_769_200_000_000);
     const mesh = new MemoryClusterMesh();
     const dbHost = new Database(':memory:');
@@ -574,26 +573,6 @@ describe('mod-cluster regression suite', () => {
       const long = 'C'.repeat(1024 * 1024);
       host.setReplicatedConfig('memory.longDoc', long);
       expect(joiner.getConfigReplica().entries['memory.longDoc']?.value).toBe(long);
-
-      // replicateSecret with oversized secret value (> MAX_ENVELOPE_BYTES) MUST throw BEFORE persisting secretRevisions
-      const hugeSecret = 'X'.repeat(MAX_ENVELOPE_BYTES + 4096);
-      expect(() => host.replicateSecret('provider.oversized.val', hugeSecret)).toThrow(/exceeds maximum size/i);
-      const revRow = dbHost
-        .query<{ revision: number }, [string]>(
-          'SELECT revision FROM mod_cluster_secret_revisions WHERE secret_key = ?',
-        )
-        .get('provider.oversized.val');
-      expect(revRow).toBeNull();
-
-      // Inverse check: normal-sized secret succeeds and persists revision
-      host.replicateSecret('provider.normal.val', 'small-placeholder-value');
-      const okRevRow = dbHost
-        .query<{ revision: number }, [string]>(
-          'SELECT revision FROM mod_cluster_secret_revisions WHERE secret_key = ?',
-        )
-        .get('provider.normal.val');
-      expect(okRevRow).not.toBeNull();
-      expect(storeJoiner.get('provider.normal.val')).toBe('small-placeholder-value');
     } finally {
       await host.dispose();
       await joiner.dispose();
@@ -645,7 +624,6 @@ describe('mod-cluster regression suite', () => {
         runtime.mutateAuthority({ action: 'issue', kind: 'job', id: 'j1', state: { ok: true } }),
       ).toThrow(/switched off/);
       expect(() => runtime.setReplicatedConfig('automation.enabled', true)).toThrow(/switched off/);
-      expect(() => runtime.replicateSecret('provider.after.dispose', 'val')).toThrow(/switched off/);
       expect(() => runtime.sendConfigSnapshot()).toThrow(/switched off/);
       expect(() => runtime.sendEnvelope('ping', { ok: true })).toThrow(/switched off/);
       expect(() =>

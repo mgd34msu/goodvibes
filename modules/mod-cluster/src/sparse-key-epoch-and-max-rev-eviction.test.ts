@@ -463,7 +463,7 @@ describe('sparse key epoch and max rev eviction', () => {
       expect(isValidAuthorityEntry(entry)).toBe(true);
     });
 
-    test('setReplicatedConfig and replicateSecret guard against MAX_SAFE_INTEGER overflow cleanly', async () => {
+    test('setReplicatedConfig guards against MAX_SAFE_INTEGER overflow cleanly', async () => {
       const clock = new FakeClusterClock(1_700_000_000_000);
       const db = openMemDb();
       const store = createEphemeralClusterSecretStore();
@@ -489,10 +489,6 @@ describe('sparse key epoch and max rev eviction', () => {
         maxConfigEntry.path,
         JSON.stringify(maxConfigEntry),
       );
-      db.query('INSERT OR REPLACE INTO mod_cluster_secret_revisions (secret_key, revision) VALUES (?, ?)').run(
-        'openai.api_key',
-        Number.MAX_SAFE_INTEGER,
-      );
 
       const restarted = new ClusterGroupRuntime({
         db,
@@ -512,11 +508,6 @@ describe('sparse key epoch and max rev eviction', () => {
       expect(deletedEntry.revision).toBe(Number.MAX_SAFE_INTEGER);
       expect(Number.isSafeInteger(deletedEntry.revision)).toBe(true);
       expect(mergeConfigEntry(maxConfigEntry, deletedEntry).deleted).toBe(true);
-
-      // Secret replication at MAX_SAFE_INTEGER must throw explicitly
-      expect(() => restarted.replicateSecret('openai.api_key', 'synthetic-value')).toThrow(
-        'Replicated secret revision space exhausted',
-      );
 
       await restarted.dispose();
       db.close();

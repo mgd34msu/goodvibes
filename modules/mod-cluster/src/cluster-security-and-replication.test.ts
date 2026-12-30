@@ -47,9 +47,7 @@ import {
   mergeConfigReplica,
   mergeVectorClocks,
   normalizeJoinKey,
-  openReplicatedSecretForMember,
   revokeAuthorityEntry,
-  sealReplicatedSecretForMembers,
   SECRET_POINTER_PREFIX,
   surfaceIdFor,
   telegramSurface,
@@ -686,36 +684,7 @@ describe('mod-cluster — full v3 parity & security proofs', () => {
     ]);
     expect(filtered.stripped.length).toBe(6);
 
-    // 3. Per-member X25519 sealed secret replication (non-member cannot decrypt)
-    const keysA = generateNodeKeyBundle();
-    const keysB = generateNodeKeyBundle();
-    const keysOutsider = generateNodeKeyBundle();
-    const sealed = sealReplicatedSecretForMembers({
-      secretKey: 'TELEGRAM_BOT_TOKEN',
-      value: 'synthetic-bot-value',
-      revision: 1,
-      origin: 'node-a',
-      members: [
-        { nodeId: 'node-a', agreementPublicPem: keysA.agreementPublicPem },
-        { nodeId: 'node-b', agreementPublicPem: keysB.agreementPublicPem },
-      ],
-    });
-    expect(
-      openReplicatedSecretForMember({
-        bundle: sealed,
-        localNodeId: 'node-b',
-        localAgreementPrivatePem: keysB.agreementPrivatePem,
-      })?.value,
-    ).toBe('synthetic-bot-value');
-    expect(
-      openReplicatedSecretForMember({
-        bundle: sealed,
-        localNodeId: 'outsider',
-        localAgreementPrivatePem: keysOutsider.agreementPrivatePem,
-      }),
-    ).toBeNull();
-
-    // 4. The last change counts, however often another machine had changed the setting before
+    // 3. The last change counts, however often another machine had changed the setting before
     const w = { path: 'surfaces.ntfy.enabled', revision: 3, origin: 'node-z', deleted: false, value: true, updatedAt: 2 };
     const d = { path: 'surfaces.ntfy.enabled', revision: 9, origin: 'node-a', deleted: true, updatedAt: 1 };
     expect(mergeConfigEntry(w, d)).toEqual(w);

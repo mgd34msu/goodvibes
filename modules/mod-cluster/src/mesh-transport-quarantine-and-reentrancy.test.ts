@@ -10,10 +10,8 @@ import {
   createEphemeralClusterSecretStore,
   FakeClusterClock,
   generateNodeKeyBundle,
-  MAX_ENVELOPE_BYTES,
   MemoryClusterMesh,
   providerSurface,
-  sealReplicatedSecretForMembers,
   WsMeshTransport,
   type ClusterConsumerGate,
   type ClusterRoleName,
@@ -231,11 +229,8 @@ describe('mesh-transport regressions', () => {
           expect(fx.nodeB.roles.holds(role)).toBe(false);
         }
         expect(roleLossEvents.length).toBeGreaterThanOrEqual(4);
-        // 3. Local keyring is quarantined (cannot seal/send envelopes or replicate secrets or send snapshots)
+        // 3. Local keyring is quarantined (cannot seal/send envelopes or send snapshots)
         expect(() => fx.nodeB.sendEnvelope('ping', { ok: true })).toThrow(
-          'ClusterKeyring has no active symmetric group key',
-        );
-        expect(() => fx.nodeB.replicateSecret('ANTHROPIC_API_KEY', 'sk-test-123')).toThrow(
           'ClusterKeyring has no active symmetric group key',
         );
         expect(fx.nodeB.sendConfigSnapshot()).toBe(0);
@@ -434,82 +429,6 @@ describe('mesh-transport regressions', () => {
         } finally {
           await nodeC.dispose();
           dbC.close();
-          await fx.cleanup();
-        }
-      }
-    });
-  });
-
-  describe('replicateSecret() active-key check + seal-before-persist-before-send', () => {
-    test('rejects when keyring is quarantined (even with no transport), enforces MAX_ENVELOPE_BYTES before DB write, and does not send if SQLite fails', async () => {
-      const clock = new FakeClusterClock(1_767_030_000_000);
-
-      // 1. Oversized secret fails during keyring.seal() BEFORE persisting revision or sending
-      {
-        const db = openMemDb();
-        const sent: string[] = [];
-        const transport: ClusterTransport = {
-          send: (_peer, raw) => sent.push(raw),
-          onMessage: () => () => {},
-          close: () => {},
-        };
-        const runtime = new ClusterGroupRuntime({
-          db,
-          nodeId: 'node-a',
-          clock,
-          secretStore: createEphemeralClusterSecretStore(),
-          transport,
-        });
-        try {
-          await runtime.createGroup({ name: 'secret-order' });
-          sent.length = 0;
-          const hugeSecret = 'x'.repeat(MAX_ENVELOPE_BYTES + 1024);
-          expect(() => runtime.replicateSecret('ANTHROPIC_API_KEY', hugeSecret)).toThrow();
-          expect(sent.length).toBe(0);
-          const rows = db.query('SELECT * FROM mod_cluster_secret_revisions').all();
-          expect(rows.length).toBe(0);
-
-          // 2. SQLite persistence failure throws BEFORE transport.send()
-          db.exec(`
-            CREATE TRIGGER block_secret_rev_write
-            BEFORE INSERT ON mod_cluster_secret_revisions
-            BEGIN
-              SELECT RAISE(ABORT, 'disk full');
-            END;
-          `);
-          expect(() => runtime.replicateSecret('ANTHROPIC_API_KEY', 'sk-normal-val')).toThrow('disk full');
-          expect(sent.length).toBe(0);
-
-          // Drop trigger -> normal replicate succeeds and sends 1 envelope
-          db.exec('DROP TRIGGER block_secret_rev_write;');
-          const bundle = runtime.replicateSecret('ANTHROPIC_API_KEY', 'sk-normal-val');
-          expect(bundle.secretKey).toBe('ANTHROPIC_API_KEY');
-          expect(sent.length).toBe(1);
-          const persisted = db
-            .query<{ revision: number }, [string]>(
-              'SELECT revision FROM mod_cluster_secret_revisions WHERE secret_key = ?',
-            )
-            .get('ANTHROPIC_API_KEY');
-          expect(persisted?.revision).toBe(bundle.revision);
-        } finally {
-          await runtime.dispose();
-          db.close();
-        }
-      }
-
-      // 3. Quarantined node WITHOUT transport MUST still throw 'ClusterKeyring has no active symmetric group key'
-      {
-        const fx = await createTwoNodeCluster(clock);
-        try {
-          fx.storeBControl.setFailOnSet(true);
-          await fx.nodeA.rotateKeys({ revokePrevious: true });
-          fx.nodeB.detachTransport();
-          expect(() => fx.nodeB.replicateSecret('OPENAI_API_KEY', 'sk-no-transport')).toThrow(
-            'ClusterKeyring has no active symmetric group key',
-          );
-          const rows = fx.dbB.query('SELECT * FROM mod_cluster_secret_revisions').all();
-          expect(rows.length).toBe(0);
-        } finally {
           await fx.cleanup();
         }
       }
@@ -829,8 +748,8 @@ describe('mesh-transport regressions', () => {
     });
   });
 
-  describe('Strict own-property allowlists, untrimmed fromPeerId, and config.secret origin check', () => {
-    test('rejects extra own properties on authority.signed, mesh.challenge, and mesh.hello, untrimmed/invalid fromPeerId, and spoofed config.secret origin before decryption', async () => {
+  describe('Strict own-property allowlists and untrimmed fromPeerId', () => {
+    test('rejects extra own properties on authority.signed, mesh.challenge, and mesh.hello, and untrimmed/invalid fromPeerId', async () => {
       const clock = new FakeClusterClock(1_767_060_000_000);
       const fx = await createTwoNodeCluster(clock);
       try {
@@ -905,27 +824,6 @@ describe('mesh-transport regressions', () => {
           spoofTx.close();
         }
         offTapA();
-
-        // 5. config.secret with bundle.origin !== env.senderId rejected BEFORE openReplicatedSecretForMember
-        //    (even when sealedByMember has NO entry for node-b!)
-        const spoofedSecretBundle = sealReplicatedSecretForMembers({
-          secretKey: 'ANTHROPIC_API_KEY',
-          value: 'sk-spoof',
-          revision: 99,
-          origin: 'impersonated-node-c',
-          members: [], // no recipient entry for node-b -> previously silently broke with 0 rejectedFrames!
-        });
-        const spoofedSecretEnv = keyringA.seal({
-          groupId: fx.groupId,
-          senderId: 'node-a',
-          kind: 'config.secret',
-          payload: spoofedSecretBundle,
-          nowMs: clock.now(),
-        });
-        const beforeSecret = fx.nodeB.getTelemetry().rejectedFrames;
-        rawA.send('node-b', JSON.stringify(spoofedSecretEnv));
-        expect(fx.nodeB.getTelemetry().rejectedFrames).toBe(beforeSecret + 1);
-        expect(fx.nodeB.getTelemetry().lastRejectionReason).toContain('spoofed origin');
       } finally {
         await fx.cleanup();
       }

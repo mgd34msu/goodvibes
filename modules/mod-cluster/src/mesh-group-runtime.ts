@@ -216,7 +216,6 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
         revokedObservedAtMs: null,
         configState: { entries: {} },
         heldEdits: new Map(),
-        clearSecretRevisions: true,
         clearFencingTokens: true,
         synced: true,
       });
@@ -244,7 +243,6 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
       this.revokedObservedAtMs.clear();
       this.configState = { entries: {} };
       this.heldEdits.clear();
-      this.secretRevisions.clear();
       this.synced = true;
     } finally {
       this.activeTransitionEpochs.delete(createEpoch);
@@ -934,7 +932,6 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
       authorityCompactionHorizonMs: joinedCompactionHorizonMs > 0 ? joinedCompactionHorizonMs : null,
       revokedObservedAtMs: nextRevokedObservedAtMs,
       configState: mergedConfigState,
-      clearSecretRevisions: true,
       clearFencingTokens: true,
       ...(validatedFencingTokens ? { initialFencingTokens: validatedFencingTokens } : {}),
       synced: true,
@@ -966,7 +963,6 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
       this.authorityCompactionHorizonMs = joinedCompactionHorizonMs;
       this.revokedObservedAtMs = nextRevokedObservedAtMs;
       this.configState = mergedConfigState;
-      this.secretRevisions.clear();
       this.synced = true;
     } finally {
       this.activeTransitionEpochs.delete(joinEpoch);
@@ -1361,7 +1357,6 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
         this.revokedObservedAtMs.clear();
         this.configState = { entries: {} };
         this.heldEdits.clear();
-        this.secretRevisions.clear();
         this.synced = false;
 
         let storageError: unknown = null;
@@ -1378,7 +1373,6 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
             this.writeMeta('authority_revoked_observed_ms', null);
             this.writeConfigReplicaInTx({ entries: {} });
             this.writeHeldEditsInTx(new Map());
-            this.opts.db.exec('DELETE FROM mod_cluster_secret_revisions');
             this.opts.db.exec('DELETE FROM mod_cluster_fencing_tokens');
             this.writeMeta('synced', null);
           });

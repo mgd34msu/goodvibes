@@ -1683,8 +1683,9 @@ export abstract class ClusterGroupStateBase {
   /**
    * Apply a local config change. Fail-closed on path policy and raw-secret privacy.
    * If not yet synced with the group, holds the edit in `mod_cluster_config_held` until sync finishes.
+   * `changedAt` says when it was changed, if that isn't now: what another machine has changed since then stays.
    */
-  setReplicatedConfig(path: string, value: unknown, deleted = false): ConfigReplicaEntry | HeldConfigEdit {
+  setReplicatedConfig(path: string, value: unknown, deleted = false, changedAt?: number): ConfigReplicaEntry | HeldConfigEdit {
     if (this.disposed) {
       throw new Error(SWITCHED_OFF);
     }
@@ -1704,9 +1705,9 @@ export abstract class ClusterGroupStateBase {
     if (!deleted) {
       assertNoRawSecretInReplica(path, value);
     }
-    const now = this.clock.now();
+    const at = changedAt ?? this.clock.now();
     if (!this.synced) {
-      const held: HeldConfigEdit = { path, deleted, ...(deleted ? {} : { value }), queuedAt: now };
+      const held: HeldConfigEdit = { path, deleted, ...(deleted ? {} : { value }), queuedAt: at };
       const stagedHeld = new Map(this.heldEdits);
       stagedHeld.set(path, held);
       this.persistStagedState({ heldEdits: stagedHeld });
@@ -1714,6 +1715,7 @@ export abstract class ClusterGroupStateBase {
       return held;
     }
     const existing = this.configState.entries[path];
+    if (changedAt !== undefined && existing && existing.updatedAt > changedAt) return existing;
     let nextRevision: number;
     if (existing && existing.revision >= Number.MAX_SAFE_INTEGER) {
       if (!deleted) {
@@ -1729,29 +1731,42 @@ export abstract class ClusterGroupStateBase {
       origin: this.nodeId,
       deleted,
       ...(deleted ? {} : { value }),
-      updatedAt: now,
+      updatedAt: Math.max(at, (existing?.updatedAt ?? -Infinity) + 1),
     };
     const nextConfigState: ConfigReplicaState = { entries: { ...this.configState.entries, [path]: next } };
     this.persistStagedState({ configState: nextConfigState });
     this.configState = nextConfigState;
-    if (this.transport && this.material) {
-      const deltaPayload: ConfigReplicaState = { entries: { [path]: next } };
-      if (Buffer.byteLength(JSON.stringify(deltaPayload), 'utf8') > MAX_ENVELOPE_BYTES) {
-        this.sendConfigSnapshot();
-      } else {
-        try {
-          this.broadcastEnvelope('config.delta', deltaPayload);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          if (message.includes('exceeds maximum size')) {
-            this.sendConfigSnapshot();
-          } else {
-            throw err;
-          }
-        }
+    this.tellOfConfig({ entries: { [path]: next } });
+    return next;
+  }
+
+  private tellOfConfig(changed: ConfigReplicaState, targetPeer: string | '*' = '*'): void {
+    if (!this.transport || !this.material) return;
+    if (Buffer.byteLength(JSON.stringify(changed), 'utf8') > MAX_ENVELOPE_BYTES) {
+      this.sendConfigSnapshot(targetPeer);
+      return;
+    }
+    try {
+      this.broadcastEnvelope('config.delta', changed, targetPeer);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!message.includes('exceeds maximum size')) throw err;
+      this.sendConfigSnapshot(targetPeer);
+    }
+  }
+
+  /** What one machine has told goes on to the others, as they may not be linked with that one. */
+  protected passOnConfig(paths: readonly string[], from: string): void {
+    if (paths.length === 0) return;
+    const entries = Object.fromEntries(paths.map((path) => [path, this.configState.entries[path]!]));
+    for (const nodeId of this.linkedMachines()) {
+      if (nodeId === from) continue;
+      try {
+        this.tellOfConfig({ entries }, nodeId);
+      } catch {
+        // The link was lost. It gets everything when it is back.
       }
     }
-    return next;
   }
 
   /** Replicate a daemon secret to all active cluster members using per-member X25519 sealing. */

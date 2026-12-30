@@ -266,7 +266,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     outsidePrograms,
     notifySettingChanged,
     syncClusterSetting,
-    syncClusterNeverRunRules,
+    syncClusterFeature,
+    syncClusterNeverRunRule,
     reconcileRelayReachability,
     getEnabledModules,
     createContainedOptInModule,
@@ -603,7 +604,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     handler: async (p) => {
       const added = policy.addNeverRunPattern({ pattern: p.pattern, ...(p.label ? { label: p.label } : {}) });
       sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
-      syncClusterNeverRunRules();
+      syncClusterNeverRunRule(added.pattern);
       return { pattern: added, patterns: neverRunPatterns() };
     },
   });
@@ -614,10 +615,11 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     description: 'Remove a custom owner never-run pattern by ID',
     inputSchema: z.object({ id: z.string().min(1) }),
     handler: async (p) => {
+      const rule = policy.listNeverRunPatterns().find(({ id }) => id === p.id);
       const removed = policy.removeNeverRunPattern(p.id);
-      if (removed) {
+      if (rule && removed) {
         sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
-        syncClusterNeverRunRules();
+        syncClusterNeverRunRule(rule.pattern);
       }
       return { removed, patterns: neverRunPatterns() };
     },
@@ -1037,6 +1039,10 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key === 'modules.enabled') {
         let remoteAccessDisabled = false;
         const hadSetting = sink.hasSetting('modules.enabled');
+        const wereOn = getEnabledModules();
+        const tellGroup = (): void => {
+          for (const modId of wereOn) if (!registry.has(modId)) syncClusterFeature(modId, false);
+        };
         try {
           for (const modId of optInMap.keys()) {
             if (!registry.has(modId)) {
@@ -1060,12 +1066,11 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             if (remainingEnabled.length > 0) {
               sink.setSetting('modules.enabled', remainingEnabled);
               notifySettingChanged('modules.enabled', remainingEnabled);
-              syncClusterSetting('modules.enabled', remainingEnabled);
             } else {
               sink.deleteSetting('modules.enabled');
               notifySettingChanged('modules.enabled', undefined);
-              syncClusterSetting('modules.enabled', undefined);
             }
+            tellGroup();
             if (remoteAccessDisabled) {
               await reconcileRelayReachability().catch(() => {});
             }
@@ -1078,7 +1083,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           await reconcileRelayReachability();
         }
         notifySettingChanged('modules.enabled', undefined);
-        syncClusterSetting('modules.enabled', undefined);
+        tellGroup();
         engine.tellSettings();
         return { ok: true, deleted };
       }
@@ -1145,6 +1150,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           if (!desiredList.includes(modId)) desiredList.push(modId);
         }
         const desiredSet = new Set(desiredList);
+        const wereOn = new Set(getEnabledModules());
         let remoteAccessToggled = false;
         let loopErr: unknown;
         try {
@@ -1181,7 +1187,10 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           const effectiveEnabled = [...optInMap.keys()].filter((modId) => registry.has(modId) || (desiredSet.has(modId) && failedBootModules.has(modId)));
           sink.setSetting('modules.enabled', effectiveEnabled);
           notifySettingChanged('modules.enabled', effectiveEnabled);
-          syncClusterSetting('modules.enabled', effectiveEnabled);
+          for (const modId of optInMap.keys()) {
+            const isOn = effectiveEnabled.includes(modId);
+            if (isOn !== wereOn.has(modId)) syncClusterFeature(modId, isOn);
+          }
           if (remoteAccessToggled) {
             if (loopErr !== undefined) {
               await reconcileRelayReachability().catch(() => {});
@@ -1565,7 +1574,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           const nextEnabled = [...enabledSet];
           sink.setSetting('modules.enabled', nextEnabled);
           notifySettingChanged('modules.enabled', nextEnabled);
-          syncClusterSetting('modules.enabled', nextEnabled);
+          syncClusterFeature(p.moduleId, true);
           if (p.moduleId === 'mod-remote-access') {
             await reconcileRelayReachability();
           }
@@ -1580,7 +1589,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           const nextEnabled = [...enabledSet];
           sink.setSetting('modules.enabled', nextEnabled);
           notifySettingChanged('modules.enabled', nextEnabled);
-          syncClusterSetting('modules.enabled', nextEnabled);
+          syncClusterFeature(p.moduleId, false);
           if (p.moduleId === 'mod-remote-access') {
             await reconcileRelayReachability();
           }

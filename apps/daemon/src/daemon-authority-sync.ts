@@ -48,8 +48,11 @@ const DECISION_ADDRESS_OF: Readonly<Record<string, string>> = {
   'decision.lowStakesAdapter': 'decision.lowStakesBaseUrl',
 };
 
-/** The group whose list of features this machine goes by. */
-const MODULES_SHARED_WITH = 'cluster.modulesSharedWith';
+/** The group that has got what was set on this machine before. From then on, the change made last counts. */
+const SHARED_WITH = 'cluster.settingsSharedWith';
+
+/** What was changed here while Machines was switched off, and when. The group gets it once that is on again. */
+const CHANGED_WHILE_OFF = 'cluster.changedWhileOff';
 
 /** The reason in the group's list for a device that ended its pairing itself. Those that were paired from its screen stay. */
 const DEVICE_SIGNED_OUT = 'device-signed-out';
@@ -76,13 +79,10 @@ export interface DaemonAuthoritySync {
   readonly attachClusterTransportBridge: (svc: ClusterService) => void;
   readonly detachClusterTransportBridge: () => void;
   readonly syncClusterSetting: (key: string, value: unknown | undefined) => void;
-  readonly syncClusterNeverRunRules: () => void;
-  readonly bringNeverRunRules: () => void;
-  /**
-   * What a machine that joins or begins a group brings along: its pinned models, the features that are on, and the models
-   * for decisions, search and speech as far as the group has none.
-   */
-  readonly bringSettings: () => void;
+  /** To be called when the user has switched a feature on or off. */
+  readonly syncClusterFeature: (moduleId: string, isOn: boolean) => void;
+  /** To be called when the user has added or removed the never-run rule with this pattern. */
+  readonly syncClusterNeverRunRule: (pattern: string) => void;
   readonly syncClusterDevices: (revokedDeviceId?: string) => void;
   readonly applyClusterStateToLocal: () => void;
 }
@@ -139,8 +139,6 @@ export function createDaemonAuthoritySync(deps: {
   let isApplyingClusterState = false;
   /** What the group had when it was applied here last. Each of them is another object as soon as something in it changes. */
   let applied: { readonly settings: unknown; readonly authority: unknown } | undefined;
-  /** The group's never-run list that holds here now. */
-  let neverRunApplied: SharedConfigEntry | undefined;
 
   const detachClusterTransportBridge = (): void => {
     try { unsubClusterTransportBridge?.(); } catch { /* ignore */ }
@@ -175,112 +173,122 @@ export function createDaemonAuthoritySync(deps: {
     };
   };
 
-  const syncClusterSetting = (key: string, value: unknown | undefined): void => {
-    if (isApplyingClusterState) return;
-    const cluster = live.clusterService;
-    const clusterRt = live.optInRuntimes.cluster;
-    if (!cluster || !clusterRt || !cluster.group.getStatus().inGroup) return;
-    if (!clusterRt.classifyConfigPath(key).replicate) return;
-    if (value !== undefined) {
-      try {
-        clusterRt.assertNoRawSecretInReplica(key, value);
-      } catch {
-        return;
-      }
-    }
+  /** The group's settings and what is known of them; undefined while this machine is in no group. */
+  const inGroup = () => {
+    const group = live.clusterService?.group;
+    const runtime = live.optInRuntimes.cluster;
+    return group && runtime && group.getStatus().inGroup ? { group, runtime, parts: runtime.settingsInParts } : undefined;
+  };
+
+  /** `at` says when it was changed, if that wasn't now. */
+  const share = (path: string, value: unknown, at?: number): void => {
+    const now = inGroup();
+    if (!now?.runtime.classifyConfigPath(path).replicate) return;
     try {
-      // Deleted replica entries MUST pass `value === undefined` (passing `null` throws in CRDT state)
-      cluster.group.setReplicatedConfig(key, value, value === undefined);
+      if (value !== undefined) now.runtime.assertNoRawSecretInReplica(path, value);
+      now.group.setReplicatedConfig(path, value, value === undefined, at);
     } catch {
-      // Non-fatal if key contains secret material or node is revoked/not synced
+      // It holds a key, or this machine was removed from the group.
     }
   };
 
-  /** The list of the group. It has two names; the one written last counts. */
-  const neverRunEntryOf = (cluster: ClusterService): SharedConfigEntry | undefined => {
-    const { 'automation.neverRunPatterns': list, 'permissions.neverRun': other } = cluster.group.getConfigReplica().entries;
-    if (!list || !other) return list ?? other;
-    if (other.updatedAt !== list.updatedAt) return other.updatedAt > list.updatedAt ? other : list;
-    return other.revision > list.revision ? other : list;
-  };
-
-  /** Pattern and label of each rule in a list of the group. */
-  const neverRunRulesOf = (value: unknown): Map<string, string> => {
-    const rules = new Map<string, string>();
-    for (const item of Array.isArray(value) ? value as unknown[] : []) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      const pattern = typeof rec['pattern'] === 'string' ? rec['pattern'].trim() : '';
-      const label = typeof rec['label'] === 'string' && rec['label'].trim() ? rec['label'].trim() : 'Cluster never-run rule';
-      if (pattern) rules.set(pattern, label);
-    }
-    return rules;
-  };
-
-  const storeNeverRunRules = (): void => {
-    sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
-    notifySettingChanged('permissions.neverRun', policy.listNeverRunPatterns());
-  };
-
-  /** Adds the rules that are not there yet, and says whether there was one. */
-  const addNeverRunRules = (rules: ReadonlyMap<string, string>): boolean => {
-    const present = new Set(policy.listNeverRunPatterns().map((p) => p.pattern));
-    let isChanged = false;
-    for (const [pattern, label] of rules) {
-      if (present.has(pattern)) continue;
-      try {
-        policy.addNeverRunPattern({ pattern, label });
-        isChanged = true;
-      } catch { /* skip invalid pattern */ }
-    }
-    if (isChanged) storeNeverRunRules();
-    return isChanged;
-  };
-
-  const syncClusterNeverRunRules = (): void => {
-    if (isApplyingClusterState) return;
-    const cluster = live.clusterService;
-    if (!cluster || !cluster.group.getStatus().inGroup) return;
+  /** Provider and program as they are stored here; undefined when this machine can't use that program for it. */
+  const usableRoute = (provider: string, program: unknown): readonly [string, DriverId] | undefined => {
+    const parsed = DriverIdSchema.safeParse(program);
+    if (!parsed.success) return undefined;
     try {
-      cluster.group.setReplicatedConfig('automation.neverRunPatterns', policy.listNeverRunPatterns(), false);
+      assertDriverAllowedByManagedPolicy(parsed.data);
+      return [assertProviderDriverCompatible(provider, parsed.data), parsed.data];
     } catch {
-      // Non-fatal if cluster group cannot replicate
+      return undefined;
     }
-    neverRunApplied = neverRunEntryOf(cluster);
   };
 
-  /** A machine that joins a group keeps its own never-run rules and brings them along; those of the group are added. */
-  const bringNeverRunRules = (): void => {
-    const cluster = live.clusterService;
-    if (!cluster || !cluster.group.getStatus().inGroup) return;
-    const entry = neverRunEntryOf(cluster);
-    const shared = neverRunRulesOf(entry?.deleted ? undefined : entry?.value);
-    if (policy.listNeverRunPatterns().every(({ pattern }) => shared.has(pattern))) return;
-    addNeverRunRules(shared);
-    syncClusterNeverRunRules();
+  /** Shares only those things in the setting that are different here now, each by itself. */
+  const shareParts = (setting: 'drivers.providers' | 'routing.tierModels', value: unknown, at?: number): void => {
+    const now = inGroup();
+    if (!now) return;
+    const { entries } = now.group.getConfigReplica();
+    const here = now.parts.partsOf(setting, value);
+    for (const [path, part] of here) {
+      const there = entries[path];
+      if (!there || there.deleted || JSON.stringify(there.value) !== JSON.stringify(part)) share(path, part, at);
+    }
+    for (const entry of Object.values(entries)) {
+      const part = entry.deleted || here.has(entry.path) ? undefined : now.parts.partAt(entry.path);
+      if (part?.setting !== setting) continue;
+      // What can't be used here is missing here without having been taken out.
+      if (setting === 'routing.tierModels' || usableRoute(part.name, entry.value)) share(entry.path, undefined, at);
+    }
   };
 
-  /** The features that are on here were added to those of this group. From then on the list of the group is the one here. */
-  const isInGroupWithModules = (cluster: ClusterService): boolean =>
-    sink.getSetting<unknown>(MODULES_SHARED_WITH, undefined) === cluster.group.getStatus().groupId;
-
-  const shareModules = (cluster: ClusterService, modules: readonly string[]): void => {
-    sink.setSetting(MODULES_SHARED_WITH, cluster.group.getStatus().groupId);
-    syncClusterSetting('modules.enabled', modules);
+  /** Machines is switched off, and this machine is still in its group. */
+  const noteForLater = (what: 'setting' | 'feature' | 'rule', name: string): void => {
+    if (sink.isClosed() || !sink.hasSetting(SHARED_WITH)) return;
+    const noted = sink.getSetting<Record<string, number>>(CHANGED_WHILE_OFF, {});
+    sink.setSetting(CHANGED_WHILE_OFF, { ...noted, [`${what} ${name}`]: Date.now() });
   };
 
-  const bringSettings = (): void => {
-    const cluster = live.clusterService;
-    if (!cluster) return;
+  const syncClusterSetting = (key: string, value: unknown | undefined, at?: number): void => {
+    if (isApplyingClusterState) return;
+    if (!live.clusterService) noteForLater('setting', key);
+    else if (key === 'drivers.providers' || key === 'routing.tierModels') shareParts(key, value, at);
+    else share(key, value, at);
+  };
+
+  const syncClusterFeature = (moduleId: string, isOn: boolean, at?: number): void => {
+    if (isApplyingClusterState || moduleId === 'mod-cluster') return;
+    const now = inGroup();
+    if (now) share(now.parts.featurePath(moduleId), isOn, at);
+    else if (!live.clusterService) noteForLater('feature', moduleId);
+  };
+
+  const syncClusterNeverRunRule = (pattern: string, at?: number): void => {
+    if (isApplyingClusterState) return;
+    const now = inGroup();
+    if (now) {
+      const rule = policy.listNeverRunPatterns().find((own) => own.pattern === pattern);
+      share(now.parts.neverRunPath(pattern), rule && now.parts.neverRunRuleOf(rule), at);
+    } else if (!live.clusterService) {
+      noteForLater('rule', pattern);
+    }
+  };
+
+  /**
+   * What a machine that joins or begins a group brings along: its pinned models, its never-run rules, the features that are
+   * on, and the models for decisions, search and speech as far as the group has none.
+   */
+  const bringSettings = (cluster: ClusterService): void => {
     const { entries } = cluster.group.getConfigReplica();
     bringPinnedModels({ sink, notifySettingChanged, syncClusterSetting }, (setting) => entries[setting]?.deleted === false);
     for (const prefix of BROUGHT_AS_A_WHOLE) {
       if (Object.values(entries).some(({ path, deleted }) => !deleted && path.startsWith(prefix))) continue;
       for (const [name, value] of sink.settingsBelow(prefix)) syncClusterSetting(prefix + name, value);
     }
-    const modules = entries['modules.enabled'];
-    const ofGroup = !modules?.deleted && Array.isArray(modules?.value) ? modules.value.filter((id) => typeof id === 'string') : [];
-    shareModules(cluster, [...new Set([...ofGroup, ...getEnabledModules()])]);
+    bringParts(cluster, (entry) => !entry || entry.deleted || entry.value === false);
+    sink.setSetting(SHARED_WITH, cluster.group.getStatus().groupId);
+  };
+
+  /** Shares the features that are on here and the never-run rules of which the group says something like this. */
+  const bringParts = (cluster: ClusterService, isMissing: (entry: SharedConfigEntry | undefined) => boolean): void => {
+    const parts = live.optInRuntimes.cluster?.settingsInParts;
+    if (!parts) return;
+    const { entries } = cluster.group.getConfigReplica();
+    for (const moduleId of getEnabledModules()) if (isMissing(entries[parts.featurePath(moduleId)])) syncClusterFeature(moduleId, true);
+    for (const { pattern } of policy.listNeverRunPatterns()) if (isMissing(entries[parts.neverRunPath(pattern)])) syncClusterNeverRunRule(pattern);
+  };
+
+  /** Before the other machines are linked again, so that what they have changed since then is compared with it. */
+  const shareChangedWhileOff = (): void => {
+    if (!sink.hasSetting(CHANGED_WHILE_OFF)) return;
+    for (const [noted, at] of Object.entries(sink.getSetting<Record<string, number>>(CHANGED_WHILE_OFF, {}))) {
+      const [what] = noted.split(' ', 1);
+      const name = noted.slice(what!.length + 1);
+      if (what === 'feature') syncClusterFeature(name, getEnabledModules().includes(name), at);
+      else if (what === 'rule') syncClusterNeverRunRule(name, at);
+      else syncClusterSetting(name, sink.getSetting<unknown>(name, undefined), at);
+    }
+    sink.deleteSetting(CHANGED_WHILE_OFF);
   };
 
   const syncClusterDevices = (revokedDeviceId?: string): void => {
@@ -343,31 +351,70 @@ export function createDaemonAuthoritySync(deps: {
     }
   };
 
-  const applyReplicatedNeverRunPatterns = (deleted: boolean, value: unknown): boolean => {
-    if (deleted) {
-      const current = policy.listNeverRunPatterns();
-      let changed = false;
-      for (const existing of current) {
-        if (policy.removeNeverRunPattern(existing.id)) {
-          changed = true;
-        }
+  type SharedParts = NonNullable<DaemonLiveServices['optInRuntimes']['cluster']>['settingsInParts'];
+  interface PartOfGroup {
+    readonly name: string;
+    readonly entry: SharedConfigEntry;
+  }
+
+  /** Whether a rule was added, changed or removed here. */
+  const applyNeverRunRules = (parts: SharedParts, rules: readonly PartOfGroup[]): boolean => {
+    if (rules.length === 0) return false;
+    const here = policy.listNeverRunPatterns().map((rule) => ({ ...rule, path: parts.neverRunPath(rule.pattern) }));
+    let isChanged = false;
+    for (const { entry: { path, deleted, value } } of rules) {
+      const own = here.filter((rule) => rule.path === path);
+      const rule = deleted ? undefined : parts.neverRunRuleOf(value);
+      if (rule ? own.some(({ label }) => rule.label === undefined || label === rule.label) : !deleted || own.length === 0) continue;
+      try {
+        if (rule) policy.addNeverRunPattern(rule);
+      } catch {
+        continue;
       }
-      if (changed) storeNeverRunRules();
-      return changed;
+      for (const { id } of own) policy.removeNeverRunPattern(id);
+      isChanged = true;
     }
-    if (!Array.isArray(value)) return false;
-    const desiredByPattern = neverRunRulesOf(value);
-    let changed = false;
-    for (const existing of policy.listNeverRunPatterns()) {
-      if (!desiredByPattern.has(existing.pattern)) {
-        if (policy.removeNeverRunPattern(existing.id)) {
-          changed = true;
-        }
+    if (!isChanged) return false;
+    sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
+    notifySettingChanged('permissions.neverRun', policy.listNeverRunPatterns());
+    return true;
+  };
+
+  /** Whether something in the setting is different here now. What the group says nothing about stays. */
+  const applyMembers = (setting: 'drivers.providers' | 'routing.tierModels', members: readonly PartOfGroup[]): boolean => {
+    const before = sink.getSetting<Record<string, unknown> | null>(setting, null) ?? {};
+    const now = { ...before };
+    for (const { name, entry } of members) {
+      const usable = entry.deleted || setting === 'routing.tierModels' ? [name, entry.value] as const : usableRoute(name, entry.value);
+      if (!usable) continue;
+      if (entry.deleted) delete now[name];
+      else now[usable[0]] = usable[1];
+    }
+    if (JSON.stringify(now) === JSON.stringify(before)) return false;
+    if (Object.keys(now).length > 0) sink.setSetting(setting, now);
+    else sink.deleteSetting(setting);
+    notifySettingChanged(setting, Object.keys(now).length > 0 ? now : undefined);
+    return true;
+  };
+
+  /** Switches the features on and off that are different here. One that doesn't start here is tried again, and stays on elsewhere. */
+  const applyFeatures = (features: readonly PartOfGroup[]): void => {
+    const listed = getEnabledModules();
+    const isOff = new Set<string>();
+    for (const { name: moduleId, entry: { deleted, value } } of features) {
+      if (moduleId === 'mod-cluster' || !optInMap.has(moduleId) || deleted || typeof value !== 'boolean') continue;
+      if (value !== registry.has(moduleId)) {
+        void reconcileReplicatedModuleToggle(moduleId, value).catch(() => {});
+      } else if (!value) {
+        failedBootModules.delete(moduleId);
+        if (listed.includes(moduleId)) isOff.add(moduleId);
       }
     }
-    if (addNeverRunRules(desiredByPattern)) return true;
-    if (changed) storeNeverRunRules();
-    return changed;
+    if (isOff.size === 0) return;
+    const left = listed.filter((moduleId) => !isOff.has(moduleId));
+    sink.setSetting('modules.enabled', left);
+    notifySettingChanged('modules.enabled', left);
+    engine.tellSettings();
   };
 
   const reconcileReplicatedModuleToggle = async (modId: string, desiredEnabled: boolean): Promise<void> => {
@@ -376,6 +423,9 @@ export function createDaemonAuthoritySync(deps: {
     if (!entry) return;
     await withKeyedLock(moduleLifecycleLocks, modId, async () => {
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
+      const now = inGroup();
+      // The user may just have switched it themselves.
+      if (now?.group.getConfigReplica().entries[now.parts.featurePath(modId)]?.value !== desiredEnabled) return;
       if (desiredEnabled) {
         try {
           assertModuleAllowedByManagedPolicy(modId);
@@ -434,8 +484,17 @@ export function createDaemonAuthoritySync(deps: {
 
   const applyClusterStateToLocal = (): void => {
     const cluster = live.clusterService;
-    if (!cluster || !cluster.group.getStatus().inGroup || isApplyingClusterState) return;
+    if (!cluster || isApplyingClusterState) return;
     if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
+    const parts = live.optInRuntimes.cluster?.settingsInParts;
+    const { inGroup: isInGroup, groupId } = cluster.group.getStatus();
+    if (!isInGroup || !parts) {
+      for (const key of [SHARED_WITH, CHANGED_WHILE_OFF]) if (!isInGroup && sink.hasSetting(key)) sink.deleteSetting(key);
+      return;
+    }
+    // Before anything of the group takes its place.
+    if (sink.getSetting<unknown>(SHARED_WITH, undefined) !== groupId) bringSettings(cluster);
+    else shareChangedWhileOff();
     isApplyingClusterState = true;
     applied = { settings: cluster.group.getConfigReplica(), authority: cluster.group.getAuthorityDocument() };
     let needsPromptCacheWarmingRefresh = false;
@@ -444,9 +503,6 @@ export function createDaemonAuthoritySync(deps: {
     let needsEmbeddingsRefresh = false;
     let hasNewLevel = false;
     let emitSettingsUpdated = false;
-    let hasNeverRunRulesToShare = false;
-    let modulesToShare: readonly string[] | undefined;
-    const moduleToggleTargets = new Map<string, boolean>();
     try {
       // 1. Apply replicated CRDT config entries to local daemon settings & live subsystems
       const replica = cluster.group.getConfigReplica();
@@ -538,33 +594,24 @@ export function createDaemonAuthoritySync(deps: {
         }
       }
 
-      const neverRunBefore = neverRunApplied;
-      neverRunApplied = neverRunEntryOf(cluster);
-      if (neverRunApplied) {
-        if (applyReplicatedNeverRunPatterns(neverRunApplied.deleted, neverRunApplied.value)) {
-          emitSettingsUpdated = true;
-        }
-        // Changed here and on another machine before either knew of it, only one list is left: the rules of both count.
-        if (
-          neverRunBefore?.origin === cluster.group.nodeId
-          && neverRunApplied.origin !== neverRunBefore.origin
-          && neverRunApplied.path === neverRunBefore.path
-          && neverRunApplied.revision === neverRunBefore.revision
-          && addNeverRunRules(neverRunRulesOf(neverRunBefore.value))
-        ) {
-          hasNeverRunRulesToShare = true;
-          emitSettingsUpdated = true;
-        }
+      const inParts = Object.values(entries).flatMap((entry) => {
+        const part = parts.partAt(entry.path);
+        return part ? [{ ...part, entry }] : [];
+      });
+      const partsOf = (of: string): readonly PartOfGroup[] => inParts.filter(({ setting }) => setting === of);
+      if (applyNeverRunRules(parts, partsOf('permissions.neverRun'))) emitSettingsUpdated = true;
+      if (applyMembers('drivers.providers', partsOf('drivers.providers'))) emitSettingsUpdated = true;
+      if (applyMembers('routing.tierModels', partsOf('routing.tierModels'))) {
+        needsTierModelsRefresh = true;
+        emitSettingsUpdated = true;
       }
-
-      const modulePerKeyRe = /^modules\.([A-Za-z0-9._-]+)\.enabled$/;
 
       for (const entry of Object.values(entries)) {
         if (
-          entry.path === 'automation.neverRunPatterns'
-          || entry.path === 'permissions.neverRun'
-          || entry.path === 'permissions.mode'
+          entry.path === 'permissions.mode'
           || entry.path === 'autonomy.level'
+          || parts.FORMER_WHOLES.has(entry.path)
+          || parts.partAt(entry.path)
         ) {
           continue;
         }
@@ -591,87 +638,6 @@ export function createDaemonAuthoritySync(deps: {
             if (current !== parsed.data) {
               sink.setSetting(entry.path, parsed.data);
               notifySettingChanged(entry.path, parsed.data);
-              emitSettingsUpdated = true;
-            }
-          }
-          continue;
-        }
-
-        if (entry.path === 'drivers.providers') {
-          if (entry.deleted) {
-            if (sink.hasSetting(entry.path)) {
-              sink.deleteSetting(entry.path);
-              notifySettingChanged(entry.path, undefined);
-              emitSettingsUpdated = true;
-            }
-          } else if (entry.value && typeof entry.value === 'object' && !Array.isArray(entry.value)) {
-            const canonicalMap: Record<string, DriverId> = {};
-            for (const [prov, val] of Object.entries(entry.value as Record<string, unknown>)) {
-              const parsed = DriverIdSchema.safeParse(val);
-              if (!parsed.success) continue;
-              try {
-                assertDriverAllowedByManagedPolicy(parsed.data);
-                const canonical = assertProviderDriverCompatible(prov, parsed.data);
-                canonicalMap[canonical] = parsed.data;
-              } catch {
-                // skip invalid or policy-disallowed driver mapping
-              }
-            }
-            const current = sink.getSetting<unknown>(entry.path, undefined);
-            if (JSON.stringify(current) !== JSON.stringify(canonicalMap)) {
-              sink.setSetting(entry.path, canonicalMap);
-              notifySettingChanged(entry.path, canonicalMap);
-              emitSettingsUpdated = true;
-            }
-          }
-          continue;
-        }
-
-        if (entry.path === 'modules.enabled') {
-          if (!entry.deleted && Array.isArray(entry.value) && entry.value.every((v) => typeof v === 'string')) {
-            const allowedList: string[] = [];
-            // What was on here before stays on, and comes on on the other machines.
-            const wanted: readonly string[] = isInGroupWithModules(cluster) ? entry.value : [...new Set([...entry.value, ...getEnabledModules()])];
-            if (wanted !== entry.value) modulesToShare = wanted;
-            for (const modId of wanted) {
-              if (!optInMap.has(modId)) continue;
-              try {
-                assertModuleAllowedByManagedPolicy(modId);
-                if (!allowedList.includes(modId)) allowedList.push(modId);
-              } catch {
-                // skip policy-prohibited module
-              }
-            }
-            // Never allow replicated `modules.enabled` to strip `mod-cluster` from persisted local config
-            if (
-              (registry.has('mod-cluster') || getEnabledModules().includes('mod-cluster'))
-              && !allowedList.includes('mod-cluster')
-            ) {
-              allowedList.push('mod-cluster');
-            }
-            const desiredSet = new Set(allowedList);
-            for (const modId of optInMap.keys()) {
-              if (modId === 'mod-cluster') continue;
-              const shouldBeEnabled = desiredSet.has(modId);
-              if (shouldBeEnabled !== registry.has(modId)) {
-                moduleToggleTargets.set(modId, shouldBeEnabled);
-              } else if (!shouldBeEnabled) {
-                failedBootModules.delete(modId);
-              }
-            }
-            // Persist ONLY currently active modules here; modules needing async enable/disable are
-            // updated in `modules.enabled` atomically by `reconcileReplicatedModuleToggle` on success
-            // so DB state never diverges from live `registry` on toggle failure.
-            const syncedActiveList = allowedList.filter((m) => m === 'mod-cluster' || registry.has(m));
-            for (const modId of optInMap.keys()) {
-              if (modId !== 'mod-cluster' && registry.has(modId) && moduleToggleTargets.get(modId) === false) {
-                if (!syncedActiveList.includes(modId)) syncedActiveList.push(modId);
-              }
-            }
-            const current = sink.getSetting<unknown>(entry.path, undefined);
-            if (JSON.stringify(current) !== JSON.stringify(syncedActiveList)) {
-              sink.setSetting(entry.path, syncedActiveList);
-              notifySettingChanged(entry.path, syncedActiveList);
               emitSettingsUpdated = true;
             }
           }
@@ -800,21 +766,11 @@ export function createDaemonAuthoritySync(deps: {
           }
         }
 
-        const modToggleMatch = modulePerKeyRe.exec(entry.path);
-        if (modToggleMatch && modToggleMatch[1]) {
-          const modId = modToggleMatch[1];
-          if (optInMap.has(modId) && modId !== 'mod-cluster' && !entry.deleted && typeof entry.value === 'boolean') {
-            if (entry.value !== registry.has(modId)) {
-              moduleToggleTargets.set(modId, entry.value);
-            }
-          }
-        }
-
         if (changed) {
           if (entry.path.startsWith('promptCache.warming.') || entry.path.startsWith('promptCache.')) {
             needsPromptCacheWarmingRefresh = true;
           }
-          if (entry.path === 'routing.tierModels' || entry.path.startsWith('routing.')) {
+          if (entry.path.startsWith('routing.')) {
             needsTierModelsRefresh = true;
           }
           if (entry.path.startsWith('decision.')) {
@@ -863,9 +819,7 @@ export function createDaemonAuthoritySync(deps: {
       if (needsEmbeddingsRefresh) {
         void refreshEmbeddingProvidersAsync().catch(() => {});
       }
-      for (const [modId, desiredEnabled] of moduleToggleTargets.entries()) {
-        void reconcileReplicatedModuleToggle(modId, desiredEnabled).catch(() => {});
-      }
+      applyFeatures(partsOf('modules.enabled'));
       if (emitSettingsUpdated && !sink.isClosed()) engine.tellSettings();
 
       // 3. Apply replicated authority revocations for paired devices and SSO/OIDC users
@@ -895,17 +849,16 @@ export function createDaemonAuthoritySync(deps: {
     } finally {
       isApplyingClusterState = false;
     }
-    if (hasNeverRunRulesToShare) syncClusterNeverRunRules();
-    if (modulesToShare) shareModules(cluster, modulesToShare);
+    // What the group has never heard of, such as a feature that could not be shared before.
+    bringParts(cluster, (entry) => entry === undefined);
   };
 
   return {
     attachClusterTransportBridge,
     detachClusterTransportBridge,
-    syncClusterSetting,
-    syncClusterNeverRunRules,
-    bringNeverRunRules,
-    bringSettings,
+    syncClusterSetting: (key, value) => syncClusterSetting(key, value),
+    syncClusterFeature: (moduleId, isOn) => syncClusterFeature(moduleId, isOn),
+    syncClusterNeverRunRule: (pattern) => syncClusterNeverRunRule(pattern),
     syncClusterDevices,
     applyClusterStateToLocal,
   };

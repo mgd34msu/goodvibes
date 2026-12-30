@@ -61,6 +61,7 @@ export * from './mesh-transport.ts';
 export * from './job-lease.ts';
 export * from './memory-replication.ts';
 export * from './session-replication.ts';
+export * as settingsInParts from './settings-in-parts.ts';
 export {
   AdmissionBundleSchema,
   AuthorityEntrySchema,
@@ -721,6 +722,7 @@ export class ClusterService {
       this.wsMesh = created;
       created.onPeerAuthenticated((peerId) => {
         this.links.connected(peerId);
+        this.noteOn(peerId);
         // The other machine is to see at once that this one is there, and which version it has before it hears who leads.
         this.emitHeartbeatNow();
         this.earlier.linked(peerId);
@@ -735,6 +737,12 @@ export class ClusterService {
       this.links.watch();
     }
     return this.wsMesh;
+  }
+
+  /** A machine that is linked is on, also before it has said anything. What it said last may be that it goes to sleep. */
+  private noteOn(peerId: string): void {
+    const isAsleep = this.coordinator.listNodes().some(({ id, powerState }) => id === peerId && powerState === 'sleeping');
+    this.coordinator.heartbeat(peerId, undefined, isAsleep ? 'awake' : undefined);
   }
 
   /** Where the others reach this machine, or would if it listened for them. */

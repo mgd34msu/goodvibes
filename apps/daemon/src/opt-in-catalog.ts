@@ -1665,6 +1665,7 @@ export function createDefaultOptInCatalog(deps: {
           MemoryReplicationBridge: modCluster.MemoryReplicationBridge,
           sendMeshExecutionFrame: modCluster.sendMeshExecutionFrame,
           SessionReplicationManager: modCluster.SessionReplicationManager,
+          settingsInParts: modCluster.settingsInParts,
         };
       }
       const inner = modCluster.createClusterModule(deps.db, {

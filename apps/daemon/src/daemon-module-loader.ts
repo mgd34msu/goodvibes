@@ -603,18 +603,8 @@ export function populateOptInCatalog(deps: {
     onTriggerBusEvent: channelBridge.handleTriggerBusEvent,
     onTriggerFailed: (firingId, rule, why) => tellAssistant([notRunThing(firingId, `Trigger: ${rule.name}`, why)]),
     onClusterStateMutated: (method) => {
-      // Before the group's list takes the place of the one here. The rules of this machine alone would wipe the group's.
-      if (method === 'cluster.group.join') authoritySync.bringNeverRunRules();
-      if (method === 'cluster.group.join' || method === 'cluster.group.create') authoritySync.bringSettings();
       authoritySync.applyClusterStateToLocal();
-      if (method === 'cluster.group.create') {
-        if (policy.listNeverRunPatterns().length > 0) {
-          authoritySync.syncClusterNeverRunRules();
-        }
-        authoritySync.syncClusterDevices();
-      } else if (method === 'cluster.group.join') {
-        authoritySync.syncClusterDevices();
-      }
+      if (method === 'cluster.group.join' || method === 'cluster.group.create') authoritySync.syncClusterDevices();
     },
     getHostCeiling: () => {
       const parsed = PermissionModeSchema.safeParse(sink.getSetting<unknown>('permissions.mode', 'jev-decides'));
@@ -919,8 +909,6 @@ export function populateOptInCatalog(deps: {
       if (svc) {
         authoritySync.attachClusterTransportBridge(svc);
         authoritySync.applyClusterStateToLocal();
-        // NEVER push local neverRun rules on boot (`onClusterReady`): node may not be synced yet,
-        // and pushing stale/empty local rules would overwrite cluster owner rules after sync completes.
         authoritySync.syncClusterDevices();
       }
       if (live.powerManager) {

@@ -12,6 +12,7 @@ import {
   MemoryClusterMesh,
   MemoryReplicationBridge,
   SessionReplicationManager,
+  settingsInParts,
   assertNoRawSecretInReplica,
   classifyConfigPath,
   computeEffectiveSessionPermissionMode,
@@ -192,6 +193,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
               MemoryReplicationBridge,
               sendMeshExecutionFrame,
               SessionReplicationManager,
+              settingsInParts,
             },
           },
         },
@@ -389,6 +391,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
             MemoryReplicationBridge,
             sendMeshExecutionFrame,
             SessionReplicationManager,
+            settingsInParts,
           },
         },
       },
@@ -546,8 +549,9 @@ test('a machine that joins a group keeps its never-run rules and gets those of t
     const rules = second.engine.policy.listNeverRunPatterns().map(({ pattern }) => pattern).sort();
     expect(rules).toEqual(['dropdb', 'terraform destroy']);
     // What it tells the group next
-    const { entries } = await call(second, 'cluster.config.get') as { readonly entries: Readonly<Record<string, { readonly value: readonly { readonly pattern: string }[] }>> };
-    expect(entries['automation.neverRunPatterns']?.value.map(({ pattern }) => pattern).sort()).toEqual(rules);
+    const { entries } = await call(second, 'cluster.config.get') as { readonly entries: Readonly<Record<string, { readonly value: { readonly pattern: string } }>> };
+    const shared = Object.entries(entries).filter(([path]) => path.startsWith('permissions.neverRun.')).map(([, { value }]) => value.pattern);
+    expect(shared.sort()).toEqual(rules);
   } finally {
     await second.stop();
     await first.stop();
@@ -663,6 +667,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
             MemoryReplicationBridge,
             sendMeshExecutionFrame,
             SessionReplicationManager,
+            settingsInParts,
           },
         },
       },

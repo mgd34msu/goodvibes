@@ -1,5 +1,7 @@
 /** Which voice reads aloud and speaks in calls, as pages of the terminal app: the one of all other chats, or one of a speech service, and how fast. */
-import { isUnknownMethod, readSpeechServices, SPEECH_WORDS, speechServiceName, VOICE_MODULE, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
+import {
+  isUnknownMethod, readSpeechServices, SPEECH_WORDS, speechServiceName, VOICE_MODULE, whyNotDone, whyNotLoaded, type SpeechService,
+} from '@goodvibes/client-runtime';
 import {
   chosenVoiceName,
   findVoices,
@@ -26,8 +28,10 @@ type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
 
 export interface VoiceChoice {
-  /** Null is the voice of all other chats. */
+  /** Null is the voice of all other chats, or what `unset` says. */
   readonly value: ChosenVoice | null;
+  /** For a screen that has the speed in a row of its own. */
+  readonly unset?: { readonly name: string; readonly about: string } | undefined;
   /** Saves it. What it throws is said on the screen. */
   readonly choose: (voice: ChosenVoice | null) => Promise<unknown>;
   readonly goBack: () => void;
@@ -47,6 +51,7 @@ class VoiceScreen extends PagesScreen<Page> {
   private value: ChosenVoice | null;
   /** Of the services that are set up. Missing until that is known. */
   private services: readonly ListOfService[] | undefined;
+  private known: readonly SpeechService[] = [];
   private problem: string | undefined;
   private isOff = false;
   /** Empty for all; missing as long as nobody has chosen one. */
@@ -71,15 +76,17 @@ class VoiceScreen extends PagesScreen<Page> {
   }
 
   override onChanges(kind?: ChangeKind): void {
-    if (kind === undefined) void this.load();
+    if (kind === undefined || kind === 'speech') void this.load();
   }
 
   private async load(): Promise<void> {
     const turn = ++this.turn;
     const put = (change: () => void): void => { if (turn === this.turn) this.keepingRows(change); };
     try {
-      const ready = (await readSpeechServices(this.call)).filter(({ supportsTts, available }) => supportsTts && available);
+      const known = await readSpeechServices(this.call);
+      const ready = known.filter(({ supportsTts, available }) => supportsTts && available);
       put(() => {
+        this.known = known;
         this.isOff = false;
         this.problem = undefined;
         this.services = ready.map(({ id }) => ({ service: id, list: this.services?.find(({ service }) => service === id)?.list }));
@@ -105,6 +112,8 @@ class VoiceScreen extends PagesScreen<Page> {
     }
   }
 
+  private readonly nameOf = (service: string): string => speechServiceName(service, this.known);
+
   private languages(): ReturnType<typeof languagesOfVoices> {
     return languagesOfVoices((this.services ?? []).flatMap(({ list }) => list?.voices ?? []));
   }
@@ -122,19 +131,21 @@ class VoiceScreen extends PagesScreen<Page> {
     const isUnderWay = services?.some((one) => !one.list && !one.problem) ?? !problem;
     const problems = [
       ...(problem ? [whyNotDone('The speech services could not be loaded', problem)] : []),
-      ...(services ?? []).flatMap((one) => (one.problem ? [whyNotDone(`The voices of ${speechServiceName(one.service)} could not be loaded`, one.problem)] : [])),
+      ...(services ?? []).flatMap((one) => (one.problem ? [whyNotDone(`The voices of ${this.nameOf(one.service)} could not be loaded`, one.problem)] : [])),
     ];
     const name = typed.trim();
     const found = [
       ...(services ?? []).flatMap((one) => this.rowsOf(one, language, typed)),
       ...(name ? (services ?? []).flatMap(({ service, list }) => (list && !list.areAll && !list.voices.some(({ voice }) => voice === name)
-        ? headed(speechServiceName(service), [this.rowOf(service, unlistedVoice(name), language)]) : [])) : []),
+        ? headed(this.nameOf(service), [this.rowOf(service, unlistedVoice(name), language)]) : [])) : []),
     ];
     const own: readonly Row[] = typed ? [] : [
-      { id: 'others', label: WORDS.asOthers, detail: WORDS.asOthersAbout, right: value === null ? '✓' : undefined, run: () => this.choose(null) },
+      { id: 'others', label: this.choice.unset?.name ?? WORDS.asOthers, detail: this.choice.unset?.about ?? WORDS.asOthersAbout, right: value === null ? '✓' : undefined, run: () => this.choose(null) },
       ...(value ? [
-        { id: 'chosen', label: chosenVoiceName(value, this.voicesOf(value.service)), right: '✓', run: () => this.open({ at: 'voice', service: value.service, voice: this.voiceOf(value) }) },
-        { id: 'speed', label: WORDS.speed, right: speedName(value.speed ?? 1), run: () => this.open({ at: 'speed' }, Math.max(0, VOICE_SPEEDS.findIndex((speed) => speed === (value.speed ?? 1)))) },
+        { id: 'chosen', label: chosenVoiceName(value, this.voicesOf(value.service), this.known), right: '✓', run: () => this.open({ at: 'voice', service: value.service, voice: this.voiceOf(value) }) },
+        ...(this.choice.unset ? [] : [
+          { id: 'speed', label: WORDS.speed, right: speedName(value.speed ?? 1), run: () => this.open({ at: 'speed' }, Math.max(0, VOICE_SPEEDS.findIndex((speed) => speed === (value.speed ?? 1)))) },
+        ]),
       ] : []),
       ...(services?.some(({ list }) => list) ? [{ id: 'language', label: WORDS.language, right: language ? languageName(language) : WORDS.anyLanguage, run: () => this.open({ at: 'languages' }) }] : []),
     ];
@@ -176,7 +187,7 @@ class VoiceScreen extends PagesScreen<Page> {
       `${language} ${value?.service === service ? value.voice : ''}`,
       (voice) => this.rowOf(service, voice, language),
     );
-    return headed(speechServiceName(service), rows);
+    return headed(this.nameOf(service), rows);
   }
 
   private rowOf(service: string, voice: SpeechVoice, language: string): Row {
@@ -240,7 +251,7 @@ class VoiceScreen extends PagesScreen<Page> {
     const speed = value?.speed ?? 1;
     return {
       title: voice.name,
-      lines: [{ text: [speechServiceName(service), voiceAbout(voice, this.languageNow())].filter(Boolean).join(': ') }],
+      lines: [{ text: [this.nameOf(service), voiceAbout(voice, this.languageNow())].filter(Boolean).join(': ') }],
       rows: [
         this.playing
           ? { id: 'hear', label: 'Stop', run: () => this.playing?.abort() }

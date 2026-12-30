@@ -12,6 +12,7 @@ import {
   PermissionModeSchema,
   SCHEDULES_AND_WATCHERS,
   SignInNeededError,
+  settingsOfService,
   SPEECH_SERVERS_SETTING,
   speechServerKey,
   whyNotRead,
@@ -1274,14 +1275,15 @@ export function createDefaultOptInCatalog(deps: {
           outsideKey,
           deps.chatsOfCalls,
           {
-            kept: {
-              read: () => deps.readSetting?.(SPEECH_SERVERS_SETTING),
-              write: (servers) => deps.writeSetting?.(SPEECH_SERVERS_SETTING, servers),
-              hasKey: (id) => hasVaultKey(speechServerKey(id)),
-              key: (id) => vaultSecretResolverAsync(speechServerKey(id)),
-              setKey: async (id, key) => {
-                await resolvedSecretPort?.setAll({ [speechServerKey(id)]: key });
-              },
+            read: () => deps.readSetting?.(SPEECH_SERVERS_SETTING),
+            write: (servers) => deps.writeSetting?.(SPEECH_SERVERS_SETTING, servers),
+            hasKey: (id) => hasVaultKey(speechServerKey(id)),
+            key: (id) => vaultSecretResolverAsync(speechServerKey(id)),
+            setKey: async (id, key) => {
+              await resolvedSecretPort?.setAll({ [speechServerKey(id)]: key });
+            },
+            unchoose: (id) => {
+              for (const key of settingsOfService(id, (name) => deps.readSetting?.(name))) deps.writeSetting?.(key, '');
             },
           },
         );

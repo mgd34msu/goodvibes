@@ -7,8 +7,10 @@ import {
   type MessagingChannel,
 } from '@goodvibes/client-runtime';
 import { VOICE_CHOICE_WORDS } from '@goodvibes/client-runtime/speech-voices';
+import { programsOfChat } from '@goodvibes/client-runtime/voice-parts';
 import { firstChars, type AssistantAbout, type AssistantItem, type AssistantLook, type AssistantSettings, type AssistantState } from '@goodvibes/contracts';
 import { ASSISTANT_MANNERS, ASSISTANT_MODULE, ASSISTANT_NAME, BRIEFING_TIME, FIRST_LOOK, isOpenItem, MAX_ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
+import { openAnsweringScreen } from './answering-screen.ts';
 import { openAbout } from './assistant-about.ts';
 import type { ChosenAtFirst } from './assistant-here.ts';
 import { AssistantParts, briefingRows, channelView, lookText, rowText } from './assistant-parts.ts';
@@ -453,6 +455,13 @@ class AssistantScreen extends PagesScreen<Page> {
           id: 'instructions', label: ASSISTANT_WORDS.instructions, value: instructions, help: `${ASSISTANT_WORDS.aboutInstructions} ${ASSISTANT_WORDS.instructionsExample}`, whenEmpty: 'if you like', isLong: true,
         }, (text) => this.change({ instructions: text })),
         { id: 'voice', label: `${VOICE_CHOICE_WORDS.title}…`, detail: voice ? `One of ${speechServiceName(voice.service)}` : 'The voice of all other chats', run: () => this.openVoice(voice) },
+        {
+          id: 'answering',
+          label: `${ASSISTANT_WORDS.inCalls}…`,
+          detail: ASSISTANT_WORDS.aboutInCalls,
+          right: settings.answering ? undefined : ASSISTANT_WORDS.asInCalls,
+          run: () => this.openAnswering(state),
+        },
         ...headed('What it does by itself', [
           this.worksRow(settings),
           ...this.briefing(briefingTime, (time) => this.change({ briefingTime: time })),
@@ -476,6 +485,19 @@ class AssistantScreen extends PagesScreen<Page> {
     openVoiceScreen(this.tui, this.renderNow, {
       value,
       choose: (voice) => this.send(() => changeAssistant(this.call, { voice })),
+      goBack: () => this.show(),
+    });
+  }
+
+  /** For the program that answers in its chat, and those a model was chosen for. */
+  private openAnswering({ chat, settings }: AssistantState): void {
+    const answering = settings.answering ?? {};
+    const { sessions, drivers } = this.client.getState();
+    openAnsweringScreen(this.tui, this.renderNow, {
+      programs: programsOfChat(drivers, sessions.find(({ id }) => id === chat?.sessionId), answering),
+      value: answering,
+      unset: ASSISTANT_WORDS.asInCalls,
+      choose: (value) => this.send(() => changeAssistant(this.call, { answering: Object.keys(value).length > 0 ? value : null })),
       goBack: () => this.show(),
     });
   }

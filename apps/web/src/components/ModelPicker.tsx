@@ -87,13 +87,15 @@ export function ModelPicker(props: {
   readonly open: boolean;
   readonly onClose: () => void;
   readonly client: GoodVibesClient | null;
+  /** What uses the model, where that is no conversation. */
+  readonly what?: string | undefined;
   readonly currentModel: string;
   readonly reasoningEffort: ReasoningChoice;
   readonly onSelectModel: (model: string) => void;
   readonly onChangeReasoningEffort?: ((effort: ReasoningChoice) => void) | undefined;
   readonly onSignIn?: (() => void) | undefined;
 }) {
-  const { open, onClose, client, currentModel, reasoningEffort, onSelectModel, onChangeReasoningEffort, onSignIn } = props;
+  const { open, onClose, client, what = 'This conversation', currentModel, reasoningEffort, onSelectModel, onChangeReasoningEffort, onSignIn } = props;
   const [providers, setProviders] = useState<ProviderCatalogEntry[]>([]);
   const [search, setSearch] = useState('');
   const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null);
@@ -555,7 +557,7 @@ export function ModelPicker(props: {
             <div className="gv-model-list">
               {!q && isUnlisted && (
                 <div className="gv-banner-warn" role="status">
-                  This conversation uses <code>{currentModel}</code>, which is not among the models {resolveProviderDisplayName(activeProvider)} lists for your account.
+                  {what} uses <code>{currentModel}</code>, which is not among the models {resolveProviderDisplayName(activeProvider)} lists for your account.
                 </div>
               )}
               {missing.length > 0 && (

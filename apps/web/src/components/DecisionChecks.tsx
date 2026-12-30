@@ -17,7 +17,7 @@ import {
   type DecisionKind,
   type DecisionVolume,
 } from '@goodvibes/client-runtime/decision-checks';
-import { useSwitchings } from '../lib/client-store.ts';
+import { useSwitchings } from '../lib/changes.ts';
 import { useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';

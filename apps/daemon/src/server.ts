@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   acpSelection,
   firstChars,
+  isSpeechSetting,
   isSwitchOn,
   keyHoldReason,
   LOOK_FOR_UPDATES,
@@ -1292,7 +1293,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       }
       if (key === 'modules.enabled') bootRollback.noteRunningModules();
       if (isOfPinnedModels(key)) pinnedModelsNotice.changed();
-      const list = LISTS_OF_SETTINGS.get(key);
+      const list = isSpeechSetting(key) ? 'speech' : LISTS_OF_SETTINGS.get(key);
       if (list) registry.listChanged(list);
       const subs = settingSubscribers.get(key);
       if (!subs) return;
@@ -1773,7 +1774,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     const started = Promise.withResolvers<void>();
     const ownNodeId = (): string => live.clusterService?.group.nodeId ?? sink.serviceId ?? 'here';
-    const knownProjects = new KnownProjects({ sink, policy }, ownNodeId, computer);
+    const knownProjects = new KnownProjects({ sink, policy }, ownNodeId, computer, () => registry.listChanged('machines'));
     const projectStands = new ProjectStands({ sink, policy }, ownNodeId);
     const assistantMachines = new GroupAssistant({
       nodeId: ownNodeId,

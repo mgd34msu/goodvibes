@@ -4,14 +4,17 @@ import {
   askForBriefing, ASSISTANT_WORDS, assistantVoiceLine, MANNER_WORDS, readMachineGroup, setAssistantPicture, type MachineGroup,
 } from '@goodvibes/client-runtime';
 import { VOICE_CHOICE_WORDS } from '@goodvibes/client-runtime/speech-voices';
-import type { AssistantState } from '@goodvibes/contracts';
+import { programsOfChat } from '@goodvibes/client-runtime/voice-parts';
+import type { AnsweringModels as Answering, AssistantState } from '@goodvibes/contracts';
 import { ASSISTANT_MANNERS, MAX_ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
 import { callOf } from '../lib/asking-in-turn.ts';
 import { useAssistant, type AssistantHere } from '../lib/assistant-here.ts';
+import { useActiveState } from '../lib/changes.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { useReadingByItself, useReadings } from '../lib/readings.ts';
 import { squarePicture } from '../lib/square-picture.ts';
 import { useClientCalls } from '../lib/use-client-calls.ts';
+import { AnsweringModels } from './AnsweringModels.tsx';
 import { AssistantFace } from './AssistantFace.tsx';
 import { AssistantAway, Briefing, ChannelChoices, FigureChoices, LookButtons, LooksAt, NotSetUp, useChannels, type AssistantPart } from './AssistantParts.tsx';
 import { Field } from './FormField.tsx';
@@ -117,6 +120,28 @@ function Voice({ client, isConnected, onNotify, voice, onChoose }: Pick<Assistan
   );
 }
 
+/** For the program that answers in its chat, and those a model was chosen for. */
+function InCalls({ client, isConnected, chat, chosen, onChange }: Pick<AssistantPart, 'client' | 'isConnected'> & {
+  readonly chat: string | undefined;
+  readonly chosen: Answering;
+  readonly onChange: (chosen: Answering | null) => void;
+}) {
+  const session = useActiveState(({ sessions }) => sessions.find(({ id }) => id === chat));
+  const drivers = useActiveState((state) => state.drivers) ?? [];
+  return (
+    <Card title={ASSISTANT_WORDS.inCalls} about={ASSISTANT_WORDS.aboutInCalls}>
+      <AnsweringModels
+        client={client}
+        isOff={!isConnected}
+        programs={programsOfChat(drivers, session, chosen)}
+        value={chosen}
+        unset={ASSISTANT_WORDS.asInCalls}
+        onChange={(next) => onChange(Object.keys(next).length > 0 ? next : null)}
+      />
+    </Card>
+  );
+}
+
 /** Only with several machines there is something to choose. */
 function MainMachine({ client, isConnected, chosen, onChange }: Pick<AssistantPart, 'client' | 'isConnected'> & {
   readonly chosen: string | undefined;
@@ -217,6 +242,8 @@ function Customize({ here, state, onClose, ...page }: CustomizeProps & { readonl
       </Card>
 
       <Voice client={client} isConnected={isConnected} onNotify={onNotify} voice={settings.voice} onChoose={(voice) => change({ voice })} />
+
+      <InCalls client={client} isConnected={isConnected} chat={state.chat?.sessionId} chosen={settings.answering ?? {}} onChange={(answering) => change({ answering })} />
 
       <Card title="What it does by itself">
         <div className="gv-setting-row">

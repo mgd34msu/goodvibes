@@ -357,7 +357,7 @@ export class ChannelReplies {
   /** Where a reply is said: in these chats, and what the assistant answers to something that has happened also in the channels chosen for that. */
   private withChosen(sessionId: string, messageId: string, chats: readonly ChatOfTurn[]): ChatOfTurn[] {
     const happened = this.chosenFor(sessionId, true).length > 0 ? this.happenedBehind(sessionId, messageId) : undefined;
-    const chosen = happened ? this.chosenFor(sessionId, happened.needsUser === true) : [];
+    const chosen = happened && !happened.isToldBefore ? this.chosenFor(sessionId, happened.needsUser === true) : [];
     return [...chats, ...chosen.filter((channelId) => !chats.some((chat) => chat.channelId === channelId)).map(asChosen)];
   }
 

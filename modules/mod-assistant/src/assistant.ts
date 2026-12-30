@@ -24,6 +24,7 @@ import {
   type AssistantSettings,
   type AssistantState,
   type Happened,
+  type MessageRecord,
   type SaveItem,
   type StartAssistant,
 } from '@goodvibes/contracts';
@@ -34,7 +35,7 @@ import {
 } from './look-notes.ts';
 import { notAmong, OutsideNotes, type OutsideSource, type OutsideText } from './outside.ts';
 import type { AssistantStore, Kept } from './store.ts';
-import { briefingPrompt, chatInstructions, happenedText, lookInstructions, lookPrompt, shortened } from './texts.ts';
+import { briefingPrompt, chatInstructions, happenedText, lookInstructions, lookPrompt, shortened, toldAgainText } from './texts.ts';
 import { isLookedAt, outsideOf, sortThing, type NewThing, type Thing } from './things.ts';
 
 const MINUTE_MS = 60_000;
@@ -622,6 +623,13 @@ export class Assistant {
     this.goOn();
   }
 
+  /** The user has asked for a reply again with the message `askedWith`. What had come into the first one is told once more, as nothing of that stands before the new one. */
+  tellAgain(askedWith: string, messages: readonly Pick<MessageRecord, 'id' | 'content' | 'happened'>[]): void {
+    for (const { id, content, happened } of messages) {
+      if (happened) this.happened(`again:${askedWith}:${id}`, toldAgainText(content), { ...happened, isToldBefore: true });
+    }
+  }
+
   /** Whether the assistant was told of this, or will be. */
   knowsOf(id: string): boolean {
     return this.store.knows(TELL, id);
@@ -824,6 +832,7 @@ export class Assistant {
         source: happened.every(({ source }) => source === happened[0]?.source) ? first.value.happened.source : 'agent',
         text: happened.map(({ text }) => text).join(' · '),
         ...(happened.some(({ needsUser }) => needsUser) ? { needsUser: true } : {}),
+        ...(happened.every(({ isToldBefore }) => isToldBefore) ? { isToldBefore: true } : {}),
       },
     });
     if (isTold && !this.stop.signal.aborted) settle(told);

@@ -163,8 +163,18 @@ export function briefingPrompt(look: LookAt, day: string): string {
   ].join('\n\n');
 }
 
+const NOT_BY_USER = '[GoodVibes tells you this. The user didn\'t write it.]\n';
+
 /** What the model reads of something that has happened. The user reads only the text of `Happened`. */
-export const happenedText = (what: string): string => `[GoodVibes tells you this. The user didn't write it.]\n${what}`;
+export const happenedText = (what: string): string => `${NOT_BY_USER}${what}`;
+
+const TOLD_BEFORE = 'You were told this before, while you wrote the reply that the user has asked for again. What waited for the user then can be settled by now.\n';
+
+/** The same once more, from what `happenedText` made of it, for the reply that is written instead of the one it stood in. */
+export function toldAgainText(text: string): string {
+  const what = text.startsWith(NOT_BY_USER) ? text.slice(NOT_BY_USER.length) : text;
+  return what.startsWith(TOLD_BEFORE) ? what : `${TOLD_BEFORE}${what}`;
+}
 
 const lookText = (look: AssistantLook): string => (look.kind === 'picture'
   ? 'a picture of the user\'s'

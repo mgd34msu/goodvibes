@@ -6,16 +6,19 @@ import {
   firstChars,
   shortTitle,
   type AssistantPicture,
-  type SessionEvent,
 } from '@goodvibes/contracts';
 import { isLost } from '@goodvibes/documents/pages';
 import { picturesWithin } from '@goodvibes/documents/pictures';
-import type { Assistant, AssistantChat, AssistantModuleHost, AssistantModuleOptions, LookState } from '@goodvibes/mod-assistant';
+import type { AssistantModuleHost, AssistantModuleOptions, LookState } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
+import { AssistantPlace } from './assistant-place.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 
+/** The same on all of the user's machines, so that the chats of two that didn't know of each other become one. */
+const CHAT_ID = 'assistant';
+const PROJECT_ID = 'assistant';
 /** How much of a message stands below the name of the assistant. */
 const LAST_CHARS = 300;
 /** What the largest place it is shown at needs, also on a sharp screen. */
@@ -29,7 +32,7 @@ const SAID = "content <> '' AND delivery_state <> 'streaming' AND own_turn_json 
 export interface AssistantParts {
   readonly daemon: Pick<
     DaemonContext,
-    'sink' | 'engine' | 'policy' | 'exposure' | 'live' | 'dataDir' | 'assistantMachines' | 'nativeDriver' | 'idleDriverSessions' | 'execution' | 'whenToolsReady' | 'onAssistantCopy'
+    'sink' | 'engine' | 'policy' | 'exposure' | 'live' | 'dataDir' | 'assistantMachines' | 'nativeDriver' | 'idleDriverSessions' | 'execution' | 'whenToolsReady' | 'onAssistantPart'
   >;
   readonly begin: DaemonTurnPipeline['spawnDelegatedSession'];
   readonly tellDevices: DaemonChannelBridge['dispatchScopedPush'];
@@ -68,16 +71,17 @@ function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () 
     smallPicture,
     channels: () => live.channelManager?.listProfiles().map(({ id, label }) => ({ id, name: label || id })) ?? [],
 
-    openChat: (sessionId, name) => {
+    openChat: (name) => {
       mkdirSync(folder, { recursive: true, mode: 0o700 });
-      const project = engine.upsertProject({ assistant: true, name, path: folder });
+      const project = engine.upsertProject({ id: PROJECT_ID, assistant: true, name, path: folder });
       sink.setWorkspaceTrust(folder, true);
-      const there = sessionId === undefined ? undefined : sink.getSession(sessionId);
+      const there = sink.getSession(CHAT_ID);
       if (there?.status === 'closed') {
-        sink.commit([{ sessionId: there.id, event: { type: 'session.updated', session: { ...there, status: 'idle', updatedAt: Date.now() } } }]);
+        sink.commit([{ sessionId: CHAT_ID, event: { type: 'session.updated', session: { ...there, status: 'idle', updatedAt: Date.now() } } }]);
+      } else if (!there) {
+        engine.createSession({ id: CHAT_ID, projectId: project.id, title: name, assistant: true });
       }
-      const { id, projectId } = there ?? engine.createSession({ projectId: project.id, title: name, assistant: true });
-      return Promise.resolve({ sessionId: id, projectId });
+      return { sessionId: CHAT_ID, projectId: project.id };
     },
     rename: ({ sessionId, projectId }, name) => {
       engine.updateSession(sessionId, { title: name });
@@ -178,30 +182,10 @@ function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () 
   };
 }
 
-/** What can change what the assistant does right now, or lets it go on. */
-const MOVES_IT: ReadonlySet<SessionEvent['type']> = new Set<SessionEvent['type']>([
-  'turn.started', 'turn.completed', 'turn.failed', 'turn.cancelled', 'turn.suspended', 'approval.requested', 'approval.resolved', 'session.created', 'session.deleted',
-]);
-
-/** Follows the chats of the assistant and its agents. Gives the way to stop. */
-function follow(daemon: AssistantParts['daemon'], assistant: Assistant, changed: () => void): () => void {
-  const { sink, engine } = daemon;
-  const isOfIt = (event: SessionEvent, sessionId: string, chat: AssistantChat): boolean =>
-    event.type === 'session.deleted' || engine.userSessionOf(sessionId) === chat.sessionId;
-  return sink.subscribe(({ event, sessionId }) => {
-    if (sessionId === undefined || !MOVES_IT.has(event.type)) return;
-    const { chat } = assistant;
-    if (!chat || !isOfIt(event, sessionId, chat)) return;
-    changed();
-    // What it writes comes after everything that hears of this event.
-    queueMicrotask(() => assistant.goOn());
-  });
-}
-
 export function assistantOptions(parts: AssistantParts): AssistantModuleOptions {
   const { daemon } = parts;
   let tellApps = (): void => {};
-  let unfollow: (() => void) | undefined;
+  let place: AssistantPlace | undefined;
   return {
     origin: daemon.sink.serviceId ?? 'here',
     host: (changed) => {
@@ -209,11 +193,11 @@ export function assistantOptions(parts: AssistantParts): AssistantModuleOptions 
       return createHost(parts, changed);
     },
     onReady: (assistant) => {
-      unfollow?.();
-      unfollow = assistant ? follow(daemon, assistant, tellApps) : undefined;
+      place?.dispose();
+      place = assistant ? new AssistantPlace(daemon, assistant, tellApps) : undefined;
       daemon.live.assistant = assistant;
+      daemon.onAssistantPart(place);
     },
-    onCopy: (copy) => daemon.onAssistantCopy?.(copy),
     whenStarted: () => daemon.whenToolsReady([]),
   };
 }

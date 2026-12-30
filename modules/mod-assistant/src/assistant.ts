@@ -64,8 +64,8 @@ export interface AssistantHost {
   readonly folder: string;
   readonly timeZone: () => string;
   readonly judgmentPort: () => JudgmentPort | undefined;
-  /** Makes the chat, or gives the one with this id, with its project. */
-  openChat(sessionId: string | undefined, name: string): Promise<AssistantChat>;
+  /** Makes the chat with its project, or gives the one that is there. */
+  openChat(name: string): AssistantChat;
   rename(chat: AssistantChat, name: string): void;
   isThere(sessionId: string): boolean;
   hasMessage(messageId: string): boolean;
@@ -257,10 +257,10 @@ export class Assistant {
   }
 
   /** Makes the chat, or takes it up again, with these settings. */
-  async start(wanted: StartAssistant): Promise<AssistantState> {
+  start(wanted: StartAssistant): AssistantState {
     const wasThere = this.chat !== undefined;
     const settings = this.changed(wanted);
-    const chat = await this.host.openChat(this.store.get<AssistantChat>(CHAT, ONE)?.sessionId, settings.name);
+    const chat = this.host.openChat(settings.name);
     this.store.together(() => {
       this.store.put(CHAT, ONE, chat);
       // The first briefing comes at its next time, not at once because that of today has passed.
@@ -446,6 +446,11 @@ export class Assistant {
   /** Whether this is the chat of a look. */
   isLook(sessionId: string): boolean {
     return this.store.get<Look>(LOOK, sessionId) !== undefined;
+  }
+
+  /** Whether it looks at something right now. One that waits for an answer doesn't count. */
+  isLooking(): boolean {
+    return this.looks().some(({ id, value }) => value.endedAt === undefined && value.on === this.store.origin && this.host.stateOf(id) === 'works');
   }
 
   isChat(sessionId: string): boolean {

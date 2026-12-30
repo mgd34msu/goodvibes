@@ -14,7 +14,6 @@ import {
   MAX_ASSISTANT_NAME,
   SaveItemSchema,
   StartAssistantSchema,
-  type AssistantCopy,
   type AssistantPicture,
   type AssistantSettings,
   type AssistantState,
@@ -48,7 +47,6 @@ export interface AssistantModuleOptions {
   readonly host: (changed: () => void) => AssistantModuleHost;
   /** The assistant when the module comes on, and null when it goes off. */
   readonly onReady: (assistant: Assistant | null) => void;
-  readonly onCopy: (copy: AssistantCopy | undefined) => void;
   /** Resolves when the start of the service is over. */
   readonly whenStarted: () => Promise<void>;
 }
@@ -316,7 +314,7 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
       name: 'Assistant',
       version: '4.5.0',
       kind: 'tool-pack',
-      description: 'One lasting chat with an agent that also works between your messages: it looks through new mail, the calendar, dates, checks and schedules, keeps a list, writes a daily briefing and hands work to other agents',
+      description: 'One lasting chat with an agent that also works between your messages: it looks at new mail, your calendar, dates, checks and schedules, keeps a list, writes a daily briefing and hands work to other agents',
       capabilities: Object.values(ASSISTANT_CALLS),
     },
     setup(ctx) {
@@ -330,7 +328,6 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
       const mine = new Assistant(store, around);
       assistant = mine;
       options.onReady(mine);
-      options.onCopy(store);
       void options.whenStarted().then(() => mine.begin(), () => {});
     },
     dispose() {
@@ -338,7 +335,6 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
       assistant.dispose();
       assistant = null;
       around = undefined;
-      options?.onCopy(undefined);
       options?.onReady(null);
     },
   });

@@ -72,6 +72,8 @@ export class KnownProjects {
     private readonly nodeId: () => string,
     /** What this machine is called while it is in no group. */
     private readonly computer: string,
+    /** The projects of any machine of the group have changed. */
+    private readonly onChanged: () => void,
   ) {}
 
   connect(svc: ClusterService | null): void {
@@ -177,5 +179,6 @@ export class KnownProjects {
       const group = groups.find(({ projects }) => projects.some(({ nodeId, id }) => nodeId === here && id === project.id));
       return { ...project, keys: group ? [...new Set([...group.projects.flatMap(({ keys }) => keys), ...project.keys])].sort() : project.keys };
     }));
+    this.onChanged();
   }
 }

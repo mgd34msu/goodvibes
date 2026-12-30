@@ -1768,7 +1768,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     const started = Promise.withResolvers<void>();
     const ownNodeId = (): string => live.clusterService?.group.nodeId ?? sink.serviceId ?? 'here';
-    const knownProjects = new KnownProjects({ sink, policy }, ownNodeId, computer);
+    const knownProjects = new KnownProjects({ sink, policy }, ownNodeId, computer, () => registry.listChanged('machines'));
     const projectStands = new ProjectStands({ sink, policy }, ownNodeId);
     const assistantMachines = new GroupAssistant({
       nodeId: ownNodeId,

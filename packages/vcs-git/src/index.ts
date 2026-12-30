@@ -64,6 +64,7 @@ export * from './handoff-bundle.ts';
 export * from './multi-repo-checkpoints.ts';
 export * from './checkpoint-folders.ts';
 export { findCommits } from './commits-here.ts';
+export { workOnlyHere, type WorkOnlyHere } from './work-only-here.ts';
 export { mergeWorktreeBranch } from './merging.ts';
 export { listFilesWithGit } from './project-files.ts';
 export { restoreHiddenCheckpoint } from './restore.ts';

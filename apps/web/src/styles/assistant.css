@@ -111,6 +111,7 @@
   color: var(--text-3);
 }
 .gv-about-line > span { min-width: 0; }
+.gv-own-turn.gv-happened { font-size: var(--text-xs); color: var(--text-3); }
 .gv-about-open {
   flex: none;
   padding: 0;

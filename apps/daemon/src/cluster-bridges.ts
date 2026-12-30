@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { StoppedWaitingError } from '@goodvibes/client-runtime/other-service';
 import {
   DriverIdSchema,
-  isSameName,
   permissionModeToAutonomyLevel,
   RefusedError,
   type DriverId,
@@ -57,14 +56,11 @@ import { JobsHere } from './cluster-jobs-here.ts';
 import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
 import { startedFrom, stepReadTexts, stepStartedFrom, type StartedFrom } from './cluster-started-from.ts';
 import { callNameOf, isThere, postToWorker, stopThere } from './cluster-worker-http.ts';
-import { machineName } from './mesh-asker.ts';
+import { machineIdOf, machineName } from './mesh-asker.ts';
 import type { CutOffWork, JobSessions } from './cut-off-work.ts';
-import type {
-  DaemonContext,
-  SpawnDelegatedSessionRequest,
-  SpawnDelegatedSessionResult,
-} from './daemon-context.ts';
+import type { DaemonContext, SpawnDelegatedSessionResult } from './daemon-context.ts';
 import type { ClusterRuntimePort } from './opt-in-ports.ts';
+import type { DelegateRequest } from './turn-pipeline.ts';
 import { readableOutputs } from './workflow-sources.ts';
 
 export interface RunOnLeader {
@@ -104,9 +100,7 @@ export interface DaemonClusterBridges {
   /** Goes on with the jobs of other machines that a restart cut off. */
   readonly goOnWithJobs: () => void;
   /** Null when the agent was not meant for another machine; `whyHere` says why one that was is to run here. */
-  readonly trySpawnRemoteDelegatedSession: (
-    req: SpawnDelegatedSessionRequest & { readonly onSessionCreated?: ((sessionId: string) => void) | undefined },
-  ) => Promise<SpawnDelegatedSessionResult | { readonly whyHere: string } | null>;
+  readonly trySpawnRemoteDelegatedSession: (req: DelegateRequest) => Promise<SpawnDelegatedSessionResult | { readonly whyHere: string } | null>;
   /**
    * Hands a run of a schedule or the repair of a CI failure to the machine that leads the group. Null when that one
    * can't be reached or does not have the project: nothing has begun there then, so the run belongs here. Rejects when
@@ -207,7 +201,7 @@ export type ClusterBridgeDaemonPort = Pick<
   | 'sessionWaits'
 > & {
   readonly tools: Pick<DaemonContext['tools'], 'answerForModel'>;
-  readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'> & Partial<Pick<DaemonContext['live'], 'assistant'>>;
+  readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'> & Partial<Pick<DaemonContext['live'], 'assistant' | 'assistantHandoff'>>;
   readonly programActivities: Pick<DaemonContext['programActivities'], 'showElsewhere'>;
   readonly pausedFleetSessions: ReadonlySet<string>;
   readonly cutOffWork: Pick<CutOffWork, 'hasStarted' | 'goOnWithJob' | 'settle'>;
@@ -226,7 +220,8 @@ function toClusterManagedPolicy(daemon: Pick<DaemonContext, 'managedPolicy'>): C
   };
 }
 
-function isClusterNodeAwake(node: ClusterNodeRecord): boolean {
+/** Whether it is on and takes new work. */
+export function isClusterNodeAwake(node: ClusterNodeRecord): boolean {
   return node.online && !node.draining && node.powerState === 'awake';
 }
 
@@ -579,17 +574,6 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     return isClusterNodeAwake(node) ? undefined : `${node.label} takes no new work`;
   };
 
-  /** The id of a machine that was named by it, by its name, or by what its computer is called if only one is called that. */
-  const machineIdOf = (svc: ClusterService, named: string | undefined): string | undefined => {
-    if (!named) return undefined;
-    const nodes = svc.coordinator.listNodes();
-    if (nodes.some(({ id }) => id === named)) return named;
-    const called = nodes.find(({ label }) => isSameName(label, named));
-    if (called) return called.id;
-    const [hosted, ...others] = svc.group.listMembers().filter(({ hostName, revoked }) => !revoked && isSameName(hostName, named));
-    return hosted && others.length === 0 ? hosted.nodeId : named;
-  };
-
   /** Waits for a machine whose link was just lost, as long as it may be back. */
   const untilLinked = async (svc: ClusterService, nodeId: string, canReach: (nodeId: string) => boolean, signal?: AbortSignal): Promise<void> => {
     if (!canReach(nodeId) && svc.group.listMembers().some((m) => m.nodeId === nodeId && !m.revoked)) await orAborted(svc.lookForPeer(nodeId), signal);
@@ -731,7 +715,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
 
     const parent = req.parentSessionId ? daemon.sink.getSession(req.parentSessionId) : undefined;
     const project = daemon.resolveTargetProject(req.projectId ?? parent?.projectId, 'spawn remote delegated subagent');
-    const at = await nodeWithProject({ project, nodeIds, isNamed: Boolean(namedId), mayRunHere, canReach, signal: req.signal });
+    const { projectIdThere } = req;
+    const at = namedId && projectIdThere !== undefined ? { nodeId: namedId, projectId: projectIdThere }
+      : await nodeWithProject({ project, nodeIds, isNamed: Boolean(namedId), mayRunHere, canReach, signal: req.signal });
     return 'whyNone' in at ? runHere(at.whyNone) : await placeAgent(at.nodeId, project, req, at.projectId) ?? runHere(LINK_IS_OFF);
   };
 
@@ -795,6 +781,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       title: req.title,
       driverId: effectiveDriver,
       ...(req.model ? { model: req.model } : {}),
+      ...req.session,
     });
     req.onSessionCreated?.(child.id);
     const now = daemon.clockNow();
@@ -877,6 +864,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         // What GoodVibes starts by itself uses the program and model of that machine.
         ...(run ? { origin: 'schedule' } : { driverId: effectiveDriver, depth }),
         ...(run?.ci ? { ci: run.ci } : {}),
+        ...(req.parentSessionId && daemon.live.assistantHandoff?.whoAsks(req.parentSessionId) ? { isForAssistant: true } : {}),
         title: req.title,
         prompt: req.prompt,
         ...(req.model ? { model: req.model } : {}),

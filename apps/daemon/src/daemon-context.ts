@@ -77,6 +77,7 @@ import type {
   McpToolPinStore,
   ToolRegistry,
 } from '@goodvibes/tools-core';
+import type { AssistantHandoff } from './assistant-handoff.ts';
 import type { AssistantWork } from './assistant-work.ts';
 import type { DaemonAuthManager, WorkspaceContainmentTools } from './auth-principals.ts';
 import type { DaemonAutoUpdater, DaemonAutoUpdaterOptions } from './auto-updater.ts';
@@ -118,6 +119,7 @@ import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewPipes } from './preview-pipes.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import type { ProjectPlaces } from './project-places.ts';
+import type { ProjectStands } from './project-stands.ts';
 import type { RunningHooks } from './running-hooks.ts';
 import type { ServiceStart } from './service-start.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
@@ -473,6 +475,8 @@ export interface DaemonLiveServices {
   assistant: Assistant | null;
   /** Follows for it what works without the user. */
   assistantWork: AssistantWork | null;
+  /** Hands work off for it, into any project on any machine. */
+  assistantHandoff: AssistantHandoff | null;
   /** On registered SSH hosts. */
   areSshCommandsRunning: boolean;
   readonly optInRuntimes: DaemonOptInRuntimes;
@@ -796,6 +800,8 @@ export interface DaemonContext {
   shareList: ShareList;
   /** The project here that is the same as one of another machine. */
   projectHere: (projectId: string) => string | undefined;
+  /** Which work on a project only one of the machines has. */
+  projectStands: Pick<ProjectStands, 'standOf' | 'missingOn'>;
   shareAndRooms?: DaemonShareAndRoomsService | undefined;
   oidcAuth?: DaemonOidcAuthService | undefined;
   // Execution runtime, MCP gateway, and external protocol services

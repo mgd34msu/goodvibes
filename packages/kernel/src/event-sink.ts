@@ -2852,6 +2852,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       });
   }
 
+  /** The secrets agents wait for right now. */
+  listSecretPrompts(): OneUseSecretPromptRecord[] {
+    return [...this.openSecretPrompts.values()];
+  }
+
   listApprovals(pendingOnly = true): ApprovalRecord[] {
     const sql = pendingOnly
       ? 'SELECT * FROM approvals WHERE status = \'pending\' ORDER BY created_at, rowid'

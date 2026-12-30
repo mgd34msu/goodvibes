@@ -267,6 +267,8 @@ export interface DelegateRequest extends SpawnDelegatedSessionRequest {
   readonly onSessionCreated?: ((sessionId: string) => void) | undefined;
   /** Texts the prompt only names. */
   readonly longTexts?: readonly LongText[] | undefined;
+  /** The id the project has on the machine with `targetNodeId`, when that is known already. */
+  readonly projectIdThere?: string | undefined;
   /** Its id, where it has to be found again, and what it is set to where that isn't as for a new chat. */
   readonly session?: {
     readonly id: string;
@@ -1064,7 +1066,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       toolsOf: (sessionId) => tools.list(sessionId),
       readAttachment: (sessionId, idAndName, signal) => readAttachment(sink, dataDir, sessionId, idAndName, signal),
       titleOfAgent: (sessionId) => (sink.isAgentSession(sessionId) ? sink.getSession(sessionId)?.title : undefined),
-      onDelegate: async (req) => spawnDelegatedSession(req),
+      handsOffAs: (sessionId) => live.assistantHandoff?.whoAsks(sessionId),
+      onDelegate: async (req) => (live.assistantHandoff?.whoAsks(req.parentSessionId) ? live.assistantHandoff.handOff(req) : spawnDelegatedSession(req)),
       onDelegateWait: async (req) => {
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
           return { sessionId: req.childSessionId, status: 'cancelled', content: '' };
@@ -1258,7 +1261,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         invokeTool: async (toolName, args, ctx, call) => {
           const tool = tools.get(toolName, ctx.sessionId);
           if (!tool) throw new Error(`Unknown tool "${toolName}"`);
-          const repaired = await tools.prepareArguments(toolName, args, { judgmentPort: ctx.judgmentPort, signal: ctx.signal });
+          const repaired = await tools.prepareArguments(toolName, args, { judgmentPort: ctx.judgmentPort, signal: ctx.signal, sessionId: ctx.sessionId });
           const parsed = readToolInput(tool.inputSchema, repaired.args);
           const { additionalWorkspaceRoots } = ctx;
           const desc = await call.begin(tool, () =>

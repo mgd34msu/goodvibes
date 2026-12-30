@@ -204,6 +204,7 @@ import { ProgramActivities } from './program-activity.ts';
 import { ProgramAccounts } from './program-accounts.ts';
 import { ProgramAdditions } from './program-additions.ts';
 import { ProgramConversations } from './program-conversations.ts';
+import { ProjectStands } from './project-stands.ts';
 import { ProgramServers } from './program-servers.ts';
 import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
@@ -391,6 +392,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     dateReminders: null,
     assistant: null,
     assistantWork: null,
+    assistantHandoff: null,
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
@@ -1752,6 +1754,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const started = Promise.withResolvers<void>();
     const ownNodeId = (): string => live.clusterService?.group.nodeId ?? sink.serviceId ?? 'here';
     const knownProjects = new KnownProjects({ sink, policy }, ownNodeId, computer);
+    const projectStands = new ProjectStands({ sink, policy }, ownNodeId);
     const assistantMachines = new GroupAssistant({
       nodeId: ownNodeId,
       invoke: (method, params) => registry.invoke(method, params),
@@ -1822,6 +1825,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       connectMachines: (svc) => {
         assistantMachines.connect(svc);
         knownProjects.connect(svc);
+        projectStands.connect(svc);
         sharedLists.connect(svc);
         waysToMachines.connect(svc);
       },
@@ -1829,6 +1833,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       sharedLists,
       shareList,
       projectHere: (projectId) => knownProjects.idHere(projectId),
+      projectStands,
       get programConversations() {
         return (programConversations ??= new ProgramConversations(daemonCtx));
       },

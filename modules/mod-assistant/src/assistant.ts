@@ -9,6 +9,7 @@ import {
   AssistantSettingsSchema,
   BRIEFING_TIME,
   calendarDayIn,
+  clockText,
   FIRST_LOOK,
   isOpenItem,
   LOOKS_AT_EVERYTHING,
@@ -28,7 +29,7 @@ import {
 } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { AssistantStore, Kept } from './store.ts';
-import { briefingPrompt, chatInstructions, clockText, happenedText, lookInstructions, lookPrompt, shortened } from './texts.ts';
+import { briefingPrompt, chatInstructions, happenedText, lookInstructions, lookPrompt, shortened } from './texts.ts';
 import { isLookedAt, sortThing, type NewThing, type Thing } from './things.ts';
 
 const MINUTE_MS = 60_000;
@@ -79,6 +80,8 @@ export interface AssistantHost {
   tell(chat: AssistantChat, message: { readonly id: string; readonly content: string; readonly happened: Happened }): void;
   /** Tells the user outside the apps of a message that stands in the chat now. */
   sayOutside(chat: AssistantChat, message: UnaskedMessage, settings: AssistantSettings): void;
+  /** Begins the work that waited for a machine which is on now. */
+  beginWaiting(): void;
   /** Begins a look in a chat of its own, with this id. */
   look(chat: AssistantChat, look: { readonly id: string; readonly title: string; readonly prompt: string; readonly things: readonly Thing[] }): Promise<void>;
   stateOf(lookId: string): LookState;
@@ -93,8 +96,8 @@ export interface AssistantHost {
   timeOf(messageId: string): number | undefined;
   unreadSince(chat: AssistantChat, at: number): number;
   atWork(chat: AssistantChat): AssistantState['doing'];
-  /** What the calendar, the dates, the agents and the schedules have for a briefing. */
-  day(chat: AssistantChat, since: number): Promise<string>;
+  /** What the calendar, the dates, the agents, failures and open questions have for a briefing. `since` is when the last one was written. */
+  day(chat: AssistantChat, since: number, signal: AbortSignal): Promise<string>;
   /** Tells the open screens that something in `assistant.state` or in the list is different now. */
   changed(): void;
 }
@@ -383,7 +386,7 @@ export class Assistant {
       throw new Error(Number.isNaN(at) ? `"${lookAt}" is no time. Write it like \`2027-01-01 09:00\`.` : `${lookAt} has passed. It is ${clockText(this.now(), zone)}. Give a \`lookAt\` that is still to come.`);
     }
     const thing = look && about !== undefined ? this.aboutOf(look, about) : undefined;
-    const { note: oldNote, due: oldDue, lookAt: oldLookAt, project: oldProject, ...rest } = before ?? this.newItem();
+    const { note: oldNote, due: oldDue, lookAt: oldLookAt, project: oldProject, machine, ...rest } = before ?? this.newItem();
     const newNote = note === undefined ? oldNote : note;
     const newDue = due === undefined ? oldDue : due === null ? null : dueOf(due, zone);
     const newLookAt = lookAt === undefined ? oldLookAt : at;
@@ -392,6 +395,8 @@ export class Assistant {
       ...rest,
       ...(title !== undefined ? { title } : {}),
       ...(state !== undefined ? { state } : {}),
+      // It waits for that machine until it has another state.
+      ...(machine && (state ?? rest.state) === 'waiting' ? { machine } : {}),
       ...(thing ? { about: thing } : before || look ? {} : { about: { source: 'chat' as const } }),
       ...(newNote ? { note: newNote } : {}),
       ...(newDue ? { due: newDue } : {}),
@@ -416,9 +421,13 @@ export class Assistant {
     return { id: randomUUID(), title: '', state: 'open', createdAt: now, updatedAt: now };
   }
 
-  keep(item: AssistantItem): AssistantItem {
+  /** `also` is stored with it, or nothing is. */
+  keep(item: AssistantItem, also?: () => void): AssistantItem {
     const kept = AssistantItemSchema.parse({ ...item, updatedAt: this.now() });
-    this.store.put(ITEM, kept.id, kept);
+    this.store.together(() => {
+      this.store.put(ITEM, kept.id, kept);
+      also?.();
+    });
     this.host.changed();
     this.goOn();
     return kept;
@@ -587,6 +596,7 @@ export class Assistant {
     if (!chat || !this.host.machines.isHere()) return;
     this.sayAll(chat);
     this.tellAll(chat);
+    this.host.beginWaiting();
     const isLooking = this.settleLooks(chat);
     this.forgetLooks();
     const { isPaused } = this.settings;
@@ -743,7 +753,7 @@ export class Assistant {
 
   private async brief(chat: AssistantChat, day: string | undefined): Promise<void> {
     const now = this.now();
-    const text = await this.host.day(chat, this.lastAt(LAST, 'briefed') || now - DAY_MS);
+    const text = await this.host.day(chat, this.lastAt(LAST, 'briefed') || now - DAY_MS, this.stop.signal);
     await this.look(chat, {
       things: this.things().filter(({ value }) => value.state !== 'inLook'), due: this.dueItems(now), briefing: { day, text },
     });
@@ -754,13 +764,16 @@ export class Assistant {
     readonly due: readonly AssistantItem[];
     readonly briefing?: { readonly day: string | undefined; readonly text: string } | undefined;
   }): Promise<void> {
+    const projects = await this.host.machines.projects();
     if (this.stop.signal.aborted) return;
-    const most = this.store.get<Room>(LAST, 'room')?.count ?? THINGS_AT_ONCE;
+    const most =this.store.get<Room>(LAST, 'room')?.count ?? THINGS_AT_ONCE;
     const things = all.slice(0, most);
     const later = all.slice(most);
     const id = randomUUID();
     const now = this.now();
-    const about = { now, zone: this.host.timeZone(), things, due, open: this.openItems(), lastWritten: this.host.lastWritten(chat, LAST_WRITTEN) };
+    const about = {
+      now, zone: this.host.timeZone(), projects, things, due, open: this.openItems(), lastWritten: this.host.lastWritten(chat, LAST_WRITTEN),
+    };
     const prompt = briefing ? briefingPrompt(about, briefing.text) : lookPrompt(about);
     const look: Look = {
       on: this.store.origin,

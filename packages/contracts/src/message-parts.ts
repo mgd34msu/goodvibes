@@ -136,6 +136,27 @@ export function settleParts(parts: Parts, streamed: string, final: string | unde
   return ended.map((p) => (p.kind === 'text' ? { ...p, text: texts.get(p) ?? '' } : p));
 }
 
+/**
+ * A reply up to a message of the user's that it has taken in: it goes on in a message of its own below that one. Its calls
+ * that still run stay above and go on with it.
+ */
+export function upToMessage(reply: MessageRecord, now: number): MessageRecord {
+  const { content, tools, parts } = reply;
+  return {
+    ...reply,
+    deliveryState: 'sent',
+    ...(tools ? { tools: tools.map((call) => (call.status === 'running' ? { ...call, goesOn: true } : call)) } : {}),
+    ...(parts ? { parts: [...settleParts(parts, content, content, now)] } : {}),
+    updatedAt: now,
+  };
+}
+
+/** The calls of such a message when the whole reply is over: what still runs then never gets a result. The same come back when there are none. */
+export function withoutOpenCalls(tools: MessageRecord['tools'], now: number): MessageRecord['tools'] {
+  if (!tools?.some(({ status, goesOn }) => goesOn && status === 'running')) return tools;
+  return tools.map((call) => (call.goesOn && call.status === 'running' ? { ...withProgress(call), status: 'cancelled', finishedAt: now } : call));
+}
+
 function endRuns(parts: Parts, now: number): MessagePart[] {
   return parts.map((p) => {
     if (p.kind !== 'workflow' || (p.run.status !== 'running' && p.run.status !== 'waiting_approval')) return p;
@@ -191,7 +212,7 @@ const NOT_DONE_YET = 'The agent still works.';
 
 /** A call as it stands in its message now: one still running in a reply that has ended never gets a result. */
 export function callIn({ deliveryState }: Pick<MessageRecord, 'deliveryState'>, call: ToolActivitySummary): ToolActivitySummary {
-  if (call.status === 'running' && deliveryState !== 'streaming') return { ...call, status: 'cancelled' };
+  if (call.status === 'running' && deliveryState !== 'streaming' && !call.goesOn) return { ...call, status: 'cancelled' };
   if (call.status !== 'error' || call.error !== NOT_DONE_YET) return call;
   const { error: _notDone, ...rest } = call;
   return { ...rest, status: 'done' };

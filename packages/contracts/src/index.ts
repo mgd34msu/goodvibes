@@ -229,6 +229,14 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     activeLeafId: z.string().optional(),
   }),
   z.object({ type: z.literal('message.upserted'), message: MessageRecordSchema }),
+  /** A reply that has said nothing yet goes below what was written since it began: `parentId` is the last of that. */
+  z.object({
+    type: z.literal('message.moved'),
+    sessionId: z.string(),
+    messageId: z.string(),
+    parentId: z.string(),
+    at: z.number().int(),
+  }),
   z.object({ type: z.literal('session.noted'), note: SessionNoteSchema }),
   z.object({ type: z.literal('session.suggested'), sessionId: z.string(), suggestion: NextMessageSuggestionSchema }),
   z.object({ type: z.literal('session.activity'), sessionId: z.string(), activity: ProgramActivitySchema }),
@@ -570,6 +578,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'session.suggested':
     case 'session.activity':
     case 'message.upserted':
+    case 'message.moved':
       return 'session';
     case 'queue.enqueued':
     case 'queue.edited':

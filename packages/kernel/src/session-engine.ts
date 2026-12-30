@@ -381,6 +381,8 @@ export class SessionEngine {
     }
   >();
   private readonly turnsWithExecutedTools = new Set<string>();
+  /** For the turns whose reply has taken in a message of the user's: the message it goes on in now. */
+  private readonly repliesBelow = new Map<string, string>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private turnExecutor?: TurnExecutor | undefined;
   private lifecycleHooks?: SessionLifecycleHooks | undefined;
@@ -570,7 +572,7 @@ export class SessionEngine {
 
   private endPlaceWait(sessionId: string, turnId: string, assistantMessageId: string, status: 'done' | 'cancelled'): void {
     const callId = waitRowId(turnId, PLACE_WAIT);
-    const row = this.sink.getMessage(assistantMessageId)?.tools?.find((tool) => tool.callId === callId);
+    const row = this.sink.getMessage(this.replyNow(sessionId, turnId, assistantMessageId))?.tools?.find((tool) => tool.callId === callId);
     if (row?.status === 'running') this.emitToolCall(sessionId, turnId, { ...row, status, finishedAt: Date.now() });
   }
 
@@ -1451,13 +1453,31 @@ export class SessionEngine {
     this.sink.commit([{ event: { type: 'message.upserted', message: { ...message, deliveryState: 'sent', updatedAt: Date.now() } }, sessionId }]);
   }
 
-  emitDelta(sessionId: string, turnId: string, assistantMessageId: string, delta: string): void {
+  /**
+   * The running reply has taken in what was sent since it began, and goes on below that. Gives the message it goes on in, and
+   * nothing when it stands at the end already.
+   */
+  goOnBelow(sessionId: string, turnId: string): MessageRecord | undefined {
+    if (this.disposed || this.sink.isClosed() || this.isSupersededTurn(sessionId, turnId)) return undefined;
+    const reply = this.sink.goOnBelow(sessionId, turnId);
+    if (reply) this.repliesBelow.set(SessionEngine.turnKey(sessionId, turnId), reply.id);
+    return reply;
+  }
+
+  /** The message that a reply goes on in, which began in `messageId`. */
+  private replyNow(sessionId: string, turnId: string, messageId: string): string {
+    return this.repliesBelow.get(SessionEngine.turnKey(sessionId, turnId)) ?? messageId;
+  }
+
+  emitDelta(sessionId: string, turnId: string, messageId: string, delta: string): void {
     if (!delta || this.isSupersededTurn(sessionId, turnId)) return;
+    const assistantMessageId = this.replyNow(sessionId, turnId, messageId);
     this.sink.emitStreamingDelta({ type: 'turn.delta', sessionId, turnId, assistantMessageId, delta }, sessionId);
   }
 
-  emitThinkingDelta(sessionId: string, turnId: string, assistantMessageId: string, delta: string): void {
+  emitThinkingDelta(sessionId: string, turnId: string, messageId: string, delta: string): void {
     if (!delta || this.isSupersededTurn(sessionId, turnId)) return;
+    const assistantMessageId = this.replyNow(sessionId, turnId, messageId);
     this.sink.emitStreamingDelta({ type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta }, sessionId);
   }
 
@@ -1854,7 +1874,9 @@ export class SessionEngine {
     }
   }
 
-  settleTurnCompleted(sessionId: string, turnId: string, assistantMessageId: string, content: string): void {
+  /** `content` is what the message says that the reply ended in. */
+  settleTurnCompleted(sessionId: string, turnId: string, messageId: string, content: string): void {
+    const assistantMessageId = this.replyNow(sessionId, turnId, messageId);
     this.storeEnd(sessionId, turnId, () => this.storeCompleted(sessionId, turnId, assistantMessageId, content));
   }
 
@@ -1870,7 +1892,8 @@ export class SessionEngine {
     if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
 
-  settleTurnCancelled(sessionId: string, turnId: string, assistantMessageId: string, partialContent: string): void {
+  settleTurnCancelled(sessionId: string, turnId: string, messageId: string, partialContent: string): void {
+    const assistantMessageId = this.replyNow(sessionId, turnId, messageId);
     this.storeEnd(sessionId, turnId, () => this.storeCancelled(sessionId, turnId, assistantMessageId, partialContent));
   }
 
@@ -1901,7 +1924,8 @@ export class SessionEngine {
     if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
 
-  settleTurnFailed(sessionId: string, turnId: string, assistantMessageId: string, error: string): void {
+  settleTurnFailed(sessionId: string, turnId: string, messageId: string, error: string): void {
+    const assistantMessageId = this.replyNow(sessionId, turnId, messageId);
     this.storeEnd(sessionId, turnId, () => this.storeFailed(sessionId, turnId, assistantMessageId, error));
   }
 
@@ -3064,6 +3088,7 @@ export class SessionEngine {
     // Register AbortController BEFORE awaiting async onPreTurn so cancelTurn/deleteSession always signals cleanly
     const controller = new AbortController();
     const turnKey = SessionEngine.turnKey(sessionId, turnId);
+    const replyNow = (): string => this.replyNow(sessionId, turnId, assistantMessageId);
     this.activeAbortControllers.set(sessionId, { turnId, controller, explicitOwnerTurn, startedAt: performance.now() });
     this.activeTurnEffectIds.set(turnKey, row.id);
     this.unstoredEnds.delete(turnKey);
@@ -3143,13 +3168,13 @@ export class SessionEngine {
       return () => {
         const afterExec = this.sink.getSession(sessionId);
         if (afterExec?.status === 'suspended') {
-          this.settleSuspendedTurnMessage(sessionId, assistantMessageId);
+          this.settleSuspendedTurnMessage(sessionId, replyNow());
           const existingFleet = this.sink.listFleetNodes().find((n) => n.id === `session:${sessionId}`);
           if (existingFleet?.status === 'running') {
             this.sink.commit([this.buildSessionFleetUpsertEvent(sessionId, 'waiting').entry]);
           }
         } else if (afterExec && afterExec.status !== 'closed' && afterExec.activeTurnId === turnId) {
-          const accumulated = this.sink.getMessage(assistantMessageId)?.content ?? '';
+          const accumulated = this.sink.getMessage(replyNow())?.content ?? '';
           if (wasStopped) this.settleTurnCancelled(sessionId, turnId, assistantMessageId, accumulated);
           else this.settleTurnCompleted(sessionId, turnId, assistantMessageId, accumulated);
         }
@@ -3177,22 +3202,24 @@ export class SessionEngine {
           // Aborted, closed, or superseded turns must NEVER be re-queued as pending
           if (wasStopped || !current || current.status === 'closed' || current.status === 'suspended' || current.activeTurnId !== turnId) {
             if (current?.status === 'suspended') {
-              this.settleSuspendedTurnMessage(sessionId, assistantMessageId);
+              this.settleSuspendedTurnMessage(sessionId, replyNow());
               const existingFleet = this.sink.listFleetNodes().find((n) => n.id === `session:${sessionId}`);
               if (existingFleet?.status === 'running') {
                 this.sink.commit([this.buildSessionFleetUpsertEvent(sessionId, 'waiting').entry]);
               }
             } else if (wasStopped && current && current.status !== 'closed' && current.activeTurnId === turnId) {
-              const partial = this.sink.getMessage(assistantMessageId)?.content ?? '';
+              const partial = this.sink.getMessage(replyNow())?.content ?? '';
               this.settleTurnCancelled(sessionId, turnId, assistantMessageId, partial);
             }
             this.sink.markOutboxDone(row.id);
             return;
           }
           // Never automatically rerun an entire turn after any tool has already been gated/emitted/executed,
-          // because repeating the turn would duplicate non-idempotent tool side effects.
+          // because repeating the turn would duplicate non-idempotent tool side effects. Nor after a message
+          // it has taken in: the new attempt would begin without that.
           const hasExecutedTools =
-            this.turnsWithExecutedTools.has(turnKey)
+            this.repliesBelow.has(turnKey)
+            || this.turnsWithExecutedTools.has(turnKey)
             || (this.sink.getMessage(assistantMessageId)?.tools?.some((tool) => !isWaitRow(tool)) ?? false);
           if (isTransientEffectError(error) && !hasExecutedTools && !ownTurn?.isHeld) {
             // It can begin again as soon as it is pending, so that comes last.
@@ -3224,6 +3251,7 @@ export class SessionEngine {
       }
     } finally {
       this.unstoredEnds.delete(turnKey);
+      this.repliesBelow.delete(turnKey);
       if (this.activeTurnEffectIds.get(turnKey) === row.id) {
         this.activeTurnEffectIds.delete(turnKey);
       }

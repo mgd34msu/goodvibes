@@ -78,6 +78,8 @@ import {
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
   RPC_RESEND_WITHIN_MS,
+  upToMessage,
+  withoutOpenCalls,
   withProgress,
   withToolAttachments,
   WORKFLOW_NODE_PREFIX,
@@ -221,6 +223,13 @@ export function readTurnContinuation(value: unknown): TurnContinuation | undefin
   if (!value || typeof value !== 'object') return undefined;
   const { continuesReply, crashes } = value as Record<string, unknown>;
   return typeof crashes === 'number' ? { continuesReply: continuesReply === true, crashes } : undefined;
+}
+
+/** What a call or a file changes in a message. */
+interface MessageWithCalls {
+  readonly id: string;
+  readonly tools_json: string | null;
+  readonly attachments_json: string | null;
 }
 
 /** Why nobody can answer a card any more. */
@@ -1554,6 +1563,34 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.transcript.settle(event.assistantMessageId, final, now, this.deltaCoalescer.unstoredText(event)?.delta);
   }
 
+  /** Where a turn has this call: a reply that has taken in messages of the user's has several. Else, and without a call, the newest of them. */
+  private messageOfCall(sessionId: string, turnId: string, callId?: string): MessageWithCalls | null {
+    return this.db.query<MessageWithCalls, [string, string, string]>(`
+      SELECT id, tools_json, attachments_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant'
+      ORDER BY INSTR(COALESCE(tools_json, ''), ?) > 0 DESC, delivery_state = 'streaming' DESC, created_at DESC, rowid DESC LIMIT 1
+    `).get(sessionId, turnId, `"callId":${JSON.stringify(callId)}`);
+  }
+
+  /** The message that says what a turn has used: the one that is being written, or the one that says it already, or else the newest. */
+  private messageWithUsage(sessionId: string, turnId: string): string | undefined {
+    return this.db.query<{ id: string }, [string, string]>(`
+      SELECT id FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant'
+      ORDER BY delivery_state = 'streaming' DESC, usage_json IS NOT NULL DESC, created_at DESC, rowid DESC LIMIT 1
+    `).get(sessionId, turnId)?.id;
+  }
+
+  /** The calls that went on above the message a reply ended in get no result any more. */
+  private endOpenCalls({ sessionId, turnId, assistantMessageId }: { readonly sessionId: string; readonly turnId: string; readonly assistantMessageId: string }, now: number): void {
+    const above = this.db.query<{ id: string; tools_json: string }, [string, string, string]>(
+      "SELECT id, tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND id <> ? AND role = 'assistant' AND INSTR(tools_json, '\"goesOn\":true') > 0",
+    ).all(sessionId, turnId, assistantMessageId);
+    for (const { id, tools_json: json } of above) {
+      const tools = JSON.parse(json) as ToolActivitySummary[];
+      const ended = withoutOpenCalls(tools, now);
+      if (ended !== tools) this.db.query('UPDATE messages SET tools_json = ? WHERE id = ?').run(JSON.stringify(ended), id);
+    }
+  }
+
   private addFiles(reply: { readonly id: string; readonly attachments_json: string | null }, files: readonly AttachmentRecord[], now: number): void {
     const earlier = reply.attachments_json ? JSON.parse(reply.attachments_json) as AttachmentRecord[] : undefined;
     this.db.query(`UPDATE messages SET attachments_json = ?, ${CHANGED_WHILE_RUNNING_SQL} WHERE id = ?`)
@@ -1676,6 +1713,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         );
         break;
       }
+      case 'message.moved': {
+        const { sessionId, messageId, parentId, at } = event;
+        this.db.query('UPDATE messages SET parent_id = (SELECT parent_id FROM messages WHERE id = ?1) WHERE session_id = ?2 AND parent_id = ?1').run(messageId, sessionId);
+        this.db.query('UPDATE messages SET parent_id = ?, created_at = ?, updated_at = ? WHERE session_id = ? AND id = ?').run(parentId, at, at, sessionId, messageId);
+        this.db.query('UPDATE sessions SET active_leaf_id = ? WHERE id = ? AND active_leaf_id = ?').run(messageId, sessionId, parentId);
+        break;
+      }
       case 'queue.enqueued': {
         const q = event.item as QueuedMessageWithAttachments;
         // Event-sourced steer priority: inserting at position 0 shifts existing queued items atomically
@@ -1745,13 +1789,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           this.db.query('UPDATE sessions SET last_usage_json = ?, updated_at = ? WHERE id = ?')
             .run(JSON.stringify(event.usage), now, event.sessionId);
         }
-        this.db.query("UPDATE messages SET usage_json = ?, model = COALESCE(?, model) WHERE session_id = ? AND turn_id = ? AND role = 'assistant'")
-          .run(JSON.stringify(event.usage), event.usage.model ?? null, event.sessionId, event.turnId);
+        // It counts for the whole turn, so it stands at the message that the reply goes on in.
+        this.db.query(`
+          UPDATE messages SET usage_json = CASE WHEN id = ?1 THEN ?2 END, model = CASE WHEN id = ?1 THEN COALESCE(?3, model) ELSE model END
+          WHERE session_id = ?4 AND turn_id = ?5 AND role = 'assistant' AND (id = ?1 OR usage_json IS NOT NULL)
+        `).run(this.messageWithUsage(event.sessionId, event.turnId) ?? null, JSON.stringify(event.usage), event.usage.model ?? null, event.sessionId, event.turnId);
         break;
       case 'turn.tool_call': {
-        const msgRow = this.db.query<{ id: string; tools_json: string | null }, [string, string]>(
-          'SELECT id, tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
-        ).get(event.sessionId, event.turnId);
+        const msgRow = this.messageOfCall(event.sessionId, event.turnId, event.tool.callId);
         if (msgRow) {
           const tools: ToolActivitySummary[] = msgRow.tools_json ? JSON.parse(msgRow.tools_json) as ToolActivitySummary[] : [];
           const idx = tools.findIndex((t) => t.callId === event.tool.callId);
@@ -1764,9 +1809,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         break;
       }
       case 'turn.tool_progress': {
-        const msgRow = this.db.query<{ id: string; tools_json: string | null }, [string, string]>(
-          'SELECT id, tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
-        ).get(event.sessionId, event.turnId);
+        const msgRow = this.messageOfCall(event.sessionId, event.turnId, event.callId);
         if (msgRow?.tools_json) {
           const tools = (JSON.parse(msgRow.tools_json) as ToolActivitySummary[])
             .map((tool) => (tool.callId === event.callId && tool.status === 'running' ? withProgress(tool, event.progress, event.since) : tool));
@@ -1775,9 +1818,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         break;
       }
       case 'turn.tool_result': {
-        const msgRow = this.db.query<{ id: string; tools_json: string | null; attachments_json: string | null }, [string, string]>(
-          'SELECT id, tools_json, attachments_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
-        ).get(event.sessionId, event.turnId);
+        const msgRow = this.messageOfCall(event.sessionId, event.turnId, event.callId);
         if (msgRow) {
           if (event.attachments) this.addFiles(msgRow, event.attachments, now);
           const tools: ToolActivitySummary[] = msgRow.tools_json ? JSON.parse(msgRow.tools_json) as ToolActivitySummary[] : [];
@@ -1798,25 +1839,26 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         break;
       }
       case 'turn.files': {
-        const msgRow = this.db.query<{ id: string; attachments_json: string | null }, [string, string]>(
-          'SELECT id, attachments_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
-        ).get(event.sessionId, event.turnId);
+        const msgRow = this.messageOfCall(event.sessionId, event.turnId);
         if (msgRow) this.addFiles(msgRow, event.attachments, now);
         break;
       }
       case 'turn.completed':
+        this.endOpenCalls(event, now);
         this.db.query('UPDATE messages SET parts_json = COALESCE(?, parts_json), content = ?, delivery_state = \'sent\', updated_at = ? WHERE id = ?')
           .run(this.settledParts(event, event.content, now), event.content, now, event.assistantMessageId);
         this.db.query("UPDATE sessions SET status = CASE WHEN status IN ('closed', 'suspended') THEN status ELSE 'idle' END, active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?")
           .run(now, event.sessionId, event.turnId);
         break;
       case 'turn.cancelled':
+        this.endOpenCalls(event, now);
         this.db.query('UPDATE messages SET parts_json = COALESCE(?, parts_json), content = ?, delivery_state = \'cancelled\', is_steered = ?, updated_at = ? WHERE id = ?')
           .run(this.settledParts(event, event.partialContent, now), event.partialContent, event.isSteered ? 1 : null, now, event.assistantMessageId);
         this.db.query("UPDATE sessions SET status = CASE WHEN status IN ('closed', 'suspended') THEN status ELSE 'idle' END, active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?")
           .run(now, event.sessionId, event.turnId);
         break;
       case 'turn.failed':
+        this.endOpenCalls(event, now);
         this.db.query(
           'UPDATE messages SET parts_json = COALESCE(?, parts_json), error = ?, content = CASE WHEN content = \'\' THEN \'Error: \' || ? WHEN INSTR(content, ?) > 0 THEN content ELSE content || CHAR(10) || CHAR(10) || \'> **Error:** \' || ? END, delivery_state = \'failed\', updated_at = ? WHERE id = ?',
         ).run(this.transcript.settle(event.assistantMessageId, undefined, now), event.error, event.error, event.error, event.error, now, event.assistantMessageId);
@@ -2581,10 +2623,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   callsOfTurn(sessionId: string, turnId: string): readonly ToolActivitySummary[] {
-    const row = this.db.query<{ tools_json: string | null }, [string, string]>(
-      "SELECT tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' LIMIT 1",
-    ).get(sessionId, turnId);
-    return JSON.parse(row?.tools_json ?? '[]') as ToolActivitySummary[];
+    return this.db.query<{ tools_json: string }, [string, string]>(
+      "SELECT tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' AND tools_json IS NOT NULL ORDER BY created_at, rowid",
+    ).all(sessionId, turnId).flatMap((row) => JSON.parse(row.tools_json) as ToolActivitySummary[]);
   }
 
   /** The newest turn with a call of this id, which the program that made it gave. With `turnId` only that one, if it has such a call. */
@@ -2849,6 +2890,41 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       if (next) this.db.query('UPDATE messages SET parent_id = ? WHERE id = ? AND parent_id = ?').run(last.id, next.id, afterId);
     });
     return true;
+  }
+
+  /**
+   * The reply that is being written has taken in what was sent since it began, so what it says from now on stands below that,
+   * in a message of its own. One that has said nothing yet goes there itself. Gives the message it goes on in, and nothing when
+   * it stands at the end already.
+   */
+  goOnBelow(sessionId: string, turnId: string): MessageRecord | undefined {
+    this.flushStreamingDeltas([sessionId]);
+    const reply = this.replyOfTurn(sessionId, turnId);
+    const parentId = newestMessageId(this.db, sessionId);
+    const parent = parentId === undefined ? undefined : this.getMessage(parentId);
+    if (reply?.deliveryState !== 'streaming' || !parent || parent.id === reply.id) return undefined;
+    // The conversation shown can be another one than that of the reply.
+    let above: MessageRecord | undefined = parent;
+    while (above && above.id !== reply.id) above = above.parentId === undefined ? undefined : this.getMessage(above.parentId);
+    if (!above) return undefined;
+    const now = Math.max(Date.now(), parent.createdAt + 1);
+    if (!reply.content && !reply.thinking && !reply.tools?.length && !reply.parts?.length && !reply.attachments?.length) {
+      this.commit([{ event: { type: 'message.moved', sessionId, messageId: reply.id, parentId: parent.id, at: now }, sessionId }]);
+      return { ...reply, parentId: parent.id, createdAt: now, updatedAt: now };
+    }
+    const { driverId, model } = reply;
+    const next: MessageRecord = {
+      id: randomUUID(), sessionId, turnId, role: 'assistant', content: '', ...(driverId ? { driverId } : {}), ...(model ? { model } : {}),
+      deliveryState: 'streaming', tools: [], parts: [], createdAt: now, updatedAt: now,
+    };
+    this.commit([{ event: { type: 'message.upserted', message: upToMessage(reply, now) }, sessionId }, ...this.asNewestMessage(next)], [], () => {
+      this.db.query(`
+        UPDATE outbox SET payload_json = json_set(payload_json, '$.assistantMessageId', ?)
+        WHERE kind = 'run_turn' AND session_id = ? AND status IN ('pending', 'running') AND json_extract(payload_json, '$.turnId') = ?
+      `).run(next.id, sessionId, turnId);
+    });
+    this.deltaCoalescer.clearTurn(sessionId, turnId, reply.id);
+    return next;
   }
 
   /** List all active streaming messages in a session across all branches. */

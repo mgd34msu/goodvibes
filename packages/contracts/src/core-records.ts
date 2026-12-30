@@ -271,6 +271,8 @@ export const ToolActivitySummarySchema = z.object({
   server: ProgramServerRefSchema.optional(),
   /** The page its MCP server has for it; `mcp.apps.ofCall` says what to tell that page. */
   page: z.object({ server: z.string(), uri: z.string() }).optional(),
+  /** It goes on while its reply does, which has gone on below a message of the user's since. */
+  goesOn: z.literal(true).optional(),
 });
 export type ToolActivitySummary = z.infer<typeof ToolActivitySummarySchema>;
 

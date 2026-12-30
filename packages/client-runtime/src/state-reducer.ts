@@ -37,6 +37,7 @@ import {
   putPart,
   settleParts,
   withDivision,
+  withoutOpenCalls,
   withProgress,
   withToolAttachments,
 } from '@goodvibes/contracts/message-parts';
@@ -896,6 +897,19 @@ const endTurn = (sessions: readonly SessionRecord[], sessionId: string, turnId: 
 const changedAt = ({ deliveryState, updatedAt }: MessageRecord, at: number): number =>
   (deliveryState === 'streaming' ? Math.max(updatedAt, at) : updatedAt);
 
+/** Where a turn has this call: a reply that has taken in messages of the user's has several. Else, and without a call, the newest of them. */
+function messageOfCall(messages: readonly MessageHere[], turnId: string, callId?: string): MessageHere | undefined {
+  const ofTurn = messages.filter((m) => m.role === 'assistant' && m.turnId === turnId);
+  if (ofTurn.length < 2) return ofTurn[0];
+  return ofTurn.find((m) => m.tools?.some((call) => call.callId === callId)) ?? ofTurn.findLast((m) => m.deliveryState === 'streaming') ?? ofTurn.at(-1);
+}
+
+/** The calls that went on above the message a reply ended in get no result any more. */
+const withoutOpenCallsOf = (messages: readonly MessageHere[], turnId: string, at: number): readonly MessageHere[] => messages.map((m) => {
+  const tools = m.turnId === turnId ? withoutOpenCalls(m.tools, at) : m.tools;
+  return tools === m.tools || !tools ? m : { ...m, tools };
+});
+
 /** A message as the service stores it: what is left out in `item` stays as it was. */
 function upsertMessage(list: readonly MessageHere[], item: MessageRecord): MessageHere[] {
   const idx = list.findIndex((x) => x.id === item.id);
@@ -1257,6 +1271,26 @@ export function applySessionEvent(
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
       };
     }
+    case 'message.moved': {
+      const prev = getOwn(state.messagesBySession, ev.sessionId);
+      const moved = prev?.find((m) => m.id === ev.messageId);
+      if (!prev || !moved) return state;
+      const { parentId: _before, ...first } = moved;
+      const rest = prev.filter((m) => m !== moved).map((m) => {
+        if (m.parentId !== moved.id) return m;
+        const { parentId: _reply, ...message } = m;
+        return moved.parentId === undefined ? message : { ...message, parentId: moved.parentId };
+      });
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.messageId], eventSeq);
+      return {
+        ...state,
+        sessions: changeSession(state.sessions, ev.sessionId, (s) => (s.activeLeafId === ev.parentId ? { ...s, activeLeafId: ev.messageId } : s)),
+        messagesBySession: setOwnRecordEntry(
+          state.messagesBySession, ev.sessionId, [...rest, { ...first, parentId: ev.parentId, createdAt: ev.at, updatedAt: ev.at }],
+        ),
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
     case 'queue.enqueued': {
       const prev = (getOwn(state.queuedBySession, ev.item.sessionId) ?? []).filter((q) => q.id !== ev.item.id);
       const shifted = ev.item.position === 0
@@ -1410,12 +1444,19 @@ export function applySessionEvent(
       }
       const messages = getOwn(state.messagesBySession, ev.sessionId);
       const isOfTurn = (m: MessageRecord): boolean => m.role === 'assistant' && m.turnId === ev.turnId;
-      const cursors = recordMessageCursors(state.messageCursorById, messages?.filter(isOfTurn).map(({ id }) => id) ?? [], eventSeq);
+      const ofTurn = messages?.filter(isOfTurn) ?? [];
+      // It counts for the whole turn, so it stands at the message that the reply goes on in, as in the store.
+      const stands = ofTurn.findLast((m) => m.deliveryState === 'streaming') ?? ofTurn.findLast((m) => m.usage) ?? ofTurn.at(-1);
+      const cursors = recordMessageCursors(state.messageCursorById, ofTurn.map(({ id }) => id), eventSeq);
       return {
         ...state,
-        ...(messages ? {
-          messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, messages.map((m) => (
-            isOfTurn(m) ? { ...m, usage: ev.usage, ...(ev.usage.model ? { model: ev.usage.model } : {}) } : m))),
+        ...(messages && stands ? {
+          messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, messages.map((m) => {
+            if (m === stands) return { ...m, usage: ev.usage, ...(ev.usage.model ? { model: ev.usage.model } : {}) };
+            if (!m.usage || !isOfTurn(m)) return m;
+            const { usage: _soFar, ...rest } = m;
+            return rest;
+          })),
         } : {}),
         ...(cursors ? { messageCursorById: cursors } : {}),
         ...(ev.isOfEarlierTurn ? {} : {
@@ -1428,8 +1469,9 @@ export function applySessionEvent(
       const prev = getOwn(state.messagesBySession, ev.sessionId);
       if (!prev) return state;
       const touchedIds: string[] = [];
+      const at = messageOfCall(prev, ev.turnId, ev.tool.callId);
       const updated = prev.map((m) => {
-        if (m.turnId !== ev.turnId || m.role !== 'assistant') return m;
+        if (m !== at) return m;
         touchedIds.push(m.id);
         const tools = [...(m.tools ?? []).filter((t) => t.callId !== ev.tool.callId), ev.tool];
         return { ...withParts(m, (parts) => putPart(parts, { kind: 'tool', callId: ev.tool.callId }, effectiveTs)), tools, updatedAt: Math.max(m.updatedAt, effectiveTs) };
@@ -1445,8 +1487,9 @@ export function applySessionEvent(
       const prev = getOwn(state.messagesBySession, ev.sessionId);
       if (!prev) return state;
       const touchedIds: string[] = [];
+      const at = messageOfCall(prev, ev.turnId, ev.callId);
       const updated = prev.map((m) => {
-        if (m.turnId !== ev.turnId || m.role !== 'assistant' || !m.tools) return m;
+        if (m !== at || !m.tools) return m;
         touchedIds.push(m.id);
         const tools = m.tools.map((t) => (t.callId === ev.callId && t.status === 'running' ? withProgress(t, ev.progress, ev.since) : t));
         return { ...m, tools, updatedAt: changedAt(m, effectiveTs) };
@@ -1462,8 +1505,9 @@ export function applySessionEvent(
       const prev = getOwn(state.messagesBySession, ev.sessionId);
       if (!prev) return state;
       const touchedIds: string[] = [];
+      const at = messageOfCall(prev, ev.turnId, ev.callId);
       const updated = prev.map((m) => {
-        if (m.turnId !== ev.turnId || m.role !== 'assistant') return m;
+        if (m !== at) return m;
         touchedIds.push(m.id);
         const tools = (m.tools ?? []).map((t) => {
           if (t.callId !== ev.callId) return t;
@@ -1493,12 +1537,12 @@ export function applySessionEvent(
     case 'turn.files': {
       const prev = getOwn(state.messagesBySession, ev.sessionId);
       if (!prev) return state;
-      const isReply = (m: MessageRecord): boolean => m.turnId === ev.turnId && m.role === 'assistant';
-      const nextMsgCursors = recordMessageCursors(state.messageCursorById, prev.filter(isReply).map(({ id }) => id), eventSeq);
+      const reply = messageOfCall(prev, ev.turnId);
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, reply ? [reply.id] : [], eventSeq);
       return {
         ...state,
         messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, prev.map((m) => (
-          isReply(m) ? { ...m, attachments: withToolAttachments(m.attachments, ev.attachments), updatedAt: changedAt(m, effectiveTs) } : m))),
+          m === reply ?{ ...m, attachments: withToolAttachments(m.attachments, ev.attachments), updatedAt: changedAt(m, effectiveTs) } : m))),
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
       };
     }
@@ -1508,7 +1552,7 @@ export function applySessionEvent(
         ? setOwnRecordEntry(
             state.messagesBySession,
             ev.sessionId,
-            prev.map((m) =>
+            withoutOpenCallsOf(prev, ev.turnId, effectiveTs).map((m) =>
               m.id === ev.assistantMessageId
                 ? { ...withParts(m, (parts) => settleParts(parts, m.content, ev.content, effectiveTs)), content: ev.content, deliveryState: 'sent' as const, updatedAt: Math.max(m.updatedAt, effectiveTs) }
                 : m,
@@ -1538,7 +1582,7 @@ export function applySessionEvent(
         ? setOwnRecordEntry(
             state.messagesBySession,
             ev.sessionId,
-            prev.map((m) =>
+            withoutOpenCallsOf(prev, ev.turnId, effectiveTs).map((m) =>
               m.id === ev.assistantMessageId
                 ? { ...withParts(m, (parts) => settleParts(parts, m.content, ev.partialContent, effectiveTs)), content: ev.partialContent, deliveryState: 'cancelled' as const, ...(ev.isSteered ? { isSteered: true } : {}), updatedAt: Math.max(m.updatedAt, effectiveTs) }
                 : m,
@@ -1568,7 +1612,7 @@ export function applySessionEvent(
         ? setOwnRecordEntry(
             state.messagesBySession,
             ev.sessionId,
-            prev.map((m) =>
+            withoutOpenCallsOf(prev, ev.turnId, effectiveTs).map((m) =>
               m.id === ev.assistantMessageId
                 ? {
                     ...withParts(m, (parts) => settleParts(parts, m.content, undefined, effectiveTs)),

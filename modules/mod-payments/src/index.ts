@@ -605,7 +605,7 @@ const nextPageSteps = (pageId: string | undefined): string =>
   `The purchase stays approved. Look at ${pageId === undefined ? 'the page' : `page "${pageId}"`} with browser_snapshot and go on there: fill in the card with payments_window_fill_card if it asks for one, and send the order with payments_window_submit_order.`;
 
 const BANK_CHECK_STEPS =
-  'Tell the user what the bank asks for; bankShows has what its page shows. In their banking app they confirm it there. A code, a password or a date they write in the chat is typed with payments_window_bank_check, with refs from browser_snapshot of the page in pageId. That also presses the bank\'s buttons and picks how to confirm, such as a code by SMS, which needs no word of the user. Don\'t send the order again. When they say that they have confirmed it, call payments_window_status with this windowId to see whether the order went through.';
+  'Tell the user what the bank asks for; bankShows has what its page shows. In their banking app they confirm it there. A code, a password or a date they write in the chat is typed with payments_window_bank_check, with refs from browser_snapshot of the page in pageId. That also presses the bank\'s buttons and picks how to confirm, such as a code by SMS, which needs no word of the user. What only the user can do on the page itself, they can: ask them with browser_ask_user. Don\'t send the order again. When they say that they have confirmed it, call payments_window_status with this windowId to see whether the order went through.';
 
 /** A result without what only the purchase needs of it. */
 const forAgent = (res: SubmitOrderResult): SubmitOrderResult => ({ ...res, bank: undefined, sent: undefined });
@@ -2029,6 +2029,13 @@ export function createPaymentsModule(
         return sid;
       };
 
+      /** While the user has the browser, a step on the shop's page waits. What they did there may be what the step was meant for. */
+      const untilUserIsDone = async (sid: string, toolCtx: Parameters<NonNullable<CheckoutBrowserEngine['views']>['beforeStep']>[1]): Promise<void> => {
+        const was = await options?.browserEngine?.()?.views?.beforeStep(sid, toolCtx);
+        if (!was?.wasBusy) return;
+        throw new Error('The user did something in the browser since your last step, so this step was not done: they may have done themselves what it is for. Look at the page with browser_snapshot first, and at the purchase with payments_window_status. Then do only what is still to be done.');
+      };
+
       const scrubToolOutputValue = (value: unknown, sidHint: string | undefined): unknown => {
         if (typeof value === 'string') return withoutCards(value, sidHint);
         if (Array.isArray(value)) {
@@ -2346,6 +2353,7 @@ export function createPaymentsModule(
           runPaymentTool(toolCtx, async () => {
             const sid = buyingChat(toolCtx);
             const parsed = toolFillCardSchema.parse(input);
+            await untilUserIsDone(sid, toolCtx);
             const data = await handleCheckoutFillCard(
               { ...parsed, sessionId: sid },
               'payments_window_fill_card',
@@ -2365,6 +2373,7 @@ export function createPaymentsModule(
           runPaymentTool(toolCtx, async () => {
             const sid = buyingChat(toolCtx);
             const parsed = toolSubmitOrderSchema.parse(input);
+            await untilUserIsDone(sid, toolCtx);
             const data = await handleCheckoutSubmit(
               { ...parsed, sessionId: sid },
               'payments_window_submit_order',
@@ -2392,6 +2401,7 @@ export function createPaymentsModule(
           runPaymentTool(toolCtx, async () => {
             const sid = buyingChat(toolCtx);
             const { windowId, pageId, code: given, codeRef, choiceRef, choice, buttonRef } = toolBankCheckSchema.parse(input);
+            await untilUserIsDone(sid, toolCtx);
             const code = given && joinCode(given);
             const win = getWindows().getWindow(windowId);
             if (!win || chatOf(win.sessionId) !== chatOf(sid)) throw noSuchPurchase(windowId);

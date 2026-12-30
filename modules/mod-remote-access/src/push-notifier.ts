@@ -47,7 +47,10 @@ export interface NoticeHooks {
 
 interface PushNotifierDeps extends NoticeHooks, Pick<PushRequestOptions, 'dnsLookupFn' | 'requestFn'> {
   readonly now: () => number;
-  readonly vapidKeys: () => { readonly publicKeyBase64Url: string; readonly privateKeyPem: string };
+  /** The pair a browser was asked with, by its public key, or this machine's own without one. */
+  readonly vapidKeys: (madeWith: string | null) => { readonly publicKeyBase64Url: string; readonly privateKeyPem: string } | undefined;
+  /** Hears when a place was forgotten. */
+  readonly onPlacesChanged: () => void;
   readonly secrets: NativePushSecretStorePort | undefined;
   readonly extraSecrets: () => readonly string[];
   readonly dispatcher: PushDispatcherFn | undefined;
@@ -62,6 +65,7 @@ interface Place {
   readonly platform: string | null;
   readonly device_token: string | null;
   readonly topic: string | null;
+  readonly vapid_key: string | null;
 }
 
 interface WaitingRow {
@@ -91,7 +95,7 @@ const MAX_TIMER_MS = 2_147_483_647;
 
 const NO_MORE_THERE = 'This device takes no notifications any more. Switch them on there again.';
 
-const PLACES = 'SELECT id, device_id, endpoint, p256dh, auth, platform, device_token, topic FROM mod_push_subscriptions';
+const PLACES = 'SELECT id, device_id, endpoint, p256dh, auth, platform, device_token, topic, vapid_key FROM mod_push_subscriptions';
 
 /** A place that could not be told lately. */
 interface Holdup {
@@ -137,7 +141,7 @@ export class PushNotifier {
   async sendOnce(deviceId: string, message: PushMessage): Promise<{ readonly sent: number }> {
     const places = this.placesOf(deviceId);
     // When this key can't be read, that is what the person has to hear.
-    if (!this.deps.dispatcher && places.some(({ platform, p256dh, auth }) => (platform ?? 'webpush') === 'webpush' && p256dh && auth)) this.deps.vapidKeys();
+    if (!this.deps.dispatcher && places.some(({ platform, p256dh, auth }) => (platform ?? 'webpush') === 'webpush' && p256dh && auth)) this.deps.vapidKeys(null);
     const errors: string[] = [];
     const outcomes = await Promise.all(places.map((place) => this.sendTo(place, message, { isWanted: () => this.has(place) }).catch((err: unknown) => {
       errors.push(this.wordsOf(err));
@@ -243,7 +247,8 @@ export class PushNotifier {
     const ttl = String(lastsSeconds(options));
     let answer: Awaited<ReturnType<typeof askPushService>>;
     if (place.p256dh && place.auth) {
-      const vapid = this.deps.vapidKeys();
+      const vapid = this.deps.vapidKeys(place.vapid_key);
+      if (!vapid) throw new Error(NO_MORE_THERE);
       const { ciphertext } = encryptWebPushPayload({ plaintext: payload, clientPublicKeyBase64Url: place.p256dh, authSecretBase64Url: place.auth });
       const ownSubject = process.env['GOODVIBES_VAPID_SUBJECT']?.trim();
       const { jwt } = signVapidJwt({
@@ -273,6 +278,7 @@ export class PushNotifier {
     this.db.query('DELETE FROM mod_push_subscriptions WHERE id = ?').run(id);
     this.holdups.delete(id);
     this.quietUntil.delete(id);
+    this.deps.onPlacesChanged();
     return 'gone';
   }
 

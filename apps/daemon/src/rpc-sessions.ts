@@ -16,6 +16,7 @@ import {
   HandoffSecurityStateSchema,
   isInConversation,
   isWrittenByUser,
+  joinSpoken,
   MessageMarksSchema,
   NO_LONGER_WAITS,
   noSuchChat,
@@ -1357,11 +1358,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'turn.steer',
     riskClass: 'write',
-    description: 'Interrupt/steer the active turn with a new prompt and optional attachments',
+    description: 'Interrupt/steer the active turn with a new prompt and optional attachments. With goesOnWith it is the rest of that message: '
+      + 'the running reply takes it in and both become one message, or nothing is sent when it can\'t',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       content: z.string().min(1),
       attachments: z.array(AttachmentRecordSchema).optional(),
+      goesOnWith: z.string().min(1).optional(),
     }),
     handler: async (p) => {
      // Counted from before any wait: a Stop from here on also holds for this steer.
@@ -1395,8 +1398,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const { content, attachments } = await withFilesNamed(session, p.content, files);
       assertNotStopped();
+      const canTakeIn = session.status === 'running' && ds?.session.steer !== undefined;
+      if (p.goesOnWith !== undefined && !canTakeIn) return { steeredInPlace: false, steered: false };
       // An outside program can take the message into its running reply. GoodVibes' own agent is stopped for it.
-      if (session.status === 'running' && ds?.session.steer) {
+      if (canTakeIn) {
         const preSteerHook = await runPreTurnHooksForSteer({
           sessionId: p.sessionId,
           cwd: resolveSessionCwd(p.sessionId),
@@ -1449,6 +1454,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             throw noSuchChat();
           }
           const now = Date.now();
+          const begun = p.goesOnWith === undefined ? undefined : sink.getMessage(p.goesOnWith);
+          if (begun) {
+            const message = { ...begun, content: joinSpoken([begun.content, hookedContent]), updatedAt: now };
+            sink.commit([{ event: { type: 'message.upserted', message }, sessionId: p.sessionId }]);
+            return { steeredInPlace: true, messageId: begun.id };
+          }
           const steerMessageId = randomUUID();
           sink.commit(sink.asNewestMessage({
             id: steerMessageId,
@@ -1468,6 +1479,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         if (live.daemonStopped || sink.isClosed()) {
           throw new Error('GoodVibes is stopping.');
         }
+        if (p.goesOnWith !== undefined) return { steeredInPlace: false, steered: false };
         const liveAfterFallback = sink.getSession(p.sessionId);
         if (!liveAfterFallback) {
           throw noSuchChat();

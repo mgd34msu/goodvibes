@@ -27,6 +27,7 @@ import { clickChannel, typeInChannel } from './channel-screen.ts';
 import { refreshDecisionModel } from './decision-model-screen.ts';
 import { clickContractChange, typeInContractChange } from './contract-change.ts';
 import { insertFile, moveInFiles, pickFile } from './file-search.ts';
+import { openAbout } from './assistant-about.ts';
 import { handleImportHit, searchImport } from './import-screen.ts';
 import {
   activateSettingsEntry,
@@ -67,6 +68,7 @@ import { changeMcpField, isMcpSecret, mcpFormFields } from './mcp-form.ts';
 import { afterLeader, keyOfAction } from './modal-key-contexts.ts';
 import { JUST_SHOWN_MS, PRESS_AGAIN_MS } from './one-press.ts';
 import { openFleetScreen } from './fleet-screen.ts';
+import { browserInHeader, handBackBrowser, openBrowserView } from './open-browsers.ts';
 import { openChatOfAgent } from './open-chat.ts';
 import { filterPickerItems } from './palette.ts';
 import { clickConnection, pasteIntoConnection } from './connections.ts';
@@ -175,9 +177,14 @@ function openFullTable(tui: TuiSessionState, actions: TuiSessionActions, table: 
 }
 
 /** Do what a row under the failed reply says. */
-function takeWay(tui: TuiSessionState, actions: TuiSessionActions, { way, replyId }: OfferedWay): void {
+function takeWay(tui: TuiSessionState, actions: TuiSessionActions, { way, replyId, chat }: OfferedWay): void {
   tui.workTreeFocus.leaveFocus();
   tui.onePress.spend();
+  if (chat !== undefined) {
+    if (way === 'browser') openBrowserView(tui, chat, actions.setTransientStatus);
+    else handBackBrowser(tui, chat, actions.setTransientStatus);
+    return;
+  }
   if (way === 'go-on') {
     const { activeSessionId: sessionId, client } = tui;
     tui.endedWait = replyId;
@@ -270,6 +277,8 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
     openProgramServer(tui, actions, action.openServer);
   } else if (action.openFile) {
     openMessageFile(tui, actions, action.openFile);
+  } else if (action.openAbout) {
+    openAbout(tui, actions, action.openAbout);
   } else {
     if (action.scrollToRow !== undefined) scrollToTreeRow(tui, action.scrollToRow);
     if (!action.handled) return false;
@@ -307,6 +316,8 @@ function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyR
   } else if (block.table && shown?.[col]?.underline) {
     // The link itself opens at the first click, as links do.
     runTreeAction(tui, actions, { handled: true, openTable: block.table });
+  } else if (block.about && shown?.[col]?.underline) {
+    runTreeAction(tui, actions, { handled: true, openAbout: block.about });
   } else if (block.offers) {
     const { from, to } = textColumns(shown ?? []);
     if (col >= from && col < to) runTreeAction(tui, actions, { handled: true, takeWay: block.offers });
@@ -801,8 +812,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         clickSecretPrompt(tui, actions, hit.id.slice('secret:'.length));
         return;
       }
-      if (hit?.id === 'waiting') {
-        void actions.openWorkspaceModal('queue').catch((err) => {
+      if (hit?.id === 'waiting' || hit?.id === 'assistant' || hit?.id === 'assistant-list') {
+        void actions.openWorkspaceModal(hit.id === 'waiting' ? 'queue' : hit.id).catch((err) => {
           if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
         });
         return;
@@ -922,6 +933,10 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
           });
         }
         else if (fHit.id === 'fleet') { tui.fleetPaneOpen = !tui.fleetPaneOpen; actions.renderNow(); }
+        else if (fHit.id === 'browser') {
+          const browser = browserInHeader(tui);
+          if (browser) openBrowserView(tui, browser.chat, actions.setTransientStatus);
+        }
         return;
       }
     }
@@ -1065,7 +1080,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         wm.query += singleLinePaste;
         wm.selectedIndex = 0;
         if (wm.kind === 'sessions') {
-          wm.selectedIndex = firstRow(wm, tui.activeSessionId);
+          wm.selectedIndex = firstRow(wm, tui);
           searchMessages(tui, actions, wm);
         }
         actions.renderNow();

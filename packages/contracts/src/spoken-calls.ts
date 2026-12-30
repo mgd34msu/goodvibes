@@ -3,12 +3,17 @@
  * down what was said, sends it into the chat and has the answer read aloud while it is still being written.
  */
 
+import type { InsteadOf } from './speech-servers.ts';
+
 export const SPOKEN_CALLS = {
   /** `BeginCall` → `BegunCall`. There is one call for a chat: where it was made before, it is over. */
   start: 'voice.call.start',
   /** `CallSound` → `TakenSound` */
   sound: 'voice.call.sound',
-  /** `CallWords` → `{ taken: boolean }`, for a browser that understands speech itself. False for GoodVibes' own voice. */
+  /**
+   * `CallWords` → `{ taken: boolean }`, for a browser that understands speech itself. False for GoodVibes' own voice. Without
+   * a text the person only wants no more to be said of the answer.
+   */
   say: 'voice.call.say',
   /** `CallNewsWanted` → `{ news: CallNews[] }`. Waits a while when there are none. */
   next: 'voice.call.next',
@@ -22,9 +27,6 @@ export interface BeginCall {
   readonly sessionId: string;
   /** What the person speaks, such as "de-DE". */
   readonly language?: string | undefined;
-  /** The service that reads aloud, and its voice. */
-  readonly provider?: string | undefined;
-  readonly voice?: string | undefined;
 }
 
 export interface BegunCall {
@@ -32,6 +34,15 @@ export interface BegunCall {
   readonly writesDown: boolean;
   /** A speech service reads aloud. Without one the browser has to. */
   readonly readsAloud: boolean;
+  /**
+   * Who notices when somebody begins and stops to speak. With `server` the app sends all it hears as one thing that never
+   * ends, silence for as long as the microphone is off, and hears of it as `hears`.
+   */
+  readonly listens: 'app' | 'server';
+  /** What was chosen can't do it right now, so something else does. */
+  readonly instead?: InsteadOf | undefined;
+  /** The app tells of a silence once it has lasted so long. Whether the thought is over is decided here. */
+  readonly quietMs: number;
 }
 
 /** A piece of what the person says, as `PCM`. */
@@ -70,6 +81,19 @@ export interface CallNewsWanted {
   readonly played: number;
 }
 
+export interface CallSpeech {
+  readonly mimeType: string;
+  readonly audioBase64: string;
+}
+
+/** A piece of sound without a file around it: numbers of 16 bits, the low byte first, of one channel. */
+export const rawSpeech = (rate: number): string => `audio/pcm;rate=${rate}`;
+/** How many of them there are in a second. Undefined for a sound file. */
+export function rateOfRawSpeech(mimeType: string): number | undefined {
+  const rate = Number(/^audio\/pcm;rate=(\d{4,6})$/.exec(mimeType)?.[1]);
+  return Number.isNaN(rate) ? undefined : rate;
+}
+
 export type CallNewsItem =
   /** What was understood so far. With `isSent` the thought was over, and it is on its way to the agent. */
   | { readonly type: 'heard'; readonly utterance: number; readonly text: string; readonly isSent: boolean }
@@ -79,12 +103,25 @@ export type CallNewsItem =
   | {
     readonly type: 'speech';
     readonly text: string;
-    readonly sound?: { readonly mimeType: string; readonly audioBase64: string } | undefined;
+    /** The whole of it as a sound file, or its first piece as `rawSpeech`. */
+    readonly sound?: CallSpeech | undefined;
+    /** More of its sound comes as `more`. */
+    readonly isUnfinished?: boolean | undefined;
     /** By its name, "Persian", when no speech service has a voice for it. */
     readonly noVoiceFor?: string | undefined;
+    /** How fast it is to be played. 1 is as the voice speaks. */
+    readonly speed?: number | undefined;
   }
+  /** The next piece of a sound, or only that there is no other. */
+  | { readonly type: 'more'; readonly of: number; readonly sound?: CallSpeech | undefined; readonly isLast: boolean }
   /** What was not said yet is not to be said any more. */
   | { readonly type: 'hush' }
+  /** The server that listens has noticed that somebody begins or stops to speak. */
+  | { readonly type: 'hears'; readonly isSpeaking: boolean }
+  /** From now on the app has to listen itself, because the server that did is gone. */
+  | { readonly type: 'listen'; readonly why: string }
+  /** What was chosen can't do it right now, so another service does. */
+  | { readonly type: 'instead'; readonly instead: InsteadOf }
   | {
     readonly type: 'problem';
     readonly of: 'hearing' | 'speaking' | 'sending';

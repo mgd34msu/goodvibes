@@ -86,6 +86,7 @@ export function markedList(list: SharedList, failed: Failed): MarkedList {
       return answers;
     },
     remove: async (ids) => { for (const id of ids) await list.remove(id); },
+    ...(list.isSealed ? { isSealed: true } : {}),
     onPut: list.onPut,
   };
 }

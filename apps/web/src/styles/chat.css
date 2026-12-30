@@ -326,6 +326,8 @@ pre.gv-reply-note {
 }
 
 .gv-tool-left, .gv-tool-right { display: flex; align-items: center; gap: 6px; }
+.gv-tool-left { min-width: 0; overflow-wrap: anywhere; }
+.gv-tool-right, .gv-tool-left > :not(.gv-tool-label) { flex: none; }
 .gv-tool-progress {
   padding: 0 10px 5px 37px;
   color: var(--text-3);

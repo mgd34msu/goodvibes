@@ -34,11 +34,14 @@ const PARTS: ReadonlySet<string> = new Set([
   'email.drafts.keepTyped',
   // Ends what was opened with a passkey
   'email.attachments.close',
+  'browser.view.handBack',
+  'browser.view.leave',
   // Whether the agent may ask a device is set on that device, and it answers with "no" by itself. What it gives the agent asks.
   'phone.decline',
   'phone.lend',
   'phone.takeBack',
-  // A file in many calls. It does nothing until a mail or a message is sent with it.
+  // A file in many calls. It does nothing until a mail or a message is sent with it, or it is given to a page in the browser.
+  'browser.view.addFile',
   'email.files.add',
   'session.addFile',
   // A chat on its way to another machine, in many calls. It does nothing until `session.handoff.commit` takes it in.
@@ -60,6 +63,9 @@ const PARTS: ReadonlySet<string> = new Set([
 /** These give out a file of a mail. The first call asks, and the rest of what this device has opened with it follows without. */
 const MAIL_FILES: ReadonlySet<string> = new Set(['email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture']);
 
+/** What the user does in a page of the agent's browser. Taking it over asks, and the rest follows without until they hand it back. */
+const IN_THE_BROWSER = 'browser.view.act';
+
 /** A calendar file in many calls. Each part is only kept until the last one is there, which imports the file and asks. */
 function isCalendarFilePart(method: string, params: unknown): boolean {
   const part = method === 'calendar.importIcs' && params && typeof params === 'object' && 'part' in params ? params.part : undefined;
@@ -69,12 +75,16 @@ function isCalendarFilePart(method: string, params: unknown): boolean {
 
 /** Everything but reading and the parts above asks. Only this decides it: no module or plugin can say it of its calls. */
 export function needsPasskey(
-  { method, riskClass, params, holder }: CallFromElsewhere, live: Pick<DaemonLiveServices, 'voice' | 'mailFiles' | 'remoteAccessService'>,
+  { method, riskClass, params, holder }: CallFromElsewhere, live: Pick<DaemonLiveServices, 'voice' | 'mailFiles' | 'remoteAccessService' | 'activeBrowserHandle'>,
 ): boolean {
   if (riskClass === 'read' || isCalendarFilePart(method, params)) return false;
   // A device that was let make its first one has none to confirm that with
   if (PASSKEY_OFFER_RPC_METHODS.has(method)) return live.remoteAccessService?.stepUp.hasValidRegistrationOffer(holder) !== true;
   if (MAIL_FILES.has(method)) return live.mailFiles?.covers(method, params, holder) !== true;
+  if (method === IN_THE_BROWSER) {
+    const viewId = params && typeof params === 'object' && 'viewId' in params ? params.viewId : undefined;
+    return live.activeBrowserHandle?.views.covers(viewId, holder) !== true;
+  }
   if (!PARTS.has(method)) return true;
   // The dictation or the call of another device is no part of what this one has asked for
   const { recordingId, callId } = { ...params as { readonly recordingId?: unknown; readonly callId?: unknown } | undefined };

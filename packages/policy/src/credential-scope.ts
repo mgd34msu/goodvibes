@@ -168,6 +168,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'GOODVIBES_CLUSTER_JOIN_REQUEST', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Private keys of a machine that has asked to join a group and is not in it yet, stored in vault by mod-cluster.' },
   { key: 'GOODVIBES_RELAY_IDENTITY', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon persistent P-256 static E2EE relay identity private JWK in mod-remote-access.' },
   { key: 'push.vapid.keypair', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon persistent VAPID P-256 signing keypair for RFC 8292 Web Push notifications in mod-remote-access.' },
+  { key: 'push.vapid.group', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'VAPID signing keypairs of the other machines of the group, with which the browsers paired there were asked for Web Push, in mod-remote-access.' },
   { key: 'oidc.clientSecret', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon OIDC/SSO client secret used for server-side token exchange in multi-user authentication.' },
   { key: 'OP_SERVICE_ACCOUNT_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon secrets-1password resolves 1Password references.' },
 
@@ -188,6 +189,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   // Active namespaced prefixes
   { key: 'provider.connection.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Keys of the proxies and model servers the user added, sent to their address alone by daemon driver-native.' },
   { key: 'decision.key:', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Keys of the decision model and its fallbacks, each sent by the daemon to the server it was given for alone.' },
+  { key: 'speech.server.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Keys of the speech servers the user runs, each sent by daemon mod-voice to the address it was given for alone.' },
   { key: 'cluster.worker.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon cluster worker node authentication tokens and credentials managed by mod-cluster.' },
   { key: 'push.apns.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon APNs signing keys and certificates for native iOS/macOS push notifications.' },
   { key: 'push.fcm.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon FCM service-account credentials for native Android push notifications.' },
@@ -229,6 +231,7 @@ const INTERNAL_SECRET_REF_BLOCKED_PREFIXES: readonly string[] = [
   'oidc.',
   'provider.pool.',
   'provider.connection.',
+  'speech.server.',
   'decision.key:',
   'email.account.',
   'calendar.account.',

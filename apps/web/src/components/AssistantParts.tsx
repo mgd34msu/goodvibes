@@ -33,13 +33,33 @@ export interface AssistantPart {
   readonly onNotify: Notify;
 }
 
+export function NotSetUp({ onSetUp }: { readonly onSetUp: () => void }) {
+  return (
+    <div className="gv-card">
+      <div className="gv-setting-row">
+        <span>
+          The assistant isn’t set up yet
+          <small>{ASSISTANT_WORDS.whatItIs}</small>
+        </span>
+        <button type="button" className="gv-btn gv-btn-accent" onClick={onSetUp}>Set It Up</button>
+      </div>
+    </div>
+  );
+}
+
 /** In the place of everything about it: while it is read, when that failed, and when it is switched off. */
-export function AssistantAway({ here, client, onNotify }: Pick<AssistantPart, 'client' | 'onNotify'> & { readonly here: AssistantHere | undefined }) {
+export function AssistantAway({ here, client, onNotify, onLeave }: Pick<AssistantPart, 'client' | 'onNotify'> & {
+  readonly here: AssistantHere | undefined;
+  /** Before the page to set it up opens. */
+  readonly onLeave?: (() => void) | undefined;
+}) {
   const { tellError } = useClientCalls(client, onNotify);
+  if (here?.begins === 'switchingOn') return <ReadingLine reading={undefined} what="The assistant and its list" />;
+  if (here?.begins === 'new') return <NotSetUp onSetUp={() => { onLeave?.(); here.openList(); }} />;
   if (!here?.reading?.isOff) return <ReadingLine reading={here?.reading} what="The assistant and its list" onLoad={here?.load} />;
   return (
     <SwitchedOff client={client} call={client ? callOf(client) : NO_CALL} moduleId={ASSISTANT_MODULE} onOn={here.load} onError={tellError}>
-      The assistant is switched off. Its chat, its list and its settings are kept.
+      {ASSISTANT_WORDS.isOff}
     </SwitchedOff>
   );
 }

@@ -93,7 +93,7 @@ export function InfraView({ state, connections, asked, ...part }: ScreenPart & {
           <CloudflareOperatorPanel {...part} />
         </Suspense>
       </Tab>
-      <Tab id="browser" shown={page}><BrowserPages {...part} /></Tab>
+      <Tab id="browser" shown={page}><BrowserPages {...part} changes={state.listChanges?.browser} /></Tab>
       <Tab id="voice" shown={page}><ReadAloud {...part} /></Tab>
       <Tab id="onepassword" shown={page}><OnePassword {...part} /></Tab>
     </div>

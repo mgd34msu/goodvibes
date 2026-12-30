@@ -25,6 +25,7 @@ import {
   machineLine,
   makeNewJoinKey,
   newNameFor,
+  projectsOf,
   readGroupOfAnother,
   readMachines,
   removeEnteredByHand,
@@ -35,10 +36,13 @@ import {
   storeAccessToken,
   tokenFieldOf,
   tokenLine,
+  turnOnMachine,
   typedPort,
   unreachableLine,
+  wakeOf,
   whyNotDone,
   whyNotLoaded,
+  worksHereLine,
   type GroupMachine,
   type MachineGroup,
   type Machines,
@@ -56,7 +60,7 @@ import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 type Page =
   | { readonly at: 'group' | 'reachable' | 'key' | 'join' | 'request' | 'letIn' | 'answer' | 'newKey' | 'leave' | 'byHand' }
-  | { readonly at: 'machine' | 'remove'; readonly id: string };
+  | { readonly at: 'machine' | 'projects' | 'remove'; readonly id: string };
 type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
@@ -96,6 +100,8 @@ class MachineScreen extends PagesScreen<Page> {
   private made: { readonly text: string; readonly machine: string } | undefined;
   /** What is typed about a computer that isn't in the group. */
   private typedComputer = NO_COMPUTER;
+  /** Those that are being turned on. That takes minutes, so nothing else waits for it. */
+  private readonly waking = new Set<string>();
   /** Counts the readings; the newest is shown. */
   private turn = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -201,10 +207,15 @@ class MachineScreen extends PagesScreen<Page> {
         return said;
       }, 1);
       case 'machine':
+      case 'projects':
       case 'remove': {
+        const { machines } = this;
         const machine = group?.machines.find(({ id }) => id === page.id);
-        if (!machine) return { title: 'Machine', lines: [{ text: 'This machine is not in the group any more.', isWarning: true }], rows: [] };
-        return page.at === 'machine' ? this.machineView(machine) : this.question(
+        if (!machines || !machine) return { title: 'Machine', lines: [{ text: 'This machine is not in the group any more.', isWarning: true }], rows: [] };
+        if (page.at === 'projects') {
+          return { title: `Projects on "${machine.name}"`, lines: [], rows: projectsOf(machines, machine).map((label, at) => ({ id: `${at}`, label })) };
+        }
+        return page.at === 'machine' ? this.machineView(machines, machine) : this.question(
           `Remove "${machine.name}" from the group?`, aboutRemovingMachine(machine.name), 'Remove', `Removing "${machine.name}"`,
           () => removeMachine(this.call, machine), 2,
         );
@@ -240,7 +251,7 @@ class MachineScreen extends PagesScreen<Page> {
       },
     ]);
     const byHand = headed(WORDS.enteredByHand, [...strangers, { id: 'byHand', label: WORDS.enterByHand, run: () => this.open({ at: 'byHand' }) }]);
-    const unreachable = unreachableLine(group);
+    const unreachable = unreachableLine(machines);
     const lines = [
       ...said,
       { text: group.name === undefined ? aboutNoGroup(group) : `Your group "${group.name}".`, isWarning: group.removedFrom !== undefined && group.name === undefined },
@@ -271,7 +282,11 @@ class MachineScreen extends PagesScreen<Page> {
         ...headed('Machines', group.machines.map((machine) => ({
           id: `machine:${machine.id}`,
           label: machine.name,
-          detail: `${machineLine(machine)}${this.workerOf(machine)?.draining ? ', takes no new work' : ''}`,
+          detail: [
+            this.waking.has(machine.id) ? 'waking…' : machineLine(machines, machine),
+            worksHereLine(machines, machine),
+            this.workerOf(machine)?.draining ? 'takes no new work' : undefined,
+          ].filter(Boolean).join(', '),
           run: () => {
             this.open({ at: 'machine', id: machine.id });
             // How busy it is changes all the time, and nobody tells of that.
@@ -400,9 +415,28 @@ class MachineScreen extends PagesScreen<Page> {
     return this.machines?.workers.find((worker) => worker.id === id);
   }
 
-  private machineView(machine: GroupMachine): View {
+  private wake(machine: GroupMachine): void {
+    const { id, name } = machine;
+    if (this.waking.has(id)) return;
+    this.waking.add(id);
+    this.say(`Waking "${name}"…`);
+    let said = '';
+    this.attempt(async () => {
+      try {
+        said = await turnOnMachine(this.call, machine);
+      } finally {
+        this.waking.delete(id);
+        void this.load();
+      }
+    }, () => said);
+  }
+
+  private machineView(machines: Machines, machine: GroupMachine): View {
     const { id, name, isThis, isConnected, isDisconnected } = machine;
     const worker = this.workerOf(machine);
+    const waking = wakeOf(machines, machine);
+    const projects = projectsOf(machines, machine);
+    const assistant = worksHereLine(machines, machine);
     const connect: Row = isDisconnected
       ? { id: 'connect', label: WORDS.connectAgain, decides: true, run: () => this.connect(machine) }
       : isConnected
@@ -410,9 +444,17 @@ class MachineScreen extends PagesScreen<Page> {
         : { id: 'address', label: WORDS.connect, run: () => this.connectByAddress(machine) };
     return {
       title: name,
-      lines: [{ text: `${machineLine(machine)}${worker && (isThis || isConnected) ? `, ${Math.round(worker.loadScore)}% busy` : ''}` }],
+      lines: [
+        { text: `${machineLine(machines, machine)}${worker && (isThis || isConnected) ? `, ${Math.round(worker.loadScore)}% busy` : ''}` },
+        ...(assistant ? [{ text: `${assistant}.` }] : []),
+        ...(waking?.whyNot ? [{ text: waking.whyNot }] : []),
+      ],
       rows: [
+        ...(waking && !waking.whyNot
+          ? [{ id: 'wake', label: this.waking.has(id) ? WORDS.waking : WORDS.wake, decides: true, run: () => this.wake(machine) }]
+          : []),
         ...(isThis ? [] : [connect]),
+        ...(projects.length > 0 ? [{ id: 'projects', label: 'Projects…', right: String(projects.length), run: () => this.open({ at: 'projects', id }) }] : []),
         ...(worker ? [{
           id: 'work',
           label: WORDS.takesWork,

@@ -56,8 +56,8 @@ class QueueScreen extends PagesScreen<Page> {
       title: `#${at + 1} of ${waiting.length}`,
       lines: files.length > 0 ? [{ text: `With ${files.map(({ name }) => name).join(', ')}` }] : [],
       rows: [
-        // What an outside program goes on with by itself is no text of the person's.
-        ...(message.ownTurn ? [] : [{ id: 'edit', label: 'Edit', run: () => this.change(message) }]),
+        // What an outside program goes on with by itself, and what has happened, is no text of the person's.
+        ...(message.ownTurn || message.happened ? [] : [{ id: 'edit', label: 'Edit', run: () => this.change(message) }]),
         { id: 'remove', label: 'Remove', isDanger: true, decides: true, run: () => this.remove(id) },
       ],
       written: { text: shownMessage(message) },

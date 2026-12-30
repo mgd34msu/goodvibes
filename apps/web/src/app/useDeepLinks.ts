@@ -14,6 +14,7 @@ import {
 import { loadPart } from '../lib/lazy-part.ts';
 import {
   getPushOwnerScope,
+  isAssistantHereToo,
   PUSH_NEEDS_PASSKEY,
   resolvePushHostScope,
 } from '../lib/push-scope.ts';
@@ -158,9 +159,12 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
           setActiveSessionId(sid);
           setDestination('chat');
           if (isMobileViewport(960)) setSidebarOpen(false);
+          // The page that the agent of the chat, or one it has started, has open
+          const browser = params.get('browser')?.trim();
+          if (browser) void loadPart(() => import('../lib/shown-browsers.ts')).then(({ showBrowser }) => showBrowser(browser));
           const message = params.get('message')?.trim();
-          if (message) {
-            askFor({ page: 'chat', tab: sid, id: message });
+          if (message) askFor({ page: 'chat', tab: sid, id: message });
+          if (message || browser) {
             try {
               // Loaded again later, the page opens the chat where it is then
               if (normalizeDeepLinkPath(window.location.hash) === stripped) window.history.replaceState(null, '', `#/${clean}`);
@@ -321,7 +325,7 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
           || (effectiveTargetScope && activeScope && effectiveTargetScope !== activeScope)
           || (data.originatingPush && !effectiveTargetScope && activeEnvIdRef.current !== 'default'),
         );
-        if (isHostMismatch) {
+        if (isHostMismatch && !isAssistantHereToo(data.route)) {
           notify(NOT_OF_THIS_COMPUTER, 'info');
           return;
         }

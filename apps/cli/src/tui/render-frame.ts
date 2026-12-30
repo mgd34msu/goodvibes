@@ -58,6 +58,7 @@ import { countLinkChanges } from './row-group.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
 import { mcpFieldTyped, mcpFormFields } from './mcp-form.ts';
 import { typedHostText } from './modal-keys/hosts.ts';
+import { browserInHeader } from './open-browsers.ts';
 import { wrapLines } from './surface-kit.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
 import { cursorIn, cursorKey } from './typed-line.ts';
@@ -172,7 +173,7 @@ export function getContextInspectorData(s: TuiSessionState): {
   const msgs = (s.client.getState().messagesBySession[s.activeSessionId] ?? []).filter((m) => !holdsOnlyStarted(m));
   const cur = getActiveSession(s);
   const messages = msgs.map((m) => ({
-    role: m.ownTurn ? 'note' as const : m.role,
+    role: m.ownTurn || m.happened ? 'note' as const : m.role,
     label: firstChars(shownMessage(m).replace(/\s+/g, ' '), 72) || '(empty)',
     tokens: Math.max(1, Math.ceil(m.content.length / 4)),
   }));
@@ -274,7 +275,7 @@ function computeWorkspaceModalCacheKey(
     case 'theme':
       return `${base}|${wm.themes.length}|${wm.selectedIndex}`;
     case 'sessions':
-      return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${keyOf(wm.sessions)}|${wm.isArchive ? 1 : 0}|${wm.found ? `${wm.found.query}:${wm.found.isReading ? '…' : ''}${wm.found.read}:${wm.found.total}:${wm.found.problem ?? ''}` : ''}|${s.client.getState().pendingSecretPrompts.map((p) => p.id).join(',')}`;
+      return `${base}|${s.activeSessionId}|${JSON.stringify(s.assistant.listed(s))}|${wm.query}|${wm.selectedIndex}|${keyOf(wm.sessions)}|${wm.isArchive ? 1 : 0}|${wm.found ? `${wm.found.query}:${wm.found.isReading ? '…' : ''}${wm.found.read}:${wm.found.total}:${wm.found.problem ?? ''}` : ''}|${s.client.getState().pendingSecretPrompts.map((p) => p.id).join(',')}`;
     case 'import':
       return `${base}|${wm.revision}`;
     case 'modules':
@@ -639,6 +640,7 @@ function buildWorkspaceModalLayerUncached(
       rows,
       sessions: shownSessions(wm),
       screens: screenRows(wm),
+      assistant: s.assistant.listed(s),
       canImport: opensHere(s.client.getState().rights, s.deps.sshActive === true, 'import'),
       archivedCount: archivedToShow(wm),
       isArchive: wm.isArchive,
@@ -834,6 +836,9 @@ function drawFrame(s: TuiSessionState): void {
   const program = programOf(cur);
   const trouble = program && accountTrouble(st.programAccounts, program, cur.projectId);
 
+  const isAssistants = cur.assistant === true;
+  const news = s.assistant.listed(s);
+
   const keys = mainKeys(s.keybindings);
   const frame = s.compositor.render({
     header: {
@@ -854,9 +859,11 @@ function drawFrame(s: TuiSessionState): void {
       turnRunning: isTurnRunning(s),
       statusMessage: effectiveStatusMessage,
       pluginLines: st.pluginScreen?.lines,
-      sessionTitle: cur.title,
+      sessionTitle: isAssistants ? s.assistant.name : cur.title,
+      ...(isAssistants ? { assistant: news } : {}),
       version: s.deps.cliVersion,
       where: formatActiveHostChrome(s),
+      browser: browserInHeader(s),
       ...(contextPercent !== undefined ? { contextPercent } : {}),
       conversationTotal: shownConversationTotal(s),
       fallbackActive: s.decisionModel.fallbackActive,
@@ -880,11 +887,11 @@ function drawFrame(s: TuiSessionState): void {
           : elsewhere !== undefined ? { throbberText: elsewhere } : {}),
     },
     splash: {
-      workingDir: sessionFolder(s),
       model: cur.model ?? 'default',
       provider: nameOfProgram(cur.driverId),
-      toolCount: s.toolCount,
-      lastSessionId: s.deps.lastSessionId,
+      ...(isAssistants
+        ? { about: `Tell ${s.assistant.name} what to keep an eye on, or ask what is coming up` }
+        : { workingDir: sessionFolder(s), toolCount: s.toolCount, lastSessionId: s.deps.lastSessionId }),
       version: s.deps.cliVersion,
       noColor: s.deps.noColor,
       hint: [[keys.menu, 'menu'], ['?', 'help'], [keys.fleet, 'agents']].flatMap(([key, name]) => (key ? [`${key} ${name}`] : [])).join('  /  '),
@@ -898,6 +905,7 @@ function drawFrame(s: TuiSessionState): void {
     secretPrompt: getSecretPromptRow(s),
     queued,
     waitsWhilePaused: waitsWhilePaused(st, s.activeSessionId),
+    ...(!isAssistants && news.unread > 0 ? { assistantNews: news } : {}),
     fleetPaneOpen: s.fleetPaneOpen,
     fleetNodes: listedAgents(st.fleet, { ended: false, services: false }).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
     pluginWidgets: st.pluginScreen?.widgets,
@@ -935,6 +943,7 @@ function drawFrame(s: TuiSessionState): void {
       : undefined,
   });
   s.rowsOnScreen.drawn(frame.modalHitTargets ?? []);
+  s.assistant.noteShown(s, () => blockStarts(s));
 
   // Stamp `shownApprovalId` / `shownApprovalAt` ONLY when the entire approval bar is genuinely
   // visible and unobstructed (not covered by a modal, search bar, popup, or plugin prompt, and

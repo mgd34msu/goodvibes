@@ -51,6 +51,7 @@ import {
   firstChars,
   unrefTimer,
 } from '@goodvibes/contracts';
+import { ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
 import { isSwitchedOn } from '@goodvibes/contracts/failed-modules';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { launchDetachedCommand, shortenCrashFile } from '@goodvibes/sandbox';
@@ -64,7 +65,7 @@ import {
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from '../commands.ts';
-import { hasCommand, hasMenuRow, hasScreen, hasSetting, NOT_OVER_SSH } from '../limited-rights.ts';
+import { hasCommand, hasMenuRow, hasScreen, hasSetting, NOT_OVER_SSH, opensHere } from '../limited-rights.ts';
 import {
   isBesidePluginPrompt,
   parsePluginPromptAnswer,
@@ -234,6 +235,7 @@ import { UnmarkedPastes } from './unmarked-pastes.ts';
 import { loadContextUse } from './context-use.ts';
 import { sayBelowChat } from './below-chat.ts';
 import { openBoardScreen } from './board-screen.ts';
+import { goToAssistant, openAssistantScreen, pauseAssistant } from './assistant-screen.ts';
 import { openCalendarScreen } from './calendar-screen.ts';
 import { openHandoverScreen } from './chat-handover-screen.ts';
 import { openAboutYouScreen } from './about-you-screen.ts';
@@ -255,6 +257,7 @@ import { forgetAway, tellPages } from './pages.ts';
 import { openProposalScreen } from './proposal-screen.ts';
 import { openQueueScreen } from './queue-screen.ts';
 import { openTriggerScreen } from './trigger-screen.ts';
+import { openWatchedChecks } from './watched-checks-screen.ts';
 import { openRemoteScreen } from './remote-screen.ts';
 import { openRoomScreen } from './room-screen.ts';
 import { openSavedLinksScreen } from './saved-links-screen.ts';
@@ -1205,7 +1208,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         query: opts?.initialQuery ?? '',
         selectedIndex: 0,
       };
-      list.selectedIndex = firstRow(list, tui.activeSessionId);
+      list.selectedIndex = firstRow(list, tui);
       tui.activeWorkspaceModal = list;
       searchMessages(tui, actions, list);
       renderNow();
@@ -1249,6 +1252,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       return;
     }
     if (kind === 'hosts') { await openHostsWorkspaceModal(tui, actions, opts, isStaleOpen); return; }
+    if (kind === 'assistant') { await goToAssistant(tui, actions); return; }
+    if (kind === 'assistant-list') { openAssistantScreen(tui, actions); return; }
+    if (kind === 'assistant-settings') { openAssistantScreen(tui, actions, 'customize'); return; }
+    if (kind === 'watched-checks') { openWatchedChecks(tui, renderNow, () => closeModal(null)); return; }
     if (kind === 'mail') { openMailScreen(tui, actions); return; }
     if (kind === 'calendar') { openCalendarScreen(tui, actions); return; }
     if (kind === 'dates') { openDatesScreen(tui, actions); return; }
@@ -1543,6 +1550,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           description: 'Open another chat, or begin a new one.',
           kind: 'action',
           value: String(listedChats(tui.client.getState()).length),
+        },
+        {
+          id: 'open:assistant-settings',
+          category: 'Workspace',
+          label: ASSISTANT_NAME,
+          description: 'Its name and look, how it talks and works, what it looks at, when it briefs you, and which channel gets what it writes.',
+          kind: 'action',
+          value: tui.assistant.chatId === undefined ? 'Open' : tui.assistant.name,
         },
         {
           id: 'open:bookmarks',
@@ -2281,6 +2296,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       hydrateSessionFolds(tui, id);
       hydrateSessionTranscript(tui);
       restoreSessionView(tui);
+      tui.assistant.beginAtUnread(tui);
       syncSpinner();
       renderNow();
     },
@@ -2377,6 +2393,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       pendingModalResolver?.(null);
       tui.programAccounts.clear();
       tui.dateReminders.clear();
+      tui.assistant.clear();
+      tui.openBrowsers.clear();
       tui.resolvingApprovalIds.clear();
       tui.shownApprovalId = undefined;
       tui.shownApprovalAt = 0;
@@ -2544,7 +2562,18 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       'modules', 'setup', 'onboarding', 'usage', 'cluster', 'help', 'menu', 'palette', 'queue', 'fleet',
     ]);
     const { rights } = tui.client.getState();
+    const { assistant } = tui;
     const items: PickerItem[] = [
+      ...(opensHere(rights, tui.deps.sshActive === true, 'assistant') ? [
+        { id: '__modal:assistant', label: assistant.name, category: 'Screen', detail: assistant.chatId === undefined ? 'The assistant: one lasting chat with an agent that also works between your messages' : 'The chat of your assistant' },
+        ...(assistant.chatId === undefined ? [] : [
+          { id: '__modal:assistant-list', label: `List of ${assistant.name}`, category: 'Screen', detail: 'What your assistant has an eye on: add, change, done, let go' },
+          { id: '__modal:assistant-settings', label: `Customize ${assistant.name}`, category: 'Screen', detail: 'Your assistant: its look, how it talks, what it looks at, its briefing and its channels' },
+          assistant.state?.settings.isPaused
+            ? { id: '__modal:assistant-pause', label: `Let ${assistant.name} Work by Itself`, category: 'Screen', detail: 'Your assistant is paused and only answers in its chat' }
+            : { id: '__modal:assistant-pause', label: `Pause ${assistant.name}`, category: 'Screen', detail: 'Your assistant answers in its chat then and does nothing by itself' },
+        ]),
+      ] : []),
       { id: '__modal:settings', label: 'Settings (/settings)', category: 'Screen', detail: rights ? 'The settings of this chat, and the looks of this window' : 'Autonomy, models, looks, memory, measurements and all the rest' },
       { id: '__modal:autonomy', label: 'Autonomy Slider (/autonomy)', category: 'Screen', detail: AUTONOMY_LEVELS.join(' · ') },
       { id: '__modal:model', label: 'Models (/model)', category: 'Screen', detail: 'Choose the model that answers, with prices and how much it can read at once' },
@@ -2561,6 +2590,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:blocks', label: 'Copy, Save or Bookmark', category: 'Screen', detail: 'Any reply or piece of code of this chat' },
       { id: '__modal:bookmarks', label: 'Bookmarks (/bookmarks)', category: 'Screen', detail: 'The replies and pieces of code you saved' },
       { id: '__modal:forges', label: 'Pull Requests and Issues', category: 'Screen', detail: 'At GitHub, GitLab, Forgejo, Bitbucket and Azure DevOps: read, review and open them' },
+      { id: '__modal:watched-checks', label: 'Watched Checks', category: 'Screen', detail: 'Branches on GitHub whose checks GoodVibes watches: add one, look now, stop watching' },
       { id: '__modal:jira', label: 'Issues on Jira', category: 'Screen', detail: 'Your open issues, a search through all of them, and new ones of any type' },
       { id: '__modal:linear', label: 'Issues on Linear', category: 'Screen', detail: 'The issues of all teams or of one, and new ones' },
       { id: '__modal:board', label: 'Board', category: 'Screen', detail: 'What is to be done, being done and finished: put work on it, move it, sort in new things' },
@@ -2616,6 +2646,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (!picked) return;
 
     if (picked.id === '__modal:shortcuts') { openShortcutsModal(); return; }
+    if (picked.id === '__modal:assistant') { await openWorkspaceModal('assistant'); return; }
+    if (picked.id === '__modal:assistant-list') { await openWorkspaceModal('assistant-list'); return; }
+    if (picked.id === '__modal:assistant-settings') { await openWorkspaceModal('assistant-settings'); return; }
+    if (picked.id === '__modal:watched-checks') { await openWorkspaceModal('watched-checks'); return; }
+    if (picked.id === '__modal:assistant-pause') { await pauseAssistant(tui, actions); return; }
     if (picked.id === '__modal:settings') { await openWorkspaceModal('settings'); return; }
     if (picked.id === '__modal:autonomy') { await openWorkspaceModal('autonomy'); return; }
     if (picked.id === '__modal:theme') { await openWorkspaceModal('theme'); return; }
@@ -3225,6 +3260,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || isSwitched || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
     if (reconnectedNow || isSwitched || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
     if (reconnectedNow || isSwitched || st.occasionChanges !== prevState.occasionChanges) tui.dateReminders.read(tui.client, renderNow);
+    if (reconnectedNow || isSwitched || st.listChanges?.assistant !== prevState.listChanges?.assistant) tui.assistant.read(tui, renderNow);
+    if (reconnectedNow || isSwitched || st.listChanges?.browser !== prevState.listChanges?.browser) tui.openBrowsers.read(tui, renderNow);
     // Without an answer the switches stay as they were.
     if (reconnectedNow || isSwitched) followModuleSwitches(tui, renderNow).catch(() => {});
     tellPages(tui, reconnectedNow, st, prevState);
@@ -3304,7 +3341,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const takeInput = (events: readonly TerminalEvent[], how?: Parameters<typeof handleTerminalEvent>[3]): void => {
     // What came from the service last must stand on the screen before a key or a click counts for it.
     if (tui.modal || tui.activeWorkspaceModal) frameScheduler.flushNow();
-    else if (events.length > 0) tui.dateReminders.seen(tui.client);
+    else if (events.length > 0) {
+      tui.dateReminders.seen(tui.client);
+      tui.assistant.personActs(tui);
+    }
     tui.rowsOnScreen.byPerson(() => {
       frameScheduler.batch(() => {
         for (const ev of events) handleTerminalEvent(tui, actions, ev, how);
@@ -3375,7 +3415,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       return;
     }
     endUnmarkedPaste();
+    const { hasFocus } = tui.decoder;
     const decodedEvents = tui.decoder.feed(chunk);
+    // What stands on the screen is seen from now on
+    if (tui.decoder.hasFocus && !hasFocus) scheduleRender('frame');
     let keyEventCount = 0;
     for (const ev of decodedEvents) {
       if (ev.kind === 'key') keyEventCount += 1;
@@ -3519,6 +3562,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     followCommits();
     void refreshPluginCommands();
     tui.dateReminders.read(tui.client, renderNow);
+    tui.assistant.read(tui, renderNow);
+    tui.openBrowsers.read(tui, renderNow);
 
     // Non-blocking bounded OSC 10/11/4 probe on startup so both `auto` theme AND `dimGrid`
     // receive real terminal foreground/background colors

@@ -51,6 +51,8 @@ export const CHANGING_LISTS = [
   'pinnedModels',
   /** What someone staged, committed or took back in one of the apps, and the worktrees they made or removed there. */
   'git',
+  /** The pages that agents have open in the browser, and whether the user has it or an agent asks them to. */
+  'browser',
   /** The user's shells: one is opened, ends, or is closed. */
   'terminals',
   /** What a restart cut off, and what failed at every try: something is added, done again, or left as it is. */

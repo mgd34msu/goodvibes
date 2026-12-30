@@ -866,10 +866,15 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'queue',
       category: 'session',
-      summary: 'The messages that wait for the reply to end: see, change or delete them',
-      usage: '/queue [list|edit <id> <text>|delete <id>]',
-      complete: (a) => (a.length <= 1 ? ['list', 'edit', 'delete'] : []),
+      summary: 'The messages that wait for the reply to end: see, add, change or delete them',
+      usage: '/queue [list|add <text>|edit <id> <text>|delete <id>]',
+      complete: (a) => (a.length <= 1 ? ['list', 'add', 'edit', 'delete'] : []),
       async run(args, ctx) {
+        if (args[0] === 'add' && args[1]) {
+          const said = await sendFrom(ctx, 'turn.send', { content: typedAfter(ctx, args, 1) }, 'It goes out when the reply has ended.');
+          if (said && ctx.client.getState().queuedBySession[ctx.sessionId]?.length) ctx.write(`${said}\n`);
+          return;
+        }
         if (args[0] === 'delete' && args[1]) {
           await ctx.client.call('queue.delete', { sessionId: ctx.sessionId, itemId: args[1] });
           ctx.write('This message will not be sent.\n');

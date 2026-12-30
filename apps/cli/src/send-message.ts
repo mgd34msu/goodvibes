@@ -24,6 +24,8 @@ export interface OutgoingMessage {
   /** Without any, one in the place of another takes the files of that along. */
   readonly attachments?: readonly FileToSend[] | undefined;
   readonly inPlaceOf?: InPlaceOf | undefined;
+  /** The running reply takes it in and goes on with its work, if it can. */
+  readonly intoReply?: boolean | undefined;
 }
 
 /** A message that got no answer, so that nobody here knows whether it is in the conversation. */

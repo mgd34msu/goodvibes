@@ -48,8 +48,8 @@ export interface Sending {
   readonly client: object;
   readonly text: string;
   readonly files: readonly DraftFile[];
-  /** It goes into the turn that runs. */
-  readonly isSteer: boolean;
+  /** It waits for the running reply to end, and doesn't go into it. */
+  readonly isAfterReply: boolean;
   /** Whether a `/` at its start is for a command. */
   readonly mayBeCommand: boolean;
 }

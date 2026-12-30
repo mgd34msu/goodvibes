@@ -3612,7 +3612,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           const message = await withMentionedFiles(tui.client, sessionId, promptText, folder, (note) => errOut(`${note}\n`));
           const { content } = message;
           onSend(content);
-          await sendMessage(tui.client, 'turn.send', { sessionId, ...message }, {
+          await sendMessage(tui.client, 'turn.send', { sessionId, intoReply: true, ...message }, {
             ...messageHooks,
             onSent: (messageId) => {
               messageHooks.onSent?.(messageId);

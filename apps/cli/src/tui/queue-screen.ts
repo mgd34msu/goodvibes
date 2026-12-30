@@ -1,5 +1,6 @@
 /** The messages of a chat that wait for the reply to end, as pages of the terminal app: read one, change it or take it back. */
 import { firstChars, NO_LONGER_WAITS, shownMessage, withOtherText, type QueuedMessageRecord } from '@goodvibes/contracts';
+import { sendMessage } from '../send-message.ts';
 import { oneLine } from './modals/mail.ts';
 import { PagesScreen, type View as PagesView } from './pages.ts';
 import { clipText } from './surface-kit.ts';
@@ -37,13 +38,31 @@ class QueueScreen extends PagesScreen<Page> {
     return {
       title: '',
       lines: [{ text: waiting.length === 0 ? 'No message waits to be sent in this chat.' : 'They go out in this order, each when the reply before it has ended.' }],
-      rows: waiting.map((message, at) => ({
-        id: message.id,
-        label: `#${at + 1}`,
-        detail: clipText(oneLine(firstChars(shownMessage(message), 4 * TEXT_CHARS)), TEXT_CHARS),
-        run: () => this.open({ at: 'message', id: message.id }),
-      })),
+      rows: [
+        ...waiting.map((message, at) => ({
+          id: message.id,
+          label: `#${at + 1}`,
+          detail: clipText(oneLine(firstChars(shownMessage(message), 4 * TEXT_CHARS)), TEXT_CHARS),
+          run: () => this.open({ at: 'message', id: message.id }),
+        })),
+        { id: 'add', label: 'Write a Message', detail: 'For when the reply has ended', run: () => this.add() },
+      ],
     };
+  }
+
+  private add(): void {
+    this.write({
+      label: 'Message',
+      before: '',
+      problemOf: (text) => (text.trim() === '' ? 'Write what to send.' : undefined),
+      save: (_, text) => {
+        const close = this.closeOnceTaken();
+        this.attempt(async () => {
+          await sendMessage(this.client, 'turn.send', { sessionId: this.sessionId, content: text.trim() });
+          close();
+        }, 'The message is sent, or goes out when the reply has ended.');
+      },
+    });
   }
 
   private messageView(id: string): View {

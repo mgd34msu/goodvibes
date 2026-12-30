@@ -3,6 +3,7 @@ import {
   ArrowUp,
   Camera,
   ChevronDown,
+  Clock,
   GitBranch,
   Mic,
   MicOff,
@@ -1061,13 +1062,13 @@ export function ChatView(props: {
     void loadPart(() => import('../lib/large-files.ts')).then(({ dropLargeFile }) => dropLargeFile(client, activeSessionId, file)).catch(() => {});
   };
 
-  const handleSend = async (steer = false): Promise<void> => {
+  const handleSend = async (isAfterReply = false): Promise<void> => {
     if (!client) return;
     // What is sent shows at the end of the chat. A command only opens something.
-    const isCommand = !steer && composer.trimStart().startsWith('/');
+    const isCommand = !isAfterReply && composer.trimStart().startsWith('/');
     if (!isCommand && (composer.trim() !== '' || attachments.length > 0)) scroll.toEnd();
     // Taken before the session is made, so that a second Enter makes no second one.
-    let next = draft.startSending({ client, isSteer: steer && isTurnActive, mayBeCommand: !steer });
+    let next = draft.startSending({ client, isAfterReply, mayBeCommand: !isAfterReply });
     /** Where it goes, and all that is sent off meanwhile. */
     let sid: string | undefined;
     while (next) {
@@ -1092,7 +1093,6 @@ export function ChatView(props: {
     to: string | undefined,
     onEnd: (done: 'message' | 'command' | undefined, failure?: string) => void,
   ): Promise<string | undefined> => {
-    const { isSteer } = sending;
     const raw = sending.text.trim();
     const writtenIn = to ?? activeSessionId;
     /** Nobody has gone to another chat or page since. */
@@ -1149,9 +1149,10 @@ export function ChatView(props: {
         there = { messages, queued };
       }
       try {
-        const sent = await callWithStepUp<{ readonly messageId?: string } | undefined>(isSteer ? 'turn.steer' : 'turn.send', {
+        const sent = await callWithStepUp<{ readonly messageId?: string } | undefined>('turn.send', {
           sessionId: sid,
           content,
+          ...(sending.isAfterReply ? {} : { intoReply: true }),
           ...(files.length > 0 ? { attachments: files } : {}),
         }, { idempotencyKey: keyOfSending(sid, content, sending, there) });
         noteAnswered(sid, sent?.messageId);
@@ -1165,7 +1166,6 @@ export function ChatView(props: {
         return sid;
       }
       done = 'message';
-      if (isSteer && isHere()) onNotify('Sent into the running reply', 'info');
     } catch (err) {
       isChatGone = isRefused(err, 'SESSION_NOT_FOUND');
       failure = isChatGone ? 'The chat you wrote this in is deleted. Your message was not sent and is in the message box here.' : errMsg(err);
@@ -2049,7 +2049,7 @@ export function ChatView(props: {
             <span className="gv-muted" style={{ fontSize: 12 }}>
               {isPaused
                 ? 'This chat is paused until you resume it in Fleet.'
-                : `${isTouch ? 'Send Now' : `${MOD_KEY}+Enter`} sends a message into the running reply instead`}
+                : 'Each goes out when the reply before it has ended'}
             </span>
           </div>
           {queued.map((item, idx) => {
@@ -2274,7 +2274,7 @@ export function ChatView(props: {
             enterKeyHint="enter"
             placeholder={
               isTurnActive
-                ? isTouch ? 'The arrow sends it after this reply, Send Now into it' : `Enter sends it after this reply, ${MOD_KEY}+Enter into it`
+                ? isTouch ? 'Write while it works' : `Write while it works, or ${MOD_KEY}+Enter for after this reply`
                 : assistantName
                   ? offeredText ?? `Write to ${assistantName}`
                   : isNewChat
@@ -2559,10 +2559,10 @@ export function ChatView(props: {
                       className="gv-btn"
                       style={{ padding: '4px 9px', fontSize: 12 }}
                       disabled={!composer.trim() && attachments.length === 0}
-                      title={withKey('Send it into the running reply', `${MOD_KEY}+Enter`)}
+                      title={withKey('Send it when this reply has ended', `${MOD_KEY}+Enter`)}
                       onClick={() => void handleSend(true)}
                     >
-                      <Zap size={13} /> Send Now
+                      <Clock size={13} /> Send After
                     </button>
                     <StopButton isStopping={isBeingStopped} title={withKey('Stop the reply', 'Esc')} onStop={stopSession} />
                   </>
@@ -2570,8 +2570,8 @@ export function ChatView(props: {
                 <button
                   type="button"
                   className="gv-send-circle"
-                  aria-label={isTurnActive ? 'Send after this reply' : 'Send message'}
-                  title={withKey(isTurnActive ? 'Send it after this reply' : 'Send message', 'Enter')}
+                  aria-label="Send message"
+                  title={withKey(isTurnActive ? 'Send it while the agent goes on' : 'Send message', 'Enter')}
                   disabled={!composer.trim() && attachments.length === 0}
                   onClick={() => void handleSend(false)}
                 >

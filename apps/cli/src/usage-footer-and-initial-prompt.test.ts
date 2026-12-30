@@ -257,7 +257,7 @@ describe('usage footer and initial prompt', () => {
       onReadyController: (c) => { ctrl = c; },
     });
 
-    expect(await sent.promise).toEqual({ sessionId: s1.id, content: '!echo pwned && inspect @../outside.txt' });
+    expect(await sent.promise).toEqual({ sessionId: s1.id, content: '!echo pwned && inspect @../outside.txt', intoReply: true });
     // MUST NEVER invoke executeLine (no `!cmd` shell exec, no `/slash`, no `:wq`, no approval confusion)
     expect(executedLines).toEqual([]);
     const histText = readHistoryText(ctrl);

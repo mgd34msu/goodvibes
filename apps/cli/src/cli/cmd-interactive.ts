@@ -591,6 +591,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     await sendMessage(activeClient, 'turn.send', {
       sessionId: curSid,
       content,
+      intoReply: true,
       ...(attachments.length > 0 ? { attachments } : {}),
     }, {
       ...hooks.messageHooks,

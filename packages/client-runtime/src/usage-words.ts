@@ -231,7 +231,7 @@ export function usageSourceWords({ program, status, folders, completeSince }: Us
   };
 }
 
-export function usageMachineLine({ status, reading, error }: UsageMachineState): string {
+export function usageMachineLine({ status, reading, error }: Pick<UsageMachineState, 'status' | 'reading' | 'error'>): string {
   const progress = reading && reading.all > 0 ? ` (${reading.done.toLocaleString()} of ${reading.all.toLocaleString()} files)` : '';
   switch (status) {
     case 'asking': return 'asking';

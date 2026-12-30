@@ -17,15 +17,18 @@ function isTimeZone(name: string): boolean {
   }
 }
 
-const HistoryInput = z.object({
-  from: z.number().int().min(0),
-  to: z.number().int().min(0),
+const ActivityInput = z.object({
   timeZone: z.string().min(1).max(64).refine(isTimeZone, 'This time zone is not known here'),
-  by: z.enum(['hour', 'day']),
   /** Go through the programs' records once more. */
   read: z.boolean().optional(),
   /** The mark of the answer the client has already. */
   known: z.string().max(64).optional(),
+});
+
+const HistoryInput = ActivityInput.extend({
+  from: z.number().int().min(0),
+  to: z.number().int().min(0),
+  by: z.enum(['hour', 'day']),
 }).refine(
   ({ from, to, by }) => from < to && to - from <= (by === 'hour' ? MAX_DAYS_BY_HOUR : MAX_DAYS) * DAY_MS,
   'This period is empty or too long',
@@ -40,6 +43,14 @@ export function registerUsageRpcs(ctx: ModuleContext, { usageHistory }: DaemonCo
     description: 'Tokens and cost of every program over time, by day or hour, model, project and conversation',
     inputSchema: HistoryInput,
     handler: async ({ read, known, ...request }) => usageHistory.history(request, { read, known }),
+  });
+
+  ctx.registerRpc({
+    method: 'usage.activity',
+    riskClass: 'read',
+    description: 'Tokens of every program on every day since the first record, the longest reply, and the thinking levels, skills and plugins used',
+    inputSchema: ActivityInput,
+    handler: async ({ timeZone, read, known }) => usageHistory.activity(timeZone, { read, known }),
   });
 
   ctx.registerRpc({

@@ -1,7 +1,11 @@
 /** What every reply in GoodVibes used, as the program that gave it said. */
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
+import type { UsageCount, UsageReplies } from '@goodvibes/contracts/usage';
 import { costsFromRunningTotals, runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { serverOfCall, toolsUsed, type CalledTool, type ToolsUsed } from './tools-used.ts';
+
+export { serverOfCall, toolsUsed, type CalledTool, type ToolsUsed } from './tools-used.ts';
 
 export const MAX_RECORDED_TOKENS_PER_TURN = 1_000_000_000;
 export const MAX_RECORDED_COST_USD = 1_000_000;
@@ -52,15 +56,77 @@ function correctClaudeCodeCosts(db: Database): void {
   rows.forEach((row, index) => update.run(costs[index] ?? row.total, row.place));
 }
 
+const hasTable = (db: Database, name: string): boolean =>
+  db.query<{ n: number }, [string]>("SELECT 1 AS n FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== null;
+
+/**
+ * `usage_replies` has how long each reply was worked on, without the time it was paused. `ended_at` is NULL for one that has
+ * not come to its end, and `thinking` for one from before it was noted. `usage_tools` counts the replies that took in a skill,
+ * and the calls of the tools of a plugin or an MCP server. Both outlive the chats.
+ */
+const REPLIES_DDL = `
+  CREATE TABLE usage_replies (
+    turn_id TEXT PRIMARY KEY,
+    thinking TEXT,
+    took_ms INTEGER NOT NULL,
+    ended_at INTEGER
+  ) WITHOUT ROWID;
+  CREATE TABLE usage_tools (
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    uses INTEGER NOT NULL,
+    PRIMARY KEY (kind, name)
+  ) WITHOUT ROWID;
+`;
+
+/** What was given here and not brought in from elsewhere: a message is changed for the last time when its reply ends. */
+const REPLIES_THERE = `
+  INSERT INTO usage_replies (turn_id, took_ms, ended_at)
+  SELECT turn_id, max(0, max(updated_at) - min(created_at)), max(updated_at) FROM messages
+  WHERE role = 'assistant' AND turn_id IS NOT NULL AND is_from_elsewhere IS NULL
+    AND session_id IN (SELECT session_id FROM usage_ledger)
+  GROUP BY turn_id HAVING sum(delivery_state <> 'sent') = 0
+`;
+
+function addTools(db: Database, { skills, plugins }: ToolsUsed): void {
+  const add = db.query(`
+    INSERT INTO usage_tools (kind, name, uses) VALUES (?, ?, ?) ON CONFLICT (kind, name) DO UPDATE SET uses = uses + excluded.uses
+  `);
+  for (const skill of skills) add.run('skill', skill, 1);
+  for (const [plugin, uses] of plugins) add.run('plugin', plugin, uses);
+}
+
+function countToolsThere(db: Database): void {
+  const rows = db.query<{ calls: string }, []>(`
+    SELECT json_group_array(json_object('toolName', call.value ->> 'toolName', 'label', call.value ->> 'label')) AS calls
+    FROM messages, json_each(tools_json) AS call
+    WHERE role = 'assistant' AND turn_id IS NOT NULL AND is_from_elsewhere IS NULL AND session_id IN (SELECT session_id FROM usage_ledger)
+      AND (instr(tools_json, 'mcp') > 0 OR instr(tools_json, 'Reading skill ') > 0 OR instr(tools_json, 'SKILL.md') > 0)
+      AND call.value ->> 'toolName' IS NOT NULL AND call.value ->> 'label' IS NOT NULL
+    GROUP BY turn_id
+  `).all();
+  for (const { calls } of rows) addTools(db, toolsUsed(JSON.parse(calls) as readonly CalledTool[], serverOfCall));
+}
+
 const MIGRATIONS: readonly SchemaMigrationSpec[] = [{
   version: 1,
   name: 'usage_ledger_v1',
   checksumSource: LEDGER_DDL + CARRY_FORWARD,
   up(db) {
     runStatements(db, LEDGER_DDL);
-    if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mod_usage_ledger'").get()) return;
+    if (!hasTable(db, 'mod_usage_ledger')) return;
     db.exec(CARRY_FORWARD);
     correctClaudeCodeCosts(db);
+  },
+}, {
+  version: 2,
+  name: 'usage_replies',
+  checksumSource: REPLIES_DDL + REPLIES_THERE,
+  up(db) {
+    runStatements(db, REPLIES_DDL);
+    if (!hasTable(db, 'messages')) return;
+    db.exec(REPLIES_THERE);
+    countToolsThere(db);
   },
 }];
 
@@ -80,6 +146,17 @@ export interface ReplyUsage {
   readonly thinkingTokens?: number | undefined;
   /** Missing when it is not known. */
   readonly costUsd?: number | undefined;
+}
+
+/** A reply, or the part of it since it went on after a pause. */
+export interface ReplyWork {
+  readonly turnId: string;
+  /** The thinking level it was asked for at; empty for the one the model has by itself. */
+  readonly thinking: string;
+  readonly tookMs: number;
+  /** It came to its end, and wasn't stopped. */
+  readonly isWhole: boolean;
+  readonly tools: ToolsUsed;
 }
 
 export interface LedgerRow {
@@ -139,6 +216,31 @@ export class UsageLedger {
       recordedAt,
     );
     return { id, recordedAt };
+  }
+
+  recordReply({ turnId, thinking, tookMs, isWhole, tools }: ReplyWork): void {
+    this.db.transaction(() => {
+      this.db.query(`
+        INSERT INTO usage_replies (turn_id, thinking, took_ms, ended_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT (turn_id) DO UPDATE SET thinking = excluded.thinking, took_ms = took_ms + excluded.took_ms, ended_at = excluded.ended_at
+      `).run(turnId, thinking, Math.max(0, Math.round(tookMs)), isWhole ? Date.now() : null);
+      addTools(this.db, tools);
+    })();
+  }
+
+  /** What all replies come to that were given here. */
+  replies(): UsageReplies {
+    const longest = this.db.query<{ took: number | null }, []>('SELECT max(took_ms) AS took FROM usage_replies WHERE ended_at IS NOT NULL').get();
+    const thinking = this.db.query<UsageCount, []>(
+      'SELECT thinking AS name, count(*) AS count FROM usage_replies WHERE thinking IS NOT NULL GROUP BY 1 ORDER BY 2 DESC, 1',
+    ).all();
+    const uses = this.db.query<UsageCount, [string]>('SELECT name, uses AS count FROM usage_tools WHERE kind = ? ORDER BY uses DESC, name');
+    return {
+      ...(typeof longest?.took === 'number' ? { longestMs: longest.took } : {}),
+      thinking,
+      skills: uses.all('skill'),
+      plugins: uses.all('plugin'),
+    };
   }
 
   /** What a reply has cost, known only after it was recorded. The answer is what was recorded of its cost until then. */

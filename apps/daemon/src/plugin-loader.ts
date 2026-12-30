@@ -1325,6 +1325,11 @@ export class DaemonPluginHost {
     owned.add(tool.name);
   }
 
+  /** The plugin a tool comes from. */
+  pluginOfTool(name: string): string | undefined {
+    return this.toolOwners.get(name)?.pluginId;
+  }
+
   private handleUnregisterTool(name: string, pluginId: string): void {
     const owner = this.toolOwners.get(name);
     if (owner && owner.pluginId === pluginId) {

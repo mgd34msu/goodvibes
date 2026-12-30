@@ -839,6 +839,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'turn.send': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'turn.steer': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'turn.ahead': SCOPED_WRITE_PEER_SESSION_REQUIRED,
+  'usage.activity': SCOPED_READ_FORBIDDEN,
   'usage.conversation': SCOPED_READ_FORBIDDEN,
   'usage.countModel': SCOPED_WRITE_FORBIDDEN,
   'usage.history': SCOPED_READ_FORBIDDEN,

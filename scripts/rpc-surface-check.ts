@@ -799,6 +799,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'turn.resend': 'ui',
   'turn.send': 'ui',
   'turn.steer': 'ui',
+  'usage.activity': 'ui',
   'usage.conversation': 'ui',
   'usage.countModel': 'ui',
   'usage.history': 'ui',

@@ -1,7 +1,7 @@
 /** Adds up the entries of a period: by day or hour, program, model, project and conversation. */
 import {
   USAGE_FIGURES, sentFigures, usageSlots,
-  type SentFigures, type UsageConversation, type UsageFigures, type UsageHistory, type UsageProject,
+  type SentFigures, type UsageConversation, type UsageDay, type UsageFigures, type UsageHistory, type UsageProject,
   type UsageRequest, type UsageRow, type UsageSourceCount, type UsageSpeed,
 } from '@goodvibes/contracts/usage';
 import type { UsageStore } from './store.ts';
@@ -118,6 +118,36 @@ export function readHistory(
   } finally {
     db.exec('DROP TABLE temp.picked');
   }
+}
+
+/** The tokens of every day since the first record, by program. */
+export function readDays(
+  store: UsageStore,
+  timeZone: string,
+  leftOut: { readonly models: readonly string[]; readonly programs: readonly string[] },
+): UsageDay[] {
+  const ids = (all: readonly string[]): string => all.map((name) => store.nameId(name)).join(', ');
+  const quarters = store.db.query<OwnerRow & { quarter: number; tokens: number; requests: number; fast: number }, []>(`
+    SELECT at / ${QUARTER_MS} AS quarter, program, source, sum(input + cache_read + cache_write + output) AS tokens,
+      count(*) AS requests, sum(speed <> 'standard') AS fast
+    FROM usage_entries
+    WHERE model NOT IN (${ids(leftOut.models)}) AND program NOT IN (${ids(leftOut.programs)})
+    GROUP BY 1, 2, 3 ORDER BY 1
+  `).all();
+  const [first] = quarters;
+  if (!first) return [];
+  const slots = usageSlots({ from: first.quarter * QUARTER_MS, to: (quarters.at(-1)!.quarter + 1) * QUARTER_MS, timeZone, by: 'day' });
+  const days = new Map<string, UsageDay>();
+  for (const { quarter, program, source, tokens, requests, fast } of quarters) {
+    const at = slotOf(slots, quarter * QUARTER_MS);
+    const key = [at, program, source].join(' ');
+    const known = days.get(key);
+    const folder = known ? '' : store.nameOf(source);
+    days.set(key, known
+      ? { ...known, tokens: known.tokens + tokens, requests: known.requests + requests, fast: known.fast + fast }
+      : { at, program: store.nameOf(program), ...(folder ? { source: folder } : {}), tokens, requests, fast });
+  }
+  return [...days.values()];
 }
 
 function summed(known: SentFigures, row: UsageFigures): SentFigures {

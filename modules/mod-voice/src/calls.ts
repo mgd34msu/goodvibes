@@ -24,7 +24,7 @@ import { Aloud } from './aloud.ts';
 import { endingOf, phraseIn, type CallPhrase } from './call-words.ts';
 import type { SpeechPart } from './capture/recordings.ts';
 import { Hearing, type Ear, type Listener } from './hearing.ts';
-import { LiveHearing, type OpensEar } from './live-hearing.ts';
+import { LiveHearing, type ServerEar } from './live-hearing.ts';
 import type { SpokenSound } from './providers/answers.ts';
 import { NoSpeechServiceError } from './providers/voices.ts';
 import { TtsTextChunker } from './spoken-turn.ts';
@@ -214,8 +214,7 @@ class SpokenCall {
     readonly device: string,
     private readonly services: CallServices,
     private readonly onEnd: () => void,
-    /** A server that listens, and whether it writes down too. */
-    server?: { readonly open: OpensEar; readonly writesDown: boolean },
+    server?: ServerEar,
   ) {
     const { sessionId, language } = begun;
     const onInstead = (instead: InsteadOf): void => this.tellInstead(instead);
@@ -238,10 +237,11 @@ class SpokenCall {
         this.tell({ type: 'problem', of: 'hearing', text: reasonOf(err) });
       },
     };
-    this.hearing = server ? new LiveHearing(server.open, services.isAhead() ? QUIET_AHEAD_MS : QUIET_MS, language, writeDown, server.writesDown, {
+    this.hearing = server ? new LiveHearing(server, services.isAhead() ? QUIET_AHEAD_MS : QUIET_MS, language, writeDown, {
       ...listener,
       hears: (isSpeaking) => { this.tell({ type: 'hears', isSpeaking }); },
       isBegun: (utterance, text) => { this.tell({ type: 'heard', utterance, text: this.wholeOf(text), isSent: false }); },
+      pauseAfter: (text) => this.pauseAfter(text),
       isSpeaking: () => this.aloud.isSpeaking,
       onLost: (why) => {
         if (this.isOver) return;
@@ -365,10 +365,14 @@ class SpokenCall {
 
   private isUnderstood(utterance: number, text: string): number {
     this.tell({ type: 'heard', utterance, text: this.wholeOf(text), isSent: false });
-    const ending = endingOf(text, this.services.languageOf(text, this.begun.language));
-    this.hasFullStops ||= ending === 'question' || ending === 'sentence';
     // With the reply to its first half in the way there is nothing to begin yet
     if (this.services.isAhead() && !this.firstHalf()) this.services.chats.beginAhead(this.begun.sessionId, text);
+    return this.pauseAfter(text);
+  }
+
+  private pauseAfter(text: string): number {
+    const ending = endingOf(text, this.services.languageOf(text, this.begun.language));
+    this.hasFullStops ||= ending === 'question' || ending === 'sentence';
     return (this.services.waits?.pause ?? PAUSES[ending === 'untold' && this.hasFullStops ? 'open' : ending]) * this.patience;
   }
 
@@ -674,8 +678,7 @@ export class SpokenCalls {
     return call;
   }
 
-  /** @param server a server that listens, and whether it writes down too */
-  start(begun: BeginCall, server?: { readonly open: OpensEar; readonly writesDown: boolean }): void {
+  start(begun: BeginCall, server?: ServerEar): void {
     const device = this.services.device();
     if (!this.isFree(begun.callId, device)) throw new Error('There is a call of this name already');
     const known = this.all.get(begun.callId);

@@ -73,7 +73,7 @@ describe('speech servers of the user', () => {
         ask: () => Promise.reject(new Error('Nothing is asked for')),
         openSocket: (path) => new WebSocket(new URL(path, `ws://127.0.0.1:${server.port}`)),
       };
-      const ear = hearLive(at, { silenceMs: 200, onReady: () => {}, onSpeech: () => {}, onText: heard.resolve, onUnwritten: heard.reject, onLost: heard.reject });
+      const ear = hearLive(at, { silenceMs: 200, onSpeech: () => {}, onText: heard.resolve, onUnwritten: heard.reject, onLost: heard.reject });
       ear.push(Buffer.alloc(640));
       expect(await heard.promise).toBe('960 bytes');
       ear.close();

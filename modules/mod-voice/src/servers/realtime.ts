@@ -31,13 +31,12 @@ export interface LiveHearingWanted {
   readonly language?: string | undefined;
   /** The server tells of a silence of this length. */
   readonly silenceMs: number;
-  /** The server is ready to hear. */
-  readonly onReady: () => void;
-  readonly onSpeech: (isSpeaking: boolean) => void;
+  /** With the name the server has for what is said now. */
+  readonly onSpeech: (isSpeaking: boolean, id: string | undefined) => void;
   /** What was said from one time somebody began to the next time they stopped. Without `isWhole` it is only the beginning. */
-  readonly onText: (text: string, isWhole: boolean) => void;
-  /** It couldn't write down what was said last. */
-  readonly onUnwritten: (why: Error) => void;
+  readonly onText: (text: string, isWhole: boolean, id: string | undefined) => void;
+  /** It couldn't write that down. */
+  readonly onUnwritten: (why: Error, id: string | undefined) => void;
   /** The connection is gone, or the server doesn't do this. */
   readonly onLost: (why: Error) => void;
 }
@@ -137,8 +136,9 @@ export function hearLive(at: ServerAt, wanted: LiveHearingWanted): LiveEar {
   let early: Buffer[] = [];
   let isReady = false;
   let isOver = false;
-  /** The beginning of what is being written down. */
+  /** The beginning of what is being written down, and what the server calls that. */
   let begun = '';
+  let begunId: string | undefined;
   const send = (event: object): void => { if (socket.readyState === 1) socket.send(JSON.stringify(event)); };
   const append = (sound: Buffer): void => {
     const audio = raise.next(sound);
@@ -165,11 +165,12 @@ export function hearLive(at: ServerAt, wanted: LiveHearingWanted): LiveEar {
     clearTimeout(silence);
     for (const sound of early) append(sound);
     early = [];
-    wanted.onReady();
   };
 
   socket.onmessage = ({ data }: MessageEvent<unknown>) => {
     const event = readEvent(data);
+    const itemId = listIn(event, 'item_id');
+    const id = typeof itemId === 'string' ? itemId : undefined;
     switch (listIn(event, 'type')) {
       case 'session.created':
         send({ type: 'session.update', session: sessionFor(listIn(event, 'session'), wanted) });
@@ -178,27 +179,28 @@ export function hearLive(at: ServerAt, wanted: LiveHearingWanted): LiveEar {
         ready();
         return;
       case 'input_audio_buffer.speech_started':
-        wanted.onSpeech(true);
+        wanted.onSpeech(true, id);
         return;
       case 'input_audio_buffer.speech_stopped':
-        wanted.onSpeech(false);
+        wanted.onSpeech(false, id);
         return;
       case 'conversation.item.input_audio_transcription.delta': {
         const more = listIn(event, 'delta');
         if (typeof more !== 'string') return;
-        begun += more;
-        wanted.onText(begun, false);
+        begun = id === begunId ? begun + more : more;
+        begunId = id;
+        wanted.onText(begun, false, id);
         return;
       }
       case 'conversation.item.input_audio_transcription.completed': {
         const text = listIn(event, 'transcript');
         begun = '';
-        wanted.onText(typeof text === 'string' ? text : '', true);
+        wanted.onText(typeof text === 'string' ? text : '', true, id);
         return;
       }
       case 'conversation.item.input_audio_transcription.failed':
         begun = '';
-        wanted.onUnwritten(new Error(`${at.who} could not write it down${reasonIn(event)}`));
+        wanted.onUnwritten(new Error(`${at.who} could not write it down${reasonIn(event)}`), id);
         return;
       case 'response.created':
         // The agent of the chat answers
@@ -208,7 +210,7 @@ export function hearLive(at: ServerAt, wanted: LiveHearingWanted): LiveEar {
         // That answer was over already
         if (listIn(listIn(event, 'error'), 'event_id') === CANCEL) return;
         const why = new Error(`${at.who} reports a problem${reasonIn(event)}`);
-        if (isReady) wanted.onUnwritten(why);
+        if (isReady) wanted.onUnwritten(why, undefined);
         else lost(why);
         return;
       }

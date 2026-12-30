@@ -9,7 +9,7 @@ import { Loudness, SILENCE_RMS, samplesOf, type SpeechPart } from './capture/rec
 /** From this length on a part is not written down once more when the person goes on after a pause. */
 const WHOLE_PART_MS = 15_000;
 
-const bytesOf = (ms: number): number => ms * (PCM_RATE / 1000) * 2;
+export const bytesOf = (ms: number): number => ms * (PCM_RATE / 1000) * 2;
 
 export function loudnessOf(sound: Buffer): Loudness {
   const loudness = new Loudness(PCM_RATE);
@@ -65,21 +65,140 @@ interface Trial {
   readonly upTo: number;
   readonly text: Promise<string>;
   readonly stop: AbortController;
+  /** The text, once it is there. */
+  known?: string | undefined;
   timer?: ReturnType<typeof setTimeout> | undefined;
 }
 
-/** One thing the person says, from the first word to the pause after the last one. */
-interface Utterance {
-  readonly index: number;
+export interface HeardBy {
+  /** It may be GoodVibes' own voice. */
   readonly isOverSpeech: boolean;
-  readonly sound: Buffer[];
-  bytes: number;
+  readonly write: (sound: Buffer, signal: AbortSignal | undefined) => Promise<string>;
+  /** What was said up to a pause, when that comes in another way than by `write`. `from` is where the sound begins in the whole. */
+  readonly inPause?: ((sound: Buffer, from: number, signal: AbortSignal) => Promise<string>) | undefined;
+  readonly listener: Listener;
+}
+
+/** One thing the person says, from the first word to the pause after the last one. */
+export class Utterance {
+  /** The sound of it, as plain numbers. */
+  private readonly sound: Buffer[] = [];
+  bytes = 0;
   /** The texts of its parts that aren't written down again, and where the one after them begins. */
-  readonly texts: Promise<string>[];
-  from: number;
-  trial?: Trial | undefined;
+  private readonly texts: Promise<string>[] = [];
+  private from = 0;
+  private trial: Trial | undefined;
   /** It was over there. */
-  endedAt?: number | undefined;
+  endedAt: number | undefined;
+
+  constructor(readonly index: number, private readonly by: HeardBy) {}
+
+  get isQuiet(): boolean {
+    return this.trial !== undefined;
+  }
+
+  add(sound: Buffer): void {
+    this.sound.push(sound);
+    this.bytes += sound.length;
+  }
+
+  after(at: number): Buffer {
+    return Buffer.concat(this.sound).subarray(at);
+  }
+
+  private written(text: Promise<string>): Promise<string> {
+    // Whoever waits for it hears of the error
+    text.catch(() => {});
+    return text;
+  }
+
+  /** Some speech services take no more than a minute at once. */
+  cutLong(): void {
+    while (this.bytes - this.from >= bytesOf(LONGEST_PART_MS)) {
+      const sound = this.after(this.from);
+      const length = bytesOf(loudnessOf(sound).quietest(PART_MAY_END_MS / 100, LONGEST_PART_MS / 100) * 100);
+      this.texts.push(this.written(this.by.write(sound.subarray(0, length), undefined)));
+      this.from += length;
+    }
+  }
+
+  /** It was only a pause. */
+  goesOn(): void {
+    const { trial } = this;
+    if (!trial) return;
+    this.by.listener.goesOn();
+    this.trial = undefined;
+    clearTimeout(trial.timer);
+    if (trial.upTo - this.from >= bytesOf(WHOLE_PART_MS)) {
+      this.texts.push(trial.text);
+      this.from = trial.upTo;
+    } else {
+      trial.stop.abort(new Error('The person goes on'));
+    }
+  }
+
+  /** Nobody speaks since then. */
+  pauses(since: number): void {
+    const { by, from, index } = this;
+    const { listener } = by;
+    const stop = new AbortController();
+    const sound = this.after(from);
+    const text = by.inPause ? by.inPause(sound, from, stop.signal) : by.write(sound, stop.signal);
+    const trial: Trial = { upTo: this.bytes, stop, text: this.written(text) };
+    this.trial = trial;
+    const isStillIt = (): boolean => this.trial === trial && this.endedAt === undefined;
+    void Promise.all([...this.texts, trial.text]).then((texts) => {
+      if (!isStillIt()) return;
+      const whole = joinSpoken(texts);
+      const isItself = by.isOverSpeech && listener.isItself(whole);
+      if (!whole || isItself) {
+        this.end();
+        listener.isNothing(index, isItself);
+        return;
+      }
+      trial.known = whole;
+      const pause = listener.isUnderstood(index, whole);
+      trial.timer = setTimeout(() => {
+        if (!isStillIt()) return;
+        this.end();
+        listener.isOver(index, whole);
+      }, Math.max(0, since + pause - Date.now()));
+      unrefTimer(trial.timer);
+    }, (err: unknown) => {
+      if (!isStillIt()) return;
+      this.end();
+      listener.isLost(this.after(0), err);
+      listener.isNothing(index, false);
+    });
+  }
+
+  private end(): void {
+    clearTimeout(this.trial?.timer);
+    this.endedAt = this.trial?.upTo ?? this.bytes;
+  }
+
+  /** Nothing more of it comes, so nothing is waited for. */
+  finish(): void {
+    const { trial, by: { isOverSpeech, listener, write } } = this;
+    this.end();
+    if (trial?.known !== undefined) {
+      listener.isOver(this.index, trial.known);
+      return;
+    }
+    trial?.stop.abort(new Error('Nothing more comes'));
+    this.cutLong();
+    void Promise.all([...this.texts, write(this.after(this.from), undefined)]).then((texts) => {
+      const text = joinSpoken(texts);
+      if (text && !(isOverSpeech && listener.isItself(text))) listener.isOver(this.index, text);
+    }).catch((err: unknown) => listener.isLost(this.after(0), err));
+  }
+
+  /** It doesn't become a thought. Gives its sound, unless it may be GoodVibes' own voice. */
+  takeBack(): Buffer | undefined {
+    this.trial?.stop.abort(new Error('The call has ended'));
+    this.end();
+    return this.by.isOverSpeech || this.bytes === 0 ? undefined : this.after(0);
+  }
 }
 
 export class Hearing implements Ear {
@@ -91,6 +210,13 @@ export class Hearing implements Ear {
     private readonly listener: Listener,
   ) {}
 
+  private begin(index: number, isOverSpeech: boolean): Utterance {
+    const { language, writeDown, listener } = this;
+    const one = new Utterance(index, { isOverSpeech, write: (sound, signal) => pcmToWrite(sound, language, writeDown, signal), listener });
+    this.utterance = one;
+    return one;
+  }
+
   get isAtIt(): boolean {
     return this.utterance !== undefined && this.utterance.endedAt === undefined;
   }
@@ -99,118 +225,36 @@ export class Hearing implements Ear {
     const before = this.utterance;
     // One that was over before, sent once more
     if (before && index < before.index) return { received: offset, endedAt: offset };
-    if (before?.index !== index) {
+    let one = before;
+    if (one?.index !== index) {
       if (offset > 0) return { received: 0 };
-      if (before && before.endedAt === undefined) this.finishNow(before);
+      if (one && one.endedAt === undefined) one.finish();
       this.listener.begins();
-      this.utterance = { index, sound: [], bytes: 0, texts: [], from: 0, isOverSpeech: isOverSpeech === true };
+      one = this.begin(index, isOverSpeech === true);
     }
-    const one = this.utterance!;
     if (one.endedAt !== undefined) return { received: one.endedAt, endedAt: one.endedAt };
     if (offset > one.bytes) return { received: one.bytes };
     const fresh = Buffer.from(dataBase64, 'base64').subarray(one.bytes - offset);
     if (fresh.length > 0) {
-      this.goesOn(one);
-      one.sound.push(fresh);
-      one.bytes += fresh.length;
-      this.cutLong(one);
+      one.goesOn();
+      one.add(fresh);
+      one.cutLong();
     }
-    if (quietMs !== undefined && !one.trial) this.isQuiet(one, Date.now() - quietMs);
+    if (quietMs !== undefined && !one.isQuiet) one.pauses(Date.now() - quietMs);
     return { received: one.bytes };
   }
 
   takeWords(index: number): boolean {
     if (this.utterance && index <= this.utterance.index) return false;
-    this.utterance = { index, sound: [], bytes: 0, texts: [], from: 0, isOverSpeech: false, endedAt: 0 };
+    this.begin(index, false).endedAt = 0;
     return true;
-  }
-
-  private textOf(one: Utterance, upTo: number, signal = new AbortController().signal): Promise<string> {
-    const text = pcmToWrite(Buffer.concat(one.sound).subarray(one.from, upTo), this.language, this.writeDown, signal);
-    // Whoever waits for it hears of the error
-    text.catch(() => {});
-    return text;
-  }
-
-  /** Some speech services take no more than a minute at once. */
-  private cutLong(one: Utterance): void {
-    if (one.bytes - one.from < bytesOf(LONGEST_PART_MS)) return;
-    const loudness = loudnessOf(Buffer.concat(one.sound).subarray(one.from));
-    const upTo = one.from + bytesOf(loudness.quietest(PART_MAY_END_MS / 100, LONGEST_PART_MS / 100) * 100);
-    one.texts.push(this.textOf(one, upTo));
-    one.from = upTo;
-  }
-
-  /** It was only a pause. */
-  private goesOn(one: Utterance): void {
-    const { trial } = one;
-    if (!trial) return;
-    this.listener.goesOn();
-    one.trial = undefined;
-    clearTimeout(trial.timer);
-    if (trial.upTo - one.from >= bytesOf(WHOLE_PART_MS)) {
-      one.texts.push(trial.text);
-      one.from = trial.upTo;
-    } else {
-      trial.stop.abort(new Error('The person goes on'));
-    }
-  }
-
-  private isQuiet(one: Utterance, since: number): void {
-    const stop = new AbortController();
-    const trial: Trial = { upTo: one.bytes, stop, text: this.textOf(one, one.bytes, stop.signal) };
-    one.trial = trial;
-    const isStillIt = (): boolean => one.trial === trial && one.endedAt === undefined;
-    void Promise.all([...one.texts, trial.text]).then((texts) => {
-      if (!isStillIt()) return;
-      const text = joinSpoken(texts);
-      const isItself = one.isOverSpeech && this.listener.isItself(text);
-      if (!text || isItself) {
-        this.end(one);
-        this.listener.isNothing(one.index, isItself);
-        return;
-      }
-      const pause = this.listener.isUnderstood(one.index, text);
-      trial.timer = setTimeout(() => {
-        if (!isStillIt()) return;
-        this.end(one);
-        this.listener.isOver(one.index, text);
-      }, Math.max(0, since + pause - Date.now()));
-      unrefTimer(trial.timer);
-    }, (err: unknown) => {
-      if (!isStillIt()) return;
-      this.end(one);
-      this.listener.isLost(Buffer.concat(one.sound), err);
-      this.listener.isNothing(one.index, false);
-    });
-  }
-
-  private end(one: Utterance): void {
-    clearTimeout(one.trial?.timer);
-    one.endedAt = one.trial?.upTo ?? one.bytes;
-  }
-
-  /** Nothing more of it comes, so nothing is waited for. */
-  private finishNow(one: Utterance): void {
-    one.trial?.stop.abort(new Error('Nothing more comes'));
-    clearTimeout(one.trial?.timer);
-    one.trial = undefined;
-    this.end(one);
-    void Promise.all([...one.texts, this.textOf(one, one.bytes)]).then((texts) => {
-      const text = joinSpoken(texts);
-      if (text && !(one.isOverSpeech && this.listener.isItself(text))) this.listener.isOver(one.index, text);
-    }).catch((err: unknown) => this.listener.isLost(Buffer.concat(one.sound), err));
   }
 
   finish(isCutOff: boolean): Buffer | undefined {
     const one = this.utterance;
     if (!one || one.endedAt !== undefined) return undefined;
-    if (!isCutOff) {
-      this.finishNow(one);
-      return undefined;
-    }
-    one.trial?.stop.abort(new Error('The call has ended'));
-    this.end(one);
-    return one.isOverSpeech ? undefined : Buffer.concat(one.sound);
+    if (isCutOff) return one.takeBack();
+    one.finish();
+    return undefined;
   }
 }

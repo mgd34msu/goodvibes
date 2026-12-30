@@ -75,7 +75,7 @@ import { voicesByName } from './providers/voice-lists.ts';
 import { MODELS_TO_CHOOSE, NoSpeechServiceError, NoVoiceError, serviceVoice, type ServiceVoice, type SpeechService } from './providers/voices.ts';
 import type { ServerAt } from './servers/kinds.ts';
 import { OPENAI_LIKE } from './servers/openai-like.ts';
-import type { OpensEar } from './live-hearing.ts';
+import type { ServerEar } from './live-hearing.ts';
 import { KEEPS_NO_SERVERS, OwnServers, type KeepsServers } from './servers/own-servers.ts';
 import { sharedServers } from './servers/shared-servers.ts';
 import { PIPER_SERVER, piperVoicesAt } from './servers/piper.ts';
@@ -209,8 +209,6 @@ export interface SpokenRequest {
   readonly sessionId?: string | undefined;
   readonly signal?: AbortSignal | undefined;
 }
-
-type ServerEar = { readonly open: OpensEar; readonly writesDown: boolean };
 
 /** What is spoken or heard on this computer because the user chose so doesn't leave it. */
 const STAYS_HERE: ReadonlySet<string> = new Set(['local-piper', 'local-whisper']);
@@ -417,7 +415,11 @@ export class VoiceService {
       const writer = this.chosen(VOICE_SETTINGS.writer);
       const model = (writer === id ? this.chosen(VOICE_SETTINGS.writingModel) : undefined) ?? server.can.writingModels[0];
       const language = whisperLanguage(speechLanguage(this.setting(SPEECH_LANGUAGE_SETTING)) ?? speechLanguage(ofBrowser));
-      return { ear: { open: (wanted) => hearLive(at, { ...wanted, model, language }), writesDown: writer === undefined || writer === id } };
+      return { ear: {
+        open: (wanted) => hearLive(at, { ...wanted, model, language }),
+        writesDown: writer === undefined || writer === id,
+        writeWhole: server.can.writesDown ? (sound) => this.writeDownWith(id, { ...sound, model }) : undefined,
+      } };
     } catch (err) {
       return { instead: { of: this.nameOf(id), by: 'the app itself', why: err instanceof Error ? err.message : String(err) } };
     }

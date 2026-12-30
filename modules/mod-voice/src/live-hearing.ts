@@ -2,13 +2,24 @@
  * What the person says in a call, when a server listens: the sound goes on to it as it comes, and it says when somebody
  * begins and stops to speak and what was said. Whether the thought is over is decided here.
  */
-import { joinSpoken, unrefTimer, type CallSound, type TakenSound } from '@goodvibes/contracts';
+import { LONGEST_PART_MS, joinSpoken, unrefTimer, type CallSound, type TakenSound } from '@goodvibes/contracts';
 import { PCM_RATE } from '@goodvibes/contracts/wav';
 import type { SpeechPart } from './capture/recordings.ts';
-import { pcmToWrite, type Ear, type Listener } from './hearing.ts';
+import { Utterance, bytesOf, pcmToWrite, type Ear, type Listener } from './hearing.ts';
 import type { LiveEar, LiveHearingWanted } from './servers/realtime.ts';
 
-export type OpensEar = (wanted: Pick<LiveHearingWanted, 'silenceMs' | 'onReady' | 'onSpeech' | 'onText' | 'onUnwritten' | 'onLost'>) => LiveEar;
+export type OpensEar = (wanted: Pick<LiveHearingWanted, 'silenceMs' | 'onSpeech' | 'onText' | 'onUnwritten' | 'onLost'>) => LiveEar;
+
+type WritesDown = (sound: SpeechPart) => Promise<string>;
+
+/** A server that listens. */
+export interface ServerEar {
+  readonly open: OpensEar;
+  /** It writes down too what it hears. */
+  readonly writesDown: boolean;
+  /** Has it write down a sound that it is given as a whole, where it can do that. */
+  readonly writeWhole?: WritesDown | undefined;
+}
 
 /** So much from before the server noticed a voice belongs to what is said. */
 const BEFORE_BYTES = PCM_RATE * 2 * 0.8;
@@ -17,10 +28,52 @@ export interface LiveListener extends Listener {
   readonly hears: (isSpeaking: boolean) => void;
   /** The beginning of what is said is there. */
   readonly isBegun: (utterance: number, text: string) => void;
+  /** So long it has to be quiet after this text for the thought to be over. */
+  readonly pauseAfter: (text: string) => number;
   /** GoodVibes speaks, so what is heard may be its own voice. */
   readonly isSpeaking: () => boolean;
   /** The server is gone. */
   readonly onLost: (why: Error) => void;
+}
+
+/** What the server writes down itself: from one time somebody began to speak to the next time they stopped. */
+class Piece {
+  private readonly comes = Promise.withResolvers<string>();
+  isAwaited = true;
+  /** The text, once it is there. */
+  known: string | undefined;
+
+  /** @param at where in the sound of all that is being said it ends */
+  constructor(readonly at: number, readonly id: string | undefined) {
+    this.comes.promise.catch(() => {});
+  }
+
+  get text(): Promise<string> {
+    return this.comes.promise;
+  }
+
+  isWritten(text: string): void {
+    this.isAwaited = false;
+    this.known = text;
+    this.comes.resolve(text);
+  }
+
+  isLost(why: Error): void {
+    this.isAwaited = false;
+    this.comes.reject(why);
+  }
+}
+
+/** What comes of it in this time. Nothing when it takes longer or fails. */
+function within(text: Promise<string>, ms: number): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), Math.max(0, ms));
+    unrefTimer(timer);
+    text.catch(() => undefined).then((one) => {
+      clearTimeout(timer);
+      resolve(one);
+    }, () => {});
+  });
 }
 
 export class LiveHearing implements Ear {
@@ -30,46 +83,50 @@ export class LiveHearing implements Ear {
   private isSpeaking = false;
   /** Counted up with each thing the person says. */
   private index = 0;
-  private isOpen = false;
-  private isOverSpeech = false;
-  private texts: (string | undefined)[] = [];
-  /** The parts whose text is not there yet, in their order. */
-  private awaited: number[] = [];
+  private utterance: Utterance | undefined;
+  /** The last sound from before somebody speaks. */
+  private recent: Buffer = Buffer.alloc(0);
+  private pieces: Piece[] = [];
   private quietSince = 0;
-  private timer: ReturnType<typeof setTimeout> | undefined;
-  /** The last sound, or all of it since somebody began to speak. */
-  private sound: Buffer[] = [];
-  private bytes = 0;
 
   constructor(
-    open: OpensEar,
+    private readonly server: ServerEar,
     silenceMs: number,
     private readonly language: string | undefined,
-    private readonly writeDown: (sound: SpeechPart) => Promise<string>,
-    /** The server that listens writes down too. */
-    private readonly isWriter: boolean,
+    private readonly writeDown: WritesDown,
     private readonly listener: LiveListener,
   ) {
-    this.ear = open({
+    this.ear = server.open({
       silenceMs,
-      onReady: () => {},
-      onSpeech: (isSpeaking) => (isSpeaking ? this.begins() : this.stops(silenceMs)),
-      onText: (text, isWhole) => {
-        if (!this.isWriter) return;
-        if (isWhole) this.isWritten(this.awaited[0] ?? this.texts.length, text);
-        else if (this.isOpen) this.listener.isBegun(this.index, joinSpoken([...this.known(), text]));
+      onSpeech: (isSpeaking, id) => (isSpeaking ? this.begins() : this.stops(silenceMs, id)),
+      onText: (text, isWhole, id) => {
+        if (!server.writesDown || !this.isAtIt) return;
+        if (isWhole) this.awaited(id)?.isWritten(text);
+        // The first piece as a whole is all that was said
+        if (isWhole && this.pieces.length < 2) return;
+        listener.isBegun(this.index, joinSpoken([...this.pieces.flatMap(({ known }) => known ?? []), isWhole ? '' : text]));
       },
-      onUnwritten: (why) => {
-        if (!this.isWriter || this.awaited[0] === undefined) return;
-        this.listener.isLost(Buffer.concat(this.sound), why);
-        this.isWritten(this.awaited[0], '');
-      },
-      onLost: (why) => this.listener.onLost(why),
+      onUnwritten: (why, id) => this.awaited(id)?.isLost(why),
+      onLost: (why) => listener.onLost(why),
     });
   }
 
+  /** The texts come in their order where the server doesn't say which one it is. */
+  private awaited(id: string | undefined): Piece | undefined {
+    return this.pieces.find((piece) => piece.isAwaited && (id === undefined || piece.id === undefined || piece.id === id));
+  }
+
   get isAtIt(): boolean {
-    return this.isOpen;
+    return this.utterance !== undefined && this.utterance.endedAt === undefined;
+  }
+
+  /** What is being said. What came after one that is over belongs to the next one. */
+  private current(): Utterance | undefined {
+    const { utterance } = this;
+    if (utterance?.endedAt === undefined) return utterance;
+    this.recent = utterance.after(utterance.endedAt);
+    this.utterance = undefined;
+    return undefined;
   }
 
   take({ offset, dataBase64 }: CallSound): TakenSound {
@@ -79,9 +136,13 @@ export class LiveHearing implements Ear {
     this.received = Math.max(this.received, offset) + fresh.length;
     if (fresh.length === 0) return { received: this.received };
     this.ear.push(fresh);
-    this.sound.push(fresh);
-    this.bytes += fresh.length;
-    while (!this.isOpen && this.bytes - this.sound[0]!.length >= BEFORE_BYTES) this.bytes -= this.sound.shift()!.length;
+    const current = this.current();
+    if (current) {
+      current.add(fresh);
+      if (!this.server.writesDown) current.cutLong();
+    } else {
+      this.recent = Buffer.concat([this.recent, fresh]).subarray(-BEFORE_BYTES);
+    }
     return { received: this.received };
   }
 
@@ -89,91 +150,67 @@ export class LiveHearing implements Ear {
     return false;
   }
 
-  private known(): string[] {
-    return this.texts.filter((text) => text !== undefined);
-  }
-
   private begins(): void {
-    clearTimeout(this.timer);
     this.isSpeaking = true;
-    if (!this.isOpen) {
-      this.isOpen = true;
+    const { listener } = this;
+    const current = this.current();
+    if (current) current.goesOn();
+    else {
       this.index += 1;
-      this.texts = [];
-      this.awaited = [];
-      this.isOverSpeech = this.listener.isSpeaking();
-      this.listener.begins();
-    } else {
-      this.listener.goesOn();
+      this.pieces = [];
+      const isOverSpeech = listener.isSpeaking();
+      listener.begins();
+      this.utterance = new Utterance(this.index, {
+        isOverSpeech,
+        write: (sound, signal) => pcmToWrite(sound, this.language, this.writeDown, signal),
+        inPause: this.server.writesDown ? (sound, from, signal) => this.fromServer(sound, from, signal) : undefined,
+        listener,
+      });
+      this.utterance.add(this.recent.subarray(-BEFORE_BYTES));
     }
-    this.listener.hears(true);
+    listener.hears(true);
   }
 
-  private stops(silenceMs: number): void {
+  private stops(silenceMs: number, id: string | undefined): void {
     if (!this.isSpeaking) return;
     this.isSpeaking = false;
     this.quietSince = Date.now() - silenceMs;
     this.listener.hears(false);
-    const part = this.texts.push(undefined) - 1;
-    this.awaited.push(part);
-    if (this.isWriter) return;
-    const { index, language } = this;
-    const sound = Buffer.concat(this.sound);
-    this.sound = [];
-    this.bytes = 0;
-    pcmToWrite(sound, language, this.writeDown).then(
-      (text) => { if (this.index === index) this.isWritten(part, text); },
-      (err: unknown) => {
-        if (this.index !== index) return;
-        this.listener.isLost(sound, err);
-        this.isWritten(part, '');
-      },
-    );
+    const current = this.current();
+    if (!current) return;
+    if (this.server.writesDown) this.pieces.push(new Piece(current.bytes, id));
+    current.pauses(this.quietSince);
   }
 
-  private isWritten(part: number, text: string): void {
-    if (!this.isOpen) return;
-    this.texts[part] = text;
-    this.awaited = this.awaited.filter((one) => one !== part);
-    if (this.isSpeaking || this.awaited.length > 0) return;
-    const whole = joinSpoken(this.known());
-    const isItself = this.isOverSpeech && this.listener.isItself(whole);
-    if (!whole || isItself) {
-      this.end();
-      this.listener.isNothing(this.index, isItself);
-      return;
+  /**
+   * What the server has written down itself, of a part that begins `from` there. In more than one piece the words around a
+   * short gap are often wrong, so it writes down the whole once more. Many servers do that only when they are done with the
+   * piece, so it may take as long again, beside the time it has to be quiet anyway. After that the pieces are good enough.
+   */
+  private async fromServer(sound: Buffer, from: number, signal: AbortSignal): Promise<string> {
+    const { language, listener, quietSince, server: { writeWhole } } = this;
+    const begun = Date.now();
+    const pieces = this.pieces.filter(({ at }) => at > from).map(({ text }) => text);
+    const whole = writeWhole && pieces.length > 1 && sound.length <= bytesOf(LONGEST_PART_MS) ? pcmToWrite(sound, language, writeWhole, signal) : undefined;
+    whole?.catch(() => {});
+    try {
+      const joined = joinSpoken(await Promise.all(pieces));
+      if (!whole) return joined;
+      const took = Date.now() - begun;
+      return await within(whole, quietSince + listener.pauseAfter(joined) - begun + took) || joined;
+    } catch (why) {
+      const again = (): Promise<string> => pcmToWrite(sound, language, this.writeDown, signal);
+      return (whole?.catch(again) ?? again()).catch(() => { throw why; });
     }
-    const pause = this.listener.isUnderstood(this.index, whole);
-    clearTimeout(this.timer);
-    this.timer = setTimeout(() => {
-      this.end();
-      this.listener.isOver(this.index, whole);
-    }, Math.max(0, this.quietSince + pause - Date.now()));
-    unrefTimer(this.timer);
-  }
-
-  private end(): void {
-    clearTimeout(this.timer);
-    this.isOpen = false;
   }
 
   finish(isCutOff: boolean): Buffer | undefined {
     this.ear.close();
-    if (!this.isOpen) return undefined;
-    this.end();
-    const text = joinSpoken(this.known());
-    const sound = Buffer.concat(this.sound);
-    if (isCutOff) return this.isOverSpeech || sound.length === 0 ? undefined : sound;
-    const say = (whole: string): void => {
-      if (whole && !(this.isOverSpeech && this.listener.isItself(whole))) this.listener.isOver(this.index, whole);
-    };
-    if (!this.isSpeaking && this.awaited.length === 0) say(text);
-    // What the server hears isn't said by it any more
-    else {
-      pcmToWrite(sound, this.language, this.writeDown)
-        .then((rest) => say(this.isWriter ? rest : joinSpoken([text, rest])))
-        .catch((err: unknown) => this.listener.isLost(sound, err));
-    }
+    const current = this.current();
+    if (current && isCutOff) return current.takeBack();
+    current?.finish();
+    // What the server has heard isn't said by it any more
+    for (const piece of this.pieces) piece.isLost(new Error('The server that listened is gone'));
     return undefined;
   }
 }

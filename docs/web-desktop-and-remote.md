@@ -90,7 +90,7 @@ GoodVibes knows servers with the interface of OpenAI, such as Speaches, vLLM, Ko
 | Speaking with Piper | `POST` to the address itself, JSON with `text` and `voice`; `GET /voices` | A WAV file; the voices |
 | Writing down with a server for Whisper | `POST` to the address itself, JSON with `audioBase64`, `mimeType` and `language` | `{"text": "…"}` |
 
-For hearing live, GoodVibes sends `session.update` with `turn_detection` (`server_vad` and the `silence_duration_ms` it wants) and the sound as `input_audio_buffer.append`, PCM of 16 bits at 24,000 Hz in Base64. A key goes along as `Authorization: Bearer …`. `http://` and `ws://` are fine in your own network and on this computer.
+For hearing live, GoodVibes sends `session.update` with `turn_detection` (`server_vad` and the `silence_duration_ms` it wants) and the sound as `input_audio_buffer.append`, PCM of 16 bits at 24,000 Hz in Base64. After a short gap in the middle of a sentence, a server that writes down recordings too gets the whole of it once more as one recording, because the words around the gap are often wrong otherwise. A key goes along as `Authorization: Bearer …`. `http://` and `ws://` are fine in your own network and on this computer.
 
 ### Packaged Desktop Install Images
 

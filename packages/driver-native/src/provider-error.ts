@@ -3,7 +3,7 @@ import { answeredWithError, endedTooSoon, leadsElsewhere, projectRefused, provid
 import { sentUnreadable } from '@goodvibes/contracts/no-answer';
 import { redactKnownValues } from '@goodvibes/redaction';
 import { readBoundedTextStream } from '@goodvibes/sandbox';
-import { extractErrorCodeFromBody, parseRetryAfterMs, ProviderHttpError } from './retry.ts';
+import { BrokenOffError, extractErrorCodeFromBody, parseRetryAfterMs, ProviderHttpError } from './retry.ts';
 import type { NativeProviderEndpoint, NativeProviderKind } from './wire-shared.ts';
 
 /** More than any sentence and code take; the rest of an answer that never ends is not waited for. */
@@ -58,8 +58,8 @@ export function saidError(
 export const unreadableAnswer = (who: string, why: string): ProviderHttpError =>
   new ProviderHttpError(sentUnreadable(who, why), { statusCode: 502 });
 
-export const brokenOffAnswer = (endpoint: Pick<NativeProviderEndpoint, 'name' | 'kind'>): ProviderHttpError =>
-  new ProviderHttpError(endedTooSoon(providerName(endpoint)), { statusCode: 502 });
+export const brokenOffAnswer = (endpoint: Pick<NativeProviderEndpoint, 'name' | 'kind'>): BrokenOffError =>
+  new BrokenOffError(endedTooSoon(providerName(endpoint)), { statusCode: 502 });
 
 export function sentElsewhere(who: string, resp: Response, url?: string): ProviderHttpError {
   const location = resp.headers.get('location') ?? '';

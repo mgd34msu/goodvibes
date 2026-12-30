@@ -22,7 +22,7 @@ import {
   errorInAnswer,
   fetchProviderOnce,
   nonNegativeFiniteNumber,
-  mayLackFinalEvent,
+  isWholeWithoutEnd,
   nonEmptyString,
   noteCallBegun,
   readSseLines,
@@ -395,7 +395,7 @@ export async function callGemini(
           if (!parsedRec) return;
           consumeChunk(parsedRec, false);
         }, { isWhole: () => finishReason !== undefined && toolCalls.length === 0 });
-        if (!sawTerminalResponse && !((text !== '' || toolCalls.length > 0) && mayLackFinalEvent(endpoint))) {
+        if (!sawTerminalResponse && !await isWholeWithoutEnd(endpoint, { text, hasCalls: toolCalls.length > 0 })) {
           throw brokenOffAnswer(endpoint);
         }
       } else {

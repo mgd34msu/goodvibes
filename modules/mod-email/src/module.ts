@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
 import {
   chatsOf, defineModule, fileSizeText, firstChars, mailRemarks, mailTextWithFiles, PDF_QUESTION, sendingRemark, textPiece,
-  type FoundFile, type GoodVibesModule, type OpenedFile,
+  type FoundFile, type GoodVibesModule, type OpenedFile, type SharedListHandle,
 } from '@goodvibes/contracts';
 import type { ExposureTracker } from '@goodvibes/policy';
 import type {
@@ -21,6 +21,7 @@ import {
 } from './headers-and-attachments.ts';
 import { MailEndUnknownError } from './mail-handover.ts';
 import { EmailService, SWITCHED_OFF } from './service.ts';
+import { sharedMailboxes } from './shared-accounts.ts';
 
 /** So much of a mail goes into one answer. The middle of a longer answer is left out of what a model gets. */
 const MAIL_PIECE_CHARS = 192 * 1024;
@@ -69,7 +70,11 @@ export function createEmailModule(
     return service;
   };
   const fileInMail = (id: string): FoundFile | undefined => (MAIL_FILE_ID.test(id) ? getService().fileInMail(id) : undefined);
-  const tellAccounts = (): void => transport?.onAccounts?.(getService().accounts.listAccounts());
+  let shared: SharedListHandle | undefined;
+  const tellAccounts = (): void => {
+    transport?.onAccounts?.(getService().accounts.listAccounts());
+    shared?.changed();
+  };
   const openings = new FileOpenings(transport?.device ?? (() => 'owner'), (id, others) => getService().filesOfSameMail(id, others));
   return defineModule({
     manifest: {
@@ -107,6 +112,11 @@ export function createEmailModule(
       ]);
       disposed = false;
       tellAccounts();
+      shared = transport?.shareList?.(sharedMailboxes(getService, (ids) => {
+        tellAccounts();
+        for (const id of ids) if (getService().accounts.getAccount(id)) getService().mailboxConnected(id);
+        getService().mailsChanged();
+      }));
       stopListening = transport?.onOutsideKeys?.(() => service?.outsideKeysHeard());
       transport?.onOpenings?.(openings);
       const chats = chatsOf({ ...transport, isKnownSession: (id) => getService().isVerifiedSession(id) }, 'your email');
@@ -674,6 +684,7 @@ export function createEmailModule(
     dispose() {
       disposed = true;
       stopListening?.();
+      shared?.stop();
       service?.dispose();
       service = null;
       openings.forget(() => true);

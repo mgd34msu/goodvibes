@@ -71,6 +71,7 @@ export type RefusalCode =
   | 'NO_PROJECT'
   | 'NO_TAILSCALE'
   | 'NOT_ASKED_NOW'
+  | 'NOT_IN_CONTROL'
   | 'NOT_ON_THIS_SERVER'
   | 'ONLY_LASTING'
   | 'PORT_NOT_POSSIBLE'

@@ -58,6 +58,7 @@ import { countLinkChanges } from './row-group.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
 import { mcpFieldTyped, mcpFormFields } from './mcp-form.ts';
 import { typedHostText } from './modal-keys/hosts.ts';
+import { browserInHeader } from './open-browsers.ts';
 import { wrapLines } from './surface-kit.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
 import { cursorIn, cursorKey } from './typed-line.ts';
@@ -862,6 +863,7 @@ function drawFrame(s: TuiSessionState): void {
       ...(isAssistants ? { assistant: news } : {}),
       version: s.deps.cliVersion,
       where: formatActiveHostChrome(s),
+      browser: browserInHeader(s),
       ...(contextPercent !== undefined ? { contextPercent } : {}),
       conversationTotal: shownConversationTotal(s),
       fallbackActive: s.decisionModel.fallbackActive,

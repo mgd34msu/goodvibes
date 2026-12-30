@@ -28,7 +28,7 @@ import {
 } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { AssistantStore, Kept } from './store.ts';
-import { briefingPrompt, chatInstructions, clockText, happenedText, lookInstructions, lookPrompt } from './texts.ts';
+import { briefingPrompt, chatInstructions, clockText, happenedText, lookInstructions, lookPrompt, shortened } from './texts.ts';
 import { isLookedAt, sortThing, type NewThing, type Thing } from './things.ts';
 
 const MINUTE_MS = 60_000;
@@ -39,6 +39,8 @@ const DAY_MS = 24 * TOGETHER_MS;
 const LOOKS_KEPT_MS = 7 * DAY_MS;
 /** So much of what it last wrote goes along with a look. */
 const LAST_WRITTEN = 5;
+/** So many new things a look can still tell apart. The others have one right after it. */
+const THINGS_AT_ONCE = 200;
 
 export interface AssistantChat {
   readonly sessionId: string;
@@ -69,9 +71,11 @@ export interface AssistantHost {
   rename(chat: AssistantChat, name: string): void;
   isThere(sessionId: string): boolean;
   hasMessage(messageId: string): boolean;
-  /** Puts a message of the assistant into its chat. False while a reply is being written there. */
-  write(chat: AssistantChat, message: UnaskedMessage): boolean;
-  /** Tells the assistant what has happened. It answers in its chat, at once or after the reply that is being written. */
+  /** Whether a reply is being written in its chat. */
+  isBusy(chat: AssistantChat): boolean;
+  /** Puts a message of the assistant into its chat, while it isn't busy. */
+  write(chat: AssistantChat, message: UnaskedMessage): void;
+  /** Tells the assistant what has happened. It answers in its chat. */
   tell(chat: AssistantChat, message: { readonly id: string; readonly content: string; readonly happened: Happened }): void;
   /** Tells the user outside the apps of a message that stands in the chat now. */
   sayOutside(chat: AssistantChat, message: UnaskedMessage, settings: AssistantSettings): void;
@@ -111,8 +115,14 @@ interface Look {
 }
 
 interface ToTell {
-  readonly content: string;
+  readonly what: string;
   readonly happened: Happened;
+}
+
+/** The message that tells of these. */
+interface Told {
+  readonly messageId: string;
+  readonly ids: readonly string[];
 }
 
 interface Briefing {
@@ -122,6 +132,11 @@ interface Briefing {
 
 interface Moment {
   readonly at: number;
+}
+
+/** So many new things go into the next look, after one with more of them has failed. */
+interface Room {
+  readonly count: number;
 }
 
 interface KeptPicture extends AssistantPicture {
@@ -197,7 +212,7 @@ export class Assistant {
     if (this.hasBegun || this.stop.signal.aborted) return;
     this.hasBegun = true;
     this.endings.push(this.host.machines.onMove((isHere) => {
-      if (!isHere) for (const { id, value } of this.looks()) if (value.endedAt === undefined) this.host.stop(id);
+      if (!isHere) for (const id of this.looksHere()) this.host.stop(id);
       this.host.changed();
       this.goOn();
     }));
@@ -263,8 +278,10 @@ export class Assistant {
     const chat = this.host.openChat(settings.name);
     this.store.together(() => {
       this.store.put(CHAT, ONE, chat);
+      if (wasThere) return;
+      this.store.put(LAST, 'setUp', { at: this.now() } satisfies Moment);
       // The first briefing comes at its next time, not at once because that of today has passed.
-      if (!wasThere) this.passBriefing(settings);
+      this.passBriefing(settings);
     });
     return this.change(wanted);
   }
@@ -428,10 +445,14 @@ export class Assistant {
   arrived(things: readonly NewThing[]): void {
     if (things.length === 0 || !this.chat) return;
     const { looksAt } = this.settings;
-    const wanted = things.filter(({ source, key }) => isLookedAt(source, looksAt) && !this.store.knows(THING, keyOf(source, key)));
+    // What came before the user has set it up is over for them. The clocks of others can go a bit wrong.
+    const from = this.lastAt(LAST, 'setUp') - TOGETHER_MS;
+    const wanted = things.filter(({ source, key, at }) => at >= from && isLookedAt(source, looksAt) && !this.store.knows(THING, keyOf(source, key)));
     if (wanted.length === 0) return;
     this.store.together(() => {
-      for (const { key, ...thing } of wanted) this.store.put(THING, keyOf(thing.source, key), { ...thing, state: 'new' } satisfies Thing);
+      for (const { key, text, ...thing } of wanted) {
+        this.store.put(THING, keyOf(thing.source, key), { ...thing, text: shortened(text), state: 'new' } satisfies Thing);
+      }
     });
     this.goOn();
   }
@@ -439,8 +460,31 @@ export class Assistant {
   /** The assistant is told of this in its chat, and answers. `id` is the same for the same thing, so it is told once. */
   happened(id: string, what: string, happened: Happened): void {
     if (this.store.knows(TELL, id)) return;
-    this.store.put(TELL, id, { content: happenedText(what), happened } satisfies ToTell);
+    this.store.put(TELL, id, { what, happened } satisfies ToTell);
     this.goOn();
+  }
+
+  /** Whether the assistant was told of this, or will be. */
+  knowsOf(id: string): boolean {
+    return this.store.knows(TELL, id);
+  }
+
+  /** The assistant has heard of this in another way, or it is settled before it was told. */
+  needsNoTelling(id: string): void {
+    this.store.together(() => {
+      if (!this.store.knows(TELL, id)) this.store.put(TELL, id, null);
+      this.store.drop(TELL, id);
+    });
+  }
+
+  /** An agent of the assistant works, has ended, or can't go on without the user. That shows in the entry of the list it works on. */
+  noteAgent(agentSessionId: string, state: 'working' | 'needsYou' | 'open'): void {
+    const before = this.itemsThat((item) => item.agentSessionId === agentSessionId && isOpenItem(item) && item.state !== state);
+    if (before.length === 0) return;
+    this.store.together(() => {
+      for (const item of before) this.store.put(ITEM, item.id, { ...item, state, updatedAt: this.now() });
+    });
+    this.host.changed();
   }
 
   /** Whether this is the chat of a look. */
@@ -448,9 +492,19 @@ export class Assistant {
     return this.store.get<Look>(LOOK, sessionId) !== undefined;
   }
 
+  /** Whether it is the chat of a look or was one: the assistant forgets a look after a while, and its chat stays when the user has written in it. */
+  wasLook(sessionId: string): boolean {
+    return this.store.knows(LOOK, sessionId);
+  }
+
+  /** The chats of the looks on this machine that aren't over. */
+  looksHere(): string[] {
+    return this.looks().flatMap(({ id, value }) => (value.endedAt === undefined && value.on === this.store.origin ? [id] : []));
+  }
+
   /** Whether it looks at something right now. One that waits for an answer doesn't count. */
   isLooking(): boolean {
-    return this.looks().some(({ id, value }) => value.endedAt === undefined && value.on === this.store.origin && this.host.stateOf(id) === 'works');
+    return this.looksHere().some((id) => this.host.stateOf(id) === 'works');
   }
 
   isChat(sessionId: string): boolean {
@@ -531,8 +585,8 @@ export class Assistant {
   private async step(): Promise<void> {
     const { chat } = this;
     if (!chat || !this.host.machines.isHere()) return;
-    this.tellAll(chat);
     this.sayAll(chat);
+    this.tellAll(chat);
     const isLooking = this.settleLooks(chat);
     this.forgetLooks();
     const { isPaused } = this.settings;
@@ -554,18 +608,37 @@ export class Assistant {
     if (due.length + wanted.length + unsorted.length > 0) await this.look(chat, { things: [...wanted, ...unsorted], due });
   }
 
+  /** What has happened while a reply was being written is told together, so that it answers once. */
   private tellAll(chat: AssistantChat): void {
-    for (const { id, value } of this.store.list<ToTell>(TELL)) {
-      const messageId = `told_${shortHash(id)}`;
-      if (!this.host.hasMessage(messageId)) this.host.tell(chat, { id: messageId, ...value });
-      this.store.drop(TELL, id);
-    }
+    const settle = ({ ids }: Told): void => this.store.together(() => {
+      for (const id of ids) this.store.drop(TELL, id);
+      this.store.drop(LAST, 'told');
+    });
+    // GoodVibes ended before this one was settled.
+    const before = this.store.get<Told>(LAST, 'told');
+    if (before && this.host.hasMessage(before.messageId)) settle(before);
+    const all = this.store.list<ToTell>(TELL);
+    const [first] = all;
+    if (!first || this.host.isBusy(chat)) return;
+    const told: Told = { messageId: randomUUID(), ids: all.map(({ id }) => id) };
+    this.store.put(LAST, 'told', told);
+    const happened = all.map(({ value }) => value.happened);
+    this.host.tell(chat, {
+      id: told.messageId,
+      content: happenedText(all.map(({ value }) => value.what).join('\n\n')),
+      happened: all.length === 1 ? first.value.happened : {
+        source: happened.every(({ source }) => source === happened[0]?.source) ? first.value.happened.source : 'agent',
+        text: happened.map(({ text }) => text).join(' · '),
+      },
+    });
+    settle(told);
   }
 
   private sayAll(chat: AssistantChat): void {
     for (const { id, value } of this.store.list<UnaskedMessage>(SAY)) {
       if (!this.host.hasMessage(id)) {
-        if (!this.host.write(chat, value)) return;
+        if (this.host.isBusy(chat)) return;
+        this.host.write(chat, value);
         this.host.sayOutside(chat, value, this.settings);
       }
       this.store.drop(SAY, id);
@@ -597,8 +670,14 @@ export class Assistant {
         if (isDone) this.store.drop(THING, key);
         else this.setThing(key, end === 'gone' ? 'look' : 'unsorted');
       }
-      if (!isDone) {
-        if (end === 'failed') this.store.put(LAST, 'together', { at: now } satisfies Moment);
+      if (isDone) {
+        this.store.drop(LAST, 'room');
+      } else {
+        if (end === 'failed') {
+          this.store.put(LAST, 'together', { at: now } satisfies Moment);
+          // It may have been too much for the model.
+          if (look.things.length > 1) this.store.put(LAST, 'room', { count: Math.ceil(look.things.length / 2) } satisfies Room);
+        }
         const items = new Set(look.items);
         for (const item of this.itemsThat((each) => items.has(each.id) && isOpenItem(each))) this.store.put(ITEM, item.id, { ...item, lookAt: againAt });
         if (look.day !== undefined) this.store.put(BRIEFING, look.day, { againAt } satisfies Briefing);
@@ -670,12 +749,15 @@ export class Assistant {
     });
   }
 
-  private async look(chat: AssistantChat, { things, due, briefing }: {
+  private async look(chat: AssistantChat, { things: all, due, briefing }: {
     readonly things: readonly Kept<Thing>[];
     readonly due: readonly AssistantItem[];
     readonly briefing?: { readonly day: string | undefined; readonly text: string } | undefined;
   }): Promise<void> {
     if (this.stop.signal.aborted) return;
+    const most = this.store.get<Room>(LAST, 'room')?.count ?? THINGS_AT_ONCE;
+    const things = all.slice(0, most);
+    const later = all.slice(most);
     const id = randomUUID();
     const now = this.now();
     const about = { now, zone: this.host.timeZone(), things, due, open: this.openItems(), lastWritten: this.host.lastWritten(chat, LAST_WRITTEN) };
@@ -691,8 +773,10 @@ export class Assistant {
       for (const thing of things) this.setThing(thing.id, 'inLook');
       // Each time is looked at once, whatever the look makes of it.
       for (const { lookAt: _looked, ...item } of due) this.store.put(ITEM, item.id, item);
-      if (things.some(({ value }) => value.state === 'unsorted')) this.store.put(LAST, 'together', { at: now } satisfies Moment);
+      if (later.length === 0 && things.some(({ value }) => value.state === 'unsorted')) this.store.put(LAST, 'together', { at: now } satisfies Moment);
       if (!briefing) return;
+      // What had no room in it is looked at with what comes next.
+      for (const thing of later) this.setThing(thing.id, 'unsorted');
       this.store.drop(LAST, 'briefingAsked');
       this.store.put(LAST, 'briefed', { at: now } satisfies Moment);
       if (briefing.day !== undefined) this.store.put(BRIEFING, briefing.day, {} satisfies Briefing);

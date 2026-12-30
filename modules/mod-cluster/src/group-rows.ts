@@ -11,9 +11,6 @@ export type GroupRow = Required<Pick<AssistantChange, 'id' | 'rev' | 'origin'>> 
   readonly value: unknown;
 };
 
-/** Decides about a change from another machine where the later one is not simply to count. */
-export type RowRule = (change: AssistantChange, here: GroupRow | undefined) => boolean;
-
 interface StoredRow {
   readonly seq: number;
   readonly kind: string;
@@ -23,7 +20,7 @@ interface StoredRow {
   readonly value: string | null;
 }
 
-export const isLaterRow = (change: Pick<AssistantChange, 'rev' | 'origin'>, here: Pick<GroupRow, 'rev' | 'origin'> | undefined): boolean =>
+const isLaterRow = (change: Pick<AssistantChange, 'rev' | 'origin'>, here: Pick<GroupRow, 'rev' | 'origin'> | undefined): boolean =>
   !here || change.rev > here.rev || (change.rev === here.rev && change.origin > here.origin);
 
 const asRow = ({ id, rev, origin, value }: Pick<StoredRow, 'id' | 'rev' | 'origin' | 'value'>): GroupRow =>
@@ -32,14 +29,15 @@ const asRow = ({ id, rev, origin, value }: Pick<StoredRow, 'id' | 'rev' | 'origi
 export class GroupRows implements AssistantCopy {
   private readonly listeners = new Set<() => void>();
   private readonly takers = new Map<string, Set<(rows: readonly GroupRow[]) => void>>();
-  private readonly rules = new Map<string, RowRule>();
+  private readonly takersOfAll = new Set<(kind: string) => void>();
   private storeId: string | undefined;
+  private isTogether = false;
+  private hasNews = false;
 
   constructor(
     private readonly db: Database,
     private readonly nodeId: () => string,
     private readonly now: () => number,
-    private readonly table: 'mod_cluster_rows' | 'mod_cluster_keys' = 'mod_cluster_rows',
   ) {}
 
   get(kind: string, id: string): GroupRow | undefined {
@@ -50,7 +48,7 @@ export class GroupRows implements AssistantCopy {
   /** Those that are there, or with `withDeleted` the marks of the deleted ones too. */
   list(kind: string, withDeleted = false): GroupRow[] {
     return this.db.query<StoredRow, [string]>(`
-      SELECT * FROM ${this.table} WHERE kind = ? ${withDeleted ? '' : 'AND value IS NOT NULL'} ORDER BY id
+      SELECT * FROM mod_cluster_rows WHERE kind = ? ${withDeleted ? '' : 'AND value IS NOT NULL'} ORDER BY id
     `).all(kind).map(asRow);
   }
 
@@ -66,12 +64,36 @@ export class GroupRows implements AssistantCopy {
 
   /** What a machine told of itself goes without a mark, because it is no longer in the group. */
   forgetMachine(nodeId: string): void {
-    this.db.query(`DELETE FROM ${this.table} WHERE kind LIKE 'machine.%' AND id = ?`).run(nodeId);
+    this.db.query('DELETE FROM mod_cluster_rows WHERE kind LIKE \'machine.%\' AND id = ?').run(nodeId);
   }
 
-  /** What a change of this kind from another machine is held against, in place of its time alone. */
-  setRule(kind: string, rule: RowRule): void {
-    this.rules.set(kind, rule);
+  /** All of a kind goes from this machine alone, with its marks, because it is no longer in the group. */
+  forgetKind(kind: string): void {
+    this.db.query('DELETE FROM mod_cluster_rows WHERE kind = ?').run(kind);
+    this.db.query('DELETE FROM mod_cluster_marks WHERE kind = ?').run(kind);
+  }
+
+  /** What was noted on this machine for the rows of a kind, by id. The others don't get it. */
+  marks(kind: string): Map<string, string> {
+    return new Map(this.db.query<{ id: string; mark: string }, [string]>('SELECT id, mark FROM mod_cluster_marks WHERE kind = ?')
+      .all(kind).map(({ id, mark }) => [id, mark]));
+  }
+
+  mark(kind: string, id: string, mark: string | undefined): void {
+    if (mark === undefined) this.db.query('DELETE FROM mod_cluster_marks WHERE kind = ? AND id = ?').run(kind, id);
+    else this.db.query('INSERT OR REPLACE INTO mod_cluster_marks (kind, id, mark) VALUES (?, ?, ?)').run(kind, id, mark);
+  }
+
+  /** Stores several changes in one write, and tells of them after it. */
+  together(run: () => void): void {
+    this.hasNews = false;
+    this.isTogether = true;
+    try {
+      this.db.transaction(run)();
+    } finally {
+      this.isTogether = false;
+    }
+    if (this.hasNews) this.tell();
   }
 
   /** Called with the rows of this kind that came from another machine and count now. Gives the way to stop. */
@@ -82,6 +104,12 @@ export class GroupRows implements AssistantCopy {
     return () => takers.delete(listener);
   }
 
+  /** Called with each kind of which rows came from another machine. Gives the way to stop. */
+  onAnyTaken(listener: (kind: string) => void): () => void {
+    this.takersOfAll.add(listener);
+    return () => this.takersOfAll.delete(listener);
+  }
+
   changesSince(cursor: string | undefined, maxBytes: number): ReturnType<AssistantCopy['changesSince']> {
     const store = this.store();
     const [knownStore, knownSeq] = cursor?.split(' ') ?? [];
@@ -89,7 +117,7 @@ export class GroupRows implements AssistantCopy {
     const changes: AssistantChange[] = [];
     let bytes = 0;
     let isAll = true;
-    for (const row of this.db.query<StoredRow, [number]>(`SELECT * FROM ${this.table} WHERE seq > ? ORDER BY seq`).iterate(seq)) {
+    for (const row of this.db.query<StoredRow, [number]>('SELECT * FROM mod_cluster_rows WHERE seq > ? ORDER BY seq').iterate(seq)) {
       if (bytes >= maxBytes) {
         isAll = false;
         break;
@@ -107,14 +135,18 @@ export class GroupRows implements AssistantCopy {
     this.db.transaction(() => {
       for (const change of changes) {
         const { kind, id, rev, origin, value } = change;
-        const isToTake = this.rules.get(kind) ?? isLaterRow;
-        if (!isToTake(change, this.get(kind, id))) continue;
+        if (!isLaterRow(change, this.stored(kind, id))) continue;
         this.write(kind, id, value === undefined ? null : JSON.stringify(value), rev, origin);
-        taken.set(kind, [...taken.get(kind) ?? [], { id, rev, origin, value }]);
+        const rows = taken.get(kind) ?? [];
+        rows.push({ id, rev, origin, value });
+        taken.set(kind, rows);
       }
     })();
     if (taken.size === 0) return;
-    for (const [kind, rows] of taken) for (const taker of this.takers.get(kind) ?? []) taker(rows);
+    for (const [kind, rows] of taken) {
+      for (const taker of this.takers.get(kind) ?? []) taker(rows);
+      for (const taker of this.takersOfAll) taker(kind);
+    }
     this.tell();
   }
 
@@ -124,7 +156,7 @@ export class GroupRows implements AssistantCopy {
   }
 
   private stored(kind: string, id: string): StoredRow | undefined {
-    return this.db.query<StoredRow, [string, string]>(`SELECT * FROM ${this.table} WHERE kind = ? AND id = ?`).get(kind, id) ?? undefined;
+    return this.db.query<StoredRow, [string, string]>('SELECT * FROM mod_cluster_rows WHERE kind = ? AND id = ?').get(kind, id) ?? undefined;
   }
 
   private change(kind: string, id: string, value: string | null, at?: number): boolean {
@@ -137,17 +169,18 @@ export class GroupRows implements AssistantCopy {
 
   /** The row gets the next number with it, so that the others are sent it. */
   private write(kind: string, id: string, value: string | null, rev: number, origin: string): void {
-    this.db.query(`INSERT OR REPLACE INTO ${this.table} (kind, id, rev, origin, value) VALUES (?, ?, ?, ?, ?)`).run(kind, id, rev, origin, value);
+    this.db.query('INSERT OR REPLACE INTO mod_cluster_rows (kind, id, rev, origin, value) VALUES (?, ?, ?, ?, ?)').run(kind, id, rev, origin, value);
   }
 
   private tell(): void {
-    for (const listener of [...this.listeners]) listener();
+    if (this.isTogether) this.hasNews = true;
+    else for (const listener of [...this.listeners]) listener();
   }
 
   /** A machine whose data was set up anew counts from the beginning, so the others can't go on where they stopped. */
   private store(): string {
     if (this.storeId !== undefined) return this.storeId;
-    const key = `store.${this.table}`;
+    const key = 'store.rows';
     const known = this.db.query<{ value_json: string }, [string]>('SELECT value_json FROM mod_cluster_meta WHERE key = ?').get(key);
     this.storeId = known ? String(JSON.parse(known.value_json)) : randomUUID();
     if (!known) this.db.query('INSERT INTO mod_cluster_meta (key, value_json) VALUES (?, ?)').run(key, JSON.stringify(this.storeId));

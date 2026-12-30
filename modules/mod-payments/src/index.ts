@@ -1,7 +1,9 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { calendarDayIn, chatsOf, defineModule, startOfDayIn, userTimeZone, type GoodVibesModule } from '@goodvibes/contracts';
+import {
+  calendarDayIn, chatsOf, defineModule, startOfDayIn, userTimeZone, type GoodVibesModule, type SharedListHandle, type ShareList,
+} from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_PAYMENTS_VAULT_MIGRATIONS } from './migrations.ts';
@@ -43,6 +45,7 @@ import {
 } from './money.ts';
 import { isOtherService, receiverOf, sayPageRefused, sayWhoGetsCard, type CardReceiver } from './payment-services.ts';
 import { buysWithoutAnswer, PurchaseWaits, type PurchaseHost } from './purchase-waits.ts';
+import { sharedPayments } from './shared-payments.ts';
 
 export interface TokenizedPaymentProfile {
   readonly id: string;
@@ -602,7 +605,7 @@ const nextPageSteps = (pageId: string | undefined): string =>
   `The purchase stays approved. Look at ${pageId === undefined ? 'the page' : `page "${pageId}"`} with browser_snapshot and go on there: fill in the card with payments_window_fill_card if it asks for one, and send the order with payments_window_submit_order.`;
 
 const BANK_CHECK_STEPS =
-  'Tell the user what the bank asks for; bankShows has what its page shows. In their banking app they confirm it there. A code, a password or a date they write in the chat is typed with payments_window_bank_check, with refs from browser_snapshot of the page in pageId. That also presses the bank\'s buttons and picks how to confirm, such as a code by SMS, which needs no word of the user. Don\'t send the order again. When they say that they have confirmed it, call payments_window_status with this windowId to see whether the order went through.';
+  'Tell the user what the bank asks for; bankShows has what its page shows. In their banking app they confirm it there. A code, a password or a date they write in the chat is typed with payments_window_bank_check, with refs from browser_snapshot of the page in pageId. That also presses the bank\'s buttons and picks how to confirm, such as a code by SMS, which needs no word of the user. What only the user can do on the page itself, they can: ask them with browser_ask_user. Don\'t send the order again. When they say that they have confirmed it, call payments_window_status with this windowId to see whether the order went through.';
 
 /** A result without what only the purchase needs of it. */
 const forAgent = (res: SubmitOrderResult): SubmitOrderResult => ({ ...res, bank: undefined, sent: undefined });
@@ -643,8 +646,12 @@ export function createPaymentsModule(
     readonly readExchangeRates?: ((stop: AbortSignal) => Promise<string>) | undefined;
     readonly onReady?: ((handle: PaymentsRuntimeHandle | null) => void) | undefined;
     readonly orderAnswerTiming?: OrderAnswerTiming | undefined;
+    /** For what the other machines of the group are to have too. */
+    readonly shareList?: ShareList | undefined;
   },
 ): GoodVibesModule {
+  let shared: readonly SharedListHandle[] = [];
+  const tellOthers = (): void => { for (const list of shared) list.changed(); };
   let store: PaymentVaultStore | null = null;
   let windows: PurchaseWindowManager | null = null;
   let waits: PurchaseWaits | null = null;
@@ -668,7 +675,10 @@ export function createPaymentsModule(
           // Not within the change that stopped it, which may still be writing.
           if (wasAtBank && (win.state === 'denied' || win.state === 'cancelled')) queueMicrotask(() => { tellStoppedAtBank(win); });
         },
-        onChanged: () => options?.purchaseHost?.changed(),
+        onChanged: () => {
+          options?.purchaseHost?.changed();
+          tellOthers();
+        },
         onUnclearAnswer: (windowId) => waits?.leaveUnclear(windowId),
         onAnsweredByChannel: (win, text) => options?.purchaseHost?.tellByChannel(win, text, true),
       });
@@ -883,7 +893,10 @@ export function createPaymentsModule(
       };
       const listCards = () => getStore().listProfiles().map(asCard);
       const s = getStore();
-      s.onListChanged = () => ctx.listChanged?.('payments');
+      s.onListChanged = () => {
+        ctx.listChanged?.('payments');
+        tellOthers();
+      };
       cardStore.onListChanged = s.onListChanged;
       const w = getWindows();
       /** Records what became of an order that was sent. One the shop does not have no longer counts. */
@@ -896,6 +909,25 @@ export function createPaymentsModule(
         })();
         if (state !== 'approved') clearPartialFillLocksForWindow(windowId);
       };
+      /** Deletes a card with its stored number and CVV. Gives its open purchases, which are cancelled. */
+      const deleteCard = (profileId: string): { readonly isDeleted: boolean; readonly cancelled: readonly PurchaseWindowRecord[] } => {
+        const cancelled = w.cancelProfileWindows(profileId);
+        pruneStalePartialFillLocks();
+        cardStore.deleteCardMaterial(profileId);
+        return { isDeleted: s.deleteProfile(profileId), cancelled };
+      };
+      const { shareList } = options ?? {};
+      shared = shareList ? sharedPayments(db, {
+        store: () => s,
+        cards: cardStore,
+        windows: () => w,
+        deleteCard: (profileId) => { deleteCard(profileId); },
+        dropOrder: (windowId) => settleOrder(windowId, 'cancelled', 'The order was not placed.'),
+        onPut: () => {
+          ctx.listChanged?.('payments');
+          options?.purchaseHost?.changed();
+        },
+      }).map((list) => shareList(list)) : [];
       /** The window of an order the user settles, since nobody knows yet whether the shop took it. */
       const windowOfOpenOrder = (method: string, purchaseId: string): string => {
         assertAllowedApprovalTransport(options?.resolveEntryTransport?.(method) ?? 'remote-unpaired');
@@ -1110,10 +1142,8 @@ export function createPaymentsModule(
         description: 'Delete a card with its stored number and CVV. Its open purchases are cancelled, and stand in `purchases`',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
-          const cancelled = getWindows().cancelProfileWindows(p.id);
-          pruneStalePartialFillLocks();
-          cardStore.deleteCardMaterial(p.id);
-          return { deleted: getStore().deleteProfile(p.id), purchases: listed(cancelled) };
+          const { isDeleted, cancelled } = deleteCard(p.id);
+          return { deleted: isDeleted, purchases: listed(cancelled) };
         },
       });
 
@@ -1999,6 +2029,13 @@ export function createPaymentsModule(
         return sid;
       };
 
+      /** While the user has the browser, a step on the shop's page waits. What they did there may be what the step was meant for. */
+      const untilUserIsDone = async (sid: string, toolCtx: Parameters<NonNullable<CheckoutBrowserEngine['views']>['beforeStep']>[1]): Promise<void> => {
+        const was = await options?.browserEngine?.()?.views?.beforeStep(sid, toolCtx);
+        if (!was?.wasBusy) return;
+        throw new Error('The user had taken over the browser and used its pages, so this step was not done: they may have done themselves what it is for. Look at the page with browser_snapshot first, and at the purchase with payments_window_status. Then do only what is still to be done.');
+      };
+
       const scrubToolOutputValue = (value: unknown, sidHint: string | undefined): unknown => {
         if (typeof value === 'string') return withoutCards(value, sidHint);
         if (Array.isArray(value)) {
@@ -2316,6 +2353,7 @@ export function createPaymentsModule(
           runPaymentTool(toolCtx, async () => {
             const sid = buyingChat(toolCtx);
             const parsed = toolFillCardSchema.parse(input);
+            await untilUserIsDone(sid, toolCtx);
             const data = await handleCheckoutFillCard(
               { ...parsed, sessionId: sid },
               'payments_window_fill_card',
@@ -2335,6 +2373,7 @@ export function createPaymentsModule(
           runPaymentTool(toolCtx, async () => {
             const sid = buyingChat(toolCtx);
             const parsed = toolSubmitOrderSchema.parse(input);
+            await untilUserIsDone(sid, toolCtx);
             const data = await handleCheckoutSubmit(
               { ...parsed, sessionId: sid },
               'payments_window_submit_order',
@@ -2362,6 +2401,7 @@ export function createPaymentsModule(
           runPaymentTool(toolCtx, async () => {
             const sid = buyingChat(toolCtx);
             const { windowId, pageId, code: given, codeRef, choiceRef, choice, buttonRef } = toolBankCheckSchema.parse(input);
+            await untilUserIsDone(sid, toolCtx);
             const code = given && joinCode(given);
             const win = getWindows().getWindow(windowId);
             if (!win || chatOf(win.sessionId) !== chatOf(sid)) throw noSuchPurchase(windowId);
@@ -2400,6 +2440,8 @@ export function createPaymentsModule(
       });
     },
     dispose() {
+      for (const list of shared) list.stop();
+      shared = [];
       for (const windowId of bankChecks.openIds()) endBankCheck(windowId);
       bankChecks.clear();
       busyAtBank.clear();

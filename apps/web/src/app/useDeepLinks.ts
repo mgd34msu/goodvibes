@@ -158,9 +158,12 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
           setActiveSessionId(sid);
           setDestination('chat');
           if (isMobileViewport(960)) setSidebarOpen(false);
+          // The page that the agent of the chat, or one it has started, has open
+          const browser = params.get('browser')?.trim();
+          if (browser) void loadPart(() => import('../lib/shown-browsers.ts')).then(({ showBrowser }) => showBrowser(browser));
           const message = params.get('message')?.trim();
-          if (message) {
-            askFor({ page: 'chat', tab: sid, id: message });
+          if (message) askFor({ page: 'chat', tab: sid, id: message });
+          if (message || browser) {
             try {
               // Loaded again later, the page opens the chat where it is then
               if (normalizeDeepLinkPath(window.location.hash) === stripped) window.history.replaceState(null, '', `#/${clean}`);

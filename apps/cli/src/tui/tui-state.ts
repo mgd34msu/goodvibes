@@ -117,8 +117,9 @@ import { forgetKept, keptOfChats, openKeptChats, type KeptChats } from './kept-c
 import type { EnteredMessage, UnsentText } from './live-draft.ts';
 import type { EditedMcpServer, McpForm } from './mcp-form.ts';
 import { keyOfAction } from './modal-key-contexts.ts';
-import { howToChoose, offeredRows } from './offered-rows.ts';
+import { howToChoose, offeredRows, type OfferedLook } from './offered-rows.ts';
 import { JUST_SHOWN_MS, OnePress, RowsOnScreen } from './one-press.ts';
+import { browserRows, browserStepRows, OpenBrowsers } from './open-browsers.ts';
 import type {
   ChangedFileEntry,
   ChangesViewScope,
@@ -907,6 +908,7 @@ export interface TuiSessionState extends KeptChats {
   readonly usage: UsageHistories;
   readonly dateReminders: DateReminders;
   readonly assistant: AssistantHere;
+  readonly openBrowsers: OpenBrowsers;
   /** What sessions used since they began, in a few words, and the one this was asked for after its last reply. */
   readonly conversationTotals: { askedFor: string | undefined; readonly known: Map<string, string> };
   /** Where agents that were started elsewhere are looked for, and what ends that. */
@@ -1231,6 +1233,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     usage: new UsageHistories(),
     dateReminders: new DateReminders(),
     assistant: new AssistantHere(),
+    openBrowsers: new OpenBrowsers(),
     conversationTotals: { askedFor: undefined, known: new Map() },
     watchedAgents: undefined,
   };
@@ -2198,17 +2201,25 @@ function openWait(s: TuiSessionState): SessionSuspensionSummary | undefined {
 }
 
 /** The rows at the end of a chat that waits, with which it goes on at once. */
-function waitRows(s: TuiSessionState, { theme, cols }: TurnTreePaintContext): readonly Line[] {
+function waitRows(s: TuiSessionState, look: OfferedLook, key: string): readonly Line[] {
   const wait = openWait(s);
   if (!wait) return [];
-  const rowsOf = offeredRows({ replyId: wait.suspensionId, reason: waitText(wait) }, { theme, isPlain: s.deps.noColor, cols });
-  return [...rowsOf('Go on now', 'go-on'), ...rowsOf(howToChoose(1, keyOfAction(s.keybindings, 'work-tree.focus', `${ALT_KEY}+Up`)))];
+  const rowsOf = offeredRows({ replyId: wait.suspensionId, reason: waitText(wait) }, look);
+  return [...rowsOf('Go on now', 'go-on'), ...rowsOf(howToChoose(1, key))];
 }
+
+/** The last steps in the browser. */
+const lastInBrowser = (blocks: readonly TranscriptBlock[]): TranscriptBlock | undefined =>
+  blocks.findLast((block) => block.kind === 'tree' && block.tree.events.some((ev) => ev.kind === 'bead' && ev.isInBrowser));
 
 function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows: readonly TranscriptRow[]; readonly hiding: readonly HidingGroup[] } {
   const hiding: HidingGroup[] = [];
   const failedReply = replyToMendNow(s);
-  const wayOn = waitRows(s, ctx);
+  const offeredLook: OfferedLook = { theme: ctx.theme, isPlain: s.deps.noColor, cols: ctx.cols };
+  const focusKey = keyOfAction(s.keybindings, 'work-tree.focus', `${ALT_KEY}+Up`);
+  const toBrowser = browserStepRows(s, offeredLook);
+  const inBrowser = toBrowser.length > 0 ? lastInBrowser(s.transcriptBlocks) : undefined;
+  const wayOn = [...(inBrowser ? [] : toBrowser), ...waitRows(s, offeredLook, focusKey), ...browserRows(s, offeredLook, focusKey)];
   const canSelect = (row: TranscriptRow): row is Line =>
     isLine(row) && (row[0]?.opens ?? row[0]?.folds ?? row[0]?.offers?.way ?? row[0]?.file ?? row[0]?.about) !== undefined;
   const mayHaveLinks = (row: TranscriptRow): boolean => (isRowGroup(row) ? row.links().length > 0 || row.hidesLinks() : canSelect(row));
@@ -2306,6 +2317,7 @@ function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows:
       ...(b.moreRow !== undefined ? { moreRow: numbers[b.moreRow]! } : {}),
     }));
     for (const b of links.length > 0 ? [...own, ...links].sort((x, y) => x.startRow - y.startRow) : own) treeBlocks.push(b);
+    if (block === inBrowser) for (const row of toBrowser) pushSelectable(row);
   }
   for (const row of wayOn) {
     if (canSelect(row)) pushSelectable(row);

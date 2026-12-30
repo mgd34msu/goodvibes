@@ -67,10 +67,10 @@ export const ASSISTANT_WORDS = {
   instructionsExample: 'Such as: Tell me of mails from my landlord at once. Put bills into the calendar without asking. Money comes first in the briefing.',
   aboutInstructions: 'What it tells you of, what it does without being asked, and what it shows first.',
   briefing: 'Daily briefing',
-  aboutBriefing: 'Your day, what came in and what waits for you',
+  aboutBriefing: 'Your day and what came in',
   briefNow: 'Brief Me Now',
   works: 'Works by itself',
-  aboutWorks: 'Paused, it only answers in its chat.',
+  aboutWorks: 'Paused, it only answers.',
   mainMachine: 'Main machine',
   aboutMainMachine: 'It works there whenever that machine is on. When it is off, another machine of the group goes on in the same chat.',
   memory: 'Memory',
@@ -174,15 +174,15 @@ export function lookedAtParts(sources: AssistantSources | undefined): readonly L
       ? { text: 'No mailbox is connected yet.', connect: 'Connect a Mailbox' }
       : { text: mailboxes ? (mailboxes.length < 3 ? mailboxes.join(', ') : counted(mailboxes.length, 'mailbox', 'mailboxes')) : 'New mails' }),
     row('calendar', 'Calendar', 'mod-calendar', 'The calendar is switched off.', calendars === 0
-      ? { text: 'Only the one here, no other is connected yet', connect: 'Connect a Calendar' }
+      ? { text: 'Only the one here so far', connect: 'Connect a Calendar' }
       : { text: calendars ? counted(calendars, 'connected calendar', 'connected calendars') : 'What is coming up, and what changes' }),
     row('dates', 'Dates', 'mod-occasions', 'Dates are switched off.', {
       text: sources?.dates ? `${counted(sources.dates, 'birthday, holiday or other date', 'birthdays, holidays and other dates')}` : 'Birthdays, holidays and other dates',
     }),
-    row('checks', 'GitHub checks', 'mod-ci-watch', 'Watching GitHub checks is switched off.', sources?.watched === 0
+    row('checks', 'GitHub checks', 'mod-ci-watch', 'Checks are switched off.', sources?.watched === 0
       ? { text: 'No checks are watched yet.', connect: 'Watch Checks' }
       : { text: sources?.watched ? counted(sources.watched, 'watched branch', 'watched branches') : 'Whether they fail or pass again' }),
-    { part: 'automation', name: 'Schedules and agents', text: 'What they, workflows and triggers have done' },
+    { part: 'automation', name: 'Schedules and agents', text: 'What has run by itself' },
   ];
 }
 

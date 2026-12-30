@@ -20,6 +20,10 @@
       "types": "./src/board.ts",
       "default": "./src/board.ts"
     },
+    "./browser-view": {
+      "types": "./src/browser-view.ts",
+      "default": "./src/browser-view.ts"
+    },
     "./code-fence": {
       "types": "./src/code-fence.ts",
       "default": "./src/code-fence.ts"
@@ -175,6 +179,10 @@
     "./speech-parts": {
       "types": "./src/speech-parts.ts",
       "default": "./src/speech-parts.ts"
+    },
+    "./speech-servers": {
+      "types": "./src/speech-servers.ts",
+      "default": "./src/speech-servers.ts"
     },
     "./spoken-calls": {
       "types": "./src/spoken-calls.ts",

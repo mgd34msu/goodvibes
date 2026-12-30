@@ -185,6 +185,8 @@ export type LaneEvent =
       readonly server?: ProgramServerRef | undefined;
       /** The file this row stands for. */
       readonly file?: MessageFile | undefined;
+      /** It used a page in the browser. */
+      readonly isInBrowser?: boolean | undefined;
     }
   | ({ readonly kind: 'spawn'; readonly parent: string; readonly lane: string } & LaneName)
   /** A lane drawn as one row of its parent. */
@@ -1156,7 +1158,7 @@ export class WorkTreeFocusController {
     if (blocks.length === 0) return false;
     const last = (anchorRow === undefined ? undefined : blocks.findLast((b) => b.startRow <= anchorRow)) ?? blocks.at(-1)!;
     // Of what can be done about a failed reply, the first thing is the likeliest.
-    this.focusedId = ((last.offers && blocks.find((b) => b.offers)) ?? last).id;
+    this.focusedId = ((last.offers && blocks.find((b) => b.offers?.replyId === last.offers?.replyId)) ?? last).id;
     this.revision += 1;
     return true;
   }

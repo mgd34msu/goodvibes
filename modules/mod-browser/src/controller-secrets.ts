@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { findBrowserProfiles, readHistory, type BrowserProfile, type HistoryPart } from '@goodvibes/browser-history';
+import type { CdpSessionClient } from './cdp-client.ts';
 import type { BrowserControllerHost } from './controller-host.ts';
 import { isFrameSeen, markCardFrame } from './frames.ts';
 import {
@@ -411,6 +412,15 @@ export async function fillSecretBatchImpl(
     });
   }
 
+/** While the user looks at the page on a sharp screen it is drawn finer. The agent's picture keeps a pixel for each pixel of the page. */
+async function clipFor(host: BrowserControllerHost, cdp: CdpSessionClient, pageId: string): Promise<Record<string, unknown>> {
+  const density = host.densityOf(pageId);
+  if (density === 1) return {};
+  const { cssVisualViewport } = await cdp.send('Page.getLayoutMetrics');
+  const { pageX: x, pageY: y, clientWidth: width, clientHeight: height } = (cssVisualViewport ?? {}) as Readonly<Record<string, unknown>>;
+  return { clip: { x, y, width, height, scale: 1 / density } };
+}
+
 export async function screenshotImpl(
   host: BrowserControllerHost,
   pageId: string, readerSessionId?: string): Promise<{ readonly mimeType: string; readonly dataBase64: string }> {
@@ -423,9 +433,9 @@ export async function screenshotImpl(
     }
     const { cdp } = host.requireCdp(pageId);
     const startEpoch = host.getOrInitSecretContainmentEpoch(pageId);
-    const res = await cdp.send('Page.captureScreenshot', { format: 'png' });
+    const res = await cdp.send('Page.captureScreenshot', { format: 'png', ...await clipFor(host, cdp, pageId) });
     host.assertPageLiveAndUncontained(pageId, cdp, startEpoch, secretErrorMsg);
-    const data = typeof res['data'] === 'string' ? res['data'] : '';
+    const data =typeof res['data'] === 'string' ? res['data'] : '';
     if (!data) throw new Error('CDP screenshot returned empty image');
     await host.getLivePageUrl(pageId);
     const currentPage = host.assertPageLiveAndUncontained(pageId, cdp, startEpoch, secretErrorMsg);

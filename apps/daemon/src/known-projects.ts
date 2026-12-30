@@ -120,6 +120,13 @@ export class KnownProjects {
     }).sort((a, b) => a.name.localeCompare(b.name));
   }
 
+  /** The project on this machine that is the same as `projectId`, which another machine may have given it. */
+  idHere(projectId: string): string | undefined {
+    if (this.daemon.sink.getProject(projectId)) return projectId;
+    const known = this.svc && this.list().find(({ machines }) => machines.some((machine) => machine.projectId === projectId));
+    return known?.machines.find(({ isThisOne }) => isThisOne)?.projectId;
+  }
+
   private told(svc: ClusterService, nodeId: string): ToldProject[] {
     return z.array(ToldProjectSchema).catch([]).parse(svc.rows.get(PROJECTS_KIND, nodeId)?.value ?? []);
   }

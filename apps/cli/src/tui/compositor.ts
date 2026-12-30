@@ -967,11 +967,14 @@ export interface CompositorHeaderState {
   readonly throbberElapsedMs?: number | undefined;
   readonly throbberKey?: RunningKey | undefined;
   readonly failoverNote?: string | undefined;
+  /** An agent has pages open, which a click here shows. */
+  readonly browser?: { readonly text: string; readonly needsUser: boolean } | undefined;
   readonly pluginLines?: readonly PluginText[] | undefined;
 }
 
 export interface FooterHitTarget {
-  readonly id: 'autonomy' | 'changes' | 'context' | 'usage' | 'model' | 'palette' | 'fleet';
+  /** `browser` stands in the header. */
+  readonly id: 'autonomy' | 'changes' | 'context' | 'usage' | 'model' | 'palette' | 'fleet' | 'browser';
   readonly row: number;
   readonly startCol: number;
   readonly endCol: number;
@@ -1310,10 +1313,19 @@ export function buildScreenFrame(
       : isWarningHost
         ? `${fg(tokens.warning)}◐${rst} ${fg(tokens.textFaint)}${whereText}${rst}`
         : `${fg(tokens.textFaint)}${whereText}${rst}`;
-  const rightWidth = getDisplayWidth(stripAnsi(rightStr));
+  const { browser } = state.header;
+  const browserStr = browser
+    ? `${fg(browser.needsUser ? tokens.warning : tokens.info, { bold: browser.needsUser })}${colorOn ? '\x1b[4m' : ''}${browser.text}${rst}`
+    : '';
+  const browserWidth = browser ? getDisplayWidth(browser.text) : 0;
+  const widthOf = (parts: readonly string[]): number => getDisplayWidth(stripAnsi(parts.join('  ')));
 
   const leftBase = ` ${brandWord} ${fg(tokens.textFaint)}${versionStr}${rst}`;
   const leftBaseWidth = 1 + 'GoodVibes'.length + 1 + getDisplayWidth(versionStr);
+  // Where not everything has room, the way to the browser goes before the name of the computer.
+  const rightParts = (browser ? [[browserStr, rightStr], [browserStr]] : [[rightStr]])
+    .find((parts) => cols - leftBaseWidth - widthOf(parts) - 2 >= 2) ?? [];
+  const rightWidth = widthOf(rightParts);
   const availableTitleWidth = cols - leftBaseWidth - rightWidth - 6;
   const { assistant } = state.header;
   const shownTitle = safeTitle && availableTitleWidth >= 8 ? truncateDisplay(safeTitle, availableTitleWidth) : '';
@@ -1326,9 +1338,10 @@ export function buildScreenFrame(
   const leftFull = `${leftBase}${titlePart}`;
   const leftFullWidth = getDisplayWidth(stripAnsi(leftFull));
   const headerGap = cols - leftFullWidth - rightWidth - 2;
-  const headerRow1 = headerGap >= 2
-    ? fitDisplayWidth(`${leftFull}${' '.repeat(headerGap)}${rightStr}  `, cols)
+  const headerRow1 = rightParts.length > 0
+    ? fitDisplayWidth(`${leftFull}${' '.repeat(headerGap)}${rightParts.join('  ')}  `, cols)
     : fitDisplayWidth(leftFull, cols);
+  const browserAt = browser && rightParts.length > 0 ? leftFullWidth + headerGap : undefined;
   const headerRows = [headerRow1, ' '.repeat(cols)];
 
   // 2. Build Pre-Composer Bars (fleet drawer, approval bar, queued tray, live throbber)
@@ -2318,7 +2331,8 @@ export function buildScreenFrame(
   // Compute clickable status-bar regions on row `height - 1` using display columns
   const statusRowIdx = height - 1;
   const plainStatus = stripAnsi(hintRow);
-  const footerTargets: FooterHitTarget[] = [];
+  const footerTargets: FooterHitTarget[] = browserAt === undefined ? []
+    : [{ id: 'browser', row: 0, startCol: browserAt, endCol: browserAt + browserWidth - 1 }];
   const addFooterRange = (id: FooterHitTarget['id'], startNeedle: string, endNeedle?: string): void => {
     const startCharIdx = plainStatus.indexOf(startNeedle);
     if (startCharIdx < 0) return;

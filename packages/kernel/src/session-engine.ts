@@ -139,6 +139,8 @@ interface NewSession {
   readonly acpAgentId?: string | undefined;
   /** A reply of the parent session starts it, as an agent. */
   readonly agent?: boolean | undefined;
+  /** That agent stands in no reply of the parent session. */
+  readonly isAside?: boolean | undefined;
   /** It is the one chat of the assistant. */
   readonly assistant?: true | undefined;
 }
@@ -844,7 +846,10 @@ export class SessionEngine {
 
   createSession(input: NewSession): SessionRecord {
     const session = this.newSession(input);
-    this.sink.commit([{ event: { type: 'session.created', session, ...(input.agent ? { agent: true } : {}) }, sessionId: session.id }]);
+    this.sink.commit([{
+      event: { type: 'session.created', session, ...(input.agent ? { agent: true } : {}), ...(input.isAside ? { isAside: true } : {}) },
+      sessionId: session.id,
+    }]);
     return session;
   }
 

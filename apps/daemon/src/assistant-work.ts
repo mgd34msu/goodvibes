@@ -1,0 +1,264 @@
+/**
+ * Follows what works without the user: the agents the assistant has started, whose end and whose questions it is told of
+ * in its chat, and what schedules, triggers and watchers have begun, which is something new for it to look at. Each is
+ * noted while it works, so that no end is missed over a restart.
+ */
+import type { MessageRecord, SessionEvent, SessionRecord } from '@goodvibes/contracts';
+import type { Assistant } from '@goodvibes/mod-assistant';
+import { lastReplyText } from './after-restart.ts';
+import { isToldLater, MAX_SHOWN_CHARS } from './cluster-jobs-elsewhere.ts';
+import type { DaemonContext } from './daemon-context.ts';
+import { TURN_HUNG } from './turn-hang.ts';
+
+const RUN = 'run';
+
+interface Run {
+  /** The machine it is followed on. */
+  readonly on: string;
+  readonly title: string;
+}
+
+type Daemon = Pick<
+  DaemonContext,
+  'sink' | 'engine' | 'tools' | 'policy' | 'exposure' | 'live' | 'clusterBridges' | 'assistantMachines' | 'isUnattended' | 'worksByItself' | 'whenToolsReady'
+>;
+
+const cardId = (id: string): string => `card:${id}`;
+
+export class AssistantWork {
+  private readonly stop: () => void;
+  private isOver = false;
+  private readonly hung = new Set<string>();
+  /** The ends whose texts are just being prepared. */
+  private readonly telling = new Set<string>();
+
+  constructor(private readonly daemon: Daemon, private readonly assistant: Assistant) {
+    this.stop = daemon.sink.subscribe(({ event }) => this.note(event));
+    // By then what goes on after a restart has begun again.
+    void daemon.whenToolsReady([]).then(() => {
+      if (!this.isOff()) for (const { id } of this.assistant.store.list<Run>(RUN)) this.look(id);
+    });
+  }
+
+  dispose(): void {
+    this.isOver = true;
+    this.stop();
+  }
+
+  private isOff(): boolean {
+    return this.isOver || this.daemon.live.daemonStopped || this.daemon.sink.isClosed();
+  }
+
+  /** Whether the assistant has started this agent, in its chat or in a look. */
+  isItsAgent({ id, agent, parentSessionId }: SessionRecord): boolean {
+    return agent === true && parentSessionId !== undefined && !this.assistant.wasLook(id)
+      && (this.assistant.isChat(parentSessionId) || this.assistant.wasLook(parentSessionId));
+  }
+
+  /** Whether this goes on after a restart: its agents, and what it looks at while it works here. */
+  isWaitedFor(session: SessionRecord): boolean {
+    return this.assistant.looksHere().includes(session.id) ? this.daemon.assistantMachines.isHere() : this.isItsAgent(session);
+  }
+
+  private note(event: SessionEvent): void {
+    switch (event.type) {
+      case 'session.created':
+        this.follow(event.session);
+        return;
+      case 'session.updated':
+        // One that works on another machine has no turns here.
+        if (event.session.status === 'running' && event.session.agent) this.follow(event.session);
+        else this.lookSoon(event.session.id);
+        return;
+      case 'turn.started':
+        this.followNow(event.sessionId);
+        return;
+      case 'turn.completed':
+      case 'turn.failed':
+      case 'turn.cancelled':
+        this.lookSoon(event.sessionId);
+        return;
+      case 'session.deleted':
+        this.settle(event.sessionId);
+        return;
+      case 'approval.requested':
+        if (event.approval.status === 'pending') this.ask(event.approval.id, event.approval.sessionId, event.approval.summary);
+        return;
+      case 'approval.resolved':
+        this.answered(event.approval.id, event.approval.sessionId);
+        return;
+      case 'secret_prompt.requested':
+        this.ask(event.prompt.id, event.prompt.sessionId, event.prompt.label);
+        return;
+      case 'secret_prompt.resolved':
+        this.answered(event.promptId, event.sessionId);
+        return;
+      default:
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // The end of what works
+  // ---------------------------------------------------------------------------
+
+  /** To be called when a session was marked as one that has begun by itself, for one that works on another machine. */
+  followNow(sessionId: string): void {
+    const session = this.daemon.sink.getSession(sessionId);
+    if (session) this.follow(session);
+  }
+
+  private follow(session: SessionRecord): void {
+    if (this.isOff() || !(session.agent ? this.isItsAgent(session) : this.hasBegunByItself(session)) || !this.assistant.chat) return;
+    const { store } = this.assistant;
+    if (!store.get<Run>(RUN, session.id)) store.put(RUN, session.id, { on: store.origin, title: session.title } satisfies Run);
+    if (session.agent) this.assistant.noteAgent(session.id, 'working');
+  }
+
+  private hasBegunByItself({ id, assistant, parentSessionId }: SessionRecord): boolean {
+    const { isUnattended, worksByItself, sink, clusterBridges } = this.daemon;
+    return !assistant && !parentSessionId && isUnattended(id) && worksByItself(id)
+      // The step of a workflow is told of with the workflow, and what another machine has sent there.
+      && sink.db.query('SELECT 1 FROM daemon_workflow_run_sessions WHERE session_id = ?').get(id) === null
+      && clusterBridges?.jobStateOf(id) === undefined;
+  }
+
+  /** To be called before the run of a schedule is stopped because nothing came from it any more. */
+  noteHung(sessionId: string): void {
+    if (this.assistant.store.get<Run>(RUN, sessionId)) this.hung.add(sessionId);
+  }
+
+  /** What else hears of the event is done with it by then. */
+  private lookSoon(sessionId: string): void {
+    if (!this.isOff() && this.assistant.store.get<Run>(RUN, sessionId)) queueMicrotask(() => this.look(sessionId));
+  }
+
+  /** Takes note of a session that has ended. */
+  private look(sessionId: string): void {
+    if (this.isOff()) return;
+    const { sink, engine, clusterBridges } = this.daemon;
+    const { store } = this.assistant;
+    const run = store.get<Run>(RUN, sessionId);
+    if (run?.on !== store.origin) return;
+    const session = sink.getSession(sessionId);
+    if (!session) {
+      this.settle(sessionId);
+      return;
+    }
+    const isAtWork = Boolean(session.activeTurnId) || (session.status !== 'idle' && session.status !== 'closed')
+      || engine.isCutOffByPause(sessionId) || sink.listQueued(sessionId).length > 0 || clusterBridges?.worksElsewhere(sessionId) === true;
+    const reply = isAtWork ? undefined : sink.lastMessage(sessionId, ({ role }) => role !== 'system');
+    if (reply?.role !== 'assistant' || reply.deliveryState === 'streaming') return;
+    if (session.agent) this.agentEnded(session, reply);
+    else this.ranByItself(session, reply);
+  }
+
+  private settle(sessionId: string): void {
+    if (this.isOff()) return;
+    this.assistant.store.drop(RUN, sessionId);
+    this.assistant.noteAgent(sessionId, 'open');
+  }
+
+  /** How it ended, for the model. */
+  private endOf({ id }: SessionRecord, { deliveryState, error, turnId }: MessageRecord): { readonly how: string; readonly short: string } {
+    if (deliveryState === 'failed') return { how: `It could not finish: ${error?.trim() || 'no reason was given.'}`, short: 'could not finish' };
+    if (deliveryState !== 'cancelled') return { how: 'It is done.', short: 'is done' };
+    if (this.hung.delete(id)) return { how: `It was ${TURN_HUNG}.`, short: 'was stopped' };
+    return turnId !== undefined && this.daemon.sink.wasCutOff(id, turnId)
+      ? { how: 'GoodVibes was restarted while it worked, and it did not go on by itself. A message to it lets it go on.', short: 'was cut off by a restart' }
+      : { how: 'It was stopped before it was done.', short: 'was stopped' };
+  }
+
+  private ranByItself(session: SessionRecord, reply: MessageRecord): void {
+    const text = lastReplyText(this.daemon.sink, session.id).trim();
+    this.assistant.arrived([{
+      source: 'automation',
+      key: `${session.id}:${reply.id}`,
+      id: session.id,
+      title: session.title,
+      text: [this.endOf(session, reply).how, text && `This is what it wrote:\n${text}`].filter(Boolean).join('\n'),
+      at: Date.now(),
+    }]);
+    this.assistant.store.drop(RUN, session.id);
+  }
+
+  private readonly endId = (sessionId: string, replyId: string): string => `agent:${sessionId}:${replyId}`;
+
+  /** `delegate_wait` has just given the assistant the answer of this agent. */
+  heard(sessionId: string): void {
+    if (this.isOff()) return;
+    const session = this.daemon.sink.getSession(sessionId);
+    const reply = session && this.isItsAgent(session) ? this.daemon.sink.lastMessage(sessionId, ({ role }) => role === 'assistant') : undefined;
+    if (reply) this.assistant.needsNoTelling(this.endId(sessionId, reply.id));
+  }
+
+  private agentEnded(session: SessionRecord, reply: MessageRecord): void {
+    const { sink, exposure, policy, tools, clusterBridges } = this.daemon;
+    const { assistant } = this;
+    const chat = assistant.chat && sink.getSession(assistant.chat.sessionId);
+    const id = this.endId(session.id, reply.id);
+    // The end of an agent whose machine was away is told where its result comes in.
+    if (!chat || assistant.knowsOf(id) || isToldLater(sink, session.id, chat.id)) {
+      this.settle(session.id);
+      return;
+    }
+    if (this.telling.has(id)) return;
+    this.telling.add(id);
+    exposure.inherit(session.id, chat.id);
+    policy.taintLedger.inherit(session.id, chat.id);
+    const { how, short } = this.endOf(session, reply);
+    const written = lastReplyText(sink, session.id).trim();
+    const items = assistant.openItems().filter(({ agentSessionId }) => agentSessionId === session.id);
+    const tell = (shown: string): void => {
+      this.telling.delete(id);
+      if (this.isOff()) return;
+      assistant.happened(id, [
+        `The agent "${session.title}" (session ${session.id}) has ended. ${how}`,
+        ...items.map(({ id: itemId, title }) => `It worked on the entry "${title}" [${itemId}] of your list.`),
+        ...(session.branchName ? [`Its changes are on the branch ${session.branchName}${session.worktreePath ? ` in ${session.worktreePath}` : ''}.`] : []),
+        shown ? `Its answer:\n${shown}` : 'It wrote no answer.',
+      ].join('\n'), { source: 'agent', id: session.id, title: session.title, text: `"${session.title}" ${short}` });
+      this.settle(session.id);
+    };
+    const answer = clusterBridges?.answerFor(chat.id, session.id, written) ?? written;
+    // Only GoodVibes' own agent finds the file with all of a long text. Another program gets the text itself.
+    if (answer.length <= MAX_SHOWN_CHARS || chat.driverId !== 'native') tell(answer);
+    else void tools.answerForModel(answer, MAX_SHOWN_CHARS, chat.id).catch(() => answer).then(tell);
+  }
+
+  // ---------------------------------------------------------------------------
+  // What waits for the user
+  // ---------------------------------------------------------------------------
+
+  /** The agent or the look that a session belongs to, whose agent it can be in turn. */
+  private rootOf(sessionId: string): SessionRecord | undefined {
+    const { sink } = this.daemon;
+    let session = sink.getSession(sessionId);
+    for (let depth = 0; session?.agent && depth < 16; depth += 1) {
+      if (this.isItsAgent(session) || this.assistant.isLook(session.id)) return session;
+      session = session.parentSessionId === undefined ? undefined : sink.getSession(session.parentSessionId);
+    }
+    return undefined;
+  }
+
+  private ask(id: string, sessionId: string, what: string): void {
+    if (this.isOff()) return;
+    const session = this.rootOf(sessionId);
+    if (!session) return;
+    const { assistant } = this;
+    const isLook = assistant.isLook(session.id);
+    assistant.noteAgent(session.id, 'needsYou');
+    assistant.happened(cardId(id), [
+      `${isLook ? `Your look at "${session.title}"` : `The agent "${session.title}"`} (session ${session.id}) can't go on without the user. It asks: ${what}`,
+      'The question stands on a card in the apps and on their phone. You can\'t answer it for them.',
+    ].join('\n'), { source: 'agent', id: session.id, title: session.title, text: `"${session.title}" waits for your answer` });
+  }
+
+  private answered(id: string, sessionId: string): void {
+    if (this.isOff() || !this.assistant.knowsOf(cardId(id))) return;
+    this.assistant.needsNoTelling(cardId(id));
+    const session = this.rootOf(sessionId);
+    if (!session) return;
+    const isStillAsked = this.daemon.sink.listApprovals(true).some((card) => card.id !== id && this.rootOf(card.sessionId)?.id === session.id);
+    if (!isStillAsked) this.assistant.noteAgent(session.id, 'working');
+  }
+}

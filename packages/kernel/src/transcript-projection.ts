@@ -101,7 +101,7 @@ export class TranscriptProjection {
   replyToHold(event: SessionEvent, now: number): MessageRecord | undefined {
     let sessionId: string | undefined;
     let part: MessagePart;
-    if (event.type === 'session.created' && event.agent) {
+    if (event.type === 'session.created' && event.agent && !event.isAside) {
       sessionId = event.session.parentSessionId;
       part = { kind: 'agent', sessionId: event.session.id };
     } else if (event.type === 'workflow.updated') {

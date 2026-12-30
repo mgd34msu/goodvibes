@@ -37,7 +37,9 @@ type Page =
 type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
 
-const NEEDS_YOU = 'It can’t go on without you';
+const NEEDS_YOU = 'Waits for you';
+/** What stands above the channels. */
+const WRITES_TO = 'It writes to your phone, and to';
 
 const switched = (isOn: boolean): string => (isOn ? 'on' : 'off');
 
@@ -210,7 +212,7 @@ class AssistantScreen extends PagesScreen<Page> {
         this.anotherLook(chosen.look, (look) => this.choose({ look })),
         ...this.briefing(chosen.briefingTime, (briefingTime) => this.choose({ briefingTime })),
         ...headed('What it looks at', this.parts.looksAtRows(chosen.looksAt, (looksAt) => this.choose({ looksAt }))),
-        ...headed('What it writes by itself comes to your phone, and to', this.parts.channelRows(chosen.channels, (channel) => this.open({ at: 'channel', channel }))),
+        ...headed(WRITES_TO, this.parts.channelRows(chosen.channels, (channel) => this.open({ at: 'channel', channel }))),
         { id: 'start', heading: '', label: 'Start', decides: true, run: () => this.start(chosen) },
       ],
     };
@@ -325,7 +327,7 @@ class AssistantScreen extends PagesScreen<Page> {
     const set = (now: 'open' | 'done' | 'dropped', said: string): (() => void) => () => this.setState(item, now, said);
     return {
       title: 'On its list',
-      lines: [{ text: title }, ...(line ? [{ text: line }] : []), ...(state === 'needsYou' ? [{ text: NEEDS_YOU, isWarning: true }] : [])],
+      lines: [{ text: title }, ...(line ? [{ text: line }] : []), ...(state === 'needsYou' ? [{ text: 'It can’t go on without you.', isWarning: true }] : [])],
       rows: [
         ...(isAgentThere ? [{ id: 'agent', label: 'Open Agent', run: () => this.openAgent(agentSessionId) }] : []),
         ...(about && canOpenAbout(about) && about.source !== 'agent'
@@ -440,14 +442,14 @@ class AssistantScreen extends PagesScreen<Page> {
           { id: 'brief', label: ASSISTANT_WORDS.briefNow, run: () => this.briefNow() },
         ]),
         ...headed('What it looks at', this.parts.looksAtRows(looksAt, (chosen) => this.change({ looksAt: chosen }))),
-        ...headed('What it writes by itself comes to your phone, and to', this.parts.hasNoChannel
-          ? [{ id: 'channels', label: 'Set Up a Channel…', detail: 'Such as Telegram, Slack or Matrix', run: () => void this.actions.openWorkspaceModal('channels') }]
+        ...headed(WRITES_TO, this.parts.hasNoChannel
+          ? [{ id: 'channels', label: 'Set Up a Channel…', detail: 'Telegram, Slack and more', run: () => void this.actions.openWorkspaceModal('channels') }]
           : this.parts.channelRows(channels, (channel) => this.open({ at: 'channel', channel }))),
         ...headed('Where it is', (this.group?.machines.length ?? 0) > 1 ? [{
           id: 'machine', label: `${ASSISTANT_WORDS.mainMachine}…`, detail: this.group?.machines.find(({ id }) => id === mainMachine)?.name, run: () => this.open({ at: 'machine' }),
         }] : []),
         ...headed('What it knows', [
-          { id: 'memory', label: `${ASSISTANT_WORDS.memory}…`, detail: 'What it and all other chats remember of you', run: () => void this.actions.openWorkspaceModal('memory') },
+          { id: 'memory', label: `${ASSISTANT_WORDS.memory}…`, detail: 'What it and all chats know of you', run: () => void this.actions.openWorkspaceModal('memory') },
         ]),
       ],
     };

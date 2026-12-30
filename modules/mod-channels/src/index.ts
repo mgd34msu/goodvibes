@@ -2,7 +2,8 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  actingChat, type ActingChat, defineModule, type GoodVibesModule, homeAssistantSignIn, type OutsideKey, RefusedError, unrefTimer, whyNotRead,
+  actingChat, type ActingChat, defineModule, type GoodVibesModule, homeAssistantSignIn, type OutsideKey, RefusedError, type SharedListHandle, type SharedPut,
+  type ShareList, unrefTimer, whyNotRead,
 } from '@goodvibes/contracts';
 import { sentUnreadable } from '@goodvibes/contracts/no-answer';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
@@ -24,6 +25,7 @@ import { AccountCodeUsedError, AccountNotAddedError, DuplicateMessageError, acco
 import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-marks.ts';
 import { inOrder, isSameText, saidInDiscord, saidInSlack, saidOnNtfy, type SaidInChat } from './last-messages.ts';
 import { ownAddress, ownDestination } from './own-address.ts';
+import { sharedChannels, type SharedChannel } from './shared-channels.ts';
 import { placeOf, type AnsweringMachine, type ArrivedMessage, type MessageSharing, type MessageTaker, type SaidAround } from './sharing.ts';
 import { numberRowOf, saidOnTelegram, telegramMessageId, TelegramNumbers, type AskTelegram, type HeardUpTo } from './telegram-said.ts';
 import { TelegramDelivery, TelegramSends } from './telegram-sends.ts';
@@ -145,6 +147,8 @@ interface ChannelInboundPort {
   readonly onMessagesLeftOut?: ((channelId: string, text: string) => boolean) | undefined;
   /** Whether a session here has this message already. */
   readonly isInSession?: ((messageId: string) => boolean) | undefined;
+  /** The same project on this machine, for one that was chosen on another machine. Undefined when it isn't here. */
+  readonly projectHere?: ((projectId: string) => string | undefined) | undefined;
 }
 
 interface SendOptions extends DeliveryOptions {
@@ -627,6 +631,8 @@ export class ChannelManager implements MessageTaker {
   private readonly dlqReplayInFlight = new Set<string>();
   /** Something about the channels has changed that a screen shows. */
   onChanged: (() => void) | undefined;
+  /** The user has set up, changed or removed a channel. */
+  onSetUp: (() => void) | undefined;
   /** From the start of the module on, a channel that is saved begins to listen by itself. */
   private isRunning = false;
   /** The last attempt of each channel to begin to listen; the next one waits for it. */
@@ -912,12 +918,8 @@ export class ChannelManager implements MessageTaker {
     }
 
     if (!enabled || existingTargetUnreadable || pointsElsewhere) {
-      this.stopSlackSocketMode(id, { persistStopped: false });
-      this.stopDiscordGateway(id, { persistStopped: false });
-      this.stopNtfySubscriber(id, { persistStopped: false });
+      this.endListening(id);
       this.heard.forget(id);
-      this.stopTelegramPolling(id, { persistStopped: false });
-      this.troubles.delete(id);
     }
     const secretStore = this.options?.secretStore;
     let persistedTarget = validatedTarget;
@@ -976,12 +978,65 @@ export class ChannelManager implements MessageTaker {
     };
   }
 
-  removeProfile(id: string): boolean {
+  private endListening(id: string): void {
     this.stopSlackSocketMode(id, { persistStopped: false });
     this.stopDiscordGateway(id, { persistStopped: false });
     this.stopNtfySubscriber(id, { persistStopped: false });
     this.stopTelegramPolling(id, { persistStopped: false });
+    this.endRetry(id);
     this.troubles.delete(id);
+  }
+
+  /** The channels, or only `id`, as the other machines of the group get them. */
+  sharedChannels(id?: string): Map<string, SharedChannel> {
+    return new Map(this.db.query<ProfileRow & { readonly listener_enabled: number | null }, [string | null]>(
+      `SELECT ${PROFILE_COLUMNS}, listener_enabled FROM mod_channel_profiles WHERE id = coalesce(?1, id)`,
+    ).all(id ?? null).map((row) => [row.id, {
+      kind: row.kind,
+      label: row.label,
+      target: row.target,
+      enabled: row.enabled === 1,
+      projectId: row.project_id,
+      allowedSenderIds: row.allowed_sender_ids_json,
+      quarantineNonOwner: row.quarantine_non_owner === 1,
+      accountCode: row.account_code,
+      isListenedTo: row.listener_enabled === null ? null : row.listener_enabled === 1,
+      createdAt: row.created_at,
+    }]));
+  }
+
+  /** Stores a channel that was set up or changed on another machine. */
+  putShared(id: string, channel: SharedChannel): SharedPut {
+    const address = this.options?.secretStore?.get(`channels.target.${id}`);
+    if (isMaskedChannelTarget(channel.target) && address === undefined) return 'later';
+    const isSamePlace = (other: string): boolean => {
+      const profile = this.readableProfile(other);
+      return profile?.kind === channel.kind && profile.target === (address ?? channel.target);
+    };
+    const before = this.sharedChannels();
+    if ([...before.keys()].some((other) => other !== id && isSamePlace(other))) return 'declined';
+    this.db.query(
+      `INSERT INTO mod_channel_profiles
+        (id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, account_code, listener_enabled, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, label = excluded.label, target = excluded.target, enabled = excluded.enabled,
+          project_id = excluded.project_id, allowed_sender_ids_json = excluded.allowed_sender_ids_json,
+          quarantine_non_owner = excluded.quarantine_non_owner, account_code = excluded.account_code, listener_enabled = excluded.listener_enabled`,
+    ).run(
+      id, channel.kind, channel.label, channel.target, channel.enabled ? 1 : 0, channel.projectId, channel.allowedSenderIds,
+      channel.quarantineNonOwner ? 1 : 0, channel.accountCode, channel.isListenedTo === null ? null : channel.isListenedTo ? 1 : 0, channel.createdAt,
+    );
+    const was = before.get(id);
+    const leadsElsewhere = was !== undefined && (was.kind !== channel.kind || was.target !== channel.target);
+    if (leadsElsewhere) this.heard.forget(id);
+    if (leadsElsewhere || !this.isListenerWanted(id)) this.endListening(id);
+    this.changed();
+    if (this.isRunning) void this.listen(id);
+    return 'put';
+  }
+
+  removeProfile(id: string): boolean {
+    this.endListening(id);
     const secretStore = this.options?.secretStore;
     const deletedSecret = secretStore ? secretStore.delete(`channels.target.${id}`) : false;
     const deletedRow = this.db.query('DELETE FROM mod_channel_profiles WHERE id = ?').run(id).changes > 0;
@@ -1010,7 +1065,7 @@ export class ChannelManager implements MessageTaker {
       label: r.label,
       target,
       enabled: r.enabled === 1,
-      ...(r.project_id ? { projectId: r.project_id } : {}),
+      ...(r.project_id ? { projectId: this.options?.projectHere?.(r.project_id) ?? r.project_id } : {}),
       listenerActive: this.isListenerActive(r.id),
       ...(allowedSenderIds ? { allowedSenderIds } : {}),
       quarantineNonOwner: r.quarantine_non_owner === 1,
@@ -1083,6 +1138,7 @@ export class ChannelManager implements MessageTaker {
 
   private changed(): void {
     this.options?.sharing?.placesChanged();
+    this.onSetUp?.();
     this.onChanged?.();
   }
 
@@ -1119,7 +1175,7 @@ export class ChannelManager implements MessageTaker {
     }
     const code = newAccountCode();
     this.db.query('UPDATE mod_channel_profiles SET account_code = ? WHERE id = ?').run(code, channelId);
-    this.onChanged?.();
+    this.changed();
     return { channelId, code };
   }
 
@@ -1553,6 +1609,7 @@ export class ChannelManager implements MessageTaker {
           channelId,
         );
       }
+      this.onSetUp?.();
     } catch {
       // Ignore if profile was deleted or db is closing
     }
@@ -1641,6 +1698,11 @@ export class ChannelManager implements MessageTaker {
 
   /** A secret was saved, replaced or removed: what listens with it goes on with the new one, or ends when there is none. */
   secretChanged(key: string): void {
+    const ownAddressOf = /^channels\.target\.(.+)$/.exec(key)?.[1];
+    if (ownAddressOf !== undefined && !this.disposed && this.connectionOf(ownAddressOf)) {
+      this.endListening(ownAddressOf);
+      void this.listen(ownAddressOf);
+    }
     const kind = LISTENS_WITH[key];
     if (this.disposed || (!kind && !OTHER_CHANNEL_SECRETS.has(key))) return;
     this.onChanged?.();
@@ -1798,7 +1860,7 @@ export class ChannelManager implements MessageTaker {
     const isAdded = this.db.query(
       'UPDATE mod_channel_profiles SET allowed_sender_ids_json = ?, account_code = NULL WHERE id = ? AND account_code = ?',
     ).run(JSON.stringify(next), profile.id, code).changes > 0;
-    if (isAdded) this.onChanged?.();
+    if (isAdded) this.changed();
     return isAdded;
   }
 
@@ -3807,8 +3869,11 @@ export function createChannelsModule(
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
     readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
+    /** For what the other machines of the group are to have too. */
+    readonly shareList?: ShareList | undefined;
   } & ChannelInboundPort,
 ): GoodVibesModule {
+  let shared: SharedListHandle | undefined;
   let manager: ChannelManager | null = null;
   let disposed = true;
   let enqueueChannelOutbound: ((channelId: string, text: string, idempotencyKey?: string) => Promise<void>) | null = null;
@@ -3855,6 +3920,8 @@ export function createChannelsModule(
         warmSecrets: options?.warmSecrets,
       });
       options?.onReady?.(getManager());
+      shared = options?.shareList?.(sharedChannels(getManager));
+      getManager().onSetUp = () => shared?.changed();
       void getManager().restoreEnabledListeners().catch(() => {});
       const chatFor = (sessionId: string | undefined): ActingChat => actingChat(sessionId, {
         caller: options?.resolveCallerSessionId?.(),
@@ -4252,6 +4319,8 @@ export function createChannelsModule(
     },
     async dispose() {
       disposed = true;
+      shared?.stop();
+      shared = undefined;
       enqueueChannelOutbound = null;
       options?.onReady?.(null);
       const ended = manager?.dispose();

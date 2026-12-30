@@ -100,6 +100,8 @@ export class GroupAssistant implements AssistantMachines {
   private canAnswer: boolean | undefined;
   private isChecking = false;
   private leaving: Promise<void> | undefined;
+  /** The election has another machine take it, or GoodVibes ends here. */
+  private goesForSure = false;
   /** Ends the wait for the reply that is being written while the assistant is to go. */
   private goNow: (() => void) | undefined;
   private stopCopying: (() => void) | undefined;
@@ -308,10 +310,17 @@ export class GroupAssistant implements AssistantMachines {
     return this.svc !== svc && !this.port.isEnding();
   }
 
-  /** Settles when the reply has ended and the other machines have all of it. */
-  private leave(svc: ClusterService): Promise<void> {
+  /**
+   * Settles when the reply has ended and the other machines have all of it. Unless it goes for sure, it stays when the group
+   * has this machine keep it after all by then.
+   */
+  private leave(svc: ClusterService, isForSure = true): Promise<void> {
     if (this.isOutOfSight(svc)) return Promise.resolve();
-    this.leaving ??= this.goAway(svc).finally(() => { this.leaving = undefined; });
+    this.goesForSure ||= isForSure;
+    this.leaving ??= this.goAway(svc).finally(() => {
+      this.leaving = undefined;
+      this.goesForSure = false;
+    });
     return this.leaving;
   }
 
@@ -334,7 +343,7 @@ export class GroupAssistant implements AssistantMachines {
       const go = (): void => {
         stopHearing();
         this.goNow = undefined;
-        if (this.isOutOfSight(svc)) {
+        if (this.isOutOfSight(svc) || !(this.goesForSure || this.port.isEnding() || this.isElsewhereNext(svc))) {
           resolve();
           return;
         }
@@ -353,6 +362,7 @@ export class GroupAssistant implements AssistantMachines {
       this.goNow = go;
       stopHearing = part.onRest(go);
     });
+    if (this.place === 'here') return;
     await svc.copies.untilTaken(COPY);
     // What the last reply has made.
     if (!this.port.isEnding()) await this.giveFiles(svc);
@@ -375,6 +385,7 @@ export class GroupAssistant implements AssistantMachines {
   async handOver(): Promise<void> {
     const { svc } = this;
     if (!svc || this.place !== 'here' || svc.otherMemberIds().length === 0) return;
+    this.goesForSure = true;
     this.goNow?.();
     await this.leave(svc);
     // Whoever takes it knows by then whether something was cut off here.
@@ -415,11 +426,14 @@ export class GroupAssistant implements AssistantMachines {
 
   /** This machine has it without having been elected, for example because it was set up here just now, and another one was. */
   private noticeHolder(svc: ClusterService): void {
-    // One that is to have it waits until it is free.
-    const holder = svc.assistantHolderOrNext();
-    const hasToGo = holder === undefined ? this.hasToLeave(svc) : holder !== this.own;
-    if (this.place === 'here' && hasToGo && this.part?.chat() !== undefined) void this.leave(svc);
+    if (this.place === 'here' && this.isElsewhereNext(svc) && this.part?.chat() !== undefined) void this.leave(svc, false);
     this.look();
+  }
+
+  /** Another machine is to have it, which may still wait until it is free. */
+  private isElsewhereNext(svc: ClusterService): boolean {
+    const holder = svc.assistantHolderOrNext();
+    return holder === undefined ? this.hasToLeave(svc) : holder !== this.own;
   }
 
   /** Once this machine is no longer in the group, the group goes on with the assistant, and this one only has what it had until then. */

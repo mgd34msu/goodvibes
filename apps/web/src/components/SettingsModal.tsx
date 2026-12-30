@@ -1,5 +1,5 @@
 import { Suspense, useEffect, useRef, useState } from 'react';
-import { Activity, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, Sparkles, Trash2, Upload, Volume2, X } from 'lucide-react';
+import { Activity, Check, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, Trash2, Upload, Volume2, X } from 'lucide-react';
 import {
   listNotices,
   programState,
@@ -46,6 +46,7 @@ import { hasSettings, mayDoEverything } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { COLOR_THEMES, type UiTheme } from '../lib/themes.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useWhyFailed } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
@@ -100,7 +101,6 @@ const DesktopShellSettings = lazy(() =>
   import('./DesktopShellSettings.tsx').then((m) => ({ default: m.DesktopShellSettings })),
 );
 
-export type UiTheme = 'dark' | 'light' | 'auto' | 'neon';
 export type UiDensity = 'comfortable' | 'compact';
 
 /** Something from outside that a session has read. */
@@ -132,7 +132,6 @@ export function SettingsModal(props: {
   readonly reducedMotion: boolean;
   readonly reasoningEffort: ReasoningChoice;
   readonly onChangeTheme: (t: UiTheme) => void;
-  readonly onToggleNeonTheme: () => void;
   readonly onChangeDensity: (d: UiDensity) => void;
   readonly onChangeReducedMotion: (v: boolean) => void;
   readonly onChangeReasoningEffort: (e: ReasoningChoice) => void;
@@ -152,7 +151,6 @@ export function SettingsModal(props: {
     reducedMotion,
     reasoningEffort,
     onChangeTheme,
-    onToggleNeonTheme,
     onChangeDensity,
     onChangeReducedMotion,
     onChangeReasoningEffort,
@@ -641,7 +639,7 @@ export function SettingsModal(props: {
                   <div className="gv-row-between">
                     <div>
                       <strong>Theme</strong>
-                      <div className="gv-muted" style={{ fontSize: 12 }}>Choose your default light or dark palette.</div>
+                      <div className="gv-muted" style={{ fontSize: 12 }}>Light, dark, as your system has it, or one of the others.</div>
                     </div>
                     <div className="gv-segmented" role="group" aria-label="Theme">
                       {(['light', 'dark', 'auto'] as const).map((t) => (
@@ -657,24 +655,21 @@ export function SettingsModal(props: {
                       ))}
                     </div>
                   </div>
-                  <div className="gv-row-between" style={{ paddingTop: 8, borderTop: '1px solid var(--line)' }}>
-                    <div className="gv-row">
-                      <Sparkles size={15} style={{ color: theme === 'neon' ? 'var(--accent)' : 'var(--text-3)' }} />
-                      <div>
-                        <strong>GoodVibes Neon</strong>
-                        <div className="gv-muted" style={{ fontSize: 12 }}>Almost black, with cyan and magenta.</div>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={theme === 'neon'}
-                      aria-label="Toggle GoodVibes Neon"
-                      className="gv-switch"
-                      onClick={onToggleNeonTheme}
-                    >
-                      <span className="gv-switch-thumb" />
-                    </button>
+                  <div className="gv-theme-choices" role="group" aria-label="Themes with colors of their own">
+                    {COLOR_THEMES.map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        data-theme={t.id}
+                        className="gv-theme-choice"
+                        aria-pressed={theme === t.id}
+                        onClick={() => onChangeTheme(t.id)}
+                      >
+                        <span className="gv-theme-dots" aria-hidden="true"><i /><i /><i /></span>
+                        {t.name}
+                        {theme === t.id && <Check size={13} />}
+                      </button>
+                    ))}
                   </div>
                 </div>
                 <div className="gv-card">

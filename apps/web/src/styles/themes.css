@@ -1,0 +1,156 @@
+/*
+ * The themes with colors of their own. Not only for <html>: whatever has the attribute is painted in them, like the buttons
+ * in the settings that they are chosen with. What a theme does not name here it has from the dark one.
+ */
+
+[data-theme='tokyo-night'],
+[data-theme='catppuccin'],
+[data-theme='nord'],
+[data-theme='gruvbox'],
+[data-theme='solarized-light'] {
+  --glass:       color-mix(in srgb, var(--surface) 86%, transparent);
+  --glass-solid: var(--surface);
+  --line:        color-mix(in srgb, var(--text) 10%, transparent);
+  --line-strong: color-mix(in srgb, var(--text) 18%, transparent);
+  --primary-bg:  var(--text);
+  --primary-fg:  var(--canvas);
+  --accent-soft: color-mix(in srgb, var(--accent) 13%, transparent);
+  --ok-soft:     color-mix(in srgb, var(--ok) 13%, transparent);
+  --warn-soft:   color-mix(in srgb, var(--warn) 13%, transparent);
+  --bad-soft:    color-mix(in srgb, var(--bad) 13%, transparent);
+  --info-soft:   color-mix(in srgb, var(--info) 13%, transparent);
+  --on-accent:   var(--canvas);
+  --code:        var(--sidebar);
+}
+
+[data-theme='tokyo-night'] {
+  --canvas:      #1a1b26;
+  --sidebar:     #16161e;
+  --surface:     #1f2335;
+  --surface-2:   #292e42;
+  --text:        #c8d3f5;
+  --text-2:      #a9b1d6;
+  --text-3:      #8e96bb;
+  --accent:      #7aa2f7;
+  --spark-from:  #7dcfff;
+  --spark-to:    #bb9af7;
+  --ok:          #9ece6a;
+  --warn:        #e0af68;
+  --bad:         #f7768e;
+  --info:        #7dcfff;
+  --tok-keyword: #bb9af7;
+  --tok-string:  #9ece6a;
+  --tok-number:  #ff9e64;
+  --tok-comment: #7a83ab;
+  --tok-type:    #2ac3de;
+  --tok-fn:      #7aa2f7;
+  --tok-attr:    #73daca;
+  --tok-meta:    #e0af68;
+}
+
+[data-theme='catppuccin'] {
+  --canvas:      #1e1e2e;
+  --sidebar:     #181825;
+  --surface:     #262638;
+  --surface-2:   #313244;
+  --text:        #cdd6f4;
+  --text-2:      #bac2de;
+  --text-3:      #969cb5;
+  --accent:      #cba6f7;
+  --spark-from:  #89dceb;
+  --spark-to:    #cba6f7;
+  --ok:          #a6e3a1;
+  --warn:        #f9e2af;
+  --bad:         #f38ba8;
+  --info:        #89b4fa;
+  --tok-keyword: #cba6f7;
+  --tok-string:  #a6e3a1;
+  --tok-number:  #fab387;
+  --tok-comment: #8087a2;
+  --tok-type:    #f9e2af;
+  --tok-fn:      #89b4fa;
+  --tok-attr:    #94e2d5;
+  --tok-meta:    #f5c2e7;
+}
+
+/* Its own red and blue are too dark to read on its grey. */
+[data-theme='nord'] {
+  --canvas:      #2e3440;
+  --sidebar:     #292e39;
+  --surface:     #353c4a;
+  --surface-2:   #3f4758;
+  --text:        #eceff4;
+  --text-2:      #d8dee9;
+  --text-3:      #acb6c9;
+  --accent:      #88c0d0;
+  --spark-from:  #8fbcbb;
+  --spark-to:    #b48ead;
+  --ok:          #a3be8c;
+  --warn:        #ebcb8b;
+  --bad:         #eaa4ab;
+  --info:        #9dbbdb;
+  --tok-keyword: #9dbbdb;
+  --tok-string:  #a3be8c;
+  --tok-number:  #c9a7c3;
+  --tok-comment: #8f9bb3;
+  --tok-type:    #8fbcbb;
+  --tok-fn:      #88c0d0;
+  --tok-attr:    #dda28d;
+  --tok-meta:    #ebcb8b;
+}
+
+[data-theme='gruvbox'] {
+  --canvas:      #282828;
+  --sidebar:     #1d2021;
+  --surface:     #302e2d;
+  --surface-2:   #3c3836;
+  --text:        #ebdbb2;
+  --text-2:      #d5c4a1;
+  --text-3:      #b1a28d;
+  --accent:      #fabd2f;
+  --spark-from:  #fabd2f;
+  --spark-to:    #fe8019;
+  --ok:          #b8bb26;
+  --warn:        #fe8019;
+  --bad:         #fc7d6a;
+  --info:        #8aac9f;
+  --tok-keyword: #fb6a55;
+  --tok-string:  #b8bb26;
+  --tok-number:  #d3869b;
+  --tok-comment: #a0917d;
+  --tok-type:    #fabd2f;
+  --tok-fn:      #8ec07c;
+  --tok-attr:    #83a598;
+  --tok-meta:    #fe8019;
+}
+
+/* Darker than its own colors where they are read as text. */
+[data-theme='solarized-light'] {
+  color-scheme: light;
+
+  --canvas:      #fdf6e3;
+  --sidebar:     #f1ead6;
+  --surface:     #fffbf0;
+  --surface-2:   #e8e1cb;
+  --scrim:       rgb(20 40 44 / 0.25);
+  --scrim-solid: rgb(20 40 44 / 0.42);
+  --shadow:      0 24px 64px rgb(60 50 20 / 0.16), 0 2px 8px rgb(60 50 20 / 0.08);
+  --text:        #073642;
+  --text-2:      #3c555d;
+  --text-3:      #51626a;
+  --accent:      #17619a;
+  --spark-from:  #2aa198;
+  --spark-to:    #6c71c4;
+  --ok:          #556300;
+  --warn:        #7c5700;
+  --bad:         #b52623;
+  --info:        #17619a;
+  --tok-keyword: #595eb4;
+  --tok-string:  #1c756e;
+  --tok-number:  #b02a6d;
+  --tok-comment: #5c6b70;
+  --tok-type:    #865f00;
+  --tok-fn:      #1b6aa3;
+  --tok-attr:    #b0410f;
+  --tok-meta:    #586600;
+}

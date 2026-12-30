@@ -24,7 +24,7 @@ import { SECRET_WANTED, secretPromptIn, type ClientRuntimeState, type Environmen
 import type { PluginText, SessionRecord } from '@goodvibes/contracts';
 import { ImportButton } from '../components/ImportButton.tsx';
 import { KeyName } from '../components/KeyName.tsx';
-import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
+import type { SettingsSection } from '../components/SettingsModal.tsx';
 import { Spark } from '../components/Spark.tsx';
 import { useCarrying } from '../lib/carry.ts';
 import { useKeptIds } from '../lib/kept-ids.ts';
@@ -34,6 +34,7 @@ import { fitAbove } from '../lib/plugin-ui-state.ts';
 import { hasDestination, mayDoEverything, type Rights } from '../lib/rights.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
 import { ALT_KEY, MOD_KEY } from '../lib/shortcut-registry.ts';
+import type { UiTheme } from '../lib/themes.ts';
 import { useWithKey } from '../lib/touch-keyboard.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
 import type { Destination } from './routes-and-cluster.ts';

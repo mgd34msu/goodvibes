@@ -829,7 +829,6 @@ describe('H2 & L11: Plugin providers without displayName & ModelPicker search fi
             density="comfortable"
             reducedMotion={false}
             onChangeTheme={noop}
-            onToggleNeonTheme={noop}
             onChangeDensity={noop}
             onChangeReducedMotion={noop}
             onNotify={noop}
@@ -1202,7 +1201,6 @@ describe('M15: Mobile SettingsModal backdrop removes padding for full-viewport f
         density="comfortable"
         reducedMotion={false}
         onChangeTheme={noop}
-        onToggleNeonTheme={noop}
         onChangeDensity={noop}
         onChangeReducedMotion={noop}
         onNotify={noop}

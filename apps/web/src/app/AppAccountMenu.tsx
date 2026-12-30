@@ -15,10 +15,11 @@ import {
 import type { ClientRuntimeState, EnvironmentPoolRecord } from '@goodvibes/client-runtime';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { KeyName } from '../components/KeyName.tsx';
-import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
+import type { SettingsSection } from '../components/SettingsModal.tsx';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { hasSettings, type Rights } from '../lib/rights.ts';
 import { MOD_KEY } from '../lib/shortcut-registry.ts';
+import type { UiTheme } from '../lib/themes.ts';
 
 export interface AppAccountMenuProps {
   readonly rights?: Rights;

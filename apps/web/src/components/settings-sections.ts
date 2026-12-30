@@ -80,7 +80,7 @@ export const SETTINGS_SEARCH_INDEX: ReadonlyArray<{
   { section: 'remote', title: 'Connect a phone or another computer', keywords: 'remote pair pairing qr code mobile phone device token handoff' },
   { section: 'modules', title: 'Modules', keywords: 'module enable disable switch email calendar browser schedules triggers watchers contracts' },
   { section: 'plugins', title: 'Plugins', keywords: 'plugin bundle skill hook trust tier verify reload unload catalog marketplace quickjs sandbox' },
-  { section: 'appearance', title: 'Theme, spacing and motion', keywords: 'theme dark light neon auto density spacing compact comfortable reduced motion appearance' },
+  { section: 'appearance', title: 'Theme, spacing and motion', keywords: 'theme dark light neon auto tokyo night catppuccin nord gruvbox solarized colors density spacing compact comfortable reduced motion appearance' },
   { section: 'diagnostics', title: 'Diagnostics and updates', keywords: 'diagnostics health status metrics latency p95 boot timing websocket sse transport provider holds update version power sleep single sign-on oidc sso' },
   { section: 'migration', title: 'Import from GoodVibes 3, desktop app', keywords: 'import v3 migration desktop tauri state dir diagnostics' },
 ];

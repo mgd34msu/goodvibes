@@ -3,8 +3,8 @@
  * Themes (data-theme on <html>):
  *   (none) / "dark" ...... Slate Dark (default)
  *   "light" .............. Slate Light
- *   "auto" ............... Follows prefers-color-scheme
  *   "neon" ............... GoodVibes Neon (midnight grid + magenta/cyan horizon glow)
+ *   the others are in themes.css; "auto" is never set there, but the light or dark one that the system has
  */
 
 :root,
@@ -116,68 +116,15 @@
   --tok-keyword: #7c3aed;
   --tok-string:  #15803d;
   --tok-number:  #b45309;
-  --tok-comment: #8a8d98;
+  --tok-comment: #6b6e79;
   --tok-type:    #0369a1;
   --tok-fn:      #2563eb;
   --tok-attr:    #be185d;
   --tok-meta:    #b45309;
 }
 
-@media (prefers-color-scheme: light) {
-  :root[data-theme='auto'] {
-    color-scheme: light;
-
-    --canvas:      #f7f7f8;
-    --sidebar:     #efeff2;
-    --surface:     #ffffff;
-    --surface-2:   #f0f0f3;
-    --glass:       rgb(255 255 255 / 0.84);
-    --glass-solid: #ffffff;
-    --scrim:       rgb(20 20 28 / 0.25);
-    --scrim-solid: rgb(20 20 28 / 0.42);
-    --line:        rgb(0 0 0 / 0.08);
-    --line-strong: rgb(0 0 0 / 0.14);
-
-    --text:        #1c1d22;
-    --text-2:      #45464f;
-    --text-3:      #65656e;
-
-    --primary-bg:  #1c1d22;
-    --primary-fg:  #ffffff;
-
-    --accent:      #00717a;
-    --accent-soft: rgb(0 113 122 / 0.1);
-    --on-accent:   #ffffff;
-    --spark-from:  #0ea5b7;
-    --spark-to:    #9a32c4;
-
-    --ok:          #1f7444;
-    --warn:        #8c5b00;
-    --bad:         #be3039;
-    --info:        #2e61c6;
-    --ok-soft:     rgb(34 129 76 / 0.1);
-    --warn-soft:   rgb(154 100 0 / 0.1);
-    --bad-soft:    rgb(200 50 60 / 0.1);
-    --info-soft:   rgb(46 98 200 / 0.1);
-
-    --code:        #f3f3f6;
-    --shadow:      0 24px 64px rgb(20 20 40 / 0.16), 0 2px 8px rgb(20 20 40 / 0.08);
-    --page-art:    none;
-    --header-art:  none;
-
-    --tok-keyword: #7c3aed;
-    --tok-string:  #15803d;
-    --tok-number:  #b45309;
-    --tok-comment: #8a8d98;
-    --tok-type:    #0369a1;
-    --tok-fn:      #2563eb;
-    --tok-attr:    #be185d;
-    --tok-meta:    #b45309;
-  }
-}
-
 /* GoodVibes Neon — opt-in vaporwave midnight palette */
-:root[data-theme='neon'] {
+[data-theme='neon'] {
   color-scheme: dark;
 
   --canvas:      #08080f;

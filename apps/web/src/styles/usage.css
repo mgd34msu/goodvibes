@@ -11,7 +11,7 @@
   --usage-8: #eb6263;
 }
 
-:root[data-theme='light'] .gv-usage {
+:root:is([data-theme='light'], [data-theme='solarized-light']) .gv-usage {
   --usage-1: #257de0;
   --usage-2: #f47230;
   --usage-3: #00b894;
@@ -20,19 +20,6 @@
   --usage-6: #008a17;
   --usage-7: #6a4ce2;
   --usage-8: #ec4647;
-}
-
-@media (prefers-color-scheme: light) {
-  :root[data-theme='auto'] .gv-usage {
-    --usage-1: #257de0;
-    --usage-2: #f47230;
-    --usage-3: #00b894;
-    --usage-4: #f2a600;
-    --usage-5: #ee7fac;
-    --usage-6: #008a17;
-    --usage-7: #6a4ce2;
-    --usage-8: #ec4647;
-  }
 }
 
 .gv-usage-small { font-size: var(--text-xs); line-height: 18px; }

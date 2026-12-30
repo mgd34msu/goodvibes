@@ -1,6 +1,7 @@
 /** What the page of an MCP server is told about where it is shown, as the MCP Apps extension has it. */
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { isTauriDesktop } from './desktop-bridge.ts';
+import { isLightTheme } from './themes.ts';
 
 /** The names of the extension, each with the token of the web app that has the same place. */
 const VARIABLES: Readonly<Record<string, string>> = {
@@ -55,7 +56,7 @@ export function pageLooks(): { readonly theme: 'light' | 'dark'; readonly styles
     return value ? [[name, value] as const] : [];
   });
   return {
-    theme: root.getAttribute('data-theme') === 'light' ? 'light' : 'dark',
+    theme: isLightTheme(root.getAttribute('data-theme')) ? 'light' : 'dark',
     styles: { variables: Object.fromEntries(variables) },
   };
 }

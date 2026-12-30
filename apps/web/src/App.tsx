@@ -11,7 +11,7 @@ import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/co
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
 import type { ImportStart } from './components/ImportConversations.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
-import type { SettingsSection, UiDensity, UiTheme } from './components/SettingsModal.tsx';
+import type { SettingsSection, UiDensity } from './components/SettingsModal.tsx';
 import { ShareLinkWaits } from './components/ShareLinkWaits.tsx';
 import { Tab } from './components/Tab.tsx';
 import { aboutToChange, tellOfClicks } from './lib/click-place.ts';
@@ -43,6 +43,7 @@ import {
 import type { ShareRedeemSuccess } from './lib/share-redeem.ts';
 import { sayWhatIsShown } from './lib/shown-here.ts';
 import { isStepUpCancelledError } from './lib/step-up-rpc.ts';
+import { chooseTheme, keepTheme, readTheme, type UiTheme } from './lib/themes.ts';
 import { typeAhead } from './lib/type-ahead.ts';
 import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WayIn, type WorkSubTab } from './lib/work-deeplink.ts';
 import { AppTopbar } from './app/AppTopbar.tsx';
@@ -303,13 +304,8 @@ export function App() {
   });
 
   // Persisted UI preferences
-  const [isNeon, setIsNeon] = useState<boolean>(() => safeGetLocalStorage('gv_theme') === 'neon');
-  /** The theme without GoodVibes Neon: it is there again when Neon is switched off. */
-  const [baseTheme, setBaseTheme] = useState<Exclude<UiTheme, 'neon'>>(() => {
-    const saved = safeGetLocalStorage(isNeon ? 'gv_theme_before_neon' : 'gv_theme');
-    return saved === 'light' || saved === 'auto' ? saved : 'dark';
-  });
-  const theme: UiTheme = isNeon ? 'neon' : baseTheme;
+  const [chosenTheme, setChosenTheme] = useState(readTheme);
+  const theme: UiTheme = chosenTheme.color ?? chosenTheme.base;
   const [density, setDensity] = useState<UiDensity>(() => (safeGetLocalStorage('gv_density') as UiDensity) || 'comfortable');
   const [reducedMotion, setReducedMotion] = useState<boolean>(() => safeGetLocalStorage('gv_reduced_motion') === '1');
 
@@ -556,12 +552,11 @@ export function App() {
     };
   }, [accountMenuOpen]);
 
-  const handleSelectTheme = useCallback((next: UiTheme): void => {
-    setIsNeon(next === 'neon');
-    if (next !== 'neon') setBaseTheme(next);
-  }, []);
+  const handleSelectTheme = useCallback((next: UiTheme): void => setChosenTheme((now) => chooseTheme(now, next)), []);
 
-  const toggleNeonTheme = useCallback((): void => setIsNeon((prev) => !prev), []);
+  const toggleNeonTheme = useCallback((): void => {
+    setChosenTheme((now) => chooseTheme(now, now.color === 'neon' ? now.base : 'neon'));
+  }, []);
 
   // Apply theme, density, and reduced-motion attributes on document root (and track OS changes for 'auto')
   useEffect(() => {
@@ -575,8 +570,7 @@ export function App() {
     applyTheme();
     document.documentElement.setAttribute('data-density', density);
     document.documentElement.setAttribute('data-reduced-motion', reducedMotion ? 'true' : 'false');
-    safeSetLocalStorage('gv_theme', theme);
-    safeSetLocalStorage('gv_theme_before_neon', baseTheme);
+    keepTheme(chosenTheme);
     safeSetLocalStorage('gv_density', density);
     safeSetLocalStorage('gv_reduced_motion', reducedMotion ? '1' : '0');
 
@@ -589,7 +583,7 @@ export function App() {
       }
     }
     return undefined;
-  }, [theme, baseTheme, density, reducedMotion]);
+  }, [theme, chosenTheme, density, reducedMotion]);
 
   /** The page and the chat that are open now, for what asks after a wait. */
   const placeRef = useRef({ destination, activeSessionId });
@@ -1799,7 +1793,6 @@ export function App() {
               reducedMotion={reducedMotion}
               reasoningEffort={reasoningEffort}
               onChangeTheme={handleSelectTheme}
-              onToggleNeonTheme={toggleNeonTheme}
               onChangeDensity={setDensity}
               onChangeReducedMotion={setReducedMotion}
               onChangeReasoningEffort={pickReasoningEffort}

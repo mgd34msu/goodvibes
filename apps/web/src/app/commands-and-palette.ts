@@ -9,11 +9,12 @@ import {
 import { showCommandOutput } from '../components/CommandOutput.tsx';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import type { PaletteAction } from '../components/Overlays.tsx';
-import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
+import type { SettingsSection } from '../components/SettingsModal.tsx';
 import { plainNote } from '../lib/ansi-renderer.tsx';
 import { hasAppCommand, hasDestination, hasInspectorTab, hasSettings, mayDoEverything, type Rights } from '../lib/rights.ts';
 import { ALT_KEY, MOD_KEY } from '../lib/shortcut-registry.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { COLOR_THEMES, type UiTheme } from '../lib/themes.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
 /** What a command of a plugin wrote gets a window of its own when it is longer. */
@@ -197,11 +198,11 @@ export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] 
       group: 'Permissions',
       run: () => ctx.requestPermissionModeChange(m),
     })),
-    ...(['dark', 'light', 'neon', 'auto'] as const).map((t) => ({
-      id: `theme-${t}`,
-      label: `Theme: ${t}`,
+    ...([{ id: 'dark', name: 'Dark' }, { id: 'light', name: 'Light' }, { id: 'auto', name: 'Auto' }, ...COLOR_THEMES] as const).map((t) => ({
+      id: `theme-${t.id}`,
+      label: `Theme: ${t.name}`,
       group: 'Appearance',
-      run: () => ctx.setTheme(t),
+      run: () => ctx.setTheme(t.id),
     })),
     ...page('go-chat', 'Chat', 'chat'),
     ...page('go-work', isEverythingHere ? 'Work (projects, contracts, automation)' : 'Work (approvals and agents)', 'work'),

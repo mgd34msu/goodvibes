@@ -9,7 +9,7 @@ import { FromHere } from './OwnTurnRow.tsx';
 /** At its messages, where other chats have the sign of GoodVibes. */
 export function ChatFace() {
   const here = useAssistant();
-  return <AssistantFace look={here?.state?.settings.look} picture={here?.picture} size={22} />;
+  return <AssistantFace look={here?.look} picture={here?.picture} size={22} />;
 }
 
 /** In its chat while there is nothing in it yet. */
@@ -17,7 +17,7 @@ export function AssistantGreeting({ greeting }: { readonly greeting: string }) {
   const here = useAssistant();
   return (
     <div className="gv-assistant-greeting">
-      <AssistantFace look={here?.state?.settings.look} picture={here?.picture} size={84} />
+      <AssistantFace look={here?.look} picture={here?.picture} size={84} />
       <h2 className="gv-greeting-title">{greeting}</h2>
       <div className="gv-muted">Say what it should keep an eye on, or just begin to talk.</div>
     </div>

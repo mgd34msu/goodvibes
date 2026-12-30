@@ -1,11 +1,15 @@
 /** The assistant as this window knows it, for every part of the page that shows it. `AssistantKeeper.tsx` reads it. */
 import { useSyncExternalStore } from 'react';
-import type { AssistantAbout, AssistantSettings, AssistantState } from '@goodvibes/contracts';
+import type { AssistantAbout, AssistantLook, AssistantSettings, AssistantState } from '@goodvibes/contracts';
 import type { Reading } from './readings.ts';
 
 export interface AssistantHere {
   /** Missing until it was read, and while the assistant is switched off. */
   readonly state: AssistantState | undefined;
+  /** What it is called, also while the rest isn't known. */
+  readonly name: string;
+  /** Missing as long as it isn't known how it looks. */
+  readonly look: AssistantLook | undefined;
   /** Its picture as a data address, when it has one and that is loaded. */
   readonly picture: string | undefined;
   readonly reading: Reading | undefined;

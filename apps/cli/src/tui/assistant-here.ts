@@ -23,13 +23,15 @@ export class AssistantHere {
   /** What was chosen for it before it is started. */
   setup: ChosenAtFirst | undefined;
   private turn = 0;
+  /** The name of its project, which is there from when it was set up, also while it is switched off. */
+  private nameThere: string | undefined;
   /** The newest message of its chat when the person pressed a key last. What came after that may stand on a screen nobody looks at. */
   private knownTo: string | undefined;
   /** What the service was told last that the person has seen. */
   private seenTo: string | undefined;
 
   get name(): string {
-    return this.state?.settings.name ?? ASSISTANT_NAME;
+    return this.state?.settings.name ?? this.nameThere ?? ASSISTANT_NAME;
   }
 
   get chatId(): string | undefined {
@@ -60,7 +62,8 @@ export class AssistantHere {
   read(tui: TuiSessionState, renderNow: () => void): void {
     this.turn += 1;
     const { turn } = this;
-    if (!AssistantHere.isHere(tui) || !tui.client.getState().assistantProject) return;
+    this.nameThere = AssistantHere.isHere(tui) ? tui.client.getState().assistantProject?.name : undefined;
+    if (this.nameThere === undefined) return;
     void loadAssistant(callOf(tui)).then((state) => {
       if (turn !== this.turn) return;
       this.follow(tui, state);
@@ -90,7 +93,7 @@ export class AssistantHere {
   /** For when the window goes to another machine. */
   clear(): void {
     this.turn += 1;
-    Object.assign(this, { state: undefined, isOff: false, problem: undefined, setup: undefined, knownTo: undefined, seenTo: undefined });
+    Object.assign(this, { state: undefined, nameThere: undefined, isOff: false, problem: undefined, setup: undefined, knownTo: undefined, seenTo: undefined });
   }
 
   /** What it has written by itself while nobody was here begins at the top of the screen, however much there is of it. */

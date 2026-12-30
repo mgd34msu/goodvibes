@@ -41,10 +41,15 @@ export function forgetKept({ files, foldStore, live, draftImages }: KeptChats, g
   return sessionIds;
 }
 
+const nothingWritten = (service?: string): UnsentText => ({ draft: { text: '', cursor: 0, pasteBlocks: [] }, unanswered: [], service });
+
+/** Whether something of a chat is kept here, such as a text that is not sent. */
+export const isKeptHere = (dataDir: string, sessionId: string): boolean =>
+  keptOfChats(openKeptChats(dataDir, () => nothingWritten())).some((one) => one.sessionId === sessionId);
+
 /** A service is gone for good, with its chats and mails. What was typed for them goes as well. */
 export async function forgetServiceHere(dataDir: string, service: string): Promise<void> {
-  const nothing = { draft: { text: '', cursor: 0, pasteBlocks: [] }, unanswered: [], service };
-  const kept = openKeptChats(dataDir, () => nothing);
+  const kept = openKeptChats(dataDir, () => nothingWritten(service));
   const gone = keptOfChats(kept).filter((one) => one.service === service);
   kept.files.order(() => kept.live.forgetService(service));
   kept.unsentMails.forgetService(service);

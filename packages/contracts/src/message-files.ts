@@ -225,6 +225,10 @@ export function shownMessage({ role = 'user', content, ownTurn, happened, isSumm
 export const isWrittenByUser = ({ role, ownTurn, happened }: Pick<MessageRecord, 'role' | 'ownTurn' | 'happened'>): boolean =>
   role === 'user' && !ownTurn && !happened;
 
+/** Whether the reply to a message is one that can be asked for again: the user wrote it, or it only has the reply before go on. */
+export const isAskedFor = (message: Pick<MessageRecord, 'role' | 'ownTurn' | 'happened'>): boolean =>
+  isWrittenByUser(message) || message.happened?.goesOn === true;
+
 /** Who wrote a message, for a list that shows it as one line. */
 export const whoWrote = (message: Pick<MessageRecord, 'role' | 'ownTurn' | 'happened'>): 'You' | 'GoodVibes' | 'Note' =>
   (message.role === 'assistant' ? 'GoodVibes' : isWrittenByUser(message) ? 'You' : 'Note');

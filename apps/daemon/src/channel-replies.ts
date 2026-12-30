@@ -4,7 +4,6 @@
  */
 import { firstPart, shortTitle, type Happened, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
-import { goesOnAfterRestart } from './cut-off-work.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { instructionAfter } from './own-reply.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
@@ -32,7 +31,7 @@ interface ChatTurn {
 
 /** Whether nobody has asked for the reply to this message. What only has the agent go on with a reply says nothing about that. */
 const isFromNobody = (message: MessageRecord | undefined): boolean => (
-  message?.ownTurn !== undefined || (message?.happened !== undefined && !goesOnAfterRestart(message)));
+  message?.ownTurn !== undefined || (message?.happened !== undefined && !message.happened.goesOn));
 
 /** Stands in the place of a message for all that no message asked for. */
 const LATER = '';
@@ -248,7 +247,7 @@ export class ChannelReplies {
   private happenedBehind(sessionId: string, messageId: string): Happened | undefined {
     const goesOn = (id: string): boolean => {
       const message = this.sink.getMessage(id);
-      return message?.ownTurn !== undefined || goesOnAfterRestart(message);
+      return message?.ownTurn !== undefined || message?.happened?.goesOn === true;
     };
     if (!goesOn(messageId)) return this.sink.aboutMessage(messageId)?.happened;
     let isBefore = false;

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { firstChars, isPurchaseWait, PURCHASE_TOOL, PURCHASE_WAIT, type ApprovalRecord, type AssistantMachines, type BankAsksNote, type ToolActivitySummary } from '@goodvibes/contracts';
+import { firstChars, goingOn, isPurchaseWait, PURCHASE_TOOL, PURCHASE_WAIT, type ApprovalRecord, type AssistantMachines, type BankAsksNote, type ToolActivitySummary } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { PurchaseHost } from '@goodvibes/mod-payments';
 import type { ChannelReplies } from './channel-replies.ts';
@@ -120,12 +120,13 @@ export function createPurchaseHost(deps: {
       ];
       return () => { for (const stop of stops) stop(); };
     },
-    goOn: (sessionId, text) => {
+    goOn: (sessionId, text, line) => {
       if (isStopped() || !sink.getSession(sessionId)) return;
       try {
         deps.channelReplies.goOn(sessionId, undefined, () => engine.sendMessage(sessionId, text, {
           explicitOwnerTurn: !deps.isUnattended(sessionId),
           beganByItself: deps.worksByItself(sessionId),
+          happened: goingOn(line),
         }));
       } catch {
         // The session was closed in the meantime; the purchase keeps its state on the Payments page.

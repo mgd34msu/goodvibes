@@ -62,7 +62,7 @@ import {
 } from '../session-folder.ts';
 import { TakenBackMessages } from '../taken-back.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
-import { forgetServiceHere } from '../tui/kept-chats.ts';
+import { forgetServiceHere, isKeptHere } from '../tui/kept-chats.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
 import { HOST_OVER_SSH } from '../tui/setting-switches.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
@@ -77,7 +77,7 @@ import {
   type InteractiveMutableState,
 } from './cmd-interactive-repl.ts';
 import { tryInvokePluginSlashCommand, type CliRunOptions } from './cmd-mcp.ts';
-import { leaveHost, type WindowBeforeHost } from './default-host.ts';
+import { leaveHost, removeEmptyChat, type WindowBeforeHost } from './default-host.ts';
 import type { TypedLines } from './pasted-lines.ts';
 
 export interface RunInteractiveCliSessionInput {
@@ -285,6 +285,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       : {}),
   });
   let sshTargetDestination = '';
+  /** A line was carried out in the chat the window was opened with. */
+  let isChatUsed = false;
   const confirmDirectSshExec = async (summary: string): Promise<boolean> => {
     if (state.activeConfirmDirectSshExec) {
       return state.activeConfirmDirectSshExec(summary);
@@ -372,6 +374,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     const trimmed = line.trim();
     if (!trimmed) return;
     const curSid = hooks.getSessionId();
+    if (curSid === session.id && !['/quit', '/exit'].includes(trimmed.toLowerCase())) isChatUsed = true;
 
     const [pendingApproval] = approvalsIn(activeClient.getState().approvals, curSid);
     // A capital A is an answer only where the card offers always; otherwise it is text.
@@ -797,6 +800,9 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   } finally {
     stopNotingRemovals();
     if (leaving) await answerSoon(leaving.client, leaving.isOver);
+    else if (input.isNewChat && !isChatUsed && hostController.isOnInitialHost() && !isKeptHere(dataDir, session.id)) {
+      await answerSoon(activeClient, removeEmptyChat(activeClient, session));
+    }
     usageMachines.disconnect();
     hostController.dispose();
     if (sshClient) {

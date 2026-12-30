@@ -86,7 +86,7 @@ export class AssistantParts {
       await this.page.tui.client.call('modules.setEnabled', { moduleId: offModule, enabled: true });
       change();
       await this.load();
-      return `${name} is switched on`;
+      return `Switched on: ${name}`;
     });
   }
 

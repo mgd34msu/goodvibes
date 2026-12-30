@@ -700,7 +700,11 @@ export function createPaymentsModule(
   const tellStoppedAtBank = (win: PurchaseWindowRecord): void => {
     const host = options?.purchaseHost;
     if (!host || host.isEnding()) return;
-    host.goOn(win.sessionId, `The user stopped the payment for ${nameOrder(win)} (${win.summary}) while the bank was checking it. Type and press nothing more on the bank's page, and don't send the order again. Tell the user that it is stopped, and that they must not confirm it with the bank any more.`);
+    host.goOn(
+      win.sessionId,
+      `The user stopped the payment for ${nameOrder(win)} (${win.summary}) while the bank was checking it. Type and press nothing more on the bank's page, and don't send the order again. Tell the user that it is stopped, and that they must not confirm it with the bank any more.`,
+      `You stopped the payment of ${nameOrder(win)}`,
+    );
     host.tellByChannel(win, `Stopped: the payment of ${nameOrder(win)}. Don't confirm it with your bank any more. Without that, the shop doesn't get the money.`, false);
   };
   const checkCard = (win: PurchaseWindowRecord): { readonly allowed: boolean; readonly reason: string } =>

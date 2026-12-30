@@ -357,16 +357,16 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
     // A reply of another machine isn't one that is being written here.
     if (isHere || role !== 'assistant' || turnId === undefined) return [whole];
     const wasWritten = before?.deliveryState === 'streaming';
-    if (deliveryState !== 'streaming') {
-      const end = before === undefined || wasWritten ? endOf(message, isCutOff) : undefined;
-      return end ? [whole, asEntry(end)] : [whole];
-    }
-    if (before && wasWritten) return growthOf(before, message)?.map((event) => asEntry(event)) ?? [whole];
-    const userMessageId = sink.db.query<{ id: string }, [string, string]>(
+    if (before && wasWritten && deliveryState === 'streaming') return growthOf(before, message)?.map((event) => asEntry(event)) ?? [whole];
+    const end = before === undefined || wasWritten ? endOf(message, isCutOff) : undefined;
+    const isBegun = before === undefined || deliveryState === 'streaming';
+    const userMessageId = !isBegun ? undefined : sink.db.query<{ id: string }, [string, string]>(
       "SELECT id FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'user' ORDER BY created_at LIMIT 1",
     ).get(sessionId, turnId)?.id ?? message.parentId;
-    if (userMessageId === undefined || driverId === undefined) return [whole];
-    return [asEntry({ type: 'turn.started', sessionId, turnId, userMessageId, assistantMessageId: id, driverId }, message.createdAt), whole];
+    const begin: SessionEvent | undefined = userMessageId === undefined || driverId === undefined
+      ? undefined : { type: 'turn.started', sessionId, turnId, userMessageId, assistantMessageId: id, driverId };
+    // A short one may have ended before it was told here
+    return [...(begin ? [asEntry(begin, message.createdAt)] : []), whole, ...(end ? [asEntry(end)] : [])];
   }
 
   private eventsOfQueue(rows: readonly Change[], before: ReadonlyMap<string, { readonly position: number }>): CommitEntry[] {

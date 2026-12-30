@@ -11,6 +11,7 @@ import {
   type InsteadOf,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { CALL_NOTE, cutShortNote, type SaidInCall } from '@goodvibes/contracts/call-notes';
 import type { EventSink, TurnExecutionContext } from '@goodvibes/kernel';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import type { ModelChoices } from './model-choices.ts';
@@ -24,11 +25,18 @@ export interface AnsweredTurn extends TurnExecutionContext {
 /** The id of a message that came out of a call says so, as another machine may be the one that answers it. */
 const FROM_CALL = 'call-';
 
+type Turn = Pick<TurnExecutionContext, 'turnId' | 'userMessageId'> & { readonly session: Pick<SessionRecord, 'id'> };
+
 export class AnswersInCalls {
+  /** What was said in calls that other machines have, by the ids of the messages. What is perhaps not over yet goes by its chat. */
+  private readonly elsewhere = new Map<string, SaidInCall>();
+
   constructor(
     private readonly sink: EventSink,
     private readonly live: Pick<DaemonLiveServices, 'assistant' | 'voice'>,
     private readonly modelChoices: ModelChoices,
+    /** Writes something into a chat that is no message. */
+    private readonly note: (sessionId: string, id: string, text: string) => void,
   ) {}
 
   /** The id for a message that is about to go out of a call. Its reply can begin before the sender hears of it. */
@@ -69,9 +77,30 @@ export class AnswersInCalls {
     return model === undefined ? 'The model of the chat' : this.modelChoices.nameOf(this.modelChoices.programOf(session), model);
   }
 
-  /** Whoever is on the call hears that the model for calls can't answer right now. */
-  tellInstead(by: SessionRecord, of: SessionRecord, why: string): void {
+  /** The call it was said in is on another machine. */
+  isSaidElsewhere(messageOrChat: string, said: SaidInCall): void {
+    this.elsewhere.set(messageOrChat, said);
+  }
+
+  /**
+   * What the agent has to be told in this turn of the call its message came from.
+   * @param isAhead the turn may never come, so it isn't told yet
+   */
+  noteFor({ session, turnId, userMessageId }: Turn, isAhead: boolean): string | undefined {
+    const said = this.elsewhere.get(isAhead ? session.id : userMessageId);
+    if (!said) return this.live.voice?.calls.noteFor(session.id, turnId, isAhead);
+    return said.heard === undefined ? CALL_NOTE : `${CALL_NOTE}\n\n${cutShortNote(said.heard)}`;
+  }
+
+  /** Whoever is on the call hears that the model for calls can't answer right now. On another machine they read it in the chat. */
+  tellInstead({ session: by, turnId, userMessageId }: Turn & { readonly session: SessionRecord }, of: SessionRecord, why: string): void {
     const instead: InsteadOf = { of: this.nameOf(of), by: this.nameOf(by), why };
-    this.live.voice?.calls.tellInstead(by.id, instead);
+    if (this.elsewhere.has(userMessageId)) this.note(by.id, `instead-${turnId}`, `${instead.by} answers instead of ${instead.of}: ${why}`);
+    else this.live.voice?.calls.tellInstead(by.id, instead);
+  }
+
+  /** The agent has this message. */
+  isAnswered(messageId: string): void {
+    this.elsewhere.delete(messageId);
   }
 }

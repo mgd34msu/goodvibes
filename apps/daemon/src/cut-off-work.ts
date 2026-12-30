@@ -2,9 +2,10 @@
  * Goes on with what GoodVibes' own agent and outside programs were doing when GoodVibes or the program ended: a
  * reply that was cut off, and work a program left in the background whose result it waits for.
  */
-import { ASSISTANT_CHAT_ID, CONTINUE_AFTER_RESTART, isSwitchOn, programKey, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
+import { ASSISTANT_CHAT_ID, CONTINUE_AFTER_RESTART, goingOn, isSwitchOn, programKey, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { bringsResult, isCompactCommand } from '@goodvibes/driver-core';
 import type { CutOffTurn, EventSink, SessionEngine, TurnContinuation } from '@goodvibes/kernel';
+import { WORK_GOES_ON } from './after-restart.ts';
 import type { ChannelReplies } from './channel-replies.ts';
 import type { DriverConversations, ReopenableConversation } from './driver-reopen.ts';
 
@@ -230,9 +231,11 @@ export class CutOffWork {
     const recent = (this.takenUp.get(sessionId) ?? []).filter((at) => at > now - IN_A_ROW_MS);
     const isTooOften = recent.length >= MAX_IN_A_ROW;
     if (!isTooOften && this.mayGoOn(session) && this.conversationOf(session, lastMessageId)) {
-      if (this.chats.goOn(sessionId, undefined, () => this.engine.continueWork(sessionId, CONTINUE_BACKGROUND_WORK, { explicitOwnerTurn: false, beganByItself: false }, { continuesReply: false, crashes: 0 }))) {
-        this.takenUp.set(sessionId, [...recent, now]);
-      }
+      const goOn = (): boolean => this.engine.continueWork(
+        sessionId, CONTINUE_BACKGROUND_WORK, { explicitOwnerTurn: false, beganByItself: false }, { continuesReply: false, crashes: 0 },
+        goingOn('The work in the background was cut off, and the agent goes on with it'),
+      );
+      if (this.chats.goOn(sessionId, undefined, goOn)) this.takenUp.set(sessionId, [...recent, now]);
       return;
     }
     const reason = !this.isSwitchedOn() ? 'off' : isTooOften ? 'often' : 'other';
@@ -320,9 +323,12 @@ export class CutOffWork {
     return this.chats.goOn(sessionId, { to, reply }, () => {
       this.sayTo(sessionId);
       const continuation = { continuesReply: true, crashes };
-      if (on === undefined) return this.engine.continueWork(sessionId, [CONTINUE_REPLY, ...foundOut].join('\n\n'), turn, continuation);
+      if (on === undefined) {
+        const text = [CONTINUE_REPLY, ...foundOut].join('\n\n');
+        return this.engine.continueWork(sessionId, text, turn, continuation, WORK_GOES_ON);
+      }
       return this.engine.continueWork(sessionId, continueHere(on, asked), turn, continuation, {
-        source: 'machine', text: `${on} can't be reached any more, so the reply goes on here`,
+        source: 'machine', text: `${on} can't be reached any more, so the reply goes on here`, goesOn: true,
       });
     });
   }

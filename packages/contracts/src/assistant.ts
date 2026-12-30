@@ -196,13 +196,18 @@ export const SaveItemSchema = AssistantItemSchema
   .extend({ id: z.string().min(1).optional() });
 export type SaveItem = z.infer<typeof SaveItemSchema>;
 
-/** On a message that no person wrote: it tells the assistant what has happened, and the apps show it as one line. */
+/** On a message that no person wrote: it tells the assistant, or the agent of any chat, what has happened, and the apps show it as one line. */
 export const HappenedSchema = AssistantAboutSchema.extend({
   text: z.string().min(1),
   /** Something can't go on without the user. */
   needsUser: z.boolean().optional(),
+  /** It only has the reply before it go on: whoever asked for that one has asked for the reply to this message too. */
+  goesOn: z.boolean().optional(),
 });
 export type Happened = z.infer<typeof HappenedSchema>;
+
+/** For a message with which GoodVibes itself has a reply go on. The user reads only this line of it. */
+export const goingOn = (text: string): Happened => ({ source: 'chat', text, goesOn: true });
 
 /** A project of the user on any of their machines, also on one that is off. */
 export const KnownProjectSchema = z.object({

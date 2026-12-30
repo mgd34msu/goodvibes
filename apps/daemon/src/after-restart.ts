@@ -1,5 +1,8 @@
-import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
+import { goingOn, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { GO_ON_AFTER_PAUSE, type EventSink, type SessionEngine } from '@goodvibes/kernel';
+
+/** What the user reads of a message with which a session goes on after a restart. */
+export const WORK_GOES_ON = goingOn('GoodVibes was restarted, and the reply goes on');
 
 /** What a session hears when it goes on with work that a restart cut off. */
 export const GO_ON_AFTER_RESTART =

@@ -98,7 +98,7 @@ import {
   stepCallStorage,
   writeSessionCeiling,
 } from './auth-principals.ts';
-import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
+import { GO_ON_AFTER_RESTART, lastReplyText, leftOff, WORK_GOES_ON } from './after-restart.ts';
 import { waitForAgent } from './agent-wait.ts';
 import { keepToolFile } from './arriving-files.ts';
 import { replyAsAsked } from './asked-program-reply.ts';
@@ -1522,6 +1522,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         try {
           await answer(inCall ?? ctx, prepared);
           if (ahead) void answersAhead.end(ahead);
+          answersInCalls.isAnswered(asked.userMessageId);
           return;
         } catch (err) {
           const session = err instanceof BegunAnew ? sink.getSession(ctx.session.id) : undefined;
@@ -1532,6 +1533,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const isOver = prepared.hasAnswered || ctx.signal.aborted || live.daemonStopped || sink.isClosed();
           if (isOver || !inCall || inCall.session.model === ctx.session.model) {
             if (ahead) void answersAhead.end(ahead);
+            answersInCalls.isAnswered(asked.userMessageId);
             throw err;
           }
           // The model for calls can't answer right now, so that of the chat does.
@@ -2425,7 +2427,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (triggeredSkillsBlock) promptBlocks.push(triggeredSkillsBlock);
           const fromPages = isHeld ? new Map<string, string>() : daemon.pageContexts.waiting(ctx.session.id);
           promptBlocks.push(...fromPages.values());
-          const ofCall = isHeld ? undefined : live.voice?.calls.noteFor(ctx.session.id, ctx.turnId, into !== undefined);
+          const ofCall = isHeld ? undefined : answersInCalls.noteFor(ctx, into !== undefined);
           if (ofCall) promptBlocks.push(ofCall);
           if (!isHeld) await programAdditions.beforeMessage(ctx.session.id, cached!, ctx.signal);
           const program = cached!;
@@ -2560,7 +2562,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const hasBegun = (): void => {
             if (prepared.hasAnswered) return;
             prepared.hasAnswered = true;
-            if (prepared.without) answersInCalls.tellInstead(ctx.session, prepared.without.session, prepared.without.why);
+            if (prepared.without) answersInCalls.tellInstead(ctx, prepared.without.session, prepared.without.why);
           };
           const pages = new PagesOfTurn(daemon.mcpClients, sink, { sessionId: ctx.session.id, turnId: ctx.turnId });
           /** What the calls of a program do with GoodVibes' own tools. */
@@ -3141,7 +3143,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         }
         const refusal = cutOffWork.takeUp(sess.id, (continuation) => {
           const cutOffCall = daemon.workflowCalls.tellCutOff(sess.id);
-          engine.sendMessage(sess.id, [GO_ON_AFTER_RESTART, cutOffCall].filter(Boolean).join('\n\n'), { explicitOwnerTurn: false, continuation });
+          const text = [GO_ON_AFTER_RESTART, cutOffCall].filter(Boolean).join('\n\n');
+          engine.sendMessage(sess.id, text, { explicitOwnerTurn: false, continuation, happened: WORK_GOES_ON });
         });
         if (refusal !== undefined) throw new RefusedError('STEP_GIVEN_UP', refusal);
       } catch (err) {

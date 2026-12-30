@@ -7,7 +7,7 @@ import {
   type MessagingChannel,
 } from '@goodvibes/client-runtime';
 import { VOICE_CHOICE_WORDS } from '@goodvibes/client-runtime/speech-voices';
-import { programsOfChat } from '@goodvibes/client-runtime/voice-parts';
+import { answeringLine, programsOfChat } from '@goodvibes/client-runtime/voice-parts';
 import { firstChars, type AssistantAbout, type AssistantItem, type AssistantLook, type AssistantSettings, type AssistantState } from '@goodvibes/contracts';
 import { ASSISTANT_MANNERS, ASSISTANT_MODULE, ASSISTANT_NAME, BRIEFING_TIME, FIRST_LOOK, isOpenItem, MAX_ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
 import { openAnsweringScreen } from './answering-screen.ts';
@@ -443,6 +443,7 @@ class AssistantScreen extends PagesScreen<Page> {
   private customizeView(state: AssistantState): View {
     const { settings } = state;
     const { look, manner, character, instructions, voice, looksAt, channels, briefingTime, mainMachine } = settings;
+    const inCalls = Object.values(settings.answering ?? {});
     return {
       title: 'Customize',
       lines: [],
@@ -458,8 +459,7 @@ class AssistantScreen extends PagesScreen<Page> {
         {
           id: 'answering',
           label: `${ASSISTANT_WORDS.inCalls}…`,
-          detail: ASSISTANT_WORDS.aboutInCalls,
-          right: settings.answering ? undefined : ASSISTANT_WORDS.asInCalls,
+          detail: inCalls.length > 1 ? `Chosen for ${inCalls.length} programs` : answeringLine(inCalls[0], ASSISTANT_WORDS.asInCalls),
           run: () => this.openAnswering(state),
         },
         ...headed('What it does by itself', [

@@ -17,12 +17,12 @@ export function leftOff(
   session: SessionRecord,
 ): { readonly stillToCome: boolean; readonly lastReply?: MessageRecord | undefined } {
   if (session.activeTurnId || session.status === 'suspended' || engine.isCutOffByPause(session.id)) return { stillToCome: true };
-  return { stillToCome: false, lastReply: engine.sink.lastMessage(session.id, (m) => m.role === 'assistant') };
+  return { stillToCome: false, lastReply: engine.sink.lastMessage(session.id, (m) => m.role === 'assistant' && !m.isUnasked) };
 }
 
 /** The text of a session's last reply, with what was written of it before the user paused it, or wrote something into it. */
 export function lastReplyText(sink: EventSink, sessionId: string): string {
-  const messages = sink.listMessages(sessionId).filter((m) => m.role !== 'system');
+  const messages = sink.listMessages(sessionId).filter((m) => m.role !== 'system' && !m.unasked);
   const last = messages.findLastIndex((m) => m.role === 'assistant');
   let text = messages[last]?.content ?? '';
   let turnId = messages[last]?.turnId;

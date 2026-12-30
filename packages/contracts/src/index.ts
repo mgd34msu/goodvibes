@@ -347,6 +347,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     /** The user's bank has begun to check one, and they are told. */
     bankAsks: z.object({ windowId: z.string(), sessionId: z.string(), text: z.string() }).optional(),
   }),
+  /** An agent waits until the user has done something in the browser, and they are told. The chat has the button that opens the page. Not stored. */
+  z.object({ type: z.literal('browser.asked'), sessionId: z.string(), text: z.string() }),
   /** Mails came in, were changed or went. A screen that lists them reads its list again. Not stored. */
   z.object({ type: z.literal('mail.updated') }),
   /** Events, connected calendars or feeds changed. A screen that shows the calendar reads it again. Not stored. */
@@ -565,6 +567,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'contract.updated':
     case 'channels.updated':
     case 'purchases.updated':
+    case 'browser.asked':
     case 'mail.updated':
     case 'calendar.updated':
     case 'occasions.updated':

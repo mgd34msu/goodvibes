@@ -31,6 +31,7 @@ function service() {
     isThere: () => true,
     hasMessage: (id) => messages.has(id),
     isBusy: () => now.isBusy,
+    isWriting: () => now.isBusy,
     write: (_chat, { id, text }) => put(id, text),
     tell: (_chat, { id, happened }) => put(id, happened.text),
     sayOutside: () => {},

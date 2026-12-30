@@ -85,9 +85,11 @@ export interface AssistantHost {
   rename(chat: AssistantChat, name: string): void;
   isThere(sessionId: string): boolean;
   hasMessage(messageId: string): boolean;
-  /** Whether a reply is being written in its chat. */
+  /** Whether a message to it would wait in its chat, for the reply that is going on there. */
   isBusy(chat: AssistantChat): boolean;
-  /** Puts a message of the assistant into its chat, while it isn't busy. */
+  /** Whether a reply is being written there. One that only waits for the user, or for others that work for it, isn't. */
+  isWriting(chat: AssistantChat): boolean;
+  /** Puts a message of the assistant into its chat, where a reply that is going on goes on below it. */
   write(chat: AssistantChat, message: UnaskedMessage): void;
   /** Tells the assistant what has happened. It answers in its chat. */
   tell(chat: AssistantChat, message: { readonly id: string; readonly content: string; readonly happened: Happened }): void;
@@ -809,10 +811,11 @@ export class Assistant {
     settle(told);
   }
 
+  /** What is urgent is said at once. The rest doesn't come into the middle of what the user is reading. */
   private sayAll(chat: AssistantChat): void {
     for (const { id, value } of this.store.list<UnaskedMessage>(SAY)) {
       if (!this.host.hasMessage(id)) {
-        if (this.host.isBusy(chat)) return;
+        if (!value.isUrgent && this.host.isWriting(chat)) continue;
         this.host.write(chat, value);
         this.host.sayOutside(chat, value, this.settings);
       }

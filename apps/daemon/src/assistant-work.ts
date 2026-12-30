@@ -3,6 +3,7 @@
  * in its chat, and what schedules, triggers and watchers have begun, which is something new for it to look at. Each is
  * noted while it works, so that no end is missed over a restart.
  */
+import { randomUUID } from 'node:crypto';
 import type { MessageRecord, SessionEvent, SessionRecord } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
 import type { Assistant } from '@goodvibes/mod-assistant';
@@ -27,6 +28,16 @@ type Daemon = Pick<
 >;
 
 const cardId = (id: string): string => `card:${id}`;
+
+/** Where the user finds what they are asked, for the model, and that they are, in a few words for the user. */
+const ON_CARD = {
+  how: 'The question stands on a card in the apps and on their phone. You can\'t answer it for them.',
+  short: 'waits for your answer',
+};
+const IN_BROWSER: typeof ON_CARD = {
+  how: 'They are told on their devices, and have a button at the top of this chat that opens the page. You can\'t do it for them.',
+  short: 'needs you in the browser',
+};
 
 /** How a session ended, in a sentence for the model and in a few words for the user. */
 interface Ended {
@@ -58,6 +69,8 @@ export class AssistantWork {
   private readonly telling = new Set<string>();
   /** What agents that work on other machines ask there, with the agent here. */
   private readonly askedElsewhere = new Map<string, string>();
+  /** What the user is asked to do in the browser, with the agent or the look that asks. */
+  private readonly askedInBrowser = new Map<string, string>();
 
   constructor(private readonly daemon: Daemon, private readonly assistant: Assistant) {
     this.stop = daemon.sink.subscribe(({ event }) => this.note(event));
@@ -276,7 +289,20 @@ export class AssistantWork {
     return undefined;
   }
 
-  private ask(id: string, sessionId: string, what: string): void {
+  /**
+   * An agent or a look asks the user to do something in the browser, also one of an agent. It is to be called for each time.
+   * What it gives back is called once that is over.
+   */
+  askInBrowser(sessionId: string, what: string, id: string = randomUUID()): () => void {
+    const card = `browser:${id}`;
+    this.askedInBrowser.set(card, sessionId);
+    this.ask(card, sessionId, what, IN_BROWSER);
+    return () => {
+      if (this.askedInBrowser.delete(card)) this.answered(card, sessionId);
+    };
+  }
+
+  private ask(id: string, sessionId: string, what: string, { how, short } = ON_CARD): void {
     if (this.isOff()) return;
     const session = this.rootOf(sessionId);
     if (!session) return;
@@ -286,8 +312,8 @@ export class AssistantWork {
     assistant.noteAgent(session.id, 'needsYou');
     assistant.happened(cardId(id), [
       `${isLook ? `Your look at "${session.title}"` : `The agent "${session.title}"`} (session ${session.id}) can't go on without the user. It asks: ${what}`,
-      'The question stands on a card in the apps and on their phone. You can\'t answer it for them.',
-    ].join('\n'), { source: 'agent', id: session.id, title: session.title, text: `"${session.title}" waits for your answer`, needsUser: true });
+      how,
+    ].join('\n'), { source: 'agent', id: session.id, title: session.title, text: `"${session.title}" ${short}`, needsUser: true });
   }
 
   private answered(id: string, sessionId: string): void {
@@ -295,7 +321,7 @@ export class AssistantWork {
     this.assistant.needsNoTelling(cardId(id));
     const session = this.rootOf(sessionId);
     if (!session) return;
-    const asked = [...this.daemon.sink.listApprovals(true).map((card) => [card.id, card.sessionId] as const), ...this.askedElsewhere];
+    const asked = [...this.daemon.sink.listApprovals(true).map((card) => [card.id, card.sessionId] as const), ...this.askedElsewhere, ...this.askedInBrowser];
     if (!asked.some(([other, asker]) => other !== id && this.rootOf(asker)?.id === session.id)) this.assistant.noteAgent(session.id, 'working');
   }
 

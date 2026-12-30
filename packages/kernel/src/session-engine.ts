@@ -74,6 +74,7 @@ import { copyContextEdits, copyTurns, keysOfTurns, withNewName, type Renamed } f
 import { hasSameLevels, ownLevelsIn } from './own-level.ts';
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 import { GO_ON_AFTER_PAUSE, PausedTurns } from './paused-turns.ts';
+import { ReplyParts } from './reply-parts.ts';
 import { withNothingHidden, withUnseenNamed } from './shown-question.ts';
 import { VERY_LONG_CHARS } from './stored-events.ts';
 import { copyToolMemory } from './tool-memory.ts';
@@ -383,8 +384,7 @@ export class SessionEngine {
     }
   >();
   private readonly turnsWithExecutedTools = new Set<string>();
-  /** For the turns whose reply has taken in a message of the user's: the message it goes on in now. */
-  private readonly repliesBelow = new Map<string, string>();
+  private readonly replyParts: ReplyParts;
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private turnExecutor?: TurnExecutor | undefined;
   private lifecycleHooks?: SessionLifecycleHooks | undefined;
@@ -437,6 +437,7 @@ export class SessionEngine {
 
   constructor(sink: EventSink, policy?: PolicyGate, options?: SessionEngineOptions) {
     this.sink = sink;
+    this.replyParts = new ReplyParts(sink);
     this.policy = policy ?? new PolicyGate();
     this.pausedTurns = new PausedTurns(sink, options?.pausedSessions);
     this.isSessionPaused = options?.isSessionPaused;
@@ -596,6 +597,13 @@ export class SessionEngine {
     const left = { ...before, [wait]: before[wait] - 1 };
     if (left.answer + left.work > 0) this.waitingEffects.set(effectId, left);
     else this.waitingEffects.delete(effectId);
+  }
+
+  /** Whether the running turn of a session goes on only when the user has answered, or when what it started is done. */
+  onlyWaits(sessionId: string): boolean {
+    const turnId = this.sink.getSession(sessionId)?.activeTurnId;
+    const effectId = turnId ? this.activeTurnEffectIds.get(SessionEngine.turnKey(sessionId, turnId)) : undefined;
+    return effectId !== undefined && this.waitingEffects.has(effectId);
   }
 
   /**
@@ -1464,24 +1472,37 @@ export class SessionEngine {
    */
   goOnBelow(sessionId: string, turnId: string): MessageRecord | undefined {
     if (this.disposed || this.sink.isClosed() || this.isSupersededTurn(sessionId, turnId)) return undefined;
-    const reply = this.sink.goOnBelow(sessionId, turnId);
-    if (reply) this.repliesBelow.set(SessionEngine.turnKey(sessionId, turnId), reply.id);
-    return reply;
+    return this.replyParts.goOnBelow(sessionId, turnId);
+  }
+
+  /**
+   * Puts a message at the end of a chat that is neither to the agent nor from its reply. A reply that is being written there
+   * finishes what it is at where it is, and goes on below the message with its next step.
+   */
+  addBeside(message: MessageRecord): void {
+    const { sessionId } = message;
+    this.sink.commit(this.sink.asNewestMessage(message));
+    const turnId = this.sink.getSession(sessionId)?.activeTurnId;
+    if (turnId) this.replyParts.wroteBeside(sessionId, turnId);
   }
 
   /** The message that a reply goes on in, which began in `messageId`. */
   private replyNow(sessionId: string, turnId: string, messageId: string): string {
-    return this.repliesBelow.get(SessionEngine.turnKey(sessionId, turnId)) ?? messageId;
+    return this.replyParts.now(sessionId, turnId, messageId);
   }
 
-  emitDelta(sessionId: string, turnId: string, messageId: string, delta: string): void {
-    if (!delta || this.isSupersededTurn(sessionId, turnId)) return;
+  emitDelta(sessionId: string, turnId: string, messageId: string, said: string): void {
+    if (!said || this.isSupersededTurn(sessionId, turnId)) return;
+    const delta = this.replyParts.says(sessionId, turnId, said);
+    if (!delta) return;
     const assistantMessageId = this.replyNow(sessionId, turnId, messageId);
     this.sink.emitStreamingDelta({ type: 'turn.delta', sessionId, turnId, assistantMessageId, delta }, sessionId);
   }
 
-  emitThinkingDelta(sessionId: string, turnId: string, messageId: string, delta: string): void {
-    if (!delta || this.isSupersededTurn(sessionId, turnId)) return;
+  emitThinkingDelta(sessionId: string, turnId: string, messageId: string, thought: string): void {
+    if (!thought || this.isSupersededTurn(sessionId, turnId)) return;
+    const delta = this.replyParts.says(sessionId, turnId, thought);
+    if (!delta) return;
     const assistantMessageId = this.replyNow(sessionId, turnId, messageId);
     this.sink.emitStreamingDelta({ type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta }, sessionId);
   }
@@ -1553,6 +1574,7 @@ export class SessionEngine {
 
   emitToolCall(sessionId: string, turnId: string, tool: ToolActivitySummary): void {
     if (!isWaitRow(tool)) this.markTurnExecutedTool(sessionId, turnId);
+    this.replyParts.calls(sessionId, turnId, tool);
     const metaKey = SessionEngine.toolMetaKey(sessionId, turnId, tool.callId);
     const prev = this.activeToolMeta.get(metaKey);
     this.activeToolMeta.set(metaKey, {
@@ -1605,6 +1627,7 @@ export class SessionEngine {
     output?: ToolOutput,
   ): Promise<string | undefined> {
     this.markTurnExecutedTool(sessionId, turnId);
+    this.replyParts.callEnded(sessionId, turnId, callId);
     const metaKey = SessionEngine.toolMetaKey(sessionId, turnId, callId);
     const meta = this.activeToolMeta.get(metaKey);
     const toolName = meta?.toolName ?? 'unknown';
@@ -1879,10 +1902,17 @@ export class SessionEngine {
     }
   }
 
-  /** `content` is what the message says that the reply ended in. */
+  /** `content` is what the message says that the reply ended in, as far as its program knows of others. */
   settleTurnCompleted(sessionId: string, turnId: string, messageId: string, content: string): void {
     const assistantMessageId = this.replyNow(sessionId, turnId, messageId);
-    this.storeEnd(sessionId, turnId, () => this.storeCompleted(sessionId, turnId, assistantMessageId, content));
+    this.storeEnd(sessionId, turnId, () => {
+      this.storeCompleted(sessionId, turnId, assistantMessageId, this.replyParts.restOf(sessionId, turnId, content));
+    });
+  }
+
+  /** All that the reply has said, of which `last` stands in its last message. */
+  private wholeReply(sessionId: string, turnId: string, last: string): string {
+    return this.replyParts.isDivided(sessionId, turnId) ? this.sink.textOfReply(sessionId, turnId) : last;
   }
 
   private storeCompleted(sessionId: string, turnId: string, assistantMessageId: string, content: string): void {
@@ -1893,14 +1923,16 @@ export class SessionEngine {
     if (this.isSupersededTurn(sessionId, turnId)) return;
     const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'idle');
     this.sink.commit([{ event: { type: 'turn.completed', sessionId, turnId, assistantMessageId, content }, sessionId }, fleetUpdate.entry]);
-    const said = this.repliesBelow.has(SessionEngine.turnKey(sessionId, turnId)) ? this.sink.textOfReply(sessionId, turnId) : content;
+    const said = this.wholeReply(sessionId, turnId, content);
     void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'completed', content: said })).catch(() => {});
     if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
 
   settleTurnCancelled(sessionId: string, turnId: string, messageId: string, partialContent: string): void {
     const assistantMessageId = this.replyNow(sessionId, turnId, messageId);
-    this.storeEnd(sessionId, turnId, () => this.storeCancelled(sessionId, turnId, assistantMessageId, partialContent));
+    this.storeEnd(sessionId, turnId, () => {
+      this.storeCancelled(sessionId, turnId, assistantMessageId, this.replyParts.restOf(sessionId, turnId, partialContent));
+    });
   }
 
   private storeCancelled(sessionId: string, turnId: string, assistantMessageId: string, partialContent: string): void {
@@ -1926,7 +1958,8 @@ export class SessionEngine {
       fleetUpdate.entry,
     ]);
     this.steeredTurns.delete(turnId);
-    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'cancelled', content: partialContent, cutOffFor })).catch(() => {});
+    const said = this.wholeReply(sessionId, turnId, partialContent);
+    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'cancelled', content: said, cutOffFor })).catch(() => {});
     if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
 
@@ -3106,6 +3139,8 @@ export class SessionEngine {
     const run = async (): Promise<() => void> => {
       if (this.saidToWait.has(row.id) || row.payload['beganByItself'] === true) this.endPlaceWait(sessionId, turnId, assistantMessageId, 'done');
       if (this.isModelSilent) this.showModelFailure(sessionId, 'targets-slow');
+      // It has waited for its place, or begins again.
+      if (this.sink.lastMessage(sessionId)?.unasked) this.replyParts.wroteBeside(sessionId, turnId);
       let effectivePrompt = prompt;
       // A hook changes or refuses what is sent, and a turn the program already does is sent nothing.
       if (this.lifecycleHooks?.onPreTurn && !ownTurn?.isHeld) {
@@ -3228,7 +3263,7 @@ export class SessionEngine {
           // because repeating the turn would duplicate non-idempotent tool side effects. Nor after a message
           // it has taken in: the new attempt would begin without that.
           const hasExecutedTools =
-            this.repliesBelow.has(turnKey)
+            this.replyParts.isDivided(sessionId, turnId)
             || this.turnsWithExecutedTools.has(turnKey)
             || (this.sink.getMessage(assistantMessageId)?.tools?.some((tool) => !isWaitRow(tool)) ?? false);
           if (isTransientEffectError(error) && !hasExecutedTools && !ownTurn?.isHeld) {
@@ -3261,7 +3296,7 @@ export class SessionEngine {
       }
     } finally {
       this.unstoredEnds.delete(turnKey);
-      this.repliesBelow.delete(turnKey);
+      this.replyParts.over(sessionId, turnId);
       if (this.activeTurnEffectIds.get(turnKey) === row.id) {
         this.activeTurnEffectIds.delete(turnKey);
       }

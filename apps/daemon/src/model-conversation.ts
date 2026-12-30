@@ -60,6 +60,20 @@ function outputOf(sink: EventSink, turn: Turn, callId: string): string | undefin
   return sink.getToolOutputs(turn.sessionId, turn.turnId, [callId])[0]?.text;
 }
 
+/**
+ * What the agent said or called, with the message where that stands. It names the one it writes in, but its reply also goes
+ * on in another one below what was written beside it.
+ */
+function whereItStands(parts: readonly MessageRecord[], message: ConversationMessage): ConversationMessage {
+  const { id, role, turnMessageId, toolCallId, toolCalls } = message;
+  if (!parts.some((part) => part.id === turnMessageId)) return message;
+  const callId = toolCallId ?? toolCalls?.[0]?.id;
+  const text = role === 'assistant' ? message.content.trim() : '';
+  const at = callId !== undefined ? parts.find(({ tools }) => tools?.some((call) => call.callId === callId))
+    : text ? parts.findLast(({ content }) => content.includes(text)) : undefined;
+  return at ? { ...message, turnMessageId: at.id, ...(id === turnMessageId ? { id: at.id } : {}) } : message;
+}
+
 /** Keep what the model was given in a turn; with `summaryId` the whole conversation, as a summary left it. */
 export function keepConversation(
   sink: EventSink,
@@ -73,8 +87,9 @@ export function keepConversation(
     if (m.role === 'tool' && m.toolCallId) return outputOf(sink, turn, m.toolCallId);
     return m.role === 'user' && m.id ? sink.getMessage(m.id)?.content : undefined;
   };
+  const reply = sink.hasSeveralParts(turn.sessionId, turn.turnId) ? sink.partsOfReply(turn.sessionId, turn.turnId) : [];
   addModelMessages(sink.db, turn.sessionId, turn.turnId, messages.map((message): KeptMessage => {
-    const { content, written, attachments, images, ...rest } = message;
+    const { content, written, attachments, images, ...rest } = whereItStands(reply, message);
     const text = storedText(message);
     const pictures = images?.flatMap((image) => image.fileId ?? []);
     const seen = images?.flatMap((image, at): SeenFile[] => {
@@ -105,7 +120,7 @@ function changeFailedResult(sink: EventSink, turn: Turn, callId: string, content
 
 /** Gives the calls of the last reply that `isCutOff` names this text as their result, for the user and for the model. */
 export function answerCutOffCalls(sink: EventSink, sessionId: string, isCutOff: (call: ToolActivitySummary) => boolean, text: string): void {
-  const { turnId } = sink.lastMessage(sessionId, ({ role }) => role === 'assistant') ?? {};
+  const { turnId } = sink.lastMessage(sessionId, ({ role, isUnasked }) => role === 'assistant' && !isUnasked) ?? {};
   if (turnId === undefined) return;
   for (const { callId } of sink.callsOfTurn(sessionId, turnId).filter(isCutOff)) {
     sink.commit([{

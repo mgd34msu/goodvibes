@@ -176,6 +176,18 @@ export function newestMessageId(db: Database, sessionId: string): string | undef
   ).get(sessionId)?.id;
 }
 
+/** Whether the branch a session is on goes through this message, or ends with it. False when it has no branches. */
+export function leadsToLeaf(db: Database, sessionId: string, messageId: string): boolean {
+  if (!branchRow(db, sessionId, messageId)) return false;
+  return db.query<{ id: string }, [string, string]>(`
+    WITH RECURSIVE above(id) AS (
+      SELECT active_leaf_id FROM sessions WHERE id = ?1 AND active_leaf_id IS NOT NULL
+      UNION SELECT m.parent_id FROM above JOIN messages m ON m.id = above.id AND m.session_id = ?1
+      WHERE m.parent_id IS NOT NULL AND m.id <> ?2 AND m.created_at >= (SELECT created_at FROM messages WHERE id = ?2)
+    ) SELECT id FROM above WHERE id = ?2
+  `).get(sessionId, messageId) !== null;
+}
+
 export function deleteNotes(db: Database, sessionId: string): void {
   db.query('DELETE FROM session_notes WHERE session_id = ?').run(sessionId);
 }

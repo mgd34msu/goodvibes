@@ -14,9 +14,11 @@ async function browserOfAChat() {
   const tools = new Map<string, Tool>();
   const goesOn: string[] = [];
   let device = 'laptop';
+  let isAgent = false;
   const module = createBrowserModule(() => ctrl, {
     device: () => device,
     onHandedBack: (chat, told) => { goesOn.push(`${chat}: ${told}`); },
+    whileAsked: (_chat, _request, wait) => (isAgent ? wait() : undefined),
   });
   await module.setup({
     registerRpc: (def) => { calls.set(def.method, async (params) => def.handler((def.inputSchema ? def.inputSchema.parse(params) : params) as never)); },
@@ -43,6 +45,7 @@ async function browserOfAChat() {
       return resolve;
     },
     on: (name: string) => { device = name; },
+    isAnAgent: () => { isAgent = true; },
     call: async <T,>(method: string, params: unknown): Promise<T> => await calls.get(method)!(params) as T,
     /** A step of the agent. `waits` settles once it is told that the user has the browser. */
     step: (name: string, input: unknown) => {
@@ -117,6 +120,22 @@ describe('taking over the browser of an agent', () => {
     await call('browser.view.handBack', { chat: 'orders' });
     expect(goesOn).toHaveLength(1);
     expect(goesOn[0]).toContain('Please sign in.');
+    await module.dispose?.();
+  });
+
+  test('an agent whose end others wait for goes on in the same reply once the user has done what it asked for', async () => {
+    const { first, goesOn, isAnAgent, call, step, module } = await browserOfAChat();
+    isAnAgent();
+    const { waits, answer } = step('browser_ask_user', { pageId: first.pageId, request: 'Please sign in.' });
+    await waits;
+    // It looks at the page at the same time, and still asks
+    await step('browser_snapshot', { pageId: first.pageId }).answer;
+    expect(await call('browser.view.chats', {})).toMatchObject({ chats: [{ sessionId: 'orders', asks: 'Please sign in.' }] });
+    await call('browser.view.takeOver', { viewId: 'window', chat: 'orders' });
+    expect(await Promise.race([answer, Promise.resolve('waits')])).toBe('waits');
+    await call('browser.view.handBack', { chat: 'orders' });
+    expect((await answer).output).toContain('The user has handed the browser back');
+    expect(goesOn).toEqual([]);
     await module.dispose?.();
   });
 

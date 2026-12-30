@@ -77,6 +77,7 @@ import {
   type SessionScopeLookup,
   type WorkspaceContainmentTools,
 } from './auth-principals.ts';
+import { whileAskedInBrowser } from './browser-asks.ts';
 import { chatsOfCalls } from './calls-in-chats.ts';
 import { commandFolder } from './command-folder.ts';
 import type { DaemonAuthoritySync } from './daemon-authority-sync.ts';
@@ -632,6 +633,7 @@ export function populateOptInCatalog(deps: {
         content: told,
       });
     },
+    whileAskedInBrowser: (sessionId, request, wait) => whileAskedInBrowser(daemonCtx, channelBridge.dispatchScopedPush, sessionId, request, wait),
     onPaymentsReady: (handle) => {
       live.activePaymentsHandle = handle;
       messageSharing?.purchasesChanged();

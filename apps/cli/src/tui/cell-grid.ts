@@ -26,7 +26,7 @@ export interface Cell {
   copyAs?: CopySource | undefined; // on row[0]: one table row drawn over several screen rows copies as this, once
   opens?: FullTable | undefined; // on row[0]: the link under a table with columns left out opens this
   folds?: FoldedCode | undefined; // on row[0]: the last row of long code in a reply, where the rest is shown or put away
-  offers?: OfferedWay | undefined; // on row[0]: a row under a failed reply or a chat that waits, which does something about it
+  offers?: OfferedWay | undefined; // on row[0]: a row under a failed reply, a chat that waits or steps in the browser, which does something about it
   file?: MessageFile | undefined; // on row[0]: a row under a message that stands for one of its files
 }
 
@@ -45,13 +45,15 @@ export interface FullTable {
   readonly markdown: string;
 }
 
-/** What can be done about a failed reply, and `go-on` about a chat that waits. */
-export type WayOn = 'retry' | 'model' | 'sign-in' | 'connection' | 'permissions' | 'go-on';
+/** What can be done about a failed reply, `go-on` about a chat that waits, and `browser` and `hand-back` about the pages an agent has open. */
+export type WayOn = 'retry' | 'model' | 'sign-in' | 'connection' | 'permissions' | 'go-on' | 'browser' | 'hand-back';
 
 /** On a row that is there only while something can be done about the reply. */
 export interface OfferedWay {
-  /** For a chat that waits, what it waits for. */
+  /** The reply, or what else the rows belong to that stand together: for a chat that waits, what it waits for. */
   readonly replyId: string;
+  /** The chat whose agent has the browser. */
+  readonly chat?: string | undefined;
   /** What the row does. The one that only tells how to choose has none. */
   readonly way?: WayOn | undefined;
   readonly reason: string;

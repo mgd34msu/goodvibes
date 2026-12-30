@@ -67,6 +67,7 @@ import { changeMcpField, isMcpSecret, mcpFormFields } from './mcp-form.ts';
 import { afterLeader, keyOfAction } from './modal-key-contexts.ts';
 import { JUST_SHOWN_MS, PRESS_AGAIN_MS } from './one-press.ts';
 import { openFleetScreen } from './fleet-screen.ts';
+import { browserInHeader, handBackBrowser, openBrowserView } from './open-browsers.ts';
 import { openChatOfAgent } from './open-chat.ts';
 import { filterPickerItems } from './palette.ts';
 import { clickConnection, pasteIntoConnection } from './connections.ts';
@@ -175,9 +176,14 @@ function openFullTable(tui: TuiSessionState, actions: TuiSessionActions, table: 
 }
 
 /** Do what a row under the failed reply says. */
-function takeWay(tui: TuiSessionState, actions: TuiSessionActions, { way, replyId }: OfferedWay): void {
+function takeWay(tui: TuiSessionState, actions: TuiSessionActions, { way, replyId, chat }: OfferedWay): void {
   tui.workTreeFocus.leaveFocus();
   tui.onePress.spend();
+  if (chat !== undefined) {
+    if (way === 'browser') openBrowserView(tui, chat, actions.setTransientStatus);
+    else handBackBrowser(tui, chat, actions.setTransientStatus);
+    return;
+  }
   if (way === 'go-on') {
     const { activeSessionId: sessionId, client } = tui;
     tui.endedWait = replyId;
@@ -922,6 +928,10 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
           });
         }
         else if (fHit.id === 'fleet') { tui.fleetPaneOpen = !tui.fleetPaneOpen; actions.renderNow(); }
+        else if (fHit.id === 'browser') {
+          const browser = browserInHeader(tui);
+          if (browser) openBrowserView(tui, browser.chat, actions.setTransientStatus);
+        }
         return;
       }
     }

@@ -1,6 +1,6 @@
 /** Reads the assistant, and again whenever something about it changes, for every part of the page that shows it. Shows nothing itself. */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { changeAssistant, loadAssistant, loadAssistantPicture, withSettings, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { changeAssistant, chatNotHere, loadAssistant, loadAssistantPicture, withSettings, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AssistantAbout, AssistantSettings, AssistantState } from '@goodvibes/contracts';
 import { ASSISTANT_MODULE, ASSISTANT_NAME, FIRST_LOOK } from '@goodvibes/contracts/assistant-calls';
 import { askFor } from '../lib/asked-for.ts';
@@ -123,7 +123,8 @@ function Keeper({ store, client, isConnected, onNavigate, onOpenSession, onOpenS
       default:
         if (isChat) onOpenSession(id);
         else if (source === 'chat') open();
-        else show('work', source === 'agent' ? 'fleet' : 'schedules');
+        else if (id !== undefined) onNotify(chatNotHere(source, state));
+        else show('work', 'schedules');
     }
   });
 

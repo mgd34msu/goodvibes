@@ -168,7 +168,7 @@ export class KnownMachines {
   call(nodeId: string, name: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
     const over = this.wayTo(nodeId) ?? nodeId;
     return over === nodeId ? this.port.calls.call(nodeId, name, params, signal)
-      : this.port.calls.call(over, PASS_CALL, { to: nodeId, name, params }, signal);
+      : this.port.calls.call(over, PASS_CALL, { to: nodeId, name, params }, signal, name);
   }
 
   /** Turns that machine on, and answers when it is there or doesn't come. */

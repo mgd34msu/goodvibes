@@ -4,7 +4,14 @@ import { RefusedError, type RefusalCode } from '@goodvibes/contracts';
 import { z } from 'zod';
 
 const CallFrameSchema = z.discriminatedUnion('what', [
-  z.object({ what: z.literal('ask'), id: z.string().min(1), name: z.string().min(1), params: z.unknown() }),
+  z.object({
+    what: z.literal('ask'),
+    id: z.string().min(1),
+    name: z.string().min(1),
+    params: z.unknown(),
+    /** The name of what is to be done on a third machine, when the call is only passed on. */
+    lane: z.string().min(1).optional(),
+  }),
   z.object({
     what: z.literal('answer'),
     id: z.string().min(1),
@@ -17,6 +24,8 @@ const CallFrameSchema = z.discriminatedUnion('what', [
 export type GroupCallFrame = z.infer<typeof CallFrameSchema> & { readonly kind: 'group.call' };
 
 type Handler = (params: unknown, nodeId: string, signal: AbortSignal) => Promise<unknown>;
+/** Gives a frame to the link, and fails when there is none. What goes in one lane arrives in its order, and gets past what is long in another. */
+type Send = (frame: GroupCallFrame, nodeId: string, lane: string) => void;
 
 interface Asked {
   readonly nodeId: string;
@@ -30,9 +39,9 @@ export class GroupCalls {
   private readonly handlers = new Map<string, Handler>();
   /** What is being done here for other machines, by machine and call. */
   private readonly running = new Map<string, AbortController>();
-  private send: ((frame: GroupCallFrame, nodeId: string) => void) | undefined;
+  private send: Send | undefined;
 
-  connect(send: (frame: GroupCallFrame, nodeId: string) => void): void {
+  connect(send: Send): void {
     this.send = send;
   }
 
@@ -50,7 +59,7 @@ export class GroupCalls {
     };
   }
 
-  call(nodeId: string, name: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
+  call(nodeId: string, name: string, params: unknown, signal?: AbortSignal, lane = name): Promise<unknown> {
     if (signal?.aborted) return Promise.reject(signal.reason);
     const { send } = this;
     if (!send) return Promise.reject(linkLost());
@@ -59,7 +68,7 @@ export class GroupCalls {
       const stop = (): void => {
         asked.settle({ error: signal?.reason instanceof Error ? signal.reason : new Error('It was stopped') });
         try {
-          send({ kind: 'group.call', what: 'stop', id }, nodeId);
+          send({ kind: 'group.call', what: 'stop', id }, nodeId, lane);
         } catch {
           // Without a link it hears of nothing.
         }
@@ -76,7 +85,7 @@ export class GroupCalls {
       this.asked.set(id, asked);
       signal?.addEventListener('abort', stop, { once: true });
       try {
-        send({ kind: 'group.call', what: 'ask', id, name, params }, nodeId);
+        send({ kind: 'group.call', what: 'ask', id, name, params, ...(lane === name ? {} : { lane }) }, nodeId, lane);
       } catch (err) {
         asked.settle({ error: linkLost(err instanceof Error ? err.message : String(err)) });
       }
@@ -92,7 +101,7 @@ export class GroupCalls {
     const frame = CallFrameSchema.safeParse(raw).data;
     if (!frame) return;
     if (frame.what === 'ask') {
-      void this.answer(senderId, frame.id, frame.name, frame.params);
+      void this.answer(senderId, frame);
       return;
     }
     if (frame.what === 'stop') {
@@ -107,7 +116,7 @@ export class GroupCalls {
     else asked.settle({ error: error.code === undefined ? new Error(error.message) : new RefusedError(error.code as RefusalCode, error.message) });
   }
 
-  private async answer(nodeId: string, id: string, name: string, params: unknown): Promise<void> {
+  private async answer(nodeId: string, { id, name, params, lane = name }: Extract<z.infer<typeof CallFrameSchema>, { readonly what: 'ask' }>): Promise<void> {
     const key = `${nodeId}\0${id}`;
     const stop = new AbortController();
     this.running.set(key, stop);
@@ -122,7 +131,7 @@ export class GroupCalls {
     this.running.delete(key);
     if (stop.signal.aborted) return;
     try {
-      this.send?.({ kind: 'group.call', what: 'answer', id, ...said }, nodeId);
+      this.send?.({ kind: 'group.call', what: 'answer', id, ...said }, nodeId, lane);
     } catch {
       // The machine that asked hears of the lost link itself.
     }

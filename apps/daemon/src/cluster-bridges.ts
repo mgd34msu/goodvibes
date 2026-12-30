@@ -516,7 +516,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     };
     leases.onCopy = (senderId, frame) => svc.copies.receive(senderId, frame);
     leases.onCall = (senderId, frame) => svc.calls.receive(senderId, frame);
-    svc.calls.connect((frame, nodeId) => leases.sendWhileLinked(svc.group, frame, nodeId));
+    svc.calls.connect((frame, nodeId, lane) => leases.sendWhileLinked(svc.group, frame, nodeId, lane));
     svc.copies.connect({
       linked: () => svc.connectedPeerIds(),
       send: (frame, nodeId) => leases.sendWhileLinked(svc.group, frame, nodeId),

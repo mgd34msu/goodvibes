@@ -15,7 +15,6 @@ import {
   type DriverId,
   type FleetNodeRecord,
   type PermissionMode,
-  type ProjectRecord,
   type QueuedMessageRecord,
   type SessionDetailSnapshot,
   type SessionRecord,
@@ -26,6 +25,7 @@ import { doAtOnce, UNINDEXED_ROWS } from '@goodvibes/sandbox';
 import { readApprovalExtra } from './approval-extra.ts';
 import { findChats, foundTexts } from './chat-search.ts';
 import { ownLevelsOf, SELECT_SESSIONS } from './own-level.ts';
+import { rowToProject, SELECT_ALL_PROJECTS, type ProjectRow } from './project-rows.ts';
 import {
   CHECKPOINTS_OF_CHAT_SQL,
   listAllSessionWorkspacesBySessionInDb,
@@ -138,6 +138,7 @@ interface RawSessionRow {
   updated_at: number;
   pinned: number | null;
   archived: number | null;
+  assistant: number | null;
   overrides_json: string | null;
 }
 
@@ -162,6 +163,7 @@ function rowToSession(
     projectId: r.project_id,
     ...(r.parent_session_id ? { parentSessionId: r.parent_session_id } : {}),
     title: r.title,
+    ...(r.assistant ? { assistant: true } : {}),
     ...(r.pinned ? { pinned: true } : {}),
     ...(r.archived ? { archived: true } : {}),
     driverId: r.driver_id as DriverId,
@@ -293,21 +295,7 @@ function executeShellSnapshot(db: Database): WorkerShellSnapshotData {
     const defaultDriver = getSetting<DriverId>(db, 'drivers.default', 'native');
     const providerDrivers = getSetting<Record<string, DriverId>>(db, 'drivers.providers', {});
 
-    const projects: ProjectRecord[] = queryAllFinalize<{
-      id: string;
-      name: string;
-      path: string;
-      default_branch: string | null;
-      created_at: number;
-      updated_at: number;
-    }>(db, 'SELECT * FROM projects ORDER BY updated_at DESC').map((r) => ({
-      id: r.id,
-      name: r.name,
-      path: r.path,
-      ...(r.default_branch ? { defaultBranch: r.default_branch } : {}),
-      createdAt: r.created_at,
-      updatedAt: r.updated_at,
-    }));
+    const projects = queryAllFinalize<ProjectRow>(db, SELECT_ALL_PROJECTS).map(rowToProject);
 
     const sessions = listSessions(db);
 
@@ -409,11 +397,12 @@ function executeSessionDetail(
       content: string;
       attachments_json: string | null;
       own_turn_json: string | null;
+      happened_json: string | null;
       position: number;
       created_at: number;
     }>(
       db,
-      'SELECT id, session_id, content, attachments_json, own_turn_json, position, created_at FROM queued_messages WHERE session_id = ? ORDER BY position ASC, created_at ASC',
+      'SELECT id, session_id, content, attachments_json, own_turn_json, happened_json, position, created_at FROM queued_messages WHERE session_id = ? ORDER BY position ASC, created_at ASC',
       [sessionId],
     ).map((r) => {
       let attachments: AttachmentRecord[] | undefined;
@@ -433,6 +422,7 @@ function executeSessionDetail(
         content: r.content,
         ...(attachments ? { attachments } : {}),
         ...(r.own_turn_json ? { ownTurn: JSON.parse(r.own_turn_json) as QueuedMessageRecord['ownTurn'] } : {}),
+        ...(r.happened_json ? { happened: JSON.parse(r.happened_json) as QueuedMessageRecord['happened'] } : {}),
         position: r.position,
         createdAt: r.created_at,
       };

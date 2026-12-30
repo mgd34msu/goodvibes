@@ -715,7 +715,7 @@ export function populateOptInCatalog(deps: {
     resolveProjectPath: (projectId) => {
       const caller = requestPrincipalStorage.getStore();
       if (!isPrincipalAllowedProject(caller, projectId)) return undefined;
-      return sink.listProjects().find((p) => p.id === projectId)?.path;
+      return sink.getProject(projectId)?.path;
     },
     listProjects: () => sink.listProjects(),
     projectFolderOf: (sessionId) => projectFolderOf(sink, sessionId),

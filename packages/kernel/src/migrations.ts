@@ -1234,6 +1234,18 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       ensureColumn(db, 'sessions', 'checkpoints_elsewhere', 'INTEGER');
     },
   },
+  {
+    version: 33,
+    name: 'core_v4_assistant',
+    checksumSource: '-- additive:projects(assistant),sessions(assistant),messages(happened_json,unasked_json),queued_messages(happened_json)',
+    up(db) {
+      ensureColumn(db, 'projects', 'assistant', 'INTEGER');
+      ensureColumn(db, 'sessions', 'assistant', 'INTEGER');
+      ensureColumn(db, 'messages', 'happened_json', 'TEXT');
+      ensureColumn(db, 'messages', 'unasked_json', 'TEXT');
+      ensureColumn(db, 'queued_messages', 'happened_json', 'TEXT');
+    },
+  },
 ];
 
 /**

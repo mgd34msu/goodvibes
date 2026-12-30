@@ -24,6 +24,8 @@ export const ASSISTANT_SOURCES = [
   'machine',
   /** The user said it in the chat. */
   'chat',
+  /** The daily briefing. */
+  'briefing',
 ] as const;
 export const AssistantSourceSchema = z.enum(ASSISTANT_SOURCES);
 export type AssistantSource = z.infer<typeof AssistantSourceSchema>;

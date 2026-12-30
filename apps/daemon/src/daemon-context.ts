@@ -1,5 +1,7 @@
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import type {
+  AssistantCopy,
+  AssistantMachines,
   AutonomyLevel,
   DriverId,
   GoodVibesModule,
@@ -772,6 +774,10 @@ export interface DaemonContext {
   // Distributed cluster, handoff v2, share/rooms, and OIDC services
   clusterBridges?: DaemonClusterBridges | undefined;
   handoffV2?: DaemonHandoffV2Service | undefined;
+  /** Which of the user's machines the assistant works on, and what the others have. Without a group it is always this one. */
+  assistantMachines: AssistantMachines;
+  /** Called with what the assistant gives to the other machines when its module comes on, and with nothing when it goes off. */
+  onAssistantCopy?: ((copy: AssistantCopy | undefined) => void) | undefined;
   shareAndRooms?: DaemonShareAndRoomsService | undefined;
   oidcAuth?: DaemonOidcAuthService | undefined;
   // Execution runtime, MCP gateway, and external protocol services

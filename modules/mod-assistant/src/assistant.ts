@@ -93,8 +93,8 @@ export interface AssistantHost {
   timeOf(messageId: string): number | undefined;
   unreadSince(chat: AssistantChat, at: number): number;
   atWork(chat: AssistantChat): AssistantState['doing'];
-  /** What the calendar, the dates, the agents and the schedules have for a briefing. */
-  day(chat: AssistantChat, since: number): Promise<string>;
+  /** What the calendar, the dates, the agents, failures and open questions have for a briefing. `since` is when the last one was written. */
+  day(chat: AssistantChat, since: number, signal: AbortSignal): Promise<string>;
   /** Tells the open screens that something in `assistant.state` or in the list is different now. */
   changed(): void;
 }
@@ -743,7 +743,7 @@ export class Assistant {
 
   private async brief(chat: AssistantChat, day: string | undefined): Promise<void> {
     const now = this.now();
-    const text = await this.host.day(chat, this.lastAt(LAST, 'briefed') || now - DAY_MS);
+    const text = await this.host.day(chat, this.lastAt(LAST, 'briefed') || now - DAY_MS, this.stop.signal);
     await this.look(chat, {
       things: this.things().filter(({ value }) => value.state !== 'inLook'), due: this.dueItems(now), briefing: { day, text },
     });

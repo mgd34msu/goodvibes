@@ -11,6 +11,7 @@ import { isLost } from '@goodvibes/documents/pages';
 import { picturesWithin } from '@goodvibes/documents/pictures';
 import type { AssistantModuleHost, AssistantModuleOptions, LookState } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
+import { dayForBriefing } from './assistant-day.ts';
 import { AssistantPlace } from './assistant-place.ts';
 import { AssistantWork } from './assistant-work.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
@@ -49,6 +50,7 @@ async function smallPicture(bytes: Uint8Array): Promise<AssistantPicture> {
 function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () => void): AssistantModuleHost {
   const { sink, engine, policy, exposure, live, dataDir } = daemon;
   const folder = assistantFolder(dataDir);
+  const timeZone = (): string => live.ownerProfileStore?.get()?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone;
 
   const stateOf = (lookId: string): LookState => {
     const session = sink.getSession(lookId);
@@ -68,7 +70,7 @@ function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () 
       return daemon.assistantMachines;
     },
     folder,
-    timeZone: () => live.ownerProfileStore?.get()?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone,
+    timeZone,
     judgmentPort: () => live.currentJudgmentPort,
     changed,
     smallPicture,
@@ -182,7 +184,7 @@ function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () 
     atWork: ({ sessionId }) => sink.db.query<{ id: string; title: string }, []>(
       "SELECT id, title FROM sessions WHERE is_agent = 1 AND status IN ('running', 'waiting_approval') ORDER BY created_at",
     ).all().filter(({ id }) => engine.userSessionOf(id) === sessionId).map(({ id, title }) => ({ sessionId: id, title })),
-    day: () => Promise.resolve('(nothing is known of it)'),
+    day: (chat, since, signal) => dayForBriefing(daemon, chat, { since, now: Date.now(), zone: timeZone(), workspaceRoot: folder, signal }),
   };
 }
 

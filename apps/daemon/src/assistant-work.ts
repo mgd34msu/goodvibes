@@ -4,6 +4,7 @@
  * noted while it works, so that no end is missed over a restart.
  */
 import type { MessageRecord, SessionEvent, SessionRecord } from '@goodvibes/contracts';
+import type { EventSink } from '@goodvibes/kernel';
 import type { Assistant } from '@goodvibes/mod-assistant';
 import { lastReplyText } from './after-restart.ts';
 import { isToldLater, MAX_SHOWN_CHARS } from './cluster-jobs-elsewhere.ts';
@@ -24,6 +25,22 @@ type Daemon = Pick<
 >;
 
 const cardId = (id: string): string => `card:${id}`;
+
+/** How a session ended, in a sentence for the model and in a few words for the user. */
+interface Ended {
+  readonly how: string;
+  readonly short: string;
+  /** Something went wrong with it: it isn't done, and nobody has stopped it. */
+  readonly hasFailed: boolean;
+}
+
+export function howItEnded(sink: Pick<EventSink, 'wasCutOff'>, sessionId: string, { deliveryState, error, turnId }: MessageRecord): Ended {
+  if (deliveryState === 'failed') return { how: `It could not finish: ${error?.trim() || 'no reason was given.'}`, short: 'could not finish', hasFailed: true };
+  if (deliveryState !== 'cancelled') return { how: 'It is done.', short: 'is done', hasFailed: false };
+  return turnId !== undefined && sink.wasCutOff(sessionId, turnId)
+    ? { how: 'GoodVibes was restarted while it worked, and it did not go on by itself. A message to it lets it go on.', short: 'was cut off by a restart', hasFailed: true }
+    : { how: 'It was stopped before it was done.', short: 'was stopped', hasFailed: false };
+}
 
 export class AssistantWork {
   private readonly stop: () => void;
@@ -158,14 +175,10 @@ export class AssistantWork {
     this.assistant.noteAgent(sessionId, 'open');
   }
 
-  /** How it ended, for the model. */
-  private endOf({ id }: SessionRecord, { deliveryState, error, turnId }: MessageRecord): { readonly how: string; readonly short: string } {
-    if (deliveryState === 'failed') return { how: `It could not finish: ${error?.trim() || 'no reason was given.'}`, short: 'could not finish' };
-    if (deliveryState !== 'cancelled') return { how: 'It is done.', short: 'is done' };
-    if (this.hung.delete(id)) return { how: `It was ${TURN_HUNG}.`, short: 'was stopped' };
-    return turnId !== undefined && this.daemon.sink.wasCutOff(id, turnId)
-      ? { how: 'GoodVibes was restarted while it worked, and it did not go on by itself. A message to it lets it go on.', short: 'was cut off by a restart' }
-      : { how: 'It was stopped before it was done.', short: 'was stopped' };
+  private endOf({ id }: SessionRecord, reply: MessageRecord): Ended {
+    return reply.deliveryState === 'cancelled' && this.hung.delete(id)
+      ? { how: `It was ${TURN_HUNG}.`, short: 'was stopped', hasFailed: true }
+      : howItEnded(this.daemon.sink, id, reply);
   }
 
   private ranByItself(session: SessionRecord, reply: MessageRecord): void {

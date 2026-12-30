@@ -491,6 +491,8 @@ export interface GateRules {
   isReady(): boolean;
   /** Whether no machine has the surface any more. It is asked at the moment this one takes it, unless the one that had it has just said so. */
   isFree(): boolean;
+  /** Whether no other machine is linked, so that nobody could answer. */
+  isAlone(): boolean;
 }
 
 export interface ElectionTiming {
@@ -529,6 +531,8 @@ interface SurfaceTracker {
   starting: boolean;
   transitionEpoch: number;
   contestStartedMono: number | null;
+  /** The machine that had it has said that it is free, and nobody has it since. */
+  isLeft: boolean;
   holderNodeId: string | null;
   /** The one that is to have it, as of the last time it was settled. */
   nextNodeId: string | null;
@@ -649,6 +653,7 @@ export class ElectionNode {
       starting: false,
       transitionEpoch: 0,
       contestStartedMono: null,
+      isLeft: false,
       holderNodeId: null,
       nextNodeId: null,
       fencingToken: 0,
@@ -707,6 +712,12 @@ export class ElectionNode {
     this.givenUp.add(surfaceId);
     if (tracker.state === 'holding') void this.enqueueResign(tracker, 'shutdown').catch(() => {});
     else this.evaluateSurface(tracker, this.opts.clock.monotonicNow());
+  }
+
+  /** Looks at a surface that nobody has without waiting for the next round. No event says that this machine is ready for it by now. */
+  lookAgain(surfaceId: string): void {
+    const tracker = this.surfaces.get(surfaceId);
+    if (tracker && this.started && !this.disposed) this.evaluateSurface(tracker, this.opts.clock.monotonicNow());
   }
 
   /** Says once more how this machine stands to a surface, without waiting for the next time it does. */
@@ -1074,9 +1085,15 @@ export class ElectionNode {
       version: this.opts.version,
       surfaceId: tracker.surfaceId,
       holdings: this.localHoldingsCount(),
-      state: tracker.state,
+      // The one that has it would give it up for this machine, and nobody would have it until this one can take it.
+      state: tracker.state === 'contesting' && !this.isReady(tracker) ? 'standby' : tracker.state,
       fencingToken: announceFencingToken,
     });
+  }
+
+  /** Whether this machine could take the surface right now, if it is one with rules. */
+  private isReady({ gate, surfaceId }: SurfaceTracker): boolean {
+    return gate.rules === undefined || this.opts.mayTakeOver?.(surfaceId) !== false;
   }
 
   /** Above 0 when `a` may take the surface from `b`: that machine has more of a claim to it, or a newer version. */
@@ -1127,6 +1144,7 @@ export class ElectionNode {
       Math.max(p.holdings, this.holdingsLedger.holdingsOf(p.nodeId, nowMono));
 
     if (tracker.state === 'holding') {
+      tracker.isLeft = false;
       if (this.isLeaseOver(tracker, nowMono)) {
         tracker.holderNodeId = null;
         tracker.leaseExpiresAtMono = null;
@@ -1209,6 +1227,7 @@ export class ElectionNode {
 
     // Not currently holding
     const occupyingHolders = activeHolders.length > 0 ? activeHolders : drainingHolders;
+    tracker.isLeft = isLeft || (tracker.isLeft && occupyingHolders.length === 0);
     if (occupyingHolders.length > 0) {
       // Sort holders by stable rank to identify authoritative holder
       const bestHolder = [...occupyingHolders].sort((a, b) => this.compareHolders(a, b, tracker.surfaceId))[0]!;
@@ -1269,10 +1288,17 @@ export class ElectionNode {
     }
 
     if (tracker.starting) return;
+    // The others hear of a contest only from a machine that is ready, and have to hear of it before it is over.
+    if (livePeers.length > 0 && !this.isReady(tracker)) {
+      tracker.state = 'standby';
+      tracker.contestStartedMono = null;
+      return;
+    }
 
     const { rules } = tracker.gate;
-    // No other machine that could take it has as much of a claim to it.
-    const isSettled = isLeft && rules !== undefined && rebalanceEligiblePeers.every(({ nodeId }) => rules.claimOf(nodeId) < rules.claimOf(this.opts.nodeId));
+    // No other machine that could take it has as much of a claim to it, or none is there.
+    const isSettled = rules !== undefined && (rules.isAlone()
+      || (tracker.isLeft && rebalanceEligiblePeers.every(({ nodeId }) => rules.claimOf(nodeId) < rules.claimOf(this.opts.nodeId))));
     if (tracker.state !== 'contesting') {
       tracker.state = 'contesting';
       tracker.contestStartedMono = nowMono;

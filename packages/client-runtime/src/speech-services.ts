@@ -66,7 +66,8 @@ export const speechServiceNeeds = (id: string): readonly AccessField[] => SERVIC
 export const speechServiceDoes = ({ supportsStt, hearsLive, supportsTts }: SpeechService): string =>
   [supportsStt ? 'writes down speech' : '', hearsLive ? 'hears live' : '', supportsTts ? 'reads aloud' : ''].filter(Boolean).join(', ');
 
-export const speechServiceStands = ({ available }: SpeechService): string => (available ? 'ready' : 'not set up');
+/** Nothing for one that can be used. */
+export const speechServiceStands = ({ available }: SpeechService): string | undefined => (available ? undefined : 'not set up');
 
 export async function readSpeechServices(call: ProgramRpcCall): Promise<readonly SpeechService[]> {
   const { providers } = await call('voice.providers', {}) as { readonly providers: readonly SpeechService[] };

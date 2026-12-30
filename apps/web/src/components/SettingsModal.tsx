@@ -774,7 +774,7 @@ export function SettingsModal(props: {
                       <div key={d.id} data-row={`how ${d.id} is`} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                         <div className="gv-row-between" style={{ fontSize: 12 }}>
                           <strong>{d.displayName || d.id}</strong>
-                          {programState(d) !== 'ready' && !(setup && !setup.installed) && <span className="gv-muted">{programState(d)}</span>}
+                          {programState(d) && !(setup && !setup.installed) && <span className="gv-muted">{programState(d)}</span>}
                         </div>
                         {setup && <ProgramSetupLine setup={setup} setups={programSetups} />}
                         {d.installed && KEEPS_CONVERSATIONS.includes(d.id) && (

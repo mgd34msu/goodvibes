@@ -14,12 +14,11 @@ interface ProgramFound {
 
 const isAbsent = ({ id, installed }: ProgramFound): boolean => id !== 'native' && !installed;
 
-/** Whether a program can be used as it is, in a word or two. */
-export function programState(program: ProgramFound): string {
+/** What a program still needs before it can be used, in a word or two. Nothing for one that can be used as it is. */
+export function programState(program: ProgramFound): string | undefined {
   const { id, authenticated, signInUnknown } = program;
   if (isAbsent(program)) return 'not installed';
-  if (authenticated) return 'ready';
-  if (signInUnknown) return 'installed';
+  if (authenticated || signInUnknown) return undefined;
   return id === 'native' ? 'no key yet' : 'not signed in';
 }
 

@@ -169,10 +169,17 @@ export class AssistantStore implements AssistantCopy {
   // For the user's other machines
   // ---------------------------------------------------------------------------
 
-  changesSince(cursor: string | undefined, maxBytes: number): ReturnType<AssistantCopy['changesSince']> {
+  /** Where the cursor of another machine stands in these rows: at the beginning when it is of other ones, such as those from before a backup was put back. */
+  private placeOf(cursor: string | undefined): number {
     const at = cursor?.lastIndexOf(':') ?? -1;
-    // A cursor of another store says nothing about this one.
-    let last = cursor !== undefined && cursor.slice(0, at) === this.storeId ? Number(cursor.slice(at + 1)) || 0 : 0;
+    if (cursor === undefined || cursor.slice(0, at) !== this.storeId) return 0;
+    const seq = Number(cursor.slice(at + 1)) || 0;
+    const last = this.db.query<{ last_seq: number }, []>(`SELECT last_seq FROM ${PLACE}`).get()!.last_seq;
+    return seq > last ? 0 : seq;
+  }
+
+  changesSince(cursor: string | undefined, maxBytes: number): ReturnType<AssistantCopy['changesSince']> {
+    let last = this.placeOf(cursor);
     const changes: AssistantChange[] = [];
     let bytes = 0;
     let isAll = true;

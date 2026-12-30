@@ -17,10 +17,13 @@ import {
 } from '@goodvibes/contracts';
 import { CHAT_SETTINGS, CHAT_STATE, isCopiedRow, keyInCopiedId, ONE_ROW, readRunTurn, type CommitEntry, type CopiedRow } from '@goodvibes/kernel';
 import type { AssistantStore, LiveKind, LiveRows } from '@goodvibes/mod-assistant';
+import { assistantFolder } from '@goodvibes/sandbox';
+import { attachmentFilesDir } from './attachment-files.ts';
 import type { DaemonContext } from './daemon-context.ts';
 
-/** How often it goes to the other machines while a reply grows. */
+/** How often it goes to the other machines while a reply grows. A long one goes less often, so that it doesn't fill a slow line. */
 const EVERY_MS = 300;
+const LENGTH_PER_MS = 100;
 /** When so many messages come at once, an app that shows the chat reads it again. */
 const MANY_MESSAGES = 50;
 
@@ -82,18 +85,24 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
   private lookedAt = 0;
   /** Those that the chat shows here, while they are given to another machine. */
   private shown: ReadonlySet<string> | undefined | null = null;
+  /** The program that writes a reply right now doesn't know all messages before it. */
+  private isOutdated = false;
   private readonly endings: (() => void)[] = [];
   /** Called with the files that messages of another machine name. */
   onFiles: ((storedAs: readonly string[]) => void) | undefined;
 
   constructor(
-    private readonly daemon: Pick<DaemonContext, 'sink' | 'engine' | 'exposure' | 'assistantMachines'>,
+    private readonly daemon: Pick<DaemonContext, 'sink' | 'engine' | 'exposure' | 'dataDir' | 'assistantMachines' | 'activeDriverSessions' | 'idleDriverSessions'>,
     private readonly store: AssistantStore,
     /** Makes the chat, when another machine has set the assistant up. */
     private readonly openChat: () => void,
   ) {
     store.live = this;
-    const { sink, engine } = daemon;
+    const { sink, engine, dataDir } = daemon;
+    sink.copiedChat.setOwnFolders([
+      { from: assistantFolder(dataDir), to: '{{folder of the assistant}}' },
+      { from: attachmentFilesDir(dataDir, ASSISTANT_CHAT_ID), to: '{{attachments of the assistant}}' },
+    ]);
     sink.copiedChat.follow('channelReply', { name: 'daemon_channel_replies', keys: ['message_id'] });
     // What asked for these passwords is gone with the last end of GoodVibes.
     for (const id of store.own('prompt')) if (!this.promptWith(id)) store.touch('prompt', id, { isGone: true });
@@ -102,7 +111,9 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
         if (sessionId !== ASSISTANT_CHAT_ID) return;
         if (event.type === 'secret_prompt.requested') this.promptChanged(event.prompt.id, false);
         else if (event.type === 'secret_prompt.resolved') this.promptChanged(event.promptId, true);
-        this.lookSoon();
+        const hasEnded = event.type === 'turn.completed' || event.type === 'turn.failed' || event.type === 'turn.cancelled';
+        if (hasEnded && this.isOutdated) sink.whenAllTold(() => this.readAnew());
+        this.lookSoon(hasEnded);
       }),
       engine.onOverridesChanged((sessionId) => { if (sessionId === ASSISTANT_CHAT_ID) this.lookSoon(); }),
     );
@@ -159,13 +170,29 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
     return hasChanged;
   }
 
-  private lookSoon(): void {
-    if (this.hearers === 0 || this.timer !== undefined) return;
+  private lookSoon(hasEnded = false): void {
+    if (this.hearers === 0 || (this.timer !== undefined && !hasEnded)) return;
+    clearTimeout(this.timer);
+    const every = hasEnded ? EVERY_MS : Math.max(EVERY_MS, this.daemon.sink.copiedChat.lengthInWriting() / LENGTH_PER_MS);
     this.timer = setTimeout(() => {
       this.timer = undefined;
       // Something more may be stored after what was told of.
       if (this.look()) this.lookSoon();
-    }, Math.max(0, this.lookedAt + EVERY_MS - performance.now()));
+    }, Math.max(0, this.lookedAt + every - performance.now()));
+  }
+
+  /**
+   * Messages that stand before others which a program here already has in its conversation are unknown to it. So the next
+   * reply begins one that reads the whole chat.
+   */
+  private readAnew(): void {
+    const { sink, activeDriverSessions, idleDriverSessions } = this.daemon;
+    this.isOutdated = sink.turnAtWork(ASSISTANT_CHAT_ID) !== undefined && this.daemon.assistantMachines.isHere();
+    if (this.isOutdated) return;
+    const entry = activeDriverSessions.get(ASSISTANT_CHAT_ID);
+    if (entry) entry.seenThrough = undefined;
+    void idleDriverSessions.closeOf(ASSISTANT_CHAT_ID).catch(() => {});
+    for (const { program } of idleDriverSessions.conversations.programIds(ASSISTANT_CHAT_ID)) idleDriverSessions.conversations.delete(ASSISTANT_CHAT_ID, program);
   }
 
   private promptWith(id: string): OneUseSecretPromptRecord | undefined {
@@ -218,6 +245,8 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
     const messages = rows.filter(({ kind }) => kind === 'message');
     const ids = messages.map(({ id }) => keyInCopiedId(id));
     const cutOff = new Set(messages.filter(({ value }) => hasMark(value, 'isCutOff')).map(({ id }) => keyInCopiedId(id)));
+    const { known, lastAt } = copiedChat.whichOf(ids);
+    const added = messages.filter(({ id, value }) => value !== undefined && !known.has(keyInCopiedId(id)) && !hasMark(value, 'isAside'));
     const before = new Map(ids.map((id) => [id, messages.length > MANY_MESSAGES ? undefined : sink.getMessage(id)]));
     const putIn = (): void => {
       // The messages in the order they were written in, and what it does now at the end.
@@ -232,7 +261,8 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
     putIn();
 
     if (!isHere) this.keepWork(all);
-    const isReadAgain = messages.length > MANY_MESSAGES || messages.some(({ value }, at) => value === undefined && before.get(ids[at]!) !== undefined);
+    const isBetween = added.some((message) => writtenAt(message) < lastAt);
+    const isReadAgain = isBetween || messages.length > MANY_MESSAGES || messages.some(({ value }, at) => value === undefined && known.has(ids[at]!));
     const told = [
       ...(isReadAgain ? [] : ids.flatMap((id) => {
         const message = sink.getMessage(id);
@@ -261,10 +291,11 @@ export class AssistantChatCopy implements AssistantCopy, LiveRows {
     if (rows.some(({ kind }) => kind === 'source')) this.daemon.exposure.readAgain(ASSISTANT_CHAT_ID);
     const files = filesOf(ids.flatMap((id) => sink.getMessage(id) ?? []));
     if (files.length > 0) this.onFiles?.(files);
+    if (isBetween) this.readAnew();
     if (!isHere) return;
     // The others are told what it does here, not what another machine believes.
     if (all.some(({ kind }) => kind === CHAT_STATE)) copiedChat.noteChange(CHAT_STATE, ONE_ROW);
-    this.weaveIn(messages.flatMap(({ value }, at) => (before.get(ids[at]!) === undefined && value !== undefined && !hasMark(value, 'isAside') ? ids[at]! : [])));
+    this.weaveIn(added.map(({ id }) => keyInCopiedId(id)));
   }
 
   /** When both machines had the assistant, its chat goes on with what either has written. */

@@ -236,8 +236,11 @@ export class GroupAssistant implements AssistantMachines {
       const go = (): void => {
         stopHearing();
         this.goNow = undefined;
-        this.isCutOff = part?.isAtWork() === true;
-        part?.leave();
+        // Once it has gone, only the machine it is on says what it does.
+        if (this.place === 'here') {
+          this.isCutOff = part?.isAtWork() === true;
+          part?.leave();
+        }
         this.move('elsewhere');
         resolve();
       };
@@ -258,6 +261,8 @@ export class GroupAssistant implements AssistantMachines {
     if (!svc || this.place !== 'here' || svc.otherMemberIds().length === 0) return;
     this.goNow?.();
     await this.leave(svc);
+    // Whoever takes it knows by then whether something was cut off here.
+    await svc.copies.untilTaken('group');
     svc.giveUpAssistant();
     await svc.copies.untilTaken('group');
   }

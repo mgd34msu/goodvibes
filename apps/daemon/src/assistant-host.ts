@@ -40,7 +40,7 @@ const SAID = "content <> '' AND delivery_state <> 'streaming' AND own_turn_json 
 export interface AssistantParts {
   readonly daemon: Pick<
     DaemonContext,
-    'sink' | 'engine' | 'tools' | 'policy' | 'exposure' | 'live' | 'dataDir' | 'assistantMachines' | 'clusterBridges' | 'nativeDriver' | 'idleDriverSessions' | 'execution'
+    'sink' | 'engine' | 'tools' | 'policy' | 'exposure' | 'live' | 'dataDir' | 'assistantMachines' | 'clusterBridges' | 'nativeDriver' | 'activeDriverSessions' | 'idleDriverSessions' | 'execution'
     | 'cutOffWork' | 'isUnattended' | 'worksByItself' | 'whenToolsReady' | 'onAssistantPart' | 'projectStands'
   >;
   readonly begin: DaemonTurnPipeline['spawnDelegatedSession'];

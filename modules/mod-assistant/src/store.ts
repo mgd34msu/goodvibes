@@ -227,6 +227,12 @@ export class AssistantStore implements AssistantCopy {
     return this.known(kind, id)?.origin;
   }
 
+  /** When something of which the last change counts was changed, on the clock here. */
+  changedAt(kind: string, id: string): number | undefined {
+    const known = this.known(kind, id);
+    return known && this.clock.toHere(known.rev);
+  }
+
   /** `madeAt` is when it became so on the clock here, if that was before now. */
   put(kind: string, id: string, given: unknown, madeAt?: number): void {
     const { clock, origin } = this;

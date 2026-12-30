@@ -1,7 +1,8 @@
 /**
  * The files of the assistant on all of the user's machines: those in its folder, and those that belong to messages of its
  * chat. Each goes in pieces to the machines that don't have it. One that was changed, or deleted, only on another machine
- * is changed or deleted here; one that was changed here meanwhile stays as it is and goes to the others.
+ * is changed or deleted here. One that was changed on both is on all of them as it was changed last. Before another machine
+ * changes or deletes one here, it is looked at whether that was changed here meanwhile.
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, createReadStream, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -314,8 +315,11 @@ export class AssistantFiles implements AssistantCopy, LiveRows {
         if (before?.hash === hash && row?.hash !== hash) return;
         const mode = before?.mode === file.mode ? row?.mode ?? file.mode : file.mode;
         if (row?.hash === hash && row.mode === mode && !unread.has(hash)) return;
+        const changedAt = this.changedAt(file, setBy);
+        // Another machine has changed it too, and after that: what it has takes the place of this one.
+        if (row && row.hash !== before?.hash && (store.changedAt(FILE, name) ?? 0) > changedAt) return;
         const shared: SharedFile = { hash, size: file.size, mode, at: file.at, given: randomUUID() };
-        store.put(FILE, name, shared, this.changedAt(file, setBy));
+        store.put(FILE, name, shared, changedAt);
         for (let piece = 0; piece < piecesOf(file.size); piece += 1) store.touch(PIECE, pieceId(shared, piece));
         this.isUntidy = true;
       });

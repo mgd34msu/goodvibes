@@ -189,7 +189,7 @@ export function createDaemonChannelBridge(deps: {
   readonly getPersistentTurnInjectionHistory: () => TurnInjectionHistory | null;
   readonly secretValuesProvider: () => readonly string[];
   readonly isSurfaceLeader: (surface: string) => boolean;
-  readonly getClusterBridges: () => Pick<DaemonClusterBridges, 'startOnLeader' | 'takeCiFailure'> | undefined;
+  readonly getClusterBridges: () => Pick<DaemonClusterBridges, 'startOnLeader' | 'takeCiFailure' | 'worksElsewhere'> | undefined;
   readonly resolveTargetProject: (
     explicitProjectId: string | undefined,
     contextLabel: string,
@@ -1485,6 +1485,8 @@ export function createDaemonChannelBridge(deps: {
         (ev.type === 'turn.completed' || ev.type === 'turn.failed' || (ev.type === 'turn.cancelled' && !ev.isPaused))
         && delegatedChildSessions.has(ev.sessionId)
         && sink.listQueued(ev.sessionId).length === 0
+        // One on another machine may only have ended one of its replies.
+        && getClusterBridges()?.worksElsewhere(ev.sessionId) !== true
       ) {
         // It was done before the pause had stopped it, so there is nothing to resume.
         const wasPaused = pausedFleetSessions.delete(ev.sessionId);

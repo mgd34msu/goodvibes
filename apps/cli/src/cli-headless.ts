@@ -571,9 +571,15 @@ async function queueDeleteWithGrace(client: GoodVibesClient, sessionId: string, 
 
 interface CancelDetailSnapshot {
   readonly session?: { readonly activeTurnId?: string | null | undefined } | null | undefined;
-  readonly messages?: readonly { readonly id?: string | undefined; readonly role?: string | undefined; readonly turnId?: string | undefined }[] | undefined;
+  readonly messages?: readonly {
+    readonly id?: string | undefined; readonly role?: string | undefined; readonly turnId?: string | undefined; readonly deliveryState?: string | undefined;
+  }[] | undefined;
   readonly queued?: readonly { readonly id?: string | undefined }[] | undefined;
 }
+
+/** Whether the reply is under way on another machine that the agent of the chat works on. The session here has no running turn then. */
+const isWrittenElsewhere = ({ session, messages }: CancelDetailSnapshot, turnId: string): boolean =>
+  !session?.activeTurnId && messages?.some((m) => m.turnId === turnId && m.role === 'assistant' && m.deliveryState === 'streaming') === true;
 
 async function sessionDetailWithGrace(client: GoodVibesClient, sessionId: string): Promise<CancelDetailSnapshot | null> {
   let t: ReturnType<typeof setTimeout> | undefined;
@@ -1036,8 +1042,9 @@ export async function executeHeadlessRun(
           return false;
         }
         if (
-          activeTurnId === null
-          && detail?.messages?.some((m) => m.turnId === expectedTurnId && m.role === 'assistant')
+          detail && activeTurnId === null
+          && !isWrittenElsewhere(detail, expectedTurnId)
+          && detail.messages?.some((m) => m.turnId === expectedTurnId && m.role === 'assistant')
         ) {
           return false;
         }
@@ -1055,7 +1062,7 @@ export async function executeHeadlessRun(
           (m) => m.role === 'user' && m.id === itemId && typeof m.turnId === 'string' && m.turnId.length > 0,
         );
         if (userMsg?.turnId) {
-          if (detail.session?.activeTurnId === userMsg.turnId) {
+          if (detail.session?.activeTurnId === userMsg.turnId || isWrittenElsewhere(detail, userMsg.turnId)) {
             const cancelled = await cancelWithGrace(client, sessionId);
             if (!cancelled) {
               promoteIntakeRecord({ queued: false, messageId: itemId, turnId: userMsg.turnId });

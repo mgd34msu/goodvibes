@@ -195,7 +195,7 @@ export class OwnReply {
     try {
       if (this.pausedTurnId !== undefined) this.deps.engine.dropPausedTurn(this.sessionId);
       else if (this.turnId === undefined) this.deps.engine.deleteQueuedMessage(this.sessionId, this.messageId);
-      else if (this.deps.sink.getSession(this.sessionId)?.activeTurnId === this.turnId) this.deps.programActivities.stop(this.sessionId);
+      else if (this.deps.programActivities.isReplying(this.sessionId, this.turnId)) this.deps.programActivities.stop(this.sessionId);
     } catch {
       // The session is closed or gone, and the message with it.
     }

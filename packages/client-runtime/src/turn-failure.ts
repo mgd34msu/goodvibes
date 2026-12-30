@@ -65,9 +65,8 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   // Before everything about keys and models: those of this computer have nothing to do with it.
   const elsewhere = aboutElsewhere(text);
   if (elsewhere) {
-    const { what, more, hasFailed } = elsewhere;
+    const { what, more, hasFailed, ifAgain: beforeRetry } = elsewhere;
     const why = hasFailed && isLong(more) ? 'The details say why.' : /[.!?…]$/.test(more) ? more : `${more}.`;
-    const beforeRetry = 'If you try again, it runs on this computer.';
     return {
       category: 'unknown',
       title: what,

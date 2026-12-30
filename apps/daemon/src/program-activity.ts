@@ -4,6 +4,7 @@
  */
 import { sameProgram, unrefTimer, type ProgramActivity, type ProgramRef, type SessionEvent } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
+import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type { ActiveDriverSessionEntry } from './daemon-context.ts';
 import type { FinishedTurns } from './finished-turns.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
@@ -28,8 +29,8 @@ const NOTHING: ProgramActivity = { isStopping: false };
 
 export class ProgramActivities {
   private readonly bySession = new Map<string, SessionActivity>();
-  /** Stops the agent of a session that works on another machine; false when it does not work on one. */
-  stopElsewhere: ((sessionId: string) => boolean) | undefined;
+  /** The agents of sessions here that work on other machines. */
+  elsewhere: Pick<DaemonClusterBridges, 'chats' | 'stopElsewhere' | 'turnElsewhere' | 'worksElsewhere'> | undefined;
 
   constructor(
     private readonly engine: SessionEngine,
@@ -71,13 +72,18 @@ export class ProgramActivities {
     this.forgetIfNothing(sessionId, activity);
   }
 
+  /** Whether the session is at this reply right now, here or on another machine. */
+  isReplying(sessionId: string, turnId: string): boolean {
+    return this.runningTurn(sessionId) === turnId || this.elsewhere?.turnElsewhere(sessionId) === turnId;
+  }
+
   /**
    * The user's Stop, however it is pressed. The program is told too: a turn that has not reached it yet,
    * a request it makes after its reply, or its work in the background ends only that way. When it is
    * pressed again before the first one has been followed, the program is ended at once.
    */
   stop(sessionId: string): { readonly cancelled: boolean; readonly ended: Promise<void> } {
-    if (this.stopElsewhere?.(sessionId)) return { cancelled: true, ended: Promise.resolve() };
+    if (this.elsewhere?.stopElsewhere(sessionId)) return { cancelled: true, ended: Promise.resolve() };
     const entry = this.sessions.get(sessionId);
     const turnId = this.runningTurn(sessionId);
     if (!entry || entry.session.driverId === 'native') {

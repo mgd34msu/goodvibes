@@ -34,6 +34,7 @@ export {
   type SwitchSessionBranchResult,
 } from './session-tree-and-durable.ts';
 export { type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
+export { HERE, type MessageForElsewhere, type PlaceOfTurn, type SentBy, type TurnsElsewhere } from './turns-elsewhere.ts';
 export { noteAwaited } from './call-book.ts';
 export { ChangeNotice } from './change-notice.ts';
 export { EventFeed, type EventReader } from './event-feed.ts';

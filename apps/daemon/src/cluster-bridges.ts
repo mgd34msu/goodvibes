@@ -7,6 +7,7 @@ import {
   type DriverId,
   type PermissionMode,
   type ProjectRecord,
+  type SessionRecord,
 } from '@goodvibes/contracts';
 import { orAborted } from '@goodvibes/driver-core';
 import type {
@@ -38,13 +39,16 @@ import type {
 } from '@goodvibes/mod-workflows';
 import { redactKnownValues } from '@goodvibes/redaction';
 import { buildDefaultExportRedactionContext } from './auth-principals.ts';
+import { CHAT_CALL, ChatsElsewhere, FILE_CALL, toAgent, type MoreWork, type WorkElsewhere, type WorksWith } from './chats-elsewhere.ts';
 import { OUTPUTS_CALL, replyOf, type KeptOutput } from './cluster-agent-replies.ts';
 import { CiFailures, type CiRepair } from './cluster-ci-failures.ts';
+import { GO_ON, type GoOn } from './cluster-goes-on.ts';
 import { SharedMessages, type ChatSharer } from './cluster-messages.ts';
 import {
   isOverToken,
   jobOfStep,
   JobsElsewhere,
+  MORE_WORK,
   RESULT_TO_COME,
   stepJobId,
   tellMayStillFinish,
@@ -56,6 +60,7 @@ import { JobsHere } from './cluster-jobs-here.ts';
 import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
 import { startedFrom, stepReadTexts, stepStartedFrom, type StartedFrom } from './cluster-started-from.ts';
 import { callNameOf, isThere, postToWorker, stopThere } from './cluster-worker-http.ts';
+import { chosenFor } from './handoff-security.ts';
 import { machineIdOf, machineName } from './mesh-asker.ts';
 import type { CutOffWork, JobSessions } from './cut-off-work.ts';
 import type { DaemonContext, SpawnDelegatedSessionResult } from './daemon-context.ts';
@@ -91,10 +96,16 @@ export interface DaemonClusterBridges {
   ) => Promise<boolean>;
   /** Whether the agent of this session works on another machine. */
   readonly worksElsewhere: (sessionId: string) => boolean;
+  /** Another agent tells one at work there something. Gives the name of its machine when that can't be reached: then it is read after what it is at. */
+  readonly tellElsewhere: (sessionId: string, text: string) => Promise<{ readonly waitsFor?: string }>;
+  /** The chats whose agent goes on there with the next message. */
+  readonly chats: ChatsElsewhere;
   /** What an agent here is given of one it waited for, with what is still to come when that one's machine was lost. */
   readonly answerFor: (parentSessionId: string, sessionId: string, content: string) => string;
   /** Stops the agent of a session on the machine it works on; false when it works on none. */
   readonly stopElsewhere: (sessionId: string) => boolean;
+  /** The turn that an agent on another machine replies in, in a session of this one. */
+  readonly turnElsewhere: (sessionId: string) => string | undefined;
   /** What calls of a turn gave back. Those of an agent on another machine are fetched from there; the error says when that can't be. */
   readonly toolOutputs: (sessionId: string, turnId: string, callIds: readonly string[]) => Promise<readonly KeptOutput[]>;
   /** Whether a session here works (`open`) or has worked on a job of another machine. */
@@ -133,6 +144,27 @@ export interface DaemonClusterBridges {
     readonly exportedTombstones: number;
   };
   readonly dispose: () => void;
+}
+
+/** What there is while the link to the other machines is on. */
+interface LinkOn {
+  readonly svc: ClusterService;
+  readonly leases: ClusterJobLeaseManager;
+  readonly elsewhere: JobsElsewhere;
+}
+
+/** The agent of a chat here that is to work on another machine. */
+interface AgentToGive {
+  readonly jobId: string;
+  readonly session: SessionRecord;
+  /** Undefined for a copy of an agent's chat, which is a chat of the user like any other. */
+  readonly depth: number | undefined;
+  readonly parentNodeId: string | undefined;
+  readonly method: string;
+  readonly about: Omit<WorkElsewhere, 'jobId' | 'sessionId' | 'name'>;
+  readonly params: Readonly<Record<string, unknown>>;
+  readonly turnId?: string;
+  readonly onEnd?: AgentElsewhere['onEnd'];
 }
 
 interface PendingJobClaimChunkTransfer {
@@ -203,7 +235,8 @@ export type ClusterBridgeDaemonPort = Pick<
   | 'sessionWaits'
 > & {
   readonly tools: Pick<DaemonContext['tools'], 'answerForModel'>;
-  readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'> & Partial<Pick<DaemonContext['live'], 'assistant' | 'assistantHandoff'>>;
+  readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'> & Partial<Pick<DaemonContext['live'], 'activePaymentsHandle' | 'assistant' | 'assistantHandoff'>>;
+  readonly dataDir: string;
   readonly programActivities: Pick<DaemonContext['programActivities'], 'showElsewhere'>;
   readonly pausedFleetSessions: ReadonlySet<string>;
   readonly cutOffWork: Pick<CutOffWork, 'hasStarted' | 'goOnWithJob' | 'settle'>;
@@ -242,6 +275,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
   let projectSearch: ProjectSearch | null = null;
   let ciFailures: CiFailures | null = null;
   const messages = new SharedMessages(getDaemon);
+  const chats = new ChatsElsewhere(getDaemon);
   let memoryBridge: MemoryReplicationBridge | null = null;
   let sessionReplication: SessionReplicationManager | null = null;
 
@@ -252,6 +286,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     if (jobsElsewhere) {
       jobs?.here.disconnect();
       jobsElsewhere.disconnect();
+      chats.disconnect();
     }
     jobsElsewhere = null;
     projectSearch?.dispose();
@@ -428,7 +463,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     };
     jobs ??= {
       here: new JobsHere(daemon, clusterRt, link),
-      elsewhere: new JobsElsewhere(daemon, () => workflowsEngine, link),
+      elsewhere: new JobsElsewhere(daemon, () => workflowsEngine, chats, link),
     };
     const { here, elsewhere } = jobs;
     here.connect(link);
@@ -519,7 +554,11 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     };
     leases.onCopy = (senderId, frame) => svc.copies.receive(senderId, frame);
     leases.onCall = (senderId, frame) => svc.calls.receive(senderId, frame);
-    detachFns.push(svc.calls.handle(OUTPUTS_CALL, async (raw) => here.outputsOf(raw)));
+    detachFns.push(
+      svc.calls.handle(OUTPUTS_CALL, async (raw) => here.outputsOf(raw)),
+      svc.calls.handle(CHAT_CALL, async (raw, nodeId) => chats.chatFor(raw, nodeId)),
+      svc.calls.handle(FILE_CALL, (raw, nodeId) => chats.fileFor(raw, nodeId)),
+    );
     svc.calls.connect((frame, nodeId, lane) => leases.sendWhileLinked(svc.group, frame, nodeId, lane));
     svc.copies.connect({
       linked: () => svc.connectedPeerIds(),
@@ -533,6 +572,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     });
 
     elsewhere.restore();
+    chats.connect({ svc, begin: goOnThere });
     rebindMemoryBridge();
     syncLocalPowerState();
   };
@@ -568,6 +608,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     await jobsElsewhere.control(node, verb, payload?.text);
     return true;
   };
+
+  const linkOn = (): LinkOn | undefined =>
+    (clusterService && jobLeaseManager && jobsElsewhere ? { svc: clusterService, leases: jobLeaseManager, elsewhere: jobsElsewhere } : undefined);
 
   /** Why that machine can't be given anything now, in the words of the lists of machines; undefined when it can. */
   const whyNotFree = (svc: ClusterService, nodeId: string, canReach: (nodeId: string) => boolean): string | undefined => {
@@ -773,11 +816,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         : { driverId: effectiveDriver, ...(req.model ? { model: req.model } : {}), source: 'delegate' }),
     }, req.signal), req.signal);
 
-    const hostMode = daemon.policy.clampPermissionMode(
-      daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
-    );
+    const link = linkOn();
     const clusterRt = daemon.live.optInRuntimes.cluster;
-    if (!clusterService || !jobLeaseManager || !jobsElsewhere || !clusterRt) return null;
+    if (!link || !clusterRt) return null;
 
     const child = daemon.engine.createSession({
       projectId: project.id,
@@ -787,10 +828,13 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       ...(req.model ? { model: req.model } : {}),
       ...req.session,
     });
+    const acpAgentId = req.session?.acpAgentId;
+    if (acpAgentId) daemon.engine.setSessionOverrides(child.id, { ...daemon.engine.getSessionOverrides(child.id), acpAgentId });
     req.onSessionCreated?.(child.id);
     const now = daemon.clockNow();
+    const messageId = randomUUID();
     daemon.sink.commit(daemon.sink.asNewestMessage({
-      id: randomUUID(),
+      id: messageId,
       sessionId: child.id,
       role: 'user',
       content: req.prompt,
@@ -812,30 +856,86 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       daemon.policy.taintLedger.recordRead(child.id, 'ci', run.ci.repo, run.ci.summary);
     }
     daemon.narrowSessionCeiling(child.id, req.parentSessionId);
-    // Send the level the agent would have here, High and Medium apart
-    const level = daemon.engine.getSessionOverrides(child.id);
+    // Only one that begins takes the place of an agent.
+    const depth = (req.parentSessionId ? (daemon.delegationDepth.get(req.parentSessionId) ?? 0) : 0) + 1;
+    const { agent, refusal } = giveAgent(link, {
+      jobId: `cjob_${randomUUID().slice(0, 12)}`,
+      session: child,
+      depth,
+      parentNodeId: req.parentSessionId ? `session:${req.parentSessionId}` : undefined,
+      method: 'delegate.spawn',
+      about: {
+        nodeId,
+        projectId: projectIdThere,
+        projectHere: project.id,
+        // One that is only there has its chat among those of the assistant.
+        isProjectHere: !project.assistant || projectIdThere === project.id,
+        messageIds: [messageId],
+        with: worksWith(clusterRt, child),
+        ...(run ? { isOwnProgram: true } : {}),
+      },
+      params: {
+        // What GoodVibes starts by itself uses the program and model of that machine.
+        ...(run ? { origin: 'schedule' } : { driverId: effectiveDriver, depth }),
+        ...(run?.ci ? { ci: run.ci } : {}),
+        prompt: req.prompt,
+        ...(req.model ? { model: req.model } : {}),
+        ...(req.session?.options ? { options: [...req.session.options] } : {}),
+        ...(acpAgentId ? { acpAgentId } : {}),
+      },
+      ...(run ? { onEnd: run.onEnd } : {}),
+    });
+    if (refusal) throw refusal;
+    return {
+      sessionId: child.id,
+      status: 'running',
+      summary: req.title,
+      hostNodeId: nodeId,
+      hostName: machineName(link.svc, nodeId),
+      remoteSessionId: agent.remoteSessionId,
+      fencingToken: agent.fencingEpoch,
+    };
+  };
+
+  /** What an agent has here, for the machine it works on: its level is the one it would have here, High and Medium apart. */
+  const worksWith = (clusterRt: ClusterRuntimePort, { id, driverId, model, options }: SessionRecord): WorksWith => {
+    const daemon = getDaemon();
+    const hostMode = daemon.policy.clampPermissionMode(daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'));
+    const level = daemon.engine.getSessionOverrides(id);
     const { effectiveMode } = clusterRt.computeEffectiveSessionPermissionMode({
       workerMode: hostMode,
       jobCeiling: level?.permissionMode ?? hostMode,
       originPolicy: toClusterManagedPolicy(daemon),
       workerPolicy: toClusterManagedPolicy(daemon),
     });
-    const effectiveAutonomy = daemon.policy.clampAutonomyLevel(
-      level?.autonomyLevel
-        ?? (level?.permissionMode ? permissionModeToAutonomyLevel(level.permissionMode) : daemon.sink.getAutonomyLevel()),
-    );
-    const jobId = `cjob_${randomUUID().slice(0, 12)}`;
-    const ownerNodeId = clusterService.group.nodeId;
-    const lease = jobLeaseManager.claimJob({
-      jobId,
-      sessionId: child.id,
-      ownerNodeId,
-      workerNodeId: nodeId,
-    });
+    return {
+      ...chosenFor(daemon, id),
+      driverId,
+      ...(model ? { model } : {}),
+      ...(options?.length ? { options } : {}),
+      permissionMode: effectiveMode,
+      autonomyLevel: daemon.policy.clampAutonomyLevel(
+        level?.autonomyLevel
+          ?? (level?.permissionMode ? permissionModeToAutonomyLevel(level.permissionMode) : daemon.sink.getAutonomyLevel()),
+      ),
+    };
+  };
+
+  /** Gives the agent of a chat here to another machine, and follows it from there. `refusal` is why that machine did not take it, which the chat says too. */
+  const giveAgent = (
+    { svc, leases, elsewhere }: LinkOn,
+    { jobId, session, depth, parentNodeId, method, about, params, turnId, onEnd }: AgentToGive,
+  ): { readonly agent: AgentElsewhere; readonly refusal?: Error } => {
+    const daemon = getDaemon();
+    const { nodeId } = about;
+    const { permissionMode, autonomyLevel } = about.with;
+    // One that goes on keeps its place in the list of agents.
+    const node = daemon.fleet.getProcessNode(`sub_${session.id}`);
+    const lease = leases.claimJob({ jobId, sessionId: session.id, ownerNodeId: svc.group.nodeId, workerNodeId: nodeId, minFencingEpoch: node?.fencingToken });
     const agent: AgentElsewhere = {
       jobId,
-      sessionId: child.id,
-      remoteSessionId: `rsess_${randomUUID().slice(0, 12)}`,
+      sessionId: session.id,
+      remoteSessionId: node?.remoteSessionId ?? `rsess_${randomUUID().slice(0, 12)}`,
       nodeId,
       fencingEpoch: lease.fencingEpoch,
       text: '',
@@ -843,61 +943,112 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       isWaiting: false,
       isPaused: false,
       askedAt: 0,
-      ...(run ? { onEnd: run.onEnd } : {}),
-    };
-    // Only one that begins takes the place of an agent.
-    const depth = (req.parentSessionId ? (daemon.delegationDepth.get(req.parentSessionId) ?? 0) : 0) + 1;
-    daemon.markDelegatedChild(child.id, depth);
-    jobsElsewhere.begin(agent, req.title, req.parentSessionId ? `session:${req.parentSessionId}` : undefined);
-
-    const claimFrame: JobClaimFrame = {
-      kind: 'job.claim',
-      jobId,
-      sessionId: child.id,
-      ownerNodeId,
-      workerNodeId: nodeId,
-      fencingEpoch: lease.fencingEpoch,
-      leaseTtlMs: lease.leaseTtlMs,
-      method: 'delegate.spawn',
-      params: {
-        remoteSessionId: agent.remoteSessionId,
-        projectId: projectIdThere,
-        // What GoodVibes starts by itself uses the program and model of that machine.
-        ...(run ? { origin: 'schedule' } : { driverId: effectiveDriver, depth }),
-        ...(run?.ci ? { ci: run.ci } : {}),
-        ...(req.parentSessionId && daemon.live.assistantHandoff?.whoAsks(req.parentSessionId) ? { isForAssistant: true } : {}),
-        title: req.title,
-        prompt: req.prompt,
-        ...(req.model ? { model: req.model } : {}),
-        permissionCeiling: effectiveMode,
-        autonomyCeiling: effectiveAutonomy,
-        startedFrom: startedFrom(daemon, child.id),
-        takesPortions: true,
-      },
-      permissionCeiling: effectiveMode,
-      issuedAt: daemon.clockNow(),
+      ...(turnId !== undefined ? { turnId } : {}),
+      ...(onEnd ? { onEnd } : {}),
     };
     try {
-      jobLeaseManager.sendClaim(clusterService.group, claimFrame);
+      chats.note({ jobId, sessionId: session.id, name: machineName(svc, nodeId), ...about });
+      if (depth !== undefined) daemon.markDelegatedChild(session.id, depth);
+      elsewhere.begin(agent, session.title, parentNodeId);
+      leases.sendClaim(svc.group, {
+        kind: 'job.claim',
+        jobId,
+        sessionId: session.id,
+        ownerNodeId: lease.ownerNodeId,
+        workerNodeId: nodeId,
+        fencingEpoch: lease.fencingEpoch,
+        leaseTtlMs: lease.leaseTtlMs,
+        method,
+        params: {
+          remoteSessionId: agent.remoteSessionId,
+          projectId: about.projectId,
+          title: session.title,
+          ...(daemon.live.assistantHandoff?.whoAsks(session.id) ? { isForAssistant: true } : {}),
+          permissionCeiling: permissionMode,
+          autonomyCeiling: autonomyLevel,
+          startedFrom: startedFrom(daemon, session.id),
+          takesPortions: true,
+          ...params,
+        },
+        permissionCeiling: permissionMode,
+        issuedAt: daemon.clockNow(),
+      });
     } catch (err) {
-      jobsElsewhere.couldNotBegin(agent, err instanceof Error ? err.message : String(err));
-      throw err;
+      const refusal = err instanceof Error ? err : new Error(String(err));
+      elsewhere.couldNotBegin(agent, refusal.message);
+      return { agent, refusal };
     }
-
-    sendReadTexts(lease, child.id, effectiveMode, {
-      sources: daemon.policy.taintLedger.getSources(child.id),
-      incomplete: daemon.policy.taintLedger.isIncomplete(child.id),
+    sendReadTexts(lease, session.id, permissionMode, {
+      sources: daemon.policy.taintLedger.getSources(session.id),
+      incomplete: daemon.policy.taintLedger.isIncomplete(session.id),
     });
+    return { agent };
+  };
 
-    return {
-      sessionId: child.id,
-      status: 'running',
-      summary: req.title,
-      hostNodeId: nodeId,
-      hostName: machineName(clusterService, nodeId),
-      remoteSessionId: agent.remoteSessionId,
-      fencingToken: lease.fencingEpoch,
-    };
+  const tellElsewhere: DaemonClusterBridges['tellElsewhere'] = async (sessionId, text) => {
+    const link = linkOn();
+    const lease = link?.elsewhere.leaseOf(sessionId);
+    if (!link || !lease) throw new Error('This agent does not work on another machine any more.');
+    const { elsewhere } = link;
+    const { sink, policy: { taintLedger } } = getDaemon();
+    const isTold = await elsewhere.tellFromAgent(sessionId, text);
+    // What the one that writes has read counts as read there too.
+    const mode = chats.work(lease.jobId)?.with.permissionMode;
+    if (mode && sink.getSession(sessionId)) {
+      sendReadTexts(lease, sessionId, mode, { sources: taintLedger.getSources(sessionId), incomplete: taintLedger.isIncomplete(sessionId) });
+    }
+    return isTold ? {} : { waitsFor: elsewhere.labelOf(lease.workerNodeId) };
+  };
+
+  /** Has an agent that has ended go on where it worked, with messages that are in its chat here already. */
+  const goOnThere = ({ sessionId, messages, turnId, by, isByUser, from }: MoreWork): void => {
+    const daemon = getDaemon();
+    const link = linkOn();
+    const clusterRt = daemon.live.optInRuntimes.cluster;
+    const session = daemon.sink.getSession(sessionId);
+    const newest = messages.at(-1);
+    if (!session || !newest) return;
+    if (!link || !clusterRt) throw new Error(`${LINK_IS_OFF}.`);
+    daemon.assertDriverAllowedByManagedPolicy(session.driverId);
+    const { work, places, since } = from;
+    const now = worksWith(clusterRt, session);
+    const { driverId, model, options, acpAgentId } = now;
+    const isOtherProgram = !Bun.deepEquals([driverId, model, options, acpAgentId], [work.with.driverId, work.with.model, work.with.options, work.with.acpAgentId]);
+    const isOwnProgram = work.isOwnProgram === true && !isOtherProgram;
+    const depth = daemon.delegationDepth.get(sessionId);
+    daemon.fleet.clearSessionTerminated(sessionId);
+    giveAgent(link, {
+      jobId: `${MORE_WORK}${randomUUID().slice(0, 12)}`,
+      session,
+      depth,
+      parentNodeId: session.agent && session.parentSessionId ? `session:${session.parentSessionId}` : undefined,
+      method: GO_ON,
+      about: {
+        nodeId: work.nodeId,
+        projectId: work.projectId,
+        projectHere: work.projectHere,
+        isProjectHere: work.isProjectHere,
+        messageIds: [...since, ...messages].map(({ id }) => id),
+        with: now,
+        ...(isOwnProgram ? { isOwnProgram } : {}),
+      },
+      turnId,
+      params: {
+        ...(depth !== undefined ? { depth } : {}),
+        ...(isOwnProgram ? {} : { driverId, ...(model ? { model } : {}), ...(options ? { options } : {}), ...(acpAgentId ? { acpAgentId } : {}) }),
+        turnId,
+        by,
+        isByUser,
+        places: [...places],
+        since: since.map((message) => ({ ...toAgent(message), jobIds: [...chats.jobsWith(message)] })),
+        messages: messages.map(toAgent),
+        changed: {
+          isProgram: isOtherProgram,
+          isLevel: now.permissionMode !== work.with.permissionMode || now.autonomyLevel !== work.with.autonomyLevel,
+          isChosen: now.reasoningEffort !== work.with.reasoningEffort || now.instructions !== work.with.instructions,
+        },
+      } satisfies GoOn,
+    });
   };
 
   const startOnLeader: DaemonClusterBridges['startOnLeader'] = async ({ project, title, prompt, signal, ci }) => {
@@ -1239,12 +1390,15 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     reconcileStaleWorkers: () => jobsElsewhere?.sweep() ?? [],
     handleRemoteFleetControl,
     worksElsewhere: (sessionId) => jobsElsewhere?.has(sessionId) === true,
+    tellElsewhere,
+    chats,
     answerFor: (parentSessionId, sessionId, content) => {
       if (tellMayStillFinish(getDaemon(), parentSessionId, sessionId)) return `${content}\n\n${RESULT_TO_COME}`;
       jobs?.elsewhere.noteAnswered(parentSessionId, sessionId);
       return content;
     },
     stopElsewhere: (sessionId) => jobsElsewhere?.stop(sessionId) === true,
+    turnElsewhere: (sessionId) => jobsElsewhere?.turnOf(sessionId),
     toolOutputs: async (sessionId, turnId, callIds) => {
       const { sink } = getDaemon();
       const kept = sink.getToolOutputs(sessionId, turnId, callIds);

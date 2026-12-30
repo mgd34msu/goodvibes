@@ -7,8 +7,11 @@ import {
   AutonomyLevelSchema,
   DriverIdSchema,
   PermissionModeSchema,
+  RefusedError,
   unrefTimer,
+  type AutonomyLevel,
   type DriverId,
+  type PermissionMode,
   type ProjectRecord,
   type SessionRecord,
 } from '@goodvibes/contracts';
@@ -25,11 +28,13 @@ import type {
   JobResultFrame,
 } from '@goodvibes/mod-cluster';
 import { leftOff } from './after-restart.ts';
-import { stepCallStorage } from './auth-principals.ts';
+import { deleteSessionCeiling, stepCallStorage } from './auth-principals.ts';
+import { changeLevelOf } from './chat-level.ts';
 import { OutputsWantedSchema, replyThere, type KeptOutput, type ReplyThere } from './cluster-agent-replies.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
 import { CiRepairSchema, type CiRepair } from './cluster-ci-failures.ts';
-import { BETWEEN_REPLIES, type ClusterLink } from './cluster-jobs-elsewhere.ts';
+import { GO_ON, GoesOnHere, GoOnSchema, messagesOfJob, ProgramSchema, taskId, type GoOn, type Program, type ReadyToGoOn } from './cluster-goes-on.ts';
+import { BETWEEN_REPLIES, toAgentIn, type ClusterLink } from './cluster-jobs-elsewhere.ts';
 import { holdToStartedFrom, keepReadTexts, StartedFromSchema, type ReadTexts } from './cluster-started-from.ts';
 import { goesOnAfterRestart } from './cut-off-work.ts';
 import { writtenOf } from './failed-reply.ts';
@@ -56,7 +61,7 @@ interface JobHere {
   readonly detach: Array<() => void>;
   /** The session of an agent; a workflow step has none that can be paused. */
   agentSessionId?: string | undefined;
-  /** The session a restart interrupted a workflow step in. */
+  /** The session a restart interrupted a workflow step in, or that was made for an agent that goes on, before that has begun. */
   continueIn?: string | undefined;
   /** The texts it goes on from, while it has no session yet. */
   readTexts?: ReadTexts | undefined;
@@ -77,10 +82,10 @@ interface JobHere {
   isCutOff: boolean;
   /** What the other machine wanted meanwhile. */
   readonly waitingControls: JobControlFrame[];
-  /** How many messages of the other machine have come for the agent; not known after a restart. */
-  steers: number | undefined;
-  /** How many of them are still on their way to it. */
+  /** How many messages of the other machine are still on their way to the agent. */
   openSteers: number;
+  /** Those that it did not take, as the other machine has heard. */
+  readonly refusedSteers: string[];
   /** The other machine shows a reply while it is written; one with an earlier version stores all of it for each portion. */
   readonly takesPortions: boolean;
   isOver: boolean;
@@ -92,6 +97,8 @@ export class JobsHere {
   private readonly jobs = new Map<string, JobHere>();
   /** Settled once the agent has a session here, by the session it has on the machine that sent it. */
   private readonly beginning = new Map<string, Promise<void>>();
+  /** Called once when what a job waits for may be there. */
+  private readonly waiting = new Set<() => void>();
 
   /** `link` is the last one there was while the link is off: a job goes on without it, and its result is kept. */
   constructor(
@@ -118,13 +125,13 @@ export class JobsHere {
   }
 
   /** What a job that was over by then has written in its session here, when that is long. */
-  private longResultIn(sessionId: string, { sessionId: waitsForIt, updatedAt: finishedAt }: JobLeaseRecord): unknown {
+  private longResultIn(sessionId: string, { jobId, sessionId: waitsForIt, updatedAt: finishedAt }: JobLeaseRecord): unknown {
     const { sink, exposure } = this.daemon;
     const chars = sink.db.query<{ chars: number | null }, [string]>(
       "SELECT SUM(LENGTH(content)) AS chars FROM messages WHERE session_id = ? AND role = 'assistant'",
     ).get(sessionId)?.chars ?? 0;
     if (chars < LONG_RESULT_CHARS) return undefined;
-    const replies = sink.listMessages(sessionId)
+    const replies = messagesOfJob(sink.listMessages(sessionId), jobId)
       .filter((message) => message.role === 'assistant' && message.createdAt <= finishedAt && message.content);
     const written = replies.map(({ content, turnId = '' }) => ({ text: content, turnId }));
     const exposed = exposure.isExposed(sessionId);
@@ -170,6 +177,7 @@ export class JobsHere {
     const { method } = job.frame;
     try {
       if (method === 'delegate.spawn') await this.beginAgent(job);
+      else if (method === GO_ON) await this.goOnAgent(job);
       else if (isStep(job.frame)) await this.runStep(job);
       else this.finish(job, false, undefined, `GoodVibes there does not know this kind of work ("${method}"). Update it there.`);
     } catch (err) {
@@ -181,12 +189,11 @@ export class JobsHere {
   private takeUp(frame: JobClaimFrame, sessionId: string | undefined): void {
     const job = this.add(frame);
     job.isCutOff = true;
-    job.steers = undefined;
     // The other machine gets all of it again.
     job.isBehind = true;
     this.leases.keepOwnLease(frame.jobId, frame.workerNodeId);
     if (sessionId === undefined) return;
-    if (isStep(frame)) {
+    if (isStep(frame) || (frame.method === GO_ON && !this.hasTask(sessionId, taskId(frame.jobId)))) {
       job.continueIn = sessionId;
       return;
     }
@@ -194,9 +201,15 @@ export class JobsHere {
     this.followAgent(job, sessionId);
   }
 
-  /** What the agent had written before this job followed it. */
+  /** Whether the agent has the message that it goes on with, or it is in the queue there. */
+  private hasTask(sessionId: string, messageId: string): boolean {
+    const { sink } = this.daemon;
+    return sink.getMessage(messageId)?.sessionId === sessionId || sink.listQueued(sessionId).some(({ id }) => id === messageId);
+  }
+
+  /** What the agent had written for this job before it was followed. */
   private readWritten(job: JobHere, sessionId: string): void {
-    for (const message of this.daemon.sink.listMessages(sessionId)) {
+    for (const message of messagesOfJob(this.daemon.sink.listMessages(sessionId), job.frame.jobId)) {
       if (message.role === 'assistant') job.written.set(message.id, { turnId: message.turnId ?? '', text: writtenOf(message) });
       else if (goesOnAfterRestart(message)) job.restarts += 1;
     }
@@ -235,8 +248,8 @@ export class JobsHere {
   }
 
   private goOnIn(job: JobHere, session: SessionRecord, otherwise: string): void {
-    const { engine, sink, cutOffWork } = this.daemon;
-    const { stillToCome, lastReply } = leftOff(engine, session);
+    const { sink, cutOffWork } = this.daemon;
+    const { stillToCome, lastReply } = this.leftOff(job, session);
     if (this.isPaused(job) || stillToCome) return;
     if (lastReply?.deliveryState === 'sent') {
       this.replied(job, session.id, lastReply.id, lastReply.content);
@@ -250,6 +263,12 @@ export class JobsHere {
     }
     // A message that waits in the queue is answered as part of the job.
     if (refusal !== undefined && sink.listQueued(session.id).length === 0) this.finish(job, false, undefined, refusal);
+  }
+
+  /** Where the agent stands. A reply from before this job says nothing of it. */
+  private leftOff(job: JobHere, session: SessionRecord): ReturnType<typeof leftOff> {
+    const { stillToCome, lastReply } = leftOff(this.daemon.engine, session);
+    return { stillToCome, ...(lastReply && job.written.has(lastReply.id) ? { lastReply } : {}) };
   }
 
   private add(frame: JobClaimFrame): JobHere {
@@ -268,8 +287,8 @@ export class JobsHere {
       isBehind: false,
       isCutOff: false,
       waitingControls: [],
-      steers: 0,
       openSteers: 0,
+      refusedSteers: [],
       takesPortions: paramsOf(frame)['takesPortions'] === true,
       isOver: false,
       ci: CiRepairSchema.safeParse(paramsOf(frame)['ci']).data,
@@ -296,7 +315,7 @@ export class JobsHere {
       job.waitingControls.push(frame);
     } else if (job.agentSessionId) {
       if (frame.action === 'steer') {
-        if (frame.steerMessage) void this.steer(job, job.agentSessionId, frame.steerMessage);
+        if (frame.steerMessage) void this.steer(job, job.agentSessionId, frame.steerMessage, frame);
         return;
       }
       job.followed = frame.issuedAt;
@@ -306,14 +325,16 @@ export class JobsHere {
   }
 
   /** A message from the other machine reaches the agent as one from the fleet here does. */
-  private async steer(job: JobHere, sessionId: string, message: string): Promise<void> {
-    if (job.steers !== undefined) job.steers += 1;
+  private async steer(job: JobHere, sessionId: string, message: string, { steerId, isByUser, readFrom = [] }: Pick<JobControlFrame, 'steerId' | 'isByUser' | 'readFrom'>): Promise<void> {
     job.openSteers += 1;
     let refusal: string | undefined;
+    for (const { surface, origin } of readFrom) this.daemon.exposure.record(sessionId, surface, origin);
+    if (isByUser) this.daemon.live.activePaymentsHandle?.wroteForBank(sessionId, message);
     try {
-      await this.daemon.fleet.steerNodeAsync(`session:${sessionId}`, message);
+      await this.daemon.fleet.steerNodeAsync(`session:${sessionId}`, message, steerId);
     } catch (err) {
       refusal = err instanceof Error ? err.message : String(err);
+      if (steerId !== undefined) job.refusedSteers.push(steerId);
     }
     job.openSteers -= 1;
     if (job.isOver || this.isClosing()) return;
@@ -321,8 +342,10 @@ export class JobsHere {
     // The reply it was meant for ended meanwhile.
     if (this.isPaused(job) || this.isReplying(job)) return;
     const session = this.daemon.sink.getSession(sessionId);
-    const lastReply = session && leftOff(this.daemon.engine, session).lastReply;
+    const lastReply = session && this.leftOff(job, session).lastReply;
     if (lastReply?.deliveryState === 'sent') this.replied(job, sessionId, lastReply.id, lastReply.content);
+    else if (lastReply?.deliveryState === 'failed') this.failed(job, sessionId, lastReply.id, lastReply.error);
+    else if (lastReply?.deliveryState === 'cancelled') this.cutOff(job, sessionId);
   }
 
   /** A Stop for a job that does not run here, or no more, is answered, so that nobody waits for it. */
@@ -366,6 +389,7 @@ export class JobsHere {
   /** This machine can be reached: it gets what it has missed. */
   reached(nodeId: string): void {
     if (this.isClosing()) return;
+    this.changed();
     for (const job of this.jobs.values()) {
       if (job.frame.ownerNodeId !== nodeId || !job.isBehind) continue;
       job.isBehind = false;
@@ -381,6 +405,27 @@ export class JobsHere {
       // What the end of GoodVibes cuts off is reported when it runs again.
       if (this.isClosing()) this.forget(job);
       else job.isBehind = true;
+    }
+    this.changed();
+  }
+
+  /** Settles when something has happened that a job here can have waited for. */
+  private untilChanged(sessionId?: string): Promise<void> {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.waiting.add(resolve);
+    if (sessionId === undefined) return promise;
+    const stop = this.daemon.sink.subscribe(({ event }) => {
+      const of = event.type === 'session.updated' ? event.session.id : 'sessionId' in event ? event.sessionId : undefined;
+      // The job that worked there is done with it by then.
+      if (of === sessionId) queueMicrotask(() => this.changed());
+    });
+    return promise.finally(stop);
+  }
+
+  private changed(): void {
+    for (const goOn of [...this.waiting]) {
+      this.waiting.delete(goOn);
+      goOn();
     }
   }
 
@@ -423,28 +468,100 @@ export class JobsHere {
    * Begins an agent, unless it was begun already: two machines that can't see each other both send the same work that has
    * waited for this one. The later one hears what the agent does, as if it had been the first.
    */
-  private async beginAgent(job: JobHere): Promise<void> {
+  private beginAgent(job: JobHere): Promise<void> {
     const { sessionId: agentId, workerNodeId } = job.frame;
+    return this.oneAfterAnother(job, async () => {
+      const begunIn = this.leases.workerSessionOf(agentId, workerNodeId);
+      if (begunIn !== undefined) this.joinAgent(job, begunIn);
+      else await this.beginNewAgent(job);
+    });
+  }
+
+  /** What is to begin for the same agent begins in the order in which it came. */
+  private async oneAfterAnother(job: JobHere, begin: () => Promise<void>): Promise<void> {
+    const { sessionId: agentId } = job.frame;
     for (let first = this.beginning.get(agentId); first; first = this.beginning.get(agentId)) await first;
     if (job.isOver || this.isClosing()) return;
-    const begunIn = this.leases.workerSessionOf(agentId, workerNodeId);
-    if (begunIn !== undefined) {
-      this.joinAgent(job, begunIn);
-      return;
-    }
     const { promise, resolve } = Promise.withResolvers<void>();
     this.beginning.set(agentId, promise);
     try {
-      await this.beginNewAgent(job);
+      await begin();
     } finally {
       this.beginning.delete(agentId);
       resolve();
     }
   }
 
+  /** An agent that has ended gets more to do. */
+  private async goOnAgent(job: JobHere): Promise<void> {
+    const { daemon } = this;
+    const { frame } = job;
+    const asked = GoOnSchema.safeParse(paramsOf(frame)).data;
+    if (!asked) throw new Error('It arrived there without a task.');
+    // The machine that sent it knows then that it has arrived, also when the agent has to wait before it begins.
+    this.beat(job);
+    const goesOn = new GoesOnHere({
+      daemon,
+      leases: this.leases,
+      ask: (name, params) => this.askSender(job, name, params),
+      isFree: (session) => session.status === 'idle' && !session.activeTurnId && !daemon.engine.isHeld(session.id)
+        && ![...this.jobs.values()].some((other) => other !== job && other.agentSessionId === session.id),
+      untilChanged: (sessionId) => this.untilChanged(sessionId),
+      makeSession: () => this.makeSession(job, asked),
+      noteMade: (sessionId) => {
+        job.continueIn = sessionId;
+        if (this.isForAnother(frame)) this.leases.setWorkerSession(frame.jobId, sessionId);
+      },
+    }, frame, asked);
+    const isOver = (): boolean => job.isOver || job.isStopped || this.isClosing();
+    try {
+      await this.oneAfterAnother(job, () => goesOn.begin(job.continueIn, isOver, (ready) => this.goOnReady(job, asked, ready)));
+    } catch (err) {
+      if (!job.isStopped) throw err;
+    }
+    if (job.isStopped && !job.agentSessionId) this.finishStopped(job, STOPPED);
+  }
+
+  private goOnReady(job: JobHere, { turnId, by, isByUser, changed }: GoOn,{ session: { id }, isNew, prompt, files }: ReadyToGoOn): void {
+    const { daemon } = this;
+    const { frame } = job;
+    if (changed.isChosen) {
+      const { reasoningEffort: _effort, systemPrompt: _instructions, ...rest } = daemon.engine.getSessionOverrides(id) ?? {};
+      daemon.engine.setSessionOverrides(id, Object.keys(rest).length > 0 ? rest : undefined);
+    }
+    this.holdTo(job, id);
+    this.followAgent(job, id);
+    this.beat(job);
+    if (isNew)daemon.narrowSessionCeiling(id, undefined, levelOf(frame));
+    else if (changed.isLevel) {
+      changeLevelOf(daemon, id, () => {
+        deleteSessionCeiling(daemon.sink, id);
+        const { permissionMode: _mode, autonomyLevel: _level, ...rest } = daemon.engine.getSessionOverrides(id) ?? {};
+        daemon.engine.setSessionOverrides(id, Object.keys(rest).length > 0 ? rest : undefined);
+        daemon.narrowSessionCeiling(id, undefined, levelOf(frame));
+      });
+    }
+    if (isByUser) daemon.live.activePaymentsHandle?.wroteForBank(id, prompt);
+    daemon.fleet.clearSessionTerminated(id);
+    daemon.engine.sendMessage(id, prompt, { ...by, messageId: taskId(frame.jobId), turnId, ...(files.length > 0 ? { attachments: files } : {}) });
+    for (const control of job.waitingControls.splice(0)) this.control(control);
+  }
+
+  /** Has the machine that sent a job do something for it, once that one can be reached. */
+  private async askSender(job: JobHere, name: string, params: unknown): Promise<unknown> {
+    for (;;) {
+      try {
+        return await this.svc.known.call(job.frame.ownerNodeId, name, params, job.abort.signal);
+      } catch (err) {
+        if (!(err instanceof RefusedError) || err.code !== 'LINK_LOST' || job.isOver || this.isClosing()) throw err;
+      }
+      await this.untilChanged();
+    }
+  }
+
   /** The machine that sent this job hears of an agent that was begun for another one, also when that one is over. */
   private joinAgent(job: JobHere, sessionId: string): void {
-    const { engine, sink, cutOffWork } = this.daemon;
+    const { sink, cutOffWork } = this.daemon;
     const session = sink.getSession(sessionId);
     if (!session) {
       this.finishStopped(job, CHAT_DELETED);
@@ -460,7 +577,7 @@ export class JobsHere {
       job.isCutOff = true;
       return;
     }
-    const { stillToCome, lastReply } = leftOff(engine, session);
+    const { stillToCome, lastReply } = this.leftOff(job, session);
     if (!stillToCome && !this.isPaused(job) && sink.listQueued(sessionId).length === 0) {
       if (lastReply?.deliveryState === 'sent') this.replied(job, sessionId, lastReply.id, lastReply.content);
       else if (lastReply?.deliveryState === 'cancelled') this.finishStopped(job, STOPPED);
@@ -471,26 +588,43 @@ export class JobsHere {
 
   private async beginNewAgent(job: JobHere): Promise<void> {
     const { daemon } = this;
-    const { frame } = job;
+    const { frame, ci } = job;
     const params = paramsOf(frame);
     const prompt = textOf(params['prompt']);
     if (!prompt) throw new Error('It arrived there without a task.');
-    const rawDriver = textOf(params['driverId']);
-    const parsedDriver = rawDriver ? DriverIdSchema.safeParse(rawDriver) : undefined;
-    if (parsedDriver && !parsedDriver.success) throw new Error(`GoodVibes there does not know the program "${rawDriver}". Update it there.`);
-    const driverId: DriverId = parsedDriver?.data ?? daemon.sink.getSetting<DriverId>('drivers.default', 'native');
-    daemon.assertDriverAllowedByManagedPolicy(driverId);
-
-    const sentMode = frame.permissionCeiling ?? params['permissionCeiling'];
-    const permissionCeiling = sentMode === undefined ? undefined : PermissionModeSchema.catch('plan').parse(sentMode);
-    const autonomyCeiling = AutonomyLevelSchema.safeParse(params['autonomyCeiling']).data;
-    const model = textOf(params['model']);
-    const title = textOf(params['title']) ?? `Cluster job ${frame.jobId}`;
-    const isSchedule = isOfSchedule(frame);
-    const { ci } = job;
     // Another machine that watches the branch may ask this one when the one that sent the job is away.
     if (ci) daemon.live.ciWatchService?.knownFailures.noteTakenBy(ci.runs, frame.ownerNodeId);
-    const from = StartedFromSchema.optional().parse(params['startedFrom']);
+    const session = await this.makeSession(job, ProgramSchema.parse(params));
+    if (!session) {
+      if (job.isStopped) this.finishStopped(job, STOPPED);
+      return;
+    }
+    if (isOfSchedule(frame)) daemon.markTriggerOrigin(session.id);
+    if (ci) {
+      daemon.exposure.record(session.id, 'ci', ci.repo);
+      daemon.policy.taintLedger.recordRead(session.id, 'ci', ci.repo, ci.summary);
+    }
+    this.holdTo(job, session.id);
+    this.followAgent(job, session.id);
+    // The machine that sent it knows then that it has arrived, also when the link is lost before the agent writes anything.
+    this.beat(job);
+    // The job runs at the level it has on the machine that sent it, or at this machine's when that is lower
+    daemon.narrowSessionCeiling(session.id, undefined, levelOf(frame));
+    daemon.engine.sendMessage(session.id, prompt, { explicitOwnerTurn: false });
+    for (const control of job.waitingControls.splice(0)) this.control(control);
+  }
+
+  /** The session of an agent that has none here yet. Undefined when the job was stopped, or GoodVibes ends. */
+  private async makeSession(job: JobHere, { driverId: named, model, options, acpAgentId }: Program): Promise<SessionRecord | undefined> {
+    const { daemon } = this;
+    const { frame, ci } = job;
+    const params = paramsOf(frame);
+    const parsedDriver = named ? DriverIdSchema.safeParse(named) : undefined;
+    if (parsedDriver && !parsedDriver.success) throw new Error(`GoodVibes there does not know the program "${named}". Update it there.`);
+    const driverId: DriverId = parsedDriver?.data ?? daemon.sink.getSetting<DriverId>('drivers.default', 'native');
+    daemon.assertDriverAllowedByManagedPolicy(driverId);
+    const title = textOf(params['title']) ?? `Cluster job ${frame.jobId}`;
+    const isSchedule = isOfSchedule(frame);
     const project = projectOfJob(daemon, params);
     const tellWarnings = await daemon.runPreSessionHooks({
       projectId: project.id,
@@ -500,41 +634,31 @@ export class JobsHere {
         ? { source: ci ? 'ci-watch' : 'schedule' }
         : { driverId, ...(model ? { model } : {}), source: 'delegate' }),
     });
-    if (job.isOver || this.isClosing()) return;
-    if (job.isStopped) {
-      this.finishStopped(job, STOPPED);
-      return;
-    }
+    if (job.isOver || job.isStopped || this.isClosing()) return undefined;
     const session = daemon.engine.createSession({
       projectId: project.id,
       title,
       driverId,
       ...(model ? { model } : {}),
+      ...(options ? { options } : {}),
+      ...(acpAgentId ? { acpAgentId } : {}),
     });
+    if (acpAgentId) daemon.engine.setSessionOverrides(session.id, { ...daemon.engine.getSessionOverrides(session.id), acpAgentId });
     tellWarnings(session.id);
-    if (isSchedule) daemon.markTriggerOrigin(session.id);
-    if (params['isForAssistant'] === true) daemon.live.assistantHandoff?.noteAgentFromElsewhere(session.id, job.frame.sessionId);
-    const depth = params['depth'];
+    return session;
+  }
+
+  /** Holds the session of an agent to what goes along with its work. */
+  private holdTo(job: JobHere, sessionId: string): void {
+    const { daemon } = this;
+    const { isForAssistant, depth, startedFrom } = paramsOf(job.frame);
+    if (isForAssistant === true) daemon.live.assistantHandoff?.noteAgentFromElsewhere(sessionId, job.frame.sessionId);
     if (typeof depth === 'number') {
       // How deep it is counts for the agents it starts. It takes a place among those of the machine that sent it.
-      daemon.markDelegatedChild(session.id, depth);
-      daemon.releaseDelegatedChild(session.id);
+      daemon.markDelegatedChild(sessionId, depth);
+      daemon.releaseDelegatedChild(sessionId);
     }
-    if (ci) {
-      daemon.exposure.record(session.id, 'ci', ci.repo);
-      daemon.policy.taintLedger.recordRead(session.id, 'ci', ci.repo, ci.summary);
-    }
-    if (from) holdToStartedFrom(daemon, session.id, from);
-    this.followAgent(job, session.id);
-    // The machine that sent it knows then that it has arrived, also when the link is lost before the agent writes anything.
-    this.beat(job);
-    // The job runs at the level it has on the machine that sent it, or at this machine's when that is lower
-    daemon.narrowSessionCeiling(session.id, undefined, {
-      ...(permissionCeiling ? { permissionMode: permissionCeiling } : {}),
-      ...(autonomyCeiling ? { autonomyLevel: autonomyCeiling } : {}),
-    });
-    daemon.engine.sendMessage(session.id, prompt, { explicitOwnerTurn: false });
-    for (const control of job.waitingControls.splice(0)) this.control(control);
+    if (startedFrom !== undefined) holdToStartedFrom(daemon, sessionId, StartedFromSchema.parse(startedFrom));
   }
 
   /** Follow what the agent does in this session, until its job is over. */
@@ -581,9 +705,11 @@ export class JobsHere {
           return;
         case 'turn.started':
           if (event.sessionId !== sessionId) return;
+          // The other machine shows the end of the one before with the beginning of this one.
+          const before = [...job.written.keys()].at(-1);
           job.written.set(event.assistantMessageId, { turnId: event.turnId, text: '' });
           if (goesOnAfterRestart(daemon.sink.getMessage(event.userMessageId))) job.restarts += 1;
-          this.sendText(job);
+          this.sendText(job, before);
           // It may have been resumed here.
           if (event.goesOnFrom) this.beat(job);
           return;
@@ -591,7 +717,7 @@ export class JobsHere {
           if (event.sessionId === sessionId) this.replied(job, sessionId, event.assistantMessageId, event.content);
           return;
         case 'turn.failed':
-          if (event.sessionId === sessionId) this.finish(job, false, undefined, event.error || SAID_NOTHING);
+          if (event.sessionId === sessionId) this.failed(job, sessionId, event.assistantMessageId, event.error);
           return;
         case 'turn.cancelled':
           if (event.sessionId !== sessionId) return;
@@ -656,6 +782,7 @@ export class JobsHere {
   private stopWork(job: JobHere, action: 'kill' | 'interrupt'): void {
     job.isStopped = true;
     job.abort.abort();
+    this.changed();
     if (!job.agentSessionId) return;
     const nodeId = `session:${job.agentSessionId}`;
     try {
@@ -701,13 +828,18 @@ export class JobsHere {
 
   private replied(job: JobHere, sessionId: string, messageId: string, content: string): void {
     job.written.set(messageId, { turnId: job.written.get(messageId)?.turnId ?? '', text: content });
-    // A message that waits in the queue, or is on its way to the agent, is answered as part of the job.
-    if (job.openSteers > 0 || this.daemon.sink.listQueued(sessionId).length > 0) return;
-    this.finish(job, true, {
-      ...this.allReplies(job),
-      exposed: this.daemon.exposure.isExposed(sessionId),
-      ...(job.steers !== undefined ? { steers: job.steers } : {}),
-    });
+    if (this.goesOnWithMessage(job, sessionId)) return;
+    this.finish(job, true, { ...this.allReplies(job), exposed: this.daemon.exposure.isExposed(sessionId) });
+  }
+
+  private failed(job: JobHere, sessionId: string, messageId: string, error: string | undefined): void {
+    if (this.goesOnWithMessage(job, sessionId)) this.sendText(job, messageId);
+    else this.finish(job, false, undefined, error || SAID_NOTHING);
+  }
+
+  /** A message that waits in the queue, or is on its way to the agent, is answered as part of the job. */
+  private goesOnWithMessage(job: JobHere, sessionId: string): boolean {
+    return !job.isStopped && (job.openSteers > 0 || this.daemon.sink.listQueued(sessionId).length > 0);
   }
 
   /** How far work got that did not finish; the other machine may have been away while an agent wrote. */
@@ -716,16 +848,24 @@ export class JobsHere {
     return job.written.size === 0 && !exposed ? {} : { ...this.allReplies(job), exposed };
   }
 
-  /** All that the agent has written and done. The other machine may have missed some of it. */
+  /** All that the agent has written and done, and which messages it got. The other machine may have missed some of it. */
   private allReplies(job: JobHere): Record<string, unknown> {
     const replies = this.wholeReplies(job, [...job.written.keys()]);
     const written = [...job.written.values()];
-    return { output: textOfAll(written), ...placesOf(written), ...(written.length > 0 ? { ...turnsOf(written), replies } : {}), ...restartsOf(job) };
+    return {
+      output: textOfAll(written), ...placesOf(written), ...(written.length > 0 ? { ...turnsOf(written), replies } : {}), ...restartsOf(job),
+      steers: this.steersOf(job),
+    };
+  }
+
+  private steersOf({ agentSessionId, frame, refusedSteers }: JobHere): readonly string[] {
+    const messages = agentSessionId === undefined ? [] : this.daemon.sink.listMessages(agentSessionId);
+    return [...refusedSteers, ...messages.flatMap(({ id }) => (id.startsWith(toAgentIn(frame.jobId)) ? [id] : []))];
   }
 
   private cutOff(job: JobHere, sessionId: string): void {
     // A reply that was stopped for a message goes on with that message.
-    if (job.isStopped || this.daemon.sink.listQueued(sessionId).length === 0) this.finishStopped(job, STOPPED);
+    if (!this.goesOnWithMessage(job, sessionId)) this.finishStopped(job, STOPPED);
   }
 
   /** The user has ended it, here or on the machine that sent it. */
@@ -872,6 +1012,7 @@ export class JobsHere {
     job.isOver = true;
     for (const detach of job.detach.splice(0)) detach();
     if (this.jobs.get(job.frame.jobId) === job) this.jobs.delete(job.frame.jobId);
+    this.changed();
   }
 }
 
@@ -899,6 +1040,17 @@ const restartsOf = ({ restarts }: JobHere): { readonly restarts?: number } => (r
 
 function paramsOf({ params }: JobClaimFrame): Readonly<Record<string, unknown>> {
   return params && typeof params === 'object' && !Array.isArray(params) ? (params as Record<string, unknown>) : {};
+}
+
+/** The level that an agent may have at most. */
+function levelOf(frame: JobClaimFrame): { readonly permissionMode?: PermissionMode; readonly autonomyLevel?: AutonomyLevel } {
+  const params = paramsOf(frame);
+  const sentMode = frame.permissionCeiling ?? params['permissionCeiling'];
+  const autonomyLevel = AutonomyLevelSchema.safeParse(params['autonomyCeiling']).data;
+  return {
+    ...(sentMode === undefined ? {} : { permissionMode: PermissionModeSchema.catch('plan').parse(sentMode) }),
+    ...(autonomyLevel ? { autonomyLevel } : {}),
+  };
 }
 
 const isStep = ({ method }: JobClaimFrame): boolean => method === 'workflows.executeStep';

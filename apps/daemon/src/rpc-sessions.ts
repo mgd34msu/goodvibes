@@ -210,6 +210,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   const noteForBank = (sessionId: string, text: string | undefined): void => {
     if (text && isAdminPrincipal(requestPrincipalStorage.getStore())) live.activePaymentsHandle?.wroteForBank(sessionId, text);
   };
+  /** The same for a message to an agent that works on another machine. */
+  const noteByUser = (sessionId: string, messageId: string): void => {
+    if (isAdminPrincipal(requestPrincipalStorage.getStore())) daemon.clusterBridges?.chats.noteByUser(sessionId, messageId);
+  };
 
   const assertSessionScope = (sessionId: string): void => {
     const caller = requestPrincipalStorage.getStore();
@@ -244,6 +248,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     const isOwnAgent = session.driverId === 'native';
     // A program takes one of its own commands only as it was typed.
     if (isByOther || (!isOwnAgent && programCommand(content))) return message;
+    // An agent on another machine has other files, and reads those itself.
+    if (daemon.clusterBridges?.chats.goesOnElsewhere(session.id)) return message;
     const folder = resolveSessionCwd(session.id);
     if (!folder || !existsSync(folder)) return message;
 
@@ -1265,7 +1271,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!message.happened) offerToPurchase(sessionId, message.content);
       const paused = pausedFleetSessions.has(sessionId);
       if (!paused) fleet.clearSessionTerminated(sessionId);
-      const { happened, messageId } = message;
+      const { happened, messageId = randomUUID() } = message;
+      if (!happened) noteByUser(sessionId, messageId);
       const sent = nextMessages.typedBy(engine.sendMessage(sessionId, content, {
         attachments, explicitOwnerTurn: happened === undefined || happened.goesOn === true, happened, messageId, ...place,
       }));
@@ -1444,7 +1451,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       let isIt = p.turnId === undefined;
       // One that was cut off goes on as another one, which may have begun before the one who stops it has heard of that.
       for (let { turnId } = p; turnId !== undefined && !isIt; turnId = isIt ? undefined : await cutOffWork.turnAfter(p.sessionId, turnId)) {
-        isIt = sink.getSession(p.sessionId)?.activeTurnId === turnId || engine.isCutOffByPause(p.sessionId, turnId);
+        isIt = programActivities.isReplying(p.sessionId, turnId) || engine.isCutOffByPause(p.sessionId, turnId);
       }
       if (!isIt) return { ok: true, cancelled: false };
       // A program can take some seconds to end; the session shows it until then.
@@ -1490,6 +1497,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertNotStopped();
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
       const steerOpts = { explicitOwnerTurn: true, messageId };
+      noteByUser(p.sessionId, messageId);
       if (session.status !== 'idle' && isOwnCommand(p.sessionId, p.content)) {
         const { messageId } = nextMessages.typedBy(engine.sendMessage(p.sessionId, p.content, {
           ...steerOpts,

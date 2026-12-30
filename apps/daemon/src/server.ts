@@ -1555,7 +1555,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         return;
       }
       assertDriverAllowedByManagedPolicy(answering);
-      if (answering === 'native') return;
+      // What is installed and signed in here says nothing about the machine that its agent works on.
+      if (answering === 'native' || daemonCtxRef?.clusterBridges?.chats.goesOnElsewhere(session.id)) return;
       const program = { driverId: answering, acpAgentId: modelChoices.programOf(session).acpAgentId };
       // A running reply, and a program whose settings were not changed since, go on as they began.
       const running = activeDriverSessions.get(session.id);

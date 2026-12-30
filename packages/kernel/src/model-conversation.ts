@@ -167,12 +167,15 @@ export function* copyTurns(
   }
   const read = db.query<PartWithBody, [string, string, number]>(READ_PART);
   const part = db.query(INSERT_PART);
+  const inSeveral = new Set(db.query<{ turn_id: string }, [string]>(
+    "SELECT turn_id FROM messages WHERE session_id = ? AND turn_id IS NOT NULL AND role = 'assistant' GROUP BY turn_id HAVING COUNT(*) > 1",
+  ).all(from).map((row) => row.turn_id));
   for (const [turnId, seq] of keys.modelMessages) {
     const found = read.get(from, turnId, seq);
     if (!found) continue;
     const body = packedWithNewName(found.body, renamed);
-    // Only what a summary left names messages by their ids, and so does a reply that the user has written into.
-    const namesMessages = found.summary_id !== null || Bun.zstdDecompressSync(new Uint8Array(body)).includes('"takenIn":');
+    // It has to be told by the id which message it stands in only when a reply has several, and in what a summary left.
+    const namesMessages = found.summary_id !== null || inSeveral.has(turnId) || Bun.zstdDecompressSync(new Uint8Array(body)).includes('"takenIn":');
     yield void part.run(to, turnId, seq, found.summary_id, namesMessages ? pack(withMessageIds(unpack(body), messageIds)) : body);
   }
 }

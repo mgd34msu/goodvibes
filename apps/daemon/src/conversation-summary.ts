@@ -25,6 +25,7 @@ import {
   type MessagePlace,
 } from '@goodvibes/kernel';
 import { doAtOnce, isDiskFull, rest, withReason } from '@goodvibes/sandbox';
+import type { ReadImage } from '@goodvibes/tools-core';
 import { leftFor, packLeaving, packPiece, type LeftChat, type LeftModel } from './left-chat.ts';
 import { messagesOfModel } from './messages-of-model.ts';
 import { keepConversation } from './model-conversation.ts';
@@ -358,7 +359,8 @@ export async function storeSummary(
   const now = Date.now();
   const byId = new Map(before.map((m) => [m.id, m]));
   const storedOf = (m: CompactableMessage): MessageRecord | undefined => byId.get(m.turnMessageId ?? '') ?? byId.get(m.id ?? '');
-  const keptIds = new Set(compacted.flatMap((m) => storedOf(m)?.id ?? []));
+  // The result of a call that went on beside the conversation can stay where the message with the call leaves.
+  const keptIds = new Set(compacted.flatMap((m) => (m.endsCall === undefined ? storedOf(m)?.id ?? [] : [])));
   const kept = before.filter((m) => keptIds.has(m.id));
   const firstKept = kept.findIndex(isInConversation);
   const at = firstKept < 0 ? kept.length : firstKept;
@@ -369,7 +371,7 @@ export async function storeSummary(
     const stored = storedOf(m);
     if (stored) {
       if (stored.id === firstKeptId) isBeforeKept = false;
-      return m;
+      return keptIds.has(stored.id) || !m.images ? m : { ...m, images: (m.images as readonly ReadImage[]).map(({ fileId: _ofMessage, ...image }) => image) };
     }
     // What else only the model has is said by nobody, and stays out of the chat.
     if (!isBeforeKept || m.isFiller || summary.length > 0) return m;

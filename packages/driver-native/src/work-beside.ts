@@ -53,14 +53,35 @@ const READ_AT_WORK = '[The user wrote this while you were at work. Answer it fir
 const TOLD_AT_WORK = '[This has happened while you were at work. Say first, in a sentence or two, what the user has to know of it, and go on with your work in the same answer: '
   + 'your next tool call comes right after your words. What you were asked for before still holds.]';
 
+const WRITTEN_BY_ITSELF = '[While you were at work you looked at something by yourself, and wrote this to the user:\n';
+const ANSWERED_BEFORE = "[The user wrote this while you were at the step before, and you have answered it already. The user has read this answer, so don't say it again:\n";
+const GO_ON_AFTER_ANSWER = '\nDo now what is still to be done for the message, and go on with your work. When nothing is left to do or to say, end here without a word.]';
+
 /** What the agent reads of something it has written by itself while it was at work. */
 const writtenByItself = (text: string): string =>
-  `[While you were at work you looked at something by yourself, and wrote this to the user:\n${quoted(text)}\n`
-  + 'The user has it already, so don\'t say it again. Nobody waits for you to answer it.]';
+  `${WRITTEN_BY_ITSELF}${quoted(text)}\nThe user has it already, so don't say it again. Nobody waits for you to answer it.]`;
 
-const answeredBefore = (answer: string): string =>
-  `[The user wrote this while you were at the step before, and you have answered it already. The user has read this answer, so don't say it again:\n${quoted(answer)}\n`
-  + 'Do now what is still to be done for the message, and go on with your work. When nothing is left to do or to say, end here without a word.]';
+const unquoted = (text: string): string => text.replace(/^"""\n/, '').replace(/\n"""$/, '');
+
+/**
+ * What a message says that a reply took in, apart from what the model was told with it; and what the model had answered to it
+ * by then. What it has written by itself is only an answer.
+ */
+export function withoutNote(content: string): { readonly words: string; readonly answer?: string } {
+  if (content.startsWith(WRITTEN_BY_ITSELF)) return { words: '', answer: unquoted(content.slice(WRITTEN_BY_ITSELF.length, content.lastIndexOf('\n'))) };
+  for (const note of [READ_AT_WORK, TOLD_AT_WORK]) {
+    const at = content.lastIndexOf(`\n\n${note}`);
+    if (at >= 0) return { words: content.slice(0, at) };
+  }
+  const at = content.lastIndexOf(`\n\n${ANSWERED_BEFORE}`);
+  if (at < 0) return { words: content };
+  const answer = content.slice(at + 2 + ANSWERED_BEFORE.length, content.endsWith(GO_ON_AFTER_ANSWER) ? -GO_ON_AFTER_ANSWER.length : undefined);
+  return { words: content.slice(0, at), answer: unquoted(answer) };
+}
+
+/** What a call gave back that went on beside the conversation, without the line that says so. */
+export const withoutHeading = (content: string): string =>
+  content.replace(/^\[The result of [^]*?, which went on beside the conversation(?: and failed)?:\]\n/, '');
 
 export class WorkBeside implements CallsBeside {
   private messages: WaitingMessage[] = [];
@@ -167,6 +188,7 @@ export class WorkBeside implements CallsBeside {
       this.results.push({
         role: 'user',
         written: '',
+        toolName: call.toolName,
         endsCall: call.callId,
         turnMessageId: call.turnMessageId,
         content: `[The result of ${call.toolName} (${call.label}), which went on beside the conversation${isError ? ' and failed' : ''}:]\n${content}`,
@@ -230,7 +252,7 @@ export class WorkBeside implements CallsBeside {
     const goingOn = isOver ? '' : this.goingOn();
     const newest = messages.findLastIndex(({ isOwn }) => !isOwn);
     const noteOn = ({ answered, isNews }: WaitingMessage, isNewest: boolean): string[] => {
-      if (answered !== undefined) return [answeredBefore(answered)];
+      if (answered !== undefined) return [`${ANSWERED_BEFORE}${quoted(answered)}${GO_ON_AFTER_ANSWER}`];
       return isOver ? [] : [`${isNews ? TOLD_AT_WORK : READ_AT_WORK}${isNewest ? goingOn : ''}`];
     };
     const taken = messages.map((message, i): ConversationMessage => (message.isOwn

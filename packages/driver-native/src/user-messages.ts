@@ -24,6 +24,10 @@ interface UserMessage {
   readonly content: string;
   /** What the user wrote of it, when it holds more than that; empty when the agent wrote it. */
   readonly written?: string | undefined;
+  /** The user wrote it into a reply. */
+  readonly takenIn?: 'to-answer' | 'answered' | undefined;
+  /** It holds the result of a call. */
+  readonly endsCall?: string | undefined;
 }
 
 /** What stands between a summary and `next`: not every provider takes two messages of the user in a row. Nobody said it, so no chat shows it. */
@@ -39,6 +43,13 @@ export const messageCount = (messages: readonly { readonly isFiller?: boolean | 
 
 export const isSummary = (m: UserMessage): boolean =>
   m.role === 'user' && (m.content.startsWith(COMPACTION_HANDOFF_HEADER) || m.content.startsWith(TRIMMED_HANDOFF_HEADER));
+
+/** A question of the user that begins a reply. What is written into the reply, or told there, belongs to that. */
+export const isQuestion = (m: UserMessage | undefined): boolean =>
+  m?.role === 'user' && m.written !== '' && m.takenIn === undefined && m.endsCall === undefined && !isSummary(m);
+
+/** What stays after a summary can begin with it. The result of a call alone says too little. */
+export const canBeFirst = (m: UserMessage | undefined): boolean => m?.role === 'user' && m.endsCall === undefined;
 
 /** The tokens the user's messages may take in a summary for a model with this window. */
 export const userMessagesLimit = (contextWindow: number): number => Math.min(MAX_TOKENS, Math.floor(contextWindow * WINDOW_SHARE));

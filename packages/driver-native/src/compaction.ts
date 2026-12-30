@@ -11,10 +11,13 @@ import { firstChars, lastChars, sentParts } from '@goodvibes/contracts';
 import { registerDecisionBatteries } from '@goodvibes/policy';
 import { PICTURE_TOKENS } from '@goodvibes/tools-core';
 import { tokensOfOutput } from './kept-output.ts';
+import { teller, type Told } from './told.ts';
 import type { ThinkingBlockRecord } from './wire-shared.ts';
 import {
+  canBeFirst,
   COMPACTION_HANDOFF_HEADER,
   fillerBefore,
+  isQuestion,
   isSummary,
   lengthForEach,
   messageCount,
@@ -63,6 +66,10 @@ export interface CompactableMessage {
   isFiller?: boolean | undefined;
   /** It holds the result of this call, which went on beside the conversation. */
   endsCall?: string | undefined;
+  /** The place of the result of a call that goes on beside the conversation. */
+  goesOn?: true | undefined;
+  /** The user wrote it into a reply. */
+  takenIn?: 'to-answer' | 'answered' | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -855,13 +862,13 @@ export function splitOversizedTail(
     splitUnitIdx = i;
     tailTokens += unitTokens;
     // Stop once we have at least one recent user turn and either reached target tail cap or 2 recent units
-    if (unit[0]?.role === 'user' && (tailTokens >= maxTailTokens || (units.length - splitUnitIdx) >= 2)) {
+    if (canBeFirst(unit[0]) && (tailTokens >= maxTailTokens || (units.length - splitUnitIdx) >= 2)) {
       break;
     }
   }
 
   // Start on a user turn when there is one before the unread part or at its beginning
-  const firstUser = units.findIndex((unit, i) => i >= splitUnitIdx && i <= unread && unit[0]?.role === 'user');
+  const firstUser = units.findIndex((unit, i) => i >= splitUnitIdx && i <= unread && canBeFirst(unit[0]));
   if (firstUser >= 0) splitUnitIdx = firstUser;
   // Never leave an orphan tool message at the start of tail
   while (splitUnitIdx < units.length && units[splitUnitIdx]?.[0]?.role === 'tool') {
@@ -871,6 +878,36 @@ export function splitOversizedTail(
   const older = units.slice(0, splitUnitIdx).flat();
   const tail = units.slice(splitUnitIdx).flat();
   return { older, tail };
+}
+
+/** Less than this is not worth a request to the model. */
+const MIN_DISTILLED_TOKENS = 200;
+/** A reply that takes more than this is worth shortening by itself. */
+const LONG_REPLY_TOKENS = 12_000;
+
+/** What a summary of these messages can leave out: what the user wrote stands in it word for word. */
+function tokensToSpare(messages: readonly CompactableMessage[], modelWindow: number): number {
+  const others = messages.filter((m) => !m.isFiller && !isSummary(m));
+  const written = others.reduce((sum, m) => (m.role === 'user' ? sum + estimateTextTokens(m.written ?? m.content) : sum), 0);
+  return estimateConversationTokens(others) - Math.min(written, userMessagesLimit(modelWindow));
+}
+
+/**
+ * Where the last question begins that stays with its whole reply, however many messages the user wrote into that and however
+ * many parts it has. `undefined` when there is too little room for that, or nothing else to shorten. When nobody asked for the
+ * summary, it has to be worth it: then half of the conversation or more has to be before the question.
+ */
+function wholeLastReply(units: Units, options: Pick<StructuredCompactionOptions, 'contextWindow' | 'modelWindow' | 'isByHand'>, maxTokens: number): number | undefined {
+  const start = units.findLastIndex((unit) => isQuestion(unit[0]));
+  if (start < 0) return undefined;
+  const older = units.slice(0, start).flat();
+  const tokens = estimateConversationTokens(units.slice(start).flat());
+  if (tokensToSpare(older, options.modelWindow ?? options.contextWindow) < MIN_DISTILLED_TOKENS) {
+    if (options.isByHand && tokens <= Math.min(maxTokens, LONG_REPLY_TOKENS)) throw new NothingToCompactError('There is nothing to shorten before the last question');
+    return undefined;
+  }
+  const most = options.isByHand ? maxTokens : Math.min(maxTokens, options.contextWindow * 0.4, estimateConversationTokens(older));
+  return tokens <= most ? start : undefined;
 }
 
 /** Trim front atomic groups of `tail` until `[...summaryMessages, ...bridge, ...tail]` fits `maxTotalTokens`. */
@@ -918,11 +955,13 @@ export function compactSmallWindow(
   const unread = firstUnread(units);
   unitStart = Math.min(unitStart, unread);
   // Prefer starting on a user turn before the unread part or at its beginning
-  let chosenUnitStart = units.findIndex((unit, i) => i >= unitStart && i <= unread && unit[0]?.role === 'user');
+  let chosenUnitStart = units.findIndex((unit, i) => i >= unitStart && i <= unread && canBeFirst(unit[0]));
+  const whole = wholeLastReply(units, { contextWindow }, Infinity);
+  if (whole !== undefined && whole < (chosenUnitStart === -1 ? unitStart : chosenUnitStart)) chosenUnitStart = whole;
   if (chosenUnitStart === -1) {
     // No user message in the last `keepRecent` messages (e.g. long tool chain): walk backward to preceding user turn if it still drops older turns
     for (let i = unitStart - 1; i >= 1; i -= 1) {
-      if (units[i]?.[0]?.role === 'user') {
+      if (canBeFirst(units[i]?.[0])) {
         chosenUnitStart = i;
         break;
       }
@@ -1130,6 +1169,12 @@ registerDecisionBatteries(ALL_COMPACTION_BATTERIES);
 export const VIEW_BUDGET_CHARS = 80_000;
 const MIN_ENTRY_CHARS = 160;
 
+/** Who said it, what, and the calls that were made, each with so many characters of its arguments. */
+function toldLine({ role, toolName, content, toolCalls = [] }: Told, maxArguments: number, clip = (text: string): string => text): string {
+  const calls = toolCalls.map((t) => `${t.name}(${firstChars(t.arguments, maxArguments)})`).join(', ');
+  return `[${role}${toolName ? `:${toolName}` : ''}] ${clip(`${content}${calls ? ` [toolCalls: ${calls}]` : ''}`)}`;
+}
+
 export function buildJudgedViews(
   sourceMessages: readonly CompactableMessage[],
   compactedMessages: readonly CompactableMessage[],
@@ -1167,11 +1212,11 @@ export function buildJudgedViews(
   const totalEntries = Math.max(1, sourceMessages.length + compactedParts.length);
   const perEntryCap = Math.max(MIN_ENTRY_CHARS, Math.floor(VIEW_BUDGET_CHARS / totalEntries));
 
+  const told = teller(sourceMessages, []);
   const sourceLines = sourceMessages.map((m, idx) => {
-    const toolsSummary = m.toolCalls && m.toolCalls.length > 0
-      ? ` [toolCalls: ${m.toolCalls.map((t) => `${t.name}(${firstChars(t.arguments, 120)})`).join(', ')}]`
-      : '';
-    return `#${idx + 1} [${m.role}${m.toolName ? `:${m.toolName}` : ''}] ${clipHeadTail(`${m.content}${toolsSummary}`, perEntryCap)}`;
+    const lines = m.role === 'system' ? [`[system] ${clipHeadTail(m.content, perEntryCap)}`]
+      : told(m).map((one) => toldLine(one, 120, (text) => clipHeadTail(text, perEntryCap)));
+    return `#${idx + 1} ${lines.join('\n')}`;
   });
   let source = sourceLines.join('\n');
   if (source.length > VIEW_BUDGET_CHARS / 2) {
@@ -1207,8 +1252,13 @@ export async function scoreCompactionQuality(input: {
   readonly judgmentPort?: JudgmentPort | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<CompactionQualityScore> {
-  // What the model has yet to read stays as it is: it says nothing about the summary.
-  const summarizable = input.tokensBefore - estimateConversationTokens(neededMessages(input.sourceMessages));
+  // What the model has yet to read stays as it is, and so does the last question when there is room: they say nothing about the summary.
+  const units = groupAtomicUnits(input.sourceMessages.filter((m) => m.role !== 'system'));
+  const question = units.findLastIndex((unit) => isQuestion(unit[0]));
+  const lastReply = question < 0 ? [] : units.slice(question).flat();
+  const kept = new Set(input.compactedMessages);
+  const staying = lastReply.length > 0 && lastReply.every((m) => kept.has(m)) ? lastReply : neededMessages(input.sourceMessages);
+  const summarizable = input.tokensBefore - estimateConversationTokens(staying);
   const compressionRatio = summarizable > 0
     ? Math.max(0, Math.min(1, (input.tokensBefore - input.tokensAfter) / summarizable))
     : 0;
@@ -1311,6 +1361,8 @@ export interface StructuredCompactionOptions {
   readonly lineageEntries?: readonly string[] | undefined;
   readonly judgmentPort?: JudgmentPort | undefined;
   readonly signal?: AbortSignal | undefined;
+  /** The user asked for the summary: the last question then stays with its whole reply wherever the model has room for that. */
+  readonly isByHand?: boolean | undefined;
 }
 
 const FAILED_TOOL_RESULT_RE =
@@ -1474,14 +1526,19 @@ function fitSummaryTextToTokenBudget(
 /** `older` is what a summary is made of, `tail` stays as it is. */
 function partitionForCompaction(
   nonSystem: readonly CompactableMessage[],
-  contextWindow: number,
+  options: StructuredCompactionOptions,
   bodyBudget: number,
 ): { readonly older: CompactableMessage[]; readonly tail: CompactableMessage[] } {
-  const { older, tail } = splitOversizedTail(nonSystem, contextWindow);
+  const { older, tail } = splitOversizedTail(nonSystem, options.contextWindow);
   const minSummaryReserve = Math.min(1_024, Math.max(256, Math.floor(bodyBudget * 0.25)));
   // Reserve both the minimum summary budget AND any assistant bridge turn so `tail` never
   // has to be silently dropped after summarization.
   const maxTailBudget = Math.max(0, bodyBudget - minSummaryReserve - COMPACTION_BRIDGE_RESERVE_TOKENS);
+  if (!tail.some(isQuestion)) {
+    const all = groupAtomicUnits(nonSystem);
+    const question = wholeLastReply(all, options, maxTailBudget);
+    if (question !== undefined) return { older: withoutFillers(all.slice(0, question).flat()), tail: all.slice(question).flat() };
+  }
   if (estimateConversationTokens(tail) <= maxTailBudget) return { older: withoutFillers(older), tail };
 
   const units = groupAtomicUnits(tail);
@@ -1496,7 +1553,7 @@ function partitionForCompaction(
     skipOrphans();
   }
   // Keep the retained tail starting on a user turn when one exists so assistant replies are never stranded.
-  while (start < needed && units[start]?.[0]?.role !== 'user' && units.slice(start, needed + 1).some((u) => u[0]?.role === 'user')) {
+  while (start < needed && !canBeFirst(units[start]?.[0]) && units.slice(start, needed + 1).some((u) => canBeFirst(u[0]))) {
     start += 1;
     skipOrphans();
   }
@@ -1569,7 +1626,7 @@ export async function compactStructured(
   const nonSystem = messages.filter((m) => m.role !== 'system');
   const systemTokens = estimateConversationTokens(system);
   const bodyBudget = Math.max(256, options.contextWindow - systemTokens);
-  const { older, tail } = partitionForCompaction(nonSystem, options.contextWindow, bodyBudget);
+  const { older, tail } = partitionForCompaction(nonSystem, options, bodyBudget);
   if (older.length === 0) {
     throw new NothingToCompactError('No older turns available to compact');
   }
@@ -1627,7 +1684,8 @@ export async function compactStructured(
   }
 
   // Select substantive conversation turns (optionally via System One battery within 24-call cap)
-  const convCandidates = older.filter((m) => (m.role === 'user' || m.role === 'assistant') && !isSummary(m));
+  const said = older.flatMap(teller(nonSystem, older));
+  const convCandidates = said.filter((m) => m.role !== 'tool' && m.role !== 'earlier summary');
   const convLines: string[] = [];
   let convChars = 0;
   const maxConvChars = Math.min(budgets.recentConversationBudget * 4, Math.floor(summaryBudgetCapChars * 0.5));
@@ -1674,7 +1732,7 @@ export async function compactStructured(
   }
 
   // Tool results section
-  const toolCandidates = older.filter((m) => m.role === 'tool');
+  const toolCandidates = said.filter((m) => m.role === 'tool');
   const toolLines: string[] = [];
   let toolChars = 0;
   const maxToolChars = Math.min(budgets.toolResultsBudget * 4, Math.floor(summaryBudgetCapChars * 0.25));
@@ -1714,7 +1772,7 @@ export async function compactStructured(
     const resolvedLines: string[] = [];
     let resolvedChars = 0;
     const maxResolvedChars = Math.min(budgets.resolvedProblemsBudget * 4, Math.floor(summaryBudgetCapChars * 0.15));
-    const problemCandidates = older.filter(
+    const problemCandidates = said.filter(
       (m) => (m.role === 'assistant' || m.role === 'tool') && /\b(?:fix(?:ed)?|resolv(?:ed)?|root cause|error|bug|fail(?:ed)?)\b/i.test(m.content),
     );
     for (const m of problemCandidates.slice(-6)) {
@@ -1927,8 +1985,6 @@ const DISTILLER_SYSTEM_PROMPT = [
   'What the user wrote is kept word for word beside your document, only long texts are shortened there: do not repeat it, except for what matters in long texts.',
 ].join('\n');
 
-/** Less than this is not worth a request to the model. */
-const MIN_DISTILLED_TOKENS = 200;
 /** How much of a message the model never read goes into the request for a summary. */
 const MAX_UNREAD_CHARS = 4_000;
 
@@ -1947,7 +2003,7 @@ export async function distillConversation(
   const nonSystem = messages.filter((m) => m.role !== 'system');
   const systemTokens = estimateConversationTokens(system);
   const bodyBudget = Math.max(256, options.contextWindow - systemTokens);
-  const { older, tail } = partitionForCompaction(nonSystem, options.contextWindow, bodyBudget);
+  const { older, tail } = partitionForCompaction(nonSystem, options, bodyBudget);
   if (older.length === 0) {
     throw new NothingToCompactError('No older turns available to distill');
   }
@@ -1959,15 +2015,12 @@ export async function distillConversation(
   const maxTranscriptChars = Math.max(4_000, (options.contextWindow - reserved) * 4);
   const units = groupAtomicUnits(nonSystem);
   const unread = new Set(units.slice(firstUnread(units)).flat());
-  const formattedLines = older.map((m) => {
-    const text = stripReinjectedInstructions(withoutUserMessages(m));
+  const told = teller(nonSystem, older);
+  const formattedLines = older.flatMap((m) => told(m).map((one) => {
+    const text = stripReinjectedInstructions(one.role === 'earlier summary' ? withoutUserMessages(m) : one.content);
     // One that was too long to be read is not read by the way of its summary either.
-    const body = unread.has(m) ? clipHeadTail(text, MAX_UNREAD_CHARS) : text;
-    const toolsSuffix = m.toolCalls && m.toolCalls.length > 0
-      ? ` [toolCalls: ${m.toolCalls.map((t) => `${t.name}(${firstChars(t.arguments, 300)})`).join(', ')}]`
-      : '';
-    return `[${isSummary(m) ? 'earlier summary' : m.role}${m.toolName ? `:${m.toolName}` : ''}] ${body}${toolsSuffix}`;
-  });
+    return toldLine({ ...one, content: unread.has(m) ? clipHeadTail(text, MAX_UNREAD_CHARS) : text }, 300);
+  }));
 
   // Drop oldest lines first to fit maxTranscriptChars; clip oversized final line so transcript is never empty
   let transcript = '';
@@ -2354,6 +2407,17 @@ export class CompactionManager {
         let compactedMsgs: CompactableMessage[];
         let summary: string;
         let usedDistiller = false;
+        /** With all that the model has room for. */
+        const whole: StructuredCompactionOptions = {
+          contextWindow,
+          reinjectedInstructions: input.reinjectedInstructions,
+          trackedModifiedFiles: input.trackedModifiedFiles,
+          trackedReadFiles: input.trackedReadFiles,
+          lineageEntries: this._lastCommit?.lineage,
+          judgmentPort: input.judgmentPort,
+          signal: effectiveSignal,
+          isByHand: input.trigger === 'manual',
+        };
 
         if (input.strategy === 'microcompact') {
           const res = compactSmallWindow(workingMessages, SMALL_WINDOW_KEEP_RECENT, contextWindow);
@@ -2437,29 +2501,12 @@ export class CompactionManager {
             summary = cut.summary;
           }
         } else if (input.preferDistiller && input.callDistiller) {
-          const res = await distillConversation(workingMessages, {
-            contextWindow,
-            reinjectedInstructions: input.reinjectedInstructions,
-            trackedModifiedFiles: input.trackedModifiedFiles,
-            trackedReadFiles: input.trackedReadFiles,
-            lineageEntries: this._lastCommit?.lineage,
-            judgmentPort: input.judgmentPort,
-            callDistiller: input.callDistiller,
-            signal: effectiveSignal,
-          });
+          const res = await distillConversation(workingMessages, { ...whole, callDistiller: input.callDistiller });
           compactedMsgs = res.messages;
           summary = res.summary;
           usedDistiller = res.usedDistiller;
         } else {
-          const res = await compactStructured(workingMessages, {
-            contextWindow,
-            reinjectedInstructions: input.reinjectedInstructions,
-            trackedModifiedFiles: input.trackedModifiedFiles,
-            trackedReadFiles: input.trackedReadFiles,
-            lineageEntries: this._lastCommit?.lineage,
-            judgmentPort: input.judgmentPort,
-            signal: effectiveSignal,
-          });
+          const res = await compactStructured(workingMessages, whole);
           compactedMsgs = res.messages;
           summary = res.summary;
         }
@@ -2495,15 +2542,7 @@ export class CompactionManager {
 
         // If distilled summary failed quality floor (non-reactive), fall back to structured compaction and re-score
         if (quality.isLowQuality && input.strategy !== 'reactive' && usedDistiller) {
-          const fallback = await compactStructured(workingMessages, {
-            contextWindow,
-            reinjectedInstructions: input.reinjectedInstructions,
-            trackedModifiedFiles: input.trackedModifiedFiles,
-            trackedReadFiles: input.trackedReadFiles,
-            lineageEntries: this._lastCommit?.lineage,
-            judgmentPort: input.judgmentPort,
-            signal: effectiveSignal,
-          });
+          const fallback = await compactStructured(workingMessages, whole);
           assertStillActive();
           const fallbackTokensAfter = estimateConversationTokens(fallback.messages);
           if (fallbackTokensAfter < tokensBefore && isStructurallyValid(fallback.messages, fallbackTokensAfter)) {

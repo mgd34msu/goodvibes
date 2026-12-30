@@ -46,6 +46,9 @@ const SAME_CLOCK_MS = 1_000;
 const LINK_IS_OFF = '[The link to the other machines is off.';
 /** Begins the ids of the messages that were sent to an agent in the middle of this work, here and on its machine. */
 export const toAgentIn = (jobId: string): string => `rsteer_${jobId}_`;
+
+/** Begins the ids of the messages that an agent has written to another one and that this one reads after what it is at. */
+export const TOLD = 'told_';
 /** Begins the id of the note that says which agent here still gets the result. */
 const RESULT_FOR = 'rtold_';
 /** Begins the id of the message that brings that agent the result. */
@@ -78,7 +81,7 @@ const lastOfAgent = (sink: ClusterBridgeDaemonPort['sink'], sessionId: string): 
 /** Keeps that an agent here was told that the one it waits for was lost. False when that one is over. */
 export function tellMayStillFinish({ sink, engine }: Pick<ClusterBridgeDaemonPort, 'sink' | 'engine'>, parentSessionId: string, sessionId: string): boolean {
   const written = lastOfAgent(sink, sessionId);
-  if (!written || !(isResultToCome(written) || written.content.includes(LINK_IS_OFF))) return false;
+  if (!written || !mayStillFinish(written)) return false;
   engine.addNote({
     sessionId,
     id: resultFor(replyOf(written.id)?.jobId, parentSessionId),
@@ -87,6 +90,12 @@ export function tellMayStillFinish({ sink, engine }: Pick<ClusterBridgeDaemonPor
   });
   return true;
 }
+
+/** Whether the agent counts as over here only because its machine can't be reached, or the link is off, and may still finish. */
+export const mayStillFinish = (written: MessageRecord): boolean => isResultToCome(written) || written.content.includes(LINK_IS_OFF);
+
+/** By what the assistant knows the end of the work of one of its agents. `of` is the job on another machine, or the reply. */
+export const endOfAgent = (agentId: string, of: string): string => `agent:${agentId}:${of}`;
 
 /** Whether what becomes of the agent is told to the one that started it where its result comes in. */
 export function isToldLater(sink: ClusterBridgeDaemonPort['sink'], sessionId: string, parentSessionId: string): boolean {
@@ -517,17 +526,17 @@ export class JobsElsewhere {
   }
 
   /** Another agent tells one at work there something. False when it can't go there now, and is read after what that one is at. */
-  async tellFromAgent(sessionId: string, text: string): Promise<boolean> {
+  async tellFromAgent(sessionId: string, text: string, id: string): Promise<boolean> {
     const agent = this.agentOf(sessionId);
-    return agent !== undefined && this.tell(agent, text, false);
+    return agent !== undefined && this.tell(agent, text, false, id);
   }
 
   /** A message to an agent at work. What can't go there now is read next, as one that is written in its chat. */
-  private async tell(agent: AgentElsewhere, text: string, isByUser: boolean): Promise<boolean> {
-    const messageId = `${toAgentIn(agent.jobId)}${randomUUID().slice(0, 12)}`;
+  private async tell(agent: AgentElsewhere, text: string, isByUser: boolean, id = randomUUID().slice(0, 12)): Promise<boolean> {
+    const messageId = `${toAgentIn(agent.jobId)}${id}`;
     if (isByUser) this.chats.noteByUser(agent.sessionId, messageId);
     if (!this.svc.isPeerReachableOnMesh(agent.nodeId)) {
-      this.daemon.engine.sendMessage(agent.sessionId, text, { explicitOwnerTurn: isByUser });
+      this.daemon.engine.sendMessage(agent.sessionId, text, { explicitOwnerTurn: isByUser, ...(isByUser ? {} : { messageId: `${TOLD}${id}` }) });
       return false;
     }
     await this.leases.dispatchControl({
@@ -1332,8 +1341,8 @@ export class JobsElsewhere {
         if (live.daemonStopped || sink.isClosed()) return;
         const content = [`About the agent "${title}" (session ${sessionId}), whose result did not come before. ${text}`, shown].filter(Boolean).join('\n\n');
         if (live.assistant?.isChat(parentId)) {
-          // It may work on another machine by now.
-          live.assistant.happened(messageId, content, {
+          // It may work on another machine by now, and the one the agent worked on may have told it already.
+          live.assistantWork?.tellOfEnd(messageId.startsWith(LATE_RESULT) ? endOfAgent(sessionId, jobId) : messageId, content, {
             source: 'agent', id: sessionId, title, text: `"${title}" ${result === 'finished' ? 'is done' : 'could not finish'}`,
           });
           return;

@@ -1,6 +1,6 @@
 /** What a day has for the briefing of the assistant, beside its list and what came in: calendar, dates, agents, failures, open questions. */
 import { calendarDayIn, firstChars, momentIn, type SessionRecord } from '@goodvibes/contracts';
-import type { AssistantChat } from '@goodvibes/mod-assistant';
+import type { AssistantChat, OutsideSource } from '@goodvibes/mod-assistant';
 import { howItEnded, noteReadIn } from './assistant-work.ts';
 import type { DaemonContext } from './daemon-context.ts';
 
@@ -16,6 +16,8 @@ interface Line {
   readonly text: string;
   /** The chat it comes from, when that is on this machine. */
   readonly writtenIn?: string;
+  /** What another one has read whose words these are. */
+  readonly readFrom?: readonly OutsideSource[];
 }
 
 const oneLine = (text: string): string => firstChars(text.replaceAll(/\s+/g, ' ').trim(), LINE_CHARS);
@@ -67,9 +69,10 @@ export async function dayForBriefing(
     ...[...sink.listSecretPrompts(), ...elsewhere.secretPrompts].map((card) => ({ ...card, what: card.label })),
   ];
   const parts: ReadonlyArray<readonly [string, readonly Line[]]> = [
-    ['What your agents have done since the last briefing', agents.map((session) => ({
-      text: `${nameOf(session)}: ${endOf(session)?.how ?? 'It still works.'}`, writtenIn: session.id,
-    }))],
+    ['What your agents have done since the last briefing', [
+      ...agents.map((session) => ({ text: `${nameOf(session)}: ${endOf(session)?.how ?? 'It still works.'}`, writtenIn: session.id })),
+      ...live.assistantAgents?.doneElsewhere(since) ?? [],
+    ]],
     ['Chats of the user that could not finish since then', changed.flatMap((session) => {
       if (session.agent || session.assistant || isUnattended(session.id)) return [];
       const end = endOf(session);
@@ -86,8 +89,9 @@ export async function dayForBriefing(
     ...(dates === undefined ? [] : [`## Birthdays and other dates of the next ${DATES_DAYS} days\n${dates}`]),
     ...parts.filter(([, lines]) => lines.length > 0).map(([heading, lines]) => [
       `## ${heading}`,
-      ...lines.slice(0, LINES).map(({ text, writtenIn }) => {
+      ...lines.slice(0, LINES).map(({ text, writtenIn, readFrom = [] }) => {
         if (writtenIn !== undefined && writtenIn !== chat.sessionId) noteReadIn({ exposure, policy }, writtenIn, chat.sessionId);
+        for (const { surface, origin } of readFrom) exposure.record(chat.sessionId, surface, origin);
         return `- ${oneLine(text)}`;
       }),
       ...(lines.length > LINES ? [`(${lines.length - LINES} more)`] : []),

@@ -2,8 +2,8 @@
 import { existsSync } from 'node:fs';
 import {
   anotherFigure, ASSISTANT_WORDS, askForBriefing, canOpenAbout, changeAssistant, FIGURE_COLORS, FIGURE_PARTS, figureChoiceName, isUnknownMethod,
-  itemDraft, itemLine, itemProblem, itemToSave, loadAssistant, loadAssistantItems, MANNER_WORDS, NEW_ITEM, openAboutLabel, readMachineGroup, saveAssistantItem,
-  setAssistantItemState, setAssistantPicture, speechServiceName, startAssistant, whyNotDone, withSettings, type AssistantFigureLook, type ItemDraft, type MachineGroup,
+  itemDraft, itemLine, itemProblem, itemToSave, loadAssistant, loadAssistantItems, MANNER_WORDS, needsYouNow, NEW_ITEM, openAboutLabel, readMachineGroup,
+  saveAssistantItem, setAssistantItemState, setAssistantPicture, speechServiceName, startAssistant, whyNotDone, withSettings, type AssistantFigureLook, type ItemDraft, type MachineGroup,
   type MessagingChannel,
 } from '@goodvibes/client-runtime';
 import { VOICE_CHOICE_WORDS } from '@goodvibes/client-runtime/speech-voices';
@@ -305,7 +305,7 @@ class AssistantScreen extends PagesScreen<Page> {
     return this.kept.of(items, new Date().toISOString().slice(0, 13), (item) => ({
       id: item.id,
       label: oneLine(firstChars(item.title, ROW_CHARS)),
-      ...(item.state === 'needsYou' ? { detail: NEEDS_YOU, isWarning: true } : { detail: itemLine(item) }),
+      ...(needsYouNow(item) ? { detail: NEEDS_YOU, isWarning: true } : { detail: itemLine(item) }),
       run: () => this.open({ at: 'item', item }),
     }));
   }
@@ -323,7 +323,7 @@ class AssistantScreen extends PagesScreen<Page> {
   private readonly notes = new WeakMap<AssistantItem, { readonly text: string }>();
 
   private itemView(item: AssistantItem): View {
-    const { title, note, state, about, agentSessionId } = item;
+    const { title, note, about, agentSessionId } = item;
     const line = itemLine(item);
     const written = note === undefined ? undefined : this.notes.get(item) ?? { text: note };
     if (written) this.notes.set(item, written);
@@ -331,7 +331,7 @@ class AssistantScreen extends PagesScreen<Page> {
     const set = (now: 'open' | 'done' | 'dropped', said: string): (() => void) => () => this.setState(item, now, said);
     return {
       title: 'On its list',
-      lines: [{ text: title }, ...(line ? [{ text: line }] : []), ...(state === 'needsYou' ? [{ text: 'It can’t go on without you.', isWarning: true }] : [])],
+      lines: [{ text: title }, ...(line ? [{ text: line }] : []), ...(needsYouNow(item) ? [{ text: 'It can’t go on without you.', isWarning: true }] : [])],
       rows: [
         ...(isAgentThere ? [{ id: 'agent', label: 'Open Agent', run: () => this.openAgent(agentSessionId) }] : []),
         ...(about && canOpenAbout(about) && about.source !== 'agent'

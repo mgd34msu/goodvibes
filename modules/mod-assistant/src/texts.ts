@@ -41,12 +41,12 @@ export interface ListAround {
 }
 
 function itemLine(item: AssistantItem, { zone, projects }: ListAround): string {
-  const { id, title, note, state, due, lookAt, project, machine, toldAt, agentSessionId } = item;
+  const { id, title, note, state, due, lookAt, project, machine, toldAt, agentSessionId, away } = item;
   const states: Readonly<Record<AssistantItem['state'], string>> = {
     open: '',
-    working: 'an agent works on it',
+    working: away ? `"${away.agent}" was at work on ${away.machine}, which is off` : 'an agent works on it',
     waiting: `begins by itself when ${machine?.name ?? 'a computer'} is on`,
-    needsYou: 'waits for the user',
+    needsYou: away ? `"${away.agent}" waited for the user on ${away.machine}, which is off` : 'waits for the user',
     done: 'done',
     dropped: 'let go',
   };

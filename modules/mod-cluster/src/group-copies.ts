@@ -178,9 +178,9 @@ export class GroupCopies {
     return this.takenAll.has(`${name}\0${nodeId}`);
   }
 
-  /** Settles when that is so, or its link is lost. */
+  /** Settles when that is so, or that machine has nothing of it, or its link is lost. */
   async untilHeard(name: string, nodeId: string): Promise<void> {
-    while (this.link?.linked().includes(nodeId) && !this.isHeard(name, nodeId)) {
+    while (this.link?.linked().includes(nodeId) && !this.isHeard(name, nodeId) && !this.lacks.has(`${name}\0${nodeId}`)) {
       await new Promise<void>((resolve) => { this.waiting.add(resolve); });
     }
   }

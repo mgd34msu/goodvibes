@@ -4,13 +4,15 @@
  * noted while it works, so that no end is missed over a restart.
  */
 import { randomUUID } from 'node:crypto';
-import type { MessageRecord, SessionEvent, SessionRecord } from '@goodvibes/contracts';
+import { firstChars, lastChars, type Happened, type MessageRecord, type SessionEvent, type SessionRecord } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
-import type { Assistant } from '@goodvibes/mod-assistant';
+import type { Assistant, OutsideText } from '@goodvibes/mod-assistant';
 import { lastReplyText } from './after-restart.ts';
 import { readFromIn } from './assistant-sources.ts';
-import { isToldLater, MAX_SHOWN_CHARS } from './cluster-jobs-elsewhere.ts';
+import { replyOf } from './cluster-agent-replies.ts';
+import { endOfAgent, isToldLater, MAX_SHOWN_CHARS, mayStillFinish } from './cluster-jobs-elsewhere.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { machineName } from './mesh-asker.ts';
 import { TURN_HUNG } from './turn-hang.ts';
 
 const RUN = 'run';
@@ -19,7 +21,23 @@ interface Run {
   /** The machine it is followed on. */
   readonly on: string;
   readonly title: string;
+  /** Another machine had it done here, and it has ended. */
+  readonly job?: EndedJob;
 }
+
+/** What an agent of the assistant that another machine has sent has done here. */
+interface EndedJob {
+  readonly jobId: string;
+  /** Its session on the machine that has sent it. */
+  readonly agentId: string;
+  readonly sentFrom: string;
+  /** Where it worked here; missing when it came to nothing. */
+  readonly sessionId?: string | undefined;
+  readonly end: Ended;
+}
+
+/** The id under which the end of such a job is kept. */
+const jobRun = (jobId: string): string => `job:${jobId}`;
 
 type Daemon = Pick<
   DaemonContext,
@@ -45,20 +63,54 @@ interface Ended {
   readonly short: string;
   /** Something went wrong with it: it isn't done, and nobody has stopped it. */
   readonly hasFailed: boolean;
+  /** Its machine can't be reached, so nobody knows yet how it ends. */
+  readonly isLost?: boolean;
 }
 
+const DONE: Ended = { how: 'It is done.', short: 'is done', hasFailed: false };
+const STOPPED: Ended = { how: 'It was stopped before it was done.', short: 'was stopped', hasFailed: false };
+const failedWith = (error: string | undefined): Ended =>
+  ({ how: `It could not finish: ${error?.trim() || 'no reason was given.'}`, short: 'could not finish', hasFailed: true });
+
 export function howItEnded(sink: Pick<EventSink, 'wasCutOff'>, sessionId: string, { deliveryState, error, turnId }: MessageRecord): Ended {
-  if (deliveryState === 'failed') return { how: `It could not finish: ${error?.trim() || 'no reason was given.'}`, short: 'could not finish', hasFailed: true };
-  if (deliveryState !== 'cancelled') return { how: 'It is done.', short: 'is done', hasFailed: false };
+  if (deliveryState === 'failed') return failedWith(error);
+  if (deliveryState !== 'cancelled') return DONE;
   return turnId !== undefined && sink.wasCutOff(sessionId, turnId)
     ? { how: 'GoodVibes was restarted while it worked, and it did not go on by itself. A message to it lets it go on.', short: 'was cut off by a restart', hasFailed: true }
-    : { how: 'It was stopped before it was done.', short: 'was stopped', hasFailed: false };
+    : STOPPED;
 }
 
 /** One chat gets to read what another one has written: what that one had read from outside, it has too now. */
 export function noteReadIn({ exposure, policy }: Pick<DaemonContext, 'exposure' | 'policy'>, from: string, to: string): void {
   exposure.inherit(from, to);
   policy.taintLedger.inherit(from, to);
+}
+
+/** An agent that has ended, as the assistant is told of it. */
+interface EndedAgent {
+  /** Its session where the assistant started it, by which the assistant knows it. */
+  readonly agentId: string;
+  /** The session in which it worked here, if there is one. */
+  readonly session: SessionRecord | undefined;
+  readonly title: string;
+  readonly end: Ended;
+}
+
+/** What asks the user something: an agent, or a look. */
+interface Asking {
+  readonly id: string;
+  readonly title: string;
+  /** The machine that has sent it here, for an agent that works here for another one. */
+  readonly sentFrom?: string | undefined;
+}
+
+/** A chat has read these texts. One that it knows already isn't kept twice. */
+export function noteTextsRead({ exposure, policy }: Pick<DaemonContext, 'exposure' | 'policy'>, sessionId: string, texts: readonly OutsideText[]): void {
+  const known = new Set(policy.taintLedger.getSources(sessionId).map(({ surface, origin, text }) => [surface, origin, text].join('\0')));
+  for (const { surface, origin, text } of texts) {
+    exposure.record(sessionId, surface, origin);
+    if (!known.has([surface, origin, text].join('\0'))) policy.taintLedger.recordRead(sessionId, surface, origin, text);
+  }
 }
 
 export class AssistantWork {
@@ -70,10 +122,22 @@ export class AssistantWork {
   /** What agents that work on other machines ask there, with the agent here. */
   private readonly askedElsewhere = new Map<string, string>();
   /** What the user is asked to do in the browser, with the agent or the look that asks. */
-  private readonly askedInBrowser = new Map<string, string>();
+  private readonly askedInBrowser = new Map<string, { readonly sessionId: string; readonly what: string }>();
+
+  /** The agents whose end the assistant waits for on another machine, which it hears of there, with that machine. */
+  private readonly awaited = new Map<string, string>();
+  /** Those that work here for another machine, and of whose end the assistant needn't hear, or has heard before that machine has it. */
+  private readonly heardBefore = new Set<string>();
+  private isLookingAtAll = false;
 
   constructor(private readonly daemon: Daemon, private readonly assistant: Assistant) {
-    this.stop = daemon.sink.subscribe(({ event }) => this.note(event));
+    const stopHearing = daemon.sink.subscribe(({ event }) => this.note(event));
+    // Another machine may have told of an end meanwhile.
+    const stopFollowing = assistant.store.onChange(() => this.lookAtTold());
+    this.stop = () => {
+      stopHearing();
+      stopFollowing();
+    };
     // By then what goes on after a restart has begun again.
     void daemon.whenToolsReady([]).then(() => {
       if (this.isOff()) return;
@@ -89,6 +153,17 @@ export class AssistantWork {
 
   private isOff(): boolean {
     return this.isOver || this.daemon.live.daemonStopped || this.daemon.sink.isClosed();
+  }
+
+  /** The agent of the assistant on another machine that works here in this session. */
+  private workerFor(sessionId: string): string | undefined {
+    return this.daemon.live.assistantHandoff?.workerFor(sessionId);
+  }
+
+  /** The machines that are linked have given this one what they know of the assistant, such as which ends it was told of. */
+  private async untilAllIsHeard(): Promise<void> {
+    const svc = this.daemon.live.clusterService;
+    if (svc) await Promise.all(svc.connectedPeerIds().map((nodeId) => svc.copies.untilHeard('assistant', nodeId)));
   }
 
   /** Whether the assistant has started this agent, in its chat or in a look. */
@@ -110,7 +185,8 @@ export class AssistantWork {
 
   /** Whether this goes on after a restart: its agents, and what it looks at while it works here. */
   isWaitedFor(session: SessionRecord): boolean {
-    return this.assistant.looksHere().includes(session.id) ? this.daemon.assistantMachines.isHere() : this.isItsAgent(session);
+    return this.assistant.looksHere().includes(session.id) ? this.daemon.assistantMachines.isHere()
+      : this.isItsAgent(session) || (this.workerFor(session.id) !== undefined && this.assistant.store.get<Run>(RUN, session.id) !== undefined);
   }
 
   private note(event: SessionEvent): void {
@@ -161,10 +237,14 @@ export class AssistantWork {
   }
 
   private follow(session: SessionRecord): void {
-    if (this.isOff() || !(session.agent ? this.isItsAgent(session) : this.hasBegunByItself(session)) || !this.assistant.chat) return;
+    if (this.isOff() || !this.assistant.chat) return;
+    const agentId = session.agent ? session.id : this.workerFor(session.id);
+    if (agentId === session.id ? !this.isItsAgent(session) : agentId === undefined && !this.hasBegunByItself(session)) return;
+    // The end of a job of another machine is told of by itself.
+    if (agentId !== undefined && agentId !== session.id && this.daemon.clusterBridges?.jobStateOf(session.id) === 'open') return;
     const { store } = this.assistant;
     if (!store.get<Run>(RUN, session.id)) store.put(RUN, session.id, { on: store.origin, title: session.title } satisfies Run);
-    if (session.agent) this.assistant.noteAgent(session.id, 'working');
+    if (agentId !== undefined) this.assistant.noteAgent(agentId, 'working');
   }
 
   private hasBegunByItself({ id, assistant, parentSessionId }: SessionRecord): boolean {
@@ -188,30 +268,67 @@ export class AssistantWork {
   /** Takes note of a session that has ended. */
   private look(sessionId: string): void {
     if (this.isOff()) return;
-    const { sink, engine, clusterBridges } = this.daemon;
+    const { sink } = this.daemon;
     const { store } = this.assistant;
     const run = store.get<Run>(RUN, sessionId);
     if (run?.on !== store.origin) return;
+    if (run.job) {
+      void this.lookAtJob(run.title, run.job);
+      return;
+    }
     const session = sink.getSession(sessionId);
     if (!session) {
       this.settle(sessionId);
       return;
     }
-    const isAtWork = Boolean(session.activeTurnId) || (session.status !== 'idle' && session.status !== 'closed')
-      || engine.isCutOffByPause(sessionId) || sink.listQueued(sessionId).length > 0 || clusterBridges?.worksElsewhere(sessionId) === true;
-    const reply = isAtWork ? undefined : sink.lastMessage(sessionId, ({ role }) => role !== 'system');
-    if (reply?.role !== 'assistant' || reply.deliveryState === 'streaming') return;
-    if (session.agent) this.agentEnded(session, reply);
+    const reply = this.endOfWork(session);
+    if (!reply) return;
+    if (session.agent || this.workerFor(sessionId) !== undefined) void this.agentEnded(session, reply);
     else this.ranByItself(session, reply);
+  }
+
+  /** The last message of a session that is at work no more. */
+  private endOfWork({ id, activeTurnId, status }: SessionRecord): MessageRecord | undefined {
+    const { sink, engine, clusterBridges } = this.daemon;
+    const isAtWork = Boolean(activeTurnId) || (status !== 'idle' && status !== 'closed')
+      || engine.isCutOffByPause(id) || sink.listQueued(id).length > 0 || clusterBridges?.worksElsewhere(id) === true;
+    const last = isAtWork ? undefined : sink.lastMessage(id, ({ role }) => role !== 'system');
+    return last?.role === 'assistant' && last.deliveryState !== 'streaming' ? last : undefined;
   }
 
   private settle(sessionId: string): void {
     if (this.isOff()) return;
+    const agentId = this.workerFor(sessionId) ?? sessionId;
+    this.awaited.delete(sessionId);
     this.assistant.store.drop(RUN, sessionId);
-    this.assistant.noteAgent(sessionId, 'open');
+    // Told more meanwhile, it may be at work again where it works.
+    if (!this.daemon.live.assistantAgents?.hasGoneOn(agentId)) this.assistant.noteAgent(agentId, 'open');
+  }
+
+  /** The end of an agent that worked here for another machine is known. */
+  private settleJob({ jobId, agentId, sessionId, sentFrom }: EndedJob): void {
+    if (this.isOff()) return;
+    const session = sessionId === undefined ? undefined : this.daemon.sink.getSession(sessionId);
+    if (sessionId !== undefined) this.awaited.delete(sessionId);
+    this.assistant.store.drop(RUN, jobRun(jobId));
+    // The machine that has sent it brings the entry up to date itself, as it knows whether there is more for it.
+    if (!this.isLinked(sentFrom) && (!session || this.endOfWork(session))) this.assistant.noteAgent(agentId, 'open');
+  }
+
+  private isLinked(nodeId: string): boolean {
+    return this.daemon.live.clusterService?.isPeerReachableOnMesh(nodeId) === true;
   }
 
   private endOf({ id }: SessionRecord, reply: MessageRecord): Ended {
+    const lostWith = mayStillFinish(reply) ? this.daemon.clusterBridges?.chats.machineOf(id)?.name : undefined;
+    if (lostWith !== undefined) {
+      return {
+        how: `It was at work on ${lostWith}, which can't be reached now. It may still finish there, and you are told as soon as that is known.`,
+        short: `was at work on ${lostWith}, which is off`,
+        hasFailed: true,
+        isLost: true,
+      };
+    }
     return reply.deliveryState === 'cancelled' && this.hung.delete(id)
       ? { how: `It was ${TURN_HUNG}.`, short: 'was stopped', hasFailed: true }
       : howItEnded(this.daemon.sink, id, reply);
@@ -231,47 +348,175 @@ export class AssistantWork {
     this.assistant.store.drop(RUN, session.id);
   }
 
-  private readonly endId = (sessionId: string, replyId: string): string => `agent:${sessionId}:${replyId}`;
-
-  /** `delegate_wait` has just given the assistant the answer of this agent. */
-  heard(sessionId: string): void {
-    if (this.isOff()) return;
-    const session = this.daemon.sink.getSession(sessionId);
-    const reply = session && this.isItsAgent(session) ? this.daemon.sink.lastMessage(sessionId, ({ role }) => role === 'assistant') : undefined;
-    if (reply) this.assistant.needsNoTelling(this.endId(sessionId, reply.id));
+  /** By what the assistant knows the end of this agent, which is the same on the machine that has sent it and the one it worked on. */
+  endIdOf(sessionId: string): string | undefined {
+    const { sink } = this.daemon;
+    const agentId = this.workerFor(sessionId);
+    const job = agentId === undefined ? undefined : this.jobsHere().findLast((each) => each.sessionId === sessionId);
+    if (job) return endOfAgent(job.agentId, job.jobId);
+    const session = sink.getSession(sessionId);
+    const reply = session && (agentId !== undefined || this.isItsAgent(session)) ? sink.lastMessage(sessionId, ({ role }) => role === 'assistant') : undefined;
+    return reply && this.endId(agentId ?? sessionId, reply);
   }
 
-  private agentEnded(session: SessionRecord, reply: MessageRecord): void {
-    const { sink, exposure, policy, tools, clusterBridges } = this.daemon;
-    const { assistant } = this;
-    const chat = assistant.chat && sink.getSession(assistant.chat.sessionId);
-    const id = this.endId(session.id, reply.id);
-    // The end of an agent whose machine was away is told where its result comes in.
-    if (!chat || assistant.knowsOf(id) || isToldLater(sink, session.id, chat.id)) {
-      this.settle(session.id);
+  private endId(agentId: string, reply: MessageRecord): string {
+    const id = endOfAgent(agentId, replyOf(reply.id)?.jobId ?? reply.id);
+    // It may still come to its real end there.
+    return mayStillFinish(reply) ? `${id}:lost` : id;
+  }
+
+  /** What has ended here for another machine and isn't settled yet. */
+  private jobsHere(): EndedJob[] {
+    const { store } = this.assistant;
+    return store.list<Run>(RUN).flatMap(({ value: { job, on } }) => (job && on === store.origin ? [job] : []));
+  }
+
+  /** `delegate_wait` has just given the assistant the answer of this agent, or the assistant is stopping it. */
+  heard(sessionId: string): void {
+    if (this.isOff()) return;
+    if (this.workerFor(sessionId) !== undefined && this.daemon.clusterBridges?.jobStateOf(sessionId) === 'open') {
+      this.heardBefore.add(sessionId);
       return;
     }
-    if (this.telling.has(id)) return;
-    this.telling.add(id);
-    noteReadIn({ exposure, policy }, session.id, chat.id);
-    const { how, short } = this.endOf(session, reply);
-    const written = lastReplyText(sink, session.id).trim();
-    const items = assistant.openItems().filter(({ agentSessionId }) => agentSessionId === session.id);
-    const tell = (shown: string): void => {
-      this.telling.delete(id);
+    const id = this.endIdOf(sessionId);
+    if (id !== undefined) this.assistant.needsNoTelling(id);
+  }
+
+  /** The assistant waits for the end of this agent on that machine, and takes note there once it has the answer. */
+  isAwaitedOn(sessionId: string, nodeId: string): void {
+    this.awaited.set(sessionId, nodeId);
+  }
+
+  /** It doesn't get the answer there after all, so it is told of the end like of any other. */
+  isAwaitedNoMore(sessionId: string): void {
+    if (this.awaited.delete(sessionId)) this.look(sessionId);
+  }
+
+  /** Looks once more at the ends that another machine may have told of. */
+  private lookAtTold(): void {
+    if (this.isLookingAtAll) return;
+    this.isLookingAtAll = true;
+    queueMicrotask(() => {
+      this.isLookingAtAll = false;
       if (this.isOff()) return;
-      assistant.happened(id, [
-        `The agent "${session.title}" (session ${session.id}) has ended. ${how}`,
-        ...items.map(({ id: itemId, title }) => `It worked on the entry "${title}" [${itemId}] of your list.`),
-        ...(session.branchName ? [`Its changes are on the branch ${session.branchName}${session.worktreePath ? ` in ${session.worktreePath}` : ''}.`] : []),
-        shown ? `Its answer:\n${shown}` : 'It wrote no answer.',
-      ].join('\n'), { source: 'agent', id: session.id, title: session.title, text: `"${session.title}" ${short}` });
-      this.settle(session.id);
-    };
-    const answer = clusterBridges?.answerFor(chat.id, session.id, written) ?? written;
+      for (const id of [...this.awaited.keys()]) this.look(id);
+      for (const { agentId, jobId } of this.jobsHere()) if (this.assistant.knowsOf(endOfAgent(agentId, jobId))) this.look(jobRun(jobId));
+    });
+  }
+
+  /** To be called when other machines may have come or gone: what one of them would have told is told from here when it is off. */
+  noticeWays(): void {
+    if (this.isOff()) return;
+    const { live: { clusterService }, sink } = this.daemon;
+    for (const [sessionId, nodeId] of [...this.awaited]) if (!clusterService?.known.isOn(nodeId)) this.isAwaitedNoMore(sessionId);
+    for (const { jobId } of this.jobsHere()) this.look(jobRun(jobId));
+    for (const { id, sessionId, summary } of sink.listApprovals(true)) if (this.rootOf(sessionId)?.sentFrom !== undefined) this.ask(id, sessionId, summary);
+    for (const { id, sessionId, label } of sink.listSecretPrompts()) if (this.rootOf(sessionId)?.sentFrom !== undefined) this.ask(id, sessionId, label);
+    for (const [card, { sessionId, what }] of this.askedInBrowser) if (this.rootOf(sessionId)?.sentFrom !== undefined) this.ask(card, sessionId, what, IN_BROWSER);
+  }
+
+  /**
+   * An agent of another machine has ended here. That machine tells the assistant of it, as it has the result. This one does
+   * when that one can't be reached.
+   */
+  endedForOther({ jobId, agentId, sentFrom, sessionId, title, isStopped, error }: {
+    readonly jobId: string;
+    readonly agentId: string;
+    readonly sentFrom: string;
+    /** Missing when it came to none. */
+    readonly sessionId?: string;
+    readonly title: string;
+    readonly isStopped?: boolean;
+    readonly error?: string;
+  }): void {
+    if (this.isOff() || !this.assistant.chat) return;
+    const { store } = this.assistant;
+    if (sessionId !== undefined && this.heardBefore.delete(sessionId)) this.assistant.needsNoTelling(endOfAgent(agentId, jobId));
+    const end: Ended = isStopped ? STOPPED : error === undefined ? DONE : failedWith(error);
+    const job: EndedJob = { jobId, agentId, sentFrom, end, ...(sessionId === undefined ? {} : { sessionId }) };
+    store.put(RUN, jobRun(jobId), { on: store.origin, title, job } satisfies Run);
+    this.look(jobRun(jobId));
+  }
+
+  private async lookAtJob(title: string, job: EndedJob): Promise<void> {
+    const { live: { assistantAgents, clusterService }, sink } = this.daemon;
+    const { assistant } = this;
+    const { jobId, agentId, sentFrom, sessionId, end } = job;
+    const id = endOfAgent(agentId, jobId);
+    // One that has gone off only for a moment is there again by then.
+    await clusterService?.lookForPeer(sentFrom);
+    await this.untilAllIsHeard();
+    if (this.isOff() || !assistant.store.get<Run>(RUN, jobRun(jobId))) return;
+    if (assistant.knowsOf(id) || !assistant.chat || assistantAgents?.isDeleted(agentId)) {
+      this.settleJob(job);
+      return;
+    }
+    if (this.isLinked(sentFrom) || (sessionId !== undefined && this.awaited.has(sessionId))) return;
+    const session = sessionId === undefined ? undefined : sink.getSession(sessionId);
+    if (await this.tellEnd(id, { agentId, session, title, end })) this.settleJob(job);
+  }
+
+  private async agentEnded(session: SessionRecord, reply: MessageRecord): Promise<void> {
+    const { sink } = this.daemon;
+    const { assistant } = this;
+    const agentId = this.workerFor(session.id) ?? session.id;
+    // Its machine can't be reached. How it ends is told once that is known, and until then its entry says where it was at work.
+    const isLost = mayStillFinish(reply);
+    if (isLost && assistant.openItems().some(({ agentSessionId }) => agentSessionId === agentId)) return;
+    const id = this.endId(agentId, reply);
+    // The machine it worked on may have told the assistant of its end already.
+    if (replyOf(reply.id)) await this.untilAllIsHeard();
+    if (this.isOff() || !assistant.store.get<Run>(RUN, session.id)) return;
+    // The end of an agent whose machine was away is told where its result comes in.
+    const isTold = !assistant.chat || assistant.knowsOf(id) || isToldLater(sink, session.id, assistant.chat.sessionId);
+    if (!isTold && (this.awaited.has(session.id) || !await this.tellEnd(id, { agentId, session, title: session.title, end: this.endOf(session, reply) }))) return;
+    if (isLost) return;
+    // Told more meanwhile, it is followed until that is done.
+    const now = sink.getSession(session.id);
+    if (!now || this.endOfWork(now)?.id === reply.id) this.settle(session.id);
+  }
+
+  /** Whether the assistant is told now. */
+  private async tellEnd(id: string, { agentId, session, title, end: { how, short, isLost } }: EndedAgent): Promise<boolean> {
+    const { sink, exposure, policy, clusterBridges, assistantMachines, live: { clusterService } } = this.daemon;
+    const { assistant } = this;
+    const chat = assistant.chat && sink.getSession(assistant.chat.sessionId);
+    if (!chat || this.telling.has(id)) return false;
+    this.telling.add(id);
+    if (session) noteReadIn({ exposure, policy }, session.id, chat.id);
+    const written = session ? lastReplyText(sink, session.id).trim() : '';
+    const items = assistant.openItems().filter(({ agentSessionId }) => agentSessionId === agentId);
+    const isElsewhere = agentId !== session?.id || !assistantMachines.isHere();
+    const on = isElsewhere && clusterService ? ` on ${machineName(clusterService, clusterService.group.nodeId)}` : '';
+    const shown = await this.shownTo(chat, (session && clusterBridges?.answerFor(chat.id, session.id, written)) ?? written);
+    this.telling.delete(id);
+    if (this.isOff()) return false;
+    assistant.happened(id, [
+      `The agent "${title}" (session ${agentId}) ${isLost ? 'is out of reach' : `has ended${on}`}. ${how}`,
+      ...items.map((item) => `It worked on the entry "${item.title}" [${item.id}] of your list.`),
+      ...(session?.branchName ? [`Its changes are on the branch ${session.branchName}${session.worktreePath ? ` in ${session.worktreePath}` : ''}${on}.`] : []),
+      shown ? `Its answer:\n${shown}` : 'It wrote no answer.',
+    ].join('\n'), { source: 'agent', id: agentId, title, text: `"${title}" ${short}` });
+    return true;
+  }
+
+  /** An answer as the assistant reads it. */
+  private async shownTo(chat: SessionRecord, answer: string): Promise<string> {
+    const { tools, assistantMachines, live: { clusterService } } = this.daemon;
+    if (answer.length <= MAX_SHOWN_CHARS) return answer;
+    // A file with all of it would be on this computer, and the assistant works on another one.
+    if (!assistantMachines.isHere() && clusterService) {
+      const half = MAX_SHOWN_CHARS / 2;
+      const left = answer.length - MAX_SHOWN_CHARS;
+      return `${firstChars(answer, half)}\n\n[${left} characters are left out here. All of it stands in the chat of the agent on ${machineName(clusterService, clusterService.group.nodeId)}.]\n\n${lastChars(answer, half)}`;
+    }
     // Only GoodVibes' own agent finds the file with all of a long text. Another program gets the text itself.
-    if (answer.length <= MAX_SHOWN_CHARS || chat.driverId !== 'native') tell(answer);
-    else void tools.answerForModel(answer, MAX_SHOWN_CHARS, chat.id).catch(() => answer).then(tell);
+    return chat.driverId === 'native' ? tools.answerForModel(answer, MAX_SHOWN_CHARS, chat.id).catch(() => answer) : answer;
+  }
+
+  /** What has become of an agent whose machine was away. That one may have told the assistant itself. */
+  tellOfEnd(id: string, what: string, happened: Happened): void {
+    void this.untilAllIsHeard().then(() => { if (!this.isOff()) this.assistant.happened(id, what, happened); });
   }
 
   // ---------------------------------------------------------------------------
@@ -279,10 +524,13 @@ export class AssistantWork {
   // ---------------------------------------------------------------------------
 
   /** The agent or the look that a session belongs to, whose agent it can be in turn. */
-  private rootOf(sessionId: string): SessionRecord | undefined {
-    const { sink } = this.daemon;
+  private rootOf(sessionId: string): Asking | undefined {
+    const { sink, live: { assistantHandoff } } = this.daemon;
     let session = sink.getSession(sessionId);
-    for (let depth = 0; session?.agent && depth < 16; depth += 1) {
+    for (let depth = 0; session && depth < 16; depth += 1) {
+      const worksFor = this.workerFor(session.id);
+      if (worksFor !== undefined) return { id: worksFor, title: session.title, sentFrom: assistantHandoff?.sentFrom(session.id) };
+      if (!session.agent) return undefined;
       if (this.isItsAgent(session) || this.assistant.isLook(session.id)) return session;
       session = session.parentSessionId === undefined ? undefined : sink.getSession(session.parentSessionId);
     }
@@ -295,7 +543,7 @@ export class AssistantWork {
    */
   askInBrowser(sessionId: string, what: string): () => void {
     const card = `browser:${randomUUID()}`;
-    this.askedInBrowser.set(card, sessionId);
+    this.askedInBrowser.set(card, { sessionId, what });
     this.ask(card, sessionId, what, IN_BROWSER);
     return () => {
       if (this.askedInBrowser.delete(card)) this.answered(card, sessionId);
@@ -304,25 +552,29 @@ export class AssistantWork {
 
   private ask(id: string, sessionId: string, what: string, { how, short } = ON_CARD): void {
     if (this.isOff()) return;
-    const session = this.rootOf(sessionId);
-    if (!session) return;
+    const asking = this.rootOf(sessionId);
+    // The machine that has sent an agent here hears of it and tells the assistant, as long as it can be reached.
+    if (!asking || (asking.sentFrom !== undefined && this.isLinked(asking.sentFrom))) return;
     const { assistant } = this;
-    const isLook = assistant.isLook(session.id);
     if (assistant.chat) noteReadIn(this.daemon, sessionId, assistant.chat.sessionId);
-    assistant.noteAgent(session.id, 'needsYou');
+    assistant.noteAgent(asking.id, 'needsYou');
     assistant.happened(cardId(id), [
-      `${isLook ? `Your look at "${session.title}"` : `The agent "${session.title}"`} (session ${session.id}) can't go on without the user. It asks: ${what}`,
+      `${assistant.isLook(asking.id) ? `Your look at "${asking.title}"` : `The agent "${asking.title}"`} (session ${asking.id}) can't go on without the user. It asks: ${what}`,
       how,
-    ].join('\n'), { source: 'agent', id: session.id, title: session.title, text: `"${session.title}" ${short}`, needsUser: true });
+    ].join('\n'), { source: 'agent', id: asking.id, title: asking.title, text: `"${asking.title}" ${short}`, needsUser: true });
   }
 
   private answered(id: string, sessionId: string): void {
     if (this.isOff() || !this.assistant.knowsOf(cardId(id))) return;
     this.assistant.needsNoTelling(cardId(id));
-    const session = this.rootOf(sessionId);
-    if (!session) return;
-    const asked = [...this.daemon.sink.listApprovals(true).map((card) => [card.id, card.sessionId] as const), ...this.askedElsewhere, ...this.askedInBrowser];
-    if (!asked.some(([other, asker]) => other !== id && this.rootOf(asker)?.id === session.id)) this.assistant.noteAgent(session.id, 'working');
+    const asking = this.rootOf(sessionId);
+    if (!asking || (asking.sentFrom !== undefined && this.isLinked(asking.sentFrom))) return;
+    const asked = [
+      ...this.daemon.sink.listApprovals(true).map((card) => [card.id, card.sessionId] as const),
+      ...this.askedElsewhere,
+      ...[...this.askedInBrowser].map(([card, by]) => [card, by.sessionId] as const),
+    ];
+    if (!asked.some(([other, asker]) => other !== id && this.rootOf(asker)?.id === asking.id)) this.assistant.noteAgent(asking.id, 'working');
   }
 
   /** To be called when something else is asked on other machines. The chat hears of an agent there from the machine that sent it. */

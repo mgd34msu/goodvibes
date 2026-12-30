@@ -18,13 +18,14 @@ import { picturesWithin } from '@goodvibes/documents/pictures';
 import type { AssistantModuleHost, AssistantModuleOptions, LookState, OutsideText } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
 import { AssistantAbility } from './assistant-ability.ts';
+import { AssistantAgents } from './assistant-agents.ts';
 import { AssistantChatCopy } from './assistant-chat-copy.ts';
 import { dayForBriefing } from './assistant-day.ts';
 import { AssistantFiles } from './assistant-files.ts';
 import { AssistantHandoff } from './assistant-handoff.ts';
 import { AssistantPlace } from './assistant-place.ts';
 import { readFromIn } from './assistant-sources.ts';
-import { AssistantWork } from './assistant-work.ts';
+import { AssistantWork, noteTextsRead } from './assistant-work.ts';
 import type { ChannelReplies } from './channel-replies.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type { DaemonContext } from './daemon-context.ts';
@@ -52,7 +53,8 @@ export interface AssistantParts {
     DaemonContext,
     'sink' | 'engine' | 'tools' | 'policy' | 'exposure' | 'live' | 'dataDir' | 'assistantMachines' | 'clusterBridges' | 'nativeDriver' | 'activeDriverSessions' | 'idleDriverSessions' | 'execution'
     | 'cutOffWork' | 'sessionWaits' | 'isUnattended' | 'worksByItself' | 'whenToolsReady' | 'onAssistantPart' | 'projectStands' | 'assistantCards'
-    | 'modelChoices' | 'pluginHost' | 'programAccounts' | 'intoReplies'
+    | 'modelChoices' | 'pluginHost' | 'programAccounts' | 'intoReplies' | 'daemonShutdownAbort' | 'fleet' | 'narrowSessionCeiling' | 'pausedFleetSessions'
+    | 'sessionMutationLocks'
   >;
   readonly begin: DaemonTurnPipeline['spawnDelegatedSession'];
   readonly tellDevices: DaemonChannelBridge['dispatchScopedPush'];
@@ -102,13 +104,7 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
     return daemon.cutOffWork.isOpen(lookId) ? 'works' : 'unanswered';
   };
 
-  const noteRead = (sessionId: string, texts: readonly OutsideText[]): void => {
-    const known = new Set(policy.taintLedger.getSources(sessionId).map(({ surface, origin, text }) => [surface, origin, text].join('\0')));
-    for (const { surface, origin, text } of texts) {
-      exposure.record(sessionId, surface, origin);
-      if (!known.has([surface, origin, text].join('\0'))) policy.taintLedger.recordRead(sessionId, surface, origin, text);
-    }
-  };
+  const noteRead = (sessionId: string, texts: readonly OutsideText[]): void => noteTextsRead(daemon, sessionId, texts);
 
   const isBusy = ({ sessionId }: { readonly sessionId: string }): boolean => {
     const session = sink.getSession(sessionId);
@@ -224,7 +220,11 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
       void daemon.nativeDriver?.evictSession(lookId).catch(() => {});
       void daemon.execution?.cleanupSessionResources(lookId, session, workspaces, {}).catch(() => {});
     },
-    beginWaiting: () => { live.assistantHandoff?.beginWaiting(); },
+    beginWaiting: () => {
+      live.assistantHandoff?.beginWaiting();
+      live.assistantAgents?.sendWaiting();
+    },
+    agentAway: (agentSessionId) => live.assistantAgents?.awayOf(agentSessionId),
     note: ({ sessionId }, id, text) => engine.addNote({ sessionId, id, text, tone: 'plain' }),
 
     lastWritten: ({ sessionId }, count) => sink.db.query<{ at: number; text: string }, [string, number]>(
@@ -243,9 +243,12 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
     unreadSince: ({ sessionId }, at) => sink.db.query<{ count: number }, [string, number]>(
       "SELECT COUNT(*) AS count FROM messages WHERE session_id = ? AND created_at > ? AND role = 'assistant' AND delivery_state <> 'streaming' AND is_summary IS NOT 1",
     ).get(sessionId, at)!.count,
-    atWork: ({ sessionId }) => sink.db.query<{ id: string; title: string }, []>(
-      "SELECT id, title FROM sessions WHERE is_agent = 1 AND status IN ('running', 'waiting_approval') ORDER BY created_at",
-    ).all().filter(({ id }) => engine.userSessionOf(id) === sessionId).map(({ id, title }) => ({ sessionId: id, title })),
+    atWork: ({ sessionId }) => [
+      ...sink.db.query<{ id: string; title: string }, []>(
+        "SELECT id, title FROM sessions WHERE is_agent = 1 AND status IN ('running', 'waiting_approval') ORDER BY created_at",
+      ).all().filter(({ id }) => engine.userSessionOf(id) === sessionId).map(({ id, title }) => ({ sessionId: id, title })),
+      ...live.assistantAgents?.atWorkElsewhere() ?? [],
+    ],
     day: (chat, since, signal) => dayForBriefing(daemon, chat, { since, now: Date.now(), zone: timeZone(), workspaceRoot: folder, signal }),
   };
 }
@@ -277,6 +280,8 @@ export function assistantOptions(parts: AssistantParts): AssistantModuleOptions 
       daemon.live.assistantHandoff?.dispose();
       daemon.live.assistantHandoff = assistant && new AssistantHandoff(daemon, assistant, parts.begin, () => timeZoneOf(daemon));
       daemon.live.assistant = assistant;
+      daemon.live.assistantAgents?.dispose();
+      daemon.live.assistantAgents = assistant && new AssistantAgents(daemon, assistant, () => timeZoneOf(daemon), tellApps);
       daemon.onAssistantPart(place ?? undefined);
       place?.begin();
     },

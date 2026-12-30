@@ -234,6 +234,13 @@ export class ChatsElsewhere implements TurnsElsewhere {
     return { at: svc?.isPeerReachableOnMesh(nodeId) ? 'there' : 'later' };
   }
 
+  /** The other machine that its agent works on, or goes on on; undefined when that is this one. */
+  machineOf(sessionId: string): { readonly nodeId: string; readonly name: string } | undefined {
+    const { at } = this.placeOf(sessionId);
+    const work = at === 'there' || at === 'later' ? this.goesOnFrom(sessionId)?.work : undefined;
+    return work && { nodeId: work.nodeId, name: this.nameOf(work) };
+  }
+
   /** Whether this machine has nothing to do with the next message of the chat but to pass it on. */
   goesOnElsewhere(sessionId: string): boolean {
     return this.placeOf(sessionId).at !== 'here';

@@ -1280,7 +1280,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       whoWatches: () => (live.ciWatchService ? watchPushes : undefined),
       toolsOf: (sessionId) => tools.list(sessionId),
       readAttachment: (sessionId, idAndName, signal) => readAttachment(sink, dataDir, sessionId, idAndName, signal),
-      titleOfAgent: (sessionId) => (sink.isAgentSession(sessionId) ? sink.getSession(sessionId)?.title : undefined),
+      titleOfAgent: (sessionId) => (sink.isAgentSession(sessionId) ? sink.getSession(sessionId)?.title : live.assistantAgents?.titleOf(sessionId)),
       handsOffAs: (sessionId) => live.assistantHandoff?.whoAsks(sessionId),
       onDelegate: async (req) => {
         if (live.assistantHandoff?.whoAsks(req.parentSessionId)) return live.assistantHandoff.handOff(req);
@@ -1290,8 +1290,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         const project = projectOfFolder(folder, sink.listProjects(), sink.listSessions());
         return spawnDelegatedSession({ ...asked, ...(project ? { projectId: project.id, ...(isSameFolder(folder, project.path) ? {} : { startIn: folder }) } : {}) });
       },
-      onDelegateWait: (req) => waitForAgent(daemon, req),
-      onDelegateManage: (req) => manageAgents(daemon, req),
+      // Those of the assistant can be on any machine.
+      onDelegateWait: (req) => live.assistantAgents?.wait(req) ?? waitForAgent(daemon, req),
+      onDelegateManage: (req) => live.assistantAgents?.manage(req) ?? manageAgents(daemon, req),
     });
     tools.registerAll(
       builtinCoreTools.map((tool) =>

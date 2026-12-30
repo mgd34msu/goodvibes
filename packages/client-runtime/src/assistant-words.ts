@@ -133,12 +133,15 @@ export const openAboutLabel = ({ source }: AssistantAbout): string => ABOUT[sour
 export const chatNotHere = (source: AssistantSource, state: AssistantState | undefined): string =>
   `The chat of this ${source === 'agent' ? 'agent' : 'run'} is ${state?.machine ? 'not on this machine' : 'no longer there'}.`;
 
+/** Whether an entry of its list can't go on without the user, who can do something about it now. */
+export const needsYouNow = ({ state, away }: AssistantItem): boolean => state === 'needsYou' && !away;
+
 /** What stands below a title of its list: what it waits for, its day, and when the assistant looks at it next. */
 export function itemLine(item: AssistantItem, now = Date.now()): string {
-  const { state, due, lookAt, machine } = item;
+  const { state, due, lookAt, machine, away } = item;
   const isOver = state === 'done' || state === 'dropped';
   const parts = [
-    state === 'working' ? 'an agent is at work on it' : '',
+    away ? `“${away.agent}” ${state === 'needsYou' ? 'waited for you' : 'was at work'} on ${away.machine}, which is off` : state === 'working' ? 'an agent is at work on it' : '',
     state === 'waiting' ? `waits for ${machine?.name ?? 'a machine'}` : '',
     isOver ? `${state === 'done' ? 'done' : 'let go'} ${nearDay(item.updatedAt, now)}` : '',
     due ? `${dueAt(due) < dayStart(now) && !isOver ? 'was due' : 'due'} ${dueText(due, now)}` : '',

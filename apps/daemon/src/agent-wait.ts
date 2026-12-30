@@ -10,9 +10,16 @@ type Ended = Pick<DelegateWaitResponse, 'sessionId' | 'status' | 'content'>;
 export interface AgentWait extends Omit<DelegateWaitRequest, 'parentSessionId'> {
   /** The chat that waits, or the connection of a program. Missing for an app, whose right to the agent has been checked. */
   readonly parentSessionId?: string | undefined;
+  /** Called when the answer is that of an agent which has ended. Without it the assistant needn't be told of that end any more. */
+  readonly onEnd?: (() => void) | undefined;
 }
 
-export async function waitForAgent(daemon: DaemonContext, req: AgentWait): Promise<DelegateWaitResponse> {
+type Daemon = Pick<
+  DaemonContext,
+  'clusterBridges' | 'daemonShutdownAbort' | 'engine' | 'exposure' | 'live' | 'narrowSessionCeiling' | 'policy' | 'sessionWaits' | 'sink'
+>;
+
+export async function waitForAgent(daemon: Daemon, req: AgentWait): Promise<DelegateWaitResponse> {
   const { live, sink, engine, exposure, policy, daemonShutdownAbort, narrowSessionCeiling } = daemon;
   if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
     return { sessionId: req.childSessionId, status: 'cancelled', content: '' };
@@ -24,6 +31,7 @@ export async function waitForAgent(daemon: DaemonContext, req: AgentWait): Promi
   if (req.parentSessionId !== undefined && !isAgentOf(daemon, req.parentSessionId, child)) {
     throw new Error(`Session "${req.childSessionId}" is not a delegated child of "${req.parentSessionId}"`);
   }
+  const noteEnd = req.onEnd ?? (() => live.assistantWork?.heard(child.id));
   /** What the agent has read counts as read by the one that gets its answer. */
   const passOn = (): void => {
     if (req.parentSessionId === undefined) return;
@@ -73,7 +81,7 @@ export async function waitForAgent(daemon: DaemonContext, req: AgentWait): Promi
   if ((now.status === 'idle' || now.status === 'closed') && !now.activeTurnId && !engine.isCutOffByPause(child.id)) {
     const last = readLastAssistant();
     const status = now.status === 'closed' && last.status !== 'completed' ? 'cancelled' : last.status;
-    live.assistantWork?.heard(child.id);
+    noteEnd();
     return { sessionId: child.id, status, content: answerOf(status, last.content), ...resolveChildWorktreeMeta() };
   }
   if (req.signal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped) {
@@ -91,7 +99,7 @@ export async function waitForAgent(daemon: DaemonContext, req: AgentWait): Promi
     const finish = (res: Ended, isAgentOver = true): void => {
       if (settled) return;
       settled = true;
-      if (isAgentOver) live.assistantWork?.heard(child.id);
+      if (isAgentOver) noteEnd();
       clearTimeout(timer);
       unsub();
       req.signal?.removeEventListener('abort', onAbort);

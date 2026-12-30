@@ -493,6 +493,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly powerManagerOptions?: PowerManagerOptions | undefined;
   readonly readSetting?: ((key: string) => unknown) | undefined;
   readonly writeSetting?: ((key: string, value: unknown) => void) | undefined;
+  /** Takes back what was chosen, on all machines of the group. */
+  readonly unsetSetting?: ((key: string) => void) | undefined;
   readonly subscribeSetting?: ((key: string, cb: (newValue: unknown) => void) => () => void) | undefined;
   readonly onCiFailure?: ((target: CiWatchTarget, checks?: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
   readonly ciRepairSessions?: CiRepairSessions | undefined;
@@ -1283,13 +1285,13 @@ export function createDefaultOptInCatalog(deps: {
               await resolvedSecretPort?.setAll({ [speechServerKey(id)]: key });
             },
             unchoose: (id) => {
-              for (const key of settingsOfService(id, (name) => deps.readSetting?.(name))) deps.writeSetting?.(key, '');
+              for (const key of settingsOfService(id, (name) => deps.readSetting?.(name))) deps.unsetSetting?.(key);
             },
           },
         );
         deps.onVoiceReady?.(service);
         return service;
-      });
+      }, deps.shareList);
     }),
     entry('mod-payments', async () => {
       const { createPaymentsModule } = await import('@goodvibes/mod-payments');

@@ -16,6 +16,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import type { PagePart, ReadImage } from '@goodvibes/tools-core';
+import { sendOrTake, type AnswerAhead } from './answer-ahead.ts';
 import { BUILTIN_PROVIDER_MAP, type BuiltinProviderSpec } from './provider-catalog.ts';
 import { BARE_MODEL_TAG_SUFFIX_RE, KNOWN_COLON_PROVIDER_PREFIXES } from './catalog.ts';
 import type { AwsCredentials } from './cloud-auth.ts';
@@ -42,7 +43,21 @@ export interface NativeDriverSession extends DriverSession {
   getContextEdits?(): readonly ContextEditEntry[];
   /** The model that answered last, and the tokens the next request takes. */
   contextUse?(): { readonly model: string; readonly usedTokens: number };
+  /**
+   * Begins the answer to a message that is perhaps not over yet, without changing anything in the conversation. The turn
+   * that gets it as `ahead` goes on with it, when that asks the model for the same.
+   */
+  answerAhead?(prompt: string, about: AboutTurn): Promise<AnswerAhead>;
   getHistoryMessageIds?(): readonly { readonly index: number; readonly id: string; readonly role: ConversationMessage['role']; readonly turnMessageId?: string | undefined }[];
+}
+
+/** What the first request of a turn depends on beside the prompt. */
+export interface AboutTurn {
+  readonly attachments?: readonly AttachmentRecord[] | undefined;
+  /** What the user wrote, when the prompt has more than that around it. */
+  readonly userText?: string | undefined;
+  /** The model that gave the reply before this one, as it was chosen; missing when that is not kept. */
+  readonly lastModel?: string | undefined;
 }
 
 export type NativeProviderKind = 'openai' | 'openai-responses' | 'anthropic' | 'google' | 'openrouter' | 'ollama' | 'custom';
@@ -1202,10 +1217,10 @@ export async function fetchProviderOnce(
   },
 ): Promise<Response> {
   const rawInit = typeof initOrFactory === 'function' ? initOrFactory() : initOrFactory;
-  // Centrally refuse HTTP 30x redirects on all provider inference requests to prevent SSRF bypass & header exfiltration
-  const init: RequestInit = { ...rawInit, redirect: 'error' };
-  let resp: Response;
-  if (fetchImpl === fetch) {
+  const send = async (signal: AbortSignal | undefined): Promise<Response> => {
+    // Centrally refuse HTTP 30x redirects on all provider inference requests to prevent SSRF bypass & header exfiltration
+    const init: RequestInit = { ...rawInit, redirect: 'error', ...(signal ? { signal } : {}) };
+    if (fetchImpl !== fetch) return fetchImpl(url, init);
     let targetUrl: URL;
     let addresses: readonly string[];
     if (options.resolvedAddresses && options.resolvedAddresses.length > 0) {
@@ -1215,20 +1230,21 @@ export async function fetchProviderOnce(
       const dest = await resolveSafeServiceDestination(url, `the address of ${options.label}`, {
         allowQuery: true,
         ...(options.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : {}),
-        signal: init.signal ?? undefined,
+        signal,
       });
       targetUrl = dest.url;
       addresses = dest.addresses;
     }
-    resp = await pinnedHttpRequestAnyAddress(targetUrl, addresses, {
+    return pinnedHttpRequestAnyAddress(targetUrl, addresses, {
       method: init.method ?? 'GET',
       headers: toPinnedHeadersRecord(init.headers),
       body: toPinnedBody(init.body),
-      signal: init.signal ?? undefined,
+      signal,
     });
-  } else {
-    resp = await fetchImpl(url, init);
-  }
+  };
+  const signal = rawInit.signal ?? undefined;
+  // What asks a model is a POST; the others only read what it can do
+  const resp = rawInit.method === 'POST' ? await sendOrTake({ url, body: rawInit.body }, send, signal) : await send(signal);
   const responseObserver = responseObserverStorage.getStore();
   if (responseObserver) {
     try {

@@ -311,6 +311,13 @@ export async function sendPluginChannelMessage(
   };
 }
 
+/** Whether a plugin has something to say at this stage, or may have, depending on what it is about. */
+export function hasPluginHooks(ctx: PluginHostDispatchContext, stage: PluginHookStage, target: string): boolean {
+  const isOne = (pattern: string): boolean => pattern === stage || matchesPluginHookPattern(pattern, stage, target);
+  return [...ctx.activePlugins.values()].some((active) => isLiveActive(active) && active.hooks.some(({ pattern }) => isOne(pattern)))
+    || ctx.bundleLoader.listHookPackBundles().some(({ hooks }) => hooks.some((entry) => entry.stage === stage && isOne(entry.pattern)));
+}
+
 export async function runPluginHooks(
   ctx: PluginHostDispatchContext,
   stage: PluginHookStage,

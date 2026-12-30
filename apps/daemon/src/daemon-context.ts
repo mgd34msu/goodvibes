@@ -77,6 +77,7 @@ import type {
   McpToolPinStore,
   ToolRegistry,
 } from '@goodvibes/tools-core';
+import type { AnswersAhead } from './answers-ahead.ts';
 import type { AnswersInCalls } from './answers-in-calls.ts';
 import type { AssistantHandoff } from './assistant-handoff.ts';
 import type { AssistantWork } from './assistant-work.ts';
@@ -584,6 +585,7 @@ export interface DaemonContext {
   /** What programs ask of the replies that are on their way, by the message each one is to. */
   readonly askedReplies: Map<string, AskedReply>;
   readonly answersInCalls: AnswersInCalls;
+  readonly answersAhead: AnswersAhead;
   readonly bootRollback: BootRollbackCoordinator;
   readonly autoUpdater: DaemonAutoUpdater;
   readonly updates: Updates;

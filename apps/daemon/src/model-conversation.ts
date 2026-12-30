@@ -64,9 +64,9 @@ function outputOf(sink: EventSink, turn: Turn, callId: string): string | undefin
  * on in another one below what was written beside it.
  */
 function whereItStands(parts: readonly MessageRecord[], message: ConversationMessage): ConversationMessage {
-  const { id, role, turnMessageId, toolCallId, toolCalls } = message;
+  const { id, role, turnMessageId, toolCallId, endsCall, toolCalls } = message;
   if (!parts.some((part) => part.id === turnMessageId)) return message;
-  const callId = toolCallId ?? toolCalls?.[0]?.id;
+  const callId = toolCallId ?? endsCall ?? toolCalls?.[0]?.id;
   const text = role === 'assistant' ? message.content.trim() : '';
   const at = callId !== undefined ? parts.find(({ tools }) => tools?.some((call) => call.callId === callId))
     : text ? parts.findLast(({ content }) => content.includes(text)) : undefined;
@@ -211,14 +211,25 @@ interface PartInChat extends ModelMessagesPart {
   readonly messages: readonly KeptMessage[];
 }
 
-/** What was kept of a turn, as far as the chat goes: when the user has taken out what was written into the reply, all that came after it is out, too. */
+/**
+ * What was kept of a turn, as far as the chat goes: when the user has taken out what was written into the reply, or a part
+ * of the reply itself, all that came after it is out, too.
+ */
 function partsInChat(sink: EventSink, turn: Turn, parts: readonly ModelMessagesPart[], isShown: (messageId: string) => boolean): PartInChat[] {
   const inChat: PartInChat[] = [];
+  /** A reply in one message has another id in a copy of the chat than what was kept of it says. */
+  let hasShown = false;
+  const isOut = ({ id, role, takenIn, turnMessageId }: KeptMessage): boolean => {
+    if (takenIn !== undefined && id !== undefined) return !isShown(id);
+    if (role !== 'assistant' || turnMessageId === undefined) return false;
+    const isHere = isShown(turnMessageId);
+    hasShown ||= isHere;
+    return hasShown && !isHere;
+  };
   for (const part of parts) {
     const messages = readPart(sink, turn, part);
     // What a summary left of the conversation was kept before it already.
-    const end = part.summaryId !== undefined ? -1
-      : messages.findIndex(({ id, takenIn }) => takenIn !== undefined && id !== undefined && !isShown(id));
+    const end = part.summaryId !== undefined ? -1 : messages.findIndex(isOut);
     inChat.push({ ...part, messages: end < 0 ? messages : messages.slice(0, end) });
     if (end >= 0) break;
   }

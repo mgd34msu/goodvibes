@@ -18,6 +18,8 @@ export interface MessageIn {
   readonly endsText?: boolean | undefined;
   /** The user didn't write it: it tells of something that has happened. Nobody waits for an answer, so the next step reads it. */
   readonly isNews?: boolean | undefined;
+  /** The agent itself has written it to the user, outside of this reply. It reads it with the next message or step, and nothing waits for that. */
+  readonly isOwn?: boolean | undefined;
 }
 
 /** A message that waits for the next step of the work, and what the model has said to it already. */
@@ -51,6 +53,11 @@ const READ_AT_WORK = '[The user wrote this while you were at work. Answer it fir
 const TOLD_AT_WORK = '[This has happened while you were at work. Say first, in a sentence or two, what the user has to know of it, and go on with your work in the same answer: '
   + 'your next tool call comes right after your words. What you were asked for before still holds.]';
 
+/** What the agent reads of something it has written by itself while it was at work. */
+const writtenByItself = (text: string): string =>
+  `[While you were at work you looked at something by yourself, and wrote this to the user:\n${quoted(text)}\n`
+  + 'The user has it already, so don\'t say it again. Nobody waits for you to answer it.]';
+
 const answeredBefore = (answer: string): string =>
   `[The user wrote this while you were at the step before, and you have answered it already. The user has read this answer, so don't say it again:\n${quoted(answer)}\n`
   + 'Do now what is still to be done for the message, and go on with your work. When nothing is left to do or to say, end here without a word.]';
@@ -80,28 +87,33 @@ export class WorkBeside implements CallsBeside {
 
   put(message: MessageIn): void {
     this.messages.push(message);
+    if (message.isOwn) return;
     this.onMessage?.(message);
     this.ring();
   }
 
+  /** Whether one waits that the model has to say or do something about. */
   get hasMessage(): boolean {
-    return this.messages.length > 0;
+    return this.messages.some(({ isOwn }) => !isOwn);
   }
 
   /** What of the user the model has not said a word to yet. */
   unanswered(): MessageIn[] {
-    return this.messages.filter(({ answered, isNews }) => answered === undefined && !isNews);
+    return this.messages.filter(({ answered, isNews, isOwn }) => answered === undefined && !isNews && !isOwn);
   }
 
-  /** What the user has written and still waits, with what the model has said to it, for one more answer beside a step. `note` goes with the last. */
+  /**
+   * What the user has written and still waits, with what the model has said to it, for one more answer beside a step, and what
+   * the model has written by itself before that. `note` goes with the last.
+   */
   conversation(note: string): ConversationMessage[] {
-    const written = this.messages.filter(({ isNews }) => !isNews);
-    const newest = written.at(-1);
-    return written.flatMap(({ id, content, attachments, answered }): ConversationMessage[] => [
+    const newest = this.messages.findLast(({ isNews, isOwn }) => !isNews && !isOwn);
+    const written = this.messages.slice(0, newest ? this.messages.indexOf(newest) + 1 : 0).filter(({ isNews }) => !isNews);
+    return written.flatMap(({ id, content, attachments, answered, isOwn }): ConversationMessage[] => [
       {
         id,
         role: 'user',
-        content: id === newest?.id ? `${content}\n\n${note}${this.goingOn()}` : content,
+        content: isOwn ? writtenByItself(content) : id === newest?.id ? `${content}\n\n${note}${this.goingOn()}` : content,
         ...(attachments?.length ? { attachments } : {}),
       },
       ...(answered === undefined ? [] : [{ role: 'assistant' as const, content: answered }]),
@@ -126,12 +138,12 @@ export class WorkBeside implements CallsBeside {
 
   /** Waits for the next message or result, unless there is one already. */
   async untilNews(): Promise<void> {
-    while (!this.signal.aborted && this.messages.length === 0 && this.results.length === 0 && this.calls.size > 0) await this.bell.promise;
+    while (!this.signal.aborted && !this.hasMessage && this.results.length === 0 && this.calls.size > 0) await this.bell.promise;
   }
 
   /** Waits until a message has come in and a call that ends soon has ended. */
   private async untilAsked(): Promise<void> {
-    while (this.messages.length === 0) {
+    while (!this.hasMessage) {
       if (this.signal.aborted) return new Promise<never>(() => {});
       await this.bell.promise;
     }
@@ -189,7 +201,7 @@ export class WorkBeside implements CallsBeside {
 
   /** Whether neither a message waits nor a call goes on. */
   get isDone(): boolean {
-    return this.messages.length === 0 && this.results.length === 0 && this.calls.size === 0;
+    return !this.hasMessage && this.results.length === 0 && this.calls.size === 0;
   }
 
   /** Takes nothing in from now on, unless something is still to be done. Gives whether that is so. */
@@ -199,26 +211,32 @@ export class WorkBeside implements CallsBeside {
   }
 
   /** What the model gets with its next step, or, when the reply `isOver`, with the next message. */
-  take(isOver: boolean): { readonly results: ConversationMessage[]; readonly messages: ConversationMessage[] } {
+  take(isOver: boolean): {
+    readonly results: ConversationMessage[];
+    readonly messages: ConversationMessage[];
+    /** Those of them that the model has to say or do something about. */
+    readonly requests: ConversationMessage[];
+  } {
     const { results, messages } = this;
     this.results = [];
     this.messages = [];
     const goingOn = isOver ? '' : this.goingOn();
+    const newest = messages.findLastIndex(({ isOwn }) => !isOwn);
     const noteOn = ({ answered, isNews }: WaitingMessage, isNewest: boolean): string[] => {
       if (answered !== undefined) return [answeredBefore(answered)];
       return isOver ? [] : [`${isNews ? TOLD_AT_WORK : READ_AT_WORK}${isNewest ? goingOn : ''}`];
     };
-    return {
-      results,
-      messages: messages.map((message, i): ConversationMessage => ({
+    const taken = messages.map((message, i): ConversationMessage => (message.isOwn
+      ? { id: message.id, role: 'user', written: '', content: writtenByItself(message.content), takenIn: 'answered' }
+      : {
         id: message.id,
         role: 'user',
         written: message.written,
-        content: [message.content, ...noteOn(message, i === messages.length - 1)].join('\n\n'),
+        content: [message.content, ...noteOn(message, i === newest)].join('\n\n'),
         ...(message.attachments?.length ? { attachments: message.attachments } : {}),
         takenIn: message.answered === undefined ? 'to-answer' : 'answered',
-      })),
-    };
+      }));
+    return { results, messages: taken, requests: taken.filter((_message, i) => !messages[i]?.isOwn) };
   }
 
   /** The reply is over: ends what still goes on, and waits until it has. */

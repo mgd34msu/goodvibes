@@ -2184,6 +2184,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             mcpGeneration: startedMcpGeneration,
             ...(driver.id === 'acp' ? { acpAgentId: liveSec.acpAgentId } : {}),
             seenThrough: driver.id === 'native' ? previousMessageId : reopened?.lastMessageId,
+            // The history a new conversation begins with doesn't have what the assistant wrote by itself while the program started.
+            untold: reopened || driver.id === 'native' ? reopened?.untold
+              : sink.newestMessages(ctx.session.id, ({ id }) => id === ctx.userMessageId)
+                .flatMap(({ id, unasked }) => (unasked && !storedMessages.some((m) => m.id === id) ? [id] : [])),
             isWorkStopped: reopened?.isWorkStopped,
             instructionsHash: (startedSession.hasInstructions ? undefined : reopened?.instructionsHash)
               ?? instructionsHash(liveSec.systemPrompt),
@@ -2441,7 +2445,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           // a rewind has not taken out of the conversation.
           const isStored = (id: string | undefined): id is string => id !== undefined && sink.aboutMessage(id)?.sessionId === ctx.session.id;
           const waiting = isHeld ? [] : undelivered.list(ctx.session.id).filter((m) => isStored(m.id));
-          const sought = new Set([...waiting.map((m) => m.id), program.seenThrough].filter(isStored));
+          const untold = new Set(program.untold);
+          const sought = new Set([...waiting.map((m) => m.id), program.seenThrough, ...untold].filter(isStored));
           const recent = sink.newestMessages(ctx.session.id, ({ id }) => {
             sought.delete(id);
             return sought.size === 0;
@@ -2456,11 +2461,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           /** Something can stand between the parts of its own reply. It knows all of them. */
           const isOfItsReply = (m: MessageRecord): boolean =>
             m.role === 'assistant' && !m.unasked && m.turnId !== undefined && m.turnId === recent[seen]?.turnId;
-          const unseen = seen < 0
-            ? []
-            : recent.slice(seen + 1).filter((m) =>
-                m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && (m.content.trim() || m.attachments?.length)
-                && !isOfItsReply(m) && !handed.some((h) => h.id === m.id));
+          const unseen = recent.filter((m, i) =>
+            (untold.has(m.id) || (seen >= 0 && i > seen))
+            && m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && (m.content.trim() || m.attachments?.length)
+            && !isOfItsReply(m) && !handed.some((h) => h.id === m.id));
           const hasMissedMessage = unseen.some((m) => m.unasked || (m.role === 'user' && !m.ownTurn));
           if (driver.id !== 'native' && !isHeld) {
             const catchUp = formatHandoffPrefix({
@@ -2521,6 +2525,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             if (!isHeldBack) {
               daemon.pageContexts.told(ctx.session.id, fromPages);
               skillsChange?.told();
+              if (!isHeld) program.untold = program.untold?.filter((id) => !untold.has(id) && !unseen.some((m) => m.id === id));
             }
             program.turnMessageId = ctx.userMessageId;
             program.isWorkStopped = false;
@@ -2638,6 +2643,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (isPromptSent && !isHeldBack) skillsChange?.notTold();
               isPromptSent = false;
               if (program.seenThrough === newestKnown) program.seenThrough = seenBefore;
+              program.untold = [...new Set([...untold, ...program.untold ?? []])];
               program.instructionsHash = instructionsBefore;
               for (const message of handed) undelivered.add(ctx.session.id, message);
               if (!isHeldBack) daemon.pageContexts.notTold(ctx.session.id, fromPages);
@@ -2813,7 +2819,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const asked = wanted && isOwnCommand ? { ...wanted, wishes: { ...wanted.wishes, form: undefined } } : wanted;
           const sendTurn = () => {
             const reply = dSession.sendTurn(turnPrompt, turnCallbacks, ctx.signal);
-            if (driver.id === 'native') daemon.intoReplies.begins(ctx.turnId, dSession);
+            if (driver.id === 'native') daemon.intoReplies.begins({ sessionId: ctx.session.id, turnId: ctx.turnId, userMessageId: ctx.userMessageId }, dSession);
             return reply;
           };
           const runDriverTurn = () =>

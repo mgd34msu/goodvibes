@@ -326,6 +326,8 @@ export interface ActiveDriverSessionEntry {
   isWorkStopped?: boolean | undefined;
   /** The newest message the program has; none while it has not been given one. */
   seenThrough?: string | undefined;
+  /** What the assistant has written by itself beside its replies, and the program hasn't been told of yet, the oldest first. */
+  untold?: readonly string[] | undefined;
   /** The message the program's newest turn began with; `seenThrough` ends that turn. */
   turnMessageId?: string | undefined;
   /** Which instructions of GoodVibes and the user the program's conversation holds. */

@@ -158,30 +158,40 @@ function* readConversation(sink: EventSink, dataDir: string, sessionId: string, 
   };
   const groups: Array<{ readonly turnId: string | undefined; readonly messages: MessageRecord[] }> = [];
   const byTurn = new Map<string, MessageRecord[]>();
-  for (const m of all) {
-    if (exceptTurnId !== undefined && m.turnId === exceptTurnId) continue;
-    const ofTurn = m.turnId === undefined ? undefined : byTurn.get(m.turnId);
+  const lastOf = new Map(all.map((m, i) => [m.turnId, i]));
+  let turnId: string | undefined;
+  for (const [i, m] of all.entries()) {
+    // What the assistant wrote by itself stands in the reply that goes on below it. Of the turn that is about to be
+    // answered it is all since the user's message, which the agent gets when it begins with that.
+    const isWithin = m.unasked !== undefined && turnId !== undefined && (turnId === exceptTurnId || i < (lastOf.get(turnId) ?? 0));
+    if (!isWithin) turnId = m.turnId;
+    if (exceptTurnId !== undefined && turnId === exceptTurnId) continue;
+    const ofTurn = turnId === undefined ? undefined : byTurn.get(turnId);
     if (ofTurn) {
       ofTurn.push(m);
       continue;
     }
     const messages = [m];
-    groups.push({ turnId: m.turnId, messages });
-    if (m.turnId !== undefined) byTurn.set(m.turnId, messages);
+    groups.push({ turnId, messages });
+    if (turnId !== undefined) byTurn.set(turnId, messages);
   }
   const keptOf = (turnId: string): PartInChat[] => partsInChat(sink, { sessionId, turnId }, kept.get(turnId) ?? [], (id) => byId.has(id));
   // A summary holds everything before it.
   const summary = groups.findLastIndex(({ turnId, messages }) =>
     turnId !== undefined && kept.get(turnId)?.some(({ summaryId }) => summaryId !== undefined) && lastSummary(messages, keptOf(turnId)) !== undefined);
   const conversation: ConversationMessage[] = [];
+  /** What the assistant wrote by itself while it was at work can stand below the reply that has taken it in. */
+  const takenIn = new Set<string | undefined>();
   for (const { turnId, messages: stored } of groups.slice(Math.max(0, summary))) {
     yield;
-    const messages = stored.map(whole);
+    const messages = stored.filter(({ id }) => !takenIn.has(id)).map(whole);
     if (turnId === undefined || !kept.has(turnId)) {
       for (const m of messages) conversation.push(...fromStoredMessage(sink, m));
       continue;
     }
-    for (const m of keptTurn(sink, { sessionId, turnId }, messages, keptOf(turnId), messageOf, contentOf)) conversation.push(m);
+    const parts = keptOf(turnId);
+    for (const m of keptTurn(sink, { sessionId, turnId }, messages, parts, messageOf, contentOf)) conversation.push(m);
+    for (const m of parts.flatMap((part) => part.messages)) if (m.takenIn) takenIn.add(m.id);
   }
   // The chat has no filler after a summary.
   return conversation.flatMap((m, i) => (m.id !== undefined && byId.get(m.id)?.isSummary ? [m, ...fillerBefore(conversation[i + 1])] : [m]));
@@ -228,7 +238,7 @@ function partsInChat(sink: EventSink, turn: Turn, parts: readonly ModelMessagesP
 /** The summary a turn goes on from. When its reply is no longer shown, only one made before the reply counts. */
 function lastSummary(messages: readonly MessageRecord[], parts: readonly PartInChat[]): PartInChat | undefined {
   const summaries = parts.filter((p) => p.summaryId !== undefined);
-  if (messages.some((m) => m.role === 'assistant')) return summaries.at(-1);
+  if (messages.some((m) => m.role === 'assistant' && !m.unasked)) return summaries.at(-1);
   const lastId = messages.at(-1)?.id;
   return summaries.findLast((p) => p.messages.at(-1)?.id === lastId);
 }
@@ -243,7 +253,7 @@ function keptTurn(
 ): ConversationMessage[] {
   const user = messages.find((m) => m.role === 'user');
   /** Several when the user wrote something into it: it goes on below that in a message of its own. */
-  const replies = messages.filter((m) => m.role === 'assistant');
+  const replies = messages.filter((m) => m.role === 'assistant' && !m.unasked);
   const [reply] = replies;
   const summary = lastSummary(messages, parts);
   const isWhole = summary !== undefined;
@@ -277,7 +287,8 @@ function keptTurn(
   const known = new Set([...parts.flatMap((p) => p.messages), ...given].flatMap(({ id, turnMessageId }) => [id, turnMessageId]));
   const toAnswer = new Set(parts.flatMap((p) => p.messages.flatMap(({ id, takenIn }) => (takenIn === 'to-answer' ? [id] : []))));
   /** The last that was kept something of. A reply is over at the message it took in. */
-  const last = replies.length === 1 ? reply : messages.findLast(({ id, role }) => known.has(id) && (role === 'assistant' || toAnswer.has(id)));
+  const last = replies.length === 1 ? reply
+    : messages.findLast(({ id, role, unasked }) => known.has(id) && !unasked && (role === 'assistant' || toAnswer.has(id)));
   return [...given, ...messages.flatMap((m) => {
     if (m === last && m.role === 'assistant') return notKept(sink, m, given);
     return m === user || known.has(m.id) ? [] : fromStoredMessage(sink, m);

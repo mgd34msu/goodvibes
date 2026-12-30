@@ -98,6 +98,7 @@ export class IdleDriverSessions {
       instructionsHash: entry.instructionsHash,
       resume,
       ...(entry.isWorkStopped ? { isWorkStopped: true } : {}),
+      ...(entry.untold?.length ? { untold: entry.untold } : {}),
       lastMessageId: entry.seenThrough,
     }, turnEnds ?? (entry.turnMessageId === undefined ? undefined : { [entry.turnMessageId]: entry.seenThrough }));
   }

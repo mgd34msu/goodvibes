@@ -1250,8 +1250,8 @@ export class NativeAgentDriver implements AgentDriver {
           tellConversation();
         };
         const takenIn = (isOver: boolean) => {
-          const { results, messages } = beside.take(isOver);
-          return { messages, all: [...results.map((result) => ({ id: nextMessageId(), ...result })), ...messages] };
+          const { results, messages, requests } = beside.take(isOver);
+          return { requests, all: [...results.map((result) => ({ id: nextMessageId(), ...result })), ...messages] };
         };
         const noteRules = (err: unknown, mdl: string): void => {
           stoppedFor = noteStopped(stoppedFor, err, mdl);
@@ -1878,7 +1878,7 @@ export class NativeAgentDriver implements AgentDriver {
                 usage: turnUsage,
               };
             }
-            const { messages: written, all: news } = takenIn(false);
+            const { requests: written, all: news } = takenIn(false);
             if (written.some((message) => message.takenIn === 'to-answer')) {
               goOnBelow();
               hasWords = false;
@@ -2982,6 +2982,7 @@ export class NativeAgentDriver implements AgentDriver {
             attachments,
             endsText: message?.endsText,
             isNews: message?.isNews,
+            isOwn: message?.isOwn,
           });
         },
         answerAhead: async (prompt: string, about: AboutTurn): Promise<AnswerAhead> => {

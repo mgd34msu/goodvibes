@@ -1775,9 +1775,10 @@ export function handleDaemonEvent(
     return;
   }
 
-  if (env.event.type === 'purchases.updated' && env.event.bankAsks && env.event.bankAsks.sessionId !== tui.activeSessionId) {
+  const asks = env.event.type === 'purchases.updated' ? env.event.bankAsks : env.event.type === 'browser.asked' ? env.event : undefined;
+  if (asks && asks.sessionId !== tui.activeSessionId) {
     // Its own chat says it itself.
-    showNote(tui, sanitizeDisplayText(env.event.bankAsks.text));
+    showNote(tui, sanitizeDisplayText(asks.text));
     actions.renderNow();
     return;
   }

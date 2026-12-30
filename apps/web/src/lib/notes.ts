@@ -1,5 +1,6 @@
 /** Notifications a window shows by itself, without a push. */
 import type { ApprovalRecord } from '@goodvibes/contracts';
+import { BROWSER_ASKS_TITLE, type BrowserAsksNote } from '@goodvibes/contracts/browser-view';
 import { BANK_ASKS_TITLE, type BankAsksNote } from '@goodvibes/contracts/purchases';
 import { getAppBasePath, invokeTauri, isTauriDesktop } from './desktop-bridge.ts';
 import { getPushOwnerScope } from './push-scope.ts';
@@ -65,17 +66,22 @@ export async function tellOfApproval({ id, sessionId, summary }: ApprovalRecord,
   }, scope);
 }
 
-/** Tells that the user's bank checks a payment, unless they have that chat in front of them. The window they are in says it itself. */
-export async function tellOfBank({ windowId, sessionId, text }: BankAsksNote, scope: string | null, sayHere: (text: string) => void): Promise<void> {
+/**
+ * Tells that the user's bank checks a payment, or that an agent needs them in the browser, unless they have that chat in
+ * front of them. The window they are in says it itself.
+ */
+export async function tellOfNeed(asks: BankAsksNote | BrowserAsksNote, scope: string | null, sayHere: (text: string) => void): Promise<void> {
+  const { sessionId, text } = asks;
+  const isBank = 'windowId' in asks;
   const seen = (await shownInWindows()).filter((shown) => shown.hasFocus && shown.scope === scope);
   if (seen.some((shown) => shown.sessionId === sessionId)) return;
   if (document.hasFocus()) sayHere(text);
   else if (seen.length === 0) {
     await tell({
-      title: BANK_ASKS_TITLE,
+      title: isBank ? BANK_ASKS_TITLE : BROWSER_ASKS_TITLE,
       body: text,
       // The desktop app shows each only once.
-      tag: isTauriDesktop() ? `bank-${windowId}` : `needs-input-${sessionId}`,
+      tag: !isTauriDesktop() ? `needs-input-${sessionId}` : isBank ? `bank-${asks.windowId}` : `browser-${sessionId}-${Date.now()}`,
       sessionId,
       route: `#/session/${encodeURIComponent(sessionId)}`,
       data: { kind: 'needs-input' },

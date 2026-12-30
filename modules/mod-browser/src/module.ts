@@ -75,6 +75,11 @@ export function createBrowserModule(
     readonly device?: (() => string) | undefined;
     /** The user is done with what the agent asked them to do in the browser, and the chat has to go on by itself with `told`. */
     readonly onHandedBack?: ((sessionId: string, told: string) => void) | undefined;
+    /**
+     * Has an agent wait in its reply for what it asks the user to do, and the user told of it. Undefined for a chat with the
+     * user, whose reply ends and tells them itself.
+     */
+    readonly whileAsked?: ((sessionId: string, request: string, wait: () => Promise<string>) => Promise<string> | undefined) | undefined;
   },
 ): GoodVibesModule {
   const effectiveFactory: BrowserController | (() => BrowserController) = controllerOrFactory
@@ -145,8 +150,13 @@ export function createBrowserModule(
         onDone: options?.onHandedBack,
       };
       stopListening = ctx.subscribeEvents?.(({ event }) => {
-        if (event.type === 'turn.started') activeCtrl.views.asksNoMore(event.sessionId);
-      }, { domains: ['turn'] });
+        const { views } = activeCtrl;
+        if (event.type === 'turn.started') views.asksNoMore(event.sessionId);
+        else if (event.type === 'message.upserted') {
+          const { role, ownTurn, sessionId, createdAt } = event.message;
+          if (role === 'user' && !ownTurn) views.written(sessionId, createdAt);
+        } else if (event.type === 'queue.enqueued' && !event.item.ownTurn) views.written(event.item.sessionId, event.item.createdAt);
+      }, { domains: ['turn', 'session', 'queue'] });
 
       /**
        * A step of the agent. While the user has the browser it waits, also in its middle, and afterwards it is told of it. When
@@ -491,7 +501,7 @@ export function createBrowserModule(
       ctx.registerTool?.({
         name: ASK_USER_TOOL,
         description: 'Ask the user to do something themselves on an open browser page, where you can\'t go on without them: signing in, a code from their phone, a puzzle that is to be solved by a person. '
-          + 'They get a button that shows them the page, where they can click and type. This only asks and doesn\'t wait: end your reply after it, with a sentence on what they are asked to do. Once they hand the browser back, you go on by yourself.',
+          + 'They get a button that shows them the page, where they can click and type. The answer says how to go on. In a chat with the user it comes at once: end your reply then, with a sentence on what they are asked to do, and you go on by yourself once they hand the browser back. In the work of an agent it comes once they are done.',
         riskClass: 'read',
         inputSchema: z.object({
           pageId: z.string().min(1),
@@ -504,6 +514,9 @@ export function createBrowserModule(
           const { ctrl, sessionId } = resolved;
           const { pageId, request } = input as { pageId: string; request: string };
           ctrl.assertPageOwnedBySession(pageId, sessionId);
+          const told = sessionId === undefined ? undefined
+            : options?.whileAsked?.(sessionId, request, () => ctrl.views.askAndWait(sessionId, pageId, request, toolCtx));
+          if (told) return { output: await told };
           ctrl.views.ask(sessionId ?? '', pageId, request);
           return { output: 'The user is asked, and has a button that shows them the page. End your reply now, and say in a sentence what they are asked to do. You go on by yourself once they hand the browser back.', detail: request };
         },

@@ -2,7 +2,7 @@
  * The connected calendars as the other machines of the group have them too: the accounts, which of their calendars are
  * wanted, and the feeds. The sign-ins and the addresses of the feeds go there with the other keys.
  */
-import { isThisComputer, type SharedList } from '@goodvibes/contracts';
+import { entryOfKey, isThisComputer, type SharedList } from '@goodvibes/contracts';
 import { z } from 'zod';
 import type { CalendarAccountRecord } from './accounts.ts';
 import type { CalendarStore } from './index.ts';
@@ -35,6 +35,8 @@ export function sharedCalendars(store: () => CalendarStore): readonly SharedList
     ({ ...account, hasKey: store().accounts.hasSignIn(id) });
   /** A calendar server that runs on this computer is not on the others. */
   const accounts = (): CalendarAccountRecord[] => store().accounts.listAccounts().filter(({ caldavUrl }) => !isOnThisComputer(caldavUrl));
+  const isAccountOnlyHere = (id: string): boolean => isOnThisComputer(store().accounts.getAccount(id)?.caldavUrl);
+  const isFeed = (id: string): boolean => store().accounts.listSubscriptions().some((feed) => feed.id === id);
   const feeds = (): Map<string, z.infer<typeof SharedFeedSchema>> => new Map(store().accounts.listSubscriptions()
     .filter(({ id }) => !isOnThisComputer(store().accounts.feedAddressOf(id)))
     .map(({ id, label, maskedUrl, calendarId }) => [id, { label, maskedUrl, calendarId }]));
@@ -58,6 +60,8 @@ export function sharedCalendars(store: () => CalendarStore): readonly SharedList
         return 'put';
       },
       remove: async (id) => { await store().removeAccount(id); },
+      isOnlyHere: isAccountOnlyHere,
+      ofKey: entryOfKey('calendar.account.', (id) => store().accounts.getAccount(id) !== null),
     },
     {
       name: 'calendar-feeds',
@@ -72,6 +76,8 @@ export function sharedCalendars(store: () => CalendarStore): readonly SharedList
         return 'put';
       },
       remove: async (id) => { await store().removeSubscription(id); },
+      isOnlyHere: (id) => isFeed(id) && isOnThisComputer(store().accounts.feedAddressOf(id)),
+      ofKey: entryOfKey('calendar.subscription.', isFeed),
     },
     {
       name: 'wanted-calendars',
@@ -87,6 +93,7 @@ export function sharedCalendars(store: () => CalendarStore): readonly SharedList
       },
       // It went with its account, or the account doesn't have it any more.
       remove: () => {},
+      isOnlyHere: (id) => isAccountOnlyHere(CalendarIdSchema.parse(JSON.parse(id))[0]),
     },
   ];
 }

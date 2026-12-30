@@ -1374,7 +1374,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       })
       .catch(() => {});
   };
-  const shared = daemonCtx.sharedLists.share(sharedKeys(secrets, useChangedKeys));
+  const shared = daemonCtx.sharedLists.share(sharedKeys(secrets, useChangedKeys, daemonCtx.sharedLists.placeOfKey));
   secrets.onChanged = () => shared.changed();
   await registry.register(createSecretsModule(secrets, {
     onChange: (changedKey) => useChangedKeys([changedKey]),

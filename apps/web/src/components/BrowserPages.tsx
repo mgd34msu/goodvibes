@@ -1,7 +1,9 @@
-/** The pages that are open in the browser GoodVibes uses, and opening another one. */
-import { useState } from 'react';
+/** The pages that are open in the browser GoodVibes uses, seeing and using them, and opening another one. */
+import { Suspense, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { firstChars } from '@goodvibes/contracts';
+import { renderInModalPortal, useModalPortalTarget } from '../lib/body-portal.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import { countOf, isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -11,29 +13,36 @@ import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 
+const BrowserView = lazy(() => import('./BrowserView.tsx').then((m) => ({ default: m.BrowserView })));
+
 const EXCERPT_CHARS = 220;
 
 interface OpenPage {
   readonly pageId: string;
+  /** The chat whose agent has opened it. */
+  readonly sessionId?: string | undefined;
   readonly url: string;
   readonly title: string;
   readonly textExcerpt: string;
 }
 
-export function BrowserPages({ client, call, isConnected, onNotify }: ScreenPart) {
+export function BrowserPages({ client, call, isConnected, changes, onNotify }: ScreenPart & { readonly changes: number | undefined }) {
   const [pages, setPages] = useState<readonly OpenPage[]>([]);
   const [address, setAddress] = useState('');
   const [closing, setClosing] = useState<OpenPage>();
+  const [shown, setShown] = useState<OpenPage>();
+  const portalTarget = useModalPortalTarget();
   const { readings, read } = useReadings(client);
   const { tellError } = useClientCalls(client, onNotify);
   const { act, isBusy } = useAct(client, onNotify, () => {
     setPages([]);
     setClosing(undefined);
+    setShown(undefined);
   });
   const reading = readings['pages'];
   const isOff = isBusy || !isConnected;
   const load = (why: WhyRead): void => void read<{ readonly pages: readonly OpenPage[] }>('pages', 'browser.list', {}, (answer) => setPages(answer.pages), why);
-  useReadingByItself(client, isConnected, undefined, load);
+  useReadingByItself(client, isConnected, changes, load);
 
   const open = (): Promise<boolean> => act(async () => {
     const emptied = emptiedSince();
@@ -80,15 +89,24 @@ export function BrowserPages({ client, call, isConnected, onNotify }: ScreenPart
           <div key={page.pageId} className="gv-card" data-row={page.pageId}>
             <div className="gv-row-between">
               <strong style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{page.title || page.url}</strong>
-              <button type="button" className="gv-icon-btn" aria-label={`Close ${page.title || page.url}`} disabled={isOff} onClick={() => setClosing(page)}>
-                <Trash2 size={13} />
-              </button>
+              <span className="gv-row">
+                <button type="button" className="gv-btn" disabled={isOff} onClick={() => setShown(page)}>Show</button>
+                <button type="button" className="gv-icon-btn" aria-label={`Close ${page.title || page.url}`} disabled={isOff} onClick={() => setClosing(page)}>
+                  <Trash2 size={13} />
+                </button>
+              </span>
             </div>
             <div className="gv-muted" style={{ fontSize: 11, overflowWrap: 'anywhere' }}>{page.url}</div>
             <div style={{ fontSize: 12 }}>{firstChars(page.textExcerpt, EXCERPT_CHARS)}</div>
           </div>
         ))}
       </div>
+      {shown && client && renderInModalPortal(
+        <Suspense fallback={null}>
+          <BrowserView key={shown.pageId} client={client} chat={shown.sessionId} first={shown.pageId} isAlone onClose={() => setShown(undefined)} onNotify={onNotify} />
+        </Suspense>,
+        portalTarget,
+      )}
       <ConfirmDialog
         open={closing !== undefined}
         title="Close This Page?"

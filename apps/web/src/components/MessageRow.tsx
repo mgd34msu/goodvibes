@@ -1,4 +1,4 @@
-import { Suspense, memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Fragment, Suspense, memo, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   AppWindow,
   Brain,
@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { agentAtWork, formatElapsed, progressText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { openStep, PROGRAM_NAMES, type AttachmentRecord, type FileInMessage, type MessageRecord, type OutputInMessage, type SessionNote, type SessionRecord, type ToolActivitySummary } from '@goodvibes/contracts';
+import { usesBrowser } from '@goodvibes/contracts/browser-view';
 import { sentParts } from '@goodvibes/contracts/message-files';
 import { agentNameIn, callIn, isWaitForAgent } from '@goodvibes/contracts/message-parts';
 import { useActiveClientStore, useClientStore, type ClientStore } from '../lib/client-store.ts';
@@ -26,6 +27,7 @@ import type { OwnTurnPlace } from '../lib/own-turns.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { inOrder, thinkingLine, withoutRepeats, wordsOf } from '../lib/reply-order.ts';
 import { WithFullRights } from '../lib/rights.ts';
+import { BrowsersHere, showBrowser, useShownBrowsers } from '../lib/shown-browsers.ts';
 import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
 import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
 import { CallWords } from './CallWords.tsx';
@@ -175,6 +177,19 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
   );
 });
 
+/** Below the last step of a reply in the browser: leads to the page, as long as the agent has one open. */
+function ShowBrowser({ sessionId }: { readonly sessionId: string }) {
+  const chat = useContext(BrowsersHere).find((each) => each.sessionId === sessionId);
+  const isShown = useShownBrowsers().has(sessionId);
+  if (!chat || isShown) return null;
+  const isAsked = chat.asks !== undefined && chat.takenOverAt === undefined;
+  return (
+    <button type="button" className={`gv-btn ${isAsked ? 'gv-btn-accent' : ''}`} style={{ margin: '4px 0 6px 6px' }} onClick={() => showBrowser(sessionId)}>
+      <AppWindow size={13} /> {isAsked ? 'Open the Browser' : 'Show the Browser'}
+    </button>
+  );
+}
+
 /** What a command that was typed with `!` in the terminal before a message has put out. It went to the agent with it. */
 function CommandOutput({ name, of: { command, exit, output } }: { readonly name: string; readonly of: OutputInMessage }) {
   const [isOpen, setOpen] = usePlaceState(`fold.output ${name}`, false);
@@ -303,6 +318,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
   const items = useMemo(() => (
     m.role === 'user' ? [] : withoutRepeats(inOrder({ ...m, tools: m.tools?.map((call) => callIn(m, call)) }, content))
   ), [m, content]);
+  const lastInBrowser = useMemo(() => items.findLast((item) => item.kind === 'call' && usesBrowser(item.tool.toolName)), [items]);
   const words = (): string => (m.role === 'user' ? displayContent : wordsOf(m, content));
 
   const actionButtons = (
@@ -458,9 +474,14 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
           const card = {
             tool: item.tool, expanded: Boolean(expandedTools[item.key]), onToggle: onToggleTool, client, sessionId: m.sessionId, turnId: m.turnId, onNotify,
           };
-          return store && agentNameIn(item.tool.label) !== undefined
-            ? <AgentCallCard key={item.key} {...card} store={store} />
-            : <ToolCallCard key={item.key} {...card} />;
+          return (
+            <Fragment key={item.key}>
+              {store && agentNameIn(item.tool.label) !== undefined
+                ? <AgentCallCard {...card} store={store} />
+                : <ToolCallCard {...card} />}
+              {item === lastInBrowser && <ShowBrowser sessionId={m.sessionId} />}
+            </Fragment>
+          );
         }
         const isWritten = isStreaming && item === items.at(-1);
         return (

@@ -1,0 +1,197 @@
+/* The pages an agent has open in the browser */
+
+.gv-browser {
+  position: relative;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: clamp(380px, 55%, 900px);
+  min-height: 0;
+  background: var(--glass-solid);
+  border-left: 1px solid var(--line);
+}
+
+/* Beside too narrow a chat it lies over it */
+.gv-browser[data-tight] {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  width: auto;
+  border-left: 0;
+}
+
+.gv-browser[data-large] {
+  position: fixed;
+  inset: 0;
+  z-index: 895;
+  width: auto;
+  border-left: 0;
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.gv-browser-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 8px;
+}
+
+.gv-browser-address { flex: 1; min-width: 0; margin: 0 4px; }
+.gv-browser-address .gv-input { width: 100%; text-overflow: ellipsis; }
+
+.gv-browser-tabs { flex: none; padding: 0 8px; }
+.gv-browser-tab { display: inline-flex; align-items: center; min-width: 0; }
+.gv-browser-tab .gv-tab { max-width: 200px; overflow: hidden; text-overflow: ellipsis; }
+.gv-browser-tab .gv-icon-btn { min-width: 24px; min-height: 24px; padding: 2px; }
+
+.gv-browser-who {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 4px 12px 8px;
+  font-size: var(--text-sm);
+  color: var(--text-2);
+}
+
+.gv-browser-who > :first-child { flex: 1 1 180px; min-width: 0; max-height: 30vh; overflow-y: auto; overflow-wrap: anywhere; }
+.gv-browser-who .gv-btn { white-space: nowrap; }
+
+.gv-browser-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--surface-2);
+}
+
+.gv-browser-stage[data-used] {
+  touch-action: none;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.gv-browser-stage > canvas { position: absolute; top: 0; }
+
+/* What is typed goes to the page. Only the window of an input method shows where it is. */
+.gv-browser-typing {
+  position: absolute;
+  width: 1px;
+  padding: 0;
+  border: 0;
+  outline: none;
+  opacity: 0;
+  resize: none;
+  overflow: hidden;
+  white-space: pre;
+  pointer-events: none;
+}
+
+.gv-browser-over {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 24px 12px;
+  overflow-y: auto;
+  background: var(--scrim);
+}
+
+.gv-browser-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(420px, 100%);
+  margin: 0;
+  padding: 16px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  background: var(--glass-solid);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow);
+}
+
+.gv-browser-card p { margin: 0; }
+
+.gv-browser-beside {
+  position: absolute;
+  width: 280px;
+  max-width: calc(100% - 8px);
+  padding: 4px;
+  overflow-y: auto;
+  background: var(--glass-solid);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow);
+}
+
+.gv-browser-choice {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--text-sm);
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.gv-browser-choice:hover:not(:disabled),
+.gv-browser-choice:focus-visible { outline: none; background: var(--surface-2); }
+.gv-browser-choice[aria-selected='true'] { color: var(--accent); }
+.gv-browser-choice:disabled { color: var(--text-3); cursor: default; }
+.gv-browser-group { padding: 8px 10px 2px; font-size: var(--text-xs); font-weight: var(--weight-medium); color: var(--text-3); }
+
+.gv-browser-value { display: flex; flex-direction: column; gap: 8px; padding: 6px; }
+.gv-browser-value .gv-input[type='color'] { width: 100%; height: 44px; padding: 4px; }
+
+.gv-browser-hands,
+.gv-browser-paste {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+}
+
+.gv-browser-hands .gv-btn { flex: 1; }
+.gv-browser-paste .gv-input { flex: 1; min-width: 0; }
+
+@media (max-width: 900px) {
+  .gv-browser {
+    position: fixed;
+    inset: 0;
+    z-index: 895;
+    width: auto;
+    border-left: 0;
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+
+  .gv-browser-enlarge { display: none; }
+
+  /* While the keyboard is open, the page has what is left */
+  .gv-browser[data-writing] { inset: var(--gv-seen-top, 0) 0 auto; height: var(--gv-seen-height, 100dvh); }
+  .gv-browser[data-writing] :is(.gv-browser-bar, .gv-browser-tabs, .gv-browser-who) { display: none; }
+  .gv-browser[data-writing] .gv-browser-hands { padding-bottom: 6px; }
+
+  .gv-browser-beside:not([data-kind='suggestions']) {
+    inset: auto 0 0 !important;
+    width: auto;
+    max-width: none;
+    max-height: 70% !important;
+    border-radius: var(--radius-md) var(--radius-md) 0 0;
+    padding-bottom: calc(4px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+@media (pointer: coarse), (max-width: 720px) {
+  .gv-browser :is(.gv-btn, .gv-icon-btn, .gv-browser-choice) { min-width: 44px; min-height: 44px; }
+}

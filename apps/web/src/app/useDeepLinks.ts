@@ -157,6 +157,9 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
           setActiveSessionId(sid);
           setDestination('chat');
           if (isMobileViewport(960)) setSidebarOpen(false);
+          // The page that the agent of the chat, or one it has started, has open
+          const browser = params.get('browser');
+          if (browser) void loadPart(() => import('../lib/shown-browsers.ts')).then(({ showBrowser }) => showBrowser(browser));
         }
         return;
       }

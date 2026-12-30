@@ -1,0 +1,43 @@
+/* The chat, with the browser of its agent beside it once that is opened */
+
+.gv-chat-browser,
+.gv-chat-side { display: contents; }
+
+.gv-chat-browser[data-open] {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.gv-chat-browser[data-open] > .gv-chat-side {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.gv-browser-lines {
+  flex: none;
+  max-height: 25vh;
+  overflow-y: auto;
+  max-width: calc(var(--reading-width) + 48px);
+  width: 100%;
+  margin: 0 auto;
+  padding: 8px 24px 0;
+  font-size: var(--text-sm);
+  color: var(--text-2);
+}
+
+.gv-browser-lines > .gv-row-between { padding: 2px 0; }
+.gv-browser-lines > .gv-row-between > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.gv-browser-lines .gv-row { flex: none; }
+.gv-browser-pages { min-width: 0; justify-content: flex-end; }
+.gv-browser-pages .gv-btn { min-width: 0; max-width: 100%; }
+
+@media (pointer: coarse), (max-width: 720px) {
+  .gv-browser-lines { padding-inline: 12px; }
+  .gv-browser-lines .gv-btn { min-height: 44px; }
+}

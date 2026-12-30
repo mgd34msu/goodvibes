@@ -382,6 +382,8 @@ export interface AssistantMachines {
    * only the next reply begins where the assistant is now.
    */
   isChatHere(): boolean;
+  /** The machine its chat is at work on, this one when it is here; undefined when none of those that can be reached is. */
+  chatIsOn(): string | undefined;
   /**
    * Whether this machine is the one that speaks for the chat: it says there what the assistant has to say by itself, and tells
    * the others what goes on in it. Two can be at work in it after they were apart, and then only one of them does that.
@@ -405,7 +407,7 @@ export interface AssistantMachines {
   keepChosen(wanted: StartAssistant): StartAssistant;
   /** The machine the assistant works on, as soon as that is clear; undefined when it is this one. */
   whenClear(signal: AbortSignal | undefined): Promise<string | undefined>;
-  /** Called when `isHere`, `isChatHere` or `isUpToDate` has changed. Gives the way to stop. */
+  /** Called when `isHere`, `isChatHere` or `isUpToDate` has changed, or another machine has fallen silent or answers again. Gives the way to stop. */
   onMove(listener: () => void): () => void;
   /**
    * The machine this one has taken the assistant over from although that one didn't hand it over, or was stopped in the

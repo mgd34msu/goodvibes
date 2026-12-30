@@ -18,7 +18,7 @@ import { noteTextsRead } from './assistant-work.ts';
 import { isRemoved } from './chats-elsewhere.ts';
 import { readPlaces, StartedFromSchema } from './cluster-started-from.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { machineName } from './mesh-asker.ts';
+import { askWhileThere, machineName } from './mesh-asker.ts';
 
 /** How an agent stands, by its session. */
 const AGENT = 'agent';
@@ -110,7 +110,7 @@ interface KnownAgent {
 
 type Daemon = Pick<
   DaemonContext,
-  'clusterBridges' | 'daemonShutdownAbort' | 'engine' | 'exposure' | 'fleet' | 'intoReplies' | 'live' | 'narrowSessionCeiling' | 'pausedFleetSessions' | 'policy'
+  'assistantMachines' | 'clusterBridges' | 'daemonShutdownAbort' | 'engine' | 'exposure' | 'fleet' | 'intoReplies' | 'live' | 'narrowSessionCeiling' | 'pausedFleetSessions' | 'policy'
   | 'sessionMutationLocks' | 'sessionWaits' | 'sink'
 >;
 
@@ -171,15 +171,18 @@ export class AssistantAgents {
       this.noteAll();
     };
     svc.onMembers.add(members);
+    const ways = (): void => {
+      if (this.isOff()) return;
+      this.daemon.live.assistantWork?.noticeWays();
+      // The entries of the list say when the machine of their agent is off.
+      this.changed();
+    };
     this.links.push(
       () => { svc.onMembers.delete(members); },
       svc.known.onMet(() => this.daemon.live.assistantWork?.noticeWays()),
-      svc.known.onWays(() => {
-        if (this.isOff()) return;
-        this.daemon.live.assistantWork?.noticeWays();
-        // The entries of the list say when the machine of their agent is off.
-        this.changed();
-      }),
+      svc.known.onWays(ways),
+      // One of them has fallen silent, or answers again.
+      this.daemon.assistantMachines.onMove(ways),
     );
     members();
   }
@@ -329,7 +332,7 @@ export class AssistantAgents {
   }
 
   private isOn(nodeId: string): boolean {
-    return this.isHere(nodeId) || this.svc?.known.isOn(nodeId) === true;
+    return this.isHere(nodeId) || this.svc?.known.isAnswering(nodeId) === true;
   }
 
   /** `id` is that of its session where it was started or where it works. */
@@ -576,9 +579,9 @@ export class AssistantAgents {
   /** What that machine says; undefined when it can't be reached. */
   private async ask(nodeId: string, ask: Ask, signal?: AbortSignal): Promise<Answer | undefined> {
     const { svc } = this;
-    if (!svc?.known.isOn(nodeId)) return undefined;
+    if (!svc) return undefined;
     try {
-      return AnswerSchema.parse(await svc.known.call(nodeId, CALL, ask, signal));
+      return AnswerSchema.parse(await askWhileThere(svc, this.daemon.assistantMachines, nodeId, CALL, ask, signal));
     } catch (err) {
       if (err instanceof RefusedError && err.code === 'LINK_LOST') return undefined;
       throw err;

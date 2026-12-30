@@ -5,12 +5,14 @@ import {
   noSuchChat,
   type AttachmentRecord,
   type Happened,
+  type MessageRecord,
   type SessionRecord,
 } from '@goodvibes/contracts';
-import { SteerNotPossibleError, type DriverSession } from '@goodvibes/driver-core';
+import { programCommand, SteerNotPossibleError, type DriverSession } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import { withAttachedFiles, withAttachedTexts } from './attachment-files.ts';
-import type { DaemonContext } from './daemon-context.ts';
+import type { ActiveDriverSessionEntry, DaemonContext } from './daemon-context.ts';
+import { asHistory } from './own-turns.ts';
 
 export interface MessageIntoReply {
   readonly sessionId: string;
@@ -34,15 +36,15 @@ export type IntoReply = { readonly messageId: string } | 'ends' | 'not-possible'
 
 type Daemon = Pick<
   DaemonContext,
-  'activeDriverSessions' | 'answersInCalls' | 'askedReplies' | 'dataDir' | 'getActiveTurnSignal' | 'live' | 'nativeDriver' | 'pausedFleetSessions'
+  'activeDriverSessions' | 'answersInCalls' | 'askedReplies' | 'dataDir' | 'getActiveTurnSignal' | 'idleDriverSessions' | 'live' | 'nativeDriver' | 'pausedFleetSessions'
   | 'resolveSessionCwd' | 'runPreTurnHooksForSteer'
 >;
 
 export class IntoReplies {
   /** The turns that GoodVibes' own agent is at work on, each with what gives it a message. */
   private readonly begun = new Map<string, DriverSession>();
-  /** Messages for turns the agent is not at work on yet. They are in the chat already. */
-  private readonly early = new Map<string, Array<(agent: DriverSession) => Promise<void>>>();
+  /** Messages for turns the agent is not at work on yet, by their ids. They are in the chat already. */
+  private readonly early = new Map<string, Map<string, (agent: DriverSession) => Promise<void>>>();
 
   constructor(
     private readonly sink: EventSink,
@@ -56,12 +58,49 @@ export class IntoReplies {
   }
 
   /** GoodVibes' own agent is at work on this turn from now on, and gets what was written since the message it answers. */
-  begins(turnId: string, agent: DriverSession): void {
+  begins({ sessionId, turnId, userMessageId }: { readonly sessionId: string; readonly turnId: string; readonly userMessageId: string }, agent: DriverSession): void {
     this.begun.set(turnId, agent);
-    const early = this.early.get(turnId) ?? [];
+    const early = this.early.get(turnId) ?? new Map<string, (to: DriverSession) => Promise<void>>();
     this.early.delete(turnId);
+    const [asked, ...since] = this.sink.newestMessages(sessionId, ({ id }) => id === userMessageId);
+    const own = asked?.id === userMessageId ? since.filter(({ unasked }) => unasked) : [];
+    const inChat = new Map([
+      ...own.map((message) => [message.id, (to: DriverSession) => this.giveOwn(message, to)] as const),
+      ...early,
+    ]);
+    const order = new Map(since.map(({ id }, i) => [id, i]));
     // The reply can only have ended by now, and then the message stands below it like any that got no answer.
-    for (const give of early) void give(agent).catch(() => {});
+    for (const [, give] of [...inChat].sort(([a], [b]) => (order.get(a) ?? Infinity) - (order.get(b) ?? Infinity))) void give(agent).catch(() => {});
+  }
+
+  private async giveOwn({ id, content }: Pick<MessageRecord, 'id' | 'content'>, agent: DriverSession): Promise<void> {
+    await agent.steer?.(content, [], false, undefined, { messageId: id, written: '', isOwn: true, onAccepted: () => {} });
+  }
+
+  /**
+   * The assistant has just written this by itself. When a reply runs in its chat, the agent at work on that knows of it before
+   * it reads what the user writes next: GoodVibes' own at once, an outside program with the next message that goes to it.
+   */
+  saidByItself(message: Pick<MessageRecord, 'id' | 'sessionId' | 'content'>): void {
+    const { id, sessionId } = message;
+    const turnId = this.sink.getSession(sessionId)?.activeTurnId;
+    if (!turnId) return;
+    const agent = this.begun.get(turnId);
+    if (agent) {
+      // A reply that takes nothing in any more is just ending. The message stands below it, and is read with the next one.
+      void this.giveOwn(message, agent).catch(() => {});
+      return;
+    }
+    // One that is only being started is told of the whole chat.
+    const program = this.daemon().activeDriverSessions.get(sessionId);
+    if (!program || program.session.driverId === 'native') return;
+    program.untold = [...program.untold ?? [], id];
+    this.remember(sessionId, program);
+  }
+
+  /** Also a restart in the middle of the reply doesn't lose what its program has still to be told. */
+  private remember(sessionId: string, program: ActiveDriverSessionEntry): void {
+    if (program.seenThrough !== undefined) this.daemon().idleDriverSessions.remember(sessionId, program);
   }
 
   /** The running chat whose reply may take something in. */
@@ -114,7 +153,10 @@ export class IntoReplies {
 
     const isSpoken = answersInCalls.isSpoken(messageId);
     const ofCall = answersInCalls.noteFor({ session, turnId, userMessageId: messageId }, false);
-    const prompt = ofCall ? `${ofCall}\n\n${happened ? '' : '[User Request]\n'}${ready.text}` : ready.text;
+    // One of the program's own commands goes alone.
+    const own = isNative || programCommand(written) ? [] : (activeDriverSessions.get(sessionId)?.untold ?? []).flatMap((id) => sink.getMessage(id) ?? []);
+    const first = [...own.map((message) => asHistory(message).content), ...(ofCall ? [ofCall] : [])];
+    const prompt = first.length > 0 ? `${first.join('\n\n')}\n\n${happened ? '' : '[User Request]\n'}${ready.text}` : ready.text;
     let storedAs: string | undefined;
     const store = (): string => {
       storedAs ??= this.store({ sessionId, messageId, goesOnWith, happened, content: written, attachments });
@@ -133,7 +175,7 @@ export class IntoReplies {
           await giveTo(agent);
         } else {
           store();
-          this.early.set(turnId, [...this.early.get(turnId) ?? [], giveTo]);
+          this.early.set(turnId, new Map([...this.early.get(turnId) ?? [], [messageId, giveTo]]));
         }
       } else {
         const program = activeDriverSessions.get(sessionId);
@@ -146,8 +188,14 @@ export class IntoReplies {
           { messageId, written, endsText: isSpoken, onAccepted: () => { store(); } },
         );
         const id = store();
-        // What it goes on in is newer when it has read the message by now.
-        if (program && sink.lastMessage(sessionId)?.id === id) program.seenThrough = id;
+        if (program) {
+          // What it goes on in is newer when it has read the message by now.
+          if (!sink.newestMessages(sessionId, (message) => message.id === id).slice(1).some((message) => message.id === program.seenThrough)) program.seenThrough = id;
+          if (own.length > 0) {
+            program.untold = program.untold?.filter((each) => !own.some((message) => message.id === each));
+            this.remember(sessionId, program);
+          }
+        }
       }
     } catch (err) {
       // Only what cannot join the running reply becomes a message of its own.

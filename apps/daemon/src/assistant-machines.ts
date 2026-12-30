@@ -634,8 +634,10 @@ export class GroupAssistant implements AssistantMachines {
   private notice(): void {
     this.look();
     const { svc } = this;
-    const lost = svc && this.isInGroup(svc) ? this.others(svc).filter((other) => this.isGone(svc, other)).map(({ nodeId }) => nodeId) : [];
-    const now = JSON.stringify([this.place === 'here', this.hasChat, this.isSaidHere(), this.isUpToDate(), lost]);
+    const others = svc && this.isInGroup(svc) ? svc.otherMemberIds().toSorted() : [];
+    const silent = others.filter((nodeId) => !svc!.known.isAnswering(nodeId));
+    const lost = others.length > 0 ? this.others(svc!).filter((other) => this.isGone(svc!, other)).map(({ nodeId }) => nodeId) : [];
+    const now = JSON.stringify([this.place === 'here', this.hasChat, this.isSaidHere(), this.isUpToDate(), silent, lost]);
     if (now === this.noticed) return;
     this.noticed = now;
     this.tellMovers();
@@ -691,6 +693,11 @@ export class GroupAssistant implements AssistantMachines {
   isChatHere(): boolean {
     const isHere = this.isHere();
     return this.part?.chat() === undefined ? isHere : this.hasChat;
+  }
+
+  chatIsOn(): string | undefined {
+    if (this.isChatHere()) return this.own;
+    return this.svc && this.othersAtChat(this.svc)[0]?.nodeId;
   }
 
   isSaidHere(): boolean {

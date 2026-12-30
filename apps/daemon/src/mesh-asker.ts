@@ -1,6 +1,6 @@
 /** Asks one of the user's other machines something, and waits for its answer. */
 import { randomUUID } from 'node:crypto';
-import { isSameName, unrefTimer } from '@goodvibes/contracts';
+import { isSameName, RefusedError, unrefTimer, type AssistantMachines } from '@goodvibes/contracts';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 
 export const ANSWER_MS = 10_000;
@@ -31,6 +31,24 @@ export function machineIdOf(svc: ClusterService, named: string | undefined): str
   if (called) return called.id;
   const [hosted, ...others] = svc.group.listMembers().filter(({ hostName, revoked }) => !revoked && isSameName(hostName, named));
   return hosted && others.length === 0 ? hosted.nodeId : named;
+}
+
+/**
+ * Has another machine do something for the assistant, for as long as that one answers. One that has fallen silent, as a
+ * computer that sleeps does, counts as one that can't be reached, also while its link hasn't broken yet.
+ */
+export async function askWhileThere(
+  { known }: ClusterService, machines: Pick<AssistantMachines, 'onMove'>, nodeId: string, name: string, params: unknown, signal?: AbortSignal,
+): Promise<unknown> {
+  const lost = (): RefusedError => new RefusedError('LINK_LOST', 'That machine can\'t be reached.');
+  if (!known.isAnswering(nodeId)) throw lost();
+  const loss = new AbortController();
+  const stop = machines.onMove(() => { if (!known.isAnswering(nodeId)) loss.abort(lost()); });
+  try {
+    return await known.call(nodeId, name, params, signal ? AbortSignal.any([signal, loss.signal]) : loss.signal);
+  } finally {
+    stop();
+  }
 }
 
 interface Question {

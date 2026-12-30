@@ -546,13 +546,30 @@ export function AppSidebar(props: AppSidebarProps) {
     ...pluginWidgets.map((widget) => ({ ...widget, kind: 'widget' })),
   ];
 
+  const hasAssistant = hasDestination(rights, 'assistant');
+  const isAssistantOpen = destination === 'assistant' || (destination === 'chat' && props.isAssistantsChat === true);
+  const { activeSessionId, isAssistantsChat, sessions, onSelectSession } = props;
+  /** The user's own chat that was open last. */
+  const lastChat = useRef<string>(undefined);
+  useEffect(() => { if (activeSessionId && !isAssistantsChat) lastChat.current = activeSessionId; }, [activeSessionId, isAssistantsChat]);
+  const goTo = (id: Destination): void => {
+    if (id !== 'chat' || !isAssistantsChat) {
+      onNavigate(id);
+      return;
+    }
+    // The chat that is open is the assistant's, which has a place of its own
+    const chat = sessions.find((one) => one.id === lastChat.current)
+      ?? sessions.reduce<SessionRecord | undefined>((newest, one) => (one.agent || (newest && newest.updatedAt >= one.updatedAt) ? newest : one), undefined);
+    if (chat) onSelectSession(chat.id);
+    else onNewChat();
+  };
+
   if (!sidebarOpen && isNarrowViewport) {
     return null;
   }
 
   const navItems = NAV_ITEMS.filter(([id]) => hasDestination(rights, id));
-  const hasAssistant = hasDestination(rights, 'assistant');
-  const isAssistantOpen = destination === 'assistant' || (destination === 'chat' && props.isAssistantsChat === true);
+  const isOpen = (id: Destination): boolean => destination === id && !(id === 'chat' && isAssistantOpen);
 
   return (
     <aside className={`gv-sidebar ${sidebarOpen ? '' : 'rail'}`} aria-label="Primary Navigation">
@@ -596,9 +613,9 @@ export function AppSidebar(props: AppSidebarProps) {
               <button
                 key={id}
                 type="button"
-                className={`gv-nav-item ${destination === id ? 'active' : ''}`}
-                aria-current={destination === id ? 'page' : undefined}
-                onClick={() => onNavigate(id)}
+                className={`gv-nav-item ${isOpen(id) ? 'active' : ''}`}
+                aria-current={isOpen(id) ? 'page' : undefined}
+                onClick={() => goTo(id)}
               >
                 <span className="gv-row"><Icon size={15} /> {label}</span>
                 {id === 'work' && approvalsCount > 0 && (
@@ -682,11 +699,11 @@ export function AppSidebar(props: AppSidebarProps) {
               <button
                 key={id}
                 type="button"
-                className={`gv-nav-item ${destination === id ? 'active' : ''}`}
+                className={`gv-nav-item ${isOpen(id) ? 'active' : ''}`}
                 title={label}
                 aria-label={label}
-                aria-current={destination === id ? 'page' : undefined}
-                onClick={() => onNavigate(id)}
+                aria-current={isOpen(id) ? 'page' : undefined}
+                onClick={() => goTo(id)}
               >
                 <Icon size={16} />
                 {id === 'work' && approvalsCount > 0 && <span className="gv-rail-badge" />}

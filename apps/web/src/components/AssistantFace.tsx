@@ -67,7 +67,7 @@ const EYES: Readonly<Record<AssistantFigureLook['eyes'], ReactNode>> = {
 };
 
 /** What stands out from the figure in its own color too. */
-const isReddish = (color: AssistantFigureLook['color']): boolean => color === 'red' || color === 'pink' || color === 'orange';
+const isReddish = (color: AssistantFigureLook['color']): boolean => color === 'pink' || color === 'orange';
 
 function Extra({ extra, color }: Pick<AssistantFigureLook, 'extra' | 'color'>) {
   const bright = isReddish(color) ? '#4d7fe0' : RED;
@@ -115,13 +115,17 @@ function Extra({ extra, color }: Pick<AssistantFigureLook, 'extra' | 'color'>) {
   }
 }
 
+/** Room above the head is only for what stands on it. Without that the figure stands in the middle. */
+const isBareHeaded = ({ shape, extra }: AssistantFigureLook): boolean => shape !== 'drop' && (extra === 'none' || extra === 'glasses' || extra === 'sunglasses');
+
 /** What goes on: it is at work, or something can't go on without the user. */
 export type FaceMood = 'work' | 'needsYou' | undefined;
 
-const Figure = memo(function Figure({ look: { shape, color, eyes, extra }, size }: { readonly look: AssistantFigureLook; readonly size: number }) {
+const Figure = memo(function Figure({ look, size }: { readonly look: AssistantFigureLook; readonly size: number }) {
+  const { shape, color, eyes, extra } = look;
   const fill = FIGURE_COLORS[color];
   return (
-    <svg viewBox="0 0 100 100" width={size} height={size} aria-hidden="true">
+    <svg viewBox={isBareHeaded(look) ? '0 5 100 100' : '0 0 100 100'} width={size} height={size} aria-hidden="true">
       {/* The band goes behind the head */}
       {extra === 'headphones' && <Extra extra={extra} color={color} />}
       <g fill={fill} stroke={shape === 'star' ? fill : undefined}>{SHAPES[shape]}</g>

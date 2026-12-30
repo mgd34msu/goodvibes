@@ -98,15 +98,11 @@ function ItemRow({ item, here, store, edited, onEdit, onSave, onState }: {
   const problem = edited && itemProblem(edited);
   return (
     <div className="gv-item-row" data-row={item.id}>
-      <button
-        type="button"
-        className="gv-icon-btn gv-item-check"
-        title={isOpen ? 'Done' : 'Bring back'}
-        aria-label={isOpen ? `${title} is done` : `Bring ${title} back`}
-        onClick={() => onState(isOpen ? 'done' : 'open')}
-      >
-        {isOpen ? <><Circle size={17} className="gv-item-empty" /><CircleCheck size={17} className="gv-item-hover" /></> : state === 'done' ? <CircleCheck size={17} /> : <X size={17} />}
-      </button>
+      {isOpen ? (
+        <button type="button" className="gv-icon-btn gv-item-check" title="Done" aria-label={`${title} is done`} onClick={() => onState('done')}>
+          <Circle size={17} className="gv-item-empty" /><CircleCheck size={17} className="gv-item-hover" />
+        </button>
+      ) : <span className="gv-item-check gv-item-over">{state === 'done' ? <CircleCheck size={17} /> : <X size={17} />}</span>}
       <div className="gv-item-texts">
         <div>{title}</div>
         {state === 'needsYou' && <div className="gv-item-line needs-you">It can’t go on without you</div>}
@@ -142,7 +138,7 @@ function ItemRow({ item, here, store, edited, onEdit, onSave, onState }: {
           </form>
         )}
       </div>
-      <div className="gv-row" style={{ gap: 2 }}>
+      <div className="gv-item-buttons">
         {isOpen ? (
           <>
             <button type="button" className="gv-icon-btn" title="Change" aria-label={`Change ${title}`} aria-expanded={edited !== undefined} onClick={() => onEdit(edited ? undefined : itemDraft(item))}><Pencil size={13} /></button>

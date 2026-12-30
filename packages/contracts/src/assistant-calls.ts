@@ -8,7 +8,7 @@ export const MAX_ASSISTANT_NAME = 40;
 
 /** What its figure is made of. Each choice goes with every other one, and in every theme. */
 export const ASSISTANT_SHAPES = ['round', 'soft', 'drop', 'flower', 'cloud', 'star'] as const;
-export const ASSISTANT_COLORS = ['blue', 'teal', 'green', 'yellow', 'orange', 'red', 'pink', 'purple', 'gray'] as const;
+export const ASSISTANT_COLORS = ['blue', 'teal', 'green', 'yellow', 'orange', 'pink', 'purple'] as const;
 export const ASSISTANT_EYES = ['dots', 'wide', 'happy', 'sleepy', 'wink', 'stars'] as const;
 export const ASSISTANT_EXTRAS = ['none', 'glasses', 'sunglasses', 'headphones', 'hat', 'bow', 'antenna'] as const;
 /** What it looks like until the user changes it. */

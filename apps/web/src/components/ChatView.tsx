@@ -21,6 +21,7 @@ import {
   approvalKind,
   approvedText,
   askedElsewhereLine,
+  ASSISTANT_SUGGESTIONS,
   backgroundWorkLine,
   chooseProgramModel,
   collectBranchLineage,
@@ -89,6 +90,7 @@ import {
   useSuggestedNextMessage,
   useThinkingByMessage,
 } from '../lib/chat-state.ts';
+import { useAssistant } from '../lib/assistant-here.ts';
 import { aboutToChange } from '../lib/click-place.ts';
 import {
   ClientStore,
@@ -114,7 +116,7 @@ import { lazy, loadPart, useIsPartMissing } from '../lib/lazy-part.ts';
 import { linesIn } from '../lib/lines-in.ts';
 import { intoView, keepFocus, rowId } from '../lib/list-over-box.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
-import { keepNoticesAbove } from '../lib/notice-place.ts';
+import { keepNoticesAbove, messageField } from '../lib/notice-place.ts';
 import { missingTurns, ownTurnPlaces, searchFor } from '../lib/own-turns.ts';
 import { placeBefore, useHoldPage, useKeptPlace, usePlaceState } from '../lib/page-place.ts';
 import {
@@ -210,7 +212,7 @@ const COST_NOTES: Readonly<Record<NonNullable<Cost['costIs']>, string>> = {
 /** The user wrote it: it doesn't stand for a turn that a program began by itself, or for something the assistant was told of. */
 const isFromUser = (message: MessageRecord | undefined): boolean => !message?.ownTurn && !message?.happened;
 
-const PASSKEY_WANTED ='Your confirmation with the passkey is still needed. Send the message again.';
+const PASSKEY_WANTED = 'Your confirmation with the passkey is still needed. Send the message again.';
 
 /** A message that was sent in the place of an earlier one. `session` is the copy of the chat it went to, when it went to one. */
 interface Resent {
@@ -615,6 +617,8 @@ export function ChatView(props: {
     setIsAtPlace(true);
   }, [isPlaceLoaded, placeToFind]);
   const isAssistants = activeSession?.assistant === true;
+  const assistant = useAssistant();
+  const assistantName = isAssistants ? assistant?.state?.settings.name ?? activeSession.title : undefined;
   const opening = useOpeningPlace({
     client, isConnected: connection === 'connected', sessionId: activeSessionId, isAssistants, messages, olderCount, isLoading, scroll, rowsRef: msgRefs,
   });
@@ -2234,9 +2238,11 @@ export function ChatView(props: {
             placeholder={
               isTurnActive
                 ? isTouch ? 'The arrow sends it after this reply, Send Now into it' : `Enter sends it after this reply, ${MOD_KEY}+Enter into it`
-                : isNewChat
-                  ? 'Ask GoodVibes anything'
-                  : offeredText ?? 'Reply to GoodVibes'
+                : assistantName
+                  ? offeredText ?? `Write to ${assistantName}`
+                  : isNewChat
+                    ? 'Ask GoodVibes anything'
+                    : offeredText ?? 'Reply to GoodVibes'
             }
             value={composer}
             onPaste={handlePaste}
@@ -2529,7 +2535,14 @@ export function ChatView(props: {
           </div>
         </div>
 
-        {isNewChat && (
+        {isNewChat && isAssistants && (
+          <div className="gv-suggestions">
+            {ASSISTANT_SUGGESTIONS.map(([label, text]) => (
+              <button key={label} type="button" className="gv-suggestion-chip" onClick={() => { setComposer(text); messageField()?.focus(); }}>{label}</button>
+            ))}
+          </div>
+        )}
+        {isNewChat && !isAssistants && (
           <div className="gv-suggestions">
             <button
               type="button"

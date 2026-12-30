@@ -1,6 +1,6 @@
 /** What only the chat of the assistant has: its face at its messages, what one is about that nobody asked for, and what has happened. */
 import type { ReactNode } from 'react';
-import { aboutLine, clockTime, openAboutLabel } from '@goodvibes/client-runtime';
+import { aboutLine, canOpenAbout, clockTime, openAboutLabel } from '@goodvibes/client-runtime';
 import type { AssistantAbout, Happened, MessageRecord } from '@goodvibes/contracts';
 import { useAssistant } from '../lib/assistant-here.ts';
 import { AssistantFace } from './AssistantFace.tsx';
@@ -27,12 +27,9 @@ export function AssistantGreeting({ greeting }: { readonly greeting: string }) {
 /** Between two days, above the first message of the day. */
 export const DayLine = ({ day }: { readonly day: string | undefined }) => (day ? <div className="gv-day-line">{day}</div> : null);
 
-/** Nothing to open for what was said in the chat itself. */
-const canOpen = ({ source, id }: AssistantAbout): boolean => source !== 'chat' && !(source === 'agent' && id === undefined);
-
 function OpenAbout({ about }: { readonly about: AssistantAbout }) {
   const here = useAssistant();
-  if (!here || !canOpen(about)) return null;
+  if (!here || !canOpenAbout(about)) return null;
   return <button type="button" className="gv-about-open" onClick={() => here.openAbout(about)}>{openAboutLabel(about)}</button>;
 }
 
@@ -40,7 +37,7 @@ function OpenAbout({ about }: { readonly about: AssistantAbout }) {
 export function AboutLine({ about, at }: { readonly about: AssistantAbout; readonly at: number }) {
   return (
     <div className="gv-about-line">
-      <span>{[clockTime(at), about.source === 'chat' ? '' : aboutLine(about)].filter(Boolean).join(' · ')}</span>
+      <span className="gv-truncate" title={about.title}>{aboutLine(about, at)}</span>
       <OpenAbout about={about} />
     </div>
   );

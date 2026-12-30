@@ -101,7 +101,7 @@ export function LookButtons({ look, onChange, onPicture }: {
   return (
     <div className="gv-row">
       {look.kind === 'figure'
-        ? <button type="button" className="gv-btn" onClick={() => onChange(anotherFigure(look))}><Dices size={13} /> Another One</button>
+        ? <button type="button" className="gv-btn" onClick={() => onChange(anotherFigure(look))}><Dices size={13} /> Another Look</button>
         : <button type="button" className="gv-btn" onClick={() => onChange(FIRST_LOOK)}>Back to a Figure</button>}
       {onPicture && (
         <>

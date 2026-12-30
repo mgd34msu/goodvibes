@@ -12,10 +12,12 @@ const daysAway = (at: number, now: number): number => Math.round((dayStart(at) -
 /** "9:14 AM" */
 export const clockTime = (at: number): string => new Date(at).toLocaleTimeString(DATE_LANGUAGE, { hour: 'numeric', minute: '2-digit' });
 
-function dateText(at: number, now: number): string {
-  const isThisYear = new Date(at).getFullYear() === new Date(now).getFullYear();
-  return new Date(at).toLocaleDateString(DATE_LANGUAGE, { month: 'short', day: 'numeric', ...(isThisYear ? {} : { year: 'numeric' }) });
-}
+/** Without the year nobody takes it for another one: that long there are no two such dates. */
+const HALF_A_YEAR = 180;
+
+const dateText = (at: number, now: number): string => new Date(at).toLocaleDateString(DATE_LANGUAGE, {
+  month: 'short', day: 'numeric', ...(Math.abs(daysAway(at, now)) < HALF_A_YEAR ? {} : { year: 'numeric' }),
+});
 
 const nearDay = (at: number, now: number): string =>
   ({ '-1': 'yesterday', 0: 'today', 1: 'tomorrow' } as Readonly<Record<string, string>>)[daysAway(at, now)] ?? dateText(at, now);
@@ -25,8 +27,9 @@ export function dayLine(at: number, now = Date.now()): string {
   const away = daysAway(at, now);
   if (away === 0) return 'Today';
   if (away === -1) return 'Yesterday';
-  const isThisYear = new Date(at).getFullYear() === new Date(now).getFullYear();
-  return new Date(at).toLocaleDateString(DATE_LANGUAGE, { weekday: 'long', month: 'long', day: 'numeric', ...(isThisYear ? {} : { year: 'numeric' }) });
+  return new Date(at).toLocaleDateString(DATE_LANGUAGE, {
+    weekday: 'long', month: 'long', day: 'numeric', ...(Math.abs(away) < HALF_A_YEAR ? {} : { year: 'numeric' }),
+  });
 }
 
 export const isSameDay = (a: number, b: number): boolean => dayStart(a) === dayStart(b);
@@ -55,7 +58,8 @@ export function assistantLine(state: AssistantState, isAnswering: boolean, now =
   const does = isAnswering ? 'Writing…'
     : first ? `${first.title}${more.length > 0 ? ` and ${more.length} more` : ''}`
       : settings.isPaused ? 'Paused, it only answers'
-        : nextLookAt !== undefined && nextLookAt > now ? `Looks again ${momentText(nextLookAt, now)}` : '';
+        // Within a day the time alone says when
+        : nextLookAt !== undefined && nextLookAt > now ? `Looks again ${nextLookAt - now < DAY_MS ? `at ${clockTime(nextLookAt)}` : momentText(nextLookAt, now)}` : '';
   const on = machine && !machine.isThisOne ? `On ${machine.name}` : '';
   return [does, on].filter(Boolean).join(' · ');
 }
@@ -75,7 +79,7 @@ export function placeLine(state: AssistantState | undefined, isAnswering: boolea
   const { chat, needsYou, last } = state;
   if (needsYou > 0) return { text: needsYou === 1 ? 'Something needs you' : `${needsYou} things need you`, needsUser: true };
   const said = last && `${last.isFromUser ? 'You: ' : ''}${plainWords(last.text)}`;
-  return { text: !chat ? 'Set it up' : isAnswering ? 'Writing…' : said ?? 'Say what it should keep an eye on', needsUser: false };
+  return { text: !chat ? 'Set it up' : isAnswering ? 'Writing…' : said ?? 'Say hello', needsUser: false };
 }
 
 const ABOUT: Readonly<Record<AssistantSource, { readonly one: string; readonly named: string; readonly open: string }>> = {
@@ -90,10 +94,15 @@ const ABOUT: Readonly<Record<AssistantSource, { readonly one: string; readonly n
   briefing: { one: 'your day', named: '', open: 'Open Calendar' },
 };
 
-/** "About the mail “Your hosting renews”". */
-export function aboutLine({ source, title }: AssistantAbout): string {
-  const words = ABOUT[source];
-  return title ? `About ${words.named ? `${words.named} ` : ''}“${title}”` : `About ${words.one}`;
+/** Whether there is something to open. What was said in the chat stands there. */
+export const canOpenAbout = ({ source, id }: AssistantAbout): boolean => source !== 'chat' && !(source === 'agent' && id === undefined);
+
+/** Above a message it wrote by itself: "7:57 PM · Your hosting renews", beside the control that says it is a mail. */
+export function aboutLine(about: AssistantAbout, at: number): string {
+  const { source, title } = about;
+  const { one, named } = ABOUT[source];
+  const what = title && (canOpenAbout(about) ? title : `About ${named} “${title}”`);
+  return [clockTime(at), source === 'chat' ? undefined : source === 'briefing' ? 'Daily briefing' : what ?? `About ${one}`].filter(Boolean).join(' · ');
 }
 
 export const openAboutLabel = ({ source }: AssistantAbout): string => ABOUT[source].open;

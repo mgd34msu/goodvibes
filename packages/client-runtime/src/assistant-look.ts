@@ -13,11 +13,9 @@ export const FIGURE_COLORS: Readonly<Record<AssistantFigureLook['color'], string
   teal: '#2fb3a9',
   green: '#52b56b',
   yellow: '#eebd3b',
-  orange: '#f0893b',
-  red: '#e4644f',
+  orange: '#ef7f43',
   pink: '#ec7fae',
   purple: '#9a7ce8',
-  gray: '#8d96a5',
 };
 
 /** The parts of the figure, in the order they are chosen in. */
@@ -75,6 +73,13 @@ export const ASSISTANT_WORDS = {
   memory: 'Memory',
   aboutMemory: 'What GoodVibes remembers of you, for the assistant and all other chats. You can read, change and delete it.',
 } as const;
+
+/** What an empty chat with it offers to begin with, and what that puts into the message box. */
+export const ASSISTANT_SUGGESTIONS = [
+  ['Keep an eye on something', 'Keep an eye on '],
+  ['What is coming up?', 'What is coming up this week?'],
+  ['What can you do?', 'What can you do for me, and what do you need for that?'],
+] as const;
 
 /** What a channel gets of what it writes by itself. The first is for one that isn't in its settings. */
 export const CHANNEL_GETS = [

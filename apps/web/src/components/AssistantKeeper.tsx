@@ -88,7 +88,8 @@ function Keeper({ store, client, isConnected, onNavigate, onOpenSession, onOpenS
     const isChat = id !== undefined && store.getSnapshot().sessions.some((session) => session.id === id);
     switch (source) {
       case 'mail': return show('personal', 'mail');
-      case 'calendar': return show('personal', 'calendar');
+      case 'calendar':
+      case 'briefing': return show('personal', 'calendar');
       case 'date': return show('personal', 'occasions');
       case 'check': return show('work', 'ci');
       case 'machine': return show('places', 'infra');

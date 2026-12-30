@@ -170,6 +170,9 @@
 
 /* Its list */
 .gv-item-row { display: flex; align-items: flex-start; gap: 10px; padding: 6px 0; }
+.gv-item-row > .gv-item-check { flex: none; }
+.gv-item-over { display: grid; place-items: center; width: 30px; height: 30px; color: var(--text-3); }
+.gv-item-buttons { display: flex; flex: none; gap: 2px; }
 .gv-item-texts { flex: 1; min-width: 0; padding-top: 4px; overflow-wrap: anywhere; }
 .gv-item-links { display: flex; gap: 14px; padding-top: 2px; font-size: 12px; }
 .gv-item-check .gv-item-hover, .gv-item-check:hover .gv-item-empty { display: none; }
@@ -180,4 +183,10 @@
 @media (max-width: 900px) {
   .gv-assistant-place, .gv-assistant-room { height: 56px; }
   .gv-assistant-who { flex: 1 1 0; padding-left: 0; }
+  /* The room around its buttons, which are larger for a finger, isn't taken from the words */
+  .gv-item-row { gap: 2px; }
+  .gv-item-row > .gv-item-check { margin-left: -13px; }
+  .gv-item-over { width: 44px; height: 44px; }
+  .gv-item-texts { padding-top: 11px; }
+  .gv-item-buttons { gap: 0; margin-right: -13px; }
 }

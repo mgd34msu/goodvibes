@@ -2137,15 +2137,15 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     expect(midStreamDeltas).toEqual(['Partial ']);
 
     // 7. P2-8: Messages of failed turns stay in the conversation, and each one goes out however many failed before
-    const seenHistoryCounts: number[] = [];
+    const lastAsked: Array<string | undefined> = [];
     const breakerDriver = new NativeAgentDriver({
       tools: new ToolRegistry(),
       maxRetries: 0,
       dnsLookupFn: publicDns,
       resolveEndpoint: () => ({ kind: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-test' }),
       fetchImpl: async (_url, init) => {
-        const parsed = JSON.parse(String(init?.body ?? '{}')) as { messages?: unknown[] };
-        seenHistoryCounts.push(parsed.messages?.length ?? 0);
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ content: string }> };
+        lastAsked.push(parsed.messages?.at(-1)?.content);
         return new Response('server unavailable', { status: 503 });
       },
     });
@@ -2155,7 +2155,8 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         breakerSess.sendTurn(`attempt ${i}`, { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal),
       ).rejects.toThrow(/^OpenAI .*server unavailable \(HTTP 503\)/);
     }
-    expect(seenHistoryCounts).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    const attempts = Array.from({ length: 12 }, (_, i) => `attempt ${i + 1}`);
+    expect(lastAsked).toEqual(attempts.map((_, i) => attempts.slice(0, i + 1).join('\n\n')));
 
     // 8. P2-8 + P3-1: Serialized approvals across parallel write wave + AbortSignal forwarded as 2nd argument!
     const writeTools = new ToolRegistry();
@@ -2546,7 +2547,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     ).rejects.toThrow(/HTTP 503/);
     const bmOk = await bmSess.sendTurn('retry prompt', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal);
     expect(bmOk.content).toBe('reply-2');
-    expect(bmCapturedMessages[1]?.slice(-2).map((m) => m.content)).toEqual(['failed prompt after compaction', 'retry prompt']);
+    expect(bmCapturedMessages[1]?.at(-1)?.content).toEndWith('failed prompt after compaction\n\nretry prompt');
 
     // 4. P2: Subscription models (openai-codex/*, github-copilot/*) return usage.costUsd === undefined (never 0)
     const subUsageCallbacks: Array<number | undefined> = [];

@@ -306,6 +306,8 @@ export interface DriverTurnCallbacks {
   readonly onLateReply?: ((text: string) => void) | undefined;
   /** The user wrote something in the program's own app that the program has taken into this reply. */
   readonly onTyped?: ((message: DriverTypedMessage) => void) | undefined;
+  /** The agent has read what was steered into this reply, so that what comes from now on stands below it. */
+  readonly onTakenIn?: (() => void) | undefined;
   /** What the user is to know beside the reply, such as what the model did not get. */
   readonly onNote?: ((note: string) => void) | undefined;
   /** What came with the prompt, for an outside program the prompt already names the file of each. */
@@ -492,6 +494,18 @@ export class SteerNotSentError extends Error {
   }
 }
 
+/** What GoodVibes' own agent has to know of a message that is steered into its reply. */
+export interface SteeredMessage {
+  /** The id the transcript stores it under. */
+  readonly messageId: string;
+  /** What the user wrote of the prompt. */
+  readonly written: string;
+  /** Said as soon as it is certain that the reply takes it in, and before the agent reads it: the transcript has to have it by then. */
+  readonly onAccepted: () => void;
+  /** It interrupts: the text that is being written ends where it is. */
+  readonly endsText?: boolean | undefined;
+}
+
 export interface DriverSession {
   readonly driverId: DriverId;
   readonly sessionId: string;
@@ -506,7 +520,7 @@ export interface DriverSession {
    */
   showOwnTurn?(callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult>;
   /**
-   * `attachments` go only to an outside program; the prompt already names the file of each. `isTyped`:
+   * For an outside program the prompt already names the file of each of the `attachments`. `isTyped`:
    * the user wrote it just now, so it does not wait for a command that is running.
    */
   steer?(
@@ -515,6 +529,7 @@ export interface DriverSession {
     isTyped?: boolean,
     /** What is set for the model now, for a program that takes a new speed with a steer. */
     options?: readonly OptionValue[],
+    message?: SteeredMessage,
   ): Promise<void>;
   /**
    * The user's Stop: ends the running reply or, when none runs, what the program works on by itself.

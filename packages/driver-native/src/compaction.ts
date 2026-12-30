@@ -61,6 +61,8 @@ export interface CompactableMessage {
   attachments?: readonly unknown[] | undefined;
   /** It only keeps two messages of the user apart. */
   isFiller?: boolean | undefined;
+  /** It holds the result of this call, which went on beside the conversation. */
+  endsCall?: string | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -781,10 +783,11 @@ export function neededMessages<T extends CompactableMessage>(messages: readonly 
 
 /** Shortens the longest results among `needed` until all of it takes `maxTokens`. */
 export function shortenResults<T extends CompactableMessage>(needed: readonly T[], maxTokens: number): T[] {
-  const results = needed.filter((m) => m.role === 'tool');
+  const isResult = (m: T): boolean => m.role === 'tool' || m.endsCall !== undefined;
+  const results = needed.filter(isResult);
   const others = estimateConversationTokens(needed) - results.reduce((sum, m) => sum + estimateTextTokens(m.content), 0);
   const each = lengthForEach(results.map((m) => m.content.length), Math.max(results.length * 200, (maxTokens - others) * 4));
-  return needed.map((m) => (m.role === 'tool' && m.content.length > each ? { ...m, content: shortened(m.content, each) } : m));
+  return needed.map((m) => (isResult(m) && m.content.length > each ? { ...m, content: shortened(m.content, each) } : m));
 }
 
 export function hasOrphanToolResult(messages: readonly CompactableMessage[]): boolean {

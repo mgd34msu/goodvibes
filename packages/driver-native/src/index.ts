@@ -4,6 +4,7 @@ import {
   doneOrAborted,
   inferProviderFamily,
   isNonOwnerTurn,
+  SteerNotPossibleError,
   type AgentDriver,
   type DriverSessionOptions,
   type DriverTurnCallbacks,
@@ -97,7 +98,7 @@ import {
   withRetry,
 } from './retry.ts';
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
-import { isCallMissing, noteStopped, StoppedByRules, withoutStopped } from './answer-end.ts';
+import { isAsked, isCallMissing, noteStopped, StoppedByRules, withoutStopped } from './answer-end.ts';
 import { providerName } from './provider-error.ts';
 import type { KeySources } from './provider-keys.ts';
 import { AnswerAhead } from './answer-ahead.ts';
@@ -105,7 +106,9 @@ import { ModelFiles, type FileTarget } from './model-files.ts';
 import { askLocalServer, type ModelInputs } from './model-inputs.ts';
 import { askedLevel } from './listed-thinking.ts';
 import { callWithModelNames } from './model-tool-names.ts';
+import { stepWithTalk, type TalkDuringStep } from './answer-beside.ts';
 import { executeToolCallRound } from './tool-round-executor.ts';
+import { WorkBeside } from './work-beside.ts';
 import {
   canReach,
   compactConversationHistory,
@@ -143,6 +146,7 @@ import {
   type AskedAnswer,
   type AskedReply,
   type LastRequest,
+  type ModelCallbacks,
   type ReplyWishes,
 } from './reply-wishes.ts';
 import { shorter, type WishedFields } from './wished-fields.ts';
@@ -258,6 +262,8 @@ export interface NativeDriverTurnCallbacks extends DriverTurnCallbacks, AboutTur
   readonly asked?: AskedReply | undefined;
   /** The answer that was begun before the message was over. */
   readonly ahead?: AnswerAhead | undefined;
+  /** Gives the id of the message the reply goes on in, or nothing when it goes on where it is. */
+  readonly onTakenIn?: (() => string | undefined) | undefined;
 }
 
 /** What a twin of a session has from it, so that its first request is the same as that of the session would be. */
@@ -403,6 +409,9 @@ const DEFAULT_MODEL = 'openai/gpt-4.1';
 /** A password manager that is not locked has answered by then, and the reply needs no line about it. */
 const SAYS_THAT_IT_WAITS_AFTER_MS = 2_000;
 
+/** Whether what comes next would go on in the last line of this text. */
+const isInLine = (text: string): boolean => /[^\n\t ][\t ]*$/.test(text);
+
 const tokensOfTools = (tools: readonly CoreToolDefinition[]): number =>
   estimateTextTokens(JSON.stringify(tools.map((t) => [t.name, t.description, getToolJsonSchema(t)])));
 
@@ -419,7 +428,7 @@ export class NativeAgentDriver implements AgentDriver {
   readonly capabilities = {
     streaming: true,
     tools: true,
-    steer: false,
+    steer: true,
     rollback: false,
     usageProbe: true,
   } as const;
@@ -1022,6 +1031,8 @@ export class NativeAgentDriver implements AgentDriver {
     const fileTarget = (mdl: string, ep: NativeProviderEndpoint, fileSignal: AbortSignal): FileTarget =>
       this.fileTarget(mdl, ep, () => Math.max(1_000, besideTools(this.contextWindows.resolve(mdl).tokens) - systemTokens()), fileSignal);
     let currentAbort: AbortController | null = null;
+    /** What the reply that runs takes in. */
+    let openReply: WorkBeside | undefined;
     let closed = false;
     let turnInFlight = false;
     const preservePrefixCache = this.options.preservePrefixCache ?? true;
@@ -1159,10 +1170,15 @@ export class NativeAgentDriver implements AgentDriver {
           typeof callbacks.userMessageId === 'string' && callbacks.userMessageId.trim().length > 0
             ? callbacks.userMessageId.trim()
             : nextMessageId();
-        const turnAssistantMessageId =
+        /** The message the reply is being written in. It goes on in another one below what it takes in. */
+        let turnAssistantMessageId =
           typeof callbacks.assistantMessageId === 'string' && callbacks.assistantMessageId.trim().length > 0
             ? callbacks.assistantMessageId.trim()
             : nextMessageId();
+        const beside = new WorkBeside(localAbort.signal);
+        // A program that asked for a reply wants the one to its request.
+        const canTalk = !callbacks.asked && !from;
+        if (canTalk) openReply = beside;
         let toldUpTo = history.length;
         /** When the conversation was made shorter since it was last told. */
         let shortened: Shortened | undefined;
@@ -1226,7 +1242,12 @@ export class NativeAgentDriver implements AgentDriver {
           cleanupOrphanedRepairPrompt();
           if (unfinishedText.trim()) addAnswer({ id: turnAssistantMessageId, content: unfinishedText });
           if (stoppedFor) addAnswer({ id: nextMessageId(), content: '', stoppedFor: [...stoppedFor] });
+          history.push(...takenIn(true).all);
           tellConversation();
+        };
+        const takenIn = (isOver: boolean) => {
+          const { results, messages } = beside.take(isOver);
+          return { messages, all: [...results.map((result) => ({ id: nextMessageId(), turnMessageId: turnAssistantMessageId, ...result })), ...messages] };
         };
         const noteRules = (err: unknown, mdl: string): void => {
           stoppedFor = noteStopped(stoppedFor, err, mdl);
@@ -1426,28 +1447,64 @@ export class NativeAgentDriver implements AgentDriver {
         const appendFullText = (chunk: string): void => {
           if (!chunk) return;
           if (needsSemanticRepairSeparator) {
-            if (fullText.length > 0 && !/\s$/.test(fullText)) {
+            if (isInLine(fullText)) {
               fullText += '\n\n';
             }
             needsSemanticRepairSeparator = false;
           }
           fullText += chunk;
+          hasWords ||= chunk.trim() !== '';
         };
 
+        /** The last character of the message the reply is being written in; nothing as long as it has no text. */
+        let endOfShown = '';
+        const show = (text: string): void => {
+          if (!text) return;
+          endOfShown = text.slice(-1);
+          callbacks.onDelta(text);
+        };
         /** Writes in the reply, up to where a program wants it to end. */
         const write = (text: string): string => {
           const out = keeper.pass(text);
-          if (out) callbacks.onDelta(out);
+          show(out);
           return out;
         };
         /** What was held back because the reply might have ended with it. */
         const writeRest = (): void => {
           const out = keeper.rest();
-          if (out) callbacks.onDelta(out);
+          show(out);
           unfinishedText += out;
+        };
+        /** What comes next is a text of its own. */
+        const beginAnew = (): void => { if (endOfShown && endOfShown !== '\n') show('\n\n'); };
+        /** All the user has asked for in this turn. */
+        let request = prompt;
+        /** Whether the model has said anything to the newest message. */
+        let hasWords = false;
+        /** The rounds of tools the reply can still come to. A message the user writes into it is a new request, with as many of its own. */
+        let lastRound = maxRounds;
+        const noteRoundLimit = (round: number): void => {
+          if (beside.hasMessage) lastRound = Math.max(lastRound, round + 2);
+          else if (round + 1 >= lastRound) hitToolRoundLimit = true;
+        };
+        /** The model has read what the user wrote into the reply, so what it says now stands below that. */
+        const goOnBelow = (): void => {
+          const before = turnAssistantMessageId;
+          turnAssistantMessageId = callbacks.onTakenIn?.() ?? before;
+          if (turnAssistantMessageId !== before) endOfShown = '';
+          needsSemanticRepairSeparator = true;
         };
         /** Of the text of an answer in several parts, what stands before the next one. */
         let answerSoFar = '';
+        /** The model has nothing more to do or to say for now, but a call still goes on, or the user has just written something. */
+        const untilNews = async (round: number, { text, thinkingBlocks }: ParsedLlmResponse): Promise<void> => {
+          if (text.trim()) addAnswer({ id: nextMessageId(), content: text, ...(thinkingBlocks?.length ? { thinkingBlocks } : {}) });
+          else cleanupOrphanedRepairPrompt();
+          needsSemanticRepairSeparator = true;
+          answerSoFar = '';
+          lastRound = Math.max(lastRound, round + 2);
+          await beside.untilNews();
+        };
         let formRepairsUsed = 0;
         let lastRequest: LastRequest & { readonly tools: readonly CoreToolDefinition[] } | undefined;
         let answer: AskedAnswer | undefined;
@@ -1456,9 +1513,9 @@ export class NativeAgentDriver implements AgentDriver {
         const sayWhyItStops = (why: string): string => {
           const notice = `[This reply stops here: ${why} Write "continue" to go on.]`;
           needsSemanticRepairSeparator = false;
-          const chunk = fullText.length > 0 && !fullText.endsWith('\n\n') ? `${fullText.endsWith('\n') ? '\n' : '\n\n'}${notice}` : notice;
+          const chunk = endOfShown && !fullText.endsWith('\n\n') ? `${endOfShown === '\n' ? '\n' : '\n\n'}${notice}` : notice;
           appendFullText(chunk);
-          callbacks.onDelta(chunk);
+          show(chunk);
           answer = answerAs(keeper, fullText, answerSoFar || fullText, true);
           return notice;
         };
@@ -1604,7 +1661,7 @@ export class NativeAgentDriver implements AgentDriver {
           mdl: string,
           conversation: readonly ConversationMessage[],
           toolList: readonly CoreToolDefinition[],
-          cbs: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
+          cbs: ModelCallbacks,
           extra?: {
             readonly noCacheWrite?: boolean | undefined;
             readonly canRetry?: (() => boolean) | undefined;
@@ -1744,6 +1801,7 @@ export class NativeAgentDriver implements AgentDriver {
               for (const note of notesOnFiles) sayNote(note);
             },
             onPiece: callbacks.onSignOfLife,
+            onCallBegun: cbs.onCallBegun,
             onBrokenOff: (used) => countBrokenOff(used, mdl, ep, inputOfRequest),
           }, () => this.modelFiles.send({ ...fileTarget(mdl, ep, callSignal), isNew: isNewModel(mdl) }, messages, (msgs, notes) => {
             notesOnFiles = notes;
@@ -1771,7 +1829,7 @@ export class NativeAgentDriver implements AgentDriver {
         const newestMessageTokens = (needed: readonly CompactableMessage[]): number =>
           estimateConversationTokens(needed.filter((m) => m.role === 'user' && m.written !== ''));
 
-        for (let round = 0; round < maxRounds; round += 1) {
+        for (let round = 0; round < lastRound; round += 1) {
             let roundContextOverflowRetried = false;
             const activeRepairContext = pendingRepairContext;
             pendingRepairContext = undefined;
@@ -1783,6 +1841,20 @@ export class NativeAgentDriver implements AgentDriver {
                 usage: turnUsage,
               };
             }
+            const { messages: written, all: news } = takenIn(false);
+            if (isAsked(written)) {
+              goOnBelow();
+              hasWords = false;
+              isAskedForWords = false;
+            }
+            if (written.length > 0) {
+              request = [request, ...written.map((message) => message.written)].join('\n\n');
+              lastRound = round + maxRounds;
+              failedToolRounds = 0;
+              completionRepairsUsed = 0;
+              answerSoFar = '';
+            }
+            history.push(...news);
             if (this.providerHealth.changes !== keysSeen) await renewAccess(endpoint);
             // Now it is known how much the files take.
             await this.modelFiles.decide(fileTarget(resolvedModel, endpoint, localAbort.signal), history, localAbort.signal);
@@ -2000,10 +2072,10 @@ export class NativeAgentDriver implements AgentDriver {
             let preCallMutationSeq = compactionManager.getMutationSeq();
             let deliveredOutput = false;
             let emittedSemanticSepThisRound = false;
-            const llmCallbacks = {
+            const llmCallbacks: ModelCallbacks = {
               onDelta: (delta: string) => {
                 if (!delta) return;
-                if (needsSemanticRepairSeparator && !emittedSemanticSepThisRound && fullText.length > 0 && !/\s$/.test(fullText)) {
+                if (needsSemanticRepairSeparator && !emittedSemanticSepThisRound && isInLine(fullText) && endOfShown) {
                   emittedSemanticSepThisRound = true;
                   write('\n\n');
                 }
@@ -2017,26 +2089,83 @@ export class NativeAgentDriver implements AgentDriver {
                   }
                 : undefined,
             };
-            const askModel = (ep: NativeProviderEndpoint, mdl: string, messages: readonly ConversationMessage[]): Promise<ParsedLlmResponse> => {
+            const askModel = (
+              ep: NativeProviderEndpoint,
+              mdl: string,
+              messages: readonly ConversationMessage[],
+              told: ModelCallbacks = llmCallbacks,
+              askSignal = localAbort.signal,
+            ): Promise<ParsedLlmResponse> => {
               if (callbacks.asked) {
-                const isApart = needsSemanticRepairSeparator && fullText.length > 0 && !/\s$/.test(fullText);
+                const isApart = needsSemanticRepairSeparator && isInLine(fullText);
                 lastRequest = { messages, tools, left: keeper.left, all: isApart ? `${fullText}\n\n` : fullText, last: answerSoFar };
               }
-              return keeper.ask(localAbort.signal, llmCallbacks, (callSignal, cbs, wished) =>
+              return keeper.ask(askSignal, told, (callSignal, cbs, wished) =>
                 invokeWithEndpoint(ep, mdl, messages, tools, cbs, { canRetry: () => !deliveredOutput, signal: callSignal, wished }));
             };
 
             let res: ParsedLlmResponse;
             let recoveredUsageAccounted = false;
-            const askFirst = () => askModel(endpoint!, resolvedModel, wireHistory);
+            const askFirst = (told?: ModelCallbacks, askSignal?: AbortSignal): Promise<ParsedLlmResponse> => {
+              const ask = () => askModel(endpoint!, resolvedModel, wireHistory, told, askSignal);
+              return callbacks.ahead && round === 0 ? callbacks.ahead.during(ask) : ask();
+            };
+            /** The same request once more, with what the user has just written after it. */
+            const answerBeside = async (more: readonly ConversationMessage[], onDelta: (delta: string) => void, askSignal: AbortSignal): Promise<void> => {
+              let hasBegun = false;
+              const model = resolvedModel;
+              const usedEndpoint = endpoint!;
+              const { usage } = await invokeWithEndpoint(usedEndpoint, model, [...wireHistory, ...more], tools, {
+                onDelta: (delta) => {
+                  hasBegun ||= delta !== '';
+                  onDelta(delta);
+                },
+              }, { canRetry: () => !hasBegun, signal: askSignal });
+              if (!usage) return;
+              countUsage(usage, model, usedEndpoint);
+              reportUsage();
+            };
+            const talk: TalkDuringStep = {
+              beside,
+              signal: localAbort.signal,
+              ask: answerBeside,
+              onRead: () => {
+                goOnBelow();
+                beginAnew();
+              },
+              write: show,
+              onAnswered: (text) => {
+                needsSemanticRepairSeparator = true;
+                appendFullText(text);
+                needsSemanticRepairSeparator = true;
+                emittedSemanticSepThisRound = false;
+              },
+            };
             try {
               if (keeper.left === 0) {
                 // The text before the work took all the program allows.
                 keeper.end = 'length';
                 res = { text: '', toolCalls: [] };
               } else {
-                res = await (callbacks.ahead && round === 0 ? callbacks.ahead.during(askFirst) : askFirst());
+                /** What waits for the end of an answer has come, too. */
+                const hasCome = (tell: (delta: string) => void) => (delta: string): void => {
+                  if (delta) deliveredOutput = true;
+                  tell(delta);
+                };
+                const step = await (canTalk ? stepWithTalk(talk, llmCallbacks, (told, stepSignal) => askFirst({
+                  ...told,
+                  onDelta: hasCome(told.onDelta),
+                  onThinkingDelta: told.onThinkingDelta && hasCome(told.onThinkingDelta),
+                }, stepSignal)) : askFirst());
                 noteOutcome(providerIdFor(resolvedModel, endpoint));
+                if (!step) {
+                  // It was given up, or cut off for what the user wrote. What it had said stands.
+                  appendFullText(unfinishedText);
+                  if (unfinishedText.trim()) addAnswer({ id: nextMessageId(), content: unfinishedText });
+                  needsSemanticRepairSeparator = true;
+                  continue;
+                }
+                res = step;
               }
               if (from) {
                 // Everything else is for its turn
@@ -2494,16 +2623,14 @@ export class NativeAgentDriver implements AgentDriver {
               }
               if (!localAbort.signal.aborted) {
                 noteFailedTools();
-                if (round + 1 >= maxRounds) {
-                  hitToolRoundLimit = true;
-                }
+                noteRoundLimit(round);
               }
               continue;
             }
 
             if (
               completionRepairsUsed < MAX_COMPLETION_REPAIR_ROUNDS
-              && round + 1 < maxRounds
+              && round + 1 < lastRound
               && ((truncated && res.toolCalls.length === 0) || hasMalformedToolJson || isCallMissing(res))
             ) {
               completionRepairsUsed += 1;
@@ -2563,8 +2690,12 @@ export class NativeAgentDriver implements AgentDriver {
               const who = providerName(endpoint);
               if (!localAbort.signal.aborted) {
                 if (isCallMissing(res)) throw new Error(endedTooSoon(who, `it could not read how the model called a tool (${res.finishReason}).`));
+                if (!beside.isDone) {
+                  await untilNews(round, res);
+                  continue;
+                }
                 if (truncated && !fullText.trim()) throw new Error(nothingFitted(who));
-                if (!fullText.trim() && !isAskedForWords && round + 1 < maxRounds) {
+                if (!hasWords && !isAskedForWords && round + 1 < lastRound) {
                   // Models end like this when they take their work for done, most often after a tool, and rarely write more when only asked again.
                   isAskedForWords = true;
                   pendingRepairContext = 'asked-for-words';
@@ -2586,7 +2717,7 @@ export class NativeAgentDriver implements AgentDriver {
               answer = answerAs(keeper, fullText, answerSoFar, truncated);
               /** Whether the program allows another word. */
               const hasRoom = keeper.left !== 0;
-              if (answer.wrong !== undefined && hasRoom && formRepairsUsed < MAX_FORM_REPAIRS && round + 1 < maxRounds && !localAbort.signal.aborted) {
+              if (answer.wrong !== undefined && hasRoom && formRepairsUsed < MAX_FORM_REPAIRS && round + 1 < lastRound &&!localAbort.signal.aborted) {
                 formRepairsUsed += 1;
                 pendingRepairContext = `form-repair-${formRepairsUsed}`;
                 needsSemanticRepairSeparator = true;
@@ -2610,12 +2741,12 @@ export class NativeAgentDriver implements AgentDriver {
                 judgmentPort
                 && hasRoom
                 && completionRepairsUsed < MAX_COMPLETION_REPAIR_ROUNDS
-                && round + 1 < maxRounds
+                && round + 1 < lastRound
                 && written.trim().length > 0
                 && !localAbort.signal.aborted
               ) {
                 try {
-                  const promptForReview = firstChars(prompt, 4_000);
+                  const promptForReview = firstChars(request, 4_000);
                   let checkNeeded = toolsExecutedThisTurn;
                   if (!checkNeeded) {
                     const app = await completionApplicabilityBattery.run(
@@ -2679,6 +2810,11 @@ export class NativeAgentDriver implements AgentDriver {
                 }
               }
 
+              // While the answer was looked at, the user can have written something.
+              if (!localAbort.signal.aborted && !beside.close()) {
+                await untilNews(round, res);
+                continue;
+              }
               if (res.text.trim()) {
                 addAnswer({
                   id: turnAssistantMessageId,
@@ -2728,6 +2864,7 @@ export class NativeAgentDriver implements AgentDriver {
               judgmentPort: this.options.judgmentPort,
               requireOsContainment: this.options.requireOsContainment, isSandboxOff: this.options.isSandboxOff, history,
               turnMessageId: turnAssistantMessageId, trackedReadFiles, trackedModifiedFiles,
+              beside: canTalk ? beside : undefined,
             });
 
             // Guard against infinite all-failed tool loops (matching main:core/turn-loop.ts)
@@ -2738,9 +2875,7 @@ export class NativeAgentDriver implements AgentDriver {
                 noteFailedTools();
               }
             }
-            if (!localAbort.signal.aborted && round + 1 >= maxRounds) {
-              hitToolRoundLimit = true;
-            }
+            if (!localAbort.signal.aborted) noteRoundLimit(round);
           }
           if (hitToolRoundLimit && !localAbort.signal.aborted) {
             addAnswer({
@@ -2781,15 +2916,28 @@ export class NativeAgentDriver implements AgentDriver {
             toolRoundsExecuted,
           };
         } finally {
+          await beside.end();
           keepTurn();
         }
         } finally {
           signal.removeEventListener('abort', onOuterAbort);
           if (currentAbort === localAbort) currentAbort = null;
+          openReply = undefined;
           turnInFlight = false;
         }
       },
       ...(from ? {} : {
+        steer: async (prompt, attachments, _isTyped, _options, message): Promise<void> => {
+          if (!openReply?.isOpen()) throw new SteerNotPossibleError(`${PROGRAM_NAMES.native} is not writing a reply that this could join.`);
+          message?.onAccepted();
+          openReply.put({
+            id: message?.messageId ?? nextMessageId(),
+            content: prompt,
+            written: message?.written ?? prompt,
+            attachments,
+            endsText: message?.endsText,
+          });
+        },
         answerAhead: async (prompt: string, about: AboutTurn): Promise<AnswerAhead> => {
           if (closed) throw new Error(programClosed(PROGRAM_NAMES.native));
           if (turnInFlight) throw new Error(programBusy(PROGRAM_NAMES.native));

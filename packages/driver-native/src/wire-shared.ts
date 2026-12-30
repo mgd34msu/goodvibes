@@ -132,6 +132,12 @@ export interface ConversationMessage {
   images?: readonly ReadImage[] | undefined;
   /** It only keeps two messages of the user apart. */
   isFiller?: boolean | undefined;
+  /** The place of the result of a call that goes on beside the conversation. */
+  goesOn?: true | undefined;
+  /** It holds the result of this call, which went on beside the conversation. */
+  endsCall?: string | undefined;
+  /** The user wrote it into a reply. Whether it is still to be answered: the model may have done that beside another step of its work. */
+  takenIn?: 'to-answer' | 'answered' | undefined;
 }
 
 /** What goes to a model with the text of a message, in this order. */
@@ -1148,6 +1154,8 @@ export interface ProviderResponseObserver {
   readonly onHeaders: (headers: Headers, status: number) => void;
   /** A piece of the answer arrived, also when it holds nothing to show yet. */
   readonly onPiece?: (() => void) | undefined;
+  /** The model has begun to write a call of a tool. */
+  readonly onCallBegun?: (() => void) | undefined;
   /** A request that a provider had begun to answer ended by an error or a Stop. Each try is told once. */
   readonly onBrokenOff?: ((used: UsedSoFar) => void) | undefined;
 }
@@ -1171,6 +1179,11 @@ export function withResponseObserver<T>(
 /** Tell the observer of the running provider call that a piece of the answer arrived. */
 export function notePieceOfAnswer(): void {
   responseObserverStorage.getStore()?.onPiece?.();
+}
+
+/** Tell the observer of the running provider call that the model has begun to write a call of a tool. */
+export function noteCallBegun(): void {
+  responseObserverStorage.getStore()?.onCallBegun?.();
 }
 
 /** One try of a request. It says how to read what it has used as soon as the provider answers, which counts also when no answer comes of it. */

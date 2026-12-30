@@ -61,8 +61,8 @@ const isMessageRefused = (error: unknown): boolean =>
   error instanceof StoppedByRules ? error.isOfMessage : error instanceof ProviderHttpError && error.statusCode === 400 && error.errorCode === 'content_filter';
 
 /** Whether the user wrote something the model has yet to answer. After the results of tools, or when it goes on, it may have nothing to say. */
-export const isAsked = (messages: ReadonlyArray<Pick<ConversationMessage, 'role' | 'written'>>): boolean =>
-  messages.findLast((m) => m.role !== 'user' || m.written !== '')?.role === 'user';
+export const isAsked = (messages: ReadonlyArray<Pick<ConversationMessage, 'role' | 'written' | 'takenIn'>>): boolean =>
+  messages.findLast((m) => m.role !== 'user' || (m.written !== '' && m.takenIn !== 'answered'))?.role === 'user';
 
 /**
  * Ends the request when what came is no answer. It goes out again only when the provider failed or wrote nothing, and
@@ -70,7 +70,7 @@ export const isAsked = (messages: ReadonlyArray<Pick<ConversationMessage, 'role'
  */
 export function endOfAnswer(
   endpoint: NativeProviderEndpoint,
-  messages: ReadonlyArray<Pick<ConversationMessage, 'role' | 'written'>>,
+  messages: ReadonlyArray<Pick<ConversationMessage, 'role' | 'written' | 'takenIn'>>,
   answer: ParsedLlmResponse,
   { said, secrets, canAskAgain }: { readonly said?: string | undefined; readonly secrets: readonly string[]; readonly canAskAgain: boolean },
 ): ParsedLlmResponse {

@@ -5,6 +5,7 @@ import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy'
 import { describeCall, parseToolInput, toolAttachments, toolFailureText, withFileIds, type CoreToolDefinition, type ReadImage, type ToolRegistry } from '@goodvibes/tools-core';
 import { withCompletionRepairContext } from './retry.ts';
 import { AdmittedLanes, planToolBatch, runBounded, toolCallLane } from './tool-batch.ts';
+import { WorkBeside } from './work-beside.ts';
 import type { ConversationMessage, ParsedLlmResponse } from './wire-shared.ts';
 
 export const MAX_TOOL_OUTPUT_CHARS = 256 * 1024;
@@ -100,6 +101,8 @@ export interface ExecuteToolCallRoundInput {
   readonly turnMessageId?: string | undefined;
   readonly trackedReadFiles: Set<string>;
   readonly trackedModifiedFiles: Set<string>;
+  /** With it the round is over as soon as the user writes something, and the calls that aren't go on beside the conversation. */
+  readonly beside?: WorkBeside | undefined;
 }
 
 export interface ExecuteToolCallRoundResult {
@@ -115,12 +118,14 @@ type PreparedCall =
       readonly tool: CoreToolDefinition;
       readonly data: unknown;
       readonly desc: ReturnType<CoreToolDefinition['describeActivity']>;
+      readonly startedAt: number;
       readonly unknownParamHints: readonly string[];
     };
 
 /**
  * Prepare, approve, and wave-execute a round of emitted tool calls, guaranteeing
  * every emitted tool call gets a paired `role: 'tool'` result appended to `history`.
+ * A call that goes on `beside` the conversation gets one that says so.
  */
 export async function executeToolCallRound(
   input: ExecuteToolCallRoundInput,
@@ -148,11 +153,26 @@ export async function executeToolCallRound(
     turnMessageId,
     trackedReadFiles,
     trackedModifiedFiles,
+    beside,
   } = input;
 
   const preparedCalls: PreparedCall[] = [];
   const toolResultsByIndex = new Array<ConversationMessage | undefined>(toolCalls.length);
   const toolOkByIndex = new Array<boolean>(toolCalls.length).fill(false);
+  const calls = toolCalls.map(() => ({
+    stopped: new AbortController(),
+    result: Promise.withResolvers<ConversationMessage>(),
+    isAsking: false,
+    progress: '',
+    output: (_bytes: number): string => '',
+  }));
+  /** A call is cut off with its whole turn, or alone when it goes on beside the conversation. */
+  const whyCutOff = (alone: AbortSignal): string => (signal.aborted ? 'Turn aborted' : String(alone.reason));
+  const cutOffText = (): string => (signal.aborted ? 'Tool execution cancelled: turn aborted.' : 'It was stopped before it was over.');
+  const hasEnded = (index: number): void => {
+    const { id, name } = toolCalls[index]!;
+    calls[index]!.result.resolve(toolResultsByIndex[index] ?? { role: 'tool', toolCallId: id, toolName: name, content: cutOffText(), isError: true });
+  };
 
   const safeOnToolCall = (entry: Parameters<DriverTurnCallbacks['onToolCall']>[0]): void => {
     try {
@@ -187,6 +207,7 @@ export async function executeToolCallRound(
   };
   const raceWithAbort = async <T>(
     promise: Promise<T>,
+    signal = input.signal,
   ): Promise<{ readonly aborted: true } | { readonly aborted: false; readonly value: T }> => {
     // Always suppress unhandled rejections if we bail out early on abort
     void promise.catch(() => {});
@@ -232,7 +253,7 @@ export async function executeToolCallRound(
   });
   for (const preparation of preparations) preparation.catch(() => { /* said at its call */ });
 
-  try {
+  const runAll = async (): Promise<void> => {
     for (const [index, call] of toolCalls.entries()) {
       if (signal.aborted) break;
       if (call.malformedArgs) {
@@ -299,15 +320,16 @@ export async function executeToolCallRound(
         continue;
       }
       safeOnMcpCall(call.id, { toolName: tool.name, arguments: parsed.data });
+      const startedAt = Date.now();
       safeOnToolCall({
         callId: call.id,
         toolName: tool.name,
         label: desc.label,
         ...(desc.detail !== undefined ? { detail: desc.detail } : {}),
         status: 'running',
-        startedAt: Date.now(),
+        startedAt,
       });
-      preparedCalls.push({ kind: 'ready', callId: call.id, tool, data: parsed.data, desc, unknownParamHints: repaired.unknownParamHints });
+      preparedCalls.push({ kind: 'ready', callId: call.id, tool, data: parsed.data, desc, startedAt, unknownParamHints: repaired.unknownParamHints });
     }
 
     // Wave-planned parallel execution for read-only & non-overlapping write tool calls
@@ -323,7 +345,7 @@ export async function executeToolCallRound(
     const waves = planToolBatch(lanes);
     const admittedLanes = new AdmittedLanes();
     let approvalChain: Promise<void> = Promise.resolve();
-    const runApprovalSerialized = async <T>(fn: () => Promise<T>): Promise<T | undefined> => {
+    const runApprovalSerialized = async <T>(fn: () => Promise<T>, signal: AbortSignal): Promise<T | undefined> => {
       if (signal.aborted) return undefined;
       const prev = approvalChain;
       let release!: () => void;
@@ -334,13 +356,14 @@ export async function executeToolCallRound(
         release();
       };
       approvalChain = new Promise<void>((resolve) => { release = resolve; });
-      const prevRace = await raceWithAbort(prev);
+      const prevRace = await raceWithAbort(prev, signal);
       if (prevRace.aborted || signal.aborted) {
-        releaseOnce();
+        // The one behind it still has to wait for the one before it.
+        void prev.then(releaseOnce);
         return undefined;
       }
       try {
-        const fnRace = await raceWithAbort(Promise.resolve().then(fn));
+        const fnRace = await raceWithAbort(Promise.resolve().then(fn), signal);
         if (fnRace.aborted || signal.aborted) {
           return undefined;
         }
@@ -356,10 +379,9 @@ export async function executeToolCallRound(
         for (const wave of waves) {
           if (signal.aborted) break;
           const waveItems = wave.map((origIdx) => ({ origIdx, item: preparedCalls[origIdx]!, lane: lanes[origIdx]! }));
-          await runBounded(
-            waveItems,
-            maxParallelToolCalls,
-            async ({ origIdx, item, lane }) => {
+          const runCall = async ({ origIdx, item, lane }: (typeof waveItems)[number]): Promise<void> => {
+              const own = calls[origIdx]!;
+              const signal = AbortSignal.any([input.signal, own.stopped.signal]);
               if (item.kind === 'error') {
                 toolResultsByIndex[origIdx] = {
                   role: 'tool',
@@ -371,12 +393,12 @@ export async function executeToolCallRound(
                 return;
               }
               if (signal.aborted) {
-                safeOnToolResult(item.callId, 'cancelled', undefined, 'Turn aborted');
+                safeOnToolResult(item.callId, 'cancelled', undefined, whyCutOff(own.stopped.signal));
                 toolResultsByIndex[origIdx] = {
                   role: 'tool',
                   toolCallId: item.callId,
                   toolName: item.tool.name,
-                  content: 'Tool execution cancelled: turn aborted.',
+                  content: cutOffText(),
                   isError: true,
                 };
                 return;
@@ -418,7 +440,8 @@ export async function executeToolCallRound(
                     return { approved: false, aborted: true };
                   }
                   if (callbacks.onApprovalDetailed) {
-                    const decision = await callbacks.onApprovalDetailed(approvalReq, signal);
+                    own.isAsking = true;
+                    const decision = await callbacks.onApprovalDetailed(approvalReq, signal).finally(() => { own.isAsking = false; });
                     return {
                       approved: decision.approved,
                       ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
@@ -431,7 +454,7 @@ export async function executeToolCallRound(
                   }
                   const ok = await callbacks.onApproval(approvalReq, signal);
                   return { approved: ok };
-                });
+                }, signal);
                 return serializedOutcome ?? { approved: false, aborted: true };
               };
               let approvalOutcome: ApprovalOutcome = { approved: false };
@@ -440,12 +463,12 @@ export async function executeToolCallRound(
                   describeCall(tool, changed, { sessionId, workspaceRoot: cwd, additionalWorkspaceRoots, signal }));
               } catch (approvalErr) {
                 if (signal.aborted) {
-                  safeOnToolResult(item.callId, 'cancelled', undefined, 'Turn aborted');
+                  safeOnToolResult(item.callId, 'cancelled', undefined, whyCutOff(own.stopped.signal));
                   toolResultsByIndex[origIdx] = {
                     role: 'tool',
                     toolCallId: item.callId,
                     toolName: tool.name,
-                    content: 'Tool execution cancelled: turn aborted.',
+                    content: cutOffText(),
                     isError: true,
                   };
                   return;
@@ -462,12 +485,12 @@ export async function executeToolCallRound(
                 return;
               }
               if (approvalOutcome.aborted || signal.aborted) {
-                safeOnToolResult(item.callId, 'cancelled', undefined, 'Turn aborted');
+                safeOnToolResult(item.callId, 'cancelled', undefined, whyCutOff(own.stopped.signal));
                 toolResultsByIndex[origIdx] = {
                   role: 'tool',
                   toolCallId: item.callId,
                   toolName: tool.name,
-                  content: 'Tool execution cancelled: turn aborted.',
+                  content: cutOffText(),
                   isError: true,
                 };
                 return;
@@ -543,12 +566,12 @@ export async function executeToolCallRound(
                 releaseLane = await admittedLanes.enter(effectiveLane, signal);
               } catch (laneErr) {
                 if (signal.aborted) {
-                  safeOnToolResult(item.callId, 'cancelled', undefined, 'Turn aborted');
+                  safeOnToolResult(item.callId, 'cancelled', undefined, whyCutOff(own.stopped.signal));
                   toolResultsByIndex[origIdx] = {
                     role: 'tool',
                     toolCallId: item.callId,
                     toolName: tool.name,
-                    content: 'Tool execution cancelled: turn aborted.',
+                    content: cutOffText(),
                     isError: true,
                   };
                   return;
@@ -566,12 +589,12 @@ export async function executeToolCallRound(
               }
               try {
                 if (signal.aborted) {
-                  safeOnToolResult(item.callId, 'cancelled', undefined, 'Turn aborted');
+                  safeOnToolResult(item.callId, 'cancelled', undefined, whyCutOff(own.stopped.signal));
                   toolResultsByIndex[origIdx] = {
                     role: 'tool',
                     toolCallId: item.callId,
                     toolName: tool.name,
-                    content: 'Tool execution cancelled: turn aborted.',
+                    content: cutOffText(),
                     isError: true,
                   };
                   return;
@@ -588,7 +611,12 @@ export async function executeToolCallRound(
                   ...(isReadOnlySession?.() ? { isReadOnlySession: true } : {}),
                   workingCopiesDir,
                   signal,
-                  onProgress: (said, since) => callbacks.onToolProgress?.(item.callId, said, since),
+                  callsBeside: beside,
+                  onProgress: (said, since) => {
+                    own.progress = said;
+                    callbacks.onToolProgress?.(item.callId, said, since);
+                  },
+                  onOutputBegun: (soFar) => { own.output = soFar; },
                   judged: {
                     targetPaths: desc.targetPaths ?? [],
                     again: async (found) => {
@@ -625,10 +653,10 @@ export async function executeToolCallRound(
                   sessionId,
                 );
                 if (signal.aborted) {
-                  safeOnToolResult(item.callId, 'cancelled', detail, 'Turn aborted', shown);
+                  safeOnToolResult(item.callId, 'cancelled', detail, whyCutOff(own.stopped.signal), shown);
                   const boundedAbortedOutput = toolOut.ok
                     ? `${boundedOutput}${imageDropNotice}`
-                    : 'Tool execution cancelled: turn aborted.';
+                    : cutOffText();
                   toolResultsByIndex[origIdx] = {
                     role: 'tool',
                     toolCallId: item.callId,
@@ -666,12 +694,12 @@ export async function executeToolCallRound(
                 };
               } catch (err) {
                 if (signal.aborted) {
-                  safeOnToolResult(item.callId, 'cancelled', undefined, 'Turn aborted');
+                  safeOnToolResult(item.callId, 'cancelled', undefined, whyCutOff(own.stopped.signal));
                   toolResultsByIndex[origIdx] = {
                     role: 'tool',
                     toolCallId: item.callId,
                     toolName: tool.name,
-                    content: 'Tool execution cancelled: turn aborted.',
+                    content: cutOffText(),
                     isError: true,
                   };
                   return;
@@ -693,11 +721,19 @@ export async function executeToolCallRound(
               } finally {
                 releaseLane();
               }
-            },
-          );
+          };
+          await runBounded(waveItems, maxParallelToolCalls, (call) => runCall(call).finally(() => hasEnded(call.origIdx)));
         }
       },
     );
+  };
+
+  let isDone = true;
+  try {
+    const running = runAll();
+    if (beside) isDone = await beside.doneOrAsked(running);
+    else await running;
+    if (!isDone) void running.catch(() => {}).then(() => { for (const index of toolCalls.keys()) hasEnded(index); });
   } finally {
     // Guarantee EVERY emitted tool call gets a paired role:'tool' result in history (never orphan tool_use)
     const usedToolMsgIds = new Set<string>();
@@ -729,6 +765,20 @@ export async function executeToolCallRound(
       } else {
         const item = preparedCalls[idx];
         const toolName = item ? (item.kind === 'error' ? item.toolName : item.tool.name) : rawCall.name;
+        if (!isDone && beside && item?.kind !== 'error') {
+          const own = calls[idx]!;
+          const call = { callId: rawCall.id, toolName };
+          beside.add({
+            ...call,
+            label: item?.desc.label ?? toolName,
+            startedAt: item?.startedAt ?? Date.now(),
+            progress: (bytes) => [own.progress, own.output(bytes)].filter(Boolean).join('\n'),
+            stop: (why) => own.stopped.abort(why),
+            result: own.result.promise,
+          });
+          history.push({ id: uniqueToolMsgId(`tool_${rawCall.id}`), ...(turnMessageId !== undefined ? { turnMessageId } : {}), ...WorkBeside.placeholder(call, own.isAsking) });
+          continue;
+        }
         if (item?.kind === 'ready') {
           safeOnToolResult(rawCall.id, 'cancelled', undefined, 'Turn aborted');
         }
@@ -747,6 +797,6 @@ export async function executeToolCallRound(
 
   return {
     preparedCount: preparedCalls.length,
-    anyToolOk: toolOkByIndex.some(Boolean),
+    anyToolOk: !isDone || toolOkByIndex.some(Boolean),
   };
 }

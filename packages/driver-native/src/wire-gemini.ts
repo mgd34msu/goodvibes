@@ -24,6 +24,7 @@ import {
   nonNegativeFiniteNumber,
   mayLackFinalEvent,
   nonEmptyString,
+  noteCallBegun,
   readSseLines,
   readWireJsonResponse,
   setHeaderCaseInsensitive,
@@ -359,6 +360,7 @@ export async function callGemini(
             }
             const fcRec = asRecord(partRec['functionCall']);
             if (typeof fcRec?.['name'] === 'string' && fcRec['name']) {
+              noteCallBegun();
               const rawFcArgs = fcRec['args'];
               const fcArgsRec = rawFcArgs === undefined || rawFcArgs === null ? {} : asRecord(rawFcArgs);
               const malformedArgs = rawFcArgs !== undefined && rawFcArgs !== null && !fcArgsRec;

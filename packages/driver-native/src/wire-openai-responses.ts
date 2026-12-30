@@ -23,6 +23,7 @@ import {
   hasHeaderCaseInsensitive,
   nonNegativeFiniteNumber,
   nonEmptyString,
+  noteCallBegun,
   readSseLines,
   readWireJsonResponse,
   setHeaderCaseInsensitive,
@@ -488,6 +489,7 @@ export async function callOpenAiResponses(
             emitThinkingDelta(thinkingPart === undefined || thinkingPart === part ? deltaStr : `\n\n${deltaStr}`);
             thinkingPart = part;
           } else if (ev.type === 'response.output_item.added' && itemRec?.['type'] === 'function_call') {
+            noteCallBegun();
             const callId = nonEmptyString(itemRec['call_id']);
             const itemId = firstIdOf(nonEmptyString(itemRec['id']), rawOutputIdx, callId);
             const rawItemArgs = itemRec['arguments'];

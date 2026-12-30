@@ -268,9 +268,19 @@ export interface FoundTarget {
   readonly placesThere?: ReadonlyMap<string, string> | undefined;
 }
 
+/** The calls of a reply that go on while the agent does something else, such as answering the user. */
+export interface CallsBeside {
+  list(): readonly { readonly callId: string; readonly toolName: string; readonly label: string; readonly startedAt: number }[];
+  /** How far one of them is, with what a command has written in about so many bytes; nothing when no such call goes on. */
+  progress(callId: string, bytes: number): string | undefined;
+  /** False when no such call goes on. */
+  stop(callId: string): boolean;
+}
+
 export interface ToolExecutionContext {
   readonly sessionId: string;
   readonly workspaceRoot: string;
+  readonly callsBeside?: CallsBeside | undefined;
   /** Set for a tool that a script calls: the script gets the text, its caller the pictures and files. */
   readonly passFiles?: ((given: Pick<ToolRunOutput, 'images' | 'files'>) => void) | undefined;
   /** Keeps what a tool brought with the conversation. Without it, a file too large for a message is lost. */
@@ -279,6 +289,8 @@ export interface ToolExecutionContext {
   readonly passMcpResult?: ((result: unknown) => void) | undefined;
   /** Shows at the call, in one line, how far the tool is, and since when, where the time matters; empty text takes it away. */
   readonly onProgress?: ((said: string, since?: number) => void) | undefined;
+  /** Gets what gives the output of a command there is so far, in about so many bytes. */
+  readonly onOutputBegun?: ((soFar: (bytes: number) => string) => void) | undefined;
   /** What the call was judged for. `again` has it judged once more when it turns out to act on something else. */
   readonly judged?: {
     readonly targetPaths: readonly string[];
@@ -1088,7 +1100,7 @@ export function createBuiltinCoreTools(options?: {
           useBubblewrap: containment.useSandbox,
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
-          longOutput: { shown: MAX_EXEC_OUTPUT_BYTES, folder: folder ? join(folder, 'tmp') : undefined },
+          longOutput: { shown: MAX_EXEC_OUTPUT_BYTES, folder: folder ? join(folder, 'tmp') : undefined, onBegun: ctx.onOutputBegun },
           gitServers: gitServersFor(input.command, cwd, wsRoots.allRoots),
           ...timeLimit(input.timeoutMs),
           signal: ctx.signal,
@@ -1399,11 +1411,11 @@ export function createBuiltinCoreTools(options?: {
   }> = {
     name: 'bg_exec',
     riskClass: 'exec',
-    description: 'Start, list, read output of, or stop background workspace processes (dev servers, watchers, long builds). They can write where exec can.',
+    description: 'Start, list, read output of, or stop background workspace processes (dev servers, watchers, long builds). They can write where exec can. It also lists, reads and stops the calls of yours that go on while you answer the user.',
     inputSchema: z.object({
       action: z.enum(['start', 'list', 'output', 'stop']),
       command: z.string().optional().describe('Shell command when action="start"'),
-      id: z.string().optional().describe('Background process ID for action="output" or "stop"'),
+      id: z.string().optional().describe('ID of the background process or of the call for action="output" or "stop"'),
       requireSandbox: z.boolean().optional().describe('Fail closed if no OS sandbox backend is available'),
       isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox'),
     }),
@@ -1421,10 +1433,15 @@ export function createBuiltinCoreTools(options?: {
           const state = p.exitCode === null ? (p.stopping ? 'stopping' : 'running') : `exit ${p.exitCode}`;
           return `${p.id} [${state}] ${p.command}`;
         });
+        for (const { callId, toolName, label, startedAt } of ctx.callsBeside?.list() ?? []) {
+          lines.push(`${callId} [running for ${Math.round((Date.now() - startedAt) / 1000)} s] ${toolName}: ${label}`);
+        }
         return { ok: true, output: lines.join('\n') || '(no background processes)', summary: `${lines.length} processes` };
       }
       if (input.action === 'output') {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
+        const soFar = input.id ? ctx.callsBeside?.progress(input.id, MAX_EXEC_OUTPUT_BYTES) : undefined;
+        if (soFar !== undefined) return { ok: true, output: soFar || '(no output yet)', summary: 'running' };
         if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
         // What the process says it has written has to be there for the next tool.
         carryOverNewFiles();
@@ -1433,6 +1450,7 @@ export function createBuiltinCoreTools(options?: {
         return { ok: true, output: rec.output.text() || '(no output yet)', summary: rec.stopping ? 'stopping' : 'running' };
       }
       if (input.action === 'stop') {
+        if (input.id && ctx.callsBeside?.stop(input.id)) return { ok: true, output: `Stopping ${input.id}`, summary: input.id };
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
         if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
         if (rec.exitCode !== null) {

@@ -40,9 +40,11 @@ export const askForForm = (wrong: string): string =>
 
 export const GO_ON_FROM_CUT = '[Completion Repair] Your previous response was truncated at the token limit. Continue seamlessly from exactly where you stopped without repeating earlier text.';
 
-interface ModelCallbacks {
+export interface ModelCallbacks {
   readonly onDelta: (delta: string) => void;
   readonly onThinkingDelta?: ((delta: string) => void) | undefined;
+  /** The model has begun to write a call of a tool. */
+  readonly onCallBegun?: (() => void) | undefined;
 }
 
 type AskModel = (signal: AbortSignal, callbacks: ModelCallbacks, wished: WishedFields | undefined) => Promise<ParsedLlmResponse>;

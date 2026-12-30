@@ -36,6 +36,7 @@ import {
   hasHeaderCaseInsensitive,
   mayLackFinalEvent,
   nonEmptyString,
+  noteCallBegun,
   notePieceOfAnswer,
   ONE_EVENT,
   readSseLines,
@@ -979,6 +980,7 @@ async function askAnthropic(
             thinkingBlocks.push({ thinking: '', redacted: true, data: redactedData, ...placeOfThinking() });
           }
         } else if (ev.type === 'content_block_start' && blockRec?.['type'] === 'tool_use') {
+          noteCallBegun();
           const rawInitialInput = blockRec['input'];
           let initialInput: Record<string, unknown> | undefined;
           let initialInputMalformed = false;

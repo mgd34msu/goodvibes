@@ -23,6 +23,7 @@ import {
   hasHeaderCaseInsensitive,
   mayLackFinalEvent,
   nonEmptyString,
+  noteCallBegun,
   readSseLines,
   readWireJsonResponse,
   setHeaderCaseInsensitive,
@@ -43,6 +44,11 @@ const WITH_NEWER_LIMIT = new Set<string>();
 export function forgetStreamOptions(): void {
   WITHOUT_STREAM_OPTIONS.clear();
   WITH_NEWER_LIMIT.clear();
+}
+
+function joinedContent(one: unknown, other: unknown): unknown {
+  if (typeof one === 'string' && typeof other === 'string') return `${one}\n\n${other}`;
+  return [one, other].flatMap((content) => (typeof content === 'string' ? [{ type: 'text', text: content }] : content));
 }
 
 /** GitHub Copilot wants to know who asks, and of a request with files that it has some. */
@@ -171,11 +177,11 @@ export async function callOpenAiCompatible(
       });
       continue;
     }
-    if (m.role === 'user' && m.parts?.length) {
-      wireMessages.push({ role: 'user', content: [...(m.content ? [{ type: 'text', text: m.content }] : []), ...partsOf(m)] });
-      continue;
-    }
-    wireMessages.push({ role: m.role, content: m.content });
+    const content = m.role === 'user' && m.parts?.length ? [...(m.content ? [{ type: 'text', text: m.content }] : []), ...partsOf(m)] : m.content;
+    const before = wireMessages.at(-1);
+    // Some models take no two messages of the user in a row, as there are when something was written into a reply.
+    if (m.role === 'user' && before?.['role'] === 'user') before['content'] = joinedContent(before['content'], content);
+    else wireMessages.push({ role: m.role, content });
   }
   flushToolVision();
 
@@ -495,8 +501,10 @@ export async function callOpenAiCompatible(
             if (tcId && !entry.id) entry.id = tcId;
             if (tcName) {
               kept.add(tcName.length);
-              if (!entry.name) entry.name = tcName;
-              else if (tcName !== entry.name) entry.name += tcName;
+              if (!entry.name) {
+                entry.name = tcName;
+                noteCallBegun();
+              } else if (tcName !== entry.name) entry.name += tcName;
             }
             if (tcMalformedArgs) {
               entry.malformedArgs = true;

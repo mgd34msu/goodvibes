@@ -192,9 +192,11 @@ const isToSee = (file: ModelFile): boolean => isPdf(file) || isPicture(file);
 
 /** The files of a message that a model is to get. */
 function filesOf(message: ConversationMessage): readonly ModelFile[] {
-  if (message.role === 'tool') return message.images ?? [];
+  if (isResult(message)) return message.images ?? [];
   return message.role === 'user' ? message.attachments ?? [] : [];
 }
+
+const isResult = ({ role, endsCall }: ConversationMessage): boolean => role === 'tool' || endsCall !== undefined;
 
 const rangeOf = (file: ModelFile): ReadImage['pages'] => ('pages' in file ? file.pages : undefined);
 
@@ -580,7 +582,7 @@ function withFiles(message: ConversationMessage, shown: ReadonlyMap<ModelFile, S
   const files = filesOf(message);
   if (files.length === 0) return message;
   const { attachments: _attachments, images: _images, ...rest } = message;
-  const sentences = missingAmong(files, shown).map(({ why, files: missing }) => (message.role === 'tool'
+  const sentences = missingAmong(files, shown).map(({ why, files: missing }) => (isResult(message)
     ? `[${howMany(missing)} came with this result. ${why.model}]`
     : `[The user attached ${quoted(missing)}. ${why.model}]`));
   const others = files.flatMap((file) =>

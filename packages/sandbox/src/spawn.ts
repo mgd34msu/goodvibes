@@ -188,7 +188,12 @@ export interface ContainedRunOptions {
    * For whoever reads the output with their eyes, instead of `maxOutputBytes`: `stdout` and `stderr` have the beginning and
    * the end of a longer output, with a line between them that says what is missing. All of it is in a file in `folder`.
    */
-  readonly longOutput?: { readonly shown: number; readonly folder?: string | undefined } | undefined;
+  readonly longOutput?: {
+    readonly shown: number;
+    readonly folder?: string | undefined;
+    /** Gets what gives the output there is so far, in about so many bytes, while the command still runs. */
+    readonly onBegun?: ((soFar: (bytes: number) => string) => void) | undefined;
+  } | undefined;
   /**
    * Gets what the command writes, as it comes. Then `stdout` stays empty, and there is no limit to it. The command goes on
    * no faster than what this returns.
@@ -597,6 +602,8 @@ export async function runContained(
     const { longOutput, laterOutput = longOutput } = options;
     const endedByItself = laterOutput && proc.exited.then(() => (isEnding ? new Promise<void>(() => {}) : undefined));
     const placeIn = (folder: string | undefined): OutputPlace | undefined => (folder === undefined ? undefined : { folder, shownAs: sandboxedWithBwrap ? '/tmp' : folder });
+    const outputs: LongOutput[] = [];
+    longOutput?.onBegun?.((bytes) => outputs.map((output) => output.text(bytes)).filter(Boolean).join('\n'));
     const readOutput = async (
       stream: ReadableStream<Uint8Array>,
       onPiece: ((piece: Uint8Array) => Promise<void> | void) | undefined,
@@ -604,6 +611,7 @@ export async function runContained(
     ): Promise<{ text: string; truncated: boolean; whole?: WholeOutput | undefined; rest?: RestOfStream | undefined }> => {
       if (!longOutput || onPiece) return readStreamBounded(stream, maxBytes, readerKillController.signal, onPiece, endMark, endedByItself);
       const output = new LongOutput(longOutput.shown, placeIn(longOutput.folder));
+      outputs.push(output);
       const rest = await readPieces(stream, (piece) => output.add(piece), readerKillController.signal, endMark, endedByItself);
       await output.finish();
       return { text: output.text(), truncated: output.whole !== undefined, whole: output.whole, rest };

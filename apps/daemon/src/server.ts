@@ -111,6 +111,7 @@ import {
   toPrincipalKey,
   type SessionScopeLookup,
 } from './auth-principals.ts';
+import { ARRIVED_CALL, chosenChannels } from './assistant-channels.ts';
 import { GroupAssistant } from './assistant-machines.ts';
 import { assistantTeller } from './assistant-sources.ts';
 import { BootRollbackCoordinator, BootRollbackTriggeredError } from './boot-rollback.ts';
@@ -1448,7 +1449,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       sink,
       live,
       pluginHost,
-      (sessionId) => programActivities.of(sessionId)?.background !== undefined,
+      (sessionId) => programActivities.of(sessionId)?.background !== undefined || live.assistantWork?.hasAgents(sessionId) === true,
+      (sessionId, isUrgent) => (live.assistant?.isChat(sessionId) ? chosenChannels(live, isUrgent) : []),
     );
     const cutOffWork = new CutOffWork(engine, sink, idleDriverSessions.conversations, (session, conversation) => {
       const program = modelChoices.programOf(session);
@@ -1742,6 +1744,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       narrowSessionCeiling: (sid, sourceSid, extra) => narrowSessionCeilingRef(sid, sourceSid, extra),
       clearCoreToolSession: (sid) => clearCoreToolSessionRef(sid),
       tellAssistant: (things) => { if (daemonCtxRef) assistantTeller(daemonCtxRef)(things); },
+      getAssistantMachines: () => assistantMachines,
     });
 
     const usageHistory = new DaemonUsageHistory({
@@ -1757,7 +1760,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const projectStands = new ProjectStands({ sink, policy }, ownNodeId);
     const assistantMachines = new GroupAssistant({
       nodeId: ownNodeId,
-      invoke: (method, params) => registry.invoke(method, params),
+      invoke: (method, params) => (method === ARRIVED_CALL ? channelBridge.takeArrived(params) : registry.invoke(method, params)),
       whenStarted: () => started.promise,
       isEnding: () => live.daemonStopped || sink.isClosed(),
       projects: async () => knownProjects.list(),

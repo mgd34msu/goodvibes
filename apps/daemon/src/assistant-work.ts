@@ -72,6 +72,12 @@ export class AssistantWork {
       && (this.assistant.isChat(parentSessionId) || this.assistant.wasLook(parentSessionId));
   }
 
+  /** Whether agents that were started in this chat of the assistant are still at work. */
+  hasAgents(sessionId: string): boolean {
+    return this.assistant.isChat(sessionId)
+      && this.assistant.store.list<Run>(RUN).some(({ id }) => this.daemon.sink.getSession(id)?.parentSessionId === sessionId);
+  }
+
   /** Whether this goes on after a restart: its agents, and what it looks at while it works here. */
   isWaitedFor(session: SessionRecord): boolean {
     return this.assistant.looksHere().includes(session.id) ? this.daemon.assistantMachines.isHere() : this.isItsAgent(session);
@@ -263,7 +269,7 @@ export class AssistantWork {
     assistant.happened(cardId(id), [
       `${isLook ? `Your look at "${session.title}"` : `The agent "${session.title}"`} (session ${session.id}) can't go on without the user. It asks: ${what}`,
       'The question stands on a card in the apps and on their phone. You can\'t answer it for them.',
-    ].join('\n'), { source: 'agent', id: session.id, title: session.title, text: `"${session.title}" waits for your answer` });
+    ].join('\n'), { source: 'agent', id: session.id, title: session.title, text: `"${session.title}" waits for your answer`, needsUser: true });
   }
 
   private answered(id: string, sessionId: string): void {

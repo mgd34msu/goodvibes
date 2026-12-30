@@ -1202,7 +1202,7 @@ export function populateOptInCatalog(deps: {
       tellAssistant(due.map((date) => dateThing(date, devices > 0)));
     },
     onDateReminders: (reminders) => { live.dateReminders = reminders; },
-    assistant: assistantOptions({ daemon: daemonCtx, begin: turnPipeline.spawnDelegatedSession, tellDevices: channelBridge.dispatchScopedPush }),
+    assistant: assistantOptions({ daemon: daemonCtx, begin: turnPipeline.spawnDelegatedSession, tellDevices: channelBridge.dispatchScopedPush, channelReplies }),
     resolveEntryTransport: () => {
       const currentTransport = requestTransportStorage.getStore();
       if (currentTransport) {

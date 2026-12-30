@@ -211,8 +211,9 @@ export function hearLive(at: ServerAt, wanted: LiveHearingWanted): LiveEar {
       default:
     }
   };
-  socket.onerror = () => lost(new Error(isReady ? `The connection to ${at.who} broke off` : `${at.who} doesn't hear live`));
-  socket.onclose = () => lost(new Error(isReady ? `The connection to ${at.who} broke off` : `${at.who} doesn't hear live`));
+  const isGone = (): void => lost(new Error(isReady ? `The connection to ${at.who} broke off` : `${at.who} can't be reached to hear live`));
+  socket.onerror = isGone;
+  socket.onclose = isGone;
   at.signal.addEventListener('abort', close, { once: true });
   if (at.signal.aborted) close();
 

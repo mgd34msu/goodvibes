@@ -454,6 +454,7 @@ export class JobsHere {
     });
     tellWarnings(session.id);
     if (isSchedule) daemon.markTriggerOrigin(session.id);
+    if (params['isForAssistant'] === true) daemon.live.assistantHandoff?.noteAgentFromElsewhere(session.id);
     const depth = params['depth'];
     if (typeof depth === 'number') {
       // How deep it is counts for the agents it starts. It takes a place among those of the machine that sent it.
@@ -808,8 +809,8 @@ function textOf(value: unknown): string | undefined {
 function projectOfJob(daemon: ClusterBridgeDaemonPort, params: Readonly<Record<string, unknown>>): ProjectRecord {
   const id = textOf(params['projectId']);
   const folder = textOf(params['projectPath']);
-  const projects = daemon.sink.listProjects();
-  const found = projects.find((p) => p.id === id) ?? (folder ? projects.find((p) => resolve(p.path) === resolve(folder)) : undefined);
+  // By its id it can also be the assistant's own folder, which is in no list.
+  const found = (id && daemon.sink.getProject(id)) || (folder ? daemon.sink.listProjects().find((p) => resolve(p.path) === resolve(folder)) : undefined);
   if (found) return found;
   const name = textOf(params['projectName']);
   if (!id && !folder) throw new Error('It was not said there which project this is for.');

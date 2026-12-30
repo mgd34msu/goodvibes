@@ -1,6 +1,6 @@
 /** Asks one of the user's other machines something, and waits for its answer. */
 import { randomUUID } from 'node:crypto';
-import { unrefTimer } from '@goodvibes/contracts';
+import { isSameName, unrefTimer } from '@goodvibes/contracts';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 
 export const ANSWER_MS = 10_000;
@@ -20,6 +20,17 @@ export function machineName(svc: ClusterService, nodeId: string): string {
   return svc.coordinator.listNodes().find((n) => n.id === nodeId)?.label
     ?? svc.group.listMembers().find((m) => m.nodeId === nodeId)?.label
     ?? nodeId;
+}
+
+/** The id of a machine that was named by it, by its name, or by what its computer is called if only one is called that. */
+export function machineIdOf(svc: ClusterService, named: string | undefined): string | undefined {
+  if (!named) return undefined;
+  const nodes = svc.coordinator.listNodes();
+  if (nodes.some(({ id }) => id === named)) return named;
+  const called = nodes.find(({ label }) => isSameName(label, named));
+  if (called) return called.id;
+  const [hosted, ...others] = svc.group.listMembers().filter(({ hostName, revoked }) => !revoked && isSameName(hostName, named));
+  return hosted && others.length === 0 ? hosted.nodeId : named;
 }
 
 interface Question {

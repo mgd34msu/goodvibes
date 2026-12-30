@@ -12,6 +12,7 @@ import {
   defineModule,
   FIRST_LOOK,
   MAX_ASSISTANT_NAME,
+  projectCalled,
   SaveItemSchema,
   StartAssistantSchema,
   type AssistantPicture,
@@ -25,11 +26,11 @@ import {
 import { z } from 'zod';
 import { Assistant, type AssistantHost } from './assistant.ts';
 import { ASSISTANT_TABLES, AssistantStore } from './store.ts';
-import { listText, settingsText } from './texts.ts';
+import { listText, settingsText, type ListAround } from './texts.ts';
 
 export { Assistant, NOT_SET_UP, type AssistantChat, type AssistantHost, type LookState, type UnaskedMessage } from './assistant.ts';
 export { assistantDecisionBatteries, newThingBattery } from './batteries.ts';
-export { AssistantStore, type LiveKind, type LiveRows } from './store.ts';
+export { AssistantStore, type Kept, type LiveKind, type LiveRows } from './store.ts';
 export type { NewThing, Thing } from './things.ts';
 
 /** What the module asks of the service for its calls and tools, besides what the assistant itself does. */
@@ -228,6 +229,7 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
     const forAssistant = (sessionId: string): string | undefined => (assistant?.isChat(sessionId) || assistant?.isLook(sessionId) ? undefined : NOT_HERE);
     const forLooks = (sessionId: string): string | undefined => (assistant?.isLook(sessionId) ? undefined : NOT_HERE);
     const forChat = (sessionId: string): string | undefined => (assistant?.isChat(sessionId) ? undefined : NOT_HERE);
+    const listAround = async (): Promise<ListAround> => ({ zone: host().timeZone(), projects: await host().machines.projects() });
     ctx.registerTool?.({
       name: 'assistant_list',
       description: 'Your list: what you have an eye on for the user, each entry with its ID. With `over` it is what is done or was let go, the last first.',
@@ -239,7 +241,7 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
         const { over = false } = input as { over?: boolean };
         const { items, total } = active().items(over, 200, 0);
         const rest = total > items.length ? `\n(${total - items.length} more that are older)` : '';
-        return { output: `${listText(items, host().timeZone())}${rest}`, detail: total === 1 ? '1 entry' : `${total} entries` };
+        return { output: `${listText(items, await listAround())}${rest}`, detail: total === 1 ? '1 entry' : `${total} entries` };
       },
     });
     ctx.registerTool?.({
@@ -262,8 +264,10 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
         return state === 'done' || state === 'dropped' ? 'Settling an entry of its list' : title ? `Keeping an eye on: ${title}` : 'Changing its list';
       },
       execute: async (input, toolCtx) => {
-        const item = active().keepAsAssistant(toolCtx.sessionId, input as Parameters<Assistant['keepAsAssistant']>[1]);
-        return { output: `It stands on your list now:\n${listText([item], host().timeZone())}`, detail: item.title };
+        const wanted = input as Parameters<Assistant['keepAsAssistant']>[1];
+        const around = await listAround();
+        const item = active().keepAsAssistant(toolCtx.sessionId, wanted.project ? { ...wanted, project: projectCalled(around.projects, wanted.project).key } : wanted);
+        return { output: `It stands on your list now:\n${listText([item], around)}`, detail: item.title };
       },
     });
     ctx.registerTool?.({

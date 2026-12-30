@@ -14,6 +14,7 @@ import {
 import { loadPart } from '../lib/lazy-part.ts';
 import {
   getPushOwnerScope,
+  isAssistantHereToo,
   PUSH_NEEDS_PASSKEY,
   resolvePushHostScope,
 } from '../lib/push-scope.ts';
@@ -324,7 +325,7 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
           || (effectiveTargetScope && activeScope && effectiveTargetScope !== activeScope)
           || (data.originatingPush && !effectiveTargetScope && activeEnvIdRef.current !== 'default'),
         );
-        if (isHostMismatch) {
+        if (isHostMismatch && !isAssistantHereToo(data.route)) {
           notify(NOT_OF_THIS_COMPUTER, 'info');
           return;
         }

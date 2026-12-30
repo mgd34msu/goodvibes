@@ -30,9 +30,12 @@ export function browsersOf(chats: readonly BrowsedChat[], sessions: readonly Ses
 /** The agent can't go on without the user, who isn't there yet. */
 export const isAskedInBrowser = ({ asks, takenOverAt }: BrowsedChat): boolean => asks !== undefined && takenOverAt === undefined;
 
-export const askedInBrowser = ({ agent, asks = '' }: ChatsBrowser): string => `${agent ?? 'The agent'} asks you: ${asks}`;
+/** Who has the browser, at the beginning of a sentence. */
+export const theAgent = (agent: string | undefined): string => (agent === undefined ? 'The agent' : `The agent "${agent}"`);
 
-export const haveBrowser = ({ agent }: ChatsBrowser): string => `You have the browser${agent === undefined ? '' : ` of ${agent}`}. The agent waits with its next step in it until you hand it back.`;
+export const askedInBrowser = ({ agent, asks = '' }: ChatsBrowser): string => `${theAgent(agent)} asks you: ${asks}`;
+
+export const haveBrowser = ({ agent }: ChatsBrowser): string => `You have the browser${agent === undefined ? '' : ` of the agent "${agent}"`}. The agent waits with its next step in it until you hand it back.`;
 
 /** The part of an address of the web app that opens a chat with the browser beside it. */
 export const browserPath = (chat: string, browser: string): string => `/#/session/${encodeURIComponent(chat)}?browser=${encodeURIComponent(browser)}`;

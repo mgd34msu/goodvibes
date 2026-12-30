@@ -56,6 +56,9 @@ export function clockTime(at: number, zone: string): number {
   return Date.UTC(shown['year']!, shown['month']! - 1, shown['day']!, shown['hour']!, shown['minute']!, shown['second']!);
 }
 
+/** `2027-01-01 09:30`, as the clock shows it in a time zone. */
+export const clockText = (at: number, zone: string): string => new Date(clockTime(at, zone)).toISOString().slice(0, 16).replace('T', ' ');
+
 /** The day it is at a moment in a time zone. */
 export function calendarDayIn(zone: string, at: Date): CalendarDay {
   const clock = new Date(clockTime(at.getTime(), zone));

@@ -352,9 +352,11 @@ export interface ListedMachine extends ClusterNodeRecord {
   readonly isConnected?: boolean;
   /** For one that isn't in the group: whether its access token is stored here. */
   readonly hasToken?: boolean;
-  /** For one that isn't connected: when any machine of the group last heard of it. */
+  /** For one that isn't connected: whether another machine of the group is connected with it. */
+  readonly isOn?: boolean;
+  /** For one that is off: when any machine of the group last heard of it. */
   readonly lastOnAt?: number;
-  /** For one that isn't connected: why it can't be turned on over the network now, and what helps. */
+  /** For one that is off: why it can't be turned on over the network now, and what helps. */
   readonly whyNoWake?: string;
 }
 
@@ -807,9 +809,10 @@ export class ClusterService {
     return this.coordinator.listNodes(staleAfterMs).map((node) => {
       if (!others.has(node.id)) return { ...node, hasToken: this.workers.hasToken(node.id) };
       if (this.isPeerReachableOnMesh(node.id)) return { ...node, isConnected: true };
+      if (this.known.isOn(node.id)) return { ...node, isConnected: false, isOn: true };
       const lastOnAt = this.known.lastOnAt(node.id);
       const whyNoWake = this.known.whyNoWake(node.id);
-      return { ...node, isConnected: false, ...(lastOnAt ? { lastOnAt } : {}), ...(whyNoWake ? { whyNoWake } : {}) };
+      return { ...node, isConnected: false, isOn: false, ...(lastOnAt ? { lastOnAt } : {}), ...(whyNoWake ? { whyNoWake } : {}) };
     });
   }
 
@@ -937,7 +940,8 @@ export class ClusterService {
     const { inGroup, groupName } = this.group.getStatus();
     const { droppedOversizedFrames: _, ...mesh } = this.getMeshStatus();
     const members = this.group.listMembers().map(({ nodeId, label, version, revoked }) => [nodeId, label, version, revoked]);
-    const workers = this.coordinator.listNodes().map(({ id, label, draining }) => [id, label, draining].join('\n')).sort();
+    const workers = this.listMachines().map(({ id, label, draining, isOn, lastOnAt, whyNoWake }) => (
+      [id, label, draining, isOn, lastOnAt, whyNoWake].join('\n'))).sort();
     const shown = JSON.stringify([inGroup, groupName, members, workers, mesh]);
     if (shown === this.shown) return;
     this.shown = shown;

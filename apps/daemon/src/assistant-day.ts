@@ -1,0 +1,83 @@
+/** What a day has for the briefing of the assistant, beside its list and what came in: calendar, dates, agents, failures, open questions. */
+import { calendarDayIn, firstChars, momentIn, type SessionRecord } from '@goodvibes/contracts';
+import type { AssistantChat } from '@goodvibes/mod-assistant';
+import { howItEnded } from './assistant-work.ts';
+import type { DaemonContext } from './daemon-context.ts';
+
+/** As far as the briefing looks ahead for birthdays and the like. */
+const DATES_DAYS = 7;
+/** So that a day on which hundreds of chats fail doesn't fill the model. */
+const LINES = 60;
+const LINE_CHARS = 400;
+
+type Daemon = Pick<DaemonContext, 'sink' | 'tools' | 'live' | 'isUnattended'>;
+
+const oneLine = (text: string): string => firstChars(text.replaceAll(/\s+/g, ' ').trim(), LINE_CHARS);
+
+export async function dayForBriefing(
+  { sink, tools, live, isUnattended }: Daemon,
+  chat: AssistantChat,
+  { since, now, zone, workspaceRoot, signal }: {
+    /** When the last briefing was written. */
+    readonly since: number;
+    readonly now: number;
+    readonly zone: string;
+    readonly workspaceRoot: string;
+    readonly signal: AbortSignal;
+  },
+): Promise<string> {
+  /** Reads it as the assistant itself would, so that where it comes from is noted for its chat. */
+  const read = async (tool: string, input: unknown): Promise<string | undefined> => {
+    const found = tools.get(tool, chat.sessionId);
+    if (!found || found.whyWithheld?.(chat.sessionId) !== undefined) return undefined;
+    try {
+      const answer = await found.execute(input, { sessionId: chat.sessionId, workspaceRoot, signal });
+      return answer.ok ? answer.output : `(it could not be read: ${answer.error ?? answer.output})`;
+    } catch (err) {
+      return `(it could not be read: ${err instanceof Error ? err.message : String(err)})`;
+    }
+  };
+  const { year, month, day } = calendarDayIn(zone, new Date(now));
+  const [calendar, dates] = await Promise.all([
+    read('calendar_range', { fromIso: new Date(now).toISOString(), toIso: new Date(momentIn(zone, Date.UTC(year, month - 1, day + 1, 12))).toISOString() }),
+    read('occasions_upcoming', { withinDays: DATES_DAYS }),
+  ]);
+
+  const changed = sink.db.query<{ id: string }, [number]>('SELECT id FROM sessions WHERE updated_at >= ? ORDER BY updated_at DESC').all(since)
+    .flatMap(({ id }) => sink.getSession(id) ?? []);
+  const nameOf = ({ title, projectId, assistant }: SessionRecord): string => {
+    const project = sink.getProject(projectId);
+    return assistant ? 'your chat with the user' : `"${title}"${project && !project.assistant ? ` in ${project.name}` : ''}`;
+  };
+  const endOf = (session: SessionRecord): ReturnType<typeof howItEnded> | undefined => {
+    if (session.activeTurnId) return undefined;
+    const reply = sink.lastMessage(session.id, ({ role }) => role !== 'system');
+    return reply?.role === 'assistant' && reply.deliveryState !== 'streaming' ? howItEnded(sink, session.id, reply) : undefined;
+  };
+  const agents = changed.filter((session) => live.assistantWork?.isItsAgent(session));
+  const cards = [
+    ...sink.listApprovals(true).map(({ sessionId, summary }) => ({ sessionId, what: summary })),
+    ...sink.listSecretPrompts().map(({ sessionId, label }) => ({ sessionId, what: label })),
+  ];
+  const parts: ReadonlyArray<readonly [string, readonly string[]]> = [
+    ['What your agents have done since the last briefing', agents.map((session) => `${nameOf(session)}: ${endOf(session)?.how ?? 'It still works.'}`)],
+    ['Chats of the user that could not finish since then', changed.flatMap((session) => {
+      if (session.agent || session.assistant || isUnattended(session.id)) return [];
+      const end = endOf(session);
+      return end?.hasFailed ? [`${nameOf(session)}: ${end.how}`] : [];
+    })],
+    ['Questions that stand on a card and wait for the user', cards.flatMap(({ sessionId, what }) => {
+      const session = sink.getSession(sessionId);
+      return session ? [`${nameOf(session)} asks: ${what}`] : [];
+    })],
+  ];
+  return [
+    ...(calendar === undefined ? [] : [`## In the calendar until noon tomorrow\n${calendar}`]),
+    ...(dates === undefined ? [] : [`## Birthdays and other dates of the next ${DATES_DAYS} days\n${dates}`]),
+    ...parts.filter(([, lines]) => lines.length > 0).map(([heading, lines]) => [
+      `## ${heading}`,
+      ...lines.slice(0, LINES).map((line) => `- ${oneLine(line)}`),
+      ...(lines.length > LINES ? [`(${lines.length - LINES} more)`] : []),
+    ].join('\n')),
+  ].join('\n\n') || '(nothing is known of it)';
+}

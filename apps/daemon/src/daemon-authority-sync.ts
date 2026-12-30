@@ -51,6 +51,9 @@ const DECISION_ADDRESS_OF: Readonly<Record<string, string>> = {
 /** The group whose list of features this machine goes by. */
 const MODULES_SHARED_WITH = 'cluster.modulesSharedWith';
 
+/** The reason in the group's list for a device that ended its pairing itself. Those that were paired from its screen stay. */
+const DEVICE_SIGNED_OUT = 'device-signed-out';
+
 /** Settings that only make sense together. */
 const BROUGHT_AS_A_WHOLE = ['decision.', 'embeddings.', 'voice.'];
 
@@ -285,6 +288,12 @@ export function createDaemonAuthoritySync(deps: {
     const cluster = live.clusterService;
     const remote = live.remoteAccessService;
     if (!cluster || !remote || !cluster.group.getStatus().inGroup) return;
+    const revoke = (id: string): void => {
+      const end = remote.endOf(id);
+      // The machine it was removed on tells why.
+      if (end === 'removed-elsewhere') return;
+      cluster.group.mutateAuthority({ action: 'revoke', kind: 'device-token', id, reason: end === 'signed-out' ? DEVICE_SIGNED_OUT : 'local-device-revoked' });
+    };
     try {
       const doc = cluster.group.getAuthorityDocument();
       const revokedIds = new Set<string>();
@@ -293,12 +302,7 @@ export function createDaemonAuthoritySync(deps: {
         const explicitDev = remote.getDevice(revokedDeviceId);
         const existing = doc?.entries[`device-token:${revokedDeviceId}`];
         if ((!explicitDev || explicitDev.revokedAt !== undefined) && existing && !existing.revoked) {
-          cluster.group.mutateAuthority({
-            action: 'revoke',
-            kind: 'device-token',
-            id: revokedDeviceId,
-            reason: 'local-device-revoked',
-          });
+          revoke(revokedDeviceId);
           revokedIds.add(revokedDeviceId);
         }
       }
@@ -309,12 +313,7 @@ export function createDaemonAuthoritySync(deps: {
           if (entry.kind !== 'device-token' || entry.revoked || revokedIds.has(entry.id)) continue;
           const localDev = remote.getDevice(entry.id);
           if (localDev && localDev.revokedAt !== undefined) {
-            cluster.group.mutateAuthority({
-              action: 'revoke',
-              kind: 'device-token',
-              id: entry.id,
-              reason: 'local-device-revoked',
-            });
+            revoke(entry.id);
             revokedIds.add(entry.id);
           }
         }
@@ -880,10 +879,11 @@ export function createDaemonAuthoritySync(deps: {
           }
           if (entry.kind !== 'device-token' || !live.remoteAccessService) continue;
           if (clusterRt.isEffectivelyRevoked(doc, 'device-token', entry.id)) {
-            if (live.remoteAccessService.isDeviceActive(entry.id)) {
-              try {
-                live.remoteAccessService.revokeDevice(entry.id);
-              } catch { /* ignore */ }
+            const wasActive = live.remoteAccessService.isDeviceActive(entry.id);
+            try {
+              live.remoteAccessService.endRemovedDevice(entry.id, entry.revoked?.reason === DEVICE_SIGNED_OUT);
+            } catch { /* ignore */ }
+            if (wasActive) {
               auth.revokeBrowserSessions(entry.id, 'device');
               auth.disconnectWsDevice(entry.id, 'device');
               auth.disconnectSseDevice(entry.id, 'device');

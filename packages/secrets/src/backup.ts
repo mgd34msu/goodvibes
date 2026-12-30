@@ -87,6 +87,7 @@ export const CLONE_MODE_EXCLUDED_VAULT_KEYS: ReadonlySet<string> = new Set([
   'goodvibes_daemon_token',
   'goodvibes_control_token',
   'push.vapid.keypair',
+  'push.vapid.group',
 ]);
 
 /** Vault key prefixes representing host-bound push/cluster/peer/relay/cloudflare material excluded in `clone` mode. */

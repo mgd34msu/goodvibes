@@ -2,8 +2,10 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type RefObject } from 'react';
 import { ArrowLeft, ArrowRight, ClipboardPaste, Keyboard, Maximize2, Minimize2, RotateCw, X } from 'lucide-react';
 import { isUnknownMethod, refusalOf, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { theAgent } from '@goodvibes/client-runtime/browsed-chats';
 import type { BrowserAct, BrowserState } from '@goodvibes/contracts/browser-view';
 import { safeCopyText } from '../lib/copy-text.ts';
+import { useIsServiceAway } from '../lib/lazy-part.ts';
 import { closeLook, lookAt } from '../lib/page-looks.ts';
 import { useHoldPage } from '../lib/page-place.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -104,6 +106,7 @@ export function BrowserView({ client, chat, name, first, isAlone = false, onClos
   const look = lookAt(client, chat);
   const state = useSyncExternalStore(look.subscribe, () => look.state);
   const problem = useSyncExternalStore(look.subscribe, () => look.problem);
+  const isAway = useIsServiceAway();
   const isTouch = useTouch();
   const box = useRef<HTMLElement>(null);
   const typing = useRef<HTMLTextAreaElement>(null);
@@ -153,11 +156,12 @@ export function BrowserView({ client, chat, name, first, isAlone = false, onClos
   const write = (): void => { if (!isTouch) typing.current?.focus({ preventScroll: true }); };
 
   const { control, tabs = [], pageId, asks, isLoading, isWithoutPicture } = state ?? {};
-  const who = name ?? 'The agent';
+  const who = theAgent(name);
   const said = isUsed ? (control?.isAgentWaiting ? `You have the browser. ${who} waits until you hand it back.` : 'You have the browser.')
     : control?.who === 'elsewhere' ? 'You have the browser in another window.'
       : asks !== undefined ? `${who} asks you: ${asks}` : `${who} has the browser.`;
-  const empty = isUnknownMethod(problem) ? 'The browser that GoodVibes opens pages in is switched off.'
+  const empty = isAway ? 'GoodVibes can\'t be reached at the moment. The page comes back by itself once it can.'
+    : isUnknownMethod(problem) ? 'The browser that GoodVibes opens pages in is switched off.'
     : problem !== undefined ? whyNotDone('The page can\'t be shown right now', problem)
       : state === undefined ? undefined
         : tabs.length === 0 ? 'No page is open any more.'
@@ -253,7 +257,7 @@ export function BrowserView({ client, chat, name, first, isAlone = false, onClos
         {(placed) => (
           <>
             <BrowserQuestions look={look} placed={placed} onAnswered={write} onError={(err) => onNotify(errMsg(err), 'error')} />
-            {empty !== undefined && <div className="gv-browser-over" data-over><p className="gv-browser-card">{empty}</p></div>}
+            {empty !== undefined && !state?.box && !state?.files && <div className="gv-browser-over" data-over><p className="gv-browser-card">{empty}</p></div>}
           </>
         )}
       </BrowserStage>

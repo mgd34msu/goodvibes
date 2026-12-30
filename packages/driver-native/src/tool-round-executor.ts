@@ -228,7 +228,7 @@ export async function executeToolCallRound(
   const preparations = toolCalls.map(async (call) => {
     const tool = call.malformedArgs ? undefined : tools.get(call.name, sessionId);
     if (!tool || tool.exposure === 'codemode') return { args: call.args, repairs: [], warnings: [], unknownParamHints: [] };
-    return tools.prepareArguments(call.name, call.args, { judgmentPort: typeof judgmentPort === 'function' ? judgmentPort() : judgmentPort, signal });
+    return tools.prepareArguments(call.name, call.args, { judgmentPort: typeof judgmentPort === 'function' ? judgmentPort() : judgmentPort, signal, sessionId });
   });
   for (const preparation of preparations) preparation.catch(() => { /* said at its call */ });
 

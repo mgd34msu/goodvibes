@@ -2,24 +2,27 @@
 import { mkdirSync } from 'node:fs';
 import { plainWords } from '@goodvibes/client-runtime';
 import {
+  ASSISTANT_CHAT_ID,
   AssistantPictureSchema,
   assistantRoute,
   firstChars,
   shortTitle,
+  userTimeZone,
   type AssistantPicture,
 } from '@goodvibes/contracts';
 import { isLost } from '@goodvibes/documents/pages';
 import { picturesWithin } from '@goodvibes/documents/pictures';
 import type { AssistantModuleHost, AssistantModuleOptions, LookState } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
+import { dayForBriefing } from './assistant-day.ts';
+import { AssistantHandoff } from './assistant-handoff.ts';
 import { AssistantPlace } from './assistant-place.ts';
 import { AssistantWork } from './assistant-work.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 
-/** The same on all of the user's machines, so that the chats of two that didn't know of each other become one. */
-const CHAT_ID = 'assistant';
+/** The same on all of the user's machines, as the id of the chat is. */
 const PROJECT_ID = 'assistant';
 /** How much of a message stands below the name of the assistant. */
 const LAST_CHARS = 300;
@@ -35,11 +38,13 @@ export interface AssistantParts {
   readonly daemon: Pick<
     DaemonContext,
     'sink' | 'engine' | 'tools' | 'policy' | 'exposure' | 'live' | 'dataDir' | 'assistantMachines' | 'clusterBridges' | 'nativeDriver' | 'idleDriverSessions' | 'execution'
-    | 'cutOffWork' | 'isUnattended' | 'worksByItself' | 'whenToolsReady' | 'onAssistantPart'
+    | 'cutOffWork' | 'isUnattended' | 'worksByItself' | 'whenToolsReady' | 'onAssistantPart' | 'projectStands'
   >;
   readonly begin: DaemonTurnPipeline['spawnDelegatedSession'];
   readonly tellDevices: DaemonChannelBridge['dispatchScopedPush'];
 }
+
+const timeZoneOf = ({ live }: AssistantParts['daemon']): string => userTimeZone(live.ownerProfileStore?.get()?.timezone);
 
 async function smallPicture(bytes: Uint8Array): Promise<AssistantPicture> {
   const [picture] = await picturesWithin(bytes, { maxSide: PICTURE_SIDE, maxBytes: PICTURE_BYTES, alsoTakes: ['image/webp'] });
@@ -50,6 +55,7 @@ async function smallPicture(bytes: Uint8Array): Promise<AssistantPicture> {
 function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () => void): AssistantModuleHost {
   const { sink, engine, policy, exposure, live, dataDir } = daemon;
   const folder = assistantFolder(dataDir);
+  const timeZone = (): string => timeZoneOf(daemon);
 
   const stateOf = (lookId: string): LookState => {
     const session = sink.getSession(lookId);
@@ -69,7 +75,7 @@ function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () 
       return daemon.assistantMachines;
     },
     folder,
-    timeZone: () => live.ownerProfileStore?.get()?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone,
+    timeZone,
     judgmentPort: () => live.currentJudgmentPort,
     changed,
     smallPicture,
@@ -79,13 +85,13 @@ function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () 
       mkdirSync(folder, { recursive: true, mode: 0o700 });
       const project = engine.upsertProject({ id: PROJECT_ID, assistant: true, name, path: folder });
       sink.setWorkspaceTrust(folder, true);
-      const there = sink.getSession(CHAT_ID);
+      const there = sink.getSession(ASSISTANT_CHAT_ID);
       if (there?.status === 'closed') {
-        sink.commit([{ sessionId: CHAT_ID, event: { type: 'session.updated', session: { ...there, status: 'idle', updatedAt: Date.now() } } }]);
+        sink.commit([{ sessionId: there.id, event: { type: 'session.updated', session: { ...there, status: 'idle', updatedAt: Date.now() } } }]);
       } else if (!there) {
-        engine.createSession({ id: CHAT_ID, projectId: project.id, title: name, assistant: true });
+        engine.createSession({ id: ASSISTANT_CHAT_ID, projectId: project.id, title: name, assistant: true });
       }
-      return { sessionId: CHAT_ID, projectId: project.id };
+      return { sessionId: ASSISTANT_CHAT_ID, projectId: project.id };
     },
     rename: ({ sessionId, projectId }, name) => {
       engine.updateSession(sessionId, { title: name });
@@ -162,6 +168,7 @@ function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () 
       void daemon.nativeDriver?.evictSession(lookId).catch(() => {});
       void daemon.execution?.cleanupSessionResources(lookId, session, workspaces, {}).catch(() => {});
     },
+    beginWaiting: () => { live.assistantHandoff?.beginWaiting(); },
     note: ({ sessionId }, id, text) => engine.addNote({ sessionId, id, text, tone: 'plain' }),
 
     lastWritten: ({ sessionId }, count) => sink.db.query<{ at: number; text: string }, [string, number]>(
@@ -183,7 +190,7 @@ function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () 
     atWork: ({ sessionId }) => sink.db.query<{ id: string; title: string }, []>(
       "SELECT id, title FROM sessions WHERE is_agent = 1 AND status IN ('running', 'waiting_approval') ORDER BY created_at",
     ).all().filter(({ id }) => engine.userSessionOf(id) === sessionId).map(({ id, title }) => ({ sessionId: id, title })),
-    day: () => Promise.resolve('(nothing is known of it)'),
+    day: (chat, since, signal) => dayForBriefing(daemon, chat, { since, now: Date.now(), zone: timeZone(), workspaceRoot: folder, signal }),
   };
 }
 
@@ -202,6 +209,8 @@ export function assistantOptions(parts: AssistantParts): AssistantModuleOptions 
       place = assistant ? new AssistantPlace(daemon, assistant, tellApps) : undefined;
       daemon.live.assistantWork?.dispose();
       daemon.live.assistantWork = assistant && new AssistantWork(daemon, assistant);
+      daemon.live.assistantHandoff?.dispose();
+      daemon.live.assistantHandoff = assistant && new AssistantHandoff(daemon, assistant, parts.begin, () => timeZoneOf(daemon));
       daemon.live.assistant = assistant;
       daemon.onAssistantPart(place);
       place?.begin();

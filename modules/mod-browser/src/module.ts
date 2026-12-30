@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { notReadText } from '@goodvibes/browser-history';
 import { chatsOf, defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { ASK_USER_TOOL } from '@goodvibes/contracts/browser-view';
+import { WAS_BUSY, WAS_THERE } from './browser-views.ts';
 import type { HistoryAnswer } from './controller-secrets.ts';
 import { BrowserController } from './controller.ts';
 import { describeActionReport } from './opened-tabs.ts';
@@ -8,6 +10,38 @@ import { PageBoxOpenError } from './page-box.ts';
 import { showText, STILL_ARRIVING, type PageView } from './page-view.ts';
 import { describeSaved } from './saved-texts.ts';
 import { BROWSER_REF_ACTIONS, type BrowserRefActionInput, type BrowserTaintLedgerPort } from './url-guard.ts';
+import { registerViewCalls, VIEW_METHODS } from './view-calls.ts';
+
+interface ToolAnswer {
+  readonly output: string;
+  readonly isError?: boolean;
+  readonly detail?: string;
+}
+
+interface StepContext {
+  readonly sessionId?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly onProgress?: ((said: string, since?: number) => void) | undefined;
+}
+
+/** What the agent reads of a page as it is now. */
+async function readPage(ctrl: BrowserController, { pageId, ...view }: { readonly pageId: string } & PageView, sessionId: string | undefined, stop: AbortSignal | undefined): Promise<ToolAnswer> {
+  const shown = await ctrl.showPage(pageId, view, sessionId, stop).catch((err: unknown) => {
+    if (err instanceof PageBoxOpenError && ctrl.openBox(pageId)) return null;
+    throw err;
+  });
+  if (!shown) {
+    return {
+      output: `URL: ${ctrl.getPageUrl(pageId) ?? ''}${describeActionReport({ ...(await ctrl.takeOpenedTabs(pageId, stop)), box: ctrl.openBox(pageId, sessionId) })}`,
+      detail: 'A box is open',
+    };
+  }
+  const asksForPassword = shown.snap.controls.some(({ inputType, sensitive }) => inputType === 'password' || sensitive);
+  return {
+    output: `# ${shown.snap.title}\nURL: ${shown.snap.url}\n\n${shown.output}${asksForPassword ? describeSaved(ctrl.savedNames()) : ''}${describeActionReport(await ctrl.takeOpenedTabs(pageId, stop))}`,
+    detail: shown.detail,
+  };
+}
 
 const savedName = z.string().trim().min(1).describe('The name of a password or another text that the user has saved, in place of `text`');
 
@@ -37,6 +71,10 @@ export function createBrowserModule(
     readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
     readonly isNeverRun?: ((command: string) => boolean) | undefined;
     readonly taintLedger?: BrowserTaintLedgerPort | undefined;
+    /** The device whose call is being worked on. */
+    readonly device?: (() => string) | undefined;
+    /** The user is done with what the agent asked them to do in the browser, and the chat has to go on by itself with `told`. */
+    readonly onHandedBack?: ((sessionId: string, told: string) => void) | undefined;
   },
 ): GoodVibesModule {
   const effectiveFactory: BrowserController | (() => BrowserController) = controllerOrFactory
@@ -47,6 +85,7 @@ export function createBrowserModule(
   let controller: BrowserController | null = typeof effectiveFactory === 'function' ? null : effectiveFactory;
   let disposed = false;
   let generation = 0;
+  let stopListening: (() => void) | undefined;
   const getController = (): BrowserController => {
     if (!controller) controller = typeof effectiveFactory === 'function' ? effectiveFactory() : effectiveFactory;
     return controller;
@@ -77,6 +116,7 @@ export function createBrowserModule(
         'browser.history.read',
         'browser.list',
         'browser.close',
+        ...VIEW_METHODS,
       ],
     },
     setup(ctx) {
@@ -98,6 +138,47 @@ export function createBrowserModule(
         if (!isActive()) return { ok: false, output: DISPOSED };
         const chat = chats.ofTool(toolCtx?.sessionId);
         return chat.refusal === undefined ? { ok: true, ctrl: activeCtrl, sessionId: chat.sessionId } : { ok: false, output: chat.refusal };
+      };
+      activeCtrl.views.options = {
+        device: options?.device,
+        onChanged: () => ctx.listChanged?.('browser'),
+        onDone: options?.onHandedBack,
+      };
+      stopListening = ctx.subscribeEvents?.(({ event }) => {
+        if (event.type === 'turn.started') activeCtrl.views.asksNoMore(event.sessionId);
+      }, { domains: ['turn'] });
+
+      /**
+       * A step of the agent. While the user has the browser it waits, and afterwards it is told of it. When the user did
+       * something meanwhile, a step that changes something isn't done any more: what it was meant for may be done already.
+       */
+      const step = async (
+        toolCtx: StepContext,
+        { pageId, isRead }: { readonly pageId?: string | undefined; readonly isRead: boolean },
+        act: (ctrl: BrowserController, sessionId: string | undefined) => Promise<ToolAnswer>,
+      ): Promise<ToolAnswer> => {
+        const resolved = resolveToolSession(toolCtx);
+        if (!resolved.ok) return { output: resolved.output, isError: true };
+        const { ctrl, sessionId } = resolved;
+        const was = await ctrl.views.beforeStep(sessionId ?? '', toolCtx);
+        if (!isActive()) return { output: DISPOSED, isError: true };
+        const doStep = async (): Promise<ToolAnswer> => {
+          if (pageId !== undefined) {
+            ctrl.assertPageOwnedBySession(pageId, sessionId);
+            ctrl.views.agentIsAt(sessionId ?? '', pageId);
+            if (was?.wasBusy && !isRead) return { ...await readPage(ctrl, { pageId }, sessionId, toolCtx.signal), detail: 'Not done, because you used the browser' };
+          }
+          return act(ctrl, sessionId);
+        };
+        if (!was) return doStep();
+        const note = was.wasBusy && !isRead && pageId !== undefined ? WAS_BUSY : WAS_THERE;
+        try {
+          const answer = await doStep();
+          return { ...answer, output: `${note}\n\n${answer.output}` };
+        } catch (err) {
+          if (toolCtx.signal?.aborted) throw err;
+          throw new Error(`${WAS_THERE} ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+        }
       };
       ctx.registerRpc({
         method: 'browser.launch',
@@ -355,29 +436,30 @@ export function createBrowserModule(
           return { closed: ctrl.close(p.pageId, sid) };
         },
       });
+      registerViewCalls(ctx, () => assertActive().views, (named) => chats.ofCall(named));
 
       ctx.registerTool?.({
         name: 'browser_open',
         isRepeatable: true,
-        description: 'Open a public web page in the agent\'s own browser, which starts when it is needed. The page can then be read, clicked and typed into by its page ID.',
+        description: 'Open a public web page in the agent\'s own browser, which starts when it is needed. The page can then be read, clicked and typed into by its page ID. '
+          + `The user can see the page live and take it over, to click and type in it themselves. So when only they can go on, as with a sign-in, a code from their phone or a puzzle that is to be solved by a person, ask them with ${ASK_USER_TOOL}.`,
         riskClass: 'network',
         inputSchema: z.object({ url: z.string().url() }),
         activityLabel: (input) => `Opening ${(input as { url?: string }).url ?? 'URL'}`,
-        execute: async (input, toolCtx) => {
-          const resolved = resolveToolSession(toolCtx);
-          if (!resolved.ok) return { output: resolved.output, isError: true };
+        execute: async (input, toolCtx) => step(toolCtx, { isRead: true }, async (ctrl, sessionId) => {
           const p = input as { url: string };
-          const page = await resolved.ctrl.open(p.url, resolved.sessionId, toolCtx.signal);
+          const page = await ctrl.open(p.url, sessionId, toolCtx.signal);
+          ctrl.views.agentIsAt(sessionId ?? '', page.pageId);
           const readOnlyNote = page.backend === 'fetch'
-            ? `\nThis page was read without a browser, so nothing on it can be clicked or typed into. ${resolved.ctrl.whyNoBrowser()}`
+            ? `\nThis page was read without a browser, so nothing on it can be clicked or typed into. ${ctrl.whyNoBrowser()}`
             : '';
           const length = page.textLength ?? 0;
           const restNote = length > page.textExcerpt.length
             ? `\n\n(The first ${page.textExcerpt.length} of ${length} characters. Read on with browser_snapshot and textOffset ${page.textExcerpt.length}, or find something on the page with its query.)`
             : '';
           const arrivingNote = page.wasArriving ? `\n\n${STILL_ARRIVING}` : '';
-          return { output: `Page ID: ${page.pageId} (${page.backend})${readOnlyNote}\n# ${page.title}\nURL: ${page.url}\n\n${page.textExcerpt}${restNote}${arrivingNote}${describeActionReport({ box: resolved.ctrl.openBox(page.pageId, resolved.sessionId) })}`, detail: page.title || page.url };
-        },
+          return { output: `Page ID: ${page.pageId} (${page.backend})${readOnlyNote}\n# ${page.title}\nURL: ${page.url}\n\n${page.textExcerpt}${restNote}${arrivingNote}${describeActionReport({ box: ctrl.openBox(page.pageId, sessionId) })}`, detail: page.title || page.url };
+        }),
       });
       ctx.registerTool?.({
         name: 'browser_snapshot',
@@ -394,26 +476,28 @@ export function createBrowserModule(
           return query ? `Looking for “${query}” on ${pageId ?? 'page'}` : `Snapshotting controls on ${pageId ?? 'page'}`;
         },
         execute: async (input, toolCtx) => {
+          const p = input as { pageId: string } & PageView;
+          return step(toolCtx, { pageId: p.pageId, isRead: true }, (ctrl, sessionId) => readPage(ctrl, p, sessionId, toolCtx.signal));
+        },
+      });
+      ctx.registerTool?.({
+        name: ASK_USER_TOOL,
+        description: 'Ask the user to do something themselves on an open browser page, where you can\'t go on without them: signing in, a code from their phone, a puzzle that is to be solved by a person. '
+          + 'They get a button that shows them the page, where they can click and type. This only asks and doesn\'t wait: end your reply after it, with a sentence on what they are asked to do. Once they hand the browser back, you go on by yourself.',
+        riskClass: 'read',
+        inputSchema: z.object({
+          pageId: z.string().min(1),
+          request: z.string().trim().min(1).describe('What the user should do on the page, in one short sentence in their language, such as “Please sign in to your bank account.”'),
+        }),
+        activityLabel: () => 'Asking you to use the browser',
+        execute: async (input, toolCtx) => {
           const resolved = resolveToolSession(toolCtx);
           if (!resolved.ok) return { output: resolved.output, isError: true };
-          const p = input as { pageId: string } & PageView;
-          resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
           const { ctrl, sessionId } = resolved;
-          const shown = await ctrl.showPage(p.pageId, p, sessionId, toolCtx.signal).catch((err: unknown) => {
-            if (err instanceof PageBoxOpenError && ctrl.openBox(p.pageId)) return null;
-            throw err;
-          });
-          if (!shown) {
-            return {
-              output: `URL: ${ctrl.getPageUrl(p.pageId) ?? ''}${describeActionReport({ ...(await ctrl.takeOpenedTabs(p.pageId, toolCtx.signal)), box: ctrl.openBox(p.pageId, sessionId) })}`,
-              detail: 'A box is open',
-            };
-          }
-          const asksForPassword = shown.snap.controls.some(({ inputType, sensitive }) => inputType === 'password' || sensitive);
-          return {
-            output: `# ${shown.snap.title}\nURL: ${shown.snap.url}\n\n${shown.output}${asksForPassword ? describeSaved(ctrl.savedNames()) : ''}${describeActionReport(await ctrl.takeOpenedTabs(p.pageId, toolCtx.signal))}`,
-            detail: shown.detail,
-          };
+          const { pageId, request } = input as { pageId: string; request: string };
+          ctrl.assertPageOwnedBySession(pageId, sessionId);
+          ctrl.views.ask(sessionId ?? '', pageId, request);
+          return { output: 'The user is asked, and has a button that shows them the page. End your reply now, and say in a sentence what they are asked to do. You go on by yourself once they hand the browser back.', detail: request };
         },
       });
       ctx.registerTool?.({
@@ -435,12 +519,11 @@ export function createBrowserModule(
           return `Browser ${action} on ${ref}${saved === undefined ? '' : `: the saved ${saved}`}`;
         },
         execute: async (input, toolCtx) => {
-          const resolved = resolveToolSession(toolCtx);
-          if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string; saved?: string | undefined } & BrowserRefActionInput;
-          resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
-          const res = await resolved.ctrl.actRef(p.pageId, { ...p, text: await resolved.ctrl.typed(p, toolCtx.signal) }, toolCtx.signal);
-          return { output: `Performed ${res.action} on ${res.ref}${describeActionReport(res)}` };
+          return step(toolCtx, { pageId: p.pageId, isRead: false }, async (ctrl) => {
+            const res = await ctrl.actRef(p.pageId, { ...p, text: await ctrl.typed(p, toolCtx.signal) }, toolCtx.signal);
+            return { output: `Performed ${res.action} on ${res.ref}${describeActionReport(res)}` };
+          });
         },
       });
       ctx.registerTool?.({
@@ -454,12 +537,11 @@ export function createBrowserModule(
         }),
         activityLabel: (i) => ((i as { accept?: boolean }).accept ? 'Answering a box on a page with OK' : 'Cancelling a box on a page'),
         execute: async (input, toolCtx) => {
-          const resolved = resolveToolSession(toolCtx);
-          if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string; accept: boolean; text?: string | undefined };
-          resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
-          const res = await resolved.ctrl.answerBox(p.pageId, { accept: p.accept, text: p.text }, toolCtx.signal);
-          return { output: `${p.accept ? 'Answered with OK' : 'Cancelled'}${describeActionReport(res)}` };
+          return step(toolCtx, { pageId: p.pageId, isRead: false }, async (ctrl) => {
+            const res = await ctrl.answerBox(p.pageId, { accept: p.accept, text: p.text }, toolCtx.signal);
+            return { output: `${p.accept ? 'Answered with OK' : 'Cancelled'}${describeActionReport(res)}` };
+          });
         },
       });
       ctx.registerTool?.({
@@ -469,12 +551,11 @@ export function createBrowserModule(
         inputSchema: z.object({ pageId: z.string().min(1), selector: z.string().min(1) }),
         activityLabel: (input) => `Clicking ${(input as { selector?: string }).selector ?? ''}`,
         execute: async (input, toolCtx) => {
-          const resolved = resolveToolSession(toolCtx);
-          if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string; selector: string };
-          resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
-          const res = await resolved.ctrl.click(p.pageId, p.selector, { stop: toolCtx.signal });
-          return { output: `Clicked ${p.selector} on ${p.pageId}${describeActionReport(res)}` };
+          return step(toolCtx, { pageId: p.pageId, isRead: false }, async (ctrl) => {
+            const res = await ctrl.click(p.pageId, p.selector, { stop: toolCtx.signal });
+            return { output: `Clicked ${p.selector} on ${p.pageId}${describeActionReport(res)}` };
+          });
         },
       });
       ctx.registerTool?.({
@@ -487,12 +568,11 @@ export function createBrowserModule(
           return saved === undefined ? `Typing into ${selector}` : `Typing the saved ${saved} into ${selector}`;
         },
         execute: async (input, toolCtx) => {
-          const resolved = resolveToolSession(toolCtx);
-          if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string; selector: string; text?: string; saved?: string };
-          resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
-          const res = await resolved.ctrl.type(p.pageId, p.selector, given(await resolved.ctrl.typed(p, toolCtx.signal)), toolCtx.signal);
-          return { output: `Typed into ${p.selector} on ${p.pageId}${describeActionReport(res)}` };
+          return step(toolCtx, { pageId: p.pageId, isRead: false }, async (ctrl) => {
+            const res = await ctrl.type(p.pageId, p.selector, given(await ctrl.typed(p, toolCtx.signal)), toolCtx.signal);
+            return { output: `Typed into ${p.selector} on ${p.pageId}${describeActionReport(res)}` };
+          });
         },
       });
       ctx.registerTool?.({
@@ -520,6 +600,7 @@ export function createBrowserModule(
     async dispose() {
       disposed = true;
       generation += 1;
+      stopListening?.();
       options?.onReady?.(null);
       const current = controller;
       if (typeof effectiveFactory === 'function') controller = null;

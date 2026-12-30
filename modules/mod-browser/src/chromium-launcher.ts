@@ -892,6 +892,7 @@ export class ManagedChromiumManager {
   private launchGen = 0;
   private stopping = new AbortController();
   private statusState: ManagedChromiumStatus = { running: false, cdpConnected: false };
+  private isHeadless = false;
   private internalCdpBaseUrl: string | undefined = undefined;
   private internalWsEndpoint: string | undefined = undefined;
   private readonly defaultProfilesRoot: string;
@@ -916,6 +917,11 @@ export class ManagedChromiumManager {
 
   getStatus(): ManagedChromiumStatus {
     return this.statusState;
+  }
+
+  /** Nobody can see its windows, so that they can be opened and put away as it suits. */
+  get runsWithoutWindow(): boolean {
+    return this.statusState.running && this.isHeadless;
   }
 
   /** Ends the browser that a killed GoodVibes left behind. */
@@ -1151,6 +1157,7 @@ export class ManagedChromiumManager {
       throw new Error('Managed Chromium launch cancelled by shutdown.');
     }
     this.child = child;
+    this.isHeadless = headless;
     const sessionFiles = new SessionFiles(profileDir);
     this.sessionFiles = sessionFiles;
 

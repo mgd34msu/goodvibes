@@ -939,7 +939,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isDaemonStopped: () => live.daemonStopped,
       tailscaleOrigins,
       isShareLinkActive: (id) => daemonCtxRef?.shareAndRooms?.isShareLinkActive(id) ?? false,
-      onSignedOut: (isGone) => { live.mailFiles?.forget(isGone); },
+      onSignedOut: (isGone) => {
+        live.mailFiles?.forget(isGone);
+        live.activeBrowserHandle?.views.forgetDevices(isGone);
+      },
       shareSignIns: {
         restore: (cookie) => daemonCtxRef?.shareAndRooms?.restoreShareSignIn(cookie) ?? null,
         forget: (cookie) => daemonCtxRef?.shareAndRooms?.forgetShareSignIn(cookie),

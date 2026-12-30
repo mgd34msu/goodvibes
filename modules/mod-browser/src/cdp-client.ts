@@ -47,6 +47,12 @@ export class CdpSessionClient {
     return this.defaultSessionId;
   }
 
+  /** The session of the frame that the one with this session lies in. Undefined for the page itself. */
+  sessionAround(sessionId: string): string | undefined {
+    const around = this.around.get(sessionId);
+    return around === this.defaultSessionId ? undefined : around;
+  }
+
   /** The message or question box that is open on the page, if there is one. */
   openBox(): PageBox | undefined {
     return this.box;

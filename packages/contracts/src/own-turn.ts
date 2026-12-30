@@ -4,8 +4,8 @@
  * `core-records.ts`.
  */
 
-/** What made the program go on: one of its helpers, a command, a watcher, other work, or itself. */
-export const OWN_TURN_KINDS = ['helper', 'command', 'monitor', 'task', 'program'] as const;
+/** What made the program go on: one of its helpers, a command, a watcher, other work, itself, or the user, who gave it back the browser. */
+export const OWN_TURN_KINDS = ['helper', 'command', 'monitor', 'task', 'program', 'browser'] as const;
 export type OwnTurnKind = (typeof OWN_TURN_KINDS)[number];
 
 /** `update`: it goes on and has said something. */
@@ -55,7 +55,7 @@ export function ownTurnResult(causes: readonly OwnTurnCause[]): OwnTurnResult {
   return results.has('update') ? 'update' : 'unknown';
 }
 
-const KIND_NAMES: Record<Exclude<OwnTurnKind, 'program'>, readonly [one: string, many: string]> = {
+const KIND_NAMES: Record<Exclude<OwnTurnKind, 'program' | 'browser'>, readonly [one: string, many: string]> = {
   helper: ['Helper', 'helpers'],
   command: ['Command', 'commands'],
   monitor: ['Monitor', 'monitors'],
@@ -71,7 +71,8 @@ const RESULT_WORDS: Record<OwnTurnResult, string> = {
 };
 
 function causeText({ kind, result, name, exitCode }: OwnTurnCause, program: string): string {
-  const what = kind === 'program' ? `${program} went on by itself` : `${KIND_NAMES[kind][0]} ${RESULT_WORDS[result]}`;
+  if (kind === 'browser') return 'You handed the browser back';
+  const what = kind === 'program' ?`${program} went on by itself` : `${KIND_NAMES[kind][0]} ${RESULT_WORDS[result]}`;
   const code = exitCode === undefined ? '' : ` (exit code ${exitCode})`;
   return `${what}${code}${name ? `: ${name}` : ''}`;
 }
@@ -84,7 +85,7 @@ export function ownTurnText({ causes }: OwnTurnReason, program: string): string 
     return causes.map((cause) => causeText(cause, program)).join(' · ');
   }
   const kinds = new Set(causes.map(({ kind }) => kind));
-  const kind = first && kinds.size === 1 && first.kind !== 'program' ? KIND_NAMES[first.kind][1] : KIND_NAMES.task[1];
+  const kind = first && kinds.size === 1 && first.kind !== 'program' && first.kind !== 'browser' ? KIND_NAMES[first.kind][1] : KIND_NAMES.task[1];
   const counts = OWN_TURN_RESULTS.flatMap((result) => {
     const count = causes.filter((cause) => cause.result === result).length;
     if (count === 0) return [];

@@ -14,7 +14,7 @@ import { machineName } from './mesh-asker.ts';
 import { isRestrictedDevicePrincipal } from './principal-isolation.ts';
 
 /** A row for each machine, with all that is asked there. */
-const CARDS_KIND = 'machine.cards';
+const CARDS_KIND = 'machine.asks';
 const ANSWER_CALL = 'assistant.answer';
 const AskedSchema = z.object({ approvals: z.array(ApprovalRecordSchema), secretPrompts: z.array(OneUseSecretPromptRecordSchema) });
 

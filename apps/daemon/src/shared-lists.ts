@@ -194,6 +194,14 @@ export class SharedLists {
     return undefined;
   };
 
+  /** Where an entry is: on this machine alone, on all of them, or not here at all. Undefined while its list is off. */
+  placeOf(name: string, id: string): 'here' | 'everywhere' | 'nowhere' | undefined {
+    const list = this.lists.get(kindOf({ name }));
+    if (!list) return undefined;
+    const mark = list.markOf(id);
+    return mark === undefined ? 'nowhere' : isKept(mark) ? 'here' : 'everywhere';
+  }
+
   /** Its entries say where their keys belong, so with them the keys may go to the others, or come back from there. */
   private lookAtKeysOf({ ofKey }: MarkedList): void {
     if (ofKey) for (const list of this.lists.values()) if (list.isUnclear) this.look(list);

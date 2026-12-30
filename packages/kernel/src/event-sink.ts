@@ -76,6 +76,7 @@ import {
   foldedSearchTerms,
   foldSearchText,
   holdsEveryTerm,
+  isEndCutOff,
   isStillEmpty,
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
@@ -1587,13 +1588,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   /** The calls that went on above the message a reply ended in get no result any more. */
-  private endOpenCalls({ sessionId, turnId, assistantMessageId }: { readonly sessionId: string; readonly turnId: string; readonly assistantMessageId: string }, now: number): void {
+  private endOpenCalls(event: Extract<SessionEvent, { type: 'turn.completed' | 'turn.cancelled' | 'turn.failed' }>, now: number): void {
+    const { sessionId, turnId, assistantMessageId } = event;
     const above = this.db.query<{ id: string; tools_json: string }, [string, string, string]>(
       "SELECT id, tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND id <> ? AND role = 'assistant' AND INSTR(tools_json, '\"goesOn\":true') > 0",
     ).all(sessionId, turnId, assistantMessageId);
     for (const { id, tools_json: json } of above) {
       const tools = JSON.parse(json) as ToolActivitySummary[];
-      const ended = withoutOpenCalls(tools, now);
+      const ended = withoutOpenCalls(tools, now, isEndCutOff(event));
       if (ended !== tools) this.db.query('UPDATE messages SET tools_json = ? WHERE id = ?').run(JSON.stringify(ended), id);
     }
   }
@@ -1842,6 +1844,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
               ...(event.detail !== undefined ? { detail: event.detail } : {}),
               ...(event.error !== undefined ? { error: event.error } : {}),
               ...(event.output !== undefined ? { output: event.output } : {}),
+              ...(event.isCutOff ? { isCutOff: event.isCutOff } : {}),
             };
             this.db.query(`UPDATE messages SET tools_json = ?, ${CHANGED_WHILE_RUNNING_SQL} WHERE id = ?`)
               .run(JSON.stringify(tools), now, msgRow.id);

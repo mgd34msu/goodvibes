@@ -1,4 +1,5 @@
 import type { AttachmentRecord, MessageRecord, ToolActivitySummary } from './core-records.ts';
+import type { SessionEvent } from './index.ts';
 import { firstChars } from './text-piece.ts';
 import type { MessagePart, ReplyDivision } from './transcript.ts';
 
@@ -186,10 +187,14 @@ export function upToFailure(reply: MessageRecord, error: string, now: number): M
 }
 
 /** The calls of such a message when the whole reply is over: what still runs then never gets a result. The same come back when there are none. */
-export function withoutOpenCalls(tools: MessageRecord['tools'], now: number): MessageRecord['tools'] {
+export function withoutOpenCalls(tools: MessageRecord['tools'], now: number, isCutOff: boolean): MessageRecord['tools'] {
   if (!tools?.some(({ status, goesOn }) => goesOn && status === 'running')) return tools;
-  return tools.map((call) => (call.goesOn && call.status === 'running' ? { ...withProgress(call), status: 'cancelled', finishedAt: now } : call));
+  return tools.map((call) => (call.goesOn && call.status === 'running'
+    ? { ...withProgress(call), status: 'cancelled', finishedAt: now, ...(isCutOff ? { isCutOff } : {}) } : call));
 }
+
+/** Whether the end of a reply came because GoodVibes ended or the agent was paused. */
+export const isEndCutOff = (event: SessionEvent): boolean => event.type === 'turn.cancelled' && (event.isCutOff === true || event.isPaused === true);
 
 function endRuns(parts: Parts, now: number): MessagePart[] {
   return parts.map((p) => {
@@ -249,7 +254,7 @@ export function endWord(reply: Pick<MessageRecord, 'deliveryState' | 'isSteered'
   return isCutOff ? 'cut off' : 'cancelled';
 }
 
-/** The state of a call in the word beside it. Nobody has cancelled what was cut off with its reply. */
+/** The state of a call in the word beside it. Nobody has cancelled what was cut off, by itself or with its reply. */
 export const callWord = <S extends ToolActivitySummary['status']>(status: S, isCutOff: boolean | undefined): S | 'cut off' => (
   status === 'cancelled' && isCutOff ? 'cut off' : status);
 

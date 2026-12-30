@@ -179,7 +179,7 @@ export function toolBead(
   const said = tool.status === 'running' ? (tool.progress ? [{ text: progressText(tool), tone: 'live' } as const] : undefined)
     : openEnd ? [{ text: openEnd, tone: 'plain' } as const]
       : tool.status === 'done' && changed.length > 0 ? changed
-        : describeResult(tool.toolName, words.arg, callWord(tool.status, isCutOff), detail, error, tool.output);
+        : describeResult(tool.toolName, words.arg, callWord(tool.status, tool.isCutOff ?? isCutOff), detail, error, tool.output);
   const result = tool.page && ended
     ? [...said ?? [], { text: `${said?.length ? ' · ' : ''}has a page in the web app`, tone: 'plain' } as const]
     : said;

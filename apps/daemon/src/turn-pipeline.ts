@@ -505,6 +505,26 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     return unique.length === 1 ? unique[0]! : AbortSignal.any(unique);
   };
 
+  /**
+   * Where the work that a chat starts in `project` is done: in the worktree that the chat has of it, or else in the
+   * project's folder, and with the folders attached to the chat.
+   */
+  const placeOfWork = (starterId: string | undefined, project: ProjectRecord): {
+    readonly folder: string;
+    readonly shared: Pick<SessionRecord, 'worktreePath' | 'branchName' | 'workspaceRoots'>;
+  } => {
+    const starter = starterId ? sink.getSession(starterId) : undefined;
+    const attached = starter ? sink.listSessionWorkspaces(starter.id).filter(({ role }) => role === 'attached') : [];
+    const from = starter?.projectId === project.id ? starter : attached.find(({ projectId }) => projectId === project.id);
+    return {
+      folder: from?.worktreePath ?? project.path,
+      shared: {
+        ...(from?.worktreePath ? { worktreePath: from.worktreePath, ...(from.branchName ? { branchName: from.branchName } : {}) } : {}),
+        ...(attached.length > 0 ? { workspaceRoots: attached } : {}),
+      },
+    };
+  };
+
   // Unified subagent delegation helper shared by the `delegate` tool, `mod-contracts`, and `delegate.spawn` RPC
   const spawnDelegatedSession = async (req: DelegateRequest): Promise<SpawnDelegatedSessionResult> => {
     const parentDepth = req.parentSessionId ? (delegationDepth.get(req.parentSessionId) ?? 0) : 0;
@@ -536,6 +556,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         throw notAllowed(MAY_ONLY.ofOtherComputer);
       }
 
+      const { folder: startFolder, shared } = placeOfWork(parent?.id, project);
+      /** The worktree it has for itself. */
       let effectiveWorktreePath = req.worktreePath;
       let effectiveBranchName = req.branchName;
       let provisionedWorktree = false;
@@ -548,8 +570,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         && !effectiveWorktreePath
         && (req.worktree === true || (req.worktree !== false && hasConcurrentSubagent));
       if (wantsWorktree) {
-        let whyNoWorktree = `"${project.path}" is not inside a git repository.`;
-        const resolvedRepoRoot = await findGitRepoRoot(project.path, {
+        let whyNoWorktree = `"${startFolder}" is not inside a git repository.`;
+        const resolvedRepoRoot = await findGitRepoRoot(startFolder, {
           requireOsContainment: () => policy.requiresOsContainment(),
         }).catch((err: unknown) => {
           whyNoWorktree = err instanceof Error ? err.message : String(err);
@@ -559,14 +581,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         const hasFiles = resolvedRepoRoot !== null
           && await hasFirstCommit(resolvedRepoRoot, { requireOsContainment: () => policy.requiresOsContainment() }).catch(() => true);
         if (resolvedRepoRoot && !hasFiles) {
-          // One that nobody asked for shares the folder of the project, so that the agent finds the files.
+          // One that nobody asked for shares the folder it is started from, so that the agent finds the files.
           if (req.worktree === true) throw new Error(NEEDS_FIRST_COMMIT);
         } else if (resolvedRepoRoot) {
-          let canonProjectPath = resolve(project.path);
-          try { canonProjectPath = realPath(canonProjectPath); } catch { /* ignore */ }
+          let canonStartFolder = resolve(startFolder);
+          try { canonStartFolder = realPath(canonStartFolder); } catch { /* ignore */ }
           let canonRepoRoot = resolve(resolvedRepoRoot);
           try { canonRepoRoot = realPath(canonRepoRoot); } catch { /* ignore */ }
-          const relSubdir = relative(canonRepoRoot, canonProjectPath);
+          const relSubdir = relative(canonRepoRoot, canonStartFolder);
           const hasSubdir =
             relSubdir.length > 0
             && relSubdir !== '.'
@@ -575,6 +597,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const branch = `gv/subagent-${slug}`;
           const targetPath = join(dataDir, 'worktrees', `subagent-${slug}`);
           try {
+            // It begins with the last commit of the checkout it is started from.
             const wt = await createWorktree({
               repoRoot: resolvedRepoRoot,
               branchName: branch,
@@ -592,7 +615,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             if (req.worktree === true) {
               throw err;
             }
-            // One that nobody asked for shares the folder of the project then.
+            // One that nobody asked for shares the folder it is started from then.
           }
         } else if (req.worktree === true) {
           worktreeWarning = `Worktree isolation was requested, but the subagent is sharing the workspace folder: ${whyNoWorktree}`;
@@ -605,7 +628,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         const tellWarnings = await runPreSessionHooks({
           projectId,
           title: req.title,
-          cwd: effectiveWorktreePath ?? project.path,
+          cwd: effectiveWorktreePath ?? startFolder,
           driverId: effectiveDelegateDriver,
           ...(req.model ? { model: req.model } : {}),
           source: 'delegate',
@@ -617,8 +640,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           ...(parsedDriver?.data ? { driverId: parsedDriver.data } : {}),
           ...(req.model ? { model: req.model } : {}),
           ...req.session,
-          ...(effectiveWorktreePath ? { worktreePath: effectiveWorktreePath } : {}),
-          ...(effectiveBranchName ? { branchName: effectiveBranchName } : {}),
+          ...shared,
+          ...(effectiveWorktreePath ? { worktreePath: effectiveWorktreePath, branchName: effectiveBranchName } : {}),
         });
         createdChildId = child.id;
         const acpAgentId = req.session?.acpAgentId;
@@ -1116,11 +1139,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             return { content: '', status: 'cancelled' };
           }
         };
+        const startedIn = sink.getSession(req.parentSessionId)?.worktreePath;
         const resolveChildWorktreeMeta = (): {
           readonly worktreePath?: string | undefined;
           readonly branchName?: string | undefined;
         } => {
           const currentChild = (!live.daemonStopped && !sink.isClosed() ? sink.getSession(child.id) : undefined) ?? child;
+          // What it did where the waiting agent works is there already.
+          if (currentChild.worktreePath && currentChild.worktreePath === startedIn) return {};
           return {
             ...(currentChild.worktreePath ? { worktreePath: currentChild.worktreePath } : {}),
             ...(currentChild.branchName ? { branchName: currentChild.branchName } : {}),
@@ -3092,6 +3118,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         ? Math.floor(rawStepTimeout)
         : undefined;
     const project = resolveTargetProject(context?.projectId, `run workflow step "${step.name}"`);
+    const { folder: startFolder, shared } = placeOfWork(context?.callerSessionId, project);
     const priorSummary = Object.entries(readableOutputs(priorOutputs)).map(([k, v]) => `[${k}]: ${v}`).join('\n');
     const fullPrompt = priorSummary ? `Previous step outputs:\n${priorSummary}\n\nTask (${step.name}):\n${step.prompt}` : step.prompt;
     const earlier = context?.continueIn ? sink.getSession(context.continueIn) : undefined;
@@ -3099,10 +3126,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const tellWarnings = interrupted ? undefined : await runPreSessionHooks({
       projectId: project.id,
       title: `Workflow: ${step.name}`,
-      cwd: project.path,
+      cwd: startFolder,
       source: 'workflow',
     });
-    const sess = interrupted ?? engine.createSession({ projectId: project.id, title: `Workflow: ${step.name}` });
+    const sess = interrupted ?? engine.createSession({ projectId: project.id, title: `Workflow: ${step.name}`, ...shared });
     // The steps of a run find what the ones before them have put into `/tmp`.
     const sharesWith = context?.callerSessionId ?? context?.runId;
     if (sharesWith) shareSessionFolder(sharesWith, sess.id, dataDir);
@@ -3302,6 +3329,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     if (tool.project !== undefined && tool.project !== project.path) {
       throw new Error(`Workflow tool step "${step.name}" uses "${toolName}", which is only for the project ${tool.project}`);
     }
+    const { folder: startFolder, shared } = placeOfWork(context.callerSessionId, project);
     const isRunAgain = tool.riskClass === 'read' || tool.isRepeatable === true;
     const before = context.continueIn === undefined ? undefined : cutOffTool(context.continueIn);
     // How often in a row GoodVibes has ended while the tool was at work, without being stopped.
@@ -3325,10 +3353,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const tellWarnings = await runPreSessionHooks({
       projectId: project.id,
       title: `Workflow tool: ${step.name}`,
-      cwd: project.path,
+      cwd: startFolder,
       source: 'workflow-tool',
     });
-    const sess = engine.createSession({ projectId: project.id, title: `Workflow tool: ${step.name}` });
+    const sess = engine.createSession({ projectId: project.id, title: `Workflow tool: ${step.name}`, ...shared });
     shareSessionFolder(context.callerSessionId ?? context.runId, sess.id, dataDir);
     tellWarnings(sess.id);
     context.onSession?.(sess.id);
@@ -3338,7 +3366,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     noteToolBegun(sess.id, 0);
     if (isAnsweredStep(context)) markAnsweredByUser(sess.id);
     const wfWsCtx = daemon.execution?.getSessionWorkspaceContext(sess.id);
-    const desc = tool.describeActivity(parsed, { sessionId: sess.id, workspaceRoot: project.path, additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots });
+    const desc = tool.describeActivity(parsed, { sessionId: sess.id, workspaceRoot: startFolder, additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots });
     const parsedInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : rawArgs;
@@ -3376,7 +3404,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       sessionId: sess.id,
       turnId,
       callId,
-      workspaceRoot: project.path,
+      workspaceRoot: startFolder,
       toolName: tool.name,
       riskClass: wfRiskClass,
       summary: desc.label,
@@ -3387,7 +3415,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       whyNot: desc.whyNot,
       rawInput: parsedInputObj,
       describe: (input) => describeCall(tool, input, {
-        sessionId: sess.id, workspaceRoot: project.path, additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots, signal: combinedSignal,
+        sessionId: sess.id, workspaceRoot: startFolder, additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots, signal: combinedSignal,
       }),
       ownsItsInput: tool.ownsItsInput,
       rawCommandUnverifiable: wfUnverifiable,
@@ -3414,7 +3442,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const wfToolStartedAt = Date.now();
     const called = {
       toolName: tool.name,
-      cwd: project.path,
+      cwd: startFolder,
       sessionId: sess.id,
       input: gate.updatedInput ?? parsedInputObj,
       effectClass: wfRiskClass,
@@ -3427,7 +3455,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       toolEnded = beginToolOfStep(sess.id, crashes + 1);
       result = await tool.execute(input, {
         sessionId: sess.id,
-        workspaceRoot: project.path,
+        workspaceRoot: startFolder,
         ...(wfWsCtx && wfWsCtx.additionalWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots: wfWsCtx.additionalWorkspaceRoots } : {}),
         ...(wfWsCtx && wfWsCtx.readOnlyWorkspaceRoots.length > 0 ? { readOnlyWorkspaceRoots: wfWsCtx.readOnlyWorkspaceRoots } : {}),
         ...(isReadOnlySession({ engine, sink, policy }, sess.id) ? { isReadOnlySession: true } : {}),

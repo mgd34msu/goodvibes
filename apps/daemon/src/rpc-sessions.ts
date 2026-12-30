@@ -1333,8 +1333,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     description: 'Send a message in the place of an earlier one, in one step: that one and all after it are taken out of the session, '
       + 'with restoreWorkspace together with what was changed in the project since. With inCopy all of that stays, and the message goes out in a copy of the '
       + 'session that ends before it. The assistant has only one chat, so there it goes out on a branch of that chat, and a running reply is stopped for it. '
-      + 'Without attachments it takes the files of the earlier one along. Without content the earlier one goes out again, as one message with those that were '
-      + 'sent into its reply',
+      + 'That also happens without inCopy when the assistant has written something by itself since. Without attachments it takes the files of the earlier one '
+      + 'along. Without content the earlier one goes out again, as one message with those that were sent into its reply',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       messageId: z.string().min(1),
@@ -1352,13 +1352,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const caller = requestPrincipalStorage.getStore();
       const session = sink.getSession(p.sessionId);
       if (!session) throw noSuchChat();
-      const isBranch = session.assistant === true && p.inCopy === true;
-      if (p.inCopy && !isBranch && caller?.sessionId !== undefined) throw notAllowed(whyNot(caller));
-      const known = p.inCopy && !isBranch ? undefined : sentBefore(p.sessionId, p.newMessageId);
+      const known = p.inCopy && !session.assistant ? undefined : sentBefore(p.sessionId, p.newMessageId);
       if (known) return known;
       const messages = sink.listMessages(p.sessionId);
       const named = messages.find(({ id }) => id === p.messageId);
       if (!named) throw noSuchMessage();
+      // What the assistant has written by itself since then is not taken out with a reply that failed.
+      const isBranch = session.assistant === true && (p.inCopy === true || messages.slice(messages.indexOf(named)).some(({ unasked }) => unasked));
+      if (p.inCopy && !isBranch && caller?.sessionId !== undefined) throw notAllowed(whyNot(caller));
       const asked = p.content === undefined && named.turnId !== undefined
         ? messages.filter((message) => isWrittenByUser(message) && message.turnId === named.turnId)
         : [];

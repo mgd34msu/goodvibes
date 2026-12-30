@@ -1360,9 +1360,11 @@ export function ChatView(props: {
       const known = await history.messagesWith((loaded) => loaded.some((m) => m.role === 'user'));
       const prompt = known?.findLast((m) => m.role === 'user');
       if (!prompt || !isAskedFor(prompt) || !isStillActiveSession()) return;
-      await resend(prompt.id, false);
+      // What the assistant has written by itself since stays, as another branch of its chat.
+      const isKept = known?.at(-1)?.unasked !== undefined;
+      await resend(prompt.id, isKept);
       if (isStillActiveSession()) {
-        onNotify('Trying it again…', 'info');
+        onNotify(isKept ? 'Trying it again… What was there before is kept under Branches.' : 'Trying it again…', 'info');
       } else if (!unmountedRef.current && isSameHost()) {
         onNotify('Trying it again in the other chat…', 'info');
       }
@@ -1536,6 +1538,36 @@ export function ChatView(props: {
     void handleExportRef.current('markdown');
   }, []);
 
+  /** The reply the chat ends with, when it has failed, with what can be done about it. That stands below it, and not below what the assistant has written by itself since. */
+  const failure = (() => {
+    if (isTurnActive) return undefined;
+    const lastAsked = messages.findLast(({ unasked }) => !unasked);
+    const isSessionMissing = Boolean(activeSessionId && sessionListAuthoritative && !sessions.some((s) => s.id === activeSessionId));
+    const live = activeSessionId && !isSessionMissing && !(lastAsked?.role === 'assistant' && lastAsked.deliveryState === 'sent')
+      ? lastFailureBySession[activeSessionId]
+      : undefined;
+    const reply = lastAsked?.deliveryState === 'failed' ? lastAsked : failedAtTheEnd(messages);
+    const display = reply?.role === 'assistant'
+      ? prepareFailedAssistantDisplay({ message: reply, thinkingText: thinkingByMessage[reply.id] ?? reply.thinking, liveFailure: live })
+      : undefined;
+    const errorText = live ?? display?.extractedError ?? (reply ? reply.content || 'No reason was given.' : undefined);
+    if (!errorText) return undefined;
+    return {
+      reply, display,
+      isAbove: reply !== undefined && messages.at(-1) !== lastAsked,
+      card: (
+        <TurnFailureRow
+          errorText={errorText}
+          retrying={retryingTurn}
+          onRetry={isAsked(messages.findLast((m) => m.role === 'user')) ? () => void handleRetryFailedTurn() : undefined}
+          onSwitchModel={() => setModelPickerOpen(true)}
+          onSignIn={hasEverything ? signInToProgram : undefined}
+          onOpenSettings={hasEverything ? (section) => (section === 'providers' ? openProviderSettings() : onOpenSettings(section)) : undefined}
+        />
+      ),
+    };
+  })();
+
   return (
     <div
       className={`gv-chat-root ${dragging ? 'dragging' : ''}`}
@@ -1667,28 +1699,6 @@ export function ChatView(props: {
             );
           }
 
-          const trailingMsg = messages[messages.length - 1];
-          const isTrailingCompletedAssistant = trailingMsg?.role === 'assistant' && trailingMsg.deliveryState === 'sent';
-          const isActiveSessionMissing = Boolean(
-            activeSessionId && sessionListAuthoritative && !sessions.some((s) => s.id === activeSessionId),
-          );
-          const liveFailure = activeSessionId && !isTrailingCompletedAssistant && !isActiveSessionMissing
-            ? lastFailureBySession[activeSessionId]
-            : undefined;
-          const failedTrailing = trailingMsg?.deliveryState === 'failed' ? trailingMsg : failedAtTheEnd(messages);
-          const failedTrailingThinking = failedTrailing
-            ? (thinkingByMessage[failedTrailing.id] ?? failedTrailing.thinking)
-            : undefined;
-          const failedTrailingDisplay = failedTrailing && failedTrailing.role === 'assistant'
-            ? prepareFailedAssistantDisplay({
-                message: failedTrailing,
-                thinkingText: failedTrailingThinking,
-                liveFailure,
-              })
-            : undefined;
-          const failureText = liveFailure ?? failedTrailingDisplay?.extractedError ?? (failedTrailing ? failedTrailing.content || 'No reason was given.' : undefined);
-          const hasFailureRow = Boolean(!isTurnActive && failureText);
-
           const { start, end } = scroll.drawn;
           const topSpacerPx = scroll.heightOf(0, start);
           const bottomSpacerPx = scroll.heightOf(end, messages.length);
@@ -1730,7 +1740,9 @@ export function ChatView(props: {
                     </Fragment>
                   );
                 }
-                const trailingCard = missingText === undefined ? undefined : <MissingTurnRow text={missingText} />;
+                const failed = failure?.reply?.id === m.id ? failure : undefined;
+                const missingRow = missingText === undefined ? undefined : <MissingTurnRow text={missingText} />;
+                const trailingCard = failed?.isAbove ? <>{missingRow}{failed.card}</> : missingRow;
                 if (m.isSummary) {
                   return (
                     <div key={m.id} className="gv-message-wrap" data-message-index={idx}>
@@ -1786,16 +1798,14 @@ export function ChatView(props: {
                     />
                   );
                 }
-                const isFailedTrailingAssistant = Boolean(
-                  hasFailureRow && failedTrailing && m.id === failedTrailing.id && m.role === 'assistant',
-                );
                 // Suppress trailing failed assistant bubble ONLY when it has no partial text, tools, reasoning, or attachments
-                if (isFailedTrailingAssistant && failedTrailingDisplay?.suppressBubble) {
-                  return <Fragment key={m.id}><ReplyNotes notes={notes} />{trailingCard}</Fragment>;
+                if (failed?.display?.suppressBubble) {
+                  const below = <><ReplyNotes notes={notes} />{trailingCard}</>;
+                  return failed.isAbove
+                    ? <div key={m.id} className="gv-message-wrap" data-message-index={idx}>{below}</div>
+                    : <Fragment key={m.id}>{below}</Fragment>;
                 }
-                const displayContent = isFailedTrailingAssistant && failedTrailingDisplay
-                  ? failedTrailingDisplay.displayContent
-                  : m.content;
+                const displayContent = failed?.display?.displayContent ?? m.content;
                 const thinkingText = thinkingByMessage[m.id] ?? m.thinking;
                 const change = edited[m.id]?.isQueued === false ? edited[m.id] : undefined;
                 const turnInjection =
@@ -1852,39 +1862,7 @@ export function ChatView(props: {
             </>
           );
         })()}
-        {(() => {
-          const trailingMsg = messages[messages.length - 1];
-          const isTrailingCompletedAssistant = trailingMsg?.role === 'assistant' && trailingMsg.deliveryState === 'sent';
-          const isActiveSessionMissing = Boolean(
-            activeSessionId && sessionListAuthoritative && !sessions.some((s) => s.id === activeSessionId),
-          );
-          const liveFailure = activeSessionId && !isTrailingCompletedAssistant && !isActiveSessionMissing
-            ? lastFailureBySession[activeSessionId]
-            : undefined;
-          const failedTrailing = trailingMsg?.deliveryState === 'failed' ? trailingMsg : failedAtTheEnd(messages);
-          const failedTrailingThinking = failedTrailing
-            ? (thinkingByMessage[failedTrailing.id] ?? failedTrailing.thinking)
-            : undefined;
-          const failedTrailingDisplay = failedTrailing && failedTrailing.role === 'assistant'
-            ? prepareFailedAssistantDisplay({
-                message: failedTrailing,
-                thinkingText: failedTrailingThinking,
-                liveFailure,
-              })
-            : undefined;
-          const failureText = liveFailure ?? failedTrailingDisplay?.extractedError ?? (failedTrailing ? failedTrailing.content || 'No reason was given.' : undefined);
-          if (!failureText || isTurnActive || isLoading) return null;
-          return (
-            <TurnFailureRow
-              errorText={failureText}
-              retrying={retryingTurn}
-              onRetry={isAsked(messages.findLast((m) => m.role === 'user')) ? () => void handleRetryFailedTurn() : undefined}
-              onSwitchModel={() => setModelPickerOpen(true)}
-              onSignIn={hasEverything ? signInToProgram : undefined}
-              onOpenSettings={hasEverything ? (section) => (section === 'providers' ? openProviderSettings() : onOpenSettings(section)) : undefined}
-            />
-          );
-        })()}
+        {!isLoading && !failure?.isAbove && failure?.card}
       </div>
       </section>
       <Suspense fallback={null}>

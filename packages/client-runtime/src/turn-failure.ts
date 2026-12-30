@@ -27,12 +27,15 @@ export interface ClassifiedTurnFailure {
   readonly settings?: 'connection' | 'agents' | 'permissions' | undefined;
 }
 
-/** The reply a chat ends with, when it failed. Messages that were sent into it while it was written can stand behind it. */
+/**
+ * The reply a chat ends with, when it failed. Messages that were sent into it while it was written can stand behind it, and so
+ * can what the assistant has written by itself since.
+ */
 export function failedAtTheEnd(messages: readonly MessageRecord[]): MessageRecord | undefined {
-  const at = messages.findLastIndex(({ role }) => role === 'assistant');
+  const at = messages.findLastIndex(({ role, unasked }) => role === 'assistant' && !unasked);
   const reply = messages[at];
   if (reply?.deliveryState !== 'failed') return undefined;
-  return messages.slice(at + 1).every(({ turnId }) => turnId !== undefined && turnId === reply.turnId) ? reply : undefined;
+  return messages.slice(at + 1).every(({ turnId, unasked }) => unasked || (turnId !== undefined && turnId === reply.turnId)) ? reply : undefined;
 }
 
 const MAX_CLASSIFY_CHARS = 8192;

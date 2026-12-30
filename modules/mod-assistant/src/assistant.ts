@@ -752,12 +752,13 @@ export class Assistant {
     this.host.beginWaiting();
     const isLooking = this.settleLooks(chat);
     this.forgetLooks();
+    // What has just come in is asked about at once, whatever else there is to do.
+    if (!this.settings.isPaused) this.sort();
     await this.beginPlanned(chat);
     if (this.stop.signal.aborted) return;
     const { isPaused, briefingTime } = this.settings;
     // No briefing will name it.
     if (briefingTime === null) this.sayWhatItCantRead(chat.sessionId);
-    if (!isPaused) this.sort();
     if (isLooking) return;
     // The user has asked for it, so it also comes while the assistant is paused.
     const wish = this.store.get<Wish>(LAST, 'briefingAsked');

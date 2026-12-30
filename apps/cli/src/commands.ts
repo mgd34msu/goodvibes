@@ -830,8 +830,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const last = turn.typed.length === 0 || (turn.typed.length === 1 && turn.typed[0] === first)
           ? { content: first.content, attachments: [] }
           : await wholeTurn(ctx.client, turn.typed);
-        // The assistant has only one chat, so what was said there stays in it. A reply that failed has said nothing to keep.
-        const isKept = answeredSession(ctx).assistant === true && msgs.findLast(({ role, unasked }) => role === 'assistant' && !unasked)?.deliveryState !== 'failed';
+        // The assistant has only one chat, so what was said there stays in it. A reply that failed has said nothing to keep, but what came below it has.
+        const isKept = answeredSession(ctx).assistant === true && msgs.findLast(({ role }) => role === 'assistant')?.deliveryState !== 'failed';
         const said = await sayingItself(ctx, async () => {
           const sent = await sendFrom(ctx, 'turn.send', {
             content: replacement ? withOtherText(last.content, replacement) : last.content,

@@ -1,5 +1,6 @@
 import { StringDecoder } from 'node:string_decoder';
 import {
+  approvalsIn,
   DeviceRemovedError,
   heldLevelText,
   isUnknownMethod,
@@ -3064,7 +3065,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (isSent) followMessage(line, draft ?? foldDraft(trimmed));
     const kindOf = (): LineKind => {
       if (isShellCommand) return 'command';
-      const isAnswer = /^[yawAn]$/.test(trimmed) && tui.client.getState().approvals.some((a) => a.sessionId === line.sessionId);
+      const isAnswer = /^[yawAn]$/.test(trimmed) && approvalsIn(tui.client.getState().approvals, line.sessionId).length > 0;
       return isMessage && !isAnswer ? 'after-commands' : 'at-once';
     };
     renderNow();

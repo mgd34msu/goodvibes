@@ -21,7 +21,8 @@ interface Run {
 
 type Daemon = Pick<
   DaemonContext,
-  'sink' | 'engine' | 'tools' | 'policy' | 'exposure' | 'live' | 'clusterBridges' | 'assistantMachines' | 'isUnattended' | 'worksByItself' | 'whenToolsReady'
+  'sink' | 'engine' | 'tools' | 'policy' | 'exposure' | 'live' | 'clusterBridges' | 'assistantMachines' | 'assistantCards' | 'isUnattended' | 'worksByItself'
+  | 'whenToolsReady'
 >;
 
 const cardId = (id: string): string => `card:${id}`;
@@ -48,12 +49,16 @@ export class AssistantWork {
   private readonly hung = new Set<string>();
   /** The ends whose texts are just being prepared. */
   private readonly telling = new Set<string>();
+  /** What agents that work on other machines ask there, with the agent here. */
+  private readonly askedElsewhere = new Map<string, string>();
 
   constructor(private readonly daemon: Daemon, private readonly assistant: Assistant) {
     this.stop = daemon.sink.subscribe(({ event }) => this.note(event));
     // By then what goes on after a restart has begun again.
     void daemon.whenToolsReady([]).then(() => {
-      if (!this.isOff()) for (const { id } of this.assistant.store.list<Run>(RUN)) this.look(id);
+      if (this.isOff()) return;
+      for (const { id } of this.assistant.store.list<Run>(RUN)) this.look(id);
+      this.noteElsewhere();
     });
   }
 
@@ -277,7 +282,27 @@ export class AssistantWork {
     this.assistant.needsNoTelling(cardId(id));
     const session = this.rootOf(sessionId);
     if (!session) return;
-    const isStillAsked = this.daemon.sink.listApprovals(true).some((card) => card.id !== id && this.rootOf(card.sessionId)?.id === session.id);
-    if (!isStillAsked) this.assistant.noteAgent(session.id, 'working');
+    const asked = [...this.daemon.sink.listApprovals(true).map((card) => [card.id, card.sessionId] as const), ...this.askedElsewhere];
+    if (!asked.some(([other, asker]) => other !== id && this.rootOf(asker)?.id === session.id)) this.assistant.noteAgent(session.id, 'working');
+  }
+
+  /** To be called when something else is asked on other machines. The chat hears of an agent there from the machine that sent it. */
+  noteElsewhere(): void {
+    if (this.isOff()) return;
+    const { approvals, secretPrompts } = this.daemon.sink.listAskedElsewhere();
+    const asked = [
+      ...approvals.map(({ id, summary, elsewhere }) => ({ id, what: summary, agentId: elsewhere?.agentId })),
+      ...secretPrompts.map(({ id, label, elsewhere }) => ({ id, what: label, agentId: elsewhere?.agentId })),
+    ];
+    for (const { id, what, agentId } of asked) {
+      if (agentId === undefined || this.askedElsewhere.has(id) || !this.rootOf(agentId)) continue;
+      this.askedElsewhere.set(id, agentId);
+      this.ask(id, agentId, what);
+    }
+    for (const [id, agentId] of [...this.askedElsewhere]) {
+      if (asked.some((card) => card.id === id) || this.daemon.assistantCards.isAskedElsewhere(id)) continue;
+      this.askedElsewhere.delete(id);
+      this.answered(id, agentId);
+    }
   }
 }

@@ -7,7 +7,7 @@ import {
   type ApprovalScope,
   type EventEnvelope,
 } from '@goodvibes/contracts';
-import { approvalChoices, approvedText, goOnNow, limitedLine, listedChats, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
+import { approvalChoices, approvalsIn, approvedText, goOnNow, limitedLine, listedChats, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
 import { programOf, setSessionModel } from '../program-models.ts';
 import { otherMessagesText } from '../tree-and-checkpoints.ts';
@@ -402,7 +402,7 @@ export function handleTerminalEvent(tui: TuiSessionState, actions: TuiSessionAct
   const { name, char, ctrl, alt, shift } = ev;
   const key = `${ctrl ? 'ctrl+' : ''}${alt ? 'alt+' : ''}${shift ? 'shift+' : ''}${name}:${char ?? ''}`;
   const isWriting = Boolean(char) && !ctrl && !alt && !tui.modal && !tui.activeWorkspaceModal
-    && !tui.client.getState().approvals.some(({ id, sessionId }) => sessionId === tui.activeSessionId && !tui.resolvingApprovalIds.has(id));
+    && !approvalsIn(tui.client.getState().approvals, tui.activeSessionId).some(({ id }) => !tui.resolvingApprovalIds.has(id));
   if (isWriting) tui.onePress.begin(key);
   if (isWriting || tui.onePress.admits(key, later(act))) act();
 }
@@ -829,11 +829,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         const sep = rest.indexOf(':');
         const key = sep >= 0 ? rest.slice(0, sep) : rest;
         const targetApprovalId = sep >= 0 ? rest.slice(sep + 1) : undefined;
-        const pendingApproval = tui.client.getState().approvals.find(
-          (a) =>
-            a.sessionId === tui.activeSessionId
-            && !tui.resolvingApprovalIds.has(a.id)
-            && (targetApprovalId ? a.id === targetApprovalId : a.id === tui.shownApprovalId),
+        const pendingApproval = approvalsIn(tui.client.getState().approvals, tui.activeSessionId).find(
+          (a) => !tui.resolvingApprovalIds.has(a.id) && (targetApprovalId ? a.id === targetApprovalId : a.id === tui.shownApprovalId),
         );
         if (pendingApproval && key === 'd' && frame.visibleApprovalId === pendingApproval.id) {
           actions.openApprovalDetailModal(pendingApproval);
@@ -1496,9 +1493,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     ? trackPasteFloodGuard(tui.approvalPasteGuard, nowMs)
     : { dispatch: !tui.approvalPasteGuard.suspended, showHintNow: false };
   const allowSingleKeyApproval = !isBurstBatch && approvalPasteRes.dispatch;
-  const pendingApproval = tui.client.getState().approvals.find(
-    (a) => a.sessionId === tui.activeSessionId && !tui.resolvingApprovalIds.has(a.id),
-  );
+  const pendingApproval = approvalsIn(tui.client.getState().approvals, tui.activeSessionId).find((a) => !tui.resolvingApprovalIds.has(a.id));
   const lastFrame = tui.compositor.getLastFrame();
   const approvalVisible =
     pendingApproval !== undefined

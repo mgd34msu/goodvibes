@@ -19,6 +19,8 @@ import {
   type GoodVibesModule,
   type InsteadOf,
   type OutsideKey,
+  type SharedListHandle,
+  type ShareList,
   type SpeechServerStands,
   type SpeechVoices,
 } from '@goodvibes/contracts';
@@ -75,6 +77,7 @@ import type { ServerAt } from './servers/kinds.ts';
 import { OPENAI_LIKE } from './servers/openai-like.ts';
 import type { OpensEar } from './live-hearing.ts';
 import { KEEPS_NO_SERVERS, OwnServers, type KeepsServers } from './servers/own-servers.ts';
+import { sharedServers } from './servers/shared-servers.ts';
 import { PIPER_SERVER, piperVoicesAt } from './servers/piper.ts';
 import { WHISPER_SERVER } from './servers/whisper.ts';
 import {
@@ -1468,7 +1471,9 @@ export class VoiceService {
 
 export function createVoiceModule(
   serviceOrFactory: VoiceService | (() => VoiceService) = () => new VoiceService(),
+  shareList?: ShareList,
 ): GoodVibesModule {
+  let shared: SharedListHandle | undefined;
   let service: VoiceService | null = typeof serviceOrFactory === 'function' ? null : serviceOrFactory;
   let disposed = true;
   let generation = 0;
@@ -1499,7 +1504,11 @@ export function createVoiceModule(
       disposed = false;
       const initialSvc = getService();
       initialSvc.reopen();
-      initialSvc.servers.onChange = () => ctx.listChanged?.('speech');
+      shared = shareList?.(sharedServers(() => getService().servers));
+      initialSvc.servers.onChange = () => {
+        ctx.listChanged?.('speech');
+        shared?.changed();
+      };
       const ownServer = z.custom<OwnServerId>((id) => SpeechServerSchema.shape.id.safeParse(id).success, 'This is no speech server of yours');
       const reader = z.union([z.enum(TTS_PROVIDERS), ownServer]);
       const readerOrAny = z.union([z.enum(['auto', ...TTS_PROVIDERS]), ownServer]);
@@ -1798,6 +1807,8 @@ export function createVoiceModule(
     async dispose() {
       const myGen = ++generation;
       disposed = true;
+      shared?.stop();
+      shared = undefined;
       const target = service;
       if (typeof serviceOrFactory === 'function') service = null;
       await target?.dispose();

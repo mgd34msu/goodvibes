@@ -78,7 +78,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::webview::PageLoadEvent;
+use tauri::webview::{PageLoadEvent, PermissionKind, PermissionResponse};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 use daemon::{
@@ -377,6 +377,28 @@ fn build_new_window(app: &tauri::AppHandle, route: Option<&str>) -> Result<Strin
     build_window(app, route, None)
 }
 
+/// What a page may use without a question of the web view. GoodVibes' own pages only record when the user calls or has turned the
+/// wake word on, and macOS asks once itself. On Linux there is no question, and what isn't allowed here is refused.
+fn may_use(window: &str, kind: PermissionKind) -> PermissionResponse {
+    let is_allowed = kind == PermissionKind::Microphone || (kind == PermissionKind::Camera && cfg!(target_os = "linux"));
+    if is_allowed && window != PREVIEW_WINDOW_LABEL {
+        PermissionResponse::Allow
+    } else {
+        PermissionResponse::Default
+    }
+}
+
+/// The web view of Linux gives a page no microphone and no camera until it is told to.
+#[cfg(target_os = "linux")]
+fn let_page_record(win: &tauri::WebviewWindow) {
+    let _ = win.with_webview(|webview| {
+        use webkit2gtk::{SettingsExt, WebViewExt};
+        if let Some(settings) = WebViewExt::settings(&webview.inner()) {
+            settings.set_enable_media_stream(true);
+        }
+    });
+}
+
 /// `nth` is the place a window had among those the app was started again with. The page takes from it what was kept for it.
 fn build_window(app: &tauri::AppHandle, route: Option<&str>, nth: Option<usize>) -> Result<String, String> {
     let safe_route = validate_window_route(route)?;
@@ -392,6 +414,8 @@ fn build_window(app: &tauri::AppHandle, route: Option<&str>, nth: Option<usize>)
         .initialization_script(nth.map(|nth| format!("window.goodvibesWindow = {nth};")).unwrap_or_default())
         .build()
         .map_err(|e| format!("The window could not be opened: {e}"))?;
+    #[cfg(target_os = "linux")]
+    let_page_record(&win);
     follow_window(&win);
     Ok(label)
 }
@@ -898,6 +922,7 @@ pub fn run() {
         .manage(WindowZoomState(Mutex::new(HashMap::new())))
         .manage(PlainWindows::default())
         .manage(WindowHosts(Mutex::default()))
+        .on_permission_request(|webview, kind| may_use(webview.label(), kind))
         // Nobody is left to end a recording or to send the rest of a file when the page is loaded again or its window closed
         .on_page_load(|webview, load| {
             if load.event() == PageLoadEvent::Started {
@@ -1066,6 +1091,8 @@ pub fn run() {
             }
 
             if let Some(win) = app.get_webview_window("main") {
+                #[cfg(target_os = "linux")]
+                let_page_record(&win);
                 if let Some(state) = main_window.state.or_else(|| load_window_state_from(&resolve_v4_home())) {
                     apply_window_state(&win, state);
                 }

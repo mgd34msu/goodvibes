@@ -114,6 +114,7 @@ import {
 } from './auth-principals.ts';
 import { AnswersAhead } from './answers-ahead.ts';
 import { AnswersInCalls } from './answers-in-calls.ts';
+import { AssistantCards } from './assistant-cards.ts';
 import { ARRIVED_CALL, chosenChannels } from './assistant-channels.ts';
 import { isForAssistant, placeOfAssistantCall } from './assistant-chat-calls.ts';
 import { isOnlyShown } from './assistant-chat-copy.ts';
@@ -800,7 +801,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         unregisterRoute: (method, path) => { registeredModuleHttpRoutes.delete(`${method} ${path}`); },
       },
       untilKept: (run) => secrets.following(run),
-      placeOf: (method, params, call, key) => daemonCtxRef && placeOfAssistantCall(sink, daemonCtxRef.assistantMachines, method, params, call, key),
+      placeOf: (method, params, call, key) => {
+        if (!daemonCtxRef) return undefined;
+        const answer = daemonCtxRef.assistantCards.answer(method, params, call.signal);
+        return answer ? { answer } : placeOfAssistantCall(sink, daemonCtxRef.assistantMachines, method, params, call, key);
+      },
       onListChanged: (list) => {
         if (live.daemonStopped) return;
         if (list === 'watchers') copiedHome.changed();
@@ -1779,6 +1784,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isEnding: () => live.daemonStopped || sink.isClosed(),
       projects: async () => knownProjects.list(),
     });
+    const assistantCards = new AssistantCards({ sink, live }, (method, params) => registry.invoke(method, params));
     const waysToMachines = new WaysToMachines({
       sink, live, host, managedPolicy, tailscaleOrigins, getBoundPort, relayUrl: readConfiguredRelayUrl, onSetting: subscribeSetting,
     });
@@ -1840,9 +1846,14 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       sharedChats,
       ownTurns,
       assistantMachines,
-      onAssistantPart: (part) => assistantMachines.setPart(part),
+      assistantCards,
+      onAssistantPart: (part) => {
+        assistantMachines.setPart(part);
+        assistantCards.note();
+      },
       connectMachines: (svc) => {
         assistantMachines.connect(svc);
+        assistantCards.connect(svc);
         knownProjects.connect(svc);
         projectStands.connect(svc);
         sharedLists.connect(svc);

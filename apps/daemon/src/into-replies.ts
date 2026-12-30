@@ -47,6 +47,8 @@ interface Given {
   readonly id: string;
   /** What the assistant had written by itself, and went with it. */
   readonly own: readonly string[];
+  /** Puts it into the chat, unless it stands there. */
+  readonly store: () => void;
 }
 
 /** Stands before a message in the history of a program that was given it, and stopped before it showed that it had read it. */
@@ -118,6 +120,8 @@ export class IntoReplies {
     const given = this.unread.get(turnId) ?? [];
     const read = given.filter(({ steerId }) => steerIds?.includes(steerId) ?? true);
     if (read.length === 0) return;
+    // It can have read one before it said that it has it. What it says from now on stands below that one.
+    if (steerIds) for (const { store } of read) store();
     const left = given.filter((each) => !read.includes(each));
     this.unread.set(turnId, left);
     program.untold = program.untold?.filter((id) => left.some((each) => each.id === id) || !read.some((each) => each.id === id || each.own.includes(id)));
@@ -218,7 +222,7 @@ export class IntoReplies {
       } else {
         const program = activeDriverSessions.get(sessionId);
         if (!program?.session.steer) return 'not-possible';
-        const given: Given = { steerId: messageId, id: goesOnWith ?? messageId, own: own.map(({ id }) => id) };
+        const given: Given = { steerId: messageId, id: goesOnWith ?? messageId, own: own.map(({ id }) => id), store };
         this.unread.set(turnId, [...this.unread.get(turnId) ?? [], given]);
         const untold = program.untold ?? [];
         program.untold = [...untold.filter((id) => id !== given.id), given.id];
@@ -237,7 +241,7 @@ export class IntoReplies {
           throw err;
         }
         const id = store();
-        // It can have read the message before it said that it has it.
+        // The reply can have come to its end before it said that it has the message.
         if (!program.untold.includes(id)) this.knowsThrough(sessionId, program, id);
         this.remember(sessionId, program);
       }

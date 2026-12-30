@@ -965,12 +965,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         live.contractsEngine?.stoppedWhilePaused(sessionId);
         live.ciWatchService?.sessionEnded(sessionId, 'stopped');
       },
+      onReplyGoesOn: (part) => daemon.execution?.keepFilesOf(part),
       onPreTool: async (hctx) => {
         const toolDef = tools.get(hctx.toolName);
         const withheld = toolDef?.whyWithheld?.(hctx.sessionId, hctx.rawInput);
         if (withheld !== undefined) return { allow: false, decision: 'deny', reason: withheld };
         const effectiveRiskClass = hctx.riskClass ?? toolDef?.riskClass;
         const signal = resolveHookSignal(hctx.turnId, undefined, hctx.sessionId);
+        // The files are kept as they were when the reply went on, so what changes them comes after that.
+        const keeping = effectiveRiskClass === 'read' ? undefined : daemon.execution?.keepingFiles(hctx.sessionId);
+        if (keeping) await doneOrAborted(keeping, signal);
         const res = live.hooksEngine
           ? await live.hooksEngine.dispatchAsync('pre-tool', hctx.toolName, {
               cwd: hctx.workspaceRoot,

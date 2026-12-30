@@ -1920,8 +1920,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'checkpoint.created': {
         const c = event.checkpoint;
         this.db.query(
-          'INSERT OR REPLACE INTO checkpoints (id, session_id, turn_id, group_id, repo_path, project_id, ref_name, commit_sha, label, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        ).run(c.id, c.sessionId, c.turnId ?? null, c.groupId ?? null, c.repoPath ?? null, c.projectId ?? null, c.refName, c.commitSha, c.label, c.createdAt);
+          'INSERT OR REPLACE INTO checkpoints (id, session_id, turn_id, message_id, group_id, repo_path, project_id, ref_name, commit_sha, label, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ).run(c.id, c.sessionId, c.turnId ?? null, c.messageId ?? null, c.groupId ?? null, c.repoPath ?? null, c.projectId ?? null, c.refName, c.commitSha, c.label, c.createdAt);
         break;
       }
       case 'checkpoints.updated':

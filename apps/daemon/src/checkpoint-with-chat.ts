@@ -58,7 +58,8 @@ export async function goBackInChat<T extends { readonly driverRolledBack: boolea
     const restored = await putBack({
       requireOsContainment: () => policy.requiresOsContainment(),
       keepSafetyCheckpoints: keepInSession(daemon, sessionId),
-      ...(turns === undefined ? {} : {
+      // A program goes back by whole turns.
+      ...(turns === undefined || takenBack?.isWithinReply ? {} : {
         rollbackDriver: async () => (
           await activeDriverSessions.get(sessionId)?.session.rollback?.(turns, firstPromptOfLastTurns(messages, turns)) ?? false),
       }),

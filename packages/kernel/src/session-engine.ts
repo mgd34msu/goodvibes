@@ -74,7 +74,7 @@ import { copyContextEdits, copyTurns, keysOfTurns, withNewName, type Renamed } f
 import { hasSameLevels, ownLevelsIn } from './own-level.ts';
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 import { GO_ON_AFTER_PAUSE, PausedTurns } from './paused-turns.ts';
-import { ReplyParts } from './reply-parts.ts';
+import { ReplyParts, type ReplyPart } from './reply-parts.ts';
 import { withNothingHidden, withUnseenNamed } from './shown-question.ts';
 import { VERY_LONG_CHARS } from './stored-events.ts';
 import { copyToolMemory } from './tool-memory.ts';
@@ -208,6 +208,8 @@ export interface SessionLifecycleHooks {
   readonly onPostTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly status: 'completed' | 'cancelled' | 'failed'; readonly content: string; readonly cutOffFor?: CutOffFor | undefined }) => Promise<void> | void) | undefined;
   /** What a pause had cut off does not go on any more. `onPostTurn` came at the pause. */
   readonly onPausedTurnDropped?: ((ctx: { readonly sessionId: string }) => void) | undefined;
+  /** A reply goes on in a further message, below what was written to it. There is nothing in that one yet. */
+  readonly onReplyGoesOn?: ((part: ReplyPart) => void) | undefined;
   readonly onPreTool?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly toolName: string; readonly riskClass?: RiskClass | undefined; readonly summary: string; readonly workspaceRoot: string; readonly rawInput?: Readonly<Record<string, unknown>> | undefined; readonly takesNoChange?: string | undefined }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
   readonly onPostTool?: ((ctx: {
     readonly sessionId: string;
@@ -461,7 +463,7 @@ export class SessionEngine {
 
   constructor(sink: EventSink, policy?: PolicyGate, options?: SessionEngineOptions) {
     this.sink = sink;
-    this.replyParts = new ReplyParts(sink);
+    this.replyParts = new ReplyParts(sink, (part) => { this.lifecycleHooks?.onReplyGoesOn?.(part); });
     this.policy = policy ?? new PolicyGate();
     this.pausedTurns = new PausedTurns(sink, options?.pausedSessions);
     this.isSessionPaused = options?.isSessionPaused;

@@ -131,6 +131,16 @@ const SCOPED_WRITE_PEER_SESSION_REQUIRED: RpcAuthPolicy = Object.freeze({
  */
 export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Object.freeze({
   'approval.resolve': ADMIN_SESSION_REQUIRED,
+  'assistant.briefNow': ADMIN_FORBIDDEN,
+  'assistant.change': ADMIN_FORBIDDEN,
+  'assistant.items': ADMIN_FORBIDDEN,
+  'assistant.markRead': ADMIN_FORBIDDEN,
+  'assistant.picture': ADMIN_FORBIDDEN,
+  'assistant.saveItem': ADMIN_FORBIDDEN,
+  'assistant.setItemState': ADMIN_FORBIDDEN,
+  'assistant.setPicture': ADMIN_FORBIDDEN,
+  'assistant.start': ADMIN_FORBIDDEN,
+  'assistant.state': ADMIN_FORBIDDEN,
   'auth.oidc.configure': ADMIN_FORBIDDEN,
   'auth.oidc.revokeUser': ADMIN_FORBIDDEN,
   'auth.oidc.status': SCOPED_READ_FORBIDDEN,

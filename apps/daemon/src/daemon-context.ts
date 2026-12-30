@@ -27,6 +27,7 @@ import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import type { JudgmentAdapterKind, JudgmentPort } from '@goodvibes/judgment';
 import type { EventSink, KernelWsHub, ModuleRegistry, SessionEngine } from '@goodvibes/kernel';
+import type { Assistant } from '@goodvibes/mod-assistant';
 import type { BrowserController } from '@goodvibes/mod-browser';
 import type { ChannelManager } from '@goodvibes/mod-channels';
 import type { CiCheckRun, CiWatchService, CiWatchTarget } from '@goodvibes/mod-ci-watch';
@@ -464,6 +465,8 @@ export interface DaemonLiveServices {
   mailFiles: FileOpenings | null;
   /** What devices are told of the dates to remember; null when that module has not been on yet. */
   dateReminders: OutsideReminders | null;
+  /** Set up or not; null while its module is off. */
+  assistant: Assistant | null;
   /** On registered SSH hosts. */
   areSshCommandsRunning: boolean;
   readonly optInRuntimes: DaemonOptInRuntimes;

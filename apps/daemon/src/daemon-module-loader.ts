@@ -53,6 +53,7 @@ import {
   type RollbackSyncResult,
   whatWorktreesNeed,
 } from '@goodvibes/vcs-git';
+import { assistantOptions } from './assistant-host.ts';
 import {
   authorizePrincipalSessionScope,
   buildDefaultExportRedactionContext,
@@ -1180,6 +1181,7 @@ export function populateOptInCatalog(deps: {
       });
     },
     onDateReminders: (reminders) => { live.dateReminders = reminders; },
+    assistant: assistantOptions({ daemon: daemonCtx, begin: turnPipeline.spawnDelegatedSession, tellDevices: channelBridge.dispatchScopedPush }),
     resolveEntryTransport: () => {
       const currentTransport = requestTransportStorage.getStore();
       if (currentTransport) {

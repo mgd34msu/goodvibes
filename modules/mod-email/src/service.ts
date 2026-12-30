@@ -949,7 +949,7 @@ export class EmailService {
   }
 
   async ingestInbound(input: Parameters<EmailService['storeInbound']>[0]): Promise<EmailMessageRecord> {
-    const id = await this.storeInbound(input);
+    const id = await this.storeInbound({ ...input, isNews: true });
     this.mailsChanged();
     return (await this.wholeMail(id!))!;
   }
@@ -991,6 +991,8 @@ export class EmailService {
     readonly isIncomplete?: boolean | undefined;
     /** Where the mail belongs; the inbox unless the mailbox says otherwise. */
     readonly folder?: EmailFolder | undefined;
+    /** It came in since the mailbox was connected. */
+    readonly isNews?: boolean | undefined;
   }, text: HeldText): string {
     const folder = input.folder ?? 'inbox';
     const isReceived = folder === 'inbox' || folder === 'archive';
@@ -1072,6 +1074,11 @@ export class EmailService {
     });
     if (notice.matchedExpectationIds.length > 0) {
       this.db.query('UPDATE mod_emails SET triage_status = ? WHERE id = ?').run('matched', finalId);
+    }
+    if (input.isNews && folder === 'inbox') {
+      this.transport?.onMailCameIn?.({
+        id: finalId, accountId: acctScope, fromAddr, subject, text: text.body, receivedAt, ...(messageId ? { messageId } : {}),
+      });
     }
 
     return finalId;
@@ -2196,8 +2203,9 @@ export class EmailService {
     if (isStale()) return { synced: 0, goesOn: false };
     this.goneDrafts.deleteThem();
     const isFollowed = cursor?.historyId !== undefined && !delta.historyReset;
+    const isNews = this.newsOfSync(mailbox);
     if (this.noteGap(mailbox, isFollowed, delta.messages) && !isFollowed) this.gmailChangesMissed.add(key);
-    const synced = await this.keepFetched(mailbox, delta.messages);
+    const synced = await this.keepFetched(mailbox, delta.messages, isNews);
     if (isStale()) return { synced, goesOn: false };
     this.applyGmailChanges(delta.changes, externalId);
     if (delta.nextHistoryId) {
@@ -2232,8 +2240,9 @@ export class EmailService {
       limit, syncedUntil, isStored: this.isKnownIn(mailbox), signal,
     });
     if (isStale()) return { synced: 0, goesOn: false };
+    const isNews = this.newsOfSync(mailbox);
     if (syncedUntil === undefined) this.noteFirstMails(key, inbox.messages);
-    const synced = await this.keepFetched(mailbox, inbox.messages);
+    const synced = await this.keepFetched(mailbox, inbox.messages, isNews);
     if (isStale()) return { synced, goesOn: false };
     if (inbox.syncedUntil !== undefined) {
       this.supervisor.saveCursor({ accountId: key, mailbox: 'INBOX', historyId: inbox.syncedUntil });
@@ -2256,8 +2265,9 @@ export class EmailService {
     if (isStale()) return { synced: 0, goesOn: false };
     const numbering = messages.findLast((m) => m.uidValidity !== undefined)?.uidValidity ?? cursor?.uidValidity;
     const isRenumbered = cursor?.uidValidity !== undefined && numbering !== cursor.uidValidity;
+    const isNews = this.newsOfSync(mailbox);
     this.noteGap(mailbox, cursor?.lastUid !== undefined && !isRenumbered, messages);
-    const synced = await this.keepFetchedViaImap(mailbox, messages, numbering ?? 0);
+    const synced = await this.keepFetchedViaImap(mailbox, messages, numbering ?? 0, isNews);
     if (isStale()) return { synced, goesOn: false };
     const lastUid = Math.max(isRenumbered ? 0 : cursor?.lastUid ?? 0, ...messages.map(({ uid }) => uid ?? 0));
     if (lastUid > 0 || numbering !== undefined) {
@@ -2286,15 +2296,33 @@ export class EmailService {
     return nameOf((name) => (kind === 'gmail' ? gmailExternalId(name, remoteId) : `msgraph:${name}:${remoteId}`));
   }
 
+  /** Which mails of a sync have come in since the mailbox was connected. Asked before its first mails are noted. */
+  private newsOfSync(mailbox: ConnectedMailbox): (mail: NewMail) => boolean {
+    const { accountId, key, kind } = mailbox;
+    const isFirst = readWalk(this.db, key, GAP) === undefined && this.supervisor.getCursor(key, 'INBOX') === null
+      && this.newestFetched(accountId, kind === 'imap', 'received_at DESC LIMIT 1') === undefined;
+    return isFirst ? () => false : this.newsOf(mailbox, true);
+  }
+
+  /** The same for other mails. `otherwise` is said of a mailbox of which nobody knows when it was connected. */
+  private newsOf({ accountId }: ConnectedMailbox, otherwise: boolean): (mail: NewMail) => boolean {
+    const connectedAt = this.accounts.getAccount(accountId)?.createdAt;
+    return ({ arrivedAt, receivedAt }) => (connectedAt === undefined ? otherwise : (arrivedAt ?? receivedAt ?? 0) > connectedAt - CLOCKS_APART_MS);
+  }
+
   /** Stores mails from Gmail or Outlook; returns how many were not here yet. The lists hear of them unless `isQuiet`. */
-  private async keepFetched(mailbox: ConnectedMailbox, mails: readonly FetchedMail[], isQuiet = false): Promise<number> {
+  private async keepFetched(
+    mailbox: ConnectedMailbox, mails: readonly FetchedMail[], isNews: (mail: NewMail) => boolean, isQuiet = false,
+  ): Promise<number> {
     const isKnown = this.isKnownIn(mailbox);
     const pace = new Pace();
     let kept = 0;
     for (const mail of mails) {
       if (mailbox.isGone()) break;
       if (isKnown(mail.remoteId)) continue;
-      await this.storeInbound({ ...mail, externalId: this.remoteName(mailbox, mail.remoteId), accountId: mailbox.accountId }, mailbox.isGone);
+      await this.storeInbound({
+        ...mail, externalId: this.remoteName(mailbox, mail.remoteId), accountId: mailbox.accountId, isNews: isNews(mail),
+      }, mailbox.isGone);
       kept += 1;
       if (pace.isDue()) await pace.rest();
     }
@@ -2304,7 +2332,8 @@ export class EmailService {
 
   /** The same for mails from an IMAP server. */
   private async keepFetchedViaImap(
-    mailbox: Extract<ConnectedMailbox, { kind: 'imap' }>, mails: readonly ImapFetchedMessage[], numbering: number, isQuiet = false,
+    mailbox: Extract<ConnectedMailbox, { kind: 'imap' }>, mails: readonly ImapFetchedMessage[], numbering: number,
+    isNews: (mail: NewMail) => boolean, isQuiet = false,
   ): Promise<number> {
     const pace = new Pace();
     let kept = 0;
@@ -2317,7 +2346,7 @@ export class EmailService {
       );
       if (this.isStored(externalMailId(externalId)) || this.hadOtherNumber(mailbox, numbering, mail)) continue;
       await this.storeInbound({
-        ...rest, received: attachments, externalId, accountId: mailbox.accountId, alreadyDecodedRfc2047: true,
+        ...rest, received: attachments, externalId, accountId: mailbox.accountId, alreadyDecodedRfc2047: true, isNews: isNews(mail),
       }, mailbox.isGone);
       kept += 1;
       if (pace.isDue()) await pace.rest();
@@ -2411,19 +2440,20 @@ export class EmailService {
   private async stepDown(
     mailbox: ConnectedMailbox, wish: WalkWish, signal: AbortSignal, isQuiet = false,
   ): Promise<Reached & { readonly kept: number }> {
+    const isNews = this.newsOf(mailbox, false);
     if (mailbox.kind === 'imap') {
       const { mails, place, isDone } = await walkInbox({ ...mailbox.source.mailbox, signal }, wish, (uid, numbering, messageId) => (
         this.isStored(externalMailId(mailbox.nameOf((name) => `imap:${name}:${numbering}:${uid}`, messageId)))
         || (messageId !== '' && this.hadOtherNumber(mailbox, numbering, { messageId }))
       ));
-      return { place, isDone, kept: await this.keepFetchedViaImap(mailbox, mails, place.numbering ?? 0, isQuiet) };
+      return { place, isDone, kept: await this.keepFetchedViaImap(mailbox, mails, place.numbering ?? 0, isNews, isQuiet) };
     }
     const ask = await this.askerOf(mailbox, signal);
     const isKnown = this.isKnownIn(mailbox);
     const { mails, place, isDone } = mailbox.kind === 'gmail'
       ? await walkGmail((url) => ask(url, signal), wish, isKnown, signal)
       : await walkOutlook(ask, wish, isKnown, signal);
-    return { place, isDone, kept: await this.keepFetched(mailbox, mails, isQuiet) };
+    return { place, isDone, kept: await this.keepFetched(mailbox, mails, isNews, isQuiet) };
   }
 
   /** Fetches the mails that came in while a mailbox was not followed. */

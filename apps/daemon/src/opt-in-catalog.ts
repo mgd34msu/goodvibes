@@ -29,6 +29,7 @@ import { BOARD_WITHOUT_PROJECT } from '@goodvibes/contracts/board';
 import { GitHubForgeService } from '@goodvibes/forge-github';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
 import { noteAwaited, type ReadApart } from '@goodvibes/kernel';
+import type { AssistantModuleOptions } from '@goodvibes/mod-assistant';
 import type { BrowserController, SavedTexts } from '@goodvibes/mod-browser';
 import type { ChannelInboundMessage, ChannelManager } from '@goodvibes/mod-channels';
 import type { ForgejoService } from '@goodvibes/forge-forgejo';
@@ -528,6 +529,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly isEnding?: (() => boolean) | undefined;
   readonly onSecretChanged?: ((listener: (key: string) => void) => () => void) | undefined;
   readonly onOutsideKeys?: ((listener: () => void) => () => void) | undefined;
+  /** What the assistant has of the service; without it there is none. */
+  readonly assistant?: AssistantModuleOptions | undefined;
   readonly onOccasionDue?: ((due: readonly import('@goodvibes/mod-occasions').DueOccasion[], reminders: string) => void) | undefined;
   readonly onDateReminders?: ((reminders: import('@goodvibes/mod-occasions').OutsideReminders) => void) | undefined;
 }): OptInModuleEntry[] {
@@ -1301,6 +1304,10 @@ export function createDefaultOptInCatalog(deps: {
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
       });
+    }),
+    entry('mod-assistant', async () => {
+      const { createAssistantModule } = await import('@goodvibes/mod-assistant');
+      return createAssistantModule(deps.db, deps.assistant);
     }),
     entry('mod-checkins', async () => {
       const { createCheckinsModule } = await import('@goodvibes/mod-checkins');

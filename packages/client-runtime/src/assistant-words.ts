@@ -122,9 +122,9 @@ export function itemLine(item: AssistantItem, now = Date.now()): string {
   return text && text[0]!.toUpperCase() + text.slice(1);
 }
 
-/** The first of the messages that no screen has shown yet: the assistant wrote the last `unread` ones it wrote. */
+/** The first of the messages that no screen has shown yet: the last `unread` ones it wrote. One that is still being written doesn't count. */
 export function firstUnread(messages: readonly MessageRecord[], unread: number): string | undefined {
   if (unread <= 0) return undefined;
-  const written = messages.filter(({ role, isSummary }) => role === 'assistant' && !isSummary);
+  const written = messages.filter(({ role, isSummary, deliveryState }) => role === 'assistant' && !isSummary && deliveryState !== 'streaming');
   return written[Math.max(0, written.length - unread)]?.id;
 }

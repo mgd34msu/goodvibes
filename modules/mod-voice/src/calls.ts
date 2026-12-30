@@ -162,6 +162,8 @@ interface FollowedReply {
   unheard: string | undefined;
   /** It has stopped until a time, or until something happens elsewhere. */
   isWaiting?: boolean;
+  /** That it got no answer from the model was said. */
+  hasFailed?: boolean;
   settles?: ReturnType<typeof setTimeout> | undefined;
 }
 
@@ -495,18 +497,16 @@ class SpokenCall {
         this.endReply(event.turnId, (reply) => { if (!reply.isHushed) this.hush(true); });
         return;
       case 'turn.failed':
-        this.endReply(event.turnId, (reply) => {
-          this.flush(reply);
-          if (!reply.isHushed) this.answerIsThere(true);
-          this.say('failed');
-        });
+        this.endReply(event.turnId, (reply) => { this.sayFailed(reply); });
         return;
       case 'message.upserted': {
         const { id, role, content, unasked, turnId, deliveryState } = event.message;
         if (role !== 'assistant') return;
         if (turnId !== undefined && this.reply?.turnId === turnId) {
           if (deliveryState === 'streaming') this.reply = this.followIn(this.reply, id);
-          if (this.reply.messageId === id) this.catchUp(this.reply, content);
+          // One that has failed ends with the reason. The reply can go on in another message.
+          if (this.reply.messageId === id && deliveryState === 'failed') this.sayFailed(this.reply);
+          else if (this.reply.messageId === id) this.catchUp(this.reply, content);
         }
         // What the assistant says by itself is no reply to anything
         if (!unasked || this.unasked.has(id)) return;
@@ -547,6 +547,14 @@ class SpokenCall {
     clearTimeout(reply.settles);
     this.isAwaited = false;
     return replyFrom(reply.turnId, messageId);
+  }
+
+  private sayFailed(reply: FollowedReply): void {
+    if (reply.hasFailed) return;
+    reply.hasFailed = true;
+    this.flush(reply);
+    if (!reply.isHushed) this.answerIsThere(true);
+    this.say('failed');
   }
 
   private endReply(turnId: string, last: (reply: FollowedReply) => void): void {

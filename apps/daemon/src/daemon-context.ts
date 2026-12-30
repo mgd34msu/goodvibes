@@ -81,6 +81,7 @@ import type { AnswersAhead } from './answers-ahead.ts';
 import type { AnswersInCalls } from './answers-in-calls.ts';
 import type { AssistantBrowsers } from './assistant-browsers.ts';
 import type { AssistantCards } from './assistant-cards.ts';
+import type { AssistantAgents } from './assistant-agents.ts';
 import type { AssistantHandoff } from './assistant-handoff.ts';
 import type { AssistantPlace } from './assistant-place.ts';
 import type { AssistantWork } from './assistant-work.ts';
@@ -487,6 +488,8 @@ export interface DaemonLiveServices {
   assistantWork: AssistantWork | null;
   /** Hands work off for it, into any project on any machine. */
   assistantHandoff: AssistantHandoff | null;
+  /** Its agents on all machines. */
+  assistantAgents: AssistantAgents | null;
   /** Shows the pages it has open on other machines here, and its pages here there. */
   assistantBrowsers: AssistantBrowsers | null;
   /** On registered SSH hosts. */

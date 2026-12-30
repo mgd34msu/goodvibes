@@ -264,6 +264,8 @@ export interface NativeDriverTurnCallbacks extends DriverTurnCallbacks, AboutTur
   readonly ahead?: AnswerAhead | undefined;
   /** Gives the id of the message the reply goes on in, or nothing when it goes on where it is. */
   readonly onTakenIn?: (() => string | undefined) | undefined;
+  /** The model gave no answer, but calls of the reply go on, and it is asked again as soon as there is something new. Gives the same. */
+  readonly onUnanswered?: ((error: unknown) => string | undefined) | undefined;
   /** What it was saying is said, and the work goes on without another call. */
   readonly onSpoken?: (() => void) | undefined;
 }
@@ -1485,9 +1487,14 @@ export class NativeAgentDriver implements AgentDriver {
         let hasWords = false;
         /** The rounds of tools the reply can still come to. A message the user writes into it is a new request, with as many of its own. */
         let lastRound = maxRounds;
-        const noteRoundLimit = (round: number): void => {
+        const noteRoundLimit = async (round: number): Promise<void> => {
           if (beside.hasMessage) lastRound = Math.max(lastRound, round + 2);
-          else if (round + 1 >= lastRound) hitToolRoundLimit = true;
+          if (round + 1 < lastRound) return;
+          hitToolRoundLimit = beside.isDone;
+          if (hitToolRoundLimit) return;
+          // What goes on beside isn't ended for that, and its result is still read.
+          await beside.untilNews();
+          lastRound = round + 2;
         };
         /** The model has read what the user wrote into the reply, so what it says now stands below that. */
         const goOnBelow = (): void => {
@@ -1507,6 +1514,32 @@ export class NativeAgentDriver implements AgentDriver {
           lastRound = Math.max(lastRound, round + 2);
           callbacks.onSpoken?.();
           await beside.untilNews();
+        };
+        /**
+         * A request failed for good. That ends the reply only when nothing goes on beside it and nothing waits for the model.
+         * Else the reason is said where the answer would stand, and with the next result or message the model is asked again.
+         */
+        const goesOnWithout = async (round: number, err: unknown): Promise<boolean> => {
+          if (from || localAbort.signal.aborted || beside.isDone) return false;
+          cleanupOrphanedRepairPrompt();
+          if (unfinishedText.trim()) {
+            appendFullText(unfinishedText);
+            addAnswer({ id: nextMessageId(), content: unfinishedText });
+          }
+          unfinishedText = '';
+          if (stoppedFor) addAnswer({ id: nextMessageId(), content: '', stoppedFor: [...stoppedFor] });
+          stoppedFor = undefined;
+          tellConversation();
+          needsSemanticRepairSeparator = true;
+          answerSoFar = '';
+          failedToolRounds = 0;
+          failedModelsThisTurn.clear();
+          lastRound = Math.max(lastRound, round + 2);
+          const before = turnAssistantMessageId;
+          turnAssistantMessageId = callbacks.onUnanswered?.(err) ?? before;
+          if (turnAssistantMessageId !== before) endOfShown = '';
+          await beside.untilNews();
+          return true;
         };
         let formRepairsUsed = 0;
         let lastRequest: LastRequest & { readonly tools: readonly CoreToolDefinition[] } | undefined;
@@ -1833,6 +1866,7 @@ export class NativeAgentDriver implements AgentDriver {
           estimateConversationTokens(needed.filter((m) => m.role === 'user' && m.written !== ''));
 
         for (let round = 0; round < lastRound; round += 1) {
+          try {
             let roundContextOverflowRetried = false;
             const activeRepairContext = pendingRepairContext;
             pendingRepairContext = undefined;
@@ -2629,7 +2663,7 @@ export class NativeAgentDriver implements AgentDriver {
               }
               if (!localAbort.signal.aborted) {
                 noteFailedTools();
-                noteRoundLimit(round);
+                await noteRoundLimit(round);
               }
               continue;
             }
@@ -2883,8 +2917,11 @@ export class NativeAgentDriver implements AgentDriver {
                 noteFailedTools();
               }
             }
-            if (!localAbort.signal.aborted) noteRoundLimit(round);
+            if (!localAbort.signal.aborted) await noteRoundLimit(round);
+          } catch (err) {
+            if (!await goesOnWithout(round, err)) throw err;
           }
+        }
           if (hitToolRoundLimit && !localAbort.signal.aborted) {
             addAnswer({
               id: turnAssistantMessageId,

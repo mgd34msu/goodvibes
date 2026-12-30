@@ -2,7 +2,8 @@
 import { useState } from 'react';
 import { Circle, CircleCheck, Pencil, Undo2, X } from 'lucide-react';
 import {
-  itemDraft, itemLine, itemProblem, itemToSave, loadAssistantItems, NEW_ITEM, openAboutLabel, saveAssistantItem, setAssistantItemState, type ItemDraft,
+  itemDraft, itemLine, itemProblem, itemToSave, loadAssistantItems, needsYouNow, NEW_ITEM, openAboutLabel, saveAssistantItem, setAssistantItemState,
+  type ItemDraft,
 } from '@goodvibes/client-runtime';
 import type { AssistantItem } from '@goodvibes/contracts';
 import { isOpenItem } from '@goodvibes/contracts/assistant-calls';
@@ -105,7 +106,7 @@ function ItemRow({ item, here, store, edited, onEdit, onSave, onState }: {
       ) : <span className="gv-item-check gv-item-over">{state === 'done' ? <CircleCheck size={17} /> : <X size={17} />}</span>}
       <div className="gv-item-texts">
         {!edited && <div>{title}</div>}
-        {state === 'needsYou' && !edited && <div className="gv-item-line needs-you">It can’t go on without you</div>}
+        {needsYouNow(item) && !edited &&<div className="gv-item-line needs-you">It can’t go on without you</div>}
         {line && !edited && <div className="gv-item-line">{line}</div>}
         {note && !edited && <div className="gv-item-line" style={{ whiteSpace: 'pre-wrap' }}><LongText id={`item ${item.id}`} text={note} chars={NOTE_CHARS} /></div>}
         {(isAgentThere || (about && about.source !== 'agent' && about.source !== 'chat')) && !edited && (

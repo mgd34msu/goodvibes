@@ -3,7 +3,7 @@
  * again from what is stored whenever the agent opens the session anew.
  */
 import { z } from 'zod';
-import { isWaitRow, partsOf, partTexts, type AttachmentRecord, type MessagePart, type MessageRecord, type ToolActivitySummary } from '@goodvibes/contracts';
+import { isWaitRow, partsOf, partTexts, writtenOf, type AttachmentRecord, type MessagePart, type MessageRecord, type ToolActivitySummary } from '@goodvibes/contracts';
 import { aboutElsewhere } from '@goodvibes/contracts/agent-elsewhere';
 import { boundToolImages, fillerBefore, type ContextEditEntry, type ConversationMessage } from '@goodvibes/driver-native';
 import {
@@ -21,7 +21,6 @@ import {
 import { doInSteps } from '@goodvibes/sandbox';
 import { imagesOfCall, type ReadImage } from '@goodvibes/tools-core';
 import { withAttachedTexts } from './attachment-files.ts';
-import { writtenOf } from './failed-reply.ts';
 import { WRITTEN_UNASKED } from './own-turns.ts';
 import { keepSeenFile, readSeenFile, withContentsNow } from './seen-files.ts';
 

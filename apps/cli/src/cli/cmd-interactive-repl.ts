@@ -654,6 +654,16 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (isPersonsLine()) repaintPromptFn?.();
     } else if (env.event.type === 'message.upserted') {
       const { message } = env.event;
+      // A message in between got no answer, and the reply goes on.
+      if (message.role === 'assistant' && message.deliveryState === 'failed' && message.error && message.turnId !== undefined
+        && message.turnId === chatInUse()?.activeTurnId) {
+        printedMessages.add(message.id);
+        const begun = mdStream.flush();
+        if (begun) writeInline(begun);
+        writeInlineErr(`\nError: ${stripAllAnsi(message.error)}\n`);
+        if (isPersonsLine()) repaintPromptFn?.();
+        return;
+      }
       // Both times are those of the computer the service is on.
       const isNew = env.ts - message.createdAt < performance.now() - inChatSince;
       if (!isNew || message.deliveryState === 'streaming' || message.ownTurn || message.isSummary || printedMessages.has(message.id)) return;

@@ -115,6 +115,7 @@ import {
 } from './auth-principals.ts';
 import { AnswersAhead } from './answers-ahead.ts';
 import { AnswersInCalls } from './answers-in-calls.ts';
+import { connectAgents } from './assistant-agents.ts';
 import { AssistantBrowsers } from './assistant-browsers.ts';
 import { AssistantCards } from './assistant-cards.ts';
 import { ARRIVED_CALL, chosenChannels } from './assistant-channels.ts';
@@ -407,6 +408,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     assistantPlace: null,
     assistantWork: null,
     assistantHandoff: null,
+    assistantAgents: null,
     assistantBrowsers: null,
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
@@ -1891,6 +1893,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         assistantMachines.connect(svc);
         assistantCards.connect(svc);
         assistantBrowsers.connect(svc);
+        connectAgents(live, svc);
         knownProjects.connect(svc);
         projectStands.connect(svc);
         sharedLists.connect(svc);

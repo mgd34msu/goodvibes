@@ -24,6 +24,10 @@ interface FromElsewhere {
   readonly on: string;
   /** Its session on the machine that sent it. */
   readonly agentId: string;
+  /** That machine. */
+  readonly sentFrom: string;
+  /** The assistant has started it, and not one of its agents. */
+  readonly isItsOwn: boolean;
 }
 
 interface Waiting extends Pick<DelegateToolRequest, 'title' | 'prompt' | 'driverId' | 'model'> {
@@ -76,14 +80,36 @@ export class AssistantHandoff {
     return this.stops.signal.aborted || this.daemon.live.daemonStopped || this.daemon.sink.isClosed();
   }
 
-  /** This session works for the assistant on another machine, where its agent has the session `agentId`. */
-  noteAgentFromElsewhere(sessionId: string, agentId: string): void {
-    this.assistant.store.put(FROM_ELSEWHERE, sessionId, { on: this.assistant.store.origin, agentId } satisfies FromElsewhere);
+  /** This session works for the assistant on another machine. */
+  noteAgentFromElsewhere(sessionId: string, from: Omit<FromElsewhere, 'on'>): void {
+    this.assistant.store.put(FROM_ELSEWHERE, sessionId, { on: this.assistant.store.origin, ...from } satisfies FromElsewhere);
+    this.daemon.live.assistantAgents?.worksForOther(sessionId);
+  }
+
+  private fromElsewhere(sessionId: string): FromElsewhere | undefined {
+    return this.assistant.store.get<FromElsewhere>(FROM_ELSEWHERE, sessionId);
   }
 
   /** The agent on another machine that is asked for in this session, or in one that started it. */
   agentElsewhere(sessionId: string): string | undefined {
-    return this.assistant.store.get<FromElsewhere>(FROM_ELSEWHERE, this.daemon.engine.userSessionOf(sessionId))?.agentId;
+    return this.fromElsewhere(this.daemon.engine.userSessionOf(sessionId))?.agentId;
+  }
+
+  /** The agent that the assistant has started on another machine and that works here in this session. */
+  workerFor(sessionId: string): string | undefined {
+    const from = this.fromElsewhere(sessionId);
+    return from?.isItsOwn ? from.agentId : undefined;
+  }
+
+  /** The machine that has sent the agent which works here in this session. */
+  sentFrom(sessionId: string): string | undefined {
+    return this.fromElsewhere(sessionId)?.sentFrom;
+  }
+
+  /** The sessions here in which such agents work or have worked. */
+  workers(): string[] {
+    const { store } = this.assistant;
+    return store.list<FromElsewhere>(FROM_ELSEWHERE).flatMap(({ id, value }) => (value.on === store.origin && value.isItsOwn ? [id] : []));
   }
 
   /** Whether it is the assistant itself that hands something off in this session, one of its agents, or neither. */

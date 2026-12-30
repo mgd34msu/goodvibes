@@ -97,7 +97,7 @@ export interface DaemonClusterBridges {
   /** Whether the agent of this session works on another machine. */
   readonly worksElsewhere: (sessionId: string) => boolean;
   /** Another agent tells one at work there something. Gives the name of its machine when that can't be reached: then it is read after what it is at. */
-  readonly tellElsewhere: (sessionId: string, text: string) => Promise<{ readonly waitsFor?: string }>;
+  readonly tellElsewhere: (sessionId: string, text: string, id: string) => Promise<{ readonly waitsFor?: string }>;
   /** The chats whose agent goes on there with the next message. */
   readonly chats: ChatsElsewhere;
   /** What an agent here is given of one it waited for, with what is still to come when that one's machine was lost. */
@@ -235,7 +235,7 @@ export type ClusterBridgeDaemonPort = Pick<
   | 'sessionWaits'
 > & {
   readonly tools: Pick<DaemonContext['tools'], 'answerForModel'>;
-  readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'> & Partial<Pick<DaemonContext['live'], 'activePaymentsHandle' | 'assistant' | 'assistantHandoff'>>;
+  readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'> & Partial<Pick<DaemonContext['live'], 'activePaymentsHandle' | 'assistant' | 'assistantHandoff' | 'assistantWork'>>;
   readonly dataDir: string;
   readonly programActivities: Pick<DaemonContext['programActivities'], 'showElsewhere'>;
   readonly pausedFleetSessions: ReadonlySet<string>;
@@ -932,6 +932,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     // One that goes on keeps its place in the list of agents.
     const node = daemon.fleet.getProcessNode(`sub_${session.id}`);
     const lease = leases.claimJob({ jobId, sessionId: session.id, ownerNodeId: svc.group.nodeId, workerNodeId: nodeId, minFencingEpoch: node?.fencingToken });
+    // A session that has just been made doesn't say yet that it is an agent.
+    const stored = daemon.sink.getSession(session.id);
     const agent: AgentElsewhere = {
       jobId,
       sessionId: session.id,
@@ -964,6 +966,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
           projectId: about.projectId,
           title: session.title,
           ...(daemon.live.assistantHandoff?.whoAsks(session.id) ? { isForAssistant: true } : {}),
+          // And not only an agent of one of its agents.
+          ...(stored && daemon.live.assistantWork?.isItsAgent(stored) ? { isStartedByAssistant: true } : {}),
           permissionCeiling: permissionMode,
           autonomyCeiling: autonomyLevel,
           startedFrom: startedFrom(daemon, session.id),
@@ -985,13 +989,13 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     return { agent };
   };
 
-  const tellElsewhere: DaemonClusterBridges['tellElsewhere'] = async (sessionId, text) => {
+  const tellElsewhere: DaemonClusterBridges['tellElsewhere'] = async (sessionId, text, id) => {
     const link = linkOn();
     const lease = link?.elsewhere.leaseOf(sessionId);
     if (!link || !lease) throw new Error('This agent does not work on another machine any more.');
     const { elsewhere } = link;
     const { sink, policy: { taintLedger } } = getDaemon();
-    const isTold = await elsewhere.tellFromAgent(sessionId, text);
+    const isTold = await elsewhere.tellFromAgent(sessionId, text, id);
     // What the one that writes has read counts as read there too.
     const mode = chats.work(lease.jobId)?.with.permissionMode;
     if (mode && sink.getSession(sessionId)) {

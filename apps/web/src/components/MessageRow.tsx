@@ -98,7 +98,10 @@ function AgentCallCard({ store, sessionId, ...card }: ToolCallCardProps & { read
 }
 
 export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps) {
-  const { tool, expanded, onToggle, client, sessionId, turnId, onNotify, agent } = props;
+  const { tool, expanded, onToggle, client, sessionId, turnId, onNotify } = props;
+  const openEnd = openStep(tool);
+  // The row of a wait that was ended doesn't go on with its agent.
+  const agent = openEnd ? undefined : props.agent;
   const [page, setPage] = useState<'closed' | 'open' | 'closing'>('closed');
   const hidePage = useCallback(() => setPage('closed'), []);
   // The time of a call that starts an agent is only what the start took.
@@ -110,7 +113,6 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
   const store = useActiveClientStore();
   const isOutputKept = tool.output !== undefined && tool.output.lines > 0;
   const words = <CallWords detail={tool.detail} error={tool.error} />;
-  const openEnd = openStep(tool);
   if (tool.server) {
     return (
       <div className="gv-tool-card">
@@ -143,7 +145,7 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
         <span className="gv-tool-right">
           {durationMs !== null && <span>{formatElapsed(durationMs)}</span>}
           {status === 'running' && <RunningTime since={agent?.createdAt ?? tool.startedAt} />}
-          <span className="gv-pill">{agent ? (agent.status === 'running' ? 'working' : 'waiting for you') : openEnd ?? callWord(tool.status, props.isCutOff)}</span>
+          <span className="gv-pill">{agent ? (agent.status === 'running' ? 'working' : 'waiting for you') : openEnd ?? callWord(tool.status, tool.isCutOff ?? props.isCutOff)}</span>
         </span>
       </button>
       {tool.status === 'running' && tool.progress && <div className="gv-tool-progress">{progressText(tool)}</div>}

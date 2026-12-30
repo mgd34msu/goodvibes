@@ -1790,7 +1790,7 @@ export function handleDaemonEvent(
       tui.resolvingApprovalIds.clear();
       tui.pendingApprovalScopeConfirm = null;
       hydrateSessionTranscript(tui);
-      actions.resyncActiveSession(tui.sayingItself > 0 ? undefined : 'This chat went back to an earlier message');
+      actions.resyncActiveSession(tui.sayingItself > 0 || env.event.isOfReply ? undefined : 'This chat went back to an earlier message');
       actions.syncSpinner();
       actions.renderNow();
     }

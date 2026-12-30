@@ -228,6 +228,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     removedCount: z.number().int().nonnegative(),
     /** The marked place in a session with branches from now on. */
     activeLeafId: z.string().optional(),
+    /** The chat went back nowhere: a reply only ends above the message that it had begun last and wrote nothing in. */
+    isOfReply: z.literal(true).optional(),
   }),
   z.object({ type: z.literal('message.upserted'), message: MessageRecordSchema }),
   /** A reply that has said nothing yet goes below what was written since it began: `parentId` is the last of that. */
@@ -324,6 +326,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     detail: z.string().optional(),
     error: z.string().optional(),
     finishedAt: z.number().int(),
+    /** Its agent was paused while it ran. */
+    isCutOff: z.literal(true).optional(),
     output: ToolOutputInfoSchema.optional(),
     /** Pictures and files that came with it, added to those of the reply. */
     attachments: z.array(AttachmentRecordSchema).optional(),

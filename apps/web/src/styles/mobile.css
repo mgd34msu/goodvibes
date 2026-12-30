@@ -245,6 +245,7 @@
   .gv-chat-scroll { padding: 14px 14px; }
   .gv-approval-tray { padding: 8px 12px 0; }
   .gv-composer-wrap { padding: 8px 12px calc(12px + env(safe-area-inset-bottom, 0px)); }
+  .gv-queued-tray { width: calc(100% - 24px); }
   .gv-dest-root { padding: 16px 14px calc(20px + env(safe-area-inset-bottom, 0px)); }
 }
 

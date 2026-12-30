@@ -100,6 +100,8 @@ export interface AssistantHost {
   sayOutside(chat: AssistantChat, message: UnaskedMessage, settings: AssistantSettings): void;
   /** Begins the work that waited for a machine which is on now. */
   beginWaiting(): void;
+  /** What an agent is called and which machine it was at work on, when that is off now. */
+  agentAway(agentSessionId: string): AssistantItem['away'];
   /** Begins a look in a chat of its own, with this id. `outside` is what its prompt has from outside. */
   look(chat: AssistantChat, look: {
     readonly id: string;
@@ -363,7 +365,7 @@ export class Assistant {
       ...(last ? { last } : {}),
       doing: chat ? this.host.atWork(chat) : [],
       open: open.length,
-      needsYou: open.filter(({ state }) => state === 'needsYou').length,
+      needsYou: this.asTheyStand(open.filter(({ state }) => state === 'needsYou')).filter(({ away }) => !away).length,
       ...(nextLookAt !== undefined ? { nextLookAt } : {}),
       ...(machine ? { machine } : {}),
     };
@@ -455,7 +457,15 @@ export class Assistant {
 
   items(isOver: boolean, limit: number, offset: number): { readonly items: AssistantItem[]; readonly total: number } {
     const all = isOver ? this.itemsThat((item) => !isOpenItem(item)).sort((a, b) => b.updatedAt - a.updatedAt) : this.openItems();
-    return { items: all.slice(offset, offset + limit), total: all.length };
+    return { items: this.asTheyStand(all.slice(offset, offset + limit)), total: all.length };
+  }
+
+  /** With what is known of the agents that work on them, for whoever reads them. */
+  private asTheyStand(items: readonly AssistantItem[]): AssistantItem[] {
+    return items.map((item) => {
+      const away = item.agentSessionId !== undefined && (item.state === 'working' || item.state === 'needsYou') ? this.host.agentAway(item.agentSessionId) : undefined;
+      return away ? { ...item, away } : item;
+    });
   }
 
   /** An entry as the user has left it: what is missing in `wanted` it has no longer. */
@@ -1195,8 +1205,8 @@ export class Assistant {
     const id = randomUUID();
     const now = this.now();
     const about = {
-      now, zone: this.host.timeZone(), projects, things, due,
-      open: withoutList ? [] : this.openItems(),
+      now, zone: this.host.timeZone(), projects, things, due: this.asTheyStand(due),
+      open: withoutList ? [] : this.asTheyStand(this.openItems()),
       lastWritten: withoutList ? [] : this.host.lastWritten(chat, LAST_WRITTEN),
     };
     const isTime = due.filter((item) => (this.momentOf(item) ?? NEVER) <= now || this.store.get<Brought>(BROUGHT, item.id)?.hasFailed);

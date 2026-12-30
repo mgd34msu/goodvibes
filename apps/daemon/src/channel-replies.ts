@@ -3,7 +3,7 @@
  * session later by itself. What the user writes in the app is answered in the app.
  */
 import { randomUUID } from 'node:crypto';
-import { ASSISTANT_CHAT_ID, firstPart, shortTitle, unrefTimer, type Happened, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
+import { ASSISTANT_CHAT_ID, firstPart, shortTitle, unrefTimer, writtenOf, type Happened, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { instructionAfter } from './own-reply.ts';
@@ -488,7 +488,12 @@ export class ChannelReplies {
     if (role !== 'assistant' || deliveryState !== 'streaming' || !turn || turn.writesIn === id) return;
     const above = this.sink.getMessage(turn.writesIn);
     if (above) {
-      this.sayRest(this.above(above, turn.chats), above.content, sessionId, turnId);
+      const chats = this.above(above, turn.chats);
+      this.sayRest(chats, writtenOf(above), sessionId, turnId);
+      if (above.deliveryState === 'failed') {
+        const reason = shortTitle(above.error ?? '', 400);
+        this.sayIn(chats, `[GoodVibes] No answer came from the model${reason ? `: ${reason}` : '.'}\nWhat the agent has begun goes on.`, sessionId, turnId);
+      }
       this.haveHeard(turn, above);
     }
     turn.writesIn = id;

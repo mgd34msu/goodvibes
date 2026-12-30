@@ -2,7 +2,7 @@
  * The messages that running replies are written in. One goes on in a message of its own below what the user has written into
  * it, and below what was written beside it, such as something urgent from the assistant.
  */
-import { isWaitRow, type MessageRecord, type ToolActivitySummary } from '@goodvibes/contracts';
+import { isStillEmpty, isWaitRow, type MessageRecord, type ToolActivitySummary } from '@goodvibes/contracts';
 import type { EventSink } from './event-sink.ts';
 
 /** What a reply was at when something was written beside it. That is finished above, and its next step stands below. */
@@ -12,13 +12,13 @@ interface Step {
   readonly open: Set<string>;
 }
 
-const stepOf = ({ content, thinking, tools = [], parts = [], attachments }: MessageRecord): Step => {
+const stepOf = (reply: MessageRecord): Step => {
+  const { tools = [], parts = [] } = reply;
   const last = parts.at(-1);
   const call = last?.kind === 'tool' ? tools.find(({ callId }) => callId === last.callId) : undefined;
-  const isEmpty = !content && !thinking && tools.length === 0 && !last && !attachments?.length;
   const isAtWords = !last || last.kind === 'text' || last.kind === 'thinking' || (call !== undefined && isWaitRow(call));
   return {
-    at: isEmpty ? 'nothing' : isAtWords ? 'words' : 'calls',
+    at: isStillEmpty(reply) ? 'nothing' : isAtWords ? 'words' : 'calls',
     open: new Set(tools.flatMap((tool) => (tool.status === 'running' && !isWaitRow(tool) ? tool.callId : []))),
   };
 };
@@ -46,7 +46,15 @@ export class ReplyParts {
 
   /** Its program has taken in what was sent since it began. */
   goOnBelow(sessionId: string, turnId: string): MessageRecord | undefined {
-    const reply = this.sink.goOnBelow(sessionId, turnId);
+    return this.goesOnBelow(sessionId, turnId, this.sink.goOnBelow(sessionId, turnId));
+  }
+
+  /** The model gave no answer to what stands at its end, but calls of it go on. */
+  goOnAfterFailure(sessionId: string, turnId: string, error: string): MessageRecord | undefined {
+    return this.goesOnBelow(sessionId, turnId, this.sink.goOnAfterFailure(sessionId, turnId, error));
+  }
+
+  private goesOnBelow(sessionId: string, turnId: string, reply: MessageRecord | undefined): MessageRecord | undefined {
     if (!reply) return undefined;
     const key = keyOf(sessionId, turnId);
     this.goesOnIn.set(key, reply.id);

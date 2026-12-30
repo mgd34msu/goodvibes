@@ -9,6 +9,7 @@ import {
   PermissionModeSchema,
   RefusedError,
   unrefTimer,
+  writtenOf,
   type AutonomyLevel,
   type DriverId,
   type PermissionMode,
@@ -37,7 +38,6 @@ import { GO_ON, GoesOnHere, GoOnSchema, messagesOfJob, ProgramSchema, taskId, ty
 import { BETWEEN_REPLIES, toAgentIn, type ClusterLink } from './cluster-jobs-elsewhere.ts';
 import { holdToStartedFrom, keepReadTexts, StartedFromSchema, type ReadTexts } from './cluster-started-from.ts';
 import { goesOnAfterRestart } from './cut-off-work.ts';
-import { writtenOf } from './failed-reply.ts';
 import type { ClusterRuntimePort } from './opt-in-ports.ts';
 import { QuestionsOfWork } from './questions-of-work.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
@@ -651,8 +651,11 @@ export class JobsHere {
   /** Holds the session of an agent to what goes along with its work. */
   private holdTo(job: JobHere, sessionId: string): void {
     const { daemon } = this;
-    const { isForAssistant, depth, startedFrom } = paramsOf(job.frame);
-    if (isForAssistant === true) daemon.live.assistantHandoff?.noteAgentFromElsewhere(sessionId, job.frame.sessionId);
+    const { isForAssistant, isStartedByAssistant, depth, startedFrom } = paramsOf(job.frame);
+    if (isForAssistant === true) {
+      const { sessionId: agentId, ownerNodeId: sentFrom } = job.frame;
+      daemon.live.assistantHandoff?.noteAgentFromElsewhere(sessionId, { agentId, sentFrom, isItsOwn: isStartedByAssistant === true });
+    }
     if (typeof depth === 'number') {
       // How deep it is counts for the agents it starts. It takes a place among those of the machine that sent it.
       daemon.markDelegatedChild(sessionId, depth);
@@ -688,7 +691,7 @@ export class JobsHere {
         case 'message.upserted':
           if (event.message.sessionId !== sessionId || event.message.role !== 'assistant') return;
           // It goes on below what was written into it, or in another turn.
-          job.written.set(event.message.id, { turnId: event.message.turnId ?? '', text: event.message.content });
+          job.written.set(event.message.id, { turnId: event.message.turnId ?? '', text: writtenOf(event.message) });
           this.sendText(job, event.message.id);
           return;
         case 'turn.delta':
@@ -987,13 +990,28 @@ export class JobsHere {
       ...(error !== undefined ? { error } : {}),
       finishedAt: this.daemon.clockNow(),
     };
-    if (this.isForAnother(frame)) this.leases.keepResult(outcome);
+    if (this.isForAnother(frame)) {
+      this.leases.keepResult(outcome);
+      if (paramsOf(frame)['isStartedByAssistant'] === true) this.tellAssistant(job, workedIn, ok, error);
+    }
     if (!this.svc.isPeerReachableOnMesh(frame.ownerNodeId)) return;
     try {
       this.leases.sendResult(this.svc.group, frame.ownerNodeId, outcome);
     } catch {
       // It is sent again when that machine can be reached.
     }
+  }
+
+  /** The machine that sent it may be off, and the assistant is to hear of the end of its agent all the same. */
+  private tellAssistant({ frame, isStopped }: JobHere, sessionId: string | undefined, isDone: boolean, error: string | undefined): void {
+    this.daemon.live.assistantWork?.endedForOther({
+      jobId: frame.jobId,
+      agentId: frame.sessionId,
+      sentFrom: frame.ownerNodeId,
+      title: textOf(paramsOf(frame)['title']) ?? 'Agent',
+      ...(sessionId === undefined ? {} : { sessionId }),
+      ...(isDone ? {} : isStopped || error === STOPPED ? { isStopped: true } : { error: error ?? SAID_NOTHING }),
+    });
   }
 
   private send(ownerNodeId: string, frame: JobHeartbeatFrame | JobDeltaFrame | JobResultFrame): boolean {

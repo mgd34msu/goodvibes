@@ -417,19 +417,20 @@ export async function executeToolCallRound(
               const judge = async (
                 input: unknown, { label, command, targetPaths, placesThere, temporaryFolders, whyNot }: CallDescription, describe?: DescribeCall,
               ): Promise<ApprovalOutcome> => {
+                const isAboutOwnCall = beside !== undefined && tool.isAboutOwnCall?.(input, beside) === true;
+                const rawInput = (input && typeof input === 'object' && !Array.isArray(input)) ? (input as Record<string, unknown>) : undefined;
                 const approvalReq = {
                   callId: item.callId,
                   toolName: tool.name,
-                  riskClass: tool.riskClass,
+                  riskClass: isAboutOwnCall ? 'read' as const : tool.riskClass,
                   summary: label,
-                  command,
+                  command: isAboutOwnCall ? undefined : command,
                   targetPaths,
                   placesThere,
                   temporaryFolders,
                   whyNot,
-                  rawInput: (input && typeof input === 'object' && !Array.isArray(input))
-                    ? (input as Record<string, unknown>)
-                    : undefined,
+                  // Some models fill in every field there is. Nothing is run here.
+                  rawInput: isAboutOwnCall && rawInput ? Object.fromEntries(Object.entries(rawInput).filter(([key]) => key !== 'command')) : rawInput,
                   describe,
                   ownsItsInput: tool.ownsItsInput,
                   signal,
@@ -652,7 +653,7 @@ export async function executeToolCallRound(
                   MAX_TOOL_OUTPUT_CHARS,
                   sessionId,
                 );
-                if (signal.aborted) {
+                if (signal.aborted && !toolOut.hasOnlyWaited) {
                   safeOnToolResult(item.callId, 'cancelled', detail, whyCutOff(own.stopped.signal), shown);
                   const boundedAbortedOutput = toolOut.ok
                     ? `${boundedOutput}${imageDropNotice}`

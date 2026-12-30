@@ -85,6 +85,8 @@ export const AssistantItemSchema = z.object({
   machine: z.object({ nodeId: z.string().min(1), name: z.string().min(1) }).optional(),
   /** The chat of the agent that works on it, or did last. */
   agentSessionId: z.string().min(1).optional(),
+  /** Its agent and the machine that one was at work on, while that is off. It is found out anew each time the entry is given out. */
+  away: z.object({ agent: z.string(), machine: z.string() }).optional(),
   /** When the user was last told of it. */
   toldAt: z.number().int().optional(),
   createdAt: z.number().int(),

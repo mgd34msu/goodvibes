@@ -273,6 +273,8 @@ export const ToolActivitySummarySchema = z.object({
   page: z.object({ server: z.string(), uri: z.string() }).optional(),
   /** It goes on while its reply does, which has gone on below a message of the user's since. */
   goesOn: z.literal(true).optional(),
+  /** Nobody has cancelled it: GoodVibes ended while it ran, or its agent was paused. */
+  isCutOff: z.literal(true).optional(),
 });
 export type ToolActivitySummary = z.infer<typeof ToolActivitySummarySchema>;
 

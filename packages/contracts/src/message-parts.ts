@@ -1,4 +1,5 @@
 import type { AttachmentRecord, MessageRecord, ToolActivitySummary } from './core-records.ts';
+import type { SessionEvent } from './index.ts';
 import { firstChars } from './text-piece.ts';
 import type { MessagePart, ReplyDivision } from './transcript.ts';
 
@@ -151,11 +152,49 @@ export function upToMessage(reply: MessageRecord, now: number): MessageRecord {
   };
 }
 
-/** The calls of such a message when the whole reply is over: what still runs then never gets a result. The same come back when there are none. */
-export function withoutOpenCalls(tools: MessageRecord['tools'], now: number): MessageRecord['tools'] {
-  if (!tools?.some(({ status, goesOn }) => goesOn && status === 'running')) return tools;
-  return tools.map((call) => (call.goesOn && call.status === 'running' ? { ...withProgress(call), status: 'cancelled', finishedAt: now } : call));
+/** Whether a reply that is being written has neither said nor done anything yet. */
+export const isStillEmpty = ({ content, thinking, tools, parts, attachments }: MessageRecord): boolean =>
+  !content && !thinking && !tools?.length && !parts?.length && !attachments?.length;
+
+/** A reply that failed: the reason stands below what was written of it, and by itself. */
+export function failedReply(written: string, error: string): Pick<MessageRecord, 'content' | 'error' | 'parts'> {
+  const hasText = written.trim() !== '';
+  return {
+    content: hasText ? `${written}\n\n> **Error:** ${error}` : `Error: ${error}`,
+    error,
+    // The apps show this text, and the reason under it.
+    parts: hasText ? [{ kind: 'text', at: 0, text: written }] : [],
+  };
 }
+
+/** What was written of a reply, without the reason it failed for. */
+export function writtenOf({ content, error, deliveryState }: MessageRecord): string {
+  if (deliveryState !== 'failed' || !error) return content;
+  if (content === `Error: ${error}`) return '';
+  const reason = `\n\n> **Error:** ${error}`;
+  return content.endsWith(reason) ? content.slice(0, -reason.length) : content;
+}
+
+/** The same up to a request that got no answer, while calls still go on: the reason stands there, and the reply goes on in a message of its own below. */
+export function upToFailure(reply: MessageRecord, error: string, now: number): MessageRecord {
+  const { content, parts } = reply;
+  return {
+    ...upToMessage(reply, now),
+    ...failedReply(content, error),
+    ...(parts ? { parts: [...settleParts(parts, content, undefined, now)] } : {}),
+    deliveryState: 'failed',
+  };
+}
+
+/** The calls of such a message when the whole reply is over: what still runs then never gets a result. The same come back when there are none. */
+export function withoutOpenCalls(tools: MessageRecord['tools'], now: number, isCutOff: boolean): MessageRecord['tools'] {
+  if (!tools?.some(({ status, goesOn }) => goesOn && status === 'running')) return tools;
+  return tools.map((call) => (call.goesOn && call.status === 'running'
+    ? { ...withProgress(call), status: 'cancelled', finishedAt: now, ...(isCutOff ? { isCutOff } : {}) } : call));
+}
+
+/** Whether the end of a reply came because GoodVibes ended or the agent was paused. */
+export const isEndCutOff = (event: SessionEvent): boolean => event.type === 'turn.cancelled' && (event.isCutOff === true || event.isPaused === true);
 
 function endRuns(parts: Parts, now: number): MessagePart[] {
   return parts.map((p) => {
@@ -215,7 +254,7 @@ export function endWord(reply: Pick<MessageRecord, 'deliveryState' | 'isSteered'
   return isCutOff ? 'cut off' : 'cancelled';
 }
 
-/** The state of a call in the word beside it. Nobody has cancelled what was cut off with its reply. */
+/** The state of a call in the word beside it. Nobody has cancelled what was cut off, by itself or with its reply. */
 export const callWord = <S extends ToolActivitySummary['status']>(status: S, isCutOff: boolean | undefined): S | 'cut off' => (
   status === 'cancelled' && isCutOff ? 'cut off' : status);
 

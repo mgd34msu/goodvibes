@@ -1014,6 +1014,7 @@ export function buildDriversModal(input: {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
   const clamped = input.drivers.length > 0 ? Math.max(0, Math.min(input.drivers.length - 1, input.selectedIndex)) : 0;
   const focused = input.drivers[clamped];
+  const lacks = focused && programState(focused);
 
   const rows: KitRow[] = input.drivers.map((d, idx) => ({
     mark: d.active ? '★' : d.installed ? '●' : '○',
@@ -1056,7 +1057,7 @@ export function buildDriversModal(input: {
       ...(focused
         ? [
             { text: focused.displayName, style: { fg: tokens.text, bold: true } },
-            { text: sentence(programState(focused)), style: { fg: focused.authenticated ? tokens.success : focused.installed ? tokens.textMuted : tokens.warning } },
+            ...(lacks ? [{ text: sentence(lacks), style: { fg: focused.installed ? tokens.textMuted : tokens.warning } }] : []),
             ...setupLines,
             { text: '' },
             focused.active

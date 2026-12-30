@@ -330,8 +330,11 @@ export interface AssistantPart {
   isAtWork(): boolean;
   /** Called at once when that has ended, before the next reply begins. Gives the way to stop. */
   onRest(listener: () => void): () => void;
-  /** To be called right before the assistant goes to another machine: the copy says what it was at last. */
-  leave(): void;
+  /**
+   * To be called right before the assistant goes to another machine: the copy says what it was at last. Settles once it says
+   * too which of its texts to chat channels have arrived.
+   */
+  leave(): Promise<void>;
 }
 
 /** What the user has chosen for the assistant on one machine alone, because only that one has it. */

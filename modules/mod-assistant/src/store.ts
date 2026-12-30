@@ -19,9 +19,15 @@ export const ASSISTANT_TABLES: readonly string[] = Object.values(TABLES).flatMap
  * its tables have there, the passwords an agent asks for in it, and the pieces of files. Here is only which change of it this is.
  */
 const LIVE = [
-  'session', 'state', 'message', 'queued', 'card', 'prompt', 'note', 'output', 'part', 'edit', 'branch', 'summary', 'memory', 'source', 'channelReply', 'piece',
+  'session', 'state', 'message', 'queued', 'card', 'prompt', 'note', 'output', 'part', 'edit', 'branch', 'summary', 'memory', 'source', 'channelReply',
+  'channelText', 'piece',
 ] as const;
 export type LiveKind = typeof LIVE[number];
+
+/** Which chats of channels wait for a reply, and what is still to be sent there. What takes a chat from the one to the other stays together. */
+const IN_ONE_PART: ReadonlySet<string> = new Set<LiveKind>(['channelReply', 'channelText']);
+/** What has been sent is gone for good, whatever a machine that didn't know of it did with it since. */
+const GONE_FOR_GOOD: ReadonlySet<string> = new Set<LiveKind>(['channelText']);
 
 /**
  * How much further on something that is kept somewhere else is with each change that the machine at work makes. A machine
@@ -257,14 +263,16 @@ export class AssistantStore implements AssistantCopy {
     const changes: AssistantChange[] = [];
     let bytes = 0;
     let isAll = true;
+    let before = '';
     // Left before its end, it would keep everything from being written once another thread has written.
     using rows = this.db.prepare<Row, [number]>(`SELECT * FROM ${this.rows} WHERE seq > ? ORDER BY seq`);
     for (const row of rows.iterate(last)) {
-      if (bytes >= maxBytes) {
+      const { kind, id, rev, origin } = row;
+      if (bytes >= maxBytes && !(IN_ONE_PART.has(kind) && IN_ONE_PART.has(before))) {
         isAll = false;
         break;
       }
-      const { kind, id, rev, origin } = row;
+      before = kind;
       const value: unknown = row.is_deleted ? undefined : isLive(kind) ? this.live?.read(kind, id) : JSON.parse(row.value_json ?? 'null');
       changes.push({
         kind, id, rev, origin, ...(value === undefined || value === null ? {} : { value }), ...(row.parts_json === null ? {} : { parts: JSON.parse(row.parts_json) }),
@@ -284,7 +292,10 @@ export class AssistantStore implements AssistantCopy {
         const known = this.known(kind, id);
         const here = known && asParts(known);
         const rules = BY_TIME.get(kind);
-        const now = !here || (!rules && isLater(there, here)) ? there : rules && joinedWith(here, there, this.origin, rules);
+        const isGone = there.value === undefined;
+        const isNewer = here !== undefined && !rules
+          && (GONE_FOR_GOOD.has(kind) && isGone !== (known?.is_deleted === 1) ? isGone : isLater(there, here));
+        const now = !here || isNewer ? there : rules && joinedWith(here, there, this.origin, rules);
         if (!now) continue;
         this.write(kind, id, now);
         if (isLive(kind)) forOthers.push({ kind, id, value: now.value });

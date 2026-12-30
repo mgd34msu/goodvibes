@@ -21,8 +21,8 @@ export interface Route {
   /** What one message holds, counted by `sizeOf`. Without it every text goes out whole. */
   readonly limit?: number | undefined;
   readonly sizeOf?: ((text: string) => number) | undefined;
-  /** Before a message is sent, and before `onMessage`: keeps what `isThere` needs to find it. */
-  goesOut?(id: string): void;
+  /** Before a message is sent, and before `onMessage`: keeps what `isThere` needs to find it, and gives that for another machine. */
+  goesOut?(id: string): string;
   /**
    * The same message has the same `id` each time. Throws when no answer came. After `stop` none is waited for any more.
    * `end` says that GoodVibes ends, which only a service that takes a message line by line has to look at.
@@ -30,9 +30,9 @@ export interface Route {
   send(message: string, id: string, stop: AbortSignal | undefined, end: AbortSignal): Promise<Sent>;
   /**
    * Whether the service has a message that was sent at `since` or later; undefined when it doesn't tell. Throws when it
-   * could not be asked, and is asked again then.
+   * could not be asked, and is asked again then. `foundBy` is what `goesOut` gave on another machine that sent it.
    */
-  isThere?(message: string, id: string, since: number): Promise<boolean | undefined>;
+  isThere?(message: string, id: string, since: number, foundBy: string | undefined): Promise<boolean | undefined>;
   /** So long the service makes no second message when one with the same `id` comes again. */
   readonly onceForMs?: number | undefined;
 }
@@ -45,6 +45,8 @@ export interface Delivery {
   readonly rest?: string | undefined;
   /** Since when the beginning of `rest` may have arrived; without it, it surely has not. */
   readonly triedAt?: number | undefined;
+  /** What another machine finds that beginning by. */
+  readonly foundBy?: string | undefined;
   /** The service answered, and did not take it. */
   readonly isRefused?: boolean | undefined;
   /** Nothing was wrong: it was stopped, or GoodVibes ended. */
@@ -59,10 +61,15 @@ export interface DeliveryOptions {
   readonly onceId?: string | undefined;
   /** Since when the beginning of the text may have arrived, from an earlier try. */
   readonly triedAt?: number | undefined;
-  /** The user wants it sent, also when nobody can tell whether it has arrived. */
+  /** What it is found by when that try was on another machine, as `onMessage` was told it there. */
+  readonly foundBy?: string | undefined;
+  /** It is to be sent, also when nobody can tell whether it has arrived. */
   readonly mayRepeat?: boolean | undefined;
-  /** Before each message goes out: what is left from it on, and since when it may have arrived. */
-  readonly onMessage?: ((rest: string, triedAt: number) => void) | undefined;
+  /**
+   * Before each message goes out: what is left from it on, since when it may have arrived, and what another machine finds
+   * it by. It goes out once that has settled.
+   */
+  readonly onMessage?: ((rest: string, triedAt: number, foundBy: string | undefined) => void | Promise<void>) | undefined;
   readonly stop?: AbortSignal | undefined;
 }
 
@@ -139,13 +146,14 @@ async function deliverUntil(givenUp: AbortSignal, route: Route, text: string, en
   const sizeOf = route.sizeOf ?? (({ length }: string): number => length);
   let limit = route.limit ?? Number.POSITIVE_INFINITY;
   let mayRepeat = options.mayRepeat === true;
-  let { triedAt } = options;
+  let { triedAt, foundBy } = options;
   let reason = 'GoodVibes ended while it was being sent.';
   let rest = text;
   let [tries, pauses, paused] = [0, 0, 0];
   const goOnWith = (left: string): void => {
     rest = left;
     triedAt = undefined;
+    foundBy = undefined;
     [tries, pauses, paused] = [0, 0, 0];
   };
   while (rest) {
@@ -155,7 +163,7 @@ async function deliverUntil(givenUp: AbortSignal, route: Route, text: string, en
       continue;
     }
     const failed = (more: Partial<Delivery> = {}): Delivery =>
-      ({ delivered: false, error: whyNot(text, rest, message, reason, triedAt !== undefined), rest, triedAt, ...more });
+      ({ delivered: false, error: whyNot(text, rest, message, reason, triedAt !== undefined), rest, triedAt, foundBy, ...more });
     if (stop?.aborted) {
       reason = 'It was stopped.';
       return failed({ isStopped: true });
@@ -166,7 +174,7 @@ async function deliverUntil(givenUp: AbortSignal, route: Route, text: string, en
     }
     const id = idOf(onceId, rest);
     if (triedAt !== undefined) {
-      const asked = route.isThere?.(message, id, triedAt);
+      const asked = route.isThere?.(message, id, triedAt, foundBy);
       let isThere: boolean | undefined;
       try {
         isThere = asked && await atLast(asked, givenUp, 0);
@@ -188,8 +196,12 @@ async function deliverUntil(givenUp: AbortSignal, route: Route, text: string, en
       mayRepeat = false;
     }
     const begunAt = Date.now();
-    route.goesOut?.(id);
-    options.onMessage?.(rest, triedAt ?? begunAt);
+    foundBy = route.goesOut?.(id);
+    const told = options.onMessage?.(rest, triedAt ?? begunAt, foundBy);
+    if (told) {
+      await told;
+      if (stop?.aborted || end.aborted) continue;
+    }
     let sent: Sent;
     try {
       // A stopped IRC connection still finds out within `LAST_ANSWER_MS` which lines have arrived.

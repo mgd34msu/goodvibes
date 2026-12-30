@@ -6,7 +6,10 @@
 import type { Database } from 'bun:sqlite';
 import { AssistantChangeSchema, unrefTimer, type AssistantChange, type AssistantCopy } from '@goodvibes/contracts';
 import { z } from 'zod';
+import { DEFAULT_ELECTION_TIMING } from './election.ts';
 
+/** A machine that is on has said by then that it has something. */
+const ANSWERS_WITHIN_MS = DEFAULT_ELECTION_TIMING.contestWindowMs;
 /** About so much goes in one message. */
 const PART_BYTES = 512 * 1024;
 /** The first thing a machine sends is how far it is. */
@@ -39,6 +42,7 @@ interface Outgoing {
   cursor: string | undefined;
   /** The part that is on its way. */
   waitsFor: string | undefined;
+  /** The last part went there, or is on its way. */
   hasTold: boolean;
   isDone: boolean;
 }
@@ -139,6 +143,33 @@ export class GroupCopies {
   async untilTaken(name: string): Promise<void> {
     while ([...this.outgoing].some(([key, to]) => key.startsWith(`${name}\0`) && !to.isDone)) {
       await new Promise<void>((resolve) => { this.waiting.add(resolve); });
+    }
+  }
+
+  /**
+   * Settles when the linked machines that had everything until now have what is new too, or their links are lost. One that
+   * says nothing, as a computer that sleeps, is waited for only once, and then not before it has answered again.
+   */
+  async untilFollowed(name: string): Promise<void> {
+    const until = performance.now() + ANSWERS_WITHIN_MS;
+    for (;;) {
+      const behind = [...this.outgoing].filter(([key, to]) => key.startsWith(`${name}\0`) && to.hasTold && !to.isDone);
+      if (behind.length === 0) return;
+      const leftMs = until - performance.now();
+      if (leftMs <= 0) {
+        for (const [, to] of behind) to.hasTold = false;
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        const settle = (): void => {
+          clearTimeout(timer);
+          this.waiting.delete(settle);
+          resolve();
+        };
+        const timer = setTimeout(settle, leftMs);
+        unrefTimer(timer);
+        this.waiting.add(settle);
+      });
     }
   }
 

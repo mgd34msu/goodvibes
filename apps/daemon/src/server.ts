@@ -1479,6 +1479,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       (sessionId) => programActivities.of(sessionId)?.background !== undefined || live.assistantWork?.hasAgents(sessionId) === true,
       (sessionId, isUrgent) => (live.assistant?.isChat(sessionId) ? chosenChannels(live, isUrgent) : []),
       isShownOnly,
+      () => assistantMachines.othersKnow(),
     );
     const cutOffWork = new CutOffWork(engine, sink, idleDriverSessions.conversations, (session, conversation) => {
       const program = modelChoices.programOf(session);

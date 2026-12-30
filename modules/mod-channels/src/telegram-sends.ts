@@ -51,6 +51,15 @@ export class TelegramSends {
     return true;
   }
 
+  /**
+   * Another machine tried to send it, with this as the highest number it knew before that. Whether that one was in the
+   * middle of comparing messages with it isn't known.
+   */
+  triedElsewhere(id: string, channelId: string, chat: TelegramChat, after: number): void {
+    this.db.query('INSERT OR IGNORE INTO mod_channel_telegram_sends (message_id, channel_id, chat, after_number, is_compared) VALUES (?, ?, ?, ?, 1)')
+      .run(id, channelId, keyOf(chat), after);
+  }
+
   of(id: string, chat: TelegramChat): SentMessage | undefined {
     return this.db.query<SentMessage, [string, string]>(
       'SELECT after_number AS after, number, is_compared AS isCompared FROM mod_channel_telegram_sends WHERE message_id = ? AND chat = ?',
@@ -137,10 +146,9 @@ export class TelegramDelivery {
     const { sends, numbers, chat } = this.to;
     const ask = patiently(this.to.ask);
     this.notFound = undefined;
-    const sent = sends.of(id, chat);
-    if (!sent) return undefined;
-    if (sent.number !== null) return true;
-    const { after, isCompared } = sent;
+    // Should another machine have sent it without this one having heard how, no number is known.
+    const { after, number, isCompared } = sends.of(id, chat) ?? { after: 0, number: null, isCompared: 0 };
+    if (number !== null) return true;
     if (after === 0) return this.notThereYet({ since, after, isNumbered: false }, ask);
     const last = Math.max(after, sends.last(chat), numbers.last() ?? 0);
     const byBot: number[] = [];

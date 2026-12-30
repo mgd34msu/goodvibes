@@ -1035,6 +1035,18 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       runStatements(db, DAEMON_PASSED_MESSAGES_DDL);
     },
   },
+  {
+    version: 25,
+    name: 'daemon_channel_texts_of_machines_v25',
+    checksumSource: 'A text of the assistant to a chat can be sent by another machine, which knows it by a key and finds it by what the first one has noted.',
+    up(db) {
+      db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN key TEXT');
+      db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN at INTEGER NOT NULL DEFAULT 0');
+      db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN found_by TEXT');
+      db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN from_machine_at INTEGER');
+      db.exec('CREATE UNIQUE INDEX daemon_channel_texts_by_key ON daemon_channel_texts(key)');
+    },
+  },
 ];
 
 export function runDaemonMigrations(sink: EventSink): SchemaMigrationResult {

@@ -38,6 +38,10 @@ export interface CopiedTable {
   readonly pieces?: { readonly name: string; readonly keys: readonly string[]; readonly hasSession: boolean } | undefined;
   /** Only the rows this is true for, with `ROW` in the place of the row. */
   readonly only?: string | undefined;
+  /** Its columns that say something of this machine alone, such as a number that each one counts for itself. */
+  readonly own?: readonly string[] | undefined;
+  /** It is about messages that are to be there before it. */
+  readonly isAfterMessages?: boolean | undefined;
 }
 
 /** What of the row of the session goes along: the rest belongs to the machine it is on. */
@@ -156,10 +160,11 @@ export class CopiedChat {
 
   /** What has changed since this was called last, in the order the other machines are to get it. */
   takeChanges(): CopiedChange[] {
+    const after = [...this.tables].filter(([, { isAfterMessages }]) => isAfterMessages).map(([kind]) => `WHEN ${quoted(kind)} THEN 3 `);
     const changes = this.db.query<CopiedChange, []>(`
       SELECT changed.kind, changed.id FROM copied_chat_changes AS changed
       LEFT JOIN messages ON changed.kind = 'message' AND messages.id = json_extract(changed.id, '$[0]')
-      ORDER BY CASE changed.kind WHEN '${CHAT_SETTINGS}' THEN 0 WHEN 'message' THEN 2 WHEN '${CHAT_STATE}' THEN 3 ELSE 1 END,
+      ORDER BY CASE changed.kind WHEN '${CHAT_SETTINGS}' THEN 0 WHEN 'message' THEN 2 ${after.join('')}WHEN '${CHAT_STATE}' THEN 4 ELSE 1 END,
         messages.created_at, messages.rowid, changed.rowid
     `).all();
     if (changes.length > 0) this.forgetChanges();
@@ -274,12 +279,13 @@ export class CopiedChat {
       const session = this.db.query<Record<string, unknown>, [string]>(`SELECT ${ofSession.join(', ')} FROM sessions WHERE id = ?`).get(this.sessionId);
       return session ? { row: this.asCells(session) } : undefined;
     }
-    const { name, keys, pieces } = this.tableOf(kind);
+    const { name, keys, pieces, own = [] } = this.tableOf(kind);
     const values = this.keysOf(id);
     const found = this.db.query<Record<string, unknown>, SQLQueryBindings[]>(
       `SELECT * FROM ${name} WHERE session_id = ?${keys.map((key) => ` AND ${key} = ?`).join('')}`,
     ).get(this.sessionId, ...values);
     if (!found) return undefined;
+    for (const column of own) delete found[column];
     if (!pieces) return { row: this.asCells(found) };
     return {
       row: this.asCells(found),
@@ -300,7 +306,7 @@ export class CopiedChat {
         .run(...columns.map((column) => this.asBinding(row[column] ?? null)), this.sessionId);
       return;
     }
-    const { name, keys, pieces } = this.tableOf(kind);
+    const { name, keys, pieces, own } = this.tableOf(kind);
     const values = this.keysOf(id);
     if (pieces) {
       this.db.query(`DELETE FROM ${pieces.name} WHERE ${this.wherePieces(pieces)}`).run(...(pieces.hasSession ? [this.sessionId] : []), ...values);
@@ -311,16 +317,17 @@ export class CopiedChat {
     }
     if (!isCopiedRow(value)) throw new Error('This is no row of a chat.');
     // The variables themselves are in a Python program there.
-    this.put(name, kind === 'memory' && values[0] === 'python' ? { ...value.row, value: 'moved' } : value.row, true);
+    this.put(name, kind === 'memory' && values[0] === 'python' ? { ...value.row, value: 'moved' } : value.row, true, own && keys);
     if (pieces) for (const piece of value.pieces ?? []) this.put(pieces.name, piece, pieces.hasSession);
   }
 
-  private put(table: string, given: Readonly<Record<string, Cell>>, hasSession: boolean): void {
+  /** `keys` when the primary key is one that each machine counts for itself. */
+  private put(table: string, given: Readonly<Record<string, Cell>>, hasSession: boolean, keys?: readonly string[]): void {
     const known = this.columnsOf(table);
     // The other machine can have another version, with a column more.
     const cells = Object.entries(given).filter(([column]) => known.has(column) && column !== 'session_id');
     const columns = [...(hasSession ? ['session_id'] : []), ...cells.map(([column]) => column)];
-    const primary = [...known].filter(([, place]) => place > 0).map(([column]) => column);
+    const primary = keys ?? [...known].filter(([, place]) => place > 0).map(([column]) => column);
     const changed = columns.filter((column) => !primary.includes(column));
     this.db.query(`
       INSERT INTO ${table} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})

@@ -2,7 +2,8 @@
  * What goes to a chat channel: the reply to each message that came from it, and what the agent says in that
  * session later by itself. What the user writes in the app is answered in the app.
  */
-import { firstPart, shortTitle, type Happened, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
+import { randomUUID } from 'node:crypto';
+import { ASSISTANT_CHAT_ID, firstPart, shortTitle, unrefTimer, type Happened, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { instructionAfter } from './own-reply.ts';
@@ -64,21 +65,46 @@ export interface LinkedChats {
 const PLUGIN_MESSAGE_CHARS = 3_800;
 const BEGINNING_CHARS = 60;
 
-interface WaitingText extends Chat {
-  readonly id: number;
+interface NewText extends Chat {
   readonly text: string;
   readonly sessionId: string;
   readonly turnId: string;
+}
+
+interface WaitingText extends NewText {
+  readonly id: number;
+  /** The same on all machines; null for one that a version up to 4.4.0, or a backup, has left. */
+  readonly key: string | null;
+  /** They go out in this order. */
+  readonly at: number;
   /** Since when the beginning of it may have arrived. */
   readonly triedAt: number | null;
+  /** What that beginning is found by when another machine sent it. */
+  readonly foundBy: string | null;
+  /** When it came here from the machine that was to send it, which may have done so since without being heard. */
+  readonly fromMachineAt: number | null;
   /** It tells the chat that a message may be missing. */
   readonly isNotice: number;
   /** A version up to 4.4.0 was to send it: whether that one had noted that something was sent there since. */
   readonly earlierNoted: number | null;
 }
 
-/** `later`: it can go out when there is something else to say. `stays`: GoodVibes ends, or the channels are turned off. */
+/**
+ * `later`: it can go out when there is something else to say. `stays`: GoodVibes ends, the channels are turned off, or
+ * another machine sends it from now on.
+ */
 type Outcome = 'done' | 'later' | 'stays';
+
+/** A text on its way. */
+interface Going {
+  readonly sessionId: string;
+  readonly isToPlugin: boolean;
+  readonly end: AbortController;
+  readonly isOver: Promise<void>;
+}
+
+/** The assistant waits so long before it goes to another machine while a plugin sends something of it, as nothing can stop that. */
+const PLUGIN_ANSWERS_WITHIN_MS = 4_000;
 
 export class ChannelReplies {
   /** Those of the running turns that are said in a chat. */
@@ -89,6 +115,7 @@ export class ChannelReplies {
   private readonly joining = new Map<string, Chat>();
   /** One text after the other in each channel. */
   private readonly sending = new Map<string, Promise<void>>();
+  private readonly going = new Set<Going>();
   private hasStarted = false;
   private awaitedChanged: (() => void) | undefined;
   private linkedChats: LinkedChats | undefined;
@@ -104,6 +131,8 @@ export class ChannelReplies {
     private readonly chosenFor: (sessionId: string, isUrgent: boolean) => readonly string[] = () => [],
     /** The chat of the assistant while it works on another machine, which says there what is to be said of it. */
     private readonly isShownOnly: (sessionId: string) => boolean = () => false,
+    /** Settles once the machines that show the assistant's chat have it as it is now; undefined when there are none. */
+    private readonly othersKnow: () => Promise<void> | undefined = () => undefined,
   ) {
     sink.keepWithEvents((event) => this.follow(event));
     engine.onLateReply(({ sessionId, turnId, text }) => {
@@ -123,8 +152,27 @@ export class ChannelReplies {
     this.sendWaiting();
   }
 
-  /** What chats still wait for: in all sessions, or in one that another machine was at work in until now. */
-  takeUp(only?: string): void {
+  /** This session was at work on another machine until now: what is still to be said of it is said from here. */
+  takeOver(sessionId: string): void {
+    this.takeUp(sessionId);
+    this.sendWaiting();
+  }
+
+  /**
+   * Another machine says from now on what is to be said of this session. Settles when nothing of it is on its way from
+   * here any more, so that it is known what has arrived.
+   */
+  async letGo(sessionId: string): Promise<void> {
+    await Promise.all([...this.going].map((text) => {
+      if (text.sessionId !== sessionId) return undefined;
+      text.end.abort();
+      return text.isToPlugin
+        ? Promise.race([text.isOver, new Promise<void>((resolve) => { unrefTimer(setTimeout(resolve, PLUGIN_ANSWERS_WITHIN_MS)); })]) : text.isOver;
+    }));
+  }
+
+  /** What chats still wait for: in all sessions, or in this one. */
+  private takeUp(only?: string): void {
     if (!this.hasStarted) return;
     const taken = new Set<string>();
     for (const { sessionId, messageId } of this.awaited()) {
@@ -158,9 +206,9 @@ export class ChannelReplies {
   /** The texts a backup brought here may have arrived since: they are kept where the user can send them again. */
   private keepTextsOfBackup(): void {
     const { channelManager } = this.live;
-    const texts = this.sink.db.query<Omit<WaitingText, 'triedAt' | 'earlierNoted'>, []>(`
+    const texts = this.sink.db.query<NewText & Pick<WaitingText, 'id' | 'isNotice'>, []>(`
       SELECT id, channel_id AS channelId, sender, session_id AS sessionId, turn_id AS turnId, text, is_notice AS isNotice
-      FROM daemon_channel_texts WHERE from_backup = 1 ORDER BY id
+      FROM daemon_channel_texts WHERE from_backup = 1 ORDER BY at, id
     `).all();
     for (const { id, channelId, sessionId, text, isNotice } of texts) {
       const isPlugin = channelId.startsWith(PLUGIN);
@@ -257,6 +305,11 @@ export class ChannelReplies {
   /** What GoodVibes has to say in this channel by itself. A question about a purchase goes out only while that one waits. */
   tell(channelId: string, text: string, purchaseId = ''): void {
     this.say({ channelId, sender: '' }, text, '', purchaseId);
+  }
+
+  /** What the assistant writes by itself in this session, for the channels the user has chosen for that. */
+  tellOutside(sessionId: string, text: string, isUrgent: boolean): void {
+    for (const channelId of this.chosenFor(sessionId, isUrgent)) this.say({ channelId, sender: '' }, text, sessionId, '');
   }
 
   /** A message from this chat reaches no session: the chat is told why. */
@@ -524,9 +577,15 @@ export class ChannelReplies {
   private say({ channelId, sender }: Chat, text: string, sessionId: string, turnId: string): void {
     const said = text.trim();
     if (!said || this.sink.isClosed()) return;
-    this.sink.db.query('INSERT INTO daemon_channel_texts (channel_id, sender, session_id, turn_id, text) VALUES (?, ?, ?, ?, ?)')
-      .run(channelId, sender, sessionId, turnId, said);
+    this.keep({ channelId, sender, sessionId, turnId, text: said });
     this.sendTexts(channelId);
+  }
+
+  private keep({ channelId, sender, sessionId, turnId, text }: NewText, isNotice = false): void {
+    this.sink.db.query(`
+      INSERT INTO daemon_channel_texts (channel_id, sender, session_id, turn_id, text, is_notice, key, at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, MAX(?, (SELECT COALESCE(MAX(at), 0) + 1 FROM daemon_channel_texts)))
+    `).run(channelId, sender, sessionId, turnId, text, isNotice ? 1 : 0, randomUUID(), Date.now());
   }
 
   /** Sends what waits for this channel. */
@@ -536,21 +595,40 @@ export class ChannelReplies {
   }
 
   private async sendAll(channelId: string): Promise<void> {
-    let after = 0;
+    let after: Pick<WaitingText, 'at' | 'id'> = { at: 0, id: 0 };
     try {
       for (let text = this.nextText(channelId, after); text; text = this.nextText(channelId, after)) {
         if (text.earlierNoted !== null) {
           if (await this.settleEarlier(channelId)) continue;
           return;
         }
-        const outcome = channelId.startsWith(PLUGIN) ? await this.sendToPlugin(text)
-          : channelId.startsWith(LINKED) ? await this.sendToLinked(text) : await this.sendToChannel(text);
-        if (outcome === 'stays' || this.sink.isClosed()) return;
-        if (outcome === 'later') after = text.id;
-        else this.sink.db.query('DELETE FROM daemon_channel_texts WHERE id = ?').run(text.id);
+        const outcome = await this.sendNext(text);
+        // One that another machine sends from now on isn't among those that come next.
+        if (this.sink.isClosed() || (outcome === 'stays' && !this.isShownOnly(text.sessionId))) return;
+        if (outcome === 'later') after = text;
       }
     } finally {
       this.sending.delete(channelId);
+    }
+  }
+
+  private async sendNext(text: WaitingText): Promise<Outcome> {
+    const { id, channelId, sessionId } = text;
+    const isToPlugin = channelId.startsWith(PLUGIN);
+    const { promise: isOver, resolve } = Promise.withResolvers<void>();
+    const going: Going = { sessionId, isToPlugin, end: new AbortController(), isOver };
+    this.going.add(going);
+    try {
+      const outcome = isToPlugin ? await this.sendToPlugin(text)
+        : channelId.startsWith(LINKED) ? await this.sendToLinked(text) : await this.sendToChannel(text, going.end.signal);
+      if (outcome === 'done' && !this.sink.isClosed()) {
+        this.sink.db.query('DELETE FROM daemon_channel_texts WHERE id = ?').run(id);
+        void this.tellOthers(sessionId);
+      }
+      return outcome;
+    } finally {
+      this.going.delete(going);
+      resolve();
     }
   }
 
@@ -587,49 +665,71 @@ export class ChannelReplies {
     return true;
   }
 
-  private nextText(channelId: string, after: number): WaitingText | undefined {
+  /** Those of the assistant's chat go out from the machine it works on. */
+  private nextText(channelId: string, after: Pick<WaitingText, 'at' | 'id'>): WaitingText | undefined {
     if (this.live.daemonStopped || this.sink.isClosed()) return undefined;
-    return this.sink.db.query<WaitingText, [string, number]>(`
-      SELECT id, channel_id AS channelId, sender, session_id AS sessionId, turn_id AS turnId, text, tried_at AS triedAt, is_notice AS isNotice, earlier_noted AS earlierNoted
-      FROM daemon_channel_texts WHERE channel_id = ? AND id > ? AND from_backup = 0 ORDER BY id LIMIT 1
-    `).get(channelId, after) ?? undefined;
+    return this.sink.db.query<WaitingText, [string, number, number, string | null]>(`
+      SELECT id, channel_id AS channelId, sender, session_id AS sessionId, turn_id AS turnId, text, key, at, tried_at AS triedAt,
+        found_by AS foundBy, from_machine_at AS fromMachineAt, is_notice AS isNotice, earlier_noted AS earlierNoted
+      FROM daemon_channel_texts WHERE channel_id = ? AND (at, id) > (?, ?) AND from_backup = 0 AND session_id IS NOT ? ORDER BY at, id LIMIT 1
+    `).get(channelId, after.at, after.id, this.isShownOnly(ASSISTANT_CHAT_ID) ? ASSISTANT_CHAT_ID : null) ?? undefined;
   }
 
-  private keepRest(id: number, rest: string, triedAt: number | undefined): void {
+  private keepRest(id: number, rest: string, triedAt: number | undefined, foundBy?: string | undefined): void {
     if (this.sink.isClosed()) return;
-    this.sink.db.query('UPDATE daemon_channel_texts SET text = ?, tried_at = ? WHERE id = ?').run(rest, triedAt ?? null, id);
+    this.sink.db.query('UPDATE daemon_channel_texts SET text = ?, tried_at = ?, found_by = ?, from_machine_at = NULL WHERE id = ?')
+      .run(rest, triedAt ?? null, foundBy ?? null, id);
+  }
+
+  /** The machine that takes the assistant over knows by this whether a text has gone out, and what may have arrived of it. */
+  private tellOthers(sessionId: string): Promise<void> | undefined {
+    return sessionId === ASSISTANT_CHAT_ID ? this.othersKnow() : undefined;
   }
 
   /** What a channel does not take is kept there among the messages that did not arrive. */
-  private async sendToChannel({ id, text, channelId, sessionId, turnId, triedAt, isNotice }: WaitingText): Promise<Outcome> {
+  private async sendToChannel(
+    { id, key, text, channelId, sessionId, turnId, triedAt, foundBy, fromMachineAt, isNotice }: WaitingText, end: AbortSignal,
+  ): Promise<Outcome> {
     const { channelManager } = this.live;
     if (!channelManager) return 'stays';
     if (channelManager.getProfile(channelId)?.enabled === false) {
       if (!isNotice) channelManager.keepUndelivered(channelId, text, 'The channel was turned off.');
       return 'done';
     }
+    let isTried = triedAt !== null;
     const sent = await channelManager.send(channelId, text, {
       // GoodVibes may end between the service taking a message and the note of that here.
-      onceId: JSON.stringify([id, sessionId, turnId]),
-      triedAt: triedAt ?? undefined,
-      onMessage: (rest, since) => this.keepRest(id, rest, since),
+      onceId: JSON.stringify([key ?? id, sessionId, turnId]),
+      triedAt: triedAt ?? fromMachineAt ?? undefined,
+      foundBy: foundBy ?? undefined,
+      // The machine it comes from says before it sends one. Only when that got lost could it have arrived.
+      mayRepeat: triedAt === null && fromMachineAt !== null,
+      onMessage: (rest, since, foundByNow) => {
+        isTried = true;
+        this.keepRest(id, rest, since, foundByNow);
+        return this.tellOthers(sessionId);
+      },
       skipDlq: isNotice !== 0,
+      end,
     }).catch(() => undefined);
     // It threw because the channels were turned off meanwhile, or because this one can't send at all.
     if (!sent) return this.live.channelManager === channelManager ? 'done' : 'stays';
     if (sent.delivered) return 'done';
     if (sent.isCutShort || (isNotice && !sent.isRefused && sent.triedAt === undefined)) {
-      this.keepRest(id, sent.rest ?? text, sent.triedAt);
+      if (isTried || sent.triedAt === undefined) this.keepRest(id, sent.rest ?? text, sent.triedAt, sent.foundBy);
       return sent.isCutShort ? 'stays' : 'later';
     }
     if (isNotice) return 'done';
     const isPartOfIt = sent.rest !== undefined && sent.rest !== text;
     if (!this.sink.isClosed() && (sent.triedAt !== undefined || isPartOfIt)) {
       const message = `the message that begins with "${shortTitle((sent.rest ?? text).trim().split('\n', 1)[0] ?? '', BEGINNING_CHARS)}"`;
-      this.sink.db.query("INSERT INTO daemon_channel_texts (channel_id, sender, session_id, turn_id, text, is_notice) VALUES (?, '', '', '', ?, 1)").run(
+      this.keep({
         channelId,
-        `[GoodVibes] ${sent.triedAt === undefined ? `T${message.slice(1)} could not be sent here.` : `It isn't known whether ${message} has arrived here.`} It is kept in the app among the messages that did not arrive, where you can send it again.`,
-      );
+        sender: '',
+        sessionId: '',
+        turnId: '',
+        text: `[GoodVibes] ${sent.triedAt === undefined ? `T${message.slice(1)} could not be sent here.` : `It isn't known whether ${message} has arrived here.`} It is kept in the app among the messages that did not arrive, where you can send it again.`,
+      }, true);
     }
     return 'done';
   }
@@ -638,24 +738,35 @@ export class ChannelReplies {
     return await this.linkedChats?.send(channelId, text, sessionId === '' && turnId !== '' ? turnId : undefined) ?? 'stays';
   }
 
-  private async sendToPlugin({ id, text, channelId, sender, sessionId, turnId }: WaitingText): Promise<Outcome> {
+  private async sendToPlugin({ id, key, text, channelId, sender, sessionId, turnId, triedAt, fromMachineAt }: WaitingText): Promise<Outcome> {
     const plugin = channelId.slice(PLUGIN.length).trim();
     // Only with the plugin's name in front is it certain which channel is meant.
     if (!/^[^:]+:./.test(plugin)) return 'done';
+    const noteThat = (what: string, rest: string): 'done' => {
+      if (!this.sink.isClosed() && this.sink.getSession(sessionId)) {
+        this.engine.addNote({ sessionId, id: `channel_text_${key ?? id}`, text: `${what}\n\n${rest}`, tone: 'plain' });
+      }
+      return 'done';
+    };
+    if (triedAt !== null && fromMachineAt !== null) {
+      return noteThat(`Another computer was sending this to ${plugin} when it went off, and it isn't known whether it has arrived:`, text);
+    }
     for (let rest = text; rest;) {
       const [part, next] = firstPart(rest, PLUGIN_MESSAGE_CHARS);
+      this.keepRest(id, rest, Date.now());
+      await this.tellOthers(sessionId);
+      if (this.live.daemonStopped || this.isShownOnly(sessionId)) {
+        this.keepRest(id, rest, undefined);
+        return 'stays';
+      }
       try {
         await this.pluginHost.sendChannelMessage(plugin, { text: part, content: part, sessionId, turnId, sender });
       } catch (err) {
-        if (this.live.daemonStopped) return 'stays';
-        if (this.sink.isClosed() || !this.sink.getSession(sessionId)) return 'done';
-        this.engine.addNote({
-          sessionId,
-          id: `channel_text_${id}`,
-          text: `This could not be sent to ${plugin}: ${err instanceof Error ? err.message : String(err)}\n\n${rest}`,
-          tone: 'plain',
-        });
-        return 'done';
+        if (this.live.daemonStopped) {
+          this.keepRest(id, rest, undefined);
+          return 'stays';
+        }
+        return noteThat(`This could not be sent to ${plugin}: ${err instanceof Error ? err.message : String(err)}`, rest);
       }
       rest = next;
       if (rest) this.keepRest(id, rest, undefined);

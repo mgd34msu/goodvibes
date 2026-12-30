@@ -18,7 +18,6 @@ import { picturesWithin } from '@goodvibes/documents/pictures';
 import type { AssistantModuleHost, AssistantModuleOptions, LookState, OutsideText } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
 import { AssistantAbility } from './assistant-ability.ts';
-import { chosenChannels } from './assistant-channels.ts';
 import { AssistantChatCopy } from './assistant-chat-copy.ts';
 import { dayForBriefing } from './assistant-day.ts';
 import { AssistantFiles } from './assistant-files.ts';
@@ -57,7 +56,7 @@ export interface AssistantParts {
   >;
   readonly begin: DaemonTurnPipeline['spawnDelegatedSession'];
   readonly tellDevices: DaemonChannelBridge['dispatchScopedPush'];
-  readonly channelReplies: Pick<ChannelReplies, 'tell' | 'takeUp'>;
+  readonly channelReplies: Pick<ChannelReplies, 'tellOutside' | 'takeOver' | 'letGo' | 'sendWaiting'>;
 }
 
 const timeZoneOf = ({ live, assistantMachines }: AssistantParts['daemon']): string =>
@@ -173,7 +172,7 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
       engine.sendMessage(sessionId, content, { explicitOwnerTurn: false, beganByItself: false, messageId: id, happened });
     },
     sayOutside: ({ sessionId }, { id, text, isUrgent }, { name }) => {
-      for (const channelId of chosenChannels(live, isUrgent)) channelReplies.tell(channelId, text);
+      channelReplies.tellOutside(sessionId, text, isUrgent);
       tellDevices({
         title: name,
         body: text,

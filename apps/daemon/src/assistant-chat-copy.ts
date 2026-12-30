@@ -98,6 +98,8 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
   private readonly endings: (() => void)[] = [];
   /** Called with the files that messages of another machine name. */
   onFiles: ((storedAs: readonly string[]) => void) | undefined;
+  /** Called when a text to a chat channel has come here that is to be sent from here. */
+  onTexts: (() => void) | undefined;
 
   constructor(
     private readonly daemon: Pick<DaemonContext, 'sink' | 'engine' | 'exposure' | 'dataDir' | 'assistantMachines' | 'activeDriverSessions' | 'idleDriverSessions'>,
@@ -111,7 +113,15 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
       { from: assistantFolder(dataDir), to: '{{folder of the assistant}}' },
       { from: attachmentFilesDir(dataDir, ASSISTANT_CHAT_ID), to: '{{attachments of the assistant}}' },
     ]);
-    sink.copiedChat.follow('channelReply', { name: 'daemon_channel_replies', keys: ['message_id', 'channel_id'] });
+    sink.copiedChat.follow('channelReply', { name: 'daemon_channel_replies', keys: ['message_id', 'channel_id'], isAfterMessages: true });
+    // What a backup has brought here waits for the user of this machine.
+    sink.copiedChat.follow('channelText', {
+      name: 'daemon_channel_texts',
+      keys: ['key'],
+      only: 'ROW.key IS NOT NULL AND ROW.from_backup = 0',
+      own: ['id', 'from_backup', 'earlier_noted', 'from_machine_at'],
+      isAfterMessages: true,
+    });
     // What asked for these passwords is gone with the last end of GoodVibes.
     for (const id of store.own('prompt')) if (!this.promptWith(id)) store.touch('prompt', id, { isGone: true });
     this.endings.push(
@@ -148,7 +158,9 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
     // What was changed here before that counts as such.
     this.look();
     this.store.take(changes);
-    if (this.daemon.assistantMachines.isHere() && changes.some(({ kind }) => kind === 'queued')) this.daemon.engine.drainSessionQueue(ASSISTANT_CHAT_ID);
+    if (!this.daemon.assistantMachines.isHere()) return;
+    if (changes.some(({ kind }) => kind === 'queued')) this.daemon.engine.drainSessionQueue(ASSISTANT_CHAT_ID);
+    if (changes.some(({ kind, value }) => kind === 'channelText' && value !== undefined)) this.onTexts?.();
   }
 
   place(): string {
@@ -236,6 +248,7 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
     if (!row) return undefined;
     if (kind === CHAT_SETTINGS) return { ...row, overrides: engine.getSessionOverrides(ASSISTANT_CHAT_ID) ?? null };
     if (kind === CHAT_STATE) return { ...row, turn: sink.turnAtWork(ASSISTANT_CHAT_ID) };
+    if (kind === 'channelText') return { ...row, readAt: Date.now() };
     if (kind !== 'message') return row;
     if (this.shown === null) this.shown = sink.copiedChat.shownIds();
     const { delivery_state: state, turn_id: turnId } = row.row;
@@ -266,7 +279,9 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
 
     // A chat that is new here is none of this machine's, and that is only known once it is there.
     const isHere = assistantMachines.isHere();
-    const rows = all.filter(({ kind }) => kind !== 'prompt' && (kind !== CHAT_STATE || !isHere));
+    const now = Date.now();
+    const rows = all.filter(({ kind }) => kind !== 'prompt' && (kind !== CHAT_STATE || !isHere))
+      .map((change) => (change.kind === 'channelText' ? { ...change, value: asTextFrom(change.value, now) } : change));
     const messages = rows.filter(({ kind }) => kind === 'message');
     const ids = messages.map(({ id }) => keyInCopiedId(id));
     const cutOff = new Set(messages.filter(({ value }) => hasMark(value, 'isCutOff')).map(({ id }) => keyInCopiedId(id)));
@@ -441,6 +456,15 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
 const promptEnded = (promptId: string): SessionEvent => ({
   type: 'secret_prompt.resolved', sessionId: ASSISTANT_CHAT_ID, promptId, status: 'cancelled', resolvedAt: Date.now(),
 });
+
+/** A text to a chat channel that another machine is to send, or was sending, with that time by the clock of this one. */
+function asTextFrom(value: unknown, now: number): unknown {
+  if (!isCopiedRow(value)) return value;
+  const { row, readAt } = value as CopiedRow & { readonly readAt?: number };
+  const { tried_at: triedAt } = row;
+  const isTried = typeof triedAt === 'number' && typeof readAt === 'number';
+  return { row: { ...row, ...(isTried ? { tried_at: triedAt + now - readAt } : {}), from_machine_at: now } };
+}
 
 /** `isAside`: the chat doesn't show it, as it is on another branch. `isCutOff`: the reply ended because its machine did. */
 const hasMark = (value: unknown, mark: 'isAside' | 'isCutOff'): boolean => (

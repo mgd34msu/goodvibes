@@ -156,6 +156,8 @@ interface SendOptions extends DeliveryOptions {
   readonly skipDlq?: boolean | undefined;
   /** For whoever sends it again after an error. One that may have arrived is kept instead, so that it does not come twice. */
   readonly throwOnUndelivered?: boolean | undefined;
+  /** Another machine is to send what is left of it: from then on it is as when GoodVibes ends. */
+  readonly end?: AbortSignal | undefined;
 }
 
 const aborted = (signal: AbortSignal): Promise<void> => new Promise((resolve) => {
@@ -3445,7 +3447,8 @@ export class ChannelManager implements MessageTaker {
       return delivery;
     };
 
-    if (this.end.signal.aborted) return finalize(record({ delivered: false, error: 'GoodVibes ended before it was sent.', triedAt: opts.triedAt, isCutShort: true }));
+    const end = opts.end ? AbortSignal.any([this.end.signal, opts.end]) : this.end.signal;
+    if (end.aborted) return finalize(record({ delivered: false, error: 'GoodVibes ended before it was sent.', triedAt: opts.triedAt, foundBy: opts.foundBy, isCutShort: true }));
 
     if (this.outbound) {
       let outcome: Delivery;
@@ -3518,7 +3521,10 @@ export class ChannelManager implements MessageTaker {
         route = {
           service,
           limit: TELEGRAM_CHARS,
-          goesOut: (id) => { isFirstTry = sends.goesOut(id, profile.id, chat); },
+          goesOut: (id) => {
+            isFirstTry = sends.goesOut(id, profile.id, chat);
+            return String(sends.of(id, chat)?.after ?? 0);
+          },
           send: async (message, id, stop) => {
             const from = Date.now();
             const resp = await post(
@@ -3537,7 +3543,10 @@ export class ChannelManager implements MessageTaker {
             await telegram.arrived(message, id, number, from, stop).catch(() => {});
             return {};
           },
-          isThere: (message, id, since) => telegram.isThere(message, id, since),
+          isThere: (message, id, since, foundBy) => {
+            if (foundBy !== undefined) sends.triedElsewhere(id, profile.id, chat, Number(foundBy));
+            return telegram.isThere(message, id, since);
+          },
         };
       } else if (profile.kind === 'slack' && !isUrl) {
         const token = await this.lookupSecretAsync('SLACK_BOT_TOKEN');
@@ -3735,7 +3744,7 @@ export class ChannelManager implements MessageTaker {
       ...route,
       send: (...message) => this.onItsWay(route.send(...message)),
       ...(isThere ? { isThere: (...message) => this.onItsWay(isThere(...message)) } : {}),
-    }, text, this.end.signal, { ...opts, onceId });
+    }, text, end, { ...opts, onceId });
     // Nothing of it went out, and it was not the service's fault.
     if (delivery.isFault && delivery.rest === text) throw notTried(new Error(delivery.error));
     return finalize(record(delivery));

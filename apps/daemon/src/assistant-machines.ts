@@ -347,6 +347,7 @@ export class GroupAssistant implements AssistantMachines {
 
   private async goAway(svc: ClusterService): Promise<void> {
     const { part } = this;
+    let hasLeft: Promise<void> | undefined;
     let isInHurry = false;
     if (part && !this.port.isEnding()) {
       // A large file takes a while. Until it is there, the assistant works here.
@@ -371,7 +372,7 @@ export class GroupAssistant implements AssistantMachines {
         // Once it has gone, only the machine it is on says what it does.
         if (this.place === 'here') {
           this.isCutOff = part?.isAtWork() === true;
-          part?.leave();
+          hasLeft = part?.leave();
         }
         this.move('elsewhere');
         resolve();
@@ -384,6 +385,7 @@ export class GroupAssistant implements AssistantMachines {
       stopHearing = part.onRest(go);
     });
     if (this.place === 'here') return;
+    await hasLeft;
     await svc.copies.untilTaken(COPY);
     // What the last reply has made.
     if (!this.port.isEnding()) await this.giveFiles(svc);
@@ -413,6 +415,14 @@ export class GroupAssistant implements AssistantMachines {
     await svc.copies.untilTaken('group');
     svc.giveUpAssistant();
     await svc.copies.untilTaken('group');
+  }
+
+  /** Settles once the linked machines that follow the chat have it as it is right now; undefined when there is no group. */
+  othersKnow(): Promise<void> | undefined {
+    const { svc, part } = this;
+    if (!svc || !part || !this.isInGroup(svc)) return undefined;
+    part.copy.place();
+    return svc.copies.untilFollowed(COPY);
   }
 
   /** What this machine says of itself to all of the group. */

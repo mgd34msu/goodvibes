@@ -8,6 +8,7 @@ import { EventSink, SessionEngine } from '@goodvibes/kernel';
 import { AssistantStore } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
 import { AssistantChatCopy } from './assistant-chat-copy.ts';
+import { ChannelReplies } from './channel-replies.ts';
 import { runDaemonMigrations } from './daemon-migrations.ts';
 
 const dir = mkdtempSync(join(tmpdir(), 'gv-assistant-copy-'));
@@ -50,7 +51,7 @@ function machine(name: string) {
   });
   const messages = () => sink.listMessages(ASSISTANT_CHAT_ID);
   return {
-    own, sink, copy, openChat, messages,
+    own, sink, engine, copy, openChat, messages,
     folder: assistantFolder(dataDir),
     send: (text: string): void => {
       nextMoment();
@@ -133,6 +134,47 @@ test('a reply shows on the other machine while it grows, and what its own machin
   exchange();
   expect(desktop.said()).toEqual(['Tell me a story', '> Once upon a time there was a fox.']);
   expect(laptop.said()).toEqual(desktop.said());
+});
+
+test('a finished reply that has not gone to its chat channel yet is sent once, by the machine that takes the assistant over', async () => {
+  const said: string[] = [];
+  const [laptop, desktop] = ['laptop-4', 'desktop-4'].map((name) => {
+    const on = machine(name);
+    const replies = new ChannelReplies(on.engine, on.sink, { daemonStopped: false, channelManager: null }, {
+      sendChannelMessage: async (channelId, { text }) => {
+        said.push(`${name}: ${String(text)}`);
+        return { pluginId: 'p', id: channelId, surface: 'p', result: undefined };
+      },
+    }, () => false, () => [], () => !on.own.isHere);
+    on.copy.onTexts = () => replies.sendWaiting();
+    return { ...on, replies };
+  }) as [Machine & { readonly replies: ChannelReplies }, Machine & { readonly replies: ChannelReplies }];
+  const exchange = linkOf(laptop, desktop);
+  laptop.own.isHere = true;
+  laptop.openChat();
+  // The Laptop goes off before it has sent anything.
+  for (const n of [1, 2]) {
+    laptop.replies.answerIn(ASSISTANT_CHAT_ID, { channelId: 'plugin:p:c', sender: 'me' }, () => laptop.send(`Question ${n}`));
+    laptop.finish(`Answer ${n}`);
+  }
+  exchange();
+  desktop.replies.start();
+  await desktop.replies.allSent();
+  expect(said).toEqual([]);
+
+  laptop.own.isHere = false;
+  desktop.own.isHere = true;
+  desktop.replies.takeOver(ASSISTANT_CHAT_ID);
+  await desktop.replies.allSent();
+  expect(said).toEqual(['desktop-4: Answer 1', 'desktop-4: Answer 2']);
+
+  // Back again, the Laptop hears of that before it has the assistant once more.
+  exchange();
+  desktop.own.isHere = false;
+  laptop.own.isHere = true;
+  laptop.replies.start();
+  await laptop.replies.allSent();
+  expect(said).toHaveLength(2);
 });
 
 test('a machine goes on when another one vanishes in the middle of the copy, also after another thread has written', () => {

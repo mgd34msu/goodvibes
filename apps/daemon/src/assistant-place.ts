@@ -30,11 +30,12 @@ export class AssistantPlace implements AssistantPart {
     readonly copy: AssistantChatCopy,
     readonly files: AssistantFiles,
     private readonly ability: AssistantAbility,
-    private readonly channelReplies: Pick<ChannelReplies, 'takeUp'>,
+    private readonly channelReplies: Pick<ChannelReplies, 'takeOver' | 'letGo' | 'sendWaiting'>,
     changed: () => void,
   ) {
     const { sink, assistantMachines } = daemon;
     copy.onFiles = (hashes) => files.await(hashes);
+    copy.onTexts = () => channelReplies.sendWaiting();
     this.endings.push(
       () => copy.dispose(),
       () => files.dispose(),
@@ -87,7 +88,7 @@ export class AssistantPlace implements AssistantPart {
     if (assistantMachines.isHere()) {
       if (chat && sink.hasSetting(ASSISTANT_ELSEWHERE)) {
         this.takeOver(chat.sessionId);
-        this.channelReplies.takeUp(chat.sessionId);
+        this.channelReplies.takeOver(chat.sessionId);
       }
       // What it goes on with can need a file that has just come.
       const arriving = this.letGo && this.files.atWork();
@@ -194,12 +195,14 @@ export class AssistantPlace implements AssistantPart {
     return this.files.lookThrough();
   }
 
-  leave(): void {
+  async leave(): Promise<void> {
     const chat = this.chat();
     if (chat === undefined) return;
     const { sink } = this.daemon;
     const turn = sink.turnAtWork(chat);
     this.copy.look({ isAnew: true });
     sink.setSetting(ASSISTANT_ELSEWHERE, turn ? { turn } : {});
+    await this.channelReplies.letGo(chat);
+    this.copy.look();
   }
 }

@@ -61,6 +61,7 @@ import {
 import {
   getPushOwnerScope,
   isPushOwnedByClient,
+  notePageStandsIn,
   PUSH_NEEDS_PASSKEY,
   resolvePushHostScope,
 } from '../lib/push-scope.ts';
@@ -1157,6 +1158,29 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setPendingPair,
   ]);
 
+  // A paired device is let in by all machines of the group, so it goes on with another one while its own stays away.
+  const mayStandIn = !signedOut && !isSessionRefused && !isRemovedHere;
+  const isConnected = connection === 'connected';
+  useEffect(() => {
+    const pool = poolRef.current;
+    const client = pool?.getClient(activeEnvId);
+    const token = pool?.getToken(activeEnvId);
+    if (!pool || !client || !token || !mayStandIn || isTauriDesktop() || isSharePage()) return undefined;
+    const back = new AbortController();
+    // Not with `loadPart`, which waits for the machine that is away
+    void import('../lib/other-machines.ts').then(async ({ goOnElsewhere, keepWays }) => {
+      if (isConnected) return keepWays(client, token);
+      const other = await goOnElsewhere(pool, activeEnvId, token, back.signal);
+      if (!other || back.signal.aborted) return;
+      manualRemoteOverrideRef.current = true;
+      // Nothing is remembered of it: the page opens with its own machine again the next time.
+      beginAnew(other.id, other.client, undefined);
+      notePageStandsIn(true);
+      notify(other.said, 'info');
+    }).catch(() => { /* It is asked again with the next connection */ });
+    return () => back.abort();
+  }, [activeClientState, activeEnvId, beginAnew, isConnected, mayStandIn, notify]);
+
   const handleSwitchPoolEnvironment = useCallback((envId: string): boolean => {
     const pool = poolRef.current;
     if (!pool || pool.isDisposed) return false;
@@ -1211,6 +1235,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     }
     rememberConnection(rawClient.getAuthToken() && !isOwnService(envId) ? envId : undefined);
     beginAnew(envId, rawClient, record.routes[0]?.url);
+    notePageStandsIn(false);
     if (rawClient.getState().connection === 'disconnected') dial(pool, envId, record.routes);
     setPoolEnvironments(pool.listEnvironments());
     notify(`Now on ${machine?.label ?? 'the other computer'}`, 'info');

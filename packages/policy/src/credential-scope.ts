@@ -168,6 +168,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'GOODVIBES_CLUSTER_JOIN_REQUEST', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Private keys of a machine that has asked to join a group and is not in it yet, stored in vault by mod-cluster.' },
   { key: 'GOODVIBES_RELAY_IDENTITY', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon persistent P-256 static E2EE relay identity private JWK in mod-remote-access.' },
   { key: 'push.vapid.keypair', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon persistent VAPID P-256 signing keypair for RFC 8292 Web Push notifications in mod-remote-access.' },
+  { key: 'push.vapid.group', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'VAPID signing keypairs of the other machines of the group, with which the browsers paired there were asked for Web Push, in mod-remote-access.' },
   { key: 'oidc.clientSecret', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon OIDC/SSO client secret used for server-side token exchange in multi-user authentication.' },
   { key: 'OP_SERVICE_ACCOUNT_TOKEN', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon secrets-1password resolves 1Password references.' },
 

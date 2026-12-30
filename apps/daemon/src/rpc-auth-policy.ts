@@ -482,6 +482,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'linear.issues.update': SCOPED_NETWORK_FORBIDDEN,
   'linear.teams.list': SCOPED_NETWORK_FORBIDDEN,
   'machines.wake': ADMIN_FORBIDDEN,
+  'machines.ways': SCOPED_READ_FORBIDDEN,
   'mcp.oauthComplete': ADMIN_FORBIDDEN,
   'mcp.oauthStart': ADMIN_FORBIDDEN,
   'mcp.repin': ADMIN_FORBIDDEN,

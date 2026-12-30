@@ -16,6 +16,10 @@
       "types": "./src/assistant-calls.ts",
       "default": "./src/assistant-calls.ts"
     },
+    "./assistant-chat": {
+      "types": "./src/assistant-chat.ts",
+      "default": "./src/assistant-chat.ts"
+    },
     "./board": {
       "types": "./src/board.ts",
       "default": "./src/board.ts"

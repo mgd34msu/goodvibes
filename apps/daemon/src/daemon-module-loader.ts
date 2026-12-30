@@ -998,6 +998,8 @@ export function populateOptInCatalog(deps: {
     onDevicePaired: () => {
       authoritySync.syncClusterDevices();
     },
+    // What they may do can be different now.
+    onDevicesOfGroup: () => { auth.invalidateAuthCache(); },
     onDeviceRevoked: (deviceId, authKind) => {
       auth.revokeBrowserSessions(deviceId, authKind);
       auth.disconnectWsDevice(deviceId, authKind);

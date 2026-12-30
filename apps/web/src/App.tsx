@@ -5,6 +5,7 @@ import {
   SIGNED_OUT, type ClientRuntimeState, type GoodVibesClient, type LeftWorktree, type LevelPicked,
 } from '@goodvibes/client-runtime';
 import { permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
+import { ASSISTANT_CHAT_ID } from '@goodvibes/contracts/assistant-chat';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
 import { NOTHING_SHOWN, PLUGIN_QUESTION_IS_OVER } from '@goodvibes/contracts/plugin-screen';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
@@ -387,7 +388,8 @@ export function App() {
     setPreservedWorktreeConfirm(null);
     setConfirmYoloPending(null);
     setConfirmDenyApproval(null);
-    setActiveSessionId(undefined);
+    // All machines of a group have the same assistant.
+    setActiveSessionId((open) => (open === ASSISTANT_CHAT_ID ? open : undefined));
     setFocusApprovalId(undefined);
     setPendingApprovalAction(null);
     setWorkspaceTrustPrompt(null);

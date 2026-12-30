@@ -1,6 +1,7 @@
 /** What the assistant has of the service: its chat, the chats it looks at things in, and the ways to the user. */
 import { mkdirSync } from 'node:fs';
 import {
+  ASSISTANT_CHAT_ID,
   AssistantPictureSchema,
   assistantRoute,
   firstChars,
@@ -16,8 +17,7 @@ import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 
-/** The same on all of the user's machines, so that the chats of two that didn't know of each other become one. */
-const CHAT_ID = 'assistant';
+/** The same on all of the user's machines, as the id of the chat is. */
 const PROJECT_ID = 'assistant';
 /** How much of a message stands below the name of the assistant. */
 const LAST_CHARS = 300;
@@ -75,13 +75,13 @@ function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () 
       mkdirSync(folder, { recursive: true, mode: 0o700 });
       const project = engine.upsertProject({ id: PROJECT_ID, assistant: true, name, path: folder });
       sink.setWorkspaceTrust(folder, true);
-      const there = sink.getSession(CHAT_ID);
+      const there = sink.getSession(ASSISTANT_CHAT_ID);
       if (there?.status === 'closed') {
-        sink.commit([{ sessionId: CHAT_ID, event: { type: 'session.updated', session: { ...there, status: 'idle', updatedAt: Date.now() } } }]);
+        sink.commit([{ sessionId: there.id, event: { type: 'session.updated', session: { ...there, status: 'idle', updatedAt: Date.now() } } }]);
       } else if (!there) {
-        engine.createSession({ id: CHAT_ID, projectId: project.id, title: name, assistant: true });
+        engine.createSession({ id: ASSISTANT_CHAT_ID, projectId: project.id, title: name, assistant: true });
       }
-      return { sessionId: CHAT_ID, projectId: project.id };
+      return { sessionId: ASSISTANT_CHAT_ID, projectId: project.id };
     },
     rename: ({ sessionId, projectId }, name) => {
       engine.updateSession(sessionId, { title: name });

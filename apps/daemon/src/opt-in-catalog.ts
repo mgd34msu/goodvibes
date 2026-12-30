@@ -24,11 +24,13 @@ import {
   type ProjectResolver,
   type RepositoryFinder,
   type SecretChanges,
+  type ShareList,
 } from '@goodvibes/contracts';
 import { BOARD_WITHOUT_PROJECT } from '@goodvibes/contracts/board';
 import { GitHubForgeService } from '@goodvibes/forge-github';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
 import { noteAwaited, type ReadApart } from '@goodvibes/kernel';
+import type { AssistantModuleOptions } from '@goodvibes/mod-assistant';
 import type { BrowserController, SavedTexts } from '@goodvibes/mod-browser';
 import type { ChannelInboundMessage, ChannelManager } from '@goodvibes/mod-channels';
 import type { ForgejoService } from '@goodvibes/forge-forgejo';
@@ -59,7 +61,7 @@ import type { NoticeHooks, RemoteAccessService } from '@goodvibes/mod-remote-acc
 import type { ScheduleRecord, ScheduleRunContext, ScheduleSwitches } from '@goodvibes/mod-schedules';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
-import type { VoiceService } from '@goodvibes/mod-voice';
+import type { ChatsOfCalls, VoiceService } from '@goodvibes/mod-voice';
 import type { WatcherChange, WatcherRegistry } from '@goodvibes/mod-watchers';
 import type {
   WorkflowEngine,
@@ -392,6 +394,7 @@ export function createDefaultOptInCatalog(deps: {
   }) | undefined;
   readonly onOnePasswordReady?: (() => void) | undefined;
   readonly onTriggerBusEvent?: ((env: import('@goodvibes/contracts').EventEnvelope) => void) | undefined;
+  readonly onTriggerFailed?: ((firingId: string, rule: Pick<import('@goodvibes/mod-triggers').TriggerRule, 'name'>, why: string) => void) | undefined;
   readonly onClusterStateMutated?: ((method?: string) => void) | undefined;
   readonly onPaymentsReady?: ((handle: PaymentsRuntimeHandle | null) => void) | undefined;
   readonly onBrowserReady?: ((ctrl: BrowserController | null) => void) | undefined;
@@ -447,6 +450,7 @@ export function createDefaultOptInCatalog(deps: {
   /** Each time what was dictated and is kept has changed. */
   readonly onRecordings?: (() => void) | undefined;
   readonly onVoiceReady?: ((voice: VoiceService) => void) | undefined;
+  readonly chatsOfCalls?: ChatsOfCalls | undefined;
   /** Each time a command on an SSH host begins, ends or goes from their list. */
   readonly onSshRuns?: ((areRunning: boolean) => void) | undefined;
   readonly onMemoryReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
@@ -497,6 +501,10 @@ export function createDefaultOptInCatalog(deps: {
   readonly onChannelInbound?: ((msg: ChannelInboundMessage, mayGoElsewhere?: boolean) => Promise<boolean>) | undefined;
   readonly onChannelMessagesLeftOut?: ((channelId: string, text: string) => boolean) | undefined;
   readonly isMessageInSession?: ((messageId: string) => boolean) | undefined;
+  /** For what the user sets up on one machine of a group and has on all of them. */
+  readonly shareList?: ShareList | undefined;
+  /** The project on this machine that is the same as one of another machine. */
+  readonly projectHere?: ((projectId: string) => string | undefined) | undefined;
   /** Settles which of the user's machines answers a chat that several have set up. */
   readonly messageSharing?: import('@goodvibes/mod-channels').MessageSharing | undefined;
   readonly screenUntrustedContent?: ((origin: string, rawText: string) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>) | undefined;
@@ -518,8 +526,10 @@ export function createDefaultOptInCatalog(deps: {
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
   readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
   readonly onMailsChanged?: (() => void) | undefined;
+  readonly onMailCameIn?: ((mail: import('@goodvibes/mod-email').MailThatCameIn) => void) | undefined;
   readonly onMailFilesReady?: ((openings: import('@goodvibes/mod-email').FileOpenings) => void) | undefined;
   readonly onCalendarChanged?: (() => void) | undefined;
+  readonly onCalendarNews?: ((news: readonly import('@goodvibes/mod-calendar').CalendarNews[]) => void) | undefined;
   readonly onOccasionsChanged?: (() => void) | undefined;
   /** Resolves when the start is over. */
   readonly whenStarted?: (() => Promise<void>) | undefined;
@@ -529,6 +539,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly isEnding?: (() => boolean) | undefined;
   readonly onSecretChanged?: ((listener: (key: string) => void) => () => void) | undefined;
   readonly onOutsideKeys?: ((listener: () => void) => () => void) | undefined;
+  /** What the assistant has of the service; without it there is none. */
+  readonly assistant?: AssistantModuleOptions | undefined;
   readonly onOccasionDue?: ((due: readonly import('@goodvibes/mod-occasions').DueOccasion[], reminders: string) => void) | undefined;
   readonly onDateReminders?: ((reminders: import('@goodvibes/mod-occasions').OutsideReminders) => void) | undefined;
 }): OptInModuleEntry[] {
@@ -874,6 +886,7 @@ export function createDefaultOptInCatalog(deps: {
         projectFolder: (projectId) => deps.listProjects?.().find((p) => p.id === projectId)?.path,
         commandFolder: deps.commandFolder,
         onPromptTrigger: deps.onPromptTrigger,
+        onFailed: deps.onTriggerFailed,
         ...(deps.onTriggerBusEvent ? { onBusEvent: deps.onTriggerBusEvent } : {}),
         whenStarted: deps.whenStarted,
         isEnding: deps.isEnding,
@@ -1201,7 +1214,9 @@ export function createDefaultOptInCatalog(deps: {
           },
         } : {}),
         onAccounts: deps.onEmailAccounts,
+        shareList: deps.shareList,
         onMailsChanged: deps.onMailsChanged,
+        onMailCameIn: deps.onMailCameIn,
         device: () => passkeyHolder(requestPrincipalStorage.getStore()),
         onOpenings: deps.onMailFilesReady,
         writeLarge: deps.writeLarge,
@@ -1225,6 +1240,8 @@ export function createDefaultOptInCatalog(deps: {
         resolveCallerSessionId: deps.resolveCallerSessionId,
         getTimeZone: deps.getTimeZone,
         onChanged: deps.onCalendarChanged,
+        onNews: deps.onCalendarNews,
+        shareList: deps.shareList,
         whenStarted: deps.whenStarted,
         onSecretChanged: deps.onSecretChanged,
         writeInSteps: deps.writeInSteps,
@@ -1252,6 +1269,7 @@ export function createDefaultOptInCatalog(deps: {
             hasOnlyItsOwn: () => isRestrictedDevicePrincipal(requestPrincipalStorage.getStore()),
           },
           outsideKey,
+          deps.chatsOfCalls,
         );
         deps.onVoiceReady?.(service);
         return service;
@@ -1270,6 +1288,7 @@ export function createDefaultOptInCatalog(deps: {
         browserEngine: () => activeBrowser ?? undefined,
         resolveEntryTransport: deps.resolveEntryTransport ?? (() => 'remote-unpaired'),
         purchaseHost: deps.purchaseHost,
+        shareList: deps.shareList,
         getTimeZone: deps.getTimeZone,
         onReady: (handle) => {
           activePayments = handle;
@@ -1304,6 +1323,10 @@ export function createDefaultOptInCatalog(deps: {
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
       });
+    }),
+    entry('mod-assistant', async () => {
+      const { createAssistantModule } = await import('@goodvibes/mod-assistant');
+      return createAssistantModule(deps.db, deps.assistant);
     }),
     entry('mod-checkins', async () => {
       const { createCheckinsModule } = await import('@goodvibes/mod-checkins');
@@ -1345,6 +1368,8 @@ export function createDefaultOptInCatalog(deps: {
         onMessagesLeftOut: deps.onChannelMessagesLeftOut,
         isInSession: deps.isMessageInSession,
         sharing: deps.messageSharing,
+        shareList: deps.shareList,
+        projectHere: deps.projectHere,
         onPaymentReplyOffer: async (replyText) => {
           if (!activePayments) return { handled: false };
           const res = await activePayments.windows.offerOwnerReply({ replyText, transport: 'paired-channel' });

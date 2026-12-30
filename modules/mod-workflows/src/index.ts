@@ -551,6 +551,8 @@ export class WorkflowEngine {
   onRunChanged: ((callerSessionId: string, run: WorkflowRunView) => void) | undefined;
   /** Called with every run when it starts, waits, goes on or ends. */
   onRunStatus: ((run: Pick<WorkflowRunRecord, 'runId' | 'workflowId' | 'status'>) => void) | undefined;
+  /** Called with a run that is over and that no chat and no other run has started. It can come more than once. */
+  onOwnRunOver: ((run: WorkflowRunRecord, workflow: Pick<WorkflowDefinition, 'name' | 'steps'>) => void) | undefined;
   /** Called when a workflow was added, changed or deleted. */
   onListChanged: (() => void) | undefined;
   /** A run or one of its steps is not where it was. */
@@ -1256,9 +1258,13 @@ export class WorkflowEngine {
     this.onRunsChanged?.();
     // A tool that a restart cut off calls it again from another session.
     const callerSessionId = this.calls.get(record.runId)?.sessionId ?? record.callerSessionId;
-    if (!this.onRunChanged || !callerSessionId) return;
+    if (callerSessionId ? !this.onRunChanged : !over || record.parentRunId || !this.onOwnRunOver) return;
     const def = this.runDefinitions.get(record.runId) ?? this.resolveRunDefinitionBestEffort(record.runId, record.workflowId);
     if (!def) return;
+    if (!callerSessionId) {
+      this.onOwnRunOver?.(record, def);
+      return;
+    }
     const results = new Map(record.results.map((r) => [r.stepId, r]));
     const ordered = sortWorkflowSteps(def.steps);
     const waitsFor = effectiveDependencies(ordered);
@@ -1291,7 +1297,7 @@ export class WorkflowEngine {
       }),
     };
     try {
-      this.onRunChanged(callerSessionId, run);
+      this.onRunChanged?.(callerSessionId, run);
     } catch {
       // The run goes on whether or not anyone could be told.
     }

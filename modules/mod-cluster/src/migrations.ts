@@ -92,6 +92,34 @@ const JOB_CLAIMS_V6_DDL = `
   ALTER TABLE mod_cluster_job_leases DROP COLUMN claim_json;
 `;
 
+/**
+ * What all machines of the group know, and how far each has taken what another one has (see `group-rows.ts`,
+ * `group-copies.ts`). `mod_cluster_marks` says which of it is in use on this machine, such as an account in the mail module.
+ */
+const GROUP_ROWS_V7_DDL = `
+  CREATE TABLE mod_cluster_rows (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    rev INTEGER NOT NULL,
+    origin TEXT NOT NULL,
+    value TEXT,
+    UNIQUE (kind, id)
+  );
+  CREATE TABLE mod_cluster_marks (
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    mark TEXT NOT NULL,
+    PRIMARY KEY (kind, id)
+  );
+  CREATE TABLE mod_cluster_copied (
+    source TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    cursor TEXT NOT NULL,
+    PRIMARY KEY (source, node_id)
+  );
+`;
+
 export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -149,6 +177,14 @@ export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: JOB_CLAIMS_V6_DDL,
     up(db: Database): void {
       runStatements(db, JOB_CLAIMS_V6_DDL);
+    },
+  },
+  {
+    version: 7,
+    name: 'mod_cluster_mesh_v7_what_the_group_knows',
+    checksumSource: GROUP_ROWS_V7_DDL,
+    up(db: Database): void {
+      runStatements(db, GROUP_ROWS_V7_DDL);
     },
   },
 ];

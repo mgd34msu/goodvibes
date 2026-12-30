@@ -1,8 +1,8 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import {
-  chooseReasoningEffort, deleteChatText, folderOfChat, heldLevelText, isRefused, levelOfChat, modeOfChat, moveChat, newIdempotencyKey, ofThisChat, removeLeftWorktrees, replyToStop,
-  SIGNED_OUT, type ClientRuntimeState, type GoodVibesClient, type LevelPicked,
+  chooseReasoningEffort, deleteChatText, folderOfChat, heldLevelText, isRefused, levelOfChat, modeOfChat, moveChat, newIdempotencyKey, ofThisChat, replyToStop,
+  SIGNED_OUT, type ClientRuntimeState, type GoodVibesClient, type LeftWorktree, type LevelPicked,
 } from '@goodvibes/client-runtime';
 import { permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
@@ -11,6 +11,7 @@ import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/co
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
 import type { ImportStart } from './components/ImportConversations.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
+import type { LeftOfChat } from './components/LeftWorktrees.tsx';
 import type { SettingsSection, UiDensity } from './components/SettingsModal.tsx';
 import { ShareLinkWaits } from './components/ShareLinkWaits.tsx';
 import { Tab } from './components/Tab.tsx';
@@ -64,14 +65,6 @@ export interface ExtractedShareLocation {
   readonly cleanedUrl: string;
 }
 
-export interface PreservedWorktreeSummary {
-  readonly worktreePath: string;
-  readonly branchName?: string | undefined;
-  readonly reason?: string | undefined;
-  /** What would be lost with it. A daemon up to 4.4.0 gives only the reason. */
-  readonly lost?: readonly string[] | undefined;
-}
-
 export interface SessionDeleteRpcResult {
   readonly ok?: boolean | undefined;
   readonly worktreePreserved?: boolean | undefined;
@@ -79,7 +72,7 @@ export interface SessionDeleteRpcResult {
   readonly removedWorktreePaths?: readonly string[] | undefined;
   readonly worktreePath?: string | undefined;
   readonly branchName?: string | undefined;
-  readonly preservedWorktrees?: readonly PreservedWorktreeSummary[] | undefined;
+  readonly preservedWorktrees?: readonly LeftWorktree[] | undefined;
   readonly warning?: string | undefined;
 }
 
@@ -155,7 +148,7 @@ export function formatSessionDeleteOutcome(
   readonly message: string;
   readonly worktreePath?: string | undefined;
   readonly branchName?: string | undefined;
-  readonly preservedWorktrees?: readonly PreservedWorktreeSummary[] | undefined;
+  readonly preservedWorktrees?: readonly LeftWorktree[] | undefined;
 } {
   if (res?.worktreePreserved) {
     const fallback = res.worktreePath
@@ -178,6 +171,8 @@ export {
   buildClientRoutes, normalizeHttpBaseUrl, performSignOutReset, type AppPaletteContext, type AppSlashCommandContext, type SignOutResetHooks,
 };
 
+const AssistantKeeper = lazy(() => import('./components/AssistantKeeper.tsx').then((m) => ({ default: m.AssistantKeeper })));
+const AssistantPage = lazy(() => import('./components/AssistantPage.tsx').then((m) => ({ default: m.AssistantPage })));
 const AfterStart = lazy(() => import('./components/AfterStart.tsx').then((m) => ({ default: m.AfterStart })));
 const AppSidebar = lazy(() => import('./app/AppSidebar.tsx').then((m) => ({ default: m.AppSidebar })));
 const LazyCommandPaletteHost = lazy(() => import('./app/LazyCommandPaletteHost.tsx').then((m) => ({ default: m.LazyCommandPaletteHost })));
@@ -195,6 +190,7 @@ const NoticeRoom = lazy(() => import('./components/NoticeRoom.tsx').then((m) => 
 const ChatView = lazy(() => import('./components/ChatWithBrowser.tsx').then((m) => ({ default: m.ChatWithBrowser })));
 const InspectorPanels = lazy(() => import('./components/InspectorPanels.tsx').then((m) => ({ default: m.InspectorPanels })));
 const ImportConversations = lazy(() => import('./components/ImportConversations.tsx').then((m) => ({ default: m.ImportConversations })));
+const LeftWorktrees = lazy(() => import('./components/LeftWorktrees.tsx').then((m) => ({ default: m.LeftWorktrees })));
 const LibraryView = lazy(() => import('./components/LibraryView.tsx').then((m) => ({ default: m.LibraryView })));
 const PersonalView = lazy(() => import('./components/PersonalView.tsx').then((m) => ({ default: m.PersonalView })));
 const PlacesView = lazy(() => import('./components/PlacesView.tsx').then((m) => ({ default: m.PlacesView })));
@@ -279,13 +275,7 @@ export function App() {
   const [filterText, setFilterText] = useState('');
   const [showArchived, setShowArchived] = usePlaceState('chats.archived', false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [preservedWorktreeConfirm, setPreservedWorktreeConfirm] = useState<{
-    readonly sessionId: string;
-    readonly warning: string;
-    readonly worktreePath?: string | undefined;
-    readonly branchName?: string | undefined;
-    readonly preservedWorktrees?: readonly PreservedWorktreeSummary[] | undefined;
-  } | null>(null);
+  const [preservedWorktreeConfirm, setPreservedWorktreeConfirm] = useState<LeftOfChat | null>(null);
   const [confirmYoloPending, setConfirmYoloPending] = useState<null | 'autonomy' | 'permission-mode'>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [workspaceTrustPrompt, setWorkspaceTrustPrompt] = useState<{
@@ -506,7 +496,7 @@ export function App() {
   const hasCursor = useHasCursor(clientStore);
   const deletedAtCursorBySession = useClientStore(clientStore, (s) => s.deletedAtCursorBySession);
 
-  const { pinned: pinnedSet, archived: archivedSet, toggle } = useChatPlaces(chats,callWithStepUp, connection === 'connected' ? activeClientState : null);
+  const { pinned: pinnedSet, archived: archivedSet, toggle } = useChatPlaces(chats, callWithStepUp, connection === 'connected' ? activeClientState : null);
   const togglePlace = (place: 'pinned' | 'archived', id: string): void => {
     const reqEpoch = hostEpochRef.current;
     void toggle(place, id).catch((err: unknown) => {
@@ -619,6 +609,11 @@ export function App() {
     if (isMobileViewport(900)) setInspectorOpen(false);
     pushHash(`#/${dest}`);
   }, []);
+
+  const openChat = useCallback((sessionId: string) => {
+    setActiveSessionId(sessionId);
+    navigate('chat');
+  }, [navigate]);
 
   // A link or the page before led to something that isn't there on this connection
   useEffect(() => {
@@ -874,8 +869,8 @@ export function App() {
     [projects, activeSession],
   );
   const activeCwd = folderOfChat(activeSession, { projects, assistantProject }) ?? activeProject?.path ?? '.';
-  // The assistant's folder is GoodVibes' own, so nobody is asked whether it is trusted.
-  const folderToTrust = activeSession && activeSession.projectId === assistantProject?.id ? undefined : activeProject?.path?.trim();
+  // The assistant's folder is GoodVibes' own, so nobody is asked whether it is trusted. Its list has to do with no folder.
+  const folderToTrust = destination === 'assistant' || (activeSession && activeSession.projectId === assistantProject?.id) ? undefined : activeProject?.path?.trim();
 
   const openImport = useCallback((program?: string): void => {
     if (isMobileViewport(960)) setSidebarOpen(false);
@@ -1472,6 +1467,19 @@ export function App() {
     <ErrorBoundary>
       <ClientStoreContext.Provider value={clientStore}>
       <OpenImport.Provider value={isEverythingHere ? openImport : undefined}>
+      {isEverythingHere && (
+        <Suspense fallback={null}>
+          <AssistantKeeper
+            key={hostMountKey}
+            client={activeClientState}
+            isConnected={connection === 'connected'}
+            onNavigate={navigate}
+            onOpenSession={openChat}
+            onOpenSettings={() => openSettingsTab('assistant')}
+            onNotify={notify}
+          />
+        </Suspense>
+      )}
       <div className={`gv-shell ${sidebarOpen ? '' : 'sidebar-collapsed'}`}>
         {((isNarrowViewport && sidebarOpen) || inspectorOpen) && (
           <button
@@ -1509,6 +1517,7 @@ export function App() {
             filteredSessions={filteredSessions}
             secretPrompts={pendingSecretPrompts}
             activeSessionId={activeSessionId}
+            isAssistantsChat={activeSession?.assistant === true}
             onRename={handleRename}
             onSelectSession={(id) => {
               setActiveSessionId(id);
@@ -1677,6 +1686,18 @@ export function App() {
             />
           ))}
 
+          {page('assistant', (
+            <AssistantPage
+              client={clientRef.current}
+              isConnected={connection === 'connected'}
+              hostId={activeEnvId}
+              activeProjectId={activeProject?.id}
+              activeCwd={activeCwd}
+              onNotify={notify}
+              onStarted={openChat}
+            />
+          ))}
+
           {page('work', withState((state) => (
             <WorkView
               client={clientRef.current}
@@ -1799,6 +1820,7 @@ export function App() {
               onChangeDensity={setDensity}
               onChangeReducedMotion={setReducedMotion}
               onChangeReasoningEffort={pickReasoningEffort}
+              hostId={activeEnvId}
               onNotify={notify}
               onOpenPhoneNode={openPhoneNode}
               onSignOut={handleSignOut}
@@ -1877,61 +1899,13 @@ export function App() {
 
       {preservedWorktreeConfirm !== null && (
         <Suspense fallback={null}>
-          <ConfirmDialog
-            open
-            title="Remove the Chat's Worktree Too?"
-            message={preservedWorktreeConfirm.preservedWorktrees
-              ? 'The chat is deleted, and its worktree is still there. You can remove it together with its branch.'
-              : preservedWorktreeConfirm.warning}
-            confirmLabel="Remove Anyway"
-            danger
-            onCancel={() => setPreservedWorktreeConfirm(null)}
-            onConfirm={async () => {
-              const target = preservedWorktreeConfirm;
-              setPreservedWorktreeConfirm(null);
-              if (!target) return;
-              const reqEpoch = hostEpochRef.current;
-              const worktreesToDiscard: readonly PreservedWorktreeSummary[] =
-                target.preservedWorktrees && target.preservedWorktrees.length > 0
-                  ? target.preservedWorktrees
-                  : target.worktreePath
-                    ? [{ worktreePath: target.worktreePath, ...(target.branchName ? { branchName: target.branchName } : {}) }]
-                    : [];
-              try {
-                if (worktreesToDiscard.length === 0) {
-                  const res = await callWithStepUp<SessionDeleteRpcResult>('session.delete', {
-                    sessionId: target.sessionId,
-                    forceDeleteWorktree: true,
-                  });
-                  if (hostEpochRef.current !== reqEpoch) return;
-                  if (res?.worktreeRemoved === true) {
-                    notify('Removed the worktree', 'info');
-                  } else {
-                    notify('The worktree was not removed.', 'error');
-                  }
-                  return;
-                }
-                await removeLeftWorktrees([...worktreesToDiscard], (which) => {
-                  if (hostEpochRef.current !== reqEpoch) throw new Error('Another machine is open now.');
-                  return callWithStepUp<SessionDeleteRpcResult>('session.delete', { sessionId: target.sessionId, ...which });
-                });
-                if (hostEpochRef.current === reqEpoch) notify('Removed the worktree', 'info');
-              } catch (err) {
-                if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-              }
-            }}
-          >
-            {preservedWorktreeConfirm.preservedWorktrees?.map((wt) => (
-              <div key={wt.worktreePath} style={{ margin: '0 0 12px', fontSize: 13, overflowWrap: 'anywhere' }}>
-                {wt.lost?.length === 0
-                  ? `The worktree${wt.branchName ? ` on the branch "${wt.branchName}"` : ''} at ${wt.worktreePath} has ${wt.reason ?? 'unmerged commits'}, which are on another branch or a remote as well.`
-                  : `This is only in the worktree${wt.branchName ? ` on the branch "${wt.branchName}"` : ''} at ${wt.worktreePath}, and is lost for good:`}
-                <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
-                  {(wt.lost ?? (wt.reason ? [wt.reason] : [])).map((line) => <li key={line}>{line}</li>)}
-                </ul>
-              </div>
-            ))}
-          </ConfirmDialog>
+          <LeftWorktrees
+            left={preservedWorktreeConfirm}
+            call={callWithStepUp}
+            hostEpochRef={hostEpochRef}
+            onClose={() => setPreservedWorktreeConfirm(null)}
+            onNotify={notify}
+          />
         </Suspense>
       )}
 

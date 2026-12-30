@@ -11,6 +11,7 @@ import { hasCardData, hasCardNumber, hideCardData } from './card-data.ts';
 import type { CardFieldGuard } from './card-redaction.ts';
 import { extractCanonicalHostname, registrableDomain, type ApprovedCheckoutDecision } from './fill-card.ts';
 import { formatMinorUnits, minorUnitsToUsd, normalizeCurrencyCode, stripInvisibleFormatChars, type MinorUnits } from './money.ts';
+import type { SentOrder } from './shared-payments.ts';
 import { firstChars, type ListPage } from '@goodvibes/contracts';
 
 export type PaymentEntryTransport = 'local-cli' | 'local-webui' | 'paired-channel' | 'remote-unpaired' | 'agent-tool';
@@ -104,6 +105,8 @@ export const NOT_FILLED_IN = 'The card could not be filled in. The agent can try
 export const ORDER_SENT = 'The order was sent. The shop has not answered yet.';
 export const ORDER_CUT_OFF = 'The order was sent, but GoodVibes ended before the shop answered.';
 export const BANK_CUT_OFF = 'The bank was still checking the payment when GoodVibes ended.';
+/** The phase in the journal of an order that another machine of the group sent. */
+const SENT_ELSEWHERE = 'order:elsewhere';
 
 /** What became of a purchase, said to the user. */
 export const forTheUser = (note: string): string => note
@@ -637,7 +640,54 @@ export class PurchaseWindowManager {
    * the user stopped it at the bank's check or says so. An order the shop confirmed stays.
    */
   dropUnconfirmedOrder(windowId: string): void {
-    this.db.query('DELETE FROM mod_payment_ledger WHERE window_id = ? AND unconfirmed = 1').run(windowId);
+    const isDropped = this.db.query('DELETE FROM mod_payment_ledger WHERE window_id = ? AND unconfirmed = 1').run(windowId).changes > 0;
+    if (isDropped) this.listener?.onChanged();
+  }
+
+  /** A purchase whose order was sent, for the other machines of the group. */
+  sentOrder(windowId: string): SentOrder | undefined {
+    const win = this.getWindow(windowId);
+    return win ? {
+      id: win.id,
+      sessionId: win.sessionId,
+      profileId: win.profileId,
+      merchantName: win.merchantName,
+      merchantDomain: win.merchantDomain,
+      summary: win.summary,
+      totalMinor: win.totalMinor,
+      currency: win.currency,
+      amountUsd: win.amountUsd,
+      ...(win.fxRateToUsd === undefined ? {} : { fxRateToUsd: win.fxRateToUsd }),
+      isBought: win.state === 'confirmed',
+      ...(win.resolutionNote === undefined ? {} : { resolutionNote: win.resolutionNote }),
+      createdAt: win.createdAt,
+      expiresAt: win.expiresAt,
+    } : undefined;
+  }
+
+  /** Takes over what became of an order: of one that another machine sent, or of one from here that was settled there. */
+  keepSentOrder(order: SentOrder): void {
+    const known = this.getWindow(order.id);
+    const isFromHere = known !== null
+      && this.db.query('SELECT 1 FROM mod_payment_checkout_journal WHERE window_id = ? AND phase = ?').get(order.id, SENT_ELSEWHERE) === null;
+    if (isFromHere) {
+      if (order.isBought && (known.state === 'submitted' || known.state === 'awaiting_security_code')) {
+        this.claimTransition(order.id, [known.state], 'confirmed', order.resolutionNote);
+      }
+      return;
+    }
+    this.db.query(
+      `INSERT INTO mod_payment_windows
+        (id, session_id, profile_id, merchant_name, merchant_domain, summary, total_minor, currency, amount_usd, fx_rate_to_usd, agent_waits,
+          state, created_at, expires_at, resolved_at, resolution_note)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, CASE ?11 WHEN 'confirmed' THEN ?14 END, ?15)
+        ON CONFLICT (id) DO UPDATE SET state = excluded.state, resolved_at = excluded.resolved_at, resolution_note = excluded.resolution_note`,
+    ).run(
+      order.id, order.sessionId, order.profileId, order.merchantName, order.merchantDomain, order.summary, order.totalMinor, order.currency, order.amountUsd,
+      order.fxRateToUsd ?? null, order.isBought ? 'confirmed' : 'submitted', order.createdAt, order.expiresAt, Date.now(), order.resolutionNote ?? null,
+    );
+    // The machine that sent it tells the user if it ends before the shop answers.
+    if (!known) this.recordJournal(order.id, order.sessionId, SENT_ELSEWHERE, 'The order was sent on another machine.');
   }
 
   private isOrderSent(windowId: string): boolean {
@@ -1018,6 +1068,8 @@ export class PurchaseWindowManager {
     const cutOff = this.db.query<{ id: string; resolution_note: string | null }, []>(
       `SELECT id, resolution_note FROM mod_payment_windows AS w
        WHERE state = 'submitted' AND NOT EXISTS (
+         SELECT 1 FROM mod_payment_checkout_journal WHERE window_id = w.id AND phase = '${SENT_ELSEWHERE}'
+       ) AND NOT EXISTS (
          SELECT 1 FROM mod_payment_checkout_journal AS j WHERE j.window_id = w.id AND j.rowid > (
            SELECT MAX(rowid) FROM mod_payment_checkout_journal WHERE window_id = w.id AND phase = 'state:submitted'))`,
     ).all().filter(({ id }) => !excluded?.has(id));

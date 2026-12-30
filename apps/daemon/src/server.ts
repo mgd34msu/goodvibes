@@ -22,6 +22,8 @@ import {
   type PluginStep,
   type ProjectRecord,
   type SessionRecord,
+  type SharedListHandle,
+  type ShareList,
 } from '@goodvibes/contracts';
 import { ProgramSetups, stopLeftoverPrograms } from '@goodvibes/driver-core';
 import type { DecisionRouterTier } from '@goodvibes/driver-native';
@@ -109,6 +111,8 @@ import {
   toPrincipalKey,
   type SessionScopeLookup,
 } from './auth-principals.ts';
+import { GroupAssistant } from './assistant-machines.ts';
+import { assistantTeller } from './assistant-sources.ts';
 import { BootRollbackCoordinator, BootRollbackTriggeredError } from './boot-rollback.ts';
 import { createDaemonAuthoritySync } from './daemon-authority-sync.ts';
 import {
@@ -205,6 +209,7 @@ import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
 import { KeptDatabases, makeReadable, whatIsKept } from './kept-database.ts';
 import { mainDatabase, otherDatabases } from './known-databases.ts';
+import { KnownProjects } from './known-projects.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
 import { PageContexts } from './mcp-pages.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
@@ -227,6 +232,7 @@ import { keepLargeFiles, SMALL_FILE_CHARS } from './seen-files.ts';
 import { completeServiceEntry } from './service-entry.ts';
 import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
+import { markedList, SharedLists } from './shared-lists.ts';
 import { IS_STARTING, KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { isDaemonSupervised, resolveGoodVibesV4Home } from './supervised.ts';
 import { TailscaleOrigins } from './tailscale-origins.ts';
@@ -382,6 +388,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     voice: null,
     mailFiles: null,
     dateReminders: null,
+    assistant: null,
+    assistantWork: null,
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
@@ -992,12 +1000,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       const allProjects = sink.listProjects();
       const projects = allProjects.filter((p) => isPrincipalAllowedProject(caller, p.id));
       if (explicitProjectId && explicitProjectId.trim()) {
-        const eid = explicitProjectId.trim();
-        const found = projects.find((p) => p.id === eid);
-        if (!found) {
-          if (allProjects.some((p) => p.id === eid)) throw notAllowed(MAY_ONLY.projects);
-          throw new Error(`Project not found: ${explicitProjectId} (${contextLabel})`);
-        }
+        // Also the folder of the assistant, which nothing picks by itself
+        const found = sink.getProject(explicitProjectId.trim());
+        if (!found) throw new Error(`Project not found: ${explicitProjectId} (${contextLabel})`);
+        if (!isPrincipalAllowedProject(caller, found.id)) throw notAllowed(MAY_ONLY.projects);
         return found;
       }
       if (hint?.sessionId) {
@@ -1029,8 +1035,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const resolveSessionCwd = (sessionId: string): string | undefined => {
       const sess = sink.getSession(sessionId);
       if (!sess) return undefined;
-      const proj = sink.listProjects().find((p) => p.id === sess.projectId);
-      return sess.worktreePath ?? proj?.path;
+      return sess.worktreePath ?? sink.getProject(sess.projectId)?.path;
     };
 
     const requireGitOsContainment = (): boolean => policy.requiresOsContainment();
@@ -1051,12 +1056,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           return projects[0]!.path;
         }
         if (projects.length > 1) {
-          const sessionsByRecent = [...sink.listSessions()].sort((a, b) => b.updatedAt - a.updatedAt);
-          if (sessionsByRecent.length > 0) {
-            const latestProj = projects.find((p) => p.id === sessionsByRecent[0]!.projectId);
-            if (latestProj) return latestProj.path;
-          }
-          return projects[0]!.path;
+          const byId = new Map(projects.map((p) => [p.id, p]));
+          const latest = [...sink.listSessions()].sort((a, b) => b.updatedAt - a.updatedAt).find((s) => byId.has(s.projectId));
+          return ((latest && byId.get(latest.projectId)) ?? projects[0]!).path;
         }
       } catch {
         // fallback to daemon cwd
@@ -1090,7 +1092,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       resolveProjectWorkspaceRoot: (projectId: string) => {
         if (live.daemonStopped || sink.isClosed()) return undefined;
         try {
-          return sink.listProjects().find((p) => p.id === projectId)?.path;
+          return sink.getProject(projectId)?.path;
         } catch {
           return undefined;
         }
@@ -1153,7 +1155,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     }, stop?: AbortSignal): Promise<(sessionId: string) => void> => {
       const signal = stop ? AbortSignal.any([daemonShutdownAbort.signal, stop]) : daemonShutdownAbort.signal;
       let warnings: readonly string[] = [];
-      const effectiveCwd = input.cwd ?? sink.listProjects().find((pr) => pr.id === input.projectId)?.path;
+      const effectiveCwd = input.cwd ?? sink.getProject(input.projectId)?.path;
       const target = input.driverId ?? input.source ?? 'session';
       if (live.hooksEngine) {
         const preSessionRes = await live.hooksEngine.dispatchAsync('pre-session', target, {
@@ -1419,9 +1421,17 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       native: nativeDriver,
       lasting: options.lasting,
       isTaken: (id) => isOwnName(id) || pluginHost.listProviders().some(({ name }) => name.toLowerCase() === id),
-      onChanged: () => { if (!sink.isClosed()) auth.broadcastCustomEvent({ type: 'connections.updated' }, { adminOnly: true }); },
+      onChanged: () => {
+        if (!sink.isClosed()) auth.broadcastCustomEvent({ type: 'connections.updated' }, { adminOnly: true });
+        sharedConnections?.changed();
+      },
       stopped: daemonShutdownAbort.signal,
     });
+    const sharedLists = new SharedLists((what, err) => {
+      if (!sink.isClosed()) console.error(`[goodvibes-daemon] ${what}: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    const shareList: ShareList = (list) => sharedLists.share(markedList(list, sharedLists.failed));
+    const sharedConnections: SharedListHandle | undefined = connections && shareList(connections.shared(() => { /* It has told so itself. */ }));
     harnessProviderService.stopSessions = (driverId, { acpAgentId }) => programActivities.closeProgram({ driverId, acpAgentId });
     const modelChoices = new ModelChoices(sink, engine, harnessProviderService, programAccounts);
     engine.setNewSessionOptions(({ driverId, model, acpAgentId }) =>
@@ -1443,7 +1453,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     }, {
       stateOf: (sessionId) => daemonCtxRef?.clusterBridges?.jobStateOf(sessionId),
       goOn: () => daemonCtxRef?.clusterBridges?.goOnWithJobs(),
-    }, channelReplies, (sessionId) => live.workflowsEngine?.goesOnIn(sessionId) === true || live.contractsEngine?.goesOnIn(sessionId) === true);
+    }, channelReplies, (sessionId) => live.workflowsEngine?.goesOnIn(sessionId) === true || live.contractsEngine?.goesOnIn(sessionId) === true,
+    (session) => live.assistantWork?.isWaitedFor(session) === true);
     settleAfterImport(sink, engine, idleDriverSessions.conversations, (sessionId) => pausedFleetSessions.has(sessionId));
     const sharedChats = new SharedChats({
       sink,
@@ -1726,6 +1737,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       triggerReplyEnded: provenance.triggerReplyEnded,
       narrowSessionCeiling: (sid, sourceSid, extra) => narrowSessionCeilingRef(sid, sourceSid, extra),
       clearCoreToolSession: (sid) => clearCoreToolSessionRef(sid),
+      tellAssistant: (things) => { if (daemonCtxRef) assistantTeller(daemonCtxRef)(things); },
     });
 
     const usageHistory = new DaemonUsageHistory({
@@ -1736,6 +1748,15 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     daemonShutdownAbort.signal.addEventListener('abort', () => usageHistory.dispose(), { once: true });
 
     const started = Promise.withResolvers<void>();
+    const ownNodeId = (): string => live.clusterService?.group.nodeId ?? sink.serviceId ?? 'here';
+    const knownProjects = new KnownProjects({ sink, policy }, ownNodeId, computer);
+    const assistantMachines = new GroupAssistant({
+      nodeId: ownNodeId,
+      invoke: (method, params) => registry.invoke(method, params),
+      whenStarted: () => started.promise,
+      isEnding: () => live.daemonStopped || sink.isClosed(),
+      projects: async () => knownProjects.list(),
+    });
     let programConversations: ProgramConversations | undefined;
     let programAdditions: ProgramAdditions | undefined;
     let leftCalls: LeftCalls | undefined;
@@ -1791,6 +1812,16 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       cutOffWork,
       sharedChats,
       ownTurns,
+      assistantMachines,
+      onAssistantPart: (part) => assistantMachines.setPart(part),
+      connectMachines: (svc) => {
+        assistantMachines.connect(svc);
+        knownProjects.connect(svc);
+        sharedLists.connect(svc);
+      },
+      sharedLists,
+      shareList,
+      projectHere: (projectId) => knownProjects.idHere(projectId),
       get programConversations() {
         return (programConversations ??= new ProgramConversations(daemonCtx));
       },
@@ -2272,6 +2303,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       idleDriverSessions,
       channelReplies,
       handOverChats: () => daemonCtxRef?.clusterBridges?.messages.handOver(),
+      handOverAssistant: () => assistantMachines.handOver(),
       nativeDriver,
       claudeDriver,
       drivers,

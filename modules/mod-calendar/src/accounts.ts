@@ -407,15 +407,15 @@ export class CalendarAccountRegistry {
     readonly tokenEndpoint?: string | undefined;
     readonly tenantId?: string | undefined;
     readonly credentials?: CalendarAccountCredentials | undefined;
+    /** For an account as another machine of the group has it. Its sign-in is stored already. */
+    readonly times?: Pick<CalendarAccountRecord, 'createdAt' | 'updatedAt'> | undefined;
   }): CalendarAccountRecord {
     const trimmedCaldavUrl = given.caldavUrl?.trim();
     const validatedCaldavUrl = trimmedCaldavUrl
       ? assertSafeCaldavBaseUrl(trimmedCaldavUrl)
       : null;
     // Connecting a calendar again, with a new password for instance, makes no second account. What is left out stays.
-    const connected = given.id?.trim() ? undefined : this.listAccounts().find((account) => account.provider === given.provider
-      && account.emailOrUser.toLowerCase() === given.emailOrUser.trim().toLowerCase()
-      && (account.caldavUrl ?? null) === validatedCaldavUrl);
+    const connected = given.id?.trim() ? undefined : this.sameAccount({ ...given, caldavUrl: validatedCaldavUrl ?? undefined });
     const input = connected === undefined ? given : {
       ...given,
       id: connected.id,
@@ -438,7 +438,7 @@ export class CalendarAccountRegistry {
 
     const existing = this.getAccount(id);
     // Each kind of calendar signs in with something else.
-    if (existing && existing.provider !== input.provider && input.credentials === undefined) {
+    if (existing && existing.provider !== input.provider && input.credentials === undefined && input.times === undefined) {
       throw new Error(`To change the kind of "${existing.label}", enter how it signs in there.`);
     }
 
@@ -468,8 +468,8 @@ export class CalendarAccountRegistry {
         validatedCaldavUrl,
         validatedTokenEndpoint,
         normalizedTenantId,
-        now,
-        now,
+        input.times?.createdAt ?? now,
+        input.times?.updatedAt ?? now,
       );
       if (input.credentials) {
         this.storeCredentials(id, input.provider === 'caldav'
@@ -496,6 +496,17 @@ export class CalendarAccountRegistry {
     if (hasTable(this.db, 'mod_calendar_sync_marks')) this.db.query('UPDATE mod_calendar_sync_marks SET mark = NULL WHERE source = ?').run(id);
     this.on.connected(id);
     return this.getAccount(id)!;
+  }
+
+  /** What is connected already as the same calendar account. */
+  sameAccount({ provider, emailOrUser, caldavUrl }: Pick<CalendarAccountRecord, 'provider' | 'emailOrUser' | 'caldavUrl'>): CalendarAccountRecord | undefined {
+    return this.listAccounts().find((account) => account.provider === provider
+      && account.emailOrUser.toLowerCase() === emailOrUser.trim().toLowerCase()
+      && account.caldavUrl === caldavUrl);
+  }
+
+  hasSignIn(id: string): boolean {
+    return this.secretStore?.get(`calendar.account.${id}`) !== undefined;
   }
 
   getAccount(id: string): CalendarAccountRecord | null {
@@ -1355,6 +1366,17 @@ export class CalendarAccountRegistry {
     }
     this.on.connected(id);
     return { id, label, maskedUrl, calendarId };
+  }
+
+  /** The address of a feed as it is stored, or where another password manager keeps it. */
+  feedAddressOf(id: string): string | undefined {
+    return this.secretStore?.get(`calendar.subscription.${id}`);
+  }
+
+  /** Follows a feed as another machine of the group does. Its address is stored already. */
+  followToo({ id, label, maskedUrl, calendarId }: Pick<CalendarSubscriptionRecord, 'id' | 'label' | 'maskedUrl' | 'calendarId'>): void {
+    this.db.query('INSERT OR IGNORE INTO mod_calendar_subscriptions (id, label, masked_url, calendar_id) VALUES (?, ?, ?, ?)').run(id, label, maskedUrl, calendarId);
+    this.on.connected(id);
   }
 
   removeSubscription(id: string): boolean {

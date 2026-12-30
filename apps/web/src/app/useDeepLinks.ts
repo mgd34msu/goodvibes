@@ -6,6 +6,7 @@ import type {
 } from '@goodvibes/client-runtime';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import type { SettingsSection } from '../components/SettingsModal.tsx';
+import { askFor } from '../lib/asked-for.ts';
 import {
   matchesCurrentSwScope,
   takePendingDeepLink,
@@ -158,8 +159,18 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
           setDestination('chat');
           if (isMobileViewport(960)) setSidebarOpen(false);
           // The page that the agent of the chat, or one it has started, has open
-          const browser = params.get('browser');
+          const browser = params.get('browser')?.trim();
           if (browser) void loadPart(() => import('../lib/shown-browsers.ts')).then(({ showBrowser }) => showBrowser(browser));
+          const message = params.get('message')?.trim();
+          if (message) askFor({ page: 'chat', tab: sid, id: message });
+          if (message || browser) {
+            try {
+              // Loaded again later, the page opens the chat where it is then
+              if (normalizeDeepLinkPath(window.location.hash) === stripped) window.history.replaceState(null, '', `#/${clean}`);
+            } catch {
+              // Restricted history API
+            }
+          }
         }
         return;
       }
@@ -260,7 +271,7 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
         if (isMobileViewport(960)) setSidebarOpen(false);
         return;
       }
-      if (clean === 'library' || clean === 'personal' || clean === 'places') {
+      if (clean === 'library' || clean === 'personal' || clean === 'places' || clean === 'assistant') {
         if (clean === 'places') setPlacesInitialTab(undefined);
         setDestination(clean);
         if (isMobileViewport(960)) setSidebarOpen(false);

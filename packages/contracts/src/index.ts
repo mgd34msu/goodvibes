@@ -45,6 +45,7 @@ import { ReplyDivisionSchema, SessionNoteSchema, WorkflowRunViewSchema } from '.
 
 export * from './approval-questions.ts';
 export * from './assistant.ts';
+export * from './shared-list.ts';
 export * from './autonomy.ts';
 export * from './branch-names.ts';
 export * from './changing-lists.ts';
@@ -102,6 +103,8 @@ export * from './recordings.ts';
 export * from './search-text.ts';
 export * from './speech-language.ts';
 export * from './speech-parts.ts';
+export * from './speech-voices.ts';
+export * from './spoken-calls.ts';
 export * from './spoken-text.ts';
 export * from './stored-keys.ts';
 export * from './text-piece.ts';
@@ -196,8 +199,11 @@ export type ProgramActivity = z.infer<typeof ProgramActivitySchema>;
 export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('project.upserted'), project: ProjectRecordSchema }),
   z.object({ type: z.literal('project.deleted'), projectId: z.string() }),
-  /** `agent` when a reply of the parent session started it; forks and branches have a parent too. */
-  z.object({ type: z.literal('session.created'), session: SessionRecordSchema, agent: z.boolean().optional() }),
+  /**
+   * `agent` when a reply of the parent session started it; forks and branches have a parent too. `isAside` when it stands
+   * in no reply there: the assistant looks at something by itself.
+   */
+  z.object({ type: z.literal('session.created'), session: SessionRecordSchema, agent: z.boolean().optional(), isAside: z.literal(true).optional() }),
   /**
    * `branchSwitched` when other messages are shown from now on: those of another branch of its tree, or, with `isShortened`,
    * the ones that are left after the chat was made shorter, or all of them again. `leftProjectId` is the project it was in

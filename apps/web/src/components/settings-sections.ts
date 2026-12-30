@@ -7,6 +7,7 @@ export type SettingsSection =
   | 'appearance'
   | 'providers'
   | 'harnesses'
+  | 'assistant'
   | 'permissions'
   | 'voice'
   | 'remote'
@@ -23,6 +24,10 @@ export const SETTINGS_SECTION_META: Readonly<Record<SettingsSection, { readonly 
   providers: {
     title: 'Providers',
     subtitle: 'Your subscriptions, keys and connections to models.',
+  },
+  assistant: {
+    title: 'Assistant',
+    subtitle: 'Its name, its look and its manner, and what it keeps an eye on.',
   },
   permissions: {
     title: 'Permissions',
@@ -75,6 +80,7 @@ export const SETTINGS_SEARCH_INDEX: ReadonlyArray<{
   { section: 'harnesses', title: 'ACP agents and context windows', keywords: 'acp agent add remove context window size tokens of a model' },
   { section: 'providers', title: 'Keys and subscriptions', keywords: 'provider api key openai anthropic gemini ollama groq deepseek reasoning effort sign in' },
   { section: 'providers', title: 'Connections', keywords: 'connection proxy model server local address base url custom provider openai compatible' },
+  { section: 'assistant', title: 'Customize the assistant', keywords: 'assistant customize name look figure picture avatar manner personality character instructions voice briefing morning mail calendar dates checks channels urgent pause main machine' },
   { section: 'permissions', title: 'Autonomy, rules and the decision model', keywords: 'permission mode autonomy jev system one decision model fallback endpoint keyless local never-run never run rules allow deny untrusted exposure' },
   { section: 'voice', title: 'Voice, speech services and wake word', keywords: 'voice speech audio tts stt microphone whisper elevenlabs synthesize transcribe dictation read aloud wake word language' },
   { section: 'remote', title: 'Connect a phone or another computer', keywords: 'remote pair pairing qr code mobile phone device token handoff' },

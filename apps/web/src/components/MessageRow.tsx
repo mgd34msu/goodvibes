@@ -29,6 +29,7 @@ import { inOrder, thinkingLine, withoutRepeats, wordsOf } from '../lib/reply-ord
 import { WithFullRights } from '../lib/rights.ts';
 import { BrowsersHere, showBrowser, useShownBrowsers } from '../lib/shown-browsers.ts';
 import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
+import { AboutLine, ChatFace, DayLine } from './AssistantRows.tsx';
 import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
 import { CallWords } from './CallWords.tsx';
 import { MarkdownMessage } from './MarkdownMessage.tsx';
@@ -232,6 +233,10 @@ export interface MessageRowProps {
   readonly message: MessageRecord;
   readonly index: number;
   readonly totalCount: number;
+  /** It stands in the chat of the assistant. */
+  readonly isAssistants?: boolean | undefined;
+  /** The day, above the first message of it there. */
+  readonly day?: string | undefined;
   readonly displayContent: string;
   readonly thinkingText?: string | undefined;
   readonly isThinkingExpanded: boolean;
@@ -271,6 +276,8 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     message: m,
     index: idx,
     totalCount,
+    isAssistants,
+    day,
     displayContent: content,
     thinkingText,
     isThinkingExpanded,
@@ -545,6 +552,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
       className={`gv-message-wrap ${m.role === 'user' ? 'user-wrap' : ''} ${ownTurn?.isFolded ? 'gv-folded' : ''}`}
       data-message-index={idx}
     >
+      <DayLine day={day} />
       <article
         ref={(el) => onRegisterRef(m.id, el)}
         aria-posinset={idx + 1}
@@ -554,9 +562,10 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         {m.role === 'assistant' ? (
           <>
             <div className="gv-msg-gutter" aria-hidden="true">
-              {!ownTurn?.isFolded && <Spark size={16} />}
+              {!ownTurn?.isFolded && (isAssistants ? <ChatFace /> : <Spark size={16} />)}
             </div>
             <div className="gv-msg-body">
+              {m.unasked && <AboutLine about={m.unasked} at={m.createdAt} />}
               {bodyNodes}
               {!isGoingOn && <div className="gv-message-meta">
                 <span className="gv-row-wrap">

@@ -9,6 +9,7 @@ import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import { listedAgents } from '@goodvibes/client-runtime/agents-at-work';
 import { beforeQuestions, firstChars, mayCall, type ApprovalAnswer, type ApprovalScope, type DriverId } from '@goodvibes/contracts';
 import { refreshList, type ListPage } from '@goodvibes/contracts/paged-list';
+import { useAskedTab } from '../lib/use-asked-for.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { useOtherMachines, useOutsideAgents } from '../lib/machines.ts';
@@ -109,6 +110,7 @@ export function WorkView(props: {
   const selectChat = useCallback((id: string) => onSelect.current(id), []);
   const { tab: requestedTab, seq: requestedSeq } = resolveTabDeepLink(initialTab);
   const [wantedSubTab, setSubTab] = usePlaceState<WorkSubTab>('work', () => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
+  const { pageRef, wanted } = useAskedTab('work', (asked) => setSubTab(asked === 'fleet' ? asked : 'automation'));
   const isEverythingHere = mayDoEverything(state.rights);
   const subTabs = SUB_TABS.filter(pagesFor(state.rights, SUB_TAB_CALLS));
   const subTab = pageFor(state.rights, SUB_TAB_CALLS, wantedSubTab);
@@ -474,7 +476,7 @@ export function WorkView(props: {
   const projectId = activeProjectId ?? state.projects[0]?.id ?? 'default';
 
   return (
-    <div className="gv-dest-root">
+    <div ref={pageRef} className="gv-dest-root">
       <div className="gv-dest-header">
         <div>
           <h2><Briefcase size={18} /> Work</h2>
@@ -814,7 +816,7 @@ export function WorkView(props: {
       )}</Tab>
 
       <Tab id="automation" shown={subTab}>
-        <AutomationView client={client} hostId={hostId} state={state} activeProjectId={activeProjectId} activeCwd={activeCwd ?? '.'} onOpenChat={selectChat} onNotify={onNotify} />
+        <AutomationView client={client} hostId={hostId} state={state} activeProjectId={activeProjectId} activeCwd={activeCwd ?? '.'} wanted={wanted} onOpenChat={selectChat} onNotify={onNotify} />
       </Tab>
 
       <Tab id="approvals" shown={subTab}>{subTab === 'approvals' && (

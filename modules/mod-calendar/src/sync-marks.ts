@@ -61,6 +61,14 @@ export class SyncMarks {
     ).run(calendar.source, calendar.calendarId, calendar.address, mark, at, at, JSON.stringify(kept.map(({ fromMs, toMs }) => [fromMs, toMs])));
   }
 
+  /** Whether this moment of a calendar was read before and is kept up to date. */
+  isKept(source: string, calendarId: string, atMs: number): boolean {
+    return this.db.query<{ keptJson: string | null }, [string, string]>(
+      'SELECT kept_json AS keptJson FROM mod_calendar_sync_marks WHERE source = ? AND calendar_id = ?',
+    ).all(source, calendarId).some(({ keptJson }) => (
+      (JSON.parse(keptJson ?? '[]') as Array<[number, number]>).some(([fromMs, toMs]) => fromMs <= atMs && atMs < toMs)));
+  }
+
   /** The other side has nothing new. */
   isStillInStep({ source, calendarId, address }: SyncedCalendar, mark: string | null, at = Date.now()): void {
     this.db.query(

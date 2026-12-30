@@ -31,6 +31,8 @@ export const ASSISTANT_SOURCES = [
   'machine',
   /** The user said it in the chat. */
   'chat',
+  /** The daily briefing. */
+  'briefing',
 ] as const;
 export const AssistantSourceSchema = z.enum(ASSISTANT_SOURCES);
 export type AssistantSource = z.infer<typeof AssistantSourceSchema>;
@@ -200,6 +202,8 @@ export type Happened = z.infer<typeof HappenedSchema>;
 export const KnownProjectSchema = z.object({
   /** The same for one repository on several machines. */
   key: z.string().min(1),
+  /** The keys it had before the machines knew of each other that it is the same. `findProject` takes them too. */
+  formerKeys: z.array(z.string().min(1)).optional(),
   name: z.string().min(1),
   machines: z.array(z.object({
     nodeId: z.string().min(1),
@@ -212,6 +216,10 @@ export const KnownProjectSchema = z.object({
   })).min(1),
 });
 export type KnownProject = z.infer<typeof KnownProjectSchema>;
+
+/** The project with this key, such as the one an entry of the assistant's list belongs to. */
+export const findProject = (projects: readonly KnownProject[], key: string): KnownProject | undefined =>
+  projects.find((project) => project.key === key) ?? projects.find(({ formerKeys }) => formerKeys?.includes(key));
 
 /** How it went to turn on a machine over the network. */
 export const WakeAnswerSchema = z.discriminatedUnion('is', [
@@ -251,15 +259,40 @@ export interface AssistantCopy {
   onChange(listener: () => void): () => void;
 }
 
+/** What the assistant tells the part that knows the machines, for as long as its module is on. */
+export interface AssistantPart {
+  readonly copy: AssistantCopy;
+  /** Its chat, once the user has set it up on any machine. It has the same id on all of them, so that two of them become one. */
+  chat(): string | undefined;
+  /** The machine it works on whenever that one is on. */
+  mainMachine(): string | undefined;
+  /** Whether a reply of it is being written on this machine, or it looks at something. */
+  isAtWork(): boolean;
+  /** Called at once when that has ended, before the next reply begins. Gives the way to stop. */
+  onRest(listener: () => void): () => void;
+}
+
 /** What the assistant asks the part that knows the machines. Without a group it is always here. */
 export interface AssistantMachines {
-  /** Whether the assistant works on this machine now. On the others its chat, list and settings are shown and passed on. */
+  /**
+   * Whether the assistant works on this machine now. On the others its chat, list and settings are shown and passed on.
+   * It changes only while the assistant is at rest, so nothing new begins once it is false. While GoodVibes starts it is
+   * false until it is clear which machine has it.
+   */
   isHere(): boolean;
   /** The machine it works on now, as `AssistantState` shows it. */
   where(): AssistantState['machine'];
+  /** The machine the assistant works on, as soon as that is clear; undefined when it is this one. */
+  whenClear(signal: AbortSignal | undefined): Promise<string | undefined>;
   /** Called when the assistant comes to this machine or goes from it. Gives the way to stop. */
   onMove(listener: (isHere: boolean) => void): () => void;
-  /** Has the machine it works on do a call that was made here. */
+  /**
+   * The machine this one has taken the assistant over from although that one didn't hand it over, for as long as it can't
+   * be reached. Nobody knows what it did last: before a mail goes out or something is bought for an entry it may have been
+   * at, the sent mails and the orders say it.
+   */
+  cutOffFrom(): { readonly nodeId: string; readonly name: string; readonly lastOnAt?: number | undefined } | undefined;
+  /** Has the machine it works on do a call that was made here. Does it here when the assistant has come here meanwhile. */
   passOn(method: string, params: unknown, signal: AbortSignal | undefined): Promise<unknown>;
   projects(): Promise<readonly KnownProject[]>;
   wake(nodeId: string, signal: AbortSignal | undefined): Promise<WakeAnswer>;

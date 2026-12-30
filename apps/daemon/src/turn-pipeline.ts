@@ -21,6 +21,7 @@ import {
   type OptionValue,
   type PermissionMode,
   type RiskClass,
+  type SessionRecord,
   type ToolActivitySummary,
   type TurnUsage,
   MAY_HAVE_BEEN_DONE,
@@ -266,6 +267,12 @@ export interface DelegateRequest extends SpawnDelegatedSessionRequest {
   readonly onSessionCreated?: ((sessionId: string) => void) | undefined;
   /** Texts the prompt only names. */
   readonly longTexts?: readonly LongText[] | undefined;
+  /** Its id, where it has to be found again, and what it is set to where that isn't as for a new chat. */
+  readonly session?: {
+    readonly id: string;
+    readonly options: SessionRecord['options'];
+    readonly acpAgentId: string | undefined;
+  } | undefined;
 }
 
 export interface DaemonTurnPipeline {
@@ -376,6 +383,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     extraOverrides?: NarrowSessionCeilingOverrides,
   ): void => {
     if (!sink.getSession(sessionId)) return;
+    // The chat of the assistant lasts, and has the level the user has chosen in it, also when an agent began at a lower one.
+    if (sourceSessionId !== undefined && live.assistant?.isChat(sessionId)) return;
     const existing = engine.getSessionOverrides(sessionId);
     const sourceOverride = sourceSessionId ? engine.getSessionOverrides(sourceSessionId) : undefined;
     const existingCeiling = readSessionCeiling(sink, sessionId);
@@ -496,10 +505,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     if (parentDepth >= MAX_DELEGATE_DEPTH) {
       throw new Error(`Delegation depth limit (${MAX_DELEGATE_DEPTH}) reached; cannot spawn nested subagent`);
     }
-    const activeOrPendingCount = delegatedChildSessions.size + pendingDelegateReservations.size;
-    const hasConcurrentSubagent = activeOrPendingCount > 0;
+    // A chat in which the assistant looks at something changes no project, and is no agent the user or another agent has started.
+    const isLook = (sessionId: string): boolean => live.assistant?.isLook(sessionId) === true;
+    const isForLook = req.session !== undefined && isLook(req.session.id);
+    const hasConcurrentSubagent = pendingDelegateReservations.size > 0 || [...delegatedChildSessions].some((id) => !isLook(id));
     const reservationId = `pending_${randomUUID()}`;
-    pendingDelegateReservations.add(reservationId);
+    if (!isForLook) pendingDelegateReservations.add(reservationId);
     try {
       const elsewhere = req.targetNodeId || req.placement ? await daemon.clusterBridges?.trySpawnRemoteDelegatedSession(req) : undefined;
       if (elsewhere && 'sessionId' in elsewhere) return elsewhere;
@@ -595,14 +606,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         }, req.signal);
         const child = engine.createSession({
           projectId,
-          ...(req.parentSessionId ? { parentSessionId: req.parentSessionId, agent: true } : {}),
+          ...(req.parentSessionId ? { parentSessionId: req.parentSessionId, agent: true, isAside: isForLook } : {}),
           title: req.title,
           ...(parsedDriver?.data ? { driverId: parsedDriver.data } : {}),
           ...(req.model ? { model: req.model } : {}),
+          ...req.session,
           ...(effectiveWorktreePath ? { worktreePath: effectiveWorktreePath } : {}),
           ...(effectiveBranchName ? { branchName: effectiveBranchName } : {}),
         });
         createdChildId = child.id;
+        const acpAgentId = req.session?.acpAgentId;
+        if (acpAgentId) engine.setSessionOverrides(child.id, { ...engine.getSessionOverrides(child.id), acpAgentId });
         tellWarnings(child.id);
         req.onSessionCreated?.(child.id);
         if (req.parentSessionId) {
@@ -613,7 +627,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           }
         }
         narrowSessionCeiling(child.id, req.parentSessionId);
-        markDelegatedChild(child.id, parentDepth + 1);
+        markDelegatedChild(child.id, isForLook ? parentDepth : parentDepth + 1);
         fleet.upsertNode({
           id: `sub_${child.id}`,
           ...(child.parentSessionId ? { parentId: `session:${child.parentSessionId}` } : {}),
@@ -1108,6 +1122,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         if ((child.status === 'idle' || child.status === 'closed') && !child.activeTurnId && !engine.isCutOffByPause(child.id)) {
           const last = readLastAssistant();
           const status = child.status === 'closed' && last.status !== 'completed' ? 'cancelled' : last.status;
+          live.assistantWork?.heard(child.id);
           return { sessionId: child.id, status, content: answerOf(status, last.content), ...resolveChildWorktreeMeta() };
         }
         if (req.signal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped) {
@@ -1122,9 +1137,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         const isElsewhere = daemon.clusterBridges?.worksElsewhere(child.id) === true;
         return daemon.sessionWaits.whileAgentWorks(req.parentSessionId, child.id, () => engine.whileOthersWork(req.parentSessionId, () => new Promise((resolveWait) => {
           let settled = false;
-          const finish = (res: { sessionId: string; status: string; content: string }): void => {
+          const finish = (res: { sessionId: string; status: string; content: string }, isAgentOver = true): void => {
             if (settled) return;
             settled = true;
+            if (isAgentOver) live.assistantWork?.heard(child.id);
             clearTimeout(timer);
             unsub();
             req.signal?.removeEventListener('abort', onAbort);
@@ -1139,10 +1155,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             resolveWait({ ...res, content: answerOf(res.status, res.content), ...resolveChildWorktreeMeta() });
           };
           const onAbort = (): void => {
-            finish({ sessionId: child.id, status: 'cancelled', content: readLastAssistant().content });
+            finish({ sessionId: child.id, status: 'cancelled', content: readLastAssistant().content }, false);
           };
           const timer = req.timeoutMs === undefined ? undefined : setTimeout(() => {
-            finish({ sessionId: child.id, status: 'timeout', content: readLastAssistant().content });
+            finish({ sessionId: child.id, status: 'timeout', content: readLastAssistant().content }, false);
           }, req.timeoutMs);
           unrefTimer(timer);
           const unsub = sink.subscribe((env) => {
@@ -1405,14 +1421,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   /** `window` is how much the model reads at once, in tokens, where that is known. */
   const buildSystemPromptForSession = async (cwd: string, driverId: DriverId, sessionId?: string, window?: number): Promise<string> => {
     // An outside program has its own instructions and its own tools.
-    const parts: string[] = driverId !== 'native' ? [] : [
+    const asAssistant = sessionId === undefined ? undefined : live.assistant?.instructionsFor(sessionId);
+    const parts: string[] = [asAssistant ?? '', ...(driverId !== 'native' ? [] : [
       [
-        `You are GoodVibes, an autonomous coding and operations assistant running on ${process.platform}/${process.arch}.`,
+        asAssistant === undefined
+          ? `You are GoodVibes, an autonomous coding and operations assistant running on ${process.platform}/${process.arch}.`
+          : `You work in GoodVibes, on ${process.platform}/${process.arch}.`,
         `Workspace root: ${cwd}`,
         'Tool guidance: inspect files with `read` (use startLine/endLine for large files) or `grep`/`glob` before editing; prefer targeted `edit`/`multi_edit` over full rewrites; verify changes with `exec` tests/builds; use `delegate` + `delegate_wait` for parallel sub-tasks.',
         DELETE_BY_FULL_PATH,
       ].join('\n'),
-    ];
+    ])];
     const isNonOwner = Boolean(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other');
     const disclosure = 'open';
     const profile = isNonOwner ? undefined : live.ownerProfileStore;
@@ -1599,7 +1618,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         if (pausedFleetSessions.has(ctx.session.id)) {
           throw new Error(CHAT_IS_PAUSED);
         }
-        const project = sink.listProjects().find((p) => p.id === ctx.session.projectId);
+        const project = sink.getProject(ctx.session.projectId);
         const cwd = ctx.session.worktreePath ?? project?.path;
         if (!cwd) {
           throw new Error(`Cannot execute turn: session "${ctx.session.id}" references unregistered project "${ctx.session.projectId}"`);
@@ -2433,6 +2452,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (triggeredSkillsBlock) promptBlocks.push(triggeredSkillsBlock);
           const fromPages = isHeld ? new Map<string, string>() : daemon.pageContexts.waiting(ctx.session.id);
           promptBlocks.push(...fromPages.values());
+          const ofCall = isHeld ? undefined : live.voice?.calls.noteFor(ctx.session.id, ctx.turnId);
+          if (ofCall) promptBlocks.push(ofCall);
           if (!isHeld) await programAdditions.beforeMessage(ctx.session.id, cached!, ctx.signal);
           const program = cached!;
           // Messages of turns that were stopped or failed first go to the program with this one, those that
@@ -2456,7 +2477,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             : recent.slice(seen + 1).filter((m) =>
                 m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && (m.content.trim() || m.attachments?.length)
                 && !handed.some((h) => h.id === m.id));
-          const hasMissedMessage = unseen.some((m) => m.role === 'user' && !m.ownTurn);
+          const hasMissedMessage = unseen.some((m) => m.unasked || (m.role === 'user' && !m.ownTurn));
           if (driver.id !== 'native' && !isHeld) {
             const catchUp = formatHandoffPrefix({
               // Also instructions that have changed since its conversation began.

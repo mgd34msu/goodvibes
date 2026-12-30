@@ -1,4 +1,5 @@
 /** Which calls from another place have to be confirmed with a passkey, where the settings ask for one. */
+import { SPOKEN_CALLS } from '@goodvibes/contracts/spoken-calls';
 import { toPrincipalKey, type AuthPrincipal } from './auth-principals.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { PASSKEY_OFFER_RPC_METHODS } from './principal-isolation.ts';
@@ -52,6 +53,11 @@ const PARTS: ReadonlySet<string> = new Set([
   'voice.recordings.add',
   'voice.recordings.discard',
   'voice.recordings.stop',
+  // A call that was begun with a passkey
+  SPOKEN_CALLS.sound,
+  SPOKEN_CALLS.say,
+  SPOKEN_CALLS.next,
+  SPOKEN_CALLS.end,
 ]);
 
 /** These give out a file of a mail. The first call asks, and the rest of what this device has opened with it follows without. */
@@ -80,8 +86,9 @@ export function needsPasskey(
     return live.activeBrowserHandle?.views.covers(viewId, holder) !== true;
   }
   if (!PARTS.has(method)) return true;
-  if (!method.startsWith('voice.recordings.')) return false;
-  // The dictation of another device is no part of what this one has asked for
-  const id = params && typeof params === 'object' && 'recordingId' in params ? params.recordingId : undefined;
-  return typeof id !== 'string' || live.voice?.recordings.isFree(id, holder) !== true;
+  // The dictation or the call of another device is no part of what this one has asked for
+  const { recordingId, callId } = { ...params as { readonly recordingId?: unknown; readonly callId?: unknown } | undefined };
+  if (method.startsWith('voice.recordings.')) return typeof recordingId !== 'string' || live.voice?.recordings.isFree(recordingId, holder) !== true;
+  if (method.startsWith('voice.call.')) return typeof callId !== 'string' || live.voice?.calls.isFree(callId, holder) !== true;
+  return false;
 }

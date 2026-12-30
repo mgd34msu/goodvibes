@@ -207,11 +207,12 @@ export type ClusterBridgeDaemonPort = Pick<
   | 'sessionWaits'
 > & {
   readonly tools: Pick<DaemonContext['tools'], 'answerForModel'>;
-  readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'>;
+  readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'> & Partial<Pick<DaemonContext['live'], 'assistant'>>;
   readonly programActivities: Pick<DaemonContext['programActivities'], 'showElsewhere'>;
   readonly pausedFleetSessions: ReadonlySet<string>;
   readonly cutOffWork: Pick<CutOffWork, 'hasStarted' | 'goOnWithJob' | 'settle'>;
   readonly sharedChats?: ChatSharer | undefined;
+  readonly connectMachines?: DaemonContext['connectMachines'] | undefined;
 };
 
 function toClusterManagedPolicy(daemon: Pick<DaemonContext, 'managedPolicy'>): ClusterManagedPolicy | null {
@@ -518,6 +519,19 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       const { accepted, snapshot } = sessionReplication?.ingestSessionDelta(senderId, frame) ?? {};
       if (accepted && snapshot) takeReadTexts(snapshot);
     };
+    leases.onCopy = (senderId, frame) => svc.copies.receive(senderId, frame);
+    leases.onCall = (senderId, frame) => svc.calls.receive(senderId, frame);
+    svc.calls.connect((frame, nodeId) => leases.sendWhileLinked(svc.group, frame, nodeId));
+    svc.copies.connect({
+      linked: () => svc.connectedPeerIds(),
+      send: (frame, nodeId) => leases.sendWhileLinked(svc.group, frame, nodeId),
+    });
+    daemon.connectMachines?.(svc);
+    detachFns.push(() => {
+      daemon.connectMachines?.(null);
+      svc.copies.disconnect();
+      svc.calls.disconnect();
+    });
 
     elsewhere.restore();
     rebindMemoryBridge();

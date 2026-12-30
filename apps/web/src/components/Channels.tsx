@@ -19,6 +19,7 @@ import {
   type MessagingChannel,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
+import { useAssistant } from '../lib/assistant-here.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import { isUpToDate, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
@@ -47,6 +48,35 @@ interface Page {
 
 /** Does it, says what was done, and reads the channels again. */
 type Change = (work: () => Promise<string>) => Promise<boolean>;
+
+/** Who answers what comes in there: the assistant once it is set up, or a project. */
+function AnsweredBy({ name, projects, projectId, isOff, onChange }: {
+  /** The name of the channel, for a list that stands beside others. */
+  readonly name?: string | undefined;
+  readonly projects: readonly ProjectRecord[];
+  /** Nothing for the assistant, and for the project used last while there is none. */
+  readonly projectId: string | undefined;
+  readonly isOff?: boolean;
+  readonly onChange: (projectId: string) => void;
+}) {
+  const assistant = useAssistant()?.state;
+  const label = assistant?.chat ? 'Who answers there' : 'Project its messages are for';
+  return (
+    <Field label={label}>
+      <select
+        className="gv-select"
+        aria-label={name && (assistant?.chat ? `Who answers in ${name}` : `Project the messages of ${name} are for`)}
+        value={projectId ?? ''}
+        disabled={isOff}
+        onChange={(event) => onChange(event.target.value)}
+      >
+        <option value="">{assistant?.chat ? `${assistant.settings.name}, your assistant` : 'The one you used last'}</option>
+        {projectId && !projects.some((project) => project.id === projectId) && <option value={projectId}>No longer in GoodVibes</option>}
+        {projects.map((project) => <option key={project.id} value={project.id}>{assistant?.chat ? `The project ${project.name}` : project.name}</option>)}
+      </select>
+    </Field>
+  );
+}
 
 function NewChannel({ call, isOff, projects, change }: {
   readonly call: ProgramRpcCall;
@@ -98,12 +128,7 @@ function NewChannel({ call, isOff, projects, change }: {
           Only your own account can write to GoodVibes there. After saving you get a code to send once from that account.
         </div>
       )}
-      <Field label="Project its messages are for">
-        <select className="gv-select" value={projectId} onChange={(event) => setProjectId(event.target.value)}>
-          <option value="">The one you used last</option>
-          {projects.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-        </select>
-      </Field>
+      <AnsweredBy projects={projects} projectId={projectId} onChange={setProjectId} />
       <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !isWhole}>Add It</button>
     </form>
   );
@@ -228,25 +253,16 @@ function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, chang
             <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !message.trim()}>Send</button>
           </form>
         )}
-        <Field label="Project its messages are for">
-          <select
-            aria-label={`Project the messages of ${label} are for`}
-            className="gv-select"
-            value={projectId ?? ''}
-            disabled={isOff}
-            onChange={(event) => {
-              const chosen = event.target.value;
-              void change(async () => {
-                await changeChannel(call, id, { projectId: chosen || null });
-                return `Saved the project of ${label}.`;
-              });
-            }}
-          >
-            <option value="">The one you used last</option>
-            {projectId && !projects.some((project) => project.id === projectId) && <option value={projectId}>No longer in GoodVibes</option>}
-            {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
-          </select>
-        </Field>
+        <AnsweredBy
+          name={label}
+          projects={projects}
+          projectId={projectId}
+          isOff={isOff}
+          onChange={(chosen) => void change(async () => {
+            await changeChannel(call, id, { projectId: chosen || null });
+            return `Saved who answers in ${label}.`;
+          })}
+        />
         {(isTelegram || accountRequired) && (
           <Field
             label={!accountRequired ? 'IDs of the accounts that may write' : kind === 'whatsapp' ? 'Your phone numbers' : 'Your account IDs'}

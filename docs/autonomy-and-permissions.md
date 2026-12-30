@@ -17,7 +17,7 @@ Cycle autonomy live in the TUI with `Shift+Tab`, adjust it in `/autonomy` or `/s
 | `max` | `just-vibes` | Runs everything without a card, except purchases, and without a decision model. Only the `never-run` list, your own deny rules and those of policy packs refuse something |
 | `yolo` | `yolo` | Like `max`, and it also skips your saved deny rules and those of policy packs (requires explicit opt-in confirmation in UI). A tool turned off for the session, as `--disallowed-tools` does, stays off |
 
-At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing (unless you switch off **Sandbox for Commands** in the settings), SSRF guards, and payment-card containment stay in force. You are asked about every purchase at every stop, see [Purchases](#purchases). What opens or unlocks something in your home through [Home Assistant](modules-and-mcp.md#personal-channels--smart-home-8) runs only when you approved exactly that on its card, so the agent can't do it where no card comes.
+At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing (unless you switch off **Sandbox for Commands** in the settings), SSRF guards, and payment-card containment stay in force. You are asked about every purchase at every stop, see [Purchases](#purchases). What opens or unlocks something in your home through [Home Assistant](modules-and-mcp.md#personal-channels--smart-home-9) runs only when you approved exactly that on its card, so the agent can't do it where no card comes.
 
 You can change the stop while a reply runs. The reply goes on, and the new stop counts from the agent's next action, also for the agents it has started. A card that is already open stays open until you answer it.
 
@@ -100,7 +100,7 @@ GoodVibes does not lock governance to a single vendor. You can point System One 
 
 What the decision model decided is kept on this computer for 30 days, and what you allowed or refused yourself for good. How well it decides is shown under **Settings → Diagnostics → Measurements and decisions** in the web app and under **How well it decides…** on the page of the decision model in the terminal app. There you also set from how many decisions on you want to be told.
 
-The other computers of your group take over the decision model and its fallbacks, but not their keys: give each computer its own. A server that is on one computer alone, such as `localhost`, stays set on that computer only.
+The other computers of your group take over the decision model, its fallbacks and [their keys](web-desktop-and-remote.md#what-the-machines-of-a-group-share). A server that is on one computer alone, such as `localhost`, stays set on that computer only.
 
 ### What the decision model is asked
 

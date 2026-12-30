@@ -22,6 +22,7 @@ import { doInSteps } from '@goodvibes/sandbox';
 import { imagesOfCall, type ReadImage } from '@goodvibes/tools-core';
 import { withAttachedTexts } from './attachment-files.ts';
 import { writtenOf } from './failed-reply.ts';
+import { WRITTEN_UNASKED } from './own-turns.ts';
 import { keepSeenFile, readSeenFile, withContentsNow } from './seen-files.ts';
 
 /** A message for the model as it is kept: without what the store has in another place. */
@@ -272,11 +273,15 @@ function fromStoredMessage(sink: EventSink, m: MessageRecord): ConversationMessa
       return [{ id: m.id, turnMessageId: m.id, role: 'assistant', content: [writtenOf(m), `[${m.error}]`].filter(Boolean).join('\n\n') }];
     }
     const reply = fromReply(sink, m);
+    // It stands between two replies, or first of all.
+    if (m.unasked) return [{ id: `${m.id}_unasked`, role: 'user', content: WRITTEN_UNASKED, written: '' }, ...reply];
     return m.attachments?.length && reply.length === 0 ? [{ id: m.id, role: 'assistant', content: '', attachments: m.attachments }] : reply;
   }
   if (!m.content.trim() && !m.attachments?.length) return [];
   // An outside program went on by itself. The model still needs something to stand between two replies.
   if (m.ownTurn) return [{ id: m.id, role: 'user', content: `[The user did not write this. ${m.content}]`, written: '' }];
+  // Its text says so itself.
+  if (m.happened) return [{ id: m.id, role: 'user', content: m.content, written: '' }];
   return [{ id: m.id, role: m.isSummary ? 'user' : m.role, content: m.content, ...(m.attachments?.length ? { attachments: m.attachments } : {}) }];
 }
 

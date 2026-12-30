@@ -1,5 +1,7 @@
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import type {
+  AssistantMachines,
+  AssistantPart,
   AutonomyLevel,
   DriverId,
   GoodVibesModule,
@@ -11,6 +13,7 @@ import type {
   ProjectRecord,
   ReasoningEffort,
   SessionRecord,
+  ShareList,
 } from '@goodvibes/contracts';
 import type {
   AgentDriver,
@@ -25,6 +28,7 @@ import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import type { JudgmentAdapterKind, JudgmentPort } from '@goodvibes/judgment';
 import type { EventSink, KernelWsHub, ModuleRegistry, SessionEngine } from '@goodvibes/kernel';
+import type { Assistant } from '@goodvibes/mod-assistant';
 import type { BrowserController } from '@goodvibes/mod-browser';
 import type { ChannelManager } from '@goodvibes/mod-channels';
 import type { CiCheckRun, CiWatchService, CiWatchTarget } from '@goodvibes/mod-ci-watch';
@@ -73,6 +77,7 @@ import type {
   McpToolPinStore,
   ToolRegistry,
 } from '@goodvibes/tools-core';
+import type { AssistantWork } from './assistant-work.ts';
 import type { DaemonAuthManager, WorkspaceContainmentTools } from './auth-principals.ts';
 import type { DaemonAutoUpdater, DaemonAutoUpdaterOptions } from './auto-updater.ts';
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
@@ -117,6 +122,7 @@ import type { RunningHooks } from './running-hooks.ts';
 import type { ServiceStart } from './service-start.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 import type { SharedChats } from './shared-chats.ts';
+import type { SharedLists } from './shared-lists.ts';
 import type { TailscaleOrigins } from './tailscale-origins.ts';
 import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
@@ -462,6 +468,10 @@ export interface DaemonLiveServices {
   mailFiles: FileOpenings | null;
   /** What devices are told of the dates to remember; null when that module has not been on yet. */
   dateReminders: OutsideReminders | null;
+  /** Set up or not; null while its module is off. */
+  assistant: Assistant | null;
+  /** Follows for it what works without the user. */
+  assistantWork: AssistantWork | null;
   /** On registered SSH hosts. */
   areSshCommandsRunning: boolean;
   readonly optInRuntimes: DaemonOptInRuntimes;
@@ -772,6 +782,17 @@ export interface DaemonContext {
   // Distributed cluster, handoff v2, share/rooms, and OIDC services
   clusterBridges?: DaemonClusterBridges | undefined;
   handoffV2?: DaemonHandoffV2Service | undefined;
+  /** Which of the user's machines the assistant works on, and what the others have. Without a group it is always this one. */
+  assistantMachines: AssistantMachines;
+  /** Called with what the assistant tells of itself when its module comes on, and with nothing when it goes off. */
+  onAssistantPart: (part: AssistantPart | undefined) => void;
+  /** Whatever the machines of the group share is told here when there is a way to them, and with null when there is none any more. */
+  connectMachines: (svc: ClusterService | null) => void;
+  /** What the user sets up on one machine of the group and has on all of them. */
+  sharedLists: SharedLists;
+  shareList: ShareList;
+  /** The project here that is the same as one of another machine. */
+  projectHere: (projectId: string) => string | undefined;
   shareAndRooms?: DaemonShareAndRoomsService | undefined;
   oidcAuth?: DaemonOidcAuthService | undefined;
   // Execution runtime, MCP gateway, and external protocol services

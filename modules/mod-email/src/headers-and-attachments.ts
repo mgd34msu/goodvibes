@@ -1,6 +1,6 @@
 import type * as net from 'node:net';
 import type * as tls from 'node:tls';
-import { partHasLineBreak, partsNotRead, type OutsideKey, type PdfQuestion } from '@goodvibes/contracts';
+import { partHasLineBreak, partsNotRead, type OutsideKey, type PdfQuestion, type ShareList } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ReadApart } from '@goodvibes/kernel';
 import type { UntrustedContentLedger } from '@goodvibes/policy';
@@ -79,6 +79,20 @@ export type EmailSenderFn = (msg: {
   readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
 }) => Promise<{ readonly messageId: string }>;
 
+/** A mail that has just come into an inbox. */
+export interface MailThatCameIn {
+  readonly id: string;
+  readonly accountId: string;
+  readonly fromAddr: string;
+  readonly subject: string;
+  /** Where its text begins; the whole of it when it isn't very long. */
+  readonly text: string;
+  readonly receivedAt: number;
+  /** When it came into the mailbox, where that is known. `receivedAt` can be what its sender says. */
+  readonly arrivedAt?: number | undefined;
+  readonly messageId?: string | undefined;
+}
+
 export interface EmailTransportOptions {
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
@@ -98,6 +112,8 @@ export interface EmailTransportOptions {
   readonly onAccounts?: ((accounts: readonly EmailAccountRecord[]) => void) | undefined;
   /** Called after stored mails were added, changed or taken away, once for all that happens in one go. */
   readonly onMailsChanged?: (() => void) | undefined;
+  /** Gets each mail that comes into an inbox, once. Those that were there when it was connected are none of them. */
+  readonly onMailCameIn?: ((mail: MailThatCameIn) => void) | undefined;
   readonly pollIntervalMs?: number | undefined;
   /** Resolves when the start is over. The mailboxes are asked for the first time then. */
   readonly whenStarted?: (() => Promise<void>) | undefined;
@@ -124,6 +140,8 @@ export interface EmailTransportOptions {
   readonly writeLarge?: ((write: () => void) => void) | undefined;
   /** Reads what takes long in a thread. */
   readonly readApart?: ReadApart | undefined;
+  /** For what the other machines of the group are to have too. */
+  readonly shareList?: ShareList | undefined;
 }
 
 export const VALID_FOLDERS: ReadonlySet<EmailFolder> = new Set(EMAIL_FOLDERS);

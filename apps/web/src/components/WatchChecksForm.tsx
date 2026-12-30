@@ -6,13 +6,15 @@ import { useProjectRemotes } from '../lib/use-project-remotes.ts';
 import { ElsewhereLine } from './ElsewhereLine.tsx';
 import { AS_TYPED } from './FormField.tsx';
 
-export function WatchChecksForm({ client, isConnected, hostId, cwd, from, onAdded, onNotify }: {
+export function WatchChecksForm({ client, isConnected, hostId, cwd, from, isPart = false, onAdded, onNotify }: {
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
   readonly hostId: string;
   readonly cwd: string;
   /** Where repairs of a check that fails belong to. */
   readonly from: Readonly<Record<string, unknown>>;
+  /** It stands below what it belongs to, which names it and has the card. */
+  readonly isPart?: boolean | undefined;
   readonly onAdded: () => void;
   readonly onNotify: Notify;
 }) {
@@ -50,13 +52,13 @@ export function WatchChecksForm({ client, isConnected, hostId, cwd, from, onAdde
   );
   return (
     <form
-      className="gv-card"
+      className={isPart ? 'gv-dest-stack' : 'gv-card'}
       onSubmit={(event) => {
         event.preventDefault();
         watch();
       }}
     >
-      <strong>Watch GitHub Checks</strong>
+      {!isPart && <strong>Watch GitHub Checks</strong>}
       {elsewhere && <ElsewhereLine server={elsewhere.server} forge="GitHub" />}
       {field('repository', 'Repository on GitHub, as owner/name', 'owner/name', repository)}
       {field('branch', 'Branch or commit', 'Branch or commit', branch)}

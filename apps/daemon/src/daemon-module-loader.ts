@@ -53,6 +53,8 @@ import {
   type RollbackSyncResult,
   whatWorktreesNeed,
 } from '@goodvibes/vcs-git';
+import { assistantOptions } from './assistant-host.ts';
+import { assistantTeller, calendarThing, dateThing, mailThing, notRunThing, workflowThing } from './assistant-sources.ts';
 import {
   authorizePrincipalSessionScope,
   buildDefaultExportRedactionContext,
@@ -75,6 +77,7 @@ import {
   type SessionScopeLookup,
   type WorkspaceContainmentTools,
 } from './auth-principals.ts';
+import { chatsOfCalls } from './calls-in-chats.ts';
 import { commandFolder } from './command-folder.ts';
 import type { DaemonAuthoritySync } from './daemon-authority-sync.ts';
 import { canonicalizeWorktreePath } from './daemon-boot.ts';
@@ -111,6 +114,7 @@ import { registerAllowedOriginRpcs } from './rpc-allowed-origins.ts';
 import { registerConnectionRpcs } from './rpc-connections.ts';
 import { registerDecisionModelRpcs } from './rpc-decision-model.ts';
 import { registerConversationRpcs } from './rpc-conversations.ts';
+import { registerMachineRpcs } from './rpc-machines.ts';
 import { registerProgramAccountRpcs } from './rpc-program-accounts.ts';
 import { registerProgramSignInRpcs } from './rpc-program-sign-ins.ts';
 import { registerProviderRpcs } from './rpc-providers.ts';
@@ -118,6 +122,7 @@ import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
 import { checkpointOf } from './safety-checkpoints.ts';
+import { sharedKeys } from './shared-keys.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
 
@@ -544,6 +549,7 @@ export function populateOptInCatalog(deps: {
     return undefined;
   };
 
+  const tellAssistant = assistantTeller(daemonCtx);
   const messageSharing = daemonCtx.clusterBridges?.messages;
   const mailNotices = new MailNotices(sink, channelBridge, () => messageSharing);
   messageSharing?.addTaker(() => live.channelManager);
@@ -595,10 +601,11 @@ export function populateOptInCatalog(deps: {
       void refreshJudgmentAndCalibration().then(() => refreshEmbeddingProvidersAsync()).catch(() => {});
     },
     onTriggerBusEvent: channelBridge.handleTriggerBusEvent,
+    onTriggerFailed: (firingId, rule, why) => tellAssistant([notRunThing(firingId, `Trigger: ${rule.name}`, why)]),
     onClusterStateMutated: (method) => {
       // Before the group's list takes the place of the one here. The rules of this machine alone would wipe the group's.
       if (method === 'cluster.group.join') authoritySync.bringNeverRunRules();
-      if (method === 'cluster.group.join' || method === 'cluster.group.create') authoritySync.bringModels();
+      if (method === 'cluster.group.join' || method === 'cluster.group.create') authoritySync.bringSettings();
       authoritySync.applyClusterStateToLocal();
       if (method === 'cluster.group.create') {
         if (policy.listNeverRunPatterns().length > 0) {
@@ -725,7 +732,7 @@ export function populateOptInCatalog(deps: {
     resolveProjectPath: (projectId) => {
       const caller = requestPrincipalStorage.getStore();
       if (!isPrincipalAllowedProject(caller, projectId)) return undefined;
-      return sink.listProjects().find((p) => p.id === projectId)?.path;
+      return sink.getProject(projectId)?.path;
     },
     listProjects: () => sink.listProjects(),
     projectFolderOf: (sessionId) => projectFolderOf(sink, sessionId),
@@ -764,6 +771,8 @@ export function populateOptInCatalog(deps: {
     onWorkflowsReady: (eng) => {
       live.workflowsEngine = eng;
       daemonCtx.clusterBridges?.onWorkflowsReady(eng);
+      // What the user has stopped is no news for them.
+      if (eng) eng.onOwnRunOver = (run, workflow) => { if (run.status !== 'cancelled') tellAssistant([workflowThing(run, workflow)]); };
     },
     whenToolsReady: (toolNames) => daemonCtx.whenToolsReady(toolNames),
     resolveWorkflowParentRunId: workflowRunOf,
@@ -837,6 +846,7 @@ export function populateOptInCatalog(deps: {
       }));
     },
     onVoiceReady: (voice) => { live.voice = voice; },
+    chatsOfCalls: chatsOfCalls(daemonCtx),
     onSshRuns: (areRunning) => {
       live.areSshCommandsRunning = areRunning;
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: SSH_RUNS_CHANGED }, { adminOnly: true });
@@ -1157,10 +1167,12 @@ export function populateOptInCatalog(deps: {
     onMailsChanged: () => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'mail.updated' }, { adminOnly: true });
     },
+    onMailCameIn: (mail) => tellAssistant([mailThing(mail)]),
     onMailFilesReady: (openings) => { live.mailFiles = openings; },
     onCalendarChanged: () => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'calendar.updated' }, { adminOnly: true });
     },
+    onCalendarNews: (news) => tellAssistant(news.map(calendarThing)),
     onOccasionsChanged: () => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'occasions.updated' }, { adminOnly: true });
     },
@@ -1178,15 +1190,17 @@ export function populateOptInCatalog(deps: {
     messageSharing,
     onOccasionDue: (due, reminders) => {
       if (live.daemonStopped || sink.isClosed()) return;
-      channelBridge.dispatchScopedPush({
+      const devices = channelBridge.dispatchScopedPush({
         title: due.length === 1 ? 'A date is coming up' : `${due.length} dates are coming up`,
         body: due.map(reminderText).join(' '),
         data: { kind: 'occasion-due' },
         about: `dates:${reminders}`,
         requiredAnyScopes: ['admin'],
       });
+      tellAssistant(due.map((date) => dateThing(date, devices > 0)));
     },
     onDateReminders: (reminders) => { live.dateReminders = reminders; },
+    assistant: assistantOptions({ daemon: daemonCtx, begin: turnPipeline.spawnDelegatedSession, tellDevices: channelBridge.dispatchScopedPush }),
     resolveEntryTransport: () => {
       const currentTransport = requestTransportStorage.getStore();
       if (currentTransport) {
@@ -1232,6 +1246,8 @@ export function populateOptInCatalog(deps: {
     },
     onChannelMessagesLeftOut: (channelId, text) => channelBridge.noteInChannelSession(channelId, text),
     isMessageInSession: (messageId) => channelBridge.isInSession(messageId),
+    shareList: daemonCtx.shareList,
+    projectHere: daemonCtx.projectHere,
     isNeverRun: (command, workspaceRoot, stop) => policy.checkNeverRunAside(command, workspaceRoot, stop),
     isProgramNeverRun: (path) => policy.checkNeverRun(path) !== undefined,
     runsWithoutAsking: (sessionId) => policy.runsLikeMax(engine.permissionModeOf(sessionId))
@@ -1323,6 +1339,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       registerSystemRpcs(monitoredCtx, daemonCtx);
       registerAllowedOriginRpcs(monitoredCtx, daemonCtx);
       registerDeviceAddressRpc(monitoredCtx, daemonCtx);
+      registerMachineRpcs(monitoredCtx, daemonCtx);
       registerUsageRpcs(monitoredCtx, daemonCtx);
       registerCopiedHomeRpcs(monitoredCtx, daemonCtx.copiedHome);
       daemonCtx.handoffV2?.registerRpcs(monitoredCtx);
@@ -1334,24 +1351,29 @@ export async function registerCoreAndBuiltinModules(deps: {
   });
 
   await registry.register(coreModule);
+  const useChangedKeys = (names: readonly string[]): void => {
+    for (const name of names) {
+      for (const listener of live.secretListeners) listener(name);
+      daemonCtx.execution?.onSecretChanged(name);
+    }
+    const syncEval = buildJevEvaluator();
+    policy.setJevEvaluator(syncEval);
+    const rawTaintPort = live.currentJudgmentPort ? stripCalibratedBands(live.currentJudgmentPort) : undefined;
+    policy.setTaintPort(rawTaintPort, { endpoint: getLatestCalibrationEndpoint() });
+    nativeDriver?.providerHealth.clearAll();
+    refreshEmbeddingProviders();
+    // What it leads to can be another one by now. The others stay as they are.
+    void secrets.warmExternalRefsAsync([...names], process.env, { bypassCache: true })
+      .then(async () => {
+        await refreshJudgmentAndCalibration();
+        await refreshEmbeddingProvidersAsync();
+      })
+      .catch(() => {});
+  };
+  const shared = daemonCtx.sharedLists.share(sharedKeys(secrets, useChangedKeys));
+  secrets.onChanged = () => shared.changed();
   await registry.register(createSecretsModule(secrets, {
-    onChange: (changedKey) => {
-      for (const listener of live.secretListeners) listener(changedKey);
-      daemonCtx.execution?.onSecretChanged(changedKey);
-      const syncEval = buildJevEvaluator();
-      policy.setJevEvaluator(syncEval);
-      const rawTaintPort = live.currentJudgmentPort ? stripCalibratedBands(live.currentJudgmentPort) : undefined;
-      policy.setTaintPort(rawTaintPort, { endpoint: getLatestCalibrationEndpoint() });
-      nativeDriver?.providerHealth.clearAll();
-      refreshEmbeddingProviders();
-      // What it leads to can be another one by now. The others stay as they are.
-      void secrets.warmExternalRefsAsync([changedKey], process.env, { bypassCache: true })
-        .then(async () => {
-          await refreshJudgmentAndCalibration();
-          await refreshEmbeddingProvidersAsync();
-        })
-        .catch(() => {});
-    },
+    onChange: (changedKey) => useChangedKeys([changedKey]),
     namesInEnvironment: () => namesInEnvironment({ nativeDriver, pluginHost: daemonCtx.pluginHost, github, sink }),
   }));
   const rawVcsGitModule = createVcsGitModule({
@@ -1598,9 +1620,14 @@ export async function autoLoadEnabledOptInModules(deps: EnabledModulesDeps & {
   for (const entry of enabledOptInEntries(deps).sort((a, b) => isLast(a) - isLast(b))) {
     const modId = entry.manifest.id;
     if (!registry.has(modId)) {
-      const mod = createContainedOptInModule(entry);
+      const made: GoodVibesModule[] = [];
       try {
-        await registry.register(mod);
+        // Another machine of the group may have it switched on here at the same moment.
+        await registry.ensureRegistered(modId, () => {
+          const mod = createContainedOptInModule(entry);
+          made.push(mod);
+          return mod;
+        });
         failedBootModules.delete(modId);
       } catch (err) {
         const safeErr = redactLocalText(thrownText(err), secretValuesProvider());
@@ -1612,7 +1639,7 @@ export async function autoLoadEnabledOptInModules(deps: EnabledModulesDeps & {
           // best-effort cleanup if module partially registered before throwing
         }
         try {
-          await mod.dispose?.();
+          for (const mod of made) await mod.dispose?.();
         } catch {
           // best-effort cleanup of partially initialized module handles/services
         }

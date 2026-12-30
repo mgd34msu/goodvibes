@@ -1,7 +1,9 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { calendarDayIn, chatsOf, defineModule, startOfDayIn, userTimeZone, type GoodVibesModule } from '@goodvibes/contracts';
+import {
+  calendarDayIn, chatsOf, defineModule, startOfDayIn, userTimeZone, type GoodVibesModule, type SharedListHandle, type ShareList,
+} from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_PAYMENTS_VAULT_MIGRATIONS } from './migrations.ts';
@@ -43,6 +45,7 @@ import {
 } from './money.ts';
 import { isOtherService, receiverOf, sayPageRefused, sayWhoGetsCard, type CardReceiver } from './payment-services.ts';
 import { buysWithoutAnswer, PurchaseWaits, type PurchaseHost } from './purchase-waits.ts';
+import { sharedPayments } from './shared-payments.ts';
 
 export interface TokenizedPaymentProfile {
   readonly id: string;
@@ -643,8 +646,12 @@ export function createPaymentsModule(
     readonly readExchangeRates?: ((stop: AbortSignal) => Promise<string>) | undefined;
     readonly onReady?: ((handle: PaymentsRuntimeHandle | null) => void) | undefined;
     readonly orderAnswerTiming?: OrderAnswerTiming | undefined;
+    /** For what the other machines of the group are to have too. */
+    readonly shareList?: ShareList | undefined;
   },
 ): GoodVibesModule {
+  let shared: readonly SharedListHandle[] = [];
+  const tellOthers = (): void => { for (const list of shared) list.changed(); };
   let store: PaymentVaultStore | null = null;
   let windows: PurchaseWindowManager | null = null;
   let waits: PurchaseWaits | null = null;
@@ -668,7 +675,10 @@ export function createPaymentsModule(
           // Not within the change that stopped it, which may still be writing.
           if (wasAtBank && (win.state === 'denied' || win.state === 'cancelled')) queueMicrotask(() => { tellStoppedAtBank(win); });
         },
-        onChanged: () => options?.purchaseHost?.changed(),
+        onChanged: () => {
+          options?.purchaseHost?.changed();
+          tellOthers();
+        },
         onUnclearAnswer: (windowId) => waits?.leaveUnclear(windowId),
         onAnsweredByChannel: (win, text) => options?.purchaseHost?.tellByChannel(win, text, true),
       });
@@ -883,7 +893,10 @@ export function createPaymentsModule(
       };
       const listCards = () => getStore().listProfiles().map(asCard);
       const s = getStore();
-      s.onListChanged = () => ctx.listChanged?.('payments');
+      s.onListChanged = () => {
+        ctx.listChanged?.('payments');
+        tellOthers();
+      };
       cardStore.onListChanged = s.onListChanged;
       const w = getWindows();
       /** Records what became of an order that was sent. One the shop does not have no longer counts. */
@@ -896,6 +909,25 @@ export function createPaymentsModule(
         })();
         if (state !== 'approved') clearPartialFillLocksForWindow(windowId);
       };
+      /** Deletes a card with its stored number and CVV. Gives its open purchases, which are cancelled. */
+      const deleteCard = (profileId: string): { readonly isDeleted: boolean; readonly cancelled: readonly PurchaseWindowRecord[] } => {
+        const cancelled = w.cancelProfileWindows(profileId);
+        pruneStalePartialFillLocks();
+        cardStore.deleteCardMaterial(profileId);
+        return { isDeleted: s.deleteProfile(profileId), cancelled };
+      };
+      const { shareList } = options ?? {};
+      shared = shareList ? sharedPayments(db, {
+        store: () => s,
+        cards: cardStore,
+        windows: () => w,
+        deleteCard: (profileId) => { deleteCard(profileId); },
+        dropOrder: (windowId) => settleOrder(windowId, 'cancelled', 'The order was not placed.'),
+        onPut: () => {
+          ctx.listChanged?.('payments');
+          options?.purchaseHost?.changed();
+        },
+      }).map((list) => shareList(list)) : [];
       /** The window of an order the user settles, since nobody knows yet whether the shop took it. */
       const windowOfOpenOrder = (method: string, purchaseId: string): string => {
         assertAllowedApprovalTransport(options?.resolveEntryTransport?.(method) ?? 'remote-unpaired');
@@ -1110,10 +1142,8 @@ export function createPaymentsModule(
         description: 'Delete a card with its stored number and CVV. Its open purchases are cancelled, and stand in `purchases`',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
-          const cancelled = getWindows().cancelProfileWindows(p.id);
-          pruneStalePartialFillLocks();
-          cardStore.deleteCardMaterial(p.id);
-          return { deleted: getStore().deleteProfile(p.id), purchases: listed(cancelled) };
+          const { isDeleted, cancelled } = deleteCard(p.id);
+          return { deleted: isDeleted, purchases: listed(cancelled) };
         },
       });
 
@@ -2410,6 +2440,8 @@ export function createPaymentsModule(
       });
     },
     dispose() {
+      for (const list of shared) list.stop();
+      shared = [];
       for (const windowId of bankChecks.openIds()) endBankCheck(windowId);
       bankChecks.clear();
       busyAtBank.clear();

@@ -3,9 +3,12 @@
  * their keys are in the encrypted store.
  */
 import {
+  CONNECTION_FORMATS,
   connectionCheckLine,
   connectionNameProblem,
   DriverIdSchema,
+  isThisComputer,
+  type SharedList,
   type Connection,
   type ConnectionCheck,
   type ConnectionInput,
@@ -20,6 +23,7 @@ import {
   listedProblem,
   nameStoredKey,
   parseLocalEnvEndpoints,
+  putConnection,
   readConnectionFile,
   removeConnection,
   uncheckedAddress,
@@ -32,6 +36,7 @@ import {
 } from '@goodvibes/driver-native';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import { RESERVED_BUILTIN_PROVIDER_IDS } from '@goodvibes/tools-core';
+import { z } from 'zod';
 import type { LastingPlace } from './lasting-place.ts';
 
 export type ConnectionQuestion = Omit<ConnectionInput, 'name' | 'models'>;
@@ -55,6 +60,18 @@ export interface ConnectionsOptions extends ConnectionPlace {
   /** Ends the questions to the servers when the service stops. They are asked again when it starts. */
   readonly stopped: AbortSignal;
 }
+
+const FormatSchema = z.enum(CONNECTION_FORMATS);
+const SharedConnectionSchema = z.object({
+  name: z.string(),
+  address: z.string(),
+  format: FormatSchema,
+  models: z.array(z.string()),
+  hasKey: z.boolean(),
+  keyName: z.string().optional(),
+  unchecked: z.object({ address: z.string(), format: FormatSchema.optional(), isKept: z.boolean().optional() }).optional(),
+});
+type SharedConnection = z.infer<typeof SharedConnectionSchema>;
 
 const GONE = 'This connection is no longer there.';
 
@@ -210,6 +227,40 @@ export class Connections {
       onChanged();
       await lasting?.removeConnection(id);
     });
+  }
+
+  /** The connections as the other machines of the group have them too. A server on this computer is not on the others. */
+  shared(onPut: () => void): SharedList {
+    const { path, native, secrets, isTaken, onChanged } = this.options;
+    const entries = (): ReadonlyMap<string, SharedConnection> => new Map(readConnectionFile(path).entries.flatMap((entry) => {
+      const { id, name, address, format, keyName, models, unchecked, spec } = entry;
+      if (!spec || isThisComputer(new URL(spec.defaultBaseUrl).hostname)) return [];
+      return [[id, {
+        name, address, format, models: [...models], hasKey: secrets.has(connectionKeyName(id)),
+        ...(keyName === undefined ? {} : { keyName }), ...(unchecked ? { unchecked } : {}),
+      }]];
+    }));
+    const isThere = (id: string): boolean => readConnectionFile(path).entries.some((entry) => entry.id === id);
+    return {
+      name: 'connections',
+      all: entries,
+      get: (id) => entries().get(id),
+      put: (id, value) => this.inTurn(async () => {
+        const { hasKey, ...connection } = SharedConnectionSchema.parse(value);
+        if (!isThere(id) && isTaken(id)) return 'declined';
+        if (hasKey && !secrets.has(connectionKeyName(id))) return 'later';
+        await putConnection(path, id, connection);
+        await nameStoredKey(path, id, (name) => secrets.has(name));
+        this.forget(id);
+        const entry = entryIn(path, id);
+        native.connectionChanged(id, entry.models.map((model) => ({ id: model })));
+        void this.ask(entry);
+        onChanged();
+        return 'put';
+      }),
+      remove: async (id) => { if (isThere(id)) await this.remove(id); },
+      onPut,
+    };
   }
 
   /** Whether it works as it was just found, in a sentence. */

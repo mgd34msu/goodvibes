@@ -520,6 +520,7 @@ export class ClusterService {
       connect: (peer, isAsked) => this.dialPeer(peer, isAsked),
       disconnect: (peerId) => this.wsMesh?.disconnectPeer(peerId),
       changed: () => this.tellChanged(),
+      looked: () => { if (!this.disposed) this.known.noticeSilence(); },
     });
     this.cards = new AddressCards({
       nodeId: this.group.nodeId,

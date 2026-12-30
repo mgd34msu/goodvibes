@@ -480,6 +480,8 @@ export function App() {
   const chats = useListedChats(clientStore);
   const projects = useProjectList(clientStore);
   const assistantProject = useClientStore(clientStore, (state) => state.assistantProject);
+  /** A chat that isn't in the list can be one of an agent of the assistant on another computer. Loading it tells. */
+  const mayBeElsewhere = isEverythingHere && assistantProject !== undefined;
   const approvals = usePendingApprovals(clientStore);
   const pendingSecretPrompts = usePendingSecretPrompts(clientStore);
   useEffect(() => forgetEndedSecretDrafts(activeEnvId, pendingSecretPrompts), [activeEnvId, pendingSecretPrompts]);
@@ -814,7 +816,7 @@ export function App() {
       !explicitlyDeleted
       && recentlyCreatedSessionRef.current?.id === activeSessionId
       && recentlyCreatedSessionRef.current.hostEpoch === hostEpochRef.current;
-    if (isFreshlyCreated) return;
+    if (isFreshlyCreated || (mayBeElsewhere && !explicitlyDeleted)) return;
     const isAuthoritativeSnapshot =
       explicitlyDeleted
       || sessions.length > 0
@@ -826,7 +828,7 @@ export function App() {
       // With a link that leads back to it at the same moment nothing else has changed
       setTimesLeft((times) => times + 1);
     }
-  }, [activeSessionId, connection, hasCursor, deletedAtCursorBySession, drivers.length, projects.length, sessions, chats, timesLeft]);
+  }, [activeSessionId, connection, hasCursor, deletedAtCursorBySession, drivers.length, mayBeElsewhere, projects.length, sessions, chats, timesLeft]);
 
   // GoodVibes may have been updated while the connection was gone. Then the new page is loaded, by itself or with the button in the top bar.
   useEffect(() => {
@@ -958,6 +960,7 @@ export function App() {
       && (
         isUnknown
         || sessions.some((s) => s.id === activeSessionId)
+        || (mayBeElsewhere && deletedAtCursorBySession?.[activeSessionId] === undefined)
         || (
           recentlyCreatedSessionRef.current?.id === activeSessionId
           && recentlyCreatedSessionRef.current.hostEpoch === reqEpoch
@@ -992,7 +995,7 @@ export function App() {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
       return undefined;
     }
-  }, [activeSessionId, callWithStepUp, newProjectPath, notify, defaultDriver, deletedAtCursorBySession, sessions]);
+  }, [activeSessionId, callWithStepUp, newProjectPath, notify, defaultDriver, deletedAtCursorBySession, mayBeElsewhere, sessions]);
 
   /** Sends to the chat what was written on another page. When that fails, it stands in the message box of the computer it was for. */
   const sendToChat = async (text: string): Promise<void> => {
@@ -1560,7 +1563,7 @@ export function App() {
           <AppTopbar
             destination={destination}
             activeSession={activeSession}
-            activeProject={destination === 'chat' && assistantProject && activeSession?.projectId === assistantProject.id ? assistantProject : activeProject}
+            activePlace={(destination === 'chat' && (activeSession?.machine ?? (activeSession?.projectId === assistantProject?.id && assistantProject))) || activeProject}
             activeFleetCount={activeFleetCount}
             inspectorOpen={inspectorOpen}
             pluginLines={pluginScreen.lines}
@@ -1682,6 +1685,7 @@ export function App() {
               hostId={activeEnvId}
               activeSession={activeSession}
               isFresh={activeSessionId !== undefined && activeSessionId === freshSessionId}
+              isOpening={activeSessionId !== undefined && !activeSession}
               loadError={chatLoadError ?? undefined}
               onLoadAgain={() => setChatLoadAttempt((n) => n + 1)}
               activeProjectName={activeProject?.name}

@@ -10,7 +10,7 @@ import { answeredCard } from './assistant-chat-calls.ts';
 import { asDone, DoneSchema, PassedSchema, resultOf } from './assistant-machines.ts';
 import { requestPrincipalStorage } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { machineName } from './mesh-asker.ts';
+import { askWhileThere, machineName } from './mesh-asker.ts';
 import { isRestrictedDevicePrincipal } from './principal-isolation.ts';
 
 /** A row for each machine, with all that is asked there. */
@@ -27,7 +27,7 @@ export class AssistantCards {
   private told: string | undefined;
 
   constructor(
-    private readonly daemon: Pick<DaemonContext, 'sink' | 'live'>,
+    private readonly daemon: Pick<DaemonContext, 'assistantMachines' | 'sink' | 'live'>,
     private readonly invoke: (method: string, params: unknown) => Promise<RpcOutcome>,
   ) {}
 
@@ -50,6 +50,8 @@ export class AssistantCards {
       () => { svc.onMembers.delete(members); },
       svc.known.onMet(hear),
       svc.known.onWays(show),
+      // One of them has fallen silent, or answers again.
+      this.daemon.assistantMachines.onMove(show),
       svc.rows.onTaken(CARDS_KIND, show),
       svc.calls.handle(ANSWER_CALL, (raw) => this.answerHere(PassedSchema.parse(raw))),
       this.daemon.sink.subscribe(({ event }) => {
@@ -111,7 +113,7 @@ export class AssistantCards {
   private tellApps(): void {
     const { svc, daemon: { sink } } = this;
     const asked = svc ? svc.rows.list(CARDS_KIND).flatMap(({ id, value }) => {
-      const way = id === svc.group.nodeId ? undefined : svc.known.wayTo(id);
+      const way = id !== svc.group.nodeId && svc.known.isAnswering(id) ? svc.known.wayTo(id) : undefined;
       if (way === undefined || (way === id && !svc.copies.isHeard('group', id))) return [];
       return AskedSchema.safeParse(value).data ?? [];
     }) : [];
@@ -140,7 +142,7 @@ export class AssistantCards {
   private async passOn(svc: ClusterService, on: AskingMachine, call: z.infer<typeof PassedSchema>, signal: AbortSignal | undefined): Promise<unknown> {
     let done: unknown;
     try {
-      done = await svc.known.call(on.nodeId, ANSWER_CALL, call, signal);
+      done = await askWhileThere(svc, this.daemon.assistantMachines, on.nodeId, ANSWER_CALL, call, signal);
     } catch (err) {
       if (!(err instanceof RefusedError) || err.code !== 'LINK_LOST') throw err;
       throw new Error(`The link to ${on.name} was lost, so it isn't clear whether your answer got there. If it didn't, the question comes back once that computer can be reached.`);

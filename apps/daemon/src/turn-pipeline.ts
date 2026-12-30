@@ -2769,7 +2769,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             onPromptSuggestion: (text) => {
               if (live.daemonStopped) return;
               const suggestion = nextMessages.suggest({ ...ctx, assistantMessageId: replyId }, text);
-              if (suggestion) daemon.auth?.broadcastCustomEvent({ type: 'session.suggested', sessionId: ctx.session.id, suggestion });
+              if (!suggestion) return;
+              const suggested = { type: 'session.suggested', sessionId: ctx.session.id, suggestion } as const;
+              daemon.auth?.broadcastCustomEvent(suggested);
+              daemon.agentChats.tell(suggested);
             },
             onServerNeedsSignIn: (name) => {
               if (!isCurrentTurnActive()) return;

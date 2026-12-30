@@ -133,6 +133,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'approval.resolve': ADMIN_SESSION_REQUIRED,
   'assistant.briefNow': ADMIN_FORBIDDEN,
   'assistant.change': ADMIN_FORBIDDEN,
+  'assistant.chatOf': ADMIN_FORBIDDEN,
   'assistant.items': ADMIN_FORBIDDEN,
   'assistant.markRead': ADMIN_FORBIDDEN,
   'assistant.picture': ADMIN_FORBIDDEN,

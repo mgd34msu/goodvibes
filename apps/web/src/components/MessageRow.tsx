@@ -272,7 +272,7 @@ export interface MessageRowProps {
   readonly onSaveEdit: (msgIndex: number, newText: string) => void;
   readonly onCancelEdit: (messageId: string) => void;
   readonly onRegenerate: (assistantIndex: number) => void;
-  readonly onForkAt: (msg: MessageRecord) => void;
+  readonly onForkAt: ((msg: MessageRecord) => void) | undefined;
   readonly onRequestRewind: (msg: MessageRecord) => void;
   readonly onSpeak: (text: string) => void;
   readonly onExportMarkdown: () => void;
@@ -375,15 +375,17 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
           <RefreshCw size={13} />
         </button>
       )}
-      <button
-        type="button"
-        className="gv-icon-btn"
-        title="New chat from here"
-        disabled={branchActionBusy}
-        onClick={() => onForkAt(m)}
-      >
-        <GitBranch size={13} />
-      </button>
+      {onForkAt && (
+        <button
+          type="button"
+          className="gv-icon-btn"
+          title="New chat from here"
+          disabled={branchActionBusy}
+          onClick={() => onForkAt(m)}
+        >
+          <GitBranch size={13} />
+        </button>
+      )}
       <button
         type="button"
         className="gv-icon-btn"

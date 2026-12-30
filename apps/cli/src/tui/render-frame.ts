@@ -833,7 +833,7 @@ function drawFrame(s: TuiSessionState): void {
       : undefined);
 
   const program = programOf(cur);
-  const trouble = program && accountTrouble(st.programAccounts, program, cur.projectId);
+  const trouble = program && !cur.machine && accountTrouble(st.programAccounts, program, cur.projectId);
 
   const isAssistants = cur.assistant === true;
   const news = s.assistant.listed(s);
@@ -848,7 +848,7 @@ function drawFrame(s: TuiSessionState): void {
       isLimited: st.rights !== undefined,
       keys,
       gitBranch: cur.branchName,
-      gitDirty: s.gitDirty,
+      gitDirty: s.gitDirty && !cur.machine,
       // The chat that is open is not one of its own agents.
       activeFleetCount: runningAgents(st.fleet).filter(({ sessionId }) => sessionId !== s.activeSessionId).length,
       pendingApprovals: pendingApprovals.length,
@@ -856,7 +856,7 @@ function drawFrame(s: TuiSessionState): void {
       turnRunning: isTurnRunning(s),
       statusMessage: effectiveStatusMessage,
       pluginLines: st.pluginScreen?.lines,
-      sessionTitle: isAssistants ? s.assistant.name : cur.title,
+      sessionTitle: isAssistants ? s.assistant.name : cur.machine ? `${cur.title} on ${cur.machine.name}` : cur.title,
       ...(isAssistants ? { assistant: news } : {}),
       version: s.deps.cliVersion,
       where: formatActiveHostChrome(s),

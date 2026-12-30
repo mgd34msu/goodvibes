@@ -197,7 +197,8 @@ export async function startAgent(
   const needs = needsOf(agent);
   const { whyHere } = await client.call<{ readonly whyHere?: string }>('delegate.spawn', {
     projectId: chat.projectId,
-    ...(chat.sessionId ? { parentSessionId: chat.sessionId } : {}),
+    // From a chat on another computer it starts by itself here.
+    ...(chat.sessionId && !client.getState().sessions.some(({ id, machine }) => id === chat.sessionId && machine) ? { parentSessionId: chat.sessionId } : {}),
     title: agent.title.trim(),
     prompt: agent.task.trim(),
     driverId,

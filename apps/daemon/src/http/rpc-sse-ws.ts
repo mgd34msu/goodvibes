@@ -934,9 +934,9 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             ...(ssePresentedRelayCode ? { relayCode: ssePresentedRelayCode } : {}),
             principal: currentPrincipal,
             revalidatePrincipal: revalidateSsePrincipal,
-            sendCustomEvent: (note: Note): boolean => {
+            sendCustomEvent: (note: Note, whenFull?: Note): boolean => {
               if (!revalidateSsePrincipal()) return false;
-              notes.send(note);
+              notes.send(note, whenFull);
               return !closed;
             },
             close: () => {

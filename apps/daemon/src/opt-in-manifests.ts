@@ -213,6 +213,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     capabilities: [
       'assistant.state', 'assistant.start', 'assistant.change', 'assistant.picture', 'assistant.setPicture',
       'assistant.markRead', 'assistant.briefNow', 'assistant.items', 'assistant.saveItem', 'assistant.setItemState',
+      'assistant.chatOf',
     ],
   },
   'mod-checkins': {

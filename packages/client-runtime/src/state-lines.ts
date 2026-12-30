@@ -3,6 +3,7 @@ import {
   mayCall,
   type FleetNodeRecord,
   type LimitedRights,
+  type MessageRecord,
   type NextMessageSuggestion,
   type OneUseSecretPromptRecord,
   type SessionRecord,
@@ -66,7 +67,7 @@ export function backgroundWorkLine(state: ClientRuntimeState, sessionId: string)
 /** How a row of the fleet stands, in one word. One that waits, though nobody is asked anything, is paused. */
 export function fleetNodeStatus(state: ClientRuntimeState, { sessionId, status, hostNodeId }: FleetNodeRecord): FleetNodeRecord['status'] | 'paused' {
   if (status !== 'waiting' || !sessionId) return status;
-  if (hostNodeId) return elsewhereLine(state, sessionId) ? 'paused' : status;
+  if (hostNodeId) return getOwn(state.activityBySession, sessionId)?.elsewhere ? 'paused' : status;
   const session = state.sessions.find(({ id }) => id === sessionId);
   return session?.status === 'idle' || session?.status === 'running' ? 'paused' : status;
 }
@@ -77,7 +78,21 @@ export function askedElsewhereLine(rights: LimitedRights | undefined, session: P
   return 'The agent waits for your answer on the computer GoodVibes runs on, or on a device with full rights.';
 }
 
-/** What a Stop or Pause of the session's agent has come to on the machine it works on. */
+/** The replies that nothing more is heard of, as they are shown meanwhile. */
+const unheard = new WeakMap<MessageRecord, MessageRecord>();
+
+/** A message as far as it is known here: one still being written is cut off while the computer with its chat can't be reached. */
+export function asKnownHere<M extends MessageRecord>(message: M, chat: Pick<SessionRecord, 'machine'> | undefined): M {
+  if (!chat?.machine?.isAway || message.deliveryState !== 'streaming') return message;
+  const known = (unheard.get(message) as M | undefined) ?? { ...message, deliveryState: 'cancelled' as const, isCutOff: true as const };
+  unheard.set(message, known);
+  return known;
+}
+
+/** That the computer with this chat is out of reach, or what a Stop or Pause of its agent has come to on the machine it works on. */
 export function elsewhereLine(state: ClientRuntimeState, sessionId: string): string | undefined {
-  return getOwn(state.activityBySession, sessionId)?.elsewhere;
+  const machine = state.sessions.find(({ id }) => id === sessionId)?.machine;
+  return machine?.isAway
+    ? `This chat is on ${machine.name}, which can't be reached right now.`
+    : getOwn(state.activityBySession, sessionId)?.elsewhere;
 }

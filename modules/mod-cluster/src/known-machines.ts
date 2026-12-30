@@ -133,6 +133,7 @@ export class KnownMachines {
 
   /** That machine says something over its link again after it had been silent for so long that it counted as one that can't be reached. */
   back(nodeId: string): void {
+    this.tellLinks();
     for (const hearer of [...this.hearers]) hearer(nodeId);
   }
 
@@ -265,9 +266,19 @@ export class KnownMachines {
     await Promise.all(this.sharedWith(cards).map((from) => sendWakeSignal(from, cards.filter(({ networks }) => networks.includes(from.network)))));
   }
 
+  /** To be called every few seconds: no event says that a linked machine has fallen silent. */
+  noticeSilence(): void {
+    if (this.port.isInGroup() && this.putLinks()) for (const watcher of [...this.watchers]) watcher();
+  }
+
+  /** Tells the others which machines can be reached over this one. One that says nothing any more can't, though its link is still open. */
+  private putLinks(lost?: string): boolean {
+    return this.port.rows.put(LINKS_KIND, this.port.nodeId, this.port.answering().filter((nodeId) => nodeId !== lost).sort());
+  }
+
   private tellLinks(lost?: string): void {
     if (!this.port.isInGroup()) return;
-    this.port.rows.put(LINKS_KIND, this.port.nodeId, this.port.linked().filter((nodeId) => nodeId !== lost).sort());
+    this.putLinks(lost);
     // By then a lost link doesn't count any more.
     queueMicrotask(() => { for (const watcher of [...this.watchers]) watcher(); });
   }

@@ -18,7 +18,7 @@ import { noteTextsRead } from './assistant-work.ts';
 import { isRemoved } from './chats-elsewhere.ts';
 import { readPlaces, StartedFromSchema } from './cluster-started-from.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { askWhileThere, machineName } from './mesh-asker.ts';
+import { askWhileThere, lookNow, machineName } from './mesh-asker.ts';
 
 /** How an agent stands, by its session. */
 const AGENT = 'agent';
@@ -364,6 +364,29 @@ export class AssistantAgents {
     return agentInHand(this.daemon, ASSISTANT_CHAT_ID, agentId) ?? works()[0];
   }
 
+  /** Whether this is the chat of an agent here, which the apps on the user's other machines may read and write in. */
+  isChatOfAgent(sessionId: string): boolean {
+    return this.isOwn(sessionId);
+  }
+
+  /** The other machine that has this chat of an agent. */
+  chatElsewhere(sessionId: string): Place | undefined {
+    const row = this.assistant.store.get<AgentRow>(AGENT, sessionId);
+    return row && !this.isHere(row.nodeId) ? { nodeId: row.nodeId, name: row.name } : undefined;
+  }
+
+  /** The chats of this agent, the one that has all of it first. Each stands on a machine of its own. */
+  chatsOf(id: string): readonly (Place & { readonly sessionId: string })[] {
+    const rows = this.rows();
+    const known = this.known(id, rows);
+    return known?.places.flatMap(({ nodeId, name }) => {
+      const its = rows.filter(({ value }) => value.nodeId === nodeId);
+      const row = its.find((one) => one.id === known.agentId)
+        ?? its.filter(({ value }) => value.agentId === known.agentId).sort((a, b) => b.value.at - a.value.at)[0];
+      return row ? [{ nodeId, name, sessionId: row.id }] : [];
+    }) ?? [];
+  }
+
   titleOf(id: string): string | undefined {
     return this.assistant.store.get<AgentRow>(AGENT, id)?.title;
   }
@@ -573,7 +596,7 @@ export class AssistantAgents {
   /** One whose link was just lost, or is still being made after a start, may be there in a moment. */
   private async untilLinked(places: readonly Place[]): Promise<void> {
     const { svc } = this;
-    if (svc && !places.some(({ nodeId }) => this.isOn(nodeId))) await Promise.all(places.map(({ nodeId }) => svc.lookForPeer(nodeId)));
+    if (svc && !places.some(({ nodeId }) => this.isOn(nodeId))) await lookNow(svc, places.map(({ nodeId }) => nodeId));
   }
 
   /** What that machine says; undefined when it can't be reached. */

@@ -1,6 +1,7 @@
 /** Opens the chat a person chose in a list, in the tree of the work or in another screen. */
-import { whyNotDone } from '@goodvibes/client-runtime';
+import { findAgentChat, whyNotDone } from '@goodvibes/client-runtime';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
+import { failure } from './modals/notice.ts';
 import { PROGRAM_OVER_SSH } from './setting-switches.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
@@ -43,6 +44,29 @@ export async function openChat(
   actions.setTransientStatus(`Switched to ${title ?? 'the chat'}`);
   if (isThere) actions.resyncActiveSession();
   return 'shown';
+}
+
+/**
+ * Goes to the chat of an agent of the assistant, which can be on another machine of the user. `say` says that it is looked
+ * for, and why it can't be opened; `leave` closes what it is opened from.
+ */
+export async function openAssistantsAgent(
+  tui: TuiSessionState,
+  actions: OpenChatActions,
+  id: string,
+  { say, leave, isLeft }: { readonly say: (text: string) => void; readonly leave: () => void; readonly isLeft: () => boolean },
+): Promise<void> {
+  const { client, hostGen, sessionSwitchGen } = tui;
+  if (!client.getState().sessions.some((session) => session.id === id && !session.machine)) say('Opening the chat…');
+  const isPast = (): boolean => tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== sessionSwitchGen || isLeft();
+  try {
+    const sessionId = await findAgentChat(client, id, tui.assistant.state);
+    if (isPast()) return;
+    leave();
+    await openChatOfAgent(tui, actions, sessionId, [...tui.openedFrom, tui.activeSessionId]);
+  } catch (err) {
+    if (!isPast()) say(failure(err));
+  }
 }
 
 /** Goes to the chat of an agent, or back from it. `openedFrom` is what Esc goes back through from there. */

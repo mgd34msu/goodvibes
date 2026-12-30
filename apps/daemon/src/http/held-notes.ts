@@ -21,13 +21,14 @@ export class HeldNotes {
 
   constructor(private readonly reader: NoteReader) {}
 
-  send(note: Note): void {
-    const text = this.reader.textOf(note);
+  /** `whenFull` waits in the place of `note`, for one of many that together are as good as it. */
+  send(note: Note, whenFull = note): void {
     if (this.held.size === 0 && this.reader.hasRoom()) {
-      this.reader.send(text);
+      this.reader.send(this.reader.textOf(note));
       return;
     }
-    const says = JSON.stringify(note['event'], (key, value: unknown) => (key === 'timestamp' ? undefined : value));
+    const text = this.reader.textOf(whenFull);
+    const says = JSON.stringify(whenFull['event'], (key, value: unknown) => (key === 'timestamp' ? undefined : value));
     this.chars += text.length - (this.held.get(says)?.length ?? 0);
     this.held.delete(says);
     this.held.set(says, text);

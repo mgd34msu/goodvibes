@@ -71,6 +71,7 @@ import {
   type ResumeProbeResult,
 } from './routes.ts';
 import {
+  isRefused,
   newIdempotencyKey,
   parseStructuredRpcError,
   serializeStepUpAssertion,
@@ -85,6 +86,7 @@ import {
   getOwn,
   renewOlderMessages,
   setOwnRecordEntry,
+  withMachineAway,
   type ClientRuntimeState,
 } from './state-reducer.ts';
 import { shareHeaders } from './share-sign-in.ts';
@@ -459,11 +461,28 @@ export class GoodVibesClient {
   private setState(state: ClientRuntimeState): void {
     // The service that answers next is not the one that was ending.
     const next = state.endsAfter !== undefined && state.connection !== 'connected' ? { ...state, endsAfter: undefined } : state;
-    if (next.connection !== this.transport.state.connection) this.options.onBeforeNews?.();
+    const isOther = next.connection !== this.transport.state.connection;
+    if (isOther) this.options.onBeforeNews?.();
     this.transport.state = next;
     for (const fn of [...this.listeners]) {
       if (this.listeners.has(fn)) fn(next);
     }
+    if (isOther && next.connection === 'connected') this.renewFromElsewhere();
+  }
+
+  /** What happened in the chats on other computers while there was no connection comes with no event any more. */
+  private renewFromElsewhere(): void {
+    const t = this.transport;
+    const behindSessions = t.state.sessions.filter(({ id, machine }) => machine && this.openedSessions.has(id))
+      .reduce((all, { id }) => setOwnRecordEntry(all, id, true as const), t.state.behindSessions);
+    if (behindSessions === t.state.behindSessions) return;
+    this.setState({ ...t.state, behindSessions });
+    this.loadIfBehind();
+  }
+
+  /** The chat that the app shows is loaded at once, others when they are opened. */
+  private loadIfBehind(): void {
+    if (this.lastOpened !== undefined && this.isBehind(this.lastOpened) && !this.loadsAgain.has(this.lastOpened)) this.loadAgain(this.lastOpened);
   }
 
   private dispatchEventToListeners(envelope: EventEnvelope): void {
@@ -682,7 +701,7 @@ export class GoodVibesClient {
         this.deliveredThinkingLen.clear();
         this.loadsAgain.clear();
         this.setState(applyShellSnapshot(t.state, frame.snapshot, isAfterGap));
-        if (this.lastOpened !== undefined && this.isBehind(this.lastOpened) && !this.loadsAgain.has(this.lastOpened)) this.loadAgain(this.lastOpened);
+        this.loadIfBehind();
         // A daemon that just started has not read the drivers' status yet.
         if (Array.isArray(frame.snapshot.drivers) && frame.snapshot.drivers.length === 0) {
           void this.refreshDrivers().catch(() => {});
@@ -1254,6 +1273,7 @@ export class GoodVibesClient {
       this.sessionLoads.delete(load);
       if (!t.closed && this.sourceEpoch === epoch) {
         for (const reply of lackingAfter(t.state, load.events)) void this.loadReply(reply);
+        if (isRefused(err, 'LINK_LOST')) this.setState(withMachineAway(t.state, sessionId));
       }
       throw err;
     }
@@ -1262,7 +1282,8 @@ export class GoodVibesClient {
     // What came in with a gap is shown until the session is here whole
     const hasGap = t.state.resyncEpoch !== gaps;
     if (hasGap && isLoaded()) return this.loadNow(sessionId);
-    const loaded = (isFirst && !isLoaded() ? applyFirstDetail : applyDetailAgain)(t.state, detail, load.events);
+    // What came meanwhile of a chat on another computer can be newer than the detail or older, so all of it comes on top
+    const loaded = ((isFirst && !isLoaded()) || detail.session.machine ? applyFirstDetail : applyDetailAgain)(t.state, detail, load.events);
     const filled = this.withFiles(loaded.lacking.reduce(withTextOnItsWay, loaded.state), detail.session.id);
     const nextState = hasGap && filled !== t.state
       ? { ...filled, behindSessions: setOwnRecordEntry(filled.behindSessions, sessionId, true as const) }

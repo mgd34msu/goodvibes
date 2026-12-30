@@ -54,7 +54,7 @@ export function HappenedRow({ message, happened, index, totalCount, day, isSearc
   readonly branchActionBusy: boolean;
   readonly trailingCard?: ReactNode | undefined;
   readonly onRegisterRef: (messageId: string, el: HTMLElement | null) => void;
-  readonly onForkAt: (msg: MessageRecord) => void;
+  readonly onForkAt: ((msg: MessageRecord) => void) | undefined;
   readonly onRequestRewind: (msg: MessageRecord) => void;
 }) {
   return (

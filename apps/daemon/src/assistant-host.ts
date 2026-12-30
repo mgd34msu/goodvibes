@@ -51,7 +51,7 @@ export interface AssistantParts {
     'sink' | 'engine' | 'tools' | 'policy' | 'exposure' | 'live' | 'dataDir' | 'assistantMachines' | 'clusterBridges' | 'nativeDriver' | 'activeDriverSessions' | 'idleDriverSessions' | 'execution'
     | 'cutOffWork' | 'sessionWaits' | 'isUnattended' | 'worksByItself' | 'whenToolsReady' | 'onAssistantPart' | 'projectStands' | 'assistantCards'
     | 'modelChoices' | 'pluginHost' | 'programAccounts' | 'intoReplies' | 'daemonShutdownAbort' | 'fleet' | 'narrowSessionCeiling' | 'pausedFleetSessions'
-    | 'sessionMutationLocks' | 'programActivities'
+    | 'sessionMutationLocks' | 'programActivities' | 'agentChats'
   >;
   readonly begin: DaemonTurnPipeline['spawnDelegatedSession'];
   readonly tellDevices: DaemonChannelBridge['dispatchScopedPush'];
@@ -121,6 +121,7 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
     changed,
     smallPicture,
     channels: () => live.channelManager?.listProfiles().map(({ id, label }) => ({ id, name: label || id })) ?? [],
+    chatOf: (agentSessionId) => daemon.agentChats.find(agentSessionId),
 
     openChat: (name) => openChat(daemon, name),
     rename: ({ sessionId, projectId }, name) => {
@@ -206,6 +207,7 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
       live.assistantAgents?.sendWaiting();
     },
     agentAway: (agentSessionId) => live.assistantAgents?.awayOf(agentSessionId),
+    hasAgent: (agentSessionId) => sink.getSession(agentSessionId) !== undefined || live.assistantAgents?.titleOf(agentSessionId) !== undefined,
     note: ({ sessionId }, id, text) => engine.addNote({ sessionId, id, text, tone: 'plain' }),
 
     lastWritten: ({ sessionId }, count) => sink.db.query<{ at: number; text: string }, [string, number]>(

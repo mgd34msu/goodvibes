@@ -77,6 +77,7 @@ import type {
   McpToolPinStore,
   ToolRegistry,
 } from '@goodvibes/tools-core';
+import type { AgentChats } from './agent-chats.ts';
 import type { AnswersAhead } from './answers-ahead.ts';
 import type { AnswersInCalls } from './answers-in-calls.ts';
 import type { AssistantBrowsers } from './assistant-browsers.ts';
@@ -824,6 +825,8 @@ export interface DaemonContext {
   assistantMachines: AssistantMachines;
   /** What its looks and agents ask the user on this machine and on the others. */
   assistantCards: AssistantCards;
+  /** The chats of its agents that are on another machine than the app that has them open. */
+  agentChats: AgentChats;
   /** Called with what the assistant tells of itself when its module comes on, and with nothing when it goes off. */
   onAssistantPart: (part: AssistantPart | undefined) => void;
   /** Whatever the machines of the group share is told here when there is a way to them, and with null when there is none any more. */

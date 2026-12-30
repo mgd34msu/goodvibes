@@ -334,7 +334,11 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
   const nextCursor = typeof snap.cursor === 'number' && Number.isSafeInteger(snap.cursor) && snap.cursor >= 0
     ? snap.cursor
     : state.cursor;
-  const validSessionIds = new Set(snap.sessions.map((s) => s.id));
+  // Those on another of the user's computers are in no list of the service. They stay as they were opened.
+  const sessions = snap.serviceId === state.serviceId
+    ? state.sessions.filter(({ id, machine }) => machine && !snap.sessions.some((one) => one.id === id)).reduce(putSession, snap.sessions)
+    : snap.sessions;
+  const validSessionIds = new Set(sessions.map((s) => s.id));
   const messagesBySession: Record<string, readonly MessageRecord[]> = {};
   const queuedBySession: Record<string, readonly QueuedMessageRecord[]> = {};
   const checkpointsBySession: Record<string, readonly CheckpointRecord[]> = {};
@@ -366,7 +370,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     if (validMessageIds.has(mid)) defineOwnProp(thinkingByMessage, mid, thinking);
   }
   if (isAfterGap) {
-    for (const { id, lastUsage } of snap.sessions) if (lastUsage) defineOwnProp(lastUsageBySession, id, lastUsage);
+    for (const { id, lastUsage } of sessions) if (lastUsage) defineOwnProp(lastUsageBySession, id, lastUsage);
   } else {
     for (const [sid, u] of Object.entries(state.lastUsageBySession)) {
       if (validSessionIds.has(sid)) defineOwnProp(lastUsageBySession, sid, u);
@@ -457,7 +461,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     drivers: snap.drivers,
     projects: usersProjects(snap.projects),
     assistantProject: snap.projects.find(({ assistant }) => assistant),
-    sessions: snap.sessions,
+    sessions,
     approvals: snap.approvals,
     pendingSecretPrompts,
     failedModules: snap.failedModules,
@@ -496,7 +500,8 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
   /** Whether the messages that came with events belong to the branch of the detail. */
   const isOfBranch = (messageId: string): boolean =>
     switchedAt === undefined || (getOwn(state.messageCursorById, messageId) ?? -1) > switchedAt;
-  const isStaleSnapshot = typeof detail.cursor === 'number' && state.cursor > 0 && detail.cursor < state.cursor;
+  // The events of a chat on another computer have no numbers here.
+  const isStaleSnapshot = !detail.session.machine && typeof detail.cursor === 'number' && state.cursor > 0 && detail.cursor < state.cursor;
   const existingMessages = getOwn(state.messagesBySession, sid) ?? [];
   const existingById = new Map<string, MessageRecord>();
   for (const existing of isAnew ? [] : existingMessages) {
@@ -875,6 +880,12 @@ function changeSession(
   const changed = session && change(session);
   return changed && changed !== session ? putSession(sessions, changed) : sessions;
 }
+
+/** The computer that has this chat couldn't be reached when it was asked for it. */
+export const withMachineAway = (state: ClientRuntimeState, sessionId: string): ClientRuntimeState => ({
+  ...state,
+  sessions: changeSession(state.sessions, sessionId, (session) => (session.machine ? { ...session, machine: { ...session.machine, isAway: true } } : session)),
+});
 
 /** A session as the service stores it: its parent, its marks and its usage stay as they were when `told` leaves them out. */
 function putToldSession(sessions: readonly SessionRecord[], told: SessionRecord): readonly SessionRecord[] {

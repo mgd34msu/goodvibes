@@ -459,6 +459,8 @@ export function InspectorPanels(props: {
       return `${id} ${status} ${tools.filter(({ finishedAt }) => finishedAt).length}`;
     }).join();
   }, [activeCwd, state.messagesBySession, state.projects, state.assistantProject, state.sessions]);
+  /** Where the open chat is, when that is another computer. */
+  const chatMachine = state.sessions.find(({ id }) => id === activeSessionId)?.machine;
   /** Those that Git has cleared away leave the list in the state by this. */
   const lookForCheckpoints = async (): Promise<void> => {
     if (activeSessionId) await unwrapStepUpRawClient(client).call('session.checkpoints', { sessionId: activeSessionId }).catch(() => {});
@@ -1087,7 +1089,7 @@ export function InspectorPanels(props: {
           </>
         )}</Tab>
 
-        <Tab id="git" shown={activeTab}>{activeTab === 'git' && (
+        <Tab id="git" shown={activeTab}>{activeTab === 'git' && (chatMachine ? <div className="gv-muted">The files of this chat are on {chatMachine.name}.</div> : (
           <>
             <div className="gv-card">
               <div className="gv-row-between">
@@ -1340,7 +1342,7 @@ export function InspectorPanels(props: {
               />
             )}
           </>
-        )}</Tab>
+        ))}</Tab>
 
         {isOpen && activeTab === 'terminal' && (
           <>

@@ -14,17 +14,18 @@ interface Steered {
 }
 
 export function chatsOfCalls(
-  daemon: Pick<DaemonContext, 'sink' | 'registry' | 'live' | 'answersInCalls' | 'answersAhead' | 'assistantMachines'>,
+  daemon: Pick<DaemonContext, 'agentChats' | 'sink' | 'registry' | 'live' | 'answersInCalls' | 'answersAhead' | 'assistantMachines'>,
 ): ChatsOfCalls {
-  const { sink, registry, live, answersInCalls, answersAhead } = daemon;
+  const { agentChats, sink, registry, live, answersInCalls, answersAhead } = daemon;
+  const isElsewhere = (sessionId: string): boolean => isOnlyShown(daemon, sessionId) || agentChats.isElsewhere(sessionId);
   const call = async (method: string, params: object): Promise<unknown> => {
     const answer = await registry.invoke(method, params);
     if (!answer.ok) throw new Error(answer.message);
     return answer.result;
   };
-  /** For the machine the assistant works on, when that is another one: it knows nothing of the call. */
+  /** For the machine that answers, when that is another one: it knows nothing of the call. */
   const ofCall = (sessionId: string, isAhead = false): object =>
-    (isOnlyShown(daemon, sessionId) ? { inCall: { heard: live.voice?.calls.heardOf(sessionId, isAhead) } } : {});
+    (isElsewhere(sessionId) ? { inCall: { heard: live.voice?.calls.heardOf(sessionId, isAhead) } } : {});
   let isBegunElsewhere = false;
   const send = async (sessionId: string, text: string): ReturnType<ChatsOfCalls['send']> => {
     const { messageId = '', steeredInPlace } = await call('turn.steer', { sessionId, content: text, messageId: answersInCalls.newMessage(), ...ofCall(sessionId) }) as Steered;
@@ -77,17 +78,19 @@ export function chatsOfCalls(
       }
     },
     beginAhead: (sessionId, content) => {
-      isBegunElsewhere = isOnlyShown(daemon, sessionId);
+      isBegunElsewhere = isElsewhere(sessionId);
       if (!isBegunElsewhere) answersAhead.begin(sessionId, content);
       // Without it the answer only comes later
       else void call('turn.ahead', { sessionId, content, ...ofCall(sessionId, true) }).catch(() => {});
     },
     dropAhead: (sessionId) => {
       answersAhead.drop(sessionId);
-      if (isBegunElsewhere && isOnlyShown(daemon, sessionId)) void call('turn.ahead', { sessionId }).catch(() => {});
+      if (isBegunElsewhere && isElsewhere(sessionId)) void call('turn.ahead', { sessionId }).catch(() => {});
       isBegunElsewhere = false;
     },
     follow: (sessionId, onEvent) => {
+      const leave = agentChats.subscribe(sessionId, onEvent);
+      if (leave) return leave;
       const session = sink.getSession(sessionId);
       if (!session) throw noSuchChat();
       assertPrincipalCanAccessSession(requestPrincipalStorage.getStore(), session);

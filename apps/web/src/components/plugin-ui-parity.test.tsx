@@ -854,7 +854,7 @@ describe('Plugin pageSlot persistence, sign-out/host-switch clearing, setStatus/
       <AppTopbar
         destination="chat"
         activeSession={undefined}
-        activeProject={undefined}
+        activePlace={undefined}
         activeFleetCount={0}
         inspectorOpen={false}
         pluginLines={statuses}

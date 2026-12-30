@@ -194,6 +194,16 @@ export const SessionRecordSchema = z.object({
   lastUsage: TurnUsageSchema.optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
+  /**
+   * The computer of the user's that has this chat, when that is another one: an agent of the assistant works or worked there.
+   * The chat is shown and written in from here, and nothing of it is stored here. Its folder is on that computer.
+   */
+  machine: z.object({
+    nodeId: z.string().min(1),
+    name: z.string(),
+    /** It can't be reached right now. */
+    isAway: z.literal(true).optional(),
+  }).optional(),
 });
 export type SessionRecord = z.infer<typeof SessionRecordSchema>;
 

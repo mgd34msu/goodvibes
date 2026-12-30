@@ -423,6 +423,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly resolveProjectPath?: ((projectId: string) => string | undefined) | undefined;
   /** The project of a workflow, schedule, trigger, watcher or CI watch, by where it is made or started. */
   readonly resolveProject?: ProjectResolver | undefined;
+  /** The same for a schedule, which can also be the assistant's own. */
+  readonly projectOfSchedule?: ProjectResolver | undefined;
   /** The folder of the project a session belongs to. */
   readonly projectFolderOf?: ((sessionId: string) => string | undefined) | undefined;
   /** All that the reply of a turn says. */
@@ -863,7 +865,7 @@ export function createDefaultOptInCatalog(deps: {
         onReady: deps.onSchedulesReady,
         onChanged: deps.onSchedulesChanged,
         onDue: deps.onScheduleDue,
-        resolveProject: deps.resolveProject,
+        resolveProject: deps.projectOfSchedule,
         getTimeZone: deps.getTimeZone,
         isNonOwnerSession: deps.isNonOwnerSession,
         isServiceStarting: deps.isServiceStarting,

@@ -177,6 +177,8 @@ export function SchedulesPanel(props: {
   readonly isConnected: boolean;
   readonly projects: readonly ProjectRecord[];
   readonly activeProjectId?: string | undefined;
+  /** The folder of the assistant, which does itself what it has planned. */
+  readonly assistant: ProjectRecord | undefined;
   readonly fleet: readonly FleetNodeRecord[];
   /** Another number whenever one was made, changed or deleted. */
   readonly changes: number | undefined;
@@ -184,7 +186,7 @@ export function SchedulesPanel(props: {
   /** The part of the service that this page needs is turned off. */
   readonly onModuleOff: () => void;
 }) {
-  const { where, client, isConnected, projects, activeProjectId, fleet, changes, onNotify, onModuleOff } = props;
+  const { where, client, isConnected, projects, activeProjectId, assistant, fleet, changes, onNotify, onModuleOff } = props;
   const [listed, setListed] = useState<ScheduleList>();
   const [openId, setOpenId] = usePlaceState<string | undefined>(`schedules.open ${where}`, undefined);
   const [deleting, setDeleting] = useState<Schedule>();
@@ -237,7 +239,11 @@ export function SchedulesPanel(props: {
                 <div className="gv-row-between">
                   <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                     <strong>{s.name}</strong> · {scheduleTimeText(s, defaultTimeZone)}
-                    <ProjectTag projects={projects} projectId={s.projectId} otherwise="runs in the project used last" />
+                    <ProjectTag
+                      projects={projects}
+                      projectId={s.projectId}
+                      otherwise={assistant && s.projectId === assistant.id ? `${assistant.name} does it` : 'runs in the project used last'}
+                    />
                   </div>
                   {!isScheduleOver(s) && (
                     <label className="gv-check-label" style={{ flex: 'none' }}>

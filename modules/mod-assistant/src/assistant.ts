@@ -29,7 +29,9 @@ import {
 } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { FailedLooks, type Piece } from './failed-looks.ts';
-import { cantRead, MISSED_BRIEFING, momentHasCome, WITHOUT_DAY, WITHOUT_LIST, withoutThings } from './look-notes.ts';
+import {
+  cantRead, MISSED_BRIEFING, momentHasCome, plannedNotDone, plannedPrompt, WITHOUT_DAY, WITHOUT_LIST, withoutThings, type Planned,
+} from './look-notes.ts';
 import { notAmong, OutsideNotes, type OutsideSource, type OutsideText } from './outside.ts';
 import type { AssistantStore, Kept } from './store.ts';
 import { briefingPrompt, chatInstructions, happenedText, lookInstructions, lookPrompt, shortened } from './texts.ts';
@@ -136,10 +138,14 @@ interface Look {
   readonly day?: string | undefined;
   /** What this briefing does without. */
   readonly without?: Without | undefined;
+  /** What was planned for its time, which is all it is about. */
+  readonly planned?: string | undefined;
   /** Its chat is there. */
   readonly hasBegun?: boolean | undefined;
   readonly hasSpoken?: boolean | undefined;
   readonly endedAt?: number | undefined;
+  /** What was planned came to nothing. */
+  readonly hasFailed?: boolean | undefined;
 }
 
 interface ToTell {
@@ -199,6 +205,7 @@ const ITEM = 'item';
 const READ = 'read';
 const THING = 'thing';
 const LOOK = 'look';
+const PLANNED = 'planned';
 const SAY = 'say';
 const TELL = 'tell';
 const BRIEFING = 'briefing';
@@ -254,6 +261,8 @@ export class Assistant {
   private lookSoon: ReturnType<typeof setTimeout> | undefined;
   private readonly failed: FailedLooks;
   private readonly outside: OutsideNotes;
+  /** Those who wait here for the end of something planned. */
+  private readonly awaited = new Map<string, { readonly resolve: () => void; readonly reject: (err: Error) => void }>();
   private readonly endings: (() => void)[] = [];
 
   constructor(
@@ -297,6 +306,9 @@ export class Assistant {
     clearTimeout(this.minute);
     clearTimeout(this.lookSoon);
     for (const end of this.endings.splice(0)) end();
+    // It goes on, and nobody here follows it any more.
+    for (const { resolve } of this.awaited.values()) resolve();
+    this.awaited.clear();
   }
 
   // ---------------------------------------------------------------------------
@@ -447,7 +459,7 @@ export class Assistant {
     if (at !== undefined && !(at > this.now())) {
       throw new Error(Number.isNaN(at) ? `"${lookAt}" is no time. Write it like \`2027-01-01 09:00\`.` : `${lookAt} has passed. It is ${clockText(this.now(), zone)}. Give a \`lookAt\` that is still to come.`);
     }
-    const thing = look && about !== undefined ? this.aboutOf(look, about) : undefined;
+    const thing = look && about !== undefined ? this.aboutOf(sessionId, look, about) : undefined;
     const { note: oldNote, due: oldDue, lookAt: oldLookAt, project: oldProject, machine, ...rest } = before ?? this.newItem();
     const newNote = note === undefined ? oldNote : note;
     const newDue = due === undefined ? oldDue : due === null ? null : dueOf(due, zone);
@@ -481,7 +493,7 @@ export class Assistant {
     };
     const found = notAmong(this.host.readIn(sessionId), this.host.readIn(chat.sessionId));
     const key = about === undefined ? undefined : look.things[about - 1];
-    this.outside.add(itemId, key === undefined ? found : [...sourcesOf(key), ...notAmong(found,look.things.flatMap(sourcesOf))]);
+    this.outside.add(itemId, key === undefined ? found : [...sourcesOf(key), ...notAmong(found, look.things.flatMap(sourcesOf))]);
   }
 
   /** These entries were read in this chat. */
@@ -556,6 +568,33 @@ export class Assistant {
     });
     this.unasked = undefined;
     this.goOn();
+  }
+
+  /**
+   * Does what was planned for now in a look of its own, beside everything else and also while it is paused, on the machine it
+   * works on. Settles when that is over, and fails when it came to nothing.
+   */
+  doPlanned(id: string, planned: Planned): Promise<void> {
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    this.awaited.set(id, { resolve, reject });
+    this.store.put(PLANNED, id, planned);
+    this.goOn();
+    return promise;
+  }
+
+  /** The user has stopped it. */
+  leavePlanned(id: string): void {
+    this.store.drop(PLANNED, id);
+    this.goOn();
+  }
+
+  private tellAwaited(): void {
+    for (const [id, { resolve, reject }] of this.awaited) {
+      if (this.store.get<Planned>(PLANNED, id)) continue;
+      this.awaited.delete(id);
+      if (this.looks().some(({ value }) => value.planned === id && value.hasFailed)) reject(new Error(`${this.settings.name} could not do it. Its chat under Work says why.`));
+      else resolve();
+    }
   }
 
   /** The assistant is told of this in its chat, and answers. `id` is the same for the same thing, so it is told once. */
@@ -640,7 +679,7 @@ export class Assistant {
     const now = this.now();
     const told = new Set(items);
     this.store.together(() => {
-      this.store.put(SAY, id, { id, text, about: this.aboutOf(look, about), isUrgent, lookId } satisfies UnaskedMessage);
+      this.store.put(SAY, id, { id, text, about: this.aboutOf(lookId, look, about), isUrgent, lookId } satisfies UnaskedMessage);
       this.store.put(LOOK, lookId, { ...look, hasSpoken: true } satisfies Look);
       for (const item of this.itemsThat((each) => told.has(each.id))) this.store.put(ITEM, item.id, { ...item, toldAt: now, updatedAt: now });
     });
@@ -648,8 +687,9 @@ export class Assistant {
     this.goOn();
   }
 
-  private aboutOf(look: Look, about: number | undefined): AssistantAbout {
+  private aboutOf(lookId: string, look: Look, about: number | undefined): AssistantAbout {
     if (look.isBriefing) return { source: 'briefing' };
+    if (look.planned !== undefined) return { source: 'automation', id: lookId, title: this.store.get<Planned>(PLANNED, look.planned)?.title };
     const key = look.things[(about ?? 1) - 1];
     const thing = key === undefined ? undefined : this.store.get<Thing>(THING, key);
     if (thing) return aboutThing(thing);
@@ -683,6 +723,7 @@ export class Assistant {
         // Everything it had to do is still stored. It is looked at again in a minute.
         console.error(`[goodvibes-daemon] The assistant could not go on: ${err instanceof Error ? err.message : String(err)}`);
       }
+      this.tellAwaited();
     }
   }
 
@@ -694,6 +735,8 @@ export class Assistant {
     this.host.beginWaiting();
     const isLooking = this.settleLooks(chat);
     this.forgetLooks();
+    await this.beginPlanned(chat);
+    if (this.stop.signal.aborted) return;
     const { isPaused, briefingTime } = this.settings;
     // No briefing will name it.
     if (briefingTime === null) this.sayWhatItCantRead(chat.sessionId);
@@ -778,13 +821,30 @@ export class Assistant {
     }
   }
 
-  /** Takes note of the looks that have ended. Whether one is still at work. */
+  private async beginPlanned(chat: AssistantChat): Promise<void> {
+    const planned = this.store.list<Planned>(PLANNED);
+    if (planned.length === 0) return;
+    const inHand = new Set(this.looks().flatMap(({ value }) => (value.endedAt === undefined ? [value.planned] : [])));
+    for (const { id: which, value } of planned) {
+      if (inHand.has(which) || this.stop.signal.aborted) continue;
+      const id = randomUUID();
+      const look: Look = { on: this.store.origin, things: [], items: [], beganAt: this.now(), planned: which };
+      this.store.put(LOOK, id, look);
+      await this.beginLook(chat, id, look, { title: value.title, prompt: plannedPrompt(value, clockText(this.now(), this.host.timeZone())), outside: [] });
+    }
+  }
+
+  /** Takes note of the looks that have ended. Whether one is still at work that the next one waits for. */
   private settleLooks(chat: AssistantChat): boolean {
     let isLooking = false;
     for (const { id, value } of this.looks()) {
       if (value.endedAt !== undefined) continue;
+      const { planned } = value;
       const state = value.on === this.store.origin ? this.host.stateOf(id) : 'gone';
-      if (state === 'works') isLooking = true;
+      if (planned !== undefined && !this.store.get<Planned>(PLANNED, planned)) {
+        if (state === 'works' || state === 'waits') this.host.stop(id);
+        this.settle(chat, id, value, 'done');
+      } else if (state === 'works') isLooking ||= planned === undefined;
       // The user has deleted its chat.
       else if (state === 'gone' && value.hasBegun && value.on === this.store.origin) this.settle(chat, id, value, 'done');
       else if (state !== 'waits') this.settle(chat, id, value, state);
@@ -794,13 +854,20 @@ export class Assistant {
 
   private settle(chat: AssistantChat, id: string, look: Look, end: Exclude<LookState, 'works' | 'waits'>): void {
     let isBriefingOver = false;
+    const { planned } = look;
+    const hasOneTask = look.isBriefing || planned !== undefined;
     this.store.together(() => {
-      // A briefing that is written needs nothing more. After another failure all of it is looked at once more, and that look is told what this one has written.
-      if (end === 'done' || (look.isBriefing && look.hasSpoken)) this.settleDone(id, look);
+      // What was the one thing to write is written. After another failure all of it is looked at once more, and that look is told what this one has written.
+      const isDone = end === 'done' || (hasOneTask && look.hasSpoken === true);
+      const hasFailed = planned !== undefined && !isDone && end !== 'gone';
+      if (isDone) this.settleDone(id, look);
       else if (look.isBriefing) isBriefingOver = !this.settleBriefing(look, end);
-      else this.settleFailed(look, end);
+      else if (planned === undefined) this.settleFailed(look, end);
       if (end === 'gone') this.store.drop(LOOK, id);
-      else this.store.put(LOOK, id, { ...look, endedAt: this.now() } satisfies Look);
+      else this.store.put(LOOK, id, { ...look, endedAt: this.now(), ...(hasFailed ? { hasFailed } : {}) } satisfies Look);
+      if (planned === undefined || (end === 'gone' && !isDone)) return;
+      if (hasFailed) this.tellNotDone(id, planned, end);
+      this.store.drop(PLANNED, planned);
     });
     if (isBriefingOver) {
       this.host.note(chat, `briefing_${look.day ?? id}`, [
@@ -808,6 +875,14 @@ export class Assistant {
       ].join(' '));
     }
     this.host.changed();
+  }
+
+  private tellNotDone(id: string, which: string, end: LookState): void {
+    const planned = this.store.get<Planned>(PLANNED, which);
+    if (!planned) return;
+    this.arrived([{
+      source: 'automation', key: id, id, title: planned.title, text: plannedNotDone(end === 'unanswered' ? planned.prompt : undefined), at: this.now(),
+    }]);
   }
 
   private settleDone(id: string, look: Look): void {
@@ -1045,14 +1120,18 @@ export class Assistant {
       if (briefing.day !== undefined) this.store.put(BRIEFING, briefing.day, {} satisfies Briefing);
     });
     const names = [...things.map(({ value }) => value.title), ...due.map(({ title }) => title)];
+    await this.beginLook(chat, id, look, {
+      prompt, title: briefing ? 'Briefing' : names.length === 1 ? names[0]! : `${names.length} new things`,
+      outside: [
+        ...things.flatMap(({ value }) => outsideOf(value).map((source) => ({ ...source, text: `${value.title}\n${value.text}` }))),
+        ...this.outside.in([...new Map([...due, ...about.open].map((item) => [item.id, item])).values()]),
+      ],
+    });
+  }
+
+  private async beginLook(chat: AssistantChat, id: string, look: Look, told: Omit<Parameters<AssistantHost['look']>[1], 'id'>): Promise<void> {
     try {
-      await this.host.look(chat, {
-        id, prompt, title: briefing ? 'Briefing' : names.length === 1 ? names[0]! : `${names.length} new things`,
-        outside: [
-          ...things.flatMap(({ value }) => outsideOf(value).map((source) => ({ ...source, text: `${value.title}\n${value.text}` }))),
-          ...this.outside.in([...new Map([...due, ...about.open].map((item) => [item.id, item])).values()]),
-        ],
-      });
+      await this.host.look(chat, { id, ...told });
     } catch (err) {
       if (this.stop.signal.aborted) return;
       this.settle(chat, id, look, 'unanswered');

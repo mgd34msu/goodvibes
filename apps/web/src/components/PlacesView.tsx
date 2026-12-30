@@ -113,6 +113,7 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
             isConnected={part.isConnected}
             projects={projects}
             activeProjectId={activeProjectId}
+            assistant={state.assistantProject}
             fleet={state.fleet}
             changes={state.listChanges?.schedules}
             onNotify={onNotify}

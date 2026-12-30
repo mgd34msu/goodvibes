@@ -74,7 +74,7 @@ import {
   type EndedCommand,
 } from '@goodvibes/tools-core';
 import {
-  askGitBeforehand, assertLeadsWhereAdded, escapesRelative, notesOnChanges, realPath, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
+  askGitBeforehand, assertLeadsWhereAdded, escapesRelative, hasNetworkIsolationBackend, notesOnChanges, realPath, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
   untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import {
@@ -1347,7 +1347,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
             goodvibesHomes: [dataDir],
             sandboxed: await hasOsContainment() && !isSandboxOff(),
-            canIsolateNetwork: await hasOsContainment(),
+            canIsolateNetwork: await hasOsContainment() && hasNetworkIsolationBackend(),
             autonomous: isUnattended(ctx.sessionId),
             signal: ctx.signal,
           };
@@ -2484,7 +2484,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
               goodvibesHomes: [dataDir],
               sandboxed: await hasOsContainment() && !(driver.id === 'native' && isSandboxOff()),
-              canIsolateNetwork: driver.id === 'native' && await hasOsContainment(),
+              canIsolateNetwork: driver.id === 'native' && await hasOsContainment() && hasNetworkIsolationBackend(),
               autonomous: isTurnAutonomous,
               signal: effectiveSignal,
             });
@@ -3426,7 +3426,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(wfOwnerEmail ? { ownerAddresses: [wfOwnerEmail] } : {}),
       goodvibesHomes: [dataDir],
       sandboxed: await hasOsContainment() && !isSandboxOff(),
-      canIsolateNetwork: await hasOsContainment(),
+      canIsolateNetwork: await hasOsContainment() && hasNetworkIsolationBackend(),
       autonomous: isUnattended(sess.id),
       signal: combinedSignal,
     };

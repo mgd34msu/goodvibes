@@ -16,7 +16,7 @@ import {
   resolveEffectiveHarnessRiskClass,
 } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
-import { realPath, sessionFolder } from '@goodvibes/sandbox';
+import { hasNetworkIsolationBackend, realPath, sessionFolder } from '@goodvibes/sandbox';
 import {
   createPythonPtcTool,
   createRequestUserSecretTool,
@@ -320,7 +320,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
         goodvibesHomes: [daemon.dataDir],
         sandboxed: await daemon.hasOsContainment() && !daemon.isSandboxOff(),
-        canIsolateNetwork: await daemon.hasOsContainment(),
+        canIsolateNetwork: await daemon.hasOsContainment() && hasNetworkIsolationBackend(),
         autonomous: daemon.isUnattended(req.sessionId),
         signal: req.signal,
         cardTurn,

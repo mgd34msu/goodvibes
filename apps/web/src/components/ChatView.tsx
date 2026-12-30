@@ -1972,7 +1972,8 @@ export function ChatView(props: {
             <span className="gv-muted" style={{ fontSize: 12 }}>
               {isPaused
                 ? 'This chat is paused until you resume it in Fleet.'
-                : 'Each goes out when the reply before it has ended'}
+                // What the first one waits for otherwise stands below.
+                : (!elsewhere || activeSession?.activeTurnId) && 'Each goes out when the reply before it has ended'}
             </span>
           </div>
           {queued.map((item, idx) => {

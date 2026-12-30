@@ -518,6 +518,45 @@ describe('cluster mesh security and reconciliation invariants', () => {
     }
   });
 
+  test('a machine that is linked only over a third one gets new keys and hears that a device was removed', async () => {
+    const clock = new FakeClusterClock(1_770_100_000_000);
+    const mesh = new MemoryClusterMesh();
+    mesh.setPartition('node-a', 'node-c', true);
+    const links = { 'node-a': ['node-b'], 'node-b': ['node-a', 'node-c'], 'node-c': ['node-b'] };
+    const open = (nodeId: keyof typeof links) => {
+      const db = openMemDb();
+      const transport = { ...mesh.attach(nodeId), connectedPeerIds: () => links[nodeId] };
+      return { db, node: new ClusterGroupRuntime({ db, nodeId, clock, secretStore: createEphemeralClusterSecretStore(), transport }) };
+    };
+    const [a, b, c] = [open('node-a'), open('node-b'), open('node-c')];
+    try {
+      const { joinKey } = await a.node.createGroup({ name: 'In a row' });
+      for (const [nodeId, { node }] of [['node-b', b], ['node-c', c]] as const) {
+        const nodeKeys = generateNodeKeyBundle();
+        const { identityPublicPem, agreementPublicPem } = nodeKeys;
+        const admitted = await a.node.admitMember({
+          candidateNodeId: nodeId, candidateLabel: nodeId, candidateVersion: '4.0.0', candidatePublicKeys: { identityPublicPem, agreementPublicPem }, joinKey,
+        });
+        if (!admitted.ok) throw new Error(admitted.reason);
+        expect(node.joinFromAdmissionBundle({ nodeKeys, bundle: admitted.bundle }).ok).toBe(true);
+      }
+      a.node.mutateAuthority({ action: 'issue', kind: 'device-token', id: 'phone', state: { name: 'Phone' } });
+
+      await a.node.rotateKeys({ revokePrevious: true });
+      a.node.mutateAuthority({ action: 'revoke', kind: 'device-token', id: 'phone', reason: 'local-device-revoked' });
+      expect(c.node.getStatus().keyGeneration).toBe(2);
+      expect(c.node.isAuthorityRevoked('device-token', 'phone')).toBe(true);
+
+      a.node.setReplicatedConfig('automation.afterRotate', 'known to all');
+      expect(c.node.getConfigReplica().entries['automation.afterRotate']?.value).toBe('known to all');
+    } finally {
+      for (const { node, db } of [a, b, c]) {
+        await node.dispose();
+        db.close();
+      }
+    }
+  });
+
   test('WsMeshTransport.setOutboundAuthenticator closes existing authenticated outbound sockets and close() clears disconnectListeners', async () => {
     let closedCount = 0;
     const listeners = new Map<string, Set<(ev: { readonly data?: unknown }) => void>>();

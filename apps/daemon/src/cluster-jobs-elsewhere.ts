@@ -1250,8 +1250,7 @@ export class JobsElsewhere {
     const late = hasChat && !isStopped ? this.tooLate(agent, heard) : [];
     if (late.length > 0 && !agent.isBeside) {
       this.endTurn(agent);
-      const isByUser = late.some(({ id }) => this.chats.isByUser(id));
-      if (this.chats.goOnWith(late, randomUUID(), { explicitOwnerTurn: isByUser, beganByItself: !isByUser })) {
+      if (this.goesOnWith(late)) {
         // For everybody else it is still at work.
         agent.onEnd?.(failure?.reason);
         this.giveLateResult(agent, failure?.reason);
@@ -1275,6 +1274,17 @@ export class JobsElsewhere {
     for (const { content } of late) daemon.engine.sendMessage(agent.sessionId, content);
     // What the user wrote meanwhile is next.
     daemon.engine.drainSessionQueue(agent.sessionId);
+  }
+
+  /** What was said to the agent too late is its next work there. */
+  private goesOnWith(late: readonly MessageRecord[]): boolean {
+    const isByUser = late.some(({ id }) => this.chats.isByUser(id));
+    try {
+      return this.chats.goOnWith(late, randomUUID(), { explicitOwnerTurn: isByUser, beganByItself: !isByUser });
+    } catch {
+      // It is sent like any other message then, and the chat says why the agent can't go on.
+      return false;
+    }
   }
 
   private noteOverBeside(agent: AgentElsewhere, state: 'sent' | 'failed'): void {

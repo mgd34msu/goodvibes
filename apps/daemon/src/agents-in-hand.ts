@@ -194,7 +194,7 @@ function stopWaiting({ clusterBridges, engine, sink }: Daemon, { id, title }: Se
   return [
     `"${title}" has ended already.`,
     ...(told.length > 0 ? [`What you told it doesn't go to ${name} any more.`] : []),
-    ...(waiting.length > told.length ? [`What others wrote to it still goes to ${name}.`] : []),
+    ...(waiting.length > told.length ? [`What the user wrote to it still goes to ${name}.`] : []),
   ].join(' ');
 }
 

@@ -428,9 +428,29 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     ) {
       return;
     }
-    const memberEntry = this.findActiveMemberEntry(peerId);
-    if (!memberEntry) return;
+    if (!this.findActiveMemberEntry(peerId)) return;
     this.fencingSyncEligiblePeers.add(peerId);
+    this.sendAuthority(peerId);
+    const activeKey = this.keyring.getCurrentKey();
+    const fencingTokens = this.collectCurrentFencingTokens();
+    if (activeKey && !activeKey.revoked && Object.keys(fencingTokens).length > 0) {
+      try {
+        this.broadcastEnvelope('election.fencing.sync', { fencingTokens }, peerId);
+      } catch {
+        // isolate non-fatal fencing sync envelope errors
+      }
+    }
+    // Pieces that went over an earlier link may be lost.
+    this.snapshotsOut.forget(peerId);
+    if (this.synced && Object.keys(this.configState.entries).length > 0) {
+      this.sendConfigSnapshot(peerId);
+    }
+  }
+
+  /** Sends that machine all the group has agreed on, as far as it is known here, with the key that counts now. */
+  private sendAuthority(peerId: string): void {
+    const memberEntry = this.findActiveMemberEntry(peerId);
+    if (!memberEntry || !this.material || !this.authority) return;
     const agreementPublicPem =
       typeof memberEntry.state.agreementPublicPem === 'string' ? memberEntry.state.agreementPublicPem : '';
     const activeKey = this.keyring.getCurrentKey();
@@ -458,18 +478,17 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
         : {}),
     });
     this.broadcastSignedAuthorityDelta(delta, peerId);
-    const fencingTokens = this.collectCurrentFencingTokens();
-    if (activeKey && !activeKey.revoked && Object.keys(fencingTokens).length > 0) {
+  }
+
+  /** What one machine has told goes on to the others, as they may not be linked with that one. */
+  private passOnAuthority(from: string): void {
+    for (const nodeId of this.transport?.connectedPeerIds?.() ?? []) {
+      if (nodeId === from) continue;
       try {
-        this.broadcastEnvelope('election.fencing.sync', { fencingTokens }, peerId);
+        this.sendAuthority(nodeId);
       } catch {
-        // isolate non-fatal fencing sync envelope errors
+        // The link was lost. It gets everything when it is back.
       }
-    }
-    // Pieces that went over an earlier link may be lost.
-    this.snapshotsOut.forget(peerId);
-    if (this.synced && Object.keys(this.configState.entries).length > 0) {
-      this.sendConfigSnapshot(peerId);
     }
   }
 
@@ -1289,6 +1308,9 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
           }
         }
       }
+
+      // A rotation forced here has told all of them already.
+      if (authorityChanged && !forcedRotationDelta) this.passOnAuthority(delta.senderNodeId);
 
       // If this delta upgraded or replaced our active symmetric key epoch, re-send our config
       // snapshot under the new epoch to any peer that previously received a stale-epoch snapshot

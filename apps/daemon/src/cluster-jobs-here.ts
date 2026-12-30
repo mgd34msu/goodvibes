@@ -522,7 +522,7 @@ export class JobsHere {
     if (job.isStopped && !job.agentSessionId) this.finishStopped(job, STOPPED);
   }
 
-  private goOnReady(job: JobHere, { turnId, by, isByUser, changed }: GoOn,{ session: { id }, isNew, prompt, files }: ReadyToGoOn): void {
+  private goOnReady(job: JobHere, { turnId, by, isByUser, changed }: GoOn, { session: { id }, isNew, prompt, files }: ReadyToGoOn): void {
     const { daemon } = this;
     const { frame } = job;
     if (changed.isChosen) {
@@ -532,7 +532,7 @@ export class JobsHere {
     this.holdTo(job, id);
     this.followAgent(job, id);
     this.beat(job);
-    if (isNew)daemon.narrowSessionCeiling(id, undefined, levelOf(frame));
+    if (isNew) daemon.narrowSessionCeiling(id, undefined, levelOf(frame));
     else if (changed.isLevel) {
       changeLevelOf(daemon, id, () => {
         deleteSessionCeiling(daemon.sink, id);

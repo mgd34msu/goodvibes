@@ -290,7 +290,7 @@ export async function describeHandoffFolders(
   opts: { readonly includeGit: boolean },
 ): Promise<DescribedFolders> {
   const c = containment(daemon);
-  const allProjects = daemon.sink.listProjects();
+  const allProjects = daemon.sink.allProjects();
   const allSessions = daemon.sink.listSessions();
   const warnings = new Set<string>();
 

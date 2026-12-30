@@ -1,5 +1,5 @@
 /** The list of sessions. Those whose messages hold the typed words come page by page, while the list is scrolled. */
-import { foundText, placeChat, searchChats, searchProblem, whyNotDone, type ClientRuntimeState } from '@goodvibes/client-runtime';
+import { foundText, listedChats, placeChat, searchChats, searchProblem, whyNotDone, type ClientRuntimeState } from '@goodvibes/client-runtime';
 import { unrefTimer, type FoundChat } from '@goodvibes/contracts';
 import { opensHere } from '../limited-rights.ts';
 import { CHAT_SCREENS, filterSessionModalEntries, type ChatScreen, type SessionModalEntry } from './modals.ts';
@@ -24,9 +24,11 @@ export interface FoundInMessages {
   readonly ending: AbortController;
 }
 
-type Known = Pick<ClientRuntimeState, 'sessions' | 'loadedSessions' | 'olderMessagesBySession' | 'messagesBySession' | 'rights'>;
+type Known = Pick<ClientRuntimeState, 'sessions' | 'assistantProject' | 'loadedSessions' | 'olderMessagesBySession' | 'messagesBySession' | 'rights'>;
 
-export function sessionEntries({ sessions, loadedSessions, olderMessagesBySession, messagesBySession }: Omit<Known, 'rights'>): SessionModalEntry[] {
+export function sessionEntries(known: Omit<Known, 'rights'>): SessionModalEntry[] {
+  const { loadedSessions, olderMessagesBySession, messagesBySession } = known;
+  const sessions = listedChats(known);
   const ids = new Set(sessions.map(({ id }) => id));
   const parents = new Set(sessions.map(({ parentSessionId }) => parentSessionId));
   return sessions.map((s) => ({

@@ -6,6 +6,7 @@ import { computeLineDiff, type LineDiffResult } from './line-diff.ts';
 /**
  * Walk full ancestor + descendant lineage for a session so multi-level forks (`A -> B -> C`)
  * and cousins all appear together where one of them is chosen. Empty when a chat has no branches.
+ * The assistant's agents are no branches of its chat: every look at something is one.
  */
 export function collectBranchLineage(
   activeSession: SessionRecord | undefined,
@@ -20,7 +21,7 @@ export function collectBranchLineage(
   const visitedAncestors = new Set<string>([root.id]);
   while (root.parentSessionId && !visitedAncestors.has(root.parentSessionId)) {
     const parent = byId.get(root.parentSessionId);
-    if (!parent) break;
+    if (!parent || (parent.assistant && root.agent)) break;
     visitedAncestors.add(parent.id);
     root = parent;
   }
@@ -28,7 +29,7 @@ export function collectBranchLineage(
   // BFS downward from root to collect full family tree
   const childrenByParent = new Map<string, SessionRecord[]>();
   for (const s of allSessions) {
-    if (!s.parentSessionId) continue;
+    if (!s.parentSessionId || (s.agent && byId.get(s.parentSessionId)?.assistant)) continue;
     const list = childrenByParent.get(s.parentSessionId) ?? [];
     list.push(s);
     childrenByParent.set(s.parentSessionId, list);

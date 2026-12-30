@@ -41,11 +41,17 @@ export function typedContent(dataDir: string, sessionId: string, text: string, f
 }
 
 /**
- * A message as an outside program reads it that was not there: the user did not say what stands for an own turn, and a
- * summary goes to every model as a message of the user's.
+ * A message as an outside program reads it that was not there: the user did not say what stands for an own turn or tells
+ * what has happened, and a summary goes to every model as a message of the user's.
  */
-export const asHistory = (message: MessageRecord): MessageRecord => (
-  message.ownTurn ? { ...message, role: 'system' } : message.isSummary ? { ...message, role: 'user' } : message);
+export function asHistory(message: MessageRecord): MessageRecord {
+  if (message.ownTurn || message.happened) return { ...message, role: 'system' };
+  if (message.unasked) return { ...message, content: `${WRITTEN_UNASKED}\n\n${message.content}` };
+  return message.isSummary ? { ...message, role: 'user' } : message;
+}
+
+/** What the assistant's model is told of a message that the assistant wrote by itself. */
+export const WRITTEN_UNASKED = '[Nobody asked for this. You had looked at something by yourself and then wrote it to the user.]';
 
 export class OwnTurns implements OwnTurnOwner {
   /** Those that have not started, by the id their message gets. */

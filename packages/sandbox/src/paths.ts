@@ -718,6 +718,9 @@ export function listGoodVibesProductHomes(
   return [...set];
 }
 
+/** The folder the assistant works in. Like a worktree it is open to the agent whose folder it is, although GoodVibes' own folder is closed. */
+export const assistantFolder = (dataDir: string): string => join(dataDir, 'assistant');
+
 /**
  * List canonical v4-only GoodVibes worktree root directories (`~/.goodvibes/v4/worktrees`
  * plus custom `GOODVIBES_HOME`/`GOODVIBES_DAEMON_HOME` worktrees when NOT resolving to v3 `~/.goodvibes` or `~/.goodvibes/v3`).
@@ -811,8 +814,8 @@ export function isV4GoodVibesWorktreePathImpl(
   const real = resolveRealOrParent(rawPath);
   const realNorm = stripTrailingSeparators(real);
   const wtRoots = listV4GoodVibesWorktreeRoots(homeDir, env).flatMap((r) => macPathVariants(r));
-  const insideAnyRoot = (candidate: string): boolean =>
-    wtRoots.some((wtRoot) => isPathStrictlyInside(candidate, wtRoot, caseInsensitive));
+  const insideAnyRoot = (candidate: string): boolean => wtRoots.some((wtRoot) => (
+    isPathStrictlyInside(candidate, wtRoot, caseInsensitive) || isPathAtOrInside(candidate, assistantFolder(dirname(wtRoot)), caseInsensitive)));
   if (insideAnyRoot(absNorm) && insideAnyRoot(realNorm)) return true;
   return isStandInContentPath(absNorm, homeDir, env) && isStandInContentPath(realNorm, homeDir, env);
 }
@@ -820,7 +823,7 @@ export function isV4GoodVibesWorktreePathImpl(
 /**
  * Return true ONLY when both the lexical and symlink-resolved forms of `rawPath`
  * sit strictly inside a v4 GoodVibes worktree root (`~/.goodvibes/v4/worktrees/<id>`),
- * or inside a folder that a running command has just made in the home folder.
+ * at or inside the folder the assistant works in, or inside a folder that a running command has just made in the home folder.
  * Never matches v3 `~/.goodvibes/worktrees/*` or the `worktrees` parent directory itself.
  */
 export function isV4GoodVibesWorktreePath(

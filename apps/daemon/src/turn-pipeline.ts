@@ -1599,7 +1599,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         if (pausedFleetSessions.has(ctx.session.id)) {
           throw new Error(CHAT_IS_PAUSED);
         }
-        const project = sink.listProjects().find((p) => p.id === ctx.session.projectId);
+        const project = sink.getProject(ctx.session.projectId);
         const cwd = ctx.session.worktreePath ?? project?.path;
         if (!cwd) {
           throw new Error(`Cannot execute turn: session "${ctx.session.id}" references unregistered project "${ctx.session.projectId}"`);
@@ -2458,7 +2458,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             : recent.slice(seen + 1).filter((m) =>
                 m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && (m.content.trim() || m.attachments?.length)
                 && !handed.some((h) => h.id === m.id));
-          const hasMissedMessage = unseen.some((m) => m.role === 'user' && !m.ownTurn);
+          const hasMissedMessage = unseen.some((m) => m.unasked || (m.role === 'user' && !m.ownTurn));
           if (driver.id !== 'native' && !isHeld) {
             const catchUp = formatHandoffPrefix({
               // Also instructions that have changed since its conversation began.

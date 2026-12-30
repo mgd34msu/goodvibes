@@ -6,8 +6,8 @@
 const READING = new RegExp(`\\.(?:${[
   'accuracy', 'addresses', 'agentRuns', 'attachedPdf', 'attachedPicture', 'backends', 'branches', 'browse', 'budgetStatus', 'buffer',
   'catalog', 'checkpoints', 'checks', 'contextUse', 'contextWindows', 'conversation', 'deadLetters', 'detail', 'diff', 'discoverLocal',
-  'discoverModels', 'drift', 'export', 'exportIcs', 'file', 'firings', 'get', 'getNode', 'gone', 'governance', 'graph', 'health', 'here', 'history', 'inspect',
-  'ledger', 'lent', 'list(?:[A-Z][A-Za-z]*)?', 'logs', 'metrics', 'models', 'notWatched', 'ofCall', 'older', 'outcome', 'output', 'packet',
+  'discoverModels', 'drift', 'everywhere', 'export', 'exportIcs', 'file', 'firings', 'get', 'getNode', 'gone', 'governance', 'graph', 'health', 'here', 'history', 'inspect',
+  'items', 'ledger', 'lent', 'list(?:[A-Z][A-Za-z]*)?', 'logs', 'metrics', 'models', 'notWatched', 'ofCall', 'older', 'outcome', 'output', 'packet',
   'panelRows', 'pdf', 'peers', 'picture', 'pinned', 'prices', 'programs', 'providers', 'range', 'read', 'readResource', 'receipts',
   'remotes', 'renderPanel', 'rooms', 'routes', 'runDetail', 'running', 'runs', 'search', 'serveList', 'setup', 'sleepHistory', 'snapshots?',
   'states?', 'status', 'toolOutputs', 'tree', 'turnInjections', 'usage', 'usedBy', 'voices', 'volume',

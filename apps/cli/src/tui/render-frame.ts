@@ -1,4 +1,4 @@
-import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping, nameOfProgram } from '@goodvibes/client-runtime';
+import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping, listedChats, nameOfProgram } from '@goodvibes/client-runtime';
 import { listedAgents, runningAgents, waitsWhilePaused } from '@goodvibes/client-runtime/agents-at-work';
 import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, NOTHING_SHOWN, shownMessage } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
@@ -584,7 +584,7 @@ function buildWorkspaceModalLayerUncached(
       contextWindow: ctxData.contextWindow,
       gitBranch: curSess.branchName,
       gitDirty: s.gitDirty,
-      sessionCount: st.sessions.length,
+      sessionCount: listedChats(st).length,
       mcpServerCount: wm.mcpServerCount,
       modulesEnabled: wm.modulesEnabled,
       modulesTotal: wm.modulesTotal,

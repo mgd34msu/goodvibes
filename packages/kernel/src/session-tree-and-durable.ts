@@ -57,6 +57,8 @@ export interface RawMessageRowWithTree {
   readonly own_turn_json?: string | null;
   readonly is_summary?: number | null;
   readonly is_from_elsewhere?: number | null;
+  readonly happened_json?: string | null;
+  readonly unasked_json?: string | null;
   readonly created_at: number;
   readonly updated_at: number;
 }
@@ -113,6 +115,8 @@ export function rowToMessageWithTree(r: RawMessageRowWithTree): MessageRecord {
     ...(r.own_turn_json ? { ownTurn: JSON.parse(r.own_turn_json) as MessageRecord['ownTurn'] } : {}),
     ...(r.is_summary ? { isSummary: true } : {}),
     ...(r.is_from_elsewhere ? { isFromElsewhere: true } : {}),
+    ...(r.happened_json ? { happened: JSON.parse(r.happened_json) as MessageRecord['happened'] } : {}),
+    ...(r.unasked_json ? { unasked: JSON.parse(r.unasked_json) as MessageRecord['unasked'] } : {}),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -851,7 +855,7 @@ export function getSessionTreeInDb(db: Database, sessionId: string, previewChars
       'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC',
     ).all(sessionId)
     : db.query<RawMessageRowWithTree & { readonly has_more: number }, [number, string]>(`
-      SELECT id, session_id, parent_id, branch_id, role, substr(content, 1, ?) AS content, delivery_state, own_turn_json, is_summary, created_at, updated_at,
+      SELECT id, session_id, parent_id, branch_id, role, substr(content, 1, ?) AS content, delivery_state, own_turn_json, is_summary, happened_json, unasked_json, created_at, updated_at,
         role = 'user' AND (instr(content, '<file path="') > 0 OR substr(content, 1, 14) = '<shell_context') AS has_more
       FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC
     `).all(previewChars, sessionId).map((row) => (row.has_more

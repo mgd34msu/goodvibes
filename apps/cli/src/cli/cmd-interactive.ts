@@ -1,5 +1,5 @@
 import {
-  approvalChoices, approvedText, limitedLine, modeOfChat, scopeText, unofferedApprovalText, type ClientRuntimeState, type GoodVibesClient,
+  approvalChoices, approvedText, limitedLine, listedChats, modeOfChat, scopeText, unofferedApprovalText, type ClientRuntimeState, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
@@ -230,7 +230,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           if (same.projectId !== state.startedIn.id) startedThere = { id: same.projectId, path: folderOfSession(client, same.id, cwd) };
           return;
         }
-        const last = lastChat(there.sessions);
+        const last = lastChat(there);
         try {
           startedThere = await projectToStartIn(client, (await placeOnHost(client, there, cwd)).folder);
         } catch (err) {
@@ -266,7 +266,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   const commands = createBuiltinSlashCommands();
   const slashMap = buildSlashCommandMap(commands);
   const persistedHistory = loadCliHistory(dataDir);
-  const prevSession = snapshot.sessions.find((s) => s.id !== state.activeSessionId);
+  const prevSession = listedChats(snapshot).find((s) => s.id !== state.activeSessionId);
   const liveToolsRes = await activeClient.call<{ tools: unknown[] }>('tools.list', {}).catch(() => null);
   const liveToolCount = Array.isArray(liveToolsRes?.tools) ? liveToolsRes.tools.length : 16;
 

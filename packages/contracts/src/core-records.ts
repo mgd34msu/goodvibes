@@ -169,6 +169,8 @@ export const SessionRecordSchema = z.object({
   title: z.string().min(1),
   /** The one chat of the assistant. It has a place of its own above all others, and is in no list of chats. */
   assistant: z.literal(true).optional(),
+  /** A reply of the parent started it as an agent; without this mark it is a chat that was forked from the parent. */
+  agent: z.literal(true).optional(),
   /** It stands above the others in the list of chats. */
   pinned: z.literal(true).optional(),
   /** It is only in the list of archived chats. */

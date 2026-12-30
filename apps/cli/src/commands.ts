@@ -9,6 +9,7 @@ import {
   foundText,
   heldLevelText,
   isUnknownMethod,
+  listedChats,
   listTemplates,
   lookForUpdate,
   nameOfProgram,
@@ -620,7 +621,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('sessions');
           return;
         }
-        const sessions = ctx.client.getState().sessions;
+        const sessions = listedChats(ctx.client.getState());
         if (sessions.length === 0) { ctx.write('There are no chats yet.\n'); return; }
         const lines = sessions.map((s) =>
           `  ${s.id === ctx.sessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)}  [${sanitizeDisplayText(nameOfProgram(s.driverId))}]  ${sanitizeDisplayText(s.title)} (${sanitizeDisplayText(stateWords(s.status))})`,
@@ -2452,7 +2453,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/status',
       run(_args, ctx) {
         const st = ctx.client.getState();
-        ctx.write(`Connection to the service: ${st.connection}\nPermission mode: ${st.permissionMode}\nProgram for new chats: ${nameOfProgram(st.defaultDriver)}\nChats: ${st.sessions.length}\n`);
+        ctx.write(`Connection to the service: ${st.connection}\nPermission mode: ${st.permissionMode}\nProgram for new chats: ${nameOfProgram(st.defaultDriver)}\nChats: ${listedChats(st).length}\n`);
       },
     }),
     defineCommand({

@@ -54,6 +54,7 @@ import {
   type StreamingDeltaKind,
 } from './delta-coalescer.ts';
 import { ownLevelsOf, SELECT_SESSIONS, withOwnLevels } from './own-level.ts';
+import { rowToProject, SELECT_ALL_PROJECTS, type ProjectRow } from './project-rows.ts';
 import * as treeDurable from './session-tree-and-durable.ts';
 import { newestMessageId, TranscriptProjection } from './transcript-projection.ts';
 import { listFailureNotes, listNotes, readAgentRuns, withTranscript } from './transcript.ts';
@@ -1497,14 +1498,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'project.upserted': {
         const p = event.project;
         this.db.query(`
-          INSERT INTO projects (id, name, path, default_branch, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?)
+          INSERT INTO projects (id, name, path, default_branch, created_at, updated_at, assistant)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             path = excluded.path,
             default_branch = excluded.default_branch,
-            updated_at = excluded.updated_at
-        `).run(p.id, p.name, p.path, p.defaultBranch ?? null, p.createdAt, p.updatedAt);
+            updated_at = excluded.updated_at,
+            assistant = excluded.assistant
+        `).run(p.id, p.name, p.path, p.defaultBranch ?? null, p.createdAt, p.updatedAt, p.assistant ? 1 : null);
         break;
       }
       case 'project.deleted': {
@@ -1527,8 +1529,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           this.transcript.agentStarted(s.parentSessionId, s.id, now);
         }
         this.db.query(`
-          INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, options_json, worktree_path, branch_name, active_leaf_id, origin_node_id, lease_fencing_token, status, active_turn_id, last_usage_json, created_at, updated_at, pinned, archived)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, options_json, worktree_path, branch_name, active_leaf_id, origin_node_id, lease_fencing_token, status, active_turn_id, last_usage_json, created_at, updated_at, pinned, archived, assistant)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             project_id = excluded.project_id,
             parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
@@ -1546,13 +1548,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             last_usage_json = COALESCE(excluded.last_usage_json, sessions.last_usage_json),
             updated_at = excluded.updated_at,
             pinned = excluded.pinned,
-            archived = excluded.archived
+            archived = excluded.archived,
+            assistant = excluded.assistant
         `).run(
           s.id, s.projectId, s.parentSessionId ?? null, s.title, s.driverId, s.model ?? null,
           s.options ? JSON.stringify(s.options) : null, s.worktreePath ?? null, s.branchName ?? null,
           s.activeLeafId ?? null, s.originNodeId ?? null, s.leaseFencingToken ?? null, s.status,
           s.activeTurnId, s.lastUsage !== undefined ? JSON.stringify(s.lastUsage) : null, s.createdAt, s.updatedAt,
-          s.pinned ? 1 : null, s.archived ? 1 : null,
+          s.pinned ? 1 : null, s.archived ? 1 : null, s.assistant ? 1 : null,
         );
         if (isNewAgent) this.db.query('UPDATE sessions SET is_agent = 1 WHERE id = ?').run(s.id);
         if (s.workspaceRoots !== undefined) {
@@ -1578,10 +1581,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         this.transcript.restarted(m.id);
         this.chatChanges.makeWayFor(m.id);
         this.db.query(`
-          INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, parts_json, usage_json, model, error, is_steered, own_turn_json, is_summary, is_from_elsewhere, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, parts_json, usage_json, model, error, is_steered, own_turn_json, is_summary, is_from_elsewhere, happened_json, unasked_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             own_turn_json = COALESCE(excluded.own_turn_json, messages.own_turn_json),
+            happened_json = COALESCE(excluded.happened_json, messages.happened_json),
+            unasked_json = COALESCE(excluded.unasked_json, messages.unasked_json),
             parts_json = COALESCE(excluded.parts_json, messages.parts_json),
             usage_json = COALESCE(excluded.usage_json, messages.usage_json),
             model = COALESCE(excluded.model, messages.model),
@@ -1599,7 +1604,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           m.thinking ?? null, m.driverId ?? null, m.deliveryState, m.tools ? JSON.stringify(m.tools) : null,
           m.attachments ? JSON.stringify(m.attachments) : null, m.parts ? JSON.stringify(m.parts) : null,
           m.usage ? JSON.stringify(m.usage) : null, m.model ?? null, m.error ?? null, m.isSteered ? 1 : null,
-          m.ownTurn ? JSON.stringify(m.ownTurn) : null, m.isSummary ? 1 : null, m.isFromElsewhere ? 1 : null, m.createdAt, m.updatedAt,
+          m.ownTurn ? JSON.stringify(m.ownTurn) : null, m.isSummary ? 1 : null, m.isFromElsewhere ? 1 : null,
+          m.happened ? JSON.stringify(m.happened) : null, m.unasked ? JSON.stringify(m.unasked) : null, m.createdAt, m.updatedAt,
         );
         break;
       }
@@ -1611,10 +1617,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         }
         const attsJson = Array.isArray(q.attachments) && q.attachments.length > 0 ? JSON.stringify(q.attachments) : null;
         this.db.query(
-          'INSERT OR REPLACE INTO queued_messages (id, session_id, content, attachments_json, written_with_json, own_turn_json, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          'INSERT OR REPLACE INTO queued_messages (id, session_id, content, attachments_json, written_with_json, own_turn_json, happened_json, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
         ).run(
           q.id, q.sessionId, q.content, attsJson, q.writtenWith ? JSON.stringify(q.writtenWith) : null,
-          q.ownTurn ? JSON.stringify(q.ownTurn) : null, q.position, q.createdAt,
+          q.ownTurn ? JSON.stringify(q.ownTurn) : null, q.happened ? JSON.stringify(q.happened) : null, q.position, q.createdAt,
         );
         break;
       }
@@ -2401,18 +2407,20 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return found ? this.getMessage(found.id) : undefined;
   }
 
+  /** The projects of the user, the last changed first. The folder of the assistant is none of them; `getProject` finds it. */
   listProjects(): ProjectRecord[] {
-    return this.db.query<
-      { id: string; name: string; path: string; default_branch: string | null; created_at: number; updated_at: number },
-      []
-    >('SELECT * FROM projects ORDER BY updated_at DESC').all().map((r) => ({
-      id: r.id,
-      name: r.name,
-      path: r.path,
-      ...(r.default_branch ? { defaultBranch: r.default_branch } : {}),
-      createdAt: r.created_at,
-      updatedAt: r.updated_at,
-    }));
+    return this.allProjects().filter(({ assistant }) => !assistant);
+  }
+
+  /** With the folder of the assistant, which is marked. */
+  allProjects(): ProjectRecord[] {
+    return this.db.query<ProjectRow, []>(SELECT_ALL_PROJECTS).all().map(rowToProject);
+  }
+
+  /** The project a chat belongs to, also that of the assistant. */
+  getProject(id: string): ProjectRecord | undefined {
+    const row = this.db.query<ProjectRow, [string]>('SELECT * FROM projects WHERE id = ?').get(id);
+    return row ? rowToProject(row) : undefined;
   }
 
   listSessions(): SessionRecord[] {
@@ -2488,7 +2496,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** The user's newest messages in a session, oldest first, up to `maxChars` together. */
   recentUserMessages(sessionId: string, count: number, maxChars: number): string[] {
     const rows = this.db.query<{ content: string }, [string, number]>(
-      "SELECT content FROM messages WHERE session_id = ? AND role = 'user' AND own_turn_json IS NULL ORDER BY created_at DESC, rowid DESC LIMIT ?",
+      "SELECT content FROM messages WHERE session_id = ? AND role = 'user' AND own_turn_json IS NULL AND happened_json IS NULL ORDER BY created_at DESC, rowid DESC LIMIT ?",
     ).all(sessionId, count);
     const kept: string[] = [];
     let left = maxChars;
@@ -2664,15 +2672,16 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   /** What there is to know of a message without its text and its files, which can be many megabytes. */
-  aboutMessage(messageId: string): Pick<MessageRecord, 'sessionId' | 'parentId' | 'ownTurn'> | undefined {
-    const row = this.db.query<{ session_id: string; parent_id: string | null; own_turn_json: string | null }, [string]>(
-      'SELECT session_id, parent_id, own_turn_json FROM messages WHERE id = ?',
+  aboutMessage(messageId: string): Pick<MessageRecord, 'sessionId' | 'parentId' | 'ownTurn' | 'happened'> | undefined {
+    const row = this.db.query<{ session_id: string; parent_id: string | null; own_turn_json: string | null; happened_json: string | null }, [string]>(
+      'SELECT session_id, parent_id, own_turn_json, happened_json FROM messages WHERE id = ?',
     ).get(messageId);
     if (!row || isAside(row.session_id)) return undefined;
     return {
       sessionId: row.session_id,
       ...(row.parent_id ? { parentId: row.parent_id } : {}),
       ...(row.own_turn_json ? { ownTurn: JSON.parse(row.own_turn_json) as MessageRecord['ownTurn'] } : {}),
+      ...(row.happened_json ? { happened: JSON.parse(row.happened_json) as MessageRecord['happened'] } : {}),
     };
   }
 
@@ -2811,9 +2820,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   listQueued(sessionId: string): QueuedMessageWithAttachments[] {
     return this.db.query<
-      { id: string; session_id: string; content: string; attachments_json: string | null; own_turn_json: string | null; position: number; created_at: number },
+      {
+        id: string; session_id: string; content: string; attachments_json: string | null; own_turn_json: string | null; happened_json: string | null;
+        position: number; created_at: number;
+      },
       [string]
-    >('SELECT id, session_id, content, attachments_json, own_turn_json, position, created_at FROM queued_messages WHERE session_id = ? ORDER BY position ASC, created_at ASC')
+    >('SELECT id, session_id, content, attachments_json, own_turn_json, happened_json, position, created_at FROM queued_messages WHERE session_id = ? ORDER BY position ASC, created_at ASC')
       .all(sessionId)
       .map((r) => {
         let attachments: AttachmentRecord[] | undefined;
@@ -2833,6 +2845,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           content: r.content,
           ...(attachments ? { attachments } : {}),
           ...(r.own_turn_json ? { ownTurn: JSON.parse(r.own_turn_json) as QueuedMessageRecord['ownTurn'] } : {}),
+          ...(r.happened_json ? { happened: JSON.parse(r.happened_json) as QueuedMessageRecord['happened'] } : {}),
           position: r.position,
           createdAt: r.created_at,
         };
@@ -3018,7 +3031,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       defaultDriver: this.getSetting<DriverId>('drivers.default', 'native'),
       providerDrivers: this.getSetting<Record<string, DriverId>>('drivers.providers', {}),
       drivers: this.driverStatuses,
-      projects: this.listProjects(),
+      projects: this.allProjects(),
       sessions: this.listSessions(),
       approvals: this.listApprovals(true),
       secretPrompts: [...this.openSecretPrompts.values()],
@@ -3452,6 +3465,8 @@ interface RawSessionRow {
   updated_at: number;
   pinned: number | null;
   archived: number | null;
+  assistant: number | null;
+  is_agent: number | null;
   overrides_json: string | null;
 }
 
@@ -3468,6 +3483,8 @@ function rowToSession(
     projectId: r.project_id,
     ...(r.parent_session_id ? { parentSessionId: r.parent_session_id } : {}),
     title: r.title,
+    ...(r.assistant ? { assistant: true } : {}),
+    ...(r.is_agent === 1 ? { agent: true } : {}),
     ...(r.pinned ? { pinned: true } : {}),
     ...(r.archived ? { archived: true } : {}),
     driverId: r.driver_id as DriverId,

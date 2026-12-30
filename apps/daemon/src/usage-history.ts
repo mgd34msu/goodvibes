@@ -354,7 +354,7 @@ export class DaemonUsageHistory {
 
   private withProjects(found: readonly UsageProject[]): UsageProject[] {
     const { sink } = this.host;
-    const projects = sink.listProjects();
+    const projects = sink.allProjects();
     const text = JSON.stringify(projects.map(({ id, name, path }) => [id, name, path]));
     if (text !== this.projects.text) this.projects = { text, names: new Map() };
     const { names } = this.projects;

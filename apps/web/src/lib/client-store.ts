@@ -1,6 +1,7 @@
 import { createContext, useContext, useRef, useSyncExternalStore } from 'react';
 import {
   createInitialClientState,
+  listedChats,
   type ClientRuntimeState,
   type ConnectionState,
   type GoodVibesClient,
@@ -37,6 +38,7 @@ function hasStructuralChange(prev: ClientRuntimeState, next: ClientRuntimeState)
     || prev.providerDrivers !== next.providerDrivers
     || prev.drivers !== next.drivers
     || prev.projects !== next.projects
+    || prev.assistantProject !== next.assistantProject
     || prev.sessions !== next.sessions
     || prev.loadedSessions !== next.loadedSessions
     || prev.approvals !== next.approvals
@@ -224,6 +226,11 @@ export function useLastError(store: ClientStore): NotConnectedError | undefined 
 
 export function useSessionList(store: ClientStore): readonly SessionRecord[] {
   return useClientStore(store, (s) => s.sessions);
+}
+
+/** Those for a list of chats, which the assistant's own aren't in. */
+export function useListedChats(store: ClientStore): readonly SessionRecord[] {
+  return useClientStore(store, listedChats);
 }
 
 export function useProjectList(store: ClientStore): readonly ProjectRecord[] {

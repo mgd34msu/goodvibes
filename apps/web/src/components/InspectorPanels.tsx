@@ -20,6 +20,7 @@ import {
   describeLeftAlone,
   elsewhereLine,
   fleetNodeStatus,
+  folderOfChat,
   isNotInstalled,
   nameOfProgram,
   stateWords,
@@ -452,12 +453,12 @@ export function InspectorPanels(props: {
   const isConnected = state.connection === 'connected';
   // What an agent has done in this folder since. The apps tell of what they did in Git themselves.
   const workHere = useMemo(() => {
-    const folderOf = new Map(state.projects.map(({ id, path }) => [id, path]));
-    return state.sessions.filter((s) => (s.worktreePath ?? folderOf.get(s.projectId)) === activeCwd).map(({ id, status }) => {
+    const places = { projects: state.projects, assistantProject: state.assistantProject };
+    return state.sessions.filter((s) => folderOfChat(s, places) === activeCwd).map(({ id, status }) => {
       const tools = state.messagesBySession[id]?.at(-1)?.tools ?? [];
       return `${id} ${status} ${tools.filter(({ finishedAt }) => finishedAt).length}`;
     }).join();
-  }, [activeCwd, state.messagesBySession, state.projects, state.sessions]);
+  }, [activeCwd, state.messagesBySession, state.projects, state.assistantProject, state.sessions]);
   /** Those that Git has cleared away leave the list in the state by this. */
   const lookForCheckpoints = async (): Promise<void> => {
     if (activeSessionId) await unwrapStepUpRawClient(client).call('session.checkpoints', { sessionId: activeSessionId }).catch(() => {});

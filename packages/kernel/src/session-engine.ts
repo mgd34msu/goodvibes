@@ -126,6 +126,8 @@ function withDeletedPaths(words: string, paths: readonly string[] = []): string 
 }
 
 interface NewSession {
+  /** Its id, where the same chat is to be on several machines. */
+  readonly id?: string | undefined;
   readonly projectId: string;
   readonly parentSessionId?: string | undefined;
   readonly title?: string | undefined;
@@ -137,6 +139,8 @@ interface NewSession {
   readonly acpAgentId?: string | undefined;
   /** A reply of the parent session starts it, as an agent. */
   readonly agent?: boolean | undefined;
+  /** It is the one chat of the assistant. */
+  readonly assistant?: true | undefined;
 }
 
 type NewSessionOptions = (session: {
@@ -723,14 +727,22 @@ export class SessionEngine {
   // Projects & Settings
   // -------------------------------------------------------------------------
 
-  upsertProject(input: { readonly id?: string; readonly name: string; readonly path: string; readonly defaultBranch?: string }): ProjectRecord {
-    const existing = this.sink.listProjects().find((p) => p.path === input.path || (input.id && p.id === input.id));
+  upsertProject(input: {
+    readonly id?: string;
+    readonly name: string;
+    readonly path: string;
+    readonly defaultBranch?: string;
+    /** It is the folder of the assistant, which is in no list. */
+    readonly assistant?: true | undefined;
+  }): ProjectRecord {
+    const existing = this.sink.allProjects().find((p) => p.path === input.path || (input.id && p.id === input.id));
     const now = Date.now();
     const project: ProjectRecord = {
       id: existing?.id ?? input.id ?? randomUUID(),
       name: input.name,
       path: input.path,
       ...(input.defaultBranch ? { defaultBranch: input.defaultBranch } : {}),
+      ...(input.assistant ?? existing?.assistant ? { assistant: true } : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
@@ -848,10 +860,11 @@ export class SessionEngine {
     const parentSessionId = !input.parentSessionId || this.sink.getSession(input.parentSessionId) ? input.parentSessionId
       : input.agent ? undefined : branchLeftOf(this.sink.db, input.parentSessionId, input.projectId, title);
     return {
-      id: randomUUID(),
+      id: input.id ?? randomUUID(),
       projectId: input.projectId,
       ...(parentSessionId ? { parentSessionId } : {}),
       title,
+      ...(input.assistant ? { assistant: true } : {}),
       driverId,
       ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(options.length > 0 ? { options: [...options] } : {}),
@@ -991,6 +1004,8 @@ export class SessionEngine {
       readonly after?: string | null | undefined;
       /** It goes on with work that was cut off. Only kept when its turn begins at once. */
       readonly continuation?: TurnContinuation | undefined;
+      /** No person wrote it: it tells the assistant what has happened. */
+      readonly happened?: MessageRecord['happened'];
     },
   ): {
     readonly queued: boolean;
@@ -1018,6 +1033,7 @@ export class SessionEngine {
         content: trimmed,
         ...(options?.attachments && options.attachments.length > 0 ? { attachments: [...options.attachments] } : {}),
         ...writtenWith(session),
+        ...(options?.happened ? { happened: options.happened } : {}),
         position: this.sink.endOfQueue(sessionId),
         createdAt: Date.now(),
       };
@@ -1039,6 +1055,7 @@ export class SessionEngine {
       options?.messageId,
       beganByItself,
       after,
+      options?.happened,
     );
     return { queued: false, messageId: userMessageId, turnId };
   }
@@ -1100,7 +1117,11 @@ export class SessionEngine {
     const session = this.sink.getSession(sessionId);
     if (session?.status !== 'idle' || !this.mayTurnBegin(sessionId)) return;
     const next = this.sink.listQueued(sessionId).find(({ id, ownTurn }) => !ownTurn && sent.includes(id));
-    if (next) this.startTurnInternal(session, next.content, next.id, false, next.attachments);
+    if (next) this.startQueued(session, next);
+  }
+
+  private startQueued(session: SessionRecord, { id, content, attachments, happened }: QueuedMessageRecord): void {
+    this.startTurnInternal(session, content, id, false, attachments, undefined, undefined, undefined, false, undefined, happened);
   }
 
   /**
@@ -1180,6 +1201,7 @@ export class SessionEngine {
     const item = this.sink.listQueued(sessionId).find((q) => q.id === itemId);
     if (!item) return false;
     if (item.ownTurn) throw new Error('The program goes on with this by itself. It is not a message that can be edited.');
+    if (item.happened) throw new Error('This tells the assistant what has happened. It is not a message that can be edited.');
     const files = attachments ? { attachments: [...attachments] } : {};
     this.sink.commit([{ event: { type: 'queue.edited', sessionId, itemId, content: trimmed, ...files }, sessionId }]);
     return true;
@@ -1314,7 +1336,7 @@ export class SessionEngine {
     session: SessionRecord, content: string, dequeuedItemId?: string,
     explicitOwnerTurn = dequeuedItemId === undefined, attachments?: readonly AttachmentRecord[],
     continuation?: TurnContinuation, ownTurn?: Omit<OwnTurnRequest, 'content'>, messageId?: string, beganByItself = false,
-    after?: string | null,
+    after?: string | null, happened?: MessageRecord['happened'],
   ): { readonly userMessageId: string; readonly assistantMessageId: string; readonly turnId: string } {
     const now = Date.now();
     const turnId = randomUUID();
@@ -1336,6 +1358,7 @@ export class SessionEngine {
       role: 'user', content, driverId, deliveryState: 'sent',
       ...(resolvedAttachments && resolvedAttachments.length > 0 ? { attachments: [...resolvedAttachments] } : {}),
       ...(ownTurn && !ownTurn.isTyped ? { ownTurn: storedOwnTurn(ownTurn.reason) } : {}),
+      ...(happened ? { happened } : {}),
       createdAt: now, updatedAt: now,
     };
     const events: CommitEntry[] = after === undefined ? [] : [this.sink.rewindEntry(session.id, after)];
@@ -1881,7 +1904,7 @@ export class SessionEngine {
     for (const next of queued) {
       const { id: messageId, ownTurn: reason } = next;
       if (!reason) {
-        this.startTurnInternal(session, next.content, messageId, false, next.attachments);
+        this.startQueued(session, next);
         return true;
       }
       const driverId = this.sink.getQueuedChoice(messageId)?.driverId ?? session.driverId;
@@ -2984,7 +3007,7 @@ export class SessionEngine {
       // A hook changes or refuses what is sent, and a turn the program already does is sent nothing.
       if (this.lifecycleHooks?.onPreTurn && !ownTurn?.isHeld) {
         try {
-          const project = this.sink.listProjects().find((p) => p.id === session.projectId);
+          const project = this.sink.getProject(session.projectId);
           const hookRes = await this.lifecycleHooks.onPreTurn({
             sessionId,
             turnId,

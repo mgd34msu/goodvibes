@@ -145,7 +145,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     const wantsYolo = parsed.mode === 'yolo' || parsed.autonomy === 'yolo' || (parsed.configOverrides ?? []).some(setsYolo);
     if (wantsYolo && !parsed.trust && !parsed.sshTarget) {
       // Nobody is asked about the folder of a continued session, but what was said about it counts.
-      const continuedId = parsed.resumeSessionId ?? (parsed.continueLast ? lastChat(snapshot.sessions)?.id : undefined);
+      const continuedId = parsed.resumeSessionId ?? (parsed.continueLast ? lastChat(snapshot)?.id : undefined);
       isWithoutYolo = continuedId
         ? await isFolderRefused(activeClient, folderOfSession(activeClient, continuedId, cwd))
         : answer.isRefused;
@@ -236,7 +236,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
   }
 
   if (parsed.trust && !parsed.sshTarget) {
-    const continuedId = parsed.resumeSessionId ?? (parsed.continueLast ? lastChat(snapshot.sessions)?.id : undefined);
+    const continuedId = parsed.resumeSessionId ?? (parsed.continueLast ? lastChat(snapshot)?.id : undefined);
     const continued = snapshot.sessions.find((s) => s.id === continuedId);
     await activeClient.call('workspace.trust.set', {
       path: snapshot.projects.find((p) => p.id === continued?.projectId)?.path ?? project.path,
@@ -282,7 +282,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
         : target;
     }
   } else if (parsed.continueLast) {
-    const last = lastChat(existingSessions);
+    const last = lastChat(snapshot);
     if (!last) {
       return {
         kind: 'exit',

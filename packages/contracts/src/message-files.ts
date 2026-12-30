@@ -204,24 +204,30 @@ export const isInConversation = ({ role, isSummary }: { readonly role: string; r
 export const SUMMARY_LINE = 'Shortened for the model up to here';
 
 /**
- * What people read of a stored message: of their own what they wrote, and of an own turn or a summary its line, not what
- * the program or the model was sent.
+ * What people read of a stored message: of their own what they wrote, and of an own turn, of what has happened or of a summary
+ * its line, not what the program or the model was sent.
  */
-export function shownMessage({ role = 'user', content, ownTurn, isSummary }: {
+export function shownMessage({ role = 'user', content, ownTurn, happened, isSummary }: {
   /** Missing for a message that waits to be sent. */
   readonly role?: string | undefined;
   readonly content: string;
   readonly ownTurn?: OwnTurnReason | undefined;
+  readonly happened?: MessageRecord['happened'];
   readonly isSummary?: boolean | undefined;
 }): string {
   if (isSummary) return SUMMARY_LINE;
+  if (happened) return happened.text;
   if (ownTurn && !ownTurn.isHeld) return ownTurnText(ownTurn, 'The program');
   return role === 'user' ? sentParts(content).text : content;
 }
 
-/** Who wrote a message, for a list that shows it as one line. A turn that a program began by itself is nobody's. */
-export const whoWrote = ({ role, ownTurn }: Pick<MessageRecord, 'role' | 'ownTurn'>): 'You' | 'GoodVibes' | 'Note' =>
-  (role === 'assistant' ? 'GoodVibes' : role === 'user' && !ownTurn ? 'You' : 'Note');
+/** Whether the user wrote a message. A turn that a program began by itself, and what has happened, are nobody's. */
+export const isWrittenByUser = ({ role, ownTurn, happened }: Pick<MessageRecord, 'role' | 'ownTurn' | 'happened'>): boolean =>
+  role === 'user' && !ownTurn && !happened;
+
+/** Who wrote a message, for a list that shows it as one line. */
+export const whoWrote = (message: Pick<MessageRecord, 'role' | 'ownTurn' | 'happened'>): 'You' | 'GoodVibes' | 'Note' =>
+  (message.role === 'assistant' ? 'GoodVibes' : isWrittenByUser(message) ? 'You' : 'Note');
 
 /** Where the first of the terms that the text holds stands in it, or 0. */
 function firstTermAt(text: string, terms: readonly string[]): number {

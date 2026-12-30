@@ -26,6 +26,7 @@ import {
   memoryReviewPriorityBattery,
   memorySearchRerankBattery,
 } from './batteries.ts';
+import { memoryChangeTools } from './change-tools.ts';
 import { compareByMeaning, countWaiting, keepComparison, nextTurn, pairKey, type Comparison } from './comparing.ts';
 import {
   MemoryConsolidationScheduler,
@@ -2041,16 +2042,38 @@ export function createMemoryModule(
           return { evaluatedBy: 'system-one', promote, containsSecret, kind, durability };
         },
       });
+      const parts = {
+        title: z.string().trim().min(1).max(MAX_MEMORY_TITLE_CHARS),
+        tags: z.array(z.string().max(MAX_MEMORY_TAG_CHARS)).max(MAX_MEMORY_TAGS),
+        cls: z.enum(['preference', 'fact', 'procedure', 'project', 'decision', 'constraint', 'incident']),
+      };
+      const changeTools = memoryChangeTools({
+        store: assertActive,
+        chatOf: (session) => {
+          const sessionId = session?.trim() ?? '';
+          return {
+            sessionId,
+            projectId: sessionId ? options?.getSessionProjectId?.(sessionId)?.trim() || undefined : undefined,
+            isLedFromChannel: options?.isNonOwnerSession?.(sessionId) ?? false,
+            holdsOutsideText: options?.isSessionExposed?.(sessionId) ?? false,
+          };
+        },
+        isVisible: (record, sessionId) => isVisibleToSession(record, sessionId || null),
+        outsideWriterOf: nonOwnerWriterOf,
+        makeVectors,
+        parts,
+      });
+      for (const tool of changeTools) ctx.registerTool?.(tool);
       ctx.registerTool?.({
         name: 'memory_save',
-        description: 'Save a durable cross-session memory.',
+        description: 'Save a durable cross-session memory. For one that is there already use memory_change.',
         riskClass: 'write',
         inputSchema: z.object({
-          title: z.string().trim().min(1).max(MAX_MEMORY_TITLE_CHARS),
+          title: parts.title,
           content: z.string().trim().min(1),
           scope: z.enum(['global', 'project', 'session']).optional(),
-          tags: z.array(z.string().max(MAX_MEMORY_TAG_CHARS)).max(MAX_MEMORY_TAGS).optional(),
-          cls: z.enum(['preference', 'fact', 'procedure', 'project', 'decision', 'constraint', 'incident']).optional(),
+          tags: parts.tags.optional(),
+          cls: parts.cls.optional(),
         }),
         activityLabel: (i) => `Saving memory "${firstChars(String((i as { title?: unknown })?.title ?? ''), 120)}"`,
         execute: async (input, toolCtx) => {

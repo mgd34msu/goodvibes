@@ -148,6 +148,8 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'knowledge_search',
   'linear_issues',
   'linear_teams',
+  'memory_change',
+  'memory_delete',
   'memory_save',
   'memory_search',
   'occasions_save',

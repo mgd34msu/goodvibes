@@ -30,7 +30,7 @@ GitHub needs no module. It can also be a GitHub Enterprise Server or a company's
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
-| `mod-memory` | `@goodvibes/mod-memory` | Persistent cross-session memories with provenance & a label on what came from outside |
+| `mod-memory` | `@goodvibes/mod-memory` | Persistent cross-session memories with provenance & a label on what came from outside. The agent can save, find, change and delete them, so you can say in a chat what is no longer true |
 | `mod-knowledge` | `@goodvibes/mod-knowledge` | Structured knowledge graphs, wiki notes, and semantic retrieval. A program or a script can have it keep a note about each site in the history of your browsers, with its most visited pages |
 | `mod-skills` | `@goodvibes/mod-skills` | Workspace & user `SKILL.md` discovery and invocation |
 | `mod-templates` | `@goodvibes/mod-templates` | Reusable parameterized prompt templates (global and per-project) |

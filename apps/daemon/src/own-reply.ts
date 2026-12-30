@@ -34,7 +34,7 @@ export function instructionAfter(
   { sessionId, isSteered }: { readonly sessionId: string; readonly isSteered?: boolean | undefined },
 ): QueuedMessageRecord | undefined {
   const next = isSteered ? sink.listQueued(sessionId)[0] : undefined;
-  return next?.ownTurn ? undefined : next;
+  return next?.ownTurn || next?.happened ? undefined : next;
 }
 
 /**

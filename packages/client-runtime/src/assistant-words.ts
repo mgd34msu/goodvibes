@@ -87,6 +87,7 @@ const ABOUT: Readonly<Record<AssistantSource, { readonly one: string; readonly n
   agent: { one: 'an agent', named: 'the agent', open: 'Open Agent' },
   machine: { one: 'a machine', named: 'the machine', open: 'Open Machines' },
   chat: { one: 'your chat', named: '', open: 'Open Chat' },
+  briefing: { one: 'your day', named: '', open: 'Open Calendar' },
 };
 
 /** "About the mail “Your hosting renews”". */

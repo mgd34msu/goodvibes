@@ -2,7 +2,7 @@ import { readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { temporaryFolderOf } from '@goodvibes/sandbox';
+import { assistantFolder, temporaryFolderOf } from '@goodvibes/sandbox';
 import { getWrapperValueFlags, type WalkedProgram } from './shell-ast/command-walk.ts';
 import { braceValues, tooManyValues } from './shell-ast/brace-values.ts';
 import {
@@ -2062,7 +2062,7 @@ export function normalizeCandidatePath(raw: string, baseDir: string, homeDir: st
  * folders is a `StateHomes` without these.
  */
 export interface StateHomes extends ReadonlyArray<string> {
-  /** The worktree GoodVibes made for the agent when it works in one, as written and after following links. */
+  /** The worktree GoodVibes made for the agent when it works in one, or the assistant's folder, as written and after following links. */
   readonly ownWorktree?: readonly [written: string, followed: string] | undefined;
   /** The folder for the temporary files of its session, likewise. */
   readonly ownTemp?: readonly [written: string, followed: string] | undefined;
@@ -2094,8 +2094,8 @@ const followedPath = (path: string): string => {
 };
 
 /**
- * `homes` with the agent's own worktree set, when `workspaceRoot` lies in `<root>/worktrees/<name>` for a
- * data folder the caller named (`callerRoots`) or the v4 folder. The v3 folder's worktrees are never it. The same for the
+ * `homes` with the agent's own worktree set, when `workspaceRoot` lies in `<root>/worktrees/<name>` or in the folder of
+ * the assistant for a data folder the caller named (`callerRoots`) or the v4 folder. The v3 folder's worktrees are never it. The same for the
  * temporary folder of the session, if it has one.
  */
 export function stateHomesFor(
@@ -2115,11 +2115,11 @@ export function stateHomesFor(
     const absRoot = resolve(root);
     if (absRoot === v3Root) continue;
     const worktrees = join(absRoot, 'worktrees');
-    if (!isAtOrBelow(worktrees, written)) continue;
-    const name = relative(worktrees, written).split(sep)[0];
-    if (!name) continue;
-    const own = join(worktrees, name);
-    const ownFollowed = join(followedPath(absRoot), 'worktrees', name);
+    const name = isAtOrBelow(worktrees, written) ? relative(worktrees, written).split(sep)[0] : undefined;
+    const ownIn = name ? (root: string) => join(root, 'worktrees', name) : isAtOrBelow(assistantFolder(absRoot), written) ? assistantFolder : undefined;
+    if (!ownIn) continue;
+    const own = ownIn(absRoot);
+    const ownFollowed = ownIn(followedPath(absRoot));
     if (!isAtOrBelow(ownFollowed, followed)) continue;
     return Object.assign([...homes], { ownWorktree: [own, ownFollowed] as const, ownTemp });
   }

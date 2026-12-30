@@ -144,6 +144,7 @@ export {
   isPathAtOrInside,
   isPathEqual,
   escapesRelative,
+  assistantFolder,
   isV4GoodVibesWorktreePath,
   isWindowsStylePath,
   leadsElsewhere,

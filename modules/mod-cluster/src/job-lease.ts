@@ -2,6 +2,8 @@ import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { unrefTimer, type PermissionMode } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
+import type { GroupCallFrame } from './group-calls.ts';
+import type { GroupCopyFrame } from './group-copies.ts';
 import { FrameRefusedError, LongFrames, SHORT_FRAME_CHARS, type FrameNextFrame, type FramePartFrame, type LongFrameOptions } from './long-frames.ts';
 import { pack, unpack } from './long-texts.ts';
 import { MOD_CLUSTER_MESH_MIGRATIONS } from './migrations.ts';
@@ -34,6 +36,8 @@ export const MESH_EXECUTION_FRAME_KINDS = [
   'job.control',
   'session.delta',
   'memory.delta',
+  'group.copy',
+  'group.call',
   'mesh.frame.part',
   'mesh.frame.next',
 ] as const;
@@ -182,6 +186,8 @@ export type MeshExecutionFrame =
   | JobControlFrame
   | SessionDeltaFrame
   | MemoryDeltaFrame
+  | GroupCopyFrame
+  | GroupCallFrame
   | FramePartFrame
   | FrameNextFrame;
 
@@ -739,6 +745,8 @@ const JOB_LEASE_CHUNK_FRAME_KINDS: ReadonlySet<string> = new Set([
   'job.delta',
   'job.result',
   'job.control',
+  'group.copy',
+  'group.call',
   'mesh.frame.part',
 ]);
 
@@ -771,6 +779,10 @@ export class ClusterJobLeaseManager {
   labelOf: (nodeId: string) => string = (nodeId) => nodeId;
   /** Gets what arrives in parts and isn't handled here: what a job begins with, the texts it goes on from, and memories. */
   onLongFrame: ((senderId: string, frame: MeshExecutionFrame) => void) | undefined;
+  /** Gets what the machines of the group copy from each other. */
+  onCopy: ((senderId: string, frame: GroupCopyFrame) => void) | undefined;
+  /** Gets what they ask of each other, and the answers. */
+  onCall: ((senderId: string, frame: GroupCallFrame) => void) | undefined;
 
   constructor(
     private readonly db: Database,
@@ -1468,6 +1480,11 @@ export class ClusterJobLeaseManager {
     }
   }
 
+  /** The same for something that is only good for as long as the link is there: whoever sends it goes on by itself with the next one. */
+  sendWhileLinked(group: FrameSender, frame: GroupCopyFrame | GroupCallFrame, nodeId: string): void {
+    this.longFrames.send(group, frame, nodeId, { jobId: `${frame.kind} ${nodeId}`, hasTime: true, isKept: true });
+  }
+
   /** Whether that machine takes messages of any length; undefined until it has said so. */
   takesParts(nodeId: string): boolean | undefined {
     return this.longFrames.takesParts(nodeId);
@@ -1872,6 +1889,12 @@ export class ClusterJobLeaseManager {
         if (jobId !== undefined) this.extendLeases(this.defaultLeaseTtlMs, jobId);
         break;
       }
+      case 'group.copy':
+        this.onCopy?.(senderId, frame);
+        break;
+      case 'group.call':
+        this.onCall?.(senderId, frame);
+        break;
       case 'job.claim':
       case 'session.delta':
       case 'memory.delta':

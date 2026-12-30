@@ -589,8 +589,7 @@ export function createSessionScopeLookup(
       if (!trimmed) return undefined;
       const sess = sink.getSession(trimmed);
       if (!sess) return undefined;
-      const proj = sink.listProjects().find((p) => p.id === sess.projectId);
-      return sess.worktreePath ?? proj?.path;
+      return sess.worktreePath ?? sink.getProject(sess.projectId)?.path;
     },
     resolveSessionProjectId: (sessionId: string): string | undefined => {
       const trimmed = sessionId.trim();
@@ -2379,7 +2378,7 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
   const assertContainedInRegisteredProject = (rawPath: string): string => {
     const caller = requestPrincipalStorage.getStore();
     if (caller && (isRestrictedDevicePrincipal(caller) || (caller.kind === 'user' && caller.workspaceIds !== undefined))) {
-      const inside = findInside(caller, rawPath, sink.listProjects().filter(({ id }) => isPrincipalAllowedProject(caller, id)))
+      const inside = findInside(caller, rawPath, sink.allProjects().filter(({ id }) => isPrincipalAllowedProject(caller, id)))
         ?? findInside(caller, rawPath, worktreesOfChats(caller));
       if (inside === undefined) throw notAllowed(NOT_IN_ITS_PROJECTS);
       return inside;

@@ -15,6 +15,7 @@ import {
   foldSearchText,
   HandoffSecurityStateSchema,
   isInConversation,
+  isWrittenByUser,
   MessageMarksSchema,
   NO_LONGER_WAITS,
   noSuchChat,
@@ -39,6 +40,7 @@ import {
   type HasFiles,
   type CheckpointRecord,
   type DriverId,
+  type MessageRecord,
   type ModuleContext,
   type PermissionMode,
   type RpcCall,
@@ -277,7 +279,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     const caller = requestPrincipalStorage.getStore();
     if (caller?.sessionId !== undefined || shouldStripHostPathsForPrincipal(caller)) throw notAllowed(whyNot(caller));
     if (isRestrictedDevicePrincipal(caller) || (caller?.kind === 'user' && caller.workspaceIds !== undefined)) {
-      const proj = sink.listProjects().find((pr) => pr.id === projectId);
+      const proj = sink.getProject(projectId);
       if (!proj) {
         throw new Error(`Project not found: ${projectId}`);
       }
@@ -865,9 +867,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         );
       }
       const existingWorkspacesBeforeDelete = sink.listSessionWorkspaces(p.sessionId);
-      const existingProject = existingBeforeDelete
-        ? sink.listProjects().find((pr) => pr.id === existingBeforeDelete.projectId)
-        : undefined;
+      const existingProject = existingBeforeDelete && sink.getProject(existingBeforeDelete.projectId);
       const preDeleteCwd = existingBeforeDelete?.worktreePath ?? existingProject?.path;
       if (preDeleteCwd) {
         sessionCwdCache.set(p.sessionId, preDeleteCwd);
@@ -1219,7 +1219,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
    */
   const readyToSend = async (
     session: SessionRecord,
-    message: { readonly content: string; readonly attachments?: readonly AttachmentRecord[] | undefined },
+    message: {
+      readonly content: string;
+      readonly attachments?: readonly AttachmentRecord[] | undefined;
+      readonly messageId?: string | undefined;
+      readonly happened?: MessageRecord['happened'];
+    },
   ) => {
     if (!/\S/.test(message.content)) throw new Error('Message content cannot be empty');
     await assertSessionTurnDriverAllowed(session, message.content);
@@ -1230,10 +1235,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     const filesNotWhole = sentParts(content).files
       .flatMap(({ name, isCut, missing }) => (isCut || missing !== undefined ? [{ name, isCut, missing }] : []));
     return (sessionId: string, after?: string | null) => {
-      offerToPurchase(sessionId, message.content);
+      if (!message.happened) offerToPurchase(sessionId, message.content);
       const paused = pausedFleetSessions.has(sessionId);
       if (!paused) fleet.clearSessionTerminated(sessionId);
-      const sent = nextMessages.typedBy(engine.sendMessage(sessionId, content, { attachments, explicitOwnerTurn: true, after }));
+      const { happened, messageId } = message;
+      const sent = nextMessages.typedBy(engine.sendMessage(sessionId, content, {
+        attachments, explicitOwnerTurn: happened === undefined, after, happened, messageId,
+      }));
       return { ...sent, ...(paused ? { paused } : {}), ...(filesNotWhole.length > 0 ? { filesNotWhole } : {}) };
     };
   };
@@ -1246,6 +1254,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       sessionId: z.string().min(1),
       content: z.string().min(1),
       attachments: z.array(AttachmentRecordSchema).optional(),
+      /** Its id. When the chat has a message with it already, that one was sent before, and nothing is sent again. */
+      messageId: z.string().min(1).max(128).optional(),
     }),
     // Serialize admission + active-turn registration only; `engine.sendMessage` returns synchronously
     // without awaiting LLM turn completion, so `turn.cancel` and `turn.steer` can never deadlock.
@@ -1253,6 +1263,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertSessionScope(p.sessionId);
       const targetSession = sink.getSession(p.sessionId);
       if (!targetSession) throw noSuchChat();
+      const { messageId } = p;
+      if (messageId !== undefined) {
+        const sent = sink.getMessage(messageId);
+        if (sent) return { queued: false, messageId, ...(sent.turnId ? { turnId: sent.turnId } : {}) };
+        if (sink.listQueued(p.sessionId).some(({ id }) => id === messageId)) return { queued: true, messageId };
+      }
       if (targetSession.status === 'closed') throw new Error(CHAT_IS_CLOSED);
       return (await readyToSend(targetSession, p))(p.sessionId);
     }),
@@ -1283,14 +1299,19 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const named = messages.find(({ id }) => id === p.messageId);
       if (!named) throw noSuchMessage();
       const asked = p.content === undefined && named.turnId !== undefined
-        ? messages.filter(({ role, ownTurn, turnId }) => role === 'user' && !ownTurn && turnId === named.turnId)
+        ? messages.filter((message) => isWrittenByUser(message) && message.turnId === named.turnId)
         : [];
       const earlier = asked[0] ?? named;
       const { content, attachments } = asked.length > 1 ? asOneMessage(asked) : earlier;
       const hasBranches = session.activeLeafId !== undefined || messages.some(({ branchId }) => branchId !== undefined);
       const before = (hasBranches ? messages.find(({ id }) => id === earlier.parentId) : undefined) ?? messages[messages.indexOf(earlier) - 1];
       const upToMessageId = before?.id ?? null;
-      const send = await readyToSend(session, { content: p.content ?? content, attachments: p.attachments ?? attachments });
+      const send = await readyToSend(session, {
+        content: p.content ?? content,
+        attachments: p.attachments ?? attachments,
+        // Sent again as it is, it is still nobody's message.
+        ...(p.content === undefined && earlier.happened ? { happened: earlier.happened } : {}),
+      });
       if (p.inCopy) {
         const copy = await forkSession(session, { title: `${session.title} (branch)`, upToMessageId }, call);
         return { ...send(copy.id), session: sanitizeSessionRecordForPrincipal(copy, caller, buildExportRedactionContext()) };
@@ -2178,7 +2199,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const c = { requireOsContainment: (): boolean => policy.requiresOsContainment() };
         try {
           const top = (await resolveGitRepoRoot(session.worktreePath, c)) ?? session.worktreePath;
-          const projectPath = sink.listProjects().find(({ id }) => id === session.projectId)?.path;
+          const projectPath = sink.getProject(session.projectId)?.path;
           const repoRoot = projectPath && ((await resolveGitRepoRoot(projectPath, c)) ?? projectPath);
           const { safeToDelete, dirtyFilesCount, unmergedCommitsCount } = await inspectWorktreeSafety(repoRoot ?? top, top, session.branchName, c);
           return safeToDelete ? undefined : { dirtyFilesCount, unmergedCommitsCount };

@@ -26,13 +26,22 @@ async function browserOfAChat() {
   const first = await ctrl.open('https://shop.example.com/cart', 'orders');
   const second = await ctrl.open('https://shop.example.com/help', 'orders');
   let clicks = 0;
+  let pageAnswers = Promise.resolve();
   ctrl.click = async () => {
+    await pageAnswers;
+    await ctrl.views.untilAgents();
     clicks += 1;
     return { clicked: true } as unknown as Awaited<ReturnType<typeof ctrl.click>>;
   };
   return {
     ctrl, first, second, goesOn, module,
     clicks: () => clicks,
+    /** The page is at work until this is called, so a click that has begun waits for it. */
+    busyPage: () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      pageAnswers = promise;
+      return resolve;
+    },
     on: (name: string) => { device = name; },
     call: async <T,>(method: string, params: unknown): Promise<T> => await calls.get(method)!(params) as T,
     /** A step of the agent. `waits` settles once it is told that the user has the browser. */
@@ -59,6 +68,27 @@ describe('taking over the browser of an agent', () => {
     // The next one is done, once
     expect((await step('browser_click', { pageId: first.pageId, selector: '#order' }).answer).output).not.toContain('The user was in the browser');
     expect(clicks()).toBe(1);
+    await module.dispose?.();
+  });
+
+  test('a click that has begun before the user takes over is not done while they have the browser', async () => {
+    const { first, clicks, busyPage, call, step, module } = await browserOfAChat();
+    for (const isUsed of [false, true]) {
+      const before = clicks();
+      const answers = busyPage();
+      const { waits, answer } = step('browser_click', { pageId: first.pageId, selector: '#order' });
+      await call('browser.view.takeOver', { viewId: 'window', chat: 'orders' });
+      answers();
+      await waits;
+      expect(clicks()).toBe(before);
+      // A page that was read without a browser takes no key, but the user has tried
+      if (isUsed) await call('browser.view.act', { viewId: 'window', chat: 'orders', pageId: first.pageId, number: 1, acts: [{ kind: 'text', text: 'abc' }] }).catch(() => {});
+      await call('browser.view.handBack', { chat: 'orders' });
+      const { output } = await answer;
+      expect(output).toContain('The user was in the browser');
+      expect(output.includes('this step was not done')).toBe(isUsed);
+      expect(clicks()).toBe(isUsed ? before : before + 1);
+    }
     await module.dispose?.();
   });
 

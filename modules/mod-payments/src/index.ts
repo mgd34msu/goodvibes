@@ -34,7 +34,7 @@ import {
 import type { OrderAnswerTiming } from './order-answer.ts';
 import { repriceCheckout } from './checkout-repricing.ts';
 import { ExchangeRates } from './exchange-rates.ts';
-import { extractCanonicalHostname, receiverAt, registrableDomain, type CheckoutBrowserEngine } from './fill-card.ts';
+import { extractCanonicalHostname, receiverAt, registrableDomain, type CheckoutBrowserEngine, type ShopStep } from './fill-card.ts';
 import {
   convertMinorUnitsToUsd,
   formatMinorUnits,
@@ -2034,10 +2034,25 @@ export function createPaymentsModule(
       };
 
       /** While the user has the browser, a step on the shop's page waits. What they did there may be what the step was meant for. */
-      const untilUserIsDone = async (sid: string, toolCtx: Parameters<NonNullable<CheckoutBrowserEngine['views']>['beforeStep']>[1]): Promise<void> => {
+      type StepCalls = Parameters<NonNullable<CheckoutBrowserEngine['views']>['beforeStep']>[1];
+      const untilUserIsDone = async (sid: string, toolCtx: StepCalls): Promise<void> => {
         const was = await options?.browserEngine?.()?.views?.beforeStep(sid, toolCtx);
         if (!was?.wasBusy) return;
         throw new Error('The user did something in the browser since your last step, so this step was not done: they may have done themselves what it is for. Look at the page with browser_snapshot first, and at the purchase with payments_window_status. Then do only what is still to be done.');
+      };
+      /** Such a step. When the user takes over in its middle, nothing more of it is done, and it answers once they are done. */
+      const onShopPage = async <T>(sid: string, { signal, onProgress }: StepCalls, act: () => Promise<T>): Promise<T> => {
+        const views = options?.browserEngine?.()?.views;
+        if (!views) return act();
+        const step: ShopStep = { chat: sid, signal, onProgress, isOnlyForNow: true };
+        try {
+          return await views.inStep(step, act);
+        } finally {
+          if (step.isCutShort) {
+            await untilUserIsDone(sid, { signal, onProgress });
+            throw new Error('The user has taken the browser over in the middle of this step, and has handed it back without doing anything there. The rest of the step was not done. Look at the page with browser_snapshot, and at the purchase with payments_window_status. Then do what is still to be done.');
+          }
+        }
       };
 
       const scrubToolOutputValue = (value: unknown, sidHint: string | undefined): unknown => {
@@ -2358,10 +2373,10 @@ export function createPaymentsModule(
             const sid = buyingChat(toolCtx);
             const parsed = toolFillCardSchema.parse(input);
             await untilUserIsDone(sid, toolCtx);
-            const data = await handleCheckoutFillCard(
+            const data = await onShopPage(sid, toolCtx, () => handleCheckoutFillCard(
               { ...parsed, sessionId: sid },
               'payments_window_fill_card',
-            );
+            ));
             return { data, isError: !data.ok };
           }),
       });
@@ -2378,10 +2393,10 @@ export function createPaymentsModule(
             const sid = buyingChat(toolCtx);
             const parsed = toolSubmitOrderSchema.parse(input);
             await untilUserIsDone(sid, toolCtx);
-            const data = await handleCheckoutSubmit(
+            const data = await onShopPage(sid, toolCtx, () => handleCheckoutSubmit(
               { ...parsed, sessionId: sid },
               'payments_window_submit_order',
-            );
+            ));
             return { data, isError: data.status === 'refused' || data.status === 'failed' };
           }),
       });
@@ -2429,13 +2444,12 @@ export function createPaymentsModule(
             try {
               const did = [code !== undefined ? 'type what the user wrote' : '', choiceRef ? 'make a choice' : '', buttonRef ? 'press a button' : ''].filter(Boolean).join(', ');
               getWindows().recordJournal(windowId, win.sessionId, 'bank:step', `At the bank: ${did}.`);
-              const res = await shopReader().driver.answerBank(check, win.sessionId, win, {
+              const data = await onShopPage(sid, toolCtx, async () => keepBankAnswer(win, check, await shopReader().driver.answerBank(check, win.sessionId, win, {
                 pageId,
                 field: code !== undefined && codeRef ? { ref: codeRef, text: code } : undefined,
                 choice: choiceRef ? { ref: choiceRef, option: choice } : undefined,
                 button: buttonRef ? { ref: buttonRef } : undefined,
-              }, () => { if (code !== undefined) bankChecks.noteTyped(windowId, code, given); });
-              const data = keepBankAnswer(win, check, res);
+              }, () => { if (code !== undefined) bankChecks.noteTyped(windowId, code, given); })));
               return { data, isError: data.status === 'refused' || data.status === 'failed' };
             } finally {
               busyAtBank.delete(windowId);

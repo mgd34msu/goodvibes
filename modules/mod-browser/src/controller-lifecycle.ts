@@ -1400,6 +1400,7 @@ export async function openPageImpl(
     if (openGen !== host.getClearGen()) {
       throw new Error('Browser controller cleared while opening page');
     }
+    await host.untilAgents();
     const cdpPage = await tryOpenViaCdpImpl(host, currentUrl, normalizedSessionId, undefined, stop);
     if (cdpPage) return cdpPage;
     stop?.throwIfAborted();

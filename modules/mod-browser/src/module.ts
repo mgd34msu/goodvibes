@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { notReadText } from '@goodvibes/browser-history';
 import { chatsOf, defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { ASK_USER_TOOL } from '@goodvibes/contracts/browser-view';
-import { WAS_BUSY, WAS_THERE } from './browser-views.ts';
+import { UserHasBrowserError, WAS_BUSY, WAS_THERE, type AgentStep } from './browser-views.ts';
 import type { HistoryAnswer } from './controller-secrets.ts';
 import { BrowserController } from './controller.ts';
 import { describeActionReport } from './opened-tabs.ts';
@@ -149,8 +149,9 @@ export function createBrowserModule(
       }, { domains: ['turn'] });
 
       /**
-       * A step of the agent. While the user has the browser it waits, and afterwards it is told of it. When the user did
-       * something meanwhile, a step that changes something isn't done any more: what it was meant for may be done already.
+       * A step of the agent. While the user has the browser it waits, also in its middle, and afterwards it is told of it. When
+       * the user did something meanwhile, a step that changes something isn't done any more: what it was meant for may be done
+       * already.
        */
       const step = async (
         toolCtx: StepContext,
@@ -160,23 +161,30 @@ export function createBrowserModule(
         const resolved = resolveToolSession(toolCtx);
         if (!resolved.ok) return { output: resolved.output, isError: true };
         const { ctrl, sessionId } = resolved;
-        const was = await ctrl.views.beforeStep(sessionId ?? '', toolCtx);
+        const chat = sessionId ?? '';
+        const before = await ctrl.views.beforeStep(chat, toolCtx);
         if (!isActive()) return { output: DISPOSED, isError: true };
+        const now: AgentStep = { chat, isRead, signal: toolCtx.signal, onProgress: toolCtx.onProgress };
+        const isTheirs = (): boolean => !isRead && (before?.wasBusy === true || now.was?.wasBusy === true);
         const doStep = async (): Promise<ToolAnswer> => {
-          if (pageId !== undefined) {
-            ctrl.assertPageOwnedBySession(pageId, sessionId);
-            ctrl.views.agentIsAt(sessionId ?? '', pageId);
-            if (was?.wasBusy && !isRead) return { ...await readPage(ctrl, { pageId }, sessionId, toolCtx.signal), detail: 'Not done, because you used the browser' };
+          if (pageId === undefined) return ctrl.views.inStep(now, () => act(ctrl, sessionId));
+          ctrl.assertPageOwnedBySession(pageId, sessionId);
+          ctrl.views.agentIsAt(chat, pageId);
+          if (!isTheirs()) {
+            const answer = await ctrl.views.inStep(now, () => act(ctrl, sessionId)).catch((err: unknown) => {
+              if (err instanceof UserHasBrowserError && isActive()) return undefined;
+              throw err;
+            });
+            if (answer) return answer;
           }
-          return act(ctrl, sessionId);
+          return { ...await readPage(ctrl, { pageId }, sessionId, toolCtx.signal), detail: 'Not done, because you used the browser' };
         };
-        if (!was) return doStep();
-        const note = was.wasBusy && !isRead && pageId !== undefined ? WAS_BUSY : WAS_THERE;
         try {
           const answer = await doStep();
-          return { ...answer, output: `${note}\n\n${answer.output}` };
+          if (!before && !now.was) return answer;
+          return { ...answer, output: `${isTheirs() ? WAS_BUSY : WAS_THERE}\n\n${answer.output}` };
         } catch (err) {
-          if (toolCtx.signal?.aborted) throw err;
+          if (toolCtx.signal?.aborted || (!before && !now.was)) throw err;
           throw new Error(`${WAS_THERE} ${err instanceof Error ? err.message : String(err)}`, { cause: err });
         }
       };

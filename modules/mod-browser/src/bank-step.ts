@@ -1,4 +1,5 @@
 /** For `mod-payments` only: does on the page or in the frame of the buyer's bank what that asks for when it checks a payment. */
+import { UserHasBrowserError } from './browser-views.ts';
 import { noteNewName } from './controller-actions.ts';
 import type { BrowserControllerHost } from './controller-host.ts';
 import { isFrameSeen } from './frames.ts';
@@ -34,7 +35,7 @@ export interface BankStepResult {
   readonly problem?: string | undefined;
 }
 
-type Look = 'ok' | 'disabled' | 'unseen' | 'gone';
+type Look = 'ok' | 'disabled' | 'unseen' | 'gone' | 'taken';
 
 /** A bank often allows its button only once the code is in. */
 const BUTTON_WAIT_MS = 3_000;
@@ -45,6 +46,7 @@ const PROBLEMS: Readonly<Record<Exclude<Look, 'ok'>, string>> = {
   gone: `is not there any more, or the bank shows another page by now. ${LOOK_AGAIN}`,
   unseen: `can't be seen on the page. ${LOOK_AGAIN}`,
   disabled: 'can\'t be used yet. The bank may want something else first.',
+  taken: 'was not used, because the user has taken the browser over meanwhile.',
 };
 
 /**
@@ -140,7 +142,7 @@ export async function bankStepImpl(host: BrowserControllerHost, pageId: string, 
   /** The page can go on at once and take its answer with it. Then it is done as well. */
   const act = (ref: string, action: string): Promise<string> => run(ref, action).then(({ status }) => status, (err: unknown) => {
     if (err instanceof PageHeldError || err instanceof PageBoxOpenError) throw err;
-    return 'ok';
+    return err instanceof UserHasBrowserError ? 'taken' : 'ok';
   });
 
   if (step.field) {

@@ -279,7 +279,7 @@ export interface BuildTurnInjectionOptions {
   readonly includeBrowserHistory?: boolean | undefined;
   readonly ownerPrivateAllowed?: boolean | undefined;
   readonly judgmentPort?: JudgmentPort | undefined;
-  readonly history?: TurnInjectionHistory | undefined;
+  readonly history?: Pick<TurnInjectionHistory, 'record' | 'getCachedRelevance' | 'setCachedRelevance'> | undefined;
 }
 
 /**

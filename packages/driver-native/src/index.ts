@@ -98,6 +98,7 @@ import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
 import { isCallMissing, noteStopped, StoppedByRules, withoutStopped } from './answer-end.ts';
 import { providerName } from './provider-error.ts';
 import type { KeySources } from './provider-keys.ts';
+import { AnswerAhead } from './answer-ahead.ts';
 import { ModelFiles, type FileTarget } from './model-files.ts';
 import { askLocalServer, type ModelInputs } from './model-inputs.ts';
 import { askedLevel } from './listed-thinking.ts';
@@ -120,6 +121,7 @@ import {
   raceHookWithAbort,
   stripProviderPrefix,
   withResponseObserver,
+  type AboutTurn,
   type ConversationMessage,
   type FetchLike,
   type NativeDriverSession,
@@ -213,6 +215,7 @@ export {
   parseLocalEnvEndpoints,
   parseProviderModel,
   qualifyDiscoveredModelId,
+  type AboutTurn,
   type ConversationMessage,
   type FetchLike,
   type LocalEnvEndpointSpec,
@@ -222,6 +225,7 @@ export {
   type ThinkingBlockRecord,
   type TruncatedToolCallResult,
 } from './wire-shared.ts';
+export { AnswerAhead } from './answer-ahead.ts';
 export { withoutStopped } from './answer-end.ts';
 export { answerFormOf, type AnswerForm } from './answer-form.ts';
 export { answerAs, askForForm, MAX_FORM_REPAIRS, WishKeeper, type AskedAnswer, type AskedReply, type ReplyWishes } from './reply-wishes.ts';
@@ -238,11 +242,9 @@ export interface NativeDriverSessionOptions extends Omit<DriverSessionOptions, '
   readonly history?: readonly ConversationMessage[] | undefined;
 }
 
-export interface NativeDriverTurnCallbacks extends DriverTurnCallbacks {
+export interface NativeDriverTurnCallbacks extends DriverTurnCallbacks, AboutTurn {
   readonly userMessageId?: string | undefined;
   readonly assistantMessageId?: string | undefined;
-  /** What the user wrote, when the prompt has more than that around it. */
-  readonly userText?: string | undefined;
   /**
    * What the model's conversation got since the last call: before every request after the first, and
    * when the turn has ended in any way. With `shortened` it is the whole conversation, which has just
@@ -251,8 +253,25 @@ export interface NativeDriverTurnCallbacks extends DriverTurnCallbacks {
   readonly onConversation?: ((messages: readonly ConversationMessage[], shortened?: Shortened) => void) | undefined;
   /** What the program that sent the message asks of the reply beside it. */
   readonly asked?: AskedReply | undefined;
-  /** The model that gave the reply before this one, as it was chosen; missing when that is not kept. */
-  readonly lastModel?: string | undefined;
+  /** The answer that was begun before the message was over. */
+  readonly ahead?: AnswerAhead | undefined;
+}
+
+/** What a twin of a session has from it, so that its first request is the same as that of the session would be. */
+interface FromSession {
+  readonly ahead: AnswerAhead;
+  readonly isModelChosen: boolean;
+  readonly automaticModel: string | undefined;
+  readonly isThinkingRefused: boolean;
+  readonly countedPerEstimated: ReadonlyMap<string, number>;
+  readonly answerOfProvider: ReadonlyMap<string, number>;
+  readonly turnOneCompleted: boolean;
+  readonly pinnedWireTools: readonly CoreToolDefinition[] | undefined;
+  readonly lastToolNames: readonly string[];
+  readonly sessionCacheHits: CacheHitTracker;
+  readonly contextEdits: readonly ContextEditEntry[];
+  readonly lastAnswering: string | undefined;
+  readonly answeredFor: { readonly chosen: string | undefined; readonly models: ReadonlySet<string> };
 }
 
 export interface Shortened {
@@ -889,6 +908,21 @@ export class NativeAgentDriver implements AgentDriver {
   }
 
   async startSession(sessionOpts: NativeDriverSessionOptions): Promise<NativeDriverSession> {
+    const session = this.openSession(sessionOpts);
+    while (true) {
+      const priorSession = this.activeSessions.get(sessionOpts.sessionId);
+      if (!priorSession) break;
+      await priorSession.stop().catch(() => {});
+      if (this.activeSessions.get(sessionOpts.sessionId) === priorSession) {
+        this.activeSessions.delete(sessionOpts.sessionId);
+      }
+    }
+    this.activeSessions.set(sessionOpts.sessionId, session);
+    return session;
+  }
+
+  /** @param from the session that this one is a twin of: it only asks for an answer ahead, and does nothing with it */
+  private openSession(sessionOpts: NativeDriverSessionOptions, from?: FromSession): NativeDriverSession {
     const env = this.options.env ?? process.env;
     const fetchImpl = this.options.fetchImpl ?? fetch;
     const rawMaxParallel = this.options.maxParallelToolCalls;
@@ -902,8 +936,8 @@ export class NativeAgentDriver implements AgentDriver {
     };
     let activeModel = sessionOpts.model ?? DEFAULT_MODEL;
     let currentResolvedModel = activeModel;
-    let isModelChosen = sessionOpts.model !== undefined;
-    let automaticModel: string | undefined;
+    let isModelChosen = from?.isModelChosen ?? sessionOpts.model !== undefined;
+    let automaticModel = from?.automaticModel;
     let reasoningEffort = askedLevel(sessionOpts.reasoningEffort);
     const nextMessageId = (): string => `msg_${randomUUID().slice(0, 12)}`;
     const listDirectWireTools = (): CoreToolDefinition[] => this.directTools(sessionOpts.sessionId);
@@ -916,7 +950,7 @@ export class NativeAgentDriver implements AgentDriver {
       history.push({ ...m, id: m.id ?? nextMessageId() });
     }
     /** The provider refused the thinking the conversation has. The next answer says it from then on. */
-    let isThinkingRefused = false;
+    let isThinkingRefused = from?.isThinkingRefused ?? false;
     const onThinkingRefused = (): void => { isThinkingRefused = true; };
     const systemTokens = (): number =>
       estimateConversationTokens(history.filter((m) => m.role === 'system') as readonly CompactableMessage[]);
@@ -924,32 +958,33 @@ export class NativeAgentDriver implements AgentDriver {
     const besideTools = (tokens: number): number =>
       tokens - this.toolTokens(sessionOpts.sessionId) - shortestAnswerRoom(tokens);
     /** For each model, how many tokens its provider counted in the last request for one that was estimated here. */
-    const countedPerEstimated = new Map<string, number>();
+    const countedPerEstimated = new Map<string, number>(from?.countedPerEstimated);
     /** For each model whose provider makes room for a longest answer when a request names none: how long that is. */
-    const answerOfProvider = new Map<string, number>();
+    const answerOfProvider = new Map<string, number>(from?.answerOfProvider);
     const fileTarget = (mdl: string, ep: NativeProviderEndpoint, fileSignal: AbortSignal): FileTarget =>
       this.fileTarget(mdl, ep, () => Math.max(1_000, besideTools(this.contextWindows.resolve(mdl).tokens) - systemTokens()), fileSignal);
     let currentAbort: AbortController | null = null;
     let closed = false;
     let turnInFlight = false;
     const preservePrefixCache = this.options.preservePrefixCache ?? true;
-    let turnOneCompleted = false;
-    let pinnedWireTools: CoreToolDefinition[] | undefined;
-    let lastToolNames: string[] = [];
-    const sessionCacheHits = new CacheHitTracker();
+    let turnOneCompleted = from?.turnOneCompleted ?? false;
+    let pinnedWireTools: CoreToolDefinition[] | undefined = from?.pinnedWireTools && [...from.pinnedWireTools];
+    let lastToolNames: string[] = [...from?.lastToolNames ?? []];
+    const sessionCacheHits = from?.sessionCacheHits ?? new CacheHitTracker();
     let sessionSpendUsd = 0;
     const compactionManager = new CompactionManager({
       sessionId: sessionOpts.sessionId,
       contextWindow: () => this.contextWindows.resolve(currentResolvedModel).tokens,
     });
+    if (from) compactionManager.restoreContextEdits(from.contextEdits);
     const cumulativeTracked = extractCumulativeTrackedFiles(history as readonly CompactableMessage[]);
     const trackedReadFiles = new Set<string>(cumulativeTracked.read);
     const trackedModifiedFiles = new Set<string>(cumulativeTracked.modified);
 
     let lastWarmEndpoint: { ep: NativeProviderEndpoint; model: string } | null = null;
-    let lastAnswering: string | undefined;
+    let lastAnswering = from?.lastAnswering;
     /** The models that answered since another one was chosen. Of those that take over for it, each is new only once. */
-    const answeredFor = { chosen: undefined as string | undefined, models: new Set<string>() };
+    const answeredFor = { chosen: from?.answeredFor.chosen, models: new Set<string>(from?.answeredFor.models) };
     /** What was said about thinking levels. It holds for every answer, and is said with the first. */
     const saidOfLevels = new Set<string>();
     // Always instantiate the lightweight PromptCacheWarmer (allocates zero timers when `enabled: false`)
@@ -1145,6 +1180,9 @@ export class NativeAgentDriver implements AgentDriver {
           return { content: '', cancelled: true };
         }
 
+        const ahead = from?.ahead ?? callbacks.ahead;
+        /** Asks a model, unless that was done for the answer that was begun ahead. */
+        const once = <T>(what: string, decide: () => Promise<T>): Promise<T> => (ahead ? ahead.once(what, decide) : decide());
         const resolveJudgmentPort = (): JudgmentPort | undefined => this.resolveJudgmentPort();
         const dynamicFallbacks = typeof this.options.fallbackModels === 'function'
           ? this.options.fallbackModels()
@@ -1162,10 +1200,10 @@ export class NativeAgentDriver implements AgentDriver {
           && Object.values(this.options.tierModels).some((m) => typeof m === 'string' && m.trim().length > 0),
         );
         if (hasConfiguredTierModels && resolveJudgmentPort()) {
-          const routedDecision = await this.routeDecisionWithBattery({
+          const routedDecision = await once('tier', () => this.routeDecisionWithBattery({
             prompt,
             signal: localAbort.signal,
-          });
+          }));
           const mapped = this.options.tierModels?.[routedDecision.tier];
           if (mapped && mapped.trim().length > 0) {
             tierPreferredModel = mapped.trim();
@@ -1236,11 +1274,11 @@ export class NativeAgentDriver implements AgentDriver {
             const heldUnhealthy = this.providerHealth.getProviderStatus(provKey) !== undefined;
             if (!heldUnhealthy) {
               if (judgeReadiness) {
-                const readiness = await this.evaluateModelReadiness({
+                const readiness = await once(`ready ${cand}`, () => this.evaluateModelReadiness({
                   candidateModel: buildReadinessCandidate(cand),
                   taskSummary: firstChars(prompt, 600),
                   signal: localAbort.signal,
-                });
+                }));
                 if (!readiness.capable) {
                   if (!firstReadyIncapable) firstReadyIncapable = { ep, model: cand };
                   continue;
@@ -1398,10 +1436,16 @@ export class NativeAgentDriver implements AgentDriver {
           };
         };
         /** Providers charge for a request that was stopped or broke off too. What they had not said by then is worked out from the length of what came. */
-        const countBrokenOff = ({ said, uncounted }: UsedSoFar, model: string, usedEndpoint: NativeProviderEndpoint, inputOfRequest: () => number): void => {
+        const countBrokenOff = (
+          { said, uncounted }: UsedSoFar,
+          model: string,
+          usedEndpoint: NativeProviderEndpoint,
+          inputOfRequest: () => number,
+          countsWithoutAnswer = false,
+        ): void => {
           const known = said && said.inputTokens + said.outputTokens > 0 ? said : undefined;
-          if (!known && uncounted === 0) return;
-          if (uncounted > 0) isEstimated = true;
+          if (!known && uncounted === 0 && !countsWithoutAnswer) return;
+          if (!known || uncounted > 0) isEstimated = true;
           const usage = known ?? { inputTokens: inputOfRequest(), outputTokens: 0 };
           countUsage({ ...usage, outputTokens: Math.max(usage.outputTokens, Math.ceil(uncounted / 4)) }, model, usedEndpoint);
           reportUsage();
@@ -1467,7 +1511,7 @@ export class NativeAgentDriver implements AgentDriver {
             });
             lastToolNames = liveNames;
             try {
-              this.options.onToolLoadoutDelta?.({
+              if (!from) this.options.onToolLoadoutDelta?.({
                 sessionId: sessionOpts.sessionId,
                 toolsAdded: delta.toolsAdded,
                 toolsRemoved: delta.toolsRemoved,
@@ -1628,7 +1672,8 @@ export class NativeAgentDriver implements AgentDriver {
             return response;
           };
           let notesOnFiles: readonly string[] = [];
-          return withResponseObserver({
+          const inputOfRequest = (): number => Math.round(estimate() * (countedPerEstimated.get(mdl) ?? 1));
+          const answer = withResponseObserver({
             onHeaders: (headers, status) => {
               const limits = this.rateLimitTracker.recordResponseHeaders(normProvId, headers, status);
               if (limits) {
@@ -1641,11 +1686,17 @@ export class NativeAgentDriver implements AgentDriver {
               for (const note of notesOnFiles) sayNote(note);
             },
             onPiece: callbacks.onSignOfLife,
-            onBrokenOff: (used) => countBrokenOff(used, mdl, ep, () => Math.round(estimate() * (countedPerEstimated.get(mdl) ?? 1))),
+            onBrokenOff: (used) => countBrokenOff(used, mdl, ep, inputOfRequest),
           }, () => this.modelFiles.send({ ...fileTarget(mdl, ep, callSignal), isNew: isNewModel(mdl) }, messages, (msgs, notes) => {
             notesOnFiles = notes;
             return callWithModelNames(msgs, toolList, runWireCall);
           }, callSignal));
+          return from ? answer.catch((err: unknown) => {
+            // A request that was sent ahead is one more than there would have been, also when nothing had come of it yet
+            const isOneMore = from.ahead.wasAsked && usageByModel.size === 0 && isAbortLikeError(err, localAbort.signal);
+            if (isOneMore) countBrokenOff({ uncounted: 0 }, mdl, ep, inputOfRequest, true);
+            throw err;
+          }) : answer;
         };
 
         /** What the instructions and the conversation can take; `undefined` when that is not known. */
@@ -1723,6 +1774,8 @@ export class NativeAgentDriver implements AgentDriver {
                 isTooLong: estimateConversationTokens(conversation as readonly CompactableMessage[]) > (roomFor(resolvedModel) ?? Infinity),
               });
               if (routed) {
+                // The conversation is made shorter by its turn
+                if (from) return { content: '', cancelled: true };
                 let compactionAllowed = true;
                 if (this.options.onPreCompact) {
                   try {
@@ -1917,17 +1970,24 @@ export class NativeAgentDriver implements AgentDriver {
 
             let res: ParsedLlmResponse;
             let recoveredUsageAccounted = false;
+            const askFirst = () => askModel(endpoint!, resolvedModel, wireHistory);
             try {
               if (keeper.left === 0) {
                 // The text before the work took all the program allows.
                 keeper.end = 'length';
                 res = { text: '', toolCalls: [] };
               } else {
-                res = await askModel(endpoint, resolvedModel, wireHistory);
+                res = await (callbacks.ahead && round === 0 ? callbacks.ahead.during(askFirst) : askFirst());
                 noteOutcome(providerIdFor(resolvedModel, endpoint));
               }
+              if (from) {
+                // Everything else is for its turn
+                if (res.usage) countUsage(res.usage, resolvedModel, endpoint);
+                reportUsage();
+                return { content: '', cancelled: true, usage: turnUsage };
+              }
             } catch (primaryErr) {
-              if (isAbortLikeError(primaryErr, localAbort.signal)) {
+              if (from || isAbortLikeError(primaryErr, localAbort.signal)) {
                 throw primaryErr;
               }
               const resolvedProvider = parseProviderModel(resolvedModel, this.getCustomProviderIds()).provider;
@@ -2671,6 +2731,27 @@ export class NativeAgentDriver implements AgentDriver {
           turnInFlight = false;
         }
       },
+      ...(from ? {} : {
+        answerAhead: async (prompt: string, about: AboutTurn): Promise<AnswerAhead> => {
+          if (closed) throw new Error(programClosed(PROGRAM_NAMES.native));
+          if (turnInFlight) throw new Error(programBusy(PROGRAM_NAMES.native));
+          const answer = new AnswerAhead(({ costUsd = 0 }) => { sessionSpendUsd += costUsd; });
+          const twin = this.openSession({ ...sessionOpts, model: activeModel, reasoningEffort, history }, {
+            ahead: answer, isModelChosen, automaticModel, isThinkingRefused, countedPerEstimated, answerOfProvider, turnOneCompleted,
+            pinnedWireTools, lastToolNames, sessionCacheHits, contextEdits: compactionManager.getContextEdits(), lastAnswering, answeredFor,
+          });
+          answer.run((signal, onUsage) => twin.sendTurn(prompt, {
+            ...about,
+            onUsage,
+            onDelta: () => {},
+            onToolCall: () => {},
+            onToolResult: () => {},
+            onApproval: async () => false,
+          }, signal).finally(() => twin.stop()));
+          await answer.isOnItsWay;
+          return answer;
+        },
+      }),
       interrupt: async () => {
         currentAbort?.abort();
       },
@@ -2752,16 +2833,7 @@ export class NativeAgentDriver implements AgentDriver {
         currentAbort?.abort();
       },
     };
-    while (true) {
-      const priorSession = this.activeSessions.get(sessionOpts.sessionId);
-      if (!priorSession) break;
-      await priorSession.stop().catch(() => {});
-      if (this.activeSessions.get(sessionOpts.sessionId) === priorSession) {
-        this.activeSessions.delete(sessionOpts.sessionId);
-      }
-    }
     this.activeWarmers.add(cacheWarmer);
-    this.activeSessions.set(sessionOpts.sessionId, session);
     return session;
   }
 }

@@ -1,6 +1,6 @@
 /** Reads the assistant, and again whenever something about it changes, for every part of the page that shows it. Shows nothing itself. */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { changeAssistant, loadAssistant, loadAssistantPicture, withSettings, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { changeAssistant, chatNotHere, loadAssistant, loadAssistantPicture, withSettings, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AssistantAbout, AssistantSettings, AssistantState } from '@goodvibes/contracts';
 import { ASSISTANT_MODULE, ASSISTANT_NAME, FIRST_LOOK } from '@goodvibes/contracts/assistant-calls';
 import { askFor } from '../lib/asked-for.ts';
@@ -61,19 +61,20 @@ function Keeper({ store, client, isConnected, onNavigate, onOpenSession, onOpenS
     return () => { isLeft = true; };
   }, [client, isConnected, wanted, picture?.id]);
 
-  const change = useStableCallback((settings: Partial<AssistantSettings>): void => {
-    if (!state) return;
+  const change = useStableCallback(async (settings: Partial<AssistantSettings>): Promise<boolean> => {
+    if (!state) return false;
     saved.current ??= state;
     changed.current += 1;
     const turn = changed.current;
     setState((now) => now && withSettings(now, settings));
-    void run((c) => changeAssistant(callOf(c), settings), (answer) => {
+    const isSaved = await run((c) => changeAssistant(callOf(c), settings), (answer) => {
       if (saved.current) saved.current = answer;
-    }).then(() => {
-      if (turn !== changed.current) return;
+    });
+    if (turn === changed.current) {
       setState(saved.current);
       saved.current = undefined;
-    });
+    }
+    return isSaved;
   });
   const put = useStableCallback((next: AssistantState): void => {
     changed.current += 1;
@@ -123,7 +124,8 @@ function Keeper({ store, client, isConnected, onNavigate, onOpenSession, onOpenS
       default:
         if (isChat) onOpenSession(id);
         else if (source === 'chat') open();
-        else show('work', source === 'agent' ? 'fleet' : 'schedules');
+        else if (id !== undefined) onNotify(chatNotHere(source, state));
+        else show('work', 'schedules');
     }
   });
 

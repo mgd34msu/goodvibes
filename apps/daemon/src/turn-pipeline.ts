@@ -116,6 +116,7 @@ import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
 import { fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
 import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import { PagesOfTurn } from './mcp-pages.ts';
+import type { BegunAhead, Recalled } from './answers-ahead.ts';
 import type { AnsweredTurn } from './answers-in-calls.ts';
 import { asDriverChoice } from './model-choices.ts';
 import { keepConversation, storedConversation, withFileTexts } from './model-conversation.ts';
@@ -339,6 +340,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     nextMessages,
     modelChoices,
     answersInCalls,
+    answersAhead,
     activeTurnPowerReasons,
     turnVirtualModelOverridesStorage,
     skillsDeltaTrackers,
@@ -1519,14 +1521,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
    * Run provenance-tagged, token-budgeted recall on EVERY turn (1..N) so follow-up turns
    * receive fresh query-relevant memories/knowledge, track usage per session, and record taint.
    */
-  const buildTurnRecallBlock = async (turnCtx: {
+  const recallForTurn = async (turnCtx: {
     readonly sessionId: string;
-    readonly turnId: string;
     readonly projectId?: string | undefined;
     readonly queryHint: string;
     readonly signal?: AbortSignal | undefined;
-  }): Promise<string> => {
-    if (turnCtx.signal?.aborted || turnCtx.queryHint.trim().length < 3 || (!live.memoryHandle && !live.knowledgeStore)) return '';
+  }): Promise<Recalled | undefined> => {
+    if (turnCtx.signal?.aborted || turnCtx.queryHint.trim().length < 3 || (!live.memoryHandle && !live.knowledgeStore)) return undefined;
     try {
       const isNonOwner = engine.getSessionOverrides(turnCtx.sessionId)?.turnInputParty?.party === 'other';
       const memHandle = live.memoryHandle;
@@ -1542,7 +1543,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       const history = await getTurnInjectionHistory();
       const injected = await knowledgeRt.buildTurnKnowledgeInjection({
         sessionId: turnCtx.sessionId,
-        turnId: turnCtx.turnId,
         query: turnCtx.queryHint,
         projectId: turnCtx.projectId,
         ownerPrivateAllowed: !isNonOwner,
@@ -1551,23 +1551,29 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           : undefined,
         knowledgeStore: live.knowledgeStore,
         judgmentPort: live.currentJudgmentPort,
-        history,
+        history: {
+          record: () => {},
+          getCachedRelevance: (key) => history.getCachedRelevance(key),
+          setCachedRelevance: (key, relevance) => history.setCachedRelevance(key, relevance),
+        },
         ...(turnCtx.signal ? { signal: turnCtx.signal } : {}),
       });
-      if (turnCtx.signal?.aborted || live.daemonStopped || sink.isClosed() || !sink.getSession(turnCtx.sessionId)) {
-        return '';
-      }
-      if (memHandle && injected.record.memoryIds.length > 0) {
-        memHandle.usageTracker.onComposed(turnCtx.turnId, injected.record.memoryIds, Date.now(), turnCtx.sessionId);
-      }
-      for (const origin of injected.record.untrustedOrigins) {
-        exposure.record(turnCtx.sessionId, 'mcp', origin);
-        // Pass full recalled text so UntrustedContentLedger tracks 40KB truncation & `incomplete` accurately
-        policy.taintLedger.recordRead(turnCtx.sessionId, 'mcp', origin, injected.promptBlock);
-      }
-      return injected.promptBlock;
+      return {
+        block: injected.promptBlock,
+        told: (turnId) => {
+          history.record({ ...injected.record, turnId });
+          if (memHandle && injected.record.memoryIds.length > 0) {
+            memHandle.usageTracker.onComposed(turnId, injected.record.memoryIds, Date.now(), turnCtx.sessionId);
+          }
+          for (const origin of injected.record.untrustedOrigins) {
+            exposure.record(turnCtx.sessionId, 'mcp', origin);
+            // Pass full recalled text so UntrustedContentLedger tracks 40KB truncation & `incomplete` accurately
+            policy.taintLedger.recordRead(turnCtx.sessionId, 'mcp', origin, injected.promptBlock);
+          }
+        },
+      };
     } catch {
-      return '';
+      return undefined;
     }
   };
 
@@ -1609,16 +1615,21 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       notesOnFiles: number;
       /** Something of the answer is there. */
       hasAnswered?: boolean;
+      /** The answer to this message that was begun in a pause. */
+      readonly ahead?: BegunAhead | undefined;
       /** The model that was to answer in the call, and why it doesn't. */
       without?: { readonly session: SessionRecord; readonly why: string };
     }
     // Wire SessionEngine's TurnExecutor to the unified AgentDriver pipeline
     engine.setTurnExecutor((asked) => workForSession(asked.session.id, async () => {
-      const prepared: Prepared = { notesOnFiles: 0 };
+      const ahead = await answersAhead.takeFor(asked);
+      const prepared: Prepared = { notesOnFiles: 0, ahead };
       for (let ctx = asked; ;) {
         const inCall = prepared.without ? undefined : answersInCalls.forTurn(ctx);
         try {
-          return await answer(inCall ?? ctx, prepared);
+          await answer(inCall ?? ctx, prepared);
+          if (ahead) void answersAhead.end(ahead);
+          return;
         } catch (err) {
           const session = err instanceof BegunAnew ? sink.getSession(ctx.session.id) : undefined;
           if (session) {
@@ -1626,13 +1637,22 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             continue;
           }
           const isOver = prepared.hasAnswered || ctx.signal.aborted || live.daemonStopped || sink.isClosed();
-          if (isOver || !inCall || inCall.session.model === ctx.session.model) throw err;
+          if (isOver || !inCall || inCall.session.model === ctx.session.model) {
+            if (ahead) void answersAhead.end(ahead);
+            throw err;
+          }
           // The model for calls can't answer right now, so that of the chat does.
           prepared.without = { session: inCall.session, why: err instanceof Error ? err.message : String(err) };
         }
       }
     }));
-    const answer = async (ctx: AnsweredTurn, prepared: Prepared): Promise<void> => {
+    answersAhead.turns = {
+      begin: (turn, one) => answer(answersInCalls.withChosen(turn) ?? turn, { notesOnFiles: 0 }, one),
+      hasHooks: () => live.hooksEngine?.hasRules('pre-turn', 'turn', 'pre:turn:start') === true || pluginHost.hasHooks('pre-turn', 'turn'),
+      bookUsage: ({ session, model }, usage) => { bookUsage(session.id, 'native', model ?? 'native', usage); },
+    };
+    /** @param into only as far as its model is asked, and nothing of it is shown or stored */
+    const answer = async (ctx: AnsweredTurn, prepared: Prepared, into?: BegunAhead): Promise<void> => {
       live.activeTurnCount += 1;
       activeTurnSignalsByTurnId.set(ctx.turnId, ctx.signal);
       activeTurnSignalsBySessionId.set(ctx.session.id, { turnId: ctx.turnId, signal: ctx.signal });
@@ -1653,13 +1673,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       let usageRecordId: string | undefined;
       const turnStartedAt = Date.now();
       /** None when the reply is about to start once more. */
-      let turnSpanStatus: 'ok' | 'error' | undefined = 'error';
+      let turnSpanStatus: 'ok' | 'error' | undefined = into ? undefined : 'error';
       /** The program already does this turn and is sent nothing. */
       const isHeld = ctx.ownTurn?.isHeld === true;
       // Taken off again once a program has it, however far this turn gets.
-      if (!isHeld) undelivered.add(ctx.session.id, { id: ctx.userMessageId, text: ctx.prompt, attachments: ctx.attachments ?? [] });
+      if (!isHeld && !into) undelivered.add(ctx.session.id, { id: ctx.userMessageId, text: ctx.prompt, attachments: ctx.attachments ?? [] });
       try {
-        await waitForSandbox({ sessionId: ctx.session.id, turnId: ctx.turnId, signal: ctx.signal });
+        if (!into) await waitForSandbox({ sessionId: ctx.session.id, turnId: ctx.turnId, signal: ctx.signal });
         if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted) {
           throw new Error(`Daemon stopped or turn aborted before start: ${ctx.session.id}`);
         }
@@ -1680,7 +1700,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         // It goes on with the model and settings it has. What the user has picked since is for the next message.
         const goesOn = ownTurns.programOf(ctx);
         const ownDriver = goesOn && daemon.drivers.get(goesOn.session.driverId);
-        if (!goesOn && !isHeld) await waitForServersAfterStart(ctx);
+        if (!goesOn && !isHeld && !into) await waitForServersAfterStart(ctx);
         const { driver, model: effectiveModel } = goesOn && ownDriver
           ? { driver: ownDriver, model: goesOn.model }
           : await resolveTurnDriver(daemon, {
@@ -1688,6 +1708,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               model: ctx.session.model,
               ...virtualRouteCtx,
             }, ctx.signal);
+        // An outside program can't take a message back
+        if (into && driver.id !== 'native') return;
         recordedModel = effectiveModel;
         resolvedDriverId = driver.id;
         if (!ctx.ownTurn) {
@@ -1737,7 +1759,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         // Automatic hidden-ref git checkpoint(s) anchored to this turn (atomic multi-repo group when >1 git repo attached)
         try {
           if (ctx.ownTurn) await ownTurns.checkpoint(ctx.session.id, ctx.turnId);
-          else if (prepared.checkpointOf !== cwd) {
+          else if (!into && prepared.checkpointOf !== cwd) {
             await daemon.execution?.createTurnCheckpoints({ sessionId: ctx.session.id, turnId: ctx.turnId, signal: ctx.signal });
           }
           prepared.checkpointOf = cwd;
@@ -1747,13 +1769,21 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
         // Run turn recall BEFORE evaluating overrides or starting the driver session so
         // concurrent override narrowing is observed cleanly.
-        const turnRecallBlock = prepared.recall ??= ctx.ownTurn ? '' : await buildTurnRecallBlock({
-          sessionId: ctx.session.id,
-          turnId: ctx.turnId,
-          projectId: ctx.session.projectId,
-          queryHint: ctx.prompt,
-          signal: ctx.signal,
-        });
+        if (prepared.recall === undefined) {
+          const recalled = prepared.ahead?.recalled ?? (ctx.ownTurn ? undefined : await recallForTurn({
+            sessionId: ctx.session.id,
+            projectId: ctx.session.projectId,
+            queryHint: ctx.prompt,
+            signal: ctx.signal,
+          }));
+          if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted || !sink.getSession(ctx.session.id)) {
+            throw new Error(`Daemon stopped, session deleted, or turn aborted during recall: ${ctx.session.id}`);
+          }
+          if (into) into.recalled = recalled;
+          else recalled?.told(ctx.turnId);
+          prepared.recall = recalled?.block ?? '';
+        }
+        const turnRecallBlock = prepared.recall;
         // Only then is another program in a sandbox, and it starts in one go.
         if (driver.id !== 'native' && policy.requiresOsContainment()) {
           const folders = daemon.execution?.getSessionWorkspaceContext(ctx.session.id);
@@ -1800,7 +1830,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         let cached = activeDriverSessions.get(ctx.session.id);
         if (cached) idleDriverSessions.cancelRelease(cached);
         /** The message this turn goes on from. */
-        const previousMessageId = sink.aboutMessage(ctx.userMessageId)?.parentId;
+        const previousMessageId = into ? into.after : sink.aboutMessage(ctx.userMessageId)?.parentId;
         const canGoOn = (entry: ActiveDriverSessionEntry, sec: Awaited<ReturnType<typeof readLiveSessionSecurity>>): boolean => {
           if (entry.session.isAlive?.() === false) return false;
           // GoodVibes' own agent is opened from what is stored when that is not where its conversation ends.
@@ -2502,7 +2532,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (triggeredSkillsBlock) promptBlocks.push(triggeredSkillsBlock);
           const fromPages = isHeld ? new Map<string, string>() : daemon.pageContexts.waiting(ctx.session.id);
           promptBlocks.push(...fromPages.values());
-          const ofCall = isHeld ? undefined : live.voice?.calls.noteFor(ctx.session.id, ctx.turnId);
+          const ofCall = isHeld ? undefined : live.voice?.calls.noteFor(ctx.session.id, ctx.turnId, into !== undefined);
           if (ofCall) promptBlocks.push(ofCall);
           if (!isHeld) await programAdditions.beforeMessage(ctx.session.id, cached!, ctx.signal);
           const program = cached!;
@@ -2559,6 +2589,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const turnPrompt = promptBlocks.length > 0 && !isOwnCommand
             ? `${promptBlocks.join('\n\n')}\n\n[User Request]\n${userRequest}`
             : userRequest;
+          const lastModel = sink.lastMessage(ctx.session.id, (m) => m.role === 'assistant' && m.model !== undefined && m.id !== ctx.assistantMessageId)?.model;
+          if (into) {
+            into.model = effectiveModel;
+            into.answer = await (dSession as NativeDriverSession).answerAhead?.(turnPrompt, { attachments, userText: ctx.prompt, lastModel });
+            return;
+          }
           const pendingToolResultHooks = new Set<Promise<unknown>>();
           // A driver can report a call again once it knows more of it.
           const countedCalls = new Set<string>();
@@ -2646,7 +2682,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ...(driver.id === 'native' ? {
               asked: daemon.askedReplies.get(ctx.userMessageId),
               userText: sink.getMessage(ctx.userMessageId)?.content ?? ctx.prompt,
-              lastModel: sink.lastMessage(ctx.session.id, (m) => m.role === 'assistant' && m.model !== undefined && m.id !== ctx.assistantMessageId)?.model,
+              lastModel,
+              ahead: prepared.ahead?.answer,
             } : {}),
             title: conversationTitle(sink.getSession(ctx.session.id)?.title ?? ctx.session.title, () => sink.listMessages(ctx.session.id)),
             ...(ctx.continuation?.continuesReply ? { continuesCutOff: true } : {}),
@@ -2885,12 +2922,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           }
           turnSpanStatus = 'ok';
         } catch (err) {
-          turnSpanStatus = err instanceof BegunAnew ? undefined : 'error';
+          turnSpanStatus = into || err instanceof BegunAnew ? undefined : 'error';
           throw err;
         }
       } finally {
         callsToServers?.close();
-        void live.ciWatchService?.pushes.replyEnded(ctx.session.id).catch(() => {});
+        if (!into) void live.ciWatchService?.pushes.replyEnded(ctx.session.id).catch(() => {});
         // GoodVibes' own agent has no program to close.
         const idleEntry = activeDriverSessions.get(ctx.session.id);
         if (idleEntry && idleEntry.session.driverId !== 'native' && !live.daemonStopped) {
@@ -2938,7 +2975,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         }
         // One that was paused after its reply had ended has nothing to go on with either.
         const goesOnLater = pausedFleetSessions.has(ctx.session.id) && (sink.isClosed() || engine.isCutOffByPause(ctx.session.id));
-        if (delegatedChildSessions.has(ctx.session.id) && !goesOnLater) {
+        if (!into && delegatedChildSessions.has(ctx.session.id) && !goesOnLater) {
           const liveSess = !live.daemonStopped && !sink.isClosed() ? sink.getSession(ctx.session.id) : undefined;
           const hasNextTurnOrQueued = Boolean(
             liveSess

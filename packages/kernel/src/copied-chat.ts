@@ -236,6 +236,19 @@ export class CopiedChat {
     db.query('UPDATE sessions SET active_leaf_id = ? WHERE id = ?').run(rows.at(-1)!.id, sessionId);
   }
 
+  /** These messages leave the chat. What stood below one of them stands below the one above it. */
+  takeOut(ids: readonly string[]): void {
+    const { db, sessionId } = this;
+    const above = db.query<{ parent_id: string | null }, [string, string]>('SELECT parent_id FROM messages WHERE session_id = ? AND id = ?');
+    for (const id of ids) {
+      const row = above.get(sessionId, id);
+      if (!row) continue;
+      db.query('UPDATE messages SET parent_id = ? WHERE session_id = ? AND parent_id = ?').run(row.parent_id, sessionId, id);
+      db.query('UPDATE sessions SET active_leaf_id = ? WHERE id = ? AND active_leaf_id = ?').run(row.parent_id, sessionId, id);
+      db.query('DELETE FROM messages WHERE session_id = ? AND id = ?').run(sessionId, id);
+    }
+  }
+
   /**
    * What is new in the chat comes after what is there. Its messages stand in the order of their times on all machines, and
    * the clocks of two machines are never quite the same.

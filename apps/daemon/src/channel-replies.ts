@@ -320,6 +320,24 @@ export class ChannelReplies {
     for (const channelId of this.chosenFor(sessionId, isUrgent)) this.say({ channelId, sender: '' }, text, sessionId, '');
   }
 
+  /**
+   * These texts, which the assistant has written by itself, tell the same. So one of them goes out in each channel, and none
+   * of those that still wait when another one has been sent there.
+   */
+  sayOnce(sessionId: string, texts: readonly string[]): void {
+    const said = new Set(texts.map((text) => text.trim()));
+    const { db } = this.sink;
+    const waiting = db.query<{ id: number; channelId: string; text: string; triedAt: number | null }, [string]>(`
+      SELECT id, channel_id AS channelId, text, tried_at AS triedAt FROM daemon_channel_texts
+      WHERE session_id = ? AND turn_id = '' AND is_notice = 0 AND from_backup = 0 ORDER BY tried_at IS NULL, at, id
+    `).all(sessionId).filter(({ text }) => said.has(text));
+    for (const channelId of new Set(waiting.map((text) => text.channelId))) {
+      const inIt = waiting.filter((text) => text.channelId === channelId);
+      const needless = inIt.length < texts.length ? inIt : inIt.slice(1);
+      for (const { id, triedAt } of needless) if (triedAt === null) db.query('DELETE FROM daemon_channel_texts WHERE id = ?').run(id);
+    }
+  }
+
   /** A message from this chat reaches no session: the chat is told why. */
   tellNotTaken(chat: Chat, why: string): void {
     this.say(chat, `[GoodVibes] ${why}`, '', '');

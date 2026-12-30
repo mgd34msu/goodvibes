@@ -93,6 +93,8 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
   private lookedAt = 0;
   /** Those that the chat shows here, while they are given to another machine. */
   private shown: ReadonlySet<string> | undefined | null = null;
+  /** What another machine does in the chat, as it said while this one was at work in it too. */
+  private doneThere: Change | undefined;
   /** The program that writes a reply right now doesn't know all messages before it. */
   private isOutdated = false;
   private readonly endings: (() => void)[] = [];
@@ -256,6 +258,11 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
     return this.store.originOf('message', copiedId(messageId));
   }
 
+  /** Whether this was written on this machine, and has not only come from another one. */
+  isFromHere(kind: 'message' | 'queued', id: string): boolean {
+    return this.isOwn(kind, copiedId(id));
+  }
+
   read(kind: LiveKind, id: string): unknown {
     const { sink, engine } = this.daemon;
     if (kind === 'prompt') return this.promptWith(id);
@@ -294,6 +301,8 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
 
     // A chat that is new here is none of this machine's, and that is only known once it is there.
     const isHere = assistantMachines.isChatHere();
+    const state = all.find(({ kind }) => kind === CHAT_STATE);
+    if (state) this.doneThere = isHere ? state : undefined;
     const now = Date.now();
     const rows = all.filter(({ kind }) => kind !== 'prompt' && (kind !== CHAT_STATE || !isHere))
       .map((change) => (change.kind === 'channelText' ? { ...change, value: asTextFrom(change.value, now) } : change));
@@ -355,6 +364,16 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
     this.weaveIn(added.map(({ id }) => keyInCopiedId(id)));
   }
 
+  /** Another machine alone is at work in the chat from now on. It may have said before what it does. */
+  isElsewhere(): void {
+    const { doneThere } = this;
+    this.doneThere = undefined;
+    // This one has said since what it did itself.
+    if (!doneThere || this.isOwn(CHAT_STATE, ONE_ROW)) return;
+    this.look();
+    this.daemon.sink.db.transaction(() => this.write([doneThere]))();
+  }
+
   /**
    * The others are told what it does here, not what another machine believes. That one may still be at work itself and say
    * the same of itself, until its reply has ended.
@@ -375,6 +394,21 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
     const { sink } = this.daemon;
     if (ids.length === 0 || !sink.getSession(ASSISTANT_CHAT_ID)?.activeLeafId) return;
     sink.copiedChat.weaveIn(ids);
+    this.showAnew();
+  }
+
+  /** What both have written stands in it once: these messages leave it on all machines. */
+  takeOut(ids: readonly string[]): void {
+    this.daemon.sink.db.transaction(() => {
+      this.daemon.sink.copiedChat.takeOut(ids);
+      this.showAnew();
+    })();
+    this.readAnew();
+  }
+
+  /** The apps read the chat again. */
+  private showAnew(): void {
+    const { sink } = this.daemon;
     const session = sink.getSession(ASSISTANT_CHAT_ID);
     if (session) sink.commit([asEntry({ type: 'session.updated', session, branchSwitched: true })]);
     this.lookSoon();

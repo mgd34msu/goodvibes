@@ -179,7 +179,7 @@ describe('ssh overrides and acp', () => {
       const registry = new ToolRegistry();
       registry.registerAll(createBuiltinCoreTools());
       registry.registerAll(createCodebaseTools(indexStore));
-      registry.registerAll(createCodemodeTools({ registry, generateImages: async () => [] }));
+      registry.registerAll(createCodemodeTools({ registry, generateImages: async () => ({ model: 'openai/painter', files: [], without: [] }) }));
 
       // Verify all local-only tools exist before override
       const disabledNames = [

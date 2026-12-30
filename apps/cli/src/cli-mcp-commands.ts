@@ -22,6 +22,7 @@ import {
 } from '@goodvibes/policy';
 import { endSignals, hasOsContainmentBackend, letCommandsFinish, markWhatIsStarted, writeFileAtomic } from '@goodvibes/sandbox';
 import { createBuiltinCoreTools, McpStdioServer, stopAllBackgroundProcesses, tooLargeAnswer, ToolRegistry } from '@goodvibes/tools-core';
+import { agentsInService } from './agents-in-service.ts';
 import { emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import {
   extractCommandFromParams,
@@ -231,8 +232,9 @@ export async function handleMcpServeCommand(input: {
     markWhatIsStarted(dataDir);
     const managedPolicy = input.managedPolicy !== undefined ? input.managedPolicy : loadManagedPolicy();
     const shutdownController = new AbortController();
+    const mcpMode: PermissionMode = parsed.mode ?? (parsed.autonomy ? autonomyLevelToPermissionMode(parsed.autonomy) : 'ask');
     const tools = new ToolRegistry();
-    for (const baseTool of createBuiltinCoreTools()) {
+    for (const baseTool of createBuiltinCoreTools(agentsInService(dataDir, mcpMode, (text) => { process.stderr.write(text); }))) {
       tools.register({
         ...baseTool,
         execute: (rawInput, ctx) => {
@@ -250,7 +252,6 @@ export async function handleMcpServeCommand(input: {
     }
     const mcpExposure = new ExposureTracker();
     const mcpTaintLedger = new UntrustedContentLedger();
-    const mcpMode: PermissionMode = parsed.mode ?? (parsed.autonomy ? autonomyLevelToPermissionMode(parsed.autonomy) : 'ask');
     const validRiskClasses = new Set<RiskClass>(['read', 'write', 'exec', 'network', 'admin']);
     const mcpServer = new McpStdioServer({
       tools,

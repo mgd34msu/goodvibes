@@ -41,6 +41,7 @@ describe('delegate core tool cluster placement parameters', () => {
     expect(received).toEqual([
       {
         parentSessionId: 'sess_parent_1',
+        folder: '/tmp',
         title: 'GPU benchmark',
         prompt: 'Run matrix suite',
         driverId: 'native',
@@ -79,6 +80,7 @@ describe('delegate core tool cluster placement parameters', () => {
     expect(received).toEqual([
       {
         parentSessionId: 'sess_parent_2',
+        folder: '/tmp',
         title: 'Local review',
         prompt: 'Inspect diff',
         signal,

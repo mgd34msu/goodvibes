@@ -28,6 +28,7 @@ import {
   holdsEveryTerm,
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
+  RefusedError,
   ReplyMarksSchema,
   sameValues,
   sentParts,
@@ -110,6 +111,7 @@ import {
   whyNotThat,
   withKeyedLock,
 } from './auth-principals.ts';
+import { waitForAgent } from './agent-wait.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { addPiece, attachFromDisk, readPiece, storedFiles } from './arriving-files.ts';
 import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.ts';
@@ -1711,6 +1713,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       driverId: DriverIdSchema.optional(),
       model: z.string().optional(),
       worktree: z.boolean().optional(),
+      /** The folder it is started from, when it isn't the project's own. */
+      startIn: z.string().min(1).optional(),
+      /** The level the user has named for it. Without it the general one counts, or that of the chat that starts it. */
+      permissionMode: PermissionModeSchema.optional(),
       targetNodeId: z.string().trim().min(1).max(128).optional(),
       placement: z.object({
         nodeId: z.string().trim().min(1).max(128).optional(),
@@ -1718,19 +1724,21 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         fallbackLocal: z.boolean().optional(),
       }).optional(),
     }),
-    handler: async (p) => {
+    handler: async ({ permissionMode: ownLevel, startIn, ...p }) => {
       const caller = requestPrincipalStorage.getStore();
       const isNonAdminOrPeer = isRestrictedDevicePrincipal(caller);
       const hideTopology = isNonAdminOrPeer || shouldStripHostPathsForPrincipal(caller);
       if (
         (isNonAdminOrPeer && p.worktree === true)
-        || (hideTopology && (p.targetNodeId !== undefined || p.placement !== undefined))
+        || (hideTopology && (p.targetNodeId !== undefined || p.placement !== undefined || startIn !== undefined))
+        // A connection with less than all rights gets no agent with more.
+        || (ownLevel !== undefined && (hideTopology || caller?.sessionId !== undefined))
       ) {
         throw notAllowed(whyNot(caller));
       }
       const sanitizedReq = hideTopology
         ? { ...p, worktree: false, targetNodeId: undefined, placement: undefined }
-        : p;
+        : { ...p, ...(startIn === undefined ? {} : { startIn: resolveSessionWorktreePath(p.projectId, startIn) }), ownLevel };
       const spawned = await daemon.spawnDelegatedSession(sanitizedReq);
       const rawWarning = Object.getOwnPropertyDescriptor(spawned, 'warning')?.value;
       const spawnedWarning = typeof rawWarning === 'string' && rawWarning.trim().length > 0
@@ -1749,6 +1757,25 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(!hideTopology && spawned.remoteSessionId ? { remoteSessionId: spawned.remoteSessionId } : {}),
         ...(!hideTopology && spawned.fencingToken !== undefined ? { fencingToken: spawned.fencingToken } : {}),
       };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'delegate.wait',
+    riskClass: 'read',
+    description: 'Wait until an agent that was started with delegate.spawn is done, and give its answer; the agent goes on when the call is stopped',
+    inputSchema: z.object({ sessionId: z.string().min(1), timeoutMs: z.number().int().positive().optional() }),
+    handler: async (p, call) => {
+      assertSessionScope(p.sessionId);
+      if (!sink.getSession(p.sessionId)) throw noSuchChat();
+      const answer = await waitForAgent(daemon, {
+        childSessionId: p.sessionId,
+        ...(p.timeoutMs === undefined ? {} : { timeoutMs: p.timeoutMs }),
+        signal: call?.signal,
+      });
+      // The agent goes on once GoodVibes has started again, and whoever waits can ask again then.
+      if (answer.status === 'cancelled' && daemon.daemonShutdownAbort.signal.aborted) throw new RefusedError('CUT_OFF_BY_END', 'GoodVibes is stopping.');
+      return cleanRpcOutputForPrincipal(answer, requestPrincipalStorage.getStore(), buildExportRedactionContext());
     },
   });
 

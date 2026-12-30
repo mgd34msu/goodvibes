@@ -136,6 +136,7 @@ GoodVibes' own agent gives a model every file in the fullest form it reads, whet
 - **What a model reads**: This comes from `models.dev`, from the provider's own list and, for Ollama and LM Studio, from the server. When none of them says it, a picture is tried and a PDF goes as text; once such a model has taken a picture, it also gets the pages of PDFs as pictures.
 - **What the agent opened**: Pictures and PDF pages stay with the conversation as the model saw them, also after a restart and when the file has changed or is gone. They are removed with the conversation.
 - **When a provider refuses a file**: The message goes out again with the next simpler form. If none is left, the model and you are told what is missing and why.
+- **Pictures the agent makes**: Ask for a picture, and the agent has a provider you have connected make it: OpenAI, Google Gemini, OpenRouter, xAI, another provider with models for pictures, or your sign-in with ChatGPT. The provider of the chat's model comes first, and when it makes none, another connected one does; you can also name a provider or a model. The picture stands in the chat and is kept with it, and the agent can copy it into the project. In the usage it is listed under its model with `images` behind the name. It has no price there unless the provider says what it cost, as OpenRouter does, or you set one.
 
 ---
 

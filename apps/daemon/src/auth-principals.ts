@@ -686,6 +686,7 @@ const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
   'session.setOverrides',
   'session.tightenCeiling',
   'session.toolOutputs',
+  'delegate.wait',
   'turn.outcome',
   'turn.send',
   'turn.resend',

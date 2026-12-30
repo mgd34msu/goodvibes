@@ -595,6 +595,8 @@ export interface DelegateToolPlacement {
 
 export interface DelegateToolRequest {
   readonly parentSessionId: string;
+  /** The folder the one that asks works in. */
+  readonly folder: string;
   readonly title: string;
   readonly prompt: string;
   readonly driverId?: string | undefined;
@@ -1647,6 +1649,7 @@ export function createBuiltinCoreTools(options?: {
         : undefined;
       const res = await options.onDelegate({
         parentSessionId: ctx.sessionId,
+        folder: ctx.workspaceRoot,
         title: input.title,
         prompt: input.prompt,
         ...(input.driverId ? { driverId: input.driverId } : {}),

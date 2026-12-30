@@ -4,11 +4,11 @@ import type { ShellSnapshot } from '@goodvibes/contracts';
 import type { RunningDaemon, ServiceStart } from '@goodvibes/daemon';
 import { emitUsageError, type ParsedCliArgs } from '../cli-args.ts';
 import {
+  accessNow,
   bootstrapDaemonConnection,
   handleDaemonOrWebCommand,
   handleRelayCommand,
   isDisallowedSshDriverSetting,
-  readLiveDiscovery,
   runningService,
 } from '../cli-daemon-bootstrap.ts';
 import { createSwitchableGoodVibesClient } from '../cli-hosts.ts';
@@ -215,13 +215,7 @@ export async function connectCliDaemonSession(input: {
       return undefined;
     }
   })();
-  // Every start of the service has its own key: a window reads it again when it has lost the connection.
-  if (!conn.embeddedDaemon) {
-    lifecycle.renewAccess = async () => {
-      const live = await readLiveDiscovery(options.standaloneDaemonOptions?.dataDir ?? dataDir);
-      return live ? { wsUrl: live.wsUrl, token: live.token } : null;
-    };
-  }
+  if (!conn.embeddedDaemon) lifecycle.renewAccess = accessNow(options.standaloneDaemonOptions?.dataDir ?? dataDir);
   const clientOptions: GoodVibesClientOptions = {
     wsUrl,
     ...(derivedHttpBaseUrl ? { httpBaseUrl: derivedHttpBaseUrl } : {}),

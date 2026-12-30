@@ -148,12 +148,7 @@ describe('Core daemon hardening, bug fixes, and platform wiring', () => {
       expect(tablesBefore).not.toContain('mod_skill_ledger');
       expect(tablesBefore).not.toContain('mod_skill_bundles');
 
-      // 2. Verify codemode_generate_images is omitted from ToolRegistry when no backend is configured
-      const toolsRes = await callRpc<{ tools: Array<{ name: string }> }>(daemon.url, daemon.token, 'tools.list');
-      expect(toolsRes.ok).toBe(true);
-      expect(toolsRes.result?.tools.some((t) => t.name === 'codemode_generate_images')).toBe(false);
-
-      // 3. Enable mod-skills -> now mod_skills table exists
+      // 2. Enable mod-skills -> now mod_skills table exists
       const enRes = await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-skills', enabled: true });
       expect(enRes.ok).toBe(true);
       const tablesAfter = daemon.sink.db

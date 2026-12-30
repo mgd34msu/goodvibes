@@ -20,6 +20,7 @@ import {
   type DriverId,
   type OptionValue,
   type PermissionMode,
+  type ProjectRecord,
   type RiskClass,
   type SessionRecord,
   type ToolActivitySummary,
@@ -95,6 +96,7 @@ import {
   writeSessionCeiling,
 } from './auth-principals.ts';
 import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
+import { waitForAgent } from './agent-wait.ts';
 import { replyAsAsked } from './asked-program-reply.ts';
 import { MAX_IN_A_ROW } from './cut-off-work.ts';
 import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
@@ -110,6 +112,7 @@ import type {
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
 import { fetchKeys, READ_AT_ONCE } from './keys-before-calls.ts';
+import { makePictures } from './made-pictures.ts';
 import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import { PagesOfTurn } from './mcp-pages.ts';
 import type { BegunAhead, Recalled } from './answers-ahead.ts';
@@ -120,7 +123,7 @@ import { folderInWorktree } from './project-places.ts';
 import { removeUnheldFiles } from './seen-files.ts';
 import type { SessionWaits } from './session-waits.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
-import { projectFolderOf, projectOfFolder } from './work-project.ts';
+import { isSameFolder, projectFolderOf, projectOfFolder } from './work-project.ts';
 import { instructionsHash, knownPosition, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
 import { asHistory } from './own-turns.ts';
 import { CHAT_IS_PAUSED, conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
@@ -556,7 +559,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         throw notAllowed(MAY_ONLY.ofOtherComputer);
       }
 
-      const { folder: startFolder, shared } = placeOfWork(parent?.id, project);
+      const { folder: startFolder, shared } = req.startIn ? { folder: req.startIn, shared: { worktreePath: req.startIn } } : placeOfWork(parent?.id, project);
       /** The worktree it has for itself. */
       let effectiveWorktreePath = req.worktreePath;
       let effectiveBranchName = req.branchName;
@@ -656,6 +659,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           }
         }
         narrowSessionCeiling(child.id, req.parentSessionId);
+        if (req.ownLevel) {
+          engine.setSessionOverrides(child.id, {
+            ...engine.getSessionOverrides(child.id),
+            permissionMode: policy.clampPermissionMode(req.ownLevel),
+            autonomyLevel: policy.clampAutonomyLevel(permissionModeToAutonomyLevel(req.ownLevel)),
+          });
+        }
         markDelegatedChild(child.id, isForLook ? parentDepth : parentDepth + 1);
         fleet.upsertNode({
           id: `sub_${child.id}`,
@@ -1094,159 +1104,15 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       readAttachment: (sessionId, idAndName, signal) => readAttachment(sink, dataDir, sessionId, idAndName, signal),
       titleOfAgent: (sessionId) => (sink.isAgentSession(sessionId) ? sink.getSession(sessionId)?.title : undefined),
       handsOffAs: (sessionId) => live.assistantHandoff?.whoAsks(sessionId),
-      onDelegate: async (req) => (live.assistantHandoff?.whoAsks(req.parentSessionId) ? live.assistantHandoff.handOff(req) : spawnDelegatedSession(req)),
-      onDelegateWait: async (req) => {
-        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-          return { sessionId: req.childSessionId, status: 'cancelled', content: '' };
-        }
-        const child = sink.getSession(req.childSessionId);
-        if (!child) throw new Error(`Unknown child session: ${req.childSessionId}`);
-        // Security invariant: only allow waiting on sessions descended from the calling parent session
-        let isDescendant = false;
-        let cursor: typeof child | undefined = child;
-        for (let depth = 0; depth < 16 && cursor?.parentSessionId; depth += 1) {
-          if (cursor.parentSessionId === req.parentSessionId) {
-            isDescendant = true;
-            break;
-          }
-          cursor = sink.getSession(cursor.parentSessionId);
-        }
-        if (!isDescendant) {
-          throw new Error(`Session "${req.childSessionId}" is not a delegated child of "${req.parentSessionId}"`);
-        }
-        /** The answer the waiting agent gets. One whose machine was lost may still finish. */
-        const answerOf = (status: string, content: string): string => (
-          status === 'timeout' || status === 'cancelled' || status === 'deleted' ? content
-            : daemon.clusterBridges?.answerFor(req.parentSessionId, child.id, content) ?? content
-        );
-        const readLastAssistant = (): { readonly content: string; readonly status: 'completed' | 'failed' | 'cancelled' } => {
-          if (live.daemonStopped || sink.isClosed()) {
-            return { content: '', status: 'cancelled' };
-          }
-          try {
-            exposure.inherit(child.id, req.parentSessionId);
-            policy.taintLedger.inherit(child.id, req.parentSessionId);
-            narrowSessionCeiling(req.parentSessionId, child.id);
-            const last = sink.lastMessage(req.childSessionId, (m) => m.role === 'assistant');
-            const status: 'completed' | 'failed' | 'cancelled' =
-              last?.deliveryState === 'failed'
-                ? 'failed'
-                : last?.deliveryState === 'cancelled'
-                  ? 'cancelled'
-                  : 'completed';
-            return { content: lastReplyText(sink, req.childSessionId), status };
-          } catch {
-            return { content: '', status: 'cancelled' };
-          }
-        };
-        const startedIn = sink.getSession(req.parentSessionId)?.worktreePath;
-        const resolveChildWorktreeMeta = (): {
-          readonly worktreePath?: string | undefined;
-          readonly branchName?: string | undefined;
-        } => {
-          const currentChild = (!live.daemonStopped && !sink.isClosed() ? sink.getSession(child.id) : undefined) ?? child;
-          // What it did where the waiting agent works is there already.
-          if (currentChild.worktreePath && currentChild.worktreePath === startedIn) return {};
-          return {
-            ...(currentChild.worktreePath ? { worktreePath: currentChild.worktreePath } : {}),
-            ...(currentChild.branchName ? { branchName: currentChild.branchName } : {}),
-          };
-        };
-        if ((child.status === 'idle' || child.status === 'closed') && !child.activeTurnId && !engine.isCutOffByPause(child.id)) {
-          const last = readLastAssistant();
-          const status = child.status === 'closed' && last.status !== 'completed' ? 'cancelled' : last.status;
-          live.assistantWork?.heard(child.id);
-          return { sessionId: child.id, status, content: answerOf(status, last.content), ...resolveChildWorktreeMeta() };
-        }
-        if (req.signal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped) {
-          return {
-            sessionId: child.id,
-            status: 'cancelled',
-            content: readLastAssistant().content,
-            ...resolveChildWorktreeMeta(),
-          };
-        }
-        // The reply of an agent on another machine is no turn of this one.
-        const isElsewhere = daemon.clusterBridges?.worksElsewhere(child.id) === true;
-        return daemon.sessionWaits.whileAgentWorks(req.parentSessionId, child.id, () => engine.whileOthersWork(req.parentSessionId, () => new Promise((resolveWait) => {
-          let settled = false;
-          const finish = (res: { sessionId: string; status: string; content: string }, isAgentOver = true): void => {
-            if (settled) return;
-            settled = true;
-            if (isAgentOver) live.assistantWork?.heard(child.id);
-            clearTimeout(timer);
-            unsub();
-            req.signal?.removeEventListener('abort', onAbort);
-            daemonShutdownAbort.signal.removeEventListener('abort', onAbort);
-            if (!live.daemonStopped && !sink.isClosed()) {
-              try {
-                exposure.inherit(child.id, req.parentSessionId);
-                policy.taintLedger.inherit(child.id, req.parentSessionId);
-                narrowSessionCeiling(req.parentSessionId, child.id);
-              } catch { /* ignore if sink closed during shutdown */ }
-            }
-            resolveWait({ ...res, content: answerOf(res.status, res.content), ...resolveChildWorktreeMeta() });
-          };
-          const onAbort = (): void => {
-            finish({ sessionId: child.id, status: 'cancelled', content: readLastAssistant().content }, false);
-          };
-          const timer = req.timeoutMs === undefined ? undefined : setTimeout(() => {
-            finish({ sessionId: child.id, status: 'timeout', content: readLastAssistant().content }, false);
-          }, req.timeoutMs);
-          unrefTimer(timer);
-          const unsub = sink.subscribe((env) => {
-            if (env.sessionId !== child.id && !(env.event.type === 'session.deleted' && env.event.sessionId === child.id)) return;
-            if (env.event.type === 'turn.completed') {
-              finish({ sessionId: child.id, status: 'completed', content: lastReplyText(sink, child.id) });
-            } else if (env.event.type === 'turn.failed') {
-              finish({ sessionId: child.id, status: 'failed', content: env.event.error });
-            } else if (env.event.type === 'turn.cancelled') {
-              // Stopped for an instruction, it goes on with that; paused, it goes on when it is resumed.
-              if (!env.event.isSteered && !env.event.isPaused) finish({ sessionId: child.id, status: 'cancelled', content: env.event.partialContent });
-            } else if (env.event.type === 'session.deleted') {
-              finish({ sessionId: child.id, status: 'deleted', content: '' });
-            } else if (
-              env.event.type === 'session.updated'
-              && env.event.session.id === child.id
-              && env.event.session.status === 'closed'
-              && !env.event.session.activeTurnId
-            ) {
-              const last = readLastAssistant();
-              finish({
-                sessionId: child.id,
-                status: last.status === 'completed' ? 'completed' : 'cancelled',
-                content: last.content,
-              });
-            } else if (
-              isElsewhere
-              && env.event.type === 'session.updated'
-              && env.event.session.id === child.id
-              && env.event.session.status === 'idle'
-            ) {
-              finish({ sessionId: child.id, ...readLastAssistant() });
-            }
-          });
-          req.signal?.addEventListener('abort', onAbort, { once: true });
-          daemonShutdownAbort.signal.addEventListener('abort', onAbort, { once: true });
-          if (req.signal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped) {
-            onAbort();
-            return;
-          }
-          const latestChild = sink.isClosed() ? undefined : sink.getSession(child.id);
-          if (!latestChild) {
-            finish({ sessionId: child.id, status: 'deleted', content: '' });
-          } else if (
-            (latestChild.status === 'idle' || latestChild.status === 'closed') && !latestChild.activeTurnId && !engine.isCutOffByPause(child.id)
-          ) {
-            const last = readLastAssistant();
-            finish({
-              sessionId: child.id,
-              status: latestChild.status === 'closed' && last.status !== 'completed' ? 'cancelled' : last.status,
-              content: last.content,
-            });
-          }
-        })));
+      onDelegate: async (req) => {
+        if (live.assistantHandoff?.whoAsks(req.parentSessionId)) return live.assistantHandoff.handOff(req);
+        if (sink.getSession(req.parentSessionId)) return spawnDelegatedSession(req);
+        // A program that the user has connected is no chat here. The agent works in the folder that it works in.
+        const { folder, parentSessionId: _program, ...asked } = req;
+        const project = projectOfFolder(folder, sink.listProjects(), sink.listSessions());
+        return spawnDelegatedSession({ ...asked, ...(project ? { projectId: project.id, ...(isSameFolder(folder, project.path) ? {} : { startIn: folder }) } : {}) });
       },
+      onDelegateWait: (req) => waitForAgent(daemon, req),
     });
     tools.registerAll(
       builtinCoreTools.map((tool) =>
@@ -1442,7 +1308,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ? `${out.output}\n\n[Hook context]\n${contextParts.join('\n')}`
             : out.output;
         },
-      }).filter((t) => t.name !== 'codemode_generate_images'),
+        generateImages: (wish, ctx) => makePictures(daemon, wish, ctx, (model, usage) => { bookUsage(ctx.sessionId, 'native', model, usage); }),
+      }),
     );
     daemon.execution?.registerExecutionTools();
   };

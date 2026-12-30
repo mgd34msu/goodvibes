@@ -13,10 +13,12 @@ import { isLost } from '@goodvibes/documents/pages';
 import { picturesWithin } from '@goodvibes/documents/pictures';
 import type { AssistantModuleHost, AssistantModuleOptions, LookState } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
+import { chosenChannels } from './assistant-channels.ts';
 import { dayForBriefing } from './assistant-day.ts';
 import { AssistantHandoff } from './assistant-handoff.ts';
 import { AssistantPlace } from './assistant-place.ts';
 import { AssistantWork } from './assistant-work.ts';
+import type { ChannelReplies } from './channel-replies.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
@@ -41,6 +43,7 @@ export interface AssistantParts {
   >;
   readonly begin: DaemonTurnPipeline['spawnDelegatedSession'];
   readonly tellDevices: DaemonChannelBridge['dispatchScopedPush'];
+  readonly channelReplies: Pick<ChannelReplies, 'tell'>;
 }
 
 const timeZoneOf = ({ live }: AssistantParts['daemon']): string => userTimeZone(live.ownerProfileStore?.get()?.timezone);
@@ -51,7 +54,7 @@ async function smallPicture(bytes: Uint8Array): Promise<AssistantPicture> {
   return AssistantPictureSchema.parse({ type: picture.mimeType, base64: Buffer.from(picture.bytes).toString('base64') });
 }
 
-function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () => void): AssistantModuleHost {
+function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantParts, changed: () => void): AssistantModuleHost {
   const { sink, engine, policy, exposure, live, dataDir } = daemon;
   const folder = assistantFolder(dataDir);
   const timeZone = (): string => timeZoneOf(daemon);
@@ -119,7 +122,8 @@ function createHost({ daemon, begin, tellDevices }: AssistantParts, changed: () 
     tell: ({ sessionId }, { id, content, happened }) => {
       engine.sendMessage(sessionId, content, { explicitOwnerTurn: false, beganByItself: false, messageId: id, happened });
     },
-    sayOutside: ({ sessionId }, { id, text }, { name }) => {
+    sayOutside: ({ sessionId }, { id, text, isUrgent }, { name }) => {
+      for (const channelId of chosenChannels(live, isUrgent)) channelReplies.tell(channelId, text);
       tellDevices({
         title: name,
         body: text,

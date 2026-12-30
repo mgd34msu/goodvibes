@@ -19,6 +19,7 @@ import {
 } from '@goodvibes/contracts';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import { z } from 'zod';
+import { ARRIVED_CALL } from './assistant-channels.ts';
 import { machineName } from './mesh-asker.ts';
 
 /** What is copied, and the call that is passed on, under these names. */
@@ -331,7 +332,7 @@ export class GroupAssistant implements AssistantMachines {
       } catch (err) {
         if (!(err instanceof RefusedError) || err.code !== 'LINK_LOST') throw err;
         // Whether it was done there is not known. A message is found again by its id.
-        if (method !== 'turn.send') {
+        if (method !== 'turn.send' && method !== ARRIVED_CALL) {
           throw new Error(`The link to ${machineName(svc, nodeId)} was lost while this was done there. Look whether it was, and try again if not.`);
         }
       }

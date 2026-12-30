@@ -122,6 +122,7 @@ import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
 import { checkpointOf } from './safety-checkpoints.ts';
+import { sharedKeys } from './shared-keys.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
 
@@ -604,7 +605,7 @@ export function populateOptInCatalog(deps: {
     onClusterStateMutated: (method) => {
       // Before the group's list takes the place of the one here. The rules of this machine alone would wipe the group's.
       if (method === 'cluster.group.join') authoritySync.bringNeverRunRules();
-      if (method === 'cluster.group.join' || method === 'cluster.group.create') authoritySync.bringModels();
+      if (method === 'cluster.group.join' || method === 'cluster.group.create') authoritySync.bringSettings();
       authoritySync.applyClusterStateToLocal();
       if (method === 'cluster.group.create') {
         if (policy.listNeverRunPatterns().length > 0) {
@@ -1235,6 +1236,8 @@ export function populateOptInCatalog(deps: {
     },
     onChannelMessagesLeftOut: (channelId, text) => channelBridge.noteInChannelSession(channelId, text),
     isMessageInSession: (messageId) => channelBridge.isInSession(messageId),
+    shareList: daemonCtx.shareList,
+    projectHere: daemonCtx.projectHere,
     isNeverRun: (command, workspaceRoot, stop) => policy.checkNeverRunAside(command, workspaceRoot, stop),
     isProgramNeverRun: (path) => policy.checkNeverRun(path) !== undefined,
     runsWithoutAsking: (sessionId) => policy.runsLikeMax(engine.permissionModeOf(sessionId))
@@ -1338,24 +1341,29 @@ export async function registerCoreAndBuiltinModules(deps: {
   });
 
   await registry.register(coreModule);
+  const useChangedKeys = (names: readonly string[]): void => {
+    for (const name of names) {
+      for (const listener of live.secretListeners) listener(name);
+      daemonCtx.execution?.onSecretChanged(name);
+    }
+    const syncEval = buildJevEvaluator();
+    policy.setJevEvaluator(syncEval);
+    const rawTaintPort = live.currentJudgmentPort ? stripCalibratedBands(live.currentJudgmentPort) : undefined;
+    policy.setTaintPort(rawTaintPort, { endpoint: getLatestCalibrationEndpoint() });
+    nativeDriver?.providerHealth.clearAll();
+    refreshEmbeddingProviders();
+    // What it leads to can be another one by now. The others stay as they are.
+    void secrets.warmExternalRefsAsync([...names], process.env, { bypassCache: true })
+      .then(async () => {
+        await refreshJudgmentAndCalibration();
+        await refreshEmbeddingProvidersAsync();
+      })
+      .catch(() => {});
+  };
+  const shared = daemonCtx.sharedLists.share(sharedKeys(secrets, useChangedKeys));
+  secrets.onChanged = () => shared.changed();
   await registry.register(createSecretsModule(secrets, {
-    onChange: (changedKey) => {
-      for (const listener of live.secretListeners) listener(changedKey);
-      daemonCtx.execution?.onSecretChanged(changedKey);
-      const syncEval = buildJevEvaluator();
-      policy.setJevEvaluator(syncEval);
-      const rawTaintPort = live.currentJudgmentPort ? stripCalibratedBands(live.currentJudgmentPort) : undefined;
-      policy.setTaintPort(rawTaintPort, { endpoint: getLatestCalibrationEndpoint() });
-      nativeDriver?.providerHealth.clearAll();
-      refreshEmbeddingProviders();
-      // What it leads to can be another one by now. The others stay as they are.
-      void secrets.warmExternalRefsAsync([changedKey], process.env, { bypassCache: true })
-        .then(async () => {
-          await refreshJudgmentAndCalibration();
-          await refreshEmbeddingProvidersAsync();
-        })
-        .catch(() => {});
-    },
+    onChange: (changedKey) => useChangedKeys([changedKey]),
     namesInEnvironment: () => namesInEnvironment({ nativeDriver, pluginHost: daemonCtx.pluginHost, github, sink }),
   }));
   const rawVcsGitModule = createVcsGitModule({
@@ -1602,9 +1610,14 @@ export async function autoLoadEnabledOptInModules(deps: EnabledModulesDeps & {
   for (const entry of enabledOptInEntries(deps).sort((a, b) => isLast(a) - isLast(b))) {
     const modId = entry.manifest.id;
     if (!registry.has(modId)) {
-      const mod = createContainedOptInModule(entry);
+      const made: GoodVibesModule[] = [];
       try {
-        await registry.register(mod);
+        // Another machine of the group may have it switched on here at the same moment.
+        await registry.ensureRegistered(modId, () => {
+          const mod = createContainedOptInModule(entry);
+          made.push(mod);
+          return mod;
+        });
         failedBootModules.delete(modId);
       } catch (err) {
         const safeErr = redactLocalText(thrownText(err), secretValuesProvider());
@@ -1616,7 +1629,7 @@ export async function autoLoadEnabledOptInModules(deps: EnabledModulesDeps & {
           // best-effort cleanup if module partially registered before throwing
         }
         try {
-          await mod.dispose?.();
+          for (const mod of made) await mod.dispose?.();
         } catch {
           // best-effort cleanup of partially initialized module handles/services
         }

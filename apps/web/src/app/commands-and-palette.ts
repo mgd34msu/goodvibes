@@ -11,6 +11,7 @@ import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import type { PaletteAction } from '../components/Overlays.tsx';
 import type { SettingsSection } from '../components/SettingsModal.tsx';
 import { plainNote } from '../lib/ansi-renderer.tsx';
+import { assistantNow } from '../lib/assistant-here.ts';
 import { hasAppCommand, hasDestination, hasInspectorTab, hasSettings, mayDoEverything, type Rights } from '../lib/rights.ts';
 import { ALT_KEY, MOD_KEY } from '../lib/shortcut-registry.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -204,6 +205,8 @@ export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] 
       group: 'Appearance',
       run: () => ctx.setTheme(t.id),
     })),
+    ...page('go-assistant', 'Assistant (your lasting chat)', 'assistant').map((action) => ({ ...action, run: () => (assistantNow()?.open ?? action.run)() })),
+    ...page('go-assistant-list', 'List of the Assistant', 'assistant'),
     ...page('go-chat', 'Chat', 'chat'),
     ...page('go-work', isEverythingHere ? 'Work (projects, contracts, automation)' : 'Work (approvals and agents)', 'work'),
     ...page('go-library', 'Library (memory, knowledge, skills)', 'library'),
@@ -218,7 +221,8 @@ export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] 
     ...panel('open-plugins', 'Panels of Plugins', 'plugins'),
     ...settings('set-harnesses', 'Programs', 'harnesses', `${MOD_KEY}+,`),
     ...settings('set-providers', 'Providers (keys and subscriptions)', 'providers'),
-    ...settings('set-permissions', 'Permissions (rules and the decision model)', 'permissions'),
+    ...settings('set-assistant', 'Customize the Assistant', 'assistant'),
+    ...settings('set-permissions','Permissions (rules and the decision model)', 'permissions'),
     ...settings('set-voice', 'Voice', 'voice'),
     ...settings('set-remote', 'Remote access (connect a phone or another computer)', 'remote'),
     ...settings('set-modules', 'Modules', 'modules'),

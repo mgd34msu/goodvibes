@@ -24,6 +24,7 @@ import {
   type ProjectResolver,
   type RepositoryFinder,
   type SecretChanges,
+  type ShareList,
 } from '@goodvibes/contracts';
 import { BOARD_WITHOUT_PROJECT } from '@goodvibes/contracts/board';
 import { GitHubForgeService } from '@goodvibes/forge-github';
@@ -498,6 +499,10 @@ export function createDefaultOptInCatalog(deps: {
   readonly onChannelInbound?: ((msg: ChannelInboundMessage, mayGoElsewhere?: boolean) => Promise<boolean>) | undefined;
   readonly onChannelMessagesLeftOut?: ((channelId: string, text: string) => boolean) | undefined;
   readonly isMessageInSession?: ((messageId: string) => boolean) | undefined;
+  /** For what the user sets up on one machine of a group and has on all of them. */
+  readonly shareList?: ShareList | undefined;
+  /** The project on this machine that is the same as one of another machine. */
+  readonly projectHere?: ((projectId: string) => string | undefined) | undefined;
   /** Settles which of the user's machines answers a chat that several have set up. */
   readonly messageSharing?: import('@goodvibes/mod-channels').MessageSharing | undefined;
   readonly screenUntrustedContent?: ((origin: string, rawText: string) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>) | undefined;
@@ -1204,6 +1209,7 @@ export function createDefaultOptInCatalog(deps: {
           },
         } : {}),
         onAccounts: deps.onEmailAccounts,
+        shareList: deps.shareList,
         onMailsChanged: deps.onMailsChanged,
         onMailCameIn: deps.onMailCameIn,
         device: () => passkeyHolder(requestPrincipalStorage.getStore()),
@@ -1230,6 +1236,7 @@ export function createDefaultOptInCatalog(deps: {
         getTimeZone: deps.getTimeZone,
         onChanged: deps.onCalendarChanged,
         onNews: deps.onCalendarNews,
+        shareList: deps.shareList,
         whenStarted: deps.whenStarted,
         onSecretChanged: deps.onSecretChanged,
         writeInSteps: deps.writeInSteps,
@@ -1276,6 +1283,7 @@ export function createDefaultOptInCatalog(deps: {
         browserEngine: () => activeBrowser ?? undefined,
         resolveEntryTransport: deps.resolveEntryTransport ?? (() => 'remote-unpaired'),
         purchaseHost: deps.purchaseHost,
+        shareList: deps.shareList,
         getTimeZone: deps.getTimeZone,
         onReady: (handle) => {
           activePayments = handle;
@@ -1355,6 +1363,8 @@ export function createDefaultOptInCatalog(deps: {
         onMessagesLeftOut: deps.onChannelMessagesLeftOut,
         isInSession: deps.isMessageInSession,
         sharing: deps.messageSharing,
+        shareList: deps.shareList,
+        projectHere: deps.projectHere,
         onPaymentReplyOffer: async (replyText) => {
           if (!activePayments) return { handled: false };
           const res = await activePayments.windows.offerOwnerReply({ replyText, transport: 'paired-channel' });

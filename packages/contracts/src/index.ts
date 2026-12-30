@@ -45,6 +45,7 @@ import { ReplyDivisionSchema, SessionNoteSchema, WorkflowRunViewSchema } from '.
 
 export * from './approval-questions.ts';
 export * from './assistant.ts';
+export * from './shared-list.ts';
 export * from './autonomy.ts';
 export * from './branch-names.ts';
 export * from './changing-lists.ts';

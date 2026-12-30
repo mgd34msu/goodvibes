@@ -13,6 +13,7 @@ import type {
   ProjectRecord,
   ReasoningEffort,
   SessionRecord,
+  ShareList,
 } from '@goodvibes/contracts';
 import type {
   AgentDriver,
@@ -121,6 +122,7 @@ import type { RunningHooks } from './running-hooks.ts';
 import type { ServiceStart } from './service-start.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 import type { SharedChats } from './shared-chats.ts';
+import type { SharedLists } from './shared-lists.ts';
 import type { TailscaleOrigins } from './tailscale-origins.ts';
 import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
@@ -786,6 +788,11 @@ export interface DaemonContext {
   onAssistantPart: (part: AssistantPart | undefined) => void;
   /** Whatever the machines of the group share is told here when there is a way to them, and with null when there is none any more. */
   connectMachines: (svc: ClusterService | null) => void;
+  /** What the user sets up on one machine of the group and has on all of them. */
+  sharedLists: SharedLists;
+  shareList: ShareList;
+  /** The project here that is the same as one of another machine. */
+  projectHere: (projectId: string) => string | undefined;
   shareAndRooms?: DaemonShareAndRoomsService | undefined;
   oidcAuth?: DaemonOidcAuthService | undefined;
   // Execution runtime, MCP gateway, and external protocol services

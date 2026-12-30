@@ -28,13 +28,6 @@ const CopyFrameSchema = z.discriminatedUnion('what', [
 type CopyMessage = z.infer<typeof CopyFrameSchema>;
 export type GroupCopyFrame = CopyMessage & { readonly kind: 'group.copy' };
 
-export interface CopySource extends AssistantCopy {
-  /** What goes to that machine for this row, where it has to be sealed for it; undefined when it stays here. */
-  readonly forMachine?: ((change: AssistantChange, nodeId: string) => AssistantChange | undefined) | undefined;
-  /** The row that came from that machine, opened; undefined when it can't be used here. */
-  readonly fromMachine?: ((change: AssistantChange, nodeId: string) => AssistantChange | undefined) | undefined;
-}
-
 export interface CopyLink {
   linked(): readonly string[];
   /** Fails when there is no way to that machine. */
@@ -54,7 +47,7 @@ const rowKey = ({ kind, id }: Pick<AssistantChange, 'kind' | 'id'>): string => `
 const stateOf = ({ rev, origin }: Pick<AssistantChange, 'rev' | 'origin'>): string => `${rev} ${origin}`;
 
 export class GroupCopies {
-  private readonly sources = new Map<string, { readonly source: CopySource; readonly stop: () => void }>();
+  private readonly sources = new Map<string, { readonly source: AssistantCopy; readonly stop: () => void }>();
   private readonly outgoing = new Map<string, Outgoing>();
   /** What a machine is known to have because it has just come from there. */
   private readonly cameFrom = new Map<string, Map<string, string>>();
@@ -86,7 +79,7 @@ export class GroupCopies {
   }
 
   /** From now on the other machines get what this source has, and it takes what they have. Gives the way to stop. */
-  add(name: string, source: CopySource): () => void {
+  add(name: string, source: AssistantCopy): () => void {
     this.sources.get(name)?.stop();
     const stopHearing = source.onChange(() => this.goOnSoon(name));
     const stop = (): void => {
@@ -194,11 +187,11 @@ export class GroupCopies {
     }
   }
 
-  private take(source: CopySource, key: string, senderId: string, { source: name, changes, cursor, isAll }: Extract<CopyMessage, { readonly what: 'changes' }>): void {
+  private take(source: AssistantCopy, key: string, senderId: string, { source: name, changes, cursor, isAll }: Extract<CopyMessage, { readonly what: 'changes' }>): void {
     const known = this.cameFrom.get(key) ?? new Map<string, string>();
     this.cameFrom.set(key, known);
     for (const change of changes) known.set(rowKey(change), stateOf(change));
-    source.take(changes.flatMap((change) => (source.fromMachine ? source.fromMachine(change, senderId) ?? [] : change)));
+    source.take(changes);
     this.db.query('INSERT OR REPLACE INTO mod_cluster_copied (source, node_id, cursor) VALUES (?, ?, ?)').run(name, senderId, cursor);
     if (isAll) this.takenAll.add(key);
     this.send({ kind: 'group.copy', what: 'taken', source: name, cursor }, senderId);
@@ -228,8 +221,7 @@ export class GroupCopies {
         const row = rowKey(change);
         const isKnown = known?.get(row) === stateOf(change);
         known?.delete(row);
-        if (isKnown) return [];
-        return source.forMachine ? source.forMachine(change, nodeId) ?? [] : change;
+        return isKnown ? [] : change;
       });
       if (going.length === 0 && (to.hasTold || !isAll)) {
         to.cursor = cursor;

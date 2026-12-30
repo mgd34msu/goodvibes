@@ -18,6 +18,7 @@ import {
   type TemplateToSave,
 } from '@goodvibes/client-runtime';
 import { shortTitle } from '@goodvibes/contracts';
+import { useAskedFor } from '../lib/use-asked-for.ts';
 import { useTypedPlace } from '../lib/typed-place.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
@@ -117,6 +118,7 @@ export function LibraryView(props: {
 }) {
   const { client, state, activeCwd, onNotify, onInsertPrompt } = props;
   const [wantedTab, setTab] = usePlaceState<LibraryTab>('library', 'memory');
+  useAskedFor('library', () => setTab('memory'));
   const isHere = pagesFor(state.rights, TAB_CALLS);
   const tab = pageFor(state.rights, TAB_CALLS, wantedTab);
 

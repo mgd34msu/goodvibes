@@ -6,14 +6,15 @@ import {
 } from '../lib/desktop-bridge.ts';
 import { normalizeDeepLinkPath } from '../lib/work-deeplink.ts';
 
-export type Destination = 'chat' | 'work' | 'library' | 'personal' | 'places' | 'plugins';
+/** `assistant` is the page to set it up, and its list once that is done. Its chat is under `chat` as every other one. */
+export type Destination = 'chat' | 'work' | 'library' | 'personal' | 'places' | 'plugins' | 'assistant';
 
 export function readHashDestination(): Destination {
   const rawHash = typeof window !== 'undefined' ? window.location.hash : '';
   const hash = normalizeDeepLinkPath(rawHash).split('?')[0] ?? '';
   if (hash === 'phone') return 'places';
   if (hash === 'plugins' || hash.startsWith('plugins/')) return 'plugins';
-  if (hash === 'work' || hash === 'library' || hash === 'personal' || hash === 'places') return hash;
+  if (hash === 'work' || hash === 'library' || hash === 'personal' || hash === 'places' || hash === 'assistant') return hash;
   return 'chat';
 }
 

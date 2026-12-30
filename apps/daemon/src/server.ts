@@ -22,6 +22,8 @@ import {
   type PluginStep,
   type ProjectRecord,
   type SessionRecord,
+  type SharedListHandle,
+  type ShareList,
 } from '@goodvibes/contracts';
 import { ProgramSetups, stopLeftoverPrograms } from '@goodvibes/driver-core';
 import type { DecisionRouterTier } from '@goodvibes/driver-native';
@@ -230,6 +232,7 @@ import { keepLargeFiles, SMALL_FILE_CHARS } from './seen-files.ts';
 import { completeServiceEntry } from './service-entry.ts';
 import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
+import { markedList, SharedLists } from './shared-lists.ts';
 import { IS_STARTING, KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { isDaemonSupervised, resolveGoodVibesV4Home } from './supervised.ts';
 import { TailscaleOrigins } from './tailscale-origins.ts';
@@ -1415,9 +1418,17 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       native: nativeDriver,
       lasting: options.lasting,
       isTaken: (id) => isOwnName(id) || pluginHost.listProviders().some(({ name }) => name.toLowerCase() === id),
-      onChanged: () => { if (!sink.isClosed()) auth.broadcastCustomEvent({ type: 'connections.updated' }, { adminOnly: true }); },
+      onChanged: () => {
+        if (!sink.isClosed()) auth.broadcastCustomEvent({ type: 'connections.updated' }, { adminOnly: true });
+        sharedConnections?.changed();
+      },
       stopped: daemonShutdownAbort.signal,
     });
+    const sharedLists = new SharedLists((what, err) => {
+      if (!sink.isClosed()) console.error(`[goodvibes-daemon] ${what}: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    const shareList: ShareList = (list) => sharedLists.share(markedList(list, sharedLists.failed));
+    const sharedConnections: SharedListHandle | undefined = connections && shareList(connections.shared(() => { /* It has told so itself. */ }));
     harnessProviderService.stopSessions = (driverId, { acpAgentId }) => programActivities.closeProgram({ driverId, acpAgentId });
     const modelChoices = new ModelChoices(sink, engine, harnessProviderService, programAccounts);
     engine.setNewSessionOptions(({ driverId, model, acpAgentId }) =>
@@ -1803,7 +1814,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       connectMachines: (svc) => {
         assistantMachines.connect(svc);
         knownProjects.connect(svc);
+        sharedLists.connect(svc);
       },
+      sharedLists,
+      shareList,
+      projectHere: (projectId) => knownProjects.idHere(projectId),
       get programConversations() {
         return (programConversations ??= new ProgramConversations(daemonCtx));
       },

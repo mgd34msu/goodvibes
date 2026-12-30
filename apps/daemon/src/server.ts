@@ -111,6 +111,7 @@ import {
   toPrincipalKey,
   type SessionScopeLookup,
 } from './auth-principals.ts';
+import { AnswersInCalls } from './answers-in-calls.ts';
 import { ARRIVED_CALL, chosenChannels } from './assistant-channels.ts';
 import { isForAssistant, placeOfAssistantCall } from './assistant-chat-calls.ts';
 import { isOnlyShown } from './assistant-chat-copy.ts';
@@ -1820,6 +1821,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       exposure,
       pageContexts: new PageContexts(),
       askedReplies: new Map(),
+      answersInCalls: new AnswersInCalls(sink, live, modelChoices),
       formerSummaries,
       bootRollback,
       autoUpdater,

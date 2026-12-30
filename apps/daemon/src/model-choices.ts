@@ -183,8 +183,8 @@ export class ModelChoices {
     return list.checkedAt === undefined ? undefined : optionsOf(list, model);
   }
 
-  private nameOf(program: ProgramRef, model: string | undefined): string {
-    const named = bareModel(model);
+  nameOf(program: ProgramRef, model: string | undefined): string {
+    const named = program.driverId === 'native' ? model?.slice(model.lastIndexOf('/') + 1) : bareModel(model);
     return findProgramModel(this.listOf(program).models, model)?.displayName
       ?? named
       ?? (program.driverId === 'acp' ? 'This agent' : PROGRAM_NAMES[program.driverId]);

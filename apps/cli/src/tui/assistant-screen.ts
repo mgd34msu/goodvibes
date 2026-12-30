@@ -53,6 +53,8 @@ class AssistantScreen extends PagesScreen<Page> {
   private lastBriefing: string = BRIEFING_TIME;
   /** Counts the changes of its settings, as only the answer to the last one says how they are. */
   private changes = 0;
+  /** What the service said last, while a change is on its way to it. */
+  private saved: AssistantState | undefined;
   private folder = '';
   private readonly picker = new FilePicker({
     screen: this.screen,
@@ -399,6 +401,7 @@ class AssistantScreen extends PagesScreen<Page> {
     const { assistant } = this.tui;
     const { state } = assistant;
     if (!state) return;
+    this.saved ??= state;
     this.keepingRows(() => assistant.put(withSettings(state, changed)));
     this.attempt(() => this.send(() => changeAssistant(this.call, changed)));
   }
@@ -409,11 +412,16 @@ class AssistantScreen extends PagesScreen<Page> {
     const { assistant } = this.tui;
     try {
       const state = await ask();
+      this.saved = state;
       if (changes === this.changes) this.keepingRows(() => assistant.put(state));
     } catch (err) {
-      // What is saved stands there again
+      // What is saved stands there again, also while the service can't be asked for it
+      const { saved } = this;
+      if (saved && changes === this.changes) this.keepingRows(() => assistant.put(saved));
       assistant.read(this.tui, this.renderNow);
       throw err;
+    } finally {
+      if (changes === this.changes) this.saved = undefined;
     }
   }
 
@@ -475,7 +483,7 @@ class AssistantScreen extends PagesScreen<Page> {
     const change = (now: AssistantFigureLook): void => this.change({ look: now });
     return {
       title: 'Look',
-      lines: [{ text: 'It looks like this in the web app and on your phone. Here its name has the color.' }],
+      lines: [{ text: `It looks like this in the web app and on your phone.${look.kind === 'figure' ? ' Here its name has the color.' : ''}` }],
       rows: [
         ...(look.kind === 'picture' ? [{ id: 'figure', label: 'Back to a Figure', run: () => change(FIRST_LOOK) }] : [
           this.anotherLook(look, change),

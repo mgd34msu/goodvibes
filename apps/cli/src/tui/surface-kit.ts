@@ -115,6 +115,28 @@ export function mixHex(from: string, to: string, t: number): string {
   return toHex(r1 + (r2 - r1) * f, g1 + (g2 - g1) * f, b1 + (b2 - b1) * f);
 }
 
+/** How bright a color is to the eye, from 0 to 1. */
+function brightness(hex: string): number {
+  const [r, g, b] = parseHex(hex).map((part) => {
+    const share = part / 255;
+    return share <= 0.04045 ? share / 12.92 : ((share + 0.055) / 1.055) ** 2.4;
+  }) as [number, number, number];
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** A color that isn't one of the theme, darker or lighter where a word in it could hardly be read on this background. */
+export function readableOn(background: string, color: string): string {
+  const behind = brightness(background);
+  const towards = behind > 0.2 ? '#000000' : '#ffffff';
+  let shown = color;
+  for (let step = 1; step <= 10; step += 1) {
+    const own = brightness(shown);
+    if ((Math.max(own, behind) + 0.05) / (Math.min(own, behind) + 0.05) >= 4.5) break;
+    shown = mixHex(color, towards, step / 10);
+  }
+  return shown;
+}
+
 export function gradientAt(from: string, to: string, k: number, n: number): string {
   return mixHex(from, to, n > 1 ? k / (n - 1) : 0);
 }

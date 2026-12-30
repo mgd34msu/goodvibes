@@ -33,8 +33,8 @@ async function fetchOutputs(s: TuiSessionState, calls: readonly Call[]): Promise
       { sessionId, turnId, callIds: calls.map((c) => c.bead.output!.callId) },
     );
     for (const o of res?.outputs ?? []) texts.set(o.callId, o.text);
-  } catch {
-    for (const { tree, bead } of calls) failToolText(tree, bead);
+  } catch (err) {
+    for (const { tree, bead } of calls) failToolText(tree, bead, err instanceof Error ? err.message : String(err));
     return;
   }
   for (const { tree, bead } of calls) {
@@ -132,7 +132,8 @@ export function withBlockText(s: TuiSessionState, block: PaintedWorkTreeBlock, n
   }
   const given = Promise.withResolvers<never>();
   const loaded = loadOutputs(s, calls).then(() => {
-    if (calls.every(({ tree, bead }) => tree.failed.has(bead.id))) throw new Error('It could not be loaded');
+    const failed = calls.flatMap(({ tree, bead }) => tree.failed.get(bead.id) ?? []);
+    if (failed[0] && failed.length === calls.length) throw new Error(failed[0].why);
     return copyableText(calls);
   });
   const text = Promise.race([loaded, given.promise]);

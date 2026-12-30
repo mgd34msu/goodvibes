@@ -227,13 +227,15 @@ function readKept(record: string | undefined): KeptCall | undefined {
 }
 
 /** What the page of a call is told about it. */
-export function callOfPage(
-  { sink, mcpClients }: Pick<DaemonContext, 'sink' | 'mcpClients'>,
+export async function callOfPage(
+  { sink, mcpClients, clusterBridges }: Pick<DaemonContext, 'sink' | 'mcpClients' | 'clusterBridges'>,
   { sessionId, turnId, callId }: { readonly sessionId: string; readonly turnId: string; readonly callId: string },
-): CallOfPage {
+): Promise<CallOfPage> {
   const row = sink.callsOfTurn(sessionId, turnId).find((one) => one.callId === callId);
   if (!row) throw new Error('This tool call is no longer in the conversation.');
-  const outputs = new Map(sink.getToolOutputs(sessionId, turnId, [callId, pageRecordOf(callId)]).map((one) => [one.callId, one.text]));
+  const wanted = [callId, pageRecordOf(callId)];
+  const given = await clusterBridges?.toolOutputs(sessionId, turnId, wanted) ?? sink.getToolOutputs(sessionId, turnId, wanted);
+  const outputs = new Map(given.map((one) => [one.callId, one.text]));
   const kept = readKept(outputs.get(pageRecordOf(callId)));
   // A row of an earlier version names its page in the text alone.
   const uri = row.page?.uri ?? pageInText(outputs.get(callId) ?? '') ?? pageInText(row.detail ?? '');

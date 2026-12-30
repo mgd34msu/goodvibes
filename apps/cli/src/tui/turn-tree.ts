@@ -1,3 +1,4 @@
+import { whyNotDone } from '@goodvibes/client-runtime';
 import type { MessageRecord, ToolOutput } from '@goodvibes/contracts';
 import { stripDangerousAnsi } from './ansi-sanitize.ts';
 import type { Line } from './cell-grid.ts';
@@ -38,8 +39,8 @@ export interface TurnTree {
   readonly bodies: Map<string, ToolBody>;
   /** Opened rows whose text is still to be fetched. */
   readonly wanted: Map<string, Bead>;
-  /** Rows whose text could not be had when it was last asked for, and whether they were open then. Opening one asks again. */
-  readonly failed: Map<string, boolean>;
+  /** Rows whose text could not be had when it was last asked for, why not, and whether they were open then. Opening one asks again. */
+  readonly failed: Map<string, { readonly why: string; readonly wasOpen: boolean }>;
   /** Opened agents whose work is still to be fetched. */
   wantedAgents: readonly string[];
   /** When the rows that change by themselves were last drawn. */
@@ -104,12 +105,13 @@ export function updateTurnTree(tree: TurnTree, message: MessageRecord, look: Rep
   tree.version += 1;
 }
 
-/** What a call's row shows of its output, or without that what it knew of the call. */
-function bodyWith(bead: Bead, text: string | undefined): ToolBody | undefined {
+/** What a call's row shows of its output, or without that what it knew of the call and why there is no more. */
+function bodyWith(bead: Bead, text: string | undefined, why?: string): ToolBody | undefined {
   if (!bead.output) return undefined;
   const { info, error, plan } = bead.output;
+  const notLoaded = 'The output of this call could not be loaded';
   const output: ToolOutput = text === undefined
-    ? { kind: 'text', text: 'The output of this call could not be loaded.' }
+    ? { kind: 'text', text: why === undefined ? `${notLoaded}.` : whyNotDone(notLoaded, why) }
     : { kind: info.kind, text, path: info.path, firstLine: info.firstLine };
   return toolBody(output, bead.status === 'error' || bead.status === 'warn', error, plan);
 }
@@ -123,9 +125,9 @@ export function keepToolText(tree: TurnTree, bead: Bead, text: string | undefine
   if (tree.failed.delete(bead.id) || tree.wanted.has(bead.id)) tree.version += 1;
 }
 
-/** The daemon could not be asked for a call's output. */
-export function failToolText(tree: TurnTree, bead: Bead): void {
-  tree.failed.set(bead.id, tree.wanted.has(bead.id));
+/** A call's output could not be had, for this reason. */
+export function failToolText(tree: TurnTree, bead: Bead, why: string): void {
+  tree.failed.set(bead.id, { why, wasOpen: tree.wanted.has(bead.id) });
   tree.version += 1;
 }
 
@@ -138,7 +140,8 @@ export function beadsOfBlock(trees: readonly TurnTree[], block: PaintedWorkTreeB
 /** What copying a call gives: a file's text or the changed code alone, and for anything else what was asked and what came back. */
 export function copyableText(calls: ReadonlyArray<{ readonly tree: TurnTree; readonly bead: Bead }>): string {
   return calls.map(({ tree, bead }) => {
-    const body = tree.bodies.get(bead.id) ?? bead.body ?? (tree.failed.has(bead.id) ? bodyWith(bead, undefined) : undefined);
+    const failed = tree.failed.get(bead.id);
+    const body = tree.bodies.get(bead.id) ?? bead.body ?? (failed ? bodyWith(bead, undefined, failed.why) : undefined);
     const text = body ? toolBodyText(body) : '';
     const title = bead.tool === 'Ran' && bead.arg ? bead.arg : [bead.tool, bead.arg].filter(Boolean).join(' ');
     if (body && body.kind !== 'text' && calls.length === 1) return text;
@@ -245,7 +248,8 @@ export function paintTurnTree(tree: TurnTree, ctx: TurnTreePaintContext): Painte
       const body = tree.bodies.get(bead.id) ?? bead.body;
       if (body || !bead.output) return body;
       open.add(bead.id);
-      if (tree.failed.get(bead.id)) return bodyWith(bead, undefined);
+      const failed = tree.failed.get(bead.id);
+      if (failed?.wasOpen) return bodyWith(bead, undefined, failed.why);
       tree.failed.delete(bead.id);
       tree.wanted.set(bead.id, bead);
       return undefined;
@@ -261,7 +265,7 @@ export function paintTurnTree(tree: TurnTree, ctx: TurnTreePaintContext): Painte
     isLight: isLightTuiTheme(ctx.theme),
     renderProse: (ev, width) => renderProse(ev, width, ctx, tree.longTexts),
   });
-  for (const [id, wasOpen] of tree.failed) if (wasOpen && !open.has(id)) tree.failed.set(id, false);
+  for (const [id, { why, wasOpen }] of tree.failed) if (wasOpen && !open.has(id)) tree.failed.set(id, { why, wasOpen: false });
   // The row of an agent at work says what it does just now, also while it is closed.
   const working = new Set(tree.events.flatMap((ev) => (ev.kind === 'spawn' && ev.elapsedMs === undefined ? [ev.id] : [])));
   tree.wantedAgents = tree.painted.blocks.flatMap((b) => {

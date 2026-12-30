@@ -859,6 +859,13 @@ export class ClusterJobLeaseManager {
     `).get(agentSessionId, workerNodeId)?.worker_session_id;
   }
 
+  /** All the sessions here in which that agent of another machine has worked. */
+  workerSessionsOf(agentSessionId: string): readonly string[] {
+    return this.db.query<{ worker_session_id: string }, [string]>(
+      'SELECT DISTINCT worker_session_id FROM mod_cluster_job_leases WHERE session_id = ? AND worker_session_id IS NOT NULL',
+    ).all(agentSessionId).map(({ worker_session_id }) => worker_session_id);
+  }
+
   /** Whether a session here worked on a job of another machine. */
   isWorkerSession(sessionId: string): boolean {
     return this.db.query<{ job_id: string }, [string]>(

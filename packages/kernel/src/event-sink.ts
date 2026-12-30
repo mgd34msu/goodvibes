@@ -296,6 +296,9 @@ const CLOSED_IN_RUN = 'closed_in_run';
 /** A reply that is over ended when it did, whatever its calls bring after that. */
 const CHANGED_WHILE_RUNNING_SQL = "updated_at = CASE WHEN delivery_state = 'streaming' THEN ? ELSE updated_at END";
 
+/** How a mark of a message is stored. One that isn't given stays as it was when the message is there already. */
+const flag = (isSet: boolean | undefined): number | null => (isSet === undefined ? null : isSet ? 1 : 0);
+
 /** Whether the last one that wrote to a `goodvibes.db` also closed it. */
 function wasClosedAtTheEnd(db: Database): boolean {
   return db.query(`
@@ -1688,6 +1691,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, parts_json, usage_json, model, error, is_steered, is_cut_off, own_turn_json, is_summary, is_from_elsewhere, happened_json, unasked_json, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
+            turn_id = COALESCE(excluded.turn_id, messages.turn_id),
+            is_steered = COALESCE(excluded.is_steered, messages.is_steered),
+            is_cut_off = COALESCE(excluded.is_cut_off, messages.is_cut_off),
             own_turn_json = COALESCE(excluded.own_turn_json, messages.own_turn_json),
             happened_json = COALESCE(excluded.happened_json, messages.happened_json),
             unasked_json = COALESCE(excluded.unasked_json, messages.unasked_json),
@@ -1707,7 +1713,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           m.id, m.sessionId, m.turnId ?? null, m.parentId ?? null, m.branchId ?? null, m.role, m.content,
           m.thinking ?? null, m.driverId ?? null, m.deliveryState, m.tools ? JSON.stringify(m.tools) : null,
           m.attachments ? JSON.stringify(m.attachments) : null, m.parts ? JSON.stringify(m.parts) : null,
-          m.usage ? JSON.stringify(m.usage) : null, m.model ?? null, m.error ?? null, m.isSteered ? 1 : null, m.isCutOff ? 1 : null,
+          m.usage ? JSON.stringify(m.usage) : null, m.model ?? null, m.error ?? null, flag(m.isSteered), flag(m.isCutOff),
           m.ownTurn ? JSON.stringify(m.ownTurn) : null, m.isSummary ? 1 : null, m.isFromElsewhere ? 1 : null,
           m.happened ? JSON.stringify(m.happened) : null, m.unasked ? JSON.stringify(m.unasked) : null, m.createdAt, m.updatedAt,
         );

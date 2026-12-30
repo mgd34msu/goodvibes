@@ -26,6 +26,7 @@ import type {
 } from '@goodvibes/mod-cluster';
 import { leftOff } from './after-restart.ts';
 import { stepCallStorage } from './auth-principals.ts';
+import { OutputsWantedSchema, replyThere, type KeptOutput, type ReplyThere } from './cluster-agent-replies.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
 import { CiRepairSchema, type CiRepair } from './cluster-ci-failures.ts';
 import { BETWEEN_REPLIES, type ClusterLink } from './cluster-jobs-elsewhere.ts';
@@ -59,14 +60,12 @@ interface JobHere {
   continueIn?: string | undefined;
   /** The texts it goes on from, while it has no session yet. */
   readTexts?: ReadTexts | undefined;
-  /** What the agent has written, by message. */
-  readonly written: Map<string, string>;
+  /** The replies of the agent, by message: the turn of each, and what it has written. */
+  readonly written: Map<string, Written>;
   sentText: string;
   /** How many replies the other machine knows of. */
   sentReplies: number;
   sentDeltas: number;
-  /** The agent has worked in more than one turn, so its result is all it has written. */
-  hasSeveralTurns: boolean;
   /** How often the agent has gone on after a restart. */
   restarts: number;
   /** When the other machine asked for the last Pause or Resume that was followed here, by its clock. */
@@ -121,17 +120,16 @@ export class JobsHere {
   /** What a job that was over by then has written in its session here, when that is long. */
   private longResultIn(sessionId: string, { sessionId: waitsForIt, updatedAt: finishedAt }: JobLeaseRecord): unknown {
     const { sink, exposure } = this.daemon;
-    const written = sink.db.query<{ chars: number | null }, [string]>(
+    const chars = sink.db.query<{ chars: number | null }, [string]>(
       "SELECT SUM(LENGTH(content)) AS chars FROM messages WHERE session_id = ? AND role = 'assistant'",
     ).get(sessionId)?.chars ?? 0;
-    if (written < LONG_RESULT_CHARS) return undefined;
+    if (chars < LONG_RESULT_CHARS) return undefined;
     const replies = sink.listMessages(sessionId)
-      .filter((message) => message.role === 'assistant' && message.createdAt <= finishedAt && message.content)
-      .map((message) => message.content);
-    return {
-      output: waitsForIt.startsWith('workflow:') ? replies.at(-1) : replies.join(BETWEEN_REPLIES),
-      exposed: exposure.isExposed(sessionId),
-    };
+      .filter((message) => message.role === 'assistant' && message.createdAt <= finishedAt && message.content);
+    const written = replies.map(({ content, turnId = '' }) => ({ text: content, turnId }));
+    const exposed = exposure.isExposed(sessionId);
+    return waitsForIt.startsWith('workflow:') ? { output: written.at(-1)?.text, exposed }
+      : { output: textOfAll(written), ...placesOf(written), ...turnsOf(written), replies: replies.map((message, reply) => replyThere(reply, message)), exposed };
   }
 
   /** Goes on with what a restart cut off, once GoodVibes has started. */
@@ -199,10 +197,9 @@ export class JobsHere {
   /** What the agent had written before this job followed it. */
   private readWritten(job: JobHere, sessionId: string): void {
     for (const message of this.daemon.sink.listMessages(sessionId)) {
-      if (message.role === 'assistant') job.written.set(message.id, writtenOf(message));
+      if (message.role === 'assistant') job.written.set(message.id, { turnId: message.turnId ?? '', text: writtenOf(message) });
       else if (goesOnAfterRestart(message)) job.restarts += 1;
     }
-    job.hasSeveralTurns = job.written.size > 1;
   }
 
   /** A step goes on as in a workflow of this machine: in the session it was in. A tool is called again only when that does no harm. */
@@ -264,9 +261,8 @@ export class JobsHere {
       detach: [],
       written: new Map(),
       sentText: '',
-      sentReplies: 1,
+      sentReplies: 0,
       sentDeltas: 0,
-      hasSeveralTurns: false,
       restarts: 0,
       isStopped: false,
       isBehind: false,
@@ -374,7 +370,7 @@ export class JobsHere {
       if (job.frame.ownerNodeId !== nodeId || !job.isBehind) continue;
       job.isBehind = false;
       this.beat(job);
-      this.sendText(job, 0);
+      this.sendAll(job);
     }
     if (this.svc.isPeerReachableOnMesh(nodeId)) this.leases.repeatResults(this.svc.group, nodeId);
   }
@@ -417,6 +413,12 @@ export class JobsHere {
     else keepReadTexts(this.daemon, sessionId, texts);
   }
 
+  /** What steps of an agent gave back here that another machine has given its work. */
+  outputsOf(raw: unknown): readonly KeptOutput[] {
+    const { agentId, turnId, callIds } = OutputsWantedSchema.parse(raw);
+    return this.leases.workerSessionsOf(agentId).flatMap((sessionId) => this.daemon.sink.getToolOutputs(sessionId, turnId, callIds));
+  }
+
   /**
    * Begins an agent, unless it was begun already: two machines that can't see each other both send the same work that has
    * waited for this one. The later one hears what the agent does, as if it had been the first.
@@ -451,7 +453,7 @@ export class JobsHere {
     this.readWritten(job, sessionId);
     this.followAgent(job, sessionId);
     this.beat(job);
-    this.sendText(job, 0);
+    this.sendAll(job);
     if (job.isStopped) this.stopWork(job, 'interrupt');
     if (!cutOffWork.hasStarted) {
       // Once it is settled what goes on after the start, `goOn` settles this one too.
@@ -562,28 +564,28 @@ export class JobsHere {
         case 'message.upserted':
           if (event.message.sessionId !== sessionId || event.message.role !== 'assistant') return;
           // It goes on below what was written into it, or in another turn.
-          if (job.written.size > 0 && !job.written.has(event.message.id)) job.hasSeveralTurns = true;
-          job.written.set(event.message.id, event.message.content);
-          this.sendText(job);
+          job.written.set(event.message.id, { turnId: event.message.turnId ?? '', text: event.message.content });
+          this.sendText(job, event.message.id);
           return;
         case 'turn.delta':
           if (event.sessionId !== sessionId) return;
-          job.written.set(event.assistantMessageId, (job.written.get(event.assistantMessageId) ?? '') + event.delta);
+          job.written.set(event.assistantMessageId, { turnId: event.turnId, text: (job.written.get(event.assistantMessageId)?.text ?? '') + event.delta });
           if (job.takesPortions) this.sendText(job);
+          return;
+        case 'turn.tool_call':
+          if (event.sessionId === sessionId) this.sendStep(job, sessionId, event.turnId, event.tool.callId);
+          return;
+        case 'turn.tool_progress':
+        case 'turn.tool_result':
+          if (event.sessionId === sessionId) this.sendStep(job, sessionId, event.turnId, event.callId);
           return;
         case 'turn.started':
           if (event.sessionId !== sessionId) return;
-          if (!job.written.has(event.assistantMessageId)) job.written.set(event.assistantMessageId, '');
-          if (goesOnAfterRestart(daemon.sink.getMessage(event.userMessageId))) {
-            job.restarts += 1;
-            job.hasSeveralTurns = true;
-          }
-          if (job.written.size > 1) this.sendText(job);
-          if (event.goesOnFrom) {
-            job.hasSeveralTurns = true;
-            // It may have been resumed here.
-            this.beat(job);
-          }
+          job.written.set(event.assistantMessageId, { turnId: event.turnId, text: '' });
+          if (goesOnAfterRestart(daemon.sink.getMessage(event.userMessageId))) job.restarts += 1;
+          this.sendText(job);
+          // It may have been resumed here.
+          if (event.goesOnFrom) this.beat(job);
           return;
         case 'turn.completed':
           if (event.sessionId === sessionId) this.replied(job, sessionId, event.assistantMessageId, event.content);
@@ -593,8 +595,8 @@ export class JobsHere {
           return;
         case 'turn.cancelled':
           if (event.sessionId !== sessionId) return;
-          job.written.set(event.assistantMessageId, event.partialContent);
-          this.sendText(job);
+          job.written.set(event.assistantMessageId, { turnId: event.turnId, text: event.partialContent });
+          this.sendText(job, event.assistantMessageId);
           // It may have been resumed before the pause had ended the reply.
           if (event.isPaused) this.beat(job);
           else this.cutOff(job, sessionId);
@@ -698,16 +700,11 @@ export class JobsHere {
   }
 
   private replied(job: JobHere, sessionId: string, messageId: string, content: string): void {
-    job.written.set(messageId, content);
+    job.written.set(messageId, { turnId: job.written.get(messageId)?.turnId ?? '', text: content });
     // A message that waits in the queue, or is on its way to the agent, is answered as part of the job.
-    if (job.openSteers > 0 || this.daemon.sink.listQueued(sessionId).length > 0) {
-      job.hasSeveralTurns = true;
-      return;
-    }
+    if (job.openSteers > 0 || this.daemon.sink.listQueued(sessionId).length > 0) return;
     this.finish(job, true, {
-      output: job.hasSeveralTurns ? writtenText(job) : content,
-      ...(job.hasSeveralTurns ? replyStarts(job) : {}),
-      ...restartsOf(job),
+      ...this.allReplies(job),
       exposed: this.daemon.exposure.isExposed(sessionId),
       ...(job.steers !== undefined ? { steers: job.steers } : {}),
     });
@@ -715,16 +712,20 @@ export class JobsHere {
 
   /** How far work got that did not finish; the other machine may have been away while an agent wrote. */
   private gotSoFar(job: JobHere): Record<string, unknown> {
-    const output = writtenText(job);
     const exposed = [...job.questions.sessionIds].some((id) => this.daemon.exposure.isExposed(id));
-    if (!output && !exposed) return {};
-    return { output, ...replyStarts(job), ...restartsOf(job), exposed };
+    return job.written.size === 0 && !exposed ? {} : { ...this.allReplies(job), exposed };
+  }
+
+  /** All that the agent has written and done. The other machine may have missed some of it. */
+  private allReplies(job: JobHere): Record<string, unknown> {
+    const replies = this.wholeReplies(job, [...job.written.keys()]);
+    const written = [...job.written.values()];
+    return { output: textOfAll(written), ...placesOf(written), ...(written.length > 0 ? { ...turnsOf(written), replies } : {}), ...restartsOf(job) };
   }
 
   private cutOff(job: JobHere, sessionId: string): void {
     // A reply that was stopped for a message goes on with that message.
-    if (!job.isStopped && this.daemon.sink.listQueued(sessionId).length > 0) job.hasSeveralTurns = true;
-    else this.finishStopped(job, STOPPED);
+    if (job.isStopped || this.daemon.sink.listQueued(sessionId).length === 0) this.finishStopped(job, STOPPED);
   }
 
   /** The user has ended it, here or on the machine that sent it. */
@@ -751,23 +752,64 @@ export class JobsHere {
     if (!isSent) job.isBehind = true;
   }
 
-  /** Sends what the agent has written since the last time, or from a place in its text on. */
-  private sendText(job: JobHere, fromPlace?: number): void {
-    const text = writtenText(job);
-    if (fromPlace === undefined && text === job.sentText && job.written.size === job.sentReplies) return;
-    let from = fromPlace ?? (text.startsWith(job.sentText) ? job.sentText.length : 0);
-    if (fromPlace === undefined && from === 0) {
+  /** Sends what the agent has written since the last time. The reply in the message `changed` goes along with all its steps. */
+  private sendText(job: JobHere, changed?: string): void {
+    const text = textOfAll([...job.written.values()]);
+    if (changed === undefined && text === job.sentText && job.written.size === job.sentReplies) return;
+    let from = text.startsWith(job.sentText) ? job.sentText.length : 0;
+    if (from === 0) {
       while (from < job.sentText.length && text[from] === job.sentText[from]) from += 1;
     }
-    if (this.sendDelta(job, 'text', text.slice(from), { from, ...replyStarts(job), ...restartsOf(job) })) {
+    // Where there is another text now, the steps can stand in other places among it.
+    this.sendFrom(job, from, from < job.sentText.length ? [...job.written.keys()] : changed === undefined ? [] : [changed]);
+  }
+
+  /** Sends all of it to a machine that may have missed some. */
+  private sendAll(job: JobHere): void {
+    if (job.written.size > 0) this.sendFrom(job, 0, [...job.written.keys()]);
+  }
+
+  private sendFrom(job: JobHere, from: number, whole: readonly string[]): void {
+    // First, because what the store had still to write of them is sent meanwhile.
+    const replies = this.wholeReplies(job, whole);
+    const written = [...job.written.values()];
+    const text = textOfAll(written);
+    const isSent = this.sendDelta(job, 'text', text.slice(from), {
+      from,
+      ...placesOf(written),
+      ...(written.length !== job.sentReplies || whole.length === written.length ? turnsOf(written) : {}),
+      ...(replies.length > 0 ? { replies } : {}),
+      ...restartsOf(job),
+    });
+    if (isSent) {
       job.sentText = text;
-      job.sentReplies = job.written.size;
+      job.sentReplies = written.length;
     } else {
       job.isBehind = true;
     }
   }
 
-  private sendDelta(job: JobHere, deltaKind: 'text' | 'status', content: string, metadata: Readonly<Record<string, unknown>>): boolean {
+  /** These replies of the agent with all their steps, as they stand in its session here. */
+  private wholeReplies(job: JobHere, messageIds: readonly string[]): readonly ReplyThere[] {
+    const all = [...job.written.keys()];
+    return messageIds.flatMap((id) => {
+      const message = this.daemon.sink.getMessage(id);
+      return message ? [replyThere(all.indexOf(id), message)] : [];
+    });
+  }
+
+  /** Sends a step of the agent that has begun, has got further or has ended. */
+  private sendStep(job: JobHere, sessionId: string, turnId: string, callId: string): void {
+    const message = this.daemon.sink.partsOfReply(sessionId, turnId).find(({ tools }) => tools?.some((tool) => tool.callId === callId));
+    const tool = message?.tools?.find((one) => one.callId === callId);
+    const reply = message ? [...job.written.keys()].indexOf(message.id) : -1;
+    if (!tool || reply < 0) return;
+    // What the agent wrote before it stands above it, and the other machine has heard of the reply it belongs to.
+    this.sendText(job);
+    if (!this.sendDelta(job, tool.status === 'running' ? 'tool_start' : 'tool_end', tool.label, { step: { reply, tool } })) job.isBehind = true;
+  }
+
+  private sendDelta(job: JobHere, deltaKind: JobDeltaFrame['deltaKind'], content: string, metadata: Readonly<Record<string, unknown>>): boolean {
     job.sentDeltas += 1;
     const { frame } = job;
     return this.send(frame.ownerNodeId, {
@@ -833,20 +875,25 @@ export class JobsHere {
   }
 }
 
-function writtenText(job: JobHere): string {
-  return [...job.written.values()].filter(Boolean).join(BETWEEN_REPLIES);
+interface Written {
+  readonly turnId: string;
+  readonly text: string;
 }
 
+const textOfAll = (written: readonly Written[]): string => written.map(({ text }) => text).filter(Boolean).join(BETWEEN_REPLIES);
+
 /** Where in that text each reply begins, also one without a word yet; once there are several. */
-function replyStarts(job: JobHere): { readonly starts?: readonly number[] } {
+function placesOf(written: readonly Written[]): { readonly starts?: readonly number[] } {
   let at = 0;
-  const starts = [...job.written.values()].map((reply) => {
+  const starts = written.map(({ text }) => {
     const start = at;
-    if (reply) at += reply.length + BETWEEN_REPLIES.length;
+    if (text) at += text.length + BETWEEN_REPLIES.length;
     return start;
   });
   return starts.length > 1 ? { starts } : {};
 }
+
+const turnsOf = (written: readonly Written[]): { readonly turns: readonly string[] } => ({ turns: written.map(({ turnId }) => turnId) });
 
 const restartsOf = ({ restarts }: JobHere): { readonly restarts?: number } => (restarts > 0 ? { restarts } : {});
 

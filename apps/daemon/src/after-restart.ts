@@ -1,5 +1,6 @@
 import { goingOn, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { GO_ON_AFTER_PAUSE, type EventSink, type SessionEngine } from '@goodvibes/kernel';
+import { replyOf } from './cluster-agent-replies.ts';
 
 /** What the user reads of a message with which a session goes on after a restart. */
 export const WORK_GOES_ON = goingOn('GoodVibes was restarted, and the reply goes on');
@@ -20,21 +21,28 @@ export function leftOff(
   return { stillToCome: false, lastReply: engine.sink.lastMessage(session.id, (m) => m.role === 'assistant' && !m.isUnasked) };
 }
 
-/** The text of a session's last reply, with what was written of it before the user paused it, or wrote something into it. */
+/**
+ * The text of a session's last reply, with what was written of it before the user paused it, or wrote something into it. For
+ * an agent on another machine it is all it wrote for the same work, since nothing was written to it from here.
+ */
 export function lastReplyText(sink: EventSink, sessionId: string): string {
   const messages = sink.listMessages(sessionId).filter((m) => m.role !== 'system' && !m.unasked);
   const last = messages.findLastIndex((m) => m.role === 'assistant');
   let text = messages[last]?.content ?? '';
   let turnId = messages[last]?.turnId;
+  let jobId = replyOf(messages[last]?.id)?.jobId;
   let hadPause = false;
   for (const message of messages.slice(0, Math.max(last, 0)).reverse()) {
     if (message.role !== 'assistant') {
       hadPause ||= message.content === GO_ON_AFTER_PAUSE;
       if (!hadPause && (turnId === undefined || message.turnId !== turnId)) break;
+      jobId = undefined;
       continue;
     }
-    if (!hadPause && (turnId === undefined || message.turnId !== turnId)) break;
+    const isOfSameWork = jobId !== undefined && replyOf(message.id)?.jobId === jobId;
+    if (!hadPause && !isOfSameWork && (turnId === undefined || message.turnId !== turnId)) break;
     ({ turnId } = message);
+    jobId = replyOf(message.id)?.jobId;
     hadPause = false;
     text = [message.content.trimEnd(), text].filter(Boolean).join('\n\n');
   }

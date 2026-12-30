@@ -38,13 +38,13 @@ import type {
 } from '@goodvibes/mod-workflows';
 import { redactKnownValues } from '@goodvibes/redaction';
 import { buildDefaultExportRedactionContext } from './auth-principals.ts';
+import { OUTPUTS_CALL, replyOf, type KeptOutput } from './cluster-agent-replies.ts';
 import { CiFailures, type CiRepair } from './cluster-ci-failures.ts';
 import { SharedMessages, type ChatSharer } from './cluster-messages.ts';
 import {
   isOverToken,
   jobOfStep,
   JobsElsewhere,
-  newAgentMessageId,
   RESULT_TO_COME,
   stepJobId,
   tellMayStillFinish,
@@ -95,6 +95,8 @@ export interface DaemonClusterBridges {
   readonly answerFor: (parentSessionId: string, sessionId: string, content: string) => string;
   /** Stops the agent of a session on the machine it works on; false when it works on none. */
   readonly stopElsewhere: (sessionId: string) => boolean;
+  /** What calls of a turn gave back. Those of an agent on another machine are fetched from there; the error says when that can't be. */
+  readonly toolOutputs: (sessionId: string, turnId: string, callIds: readonly string[]) => Promise<readonly KeptOutput[]>;
   /** Whether a session here works (`open`) or has worked on a job of another machine. */
   readonly jobStateOf: JobSessions['stateOf'];
   /** Goes on with the jobs of other machines that a restart cut off. */
@@ -458,6 +460,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     // Before anything a machine says is held against the time this one has been away.
     detachFns.push(svc.group.onEnvelope((env) => {
       elsewhere.noticeOwnAbsence();
+      elsewhere.noticeClock(env.senderId, env.sentAt);
       if (env.kind === 'job.control') here.answerStop(env.senderId, env.payload);
       if (env.kind === 'job.heartbeat' && env.payload && typeof env.payload === 'object') {
         elsewhere.heardOf((env.payload as Record<string, unknown>)['jobId']);
@@ -516,6 +519,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     };
     leases.onCopy = (senderId, frame) => svc.copies.receive(senderId, frame);
     leases.onCall = (senderId, frame) => svc.calls.receive(senderId, frame);
+    detachFns.push(svc.calls.handle(OUTPUTS_CALL, async (raw) => here.outputsOf(raw)));
     svc.calls.connect((frame, nodeId, lane) => leases.sendWhileLinked(svc.group, frame, nodeId, lane));
     svc.copies.connect({
       linked: () => svc.connectedPeerIds(),
@@ -834,11 +838,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       remoteSessionId: `rsess_${randomUUID().slice(0, 12)}`,
       nodeId,
       fencingEpoch: lease.fencingEpoch,
-      messageId: newAgentMessageId(),
       text: '',
-      startsAt: 0,
-      replies: 1,
-      isWrittenTo: false,
+      replies: [],
       isWaiting: false,
       isPaused: false,
       askedAt: 0,
@@ -1244,6 +1245,22 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       return content;
     },
     stopElsewhere: (sessionId) => jobsElsewhere?.stop(sessionId) === true,
+    toolOutputs: async (sessionId, turnId, callIds) => {
+      const { sink } = getDaemon();
+      const kept = sink.getToolOutputs(sessionId, turnId, callIds);
+      if (kept.length > 0) return kept;
+      // It can be a copy of the agent's chat, or a copy of that.
+      for (let chat = sink.getSession(sessionId); chat; chat = chat.parentSessionId === undefined ? undefined : sink.getSession(chat.parentSessionId)) {
+        const reply = replyOf(sink.replyOfTurn(chat.id, turnId)?.id);
+        if (!reply) continue;
+        if (!jobs) throw new Error('The link to the other machines is off, and it is only kept on the one the agent worked on.');
+        const wanted = { agentId: chat.id, turnId, callIds: [...callIds] };
+        // The chat can have come to the machine that its agent worked on.
+        const here = jobs.here.outputsOf(wanted);
+        return here.length > 0 ? here : jobs.elsewhere.outputsOf(reply.jobId, wanted);
+      }
+      return kept;
+    },
     jobStateOf: (sessionId) => (jobs?.here.has(sessionId) ? 'open' : jobLeaseManager?.isWorkerSession(sessionId) ? 'over' : undefined),
     goOnWithJobs: () => jobs?.here.goOn(),
     trySpawnRemoteDelegatedSession,

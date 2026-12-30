@@ -120,6 +120,7 @@ import { pictureToShow, shownFile } from './attachment-files.ts';
 import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
 import { isIdle, untilIdle } from './chat-idle.ts';
 import { changeLevelOf } from './chat-level.ts';
+import { turnsElsewhere } from './cluster-agent-replies.ts';
 import { goBackInChat, whyOnlyFiles, type PutBackOptions } from './checkpoint-with-chat.ts';
 import { cleanValue } from './clean-messages.ts';
 import { NOT_KEPT, stateOf, storeSummary, summariesOf, summaryCalled, undoSummaries } from './conversation-summary.ts';
@@ -794,8 +795,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     const priorMsgs = sink.listMessages(sessionId);
     const anchorIdx = upToMessageId === null ? -1 : priorMsgs.findIndex((m) => m.id === upToMessageId);
     if (upToMessageId !== null && anchorIdx < 0) throw noSuchMessage();
-    // Auto-checkpoints capture workspace state BEFORE each turn starts; only restore the first REMOVED turn's pre-turn checkpoint
-    const firstRemovedTurnId = priorMsgs.slice(anchorIdx + 1).find((m) => m.turnId)?.turnId;
+    // Auto-checkpoints capture workspace state BEFORE each turn starts; only restore the first REMOVED turn's pre-turn checkpoint.
+    // What an agent did on another machine has changed nothing here.
+    const elsewhere = turnsElsewhere(priorMsgs);
+    const firstRemovedTurnId = priorMsgs.slice(anchorIdx + 1).find((m) => m.turnId && !elsewhere.has(m.turnId))?.turnId;
     const restored = restoreWorkspace && firstRemovedTurnId
       ? await daemon.execution?.restoreTurnCheckpoints({ sessionId, firstRemovedTurnId })
       : undefined;
@@ -1143,9 +1146,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
+      const outputs = await daemon.clusterBridges?.toolOutputs(p.sessionId, p.turnId, p.callIds) ?? sink.getToolOutputs(p.sessionId, p.turnId, p.callIds);
       return cleanRpcOutputForPrincipal(
         {
-          outputs: sink.getToolOutputs(p.sessionId, p.turnId, p.callIds).map(({ callId, text }) => ({
+          outputs: outputs.map(({ callId, text }) => ({
             callId,
             text: toolTextForPeople(text),
           })),

@@ -106,7 +106,8 @@ describe('speech servers of the user', () => {
     const voice = new VoiceService(
       fetch, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, kept(),
     );
-    const id = await voice.servers.save({ address: `127.0.0.1:${server.port}`, name: 'Study', key: 'made-up' });
+    const id = 'server-0123456789';
+    await voice.servers.save({ id, address: `127.0.0.1:${server.port}`, name: 'Study', key: 'made-up' });
     expect((await voice.servers.known(true))[0]).toMatchObject({ can: { readsAloud: true, writesDown: false, hearsLive: false, takesLanguage: true, speakingModels: ['reader'] } });
     const { mimeType } = await voice.synthesize({ text: 'Good morning.', provider: id, language: 'en-US' });
     expect(mimeType).toStartWith('audio/');

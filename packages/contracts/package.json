@@ -12,6 +12,10 @@
       "types": "./src/agent-elsewhere.ts",
       "default": "./src/agent-elsewhere.ts"
     },
+    "./call-notes": {
+      "types": "./src/call-notes.ts",
+      "default": "./src/call-notes.ts"
+    },
     "./assistant-calls": {
       "types": "./src/assistant-calls.ts",
       "default": "./src/assistant-calls.ts"

@@ -50,6 +50,7 @@ import {
   type SessionEvent,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { SaidInCallSchema } from '@goodvibes/contracts/call-notes';
 import { answerAboutPdf } from '@goodvibes/documents/pdf';
 import {
   COMPACT_COMMAND,
@@ -171,6 +172,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     checkpointLists,
     nextMessages,
     modelChoices,
+    answersInCalls,
+    answersAhead,
     getTurnInjectionHistory,
     sessionCwdCache,
     pausedFleetSessions,
@@ -1296,6 +1299,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       restoreWorkspace: z.boolean().optional(),
       /** The id of the message that takes its place. */
       newMessageId: z.string().min(1).max(128).optional(),
+      /** The end of it was said in a call that another machine of the group has. */
+      inCall: SaidInCallSchema.optional(),
     }),
     handler: async (p, call) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
@@ -1314,6 +1319,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const hasBranches = session.activeLeafId !== undefined || messages.some(({ branchId }) => branchId !== undefined);
       const before = (hasBranches ? messages.find(({ id }) => id === earlier.parentId) : undefined) ?? messages[messages.indexOf(earlier) - 1];
       const upToMessageId = before?.id ?? null;
+      if (p.inCall && p.newMessageId !== undefined) answersInCalls.isSaidElsewhere(p.newMessageId, p.inCall);
       const send = await readyToSend(session, {
         content: p.content ?? content,
         attachments: p.attachments ?? attachments,
@@ -1335,6 +1341,21 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         return { ...send(sessionId, upToMessageId), ...(restored ? { restored } : {}) };
       });
     }, p.inCopy ? call?.signal : undefined),
+  });
+
+  ctx.registerRpc({
+    method: 'turn.ahead',
+    riskClass: 'write',
+    description: 'Begin the answer to what was said in a call on another machine, which is perhaps not over yet. Nothing of it is shown, stored or done until that '
+      + 'message is sent. Without a content the one that was begun is dropped',
+    inputSchema: z.object({ sessionId: z.string().min(1), content: z.string().min(1).optional(), inCall: SaidInCallSchema.optional() }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      if (p.inCall) answersInCalls.isSaidElsewhere(p.sessionId, p.inCall);
+      if (p.content === undefined) answersAhead.drop(p.sessionId);
+      else answersAhead.begin(p.sessionId, p.content);
+      return { ok: true };
+    },
   });
 
   ctx.registerRpc({
@@ -1375,8 +1396,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       goesOnWith: z.string().min(1).optional(),
       /** Its id, unless the running reply takes it in. */
       messageId: z.string().min(1).max(128).optional(),
+      /** It was said in a call that another machine of the group has. */
+      inCall: SaidInCallSchema.optional(),
     }),
     handler: async (p) => {
+     const messageId = p.messageId ?? randomUUID();
+     if (p.inCall) answersInCalls.isSaidElsewhere(messageId, p.inCall);
      // Counted from before any wait: a Stop from here on also holds for this steer.
      const stops = engine.stopCount(p.sessionId);
      const assertNotStopped = (): void => {
@@ -1396,7 +1421,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertNotStopped();
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
       const ds = activeDriverSessions.get(p.sessionId);
-      const steerOpts = { explicitOwnerTurn: true, messageId: p.messageId };
+      const steerOpts = { explicitOwnerTurn: true, messageId };
       // One of a program's own commands needs a turn to itself, so it comes after this one.
       const typed = ds && ds.session.driverId !== 'native' ? programCommand(p.content) : undefined;
       if (typed && session.status !== 'idle' && ds?.session.commands?.()?.some(({ name }) => name === typed.name)) {
@@ -1443,7 +1468,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         let inPlaceSteerDelivered = false;
         if (steered && liveSessAfterHook.status === 'running' && liveDsAfterHook?.session.steer) {
           const { activeTurnId } = liveSessAfterHook;
-          const ofCall = activeTurnId && live.voice?.calls.noteFor(p.sessionId, activeTurnId);
+          const ofCall = activeTurnId && answersInCalls.noteFor({ session, turnId: activeTurnId, userMessageId: messageId }, false);
           try {
             await liveDsAfterHook.session.steer(
               ofCall ? `${ofCall}\n\n[User Request]\n${steered.text}` : steered.text,
@@ -1510,7 +1535,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       fleet.clearSessionTerminated(p.sessionId);
       const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, content, attachments, steerOpts));
       return { steeredInPlace: false, ...res };
+     }).catch((err: unknown) => {
+      answersInCalls.isAnswered(messageId);
+      throw err;
      });
+     // It has gone into the running reply, or not at all.
+     if (steered.messageId !== messageId) answersInCalls.isAnswered(messageId);
      // After it, because it may have ended the reply that waited for the answer.
      offerToPurchase(p.sessionId, p.content);
      return steered;

@@ -37,6 +37,8 @@ export const rowText = (sentence: string): string => sentence.replace(/\.$/, '')
 
 export class AssistantParts {
   private sources: AssistantSources | undefined;
+  /** They are read, or can't be. */
+  private isLookedUp = false;
   /** Undefined until they are read. */
   private channels: readonly MessagingChannel[] | undefined;
 
@@ -46,7 +48,10 @@ export class AssistantParts {
   async load(): Promise<void> {
     const { client } = this.page.tui;
     await Promise.all([
-      loadAssistantSources(client).then((sources) => this.page.keepingRows(() => { this.sources = sources; })),
+      loadAssistantSources(client).catch(() => this.sources).then((sources) => this.page.keepingRows(() => {
+        this.sources = sources;
+        this.isLookedUp = true;
+      })),
       client.call<{ readonly profiles: readonly MessagingChannel[] }>('channels.listProfiles', {})
         // Channels are switched off until the first one is set up
         .then(({ profiles }) => profiles, (err: unknown) => { if (isUnknownMethod(err)) return []; throw err; })
@@ -63,7 +68,8 @@ export class AssistantParts {
           id: `looks:${part}`,
           label: name,
           detail: rowText(text),
-          right: isOn ? 'on' : 'off',
+          // Before it is known what is switched off, it would say the wrong thing
+          right: this.isLookedUp ? (isOn ? 'on' : 'off') : '',
           run: () => (isOn ? change({ ...chosen, [part]: false }) : this.turnOn(one, () => change({ ...chosen, [part]: true }))),
         },
         ...(connect && this.sources ? [{ id: `connect:${part}`, label: `${connect}…`, run: () => this.connect(part) }] : []),

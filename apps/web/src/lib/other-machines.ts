@@ -4,8 +4,10 @@
  */
 import type { GoodVibesClient, MultiEnvironmentConnectionPool } from '@goodvibes/client-runtime';
 import { buildClusterMembershipNodes, type ClusterNodeRouteEntry } from './cluster-routes.ts';
+import { isTauriDesktop } from './desktop-bridge.ts';
 import { serviceAt } from './pooled-machines.ts';
 import { forgetSealed, keepSealed, readSealed } from './relay-pairings.ts';
+import { isSharePage } from './share-page.ts';
 
 interface Way {
   readonly nodeId: string;
@@ -39,7 +41,7 @@ async function waysOf(token: string): Promise<readonly Way[]> {
 }
 
 /** Asks the machine that is connected how the others are reached. */
-export async function keepWays(client: GoodVibesClient, token: string): Promise<void> {
+async function keepWays(client: GoodVibesClient, token: string): Promise<void> {
   wereConnected.add(client);
   const before = await waysOf(token);
   const relayOf = (nodeId: string): Way['relay'] => before.find((way) => way.nodeId === nodeId)?.relay;
@@ -82,20 +84,27 @@ const routesOf = ({ nodeId, name, addresses, relay }: Way): readonly ClusterNode
 };
 
 /**
- * Waits for the machine of `shown`, and connects with the others when it stays away. Gives the first one that is there and
- * what to say of it, or nothing once `signal` says that the machine is back.
+ * While the machine of `shown` is connected, this keeps how the others are reached. Otherwise it waits for that one, and
+ * connects with the others when it stays away. Gives the first one that is there and what to say of it, or nothing once
+ * `signal` says that the machine is back.
  */
-export async function goOnElsewhere(
-  pool: MultiEnvironmentConnectionPool, shown: string, token: string, signal: AbortSignal,
+export async function machineInstead(
+  pool: MultiEnvironmentConnectionPool | null, shown: string, isConnected: boolean, signal: AbortSignal,
 ): Promise<{ readonly id: string; readonly client: GoodVibesClient; readonly said: string } | undefined> {
-  const client = pool.getClient(shown);
-  const service = client?.getState().serviceId ?? serviceAt(shown);
+  const client = pool?.getClient(shown);
+  const token = pool?.getToken(shown);
+  if (!pool || !client || !token || isTauriDesktop() || isSharePage()) return undefined;
+  if (isConnected) {
+    await keepWays(client, token);
+    return undefined;
+  }
+  const service = client.getState().serviceId ?? serviceAt(shown);
   const ways = await waysOf(token);
   const isShown = ({ nodeId, serviceId }: Way): boolean => nodeId === shown || (serviceId !== undefined && serviceId === service);
   const others = ways.filter((way) => !isShown(way));
   const nodes = buildClusterMembershipNodes(others.flatMap(routesOf));
   if (nodes.length === 0) return undefined;
-  await secondsInFront(client && wereConnected.has(client) ? LEFT_AFTER_S : OPENS_WITHIN_S, signal);
+  await secondsInFront(wereConnected.has(client) ? LEFT_AFTER_S : OPENS_WITHIN_S, signal);
   if (signal.aborted || pool.isDisposed) return undefined;
 
   const ids = nodes.map(({ environmentId }) => environmentId);

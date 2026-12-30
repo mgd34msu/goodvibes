@@ -1162,15 +1162,10 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   const mayStandIn = !signedOut && !isSessionRefused && !isRemovedHere;
   const isConnected = connection === 'connected';
   useEffect(() => {
-    const pool = poolRef.current;
-    const client = pool?.getClient(activeEnvId);
-    const token = pool?.getToken(activeEnvId);
-    if (!pool || !client || !token || !mayStandIn || isTauriDesktop() || isSharePage()) return undefined;
     const back = new AbortController();
     // Not with `loadPart`, which waits for the machine that is away
-    void import('../lib/other-machines.ts').then(async ({ goOnElsewhere, keepWays }) => {
-      if (isConnected) return keepWays(client, token);
-      const other = await goOnElsewhere(pool, activeEnvId, token, back.signal);
+    if (mayStandIn) void import('../lib/other-machines.ts').then(async ({ machineInstead }) => {
+      const other = await machineInstead(poolRef.current, activeEnvId, isConnected, back.signal);
       if (!other || back.signal.aborted) return;
       manualRemoteOverrideRef.current = true;
       // Nothing is remembered of it: the page opens with its own machine again the next time.

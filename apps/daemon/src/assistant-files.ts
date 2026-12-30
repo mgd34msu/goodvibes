@@ -131,7 +131,7 @@ export class AssistantFiles implements AssistantCopy, LiveRows {
 
   /** Whether a message has a file that the other machines don't know of yet. One that was only passed on here they have from the machine at work. */
   private namesNewFile(envelope: EventEnvelope): boolean {
-    if (!this.daemon.assistantMachines.isHere()) return false;
+    if (!this.daemon.assistantMachines.isChatHere()) return false;
     let isNew = false;
     eventWithFiles(envelope, (item) => {
       isNew ||= filesOf([item]).some((hash) => this.store.get(FILE, `${BESIDE}${hash}`) === undefined && this.isHere(hash));

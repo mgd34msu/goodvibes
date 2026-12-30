@@ -18,7 +18,7 @@ import {
   type OneUseSecretPromptRecord,
   type SessionEvent,
 } from '@goodvibes/contracts';
-import { CHAT_SETTINGS, CHAT_STATE, isCopiedRow, keyInCopiedId, ONE_ROW, readRunTurn, type CommitEntry, type CopiedRow } from '@goodvibes/kernel';
+import { CHAT_SETTINGS, CHAT_STATE, copiedId, isCopiedRow, keyInCopiedId, ONE_ROW, readRunTurn, type CommitEntry, type CopiedRow } from '@goodvibes/kernel';
 import type { AssistantStore, LiveKind, LiveRows } from '@goodvibes/mod-assistant';
 import { assistantFolder } from '@goodvibes/sandbox';
 import { attachmentFilesDir } from './attachment-files.ts';
@@ -34,9 +34,9 @@ const MANY_MESSAGES = 50;
 type Change = Parameters<LiveRows['write']>[0][number];
 type Settings = NonNullable<Parameters<DaemonContext['engine']['setSessionOverrides']>[1]>;
 
-/** The chat of the assistant while it works on another machine: that one does what follows from what happens in it. */
-export const isOnlyShown = ({ assistantMachines }: { readonly assistantMachines: Pick<AssistantMachines, 'isHere'> }, sessionId: string | undefined): boolean => (
-  sessionId === ASSISTANT_CHAT_ID && !assistantMachines.isHere());
+/** The chat of the assistant while another machine is at work in it: that one does what follows from what happens in it. */
+export const isOnlyShown = ({ assistantMachines }: { readonly assistantMachines: Pick<AssistantMachines, 'isChatHere'> }, sessionId: string | undefined): boolean => (
+  sessionId === ASSISTANT_CHAT_ID && !assistantMachines.isChatHere());
 
 const asEntry = (event: SessionEvent, at?: number): CommitEntry => ({ sessionId: ASSISTANT_CHAT_ID, event, ...(at !== undefined ? { at } : {}) });
 
@@ -158,7 +158,8 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
     // What was changed here before that counts as such.
     this.look();
     this.store.take(changes);
-    if (!this.daemon.assistantMachines.isHere()) return;
+    // Another machine at work in it does that itself.
+    if (!this.daemon.assistantMachines.isSaidHere()) return;
     if (changes.some(({ kind }) => kind === 'queued')) this.daemon.engine.drainSessionQueue(ASSISTANT_CHAT_ID);
     if (changes.some(({ kind, value }) => kind === 'channelText' && value !== undefined)) this.onTexts?.();
   }
@@ -197,8 +198,8 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
     store.together(() => {
       if (isAnew) sink.copiedChat.noteChange(CHAT_STATE, ONE_ROW);
       for (const { kind, id } of sink.copiedChat.takeChanges()) {
-        // What it does right now, the machine it works on says.
-        if (kind === CHAT_STATE && !assistantMachines.isHere()) continue;
+        // What it does right now, the machine says that is at work in it.
+        if (kind === CHAT_STATE && !assistantMachines.isSaidHere()) continue;
         store.touch(kind as LiveKind, id, { isGone: !sink.copiedChat.isThere(kind, id), isLeft });
         hasChanged = true;
       }
@@ -224,7 +225,7 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
    */
   private readAnew(): void {
     const { sink, activeDriverSessions, idleDriverSessions } = this.daemon;
-    this.isOutdated = sink.turnAtWork(ASSISTANT_CHAT_ID) !== undefined && this.daemon.assistantMachines.isHere();
+    this.isOutdated = sink.turnAtWork(ASSISTANT_CHAT_ID) !== undefined && this.daemon.assistantMachines.isChatHere();
     if (this.isOutdated) return;
     const entry = activeDriverSessions.get(ASSISTANT_CHAT_ID);
     if (entry) entry.seenThrough = undefined;
@@ -238,7 +239,21 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
 
   private promptChanged(id: string, isGone: boolean): void {
     // One of another machine is told of here by `write`.
-    if (this.daemon.assistantMachines.isHere()) this.store.touch('prompt', id, { isGone });
+    if (this.daemon.assistantMachines.isChatHere() && this.isOwn('prompt', id)) this.store.touch('prompt', id, { isGone });
+  }
+
+  private isOwn(kind: LiveKind, id: string): boolean {
+    return [undefined, this.store.origin].includes(this.store.originOf(kind, id));
+  }
+
+  /** The machine a card or a request for a password in the chat waits on; undefined when it is none that is known. */
+  askedOn(cardId: string): string | undefined {
+    return this.store.originOf('card', copiedId(cardId)) ?? this.store.originOf('prompt', cardId);
+  }
+
+  /** The machine that writes this message, or has put the last change of it into the chat. */
+  writtenOn(messageId: string): string | undefined {
+    return this.store.originOf('message', copiedId(messageId));
   }
 
   read(kind: LiveKind, id: string): unknown {
@@ -278,7 +293,7 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
     }
 
     // A chat that is new here is none of this machine's, and that is only known once it is there.
-    const isHere = assistantMachines.isHere();
+    const isHere = assistantMachines.isChatHere();
     const now = Date.now();
     const rows = all.filter(({ kind }) => kind !== 'prompt' && (kind !== CHAT_STATE || !isHere))
       .map((change) => (change.kind === 'channelText' ? { ...change, value: asTextFrom(change.value, now) } : change));
@@ -348,7 +363,7 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
     this.repeating ??= setTimeout(() => {
       this.repeating = undefined;
       const { sink, assistantMachines } = this.daemon;
-      if (sink.isClosed() || !assistantMachines.isHere()) return;
+      if (sink.isClosed() || !assistantMachines.isSaidHere()) return;
       sink.copiedChat.noteChange(CHAT_STATE, ONE_ROW);
       this.look();
     }, REPEATS_STATE_AFTER_MS);
@@ -444,10 +459,10 @@ export class AssistantChatCopy implements FollowedCopy, LiveRows {
     });
   }
 
-  /** Nothing waits any more for the passwords that another machine has asked for. */
-  endPrompts(): void {
+  /** Nothing waits any more for the passwords that these machines have asked for. */
+  endPrompts(isIts: (origin: string | undefined) => boolean): void {
     const { sink } = this.daemon;
-    const open = sink.listSecretPrompts().filter(({ sessionId }) => sessionId === ASSISTANT_CHAT_ID);
+    const open = sink.listSecretPrompts().filter(({ id, sessionId }) => sessionId === ASSISTANT_CHAT_ID && isIts(this.store.originOf('prompt', id)));
     if (open.length > 0) sink.commit(open.map(({ id }) => asEntry(promptEnded(id))));
     for (const { id } of open) this.store.touch('prompt', id, { isGone: true, isLeft: true });
   }

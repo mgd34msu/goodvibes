@@ -149,6 +149,11 @@ export class AssistantStore implements AssistantCopy {
     ).get(kind, id) ?? undefined;
   }
 
+  /** The machine that has changed it last. */
+  originOf(kind: string, id: string): string | undefined {
+    return this.known(kind, id)?.origin;
+  }
+
   put(kind: string, id: string, value: unknown): void {
     const before = this.known(kind, id);
     if (before && !before.is_deleted && before.value_json === JSON.stringify(value)) return;

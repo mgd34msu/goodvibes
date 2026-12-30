@@ -35,7 +35,7 @@ function machine(name: string) {
   const daemon = {
     sink, engine, dataDir,
     exposure: { readAgain: () => {} },
-    assistantMachines: { isHere: () => own.isHere },
+    assistantMachines: { isChatHere: () => own.isHere, isSaidHere: () => own.isHere },
     activeDriverSessions: new Map(),
     idleDriverSessions: { closeOf: async () => {}, conversations: { programIds: () => [], delete: () => {} } },
   } as unknown as ConstructorParameters<typeof AssistantChatCopy>[0];

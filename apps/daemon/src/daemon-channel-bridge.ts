@@ -212,7 +212,7 @@ export function createDaemonChannelBridge(deps: {
   readonly clearCoreToolSession: (sessionId: string) => void;
   /** Something is new, and nobody's chat has told of it. */
   readonly tellAssistant: (things: readonly NewThing[]) => void;
-  readonly getAssistantMachines: () => Pick<AssistantMachines, 'isHere' | 'where' | 'passOn'>;
+  readonly getAssistantMachines: () => Pick<AssistantMachines, 'isChatHere' | 'isDoneHere' | 'where' | 'passOn'>;
 }): DaemonChannelBridge {
   const {
     dataDir,
@@ -627,7 +627,7 @@ export function createDaemonChannelBridge(deps: {
     return withKeyedLock(arrivals, `${msg.channelId}\0${safeSender}`, async () => {
       assertNotEnding();
       try {
-        if (!fromOutside && !opts?.onlyForBank && isForAssistant(msg) && !getAssistantMachines().isHere() && !isBankCode(msg.content)) {
+        if (!fromOutside && !opts?.onlyForBank && isForAssistant(msg) && !getAssistantMachines().isDoneHere(ARRIVED_CALL, msg) && !isBankCode(msg.content)) {
           return await passToAssistant({ ...msg, sender: safeSender });
         }
         return await takeIn(msg, { text: outside?.text ?? msg.content, holdReason: outside?.holdReason, safeSender, fromOutside }, opts);
